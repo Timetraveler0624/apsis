@@ -7,7 +7,11 @@ import { applyIsolatedEnvironment, type ApsisHostMode } from './env.js'
 /** Profile name dedicated to Apsis (avoids reserved official names: web, desktop, headless, sdk, acp). */
 export const APSIS_PROFILE_NAME = 'apsis' as const
 
-/** Ordered bundle stack for a fresh Apsis profile. */
+/**
+ * Ordered bundle stack for a fresh Apsis profile.
+ * Note: `initProfile` is write-once when `<profileDir>/package.json` already exists;
+ * mount new Apsis capabilities inside `@apsis-ai/bundle-app/cordis.patch.yml` so existing profiles inherit them automatically.
+ */
 export const APSIS_DEFAULT_BUNDLES = [
   '@deepseek-ai/dsh-base',
   '@deepseek-ai/dsh-web-app',
@@ -20,6 +24,7 @@ export const HOST_INSTALL_ANCHOR = fileURLToPath(new URL('../package.json', impo
 export interface BootApsisHostOptions {
   readonly mode?: ApsisHostMode
   readonly customHome?: string
+  readonly shareExternalAgents?: boolean
   readonly host?: string
   readonly port?: number
   readonly openBrowser?: boolean
@@ -29,13 +34,21 @@ export interface BootApsisHostOptions {
 export interface BootedApsisHost {
   readonly ctx: Context
   readonly homeDir: string
+  readonly agentsHomeDir: string
+  readonly isAgentsIsolated: boolean
   readonly profileDir: string
   readonly host: string
   readonly port: number
   readonly url: string
-  /** Authenticated entry URL carrying a one-time login token issued by `authentication-token`. */
+  /** Authenticated entry URL carrying the launch login token issued by `authentication-token`. */
   readonly entryUrl: string
   stop(): Promise<void>
+}
+
+interface WebEntryUrlRecord {
+  readonly label: string
+  readonly url: string
+  readonly open?: boolean
 }
 
 /**
@@ -46,9 +59,10 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
   const envState = applyIsolatedEnvironment({
     mode,
     customHome: options.customHome,
+    shareExternalAgents: options.shareExternalAgents,
   })
 
-  // Dynamic imports guarantee `process.env.DSH_HOME` is committed prior to module initialization.
+  // Dynamic imports guarantee `process.env.DSH_HOME` and `process.env.DSH_AGENTS_HOME` are committed prior to module initialization.
   const { initProfile, loadLayeredEnv, loadProfileDirectory, reportSkippedBundles, resolveProfileDir } =
     await import('@deepseek-ai/dsh-app-boot')
   const { runProfile } = await import('@deepseek-ai/dsh/profile-boot')
@@ -70,46 +84,23 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     innerArgs.unshift('--no-open')
   }
 
-  let announcedEntryUrl: string | undefined
-  const originalConsoleLog = console.log
-  console.log = (...args: unknown[]) => {
-    if (typeof args[0] === 'string') {
-      const match = /^dsh web:\s+(https?:\/\/\S+)/.exec(args[0].trim())
-      if (match?.[1]) {
-        announcedEntryUrl = match[1]
-      }
-    }
-    originalConsoleLog(...args)
-  }
+  const booted = await runProfile({
+    environment: loadLayeredEnv('apsis'),
+    profile: APSIS_PROFILE_NAME,
+    resolvedProfile: {
+      profile,
+      installAnchor: HOST_INSTALL_ANCHOR,
+    },
+    patchFiles: options.patchFiles ?? [],
+    args: innerArgs,
+  })
 
-  let ctx: Context
-  let shutdown: { shutdown(code: number): Promise<void> }
-  try {
-    const booted = await runProfile({
-      environment: loadLayeredEnv('apsis'),
-      profile: APSIS_PROFILE_NAME,
-      resolvedProfile: {
-        profile,
-        installAnchor: HOST_INSTALL_ANCHOR,
-      },
-      patchFiles: options.patchFiles ?? [],
-      args: innerArgs,
-    })
-    ctx = booted.ctx
-    shutdown = booted.shutdown
+  const ctx = booted.ctx
+  const shutdown = booted.shutdown
 
-    await (ctx as unknown as {
-      get(name: 'loader'): { await(): Promise<void> } | undefined
-    }).get('loader')?.await()
-
-    // Wait briefly if `web-app`'s async startup audit microtask is still announcing the entry URL
-    const waitDeadline = Date.now() + 2000
-    while (announcedEntryUrl === undefined && Date.now() < waitDeadline) {
-      await new Promise(resolve => setTimeout(resolve, 20))
-    }
-  } finally {
-    console.log = originalConsoleLog
-  }
+  await (ctx as unknown as {
+    get(name: 'loader'): { await(): Promise<void> } | undefined
+  }).get('loader')?.await()
 
   const webServer = (ctx as unknown as {
     get(name: 'webServer'): { protocol: string; port: number; getOrigin(): string } | undefined
@@ -125,7 +116,30 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     ? webServer.getOrigin()
     : `${webServer.protocol}//${bindHost}:${String(actualPort)}`
   const url = `${origin}/`
-  const entryUrl = announcedEntryUrl ?? url
+
+  // Resolve the authenticated launch URL via `connection.authenticatedUrl()` (DSH 0.2.2-rc.3),
+  // with forward-compatible fallback to the `webserver/entry-url` event (upstream post-rc.3).
+  const webApp = (ctx as unknown as {
+    get(name: 'webApp'): { getAdvertisedUrl(): string } | undefined
+  }).get('webApp')
+  const advertisedBaseUrl = typeof webApp?.getAdvertisedUrl === 'function' ? webApp.getAdvertisedUrl() : origin
+
+  const connection = (ctx as unknown as {
+    get(name: 'connection'): { authenticatedUrl?(baseUrl: string): string } | undefined
+  }).get('connection')
+
+  let entryUrl: string | undefined
+  if (typeof connection?.authenticatedUrl === 'function') {
+    entryUrl = connection.authenticatedUrl(advertisedBaseUrl)
+  } else {
+    const entries: WebEntryUrlRecord[] = []
+    ;(ctx as unknown as {
+      emit(target: unknown, event: 'webserver/entry-url', baseUrl: string, list: WebEntryUrlRecord[]): void
+    }).emit(webServer, 'webserver/entry-url', advertisedBaseUrl, entries)
+    entryUrl = entries.find(item => item.open)?.url ?? entries[0]?.url
+  }
+
+  const resolvedEntryUrl = entryUrl ?? url
 
   let stopped = false
   const stop = async (): Promise<void> => {
@@ -144,11 +158,13 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
   return {
     ctx,
     homeDir: envState.homeDir,
+    agentsHomeDir: envState.agentsHomeDir,
+    isAgentsIsolated: envState.isAgentsIsolated,
     profileDir,
     host: bindHost,
     port: actualPort,
     url,
-    entryUrl,
+    entryUrl: resolvedEntryUrl,
     stop,
   }
 }

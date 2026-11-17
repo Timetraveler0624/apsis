@@ -14,11 +14,19 @@
 ## Requirements / 运行环境
 
 - **Node.js**: `>= 24.9.0` (recommended: `24.21.0` LTS)
-- **Package Manager**: `pnpm >= 10`
+- **Package Manager**: `pnpm@11.9.0` (`pnpm >= 11.9`)
+
+## Environment Isolation / 目录隔离说明
+
+Apsis enforces strict dual-root isolation so your personal upstream `~/.dsh` and external coding-agent `~/.agents` directories are never touched by default:
+
+- **`DSH_HOME`**: `~/.apsis-dev` (`dev` mode) or an ephemeral temp sandbox (`clean` mode). Pointing to `~/.dsh` is hard-blocked.
+- **`DSH_AGENTS_HOME`**: `<DSH_HOME>/.agents` by default. Set `APSIS_SHARE_EXTERNAL_AGENTS=1` if you explicitly want Apsis to share global skills/instructions from `~/.agents`.
+- **Desktop Global Hotkey**: Defaults to `Alt+Shift+S` (override via `--hotkey <accelerator>` or disable via `--no-hotkey`).
 
 ## Workspace Structure / 仓库结构
 
-- `apps/host` — Isolated local profile launcher (`DSH_HOME` multi-environment separation)
+- `apps/host` — Isolated local profile launcher (`DSH_HOME` & `DSH_AGENTS_HOME` multi-environment separation)
 - `apps/desktop` — Cross-platform Electron shell
 - `packages/*` — Independent, modular `@apsis-ai/*` plugins and bundles
 

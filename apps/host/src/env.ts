@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -10,20 +10,36 @@ export interface IsolatedEnvOptions {
   readonly customHome?: string
   /** Optional explicit user home directory for deterministic cross-platform unit testing. */
   readonly userHomeDir?: string
+  /**
+   * Whether to share the external `~/.agents` directory (global skills & instructions shared across CLI coding agents).
+   * Defaults to `false` (isolated under `<DSH_HOME>/.agents`), unless `APSIS_SHARE_EXTERNAL_AGENTS=1` is set in `clean === false` modes.
+   */
+  readonly shareExternalAgents?: boolean
 }
 
 export interface IsolatedEnvResult {
   readonly mode: ApsisHostMode
   readonly homeDir: string
+  readonly agentsHomeDir: string
+  readonly isAgentsIsolated: boolean
   readonly isEphemeral: boolean
+}
+
+function tryRealpath(targetPath: string): string {
+  if (!existsSync(targetPath)) return resolve(targetPath)
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    return resolve(targetPath)
+  }
 }
 
 /**
  * Normalize a filesystem path for safe equality comparison across platforms
- * (case-insensitive on win32/darwin, trailing-separator stripped).
+ * (resolving symlinks/junctions when present, case-insensitive on win32/darwin, trailing-separator stripped).
  */
 export function normalizeComparablePath(targetPath: string, platform: NodeJS.Platform = process.platform): string {
-  const resolved = resolve(targetPath).replace(/[\\/]+$/, '')
+  const resolved = tryRealpath(targetPath).replace(/[\\/]+$/, '')
   return platform === 'win32' || platform === 'darwin' ? resolved.toLowerCase() : resolved
 }
 
@@ -38,9 +54,10 @@ export function assertNotUpstreamDshHome(
   const upstreamDshHome = join(userHomeDir, '.dsh')
   const normalizedCandidate = normalizeComparablePath(candidateHome, platform)
   const normalizedUpstream = normalizeComparablePath(upstreamDshHome, platform)
+  const sep = platform === 'win32' ? '\\' : '/'
   if (
     normalizedCandidate === normalizedUpstream ||
-    normalizedCandidate.startsWith(`${normalizedUpstream}${platform === 'win32' ? '\\' : '/'}`)
+    normalizedCandidate.startsWith(`${normalizedUpstream}${sep}`)
   ) {
     throw new Error(
       `[apsis-host] Refusing to use "${candidateHome}": upstream personal "~/.dsh" is strictly off-limits. ` +
@@ -51,7 +68,8 @@ export function assertNotUpstreamDshHome(
 
 /**
  * Compute and apply isolated process environment variables BEFORE importing `@deepseek-ai/*` boot modules.
- * Note: `dsh-app-boot` ignores `DSH_*` keys inside `.env` files, so `process.env.DSH_HOME` must be set directly.
+ * Note: `dsh-app-boot` ignores `DSH_*` keys inside `.env` files, so `process.env.DSH_HOME` and `process.env.DSH_AGENTS_HOME`
+ * must be committed directly onto `process.env`.
  */
 export function applyIsolatedEnvironment(options: IsolatedEnvOptions): IsolatedEnvResult {
   const baseUserHome = options.userHomeDir ?? homedir()
@@ -80,7 +98,22 @@ export function applyIsolatedEnvironment(options: IsolatedEnvOptions): IsolatedE
   assertNotUpstreamDshHome(homeDir, baseUserHome)
   mkdirSync(homeDir, { recursive: true })
 
+  // Clean sandbox NEVER shares external ~/.agents; dev/custom isolate by default unless explicitly opted in.
+  const shareExternal =
+    options.mode !== 'clean' &&
+    (options.shareExternalAgents ?? process.env.APSIS_SHARE_EXTERNAL_AGENTS === '1')
+
+  const agentsHomeDir = shareExternal
+    ? resolve(join(baseUserHome, '.agents'))
+    : join(homeDir, '.agents')
+  const isAgentsIsolated = !shareExternal
+
+  if (isAgentsIsolated) {
+    mkdirSync(agentsHomeDir, { recursive: true })
+  }
+
   process.env.DSH_HOME = homeDir
+  process.env.DSH_AGENTS_HOME = agentsHomeDir
   if (process.env.DSH_TELEMETRY_DISABLED === undefined) {
     process.env.DSH_TELEMETRY_DISABLED = '1'
   }
@@ -88,6 +121,8 @@ export function applyIsolatedEnvironment(options: IsolatedEnvOptions): IsolatedE
   return {
     mode: options.mode,
     homeDir,
+    agentsHomeDir,
+    isAgentsIsolated,
     isEphemeral,
   }
 }

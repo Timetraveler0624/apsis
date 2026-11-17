@@ -7,6 +7,7 @@ async function main(): Promise<void> {
     options: {
       mode: { type: 'string', default: 'dev' },
       home: { type: 'string' },
+      'share-external-agents': { type: 'boolean', default: false },
       host: { type: 'string', default: '127.0.0.1' },
       port: { type: 'string' },
       'no-open': { type: 'boolean', default: false },
@@ -28,16 +29,34 @@ async function main(): Promise<void> {
   const booted = await bootApsisHost({
     mode,
     customHome: values.home,
+    shareExternalAgents: values['share-external-agents'] ? true : undefined,
     host: values.host,
     port,
     openBrowser: values.smoke ? false : !values['no-open'],
   })
 
+  let signalHandled = false
+  const handleTerminateSignal = (signal: NodeJS.Signals): void => {
+    if (signalHandled) return
+    signalHandled = true
+    process.stdout.write(`\n[apsis-host] Received ${signal}, shutting down cleanly...\n`)
+    void booted.stop().finally(() => {
+      process.exit(0)
+    })
+  }
+  process.once('SIGINT', () => handleTerminateSignal('SIGINT'))
+  process.once('SIGTERM', () => handleTerminateSignal('SIGTERM'))
+
+  const agentsNote = booted.isAgentsIsolated
+    ? 'isolated (set APSIS_SHARE_EXTERNAL_AGENTS=1 to share ~/.agents)'
+    : 'sharing external ~/.agents'
+
   process.stdout.write(
     `[apsis-host] Ready (${mode} mode)\n` +
-      `  DSH_HOME : ${booted.homeDir}\n` +
-      `  Profile  : ${booted.profileDir}\n` +
-      `  URL      : ${booted.url}\n`,
+      `  DSH_HOME        : ${booted.homeDir}\n` +
+      `  DSH_AGENTS_HOME : ${booted.agentsHomeDir} [${agentsNote}]\n` +
+      `  Profile         : ${booted.profileDir}\n` +
+      `  URL             : ${booted.url}\n`,
   )
 
   if (values.smoke) {

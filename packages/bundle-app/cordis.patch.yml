@@ -12,6 +12,14 @@
     path: !!js dshHomePath('storages', 'session-query.sqlite')
     openAt: first-search
 
+# Allow managed Desktop IPC workers to suppress printing the one-time auth token URL to stdout.
+- id: web-runtime
+  config:
+    publicUrl: !!js ctx.webStartup.publicUrl
+    surfaceContext: true
+    openBrowser: !!js ctx.webStartup.openBrowser
+    printUrl: !!js "process.env.APSIS_PRINT_ENTRY_URL !== '0'"
+
 # Default new sessions to the neutral Apsis preset while keeping official presets available.
 - id: agent-preset-registry
   config:
@@ -22,7 +30,7 @@
     - id: apsis-runtime
       name: '@apsis-ai/bundle-app'
       config:
-        version: '0.1.0'
+        version: !!js process.getBuiltinModule('node:module').createRequire(baseUrl)('./package.json').version
 
     - id: dsh-market
       name: 'dshmarket'
@@ -31,7 +39,7 @@
       name: 'dsh-spotlight'
 
     # Scheme B root-slot UI takeover shell (disabled by default during Phase 1~3;
-    # flip `ui-shell` disabled->false and `ui-layout` disabled->true to switch modes).
+    # flip `apsis-ui-shell` disabled->false and `ui-layout` disabled->true to switch modes).
     - id: apsis-ui-shell
       name: '@apsis-ai/ui-shell'
       disabled: true

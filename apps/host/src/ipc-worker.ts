@@ -6,6 +6,7 @@ export interface HostIpcReadyMessage {
   readonly type: 'ready'
   readonly pid: number
   readonly homeDir: string
+  readonly agentsHomeDir: string
   readonly profileDir: string
   readonly port: number
   readonly url: string
@@ -34,14 +35,24 @@ async function main(): Promise<void> {
     options: {
       mode: { type: 'string', default: 'dev' },
       home: { type: 'string' },
-      port: { type: 'string', default: '0' },
+      port: { type: 'string', default: '3180' },
     },
     strict: false,
   })
 
   const rawMode = String(values.mode ?? 'dev')
-  const mode: ApsisHostMode = rawMode === 'clean' || rawMode === 'custom' ? rawMode : 'dev'
-  const port = Number.parseInt(String(values.port ?? '0'), 10)
+  if (rawMode !== 'dev' && rawMode !== 'clean' && rawMode !== 'custom') {
+    throw new Error(`[apsis-ipc-worker] Invalid --mode "${rawMode}". Expected "dev", "clean", or "custom".`)
+  }
+  const mode: ApsisHostMode = rawMode
+
+  const port = Number.parseInt(String(values.port ?? '3180'), 10)
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) {
+    throw new Error(`[apsis-ipc-worker] Invalid --port "${String(values.port)}".`)
+  }
+
+  // Suppress printing one-time login token URLs to worker stdout in managed Desktop mode
+  process.env.APSIS_PRINT_ENTRY_URL ??= '0'
 
   let hostInstance: BootedApsisHost | undefined
   let shuttingDown: Promise<void> | undefined
@@ -67,7 +78,7 @@ async function main(): Promise<void> {
     }
   })
 
-  // Anti-orphan safeguard: if parent Electron process dies unexpectedly, shut down immediately
+  // Anti-orphan safeguard: direct IPC pipe to Electron (no tsx/cli middleman), triggers immediately if parent crashes
   process.once('disconnect', () => {
     void gracefulStop()
   })
@@ -76,7 +87,7 @@ async function main(): Promise<void> {
     mode,
     customHome: typeof values.home === 'string' ? values.home : undefined,
     host: '127.0.0.1',
-    port: Number.isSafeInteger(port) ? port : 0,
+    port,
     openBrowser: false,
   })
 
@@ -84,6 +95,7 @@ async function main(): Promise<void> {
     type: 'ready',
     pid: process.pid,
     homeDir: hostInstance.homeDir,
+    agentsHomeDir: hostInstance.agentsHomeDir,
     profileDir: hostInstance.profileDir,
     port: hostInstance.port,
     url: hostInstance.url,

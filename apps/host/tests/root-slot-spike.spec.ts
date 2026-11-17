@@ -14,21 +14,38 @@ interface ChromiumProbeResult {
   readonly hasOverlaySlot: boolean
   readonly hasSidebarSlot: boolean
   readonly hasMainSlot: boolean
+  readonly mainChildCount: number
+  readonly sidebarChildCount: number
+  readonly hasComposerInput: boolean
   readonly hasSpotlightStyle: boolean
   readonly spotlightDialogOpened: boolean
-  readonly clientFailures: readonly { id: string; message: string }[]
   readonly bodyDarkThemeAttr: boolean
   readonly consoleErrors: readonly string[]
 }
 
-function runHeadlessElectronProbe(entryUrl: string): Promise<ChromiumProbeResult> {
+async function removeDirWithRetry(targetDir: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      rmSync(targetDir, { recursive: true, force: true })
+      return
+    } catch {
+      await new Promise(r => setTimeout(r, 150))
+    }
+  }
+}
+
+async function runHeadlessElectronProbe(entryUrl: string): Promise<ChromiumProbeResult> {
   const probeDir = mkdtempSync(join(tmpdir(), 'apsis-electron-probe-'))
+  const userDataDir = join(probeDir, 'userdata')
   const scriptPath = join(probeDir, 'probe.cjs')
 
   writeFileSync(
     scriptPath,
     `
+const fs = require('node:fs');
 const { app, BrowserWindow } = require('electron');
+fs.mkdirSync(process.env.APSIS_PROBE_USERDATA, { recursive: true });
+app.setPath('userData', process.env.APSIS_PROBE_USERDATA);
 app.disableHardwareAcceleration();
 
 app.whenReady().then(async () => {
@@ -48,32 +65,43 @@ app.whenReady().then(async () => {
   });
 
   try {
-    await win.loadURL(process.argv[2]);
+    await win.loadURL(process.env.APSIS_PROBE_URL);
 
-    // Poll up to 12 seconds for ApsisRootShell and community plugins to mount
+    // Poll up to 12 seconds for ApsisRootShell, native chat surface, and community plugins to mount
     const deadline = Date.now() + 12000;
     let probe = null;
     while (Date.now() < deadline) {
       probe = await win.webContents.executeJavaScript(\`(() => {
         const rootEl = document.querySelector('[data-apsis-root-shell="active"]');
+        const mainSlot = document.querySelector('[data-apsis-slot="main"]');
+        const sidebarSlot = document.querySelector('[data-apsis-slot="sidebar"]');
+        const composerInput = document.querySelector('textarea, [contenteditable="true"]');
         const spotlightStyle = document.getElementById('dsh-spotlight-css');
-        if (rootEl && spotlightStyle) {
+        if (rootEl && spotlightStyle && composerInput) {
           window.dispatchEvent(new CustomEvent('dsh:spotlight:open'));
         }
         const spotlightDialog = document.querySelector('.dsh-spotlight-dialog, .dsh-spotlight-overlay');
         return {
           hasApsisRootShell: Boolean(rootEl),
           hasOverlaySlot: Boolean(document.querySelector('[data-apsis-slot="shell.overlay"]')),
-          hasSidebarSlot: Boolean(document.querySelector('[data-apsis-slot="sidebar"]')),
-          hasMainSlot: Boolean(document.querySelector('[data-apsis-slot="main"]')),
+          hasSidebarSlot: Boolean(sidebarSlot),
+          hasMainSlot: Boolean(mainSlot),
+          mainChildCount: mainSlot ? mainSlot.children.length : 0,
+          sidebarChildCount: sidebarSlot ? sidebarSlot.children.length : 0,
+          hasComposerInput: Boolean(composerInput),
           hasSpotlightStyle: Boolean(spotlightStyle),
           spotlightDialogOpened: Boolean(spotlightDialog),
-          clientFailures: [],
-          bodyDarkThemeAttr: document.body.hasAttribute('data-ds-dark-theme') || document.documentElement.hasAttribute('data-ds-theme-source'),
+          bodyDarkThemeAttr: document.body.hasAttribute('data-ds-dark-theme'),
         };
       })()\`);
 
-      if (probe.hasApsisRootShell && probe.hasSpotlightStyle && probe.spotlightDialogOpened) {
+      if (
+        probe.hasApsisRootShell &&
+        probe.mainChildCount > 0 &&
+        probe.hasComposerInput &&
+        probe.hasSpotlightStyle &&
+        probe.spotlightDialogOpened
+      ) {
         break;
       }
       await new Promise(r => setTimeout(r, 200));
@@ -91,48 +119,52 @@ app.whenReady().then(async () => {
     'utf8',
   )
 
-  return new Promise((resolve, reject) => {
-    const childEnv = { ...process.env }
-    delete childEnv.ELECTRON_RUN_AS_NODE
-
-    const child = spawn(electronBinary, [scriptPath, entryUrl], {
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-
-    let stdout = ''
-    let stderr = ''
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk
-    })
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk
-    })
-
-    child.on('error', err => {
-      rmSync(probeDir, { recursive: true, force: true })
-      reject(err)
-    })
-
-    child.on('close', code => {
-      rmSync(probeDir, { recursive: true, force: true })
-      const marker = '__APSIS_PROBE_RESULT__'
-      const idx = stdout.indexOf(marker)
-      if (code !== 0 || idx === -1) {
-        reject(new Error(`Electron probe failed (exit=${String(code)}):\nSTDOUT: ${stdout}\nSTDERR: ${stderr}`))
-        return
+  try {
+    return await new Promise<ChromiumProbeResult>((resolve, reject) => {
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        APSIS_PROBE_URL: entryUrl,
+        APSIS_PROBE_USERDATA: userDataDir,
       }
-      const line = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
-      resolve(JSON.parse(line) as ChromiumProbeResult)
+      delete childEnv.ELECTRON_RUN_AS_NODE
+
+      const child = spawn(electronBinary, [scriptPath], {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+
+      let stdout = ''
+      let stderr = ''
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk
+      })
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk
+      })
+
+      child.on('error', reject)
+      child.on('close', code => {
+        const marker = '__APSIS_PROBE_RESULT__'
+        const idx = stdout.indexOf(marker)
+        if (code !== 0 || idx === -1) {
+          reject(new Error(`Electron probe failed (exit=${String(code)}):\nSTDOUT: ${stdout}\nSTDERR: ${stderr}`))
+          return
+        }
+        const line = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
+        resolve(JSON.parse(line) as ChromiumProbeResult)
+      })
     })
-  })
+  } finally {
+    await removeDirWithRetry(probeDir)
+  }
 }
 
 describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)', () => {
   it(
-    'loads @apsis-ai/ui-shell via __ModuleLoader__, takes over root slot, and renders dsh-spotlight dialog in real Chromium',
+    'loads @apsis-ai/ui-shell via __ModuleLoader__, mounts native chat composer inside main slot, and renders dsh-spotlight dialog with zero console errors',
     async () => {
       const patchDir = mkdtempSync(join(tmpdir(), 'apsis-spike-patch-'))
       const takeoverPatchPath = join(patchDir, 'enable-ui-shell.patch.yml')
@@ -163,12 +195,16 @@ describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)
         expect(result.hasSidebarSlot).toBe(true)
         expect(result.hasMainSlot).toBe(true)
         expect(result.hasOverlaySlot).toBe(true)
+        expect(result.mainChildCount).toBeGreaterThan(0)
+        expect(result.sidebarChildCount).toBeGreaterThan(0)
+        expect(result.hasComposerInput).toBe(true)
         expect(result.bodyDarkThemeAttr).toBe(true)
         expect(result.hasSpotlightStyle).toBe(true)
         expect(result.spotlightDialogOpened).toBe(true)
+        expect(result.consoleErrors).toEqual([])
       } finally {
         await host.stop()
-        rmSync(patchDir, { recursive: true, force: true })
+        await removeDirWithRetry(patchDir)
       }
     },
     90_000,

@@ -1,11 +1,16 @@
 import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 const requireFromDesktop = createRequire(import.meta.url)
 const electronBinary = requireFromDesktop('electron') as string
 const mainEntryJs = fileURLToPath(new URL('../lib/main.js', import.meta.url))
+const workerScriptPath = requireFromDesktop.resolve('@apsis-ai/host/ipc-worker')
+const tsxLoaderUrl = pathToFileURL(requireFromDesktop.resolve('tsx')).href
 
 function isPidAlive(pid: number): boolean {
   try {
@@ -16,62 +21,140 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+async function removeDirWithRetry(targetDir: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      rmSync(targetDir, { recursive: true, force: true })
+      return
+    } catch {
+      await new Promise(r => setTimeout(r, 150))
+    }
+  }
+}
+
 describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
   it(
-    'launches managed Node Host over IPC, loads authenticated UI in BrowserWindow, mounts Tray, and exits with zero orphan process',
+    'launches managed Node Host over direct IPC, loads authenticated UI in BrowserWindow, mounts Tray, and exits cleanly without leaking temp dirs',
     async () => {
+      const userDataDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-test-userdata-'))
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
         APSIS_NODE_BINARY: process.execPath,
+        APSIS_USER_DATA_DIR: userDataDir,
       }
       delete childEnv.ELECTRON_RUN_AS_NODE
 
-      const result = await new Promise<{
-        hostPid: number
-        port: number
-        homeDir: string
-        trayActive: boolean
-        pageTitle: string
-      }>((resolve, reject) => {
-        const child = spawn(electronBinary, [mainEntryJs, '--mode', 'clean', '--smoke'], {
+      try {
+        const result = await new Promise<{
+          hostPid: number
+          port: number
+          homeDir: string
+          agentsHomeDir: string
+          trayActive: boolean
+          pageTitle: string
+        }>((resolve, reject) => {
+          const child = spawn(
+            electronBinary,
+            [mainEntryJs, '--mode', 'clean', '--smoke'],
+            {
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            },
+          )
+
+          let stdout = ''
+          let stderr = ''
+          child.stdout.setEncoding('utf8')
+          child.stderr.setEncoding('utf8')
+          child.stdout.on('data', (chunk: string) => {
+            stdout += chunk
+          })
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+
+          child.on('error', reject)
+          child.on('close', (code) => {
+            const marker = '__APSIS_DESKTOP_SMOKE__'
+            const idx = stdout.indexOf(marker)
+            if (code !== 0 || idx === -1) {
+              reject(
+                new Error(`Desktop smoke failed (exit=${String(code)}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`),
+              )
+              return
+            }
+            // Ensure the one-time auth token was NOT leaked to worker stdout
+            const nonMarkerStdout = stdout.slice(0, idx)
+            expect(nonMarkerStdout).not.toContain('token=')
+
+            const jsonLine = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
+            resolve(JSON.parse(jsonLine))
+          })
+        })
+
+        expect(result.port).toBeGreaterThan(0)
+        expect(result.trayActive).toBe(true)
+        expect(result.hostPid).toBeGreaterThan(0)
+        expect(result.agentsHomeDir).toBe(join(result.homeDir, '.agents'))
+
+        // Allow brief OS handle teardown and assert zero zombie Host process remains
+        await new Promise(r => setTimeout(r, 250))
+        expect(isPidAlive(result.hostPid)).toBe(false)
+        expect(existsSync(result.homeDir)).toBe(false)
+      } finally {
+        await removeDirWithRetry(userDataDir)
+      }
+      expect(existsSync(userDataDir)).toBe(false)
+    },
+    90_000,
+  )
+
+  it(
+    'self-terminates the managed Host worker immediately upon abrupt IPC disconnect (parent crash simulation)',
+    async () => {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env }
+      delete childEnv.ELECTRON_RUN_AS_NODE
+
+      const child = spawn(
+        process.execPath,
+        ['--import', tsxLoaderUrl, workerScriptPath, '--mode', 'clean', '--port', '0'],
+        {
           env: childEnv,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        })
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          windowsHide: true,
+        },
+      )
 
-        let stdout = ''
-        let stderr = ''
-        child.stdout.setEncoding('utf8')
-        child.stderr.setEncoding('utf8')
-        child.stdout.on('data', (chunk: string) => {
-          stdout += chunk
-        })
-        child.stderr.on('data', (chunk: string) => {
-          stderr += chunk
-        })
-
-        child.on('error', reject)
-        child.on('close', (code) => {
-          const marker = '__APSIS_DESKTOP_SMOKE__'
-          const idx = stdout.indexOf(marker)
-          if (code !== 0 || idx === -1) {
-            reject(
-              new Error(`Desktop smoke failed (exit=${String(code)}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`),
-            )
-            return
+      const readyInfo = await new Promise<{ pid: number; homeDir: string }>((resolve, reject) => {
+        child.on('message', (msg: unknown) => {
+          if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'ready') {
+            resolve(msg as { pid: number; homeDir: string })
+          } else if (typeof msg === 'object' && msg !== null && (msg as { type?: string }).type === 'fatal') {
+            reject(new Error(String((msg as { message?: string }).message)))
           }
-          const jsonLine = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
-          resolve(JSON.parse(jsonLine))
+        })
+        child.once('exit', (code, signal) => {
+          reject(new Error(`Worker exited before ready (code=${String(code)}, signal=${String(signal)})`))
         })
       })
 
-      expect(result.port).toBeGreaterThan(0)
-      expect(result.trayActive).toBe(true)
-      expect(result.hostPid).toBeGreaterThan(0)
+      // Direct `--import tsx` ensures child.pid IS the real Host PID (no tsx/cli middleman process)
+      expect(readyInfo.pid).toBe(child.pid)
+      expect(isPidAlive(readyInfo.pid)).toBe(true)
 
-      // Allow brief OS handle teardown and assert zero zombie Host process remains
-      await new Promise(r => setTimeout(r, 250))
-      expect(isPidAlive(result.hostPid)).toBe(false)
+      // Simulate sudden Electron parent crash by severing the IPC channel without sending { type: 'shutdown' }
+      child.disconnect()
+
+      const deadline = Date.now() + 6000
+      while (isPidAlive(readyInfo.pid) && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 100))
+      }
+
+      expect(isPidAlive(readyInfo.pid)).toBe(false)
+      await new Promise(r => setTimeout(r, 200))
+      expect(existsSync(readyInfo.homeDir)).toBe(false)
     },
-    90_000,
+    60_000,
   )
 })

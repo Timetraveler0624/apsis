@@ -1,15 +1,16 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { app, BrowserWindow, globalShortcut, Menu, nativeImage, shell, Tray } from 'electron'
+import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { app, BrowserWindow, dialog, globalShortcut, Menu, nativeImage, shell, Tray } from 'electron'
 import { createApsisOrbitIconPng } from './icon.js'
 
 interface DesktopFlags {
   readonly mode: 'dev' | 'clean' | 'custom'
   readonly home?: string
+  readonly port?: number
+  readonly userDataDir?: string
   readonly hotkey: string
   readonly disableHotkey: boolean
   readonly quitOnClose: boolean
@@ -20,27 +21,44 @@ interface HostReadyPayload {
   readonly type: 'ready'
   readonly pid: number
   readonly homeDir: string
+  readonly agentsHomeDir: string
   readonly profileDir: string
   readonly port: number
   readonly url: string
   readonly entryUrl: string
 }
 
+export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
+export const DEFAULT_DESKTOP_DEV_PORT = 3180
+
 function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
   let mode: 'dev' | 'clean' | 'custom' = 'dev'
   let home: string | undefined
-  let hotkey = 'CommandOrControl+Shift+Space'
+  let port: number | undefined
+  let userDataDir: string | undefined
+  let hotkey = DEFAULT_DESKTOP_HOTKEY
   let disableHotkey = false
   let quitOnClose = false
   let smoke = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--mode' && argv[i + 1]) {
+    if (arg === '--mode') {
       const next = argv[++i]
-      if (next === 'dev' || next === 'clean' || next === 'custom') mode = next
+      if (next !== 'dev' && next !== 'clean' && next !== 'custom') {
+        throw new Error(`[apsis-desktop] Invalid --mode "${String(next)}". Expected "dev", "clean", or "custom".`)
+      }
+      mode = next
     } else if (arg === '--home' && argv[i + 1]) {
       home = argv[++i]
+    } else if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number.parseInt(argv[++i]!, 10)
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error(`[apsis-desktop] Invalid --port "${String(argv[i])}".`)
+      }
+      port = parsed
+    } else if (arg === '--user-data-dir' && argv[i + 1]) {
+      userDataDir = resolve(argv[++i]!)
     } else if (arg === '--hotkey' && argv[i + 1]) {
       hotkey = argv[++i]!
     } else if (arg === '--no-hotkey') {
@@ -52,17 +70,17 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
     }
   }
 
-  return { mode, home, hotkey, disableHotkey, quitOnClose, smoke }
+  return { mode, home, port, userDataDir, hotkey, disableHotkey, quitOnClose, smoke }
 }
 
 const flags = parseDesktopFlags(process.argv.slice(2))
 
-const ephemeralUserDataDir = flags.smoke
-  ? mkdtempSync(join(tmpdir(), 'apsis-electron-userdata-'))
-  : undefined
-
-if (ephemeralUserDataDir !== undefined) {
-  app.setPath('userData', ephemeralUserDataDir)
+const customUserDataDir = flags.userDataDir ?? process.env.APSIS_USER_DATA_DIR
+if (customUserDataDir !== undefined) {
+  mkdirSync(customUserDataDir, { recursive: true })
+  app.setPath('userData', resolve(customUserDataDir))
+}
+if (flags.smoke) {
   app.disableHardwareAcceleration()
 }
 
@@ -72,12 +90,20 @@ const i18n = {
     toggleWindow: '显示 / 隐藏窗口',
     quitApp: '完全退出',
     tooltip: 'Apsis · 星回',
+    hostExitedTitle: 'Apsis 宿主进程意外退出',
+    hostExitedMessage: '后台宿主服务已意外终止。是否立即重新启动宿主，还是退出应用？',
+    restartHost: '重启宿主',
+    exitNow: '退出应用',
   },
   en: {
     openWindow: 'Open Apsis',
     toggleWindow: 'Show / Hide Window',
     quitApp: 'Quit Apsis',
     tooltip: 'Apsis',
+    hostExitedTitle: 'Apsis Host Exited Unexpectedly',
+    hostExitedMessage: 'The managed background host terminated unexpectedly. Restart the host now or quit Apsis?',
+    restartHost: 'Restart Host',
+    exitNow: 'Quit Apsis',
   },
 } as const
 
@@ -85,16 +111,58 @@ function resolveSystemNodeBinary(): string {
   return process.env.APSIS_NODE_BINARY ?? 'node'
 }
 
-function spawnManagedHost(desktopFlags: DesktopFlags): {
-  child: ChildProcess
-  ready: Promise<HostReadyPayload>
-  shutdown(): Promise<void>
-} {
-  const requireFromDesktop = createRequire(import.meta.url)
-  const workerScriptPath = fileURLToPath(new URL('../../host/src/ipc-worker.ts', import.meta.url))
-  const tsxCliPath = requireFromDesktop.resolve('tsx/cli')
+function verifyNodeRuntimeVersion(nodeBin: string): void {
+  const probe = spawnSync(nodeBin, ['--version'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+  })
+  if (probe.error || probe.status !== 0) {
+    throw new Error(
+      `[apsis-desktop] Could not execute system Node.js binary "${nodeBin}". ` +
+        `Please install Node.js >= 24.9.0 or set APSIS_NODE_BINARY.`,
+    )
+  }
+  const versionText = probe.stdout.trim().replace(/^v/, '')
+  const [majorStr = '0', minorStr = '0'] = versionText.split('.')
+  const major = Number.parseInt(majorStr, 10)
+  const minor = Number.parseInt(minorStr, 10)
+  if (Number.isNaN(major) || major < 24 || (major === 24 && minor < 9)) {
+    throw new Error(
+      `[apsis-desktop] System Node.js "${nodeBin}" is v${versionText}, which is older than required >= 24.9.0.`,
+    )
+  }
+}
 
-  const childArgs = [tsxCliPath, workerScriptPath, '--mode', desktopFlags.mode, '--port', '0']
+interface ManagedHostHandle {
+  readonly child: ChildProcess
+  readonly ready: Promise<HostReadyPayload>
+  readonly isShuttingDown: () => boolean
+  shutdown(): Promise<void>
+}
+
+function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
+  const nodeBin = resolveSystemNodeBinary()
+  verifyNodeRuntimeVersion(nodeBin)
+
+  const requireFromDesktop = createRequire(import.meta.url)
+  const workerScriptPath = requireFromDesktop.resolve('@apsis-ai/host/ipc-worker')
+  const tsxLoaderUrl = pathToFileURL(requireFromDesktop.resolve('tsx')).href
+
+  // Keep fixed port 3180 in daily dev/custom mode so browser localStorage (theme, widths, shortcuts) persists across restarts.
+  const targetPort =
+    desktopFlags.port ?? (desktopFlags.mode === 'clean' || desktopFlags.smoke ? 0 : DEFAULT_DESKTOP_DEV_PORT)
+
+  // Spawn a single Node process with `--import <tsx>` so IPC `disconnect` connects directly to the Host worker (no tsx/cli wrapper).
+  const childArgs = [
+    '--import',
+    tsxLoaderUrl,
+    workerScriptPath,
+    '--mode',
+    desktopFlags.mode,
+    '--port',
+    String(targetPort),
+  ]
   if (desktopFlags.home !== undefined) {
     childArgs.push('--home', desktopFlags.home)
   }
@@ -102,9 +170,10 @@ function spawnManagedHost(desktopFlags: DesktopFlags): {
   const childEnv = { ...process.env }
   delete childEnv.ELECTRON_RUN_AS_NODE
 
-  const child = spawn(resolveSystemNodeBinary(), childArgs, {
+  const child = spawn(nodeBin, childArgs, {
     env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    windowsHide: true,
   })
 
   child.stdout?.on('data', (chunk: Buffer) => {
@@ -114,21 +183,21 @@ function spawnManagedHost(desktopFlags: DesktopFlags): {
     process.stderr.write(chunk)
   })
 
-  const ready = new Promise<HostReadyPayload>((resolve, reject) => {
+  const ready = new Promise<HostReadyPayload>((resolveReady, rejectReady) => {
     const onMessage = (msg: unknown) => {
       if (typeof msg !== 'object' || msg === null || !('type' in msg)) return
       const typed = msg as { type: string; message?: string }
       if (typed.type === 'ready') {
         cleanup()
-        resolve(msg as HostReadyPayload)
+        resolveReady(msg as HostReadyPayload)
       } else if (typed.type === 'fatal') {
         cleanup()
-        reject(new Error(typed.message ?? 'Host process reported fatal error'))
+        rejectReady(new Error(typed.message ?? 'Host process reported fatal error'))
       }
     }
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       cleanup()
-      reject(new Error(`Host process exited prematurely (code=${String(code)}, signal=${String(signal)})`))
+      rejectReady(new Error(`Host process exited prematurely (code=${String(code)}, signal=${String(signal)})`))
     }
     const cleanup = () => {
       child.off('message', onMessage)
@@ -138,23 +207,25 @@ function spawnManagedHost(desktopFlags: DesktopFlags): {
     child.on('exit', onExit)
   })
 
+  let shuttingDownFlag = false
   let shutdownPromise: Promise<void> | undefined
   const shutdown = (): Promise<void> => {
-    shutdownPromise ??= new Promise<void>((resolve) => {
+    shuttingDownFlag = true
+    shutdownPromise ??= new Promise<void>((resolveShutdown) => {
       if (child.exitCode !== null || child.killed) {
-        resolve()
+        resolveShutdown()
         return
       }
       const forceKillTimer = setTimeout(() => {
         if (child.exitCode === null) {
           child.kill('SIGKILL')
         }
-        resolve()
+        resolveShutdown()
       }, 4000)
 
       child.once('exit', () => {
         clearTimeout(forceKillTimer)
-        resolve()
+        resolveShutdown()
       })
 
       if (child.connected) {
@@ -166,7 +237,12 @@ function spawnManagedHost(desktopFlags: DesktopFlags): {
     return shutdownPromise
   }
 
-  return { child, ready, shutdown }
+  return {
+    child,
+    ready,
+    isShuttingDown: () => shuttingDownFlag,
+    shutdown,
+  }
 }
 
 let mainWindow: BrowserWindow | null = null
@@ -207,18 +283,56 @@ async function bootstrapDesktop(): Promise<void> {
   const strings = i18n[localeKey]
   const iconImage = nativeImage.createFromBuffer(createApsisOrbitIconPng(32))
 
-  const managedHost = spawnManagedHost(flags)
+  let currentHost = spawnManagedHost(flags)
   let hostInfo: HostReadyPayload
   try {
-    hostInfo = await managedHost.ready
+    hostInfo = await currentHost.ready
   } catch (error) {
     console.error('[apsis-desktop] Failed to start managed Host:', error)
-    await managedHost.shutdown()
+    await currentHost.shutdown()
     app.exit(1)
     return
   }
 
-  const hostOrigin = new URL(hostInfo.url).origin
+  let hostOrigin = new URL(hostInfo.url).origin
+
+  const attachUnexpectedExitMonitor = (handle: ManagedHostHandle): void => {
+    handle.child.once('exit', (code, signal) => {
+      if (isQuitting || handle.isShuttingDown() || flags.smoke) return
+      console.error(`[apsis-desktop] Managed Host exited unexpectedly (code=${String(code)}, signal=${String(signal)}).`)
+      void (async () => {
+        const response = await dialog.showMessageBox({
+          type: 'error',
+          title: strings.hostExitedTitle,
+          message: strings.hostExitedMessage,
+          detail: `exit code: ${String(code)}, signal: ${String(signal)}`,
+          buttons: [strings.restartHost, strings.exitNow],
+          defaultId: 0,
+          cancelId: 1,
+        })
+        if (response.response === 0 && !isQuitting) {
+          try {
+            currentHost = spawnManagedHost(flags)
+            hostInfo = await currentHost.ready
+            hostOrigin = new URL(hostInfo.url).origin
+            attachUnexpectedExitMonitor(currentHost)
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              await mainWindow.loadURL(hostInfo.entryUrl)
+            }
+          } catch (restartErr) {
+            console.error('[apsis-desktop] Failed to restart Host:', restartErr)
+            isQuitting = true
+            app.quit()
+          }
+        } else {
+          isQuitting = true
+          app.quit()
+        }
+      })()
+    })
+  }
+
+  attachUnexpectedExitMonitor(currentHost)
 
   mainWindow = new BrowserWindow({
     title: 'Apsis · 星回',
@@ -237,7 +351,7 @@ async function bootstrapDesktop(): Promise<void> {
     },
   })
 
-  // External links open in system default browser instead of hijacking the app window
+  // External popup windows open in system default browser instead of hijacking the app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
       if (new URL(url).origin !== hostOrigin) {
@@ -248,6 +362,18 @@ async function bootstrapDesktop(): Promise<void> {
       return { action: 'deny' }
     }
     return { action: 'allow' }
+  })
+
+  // Guard top-level in-window navigations (plain <a href> without target="_blank") as well
+  mainWindow.webContents.on('will-navigate', (event, navigationUrl) => {
+    try {
+      if (new URL(navigationUrl).origin !== hostOrigin) {
+        event.preventDefault()
+        void shell.openExternal(navigationUrl)
+      }
+    } catch {
+      event.preventDefault()
+    }
   })
 
   // H10 Lifecycle Rule: closing the window hides to tray; full quit terminates everything cleanly
@@ -282,8 +408,12 @@ async function bootstrapDesktop(): Promise<void> {
       registeredHotkey = globalShortcut.register(flags.hotkey, () => {
         toggleWindowVisibility()
       })
-    } catch {
+      if (!registeredHotkey) {
+        console.warn(`[apsis-desktop] Global shortcut "${flags.hotkey}" could not be registered (already in use).`)
+      }
+    } catch (hotkeyErr) {
       registeredHotkey = false
+      console.warn(`[apsis-desktop] Global shortcut "${flags.hotkey}" registration failed:`, hotkeyErr)
     }
   }
 
@@ -295,14 +425,7 @@ async function bootstrapDesktop(): Promise<void> {
     globalShortcut.unregisterAll()
     tray?.destroy()
     tray = null
-    await managedHost.shutdown()
-    if (ephemeralUserDataDir !== undefined) {
-      try {
-        rmSync(ephemeralUserDataDir, { recursive: true, force: true })
-      } catch {
-        // Ignore locked Chromium cache files during exit
-      }
-    }
+    await currentHost.shutdown()
   }
 
   app.on('before-quit', (event) => {
@@ -324,6 +447,7 @@ async function bootstrapDesktop(): Promise<void> {
           hostPid: hostInfo.pid,
           port: hostInfo.port,
           homeDir: hostInfo.homeDir,
+          agentsHomeDir: hostInfo.agentsHomeDir,
           trayActive: tray !== null,
           registeredHotkey,
           pageTitle,

@@ -33,6 +33,8 @@ export interface BootedApsisHost {
   readonly host: string
   readonly port: number
   readonly url: string
+  /** Authenticated entry URL carrying a one-time login token issued by `authentication-token`. */
+  readonly entryUrl: string
   stop(): Promise<void>
 }
 
@@ -68,19 +70,49 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     innerArgs.unshift('--no-open')
   }
 
-  const { ctx, shutdown } = await runProfile({
-    environment: loadLayeredEnv('apsis'),
-    profile: APSIS_PROFILE_NAME,
-    resolvedProfile: {
-      profile,
-      installAnchor: HOST_INSTALL_ANCHOR,
-    },
-    patchFiles: options.patchFiles ?? [],
-    args: innerArgs,
-  })
+  let announcedEntryUrl: string | undefined
+  const originalConsoleLog = console.log
+  console.log = (...args: unknown[]) => {
+    if (typeof args[0] === 'string') {
+      const match = /^dsh web:\s+(https?:\/\/\S+)/.exec(args[0].trim())
+      if (match?.[1]) {
+        announcedEntryUrl = match[1]
+      }
+    }
+    originalConsoleLog(...args)
+  }
+
+  let ctx: Context
+  let shutdown: { shutdown(code: number): Promise<void> }
+  try {
+    const booted = await runProfile({
+      environment: loadLayeredEnv('apsis'),
+      profile: APSIS_PROFILE_NAME,
+      resolvedProfile: {
+        profile,
+        installAnchor: HOST_INSTALL_ANCHOR,
+      },
+      patchFiles: options.patchFiles ?? [],
+      args: innerArgs,
+    })
+    ctx = booted.ctx
+    shutdown = booted.shutdown
+
+    await (ctx as unknown as {
+      get(name: 'loader'): { await(): Promise<void> } | undefined
+    }).get('loader')?.await()
+
+    // Wait briefly if `web-app`'s async startup audit microtask is still announcing the entry URL
+    const waitDeadline = Date.now() + 2000
+    while (announcedEntryUrl === undefined && Date.now() < waitDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+  } finally {
+    console.log = originalConsoleLog
+  }
 
   const webServer = (ctx as unknown as {
-    get(name: 'webServer'): { protocol: string; port: number } | undefined
+    get(name: 'webServer'): { protocol: string; port: number; getOrigin(): string } | undefined
   }).get('webServer')
 
   if (!webServer) {
@@ -89,7 +121,11 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
   }
 
   const actualPort = webServer.port
-  const url = `${webServer.protocol}//${bindHost}:${String(actualPort)}/`
+  const origin = typeof webServer.getOrigin === 'function'
+    ? webServer.getOrigin()
+    : `${webServer.protocol}//${bindHost}:${String(actualPort)}`
+  const url = `${origin}/`
+  const entryUrl = announcedEntryUrl ?? url
 
   let stopped = false
   const stop = async (): Promise<void> => {
@@ -112,6 +148,7 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     host: bindHost,
     port: actualPort,
     url,
+    entryUrl,
     stop,
   }
 }

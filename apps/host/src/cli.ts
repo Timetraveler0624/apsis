@@ -7,7 +7,7 @@ async function main(): Promise<void> {
     options: {
       mode: { type: 'string', default: 'dev' },
       home: { type: 'string' },
-      'share-external-agents': { type: 'boolean', default: false },
+      'isolate-agents': { type: 'boolean', default: false },
       host: { type: 'string', default: '127.0.0.1' },
       port: { type: 'string' },
       'no-open': { type: 'boolean', default: false },
@@ -29,7 +29,7 @@ async function main(): Promise<void> {
   const booted = await bootApsisHost({
     mode,
     customHome: values.home,
-    shareExternalAgents: values['share-external-agents'] ? true : undefined,
+    shareExternalAgents: values['isolate-agents'] ? false : undefined,
     host: values.host,
     port,
     openBrowser: values.smoke ? false : !values['no-open'],
@@ -48,8 +48,8 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => handleTerminateSignal('SIGTERM'))
 
   const agentsNote = booted.isAgentsIsolated
-    ? 'isolated (set APSIS_SHARE_EXTERNAL_AGENTS=1 to share ~/.agents)'
-    : 'sharing external ~/.agents'
+    ? 'isolated sandbox'
+    : 'sharing ~/.agents (set APSIS_ISOLATE_AGENTS=1 to isolate)'
 
   process.stdout.write(
     `[apsis-host] Ready (${mode} mode)\n` +

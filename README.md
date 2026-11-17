@@ -18,10 +18,10 @@
 
 ## Environment Isolation / 目录隔离说明
 
-Apsis enforces strict dual-root isolation so your personal upstream `~/.dsh` and external coding-agent `~/.agents` directories are never touched by default:
+Apsis enforces strict `DSH_HOME` separation so your personal upstream `~/.dsh` directory is never touched:
 
 - **`DSH_HOME`**: `~/.apsis-dev` (`dev` mode) or an ephemeral temp sandbox (`clean` mode). Pointing to `~/.dsh` is hard-blocked.
-- **`DSH_AGENTS_HOME`**: `<DSH_HOME>/.agents` by default. Set `APSIS_SHARE_EXTERNAL_AGENTS=1` if you explicitly want Apsis to share global skills/instructions from `~/.agents`.
+- **`DSH_AGENTS_HOME`**: Shares standard `~/.agents` (read-only global skills) in `dev` mode by default (`APSIS_ISOLATE_AGENTS=1` or `--isolate-agents` to isolate), and is strictly isolated inside `<sandbox>/.agents` in `clean` mode.
 - **Desktop Global Hotkey**: Defaults to `Alt+Shift+S` (override via `--hotkey <accelerator>` or disable via `--no-hotkey`).
 
 ## Workspace Structure / 仓库结构

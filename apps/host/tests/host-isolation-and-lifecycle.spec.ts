@@ -25,7 +25,7 @@ function extractPresetPluginIds(yamlText: string): string[] {
 describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', () => {
   const originalDshHome = process.env.DSH_HOME
   const originalAgentsHome = process.env.DSH_AGENTS_HOME
-  const originalShareFlag = process.env.APSIS_SHARE_EXTERNAL_AGENTS
+  const originalIsolateFlag = process.env.APSIS_ISOLATE_AGENTS
 
   afterEach(() => {
     if (originalDshHome === undefined) delete process.env.DSH_HOME
@@ -34,8 +34,8 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
     if (originalAgentsHome === undefined) delete process.env.DSH_AGENTS_HOME
     else process.env.DSH_AGENTS_HOME = originalAgentsHome
 
-    if (originalShareFlag === undefined) delete process.env.APSIS_SHARE_EXTERNAL_AGENTS
-    else process.env.APSIS_SHARE_EXTERNAL_AGENTS = originalShareFlag
+    if (originalIsolateFlag === undefined) delete process.env.APSIS_ISOLATE_AGENTS
+    else process.env.APSIS_ISOLATE_AGENTS = originalIsolateFlag
   })
 
   it('strictly blocks pointing DSH_HOME to personal upstream ~/.dsh or any subdirectory', () => {
@@ -46,29 +46,28 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
     )
   })
 
-  it('isolates both DSH_HOME and DSH_AGENTS_HOME by default in dev and clean modes, with explicit opt-in for dev', () => {
-    delete process.env.APSIS_SHARE_EXTERNAL_AGENTS
+  it('shares ~/.agents in dev mode by default while strictly isolating DSH_AGENTS_HOME in clean sandbox mode', () => {
+    delete process.env.APSIS_ISOLATE_AGENTS
     const fakeUserHome = join(tmpdir(), `apsis-fake-user-${String(Date.now())}`)
 
     const devResult = applyIsolatedEnvironment({ mode: 'dev', userHomeDir: fakeUserHome })
     expect(devResult.homeDir).toBe(join(fakeUserHome, '.apsis-dev'))
-    expect(devResult.agentsHomeDir).toBe(join(fakeUserHome, '.apsis-dev', '.agents'))
-    expect(devResult.isAgentsIsolated).toBe(true)
+    expect(devResult.agentsHomeDir).toBe(join(fakeUserHome, '.agents'))
+    expect(devResult.isAgentsIsolated).toBe(false)
     expect(devResult.isEphemeral).toBe(false)
     expect(process.env.DSH_HOME).toBe(devResult.homeDir)
     expect(process.env.DSH_AGENTS_HOME).toBe(devResult.agentsHomeDir)
 
-    const sharedDevResult = applyIsolatedEnvironment({
+    const isolatedDevResult = applyIsolatedEnvironment({
       mode: 'dev',
       userHomeDir: fakeUserHome,
-      shareExternalAgents: true,
+      shareExternalAgents: false,
     })
-    expect(sharedDevResult.agentsHomeDir).toBe(join(fakeUserHome, '.agents'))
-    expect(sharedDevResult.isAgentsIsolated).toBe(false)
+    expect(isolatedDevResult.agentsHomeDir).toBe(join(fakeUserHome, '.apsis-dev', '.agents'))
+    expect(isolatedDevResult.isAgentsIsolated).toBe(true)
     rmSync(fakeUserHome, { recursive: true, force: true })
 
-    // Clean sandbox must ALWAYS isolate DSH_AGENTS_HOME even if APSIS_SHARE_EXTERNAL_AGENTS=1 is present in env
-    process.env.APSIS_SHARE_EXTERNAL_AGENTS = '1'
+    // Clean sandbox must ALWAYS isolate DSH_AGENTS_HOME into its ephemeral directory
     const cleanResult = applyIsolatedEnvironment({ mode: 'clean' })
     expect(cleanResult.isEphemeral).toBe(true)
     expect(cleanResult.isAgentsIsolated).toBe(true)

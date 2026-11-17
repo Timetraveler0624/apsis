@@ -11,8 +11,9 @@ export interface IsolatedEnvOptions {
   /** Optional explicit user home directory for deterministic cross-platform unit testing. */
   readonly userHomeDir?: string
   /**
-   * Whether to share the external `~/.agents` directory (global skills & instructions shared across CLI coding agents).
-   * Defaults to `false` (isolated under `<DSH_HOME>/.agents`), unless `APSIS_SHARE_EXTERNAL_AGENTS=1` is set in `clean === false` modes.
+   * Whether to share the external `~/.agents` directory (cross-tool shared skills & global instructions).
+   * - `dev` / `custom`: defaults to `true` (unless `APSIS_ISOLATE_AGENTS=1` is set).
+   * - `clean`: always forced to `false` so clean sandboxes and automated tests stay 100% hermetic.
    */
   readonly shareExternalAgents?: boolean
 }
@@ -98,10 +99,11 @@ export function applyIsolatedEnvironment(options: IsolatedEnvOptions): IsolatedE
   assertNotUpstreamDshHome(homeDir, baseUserHome)
   mkdirSync(homeDir, { recursive: true })
 
-  // Clean sandbox NEVER shares external ~/.agents; dev/custom isolate by default unless explicitly opted in.
+  // Clean sandbox NEVER reads external ~/.agents; dev/custom share ~/.agents by default unless explicitly isolated.
   const shareExternal =
-    options.mode !== 'clean' &&
-    (options.shareExternalAgents ?? process.env.APSIS_SHARE_EXTERNAL_AGENTS === '1')
+    options.mode === 'clean'
+      ? false
+      : (options.shareExternalAgents ?? process.env.APSIS_ISOLATE_AGENTS !== '1')
 
   const agentsHomeDir = shareExternal
     ? resolve(join(baseUserHome, '.agents'))

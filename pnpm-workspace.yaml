@@ -75,6 +75,7 @@ catalog:
   '@deepseek-ai/dsh-session-query': 0.2.2-rc.3
   '@deepseek-ai/dsh-settings': 0.2.2-rc.3
   '@deepseek-ai/dsh-system-prompt': 0.2.2-rc.3
+  '@deepseek-ai/dsh-tools': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-connection': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-locale': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-modules': 0.2.2-rc.3

@@ -1,0 +1,254 @@
+import { existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { join, posix, relative, resolve, sep } from 'node:path'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import type { AtomicItemCategory } from './types.js'
+
+const AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+/**
+ * Cloud sync conflict filename patterns (OneDrive, Nutstore/坚果云, Dropbox, iCloud, Syncthing).
+ */
+const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
+  /\(\d+\)\.md$/i,
+  /\.conflict(?:ed)?(?:[-_.].*)?\.md$/i,
+  /conflicted copy/i,
+  /sync-conflict-/i,
+  /[-_.\s]冲突[-_.\s]/u,
+  /^~\$.*\.md$/i,
+]
+
+export function assertSafeAgentSlug(agentId: string): string {
+  const trimmed = agentId.trim()
+  if (!AGENT_SLUG_RE.test(trimmed)) {
+    throw new Error(
+      `[apsis-memory] Invalid agent_id slug "${agentId}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`,
+    )
+  }
+  return trimmed
+}
+
+export function isSyncConflictFilename(fileName: string): boolean {
+  return SYNC_CONFLICT_PATTERNS.some(re => re.test(fileName))
+}
+
+export function toPosixRelPath(rootDir: string, targetPath: string): string {
+  const rel = relative(rootDir, targetPath)
+  return sep === '/' ? rel : rel.split(sep).join(posix.sep)
+}
+
+export interface AgentMemoryPaths {
+  readonly agentId: string
+  readonly agentDir: string
+  readonly coreFile: string
+  readonly handoffFile: string
+  readonly forgottenFile: string
+  readonly itemsDir: string
+  readonly archiveDir: string
+  readonly itemFiles: Readonly<Record<Exclude<AtomicItemCategory, 'shared_facts'>, string>>
+  readonly cognitionDir: string
+  readonly selfCognitionFile: string
+  readonly worldviewFile: string
+  readonly relationsDir: string
+  readonly journalDir: string
+  readonly inboxDir: string
+  readonly growthProposalsFile: string
+  readonly quickNotesFile: string
+  readonly snapshotsDir: string
+  readonly baselineDir: string
+  /** Strictly externalized SQLite shadow index inside `$DSH_HOME/cache/memory-index/<agent_id>/index.sqlite`. */
+  readonly sqliteIndexFile: string
+}
+
+export interface MemoryStorageTopology {
+  readonly memoryRootDir: string
+  readonly configFile: string
+  readonly sharedDir: string
+  readonly sharedFactsFile: string
+  readonly agentsRootDir: string
+  readonly externalIndexRootDir: string
+  forAgent(agentId: string): AgentMemoryPaths
+  ensureAgentScaffold(agentId: string): AgentMemoryPaths
+  scanConflictFiles(agentId?: string): string[]
+}
+
+export interface CreateTopologyOptions {
+  /** Custom plain-text memory directory (defaults to `$DSH_HOME/memory`). */
+  readonly memoryRootDir?: string
+  /** External cache root directory (defaults to `$DSH_HOME/cache/memory-index`). */
+  readonly externalIndexRootDir?: string
+}
+
+const INITIAL_FILE_HEADERS: Readonly<Record<string, string>> = {
+  sharedFacts: '# Shared Facts\n',
+  core: '# Core Memory Snapshot\n',
+  handoff: '# Multi-Session Handoff\n',
+  factsAndPrefs: '# Facts & Preferences\n',
+  experiences: '# Experiences\n',
+  observations: '# Pending Observations\n',
+  passersby: '# Passersby (Tier 2)\n',
+  selfCognition: '# Self Cognition\n',
+  worldview: '# Worldview & Craft\n',
+  growthProposals: '# Growth Proposals\n',
+  quickNotes: '# Quick Inbox Notes\n',
+}
+
+export function createMemoryTopology(
+  options: CreateTopologyOptions = {},
+  writeInitialFile?: (filePath: string, content: string) => void,
+): MemoryStorageTopology {
+  const rawMemRoot = options.memoryRootDir?.trim()
+  const memoryRootDir = rawMemRoot ? resolve(rawMemRoot) : dshHomePath('memory')
+  const externalIndexRootDir = options.externalIndexRootDir?.trim()
+    ? resolve(options.externalIndexRootDir.trim())
+    : dshHomePath('cache', 'memory-index')
+
+  const configFile = join(memoryRootDir, 'memory.config.json')
+  const sharedDir = join(memoryRootDir, 'shared')
+  const sharedFactsFile = join(sharedDir, 'facts.md')
+  const agentsRootDir = join(memoryRootDir, 'agents')
+
+  function forAgent(rawAgentId: string): AgentMemoryPaths {
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const agentDir = join(agentsRootDir, agentId)
+    const itemsDir = join(agentDir, 'items')
+    const archiveDir = join(itemsDir, 'archive')
+    const cognitionDir = join(agentDir, 'cognition')
+    const relationsDir = join(cognitionDir, 'relations')
+    const journalDir = join(agentDir, 'journal')
+    const inboxDir = join(agentDir, 'inbox')
+    const snapshotsDir = join(agentDir, '.snapshots')
+    const baselineDir = join(snapshotsDir, 'baseline')
+    const sqliteIndexFile = join(externalIndexRootDir, agentId, 'index.sqlite')
+
+    return {
+      agentId,
+      agentDir,
+      coreFile: join(agentDir, 'CORE.md'),
+      handoffFile: join(agentDir, 'HANDOFF.md'),
+      forgottenFile: join(agentDir, '.forgotten.jsonl'),
+      itemsDir,
+      archiveDir,
+      itemFiles: {
+        facts_and_prefs: join(itemsDir, 'facts_and_prefs.md'),
+        experiences: join(itemsDir, 'experiences.md'),
+        observations: join(itemsDir, 'observations.md'),
+        passersby: join(itemsDir, 'passersby.md'),
+      },
+      cognitionDir,
+      selfCognitionFile: join(cognitionDir, 'self.md'),
+      worldviewFile: join(cognitionDir, 'worldview.md'),
+      relationsDir,
+      journalDir,
+      inboxDir,
+      growthProposalsFile: join(inboxDir, 'growth_proposals.md'),
+      quickNotesFile: join(inboxDir, 'quick_notes.md'),
+      snapshotsDir,
+      baselineDir,
+      sqliteIndexFile,
+    }
+  }
+
+  function ensureAgentScaffold(rawAgentId: string): AgentMemoryPaths {
+    const paths = forAgent(rawAgentId)
+    const dirs = [
+      sharedDir,
+      paths.agentDir,
+      paths.itemsDir,
+      paths.archiveDir,
+      paths.cognitionDir,
+      paths.relationsDir,
+      paths.journalDir,
+      paths.inboxDir,
+      paths.snapshotsDir,
+      paths.baselineDir,
+      join(externalIndexRootDir, paths.agentId),
+    ]
+    for (const dir of dirs) {
+      mkdirSync(dir, { recursive: true })
+    }
+
+    if (writeInitialFile) {
+      const seedPairs: readonly [string, string][] = [
+        [sharedFactsFile, INITIAL_FILE_HEADERS.sharedFacts!],
+        [paths.coreFile, INITIAL_FILE_HEADERS.core!],
+        [paths.handoffFile, INITIAL_FILE_HEADERS.handoff!],
+        [paths.itemFiles.facts_and_prefs, INITIAL_FILE_HEADERS.factsAndPrefs!],
+        [paths.itemFiles.experiences, INITIAL_FILE_HEADERS.experiences!],
+        [paths.itemFiles.observations, INITIAL_FILE_HEADERS.observations!],
+        [paths.itemFiles.passersby, INITIAL_FILE_HEADERS.passersby!],
+        [paths.selfCognitionFile, INITIAL_FILE_HEADERS.selfCognition!],
+        [paths.worldviewFile, INITIAL_FILE_HEADERS.worldview!],
+        [paths.growthProposalsFile, INITIAL_FILE_HEADERS.growthProposals!],
+        [paths.quickNotesFile, INITIAL_FILE_HEADERS.quickNotes!],
+      ]
+      for (const [filePath, initialText] of seedPairs) {
+        if (!existsSync(filePath)) {
+          writeInitialFile(filePath, initialText)
+        }
+      }
+    }
+
+    return paths
+  }
+
+  function scanConflictFiles(agentId?: string): string[] {
+    const conflicts: string[] = []
+    const walk = (dir: string): void => {
+      if (!existsSync(dir)) return
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === '.snapshots') continue
+        const full = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(full)
+        } else if (entry.isFile() && isSyncConflictFilename(entry.name)) {
+          conflicts.push(toPosixRelPath(memoryRootDir, full))
+        }
+      }
+    }
+    walk(sharedDir)
+    if (agentId) {
+      walk(forAgent(agentId).agentDir)
+    } else {
+      walk(agentsRootDir)
+    }
+    return conflicts.sort()
+  }
+
+  return {
+    memoryRootDir,
+    configFile,
+    sharedDir,
+    sharedFactsFile,
+    agentsRootDir,
+    externalIndexRootDir,
+    forAgent,
+    ensureAgentScaffold,
+    scanConflictFiles,
+  }
+}
+
+/**
+ * Compute logical journal date (`YYYY-MM-DD`) honoring the daily rollover hour (default `04:00` local/zone time).
+ * E.g. `2026-11-18 02:30` with `rolloverHour=4` belongs to logical day `2026-11-17`.
+ */
+export function computeJournalDate(
+  timestampMs: number = Date.now(),
+  rolloverHour = 4,
+  timeZone?: string,
+): string {
+  const safeRollover = Math.max(0, Math.min(12, Math.floor(rolloverHour)))
+  const shiftedMs = timestampMs - safeRollover * 3_600_000
+  const date = new Date(shiftedMs)
+
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    ...(timeZone ? { timeZone } : {}),
+  })
+  const parts = formatter.formatToParts(date)
+  const y = parts.find(p => p.type === 'year')?.value ?? '1970'
+  const m = parts.find(p => p.type === 'month')?.value ?? '01'
+  const d = parts.find(p => p.type === 'day')?.value ?? '01'
+  return `${y}-${m}-${d}`
+}

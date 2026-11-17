@@ -153,15 +153,18 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
+        expect(getService('apsisMemory')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
 
-        // Verify core-infra snapshot endpoint enforces authentication (unauthenticated -> 401/403)
+        // Verify core-infra & memory snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthSnapshot.status)
+        const unauthMemSnapshot = await fetch(`${host.url}api/apsis/memory/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthMemSnapshot.status)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

@@ -32,6 +32,9 @@
       config:
         version: !!js process.getBuiltinModule('node:module').createRequire(baseUrl)('./package.json').version
 
+    - id: apsis-memory
+      name: '@apsis-ai/memory'
+
     - id: dsh-market
       name: 'dshmarket'
 

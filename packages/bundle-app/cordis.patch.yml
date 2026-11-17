@@ -29,3 +29,9 @@
 
     - id: dsh-spotlight
       name: 'dsh-spotlight'
+
+    # Scheme B root-slot UI takeover shell (disabled by default during Phase 1~3;
+    # flip `ui-shell` disabled->false and `ui-layout` disabled->true to switch modes).
+    - id: apsis-ui-shell
+      name: '@apsis-ai/ui-shell'
+      disabled: true

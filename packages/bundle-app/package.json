@@ -28,6 +28,7 @@
     }
   },
   "dependencies": {
+    "@apsis-ai/ui-shell": "workspace:*",
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "@deepseek-ai/dsh-agent-preset": "catalog:",

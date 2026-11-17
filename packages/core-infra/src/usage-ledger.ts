@@ -1,0 +1,266 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import type {
+  AuxiliaryModelSlotId,
+  DisjointTokenBreakdown,
+  UsageBucket,
+  UsageLedgerSnapshot,
+  UsageRecord,
+} from './types.js'
+
+/**
+ * Reference per-1M-token USD rates for common auxiliary & frontier models.
+ * Unknown or self-hosted models safely report `estimatedCostUsd: null` rather than guessing.
+ */
+export interface ModelPricingRatePerMillion {
+  readonly matchPrefix: string
+  readonly inputUsd: number
+  readonly cacheReadUsd: number
+  readonly cacheWriteUsd: number
+  readonly outputUsd: number
+}
+
+const DEFAULT_PRICING_TABLE: readonly ModelPricingRatePerMillion[] = [
+  // Google Gemini family
+  { matchPrefix: 'gemini-2.5-flash-lite', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4 },
+  { matchPrefix: 'gemini-2.5-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5 },
+  { matchPrefix: 'gemini-2.5-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0 },
+  { matchPrefix: 'gemini-3-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5 },
+  { matchPrefix: 'gemini-3-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0 },
+  // Anthropic Claude family
+  { matchPrefix: 'claude-3-5-haiku', inputUsd: 0.8, cacheReadUsd: 0.08, cacheWriteUsd: 1.0, outputUsd: 4.0 },
+  { matchPrefix: 'claude-haiku-4', inputUsd: 1.0, cacheReadUsd: 0.1, cacheWriteUsd: 1.25, outputUsd: 5.0 },
+  { matchPrefix: 'claude-sonnet-4', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0 },
+  { matchPrefix: 'claude-3-7-sonnet', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0 },
+  { matchPrefix: 'claude-opus-4', inputUsd: 15.0, cacheReadUsd: 1.5, cacheWriteUsd: 18.75, outputUsd: 75.0 },
+  // DeepSeek family
+  { matchPrefix: 'deepseek-chat', inputUsd: 0.27, cacheReadUsd: 0.07, cacheWriteUsd: 0.27, outputUsd: 1.1 },
+  { matchPrefix: 'deepseek-reasoner', inputUsd: 0.55, cacheReadUsd: 0.14, cacheWriteUsd: 0.55, outputUsd: 2.19 },
+  // OpenAI family
+  { matchPrefix: 'gpt-4.1-nano', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4 },
+  { matchPrefix: 'gpt-4.1-mini', inputUsd: 0.4, cacheReadUsd: 0.1, cacheWriteUsd: 0.4, outputUsd: 1.6 },
+  { matchPrefix: 'gpt-4.1', inputUsd: 2.0, cacheReadUsd: 0.5, cacheWriteUsd: 2.0, outputUsd: 8.0 },
+  { matchPrefix: 'gpt-4o-mini', inputUsd: 0.15, cacheReadUsd: 0.075, cacheWriteUsd: 0.15, outputUsd: 0.6 },
+  { matchPrefix: 'gpt-4o', inputUsd: 2.5, cacheReadUsd: 1.25, cacheWriteUsd: 2.5, outputUsd: 10.0 },
+]
+
+function emptyBucket(): UsageBucket {
+  return {
+    callCount: 0,
+    errorCount: 0,
+    abortedCount: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    totalInputTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    estimatedCostUsd: 0,
+    unpricedCallCount: 0,
+  }
+}
+
+function accumulateBucket(prev: UsageBucket, rec: UsageRecord): UsageBucket {
+  const estimatedCostUsd = Number(
+    (prev.estimatedCostUsd + (rec.estimatedCostUsd ?? 0)).toFixed(8),
+  )
+  return {
+    callCount: prev.callCount + 1,
+    errorCount: prev.errorCount + (rec.status === 'error' ? 1 : 0),
+    abortedCount: prev.abortedCount + (rec.status === 'aborted' ? 1 : 0),
+    uncachedInputTokens: prev.uncachedInputTokens + rec.uncachedInputTokens,
+    cacheReadTokens: prev.cacheReadTokens + rec.cacheReadTokens,
+    cacheWriteTokens: prev.cacheWriteTokens + rec.cacheWriteTokens,
+    totalInputTokens: prev.totalInputTokens + rec.totalInputTokens,
+    outputTokens: prev.outputTokens + rec.outputTokens,
+    reasoningTokens: prev.reasoningTokens + rec.reasoningTokens,
+    estimatedCostUsd,
+    unpricedCallCount: prev.unpricedCallCount + (rec.estimatedCostUsd === null ? 1 : 0),
+  }
+}
+
+/**
+ * Normalize DSH `TokenUsage` where `inputTokens` is strictly disjoint from `cacheReadTokens` and `cacheWriteTokens`.
+ */
+export function normalizeDisjointTokenUsage(usage?: Partial<TokenUsage>): DisjointTokenBreakdown {
+  const uncachedInputTokens = Math.max(0, Math.floor(usage?.inputTokens ?? 0))
+  const cacheReadTokens = Math.max(0, Math.floor(usage?.cacheReadTokens ?? 0))
+  const cacheWriteTokens = Math.max(0, Math.floor(usage?.cacheWriteTokens ?? 0))
+  const outputTokens = Math.max(0, Math.floor(usage?.outputTokens ?? 0))
+  const reasoningTokens = Math.max(0, Math.floor(usage?.reasoningTokens ?? 0))
+  const totalInputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens
+
+  return {
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    totalInputTokens,
+    outputTokens,
+    reasoningTokens,
+  }
+}
+
+export function estimateModelCallCostUsd(
+  model: string,
+  tokens: DisjointTokenBreakdown,
+  customRates: readonly ModelPricingRatePerMillion[] = [],
+): number | null {
+  const normalizedModel = model.trim().toLowerCase().replace(/^models\//, '')
+  const basename = normalizedModel.includes('/') ? normalizedModel.split('/').pop()! : normalizedModel
+
+  const allRates = [...customRates, ...DEFAULT_PRICING_TABLE]
+  const matched = allRates.find(
+    rate => normalizedModel.startsWith(rate.matchPrefix) || basename.startsWith(rate.matchPrefix),
+  )
+  if (!matched) return null
+
+  const usd =
+    (tokens.uncachedInputTokens * matched.inputUsd +
+      tokens.cacheReadTokens * matched.cacheReadUsd +
+      tokens.cacheWriteTokens * matched.cacheWriteUsd +
+      tokens.outputTokens * matched.outputUsd) /
+    1_000_000
+
+  return Number(usd.toFixed(8))
+}
+
+export interface RecordBackgroundUsageInput {
+  readonly category: string
+  readonly slot: AuxiliaryModelSlotId | 'custom'
+  readonly provider: string
+  readonly model: string
+  readonly scopeKey?: string
+  readonly durationMs: number
+  readonly status: 'ok' | 'aborted' | 'error'
+  readonly usage?: Partial<TokenUsage>
+}
+
+export interface BackgroundUsageLedgerOptions {
+  readonly storageFilePath?: string
+  readonly maxRecentRecords?: number
+  readonly customPricingRates?: readonly ModelPricingRatePerMillion[]
+  readonly onChange?: () => void
+}
+
+export class BackgroundUsageLedger {
+  private totals: UsageBucket = emptyBucket()
+  private byCategory: Record<string, UsageBucket> = {}
+  private byModel: Record<string, UsageBucket> = {}
+  private recentRecords: UsageRecord[] = []
+  private updatedAt = Date.now()
+  private readonly maxRecent: number
+  private customRates: ModelPricingRatePerMillion[]
+
+  constructor(private readonly options: BackgroundUsageLedgerOptions = {}) {
+    this.maxRecent = Math.max(10, options.maxRecentRecords ?? 150)
+    this.customRates = [...(options.customPricingRates ?? [])]
+    this.loadFromDisk()
+  }
+
+  registerPricingRate(rate: ModelPricingRatePerMillion): void {
+    const idx = this.customRates.findIndex(item => item.matchPrefix === rate.matchPrefix)
+    if (idx !== -1) {
+      this.customRates[idx] = rate
+    } else {
+      this.customRates.unshift(rate)
+    }
+  }
+
+  record(input: RecordBackgroundUsageInput): UsageRecord {
+    const breakdown = normalizeDisjointTokenUsage(input.usage)
+    const estimatedCostUsd = estimateModelCallCostUsd(input.model, breakdown, this.customRates)
+    const modelKey = `${input.provider}/${input.model}`
+
+    const record: UsageRecord = {
+      id: `u_${randomUUID().slice(0, 10)}`,
+      timestamp: Date.now(),
+      category: input.category,
+      slot: input.slot,
+      provider: input.provider,
+      model: input.model,
+      ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+      durationMs: Math.max(0, Math.round(input.durationMs)),
+      status: input.status,
+      ...breakdown,
+      estimatedCostUsd,
+    }
+
+    this.totals = accumulateBucket(this.totals, record)
+    this.byCategory[input.category] = accumulateBucket(
+      this.byCategory[input.category] ?? emptyBucket(),
+      record,
+    )
+    this.byModel[modelKey] = accumulateBucket(this.byModel[modelKey] ?? emptyBucket(), record)
+
+    this.recentRecords.unshift(record)
+    if (this.recentRecords.length > this.maxRecent) {
+      this.recentRecords.length = this.maxRecent
+    }
+
+    this.updatedAt = record.timestamp
+    this.saveToDiskBestEffort()
+    this.options.onChange?.()
+    return record
+  }
+
+  reset(): void {
+    this.totals = emptyBucket()
+    this.byCategory = {}
+    this.byModel = {}
+    this.recentRecords = []
+    this.updatedAt = Date.now()
+    this.saveToDiskBestEffort()
+    this.options.onChange?.()
+  }
+
+  getSnapshot(): UsageLedgerSnapshot {
+    return {
+      totals: { ...this.totals },
+      byCategory: { ...this.byCategory },
+      byModel: { ...this.byModel },
+      recentRecords: [...this.recentRecords],
+      updatedAt: this.updatedAt,
+    }
+  }
+
+  private loadFromDisk(): void {
+    const filePath = this.options.storageFilePath
+    if (!filePath || !existsSync(filePath)) return
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<UsageLedgerSnapshot>
+      if (parsed.totals && typeof parsed.totals === 'object') {
+        this.totals = { ...emptyBucket(), ...parsed.totals }
+      }
+      if (parsed.byCategory && typeof parsed.byCategory === 'object') {
+        this.byCategory = { ...parsed.byCategory }
+      }
+      if (parsed.byModel && typeof parsed.byModel === 'object') {
+        this.byModel = { ...parsed.byModel }
+      }
+      if (Array.isArray(parsed.recentRecords)) {
+        this.recentRecords = parsed.recentRecords.slice(0, this.maxRecent)
+      }
+      if (typeof parsed.updatedAt === 'number') {
+        this.updatedAt = parsed.updatedAt
+      }
+    } catch {
+      // Corrupted ledger falls back cleanly to empty state
+    }
+  }
+
+  private saveToDiskBestEffort(): void {
+    const filePath = this.options.storageFilePath
+    if (!filePath) return
+    const snapshot = this.getSnapshot()
+    const tmpPath = `${filePath}.${process.pid}.${String(Date.now())}.tmp`
+    try {
+      mkdirSync(dirname(filePath), { recursive: true })
+      writeFileSync(tmpPath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+      renameSync(tmpPath, filePath)
+    } catch {
+      rmSync(tmpPath, { force: true })
+    }
+  }
+}

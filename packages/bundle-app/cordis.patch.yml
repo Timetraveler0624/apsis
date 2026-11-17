@@ -25,10 +25,10 @@
   config:
     default: apsis
 
-# Mount Apsis core runtime service and vetted MIT community plugins.
+# Mount Apsis shared background infrastructure (`apsisRuntime` + `apsisCoreInfra`) and vetted MIT community plugins.
 - insert:
-    - id: apsis-runtime
-      name: '@apsis-ai/bundle-app'
+    - id: apsis-core-infra
+      name: '@apsis-ai/core-infra'
       config:
         version: !!js process.getBuiltinModule('node:module').createRequire(baseUrl)('./package.json').version
 

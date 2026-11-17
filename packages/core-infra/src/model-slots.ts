@@ -1,0 +1,230 @@
+import {
+  BlockAssembler,
+  createUserMessage,
+  type ContentBlock,
+  type GenerateOptions,
+  type LlmRuntime,
+  type RequestMessage,
+  type TokenUsage,
+} from '@deepseek-ai/dsh-llm'
+import { AuxiliaryModelUnconfiguredError } from './errors.js'
+import type {
+  AuxiliaryModelSlotId,
+  ModelRouteConfig,
+  ModelSlotView,
+  ResolvedModelRoute,
+  UsageRecord,
+} from './types.js'
+import type { BackgroundUsageLedger } from './usage-ledger.js'
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface LlmRequestPurposeMap {
+    'apsis-background': true
+  }
+}
+
+export type AuxiliaryModelTarget = AuxiliaryModelSlotId | ModelRouteConfig
+
+export interface AuxiliaryModelPromptInput {
+  /** Logical category for ledger attribution (e.g. `'memory:dreaming'`, `'memory:handoff'`, `'group:router'`). */
+  readonly category: string
+  readonly slot: AuxiliaryModelTarget
+  readonly scopeKey?: string
+  readonly system?: string
+  readonly prompt?: string
+  readonly messages?: readonly RequestMessage[]
+  readonly maxTokens?: number
+  readonly temperature?: number
+  readonly signal?: AbortSignal
+}
+
+export interface AuxiliaryModelCallResult {
+  readonly text: string
+  readonly blocks: readonly ContentBlock[]
+  readonly route: ResolvedModelRoute
+  readonly usage?: TokenUsage
+  readonly ledgerRecord: UsageRecord
+}
+
+export interface AuxiliaryModelResolverDeps {
+  readonly getConfiguredSlot: (slotId: AuxiliaryModelSlotId) => ModelRouteConfig | null
+  readonly getDefaultModelFallback: () => ModelRouteConfig | null
+  readonly getLlmRuntime: () => LlmRuntime | undefined
+  readonly ledger: BackgroundUsageLedger
+}
+
+function normalizeRoute(raw: ModelRouteConfig | null | undefined): ModelRouteConfig | null {
+  if (!raw) return null
+  const provider = raw.provider.trim()
+  const model = raw.model.trim()
+  if (!provider || !model) return null
+  return { provider, model }
+}
+
+export class AuxiliaryModelGateway {
+  constructor(private readonly deps: AuxiliaryModelResolverDeps) {}
+
+  resolveSlot(target: AuxiliaryModelTarget): ResolvedModelRoute | null {
+    if (typeof target !== 'string') {
+      const explicit = normalizeRoute(target)
+      return explicit ? { ...explicit, source: 'explicit' } : null
+    }
+
+    const configured = normalizeRoute(this.deps.getConfiguredSlot(target))
+    if (configured) {
+      return { ...configured, source: 'configured' }
+    }
+
+    const fallback = normalizeRoute(this.deps.getDefaultModelFallback())
+    if (fallback) {
+      return { ...fallback, source: 'default_fallback' }
+    }
+
+    return null
+  }
+
+  getSlotView(slotId: AuxiliaryModelSlotId): ModelSlotView {
+    const configured = normalizeRoute(this.deps.getConfiguredSlot(slotId))
+    const effective = this.resolveSlot(slotId)
+    return {
+      slotId,
+      configured,
+      effective,
+    }
+  }
+
+  async invoke(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult> {
+    const slotTag: AuxiliaryModelSlotId | 'custom' = typeof input.slot === 'string' ? input.slot : 'custom'
+    const route = this.resolveSlot(input.slot)
+    if (!route) {
+      throw new AuxiliaryModelUnconfiguredError(
+        typeof input.slot === 'string' ? input.slot : `${input.slot.provider}/${input.slot.model}`,
+      )
+    }
+
+    const llm = this.deps.getLlmRuntime()
+    if (!llm) {
+      throw new Error('[apsis-core-infra] Host LlmRuntime (`ctx.llm`) is not available.')
+    }
+
+    input.signal?.throwIfAborted()
+    const startedAt = Date.now()
+    const assembler = new BlockAssembler()
+
+    try {
+      const prepared = await llm.prepareCall(
+        {
+          provider: route.provider,
+          model: route.model,
+          ...(input.maxTokens === undefined ? {} : { maxTokens: input.maxTokens }),
+          ...(input.temperature === undefined ? {} : { temperature: input.temperature }),
+        },
+        input.signal,
+      )
+
+      const messages: RequestMessage[] =
+        input.messages && input.messages.length > 0
+          ? [...input.messages]
+          : [
+              createUserMessage({
+                source: { kind: 'user' },
+                content: [{ type: 'text', text: input.prompt ?? '' }],
+              }),
+            ]
+
+      const options: GenerateOptions = {
+        ...prepared.config,
+        ...(input.system === undefined ? {} : { system: input.system }),
+        messages,
+        purpose: 'apsis-background',
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      }
+
+      for await (const chunk of prepared.stream(options)) {
+        assembler.push(chunk)
+        if (input.signal?.aborted) {
+          break
+        }
+      }
+
+      const finish = assembler.finish
+      if (finish.kind === 'aborted' || input.signal?.aborted) {
+        const abortErr =
+          input.signal?.reason instanceof Error
+            ? input.signal.reason
+            : new Error(finish.kind === 'aborted' ? finish.failure.message : 'Auxiliary model call aborted')
+        const ledgerRecord = this.deps.ledger.record({
+          category: input.category,
+          slot: slotTag,
+          provider: route.provider,
+          model: route.model,
+          ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+          durationMs: Date.now() - startedAt,
+          status: 'aborted',
+          ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+        })
+        Object.assign(abortErr, { ledgerRecord })
+        throw abortErr
+      }
+
+      if (finish.kind === 'error') {
+        const failureErr = new Error(
+          `[apsis-core-infra] Auxiliary LLM error (${finish.failure.code}): ${finish.failure.message}`,
+        )
+        const ledgerRecord = this.deps.ledger.record({
+          category: input.category,
+          slot: slotTag,
+          provider: route.provider,
+          model: route.model,
+          ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+          durationMs: Date.now() - startedAt,
+          status: 'error',
+          ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+        })
+        Object.assign(failureErr, { ledgerRecord })
+        throw failureErr
+      }
+
+      const blocks = assembler.blocks()
+      const text = blocks
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('')
+
+      const ledgerRecord = this.deps.ledger.record({
+        category: input.category,
+        slot: slotTag,
+        provider: route.provider,
+        model: route.model,
+        ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+        durationMs: Date.now() - startedAt,
+        status: 'ok',
+        ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+      })
+
+      return {
+        text,
+        blocks,
+        route,
+        ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+        ledgerRecord,
+      }
+    } catch (err) {
+      // Record failed/aborted attempt if not already recorded above
+      if (!(err && typeof err === 'object' && 'ledgerRecord' in err)) {
+        const isAbort = Boolean(input.signal?.aborted)
+        this.deps.ledger.record({
+          category: input.category,
+          slot: slotTag,
+          provider: route.provider,
+          model: route.model,
+          ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+          durationMs: Date.now() - startedAt,
+          status: isAbort ? 'aborted' : 'error',
+          ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+        })
+      }
+      throw err
+    }
+  }
+}

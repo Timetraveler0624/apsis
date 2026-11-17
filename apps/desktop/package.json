@@ -1,0 +1,26 @@
+{
+  "name": "@apsis-ai/desktop",
+  "description": "Cross-platform Electron desktop shell for Apsis",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/main.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc && electron ./lib/main.js --mode dev",
+    "dev:clean": "tsc && electron ./lib/main.js --mode clean",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@apsis-ai/host": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "electron": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

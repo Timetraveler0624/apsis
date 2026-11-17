@@ -1,0 +1,25 @@
+{
+  "name": "@apsis-ai/monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @apsis-ai/host run dev",
+    "dev:clean": "pnpm --filter @apsis-ai/host run dev:clean",
+    "dev:desktop": "pnpm --filter @apsis-ai/desktop run dev",
+    "build": "pnpm -r --if-present run build",
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsdown": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

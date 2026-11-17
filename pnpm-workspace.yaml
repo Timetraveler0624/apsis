@@ -1,0 +1,75 @@
+packages:
+  - apps/*
+  - packages/*
+
+autoInstallPeers: false
+allowUnusedPatches: true
+
+peerDependencyRules:
+  allowedVersions:
+    typescript: '>=5 <7'
+
+allowBuilds:
+  esbuild: true
+  node-pty: true
+  koffi: true
+  electron: true
+  '@google/genai': false
+  protobufjs: false
+  node-addon-require-builtin: false
+  electron-winstaller: false
+  msgpackr-extract: false
+
+patchedDependencies:
+  '@earendil-works/pi-ai@1.3.0': patches/@earendil-works__pi-ai@1.3.0.patch
+  node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
+
+catalog:
+  # DeepSeek Harness vendor microkernel (exact pins aligned with v0.2.2-rc.3)
+  '@deepseek-ai/cordis': 4.1.0
+  '@deepseek-ai/cosmokit': 1.9.0
+  '@deepseek-ai/schemastery': 3.19.0
+  '@deepseek-ai/cordis-plugin-group': 1.1.0
+  '@deepseek-ai/cordis-plugin-hmr': 1.1.0
+  '@deepseek-ai/cordis-plugin-include': 1.1.0
+  '@deepseek-ai/cordis-plugin-loader': 1.1.0
+  '@deepseek-ai/cordis-plugin-logger-console': 1.1.0
+  '@deepseek-ai/cordis-plugin-timer': 1.2.0
+
+  # DeepSeek Harness v0.2.2-rc.3 public packages
+  '@deepseek-ai/dsh': 0.2.2-rc.3
+  '@deepseek-ai/dsh-app-boot': 0.2.2-rc.3
+  '@deepseek-ai/dsh-base': 0.2.2-rc.3
+  '@deepseek-ai/dsh-web-app': 0.2.2-rc.3
+  '@deepseek-ai/dsh-web-frontend': 0.2.2-rc.3
+  '@deepseek-ai/dsh-agent-preset': 0.2.2-rc.3
+  '@deepseek-ai/dsh-home-paths': 0.2.2-rc.3
+  '@deepseek-ai/dsh-host-webserver': 0.2.2-rc.3
+  '@deepseek-ai/dsh-host-authentication-token': 0.2.2-rc.3
+  '@deepseek-ai/dsh-host-authentication-desktop': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-connection': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-modules': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-store': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-ui-renderer': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-ui-slots': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-ui-theme': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-web': 0.2.2-rc.3
+  '@deepseek-ai/node-addon-system': 0.2.2-rc.3
+
+  # vetted MIT community plugins & test utilities
+  dshmarket: 1.73.20
+  '@0xsline/dsh-spotlight': 0.0.2
+  dsh-testkit: 0.4.4
+
+  # Shared runtime & toolchain
+  electron: 44.7.0
+  react: ~18.3.1
+  react-dom: ~18.3.1
+  '@types/react': ~18.3.1
+  '@types/react-dom': ~18.3.0
+  '@types/node': ^24.19.2
+  zod: 4.6.6
+  tsdown: ^0.22.2
+  tsx: ^4.23.13
+  typescript: ^6.0.3
+  vitest: ^4.1.11

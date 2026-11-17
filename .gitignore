@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+lib/
+out/
+release/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+.vitest/
+
+# Local runtime & clean sandbox directories
+.apsis-clean/
+.apsis-test/
+.env
+.env.*
+!.env.example
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+pnpm-debug.log*

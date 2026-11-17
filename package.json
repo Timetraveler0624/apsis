@@ -13,7 +13,7 @@
     "dev:desktop": "pnpm --filter @apsis-ai/desktop run dev",
     "build": "pnpm -r --if-present run build",
     "typecheck": "pnpm -r --if-present run typecheck",
-    "test": "vitest run"
+    "test": "pnpm -r --if-present run test"
   },
   "devDependencies": {
     "@types/node": "catalog:",

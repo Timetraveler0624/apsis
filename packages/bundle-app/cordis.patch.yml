@@ -1,0 +1,31 @@
+# @apsis-ai/bundle-app: Apsis composition layer stacked over @deepseek-ai/dsh-base and @deepseek-ai/dsh-web-app.
+# Note: id-targeted rows replace the whole `config` object (never partial merge).
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are a helpful AI assistant powered by the {{model}} model.
+
+# Enable lazy FTS session query stored inside the isolated $DSH_HOME/storages directory.
+- id: session-query-sqlite
+  config:
+    path: !!js dshHomePath('storages', 'session-query.sqlite')
+    openAt: first-search
+
+# Default new sessions to the neutral Apsis preset while keeping official presets available.
+- id: agent-preset-registry
+  config:
+    default: apsis
+
+# Mount Apsis core runtime service and vetted MIT community plugins.
+- insert:
+    - id: apsis-runtime
+      name: '@apsis-ai/bundle-app'
+      config:
+        version: '0.1.0'
+
+    - id: dsh-market
+      name: 'dshmarket'
+
+    - id: dsh-spotlight
+      name: 'dsh-spotlight'

@@ -1,0 +1,32 @@
+{
+  "name": "@apsis-ai/host",
+  "description": "Isolated local profile launcher for Apsis (DSH_HOME separation)",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx src/cli.ts --mode dev",
+    "dev:clean": "tsx src/cli.ts --mode clean",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@apsis-ai/bundle-app": "workspace:*",
+    "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/dsh": "catalog:",
+    "@deepseek-ai/dsh-app-boot": "catalog:",
+    "@deepseek-ai/dsh-base": "catalog:",
+    "@deepseek-ai/dsh-home-paths": "catalog:",
+    "@deepseek-ai/dsh-web-app": "catalog:",
+    "dsh-spotlight": "catalog:",
+    "dshmarket": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "dsh-testkit": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

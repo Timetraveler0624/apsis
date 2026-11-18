@@ -88,14 +88,24 @@ export function mountCoreInfraWebRoutes(
     res.write(`data: ${JSON.stringify(frame)}\n\n`)
   }
 
-  const safeReadTopic = (entry: RegisteredTopic): unknown => {
+  const safeReadTopic = (
+    entry: RegisteredTopic,
+  ): { readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly error: string } => {
     try {
-      return entry.getSnapshot()
+      return { ok: true, data: entry.getSnapshot() }
     } catch (err) {
       return {
+        ok: false,
         error: err instanceof Error ? err.message : String(err),
       }
     }
+  }
+
+  const buildTopicEnvelope = (entry: RegisteredTopic): MultiplexTopicEnvelope => {
+    const read = safeReadTopic(entry)
+    return read.ok
+      ? { revision: entry.revision, data: read.data }
+      : { revision: entry.revision, error: read.error }
   }
 
   const flushDirtyTopics = (): void => {
@@ -111,12 +121,20 @@ export function mountCoreInfraWebRoutes(
     for (const topic of pending) {
       const entry = topics.get(topic)
       if (!entry) continue
-      const frame: ApsisMultiplexSseFrame = {
-        type: 'topic',
-        topic,
-        revision: entry.revision,
-        data: safeReadTopic(entry),
-      }
+      const read = safeReadTopic(entry)
+      const frame: ApsisMultiplexSseFrame = read.ok
+        ? {
+            type: 'topic',
+            topic,
+            revision: entry.revision,
+            data: read.data,
+          }
+        : {
+            type: 'topic',
+            topic,
+            revision: entry.revision,
+            error: read.error,
+          }
       for (const res of subscribers) {
         writeSseFrame(res, frame)
       }
@@ -189,10 +207,7 @@ export function mountCoreInfraWebRoutes(
 
       const baselineTopics: Record<string, MultiplexTopicEnvelope> = {}
       for (const [topicName, entry] of topics.entries()) {
-        baselineTopics[topicName] = {
-          revision: entry.revision,
-          data: safeReadTopic(entry),
-        }
+        baselineTopics[topicName] = buildTopicEnvelope(entry)
       }
 
       subscribers.add(res)
@@ -222,13 +237,14 @@ export function mountCoreInfraWebRoutes(
           sendJson(res, 404, { error: `Unknown Apsis stream topic "${singleTopic}"` })
           return
         }
-        sendJson(res, 200, { revision: entry.revision, data: safeReadTopic(entry) })
+        const env = buildTopicEnvelope(entry)
+        sendJson(res, env.error !== undefined ? 500 : 200, env)
         return
       }
 
       const out: Record<string, MultiplexTopicEnvelope> = {}
       for (const [topicName, entry] of topics.entries()) {
-        out[topicName] = { revision: entry.revision, data: safeReadTopic(entry) }
+        out[topicName] = buildTopicEnvelope(entry)
       }
       sendJson(res, 200, { topics: out })
     },

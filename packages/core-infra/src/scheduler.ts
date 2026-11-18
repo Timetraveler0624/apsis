@@ -50,9 +50,10 @@ export interface BackgroundTaskExecutionContext {
   markCommitted(): void
   /**
    * Run synchronous disk mutations inside a guarded commit transaction:
-   * checks generation & abort before running `fn`, and latches `isCommitted = true` only if `fn` returns without throwing.
+   * checks generation & abort before running `fn`, rejects async/thenable `fn` return values,
+   * and latches `isCommitted = true` only if `fn` returns synchronously without throwing.
    */
-  commit<R>(fn: () => R): R
+  commit<R>(fn: () => R extends PromiseLike<unknown> ? never : R): R
 }
 
 export interface EnqueueBackgroundTaskInput<T> {
@@ -591,9 +592,18 @@ export class BackgroundTaskScheduler {
         checkBarrier()
         entry.committed = true
       },
-      commit: <R>(fn: () => R): R => {
+      commit: <R>(fn: () => R extends PromiseLike<unknown> ? never : R): R => {
         checkBarrier()
         const result = fn()
+        if (
+          result !== null &&
+          (typeof result === 'object' || typeof result === 'function') &&
+          typeof (result as { then?: unknown }).then === 'function'
+        ) {
+          throw new TypeError(
+            'BackgroundTaskExecutionContext.commit(fn) requires a synchronous function; perform async operations before commit().',
+          )
+        }
         entry.committed = true
         return result
       },

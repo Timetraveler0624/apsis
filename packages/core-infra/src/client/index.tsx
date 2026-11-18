@@ -153,9 +153,20 @@ export const inject = ['slots', 'locale', 'configForms', 'remote']
 
 export function apply(ctx: Context): () => void {
   const topicStores = new Map<string, SnapshotStore<unknown>>()
+  const topicRevisions = new Map<string, number>()
   let disposed = false
   let eventSource: EventSource | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+
+  const applyTopicEnvelope = (topic: string, revision: number, data: unknown): void => {
+    // Never overwrite valid snapshot data when a producer emitted `{ error }` without `data`
+    if (data === undefined) return
+    const prevRev = topicRevisions.get(topic) ?? 0
+    if (revision < prevRev) return
+    topicRevisions.set(topic, revision)
+    const target = topicStores.get(topic)
+    target?.set(data)
+  }
 
   const getOrCreateTopicStore = <T,>(
     topic: string,
@@ -172,22 +183,29 @@ export function apply(ctx: Context): () => void {
 
   const fetchTopicOnce = async (topic: string, fallbackUrl?: string): Promise<void> => {
     try {
-      const url = fallbackUrl ?? `${MULTIPLEX_SNAPSHOT_ENDPOINT}?topic=${encodeURIComponent(topic)}`
-      const resp = await fetch(url, { credentials: 'same-origin' })
-      if (!resp.ok || disposed) return
-      const payload = (await resp.json()) as unknown
+      const envelopeUrl = `${MULTIPLEX_SNAPSHOT_ENDPOINT}?topic=${encodeURIComponent(topic)}`
+      const resp = await fetch(envelopeUrl, { credentials: 'same-origin' })
       if (disposed) return
-      const target = topicStores.get(topic)
-      if (!target) return
-      if (
-        payload &&
-        typeof payload === 'object' &&
-        'data' in (payload as Record<string, unknown>) &&
-        'revision' in (payload as Record<string, unknown>)
-      ) {
-        target.set((payload as { data: unknown }).data)
-      } else {
-        target.set(payload)
+      if (resp.ok) {
+        const payload = (await resp.json()) as {
+          revision?: unknown
+          data?: unknown
+          error?: unknown
+        }
+        if (disposed || !payload || typeof payload !== 'object') return
+        if (typeof payload.revision === 'number' && payload.data !== undefined) {
+          applyTopicEnvelope(topic, payload.revision, payload.data)
+        }
+        return
+      }
+
+      // Standalone fallback URL only when multiplex topic endpoint is unavailable AND no newer SSE frame arrived
+      if (fallbackUrl && !topicRevisions.has(topic)) {
+        const fbResp = await fetch(fallbackUrl, { credentials: 'same-origin' })
+        if (!fbResp.ok || disposed || topicRevisions.has(topic)) return
+        const fbPayload = (await fbResp.json()) as unknown
+        if (disposed || topicRevisions.has(topic)) return
+        topicStores.get(topic)?.set(fbPayload)
       }
     } catch {
       // Ignore transient bootstrap fetch errors; multiplexed SSE stream will sync
@@ -203,12 +221,12 @@ export function apply(ctx: Context): () => void {
       const resp = await fetch(MULTIPLEX_SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
       const body = (await resp.json()) as {
-        topics?: Record<string, { revision: number; data: unknown }>
+        topics?: Record<string, { revision: number; data?: unknown }>
       }
       if (disposed || !body.topics) return
       for (const [topicName, env] of Object.entries(body.topics)) {
-        const s = getOrCreateTopicStore<unknown>(topicName)
-        s.set(env.data)
+        getOrCreateTopicStore<unknown>(topicName)
+        applyTopicEnvelope(topicName, env.revision, env.data)
       }
     } catch {
       // Ignore transient errors
@@ -228,12 +246,12 @@ export function apply(ctx: Context): () => void {
         if (!frame || typeof frame !== 'object') return
         if (frame.type === 'welcome' && frame.topics) {
           for (const [topicName, env] of Object.entries(frame.topics)) {
-            const s = getOrCreateTopicStore<unknown>(topicName)
-            s.set(env.data)
+            getOrCreateTopicStore<unknown>(topicName)
+            applyTopicEnvelope(topicName, env.revision, env.data)
           }
         } else if (frame.type === 'topic' && typeof frame.topic === 'string') {
-          const s = getOrCreateTopicStore<unknown>(frame.topic)
-          s.set(frame.data)
+          getOrCreateTopicStore<unknown>(frame.topic)
+          applyTopicEnvelope(frame.topic, frame.revision, frame.data)
         }
       } catch {
         // Ignore malformed frame
@@ -521,6 +539,7 @@ export function apply(ctx: Context): () => void {
     eventSource?.close()
     eventSource = null
     topicStores.clear()
+    topicRevisions.clear()
   }
 }
 

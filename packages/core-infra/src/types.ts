@@ -175,7 +175,8 @@ export interface ApsisCoreInfraSnapshot {
 
 export interface MultiplexTopicEnvelope<T = unknown> {
   readonly revision: number
-  readonly data: T
+  readonly data?: T
+  readonly error?: string
 }
 
 export type ApsisMultiplexSseFrame =
@@ -187,7 +188,8 @@ export type ApsisMultiplexSseFrame =
       readonly type: 'topic'
       readonly topic: string
       readonly revision: number
-      readonly data: unknown
+      readonly data?: unknown
+      readonly error?: string
     }
 
 export interface CoreInfraEditableSettings {

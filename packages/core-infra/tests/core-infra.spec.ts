@@ -153,6 +153,18 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
     expect(executionCount).toBe(1)
     expect(scheduler.getSnapshot().queuedTasks).toHaveLength(0)
 
+    // Reject accidental async/thenable functions passed to synchronous `commit()` without latching committed
+    scheduler.notifyForegroundActivity(false)
+    const badAsyncCommit = scheduler.enqueue({
+      id: 'bad_async_commit',
+      kind: 'test',
+      label: 'Async commit misuse guard',
+      async run(ctx) {
+        return (ctx.commit as unknown as (fn: () => unknown) => unknown)(() => Promise.resolve('nope'))
+      },
+    })
+    await expect(badAsyncCommit.result).rejects.toBeInstanceOf(TypeError)
+
     await scheduler.dispose()
   })
 
@@ -548,6 +560,15 @@ describe('BackgroundUsageLedger, Pricing Disambiguation & Multiplexed SSE Hub', 
       expect(secondChunk).toContain('"type":"topic"')
       expect(secondChunk).toContain('"topic":"memory"')
       expect(secondChunk).toContain('"activeItems":9')
+
+      // Topic producer throwing emits `error` field WITHOUT setting `data` (never overwrites valid client snapshot)
+      bridge.registerTopic('broken-topic', () => {
+        throw new Error('Producer read boom')
+      })
+      const thirdChunk = dec.decode((await reader.read()).value)
+      expect(thirdChunk).toContain('"topic":"broken-topic"')
+      expect(thirdChunk).toContain('"error":"Producer read boom"')
+      expect(thirdChunk).not.toContain('"data":')
 
       await reader.cancel()
     } finally {

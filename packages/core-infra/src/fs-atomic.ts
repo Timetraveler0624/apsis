@@ -101,7 +101,11 @@ export function writeUtf8AtomicSync(
     writeFileSync(tmpPath, content, 'utf8')
     renameSyncWithRetry(tmpPath, filePath, options)
   } catch (err) {
-    rmSync(tmpPath, { force: true })
+    try {
+      rmSync(tmpPath, { force: true })
+    } catch {
+      // Never allow temporary file cleanup lock errors to shadow the primary failure
+    }
     throw err
   }
 }

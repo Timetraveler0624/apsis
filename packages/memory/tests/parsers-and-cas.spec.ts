@@ -78,6 +78,16 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
     })
     expect(norm2.newlyTaggedItems).toHaveLength(0)
     expect(serializeAtomicDocument(norm2.doc)).toBe(serializedAfterNorm)
+
+    // Partial metadata comment (`<!-- id:m_... -->` missing `src`/`since`) keeps original ID without double-commenting!
+    const partialDoc = parseAtomicDocument('- 偏爱纯白英短猫 <!-- id:m_keepid0001 -->\n')
+    expect(serializeAtomicDocument(partialDoc)).toBe('- 偏爱纯白英短猫 <!-- id:m_keepid0001 -->\n')
+    const normPartial = normalizeUntaggedBullets(partialDoc, { defaultDate: '2026-11-18' })
+    expect(normPartial.newlyTaggedItems).toHaveLength(1)
+    expect(normPartial.newlyTaggedItems[0]?.id).toBe('m_keepid0001')
+    expect(serializeAtomicDocument(normPartial.doc)).toBe(
+      '- 偏爱纯白英短猫 <!-- id:m_keepid0001 src:manual since:2026-11-18 -->\n',
+    )
   })
 
   it('splits headings glued directly above paragraphs in journals so session-src deletion never misses (P1-7, P2)', () => {
@@ -156,6 +166,14 @@ describe('Plaintext Contracts: Canonical Idempotent Parsers, Code-Fence/Heading 
     expect(rec2.updatedPinnedCount).toBe(1)
     expect(rec2.extractedManualItems[0]?.id).toBe(rec1.extractedManualItems[0]?.id)
     expect(rec2.extractedManualItems[0]?.text).toBe('第二次微调后的锁定段落。')
+
+    // 3. R-P1-2: Multi-line bullet list in derived page splits into separate atomic items instead of `a - b`!
+    const withBulletListMd = `${saved1}\n- 偏爱黑白灰低饱和度\n- 拒绝花哨冗余边框\n`
+    const rec3 = reconcileDerivedPageManualEdit(saved1, withBulletListMd, '2026-11-19')
+    expect(rec3.extractedManualItems.map(i => i.text)).toEqual([
+      '偏爱黑白灰低饱和度',
+      '拒绝花哨冗余边框',
+    ])
   })
 
   it('strips UTF-8 BOM on read and contains watcher handler rejections without crashing host process (P0-1, P2)', async () => {

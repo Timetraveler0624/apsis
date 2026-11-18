@@ -220,6 +220,67 @@ describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & 
     }
   })
 
+  it('down-weights high-DF entity names and scores CJK runs fractionally so casual chat never spams random recalls (R-P1-1)', async () => {
+    const root = makeTempDir()
+    const cas = new CasFileStore()
+    const topology = createMemoryTopology(
+      { memoryRootDir: join(root, 'memory'), externalIndexRootDir: join(root, 'cache-index') },
+      (p, c) => cas.write(p, c, null),
+    )
+    const paths = topology.ensureAgentScaffold('liora')
+
+    // 10-item vault where 7 items (70% DF >= 30%) mention "团子" across unrelated topics
+    const factsDoc = appendAtomicItems(parseAtomicDocument('# Facts & Preferences\n'), [
+      { id: 'm_food000001', text: '团子喜欢吃三文鱼。', src: ['s_1#t1'], since: '2026-11-18' },
+      { id: 'm_cat0000002', text: '团子的猫叫年糕是一只纯白英短。', src: ['s_1#t2'], since: '2026-11-18' },
+      { id: 'm_code000003', text: '团子平时用 VSCode 写代码。', src: ['s_2#t1'], since: '2026-11-18' },
+      { id: 'm_meet000004', text: '团子非常不喜欢开会和应酬。', src: ['s_2#t3'], since: '2026-11-18' },
+      { id: 'm_vpn0000005', text: '团子的网络走VPN下载很慢。', src: ['s_3#t1'], since: '2026-11-18' },
+      { id: 'm_city000006', text: '团子常住上海很怕热。', src: ['s_3#t2'], since: '2026-11-18' },
+      { id: 'm_night00007', text: '团子习惯在深夜安静思考。', src: ['s_4#t1'], since: '2026-11-18' },
+      { id: 'm_clair00008', text: '澄澄偏爱黑白灰和低饱和度。', src: ['s_5#t1'], since: '2026-11-18' },
+      { id: 'm_mit0000009', text: 'Apsis 的仓库采用 MIT 协议。', src: ['s_6#t1'], since: '2026-11-18' },
+      { id: 'm_apsis00010', text: '正在建设专属开源项目 Apsis · 星回。', src: ['s_6#t2'], since: '2026-11-18' },
+    ])
+    cas.write(paths.itemFiles.facts_and_prefs, serializeAtomicDocument(factsDoc))
+
+    const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile)
+    try {
+      await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18' })
+
+      // 1. Negative casual/vocative utterances with high-DF or addressed names MUST recall 0 items!
+      const negativeProbes = [
+        '团子今天好累',
+        '团子觉得这个方案怎么样',
+        '澄澄你觉得呢',
+        '洛洛早安~',
+        '帮我写一段 Python 批量重命名目录下所有图片文件的脚本，按修改日期排序编号并跳过隐藏文件夹',
+      ]
+      for (const neg of negativeProbes) {
+        const res = await worker.searchFts({ query: neg })
+        expect(res.hits, `Expected 0 recall for "${neg}"`).toEqual([])
+      }
+
+      // 2. "团子爱吃什么" & "团子喜欢吃什么来着" MUST recall ONLY the food item (never the other 6 "团子" items!)
+      for (const foodQuery of ['团子爱吃什么', '团子喜欢吃什么来着']) {
+        const res = await worker.searchFts({ query: foodQuery })
+        expect(res.hits.map(h => h.itemId)).toEqual(['m_food000001'])
+      }
+
+      // 3. Remaining positive natural queries remain 100% intact
+      expect((await worker.searchFts({ query: '星回' })).hits.map(h => h.itemId)).toEqual(['m_apsis00010'])
+      expect((await worker.searchFts({ query: '澄澄喜欢什么颜色' })).hits.map(h => h.itemId)).toEqual(['m_clair00008'])
+      expect((await worker.searchFts({ query: '为什么下载这么慢' })).hits.map(h => h.itemId)).toEqual(['m_vpn0000005'])
+      expect((await worker.searchFts({ query: 'apsis用什么许可证' })).hits.map(h => h.itemId)).toContain('m_mit0000009')
+
+      // 4. Compound multi-clause sentence recalls matching topic clauses without dragging unrelated "团子" items
+      const multiClause = await worker.searchFts({ query: '团子刚写完代码，下午还要开会，好烦' })
+      expect(multiClause.hits.map(h => h.itemId).sort()).toEqual(['m_code000003', 'm_meet000004'])
+    } finally {
+      await worker.dispose()
+    }
+  })
+
   it('guards isomorphic imports with pre-import snapshots, shared opt-in, and multi-agent disambiguation (P1-9)', () => {
     const root = makeTempDir()
     const srcCas = new CasFileStore()

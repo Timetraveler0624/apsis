@@ -17,6 +17,12 @@ export type AtomicDocNode =
   | {
       readonly kind: 'untagged_bullet'
       readonly text: string
+      /** Preserved when a bullet line carried a partial comment like `<!-- id:m_abc -->` missing `src`/`since`. */
+      readonly existingId?: string
+      readonly partialSrc?: readonly string[]
+      readonly partialSince?: string
+      readonly partialExtraMeta?: Readonly<Record<string, string>>
+      readonly rawLine?: string
     }
   | {
       readonly kind: 'raw'
@@ -46,18 +52,16 @@ export function classifyMemorySourceKind(srcList: readonly string[]): MemorySour
   return 'manual'
 }
 
-export function parseAtomicItemLine(line: string): {
-  readonly item: AtomicMemoryItem
+function parsePartialCommentTokens(metaBody: string): {
+  readonly id: string
+  readonly src: readonly string[]
+  readonly proof?: number
   readonly explicitProof: boolean
-} | null {
-  const match = TRAILING_COMMENT_RE.exec(line)
-  if (!match) return null
-
-  const hasInvalidPrefix = Boolean(match[2])
-  const bodyText = (match[3] ?? '').trim()
-  const metaBody = (match[4] ?? '').trim()
-  if (!bodyText) return null
-
+  readonly since: string
+  readonly supersedes?: string
+  readonly invalidAt?: string
+  readonly extraMeta: Readonly<Record<string, string>>
+} {
   const kvPairs = metaBody.split(/\s+/)
   let id = ''
   let src: string[] = []
@@ -110,28 +114,53 @@ export function parseAtomicItemLine(line: string): {
     }
   }
 
-  if (!id || src.length === 0 || !since) {
+  return {
+    id,
+    src,
+    ...(proof === undefined ? {} : { proof }),
+    explicitProof,
+    since,
+    ...(supersedes === undefined ? {} : { supersedes }),
+    ...(invalidAt === undefined ? {} : { invalidAt }),
+    extraMeta,
+  }
+}
+
+export function parseAtomicItemLine(line: string): {
+  readonly item: AtomicMemoryItem
+  readonly explicitProof: boolean
+} | null {
+  const match = TRAILING_COMMENT_RE.exec(line)
+  if (!match) return null
+
+  const hasInvalidPrefix = Boolean(match[2])
+  const bodyText = (match[3] ?? '').trim()
+  const metaBody = (match[4] ?? '').trim()
+  if (!bodyText) return null
+
+  const parsed = parsePartialCommentTokens(metaBody)
+  if (!parsed.id || parsed.src.length === 0 || !parsed.since) {
     return null
   }
 
-  const hasExtra = Object.keys(extraMeta).length > 0
+  const hasExtra = Object.keys(parsed.extraMeta).length > 0
 
   return {
     item: {
-      id,
+      id: parsed.id,
       text: bodyText,
-      src,
-      ...(proof === undefined ? {} : { proof }),
-      since,
-      ...(supersedes === undefined ? {} : { supersedes }),
-      ...(invalidAt !== undefined
-        ? { invalidAt }
+      src: parsed.src,
+      ...(parsed.proof === undefined ? {} : { proof: parsed.proof }),
+      since: parsed.since,
+      ...(parsed.supersedes === undefined ? {} : { supersedes: parsed.supersedes }),
+      ...(parsed.invalidAt !== undefined
+        ? { invalidAt: parsed.invalidAt }
         : hasInvalidPrefix
-          ? { invalidAt: since }
+          ? { invalidAt: parsed.since }
           : {}),
-      ...(hasExtra ? { extraMeta } : {}),
+      ...(hasExtra ? { extraMeta: parsed.extraMeta } : {}),
     },
-    explicitProof,
+    explicitProof: parsed.explicitProof,
   }
 }
 
@@ -201,6 +230,29 @@ export function parseAtomicDocument(markdown: string): AtomicMarkdownDocument {
       }
     }
 
+    // Preserve explicit `id:m_...` on incomplete metadata comments (e.g. `- 喜欢猫 <!-- id:m_abc -->`)
+    // instead of duplicating a second trailing comment on normalization!
+    const partialMatch = TRAILING_COMMENT_RE.exec(line)
+    if (partialMatch?.[3] && partialMatch[4]) {
+      const partial = parsePartialCommentTokens(partialMatch[4])
+      if (partial.id) {
+        const cleanBody = partialMatch[2]
+          ? `[已失效] ${partialMatch[3].trim()}`
+          : partialMatch[3].trim()
+        return {
+          kind: 'untagged_bullet',
+          text: cleanBody,
+          existingId: partial.id,
+          ...(partial.src.length > 0 ? { partialSrc: partial.src } : {}),
+          ...(partial.since ? { partialSince: partial.since } : {}),
+          ...(Object.keys(partial.extraMeta).length > 0
+            ? { partialExtraMeta: partial.extraMeta }
+            : {}),
+          rawLine: line,
+        }
+      }
+    }
+
     const bulletMatch = UNTAGGED_BULLET_RE.exec(line)
     if (bulletMatch && bulletMatch[2] && !bulletMatch[2].startsWith('<!--')) {
       return {
@@ -231,7 +283,7 @@ export function serializeAtomicDocument(doc: AtomicMarkdownDocument): string {
       case 'atomic':
         return serializeAtomicItemLine(node.item, node.explicitProof)
       case 'untagged_bullet':
-        return `- ${node.text}`
+        return node.rawLine ?? `- ${node.text}`
       case 'raw':
         return node.line
     }
@@ -247,7 +299,8 @@ export interface NormalizeManualBulletsResult {
 
 /**
  * Assign deterministic `id:m_<10hex>` and `src:manual` to freehand bullet items
- * without HTML metadata comments, respecting an optional cross-file `usedIds` set.
+ * without HTML metadata comments (or fill missing `src`/`since` while preserving existing `id`),
+ * respecting an optional cross-file `usedIds` set.
  */
 export function normalizeUntaggedBullets(
   doc: AtomicMarkdownDocument,
@@ -272,13 +325,18 @@ export function normalizeUntaggedBullets(
   const nextNodes: AtomicDocNode[] = doc.nodes.map((node, lineIdx) => {
     if (node.kind !== 'untagged_bullet') return node
 
-    let candidateId = generateDeterministicItemId(`${srcTag}:${filePrefix}${node.text}`)
-    let salt = 1
-    while (usedIds.has(candidateId)) {
-      candidateId = generateDeterministicItemId(
-        `${srcTag}:${filePrefix}${String(lineIdx)}:${String(salt)}:${node.text}`,
-      )
-      salt += 1
+    let candidateId: string
+    if (node.existingId && !usedIds.has(node.existingId)) {
+      candidateId = node.existingId
+    } else {
+      candidateId = generateDeterministicItemId(`${srcTag}:${filePrefix}${node.text}`)
+      let salt = 1
+      while (usedIds.has(candidateId)) {
+        candidateId = generateDeterministicItemId(
+          `${srcTag}:${filePrefix}${String(lineIdx)}:${String(salt)}:${node.text}`,
+        )
+        salt += 1
+      }
     }
     usedIds.add(candidateId)
 
@@ -290,9 +348,10 @@ export function normalizeUntaggedBullets(
     const item: AtomicMemoryItem = {
       id: candidateId,
       text: cleanText,
-      src: [srcTag],
-      since: options.defaultDate,
-      ...(isInvalid ? { invalidAt: options.defaultDate } : {}),
+      src: node.partialSrc && node.partialSrc.length > 0 ? node.partialSrc : [srcTag],
+      since: node.partialSince || options.defaultDate,
+      ...(isInvalid ? { invalidAt: node.partialSince || options.defaultDate } : {}),
+      ...(node.partialExtraMeta ? { extraMeta: node.partialExtraMeta } : {}),
     }
     newlyTaggedItems.push(item)
 

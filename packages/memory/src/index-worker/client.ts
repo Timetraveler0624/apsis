@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { CasFileStore } from '../cas-fs.js'
@@ -343,8 +343,16 @@ export class MemoryIndexWorkerClient {
       }
     }
 
-    // Ensure baseline copies exist for `CORE.md` & `cognition/*.md` so future manual edits can be diffed
-    for (const derivedFile of [paths.coreFile, paths.selfCognitionFile, paths.worldviewFile]) {
+    // Ensure baseline copies exist for `CORE.md`, `cognition/*.md` & `cognition/relations/*.md` so future manual edits can be diffed
+    const derivedFiles = [paths.coreFile, paths.selfCognitionFile, paths.worldviewFile]
+    if (existsSync(paths.relationsDir)) {
+      for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.md')) {
+          derivedFiles.push(join(paths.relationsDir, entry.name))
+        }
+      }
+    }
+    for (const derivedFile of derivedFiles) {
       if (!existsSync(derivedFile)) continue
       const rel = toPosixRelPath(paths.agentDir, derivedFile)
       const baselineTarget = join(paths.baselineDir, rel)

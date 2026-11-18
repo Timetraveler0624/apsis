@@ -172,6 +172,8 @@ export function createMemoryTopology(
     if (
       scaffoldedAgents.has(paths.agentId) &&
       existsSync(paths.agentDir) &&
+      existsSync(paths.coreFile) &&
+      existsSync(paths.itemFiles.facts_and_prefs) &&
       existsSync(indexDir) &&
       existsSync(sharedFactsFile)
     ) {

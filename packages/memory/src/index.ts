@@ -1,7 +1,15 @@
 import type { IncomingMessage } from 'node:http'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { writeJsonAtomicSync, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
+import {
+  PreemptedByForegroundError,
+  SchedulerDisposedError,
+  StaleGenerationError,
+  TaskCancelledError,
+  writeJsonAtomicSync,
+  type ApsisFieldUiMeta,
+  type ApsisLastError,
+} from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
@@ -155,6 +163,8 @@ export interface ApsisMemoryService {
     forceFull?: boolean,
     persistNormalizedManualTags?: boolean,
   ): Promise<MemoryIndexStats>
+  /** Flush any pending quiet-window derived-page pins and untagged bullet ID writebacks immediately. */
+  flushQuietMaintenance(agentId?: string): Promise<void>
   searchMemory(
     options: SearchFtsOptions & { readonly agentId?: string; readonly sessionId?: string },
   ): Promise<SearchFtsOutcome>
@@ -388,6 +398,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const hydratedSessions = new WeakSet<object>()
   const frozenPromptCache = new Map<string, string>()
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const pendingDerivedPagesByAgent = new Map<string, Set<string>>()
   const listeners = new Set<(snapshot: ApsisMemorySnapshot) => void>()
 
   let globalRevision = 1
@@ -517,33 +528,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     return stats
   }
 
-  const scheduleQuietManualTagWriteback = (agentId: string): void => {
-    const prev = quietTagTimers.get(agentId)
-    if (prev !== undefined) clearTimeout(prev)
-    const timer = setTimeout(() => {
-      quietTagTimers.delete(agentId)
-      if (disposed) return
-      const runFlush = async (): Promise<void> => {
-        await reconcileAgentIndex(agentId, false, true)
+  const attachTaskErrorReporter = (where: string, resultPromise: Promise<unknown>): void => {
+    resultPromise.catch(err => {
+      if (
+        err instanceof TaskCancelledError ||
+        err instanceof PreemptedByForegroundError ||
+        err instanceof StaleGenerationError ||
+        err instanceof SchedulerDisposedError
+      ) {
+        return
       }
-      const infra = getCoreInfra()
-      if (infra) {
-        infra.enqueueTask({
-          kind: 'memory:normalize-tags',
-          label: `Persist manual item IDs for ${agentId}`,
-          scopeKey: `agent:${agentId}`,
-          priority: 'low',
-          preemptible: true,
-          async run() {
-            await runFlush()
-          },
-        })
-      } else {
-        void runFlush().catch(err => reportError('memory:quiet-tag-flush', err))
-      }
-    }, quietWritebackMs)
-    timer.unref?.()
-    quietTagTimers.set(agentId, timer)
+      reportError(where, err)
+    })
   }
 
   const recordSuppressedDerivedKeys = (suppressedFilePath: string, keys: readonly string[]): void => {
@@ -563,28 +559,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     writeJsonAtomicSync(suppressedFilePath, merged)
   }
 
-  const handleAgentDerivedPageEdit = (
-    agentId: string,
-    filePath: string,
-    editedContent: string,
-    diskSha256?: string,
-  ): void => {
+  const isDerivedTargetRelPath = (rel: string): boolean =>
+    rel === 'CORE.md' ||
+    rel === 'cognition/self.md' ||
+    rel === 'cognition/worldview.md' ||
+    (rel.startsWith('cognition/relations/') && rel.endsWith('.md'))
+
+  /**
+   * Flush a single derived page (`CORE.md` / `cognition/*.md`) after the quiet idle window (`R-P1-2`):
+   * writes `facts_and_prefs.md` FIRST so extracted manual items are never lost if CAS conflicts on page/baseline!
+   */
+  const flushSingleDerivedPageEdit = (agentId: string, filePath: string): void => {
     const paths = topology.ensureAgentScaffold(agentId)
     const rel = toPosixRelPath(paths.agentDir, filePath)
-    const isDerivedTarget =
-      rel === 'CORE.md' ||
-      rel === 'cognition/self.md' ||
-      rel === 'cognition/worldview.md' ||
-      (rel.startsWith('cognition/relations/') && rel.endsWith('.md'))
+    if (!isDerivedTargetRelPath(rel)) return
 
-    if (!isDerivedTarget) return
+    const curPage = cas.read(filePath)
+    if (!curPage.exists) return
 
     const baselinePath = join(paths.baselineDir, rel)
     const baselineRead = cas.read(baselinePath)
     const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
     const diffRes = reconcileDerivedPageManualEdit(
       baselineRead.exists ? baselineRead.content : null,
-      editedContent,
+      curPage.content,
       today,
     )
 
@@ -593,10 +591,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     if (diffRes.promotedCount > 0 || diffRes.updatedPinnedCount > 0) {
-      const protectedText = serializeDerivedPage(diffRes.protectedDocument)
-      cas.write(filePath, protectedText, diskSha256)
-      cas.write(baselinePath, protectedText)
-
       if (diffRes.extractedManualItems.length > 0) {
         const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
         const nextFacts = upsertAtomicItemsById(
@@ -609,13 +603,69 @@ export function apply(ctx: Context, config: Config = {}): void {
           curFacts.exists ? curFacts.sha256 : null,
         )
       }
+
+      const protectedText = serializeDerivedPage(diffRes.protectedDocument)
+      cas.write(filePath, protectedText, curPage.sha256)
+      cas.write(baselinePath, protectedText)
     } else if (diffRes.deletedDerivedKeys.length > 0) {
-      // Update baseline so user's deletion is honored and not re-diffed repeatedly
-      cas.write(baselinePath, editedContent)
+      cas.write(baselinePath, curPage.content)
     }
   }
 
-  // Multi-agent file watcher (`P0-1`, `P0-3`, `P1-8`)
+  const flushQuietMaintenance = async (rawAgentId?: string): Promise<void> => {
+    const targetIds = rawAgentId ? [assertSafeAgentSlug(rawAgentId)] : getAllKnownAgentIds()
+    for (const agentId of targetIds) {
+      const prevTimer = quietTagTimers.get(agentId)
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer)
+        quietTagTimers.delete(agentId)
+      }
+
+      const pendingSet = pendingDerivedPagesByAgent.get(agentId)
+      if (pendingSet && pendingSet.size > 0) {
+        const filesToFlush = [...pendingSet]
+        pendingSet.clear()
+        for (const fPath of filesToFlush) {
+          try {
+            flushSingleDerivedPageEdit(agentId, fPath)
+          } catch (err) {
+            reportError('memory:derived-quiet-flush', err)
+          }
+        }
+      }
+
+      await reconcileAgentIndex(agentId, false, true)
+    }
+  }
+
+  const scheduleQuietMaintenanceWriteback = (agentId: string): void => {
+    const prev = quietTagTimers.get(agentId)
+    if (prev !== undefined) clearTimeout(prev)
+    const timer = setTimeout(() => {
+      quietTagTimers.delete(agentId)
+      if (disposed) return
+      const infra = getCoreInfra()
+      if (infra) {
+        const handle = infra.enqueueTask({
+          kind: 'memory:normalize-tags',
+          label: `Persist manual edits & item IDs for ${agentId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'low',
+          preemptible: true,
+          async run() {
+            await flushQuietMaintenance(agentId)
+          },
+        })
+        attachTaskErrorReporter('memory:normalize-tags', handle.result)
+      } else {
+        void flushQuietMaintenance(agentId).catch(err => reportError('memory:quiet-tag-flush', err))
+      }
+    }, quietWritebackMs)
+    timer.unref?.()
+    quietTagTimers.set(agentId, timer)
+  }
+
+  // Multi-agent file watcher (`P0-1`, `P0-3`, `P1-8`, `R-P1-2`)
   const watcher = new MemoryFileWatcher({
     watchDirs: [topology.sharedDir, topology.agentsRootDir],
     cas,
@@ -636,20 +686,26 @@ export function apply(ctx: Context, config: Config = {}): void {
           await reconcileAgentIndex(id, false, false)
         }
         if (!ev.deleted) {
-          scheduleQuietManualTagWriteback(getDefaultAgentId())
+          scheduleQuietMaintenanceWriteback(getDefaultAgentId())
         }
         return
       }
 
       if (target.kind === 'agent') {
         const { agentId, agentRelPath } = target
-        if (!ev.deleted && ev.content !== undefined) {
-          handleAgentDerivedPageEdit(agentId, ev.filePath, ev.content, ev.sha256)
+        if (!ev.deleted && isDerivedTargetRelPath(agentRelPath)) {
+          let pendingSet = pendingDerivedPagesByAgent.get(agentId)
+          if (!pendingSet) {
+            pendingSet = new Set<string>()
+            pendingDerivedPagesByAgent.set(agentId, pendingSet)
+          }
+          pendingSet.add(ev.filePath)
+          scheduleQuietMaintenanceWriteback(agentId)
         }
         bumpAgentRevision(agentId)
         await reconcileAgentIndex(agentId, false, false)
         if (!ev.deleted && agentRelPath.startsWith('items/')) {
-          scheduleQuietManualTagWriteback(agentId)
+          scheduleQuietMaintenanceWriteback(agentId)
         }
       }
     },
@@ -836,7 +892,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  const cleanupDisposedSession = (sid: string): void => {
+  const cleanupDisposedSession = (sid: string, session?: Session): void => {
+    if (session) {
+      hydratedSessions.delete(session)
+    } else {
+      const live = lookupLiveSession(sid)
+      if (live) hydratedSessions.delete(live)
+    }
     frozenPromptCache.delete(sid)
     sessionModes.delete(sid)
     sessionAgentBindings.delete(sid)
@@ -845,7 +907,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.on('session/disposed', session => {
     try {
-      cleanupDisposedSession(String(session.id))
+      cleanupDisposedSession(String(session.id), session)
       emitChange()
     } catch (err) {
       reportError('memory:session-disposed', err)
@@ -855,7 +917,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('agent/disposed', ({ agent }) => {
     try {
       if (agent?.session?.id) {
-        cleanupDisposedSession(String(agent.session.id))
+        cleanupDisposedSession(String(agent.session.id), agent.session)
       }
     } catch (err) {
       reportError('memory:agent-disposed', err)
@@ -1132,7 +1194,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const coreInfra = getCoreInfra()
       if (coreInfra) {
         const agentId = resolveAgentIdForSession(agent.session)
-        coreInfra.enqueueTask({
+        const handle = coreInfra.enqueueTask({
           kind: 'memory:handoff',
           label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
           scopeKey: `agent:${agentId}`,
@@ -1144,6 +1206,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             })
           },
         })
+        attachTaskErrorReporter('memory:handoff', handle.result)
       } else {
         syncSessionHandoff(agent)
       }
@@ -1259,7 +1322,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
           if (trimmed === 'rebuild') {
-            const stats = await reconcileAgentIndex(agentId, true, true)
+            if (mode === 'write') {
+              await flushQuietMaintenance(agentId)
+            }
+            const stats = await reconcileAgentIndex(agentId, true, mode === 'write')
             return {
               kind: 'success',
               text: `Rebuilt external SQLite index for "${agentId}": ${String(stats.activeItemCount)} active items indexed.`,
@@ -1585,6 +1651,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     setSessionMode,
     lockSessionReadonlyOnFork,
     reconcileAgentIndex,
+    flushQuietMaintenance,
     async searchMemory(opts) {
       if (opts.sessionId) {
         const mode = getSessionMode(opts.sessionId)
@@ -1656,6 +1723,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       clearTimeout(timer)
     }
     quietTagTimers.clear()
+    pendingDerivedPagesByAgent.clear()
     watcher.dispose()
     unregisterMultiplexTopic?.()
     unregisterMultiplexTopic = undefined

@@ -11,7 +11,7 @@ import type {
   RecalledItemSummary,
 } from '../types.js'
 
-const SCHEMA_USER_VERSION = 2
+const SCHEMA_USER_VERSION = 3
 
 export interface WorkerInitData {
   readonly sqliteFilePath: string
@@ -87,6 +87,7 @@ function bootIndexWorker(init: WorkerInitData): void {
   const verRow = db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined
   if ((verRow?.user_version ?? 0) !== SCHEMA_USER_VERSION) {
     db.exec(`
+      DROP TABLE IF EXISTS memory_items_fts_vocab;
       DROP TABLE IF EXISTS memory_items_fts;
       DROP TABLE IF EXISTS memory_vectors;
       DROP TABLE IF EXISTS file_watermarks;
@@ -121,6 +122,11 @@ function bootIndexWorker(init: WorkerInitData): void {
       id UNINDEXED,
       segmented_text,
       tokenize='unicode61'
+    );
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts_vocab USING fts5vocab(
+      memory_items_fts,
+      'row'
     );
 
     CREATE TABLE IF NOT EXISTS file_watermarks (
@@ -268,6 +274,13 @@ function bootIndexWorker(init: WorkerInitData): void {
     }
   }
 
+  const countActiveFtsDocsStmt = db.prepare(
+    `SELECT COUNT(*) AS cnt FROM memory_items WHERE invalid_at IS NULL`,
+  )
+  const lookupVocabTermStmt = db.prepare(
+    `SELECT doc FROM memory_items_fts_vocab WHERE term = ?`,
+  )
+
   const searchFts = (
     rawQuery: string,
     includeShared: boolean,
@@ -278,6 +291,19 @@ function bootIndexWorker(init: WorkerInitData): void {
     if (!prepared.ftsMatchExpr || prepared.conceptUnits.length === 0) {
       return []
     }
+
+    const totalFtsDocs = Number((countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0)
+    if (totalFtsDocs === 0) return []
+
+    // R-P1-1: Down-weight ubiquitous background entities (e.g. user/agent names appearing in >=30% of items)
+    // and forbid them from passing recall as the sole matched unit in casual chat!
+    const tokenDfMap = new Map<string, number>()
+    for (const term of prepared.informativeTerms) {
+      const row = lookupVocabTermStmt.get(term) as { doc?: number } | undefined
+      tokenDfMap.set(term, Number(row?.doc ?? 0))
+    }
+    const isHighDfToken = (term: string): boolean =>
+      totalFtsDocs >= 4 && (tokenDfMap.get(term) ?? 0) / totalFtsDocs >= 0.3
 
     const sql = includeShared
       ? `
@@ -339,17 +365,45 @@ function bootIndexWorker(init: WorkerInitData): void {
       if (seenResultKey.has(dedupeKey)) continue
 
       const docTokenSet = new Set(row.segmented_text.split(' '))
-      let matchedUnits = 0
+      let totalQueryWeight = 0
+      let matchedWeight = 0
+      let matchedUnitsCount = 0
+      let nonHighDfMatchedUnits = 0
+      let hasNonHighDfTokenHit = false
+      let lastMatchedKind = ''
+
       for (const unit of prepared.conceptUnits) {
-        if (unit.tokens.some(tok => docTokenSet.has(tok))) {
-          matchedUnits += 1
+        const unitAllHighDf = unit.tokens.every(isHighDfToken)
+        const unitWeight = unitAllHighDf ? 0.25 : unit.kind === 'single_cjk' ? 0.85 : 1.0
+        totalQueryWeight += unitWeight
+
+        const hitTokens = unit.tokens.filter(tok => docTokenSet.has(tok))
+        if (hitTokens.length === 0) continue
+
+        let unitFraction = 1.0
+        if (unit.kind === 'cjk_run') {
+          unitFraction = hitTokens.length / unit.tokens.length
+          if (unitFraction < 0.5) continue
+        }
+
+        matchedUnitsCount += 1
+        lastMatchedKind = unit.kind
+        matchedWeight += unitWeight * unitFraction
+
+        if (hitTokens.some(tok => !isHighDfToken(tok))) {
+          hasNonHighDfTokenHit = true
+          nonHighDfMatchedUnits += 1
         }
       }
-      if (matchedUnits === 0) continue
 
-      const coverage = matchedUnits / prepared.conceptUnits.length
-      // Pre-fusion hard gate over semantic concept units (never diluted by cross-word bigrams)
-      if (coverage < minCoverage && matchedUnits < 2) {
+      // Reject 0 hits, sole high-DF entity hits ("团子今天好累"), or lone 1-char CJK verb hits ("今天吃什么")
+      if (matchedUnitsCount === 0 || !hasNonHighDfTokenHit) continue
+      if (matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
+
+      const coverage = totalQueryWeight > 0 ? matchedWeight / totalQueryWeight : 0
+      const multiUnitPass =
+        nonHighDfMatchedUnits >= 2 || (matchedUnitsCount >= 2 && coverage >= 0.24)
+      if (coverage < minCoverage && !multiUnitPass) {
         continue
       }
 

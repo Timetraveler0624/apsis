@@ -117,7 +117,11 @@ export class CasFileStore {
       this.knownHashes.set(abs, nextHash)
       return nextHash
     } catch (err) {
-      rmSync(tmpPath, { force: true })
+      try {
+        rmSync(tmpPath, { force: true })
+      } catch {
+        // Never allow temporary file cleanup lock errors to shadow the primary failure
+      }
       throw err
     }
   }

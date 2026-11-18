@@ -90,6 +90,8 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
 const TRIVIAL_UTTERANCE_PATTERNS: readonly RegExp[] = [
   /^[嗯哦噢啊哈嘿嘻啦呀诶唔~～。，！？!?,.\s]+$/u,
   /^(?:早安|晚安|午安|你好|您好|谢谢|多谢|辛苦了|辛苦啦|收到|好的|明白|拜拜|再见)[呀啦哦呢嘛~～!！。.\s]*$/u,
+  // Vocative address + greeting / turn-yielding prompt with zero factual topic (e.g. "澄澄你觉得呢", "洛洛早安~", "团子辛苦了")
+  /^[\p{Script=Han}a-z0-9_-]{1,6}[，,、\s]*(?:你觉得呢|你怎么看|你说呢|你看呢|觉得呢|觉得怎么样|觉得如何|好不好|行不行|对不对|在吗|在不在|在干嘛|干嘛呢|忙吗|早安|晚安|午安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|辛苦了|辛苦啦|拜拜|再见)[呀啦哦呢嘛~～!！?？。.\s]*$/iu,
 ]
 
 /**
@@ -211,6 +213,8 @@ const QUERY_STOPWORDS = new Set([
   '才',
   '又',
   '再',
+  '刚',
+  '样',
   '很',
   '太',
   '真',
@@ -231,6 +235,7 @@ const QUERY_STOPWORDS = new Set([
   '要',
   '会',
   '能',
+  '爱',
   // Chinese multi-char pronouns, temporal words, attitude verbs & question scaffolding
   '我们',
   '你们',
@@ -390,8 +395,17 @@ export function tokenizeForFtsIndex(text: string): string {
   return [...tokens].join(' ')
 }
 
+export type QueryConceptUnitKind = 'word' | 'cjk_run' | 'single_cjk'
+
 export interface QueryConceptUnit {
-  /** Candidate index tokens that satisfy this single semantic concept unit (any 1 hit = unit matched). */
+  /**
+   * Structural kind of this concept unit (`R-P1-1`):
+   * - `'word'`: Multi-char ICU word (or compound noun with attached 1-char suffix such as `许可+证`);
+   * - `'cjk_run'`: Contiguous 1-char CJK sequence (e.g. proper nouns `团子`, `澄澄`, `星回`, scored fractionally by bigrams);
+   * - `'single_cjk'`: Standalone 1-char CJK content predicate (e.g. `吃`, `慢`, cannot pass recall alone without a second hit).
+   */
+  readonly kind: QueryConceptUnitKind
+  /** Candidate index tokens belonging to this semantic concept unit. */
   readonly tokens: readonly string[]
 }
 
@@ -416,11 +430,10 @@ function extractCjkBigrams(chars: readonly string[]): string[] {
 }
 
 /**
- * Group a natural-language query into semantic **Concept Units** (`P1-5`):
- * - Each multi-char non-stopword ICU word forms 1 concept unit (carrying itself + internal CJK bigrams);
- * - Consecutive 1-char CJK segments (unsegmented proper nouns like "团子", "澄澄", "星回") are grouped
- *   into 1 concept unit satisfied by ANY of its internal bigrams, so cross-boundary bigrams like "子爱"
- *   never inflate the denominator!
+ * Group a natural-language query into semantic **Concept Units** (`P1-5` + `R-P1-1`):
+ * - Multi-char non-stopword ICU words form `'word'` units (merging immediately adjacent 1-char noun suffixes like `许可+证`);
+ * - Consecutive 1-char CJK segments (unsegmented proper nouns like `团子`, `澄澄`, `星回`) form `'cjk_run'` units scored by bigram fraction;
+ * - Standalone 1-char CJK content predicates (`吃`, `慢`) form `'single_cjk'` units that combine with entity anchors without firing alone.
  */
 export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
   if (isTrivialGreetingOrAck(rawQuery)) {
@@ -429,15 +442,31 @@ export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
 
   const conceptUnits: QueryConceptUnit[] = []
   let singleCjkBuf: string[] = []
+  let prevWasKeptMultiCjkWord = false
+  let lastMultiCjkChar = ''
 
   const flushSingleCjk = (): void => {
     if (singleCjkBuf.length >= 2) {
       const bgs = extractCjkBigrams(singleCjkBuf)
       if (bgs.length > 0) {
-        conceptUnits.push({ tokens: [...new Set(bgs)] })
+        conceptUnits.push({ kind: 'cjk_run', tokens: [...new Set(bgs)] })
+      }
+    } else if (singleCjkBuf.length === 1) {
+      const ch = singleCjkBuf[0]!
+      if (prevWasKeptMultiCjkWord && conceptUnits.length > 0) {
+        const prev = conceptUnits[conceptUnits.length - 1]!
+        const merged = new Set<string>([...prev.tokens, `${lastMultiCjkChar}${ch}`, ch])
+        conceptUnits[conceptUnits.length - 1] = {
+          kind: 'word',
+          tokens: [...merged],
+        }
+      } else {
+        conceptUnits.push({ kind: 'single_cjk', tokens: [ch] })
       }
     }
     singleCjkBuf = []
+    prevWasKeptMultiCjkWord = false
+    lastMultiCjkChar = ''
   }
 
   for (const seg of zhWordSegmenter.segment(rawQuery)) {
@@ -459,12 +488,14 @@ export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
       } else {
         flushSingleCjk()
         const unitTokens = new Set<string>([word, ...extractCjkBigrams(chars)])
-        conceptUnits.push({ tokens: [...unitTokens] })
+        conceptUnits.push({ kind: 'word', tokens: [...unitTokens] })
+        prevWasKeptMultiCjkWord = true
+        lastMultiCjkChar = chars[chars.length - 1]!
       }
     } else {
       flushSingleCjk()
       if (word.length >= 2 || /^\d+$/.test(word)) {
-        conceptUnits.push({ tokens: [word] })
+        conceptUnits.push({ kind: 'word', tokens: [word] })
       }
     }
   }

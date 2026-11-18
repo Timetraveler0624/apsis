@@ -106,33 +106,65 @@ export const inject = ['slots', 'locale', 'configForms']
 
 export function apply(ctx: Context): () => void {
   let disposed = false
-
-  // Share `@apsis-ai/core-infra`'s single multiplexed `/api/apsis/stream` connection (`Target 4.4`)
-  const infraClient = (
+  let activeInfraClient: OptionalCoreInfraStreamClient | undefined = (
     ctx as unknown as { get(k: 'apsisCoreInfraClient'): OptionalCoreInfraStreamClient | undefined }
   ).get('apsisCoreInfraClient')
 
-  const fallbackStore = infraClient ? null : createSnapshotStore<ApsisMemorySnapshot | null>(null)
-  const store: SnapshotStore<ApsisMemorySnapshot | null> = infraClient
-    ? infraClient.topicStore<ApsisMemorySnapshot>('memory', SNAPSHOT_ENDPOINT)
-    : fallbackStore!
+  const store = createSnapshotStore<ApsisMemorySnapshot | null>(null)
+
+  const bindInfraStream = (infra: OptionalCoreInfraStreamClient): (() => void) => {
+    activeInfraClient = infra
+    const upstream = infra.topicStore<ApsisMemorySnapshot>('memory', SNAPSHOT_ENDPOINT)
+    const syncFromUpstream = (): void => {
+      const next = upstream.getSnapshot()
+      if (!disposed && next !== null) {
+        store.set(next)
+      }
+    }
+    syncFromUpstream()
+    return upstream.subscribe(syncFromUpstream)
+  }
+
+  // Bind immediately if `apsisCoreInfraClient` is already mounted, OR dynamically via `ctx.inject` when it loads later!
+  let detachImmediate: (() => void) | undefined
+  if (activeInfraClient) {
+    detachImmediate = bindInfraStream(activeInfraClient)
+  }
+
+  ctx.inject(['apsisCoreInfraClient' as never], child => {
+    child.effect(() => {
+      const injected = (
+        child as unknown as { get(k: 'apsisCoreInfraClient'): OptionalCoreInfraStreamClient | undefined }
+      ).get('apsisCoreInfraClient')
+      if (!injected) return () => {}
+      detachImmediate?.()
+      detachImmediate = undefined
+      const unsubscribe = bindInfraStream(injected)
+      return () => {
+        unsubscribe()
+        if (activeInfraClient === injected) {
+          activeInfraClient = undefined
+        }
+      }
+    })
+  })
 
   const refreshSnapshot = async (): Promise<void> => {
-    if (infraClient) {
-      await infraClient.refresh('memory')
+    if (activeInfraClient) {
+      await activeInfraClient.refresh('memory')
       return
     }
     try {
       const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
       const data = (await resp.json()) as ApsisMemorySnapshot
-      if (!disposed && fallbackStore) fallbackStore.set(data)
+      if (!disposed) store.set(data)
     } catch {
       // Ignore transient errors
     }
   }
 
-  if (!infraClient) {
+  if (!activeInfraClient) {
     void refreshSnapshot()
   }
 
@@ -333,6 +365,8 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
+    detachImmediate?.()
+    detachImmediate = undefined
   }
 }
 

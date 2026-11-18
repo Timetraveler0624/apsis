@@ -171,6 +171,54 @@ function snapshotTreeBeforeImport(
   return count
 }
 
+function hasNonEmptySharedMemory(cas: CasFileStore, topology: MemoryStorageTopology): boolean {
+  if (!existsSync(topology.sharedFactsFile)) return false
+  const doc = parseAtomicDocument(cas.read(topology.sharedFactsFile).content)
+  return doc.nodes.some(n => n.kind === 'atomic' || n.kind === 'untagged_bullet')
+}
+
+function clearPlaintextTreeForReplace(dir: string, cas: CasFileStore): void {
+  if (!existsSync(dir)) return
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(entry.name)) continue
+    const full = join(dir, entry.name)
+    if (entry.isDirectory()) {
+      clearPlaintextTreeForReplace(full, cas)
+      continue
+    }
+    if (entry.isFile() && (extname(entry.name).toLowerCase() === '.md' || entry.name === '.forgotten.jsonl')) {
+      rmSync(full, { force: true })
+      cas.forgetHash(full)
+    }
+  }
+}
+
+export function refreshDerivedBaselinesForAgent(
+  paths: AgentMemoryPaths,
+  cas: CasFileStore,
+  overwriteExisting = false,
+): void {
+  const derivedFiles = [paths.coreFile, paths.selfCognitionFile, paths.worldviewFile]
+  if (existsSync(paths.relationsDir)) {
+    for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        derivedFiles.push(join(paths.relationsDir, entry.name))
+      }
+    }
+  }
+  for (const derivedFile of derivedFiles) {
+    if (!existsSync(derivedFile)) continue
+    const rel = toPosixRelPath(paths.agentDir, derivedFile)
+    const baselineTarget = join(paths.baselineDir, rel)
+    if (overwriteExisting || !existsSync(baselineTarget)) {
+      const cur = cas.read(derivedFile)
+      if (cur.exists) {
+        cas.write(baselineTarget, cur.content)
+      }
+    }
+  }
+}
+
 /**
  * Safe zero-Token isomorphic import (`P1-9`):
  * - Refuses silent overwrite when target agent already holds memories unless `mode: 'merge' | 'replace'` is given;
@@ -187,14 +235,15 @@ export function importIsomorphicBundle(
 ): ImportIsomorphicResult {
   const absSrc = resolve(sourceBundleDir)
   const agentPaths = topology.ensureAgentScaffold(agentId)
+  const includeShared = options.includeShared ?? false
   const targetNonEmpty = hasNonEmptyAgentMemory(cas, agentPaths)
+  const sharedNonEmpty = includeShared && hasNonEmptySharedMemory(cas, topology)
 
-  if (targetNonEmpty && !options.mode) {
-    throw new ImportTargetNotEmptyError(agentPaths.agentId)
+  if ((targetNonEmpty || sharedNonEmpty) && !options.mode) {
+    throw new ImportTargetNotEmptyError(targetNonEmpty ? agentPaths.agentId : 'shared')
   }
 
   const modeUsed: 'merge' | 'replace' = options.mode ?? 'replace'
-  const includeShared = options.includeShared ?? false
 
   // Resolve source agent directory inside bundle deterministically
   let srcAgentDir: string | null = null
@@ -308,12 +357,22 @@ export function importIsomorphicBundle(
   }
 
   if (includeShared) {
+    if (modeUsed === 'replace') {
+      clearPlaintextTreeForReplace(topology.sharedDir, cas)
+    }
     importSubtree(join(absSrc, 'shared'), topology.sharedDir, '')
   }
 
   if (srcAgentDir) {
+    if (modeUsed === 'replace') {
+      clearPlaintextTreeForReplace(agentPaths.agentDir, cas)
+    }
     importSubtree(srcAgentDir, agentPaths.agentDir, '')
   }
+
+  // Re-seed any standard empty headers omitted by the bundle and sync derived baselines so imported pages aren't falsely re-pinned!
+  topology.ensureAgentScaffold(agentPaths.agentId)
+  refreshDerivedBaselinesForAgent(agentPaths, cas, true)
 
   return {
     importedFiles: importedFiles.sort(),

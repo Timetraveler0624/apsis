@@ -27,6 +27,7 @@ export type DerivedPageBlock =
       readonly kind: 'pinned'
       readonly content: string
       readonly itemId?: string
+      readonly itemIds?: readonly string[]
     }
   | {
       readonly kind: 'unclosed_pinned'
@@ -139,7 +140,8 @@ export function parseDerivedPage(markdown: string): DerivedPageDocument {
     const pinnedOpen = PINNED_OPEN_RE.exec(trimmed)
     if (pinnedOpen) {
       flushParagraph()
-      const itemId = pinnedOpen[1]
+      const rawIdList = pinnedOpen[1] ? parseIdList(pinnedOpen[1]) : []
+      const firstId = rawIdList[0]
       let closeIdx = -1
       for (let j = i + 1; j < lines.length; j += 1) {
         const probe = lines[j]!.trim()
@@ -157,7 +159,8 @@ export function parseDerivedPage(markdown: string): DerivedPageDocument {
         blocks.push({
           kind: 'pinned',
           content: innerContent,
-          ...(itemId ? { itemId } : {}),
+          ...(firstId ? { itemId: firstId } : {}),
+          ...(rawIdList.length > 0 ? { itemIds: rawIdList } : {}),
         })
         i = closeIdx + 1
         continue
@@ -225,7 +228,11 @@ export function serializeDerivedPage(doc: DerivedPageDocument): string {
         rendered = block.raw
         break
       case 'pinned': {
-        const openTag = block.itemId ? `<!-- pinned id:${block.itemId} -->` : '<!-- pinned -->'
+        const ids =
+          block.itemIds && block.itemIds.length > 0
+            ? block.itemIds.join(',')
+            : block.itemId ?? ''
+        const openTag = ids ? `<!-- pinned id:${ids} -->` : '<!-- pinned -->'
         rendered = `${openTag}\n${block.content}\n<!-- /pinned -->`
         break
       }
@@ -286,7 +293,7 @@ export function reconcileDerivedPageManualEdit(
 
   const baselineDerivedByKey = new Map<string, string>()
   const baselineDerivedKeysInOrder: string[] = []
-  const baselinePinnedById = new Map<string, string>()
+  const baselinePinnedByKey = new Map<string, string>()
   const baselineFreeformTexts = new Set<string>()
 
   for (const block of baselineDoc.blocks) {
@@ -294,8 +301,16 @@ export function reconcileDerivedPageManualEdit(
       const key = block.derivedFrom.join(',')
       baselineDerivedByKey.set(key, block.content.trim())
       baselineDerivedKeysInOrder.push(key)
-    } else if (block.kind === 'pinned' && block.itemId) {
-      baselinePinnedById.set(block.itemId, block.content.trim())
+    } else if (block.kind === 'pinned') {
+      const pinKey = (block.itemIds && block.itemIds.length > 0
+        ? block.itemIds
+        : block.itemId
+          ? [block.itemId]
+          : []
+      ).join(',')
+      if (pinKey) {
+        baselinePinnedByKey.set(pinKey, block.content.trim())
+      }
     } else if (block.kind === 'freeform') {
       baselineFreeformTexts.add(block.content.trim())
     }
@@ -308,19 +323,38 @@ export function reconcileDerivedPageManualEdit(
   const accountedDerivedKeys = new Set<string>()
   let derivedCursor = 0
 
-  const makeManualItem = (content: string, existingId?: string): AtomicMemoryItem | null => {
-    const clean = content
-      .replace(/^-\s+/, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-    if (!clean) return null
-    const id = existingId ?? generateDeterministicItemId(`manual:derived:${clean}`)
-    return {
-      id,
-      text: clean,
-      src: ['manual'],
-      since: todayDate,
+  /**
+   * Extract manual items from a prose or Markdown bullet-list block (`R-P1-2`):
+   * multi-line `- a\n- b` lists split into separate atomic items instead of collapsing into `a - b`!
+   */
+  const extractItemsFromBlockContent = (
+    content: string,
+    existingIds: readonly string[] = [],
+  ): AtomicMemoryItem[] => {
+    const nonEmptyLines = content
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean)
+    const isBulletList =
+      nonEmptyLines.length > 0 && nonEmptyLines.every(l => /^[-*+]\s+\S/u.test(l))
+
+    const segments = isBulletList
+      ? nonEmptyLines.map(l => l.replace(/^[-*+]\s+/u, '').trim())
+      : [content.replace(/^[-*+]\s+/u, '').replace(/\s+/g, ' ').trim()]
+
+    const items: AtomicMemoryItem[] = []
+    for (let idx = 0; idx < segments.length; idx += 1) {
+      const clean = segments[idx]!.replace(/\s+/g, ' ').trim()
+      if (!clean) continue
+      const id = existingIds[idx] ?? generateDeterministicItemId(`manual:derived:${clean}`)
+      items.push({
+        id,
+        text: clean,
+        src: ['manual'],
+        since: todayDate,
+      })
     }
+    return items
   }
 
   const nextBlocks: DerivedPageBlock[] = editedDoc.blocks.map(block => {
@@ -334,13 +368,27 @@ export function reconcileDerivedPageManualEdit(
     }
 
     if (block.kind === 'pinned') {
-      if (block.itemId) {
-        const prevPinnedText = baselinePinnedById.get(block.itemId)
+      const curIds =
+        block.itemIds && block.itemIds.length > 0
+          ? block.itemIds
+          : block.itemId
+            ? [block.itemId]
+            : []
+      const pinKey = curIds.join(',')
+      if (pinKey) {
+        const prevPinnedText = baselinePinnedByKey.get(pinKey)
         if (prevPinnedText !== undefined && prevPinnedText !== block.content.trim()) {
-          const item = makeManualItem(block.content, block.itemId)
-          if (item) {
+          const items = extractItemsFromBlockContent(block.content, curIds)
+          if (items.length > 0) {
             updatedPinnedCount += 1
-            extractedManualItems.push(item)
+            extractedManualItems.push(...items)
+            const nextIds = items.map(i => i.id)
+            return {
+              kind: 'pinned',
+              content: block.content,
+              itemId: nextIds[0]!,
+              itemIds: nextIds,
+            }
           }
         }
       }
@@ -358,26 +406,28 @@ export function reconcileDerivedPageManualEdit(
 
       if (expectedText !== undefined && block.content.trim() !== expectedText) {
         promotedCount += 1
-        const item = makeManualItem(block.content)
-        if (item) extractedManualItems.push(item)
+        const items = extractItemsFromBlockContent(block.content)
+        extractedManualItems.push(...items)
+        const ids = items.map(i => i.id)
         return {
           kind: 'pinned',
           content: block.content,
-          ...(item ? { itemId: item.id } : {}),
+          ...(ids[0] ? { itemId: ids[0], itemIds: ids } : {}),
         }
       }
       return block
     }
 
-    // `freeform`: user either stripped the `<!-- derived_from -->` tag while editing or typed a new paragraph
+    // `freeform`: user either stripped the `<!-- derived_from -->` tag while editing or typed a new paragraph / list
     if (!baselineFreeformTexts.has(block.content.trim())) {
       promotedCount += 1
-      const item = makeManualItem(block.content)
-      if (item) extractedManualItems.push(item)
+      const items = extractItemsFromBlockContent(block.content)
+      extractedManualItems.push(...items)
+      const ids = items.map(i => i.id)
       return {
         kind: 'pinned',
         content: block.content,
-        ...(item ? { itemId: item.id } : {}),
+        ...(ids[0] ? { itemId: ids[0], itemIds: ids } : {}),
       }
     }
 

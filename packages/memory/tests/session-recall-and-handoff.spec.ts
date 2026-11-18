@@ -251,9 +251,15 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       expect(mem.resolveAgentIdForSession(blankSession)).toBe('clair')
       expect(mem.getSessionMode(blankSession)).toBe('incognito')
 
-      // Simulate Host restart restoring the exact session event log -> mode & agentId MUST survive!
+      // Simulate Host restart OR session disposal + re-hydration -> `hydratedSessions` WeakSet MUST NOT drop incognito!
       const savedEvents = blankSession.snapshotEvents()
       expect(savedEvents.some(e => e.ignorable === true)).toBe(true)
+
+      ;(ctx as unknown as { emit(n: 'session/disposed', s: unknown): void }).emit(
+        'session/disposed',
+        blankSession,
+      )
+      expect(mem.getSessionMode(blankSession)).toBe('incognito')
 
       const restoredSession = Session.fromRestore(
         sid,
@@ -300,25 +306,29 @@ describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Wa
       expect(() => mem.setSessionMode(roSession, 'write')).toThrow(SessionModeLockedError)
       expect(() => mem.bindSessionToAgent(roSession, 'clair')).toThrow(SessionModeLockedError)
 
-      // 3. P0-3: External edit on non-default agent `clair/CORE.md` & `shared/facts.md` updates Clair's pinned block & both agents' indexes!
+      // 3. P0-3 + R-P1-2: External edit on non-default agent `clair/CORE.md` does NOT clobber open editor at 1.5s,
+      // and pins + extracts items cleanly once the quiet maintenance window flushes!
       const clairPaths = mem.topology.ensureAgentScaffold('clair')
       const baselineClairCore = '# Core Memory Snapshot\n\n澄澄初始派生设定。 <!-- derived_from: m_c1 -->\n'
       mem.cas.write(clairPaths.coreFile, baselineClairCore)
       mem.cas.write(join(clairPaths.baselineDir, 'CORE.md'), baselineClairCore)
       await mem.reconcileAgentIndex('clair', true)
 
-      // Simulate external VS Code edit to Clair's `CORE.md` (NOT default agent `liora`!)
-      writeFileSync(
-        clairPaths.coreFile,
-        '# Core Memory Snapshot\n\n澄澄人工微调后的核心审美设定。 <!-- derived_from: m_c1 -->\n',
-        'utf8',
-      )
-      // Wait past 1.5s watcher debounce + worker reconcile
+      const editedClairCore =
+        '# Core Memory Snapshot\n\n澄澄人工微调后的核心审美设定。 <!-- derived_from: m_c1 -->\n'
+      writeFileSync(clairPaths.coreFile, editedClairCore, 'utf8')
+      // Wait past 1.5s watcher debounce -> open editor buffer on disk MUST remain untouched before quiet window!
       await sleep(1900)
+      expect(mem.cas.read(clairPaths.coreFile).content).toBe(editedClairCore)
 
+      // Once quiet window flushes, facts are persisted FIRST and `CORE.md` receives `<!-- pinned id:m_... -->`
+      await mem.flushQuietMaintenance('clair')
       const updatedClairCore = mem.cas.read(clairPaths.coreFile).content
       expect(updatedClairCore).toContain('<!-- pinned id:m_')
       expect(updatedClairCore).toContain('澄澄人工微调后的核心审美设定。')
+      expect(mem.cas.read(clairPaths.itemFiles.facts_and_prefs).content).toContain(
+        '澄澄人工微调后的核心审美设定。',
+      )
 
       // Simulate external edit to `shared/facts.md` -> BOTH `liora` and `clair` indexes reconcile!
       writeFileSync(

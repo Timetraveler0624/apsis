@@ -248,7 +248,8 @@ describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & 
     try {
       await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18' })
 
-      // 1. Negative casual/vocative utterances with high-DF or addressed names MUST recall 0 items!
+      // 1. Negative casual/vocative utterances with high-DF or known-vocative names MUST recall 0 items!
+      const knownVocatives = ['团子', '洛洛', '澄澄']
       const negativeProbes = [
         '团子今天好累',
         '团子觉得这个方案怎么样',
@@ -257,9 +258,17 @@ describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & 
         '帮我写一段 Python 批量重命名目录下所有图片文件的脚本，按修改日期排序编号并跳过隐藏文件夹',
       ]
       for (const neg of negativeProbes) {
-        const res = await worker.searchFts({ query: neg })
+        const res = await worker.searchFts({ query: neg, knownVocatives })
         expect(res.hits, `Expected 0 recall for "${neg}"`).toEqual([])
       }
+
+      // Carry-Over #1 verification: non-vocative topic prefixes before "你怎么看 / 在吗" MUST NOT be short-circuited!
+      expect(
+        (await worker.searchFts({ query: 'MIT许可证你怎么看', knownVocatives })).hits.map(h => h.itemId),
+      ).toContain('m_mit0000009')
+      expect(
+        (await worker.searchFts({ query: '年糕在吗', knownVocatives })).hits.map(h => h.itemId),
+      ).toContain('m_cat0000002')
 
       // 2. "团子爱吃什么" & "团子喜欢吃什么来着" MUST recall ONLY the food item (never the other 6 "团子" items!)
       for (const foodQuery of ['团子爱吃什么', '团子喜欢吃什么来着']) {

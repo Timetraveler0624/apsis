@@ -15,6 +15,23 @@ export type AtomicItemCategory =
 
 export type MemorySourceKind = 'session' | 'import' | 'manual' | 'solo'
 
+export type EmbeddingProviderMode = 'local' | 'openai_compatible' | 'gemini' | 'disabled'
+
+export interface MemoryEmbeddingConfig {
+  /**
+   * - `'local'` (default): Out-of-the-box quantized multilingual MiniLM ONNX inside `worker_thread`;
+   * - `'openai_compatible'`: OpenAI / Ollama (`/v1/embeddings`) / SiliconFlow / custom endpoint;
+   * - `'gemini'`: Google Gemini `:batchEmbedContents` endpoint;
+   * - `'disabled'`: Pure Chinese/multilingual FTS5 keyword mode.
+   */
+  readonly mode: EmbeddingProviderMode
+  readonly localModel: string
+  readonly hfEndpoint: string
+  readonly apiBaseUrl: string
+  readonly apiKey: string
+  readonly apiModel: string
+}
+
 export interface AtomicMemoryItem {
   /** Immutable unique identifier (`m_<10hex>`, backward-compatible with `m_<6+hex>`). */
   readonly id: string
@@ -34,6 +51,8 @@ export interface AtomicMemoryItem {
   readonly extraMeta?: Readonly<Record<string, string>>
 }
 
+export type RecallMatchChannel = 'fts' | 'vector' | 'hybrid'
+
 export interface RecalledItemSummary {
   readonly itemId: string
   readonly textPreview: string
@@ -41,6 +60,7 @@ export interface RecalledItemSummary {
   readonly sourceKind: MemorySourceKind
   readonly category: AtomicItemCategory
   readonly score: number
+  readonly channel?: RecallMatchChannel
 }
 
 export interface RecallProvenanceBadgeItem {
@@ -91,6 +111,8 @@ export interface MemoryIndexStats {
   readonly invalidatedItemCount: number
   readonly sharedFactCount: number
   readonly indexedFileCount: number
+  readonly vectorizedItemCount?: number
+  readonly embeddingModelKey?: string
   readonly lastIndexedAt: number | null
 }
 
@@ -143,6 +165,8 @@ export interface ApsisMemoryRecallMessageSource {
   readonly itemIds: readonly string[]
   /** Rich provenance persisted directly in the session log for Phase 4 message badges. */
   readonly items: readonly RecallProvenanceBadgeItem[]
+  /** Optional group-chat visibility scope (`Phase 3` private isolation guard). */
+  readonly visibleTo?: string
 }
 
 export interface SelfModelSelectionRef {
@@ -162,4 +186,5 @@ export interface MemoryEditableSettings {
   maxRecalledItems: number
   enableAwaySoloSummary: boolean
   selfCognitionModel: SelfModelSelectionRef
+  embedding?: MemoryEmbeddingConfig
 }

@@ -154,16 +154,33 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generatio
     expect(scheduler.getSnapshot().queuedTasks).toHaveLength(0)
 
     // Reject accidental async/thenable functions passed to synchronous `commit()` without latching committed
-    scheduler.notifyForegroundActivity(false)
-    const badAsyncCommit = scheduler.enqueue({
-      id: 'bad_async_commit',
-      kind: 'test',
-      label: 'Async commit misuse guard',
-      async run(ctx) {
-        return (ctx.commit as unknown as (fn: () => unknown) => unknown)(() => Promise.resolve('nope'))
-      },
-    })
-    await expect(badAsyncCommit.result).rejects.toBeInstanceOf(TypeError)
+    // AND swallow any late rejection on that returned Promise so `installFailLoud` never triggers `unhandledRejection`
+    let unhandledCount = 0
+    const onUnhandled = (): void => {
+      unhandledCount += 1
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      scheduler.notifyForegroundActivity(false)
+      const badAsyncCommit = scheduler.enqueue({
+        id: 'bad_async_commit',
+        kind: 'test',
+        label: 'Async commit misuse guard',
+        async run(ctx) {
+          return (ctx.commit as unknown as (fn: () => unknown) => unknown)(
+            () =>
+              new Promise((_, rej) => {
+                setTimeout(() => rej(new Error('late async rejection')), 15)
+              }),
+          )
+        },
+      })
+      await expect(badAsyncCommit.result).rejects.toBeInstanceOf(TypeError)
+      await sleep(35)
+      expect(unhandledCount).toBe(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
 
     await scheduler.dispose()
   })

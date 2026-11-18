@@ -600,6 +600,8 @@ export class BackgroundTaskScheduler {
           (typeof result === 'object' || typeof result === 'function') &&
           typeof (result as { then?: unknown }).then === 'function'
         ) {
+          // Swallow any subsequent async rejection on the misused thenable so Host `installFailLoud` never crashes
+          void Promise.resolve(result).catch(() => {})
           throw new TypeError(
             'BackgroundTaskExecutionContext.commit(fn) requires a synchronous function; perform async operations before commit().',
           )

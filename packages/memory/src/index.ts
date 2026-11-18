@@ -9,6 +9,7 @@ import {
   writeJsonAtomicSync,
   type ApsisFieldUiMeta,
   type ApsisLastError,
+  type ModelRouteConfig,
 } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -70,18 +71,33 @@ import {
   buildSoloAwayMicroSummary,
   parseGrowthProposalsMarkdown,
 } from './recall-builder.js'
+import {
+  runIncrementalDreaming,
+  type DreamingLlmCallInput,
+  type DreamingLlmCallOutput,
+  type DreamSessionInput,
+  type RunDreamingResult,
+} from './dreaming.js'
+import {
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  DEFAULT_MEMORY_EMBEDDING_CONFIG,
+  normalizeEmbeddingConfig,
+} from './embedding/index.js'
 import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
 import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
   DreamingStatusView,
   GrowthProposalSummary,
+  MemoryEmbeddingConfig,
   MemoryIndexStats,
   SelfModelSelectionRef,
   SessionMemoryMode,
 } from './types.js'
 
 export * from './cas-fs.js'
+export * from './dreaming.js'
+export * from './embedding/index.js'
 export * from './handoff.js'
 export * from './index-worker/client.js'
 export * from './layout.js'
@@ -90,8 +106,10 @@ export * from './parser/derived-page.js'
 export * from './parser/journal-doc.js'
 export * from './porter.js'
 export * from './recall-builder.js'
+export * from './sanitizer.js'
 export * from './sse-bridge.js'
 export * from './tokenizer.js'
+export * from './tombstone.js'
 export * from './types.js'
 
 declare module '@deepseek-ai/dsh-session' {
@@ -168,6 +186,15 @@ export interface ApsisMemoryService {
   searchMemory(
     options: SearchFtsOptions & { readonly agentId?: string; readonly sessionId?: string },
   ): Promise<SearchFtsOutcome>
+  runDreaming(options?: {
+    readonly agentId?: string
+    readonly sessions?: readonly DreamSessionInput[]
+    readonly maxSessionsPerRun?: number
+    readonly maxTokensPerRun?: number
+    readonly customInvokeLlm?: (input: DreamingLlmCallInput) => Promise<DreamingLlmCallOutput>
+    readonly agentPrimaryModel?: ModelRouteConfig | null
+    readonly agentPersonaPrompt?: string
+  }): Promise<RunDreamingResult>
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   syncSessionHandoff(agent: Agent): void
 
@@ -202,6 +229,15 @@ const SelfModelRefSchema = z.object({
   model: z.string().default(''),
 })
 
+const EmbeddingConfigSchema = z.object({
+  mode: z.union(['local', 'openai_compatible', 'gemini', 'disabled']).default('local'),
+  localModel: z.string().default(DEFAULT_LOCAL_EMBEDDING_MODEL),
+  hfEndpoint: z.string().default('https://huggingface.co'),
+  apiBaseUrl: z.string().default('https://api.openai.com/v1'),
+  apiKey: z.string().default(''),
+  apiModel: z.string().default('text-embedding-3-small'),
+})
+
 export const Config = z.object({
   enabled: z
     .boolean()
@@ -228,8 +264,14 @@ export const Config = z.object({
       }),
     ),
   externalIndexRootDir: z.string().hidden(),
+  externalModelsCacheDir: z.string().hidden(),
+  /** Known user/agent display names or aliases safe for vocative greeting short-circuit (`Carry-Over #1`). */
+  knownVocatives: z.array(z.string()).default([]).volatile().hidden(),
   /** Quiet window (ms) before untagged user bullets in `.md` files receive persistent `<!-- id:m_... -->` tags. */
   manualTagWritebackQuietMs: z.number().default(45_000).hidden(),
+  autoDreamOnIdle: z.boolean().default(true).volatile().hidden(),
+  maxDreamSessionsPerRun: z.number().default(3).hidden(),
+  maxDreamTokensPerRun: z.number().default(24_000).hidden(),
   defaultAgentId: z
     .string()
     .default('default')
@@ -326,13 +368,36 @@ export const Config = z.object({
         i18nKey: 'apsis.memory.fields.selfCognitionModel',
       }),
     ),
+  embedding: EmbeddingConfigSchema.default({
+    mode: 'local',
+    localModel: DEFAULT_LOCAL_EMBEDDING_MODEL,
+    hfEndpoint: 'https://huggingface.co',
+    apiBaseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    apiModel: 'text-embedding-3-small',
+  })
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'models',
+        order: 75,
+        advanced: true,
+        i18nKey: 'apsis.memory.fields.embedding',
+      }),
+    ),
 })
 
 export interface Config {
   enabled?: Volatile<boolean> | boolean
   memoryRootDir?: string
   externalIndexRootDir?: string
+  externalModelsCacheDir?: string
+  knownVocatives?: Volatile<readonly string[]> | readonly string[]
   manualTagWritebackQuietMs?: number
+  autoDreamOnIdle?: Volatile<boolean> | boolean
+  maxDreamSessionsPerRun?: number
+  maxDreamTokensPerRun?: number
   defaultAgentId?: Volatile<string> | string
   sharePublicFacts?: Volatile<boolean> | boolean
   journalRolloverHour?: Volatile<number> | number
@@ -340,6 +405,7 @@ export interface Config {
   maxRecalledItems?: Volatile<number> | number
   enableAwaySoloSummary?: Volatile<boolean> | boolean
   selfCognitionModel?: Volatile<SelfModelSelectionRef> | SelfModelSelectionRef
+  embedding?: Volatile<Partial<MemoryEmbeddingConfig>> | Partial<MemoryEmbeddingConfig>
 }
 
 export const name = 'apsis-memory'
@@ -375,6 +441,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     {
       ...(configuredRoot ? { memoryRootDir: configuredRoot } : {}),
       ...(config.externalIndexRootDir ? { externalIndexRootDir: config.externalIndexRootDir } : {}),
+      ...(config.externalModelsCacheDir ? { externalModelsCacheDir: config.externalModelsCacheDir } : {}),
     },
     (filePath, content) => {
       cas.write(filePath, content, null)
@@ -482,14 +549,48 @@ export function apply(ctx: Context, config: Config = {}): void {
     emitChange()
   }
 
+  const workerEmbeddingSignatures = new Map<string, string>()
+
+  const getEffectiveEmbeddingConfig = (): MemoryEmbeddingConfig =>
+    normalizeEmbeddingConfig(readVolatile(config.embedding, DEFAULT_MEMORY_EMBEDDING_CONFIG))
+
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     ensureAgentState(agentId)
+    const embedCfg = getEffectiveEmbeddingConfig()
+    const embedSig = JSON.stringify(embedCfg)
+
     let client = workerClients.get(agentId)
     if (!client) {
       const paths = topology.ensureAgentScaffold(agentId)
-      client = new MemoryIndexWorkerClient(agentId, paths.sqliteIndexFile)
+      client = new MemoryIndexWorkerClient(agentId, paths.sqliteIndexFile, {
+        modelsCacheDir: topology.externalModelsCacheDir,
+        embeddingConfig: embedCfg,
+        onEmbeddingUsage(usage) {
+          getCoreInfra()?.ledger.record({
+            category: 'memory:embedding',
+            slot: 'custom',
+            provider: usage.provider,
+            model: usage.model,
+            scopeKey: `agent:${agentId}`,
+            durationMs: usage.durationMs,
+            status: 'ok',
+            usage: {
+              inputTokens: usage.promptTokens,
+              outputTokens: 0,
+              totalTokens: usage.promptTokens,
+            },
+          })
+        },
+      })
       workerClients.set(agentId, client)
+      workerEmbeddingSignatures.set(agentId, embedSig)
+    } else if (workerEmbeddingSignatures.get(agentId) !== embedSig) {
+      workerEmbeddingSignatures.set(agentId, embedSig)
+      void client
+        .configureEmbedding(embedCfg)
+        .then(() => client!.syncAllEmbeddings({ allowDownloadWait: false }))
+        .catch(() => {})
     }
     return client
   }
@@ -502,6 +603,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...agentStates.keys(),
     ])
     return [...all].sort()
+  }
+
+  const getKnownVocativeList = (): string[] => {
+    const configured = readVolatile<readonly string[]>(config.knownVocatives, [])
+    return [...new Set([...getAllKnownAgentIds(), ...configured])]
   }
 
   const reconcileAgentIndex = async (
@@ -1000,6 +1106,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const isSharedGroupSession = (session: Session): boolean => {
+    const origin = (session.header as { origin?: string } | undefined)?.origin
+    if (origin === 'group-chat' || origin === 'group') return true
+    const events = readSessionEventsSafe(session)
+    return events.some(ev => {
+      const rec = pluginRecordOf(ev)
+      return (rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session'
+    })
+  }
+
   // 1. Mount Session-Frozen Core Memory + Handoff Snapshot onto `ctx.systemPrompt` (`interpolate: false`, pure read, fail-open!)
   ctx.inject(['systemPrompt'], child => {
     child.effect(() =>
@@ -1014,6 +1130,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             const sid = String(agent.session.id)
             if (getSessionMode(agent.session) === 'incognito') {
+              return ''
+            }
+            // Spec §4.1.1: Private CORE.md & HANDOFF.md must NEVER enter a shared multi-agent group prompt!
+            if (isSharedGroupSession(agent.session)) {
               return ''
             }
 
@@ -1054,7 +1174,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
-  // 2. Dynamic Non-Blocking Recall (`agent/pre-step` waterfall listener -> `apsis:memory-recall` with 800ms circuit breaker)
+  // 2. Dynamic Non-Blocking Hybrid Recall (`agent/pre-step` waterfall listener -> `apsis:memory-recall` with 800ms circuit breaker)
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
@@ -1103,10 +1223,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!queryText) return decision
 
       const worker = getWorkerForAgent(agentId)
-      const outcome = await worker.searchFts({
+      const outcome = await worker.searchHybrid({
         query: queryText,
         includeShared: readVolatile(config.sharePublicFacts, true),
         limit: readVolatile(config.maxRecalledItems, 3),
+        maxTokens: 600,
+        knownVocatives: getKnownVocativeList(),
+        allowDownloadWait: false,
         timeoutMs: readVolatile(config.recallTimeoutMs, 800),
       })
 
@@ -1114,9 +1237,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         return decision
       }
 
+      const isGroup = isSharedGroupSession(payload.agent.session)
       const recallMsg = buildMemoryRecallUserMessage({
         agentId,
         hits: outcome.hits,
+        ...(isGroup ? { visibleTo: agentId } : {}),
       })
 
       return {
@@ -1184,16 +1309,219 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 5. Turn-End Handoff Refresh (via `@apsis-ai/core-infra` background scheduler when present)
+  const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+  const collectDreamSessionsForAgent = (agentId: string): DreamSessionInput[] => {
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+    if (!agentsSvc) return []
+
+    const collected: DreamSessionInput[] = []
+    for (const liveAgent of agentsSvc.list()) {
+      if (!isForegroundAgent(liveAgent)) continue
+      if (getSessionMode(liveAgent.session) !== 'write') continue
+      if (resolveAgentIdForSession(liveAgent.session) !== agentId) continue
+
+      const sid = String(liveAgent.session.id)
+      const currentSeq = Number(liveAgent.session.seq ?? 0)
+      if (currentSeq <= 0) continue
+
+      const events = readSessionEventsSafe(liveAgent.session)
+      const compactedSummaries: string[] = []
+      for (const ev of events) {
+        if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
+          const blocks = (ev.data as { summary?: readonly ContentBlock[] }).summary
+          if (Array.isArray(blocks)) {
+            const text = blocks
+              .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+              .map(b => b.text)
+              .join('\n')
+              .trim()
+            if (text) compactedSummaries.push(text)
+          }
+        }
+      }
+
+      collected.push({
+        sessionId: sid,
+        currentSeq,
+        messages: liveAgent.session.deriveMessages(),
+        ...(compactedSummaries.length > 0 ? { compactedSummaries } : {}),
+      })
+    }
+    return collected
+  }
+
+  const resolveAgentPrimaryModelFallback = (agentId: string): ModelRouteConfig | null => {
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+    if (agentsSvc) {
+      for (const liveAgent of agentsSvc.list()) {
+        if (!isForegroundAgent(liveAgent)) continue
+        if (resolveAgentIdForSession(liveAgent.session) !== agentId) continue
+        const maybeModel = (liveAgent as unknown as { model?: { provider?: string; model?: string } }).model
+        if (maybeModel?.provider && maybeModel?.model) {
+          return { provider: maybeModel.provider, model: maybeModel.model }
+        }
+      }
+    }
+    const defaultModelSvc = (
+      ctx as unknown as { get(k: 'agentDefaultModel'): { currentSelection?: () => { provider?: string; model?: string } } | undefined }
+    ).get('agentDefaultModel')
+    const sel = defaultModelSvc?.currentSelection?.()
+    if (sel?.provider && sel?.model) {
+      return { provider: sel.provider, model: sel.model }
+    }
+    return null
+  }
+
+  const runDreaming: ApsisMemoryService['runDreaming'] = async opts => {
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    const coreInfra = getCoreInfra()
+    const sessions = opts?.sessions ?? collectDreamSessionsForAgent(agentId)
+
+    const defaultInvokeLlm = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
+      if (!coreInfra) {
+        throw new Error('[apsis-memory] `@apsis-ai/core-infra` is required for LLM Dreaming execution.')
+      }
+      const slotTarget =
+        call.role === 'self_cognition' && call.explicitRoute
+          ? call.explicitRoute
+          : ('organizer' as const)
+      const res = await coreInfra.invokeAuxiliaryModel({
+        category: call.category,
+        slot: slotTarget,
+        scopeKey: `agent:${agentId}`,
+        system: call.system,
+        prompt: call.prompt,
+        temperature: call.role === 'self_cognition' ? 0.3 : 0.1,
+        ...(call.signal ? { signal: call.signal } : {}),
+      })
+      return {
+        text: res.text,
+        ...(res.usage?.totalTokens === undefined ? {} : { totalTokens: res.usage.totalTokens }),
+      }
+    }
+
+    const invokeFn = opts?.customInvokeLlm ?? defaultInvokeLlm
+    const selfModelCfg = readVolatile<SelfModelSelectionRef>(config.selfCognitionModel, {
+      mode: 'follow_agent_primary',
+      provider: '',
+      model: '',
+    })
+    const primaryRoute = opts?.agentPrimaryModel ?? resolveAgentPrimaryModelFallback(agentId)
+
+    const executeCore = async (
+      signal?: AbortSignal,
+      commitSync?: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => R,
+    ): Promise<RunDreamingResult> => {
+      const st = ensureAgentState(agentId)
+      st.dreaming = {
+        state: 'running',
+        progress: { done: 0, total: sessions.length, phase: 'starting' },
+      }
+      bumpAgentRevision(agentId)
+      emitChange()
+
+      try {
+        const res = await runIncrementalDreaming({
+          agentId,
+          topology,
+          cas,
+          sessions,
+          invokeLlm: invokeFn,
+          selfCognitionModel: selfModelCfg,
+          agentPrimaryModel: primaryRoute,
+          ...(opts?.agentPersonaPrompt ? { agentPersonaPrompt: opts.agentPersonaPrompt } : {}),
+          sharePublicFacts: readVolatile(config.sharePublicFacts, true),
+          journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
+          maxSessionsPerRun: opts?.maxSessionsPerRun ?? (config.maxDreamSessionsPerRun ?? 3),
+          maxTokensPerRun: opts?.maxTokensPerRun ?? (config.maxDreamTokensPerRun ?? 24_000),
+          ...(signal ? { signal } : {}),
+          ...(commitSync ? { commitSync } : {}),
+          onProgress(done, total, phase) {
+            st.dreaming = {
+              state: 'running',
+              progress: { done, total, phase },
+            }
+            emitChange()
+          },
+        })
+
+        // Refresh FTS5 + Vector index immediately after atomic disk commit!
+        await reconcileAgentIndex(agentId, false, true)
+        frozenPromptCache.clear()
+
+        const doneSt = bumpAgentRevision(agentId)
+        doneSt.dreaming = {
+          state: 'idle',
+          lastCompletedAt: Date.now(),
+          processedSessions: res.processedSessions,
+        }
+        emitChange()
+        return res
+      } catch (err) {
+        const resetSt = bumpAgentRevision(agentId)
+        resetSt.dreaming = {
+          state: 'idle',
+          ...(st.dreaming.lastCompletedAt === undefined
+            ? {}
+            : { lastCompletedAt: st.dreaming.lastCompletedAt }),
+        }
+        emitChange()
+        throw err
+      }
+    }
+
+    if (coreInfra) {
+      const st = bumpAgentRevision(agentId)
+      st.dreaming = { state: 'queued' }
+      emitChange()
+
+      const handle = coreInfra.enqueueTask({
+        kind: 'memory:dreaming',
+        label: `Dreaming consolidation for ${agentId}`,
+        scopeKey: `agent:${agentId}`,
+        priority: 'low',
+        preemptible: true,
+        async run(taskCtx) {
+          return executeCore(taskCtx.signal, fn => taskCtx.commit(fn))
+        },
+      })
+      attachTaskErrorReporter('memory:dreaming', handle.result)
+      return handle.result
+    }
+
+    return executeCore()
+  }
+
+  const scheduleIdleDreaming = (agentId: string): void => {
+    if (!readVolatile(config.autoDreamOnIdle, true)) return
+    const coreInfra = getCoreInfra()
+    if (!coreInfra || !coreInfra.resolveModelSlot('organizer')) return
+
+    const prev = idleDreamTimers.get(agentId)
+    if (prev !== undefined) clearTimeout(prev)
+
+    const timer = setTimeout(() => {
+      idleDreamTimers.delete(agentId)
+      if (disposed) return
+      void runDreaming({ agentId }).catch(() => {
+        // Handled via attachTaskErrorReporter
+      })
+    }, 30_000)
+    timer.unref?.()
+    idleDreamTimers.set(agentId, timer)
+  }
+
+  // 5. Turn-End Handoff Refresh + Idle Dreaming Schedule (via `@apsis-ai/core-infra` background scheduler)
   ctx.on('agent/turn-stopping', ({ agent }) => {
     try {
       if (!readVolatile(config.enabled, true) || !isForegroundAgent(agent)) return
       if (getSessionMode(agent.session) !== 'write') return
 
       const sid = String(agent.session.id)
+      const agentId = resolveAgentIdForSession(agent.session)
       const coreInfra = getCoreInfra()
       if (coreInfra) {
-        const agentId = resolveAgentIdForSession(agent.session)
         const handle = coreInfra.enqueueTask({
           kind: 'memory:handoff',
           label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
@@ -1207,6 +1535,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
         })
         attachTaskErrorReporter('memory:handoff', handle.result)
+        scheduleIdleDreaming(agentId)
       } else {
         syncSessionHandoff(agent)
       }
@@ -1344,12 +1673,27 @@ export function apply(ctx: Context, config: Config = {}): void {
             return { kind: 'success', text: lines.join('\n') }
           }
 
+          if (trimmed === 'dream') {
+            if (mode !== 'write') {
+              return {
+                kind: 'error',
+                text: `This session is in "${mode}" memory mode; Dreaming consolidation is disabled.`,
+              }
+            }
+            const dreamRes = await runDreaming({ agentId })
+            return {
+              kind: 'success',
+              text: `[Dreaming · ${agentId}] Processed ${String(dreamRes.processedSessions)} session(s): +${String(dreamRes.addedCount)} items, ${String(dreamRes.supersededCount)} superseded, ${String(dreamRes.proofIncrementedCount)} proof updates (${String(dreamRes.promotedCount)} promoted), ${String(dreamRes.journalAppendedCount)} journal blocks.`,
+            }
+          }
+
           if (trimmed.startsWith('search ')) {
             const q = trimmed.slice(7).trim()
-            const res = await getWorkerForAgent(agentId).searchFts({
+            const res = await getWorkerForAgent(agentId).searchHybrid({
               query: q,
               includeShared: readVolatile(config.sharePublicFacts, true),
               limit: 5,
+              knownVocatives: getKnownVocativeList(),
             })
             if (res.hits.length === 0) {
               return { kind: 'success', text: `No memory items matched "${q}".` }
@@ -1357,7 +1701,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             return {
               kind: 'success',
               text: res.hits
-                .map(h => `[${h.itemId} · score:${String(h.score)} · ${h.sinceDate}] ${h.textPreview}`)
+                .map(
+                  h =>
+                    `[${h.itemId} · ${h.channel ?? 'fts'}:${String(h.score)} · ${h.sinceDate}] ${h.textPreview}`,
+                )
                 .join('\n'),
             }
           }
@@ -1439,10 +1786,11 @@ export function apply(ctx: Context, config: Config = {}): void {
               ? resolveAgentIdForSession(exec.agent.session)
               : getDefaultAgentId()
             const lim = Math.max(1, Math.min(10, args.limit ?? 5))
-            const outcome = await getWorkerForAgent(agentId).searchFts({
+            const outcome = await getWorkerForAgent(agentId).searchHybrid({
               query: args.query,
               includeShared: readVolatile(config.sharePublicFacts, true),
               limit: lim,
+              knownVocatives: getKnownVocativeList(),
             })
             return {
               hits: outcome.hits.map(h => ({
@@ -1661,15 +2009,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       const targetAgent = opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : undefined)
       const worker = getWorkerForAgent(targetAgent)
-      return worker.searchFts({
+      return worker.searchHybrid({
         query: opts.query,
         includeShared: opts.includeShared ?? readVolatile(config.sharePublicFacts, true),
         limit: opts.limit ?? readVolatile(config.maxRecalledItems, 3),
+        maxTokens: opts.maxTokens ?? 600,
+        knownVocatives: opts.knownVocatives ?? getKnownVocativeList(),
         timeoutMs: opts.timeoutMs ?? readVolatile(config.recallTimeoutMs, 800),
         ...(opts.minCoverage === undefined ? {} : { minCoverage: opts.minCoverage }),
+        ...(opts.minVectorSimilarity === undefined
+          ? {}
+          : { minVectorSimilarity: opts.minVectorSimilarity }),
+        ...(opts.allowDownloadWait === undefined
+          ? {}
+          : { allowDownloadWait: opts.allowDownloadWait }),
+        ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
         ...(opts.simulateBlockMs === undefined ? {} : { simulateBlockMs: opts.simulateBlockMs }),
       })
     },
+    runDreaming,
     addQuickNote,
     syncSessionHandoff,
     exportBundle: (destDir, agentId) => exportMemoryBundle(topology, agentId ?? getDefaultAgentId(), destDir),
@@ -1723,6 +2081,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       clearTimeout(timer)
     }
     quietTagTimers.clear()
+    for (const timer of idleDreamTimers.values()) {
+      clearTimeout(timer)
+    }
+    idleDreamTimers.clear()
     pendingDerivedPagesByAgent.clear()
     watcher.dispose()
     unregisterMultiplexTopic?.()

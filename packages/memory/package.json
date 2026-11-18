@@ -30,7 +30,8 @@
   "scripts": {
     "build": "tsc -p tsconfig.node.json && node ../../scripts/normalize-client-banner.mjs",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "eval": "vitest run eval"
   },
   "dsh": {
     "client": {
@@ -61,6 +62,8 @@
     "@deepseek-ai/dsh-system-prompt": "catalog:",
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
+    "@huggingface/tokenizers": "catalog:",
+    "onnxruntime-node": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"
   },

@@ -56,6 +56,7 @@ export interface AgentMemoryPaths {
   readonly snapshotsDir: string
   readonly baselineDir: string
   readonly suppressedDerivedFile: string
+  readonly dreamingStateFile: string
   /** Strictly externalized SQLite shadow index inside `$DSH_HOME/cache/memory-index/<agent_id>/index.sqlite`. */
   readonly sqliteIndexFile: string
 }
@@ -72,6 +73,8 @@ export interface MemoryStorageTopology {
   readonly sharedFactsFile: string
   readonly agentsRootDir: string
   readonly externalIndexRootDir: string
+  /** Strictly externalized local ONNX model cache (`$DSH_HOME/cache/models`), never inside `$DSH_HOME/memory/`. */
+  readonly externalModelsCacheDir: string
   forAgent(agentId: string): AgentMemoryPaths
   ensureAgentScaffold(agentId: string): AgentMemoryPaths
   listAgentIds(): string[]
@@ -84,6 +87,8 @@ export interface CreateTopologyOptions {
   readonly memoryRootDir?: string
   /** External cache root directory (defaults to `$DSH_HOME/cache/memory-index`). */
   readonly externalIndexRootDir?: string
+  /** External ONNX models cache directory (defaults to `$DSH_HOME/cache/models`). */
+  readonly externalModelsCacheDir?: string
 }
 
 const INITIAL_FILE_HEADERS: Readonly<Record<string, string>> = {
@@ -109,6 +114,9 @@ export function createMemoryTopology(
   const externalIndexRootDir = options.externalIndexRootDir?.trim()
     ? resolve(options.externalIndexRootDir.trim())
     : dshHomePath('cache', 'memory-index')
+  const externalModelsCacheDir = options.externalModelsCacheDir?.trim()
+    ? resolve(options.externalModelsCacheDir.trim())
+    : dshHomePath('cache', 'models')
 
   const configFile = join(memoryRootDir, 'memory.config.json')
   const sharedDir = join(memoryRootDir, 'shared')
@@ -133,6 +141,7 @@ export function createMemoryTopology(
     const snapshotsDir = join(agentDir, '.snapshots')
     const baselineDir = join(snapshotsDir, 'baseline')
     const suppressedDerivedFile = join(snapshotsDir, 'suppressed_derived.json')
+    const dreamingStateFile = join(snapshotsDir, 'dreaming_state.json')
     const sqliteIndexFile = join(externalIndexRootDir, agentId, 'index.sqlite')
 
     const paths: AgentMemoryPaths = {
@@ -160,6 +169,7 @@ export function createMemoryTopology(
       snapshotsDir,
       baselineDir,
       suppressedDerivedFile,
+      dreamingStateFile,
       sqliteIndexFile,
     }
     cachedPaths.set(agentId, paths)
@@ -284,6 +294,7 @@ export function createMemoryTopology(
     sharedFactsFile,
     agentsRootDir,
     externalIndexRootDir,
+    externalModelsCacheDir,
     forAgent,
     ensureAgentScaffold,
     listAgentIds,

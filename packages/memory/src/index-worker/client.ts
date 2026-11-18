@@ -1,7 +1,12 @@
 import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { CasFileStore } from '../cas-fs.js'
+import {
+  DEFAULT_MEMORY_EMBEDDING_CONFIG,
+  normalizeEmbeddingConfig,
+  type EmbeddingUsageMeta,
+} from '../embedding/index.js'
 import { toPosixRelPath, type MemoryStorageTopology } from '../layout.js'
 import {
   extractAtomicItems,
@@ -11,11 +16,18 @@ import {
   type AtomicMarkdownDocument,
 } from '../parser/atomic-items.js'
 import { isTrivialGreetingOrAck } from '../tokenizer.js'
-import type { AtomicItemCategory, MemoryIndexStats, RecalledItemSummary } from '../types.js'
 import type {
+  AtomicItemCategory,
+  MemoryEmbeddingConfig,
+  MemoryIndexStats,
+  RecalledItemSummary,
+} from '../types.js'
+import type {
+  HybridSearchResponseData,
   IndexedFilePayload,
   IndexWorkerRequest,
   IndexWorkerResponse,
+  SyncEmbeddingsResponseData,
   WorkerInitData,
 } from './worker-script.js'
 
@@ -23,7 +35,13 @@ export interface SearchFtsOptions {
   readonly query: string
   readonly includeShared?: boolean
   readonly limit?: number
+  readonly maxTokens?: number
   readonly minCoverage?: number
+  readonly minVectorSimilarity?: number
+  readonly knownVocatives?: readonly string[]
+  /** Whether to wait for local ONNX download if not yet cached (`false` on foreground `800ms` hot path). */
+  readonly allowDownloadWait?: boolean
+  readonly nowMs?: number
   /** Hard circuit-breaker deadline on main thread (`800ms` default per spec §4.1). */
   readonly timeoutMs?: number
   /** Test-only delay injection inside worker thread. */
@@ -35,6 +53,13 @@ export interface SearchFtsOutcome {
   readonly timedOut: boolean
   readonly shortCircuitedGreeting: boolean
   readonly elapsedMs: number
+  readonly apiUsage?: EmbeddingUsageMeta
+}
+
+export interface MemoryIndexWorkerClientOptions {
+  readonly modelsCacheDir?: string
+  readonly embeddingConfig?: Partial<MemoryEmbeddingConfig>
+  readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
 }
 
 interface PendingRpc {
@@ -64,11 +89,22 @@ export class MemoryIndexWorkerClient {
   private readonly pending = new Map<number, PendingRpc>()
   private activeWriteCount = 0
   private disposed = false
+  private embeddingConfig: MemoryEmbeddingConfig
+  private readonly modelsCacheDir: string
+  private readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
 
   constructor(
     public readonly agentId: string,
     public readonly sqliteFilePath: string,
-  ) {}
+    options?: MemoryIndexWorkerClientOptions,
+  ) {
+    this.modelsCacheDir =
+      options?.modelsCacheDir ?? join(dirname(dirname(sqliteFilePath)), 'models')
+    this.embeddingConfig = normalizeEmbeddingConfig(
+      options?.embeddingConfig ?? DEFAULT_MEMORY_EMBEDDING_CONFIG,
+    )
+    this.onEmbeddingUsage = options?.onEmbeddingUsage
+  }
 
   get isWriting(): boolean {
     return this.activeWriteCount > 0
@@ -83,6 +119,8 @@ export class MemoryIndexWorkerClient {
     const w = spawnIndexWorker({
       agentId: this.agentId,
       sqliteFilePath: this.sqliteFilePath,
+      modelsCacheDir: this.modelsCacheDir,
+      initialEmbeddingConfig: this.embeddingConfig,
     })
 
     w.on('message', (msg: IndexWorkerResponse) => {
@@ -107,7 +145,9 @@ export class MemoryIndexWorkerClient {
     w.on('exit', code => {
       if (this.worker !== w) return
       if (code !== 0 && !this.disposed) {
-        this.failAllPending(new Error(`[apsis-memory-worker] Exited unexpectedly with code ${String(code)}`))
+        this.failAllPending(
+          new Error(`[apsis-memory-worker] Exited unexpectedly with code ${String(code)}`),
+        )
       }
       this.worker = null
     })
@@ -155,6 +195,68 @@ export class MemoryIndexWorkerClient {
     })
   }
 
+  async configureEmbedding(config: Partial<MemoryEmbeddingConfig>): Promise<{ modelKey: string }> {
+    this.embeddingConfig = normalizeEmbeddingConfig(config)
+    if (!this.worker) {
+      return { modelKey: '' }
+    }
+    return this.sendRpc<{ modelKey: string }>(
+      {
+        type: 'configure_embedding',
+        config: this.embeddingConfig,
+      },
+      10_000,
+    )
+  }
+
+  async syncEmbeddings(options?: {
+    readonly batchSize?: number
+    readonly allowDownloadWait?: boolean
+    readonly timeoutMs?: number
+  }): Promise<SyncEmbeddingsResponseData> {
+    if (this.embeddingConfig.mode === 'disabled') {
+      return { embeddedCount: 0, totalActiveCount: 0, modelKey: '' }
+    }
+    this.activeWriteCount += 1
+    try {
+      const res = await this.sendRpc<SyncEmbeddingsResponseData>(
+        {
+          type: 'sync_embeddings',
+          ...(options?.batchSize === undefined ? {} : { batchSize: options.batchSize }),
+          ...(options?.allowDownloadWait === undefined
+            ? {}
+            : { allowDownloadWait: options.allowDownloadWait }),
+        },
+        options?.timeoutMs ?? 180_000,
+      )
+      if (res.apiUsage) {
+        this.onEmbeddingUsage?.(res.apiUsage)
+      }
+      return res
+    } finally {
+      this.activeWriteCount = Math.max(0, this.activeWriteCount - 1)
+    }
+  }
+
+  /** Backfill all remaining active item embeddings in bounded batches. */
+  async syncAllEmbeddings(options?: {
+    readonly batchSize?: number
+    readonly allowDownloadWait?: boolean
+  }): Promise<number> {
+    if (this.embeddingConfig.mode === 'disabled') return 0
+    const batchSize = Math.max(4, Math.min(128, options?.batchSize ?? 32))
+    let totalEmbedded = 0
+    for (let round = 0; round < 200; round += 1) {
+      const step = await this.syncEmbeddings({
+        batchSize,
+        allowDownloadWait: options?.allowDownloadWait ?? true,
+      })
+      totalEmbedded += step.embeddedCount
+      if (step.embeddedCount < batchSize) break
+    }
+    return totalEmbedded
+  }
+
   async getWatermarks(): Promise<Readonly<Record<string, string>>> {
     return this.sendRpc<Record<string, string>>({ type: 'get_watermarks' })
   }
@@ -194,19 +296,14 @@ export class MemoryIndexWorkerClient {
     }
   }
 
-  /**
-   * Reconcile plain-text `.md` item ledgers against SQLite watermarks:
-   * - Enforces cross-file ID uniqueness (`shared` + `agent` files) and reports any duplicate explicit IDs (`P1-6`);
-   * - By default (`persistNormalizedManualTags = false`), indexes untagged user bullets immediately using
-   *   in-memory derived IDs WITHOUT rewriting the user's open editor file (`P1-8`). Pass `persistNormalizedManualTags = true`
-   *   only after a quiet idle window or during background maintenance.
-   */
   async reconcileFromPlaintext(options: {
     readonly topology: MemoryStorageTopology
     readonly cas: CasFileStore
     readonly todayDate: string
     readonly forceFull?: boolean
     readonly persistNormalizedManualTags?: boolean
+    /** Whether to synchronously await embedding backfill when local model is already cached. */
+    readonly syncEmbeddingsIfCached?: boolean
   }): Promise<{
     readonly syncedFiles: number
     readonly normalizedManualItems: number
@@ -249,7 +346,6 @@ export class MemoryIndexWorkerClient {
       },
     ]
 
-    // Pass 1: Read & parse all existing files to build cross-file `globalUsedIds` and detect explicit duplicate IDs
     const loadedFiles: {
       readonly absPath: string
       readonly relPath: string
@@ -291,7 +387,6 @@ export class MemoryIndexWorkerClient {
       })
     }
 
-    // Pass 2: Normalize untagged bullets (in-memory by default; disk writeback only when `persistTags === true`)
     const dirtyPayloads: IndexedFilePayload[] = []
     let normalizedManualItems = 0
 
@@ -312,7 +407,7 @@ export class MemoryIndexWorkerClient {
           try {
             file.sha256 = options.cas.write(file.absPath, nextContent, file.sha256)
           } catch {
-            // User modified file concurrently during quiet flush -> skip disk writeback safely
+            // Concurrent user edit -> skip writeback safely
           }
         }
       }
@@ -343,7 +438,17 @@ export class MemoryIndexWorkerClient {
       }
     }
 
-    // Ensure baseline copies exist for `CORE.md`, `cognition/*.md` & `cognition/relations/*.md` so future manual edits can be diffed
+    if (
+      options.syncEmbeddingsIfCached !== false &&
+      (dirtyPayloads.length > 0 || options.forceFull || !sqliteExisted) &&
+      this.embeddingConfig.mode !== 'disabled'
+    ) {
+      // Non-blocking download (`allowDownloadWait: false`): embeds immediately in <80ms if local ONNX is cached,
+      // or starts background model download without blocking reconcile!
+      await this.syncAllEmbeddings({ allowDownloadWait: false }).catch(() => {})
+    }
+
+    // Seed baselines for `CORE.md`, `cognition/*.md` & `cognition/relations/*.md`
     const derivedFiles = [paths.coreFile, paths.selfCognitionFile, paths.worldviewFile]
     if (existsSync(paths.relationsDir)) {
       for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
@@ -372,15 +477,81 @@ export class MemoryIndexWorkerClient {
   }
 
   /**
-   * Non-blocking FTS5 search with conversational greeting short-circuit and true `800ms` circuit breaker (`P1-1`):
-   * - If the worker is currently executing a write transaction (`isWriting`), a timed-out recall simply returns
-   *   `{ hits: [], timedOut: true }` WITHOUT killing the active write transaction!
-   * - If no write is running and a read genuinely wedged past `timeoutMs`, fails all remaining pending RPCs
-   *   immediately and terminates the wedged worker cleanly.
+   * Pre-RRF gated Hybrid Recall (`FTS5 + Vector + Recency/Proof + MMR + 600-token packing`)
+   * inside `800ms` circuit breaker (`Spec §4.1.2`).
    */
+  async searchHybrid(options: SearchFtsOptions): Promise<SearchFtsOutcome> {
+    const start = performance.now()
+    if (isTrivialGreetingOrAck(options.query, options.knownVocatives)) {
+      return {
+        hits: [],
+        timedOut: false,
+        shortCircuitedGreeting: true,
+        elapsedMs: Number((performance.now() - start).toFixed(2)),
+      }
+    }
+
+    const timeoutMs = Math.max(50, options.timeoutMs ?? 800)
+    try {
+      const data = await this.sendRpc<HybridSearchResponseData>(
+        {
+          type: 'search_hybrid',
+          query: options.query,
+          includeShared: options.includeShared ?? true,
+          limit: options.limit ?? 3,
+          ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+          ...(options.minCoverage === undefined ? {} : { minFtsCoverage: options.minCoverage }),
+          ...(options.minVectorSimilarity === undefined
+            ? {}
+            : { minVectorSimilarity: options.minVectorSimilarity }),
+          ...(options.knownVocatives === undefined
+            ? {}
+            : { knownVocatives: options.knownVocatives }),
+          ...(options.allowDownloadWait === undefined
+            ? {}
+            : { allowDownloadWait: options.allowDownloadWait }),
+          ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+          ...(options.simulateBlockMs === undefined
+            ? {}
+            : { simulateBlockMs: options.simulateBlockMs }),
+        },
+        timeoutMs,
+      )
+      if (data.apiUsage) {
+        this.onEmbeddingUsage?.(data.apiUsage)
+      }
+      return {
+        hits: data.hits,
+        timedOut: false,
+        shortCircuitedGreeting: false,
+        elapsedMs: Number((performance.now() - start).toFixed(2)),
+        ...(data.apiUsage ? { apiUsage: data.apiUsage } : {}),
+      }
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.message.startsWith('APSIS_WORKER_TIMEOUT:')
+      if (isTimeout && this.worker && this.activeWriteCount === 0) {
+        const staleWorker = this.worker
+        this.worker = null
+        this.failAllPending(
+          new Error(
+            `[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`,
+          ),
+        )
+        this.pendingTermination = staleWorker.terminate()
+      }
+      return {
+        hits: [],
+        timedOut: isTimeout,
+        shortCircuitedGreeting: false,
+        elapsedMs: Number((performance.now() - start).toFixed(2)),
+      }
+    }
+  }
+
+  /** Pure FTS5 search (`search_fts` RPC) retained for backward compatibility and targeted keyword checks. */
   async searchFts(options: SearchFtsOptions): Promise<SearchFtsOutcome> {
     const start = performance.now()
-    if (isTrivialGreetingOrAck(options.query)) {
+    if (isTrivialGreetingOrAck(options.query, options.knownVocatives)) {
       return {
         hits: [],
         timedOut: false,
@@ -398,7 +569,12 @@ export class MemoryIndexWorkerClient {
           includeShared: options.includeShared ?? true,
           limit: options.limit ?? 3,
           ...(options.minCoverage === undefined ? {} : { minCoverage: options.minCoverage }),
-          ...(options.simulateBlockMs === undefined ? {} : { simulateBlockMs: options.simulateBlockMs }),
+          ...(options.knownVocatives === undefined
+            ? {}
+            : { knownVocatives: options.knownVocatives }),
+          ...(options.simulateBlockMs === undefined
+            ? {}
+            : { simulateBlockMs: options.simulateBlockMs }),
         },
         timeoutMs,
       )
@@ -414,7 +590,9 @@ export class MemoryIndexWorkerClient {
         const staleWorker = this.worker
         this.worker = null
         this.failAllPending(
-          new Error(`[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`),
+          new Error(
+            `[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`,
+          ),
         )
         this.pendingTermination = staleWorker.terminate()
       }

@@ -19,6 +19,7 @@ allowBuilds:
   node-pty: true
   koffi: true
   electron: true
+  onnxruntime-node: true
   '@google/genai': false
   protobufjs: false
   node-addon-require-builtin: false
@@ -91,6 +92,10 @@ catalog:
   dshmarket: 1.73.20
   dsh-spotlight: 1.0.2
   dsh-testkit: 0.4.4
+
+  # Local ONNX multilingual embedding runtime (MIT / Apache-2.0, zero Python)
+  '@huggingface/tokenizers': 0.2.0
+  onnxruntime-node: 1.31.1
 
   # Shared runtime & toolchain
   electron: 44.7.0

@@ -1,7 +1,11 @@
 /**
  * Zero-dependency multilingual tokenizer combining built-in `Intl.Segmenter('zh')`
- * with Concept-Unit CJK character bigrams (so out-of-vocabulary proper nouns like "星回", "团子", "澄澄"
- * never suffer segment-boundary misses AND cross-word bigrams never dilute recall coverage).
+ * with Concept-Unit CJK character bigrams:
+ * - Out-of-vocabulary proper nouns ("星回", "团子", "澄澄", "年糕") never suffer segment-boundary misses;
+ * - Vocative short-circuit (`Carry-Over #1`) strictly checks known agent/user vocatives so topic queries
+ *   like "MIT许可证你怎么看" or "乌龙茶你觉得呢" never short-circuit to 0;
+ * - Preserves raw CJK character sequences on `'cjk_run'` units so the SQLite worker can split leading
+ *   high-DF entity prefixes (e.g. `[团子] + [显卡]`) dynamically via `fts5vocab` without hardcoded dictionaries.
  */
 
 const zhWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
@@ -28,6 +32,9 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   'thanks',
   'thx',
   'ty',
+  'got it',
+  'ok got it',
+  'ok got it thanks',
   'good morning',
   'good afternoon',
   'good evening',
@@ -48,32 +55,44 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   '下午好',
   '晚上好',
   '晚安',
+  '晚安啦',
   '在吗',
   '在不在',
   '忙吗',
   '在干嘛',
+  '在干嘛呢',
   '干嘛呢',
   '嗯',
   '嗯嗯',
+  '嗯嗯好的',
   '哦',
   '噢',
   '好',
   '好的',
   '好呀',
   '好哒',
+  '好哒没问题',
   '好嘞',
   '行',
   '可以',
   '没问题',
   '收到',
+  '收到辛苦了',
+  '收到辛苦啦',
   '明白',
+  '明白啦',
+  '明白啦继续吧',
   '知道了',
   '了解',
   '哈哈',
   '哈哈哈',
   '哈哈哈哈',
+  '哈哈哈哈哈',
+  '哈哈哈哈哈笑死我了',
+  '笑死我了',
   '嘿嘿',
   '嘻嘻',
+  '唔舒服',
   '谢谢',
   '多谢',
   '辛苦了',
@@ -83,21 +102,45 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   '回见',
   '去睡了',
   '我先睡了',
+  '晚安啦先去睡了',
+  '先去睡了拜拜',
   '我回来啦',
   '回来啦',
+  '我们继续',
 ])
 
-const TRIVIAL_UTTERANCE_PATTERNS: readonly RegExp[] = [
+/**
+ * Universal kinship / generic conversational honorifics safe to treat as vocative addresses
+ * when combined with a pure greeting or turn-yielding tail (never domain nouns!).
+ */
+const DEFAULT_HONORIFIC_VOCATIVES = new Set([
+  'default',
+  'assistant',
+  'agent',
+  'ai',
+  '助手',
+  '老公',
+  '老婆',
+  '亲爱的',
+  '宝贝',
+  '宝',
+  '姐',
+  '姐姐',
+  '哥',
+  '哥哥',
+])
+
+const TRIVIAL_PURE_PATTERNS: readonly RegExp[] = [
   /^[嗯哦噢啊哈嘿嘻啦呀诶唔~～。，！？!?,.\s]+$/u,
-  /^(?:早安|晚安|午安|你好|您好|谢谢|多谢|辛苦了|辛苦啦|收到|好的|明白|拜拜|再见)[呀啦哦呢嘛~～!！。.\s]*$/u,
-  // Vocative address + greeting / turn-yielding prompt with zero factual topic (e.g. "澄澄你觉得呢", "洛洛早安~", "团子辛苦了")
-  /^[\p{Script=Han}a-z0-9_-]{1,6}[，,、\s]*(?:你觉得呢|你怎么看|你说呢|你看呢|觉得呢|觉得怎么样|觉得如何|好不好|行不行|对不对|在吗|在不在|在干嘛|干嘛呢|忙吗|早安|晚安|午安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|辛苦了|辛苦啦|拜拜|再见)[呀啦哦呢嘛~～!！?？。.\s]*$/iu,
+  /^(?:早安|晚安|午安|你好|您好|谢谢|多谢|辛苦了|辛苦啦|收到|好的|好哒|明白|拜拜|再见|回来啦|我回来啦)[呀啦哦呢嘛~～!！,，。.\s]*(?:先去睡了|去睡了|我们继续|继续吧|没问题|辛苦了|辛苦啦)?[呀啦哦呢嘛~～!！?？。.\s]*$/u,
 ]
 
+const VOCATIVE_TAIL_RE =
+  /^([\p{Script=Han}a-z0-9_-]{1,12}?)[，,、\s]*(?:你觉得呢|你怎么看|你说呢|你看呢|觉得呢|觉得怎么样|觉得如何|好不好|行不行|对不对|在吗|在不在|在干嘛|干嘛呢|忙吗|早安|晚安|午安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|辛苦了|辛苦啦|拜拜|再见|回来啦|回来了)[，,、\s]*(?:我们继续|继续吧|先去睡了)?[呀啦哦呢嘛~～!！?？。.\s]*$/iu
+
 /**
- * Low-information conversational query stopwords excluded from FTS5 query concept units
- * so generic questions ("今天吃什么", "为什么这么慢" scaffolding, "喜欢什么" attitude verbs)
- * never trigger false-positive recalls or dilute entity coverage.
+ * Low-information conversational query stopwords excluded from FTS5 query concept units.
+ * Cleaned per Step 2B-1 calibration (`'刚'`, `'样'` removed; `'爱'` handled contextually).
  */
 const QUERY_STOPWORDS = new Set([
   // English function & question words
@@ -160,7 +203,7 @@ const QUERY_STOPWORDS = new Set([
   'like',
   'want',
   'need',
-  // Chinese single-char particles, prepositions, copulas & auxiliaries
+  // Chinese single-char particles, pronouns, prepositions, copulas & auxiliaries
   '我',
   '你',
   '他',
@@ -213,8 +256,6 @@ const QUERY_STOPWORDS = new Set([
   '才',
   '又',
   '再',
-  '刚',
-  '样',
   '很',
   '太',
   '真',
@@ -235,7 +276,6 @@ const QUERY_STOPWORDS = new Set([
   '要',
   '会',
   '能',
-  '爱',
   // Chinese multi-char pronouns, temporal words, attitude verbs & question scaffolding
   '我们',
   '你们',
@@ -351,7 +391,12 @@ const QUERY_STOPWORDS = new Set([
   '稍微',
 ])
 
-export function isTrivialGreetingOrAck(rawQuery: string): boolean {
+const ATTITUDE_VERB_CHARS = new Set(['爱'])
+
+export function isTrivialGreetingOrAck(
+  rawQuery: string,
+  knownVocatives?: Iterable<string>,
+): boolean {
   const cleaned = rawQuery
     .trim()
     .toLowerCase()
@@ -365,7 +410,22 @@ export function isTrivialGreetingOrAck(rawQuery: string): boolean {
   const noSpace = cleaned.replace(/\s+/g, '')
   if (noSpace.length <= 1) return true
   if (TRIVIAL_UTTERANCE_EXACT.has(noSpace)) return true
-  if (TRIVIAL_UTTERANCE_PATTERNS.some(re => re.test(rawQuery.trim()))) return true
+  if (TRIVIAL_PURE_PATTERNS.some(re => re.test(rawQuery.trim()))) return true
+
+  const vocMatch = VOCATIVE_TAIL_RE.exec(rawQuery.trim())
+  if (vocMatch?.[1]) {
+    const prefix = vocMatch[1].trim().toLowerCase()
+    if (DEFAULT_HONORIFIC_VOCATIVES.has(prefix)) {
+      return true
+    }
+    if (knownVocatives) {
+      for (const v of knownVocatives) {
+        if (v.trim().toLowerCase() === prefix) {
+          return true
+        }
+      }
+    }
+  }
 
   return false
 }
@@ -398,27 +458,20 @@ export function tokenizeForFtsIndex(text: string): string {
 export type QueryConceptUnitKind = 'word' | 'cjk_run' | 'single_cjk'
 
 export interface QueryConceptUnit {
-  /**
-   * Structural kind of this concept unit (`R-P1-1`):
-   * - `'word'`: Multi-char ICU word (or compound noun with attached 1-char suffix such as `许可+证`);
-   * - `'cjk_run'`: Contiguous 1-char CJK sequence (e.g. proper nouns `团子`, `澄澄`, `星回`, scored fractionally by bigrams);
-   * - `'single_cjk'`: Standalone 1-char CJK content predicate (e.g. `吃`, `慢`, cannot pass recall alone without a second hit).
-   */
   readonly kind: QueryConceptUnitKind
   /** Candidate index tokens belonging to this semantic concept unit. */
   readonly tokens: readonly string[]
+  /** Raw CJK characters when `kind === 'cjk_run'` (enables DF-aware high-frequency prefix splitting in worker). */
+  readonly rawChars?: readonly string[]
 }
 
 export interface PreparedFtsQuery {
-  /** Grouped semantic concept units used as the coverage denominator (prevents cross-word bigram dilution). */
   readonly conceptUnits: readonly QueryConceptUnit[]
-  /** Flattened unique FTS5 search tokens across all concept units. */
   readonly informativeTerms: readonly string[]
-  /** Safe quoted FTS5 `MATCH` expression (`""` when query holds zero informative units). */
   readonly ftsMatchExpr: string
 }
 
-function extractCjkBigrams(chars: readonly string[]): string[] {
+export function extractCjkBigrams(chars: readonly string[]): string[] {
   const out: string[] = []
   for (let i = 0; i < chars.length - 1; i += 1) {
     const bg = `${chars[i]!}${chars[i + 1]!}`
@@ -430,14 +483,27 @@ function extractCjkBigrams(chars: readonly string[]): string[] {
 }
 
 /**
- * Group a natural-language query into semantic **Concept Units** (`P1-5` + `R-P1-1`):
- * - Multi-char non-stopword ICU words form `'word'` units (merging immediately adjacent 1-char noun suffixes like `许可+证`);
- * - Consecutive 1-char CJK segments (unsegmented proper nouns like `团子`, `澄澄`, `星回`) form `'cjk_run'` units scored by bigram fraction;
- * - Standalone 1-char CJK content predicates (`吃`, `慢`) form `'single_cjk'` units that combine with entity anchors without firing alone.
+ * Group a natural-language query into semantic **Concept Units**:
+ * - Multi-char non-stopword ICU words form `'word'` units (merging adjacent 1-char noun suffixes like `许可+证`);
+ * - Consecutive 1-char CJK segments form `'cjk_run'` units carrying `rawChars` so the worker can split
+ *   high-DF entity prefixes (`[团子] + [显卡]`) dynamically via `fts5vocab`;
+ * - Attitude verb `'爱'` before another verb (`爱吃`, `爱喝`, `爱看`) yields the action verb cleanly (`吃`),
+ *   while standalone `'澄澄爱什么配色'` preserves `'配色'` without bigram dilution.
  */
-export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
-  if (isTrivialGreetingOrAck(rawQuery)) {
+export function prepareFtsSearchQuery(
+  rawQuery: string,
+  knownVocatives?: Iterable<string>,
+): PreparedFtsQuery {
+  if (isTrivialGreetingOrAck(rawQuery, knownVocatives)) {
     return { conceptUnits: [], informativeTerms: [], ftsMatchExpr: '' }
+  }
+
+  const knownSet = new Set<string>()
+  if (knownVocatives) {
+    for (const v of knownVocatives) {
+      const clean = v.trim().toLowerCase()
+      if (clean.length >= 2) knownSet.add(clean)
+    }
   }
 
   const conceptUnits: QueryConceptUnit[] = []
@@ -445,14 +511,22 @@ export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
   let prevWasKeptMultiCjkWord = false
   let lastMultiCjkChar = ''
 
-  const flushSingleCjk = (): void => {
-    if (singleCjkBuf.length >= 2) {
-      const bgs = extractCjkBigrams(singleCjkBuf)
+  const pushCjkRun = (chars: readonly string[]): void => {
+    if (chars.length >= 2) {
+      const bgs = extractCjkBigrams(chars)
       if (bgs.length > 0) {
-        conceptUnits.push({ kind: 'cjk_run', tokens: [...new Set(bgs)] })
+        conceptUnits.push({
+          kind: 'cjk_run',
+          tokens: [...new Set(bgs)],
+          rawChars: [...chars],
+        })
       }
-    } else if (singleCjkBuf.length === 1) {
-      const ch = singleCjkBuf[0]!
+    } else if (chars.length === 1) {
+      const ch = chars[0]!
+      if (ATTITUDE_VERB_CHARS.has(ch)) {
+        // Standalone `'爱'` before stopwords (`"澄澄爱什么配色"`) acts like `'喜欢'` scaffolding unless query has nothing else
+        return
+      }
       if (prevWasKeptMultiCjkWord && conceptUnits.length > 0) {
         const prev = conceptUnits[conceptUnits.length - 1]!
         const merged = new Set<string>([...prev.tokens, `${lastMultiCjkChar}${ch}`, ch])
@@ -464,6 +538,53 @@ export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
         conceptUnits.push({ kind: 'single_cjk', tokens: [ch] })
       }
     }
+  }
+
+  const flushSingleCjk = (): void => {
+    if (singleCjkBuf.length === 0) {
+      prevWasKeptMultiCjkWord = false
+      lastMultiCjkChar = ''
+      return
+    }
+
+    // Split known vocative prefix cleanly from following CJK chars (e.g. `团子爱吃` -> `团子` + `吃`, `团子显卡` -> `团子` + `显卡`)
+    let cursor = 0
+    while (cursor < singleCjkBuf.length) {
+      let matchedVocLen = 0
+      for (let len = Math.min(4, singleCjkBuf.length - cursor); len >= 2; len -= 1) {
+        const candidate = singleCjkBuf.slice(cursor, cursor + len).join('')
+        if (knownSet.has(candidate)) {
+          matchedVocLen = len
+          break
+        }
+      }
+
+      if (matchedVocLen > 0) {
+        pushCjkRun(singleCjkBuf.slice(cursor, cursor + matchedVocLen))
+        cursor += matchedVocLen
+        prevWasKeptMultiCjkWord = false
+        lastMultiCjkChar = ''
+        continue
+      }
+
+      // Strip leading attitude verb `'爱'` when immediately followed by an action verb (`爱吃` -> `吃`)
+      if (ATTITUDE_VERB_CHARS.has(singleCjkBuf[cursor]!) && cursor + 1 < singleCjkBuf.length) {
+        cursor += 1
+        continue
+      }
+
+      // Find next known vocative or attitude verb boundary
+      let end = singleCjkBuf.length
+      for (let j = cursor + 1; j < singleCjkBuf.length; j += 1) {
+        if (ATTITUDE_VERB_CHARS.has(singleCjkBuf[j]!)) {
+          end = j
+          break
+        }
+      }
+      pushCjkRun(singleCjkBuf.slice(cursor, end))
+      cursor = end
+    }
+
     singleCjkBuf = []
     prevWasKeptMultiCjkWord = false
     lastMultiCjkChar = ''

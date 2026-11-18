@@ -17,6 +17,7 @@ export interface BuildRecallUserMessageInput {
   readonly hits: readonly RecalledItemSummary[]
   readonly totalCandidates?: number
   readonly maxChars?: number
+  readonly visibleTo?: string
 }
 
 /**
@@ -69,6 +70,7 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
         sourceKind: h.sourceKind,
         category: h.category,
       })),
+      ...(input.visibleTo ? { visibleTo: input.visibleTo } : {}),
     },
     content: [{ type: 'text', text: body }],
   })

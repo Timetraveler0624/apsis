@@ -2,20 +2,46 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { parentPort, workerData } from 'node:worker_threads'
+import {
+  blobToFloat32,
+  computeEmbeddingModelKey,
+  DEFAULT_MEMORY_EMBEDDING_CONFIG,
+  dotProductNormalized,
+  float32ToBlob,
+  normalizeEmbeddingConfig,
+  WorkerEmbeddingEngine,
+  type EmbeddingUsageMeta,
+} from '../embedding/index.js'
 import { classifyMemorySourceKind } from '../parser/atomic-items.js'
-import { prepareFtsSearchQuery, tokenizeForFtsIndex } from '../tokenizer.js'
+import {
+  extractCjkBigrams,
+  prepareFtsSearchQuery,
+  tokenizeForFtsIndex,
+  type QueryConceptUnit,
+} from '../tokenizer.js'
 import type {
   AtomicItemCategory,
   AtomicMemoryItem,
+  MemoryEmbeddingConfig,
   MemoryIndexStats,
+  RecallMatchChannel,
   RecalledItemSummary,
 } from '../types.js'
 
-const SCHEMA_USER_VERSION = 3
+const SCHEMA_USER_VERSION = 4
+const RRF_K = 60
+const BM25_MAX_QUERY_UNITS = 16
+const RECENCY_HALFLIFE_DAYS = 90.0
+const RECENCY_ALPHA = 0.2
+const PROOF_ALPHA = 0.1
+const MMR_LAMBDA = 0.78
+const NEAR_DUPLICATE_SIM_THRESHOLD = 0.88
 
 export interface WorkerInitData {
   readonly sqliteFilePath: string
   readonly agentId: string
+  readonly modelsCacheDir: string
+  readonly initialEmbeddingConfig?: MemoryEmbeddingConfig
 }
 
 export interface IndexedFilePayload {
@@ -26,19 +52,41 @@ export interface IndexedFilePayload {
   readonly items: readonly AtomicMemoryItem[]
 }
 
+export interface SyncEmbeddingsResponseData {
+  readonly embeddedCount: number
+  readonly totalActiveCount: number
+  readonly modelKey: string
+  readonly apiUsage?: EmbeddingUsageMeta
+}
+
+export interface HybridSearchResponseData {
+  readonly hits: readonly RecalledItemSummary[]
+  readonly apiUsage?: EmbeddingUsageMeta
+}
+
 export type IndexWorkerRequest =
   | {
       readonly id: number
       readonly type: 'sync_files'
       readonly files: readonly IndexedFilePayload[]
       readonly removeMissingRelPaths?: boolean
-      /** Test-only hook to simulate a heavy multi-hundred-ms SQLite write transaction (P1-1). */
       readonly simulateWriteBlockMs?: number
     }
   | {
       readonly id: number
       readonly type: 'remove_file'
       readonly relPath: string
+    }
+  | {
+      readonly id: number
+      readonly type: 'configure_embedding'
+      readonly config: MemoryEmbeddingConfig
+    }
+  | {
+      readonly id: number
+      readonly type: 'sync_embeddings'
+      readonly batchSize?: number
+      readonly allowDownloadWait?: boolean
     }
   | {
       readonly id: number
@@ -55,7 +103,21 @@ export type IndexWorkerRequest =
       readonly includeShared: boolean
       readonly limit: number
       readonly minCoverage?: number
-      /** Test-only hook to verify main-thread 800ms hard circuit-breaker timeout! */
+      readonly knownVocatives?: readonly string[]
+      readonly simulateBlockMs?: number
+    }
+  | {
+      readonly id: number
+      readonly type: 'search_hybrid'
+      readonly query: string
+      readonly includeShared: boolean
+      readonly limit: number
+      readonly maxTokens?: number
+      readonly minFtsCoverage?: number
+      readonly minVectorSimilarity?: number
+      readonly knownVocatives?: readonly string[]
+      readonly allowDownloadWait?: boolean
+      readonly nowMs?: number
       readonly simulateBlockMs?: number
     }
   | {
@@ -73,9 +135,79 @@ function busyBlockMs(ms: number): void {
   Atomics.wait(arr, 0, 0, ms)
 }
 
+function estimateItemTokens(text: string): number {
+  let cjkCount = 0
+  let nonCjkChars = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code >= 0x2e80 && code <= 0x9fff) {
+      cjkCount += 1
+    } else {
+      nonCjkChars += 1
+    }
+  }
+  return Math.max(8, Math.ceil(cjkCount * 0.75 + nonCjkChars * 0.3 + 12))
+}
+
+function parseSinceDateMs(since: string, fallbackMs: number): number {
+  const ts = Date.parse(since)
+  return Number.isNaN(ts) ? fallbackMs : ts
+}
+
+function computeRecencyAndProofMultiplier(
+  since: string,
+  proof: number,
+  nowMs: number,
+): number {
+  const itemMs = parseSinceDateMs(since, nowMs)
+  const daysAgo = Math.max(0, (nowMs - itemMs) / 86_400_000)
+  const recency = daysAgo <= 0 ? 1.0 : Math.pow(0.5, daysAgo / RECENCY_HALFLIFE_DAYS)
+  const proofNorm = Math.min(1.0, Math.max(0.0, 0.5 + Math.log(Math.max(1, proof)) / 10.0))
+  return (1.0 + RECENCY_ALPHA * (recency - 0.5)) * (1.0 + PROOF_ALPHA * (proofNorm - 0.5))
+}
+
+function tokenSetJaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let inter = 0
+  for (const t of a) {
+    if (b.has(t)) inter += 1
+  }
+  const union = a.size + b.size - inter
+  return union > 0 ? inter / union : 0
+}
+
+interface CandidateRow {
+  readonly file_rel_path: string
+  readonly id: string
+  readonly text: string
+  readonly segmented_text: string
+  readonly since: string
+  readonly src_raw: string
+  readonly proof: number
+  readonly category: AtomicItemCategory
+}
+
+interface FtsScoredCandidate {
+  readonly row: CandidateRow
+  readonly ftsScore: number
+  readonly nonHighDfMatchedUnits: number
+  readonly unmatchedMultiCharUnits: number
+}
+
+interface VectorScoredCandidate {
+  readonly row: CandidateRow
+  readonly similarity: number
+  readonly vec: Float32Array
+}
+
 function bootIndexWorker(init: WorkerInitData): void {
   mkdirSync(dirname(init.sqliteFilePath), { recursive: true })
+  mkdirSync(init.modelsCacheDir, { recursive: true })
   const db = new DatabaseSync(init.sqliteFilePath)
+  const embedEngine = new WorkerEmbeddingEngine(init.modelsCacheDir)
+  let embeddingConfig = normalizeEmbeddingConfig(
+    init.initialEmbeddingConfig ?? DEFAULT_MEMORY_EMBEDDING_CONFIG,
+  )
 
   db.exec(`
     PRAGMA journal_mode = WAL;
@@ -83,7 +215,6 @@ function bootIndexWorker(init: WorkerInitData): void {
     PRAGMA busy_timeout = 3000;
   `)
 
-  // Rebuildable shadow index: migrate cleanly via PRAGMA user_version whenever schema changes
   const verRow = db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined
   if ((verRow?.user_version ?? 0) !== SCHEMA_USER_VERSION) {
     db.exec(`
@@ -138,6 +269,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     CREATE TABLE IF NOT EXISTS memory_vectors (
       file_rel_path TEXT NOT NULL,
       item_id TEXT NOT NULL,
+      text_sha TEXT NOT NULL,
       model_key TEXT NOT NULL,
       dim INTEGER NOT NULL,
       vector_blob BLOB NOT NULL,
@@ -145,12 +277,26 @@ function bootIndexWorker(init: WorkerInitData): void {
       PRIMARY KEY (file_rel_path, item_id)
     );
 
+    CREATE INDEX IF NOT EXISTS idx_memory_vectors_model ON memory_vectors(model_key);
+
     PRAGMA user_version = ${String(SCHEMA_USER_VERSION)};
   `)
 
   const deleteItemsByFileStmt = db.prepare(`DELETE FROM memory_items WHERE file_rel_path = ?`)
   const deleteFtsByFileStmt = db.prepare(`DELETE FROM memory_items_fts WHERE file_rel_path = ?`)
   const deleteVecByFileStmt = db.prepare(`DELETE FROM memory_vectors WHERE file_rel_path = ?`)
+  const pruneStaleModelVectorsStmt = db.prepare(`DELETE FROM memory_vectors WHERE model_key != ?`)
+  const pruneOrphanVectorsStmt = db.prepare(`
+    DELETE FROM memory_vectors
+    WHERE NOT EXISTS (
+      SELECT 1 FROM memory_items m
+      WHERE m.file_rel_path = memory_vectors.file_rel_path
+        AND m.id = memory_vectors.item_id
+        AND m.invalid_at IS NULL
+        AND m.text = memory_vectors.text_sha
+    )
+  `)
+
   const upsertItemStmt = db.prepare(`
     INSERT INTO memory_items (
       file_rel_path, id, agent_id, scope, category, text, segmented_text,
@@ -169,9 +315,23 @@ function bootIndexWorker(init: WorkerInitData): void {
       invalid_at = excluded.invalid_at,
       updated_at = excluded.updated_at
   `)
+
   const insertFtsStmt = db.prepare(
     `INSERT INTO memory_items_fts (file_rel_path, id, segmented_text) VALUES (?, ?, ?)`,
   )
+
+  const upsertVectorStmt = db.prepare(`
+    INSERT INTO memory_vectors (
+      file_rel_path, item_id, text_sha, model_key, dim, vector_blob, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(file_rel_path, item_id) DO UPDATE SET
+      text_sha = excluded.text_sha,
+      model_key = excluded.model_key,
+      dim = excluded.dim,
+      vector_blob = excluded.vector_blob,
+      updated_at = excluded.updated_at
+  `)
+
   const upsertWatermarkStmt = db.prepare(`
     INSERT INTO file_watermarks (rel_path, sha256, updated_at)
     VALUES (?, ?, ?)
@@ -179,6 +339,12 @@ function bootIndexWorker(init: WorkerInitData): void {
   `)
   const deleteWatermarkStmt = db.prepare(`DELETE FROM file_watermarks WHERE rel_path = ?`)
   const listWatermarksStmt = db.prepare(`SELECT rel_path, sha256, updated_at FROM file_watermarks`)
+  const countActiveFtsDocsStmt = db.prepare(
+    `SELECT COUNT(*) AS cnt FROM memory_items WHERE invalid_at IS NULL`,
+  )
+  const lookupVocabTermStmt = db.prepare(
+    `SELECT doc FROM memory_items_fts_vocab WHERE term = ?`,
+  )
 
   const removeSingleFile = (relPath: string): void => {
     deleteFtsByFileStmt.run(relPath)
@@ -203,7 +369,10 @@ function bootIndexWorker(init: WorkerInitData): void {
 
       let indexedItemTotal = 0
       for (const file of files) {
-        removeSingleFile(file.relPath)
+        // Keep matching unchanged vectors on incremental file edits by only deleting items/fts first,
+        // then pruning orphan/changed vectors after upserting items!
+        deleteFtsByFileStmt.run(file.relPath)
+        deleteItemsByFileStmt.run(file.relPath)
         const seenInFile = new Set<string>()
 
         for (const item of file.items) {
@@ -226,7 +395,6 @@ function bootIndexWorker(init: WorkerInitData): void {
             item.invalidAt ?? null,
             now,
           )
-          // Only active (non-invalidated) items enter the FTS5 recall table
           if (!item.invalidAt && segmented.length > 0) {
             insertFtsStmt.run(file.relPath, item.id, segmented)
           }
@@ -236,11 +404,101 @@ function bootIndexWorker(init: WorkerInitData): void {
         upsertWatermarkStmt.run(file.relPath, file.sha256, now)
       }
 
+      pruneOrphanVectorsStmt.run()
       db.exec('COMMIT')
       return indexedItemTotal
     } catch (err) {
       db.exec('ROLLBACK')
       throw err
+    }
+  }
+
+  const syncEmbeddings = async (
+    batchSize = 24,
+    allowDownloadWait = true,
+  ): Promise<SyncEmbeddingsResponseData> => {
+    const modelKey = computeEmbeddingModelKey(embeddingConfig)
+    const totalRow = countActiveFtsDocsStmt.get() as { cnt?: number } | undefined
+    const totalActiveCount = Number(totalRow?.cnt ?? 0)
+
+    if (!modelKey) {
+      return { embeddedCount: 0, totalActiveCount, modelKey: '' }
+    }
+
+    // Purge stale vectors from any previously configured embedding model synchronously
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      pruneStaleModelVectorsStmt.run(modelKey)
+      pruneOrphanVectorsStmt.run()
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+
+    const missingRows = db
+      .prepare(
+        `
+        SELECT m.file_rel_path, m.id, m.text
+        FROM memory_items m
+        LEFT JOIN memory_vectors v
+          ON v.file_rel_path = m.file_rel_path
+         AND v.item_id = m.id
+         AND v.model_key = ?
+         AND v.text_sha = m.text
+        WHERE m.invalid_at IS NULL
+          AND v.item_id IS NULL
+        ORDER BY m.updated_at DESC
+        LIMIT ?
+      `,
+      )
+      .all(modelKey, Math.max(1, Math.min(256, batchSize))) as {
+      file_rel_path: string
+      id: string
+      text: string
+    }[]
+
+    if (missingRows.length === 0) {
+      return { embeddedCount: 0, totalActiveCount, modelKey }
+    }
+
+    // Compute vectors asynchronously OUTSIDE any SQLite transaction!
+    const embedRes = await embedEngine.embedBatch(
+      missingRows.map(r => r.text),
+      embeddingConfig,
+      { allowDownloadWait },
+    )
+    if (!embedRes || embedRes.vectors.length !== missingRows.length) {
+      return { embeddedCount: 0, totalActiveCount, modelKey }
+    }
+
+    const now = Date.now()
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      for (let i = 0; i < missingRows.length; i += 1) {
+        const row = missingRows[i]!
+        const vec = embedRes.vectors[i]!
+        upsertVectorStmt.run(
+          row.file_rel_path,
+          row.id,
+          row.text,
+          embedRes.modelKey,
+          embedRes.dim,
+          float32ToBlob(vec),
+          now,
+        )
+      }
+      db.exec('COMMIT')
+    } catch (err) {
+      db.exec('ROLLBACK')
+      throw err
+    }
+
+    return {
+      embeddedCount: missingRows.length,
+      totalActiveCount,
+      modelKey: embedRes.modelKey,
+      ...(embedRes.apiUsage ? { apiUsage: embedRes.apiUsage } : {}),
     }
   }
 
@@ -263,6 +521,12 @@ function bootIndexWorker(init: WorkerInitData): void {
     const fileRow = db
       .prepare(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS latest FROM file_watermarks`)
       .get() as { cnt: number; latest: number | null }
+    const modelKey = computeEmbeddingModelKey(embeddingConfig)
+    const vecRow = modelKey
+      ? (db
+          .prepare(`SELECT COUNT(*) AS cnt FROM memory_vectors WHERE model_key = ?`)
+          .get(modelKey) as { cnt: number } | undefined)
+      : undefined
 
     return {
       agentId: init.agentId,
@@ -270,49 +534,121 @@ function bootIndexWorker(init: WorkerInitData): void {
       invalidatedItemCount: Number(invalidRow?.cnt ?? 0),
       sharedFactCount: Number(sharedRow?.cnt ?? 0),
       indexedFileCount: Number(fileRow?.cnt ?? 0),
+      vectorizedItemCount: Number(vecRow?.cnt ?? 0),
+      embeddingModelKey: modelKey,
       lastIndexedAt: fileRow?.latest ?? null,
     }
   }
 
-  const countActiveFtsDocsStmt = db.prepare(
-    `SELECT COUNT(*) AS cnt FROM memory_items WHERE invalid_at IS NULL`,
-  )
-  const lookupVocabTermStmt = db.prepare(
-    `SELECT doc FROM memory_items_fts_vocab WHERE term = ?`,
-  )
+  /**
+   * Refine `'cjk_run'` units dynamically using corpus `fts5vocab` document frequencies + Hindsight's
+   * `bm25_max_query_terms = 16` IDF-selective cap:
+   * - Splits leading 2-char high-DF background entities (`[团子] + [显卡]`, `[小明] + [显卡]`) even when
+   *   the caller did not pre-register the user's name in `knownVocatives`!
+   */
+  const refineUnitsWithVocab = (
+    rawUnits: readonly QueryConceptUnit[],
+    getTokenDf: (term: string) => number,
+    isHighDfToken: (term: string) => boolean,
+  ): QueryConceptUnit[] => {
+    const splitUnits: QueryConceptUnit[] = []
 
-  const searchFts = (
+    for (const unit of rawUnits) {
+      if (unit.kind === 'cjk_run' && unit.rawChars && unit.rawChars.length >= 3) {
+        const headBigram = `${unit.rawChars[0]!}${unit.rawChars[1]!}`
+        if (isHighDfToken(headBigram)) {
+          splitUnits.push({
+            kind: 'cjk_run',
+            tokens: [headBigram],
+            rawChars: unit.rawChars.slice(0, 2),
+          })
+          const restChars = unit.rawChars.slice(2)
+          if (restChars.length >= 2) {
+            const restBgs = extractCjkBigrams(restChars)
+            if (restBgs.length > 0) {
+              splitUnits.push({
+                kind: 'cjk_run',
+                tokens: [...new Set(restBgs)],
+                rawChars: restChars,
+              })
+            }
+          } else if (restChars.length === 1) {
+            splitUnits.push({
+              kind: 'single_cjk',
+              tokens: [restChars[0]!],
+            })
+          }
+          continue
+        }
+      }
+      splitUnits.push(unit)
+    }
+
+    if (splitUnits.length <= BM25_MAX_QUERY_UNITS) {
+      return splitUnits
+    }
+
+    // Hindsight `bm25_term_selection.py`: keep the 16 units with lowest corpus DF, preserving original order
+    const indexed = splitUnits.map((u, idx) => {
+      const minDf = Math.min(...u.tokens.map(t => getTokenDf(t)))
+      return { u, idx, minDf }
+    })
+    indexed.sort((a, b) => a.minDf - b.minDf || a.idx - b.idx)
+    const keptIndices = new Set(indexed.slice(0, BM25_MAX_QUERY_UNITS).map(x => x.idx))
+    return splitUnits.filter((_, idx) => keptIndices.has(idx))
+  }
+
+  const runGatedFtsArm = (
     rawQuery: string,
     includeShared: boolean,
-    limit: number,
+    candidateCap: number,
     minCoverage = 0.34,
-  ): RecalledItemSummary[] => {
-    const prepared = prepareFtsSearchQuery(rawQuery)
+    knownVocatives?: readonly string[],
+  ): FtsScoredCandidate[] => {
+    const prepared = prepareFtsSearchQuery(rawQuery, knownVocatives)
     if (!prepared.ftsMatchExpr || prepared.conceptUnits.length === 0) {
       return []
     }
 
-    const totalFtsDocs = Number((countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0)
+    const totalFtsDocs = Number(
+      (countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0,
+    )
     if (totalFtsDocs === 0) return []
 
-    // R-P1-1: Down-weight ubiquitous background entities (e.g. user/agent names appearing in >=30% of items)
-    // and forbid them from passing recall as the sole matched unit in casual chat!
-    const tokenDfMap = new Map<string, number>()
-    for (const term of prepared.informativeTerms) {
+    const tokenDfCache = new Map<string, number>()
+    const getTokenDf = (term: string): number => {
+      const hit = tokenDfCache.get(term)
+      if (hit !== undefined) return hit
       const row = lookupVocabTermStmt.get(term) as { doc?: number } | undefined
-      tokenDfMap.set(term, Number(row?.doc ?? 0))
+      const df = Number(row?.doc ?? 0)
+      tokenDfCache.set(term, df)
+      return df
     }
-    const isHighDfToken = (term: string): boolean =>
-      totalFtsDocs >= 4 && (tokenDfMap.get(term) ?? 0) / totalFtsDocs >= 0.3
+    const isHighDfToken = (term: string): boolean => {
+      const df = getTokenDf(term)
+      return df >= 3 && totalFtsDocs >= 4 && df / totalFtsDocs >= 0.3
+    }
+
+    const conceptUnits = refineUnitsWithVocab(prepared.conceptUnits, getTokenDf, isHighDfToken)
+    if (conceptUnits.length === 0) return []
+
+    const activeTerms = new Set<string>()
+    for (const u of conceptUnits) {
+      for (const t of u.tokens) activeTerms.add(t)
+    }
+    const matchExpr = [...activeTerms].map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+    if (!matchExpr) return []
 
     const sql = includeShared
       ? `
         SELECT
+          m.file_rel_path,
           m.id,
           m.text,
           m.segmented_text,
           m.since,
           m.src_raw,
+          m.proof,
           m.category,
           bm25(memory_items_fts) AS raw_bm25
         FROM memory_items_fts
@@ -326,11 +662,13 @@ function bootIndexWorker(init: WorkerInitData): void {
       `
       : `
         SELECT
+          m.file_rel_path,
           m.id,
           m.text,
           m.segmented_text,
           m.since,
           m.src_raw,
+          m.proof,
           m.category,
           bm25(memory_items_fts) AS raw_bm25
         FROM memory_items_fts
@@ -344,35 +682,31 @@ function bootIndexWorker(init: WorkerInitData): void {
         LIMIT ?
       `
 
-    const candidateCap = Math.max(limit * 5, 20)
-    const rows = db.prepare(sql).all(prepared.ftsMatchExpr, candidateCap) as {
-      id: string
-      text: string
-      segmented_text: string
-      since: string
-      src_raw: string
-      category: AtomicItemCategory
+    const rows = db.prepare(sql).all(matchExpr, Math.max(candidateCap, 25)) as unknown as (CandidateRow & {
       raw_bm25: number
-    }[]
-
+    })[]
     if (rows.length === 0) return []
 
-    const results: RecalledItemSummary[] = []
-    const seenResultKey = new Set<string>()
+    const multiCharContentUnits = conceptUnits.filter(
+      u => u.kind !== 'single_cjk' && !u.tokens.every(isHighDfToken),
+    ).length
+    const out: FtsScoredCandidate[] = []
+    const seen = new Set<string>()
 
     for (const row of rows) {
-      const dedupeKey = `${row.id}::${row.text}`
-      if (seenResultKey.has(dedupeKey)) continue
+      const key = `${row.id}::${row.text}`
+      if (seen.has(key)) continue
 
       const docTokenSet = new Set(row.segmented_text.split(' '))
       let totalQueryWeight = 0
       let matchedWeight = 0
       let matchedUnitsCount = 0
       let nonHighDfMatchedUnits = 0
+      let matchedMultiCharUnits = 0
       let hasNonHighDfTokenHit = false
       let lastMatchedKind = ''
 
-      for (const unit of prepared.conceptUnits) {
+      for (const unit of conceptUnits) {
         const unitAllHighDf = unit.tokens.every(isHighDfToken)
         const unitWeight = unitAllHighDf ? 0.25 : unit.kind === 'single_cjk' ? 0.85 : 1.0
         totalQueryWeight += unitWeight
@@ -393,10 +727,12 @@ function bootIndexWorker(init: WorkerInitData): void {
         if (hitTokens.some(tok => !isHighDfToken(tok))) {
           hasNonHighDfTokenHit = true
           nonHighDfMatchedUnits += 1
+          if (unit.kind !== 'single_cjk') {
+            matchedMultiCharUnits += 1
+          }
         }
       }
 
-      // Reject 0 hits, sole high-DF entity hits ("团子今天好累"), or lone 1-char CJK verb hits ("今天吃什么")
       if (matchedUnitsCount === 0 || !hasNonHighDfTokenHit) continue
       if (matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
 
@@ -407,93 +743,433 @@ function bootIndexWorker(init: WorkerInitData): void {
         continue
       }
 
-      // Smooth hyperbolic BM25 saturation `|bm25| / (|bm25| + 2)` preserves true IDF discrimination
       const bm25Magnitude = Math.abs(Number(row.raw_bm25) || 0)
       const bm25Norm = bm25Magnitude / (bm25Magnitude + 2.0)
-      const calibratedScore = Number((coverage * 0.72 + bm25Norm * 0.28).toFixed(4))
-      const srcList = row.src_raw.split(',').filter(Boolean)
+      const ftsScore = coverage * 0.72 + bm25Norm * 0.28
 
-      seenResultKey.add(dedupeKey)
-      results.push({
-        itemId: row.id,
-        textPreview: row.text,
-        sinceDate: row.since,
-        sourceKind: classifyMemorySourceKind(srcList),
-        category: row.category,
-        score: calibratedScore,
+      seen.add(key)
+      out.push({
+        row,
+        ftsScore,
+        nonHighDfMatchedUnits,
+        unmatchedMultiCharUnits: Math.max(0, multiCharContentUnits - matchedMultiCharUnits),
       })
     }
 
-    results.sort((a, b) => b.score - a.score)
-    return results.slice(0, Math.max(1, limit))
+    out.sort((a, b) => b.ftsScore - a.ftsScore)
+    return out.slice(0, candidateCap)
+  }
+
+  const runGatedVectorArm = async (
+    rawQuery: string,
+    includeShared: boolean,
+    candidateCap: number,
+    minSimilarity = 0.58,
+    allowDownloadWait = false,
+  ): Promise<{
+    candidates: VectorScoredCandidate[]
+    docVectorsByKey: ReadonlyMap<string, Float32Array>
+    queryVec: Float32Array | null
+    apiUsage?: EmbeddingUsageMeta
+  }> => {
+    const emptyMap = new Map<string, Float32Array>()
+    const modelKey = computeEmbeddingModelKey(embeddingConfig)
+    if (!modelKey) return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
+
+    const vecRows = (
+      includeShared
+        ? db
+            .prepare(
+              `
+              SELECT
+                m.file_rel_path,
+                m.id,
+                m.text,
+                m.segmented_text,
+                m.since,
+                m.src_raw,
+                m.proof,
+                m.category,
+                v.vector_blob
+              FROM memory_vectors v
+              JOIN memory_items m
+                ON m.file_rel_path = v.file_rel_path
+               AND m.id = v.item_id
+              WHERE v.model_key = ?
+                AND m.invalid_at IS NULL
+            `,
+            )
+            .all(modelKey)
+        : db
+            .prepare(
+              `
+              SELECT
+                m.file_rel_path,
+                m.id,
+                m.text,
+                m.segmented_text,
+                m.since,
+                m.src_raw,
+                m.proof,
+                m.category,
+                v.vector_blob
+              FROM memory_vectors v
+              JOIN memory_items m
+                ON m.file_rel_path = v.file_rel_path
+               AND m.id = v.item_id
+              WHERE v.model_key = ?
+                AND m.invalid_at IS NULL
+                AND m.scope = 'agent'
+            `,
+            )
+            .all(modelKey)
+    ) as unknown as (CandidateRow & { vector_blob: Uint8Array })[]
+
+    if (vecRows.length === 0) {
+      return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
+    }
+
+    const embedRes = await embedEngine.embedBatch([rawQuery], embeddingConfig, {
+      allowDownloadWait,
+      timeoutMs: 650,
+    })
+    const queryVec = embedRes?.vectors[0]
+    if (!queryVec) {
+      return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
+    }
+
+    const hits: VectorScoredCandidate[] = []
+    const docVectorsByKey = new Map<string, Float32Array>()
+    const seen = new Set<string>()
+
+    for (const row of vecRows) {
+      const docVec = blobToFloat32(row.vector_blob)
+      docVectorsByKey.set(`${row.file_rel_path}::${row.id}`, docVec)
+
+      const key = `${row.id}::${row.text}`
+      if (seen.has(key)) continue
+      const sim = dotProductNormalized(queryVec, docVec)
+      if (sim < minSimilarity) continue
+      seen.add(key)
+      hits.push({ row, similarity: sim, vec: docVec })
+    }
+
+    hits.sort((a, b) => b.similarity - a.similarity)
+    return {
+      candidates: hits.slice(0, candidateCap),
+      docVectorsByKey,
+      queryVec,
+      ...(embedRes.apiUsage ? { apiUsage: embedRes.apiUsage } : {}),
+    }
+  }
+
+  const searchHybrid = async (opts: {
+    readonly query: string
+    readonly includeShared: boolean
+    readonly limit: number
+    readonly maxTokens: number
+    readonly minFtsCoverage: number
+    readonly minVectorSimilarity: number
+    readonly knownVocatives?: readonly string[]
+    readonly allowDownloadWait: boolean
+    readonly nowMs: number
+  }): Promise<HybridSearchResponseData> => {
+    const candidateCap = Math.max(opts.limit * 6, 24)
+    const rawFtsCandidates = runGatedFtsArm(
+      opts.query,
+      opts.includeShared,
+      candidateCap,
+      opts.minFtsCoverage,
+      opts.knownVocatives,
+    )
+    const vecOutcome = await runGatedVectorArm(
+      opts.query,
+      opts.includeShared,
+      candidateCap,
+      opts.minVectorSimilarity,
+      opts.allowDownloadWait,
+    )
+    const vecCandidates = vecOutcome.candidates
+
+    // Cross-verify weak partial FTS hits (`nonHighDfMatchedUnits === 1` out of `>= 2` content query units)
+    // against Hindsight's `0.33` semantic sanity floor when embeddings are available, eliminating accidental
+    // single-adverb collisions (e.g. "那个办法挺顺手的" vs "顺手记下论文") before RRF fusion!
+    const ftsCandidates =
+      vecOutcome.queryVec !== null
+        ? rawFtsCandidates.filter(c => {
+            if (c.nonHighDfMatchedUnits === 1 && c.unmatchedMultiCharUnits >= 1) {
+              const docVec = vecOutcome.docVectorsByKey.get(`${c.row.file_rel_path}::${c.row.id}`)
+              if (docVec && dotProductNormalized(vecOutcome.queryVec!, docVec) < 0.33) {
+                return false
+              }
+            }
+            return true
+          })
+        : rawFtsCandidates
+
+    // Pre-RRF Zero-Recall Hard Gate (`Spec §0 & §4.1`): if neither channel cleared its hard floor -> 0 recall!
+    if (ftsCandidates.length === 0 && vecCandidates.length === 0) {
+      return {
+        hits: [],
+        ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
+      }
+    }
+
+    interface MergedEntry {
+      readonly row: CandidateRow
+      ftsRank?: number
+      ftsScore?: number
+      vecRank?: number
+      vecSim?: number
+      vec?: Float32Array
+      tokenSet?: ReadonlySet<string>
+      finalScore: number
+    }
+
+    const mergedMap = new Map<string, MergedEntry>()
+
+    ftsCandidates.forEach((c, idx) => {
+      const docKey = `${c.row.file_rel_path}::${c.row.id}`
+      const knownVec = vecOutcome.docVectorsByKey.get(docKey)
+      mergedMap.set(docKey, {
+        row: c.row,
+        ftsRank: idx + 1,
+        ftsScore: c.ftsScore,
+        ...(knownVec ? { vec: knownVec } : {}),
+        finalScore: 0,
+      })
+    })
+
+    vecCandidates.forEach((c, idx) => {
+      const docKey = `${c.row.file_rel_path}::${c.row.id}`
+      const existing = mergedMap.get(docKey)
+      if (existing) {
+        existing.vecRank = idx + 1
+        existing.vecSim = c.similarity
+        existing.vec = c.vec
+      } else {
+        mergedMap.set(docKey, {
+          row: c.row,
+          vecRank: idx + 1,
+          vecSim: c.similarity,
+          vec: c.vec,
+          finalScore: 0,
+        })
+      }
+    })
+
+    // Hindsight RRF (`k = 60`, 1-based rank) + calibrated arm signal + bounded multiplicative recency & proof modulation
+    const maxTwoArmRrf = 2.0 / (RRF_K + 1)
+    const vecSpan = Math.max(0.05, 1.0 - opts.minVectorSimilarity)
+
+    for (const entry of mergedMap.values()) {
+      const rrf =
+        (entry.ftsRank !== undefined ? 1.0 / (RRF_K + entry.ftsRank) : 0) +
+        (entry.vecRank !== undefined ? 1.0 / (RRF_K + entry.vecRank) : 0)
+      const rrfNorm = rrf / maxTwoArmRrf
+
+      const vecCalibrated =
+        entry.vecSim !== undefined
+          ? Math.min(1.0, 0.45 + ((entry.vecSim - opts.minVectorSimilarity) / vecSpan) * 0.55)
+          : 0
+      const bestArmScore = Math.max(entry.ftsScore ?? 0, vecCalibrated)
+      const baseRelevance = 0.45 * rrfNorm + 0.55 * bestArmScore
+
+      const mult = computeRecencyAndProofMultiplier(entry.row.since, entry.row.proof, opts.nowMs)
+      entry.finalScore = baseRelevance * mult
+      entry.tokenSet = new Set(entry.row.segmented_text.split(' ').filter(Boolean))
+    }
+
+    const pool = [...mergedMap.values()].sort((a, b) => b.finalScore - a.finalScore)
+
+    // MMR Diversity + Near-Duplicate Twin Suppression (`>= 0.88`) + Hindsight Skip-Not-Break Token Packing (`<= 600` tokens)
+    const selected: MergedEntry[] = []
+    const remaining = [...pool]
+    const targetLimit = Math.max(1, opts.limit)
+    const maxTokens = Math.max(80, opts.maxTokens)
+    let usedTokens = 0
+    let skippedByBudget: MergedEntry | null = null
+
+    const pairSimilarity = (a: MergedEntry, b: MergedEntry): number => {
+      if (a.vec && b.vec && a.vec.length === b.vec.length) {
+        return Math.max(0, dotProductNormalized(a.vec, b.vec))
+      }
+      return tokenSetJaccard(a.tokenSet ?? new Set(), b.tokenSet ?? new Set())
+    }
+
+    while (selected.length < targetLimit && remaining.length > 0) {
+      let bestIdx = -1
+      let bestMmr = -Infinity
+
+      for (let i = 0; i < remaining.length; i += 1) {
+        const cand = remaining[i]!
+        let maxSimToSelected = 0
+        for (const sel of selected) {
+          const sim = pairSimilarity(cand, sel)
+          if (sim > maxSimToSelected) maxSimToSelected = sim
+        }
+        if (maxSimToSelected >= NEAR_DUPLICATE_SIM_THRESHOLD) {
+          continue
+        }
+
+        const mmrScore =
+          selected.length === 0
+            ? cand.finalScore
+            : MMR_LAMBDA * cand.finalScore - (1.0 - MMR_LAMBDA) * maxSimToSelected
+        if (mmrScore > bestMmr) {
+          bestMmr = mmrScore
+          bestIdx = i
+        }
+      }
+
+      if (bestIdx === -1) break
+      const [picked] = remaining.splice(bestIdx, 1)
+      if (!picked) break
+
+      const itemTokens = estimateItemTokens(picked.row.text)
+      if (usedTokens + itemTokens > maxTokens) {
+        if (!skippedByBudget) skippedByBudget = picked
+        // Skip-not-break (`refs/hindsight/engine/fact_budget.py`): let shorter items behind it still pack!
+        continue
+      }
+
+      selected.push(picked)
+      usedTokens += itemTokens
+    }
+
+    // Floor guarantee: if every qualifying candidate individually exceeded `maxTokens`, return #1 rather than empty
+    if (selected.length === 0 && skippedByBudget) {
+      selected.push(skippedByBudget)
+    }
+
+    const hits: RecalledItemSummary[] = selected.map(entry => {
+      const srcList = entry.row.src_raw.split(',').filter(Boolean)
+      const channel: RecallMatchChannel =
+        entry.ftsRank !== undefined && entry.vecRank !== undefined
+          ? 'hybrid'
+          : entry.vecRank !== undefined
+            ? 'vector'
+            : 'fts'
+
+      return {
+        itemId: entry.row.id,
+        textPreview: entry.row.text,
+        sinceDate: entry.row.since,
+        sourceKind: classifyMemorySourceKind(srcList),
+        category: entry.row.category,
+        score: Number(entry.finalScore.toFixed(4)),
+        channel,
+      }
+    })
+
+    return {
+      hits,
+      ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
+    }
+  }
+
+  let rpcQueue: Promise<void> = Promise.resolve()
+
+  const handleSingleMessage = async (msg: IndexWorkerRequest): Promise<unknown> => {
+    switch (msg.type) {
+      case 'sync_files': {
+        if (msg.simulateWriteBlockMs && msg.simulateWriteBlockMs > 0) {
+          busyBlockMs(msg.simulateWriteBlockMs)
+        }
+        const total = syncFiles(msg.files, msg.removeMissingRelPaths ?? false)
+        return { indexedItems: total }
+      }
+      case 'remove_file': {
+        db.exec('BEGIN IMMEDIATE')
+        try {
+          removeSingleFile(msg.relPath)
+          db.exec('COMMIT')
+        } catch (e) {
+          db.exec('ROLLBACK')
+          throw e
+        }
+        return true
+      }
+      case 'configure_embedding': {
+        embeddingConfig = normalizeEmbeddingConfig(msg.config)
+        return { modelKey: computeEmbeddingModelKey(embeddingConfig) }
+      }
+      case 'sync_embeddings': {
+        return syncEmbeddings(msg.batchSize ?? 32, msg.allowDownloadWait ?? true)
+      }
+      case 'get_watermarks': {
+        const rows = listWatermarksStmt.all() as { rel_path: string; sha256: string }[]
+        const map: Record<string, string> = {}
+        for (const r of rows) {
+          map[r.rel_path] = r.sha256
+        }
+        return map
+      }
+      case 'get_stats': {
+        return getStats()
+      }
+      case 'search_fts': {
+        if (msg.simulateBlockMs && msg.simulateBlockMs > 0) {
+          busyBlockMs(msg.simulateBlockMs)
+        }
+        const scored = runGatedFtsArm(
+          msg.query,
+          msg.includeShared,
+          Math.max(msg.limit * 3, 10),
+          msg.minCoverage ?? 0.34,
+          msg.knownVocatives,
+        )
+        return scored.slice(0, Math.max(1, msg.limit)).map(c => {
+          const srcList = c.row.src_raw.split(',').filter(Boolean)
+          return {
+            itemId: c.row.id,
+            textPreview: c.row.text,
+            sinceDate: c.row.since,
+            sourceKind: classifyMemorySourceKind(srcList),
+            category: c.row.category,
+            score: Number(c.ftsScore.toFixed(4)),
+            channel: 'fts' as const,
+          }
+        })
+      }
+      case 'search_hybrid': {
+        if (msg.simulateBlockMs && msg.simulateBlockMs > 0) {
+          busyBlockMs(msg.simulateBlockMs)
+        }
+        return searchHybrid({
+          query: msg.query,
+          includeShared: msg.includeShared,
+          limit: msg.limit,
+          maxTokens: msg.maxTokens ?? 600,
+          minFtsCoverage: msg.minFtsCoverage ?? 0.34,
+          minVectorSimilarity: msg.minVectorSimilarity ?? 0.58,
+          ...(msg.knownVocatives ? { knownVocatives: msg.knownVocatives } : {}),
+          allowDownloadWait: msg.allowDownloadWait ?? false,
+          nowMs: msg.nowMs ?? Date.now(),
+        })
+      }
+      case 'close': {
+        db.close()
+        return true
+      }
+    }
   }
 
   parentPort?.on('message', (msg: IndexWorkerRequest) => {
-    const reply = (res: IndexWorkerResponse): void => {
-      parentPort?.postMessage(res)
-    }
-
-    try {
-      switch (msg.type) {
-        case 'sync_files': {
-          if (msg.simulateWriteBlockMs && msg.simulateWriteBlockMs > 0) {
-            busyBlockMs(msg.simulateWriteBlockMs)
-          }
-          const total = syncFiles(msg.files, msg.removeMissingRelPaths ?? false)
-          reply({ id: msg.id, ok: true, data: { indexedItems: total } })
-          return
+    rpcQueue = rpcQueue
+      .then(async () => {
+        try {
+          const data = await handleSingleMessage(msg)
+          parentPort?.postMessage({ id: msg.id, ok: true, data } satisfies IndexWorkerResponse)
+        } catch (err) {
+          parentPort?.postMessage({
+            id: msg.id,
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          } satisfies IndexWorkerResponse)
         }
-        case 'remove_file': {
-          db.exec('BEGIN IMMEDIATE')
-          try {
-            removeSingleFile(msg.relPath)
-            db.exec('COMMIT')
-          } catch (e) {
-            db.exec('ROLLBACK')
-            throw e
-          }
-          reply({ id: msg.id, ok: true, data: true })
-          return
-        }
-        case 'get_watermarks': {
-          const rows = listWatermarksStmt.all() as { rel_path: string; sha256: string }[]
-          const map: Record<string, string> = {}
-          for (const r of rows) {
-            map[r.rel_path] = r.sha256
-          }
-          reply({ id: msg.id, ok: true, data: map })
-          return
-        }
-        case 'get_stats': {
-          reply({ id: msg.id, ok: true, data: getStats() })
-          return
-        }
-        case 'search_fts': {
-          if (msg.simulateBlockMs && msg.simulateBlockMs > 0) {
-            busyBlockMs(msg.simulateBlockMs)
-          }
-          const hits = searchFts(
-            msg.query,
-            msg.includeShared,
-            msg.limit,
-            msg.minCoverage ?? 0.34,
-          )
-          reply({ id: msg.id, ok: true, data: hits })
-          return
-        }
-        case 'close': {
-          db.close()
-          reply({ id: msg.id, ok: true, data: true })
-          return
-        }
-      }
-    } catch (err) {
-      reply({
-        id: msg.id,
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
       })
-    }
+      .catch(() => {})
   })
 }
 

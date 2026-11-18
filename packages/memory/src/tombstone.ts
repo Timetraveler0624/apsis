@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import type { CasFileStore } from './cas-fs.js'
-import { tokenizeForFtsIndex } from './tokenizer.js'
+import { prepareFtsSearchQuery, tokenizeForFtsIndex } from './tokenizer.js'
 
 /**
  * Plain-text `.forgotten.jsonl` tombstone ledger (`Spec §3.1 & §5.4.3`).
@@ -20,6 +20,23 @@ export interface ForgottenTombstoneEntry {
 }
 
 export function buildDesensitizedFingerprint(text: string): string[] {
+  const prepared = prepareFtsSearchQuery(text)
+  if (prepared.conceptUnits.length > 0) {
+    // Use primary semantic concept tokens (stopwords already stripped, zero cross-function-word bigram dilution!)
+    const primaryTokens: string[] = []
+    for (const unit of prepared.conceptUnits) {
+      for (const tok of unit.tokens) {
+        if (tok.length >= 2) {
+          primaryTokens.push(tok)
+        }
+      }
+    }
+    const unique = [...new Set(primaryTokens)]
+    if (unique.length >= 2) {
+      return unique.slice(0, 24)
+    }
+  }
+
   const segmented = tokenizeForFtsIndex(text)
   if (!segmented) return []
   const unique = [...new Set(segmented.split(' ').filter(t => t.length >= 2))]

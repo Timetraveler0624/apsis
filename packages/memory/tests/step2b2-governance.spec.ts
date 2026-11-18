@@ -1,0 +1,766 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import ApsisCoreInfra from '@apsis-ai/core-infra'
+import { Context } from '@deepseek-ai/cordis'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { SESSION_FORMAT_VERSION, SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
+import { afterEach, describe, expect, it } from 'vitest'
+import ApsisMemory, {
+  appendAtomicItems,
+  buildMemoryRecallUserMessage,
+  extractAtomicItems,
+  parseAtomicDocument,
+  readAgentTombstones,
+  serializeAtomicDocument,
+  SessionMemoryPermissionError,
+} from '../src/index.js'
+
+function makeStubSession(options: {
+  readonly id: string
+  readonly isSeeded?: boolean
+  readonly inheritedEventCount?: number
+  readonly origin?: 'subagent'
+  readonly parentSession?: string
+  readonly events?: SessionEvent[]
+}): Session & { pushEvent(ev: SessionEvent): void } {
+  const log: SessionEvent[] = [...(options.events ?? [])]
+  const sid = options.id as SessionId
+  const sessionObj = {
+    id: sid,
+    header: {
+      version: SESSION_FORMAT_VERSION,
+      id: sid,
+      createdAt: Date.now(),
+      isSeeded: options.isSeeded ?? false,
+      ...(options.origin ? { origin: options.origin } : {}),
+      ...(options.parentSession ? { parentSession: options.parentSession as SessionId } : {}),
+    },
+    inheritedEventCount: options.inheritedEventCount ?? 0,
+    get seq() {
+      return log.length
+    },
+    snapshotEvents() {
+      return [...log]
+    },
+    deriveMessages() {
+      return []
+    },
+    pushEvent(ev: SessionEvent) {
+      log.push(ev)
+    },
+  }
+  return sessionObj as unknown as Session & { pushEvent(ev: SessionEvent): void }
+}
+
+describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombstone Boundaries, Social Gradient & Growth Cards', () => {
+  const tempDirs: string[] = []
+
+  const makeSandboxDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-mem-2b2-'))
+    tempDirs.push(dir)
+    return dir
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop()
+      if (dir && existsSync(dir)) {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('1. autonomously locks both seeded fork child and diverged source parent session into readonly while keeping incognito intact', async () => {
+    const sandbox = makeSandboxDir()
+    const root = new Context()
+    const liveSessions = new Map<string, Session>()
+
+    root.provide('sessions', {
+      get: (id: SessionId) => liveSessions.get(String(id)),
+      list: () => [...liveSessions.values()],
+    } as unknown as Context['sessions'])
+
+    const coreFork = root.plugin(ApsisCoreInfra, {
+      storageDir: join(sandbox, 'storages'),
+      yieldCooldownMs: 0,
+    })
+    const memFork = root.plugin(ApsisMemory, {
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      const memory = root.apsisMemory
+      await memory.addQuickNote('团子常用快捷键是 Alt+Shift+S。', 'liora')
+
+      const sharedFirstUserMsg = createUserMessage({
+        id: 'msg_root_lineage_01' as ReturnType<typeof createUserMessage>['id'],
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '我们来推演一下架构方案。' }],
+      })
+
+      const parentEvents: SessionEvent[] = [
+        { type: 'turn/start', seq: SessionSeq(0), time: 1000, data: { turn: 1 } },
+        {
+          type: 'user/message',
+          seq: SessionSeq(1),
+          time: 1001,
+          data: sharedFirstUserMsg,
+          surfaceOp: 'append',
+        },
+        {
+          type: 'turn/end',
+          seq: SessionSeq(2),
+          time: 1005,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        },
+      ]
+
+      const parentSession = makeStubSession({
+        id: 'sess_parent_linear',
+        isSeeded: false,
+        events: parentEvents,
+      })
+      liveSessions.set('sess_parent_linear', parentSession)
+      root.emit('session/created', parentSession)
+
+      // Before any fork exists, linear parent session stays in `write` mode!
+      expect(memory.getSessionMode(parentSession)).toBe('write')
+
+      // An `incognito` session must NEVER be widened to `readonly` even if a fork marker arrives
+      const incognitoSession = makeStubSession({ id: 'sess_incognito_blank' })
+      liveSessions.set('sess_incognito_blank', incognitoSession)
+      memory.setSessionMode(incognitoSession, 'incognito')
+      memory.lockSessionReadonlyOnFork(incognitoSession)
+      expect(memory.getSessionMode(incognitoSession)).toBe('incognito')
+
+      // Now fork `sess_fork_child` from `sess_parent_linear` (`isSeeded: true` + `session/end-seed { inherited: true }`)
+      const childForkSession = makeStubSession({
+        id: 'sess_fork_child',
+        isSeeded: true,
+        inheritedEventCount: 3,
+        events: [
+          ...parentEvents,
+          {
+            type: 'session/end-seed',
+            seq: SessionSeq(3),
+            time: 1005,
+            data: { inherited: true },
+          },
+        ],
+      })
+      liveSessions.set('sess_fork_child', childForkSession)
+      root.emit('session/created', childForkSession)
+
+      // BOTH the forked child AND the diverged source parent are automatically locked to `readonly`!
+      expect(memory.getSessionMode(childForkSession)).toBe('readonly')
+      expect(memory.getSessionMode(parentSession)).toBe('readonly')
+
+      // `readonly` blocks all writes (`addQuickNote` & `forgetItem`) while keeping `searchMemory` open!
+      await expect(
+        memory.addQuickNote('平行分支里的设定不应写入长期记忆', 'liora', 'sess_fork_child'),
+      ).rejects.toThrow(SessionMemoryPermissionError)
+      await expect(
+        memory.forgetItem('m_nonexistent', { sessionId: 'sess_fork_child' }),
+      ).rejects.toThrow(SessionMemoryPermissionError)
+
+      const readRes = await memory.searchMemory({
+        sessionId: 'sess_fork_child',
+        query: '常用快捷键 Alt+Shift+S',
+      })
+      expect(readRes.hits.length).toBeGreaterThan(0)
+    } finally {
+      memFork.dispose()
+      coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  })
+
+  it('2. deterministically invalidates replaced trailing-turn items on ReplacementSurfaceEvent while ignoring compaction replacements', async () => {
+    const sandbox = makeSandboxDir()
+    const root = new Context()
+    const liveSessions = new Map<string, Session>()
+    root.provide('sessions', {
+      get: (id: SessionId) => liveSessions.get(String(id)),
+      list: () => [...liveSessions.values()],
+    } as unknown as Context['sessions'])
+
+    const coreFork = root.plugin(ApsisCoreInfra, {
+      storageDir: join(sandbox, 'storages'),
+      yieldCooldownMs: 0,
+    })
+    const memFork = root.plugin(ApsisMemory, {
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      const memory = root.apsisMemory
+      const paths = memory.topology.ensureAgentScaffold('liora')
+
+      const u1 = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '第一轮：我桌面壁纸是星空深蓝。' }],
+      })
+      const u2Old = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '第二轮（旧版将被撤回）：我打算用 MongoDB 存日志。' }],
+      })
+
+      const linearSession = makeStubSession({
+        id: 'linear_undo',
+        events: [
+          { type: 'turn/start', seq: SessionSeq(0), time: 100, data: { turn: 1 } },
+          { type: 'user/message', seq: SessionSeq(1), time: 101, data: u1, surfaceOp: 'append' },
+          {
+            type: 'turn/end',
+            seq: SessionSeq(2),
+            time: 102,
+            data: { turn: 1, reason: { kind: 'completed' } },
+          },
+          { type: 'turn/start', seq: SessionSeq(3), time: 200, data: { turn: 2 } },
+          { type: 'user/message', seq: SessionSeq(4), time: 201, data: u2Old, surfaceOp: 'append' },
+          {
+            type: 'turn/end',
+            seq: SessionSeq(5),
+            time: 202,
+            data: { turn: 2, reason: { kind: 'completed' } },
+          },
+        ],
+      })
+      liveSessions.set('linear_undo', linearSession)
+      root.emit('session/created', linearSession)
+
+      // Consolidate Turns 1 & 2 via Dreaming
+      await memory.runDreaming({
+        agentId: 'liora',
+        sessions: [
+          {
+            sessionId: 'linear_undo',
+            sessionDate: '2026-11-18',
+            currentSeq: 6,
+            turns: [
+              { turnNumber: 1, userText: '壁纸是星空深蓝', assistantText: '好', endEventSeq: 2 },
+              { turnNumber: 2, userText: '用 MongoDB 存日志', assistantText: '好', endEventSeq: 5 },
+            ],
+          },
+        ],
+        async customInvokeLlm() {
+          return {
+            text: JSON.stringify({
+              operations: [
+                {
+                  op: 'add_item',
+                  target: 'facts_and_prefs',
+                  text: '团子桌面壁纸是星空深蓝配色。',
+                  turnNumbers: [1],
+                },
+                {
+                  op: 'add_item',
+                  target: 'facts_and_prefs',
+                  text: '团子打算用 MongoDB 存储运行日志。',
+                  turnNumbers: [2],
+                },
+                {
+                  op: 'append_journal',
+                  paragraph: '第二轮初步讨论了用 MongoDB 存日志的想法。',
+                  turnNumbers: [2],
+                },
+              ],
+            }),
+          }
+        },
+      })
+
+      // 2A. Dispatch a `compact-checkpoint` surface replacement -> MUST NOT invalidate Turn 1 memory!
+      const compactMsg = createUserMessage({
+        source: { kind: 'compact-checkpoint' } as ReturnType<typeof createUserMessage>['source'],
+        content: [{ type: 'text', text: '<compacted-summary>summary</compacted-summary>' }],
+      })
+      const compactReplaceEv: SessionEvent = {
+        type: 'user/message',
+        seq: SessionSeq(6),
+        time: 250,
+        data: compactMsg,
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(1), endSeq: SessionSeq(1) },
+        sourceEventSeqs: [SessionSeq(1)],
+      }
+      linearSession.pushEvent(compactReplaceEv)
+      root.emit('session/event', linearSession, compactReplaceEv)
+      await new Promise(resolve => setTimeout(resolve, 60))
+
+      const afterCompactItems = extractAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),
+        { includeInvalidated: false },
+      )
+      expect(afterCompactItems).toHaveLength(2)
+
+      // 2B. Dispatch an authentic user undo/regenerate `ReplacementSurfaceEvent` shadowing Turn 2 (`seq 4`)!
+      const u2New = createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '第二轮重发：不用 MongoDB 了，直接用内置单文件 SQLite。' }],
+      })
+      const userReplaceEv: SessionEvent = {
+        type: 'user/message',
+        seq: SessionSeq(7),
+        time: 300,
+        data: u2New,
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(4), endSeq: SessionSeq(4) },
+        sourceEventSeqs: [SessionSeq(4)],
+      }
+      linearSession.pushEvent(userReplaceEv)
+      root.emit('session/event', linearSession, userReplaceEv)
+      await new Promise(resolve => setTimeout(resolve, 100))
+
+      const activeAfterUndo = extractAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),
+        { includeInvalidated: false },
+      )
+      const allAfterUndo = extractAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),
+        { includeInvalidated: true },
+      )
+
+      // Turn 1 (`星空深蓝`) stays active; Turn 2 (`MongoDB`) is deterministically marked `invalid_at`!
+      expect(activeAfterUndo).toHaveLength(1)
+      expect(activeAfterUndo[0]!.text).toContain('星空深蓝')
+      const invalidatedMongo = allAfterUndo.find(i => i.text.includes('MongoDB'))
+      expect(invalidatedMongo?.invalidAt).toBeDefined()
+
+      // Derived `CORE.md` and `.snapshots/baseline/CORE.md` dropped `MongoDB` synchronously!
+      const coreText = memory.cas.read(paths.coreFile).content
+      expect(coreText).not.toContain('MongoDB')
+      expect(coreText).toContain('星空深蓝')
+      expect(memory.cas.read(join(paths.baselineDir, 'CORE.md')).content).toBe(coreText)
+    } finally {
+      memFork.dispose()
+      coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  })
+
+  it('3. never creates tombstones on manual .md edits, archives >30d invalid_at items, and cascades subagent & persisted session logs on delete', async () => {
+    const sandbox = makeSandboxDir()
+    const root = new Context()
+    const liveSessions = new Map<string, Session>()
+
+    // Simulate `sessionPersistence` with physical per-session JSONL directories for parent & subagent child!
+    const persistedRoot = join(sandbox, 'persisted-sessions')
+    const parentLogDir = join(persistedRoot, 'sess_main_10')
+    const childSubLogDir = join(persistedRoot, 'sess_sub_10_child')
+    mkdirSync(parentLogDir, { recursive: true })
+    mkdirSync(childSubLogDir, { recursive: true })
+    const parentLogFile = join(parentLogDir, '000001.jsonl')
+    const childSubLogFile = join(childSubLogDir, '000001.jsonl')
+    writeFileSync(parentLogFile, '{"header":true}\n', 'utf8')
+    writeFileSync(childSubLogFile, '{"header":true}\n', 'utf8')
+
+    const parentSess = makeStubSession({ id: 'sess_main_10' })
+    const childSubSess = makeStubSession({
+      id: 'sess_sub_10_child',
+      origin: 'subagent',
+      parentSession: 'sess_main_10',
+    })
+    liveSessions.set('sess_main_10', parentSess)
+    liveSessions.set('sess_sub_10_child', childSubSess)
+
+    let sessionQueryReconcileCount = 0
+    root.provide('sessions', {
+      get: (id: SessionId) => liveSessions.get(String(id)),
+      list: () => [...liveSessions.values()],
+      detach: (id: SessionId) => liveSessions.delete(String(id)),
+    } as unknown as Context['sessions'])
+    root.provide('sessionPersistence', {
+      async list() {
+        return [
+          { header: parentSess.header, location: { kind: 'jsonl', path: parentLogFile } },
+          { header: childSubSess.header, location: { kind: 'jsonl', path: childSubLogFile } },
+        ]
+      },
+      async stat(id: SessionId) {
+        if (String(id) === 'sess_main_10') return { location: { kind: 'jsonl', path: parentLogFile } }
+        if (String(id) === 'sess_sub_10_child') return { location: { kind: 'jsonl', path: childSubLogFile } }
+        return undefined
+      },
+    } as unknown as Context['sessionPersistence'])
+    root.provide('sessionQuery', {
+      async searchSessions() {
+        sessionQueryReconcileCount += 1
+        return { items: [], hasMore: false }
+      },
+    } as unknown as Context['sessionQuery'])
+
+    const coreFork = root.plugin(ApsisCoreInfra, {
+      storageDir: join(sandbox, 'storages'),
+      yieldCooldownMs: 0,
+    })
+    const memFork = root.plugin(ApsisMemory, {
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      manualTagWritebackQuietMs: 250,
+      autoDreamOnIdle: false,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 60))
+    try {
+      const memory = root.apsisMemory
+      const paths = memory.topology.ensureAgentScaffold('liora')
+
+      // Seed:
+      // 1. An active item that the user will manually delete in editor (`m_manual_del`)
+      // 2. An invalidated item 45 days old (`m_expired_45d`, from `s_sess_main_10#t2`)
+      // 3. An invalidated item only 5 days old (`m_recent_5d`)
+      const seedDoc = appendAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),
+        [
+          {
+            id: 'm_manual_del',
+            text: '团子随手记的一条待手改删除测试项。',
+            src: ['s_other#t1'],
+            since: '2026-11-18',
+          },
+          {
+            id: 'm_keep_editor',
+            text: '团子书桌上放着一盏暖光台灯。',
+            src: ['s_other#t2'],
+            since: '2026-11-18',
+          },
+          {
+            id: 'm_expired_45d',
+            text: '旧版已失效满45天的构建参数记录。',
+            src: ['s_sess_main_10#t2'],
+            since: '2026-09-20',
+            invalidAt: '2026-10-01',
+          },
+          {
+            id: 'm_recent_5d',
+            text: '刚失效5天的近期过渡配置记录。',
+            src: ['s_other#t3'],
+            since: '2026-11-10',
+            invalidAt: '2026-11-13',
+          },
+        ],
+      )
+      memory.cas.write(paths.itemFiles.facts_and_prefs, serializeAtomicDocument(seedDoc))
+      await memory.reconcileAgentIndex('liora', true, false)
+
+      // 3A. Simulate external user editing `facts_and_prefs.md` directly in VS Code / Notepad and deleting `m_manual_del`!
+      const rawEdited = readFileSync(paths.itemFiles.facts_and_prefs, 'utf8')
+        .split('\n')
+        .filter(line => !line.includes('m_manual_del'))
+        .join('\n')
+      writeFileSync(paths.itemFiles.facts_and_prefs, rawEdited, 'utf8')
+
+      // Wait for watcher (`1500ms` debounce) or trigger reconcile directly
+      await new Promise(resolve => setTimeout(resolve, 1750))
+
+      // Manual `.md` line deletion MUST NEVER create a `.forgotten.jsonl` tombstone (`Spec §5.4.3`)!
+      const tombstonesAfterEditorEdit = readAgentTombstones(memory.cas, paths.forgottenFile)
+      expect(tombstonesAfterEditorEdit).toHaveLength(0)
+
+      // 3B. Run 30-day archiving: `m_expired_45d` moves to `items/archive/facts_and_prefs.md`, `m_recent_5d` stays in main file!
+      const archRes = await memory.archiveExpiredItems({
+        agentId: 'liora',
+        todayDate: '2026-11-18',
+        archiveAfterDays: 30,
+      })
+      expect(archRes.archivedCount).toBe(1)
+      expect(archRes.archivedItemIds).toEqual(['m_expired_45d'])
+
+      const mainAfterArch = memory.cas.read(paths.itemFiles.facts_and_prefs).content
+      const archiveFileText = memory.cas.read(join(paths.archiveDir, 'facts_and_prefs.md')).content
+      expect(mainAfterArch).not.toContain('m_expired_45d')
+      expect(mainAfterArch).toContain('m_recent_5d')
+      expect(archiveFileText).toContain('m_expired_45d')
+
+      // 3C. Delete `sess_main_10`: cascades to `sess_sub_10_child`, wipes both JSONL dirs, triggers `sessionQuery` reconcile,
+      //     AND deletes `m_expired_45d` even inside `items/archive/facts_and_prefs.md`!
+      const delRes = await memory.deleteSessionCascade('sess_main_10', { agentId: 'liora' })
+      expect(delRes.cascadedSessionIds).toEqual(['sess_main_10', 'sess_sub_10_child'])
+      expect(delRes.purgedPersistedSessionLogs).toBe(2)
+      expect(existsSync(parentLogDir)).toBe(false)
+      expect(existsSync(childSubLogDir)).toBe(false)
+      expect(sessionQueryReconcileCount).toBeGreaterThanOrEqual(1)
+      expect(delRes.deletedItemIds).toContain('m_expired_45d')
+
+      const archiveAfterDel = memory.cas.read(join(paths.archiveDir, 'facts_and_prefs.md')).content
+      expect(archiveAfterDel).not.toContain('m_expired_45d')
+    } finally {
+      memFork.dispose()
+      coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  })
+
+  it('4. promotes Tier 2 passersby.md acquaintances (including pure Chinese names) into Tier 1 relations/<person>.md cards with baseline sync', async () => {
+    const sandbox = makeSandboxDir()
+    const root = new Context()
+    const coreFork = root.plugin(ApsisCoreInfra, {
+      storageDir: join(sandbox, 'storages'),
+      yieldCooldownMs: 0,
+    })
+    const memFork = root.plugin(ApsisMemory, {
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      const memory = root.apsisMemory
+      const paths = memory.topology.ensureAgentScaffold('liora')
+
+      // Session 1: First passing mention -> Tier 2 `passersby.md` (`proof:1`)
+      await memory.runDreaming({
+        agentId: 'liora',
+        sessions: [
+          {
+            sessionId: 'soc_1',
+            sessionDate: '2026-11-16',
+            currentSeq: 4,
+            turns: [{ turnNumber: 1, userText: '邻居小林养了一只叫雪球的萨摩耶。', assistantText: '好可爱', endEventSeq: 4 }],
+          },
+        ],
+        async customInvokeLlm() {
+          return {
+            text: JSON.stringify({
+              operations: [
+                {
+                  op: 'add_item',
+                  target: 'passersby',
+                  person: '小林',
+                  text: '邻居小林养了一只叫雪球的萨摩耶。',
+                  turnNumbers: [1],
+                },
+              ],
+            }),
+          }
+        },
+      })
+
+      const passerItems1 = extractAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.passersby).content),
+      )
+      expect(passerItems1).toHaveLength(1)
+      const linItemId = passerItems1[0]!.id
+      expect(readdirSync(paths.relationsDir)).toHaveLength(0)
+
+      // Sessions 2 & 3: Repeated meaningful interactions -> `proof` reaches 3 -> auto-promotes to Tier 1 `relations/<slug>.md`!
+      await memory.runDreaming({
+        agentId: 'liora',
+        sessions: [
+          {
+            sessionId: 'soc_2',
+            sessionDate: '2026-11-17',
+            currentSeq: 4,
+            turns: [{ turnNumber: 1, userText: '今天又碰到小林遛雪球了。', assistantText: '真巧', endEventSeq: 4 }],
+          },
+          {
+            sessionId: 'soc_3',
+            sessionDate: '2026-11-18',
+            currentSeq: 4,
+            turns: [{ turnNumber: 1, userText: '小林今天送了手冲咖啡豆过来。', assistantText: '人真好', endEventSeq: 4 }],
+          },
+        ],
+        async customInvokeLlm() {
+          return {
+            text: JSON.stringify({
+              operations: [
+                {
+                  op: 'increment_proof',
+                  itemId: linItemId,
+                  person: '小林',
+                  turnNumbers: [1],
+                },
+              ],
+            }),
+          }
+        },
+      })
+
+      // Removed from Tier 2 `passersby.md` and promoted to Tier 1!
+      const passerItemsAfter = extractAtomicItems(
+        parseAtomicDocument(memory.cas.read(paths.itemFiles.passersby).content),
+      )
+      expect(passerItemsAfter).toHaveLength(0)
+
+      const relationFiles = readdirSync(paths.relationsDir).filter(f => f.endsWith('.md'))
+      expect(relationFiles).toHaveLength(1)
+      const relFileName = relationFiles[0]!
+      const cardText = memory.cas.read(join(paths.relationsDir, relFileName)).content
+      const cardBaseline = memory.cas.read(
+        join(paths.baselineDir, 'cognition', 'relations', relFileName),
+      ).content
+
+      expect(cardText).toContain('# 小林')
+      expect(cardText).toContain('雪球')
+      expect(cardText).toContain(`derived_from: ${linItemId}`)
+      // Clair 2B Convention #1: baseline synchronously matches derived relation card!
+      expect(cardBaseline).toBe(cardText)
+
+      // Tier 1 acquaintance card does NOT consume `CORE.md` top-level quota (`Spec §2.2.2`)!
+      expect(memory.cas.read(paths.coreFile).content).not.toContain('雪球')
+    } finally {
+      memFork.dispose()
+      coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  })
+
+  it('5. enforces mutual confirmation on bidirectional growth cards, saves versioned persona backups, supports rollback, and strips purged items from live recall messages', async () => {
+    const sandbox = makeSandboxDir()
+    const root = new Context()
+    const coreFork = root.plugin(ApsisCoreInfra, {
+      storageDir: join(sandbox, 'storages'),
+      yieldCooldownMs: 0,
+    })
+    const memFork = root.plugin(ApsisMemory, {
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
+
+    await new Promise(resolve => setTimeout(resolve, 50))
+    try {
+      const memory = root.apsisMemory
+      const paths = memory.topology.ensureAgentScaffold('liora')
+
+      const initialSelfContent = memory.cas.read(paths.selfCognitionFile).content
+
+      // 5A. User drafts a persona tweak (`user_to_agent`: `userApproved = true`, `agentApproved = false`)
+      const draft = memory.proposeUserGrowthDraft({
+        agentId: 'liora',
+        title: '技术复盘保持绝对犀利',
+        proposedContent: '- 遇到代码坏味道直接严厉批评不留情面。',
+        targetRelPath: 'cognition/self.md',
+      })
+      expect(draft.userApproved).toBe(true)
+      expect(draft.agentApproved).toBe(false)
+
+      // Unilateral user accept BEFORE Agent review MUST NOT apply or mutate `self.md`!
+      const prematureRes = await memory.reviewGrowthProposal(draft.id, {
+        agentId: 'liora',
+        actor: 'user',
+        decision: 'accept',
+      })
+      expect(prematureRes.applied).toBe(false)
+      expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
+
+      // 5B. Agent evaluates the draft and suggests gentler authentic counter-wording (`suggest_revision`)
+      const evaluated = await memory.evaluateGrowthProposalByAgent(draft.id, {
+        agentId: 'liora',
+        async customInvokeLlm() {
+          return {
+            text: JSON.stringify({
+              decision: 'suggest_revision',
+              feedback: '我想把盲点摊开讲清楚，但不想用居高临下严厉训人的语气，改成坦诚直指隐患好不好？',
+              revisedContent: '- 审阅方案时坦诚直指潜在盲点与隐患，同时顾及彼此并肩切磋的温度。',
+            }),
+          }
+        },
+      })
+
+      // Because Agent revised the wording, `agentApproved` is now `true` and `userApproved` reset to `false` awaiting user re-confirmation!
+      expect(evaluated.status).toBe('pending')
+      expect(evaluated.agentApproved).toBe(true)
+      expect(evaluated.userApproved).toBe(false)
+      expect(evaluated.agentFeedback).toContain('坦诚直指隐患')
+      expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
+
+      // 5C. User accepts Agent's revised wording -> Mutual confirmation (`true && true`) -> Backup created & pinned block applied!
+      const confirmed = await memory.reviewGrowthProposal(draft.id, {
+        agentId: 'liora',
+        actor: 'user',
+        decision: 'accept',
+      })
+      expect(confirmed.applied).toBe(true)
+      expect(confirmed.proposal.status).toBe('accepted')
+      expect(confirmed.backupVersion?.versionId).toBeDefined()
+
+      const updatedSelf = memory.cas.read(paths.selfCognitionFile).content
+      expect(updatedSelf).toContain('审阅方案时坦诚直指潜在盲点与隐患')
+      expect(updatedSelf).toContain('<!-- pinned id:m_gp')
+      expect(memory.cas.read(join(paths.baselineDir, 'cognition', 'self.md')).content).toBe(
+        updatedSelf,
+      )
+
+      // 5D. Rollback to saved persona version restores exact byte-for-byte original `self.md` & baseline!
+      const versions = memory.listPersonaVersions('liora')
+      expect(versions).toHaveLength(1)
+      await memory.rollbackPersonaVersion(versions[0]!.versionId, 'liora')
+      expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
+      expect(memory.cas.read(join(paths.baselineDir, 'cognition', 'self.md')).content).toBe(
+        initialSelfContent,
+      )
+
+      // 5E. Verify `llm/stream` strips purged/forgotten `itemId`s from historical `apsis:memory-recall` messages in live sessions!
+      const { itemId: transientNoteId } = await memory.addQuickNote(
+        '临时待遗忘召回项 LIVE_STREAM_PURGE_TEST',
+        'liora',
+      )
+      const { itemId: survivingNoteId } = await memory.addQuickNote(
+        '长期保留召回项 LIVE_STREAM_KEEP_TEST',
+        'liora',
+      )
+
+      const recallMsg = buildMemoryRecallUserMessage({
+        agentId: 'liora',
+        hits: [
+          {
+            itemId: transientNoteId,
+            textPreview: '临时待遗忘召回项 LIVE_STREAM_PURGE_TEST',
+            sinceDate: '2026-11-18',
+            sourceKind: 'manual',
+            category: 'facts_and_prefs',
+            score: 0.9,
+          },
+          {
+            itemId: survivingNoteId,
+            textPreview: '长期保留召回项 LIVE_STREAM_KEEP_TEST',
+            sinceDate: '2026-11-18',
+            sourceKind: 'manual',
+            category: 'facts_and_prefs',
+            score: 0.85,
+          },
+        ],
+      })
+
+      await memory.forgetItem(transientNoteId, { agentId: 'liora', reason: 'cleanup test' })
+
+      const streamOptions = {
+        purpose: 'agent',
+        messages: [recallMsg],
+      }
+      for (const hook of root.events.dispatch('waterfall', ['llm/stream', streamOptions, async () => {}])) {
+        await (hook as (opts: typeof streamOptions, next: () => Promise<void>) => Promise<void>)(
+          streamOptions,
+          async () => {},
+        )
+      }
+
+      expect(streamOptions.messages).toHaveLength(1)
+      const filteredText = (streamOptions.messages[0]!.content[0] as { text: string }).text
+      expect(filteredText).not.toContain('LIVE_STREAM_PURGE_TEST')
+      expect(filteredText).toContain('LIVE_STREAM_KEEP_TEST')
+    } finally {
+      memFork.dispose()
+      coreFork.dispose()
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+  })
+})

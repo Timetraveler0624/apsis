@@ -83,14 +83,46 @@ import {
   DEFAULT_MEMORY_EMBEDDING_CONFIG,
   normalizeEmbeddingConfig,
 } from './embedding/index.js'
+import {
+  archiveExpiredInvalidatedItemsSync,
+  collectCascadedSessionIds,
+  executeExplicitForgetItemSync,
+  executeLinearTurnReplacementSync,
+  executeSessionMemoryCascadeSync,
+  extractReplacedTurnsFromLog,
+  extractRootUserMessageId,
+  filterPurgedItemsFromRecallMessages,
+  isBranchingPluginEvent,
+  isSeededForkSession,
+  isUserConversationReplacementEvent,
+  purgeHostSessionArtifactsAsync,
+} from './governance.js'
+import {
+  applyAgentEvaluationToProposal,
+  createUserGrowthDraft,
+  listPersonaVersionBackups,
+  parseAgentGrowthEvaluationJson,
+  parseGrowthProposalRecords,
+  reviewAndApplyGrowthProposal,
+  rollbackPersonaToVersion,
+  type AgentGrowthEvaluationOutput,
+  type GrowthProposalRecord,
+  type ReviewGrowthProposalResult,
+} from './growth-cards.js'
 import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
+import { readAgentTombstones } from './tombstone.js'
 import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
+  ArchiveExpiredItemsResult,
+  DeleteSessionCascadeResult,
   DreamingStatusView,
+  ForgetItemResult,
   GrowthProposalSummary,
+  LinearTurnReplacementResult,
   MemoryEmbeddingConfig,
   MemoryIndexStats,
+  PersonaVersionBackupSummary,
   SelfModelSelectionRef,
   SessionMemoryMode,
 } from './types.js'
@@ -98,6 +130,8 @@ import type {
 export * from './cas-fs.js'
 export * from './dreaming.js'
 export * from './embedding/index.js'
+export * from './governance.js'
+export * from './growth-cards.js'
 export * from './handoff.js'
 export * from './index-worker/client.js'
 export * from './layout.js'
@@ -198,6 +232,60 @@ export interface ApsisMemoryService {
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   syncSessionHandoff(agent: Agent): void
 
+  // --- Step 2B-2 Governance, Deletion, Tombstones & Growth Cards ---
+  reconcileSessionTurnReplacement(options: {
+    readonly sessionId: string
+    readonly agentId?: string
+    readonly replacedTurnNumbers: readonly number[]
+    readonly rewindDreamSeqTo?: number
+  }): Promise<LinearTurnReplacementResult>
+  deleteSessionCascade(
+    sessionId: string,
+    options?: { readonly agentId?: string },
+  ): Promise<DeleteSessionCascadeResult>
+  forgetItem(
+    itemId: string,
+    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
+  ): Promise<ForgetItemResult>
+  archiveExpiredItems(options?: {
+    readonly agentId?: string
+    readonly archiveAfterDays?: number
+    readonly todayDate?: string
+  }): Promise<ArchiveExpiredItemsResult>
+  wipeExternalSqliteIndex(agentId?: string): Promise<void>
+
+  listGrowthProposals(agentId?: string): readonly GrowthProposalRecord[]
+  proposeUserGrowthDraft(options: {
+    readonly agentId?: string
+    readonly sessionId?: string
+    readonly title: string
+    readonly summary?: string
+    readonly proposedContent: string
+    readonly targetRelPath?: string
+  }): GrowthProposalRecord
+  evaluateGrowthProposalByAgent(
+    proposalId: string,
+    options?: {
+      readonly agentId?: string
+      readonly agentPersonaPrompt?: string
+      readonly customInvokeLlm?: (input: DreamingLlmCallInput) => Promise<DreamingLlmCallOutput>
+      readonly explicitEvaluation?: AgentGrowthEvaluationOutput
+    },
+  ): Promise<GrowthProposalRecord>
+  reviewGrowthProposal(
+    proposalId: string,
+    options: {
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly actor: 'user' | 'agent'
+      readonly decision: 'accept' | 'reject'
+      readonly feedback?: string
+      readonly explicitPersonaFilePath?: string
+    },
+  ): Promise<ReviewGrowthProposalResult>
+  listPersonaVersions(agentId?: string): readonly PersonaVersionBackupSummary[]
+  rollbackPersonaVersion(versionId: string, agentId?: string): Promise<PersonaVersionBackupSummary>
+
   exportBundle(destinationDir: string, agentId?: string): ExportMemoryBundleResult
   importBundle(
     sourceBundleDir: string,
@@ -272,6 +360,7 @@ export const Config = z.object({
   autoDreamOnIdle: z.boolean().default(true).volatile().hidden(),
   maxDreamSessionsPerRun: z.number().default(3).hidden(),
   maxDreamTokensPerRun: z.number().default(24_000).hidden(),
+  archiveInvalidatedAfterDays: z.number().min(1).max(3650).default(30).volatile().hidden(),
   defaultAgentId: z
     .string()
     .default('default')
@@ -398,6 +487,7 @@ export interface Config {
   autoDreamOnIdle?: Volatile<boolean> | boolean
   maxDreamSessionsPerRun?: number
   maxDreamTokensPerRun?: number
+  archiveInvalidatedAfterDays?: Volatile<number> | number
   defaultAgentId?: Volatile<string> | string
   sharePublicFacts?: Volatile<boolean> | boolean
   journalRolloverHour?: Volatile<number> | number
@@ -462,6 +552,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionAgentBindings = new Map<string, string>()
   const sessionStartedCache = new Set<string>()
+  const sessionRootUserMsgIds = new Map<string, string>()
+  const purgedItemIds = new Set<string>()
   const hydratedSessions = new WeakSet<object>()
   const frozenPromptCache = new Map<string, string>()
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -817,11 +909,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   })
 
-  // Initialize scaffold & kick off non-blocking initial index sync
+  // Initialize scaffold, warm forgotten tombstones & kick off non-blocking initial index sync
   try {
-    topology.ensureAgentScaffold(getDefaultAgentId())
+    const bootAgentId = getDefaultAgentId()
+    topology.ensureAgentScaffold(bootAgentId)
+    for (const id of [bootAgentId, ...topology.listAgentIds()]) {
+      const tombs = readAgentTombstones(cas, topology.forAgent(id).forgottenFile)
+      for (const t of tombs) {
+        if (t.itemId) purgedItemIds.add(t.itemId)
+      }
+    }
     watcher.start()
-    void reconcileAgentIndex(getDefaultAgentId(), false, false).catch(err =>
+    void reconcileAgentIndex(bootAgentId, false, false).catch(err =>
       reportError('memory:initial-reconcile', err),
     )
   } catch (err) {
@@ -862,6 +961,34 @@ export function apply(ctx: Context, config: Config = {}): void {
     return []
   }
 
+  const recordForkLineageAndLockIfDiverged = (
+    sid: string,
+    session: Session,
+    events: readonly SessionEvent[],
+  ): void => {
+    const rootMsgId = extractRootUserMessageId(events)
+    if (rootMsgId && !sessionRootUserMsgIds.has(sid)) {
+      sessionRootUserMsgIds.set(sid, rootMsgId)
+    }
+
+    const seededFork = isSeededForkSession(session, events)
+    if (seededFork) {
+      lockSessionReadonlyOnFork(session)
+      if (session.header?.parentSession) {
+        lockSessionReadonlyOnFork(String(session.header.parentSession))
+      }
+    }
+
+    if (rootMsgId) {
+      for (const [otherSid, otherRootMsgId] of sessionRootUserMsgIds.entries()) {
+        if (otherSid !== sid && otherRootMsgId === rootMsgId) {
+          lockSessionReadonlyOnFork(session)
+          lockSessionReadonlyOnFork(otherSid)
+        }
+      }
+    }
+  }
+
   const hydrateSessionFromLog = (session: Session): void => {
     if (hydratedSessions.has(session)) return
     hydratedSessions.add(session)
@@ -890,6 +1017,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
     }
+
+    // Spec §5.3: Autonomous multi-branch fork detection from session event log
+    recordForkLineageAndLockIfDiverged(sid, session, events)
   }
 
   const hasSessionStarted = (sessionOrId: Session | string): boolean => {
@@ -1009,6 +1139,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionModes.delete(sid)
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
+    sessionRootUserMsgIds.delete(sid)
   }
 
   ctx.on('session/disposed', session => {
@@ -1254,13 +1385,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 3. Compaction Side-Channel Guard: strip `apsis:memory-recall` before LLM summarization
+  // 3. Compaction Side-Channel Guard + Live Historical Dangling Recall Sanitizer (`Spec §4.1.3 & §5.4.2`)
   ctx.on('llm/stream', (options, next) => {
     try {
-      if ((options as { purpose?: string }).purpose === 'compaction' && Array.isArray(options.messages)) {
-        options.messages = options.messages.filter(
-          msg => !(msg.role === 'user' && (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'),
-        )
+      if (Array.isArray(options.messages)) {
+        if ((options as { purpose?: string }).purpose === 'compaction') {
+          options.messages = options.messages.filter(
+            msg =>
+              !(
+                msg.role === 'user' &&
+                (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'
+              ),
+          )
+        } else if (purgedItemIds.size > 0) {
+          options.messages = filterPurgedItemsFromRecallMessages(options.messages, purgedItemIds)
+        }
       }
     } catch (err) {
       reportError('memory:compaction-filter', err)
@@ -1268,7 +1407,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     return next()
   })
 
-  // 4. Track `turn/start` lock & Zero-Cost Compaction Summary Reuse (`P0-1`, `P1-4`, `P2`)
+  // 4. Track `turn/start` lock, Autonomous Fork/Replacement Governance & Zero-Cost Compaction Summary Reuse (`Spec §4.2 & §5.3`)
   ctx.on('session/event', (session, event) => {
     try {
       if (session.header.origin === 'subagent') return
@@ -1279,8 +1418,50 @@ export function apply(ctx: Context, config: Config = {}): void {
         return
       }
 
-      if (!readVolatile(config.enabled, true) || event.type !== 'compaction/summary') return
+      if (isBranchingPluginEvent(event)) {
+        lockSessionReadonlyOnFork(session)
+        return
+      }
+
+      if (
+        event.type === 'user/message' &&
+        event.data &&
+        typeof event.data === 'object' &&
+        (event.data as { source?: { kind?: string } }).source?.kind === 'user' &&
+        typeof (event.data as { id?: unknown }).id === 'string' &&
+        !sessionRootUserMsgIds.has(sid)
+      ) {
+        const msgId = (event.data as { id: string }).id
+        sessionRootUserMsgIds.set(sid, msgId)
+        for (const [otherSid, otherMsgId] of sessionRootUserMsgIds.entries()) {
+          if (otherSid !== sid && otherMsgId === msgId) {
+            lockSessionReadonlyOnFork(session)
+            lockSessionReadonlyOnFork(otherSid)
+          }
+        }
+      }
+
+      if (!readVolatile(config.enabled, true)) return
       if (getSessionMode(session) !== 'write') return
+
+      // Spec §5.3: Linear trailing turn replacement (`ReplacementSurfaceEvent`) deterministically invalidates replaced `src` items!
+      if (isUserConversationReplacementEvent(event)) {
+        const events = readSessionEventsSafe(session)
+        const parsedRep = extractReplacedTurnsFromLog(events, event)
+        if (parsedRep && parsedRep.replacedTurnNumbers.length > 0) {
+          const agentId = resolveAgentIdForSession(session)
+          frozenPromptCache.delete(sid)
+          void reconcileSessionTurnReplacement({
+            sessionId: sid,
+            agentId,
+            replacedTurnNumbers: parsedRep.replacedTurnNumbers,
+            rewindDreamSeqTo: Math.max(0, parsedRep.startSeq - 1),
+          }).catch(err => reportError('memory:replacement-reconcile', err))
+        }
+        return
+      }
+
+      if (event.type !== 'compaction/summary') return
 
       const data = event.data as {
         summary?: readonly ContentBlock[]
@@ -1435,6 +1616,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
           maxSessionsPerRun: opts?.maxSessionsPerRun ?? (config.maxDreamSessionsPerRun ?? 3),
           maxTokensPerRun: opts?.maxTokensPerRun ?? (config.maxDreamTokensPerRun ?? 24_000),
+          archiveInvalidatedAfterDays: readVolatile(config.archiveInvalidatedAfterDays, 30),
           ...(signal ? { signal } : {}),
           ...(commitSync ? { commitSync } : {}),
           onProgress(done, total, phase) {
@@ -1590,14 +1772,509 @@ export function apply(ctx: Context, config: Config = {}): void {
     return { itemId }
   }
 
+  // --- Step 2B-2 Governance, Cascade Deletion, Tombstones & Growth Card Implementations ---
+
+  const reconcileSessionTurnReplacement: ApsisMemoryService['reconcileSessionTurnReplacement'] =
+    async opts => {
+      const cleanSid = opts.sessionId.replace(/^s_/, '')
+      const agentId = assertSafeAgentSlug(
+        opts.agentId ?? sessionAgentBindings.get(cleanSid) ?? getDefaultAgentId(),
+      )
+      const coreInfra = getCoreInfra()
+      // Bump generation immediately so any in-flight Dreaming reading pre-replacement turns aborts at commit!
+      coreInfra?.bumpGeneration(`agent:${agentId}`)
+
+      const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+      const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+
+      const runSync = (): LinearTurnReplacementResult =>
+        executeLinearTurnReplacementSync({
+          agentId,
+          sessionId: cleanSid,
+          replacedTurnNumbers: opts.replacedTurnNumbers,
+          ...(opts.rewindDreamSeqTo === undefined
+            ? {}
+            : { rewindDreamSeqTo: opts.rewindDreamSeqTo }),
+          topology,
+          cas,
+          sharePublicFacts,
+          todayDate,
+        })
+
+      let res: LinearTurnReplacementResult
+      if (coreInfra) {
+        const handle = coreInfra.enqueueTask({
+          kind: 'memory:turn-replacement',
+          label: `Invalidate replaced turns for ${cleanSid.slice(0, 8)}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runSync)
+          },
+        })
+        res = await handle.result
+      } else {
+        res = runSync()
+      }
+
+      for (const id of res.invalidatedItemIds) {
+        purgedItemIds.add(id)
+      }
+      frozenPromptCache.clear()
+      await reconcileAgentIndex(agentId, true, false)
+      return res
+    }
+
+  const deleteSessionCascade: ApsisMemoryService['deleteSessionCascade'] = async (
+    rawSessionId,
+    opts,
+  ) => {
+    const cleanSid = rawSessionId.trim().replace(/^s_/, '')
+    if (!cleanSid) {
+      throw new Error('[apsis-memory] Session ID cannot be empty.')
+    }
+
+    const agentId = assertSafeAgentSlug(
+      opts?.agentId ?? sessionAgentBindings.get(cleanSid) ?? getDefaultAgentId(),
+    )
+    const coreInfra = getCoreInfra()
+
+    // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any `await` so in-flight Dreaming
+    // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
+    let generationAfterBump: number | null = null
+    if (coreInfra) {
+      generationAfterBump = coreInfra.bumpGeneration(`agent:${agentId}`)
+      if (readVolatile(config.sharePublicFacts, true)) {
+        for (const otherId of getAllKnownAgentIds()) {
+          if (otherId !== agentId) {
+            coreInfra.bumpGeneration(`agent:${otherId}`)
+          }
+        }
+      }
+    }
+
+    // STEP 1B: Collect live & persisted session headers to find forked/subagent child sessions (`parentSession`)
+    const sessionsSvc = (
+      ctx as unknown as {
+        get(k: 'sessions'):
+          | {
+              get(id: SessionId): Session | undefined
+              list(): readonly Session[]
+              detach?(id: SessionId): boolean
+            }
+          | undefined
+      }
+    ).get('sessions')
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get(
+      'agents',
+    )
+    const persistenceSvc = (
+      ctx as unknown as {
+        get(k: 'sessionPersistence'):
+          | {
+              list(): Promise<readonly { header: Session['header'] }[]>
+              stat(
+                id: SessionId,
+              ): Promise<{ location?: { kind: string; path: string } } | undefined>
+            }
+          | undefined
+      }
+    ).get('sessionPersistence')
+    const sessionQuerySvc = (
+      ctx as unknown as {
+        get(k: 'sessionQuery'):
+          | { searchSessions?(req: { query: string; limit: number }): Promise<unknown> }
+          | undefined
+      }
+    ).get('sessionQuery')
+
+    const knownHeaders: Session['header'][] = []
+    if (sessionsSvc) {
+      for (const s of sessionsSvc.list()) {
+        if (s.header) knownHeaders.push(s.header)
+      }
+    }
+    if (persistenceSvc) {
+      try {
+        const persisted = await persistenceSvc.list()
+        for (const snap of persisted) {
+          if (snap.header) knownHeaders.push(snap.header)
+        }
+      } catch {
+        // Ignore persistence listing errors on in-memory deployments
+      }
+    }
+
+    const cascadedSessionIds = collectCascadedSessionIds(cleanSid, knownHeaders)
+
+    // Purge live Agent/Session handles, physical JSONL logs, and reconcile `session-query-sqlite` FTS rows
+    const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({
+      sessionIds: cascadedSessionIds,
+      ...(sessionsSvc ? { sessionsSvc } : {}),
+      ...(agentsSvc ? { agentsSvc } : {}),
+      ...(persistenceSvc ? { persistenceSvc } : {}),
+      ...(sessionQuerySvc ? { sessionQuerySvc } : {}),
+    })
+
+    for (const sid of cascadedSessionIds) {
+      cleanupDisposedSession(sid)
+    }
+    frozenPromptCache.clear()
+
+    // STEP 2: Deterministic plain-text cascade + derived synthesis page regeneration + baseline sync
+    const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+
+    const runCascadeCommit = () =>
+      executeSessionMemoryCascadeSync({
+        agentId,
+        cascadedSessionIds,
+        topology,
+        cas,
+        sharePublicFacts,
+        todayDate,
+      })
+
+    const cascadeRes = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:delete-session',
+          label: `Delete session memory cascade for ${cleanSid.slice(0, 8)}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runCascadeCommit)
+          },
+        }).result
+      : runCascadeCommit()
+
+    for (const delId of cascadeRes.deletedItemIds) {
+      purgedItemIds.add(delId)
+    }
+
+    await reconcileAgentIndex(agentId, true, false)
+    if (sharePublicFacts) {
+      for (const otherId of getAllKnownAgentIds()) {
+        if (otherId !== agentId) {
+          await reconcileAgentIndex(otherId, true, false)
+        }
+      }
+    }
+    emitChange()
+
+    return {
+      sessionId: cleanSid,
+      agentId,
+      generationAfterBump,
+      cascadedSessionIds,
+      removedHandoffCount: cascadeRes.removedHandoffCount,
+      strippedJournalParagraphs: cascadeRes.strippedJournalParagraphs,
+      deletedJournalFiles: cascadeRes.deletedJournalFiles,
+      deletedItemIds: cascadeRes.deletedItemIds,
+      prunedMultiSourceItemIds: cascadeRes.prunedMultiSourceItemIds,
+      refreshedDerivedPages: cascadeRes.refreshedDerivedPages,
+      purgedPersistedSessionLogs,
+    }
+  }
+
+  const forgetItem: ApsisMemoryService['forgetItem'] = async (itemId, opts) => {
+    if (opts?.sessionId) {
+      const mode = getSessionMode(opts.sessionId)
+      if (mode !== 'write') {
+        throw new SessionMemoryPermissionError(opts.sessionId, mode, 'write')
+      }
+    }
+
+    const agentId = assertSafeAgentSlug(
+      opts?.agentId ?? (opts?.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
+    )
+    const coreInfra = getCoreInfra()
+    // Fence any concurrent Dreaming run so it cannot commit a pre-tombstone extraction
+    coreInfra?.bumpGeneration(`agent:${agentId}`)
+
+    const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+
+    const runForgetCommit = (): ForgetItemResult =>
+      executeExplicitForgetItemSync({
+        agentId,
+        itemId,
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+        topology,
+        cas,
+        sharePublicFacts,
+        todayDate,
+      })
+
+    const res = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:forget-item',
+          label: `Forget memory item ${itemId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runForgetCommit)
+          },
+        }).result
+      : runForgetCommit()
+
+    if (res.found) {
+      purgedItemIds.add(res.itemId)
+      frozenPromptCache.clear()
+      await reconcileAgentIndex(agentId, true, false)
+      emitChange()
+    }
+    return res
+  }
+
+  const archiveExpiredItems: ApsisMemoryService['archiveExpiredItems'] = async opts => {
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    const todayDate =
+      opts?.todayDate ?? computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const archiveAfterDays =
+      opts?.archiveAfterDays ?? readVolatile(config.archiveInvalidatedAfterDays, 30)
+    const coreInfra = getCoreInfra()
+
+    const runArchive = (): ArchiveExpiredItemsResult =>
+      archiveExpiredInvalidatedItemsSync({
+        agentId,
+        topology,
+        cas,
+        todayDate,
+        archiveAfterDays,
+      })
+
+    const res = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:archive-expired',
+          label: `Archive expired invalidated items for ${agentId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'low',
+          preemptible: true,
+          async run(taskCtx) {
+            return taskCtx.commit(runArchive)
+          },
+        }).result
+      : runArchive()
+
+    if (res.archivedCount > 0) {
+      await reconcileAgentIndex(agentId, true, false)
+      emitChange()
+    }
+    return res
+  }
+
+  const wipeExternalSqliteIndex: ApsisMemoryService['wipeExternalSqliteIndex'] = async rawAgentId => {
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const worker = getWorkerForAgent(agentId)
+    await worker.resetAndWipeSqliteIndex()
+    bumpAgentRevision(agentId)
+    emitChange()
+  }
+
+  const listGrowthProposals: ApsisMemoryService['listGrowthProposals'] = rawAgentId => {
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const paths = topology.ensureAgentScaffold(agentId)
+    return parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+  }
+
+  const proposeUserGrowthDraft: ApsisMemoryService['proposeUserGrowthDraft'] = opts => {
+    if (opts.sessionId) {
+      const mode = getSessionMode(opts.sessionId)
+      if (mode !== 'write') {
+        throw new SessionMemoryPermissionError(opts.sessionId, mode, 'write')
+      }
+    }
+    const agentId = assertSafeAgentSlug(
+      opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
+    )
+    const paths = topology.ensureAgentScaffold(agentId)
+    const created = createUserGrowthDraft({
+      paths,
+      cas,
+      title: opts.title,
+      ...(opts.summary ? { summary: opts.summary } : {}),
+      proposedContent: opts.proposedContent,
+      ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
+    })
+    bumpAgentRevision(agentId)
+    emitChange()
+    return created
+  }
+
+  const evaluateGrowthProposalByAgent: ApsisMemoryService['evaluateGrowthProposalByAgent'] = async (
+    proposalId,
+    opts,
+  ) => {
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    const paths = topology.ensureAgentScaffold(agentId)
+
+    let evaluation = opts?.explicitEvaluation
+    if (!evaluation) {
+      const allProps = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+      const target = allProps.find(p => p.id === proposalId)
+      if (!target) {
+        throw new Error(`[apsis-memory] Growth proposal "${proposalId}" not found.`)
+      }
+
+      const selfMarkdown = cas.read(paths.selfCognitionFile).content.slice(0, 2000)
+      const coreMarkdown = cas.read(paths.coreFile).content.slice(0, 2000)
+      const personaHeader = opts?.agentPersonaPrompt?.trim()
+        ? `Persona Identity Reference:\n${opts.agentPersonaPrompt.trim().slice(0, 1500)}\n\n`
+        : ''
+
+      const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by your user partner.
+Read your current self-cognition and core memory, reflect genuinely from your own perspective, and output ONLY valid JSON:
+{
+  "decision": "approve" | "suggest_revision" | "decline",
+  "feedback": "Your candid first-person feedback in the same language as the draft",
+  "revisedContent": "Optional counter-wording if decision is suggest_revision"
+}`
+
+      const userPrompt = [
+        `<current-self-cognition>\n${selfMarkdown}\n</current-self-cognition>`,
+        `<current-core-memory>\n${coreMarkdown}\n</current-core-memory>`,
+        `<user-growth-draft title="${target.title}">`,
+        target.proposedContent ?? target.summary,
+        `</user-growth-draft>`,
+      ].join('\n\n')
+
+      const selfModelCfg = readVolatile<SelfModelSelectionRef>(config.selfCognitionModel, {
+        mode: 'follow_agent_primary',
+        provider: '',
+        model: '',
+      })
+      const explicitRoute =
+        selfModelCfg.mode === 'custom' && selfModelCfg.provider.trim() && selfModelCfg.model.trim()
+          ? { provider: selfModelCfg.provider.trim(), model: selfModelCfg.model.trim() }
+          : resolveAgentPrimaryModelFallback(agentId) ?? undefined
+
+      if (opts?.customInvokeLlm) {
+        const out = await opts.customInvokeLlm({
+          category: 'memory:self-cognition',
+          role: 'self_cognition',
+          ...(explicitRoute ? { explicitRoute } : {}),
+          system: systemPrompt,
+          prompt: userPrompt,
+        })
+        evaluation = parseAgentGrowthEvaluationJson(out.text)
+      } else {
+        const coreInfra = getCoreInfra()
+        if (!coreInfra) {
+          throw new Error(
+            '[apsis-memory] `@apsis-ai/core-infra` or `customInvokeLlm` is required for Agent growth evaluation.',
+          )
+        }
+        const out = await coreInfra.invokeAuxiliaryModel({
+          category: 'memory:self-cognition',
+          slot: explicitRoute ?? 'organizer',
+          scopeKey: `agent:${agentId}`,
+          system: systemPrompt,
+          prompt: userPrompt,
+          temperature: 0.25,
+        })
+        evaluation = parseAgentGrowthEvaluationJson(out.text)
+      }
+    }
+
+    const updated = applyAgentEvaluationToProposal({
+      paths,
+      cas,
+      proposalId,
+      evaluation,
+    })
+    bumpAgentRevision(agentId)
+    emitChange()
+    return updated
+  }
+
+  const reviewGrowthProposal: ApsisMemoryService['reviewGrowthProposal'] = async (
+    proposalId,
+    opts,
+  ) => {
+    if (opts.sessionId) {
+      const mode = getSessionMode(opts.sessionId)
+      if (mode !== 'write') {
+        throw new SessionMemoryPermissionError(opts.sessionId, mode, 'write')
+      }
+    }
+    const agentId = assertSafeAgentSlug(
+      opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
+    )
+    const paths = topology.ensureAgentScaffold(agentId)
+    const coreInfra = getCoreInfra()
+
+    const runReview = (): ReviewGrowthProposalResult =>
+      reviewAndApplyGrowthProposal({
+        paths,
+        cas,
+        proposalId,
+        actor: opts.actor,
+        decision: opts.decision,
+        ...(opts.feedback ? { feedback: opts.feedback } : {}),
+        ...(opts.explicitPersonaFilePath
+          ? { explicitPersonaFilePath: opts.explicitPersonaFilePath }
+          : {}),
+      })
+
+    const res = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:review-growth-proposal',
+          label: `Review growth proposal ${proposalId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runReview)
+          },
+        }).result
+      : runReview()
+
+    if (res.applied) {
+      frozenPromptCache.clear()
+      await reconcileAgentIndex(agentId, false, false)
+    }
+    bumpAgentRevision(agentId)
+    emitChange()
+    return res
+  }
+
+  const listPersonaVersions: ApsisMemoryService['listPersonaVersions'] = rawAgentId => {
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    return listPersonaVersionBackups(topology.ensureAgentScaffold(agentId))
+  }
+
+  const rollbackPersonaVersion: ApsisMemoryService['rollbackPersonaVersion'] = async (
+    versionId,
+    rawAgentId,
+  ) => {
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const paths = topology.ensureAgentScaffold(agentId)
+    const restored = rollbackPersonaToVersion({
+      paths,
+      cas,
+      versionId,
+    })
+    frozenPromptCache.clear()
+    await reconcileAgentIndex(agentId, false, false)
+    bumpAgentRevision(agentId)
+    emitChange()
+    return restored
+  }
+
   // 6. Register `/memory` Slash Command with strict `readonly` / `incognito` & blank-lock enforcement (`P1-4`)
   ctx.inject(['commands'], child => {
     child.effect(() =>
       child.commands.register({
         definitionId: '@apsis-ai/memory:memory' as NonNullable<CommandDefinition['definitionId']>,
         name: 'memory',
-        description: 'Inspect, search, note, or select blank-session memory mode (/memory status|search|note|handoff|mode|rebuild)',
-        input: { hint: '[status | search <query> | note <text> | handoff | mode <write|readonly|incognito> | rebuild]' },
+        description:
+          'Inspect, search, note, forget, govern, or select blank-session memory mode (/memory status|search|note|forget|delete-session|proposals|handoff|dream|mode|rebuild)',
+        input: {
+          hint: '[status | search <q> | note <text> | forget <itemId> [reason] | delete-session <sid> | proposals | handoff | dream | mode <write|readonly|incognito> | rebuild]',
+        },
         async handler({ agent, rawInput }) {
           const trimmed = rawInput.trim()
           const sid = String(agent.session.id)
@@ -1722,9 +2399,100 @@ export function apply(ctx: Context, config: Config = {}): void {
             return { kind: 'success', text: `Saved atomic memory item ${itemId} to facts_and_prefs.md & inbox.` }
           }
 
+          if (trimmed.startsWith('forget ')) {
+            if (mode !== 'write') {
+              return {
+                kind: 'error',
+                text: `This session is in "${mode}" memory mode; forgetting items is disabled.`,
+              }
+            }
+            const rest = trimmed.slice(7).trim()
+            const spaceIdx = rest.indexOf(' ')
+            const targetItemId = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx).trim()
+            const reason = spaceIdx === -1 ? undefined : rest.slice(spaceIdx + 1).trim()
+            if (!targetItemId) {
+              return { kind: 'error', text: 'Usage: /memory forget <itemId> [reason]' }
+            }
+            const fRes = await forgetItem(targetItemId, {
+              agentId,
+              sessionId: sid,
+              ...(reason ? { reason } : {}),
+            })
+            if (!fRes.found) {
+              return { kind: 'error', text: `Memory item "${targetItemId}" not found.` }
+            }
+            return {
+              kind: 'success',
+              text: `Explicitly forgot item ${fRes.itemId} -> tombstone ${fRes.tombstoneId ?? ''} recorded in .forgotten.jsonl.`,
+            }
+          }
+
+          if (trimmed.startsWith('delete-session ')) {
+            if (mode !== 'write') {
+              return {
+                kind: 'error',
+                text: `This session is in "${mode}" memory mode; session deletion cascade is disabled.`,
+              }
+            }
+            const targetSid = trimmed.slice('delete-session '.length).trim()
+            if (!targetSid) {
+              return { kind: 'error', text: 'Usage: /memory delete-session <sessionId>' }
+            }
+            const delRes = await deleteSessionCascade(targetSid, { agentId })
+            return {
+              kind: 'success',
+              text: `[Session Cascade · ${delRes.sessionId}] Deleted ${String(delRes.deletedItemIds.length)} item(s), pruned ${String(delRes.prunedMultiSourceItemIds.length)} multi-source item(s), stripped ${String(delRes.strippedJournalParagraphs)} journal paragraph(s).`,
+            }
+          }
+
+          if (trimmed === 'proposals') {
+            const props = listGrowthProposals(agentId)
+            if (props.length === 0) {
+              return { kind: 'success', text: 'No growth proposals recorded.' }
+            }
+            return {
+              kind: 'success',
+              text: props
+                .map(
+                  p =>
+                    `• [${p.status}] ${p.id} (${p.direction}, user:${String(p.userApproved)}, agent:${String(p.agentApproved)}) · ${p.title}`,
+                )
+                .join('\n'),
+            }
+          }
+
+          if (trimmed.startsWith('proposal-accept ') || trimmed.startsWith('proposal-reject ')) {
+            if (mode !== 'write') {
+              return {
+                kind: 'error',
+                text: `This session is in "${mode}" memory mode; reviewing growth proposals is disabled.`,
+              }
+            }
+            const isAccept = trimmed.startsWith('proposal-accept ')
+            const propId = trimmed
+              .slice((isAccept ? 'proposal-accept ' : 'proposal-reject ').length)
+              .trim()
+            if (!propId) {
+              return {
+                kind: 'error',
+                text: 'Usage: /memory proposal-accept <id> | /memory proposal-reject <id>',
+              }
+            }
+            const revRes = await reviewGrowthProposal(propId, {
+              agentId,
+              sessionId: sid,
+              actor: 'user',
+              decision: isAccept ? 'accept' : 'reject',
+            })
+            return {
+              kind: 'success',
+              text: `Proposal ${revRes.proposal.id} -> status=${revRes.proposal.status}, applied=${String(revRes.applied)}${revRes.backupVersion ? ` (backup: ${revRes.backupVersion.versionId})` : ''}.`,
+            }
+          }
+
           return {
             kind: 'error',
-            text: 'Unknown subcommand. Supported: status, search <q>, note <text>, handoff, mode <write|readonly|incognito>, rebuild.',
+            text: 'Unknown subcommand. Supported: status, search <q>, note <text>, forget <id>, delete-session <sid>, proposals, handoff, dream, mode <write|readonly|incognito>, rebuild.',
           }
         },
       }),
@@ -2030,6 +2798,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     runDreaming,
     addQuickNote,
     syncSessionHandoff,
+    reconcileSessionTurnReplacement,
+    deleteSessionCascade,
+    forgetItem,
+    archiveExpiredItems,
+    wipeExternalSqliteIndex,
+    listGrowthProposals,
+    proposeUserGrowthDraft,
+    evaluateGrowthProposalByAgent,
+    reviewGrowthProposal,
+    listPersonaVersions,
+    rollbackPersonaVersion,
     exportBundle: (destDir, agentId) => exportMemoryBundle(topology, agentId ?? getDefaultAgentId(), destDir),
     async importBundle(srcDir, agentId, options) {
       const targetId = agentId ?? getDefaultAgentId()

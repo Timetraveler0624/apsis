@@ -1,0 +1,1380 @@
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { writeJsonAtomicSync } from '@apsis-ai/core-infra'
+import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import {
+  isReplacementSurfaceEvent,
+  pluginRecordOf,
+  type Session,
+  type SessionEvent,
+  type SessionHeader,
+  type SessionId,
+} from '@deepseek-ai/dsh-session'
+import type { CasFileStore } from './cas-fs.js'
+import {
+  parseGrowthProposalRecords,
+  serializeGrowthProposalRecords,
+} from './growth-cards.js'
+import { parseHandoffDocument, serializeHandoffDocument } from './handoff.js'
+import { toPosixRelPath, type AgentMemoryPaths, type MemoryStorageTopology } from './layout.js'
+import {
+  appendAtomicItems,
+  extractAtomicItems,
+  generateDeterministicItemId,
+  parseAtomicDocument,
+  serializeAtomicDocument,
+  type AtomicDocNode,
+  type AtomicMarkdownDocument,
+} from './parser/atomic-items.js'
+import {
+  parseDerivedPage,
+  reconcileDerivedPageManualEdit,
+  serializeDerivedPage,
+  type DerivedPageBlock,
+} from './parser/derived-page.js'
+import {
+  parseJournalDocument,
+  serializeJournalDocument,
+  stripJournalParagraphsBySession,
+} from './parser/journal-doc.js'
+import { sanitizeSecrets } from './sanitizer.js'
+import {
+  buildDesensitizedFingerprint,
+  readAgentTombstones,
+  serializeForgottenJsonl,
+  type ForgottenTombstoneEntry,
+} from './tombstone.js'
+import type {
+  ApsisMemoryRecallMessageSource,
+  ArchiveExpiredItemsResult,
+  AtomicItemCategory,
+  AtomicMemoryItem,
+  ForgetItemResult,
+  LinearTurnReplacementResult,
+} from './types.js'
+
+const PERSON_SLUG_SAFE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
+
+export function sanitizePersonSlug(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const ascii = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  if (ascii && /[a-z0-9]/.test(ascii)) {
+    const normalized = /^[a-z0-9]/.test(ascii) ? ascii : `p_${ascii}`
+    if (PERSON_SLUG_SAFE_RE.test(normalized)) return normalized
+  }
+  // Deterministic ASCII-safe slug (`p_<8hex>`) for pure CJK / Unicode person names (e.g. "小林" -> `p_...`)
+  const hashSlug = `p_${generateDeterministicItemId(`person:${trimmed.toLowerCase()}`).slice(2, 10)}`
+  return PERSON_SLUG_SAFE_RE.test(hashSlug) ? hashSlug : null
+}
+
+export function loadSuppressedDerivedKeySet(suppressedFilePath: string): Set<string> {
+  if (!existsSync(suppressedFilePath)) return new Set()
+  try {
+    const parsed = JSON.parse(readFileSync(suppressedFilePath, 'utf8')) as unknown
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === 'string'))
+    }
+  } catch {
+    // Ignore malformed file
+  }
+  return new Set()
+}
+
+function preserveTopAndPinnedBlocks(
+  existingMarkdown: string,
+  defaultH1: string,
+): DerivedPageBlock[] {
+  const parsed = parseDerivedPage(existingMarkdown)
+  const kept: DerivedPageBlock[] = []
+  let hasH1 = false
+
+  for (const b of parsed.blocks) {
+    if (b.kind === 'heading' && /^#\s+/u.test(b.raw.trim())) {
+      if (!hasH1) {
+        kept.push(b)
+        hasH1 = true
+      }
+      continue
+    }
+    if (b.kind === 'pinned' || b.kind === 'unclosed_pinned' || b.kind === 'code_fence') {
+      kept.push(b)
+    }
+  }
+
+  if (!hasH1) {
+    kept.unshift({
+      kind: 'heading',
+      raw: defaultH1,
+    })
+  }
+  return kept
+}
+
+export function renderCoreDerivedMarkdown(
+  existingCoreMarkdown: string,
+  activeFacts: readonly AtomicMemoryItem[],
+  activeExperiences: readonly AtomicMemoryItem[],
+  suppressedKeys: ReadonlySet<string>,
+): string {
+  const nextBlocks = preserveTopAndPinnedBlocks(existingCoreMarkdown, '# Core Memory Snapshot')
+
+  const topFacts = [...activeFacts]
+    .filter(item => item.extraMeta?.tier !== '1')
+    .sort((a, b) => (b.proof ?? 1) - (a.proof ?? 1) || b.since.localeCompare(a.since))
+    .slice(0, 30)
+    .filter(item => !suppressedKeys.has(item.id))
+
+  if (topFacts.length > 0) {
+    nextBlocks.push({
+      kind: 'heading',
+      raw: '## Key Facts & Preferences',
+    })
+    for (const item of topFacts) {
+      nextBlocks.push({
+        kind: 'derived',
+        content: `- ${item.text}`,
+        derivedFrom: [item.id],
+        placement: 'inline',
+      })
+    }
+  }
+
+  const topExp = [...activeExperiences]
+    .sort((a, b) => b.since.localeCompare(a.since))
+    .slice(0, 8)
+    .filter(item => !suppressedKeys.has(item.id))
+
+  if (topExp.length > 0) {
+    nextBlocks.push({
+      kind: 'heading',
+      raw: '## Recent Milestones',
+    })
+    for (const item of topExp) {
+      nextBlocks.push({
+        kind: 'derived',
+        content: `- ${item.text}`,
+        derivedFrom: [item.id],
+        placement: 'inline',
+      })
+    }
+  }
+
+  const rendered = serializeDerivedPage({
+    blocks: nextBlocks,
+    trailingNewline: true,
+  })
+  const lines = rendered.split('\n')
+  return lines.length <= 200 ? rendered : `${lines.slice(0, 199).join('\n')}\n`
+}
+
+export function renderSelfCognitionDerivedMarkdown(
+  existingSelfMarkdown: string,
+  selfItems: readonly AtomicMemoryItem[],
+  synthesizedNarrative: string | null,
+  suppressedKeys: ReadonlySet<string>,
+): string {
+  const nextBlocks = preserveTopAndPinnedBlocks(existingSelfMarkdown, '# Self Cognition')
+  const eligible = selfItems.filter(i => !suppressedKeys.has(i.id))
+
+  if (eligible.length > 0) {
+    const combinedKey = eligible.map(i => i.id).join(',')
+    if (synthesizedNarrative && !suppressedKeys.has(combinedKey)) {
+      nextBlocks.push({
+        kind: 'derived',
+        content: sanitizeSecrets(synthesizedNarrative.trim()).sanitizedText,
+        derivedFrom: eligible.map(i => i.id),
+        placement: 'newline',
+      })
+    } else {
+      for (const item of eligible) {
+        nextBlocks.push({
+          kind: 'derived',
+          content: `- ${item.text}`,
+          derivedFrom: [item.id],
+          placement: 'inline',
+        })
+      }
+    }
+  }
+
+  return serializeDerivedPage({
+    blocks: nextBlocks,
+    trailingNewline: true,
+  })
+}
+
+export function renderWorldviewDerivedMarkdown(
+  existingWorldviewMarkdown: string,
+  worldviewItems: readonly AtomicMemoryItem[],
+  suppressedKeys: ReadonlySet<string>,
+): string {
+  const nextBlocks = preserveTopAndPinnedBlocks(existingWorldviewMarkdown, '# Worldview & Craft')
+  const eligible = worldviewItems.filter(i => !suppressedKeys.has(i.id))
+
+  for (const item of eligible) {
+    nextBlocks.push({
+      kind: 'derived',
+      content: `- ${item.text}`,
+      derivedFrom: [item.id],
+      placement: 'inline',
+    })
+  }
+
+  return serializeDerivedPage({
+    blocks: nextBlocks,
+    trailingNewline: true,
+  })
+}
+
+export function renderRelationCardDerivedMarkdown(
+  existingCardMarkdown: string,
+  personDisplayName: string,
+  relationItems: readonly AtomicMemoryItem[],
+  suppressedKeys: ReadonlySet<string>,
+): { markdown: string; hasNonHeadingContent: boolean } {
+  const nextBlocks = preserveTopAndPinnedBlocks(
+    existingCardMarkdown,
+    `# ${personDisplayName}`,
+  )
+  const eligible = relationItems.filter(i => !suppressedKeys.has(i.id))
+
+  for (const item of eligible) {
+    nextBlocks.push({
+      kind: 'derived',
+      content: `- ${item.text}`,
+      derivedFrom: [item.id],
+      placement: 'inline',
+    })
+  }
+
+  const hasNonHeadingContent = nextBlocks.some(b => b.kind !== 'heading')
+  return {
+    markdown: serializeDerivedPage({
+      blocks: nextBlocks,
+      trailingNewline: true,
+    }),
+    hasNonHeadingContent,
+  }
+}
+
+/**
+ * Deterministically regenerate all derived synthesis pages (`CORE.md`, `cognition/self.md`,
+ * `cognition/worldview.md`, and `cognition/relations/*.md`) from remaining active atomic items,
+ * ALWAYS synchronously updating `.snapshots/baseline/<relPath>` in the exact same step (`Clair 2B Convention #1`)!
+ */
+export function regenerateAgentDerivedPagesSync(options: {
+  readonly paths: AgentMemoryPaths
+  readonly cas: CasFileStore
+  readonly todayDate: string
+  readonly activeFacts?: readonly AtomicMemoryItem[]
+  readonly activeExperiences?: readonly AtomicMemoryItem[]
+  readonly synthesizedSelfNarrative?: string | null
+}): string[] {
+  const { paths, cas, todayDate } = options
+  const suppressedKeys = loadSuppressedDerivedKeySet(paths.suppressedDerivedFile)
+
+  const activeFacts =
+    options.activeFacts ??
+    extractAtomicItems(parseAtomicDocument(cas.read(paths.itemFiles.facts_and_prefs).content), {
+      includeInvalidated: false,
+    })
+  const activeExp =
+    options.activeExperiences ??
+    extractAtomicItems(parseAtomicDocument(cas.read(paths.itemFiles.experiences).content), {
+      includeInvalidated: false,
+    })
+
+  const refreshedRelPaths: string[] = []
+
+  const writeDerivedPageWithBaseline = (
+    absPagePath: string,
+    renderFn: (protectedCurrentContent: string) => string,
+  ): void => {
+    const rel = toPosixRelPath(paths.agentDir, absPagePath)
+    const baselinePath = join(paths.baselineDir, rel)
+    const curPage = cas.read(absPagePath)
+    const curBaseline = cas.read(baselinePath)
+
+    let baseContent = curPage.content
+    let expectedSha = curPage.exists ? curPage.sha256 : null
+
+    // If user edited the derived page concurrently before quiet-window flush ran, auto-pin their edit first so zero manual text is ever lost!
+    if (curPage.exists && curBaseline.exists && curPage.sha256 !== curBaseline.sha256) {
+      const diff = reconcileDerivedPageManualEdit(curBaseline.content, curPage.content, todayDate)
+      if (diff.promotedCount > 0 || diff.updatedPinnedCount > 0) {
+        baseContent = serializeDerivedPage(diff.protectedDocument)
+        expectedSha = cas.write(absPagePath, baseContent, expectedSha)
+      }
+    }
+
+    const nextContent = renderFn(baseContent)
+    if (!curPage.exists || nextContent !== baseContent) {
+      cas.write(absPagePath, nextContent, expectedSha)
+      cas.write(baselinePath, nextContent)
+      refreshedRelPaths.push(rel)
+    } else if (!curBaseline.exists || curBaseline.content !== nextContent) {
+      cas.write(baselinePath, nextContent)
+    }
+  }
+
+  // 1. `CORE.md`
+  writeDerivedPageWithBaseline(paths.coreFile, cur =>
+    renderCoreDerivedMarkdown(cur, activeFacts, activeExp, suppressedKeys),
+  )
+
+  // 2. `cognition/self.md`
+  const selfItems = activeFacts.filter(i => /^我/u.test(i.text.trim()) || i.extraMeta?.topic === 'self')
+  writeDerivedPageWithBaseline(paths.selfCognitionFile, cur =>
+    renderSelfCognitionDerivedMarkdown(
+      cur,
+      selfItems,
+      options.synthesizedSelfNarrative ?? null,
+      suppressedKeys,
+    ),
+  )
+
+  // 3. `cognition/worldview.md`
+  const worldviewItems = [...activeFacts, ...activeExp].filter(
+    i => i.extraMeta?.topic === 'worldview',
+  )
+  if (worldviewItems.length > 0 || existsSync(paths.worldviewFile)) {
+    writeDerivedPageWithBaseline(paths.worldviewFile, cur =>
+      renderWorldviewDerivedMarkdown(cur, worldviewItems, suppressedKeys),
+    )
+  }
+
+  // 4. `cognition/relations/<personSlug>.md` (Tier 1 & Tier 0 impression cards)
+  const itemsByPerson = new Map<string, { displayName: string; items: AtomicMemoryItem[] }>()
+  for (const item of [...activeFacts, ...activeExp]) {
+    const rawPerson = item.extraMeta?.person
+    if (!rawPerson) continue
+    const slug = sanitizePersonSlug(rawPerson)
+    if (!slug) continue
+    const display = item.extraMeta?.person_name
+      ? decodeURIComponent(item.extraMeta.person_name)
+      : rawPerson
+    let group = itemsByPerson.get(slug)
+    if (!group) {
+      group = { displayName: display, items: [] }
+      itemsByPerson.set(slug, group)
+    }
+    group.items.push(item)
+  }
+
+  const existingRelationSlugs = new Set<string>()
+  if (existsSync(paths.relationsDir)) {
+    for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        existingRelationSlugs.add(entry.name.slice(0, -3))
+      }
+    }
+  }
+
+  const allSlugs = new Set<string>([...itemsByPerson.keys(), ...existingRelationSlugs])
+  for (const slug of allSlugs) {
+    const cardPath = join(paths.relationsDir, `${slug}.md`)
+    const rel = toPosixRelPath(paths.agentDir, cardPath)
+    const baselinePath = join(paths.baselineDir, rel)
+    const group = itemsByPerson.get(slug)
+
+    if (!group || group.items.length === 0) {
+      if (!existsSync(cardPath)) continue
+      const curCard = cas.read(cardPath)
+      const rendered = renderRelationCardDerivedMarkdown(curCard.content, slug, [], suppressedKeys)
+      if (!rendered.hasNonHeadingContent) {
+        // All supporting atomic items were deleted and no user `pinned` blocks exist -> remove empty card & baseline!
+        rmSync(cardPath, { force: true })
+        cas.forgetHash(cardPath)
+        rmSync(baselinePath, { force: true })
+        cas.forgetHash(baselinePath)
+        refreshedRelPaths.push(rel)
+      } else {
+        writeDerivedPageWithBaseline(cardPath, cur =>
+          renderRelationCardDerivedMarkdown(cur, slug, [], suppressedKeys).markdown,
+        )
+      }
+      continue
+    }
+
+    writeDerivedPageWithBaseline(cardPath, cur =>
+      renderRelationCardDerivedMarkdown(cur, group.displayName, group.items, suppressedKeys)
+        .markdown,
+    )
+  }
+
+  return refreshedRelPaths
+}
+
+// --- 1. Multi-Branch Fork & Lineage Detection (`Spec §5.3`) ---
+
+const BRANCHING_PLUGIN_EVENT_RE = /^plugin:(?!apsis-memory\/session-mode)[a-z0-9._/-]*\/(?:fork|branch|tree-branch)(?:$|[-_/])/iu
+
+export function isBranchingPluginEvent(event: SessionEvent): boolean {
+  const rec = pluginRecordOf(event)
+  if (!rec) return false
+  return BRANCHING_PLUGIN_EVENT_RE.test(rec.type)
+}
+
+export function isSeededForkSession(
+  session: Session,
+  events: readonly SessionEvent[],
+): boolean {
+  if (session.header?.origin === 'subagent') return false
+  if (session.header?.isSeeded === true) return true
+  const inheritedCount = Number(
+    (session as unknown as { inheritedEventCount?: number }).inheritedEventCount ?? 0,
+  )
+  if (inheritedCount > 0) return true
+
+  for (const ev of events) {
+    if (
+      ev.type === 'session/end-seed' &&
+      ev.data &&
+      typeof ev.data === 'object' &&
+      (ev.data as { inherited?: unknown }).inherited === true
+    ) {
+      return true
+    }
+    if (isBranchingPluginEvent(ev)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Extract the immutable `MessageId` of the session's first authentic human `user/message`.
+ * Because DSH `buildForkSeed` copies exact frozen prefix events into forked child sessions,
+ * any child forked from Session A shares the exact same root user `MessageId`!
+ */
+export function extractRootUserMessageId(events: readonly SessionEvent[]): string | null {
+  for (const ev of events) {
+    if (
+      ev.type === 'user/message' &&
+      ev.data &&
+      typeof ev.data === 'object' &&
+      (ev.data as { source?: { kind?: string } }).source?.kind === 'user' &&
+      typeof (ev.data as { id?: unknown }).id === 'string'
+    ) {
+      return (ev.data as { id: string }).id
+    }
+  }
+  return null
+}
+
+// --- 2. Linear `ReplacementSurfaceEvent` Turn Mapping & Deterministic Invalidation (`Spec §5.3`) ---
+
+export function isUserConversationReplacementEvent(event: SessionEvent): boolean {
+  if (!isReplacementSurfaceEvent(event)) return false
+  // Ignore system-prompt node-0 normalization, developer tool updates, and single tool-result rewrites
+  if (
+    event.type === 'system/message' ||
+    event.type === 'developer/message' ||
+    event.type === 'tool/result'
+  ) {
+    return false
+  }
+  if (event.type === 'user/message') {
+    const srcKind = (event.data as { source?: { kind?: string } } | undefined)?.source?.kind
+    // Compaction checkpoints shadow historical surface ranges — NEVER treat compaction as undo/regenerate!
+    if (
+      srcKind === 'compact-checkpoint' ||
+      srcKind === 'apsis:memory-recall' ||
+      srcKind === 'runtime-context' ||
+      srcKind === 'tool-registry'
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+export function extractReplacedTurnsFromLog(
+  events: readonly SessionEvent[],
+  replacementEvent: SessionEvent,
+): { replacedTurnNumbers: number[]; startSeq: number } | null {
+  if (!isUserConversationReplacementEvent(replacementEvent)) return null
+  const op = replacementEvent.surfaceOp
+  if (!op || op === 'append') return null
+
+  const startSeq = Number(op.startSeq)
+  const endSeq = Number(op.endSeq)
+  if (!Number.isFinite(startSeq) || !Number.isFinite(endSeq)) return null
+
+  const shadowedSet = new Set<number>()
+  const cited = (replacementEvent as { sourceEventSeqs?: readonly number[] }).sourceEventSeqs
+  if (Array.isArray(cited)) {
+    for (const s of cited) shadowedSet.add(Number(s))
+  }
+
+  let currentTurn = 0
+  let sawExplicitTurnStart = false
+  let pendingAssistantInInferredTurn = false
+  const replacedTurns = new Set<number>()
+
+  for (const ev of events) {
+    const seq = Number(ev.seq)
+    if (seq >= Number(replacementEvent.seq)) break
+
+    if (ev.type === 'turn/start') {
+      sawExplicitTurnStart = true
+      const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+      currentTurn = explicitTurn >= 1 ? explicitTurn : currentTurn + 1
+    } else if (!sawExplicitTurnStart) {
+      if (ev.type === 'user/message') {
+        const kind = (ev.data as { source?: { kind?: string } } | undefined)?.source?.kind
+        if (kind === 'user' || kind === 'retry') {
+          if (currentTurn === 0 || pendingAssistantInInferredTurn) {
+            currentTurn += 1
+            pendingAssistantInInferredTurn = false
+          }
+        }
+      } else if (ev.type === 'assistant/message') {
+        if (currentTurn === 0) currentTurn = 1
+        pendingAssistantInInferredTurn = true
+      }
+    }
+
+    const inReplacedRange = (seq >= startSeq && seq <= endSeq) || shadowedSet.has(seq)
+    if (inReplacedRange && currentTurn >= 1) {
+      replacedTurns.add(currentTurn)
+    }
+  }
+
+  return {
+    replacedTurnNumbers: [...replacedTurns].sort((a, b) => a - b),
+    startSeq,
+  }
+}
+
+function parseSessionAnchor(
+  anchor: string,
+): { readonly sessionId: string; readonly turnStart?: number; readonly turnEnd?: number } | null {
+  const m = /^s_([^#]+)(?:#t(\d+)(?:-(\d+))?)?$/u.exec(anchor.trim())
+  if (!m?.[1]) return null
+  if (!m[2]) {
+    return { sessionId: m[1] }
+  }
+  const s = Number(m[2])
+  const e = m[3] ? Number(m[3]) : s
+  return {
+    sessionId: m[1],
+    turnStart: Math.min(s, e),
+    turnEnd: Math.max(s, e),
+  }
+}
+
+function anchorOverlapsReplacedTurns(
+  anchor: string,
+  targetSessionId: string,
+  replacedTurnSet: ReadonlySet<number>,
+): boolean {
+  const parsed = parseSessionAnchor(anchor)
+  if (!parsed || parsed.sessionId !== targetSessionId) return false
+  if (parsed.turnStart === undefined || parsed.turnEnd === undefined) {
+    return false
+  }
+  for (let t = parsed.turnStart; t <= parsed.turnEnd; t += 1) {
+    if (replacedTurnSet.has(t)) return true
+  }
+  return false
+}
+
+export function executeLinearTurnReplacementSync(options: {
+  readonly agentId: string
+  readonly sessionId: string
+  readonly replacedTurnNumbers: readonly number[]
+  readonly rewindDreamSeqTo?: number
+  readonly topology: MemoryStorageTopology
+  readonly cas: CasFileStore
+  readonly sharePublicFacts: boolean
+  readonly todayDate: string
+}): LinearTurnReplacementResult {
+  const cleanSessionId = options.sessionId.replace(/^s_/, '')
+  const replacedSet = new Set(options.replacedTurnNumbers.filter(n => Number.isInteger(n) && n >= 1))
+  const paths = options.topology.ensureAgentScaffold(options.agentId)
+
+  const invalidatedItemIds: string[] = []
+  const prunedMultiSourceItemIds: string[] = []
+  let strippedJournalParagraphs = 0
+  let itemsMutated = false
+
+  if (replacedSet.size > 0) {
+    const targetFiles = [
+      ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
+      paths.itemFiles.facts_and_prefs,
+      paths.itemFiles.experiences,
+      paths.itemFiles.observations,
+      paths.itemFiles.passersby,
+    ]
+
+    for (const filePath of targetFiles) {
+      if (!existsSync(filePath)) continue
+      const curRead = options.cas.read(filePath)
+      const doc = parseAtomicDocument(curRead.content)
+      let fileDirty = false
+
+      const nextNodes: AtomicDocNode[] = doc.nodes.map(node => {
+        if (node.kind !== 'atomic' || node.item.invalidAt) return node
+
+        const remainingSrc = node.item.src.filter(
+          a => !anchorOverlapsReplacedTurns(a, cleanSessionId, replacedSet),
+        )
+        if (remainingSrc.length === node.item.src.length) {
+          return node
+        }
+
+        fileDirty = true
+        itemsMutated = true
+
+        if (remainingSrc.length === 0) {
+          invalidatedItemIds.push(node.item.id)
+          return {
+            kind: 'atomic',
+            item: {
+              ...node.item,
+              invalidAt: options.todayDate,
+            },
+            explicitProof: node.explicitProof,
+          }
+        }
+
+        prunedMultiSourceItemIds.push(node.item.id)
+        const nextProof = Math.max(1, remainingSrc.length)
+        return {
+          kind: 'atomic',
+          item: {
+            ...node.item,
+            src: remainingSrc,
+            proof: nextProof,
+          },
+          explicitProof: nextProof > 1,
+        }
+      })
+
+      if (fileDirty) {
+        options.cas.write(
+          filePath,
+          serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
+          curRead.sha256,
+        )
+      }
+    }
+
+    // Strip journal paragraphs whose `src` exclusively cites the replaced turns
+    if (existsSync(paths.journalDir)) {
+      for (const entry of readdirSync(paths.journalDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+        const jPath = join(paths.journalDir, entry.name)
+        const curJ = options.cas.read(jPath)
+        const jDoc = parseJournalDocument(curJ.content)
+        let jDirty = false
+        const nextBlocks = []
+
+        for (const block of jDoc.blocks) {
+          if (block.kind !== 'paragraph' || !block.src) {
+            nextBlocks.push(block)
+            continue
+          }
+          const origins = block.src
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+          const kept = origins.filter(
+            o => !anchorOverlapsReplacedTurns(o, cleanSessionId, replacedSet),
+          )
+          if (kept.length === 0) {
+            strippedJournalParagraphs += 1
+            jDirty = true
+            continue
+          }
+          if (kept.length < origins.length) {
+            jDirty = true
+            nextBlocks.push({ ...block, src: kept.join(',') })
+            continue
+          }
+          nextBlocks.push(block)
+        }
+
+        if (jDirty) {
+          const hasRemainingPara = nextBlocks.some(b => b.kind === 'paragraph')
+          if (!hasRemainingPara) {
+            rmSync(jPath, { force: true })
+            options.cas.forgetHash(jPath)
+          } else {
+            options.cas.write(
+              jPath,
+              serializeJournalDocument({ blocks: nextBlocks, trailingNewline: true }),
+              curJ.sha256,
+            )
+          }
+        }
+      }
+    }
+  }
+
+  // Rewind `dreamedUpToSeq` watermark so the regenerated turn(s) will be consolidated on next Dreaming run!
+  let rewoundDreamWatermarkTo: number | null = null
+  if (existsSync(paths.dreamingStateFile)) {
+    try {
+      const state = JSON.parse(readFileSync(paths.dreamingStateFile, 'utf8')) as {
+        sessions?: Record<string, { dreamedUpToSeq: number; lastDreamedAt: number }>
+        lastRunAt?: number
+      }
+      const prevEntry = state.sessions?.[cleanSessionId]
+      if (prevEntry !== undefined) {
+        const targetCap =
+          options.rewindDreamSeqTo !== undefined ? Math.max(0, options.rewindDreamSeqTo) : 0
+        if (prevEntry.dreamedUpToSeq > targetCap) {
+          rewoundDreamWatermarkTo = targetCap
+          const nextSessions = {
+            ...state.sessions,
+            [cleanSessionId]: {
+              dreamedUpToSeq: targetCap,
+              lastDreamedAt: Date.now(),
+            },
+          }
+          writeJsonAtomicSync(paths.dreamingStateFile, {
+            ...state,
+            sessions: nextSessions,
+          })
+        }
+      }
+    } catch {
+      // Ignore state read failure
+    }
+  }
+
+  const refreshedDerivedPages = itemsMutated
+    ? regenerateAgentDerivedPagesSync({
+        paths,
+        cas: options.cas,
+        todayDate: options.todayDate,
+      })
+    : []
+
+  return {
+    sessionId: cleanSessionId,
+    agentId: options.agentId,
+    replacedTurnNumbers: [...replacedSet].sort((a, b) => a - b),
+    invalidatedItemIds,
+    prunedMultiSourceItemIds,
+    strippedJournalParagraphs,
+    rewoundDreamWatermarkTo,
+    refreshedDerivedPages,
+  }
+}
+
+// --- 3. Generation-Fenced Full-Scope Session Deletion (`Spec §5.4.2`) ---
+
+export function collectCascadedSessionIds(
+  rootSessionId: string,
+  knownHeaders: readonly Pick<SessionHeader, 'id' | 'parentSession' | 'origin'>[],
+): string[] {
+  const cleanRoot = rootSessionId.replace(/^s_/, '')
+  const childrenByParent = new Map<string, string[]>()
+
+  for (const h of knownHeaders) {
+    if (!h.parentSession) continue
+    const pid = String(h.parentSession)
+    const cid = String(h.id)
+    // Include subagent descendants and any child session recording `parentSession`
+    let list = childrenByParent.get(pid)
+    if (!list) {
+      list = []
+      childrenByParent.set(pid, list)
+    }
+    list.push(cid)
+  }
+
+  const visited = new Set<string>([cleanRoot])
+  const queue: string[] = [cleanRoot]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    const kids = childrenByParent.get(cur) ?? []
+    for (const kid of kids) {
+      if (!visited.has(kid)) {
+        visited.add(kid)
+        queue.push(kid)
+      }
+    }
+  }
+
+  return [...visited]
+}
+
+export async function purgeHostSessionArtifactsAsync(options: {
+  readonly sessionIds: readonly string[]
+  readonly sessionsSvc?: {
+    get(id: SessionId): Session | undefined
+    list(): readonly Session[]
+    detach?(id: SessionId): boolean
+  }
+  readonly agentsSvc?: {
+    get(id: SessionId): { cancel?(cause: unknown): void; dispose?(): Promise<void> | void } | undefined
+  }
+  readonly persistenceSvc?: {
+    stat(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
+  }
+  readonly sessionQuerySvc?: {
+    searchSessions?(req: { query: string; limit: number }): Promise<unknown>
+  }
+}): Promise<number> {
+  let purgedPersistedLogs = 0
+
+  for (const rawSid of options.sessionIds) {
+    const sid = rawSid as SessionId
+
+    // 1. Stop & dispose live Agent / detach live Session so write handles close cleanly before disk removal
+    const liveAgent = options.agentsSvc?.get(sid)
+    if (liveAgent) {
+      try {
+        liveAgent.cancel?.({ kind: 'disposed' })
+      } catch {
+        // Ignore
+      }
+      try {
+        await liveAgent.dispose?.()
+      } catch {
+        // Ignore
+      }
+    }
+
+    try {
+      options.sessionsSvc?.detach?.(sid)
+    } catch {
+      // Ignore
+    }
+
+    // 2. Remove durable JSONL session log directory via `sessionPersistence.stat(sid).location`
+    if (options.persistenceSvc) {
+      try {
+        const snap = await options.persistenceSvc.stat(sid)
+        const locPath = snap?.location?.path
+        if (locPath && existsSync(locPath)) {
+          const absLoc = resolve(locPath)
+          const parentDir = dirname(absLoc)
+          const parentName = basename(parentDir)
+          // Safety check: JSONL backend places each session in its own per-session directory (`parentName` contains/matches `sid`),
+          // otherwise remove only the exact artifact file!
+          if (parentName === rawSid || parentName.includes(rawSid)) {
+            rmSync(parentDir, { recursive: true, force: true })
+          } else {
+            rmSync(absLoc, { force: true })
+          }
+          purgedPersistedLogs += 1
+        }
+      } catch {
+        // Ignore if session was never materialized to disk
+      }
+    }
+  }
+
+  // 3. Trigger immediate `session-query-sqlite` reconciliation so `persisted_docs` & `live_docs` FTS rows are purged now!
+  if (options.sessionQuerySvc && typeof options.sessionQuerySvc.searchSessions === 'function') {
+    try {
+      await options.sessionQuerySvc.searchSessions({
+        query: 'apsis_session_delete_reconcile_probe',
+        limit: 1,
+      })
+    } catch {
+      // Ignore `SESSION_QUERY_SEARCH_DISABLED` or empty-corpus errors
+    }
+  }
+
+  return purgedPersistedLogs
+}
+
+function isOriginFromSessions(origin: string, targetSessionSet: ReadonlySet<string>): boolean {
+  const parsed = parseSessionAnchor(origin)
+  return parsed !== null && targetSessionSet.has(parsed.sessionId)
+}
+
+export function executeSessionMemoryCascadeSync(options: {
+  readonly agentId: string
+  readonly cascadedSessionIds: readonly string[]
+  readonly topology: MemoryStorageTopology
+  readonly cas: CasFileStore
+  readonly sharePublicFacts: boolean
+  readonly todayDate: string
+}): {
+  readonly removedHandoffCount: number
+  readonly strippedJournalParagraphs: number
+  readonly deletedJournalFiles: number
+  readonly deletedItemIds: readonly string[]
+  readonly prunedMultiSourceItemIds: readonly string[]
+  readonly refreshedDerivedPages: readonly string[]
+} {
+  const targetSet = new Set(options.cascadedSessionIds.map(s => s.replace(/^s_/, '')))
+  const paths = options.topology.ensureAgentScaffold(options.agentId)
+
+  // 1. Clean `HANDOFF.md` entries for deleted sessions
+  let removedHandoffCount = 0
+  if (existsSync(paths.handoffFile)) {
+    const curHandoff = options.cas.read(paths.handoffFile)
+    const handoffDoc = parseHandoffDocument(curHandoff.content)
+    const keptEntries = handoffDoc.entries.filter(e => !targetSet.has(e.sessionId.replace(/^s_/, '')))
+    removedHandoffCount = handoffDoc.entries.length - keptEntries.length
+    if (removedHandoffCount > 0) {
+      options.cas.write(
+        paths.handoffFile,
+        serializeHandoffDocument({ ...handoffDoc, entries: keptEntries }),
+        curHandoff.sha256,
+      )
+    }
+  }
+
+  // 2. Strip matching narrative paragraphs from `journal/*.md` (preserving same-day paragraphs from other sessions!)
+  let strippedJournalParagraphs = 0
+  let deletedJournalFiles = 0
+  if (existsSync(paths.journalDir)) {
+    for (const entry of readdirSync(paths.journalDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+      const jPath = join(paths.journalDir, entry.name)
+      const curJ = options.cas.read(jPath)
+      let jDoc = parseJournalDocument(curJ.content)
+      let fileRemovedCount = 0
+      let fileDirtyCount = 0
+
+      for (const sid of targetSet) {
+        const res = stripJournalParagraphsBySession(jDoc, sid)
+        jDoc = res.doc
+        fileRemovedCount += res.removedCount
+        fileDirtyCount += res.dirtyMixedCount
+      }
+
+      strippedJournalParagraphs += fileRemovedCount
+      if (fileRemovedCount > 0 || fileDirtyCount > 0) {
+        const hasAnyRemainingParagraph = jDoc.blocks.some(b => b.kind === 'paragraph')
+        if (!hasAnyRemainingParagraph) {
+          rmSync(jPath, { force: true })
+          options.cas.forgetHash(jPath)
+          deletedJournalFiles += 1
+        } else {
+          options.cas.write(jPath, serializeJournalDocument(jDoc), curJ.sha256)
+        }
+      }
+    }
+  }
+
+  // 3. Prune `dreaming_state.json` watermarks & session-named `.snapshots/` files
+  if (existsSync(paths.dreamingStateFile)) {
+    try {
+      const state = JSON.parse(readFileSync(paths.dreamingStateFile, 'utf8')) as {
+        sessions?: Record<string, { dreamedUpToSeq: number; lastDreamedAt: number }>
+        lastRunAt?: number
+      }
+      if (state.sessions) {
+        let stateMutated = false
+        const nextSessions = { ...state.sessions }
+        for (const sid of targetSet) {
+          if (sid in nextSessions) {
+            delete nextSessions[sid]
+            stateMutated = true
+          }
+        }
+        if (stateMutated) {
+          writeJsonAtomicSync(paths.dreamingStateFile, {
+            ...state,
+            sessions: nextSessions,
+          })
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (existsSync(paths.snapshotsDir)) {
+    for (const entry of readdirSync(paths.snapshotsDir, { withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      if ([...targetSet].some(sid => entry.name.includes(sid))) {
+        const snapFile = join(paths.snapshotsDir, entry.name)
+        rmSync(snapFile, { force: true })
+        options.cas.forgetHash(snapFile)
+      }
+    }
+  }
+
+  // Also prune pending `growth_proposals.md` drafts whose sole evidence came from the deleted session(s)
+  if (existsSync(paths.growthProposalsFile)) {
+    const curProps = options.cas.read(paths.growthProposalsFile)
+    const props = parseGrowthProposalRecords(curProps.content)
+    let propsMutated = false
+    const nextProps = props.flatMap(p => {
+      if (p.status !== 'pending' || p.evidenceSrc.length === 0) return [p]
+      const keptSrc = p.evidenceSrc.filter(s => !isOriginFromSessions(s, targetSet))
+      if (keptSrc.length === p.evidenceSrc.length) return [p]
+      propsMutated = true
+      if (keptSrc.length === 0) return []
+      return [{ ...p, evidenceSrc: keptSrc }]
+    })
+    if (propsMutated) {
+      options.cas.write(
+        paths.growthProposalsFile,
+        serializeGrowthProposalRecords(nextProps),
+        curProps.sha256,
+      )
+    }
+  }
+
+  // 4. Deterministic atomic item cascade across `shared/facts.md`, `items/*.md`, AND `items/archive/*.md`!
+  const deletedItemIds: string[] = []
+  const prunedMultiSourceItemIds: string[] = []
+
+  const archiveFiles: string[] = []
+  if (existsSync(paths.archiveDir)) {
+    for (const entry of readdirSync(paths.archiveDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        archiveFiles.push(join(paths.archiveDir, entry.name))
+      }
+    }
+  }
+
+  const candidateLedgerFiles = [
+    ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
+    paths.itemFiles.facts_and_prefs,
+    paths.itemFiles.experiences,
+    paths.itemFiles.observations,
+    paths.itemFiles.passersby,
+    ...archiveFiles,
+  ]
+
+  for (const ledgerPath of candidateLedgerFiles) {
+    if (!existsSync(ledgerPath)) continue
+    const curRead = options.cas.read(ledgerPath)
+    const doc = parseAtomicDocument(curRead.content)
+    let ledgerMutated = false
+    const nextNodes: AtomicDocNode[] = []
+
+    for (const node of doc.nodes) {
+      if (node.kind !== 'atomic') {
+        nextNodes.push(node)
+        continue
+      }
+
+      const remainingSrc = node.item.src.filter(s => !isOriginFromSessions(s, targetSet))
+      if (remainingSrc.length === node.item.src.length) {
+        nextNodes.push(node)
+        continue
+      }
+
+      ledgerMutated = true
+      if (remainingSrc.length === 0) {
+        deletedItemIds.push(node.item.id)
+        continue
+      }
+
+      prunedMultiSourceItemIds.push(node.item.id)
+      const nextProof = Math.max(1, remainingSrc.length)
+      nextNodes.push({
+        kind: 'atomic',
+        item: {
+          ...node.item,
+          src: remainingSrc,
+          proof: nextProof,
+        },
+        explicitProof: nextProof > 1,
+      })
+    }
+
+    if (ledgerMutated) {
+      options.cas.write(
+        ledgerPath,
+        serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
+        curRead.sha256,
+      )
+    }
+  }
+
+  // 5. Regenerate derived synthesis pages (`CORE.md`, `cognition/*.md`) cleanly from remaining valid items + sync baselines!
+  const refreshedDerivedPages = regenerateAgentDerivedPagesSync({
+    paths,
+    cas: options.cas,
+    todayDate: options.todayDate,
+  })
+
+  return {
+    removedHandoffCount,
+    strippedJournalParagraphs,
+    deletedJournalFiles,
+    deletedItemIds,
+    prunedMultiSourceItemIds,
+    refreshedDerivedPages,
+  }
+}
+
+// --- 4. Explicit-Only `.forgotten.jsonl` Tombstone Forget (`Spec §5.4.3`) ---
+
+export function executeExplicitForgetItemSync(options: {
+  readonly agentId: string
+  readonly itemId: string
+  readonly reason?: string
+  readonly topology: MemoryStorageTopology
+  readonly cas: CasFileStore
+  readonly sharePublicFacts: boolean
+  readonly todayDate: string
+  readonly nowIso?: string
+}): ForgetItemResult {
+  const paths = options.topology.ensureAgentScaffold(options.agentId)
+  const targetId = options.itemId.trim()
+  if (!targetId) {
+    return {
+      found: false,
+      itemId: targetId,
+      agentId: options.agentId,
+      refreshedDerivedPages: [],
+    }
+  }
+
+  const archiveFiles: string[] = []
+  if (existsSync(paths.archiveDir)) {
+    for (const entry of readdirSync(paths.archiveDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        archiveFiles.push(join(paths.archiveDir, entry.name))
+      }
+    }
+  }
+
+  const candidateFiles = [
+    ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
+    paths.itemFiles.facts_and_prefs,
+    paths.itemFiles.experiences,
+    paths.itemFiles.observations,
+    paths.itemFiles.passersby,
+    ...archiveFiles,
+  ]
+
+  let foundItem: AtomicMemoryItem | null = null
+  let removedFromRelPath: string | undefined
+
+  for (const filePath of candidateFiles) {
+    if (!existsSync(filePath)) continue
+    const curRead = options.cas.read(filePath)
+    const doc = parseAtomicDocument(curRead.content)
+    const hitNode = doc.nodes.find(n => n.kind === 'atomic' && n.item.id === targetId)
+    if (!hitNode || hitNode.kind !== 'atomic') continue
+
+    foundItem = hitNode.item
+    removedFromRelPath = toPosixRelPath(options.topology.memoryRootDir, filePath)
+    const nextNodes = doc.nodes.filter(n => !(n.kind === 'atomic' && n.item.id === targetId))
+    options.cas.write(
+      filePath,
+      serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
+      curRead.sha256,
+    )
+    break
+  }
+
+  if (!foundItem) {
+    return {
+      found: false,
+      itemId: targetId,
+      agentId: options.agentId,
+      refreshedDerivedPages: [],
+    }
+  }
+
+  const nowIso = options.nowIso ?? new Date().toISOString()
+  // Scrub any secrets BEFORE extracting desensitized token fingerprint (`Spec §5.4.3`: never store raw secrets in tombstone!)
+  const sanitizedItemText = sanitizeSecrets(foundItem.text).sanitizedText
+  const fingerprint = buildDesensitizedFingerprint(sanitizedItemText)
+  const srcAnchors = foundItem.src.filter(s => s !== 'manual' && s !== 'solo')
+  const tombstoneId = `tomb_${generateDeterministicItemId(`${targetId}:${nowIso}`).slice(2, 10)}`
+
+  const existingTombstones = readAgentTombstones(options.cas, paths.forgottenFile)
+  const curForgottenRead = options.cas.read(paths.forgottenFile)
+  const entry: ForgottenTombstoneEntry = {
+    tombstoneId,
+    itemId: foundItem.id,
+    srcAnchors,
+    tokenFingerprint: fingerprint,
+    createdAt: nowIso,
+    ...(options.reason?.trim()
+      ? { reason: sanitizeSecrets(options.reason.trim()).sanitizedText }
+      : {}),
+  }
+  options.cas.write(
+    paths.forgottenFile,
+    serializeForgottenJsonl([...existingTombstones, entry]),
+    curForgottenRead.exists ? curForgottenRead.sha256 : null,
+  )
+
+  const refreshedDerivedPages = regenerateAgentDerivedPagesSync({
+    paths,
+    cas: options.cas,
+    todayDate: options.todayDate,
+  })
+
+  return {
+    found: true,
+    itemId: foundItem.id,
+    agentId: options.agentId,
+    tombstoneId,
+    ...(removedFromRelPath ? { removedFromRelPath } : {}),
+    refreshedDerivedPages,
+  }
+}
+
+// --- 5. `invalid_at` 30-Day Automatic Archiving (`Spec §3.2.2`) ---
+
+function daysBetweenIsoDates(olderDate: string, newerDate: string): number | null {
+  const olderMs = Date.parse(`${olderDate}T00:00:00Z`)
+  const newerMs = Date.parse(`${newerDate}T00:00:00Z`)
+  if (!Number.isFinite(olderMs) || !Number.isFinite(newerMs)) return null
+  return Math.floor((newerMs - olderMs) / 86_400_000)
+}
+
+const ARCHIVE_HEADERS: Readonly<Record<Exclude<AtomicItemCategory, 'shared_facts'>, string>> = {
+  facts_and_prefs: '# Archived Facts & Preferences\n',
+  experiences: '# Archived Experiences\n',
+  observations: '# Archived Observations\n',
+  passersby: '# Archived Passersby\n',
+}
+
+export function archiveExpiredInvalidatedItemsSync(options: {
+  readonly agentId: string
+  readonly topology: MemoryStorageTopology
+  readonly cas: CasFileStore
+  readonly todayDate: string
+  readonly archiveAfterDays?: number
+}): ArchiveExpiredItemsResult {
+  const thresholdDays = Math.max(1, Math.floor(options.archiveAfterDays ?? 30))
+  const paths = options.topology.ensureAgentScaffold(options.agentId)
+  const categories: readonly Exclude<AtomicItemCategory, 'shared_facts'>[] = [
+    'facts_and_prefs',
+    'experiences',
+    'observations',
+    'passersby',
+  ]
+
+  const archivedItemIds: string[] = []
+
+  for (const cat of categories) {
+    const activeFilePath = paths.itemFiles[cat]
+    if (!existsSync(activeFilePath)) continue
+
+    const curActive = options.cas.read(activeFilePath)
+    const activeDoc = parseAtomicDocument(curActive.content)
+    const toArchive: AtomicMemoryItem[] = []
+    const keptNodes: AtomicDocNode[] = []
+
+    for (const node of activeDoc.nodes) {
+      if (node.kind === 'atomic' && node.item.invalidAt) {
+        const ageDays = daysBetweenIsoDates(node.item.invalidAt, options.todayDate)
+        if (ageDays !== null && ageDays >= thresholdDays) {
+          toArchive.push(node.item)
+          archivedItemIds.push(node.item.id)
+          continue
+        }
+      }
+      keptNodes.push(node)
+    }
+
+    if (toArchive.length === 0) continue
+
+    const archiveFilePath = join(paths.archiveDir, `${cat}.md`)
+    const curArchive = options.cas.read(archiveFilePath)
+    const seedArchiveDoc: AtomicMarkdownDocument = curArchive.exists
+      ? parseAtomicDocument(curArchive.content)
+      : parseAtomicDocument(ARCHIVE_HEADERS[cat])
+    const nextArchiveDoc = appendAtomicItems(seedArchiveDoc, toArchive)
+
+    // Write archive file FIRST so zero items can ever be lost on crash, then trim active file!
+    options.cas.write(
+      archiveFilePath,
+      serializeAtomicDocument(nextArchiveDoc),
+      curArchive.exists ? curArchive.sha256 : null,
+    )
+    options.cas.write(
+      activeFilePath,
+      serializeAtomicDocument({ nodes: keptNodes, trailingNewline: true }),
+      curActive.sha256,
+    )
+  }
+
+  return {
+    agentId: options.agentId,
+    archivedCount: archivedItemIds.length,
+    archivedItemIds,
+  }
+}
+
+// --- 6. Live Session Historical Recall Block Sanitizer (Dangling Purged Item Guard) ---
+
+export function filterPurgedItemsFromRecallMessages<
+  M extends {
+    readonly role: string
+    readonly source?: unknown
+    readonly content: readonly ContentBlock[]
+  },
+>(messages: readonly M[], purgedItemIds: ReadonlySet<string>): M[] {
+  if (purgedItemIds.size === 0) return [...messages]
+
+  const out: M[] = []
+  for (const msg of messages) {
+    if (msg.role !== 'user') {
+      out.push(msg)
+      continue
+    }
+    const src = msg.source as Partial<ApsisMemoryRecallMessageSource> | undefined
+    if (src?.kind !== 'apsis:memory-recall' || !Array.isArray(src.itemIds)) {
+      out.push(msg)
+      continue
+    }
+
+    if (!src.itemIds.some(id => purgedItemIds.has(id))) {
+      out.push(msg)
+      continue
+    }
+
+    const keptIds = src.itemIds.filter(id => !purgedItemIds.has(id))
+    if (keptIds.length === 0) {
+      // Every recalled item in this historical injection was deleted or forgotten -> omit completely!
+      continue
+    }
+
+    const rawText = msg.content
+      .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+      .map(b => b.text)
+      .join('\n')
+
+    const filteredLines = rawText.split('\n').filter(line => {
+      const m = /^-\s+\[(m_[a-zA-Z0-9_-]+)\b/u.exec(line.trim())
+      if (!m?.[1]) return true
+      return !purgedItemIds.has(m[1])
+    })
+
+    const keptBadges = Array.isArray(src.items)
+      ? src.items.filter(b => !purgedItemIds.has(b.itemId))
+      : []
+
+    out.push(
+      createUserMessage({
+        source: {
+          kind: 'apsis:memory-recall',
+          form: 'recall',
+          references: [
+            {
+              label: `Long-Term Memory (${String(keptIds.length)})`,
+              retainedMessages: keptIds.length,
+              omittedMessages: 0,
+              truncated: false,
+            },
+          ],
+          agentId: src.agentId ?? 'default',
+          itemIds: keptIds,
+          items: keptBadges,
+          ...(src.visibleTo ? { visibleTo: src.visibleTo } : {}),
+        },
+        content: [{ type: 'text', text: filteredLines.join('\n') }],
+      }) as unknown as M,
+    )
+  }
+  return out
+}

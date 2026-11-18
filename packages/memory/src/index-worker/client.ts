@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import type { CasFileStore } from '../cas-fs.js'
@@ -602,6 +602,42 @@ export class MemoryIndexWorkerClient {
         shortCircuitedGreeting: false,
         elapsedMs: Number((performance.now() - start).toFixed(2)),
       }
+    }
+  }
+
+  /**
+   * Gracefully close the worker's SQLite handle without permanently disposing the client,
+   * then physically remove `index.sqlite` (`+ -wal / -shm`) on disk (`Windows EBUSY`-safe).
+   * Subsequent calls automatically respawn a fresh worker and rebuild from plain-text `.md`.
+   */
+  async resetAndWipeSqliteIndex(): Promise<void> {
+    if (this.disposed) return
+    const w = this.worker
+    this.worker = null
+    if (w) {
+      try {
+        await new Promise<void>(resolve => {
+          const id = this.nextReqId++
+          const timer = setTimeout(() => {
+            this.pending.delete(id)
+            resolve()
+          }, 500)
+          timer.unref?.()
+          this.pending.set(id, {
+            resolve: () => resolve(),
+            reject: () => resolve(),
+            timer,
+          })
+          w.postMessage({ id, type: 'close' })
+        })
+      } finally {
+        this.failAllPending(new Error('Index worker reset for SQLite wipe'))
+        await w.terminate()
+      }
+    }
+
+    for (const suffix of ['', '-wal', '-shm']) {
+      rmSync(`${this.sqliteFilePath}${suffix}`, { force: true })
     }
   }
 

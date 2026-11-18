@@ -90,6 +90,60 @@ export interface GrowthProposalSummary {
   readonly title: string
   readonly summary: string
   readonly evidenceSrc: readonly string[]
+  readonly userApproved?: boolean
+  readonly agentApproved?: boolean
+  readonly agentFeedback?: string
+  readonly proposedContent?: string
+  readonly targetRelPath?: string
+  readonly backupVersionId?: string
+}
+
+export interface PersonaVersionBackupSummary {
+  readonly versionId: string
+  readonly proposalId: string
+  readonly targetRelPath: string
+  readonly createdAt: string
+  readonly backupFilePath: string
+}
+
+export interface DeleteSessionCascadeResult {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly generationAfterBump: number | null
+  readonly cascadedSessionIds: readonly string[]
+  readonly removedHandoffCount: number
+  readonly strippedJournalParagraphs: number
+  readonly deletedJournalFiles: number
+  readonly deletedItemIds: readonly string[]
+  readonly prunedMultiSourceItemIds: readonly string[]
+  readonly refreshedDerivedPages: readonly string[]
+  readonly purgedPersistedSessionLogs: number
+}
+
+export interface LinearTurnReplacementResult {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly replacedTurnNumbers: readonly number[]
+  readonly invalidatedItemIds: readonly string[]
+  readonly prunedMultiSourceItemIds: readonly string[]
+  readonly strippedJournalParagraphs: number
+  readonly rewoundDreamWatermarkTo: number | null
+  readonly refreshedDerivedPages: readonly string[]
+}
+
+export interface ForgetItemResult {
+  readonly found: boolean
+  readonly itemId: string
+  readonly agentId: string
+  readonly tombstoneId?: string
+  readonly removedFromRelPath?: string
+  readonly refreshedDerivedPages: readonly string[]
+}
+
+export interface ArchiveExpiredItemsResult {
+  readonly agentId: string
+  readonly archivedCount: number
+  readonly archivedItemIds: readonly string[]
 }
 
 export interface DreamingProgressView {
@@ -185,6 +239,7 @@ export interface MemoryEditableSettings {
   recallTimeoutMs: number
   maxRecalledItems: number
   enableAwaySoloSummary: boolean
+  archiveInvalidatedAfterDays?: number
   selfCognitionModel: SelfModelSelectionRef
   embedding?: MemoryEmbeddingConfig
 }

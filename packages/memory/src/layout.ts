@@ -55,6 +55,7 @@ export interface AgentMemoryPaths {
   readonly quickNotesFile: string
   readonly snapshotsDir: string
   readonly baselineDir: string
+  readonly personaVersionsDir: string
   readonly suppressedDerivedFile: string
   readonly dreamingStateFile: string
   /** Strictly externalized SQLite shadow index inside `$DSH_HOME/cache/memory-index/<agent_id>/index.sqlite`. */
@@ -140,6 +141,7 @@ export function createMemoryTopology(
     const inboxDir = join(agentDir, 'inbox')
     const snapshotsDir = join(agentDir, '.snapshots')
     const baselineDir = join(snapshotsDir, 'baseline')
+    const personaVersionsDir = join(snapshotsDir, 'persona-versions')
     const suppressedDerivedFile = join(snapshotsDir, 'suppressed_derived.json')
     const dreamingStateFile = join(snapshotsDir, 'dreaming_state.json')
     const sqliteIndexFile = join(externalIndexRootDir, agentId, 'index.sqlite')
@@ -168,6 +170,7 @@ export function createMemoryTopology(
       quickNotesFile: join(inboxDir, 'quick_notes.md'),
       snapshotsDir,
       baselineDir,
+      personaVersionsDir,
       suppressedDerivedFile,
       dreamingStateFile,
       sqliteIndexFile,
@@ -201,6 +204,7 @@ export function createMemoryTopology(
       paths.inboxDir,
       paths.snapshotsDir,
       paths.baselineDir,
+      paths.personaVersionsDir,
       indexDir,
     ]
     for (const dir of dirs) {

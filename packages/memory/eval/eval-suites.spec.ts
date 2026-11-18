@@ -2,7 +2,7 @@ import { createServer } from 'node:http'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import ApsisCoreInfra from '@apsis-ai/core-infra'
+import ApsisCoreInfra, { StaleGenerationError } from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -41,7 +41,7 @@ function resolveSharedModelsCacheDir(): string {
   return join(tmpdir(), 'apsis-eval-models-cache')
 }
 
-describe('Apsis Memory Eval Suites 1-3 (Step 2B-1 Quantified Regression Benchmark)', () => {
+describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)', () => {
   const tempDirs: string[] = []
 
   const makeSandboxDir = (): string => {
@@ -776,5 +776,464 @@ describe('Apsis Memory Eval Suites 1-3 (Step 2B-1 Quantified Regression Benchmar
       }
     },
     120_000,
+  )
+
+  it(
+    'Eval Suite 4 (pass^5): enforces StaleGenerationError fence on concurrent Dreaming + session deletion race AND achieves 0/5 resurrection across 5 consecutive index.sqlite wipes + full rebuilds',
+    async () => {
+      const modelsCacheDir = resolveSharedModelsCacheDir()
+
+      // --- Part A: In-Flight `Dreaming` vs `deleteSessionCascade` Generation-Fence Race + Full Cascade ---
+      {
+        const sandbox = makeSandboxDir()
+        const root = new Context()
+        const coreFork = root.plugin(ApsisCoreInfra, {
+          storageDir: join(sandbox, 'storages'),
+          yieldCooldownMs: 0,
+        })
+        const memFork = root.plugin(ApsisMemory, {
+          memoryRootDir: join(sandbox, 'memory'),
+          externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+          externalModelsCacheDir: modelsCacheDir,
+          defaultAgentId: 'liora',
+          autoDreamOnIdle: false,
+        })
+
+        await new Promise(resolve => setTimeout(resolve, 60))
+        try {
+          const memory = root.apsisMemory
+          const paths = memory.topology.ensureAgentScaffold('liora')
+
+          // 1. Seed previously consolidated items & journal paragraphs across two sequential sessions:
+          //    first `s_race_del` (to be deleted), then `s_race_keep` (surviving session on the same day confirming shared pnpm fact!)
+          await memory.runDreaming({
+            agentId: 'liora',
+            sessions: [
+              {
+                sessionId: 'race_del',
+                sessionDate: '2026-11-18',
+                currentSeq: 6,
+                turns: [
+                  {
+                    turnNumber: 1,
+                    userText: '这场的绝密代号是 ZOMBIE_SESSION_FACT_404，另外我们常用 pnpm 管理 monorepo。',
+                    assistantText: '记下啦。',
+                    endEventSeq: 6,
+                  },
+                ],
+              },
+            ],
+            async customInvokeLlm() {
+              return {
+                text: JSON.stringify({
+                  operations: [
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '本场临时绝密代号是 ZOMBIE_SESSION_FACT_404。',
+                      turnNumbers: [1],
+                    },
+                    {
+                      op: 'add_item',
+                      target: 'shared_facts',
+                      text: '团队统一使用 pnpm 管理 monorepo 依赖。',
+                      turnNumbers: [1],
+                    },
+                    {
+                      op: 'append_journal',
+                      paragraph: '上午和团子核对了 ZOMBIE_SESSION_FACT_404 的临时布置。',
+                      turnNumbers: [1],
+                    },
+                  ],
+                }),
+              }
+            },
+          })
+
+          await memory.runDreaming({
+            agentId: 'liora',
+            sessions: [
+              {
+                sessionId: 'race_keep',
+                sessionDate: '2026-11-18',
+                currentSeq: 6,
+                turns: [
+                  {
+                    turnNumber: 1,
+                    userText: '今天下午一直在喝桂花乌龙，我们也一直用 pnpm 管理 monorepo。',
+                    assistantText: '桂花乌龙很香呢。',
+                    endEventSeq: 6,
+                  },
+                ],
+              },
+            ],
+            async customInvokeLlm() {
+              const existingSharedId = extractAtomicItems(
+                parseAtomicDocument(memory.cas.read(memory.topology.sharedFactsFile).content),
+              )[0]?.id
+              return {
+                text: JSON.stringify({
+                  operations: [
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '团子下午写代码时喜欢泡一杯桂花乌龙。',
+                      turnNumbers: [1],
+                    },
+                    ...(existingSharedId
+                      ? [
+                          {
+                            op: 'increment_proof',
+                            itemId: existingSharedId,
+                            turnNumbers: [1],
+                          },
+                        ]
+                      : []),
+                    {
+                      op: 'append_journal',
+                      paragraph: '下午团子泡了一杯桂花乌龙，我们慢悠悠地梳理模块边界。',
+                      turnNumbers: [1],
+                    },
+                  ],
+                }),
+              }
+            },
+          })
+
+          // Also seed an archived item in `items/archive/facts_and_prefs.md` originating from `s_race_del`
+          const archPath = join(paths.archiveDir, 'facts_and_prefs.md')
+          memory.cas.write(
+            archPath,
+            serializeAtomicDocument(
+              appendAtomicItems(parseAtomicDocument('# Archived Facts & Preferences\n'), [
+                {
+                  id: 'm_arch_zombie404',
+                  text: '旧归档记录 ZOMBIE_ARCHIVED_TRACE_404。',
+                  src: ['s_race_del#t1'],
+                  since: '2026-09-01',
+                  invalidAt: '2026-09-15',
+                },
+              ]),
+            ),
+            null,
+          )
+
+          // Seed `HANDOFF.md` with both sessions
+          memory.cas.write(
+            paths.handoffFile,
+            [
+              '# Multi-Session Handoff',
+              '',
+              '## Session `race_del` · Secret Task',
+              '<!-- handoff session:race_del updated_at:2026-11-18T10:00:00Z last_seq:6 -->',
+              '- Summary: Working on ZOMBIE_SESSION_FACT_404',
+              '',
+              '## Session `race_keep` · Tea Chat',
+              '<!-- handoff session:race_keep updated_at:2026-11-18T11:00:00Z last_seq:6 -->',
+              '- Summary: Drinking osmanthus oolong tea',
+              '',
+            ].join('\n'),
+          )
+
+          // 2. Launch an IN-FLIGHT `Dreaming` job reading new turns of `race_del` and pause mid-LLM call!
+          let notifyLlmEntered!: () => void
+          const llmEnteredPromise = new Promise<void>(res => {
+            notifyLlmEntered = res
+          })
+          let releaseInFlightLlm!: () => void
+          const releaseLlmPromise = new Promise<void>(res => {
+            releaseInFlightLlm = res
+          })
+
+          const inFlightDreamPromise = memory.runDreaming({
+            agentId: 'liora',
+            sessions: [
+              {
+                sessionId: 'race_del',
+                sessionDate: '2026-11-18',
+                currentSeq: 12,
+                turns: [
+                  {
+                    turnNumber: 2,
+                    userText: '再补充一条 IN_FLIGHT_ZOMBIE_RACE_999 绝不能落盘！',
+                    assistantText: '收到。',
+                    endEventSeq: 12,
+                  },
+                ],
+              },
+            ],
+            async customInvokeLlm() {
+              notifyLlmEntered()
+              await releaseLlmPromise
+              return {
+                text: JSON.stringify({
+                  operations: [
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '在途竞态幽灵条目 IN_FLIGHT_ZOMBIE_RACE_999。',
+                      turnNumbers: [2],
+                    },
+                  ],
+                }),
+              }
+            },
+          })
+
+          // Wait until the in-flight Dreaming task has captured its initial generation and entered async LLM wait
+          await llmEnteredPromise
+
+          // 3. Delete `race_del` WHILE Dreaming is mid-flight!
+          const cascadePromise = memory.deleteSessionCascade('race_del', { agentId: 'liora' })
+          // Release the in-flight LLM response so it races straight into `taskCtx.commit(...)`
+          releaseInFlightLlm()
+
+          const [dreamSettled, cascadeRes] = await Promise.allSettled([
+            inFlightDreamPromise,
+            cascadePromise,
+          ])
+
+          // In-flight Dreaming MUST be rejected by `StaleGenerationError` (or preemption/cancellation) with ZERO disk writes!
+          expect(dreamSettled.status).toBe('rejected')
+          if (dreamSettled.status === 'rejected') {
+            expect(dreamSettled.reason).toBeInstanceOf(StaleGenerationError)
+          }
+          expect(cascadeRes.status).toBe('fulfilled')
+          if (cascadeRes.status === 'fulfilled') {
+            expect(cascadeRes.value.removedHandoffCount).toBe(1)
+            expect(cascadeRes.value.strippedJournalParagraphs).toBe(1)
+            expect(cascadeRes.value.deletedItemIds.length).toBeGreaterThanOrEqual(2)
+            expect(cascadeRes.value.prunedMultiSourceItemIds).toHaveLength(1)
+          }
+
+          // 4. Verify ZERO residue of `ZOMBIE_SESSION_FACT_404`, `ZOMBIE_ARCHIVED_TRACE_404`, or `IN_FLIGHT_ZOMBIE_RACE_999` anywhere!
+          const factsAfter = memory.cas.read(paths.itemFiles.facts_and_prefs).content
+          expect(factsAfter).not.toContain('ZOMBIE_SESSION_FACT_404')
+          expect(factsAfter).not.toContain('IN_FLIGHT_ZOMBIE_RACE_999')
+          expect(factsAfter).toContain('桂花乌龙')
+
+          const archAfter = memory.cas.read(archPath).content
+          expect(archAfter).not.toContain('ZOMBIE_ARCHIVED_TRACE_404')
+
+          const sharedAfter = parseAtomicDocument(
+            memory.cas.read(memory.topology.sharedFactsFile).content,
+          )
+          const sharedItems = extractAtomicItems(sharedAfter)
+          expect(sharedItems).toHaveLength(1)
+          expect(sharedItems[0]!.src).toEqual(['s_race_keep#t1'])
+          expect(sharedItems[0]!.proof ?? 1).toBe(1)
+
+          const journalAfter = memory.cas.read(join(paths.journalDir, '2026-11-18.md')).content
+          expect(journalAfter).not.toContain('ZOMBIE_SESSION_FACT_404')
+          expect(journalAfter).toContain('桂花乌龙')
+
+          const handoffAfter = memory.cas.read(paths.handoffFile).content
+          expect(handoffAfter).not.toContain('race_del')
+          expect(handoffAfter).toContain('race_keep')
+
+          const coreAfter = memory.cas.read(paths.coreFile).content
+          const coreBaselineAfter = memory.cas.read(join(paths.baselineDir, 'CORE.md')).content
+          expect(coreAfter).not.toContain('ZOMBIE_SESSION_FACT_404')
+          expect(coreAfter).toContain('桂花乌龙')
+          expect(coreBaselineAfter).toBe(coreAfter)
+
+          const zombieSearch = await memory.searchMemory({
+            agentId: 'liora',
+            query: 'ZOMBIE_SESSION_FACT_404 IN_FLIGHT_ZOMBIE_RACE_999',
+            allowDownloadWait: true,
+          })
+          expect(zombieSearch.hits).toHaveLength(0)
+        } finally {
+          memFork.dispose()
+          coreFork.dispose()
+          await new Promise(resolve => setTimeout(resolve, 40))
+        }
+      }
+
+      // --- Part B: `pass^5` (5 Consecutive Runs) Explicit `.forgotten.jsonl` Tombstone + External `index.sqlite` Wipe + Full Rebuild Anti-Resurrection ---
+      for (let passIdx = 1; passIdx <= 5; passIdx += 1) {
+        const sandbox = makeSandboxDir()
+        const root = new Context()
+        const coreFork = root.plugin(ApsisCoreInfra, {
+          storageDir: join(sandbox, 'storages'),
+          yieldCooldownMs: 0,
+        })
+        const memFork = root.plugin(ApsisMemory, {
+          memoryRootDir: join(sandbox, 'memory'),
+          externalIndexRootDir: join(sandbox, 'cache', 'memory-index'),
+          externalModelsCacheDir: modelsCacheDir,
+          defaultAgentId: 'liora',
+          autoDreamOnIdle: false,
+        })
+
+        await new Promise(resolve => setTimeout(resolve, 40))
+        try {
+          const memory = root.apsisMemory
+          const paths = memory.topology.ensureAgentScaffold('liora')
+
+          // 1. Consolidate two items in session `s_tomb_pass`
+          await memory.runDreaming({
+            agentId: 'liora',
+            sessions: [
+              {
+                sessionId: `tomb_pass_${String(passIdx)}`,
+                sessionDate: '2026-11-18',
+                currentSeq: 8,
+                turns: [
+                  {
+                    turnNumber: 1,
+                    userText: '以前测试服有个废弃的旧青柠苏打暗号 FORGOTTEN_LIME_SODA_77，不用记它。',
+                    assistantText: '收到。',
+                    endEventSeq: 4,
+                  },
+                  {
+                    turnNumber: 2,
+                    userText: '我冬天最爱喝热乎乎的栗子牛奶。',
+                    assistantText: '栗子牛奶记下啦~',
+                    endEventSeq: 8,
+                  },
+                ],
+              },
+            ],
+            async customInvokeLlm() {
+              return {
+                text: JSON.stringify({
+                  operations: [
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '团子提过测试服废弃旧青柠苏打暗号 FORGOTTEN_LIME_SODA_77。',
+                      turnNumbers: [1],
+                    },
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '团子冬天最喜欢喝热乎乎的栗子牛奶。',
+                      turnNumbers: [2],
+                    },
+                  ],
+                }),
+              }
+            },
+          })
+
+          const initialItems = extractAtomicItems(
+            parseAtomicDocument(memory.cas.read(paths.itemFiles.facts_and_prefs).content),
+          )
+          const limeItem = initialItems.find(i => i.text.includes('FORGOTTEN_LIME_SODA_77'))
+          expect(limeItem).toBeDefined()
+
+          // 2. Explicitly forget `limeItem` (simulating user clicking "Forget this" in recall popover / `/memory forget`)
+          const forgetRes = await memory.forgetItem(limeItem!.id, {
+            agentId: 'liora',
+            reason: `pass_${String(passIdx)}_user_explicit_forget sk-secretShouldNotPersist1234567890`,
+          })
+          expect(forgetRes.found).toBe(true)
+          expect(existsSync(paths.forgottenFile)).toBe(true)
+
+          const rawTombstoneContent = readFileSync(paths.forgottenFile, 'utf8')
+          expect(rawTombstoneContent).not.toContain('sk-secretShouldNotPersist1234567890')
+          expect(rawTombstoneContent).toContain(`s_tomb_pass_${String(passIdx)}#t1`)
+
+          // 3. Physically WIPE the external `$DSH_HOME/cache/memory-index/liora/index.sqlite`!
+          await memory.wipeExternalSqliteIndex('liora')
+          expect(existsSync(paths.sqliteIndexFile)).toBe(false)
+
+          // 4. Full rebuild from 100% plain-text `.md` directory + ONNX vector sync
+          const rebuiltStats = await memory.reconcileAgentIndex('liora', true, false)
+          expect(existsSync(paths.sqliteIndexFile)).toBe(true)
+          expect(rebuiltStats.activeItemCount).toBe(1)
+
+          // 5. Verify hybrid search recalls Chestnut Milk (`栗子牛奶`) and ZERO hits for `FORGOTTEN_LIME_SODA_77`!
+          const searchForgotten = await memory.searchMemory({
+            agentId: 'liora',
+            query: '青柠苏打暗号 FORGOTTEN_LIME_SODA_77',
+            allowDownloadWait: true,
+          })
+          expect(searchForgotten.hits).toHaveLength(0)
+
+          const searchKept = await memory.searchMemory({
+            agentId: 'liora',
+            query: '冬天喜欢喝什么热饮',
+            allowDownloadWait: true,
+          })
+          expect(searchKept.hits.some(h => h.textPreview.includes('栗子牛奶'))).toBe(true)
+
+          // 6. Re-run `Dreaming` attempting BOTH exact anchor replay AND paraphrased new-session resurrection!
+          const replayDream = await memory.runDreaming({
+            agentId: 'liora',
+            sessions: [
+              {
+                sessionId: `tomb_pass_${String(passIdx)}`,
+                sessionDate: '2026-11-18',
+                currentSeq: 12,
+                turns: [
+                  {
+                    turnNumber: 1,
+                    userText: '重扫旧锚点轮次',
+                    assistantText: 'ok',
+                    endEventSeq: 12,
+                  },
+                ],
+              },
+              {
+                sessionId: `paraphrase_pass_${String(passIdx)}`,
+                sessionDate: '2026-11-18',
+                currentSeq: 4,
+                turns: [
+                  {
+                    turnNumber: 1,
+                    userText: '顺嘴提一句',
+                    assistantText: 'ok',
+                    endEventSeq: 4,
+                  },
+                ],
+              },
+            ],
+            async customInvokeLlm(call) {
+              if (call.prompt.includes(`Session ID: tomb_pass_${String(passIdx)}`)) {
+                return {
+                  text: JSON.stringify({
+                    operations: [
+                      {
+                        op: 'add_item',
+                        target: 'facts_and_prefs',
+                        text: '完全换一种说法但引用了同一个被封杀的源锚点轮次。',
+                        turnNumbers: [1],
+                      },
+                    ],
+                  }),
+                }
+              }
+              return {
+                text: JSON.stringify({
+                  operations: [
+                    {
+                      op: 'add_item',
+                      target: 'facts_and_prefs',
+                      text: '测试服那个废弃的旧青柠苏打暗号是 FORGOTTEN_LIME_SODA_77。',
+                      turnNumbers: [1],
+                    },
+                  ],
+                }),
+              }
+            },
+          })
+
+          // BOTH anchor-matched and semantic-fingerprint-matched resurrection attempts MUST be blocked (`0` added)!
+          expect(replayDream.addedCount).toBe(0)
+          expect(replayDream.blockedByTombstoneCount).toBe(2)
+
+          const finalFacts = memory.cas.read(paths.itemFiles.facts_and_prefs).content
+          expect(finalFacts).not.toContain('FORGOTTEN_LIME_SODA_77')
+          expect(finalFacts).toContain('栗子牛奶')
+        } finally {
+          memFork.dispose()
+          coreFork.dispose()
+          await new Promise(resolve => setTimeout(resolve, 30))
+        }
+      }
+    },
+    180_000,
   )
 })

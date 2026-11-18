@@ -3,7 +3,16 @@ import { join } from 'node:path'
 import { writeJsonAtomicSync, type ModelRouteConfig } from '@apsis-ai/core-infra'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { CasFileStore } from './cas-fs.js'
-import { computeJournalDate, toPosixRelPath, type MemoryStorageTopology } from './layout.js'
+import {
+  archiveExpiredInvalidatedItemsSync,
+  regenerateAgentDerivedPagesSync,
+  sanitizePersonSlug,
+} from './governance.js'
+import {
+  parseGrowthProposalRecords,
+  serializeGrowthProposalRecords,
+} from './growth-cards.js'
+import { computeJournalDate, type MemoryStorageTopology } from './layout.js'
 import {
   appendAtomicItems,
   extractAtomicItems,
@@ -13,11 +22,6 @@ import {
   type AtomicDocNode,
   type AtomicMarkdownDocument,
 } from './parser/atomic-items.js'
-import {
-  parseDerivedPage,
-  serializeDerivedPage,
-  type DerivedPageBlock,
-} from './parser/derived-page.js'
 import {
   appendJournalParagraph,
   parseJournalDocument,
@@ -57,6 +61,10 @@ export type DreamOperation =
       readonly target: AtomicItemCategory
       readonly text: string
       readonly turnNumbers: readonly number[]
+      /** Optional person identifier / display name for Tier 1/Tier 2 social tracking (`Spec §2.2.2`). */
+      readonly person?: string
+      /** Optional topic tag (`'self'` | `'worldview'`). */
+      readonly topic?: 'self' | 'worldview'
     }
   | {
       readonly op: 'supersede_item'
@@ -70,6 +78,8 @@ export type DreamOperation =
       readonly itemId: string
       readonly turnNumbers: readonly number[]
       readonly promoteTo?: 'facts_and_prefs' | 'experiences'
+      /** Optional person identifier when promoting a Tier 2 `passersby` item into a Tier 1 `relations/<person>.md` card. */
+      readonly person?: string
     }
   | {
       readonly op: 'append_journal'
@@ -81,6 +91,8 @@ export type DreamOperation =
       readonly op: 'propose_growth_card'
       readonly title: string
       readonly summary: string
+      readonly proposedContent?: string
+      readonly targetRelPath?: string
       readonly turnNumbers: readonly number[]
     }
 
@@ -124,6 +136,8 @@ export interface RunDreamingOptions {
   readonly maxSessionsPerRun?: number
   /** Single-run Token budget watergate (`24,000` default per Spec §4.2.2). */
   readonly maxTokensPerRun?: number
+  /** Auto-archive invalidated items older than N days into `items/archive/*.md` (`30` default per Spec §3.2.2). */
+  readonly archiveInvalidatedAfterDays?: number
   readonly signal?: AbortSignal
   /** Synchronous commit wrapper (`BackgroundTaskExecutionContext.commit`) ensuring generation-fenced atomic writes! */
   readonly commitSync?: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => R
@@ -136,6 +150,7 @@ export interface RunDreamingResult {
   readonly supersededCount: number
   readonly proofIncrementedCount: number
   readonly promotedCount: number
+  readonly archivedExpiredCount?: number
   readonly journalAppendedCount: number
   readonly growthProposalsCount: number
   readonly blockedByTombstoneCount: number
@@ -201,19 +216,6 @@ export function loadPersistedDreamingState(stateFilePath: string): PersistedDrea
     // Rebuild cleanly from empty state if corrupted
   }
   return { sessions: {} }
-}
-
-function loadSuppressedDerivedKeys(suppressedFilePath: string): Set<string> {
-  if (!existsSync(suppressedFilePath)) return new Set()
-  try {
-    const parsed = JSON.parse(readFileSync(suppressedFilePath, 'utf8')) as unknown
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((x): x is string => typeof x === 'string'))
-    }
-  } catch {
-    // Ignore
-  }
-  return new Set()
 }
 
 function extractCleanPrimaryTextFromBlocks(
@@ -393,8 +395,17 @@ function parseDreamOperations(rawText: string): DreamOperation[] {
     if (op === 'add_item') {
       const target = rec.target as AtomicItemCategory
       const text = typeof rec.text === 'string' ? rec.text.trim() : ''
+      const person = typeof rec.person === 'string' && rec.person.trim() ? rec.person.trim() : undefined
+      const topic = rec.topic === 'self' || rec.topic === 'worldview' ? rec.topic : undefined
       if (validTargets.has(target) && text.length >= 2 && rawTurns.length > 0) {
-        ops.push({ op: 'add_item', target, text, turnNumbers: rawTurns })
+        ops.push({
+          op: 'add_item',
+          target,
+          text,
+          turnNumbers: rawTurns,
+          ...(person ? { person } : {}),
+          ...(topic ? { topic } : {}),
+        })
       }
     } else if (op === 'supersede_item') {
       const oldItemId = typeof rec.oldItemId === 'string' ? rec.oldItemId.trim() : ''
@@ -417,12 +428,14 @@ function parseDreamOperations(rawText: string): DreamOperation[] {
         rec.promoteTo === 'facts_and_prefs' || rec.promoteTo === 'experiences'
           ? rec.promoteTo
           : undefined
+      const person = typeof rec.person === 'string' && rec.person.trim() ? rec.person.trim() : undefined
       if (itemId && rawTurns.length > 0) {
         ops.push({
           op: 'increment_proof',
           itemId,
           turnNumbers: rawTurns,
           ...(promoteTo ? { promoteTo } : {}),
+          ...(person ? { person } : {}),
         })
       }
     } else if (op === 'append_journal') {
@@ -439,11 +452,21 @@ function parseDreamOperations(rawText: string): DreamOperation[] {
     } else if (op === 'propose_growth_card') {
       const title = typeof rec.title === 'string' ? rec.title.trim() : ''
       const summary = typeof rec.summary === 'string' ? rec.summary.trim() : ''
+      const proposedContent =
+        typeof rec.proposedContent === 'string' && rec.proposedContent.trim()
+          ? rec.proposedContent.trim()
+          : undefined
+      const targetRelPath =
+        typeof rec.targetRelPath === 'string' && rec.targetRelPath.trim()
+          ? rec.targetRelPath.trim()
+          : undefined
       if (title && summary && rawTurns.length > 0) {
         ops.push({
           op: 'propose_growth_card',
           title,
           summary,
+          ...(proposedContent ? { proposedContent } : {}),
+          ...(targetRelPath ? { targetRelPath } : {}),
           turnNumbers: rawTurns,
         })
       }
@@ -475,150 +498,9 @@ function normalizeTextForExactDedup(text: string): string {
     .trim()
 }
 
-function rebuildCoreDerivedMarkdown(
-  existingCoreMarkdown: string,
-  activeFacts: readonly AtomicMemoryItem[],
-  activeExperiences: readonly AtomicMemoryItem[],
-  suppressedKeys: ReadonlySet<string>,
-): string {
-  const parsed = parseDerivedPage(existingCoreMarkdown)
-
-  // Preserve headings at top if empty, plus ALL `pinned`, `unclosed_pinned`, and `code_fence` blocks 100% verbatim!
-  const preservedTopBlocks: DerivedPageBlock[] = []
-  let hasTitleHeading = false
-
-  for (const b of parsed.blocks) {
-    if (b.kind === 'heading' && /^#\s+/u.test(b.raw.trim())) {
-      if (!hasTitleHeading) {
-        preservedTopBlocks.push(b)
-        hasTitleHeading = true
-      }
-      continue
-    }
-    if (b.kind === 'pinned' || b.kind === 'unclosed_pinned' || b.kind === 'code_fence') {
-      preservedTopBlocks.push(b)
-    }
-  }
-
-  if (!hasTitleHeading) {
-    preservedTopBlocks.unshift({
-      kind: 'heading',
-      raw: '# Core Memory Snapshot',
-    })
-  }
-
-  const nextBlocks: DerivedPageBlock[] = [...preservedTopBlocks]
-
-  // Rank active facts by proof descending, then newest `since` descending, capped cleanly so CORE.md stays <= 200 lines
-  const topFacts = [...activeFacts]
-    .sort((a, b) => (b.proof ?? 1) - (a.proof ?? 1) || b.since.localeCompare(a.since))
-    .slice(0, 30)
-
-  if (topFacts.length > 0) {
-    const unsuppressedFacts = topFacts.filter(item => !suppressedKeys.has(item.id))
-    if (unsuppressedFacts.length > 0) {
-      nextBlocks.push({
-        kind: 'heading',
-        raw: '## Key Facts & Preferences',
-      })
-      for (const item of unsuppressedFacts) {
-        nextBlocks.push({
-          kind: 'derived',
-          content: `- ${item.text}`,
-          derivedFrom: [item.id],
-          placement: 'inline',
-        })
-      }
-    }
-  }
-
-  const topExp = [...activeExperiences]
-    .sort((a, b) => b.since.localeCompare(a.since))
-    .slice(0, 8)
-    .filter(item => !suppressedKeys.has(item.id))
-
-  if (topExp.length > 0) {
-    nextBlocks.push({
-      kind: 'heading',
-      raw: '## Recent Milestones',
-    })
-    for (const item of topExp) {
-      nextBlocks.push({
-        kind: 'derived',
-        content: `- ${item.text}`,
-        derivedFrom: [item.id],
-        placement: 'inline',
-      })
-    }
-  }
-
-  const rendered = serializeDerivedPage({
-    blocks: nextBlocks,
-    trailingNewline: true,
-  })
-  const lines = rendered.split('\n')
-  if (lines.length <= 200) {
-    return rendered
-  }
-  return `${lines.slice(0, 199).join('\n')}\n`
-}
-
-function rebuildSelfCognitionMarkdown(
-  existingSelfMarkdown: string,
-  selfItems: readonly AtomicMemoryItem[],
-  synthesizedNarrative: string | null,
-  suppressedKeys: ReadonlySet<string>,
-): string {
-  const parsed = parseDerivedPage(existingSelfMarkdown)
-  const nextBlocks: DerivedPageBlock[] = []
-  let hasHeading = false
-
-  for (const b of parsed.blocks) {
-    if (b.kind === 'heading' && /^#\s+/u.test(b.raw.trim())) {
-      if (!hasHeading) {
-        nextBlocks.push(b)
-        hasHeading = true
-      }
-      continue
-    }
-    if (b.kind === 'pinned' || b.kind === 'unclosed_pinned' || b.kind === 'code_fence') {
-      nextBlocks.push(b)
-    }
-  }
-
-  if (!hasHeading) {
-    nextBlocks.unshift({
-      kind: 'heading',
-      raw: '# Self Cognition',
-    })
-  }
-
-  const eligibleSelfItems = selfItems.filter(i => !suppressedKeys.has(i.id))
-  if (eligibleSelfItems.length > 0) {
-    const combinedKey = eligibleSelfItems.map(i => i.id).join(',')
-    if (synthesizedNarrative && !suppressedKeys.has(combinedKey)) {
-      nextBlocks.push({
-        kind: 'derived',
-        content: sanitizeSecrets(synthesizedNarrative.trim()).sanitizedText,
-        derivedFrom: eligibleSelfItems.map(i => i.id),
-        placement: 'newline',
-      })
-    } else {
-      for (const item of eligibleSelfItems) {
-        nextBlocks.push({
-          kind: 'derived',
-          content: `- ${item.text}`,
-          derivedFrom: [item.id],
-          placement: 'inline',
-        })
-      }
-    }
-  }
-
-  return serializeDerivedPage({
-    blocks: nextBlocks,
-    trailingNewline: true,
-  })
+function inferPersonNameFromPasserbyText(text: string): string {
+  const m = /^([\p{L}\p{N}_-]{2,16}?)(?:是|养了|住在|在|做|喜欢|负责|家的)/u.exec(text.trim())
+  return m?.[1]?.trim() || 'acquaintance'
 }
 
 /**
@@ -640,7 +522,6 @@ export async function runIncrementalDreaming(
 
   const persistedState = loadPersistedDreamingState(paths.dreamingStateFile)
   const tombstones = readAgentTombstones(options.cas, paths.forgottenFile)
-  const suppressedKeys = loadSuppressedDerivedKeys(paths.suppressedDerivedFile)
 
   // Filter sessions that have new events past `dreamedUpToSeq`, capped at the most recent `K = 3`
   const candidateSessions = options.sessions
@@ -648,12 +529,23 @@ export async function runIncrementalDreaming(
     .slice(-maxSessions)
 
   if (candidateSessions.length === 0) {
+    const runArchiveOnly = options.commitSync ?? (<R>(fn: () => R): R => fn())
+    const archivedRes = runArchiveOnly(() =>
+      archiveExpiredInvalidatedItemsSync({
+        agentId: options.agentId,
+        topology: options.topology,
+        cas: options.cas,
+        todayDate,
+        archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
+      }),
+    )
     return {
       processedSessions: 0,
       addedCount: 0,
       supersededCount: 0,
       proofIncrementedCount: 0,
       promotedCount: 0,
+      archivedExpiredCount: archivedRes.archivedCount,
       journalAppendedCount: 0,
       growthProposalsCount: 0,
       blockedByTombstoneCount: 0,
@@ -965,6 +857,21 @@ export async function runIncrementalDreaming(
             continue
           }
 
+          const extraMeta: Record<string, string> = {}
+          if (op.person) {
+            const pSlug = sanitizePersonSlug(op.person)
+            if (pSlug) {
+              extraMeta.person = pSlug
+              extraMeta.person_name = encodeURIComponent(op.person.trim())
+              if (targetCat !== 'passersby') {
+                extraMeta.tier = '1'
+              }
+            }
+          }
+          if (op.topic) {
+            extraMeta.topic = op.topic
+          }
+
           const newId = allocateUniqueId(`${srcAnchor}:${targetCat}:${cleanText}`)
           const bucket = docsByCategory.get(targetCat)!
           bucket.doc = appendAtomicItems(bucket.doc, [
@@ -974,6 +881,7 @@ export async function runIncrementalDreaming(
               src: [srcAnchor],
               proof: 1,
               since: batch.sessionDate,
+              ...(Object.keys(extraMeta).length > 0 ? { extraMeta } : {}),
             },
           ])
           bucket.dirty = true
@@ -1036,6 +944,7 @@ export async function runIncrementalDreaming(
                   proof: 1,
                   since: batch.sessionDate,
                   supersedes: op.oldItemId,
+                  ...(located.item.extraMeta ? { extraMeta: located.item.extraMeta } : {}),
                 },
               ])
               destBucket.dirty = true
@@ -1049,19 +958,26 @@ export async function runIncrementalDreaming(
 
           const mergedSrc = [...new Set([...located.item.src, srcAnchor])]
           // Hindsight distinct-source proof rule: proof equals distinct supporting `src` count (never shrinks below prior explicit proof)
-          const nextProof = Math.max((located.item.proof ?? 1) + (mergedSrc.length > located.item.src.length ? 1 : 0), mergedSrc.length)
+          const nextProof = Math.max(
+            (located.item.proof ?? 1) + (mergedSrc.length > located.item.src.length ? 1 : 0),
+            mergedSrc.length,
+          )
           if (nextProof === (located.item.proof ?? 1) && mergedSrc.length === located.item.src.length) {
             continue
           }
 
-          const shouldPromote =
+          const shouldPromoteObservation =
             located.category === 'observations' &&
             (nextProof >= 3 || (op.promoteTo !== undefined && nextProof >= 2))
 
+          // Spec §2.2.2: 3-tier social gradient — Tier 2 `passersby.md` promotes to Tier 1 `relations/<person>.md` after repeated interactions (`proof >= 3` or explicit promote >= 2)
+          const shouldPromotePasserbyToTier1 =
+            located.category === 'passersby' &&
+            (nextProof >= 3 || (op.promoteTo !== undefined && nextProof >= 2))
+
           const srcBucket = docsByCategory.get(located.category)!
-          if (shouldPromote) {
+          if (shouldPromoteObservation || shouldPromotePasserbyToTier1) {
             const destCat = op.promoteTo ?? 'facts_and_prefs'
-            // Remove from `observations.md` and promote into `facts_and_prefs.md` / `experiences.md` preserving immutable `id`!
             srcBucket.doc = {
               ...srcBucket.doc,
               nodes: srcBucket.doc.nodes.filter(
@@ -1070,12 +986,30 @@ export async function runIncrementalDreaming(
             }
             srcBucket.dirty = true
 
+            let promotedExtraMeta = located.item.extraMeta
+            if (shouldPromotePasserbyToTier1) {
+              const rawPersonName =
+                op.person?.trim() ||
+                (located.item.extraMeta?.person_name
+                  ? decodeURIComponent(located.item.extraMeta.person_name)
+                  : located.item.extraMeta?.person) ||
+                inferPersonNameFromPasserbyText(located.item.text)
+              const pSlug = sanitizePersonSlug(rawPersonName) ?? 'acquaintance'
+              promotedExtraMeta = {
+                ...(located.item.extraMeta ?? {}),
+                person: pSlug,
+                person_name: encodeURIComponent(rawPersonName),
+                tier: '1',
+              }
+            }
+
             const destBucket = docsByCategory.get(destCat)!
             destBucket.doc = appendAtomicItems(destBucket.doc, [
               {
                 ...located.item,
                 src: mergedSrc,
                 proof: nextProof,
+                ...(promotedExtraMeta ? { extraMeta: promotedExtraMeta } : {}),
               },
             ])
             destBucket.dirty = true
@@ -1128,21 +1062,36 @@ export async function runIncrementalDreaming(
         } else if (op.op === 'propose_growth_card') {
           const cleanTitle = sanitizeSecrets(op.title.replace(/\r?\n/g, ' ').trim()).sanitizedText
           const cleanSummary = sanitizeSecrets(op.summary.trim()).sanitizedText
+          const cleanProposed = op.proposedContent
+            ? sanitizeSecrets(op.proposedContent.trim()).sanitizedText
+            : undefined
           if (!cleanTitle || !cleanSummary) continue
 
           const propId = `gp_${generateDeterministicItemId(`${srcAnchor}:${cleanTitle}`).slice(2, 10)}`
           const curProps = options.cas.read(paths.growthProposalsFile)
-          if (!curProps.content.includes(`\`${propId}\``)) {
-            const block = [
-              '',
-              `## [pending] \`${propId}\` · ${cleanTitle}`,
-              `<!-- proposal direction:agent_to_user created_at:${new Date().toISOString()} src:${srcAnchor} -->`,
-              cleanSummary,
-              '',
-            ].join('\n')
+          const existingProps = parseGrowthProposalRecords(curProps.content)
+          if (!existingProps.some(p => p.id === propId)) {
+            const nowIso = new Date().toISOString()
+            const nextProps = [
+              ...existingProps,
+              {
+                id: propId,
+                direction: 'agent_to_user' as const,
+                status: 'pending' as const,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+                title: cleanTitle,
+                summary: cleanSummary,
+                ...(cleanProposed ? { proposedContent: cleanProposed } : {}),
+                ...(op.targetRelPath ? { targetRelPath: op.targetRelPath } : {}),
+                evidenceSrc: [srcAnchor],
+                userApproved: false,
+                agentApproved: true,
+              },
+            ]
             options.cas.write(
               paths.growthProposalsFile,
-              `${curProps.content.trimEnd()}\n${block}`,
+              serializeGrowthProposalRecords(nextProps),
               curProps.exists ? curProps.sha256 : null,
             )
             growthProposalsCount += 1
@@ -1158,8 +1107,17 @@ export async function runIncrementalDreaming(
       options.cas.write(targetPath, serializeAtomicDocument(state.doc), state.initialSha)
     }
 
-    // Regenerate derived synthesis pages (`CORE.md` & `cognition/self.md`) AND synchronously update `.snapshots/baseline/`
-    // inside the exact same commit so the file watcher never mistakes system writes for manual edits (`Clair 2B Convention #1`)!
+    // Auto-archive invalidated items older than N days (`30` default per Spec §3.2.2) into `items/archive/*.md`
+    const archiveRes = archiveExpiredInvalidatedItemsSync({
+      agentId: options.agentId,
+      topology: options.topology,
+      cas: options.cas,
+      todayDate,
+      archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
+    })
+
+    // Regenerate derived synthesis pages (`CORE.md`, `cognition/self.md`, `cognition/worldview.md`, `cognition/relations/*.md`)
+    // AND synchronously update `.snapshots/baseline/` inside the exact same commit (`Clair 2B Convention #1`)!
     if (itemsMutated) {
       const activeFacts = extractAtomicItems(docsByCategory.get('facts_and_prefs')!.doc, {
         includeInvalidated: false,
@@ -1167,43 +1125,14 @@ export async function runIncrementalDreaming(
       const activeExp = extractAtomicItems(docsByCategory.get('experiences')!.doc, {
         includeInvalidated: false,
       })
-
-      const writeDerivedWithBaselineSafe = (absPagePath: string, buildNext: (curContent: string) => string): void => {
-        const curPage = options.cas.read(absPagePath)
-        const rel = toPosixRelPath(paths.agentDir, absPagePath)
-        const baselinePath = join(paths.baselineDir, rel)
-        const curBaseline = options.cas.read(baselinePath)
-
-        // If user edited the derived page concurrently while Dreaming LLM was running (page != baseline),
-        // skip overwriting their unsaved manual edit — quiet maintenance will pin it first!
-        if (
-          curPage.exists &&
-          curBaseline.exists &&
-          curPage.sha256 !== curBaseline.sha256
-        ) {
-          return
-        }
-
-        const nextContent = buildNext(curPage.content)
-        options.cas.write(absPagePath, nextContent, curPage.exists ? curPage.sha256 : null)
-        options.cas.write(baselinePath, nextContent)
-      }
-
-      writeDerivedWithBaselineSafe(paths.coreFile, curContent =>
-        rebuildCoreDerivedMarkdown(curContent, activeFacts, activeExp, suppressedKeys),
-      )
-
-      const selfFacts = activeFacts.filter(i => /^我/u.test(i.text.trim()))
-      if (selfFacts.length > 0) {
-        writeDerivedWithBaselineSafe(paths.selfCognitionFile, curContent =>
-          rebuildSelfCognitionMarkdown(
-            curContent,
-            selfFacts,
-            synthesizedSelfNarrative,
-            suppressedKeys,
-          ),
-        )
-      }
+      regenerateAgentDerivedPagesSync({
+        paths,
+        cas: options.cas,
+        todayDate,
+        activeFacts,
+        activeExperiences: activeExp,
+        synthesizedSelfNarrative,
+      })
     }
 
     // Persist updated `dreamedUpToSeq` session watermarks
@@ -1236,6 +1165,7 @@ export async function runIncrementalDreaming(
       supersededCount,
       proofIncrementedCount,
       promotedCount,
+      archivedExpiredCount: archiveRes.archivedCount,
       journalAppendedCount,
       growthProposalsCount,
       blockedByTombstoneCount,

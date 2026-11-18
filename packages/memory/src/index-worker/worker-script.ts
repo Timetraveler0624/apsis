@@ -776,8 +776,8 @@ function bootIndexWorker(init: WorkerInitData): void {
     const modelKey = computeEmbeddingModelKey(embeddingConfig)
     if (!modelKey) return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
 
-    const vecRows = (
-      includeShared
+    const queryVectorRows = (): (CandidateRow & { vector_blob: Uint8Array })[] =>
+      (includeShared
         ? db
             .prepare(
               `
@@ -822,8 +822,22 @@ function bootIndexWorker(init: WorkerInitData): void {
                 AND m.scope = 'agent'
             `,
             )
-            .all(modelKey)
-    ) as unknown as (CandidateRow & { vector_blob: Uint8Array })[]
+            .all(modelKey)) as unknown as (CandidateRow & { vector_blob: Uint8Array })[]
+
+    let vecRows = queryVectorRows()
+    const totalActive = Number(
+      (countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0,
+    )
+
+    if (vecRows.length < totalActive) {
+      if (allowDownloadWait) {
+        await syncEmbeddings(64, true).catch(() => undefined)
+        vecRows = queryVectorRows()
+      } else {
+        // Non-blocking retry/backfill when initial background download had previously failed or recently completed
+        void syncEmbeddings(24, false).catch(() => undefined)
+      }
+    }
 
     if (vecRows.length === 0) {
       return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }

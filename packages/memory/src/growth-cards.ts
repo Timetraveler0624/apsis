@@ -363,6 +363,15 @@ export function applyAgentEvaluationToProposal(options: {
       agentFeedback: evalRes.feedback,
       updatedAt: nowIso,
     }
+  } else if (evalRes.decision === 'approve') {
+    // Explicit Agent approval of the user's exact draft (`userApproved` remains as-is)
+    nextRec = {
+      ...prev,
+      status: 'pending',
+      agentFeedback: evalRes.feedback,
+      agentApproved: true,
+      updatedAt: nowIso,
+    }
   } else if (
     evalRes.decision === 'suggest_revision' &&
     evalRes.revisedContent &&
@@ -380,12 +389,13 @@ export function applyAgentEvaluationToProposal(options: {
       updatedAt: nowIso,
     }
   } else {
-    // Agent approves the user's draft without altering its wording (`userApproved` remains as-is)
+    // `suggest_revision` without distinct counter-wording (or unparsed natural-language pushback):
+    // NEVER grant `agentApproved: true`; keep proposal pending for further mutual discussion!
     nextRec = {
       ...prev,
       status: 'pending',
       agentFeedback: evalRes.feedback,
-      agentApproved: true,
+      agentApproved: false,
       updatedAt: nowIso,
     }
   }

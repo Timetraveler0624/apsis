@@ -176,10 +176,17 @@ export class WorkerEmbeddingEngine {
 
     const alreadyCached = areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)
     if (!alreadyCached && !allowDownloadWait) {
-      // Kick off non-blocking background download so future turns get vectors without stalling this turn!
+      // Kick off non-blocking background download so future turns get vectors without stalling this turn;
+      // always clear `loadingPromise` upon completion/failure so transient HTTP errors can retry cleanly!
       if (!this.loadingPromise || this.loadingModelKey !== key) {
         this.loadingModelKey = key
-        this.loadingPromise = this.loadLocalInternal(cfg).catch(() => null)
+        this.loadingPromise = this.loadLocalInternal(cfg)
+          .catch(() => null)
+          .finally(() => {
+            if (this.loadingModelKey === key) {
+              this.loadingPromise = null
+            }
+          })
       }
       return null
     }

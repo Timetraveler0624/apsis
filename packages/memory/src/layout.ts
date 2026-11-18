@@ -70,8 +70,10 @@ export type ResolvedMemoryFileTarget =
 export interface MemoryStorageTopology {
   readonly memoryRootDir: string
   readonly configFile: string
+  readonly sessionLineageFile: string
   readonly sharedDir: string
   readonly sharedFactsFile: string
+  readonly sharedForgottenFile: string
   readonly agentsRootDir: string
   readonly externalIndexRootDir: string
   /** Strictly externalized local ONNX model cache (`$DSH_HOME/cache/models`), never inside `$DSH_HOME/memory/`. */
@@ -120,8 +122,10 @@ export function createMemoryTopology(
     : dshHomePath('cache', 'models')
 
   const configFile = join(memoryRootDir, 'memory.config.json')
+  const sessionLineageFile = join(memoryRootDir, '.session-lineage.json')
   const sharedDir = join(memoryRootDir, 'shared')
   const sharedFactsFile = join(sharedDir, 'facts.md')
+  const sharedForgottenFile = join(sharedDir, '.forgotten.jsonl')
   const agentsRootDir = join(memoryRootDir, 'agents')
 
   const cachedPaths = new Map<string, AgentMemoryPaths>()
@@ -294,8 +298,10 @@ export function createMemoryTopology(
   return {
     memoryRootDir,
     configFile,
+    sessionLineageFile,
     sharedDir,
     sharedFactsFile,
+    sharedForgottenFile,
     agentsRootDir,
     externalIndexRootDir,
     externalModelsCacheDir,

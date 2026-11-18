@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { writeJsonAtomicSync } from '@apsis-ai/core-infra'
-import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createDeveloperMessage, createUserMessage, type ContentBlock, type Message } from '@deepseek-ai/dsh-llm'
 import {
+  SessionSeq,
   isReplacementSurfaceEvent,
   pluginRecordOf,
   type Session,
@@ -291,10 +292,14 @@ export function regenerateAgentDerivedPagesSync(options: {
 
   const refreshedRelPaths: string[] = []
 
-  const writeDerivedPageWithBaseline = (
+  const protectConcurrentManualEdits = (
     absPagePath: string,
-    renderFn: (protectedCurrentContent: string) => string,
-  ): void => {
+  ): {
+    baseContent: string
+    expectedSha: string | null
+    curPage: ReturnType<CasFileStore['read']>
+    curBaseline: ReturnType<CasFileStore['read']>
+  } => {
     const rel = toPosixRelPath(paths.agentDir, absPagePath)
     const baselinePath = join(paths.baselineDir, rel)
     const curPage = cas.read(absPagePath)
@@ -310,7 +315,31 @@ export function regenerateAgentDerivedPagesSync(options: {
         baseContent = serializeDerivedPage(diff.protectedDocument)
         expectedSha = cas.write(absPagePath, baseContent, expectedSha)
       }
+      if (diff.extractedManualItems.length > 0) {
+        const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
+        const nextFactsDoc = appendAtomicItems(
+          parseAtomicDocument(curFacts.content),
+          diff.extractedManualItems,
+        )
+        cas.write(
+          paths.itemFiles.facts_and_prefs,
+          serializeAtomicDocument(nextFactsDoc),
+          curFacts.exists ? curFacts.sha256 : null,
+        )
+      }
     }
+
+    return { baseContent, expectedSha, curPage, curBaseline }
+  }
+
+  const writeDerivedPageWithBaseline = (
+    absPagePath: string,
+    renderFn: (protectedCurrentContent: string) => string,
+  ): void => {
+    const rel = toPosixRelPath(paths.agentDir, absPagePath)
+    const baselinePath = join(paths.baselineDir, rel)
+    const { baseContent, expectedSha, curPage, curBaseline } =
+      protectConcurrentManualEdits(absPagePath)
 
     const nextContent = renderFn(baseContent)
     if (!curPage.exists || nextContent !== baseContent) {
@@ -384,8 +413,10 @@ export function regenerateAgentDerivedPagesSync(options: {
 
     if (!group || group.items.length === 0) {
       if (!existsSync(cardPath)) continue
-      const curCard = cas.read(cardPath)
-      const rendered = renderRelationCardDerivedMarkdown(curCard.content, slug, [], suppressedKeys)
+      // Protect concurrent unflushed manual edits BEFORE deciding whether the card is empty (`C-P1-12`)!
+      const { baseContent, expectedSha, curPage, curBaseline } =
+        protectConcurrentManualEdits(cardPath)
+      const rendered = renderRelationCardDerivedMarkdown(baseContent, slug, [], suppressedKeys)
       if (!rendered.hasNonHeadingContent) {
         // All supporting atomic items were deleted and no user `pinned` blocks exist -> remove empty card & baseline!
         rmSync(cardPath, { force: true })
@@ -394,9 +425,14 @@ export function regenerateAgentDerivedPagesSync(options: {
         cas.forgetHash(baselinePath)
         refreshedRelPaths.push(rel)
       } else {
-        writeDerivedPageWithBaseline(cardPath, cur =>
-          renderRelationCardDerivedMarkdown(cur, slug, [], suppressedKeys).markdown,
-        )
+        const nextContent = rendered.markdown
+        if (!curPage.exists || nextContent !== baseContent) {
+          cas.write(cardPath, nextContent, expectedSha)
+          cas.write(baselinePath, nextContent)
+          refreshedRelPaths.push(rel)
+        } else if (!curBaseline.exists || curBaseline.content !== nextContent) {
+          cas.write(baselinePath, nextContent)
+        }
       }
       continue
     }
@@ -770,33 +806,175 @@ export function executeLinearTurnReplacementSync(options: {
   }
 }
 
-// --- 3. Generation-Fenced Full-Scope Session Deletion (`Spec §5.4.2`) ---
+// --- 3. Lightweight Persistent Session Lineage Ledger & Generation-Fenced Full-Scope Deletion (`Spec §5.3 & §5.4.2`) ---
+
+export interface PersistedSessionLineageEntry {
+  readonly agentId?: string
+  readonly mode?: 'write' | 'readonly' | 'incognito'
+  readonly parentSessionId?: string
+  readonly rootUserMessageId?: string
+  readonly isSeededFork?: boolean
+  readonly updatedAt: number
+}
+
+export interface PersistedSessionLineageLedger {
+  readonly sessions: Record<string, PersistedSessionLineageEntry>
+}
+
+export function loadSessionLineageLedger(lineageFilePath: string): PersistedSessionLineageLedger {
+  if (!existsSync(lineageFilePath)) {
+    return { sessions: {} }
+  }
+  try {
+    const raw = JSON.parse(
+      readFileSync(lineageFilePath, 'utf8'),
+    ) as Partial<PersistedSessionLineageLedger>
+    if (raw && raw.sessions && typeof raw.sessions === 'object') {
+      return { sessions: { ...raw.sessions } }
+    }
+  } catch {
+    // Rebuild cleanly if malformed
+  }
+  return { sessions: {} }
+}
+
+export function saveSessionLineageLedger(
+  lineageFilePath: string,
+  ledger: PersistedSessionLineageLedger,
+): void {
+  writeJsonAtomicSync(lineageFilePath, ledger)
+}
+
+export function upsertSessionLineageEntry(
+  lineageFilePath: string,
+  rawSessionId: string,
+  patch: Partial<Omit<PersistedSessionLineageEntry, 'updatedAt'>>,
+): PersistedSessionLineageLedger {
+  const sid = rawSessionId.trim().replace(/^s_/, '')
+  if (!sid) return loadSessionLineageLedger(lineageFilePath)
+  const current = loadSessionLineageLedger(lineageFilePath)
+  const prev = current.sessions[sid]
+  const nextEntry: PersistedSessionLineageEntry = {
+    ...(prev ?? {}),
+    ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)),
+    updatedAt: Date.now(),
+  }
+  const unchanged =
+    prev !== undefined &&
+    prev.agentId === nextEntry.agentId &&
+    prev.mode === nextEntry.mode &&
+    prev.parentSessionId === nextEntry.parentSessionId &&
+    prev.rootUserMessageId === nextEntry.rootUserMessageId &&
+    prev.isSeededFork === nextEntry.isSeededFork
+
+  if (unchanged) return current
+
+  const nextLedger: PersistedSessionLineageLedger = {
+    sessions: {
+      ...current.sessions,
+      [sid]: nextEntry,
+    },
+  }
+  saveSessionLineageLedger(lineageFilePath, nextLedger)
+  return nextLedger
+}
+
+export function removeSessionsFromLineageLedger(
+  lineageFilePath: string,
+  sessionIds: readonly string[],
+): void {
+  if (!existsSync(lineageFilePath) || sessionIds.length === 0) return
+  const current = loadSessionLineageLedger(lineageFilePath)
+  let mutated = false
+  const nextSessions = { ...current.sessions }
+  for (const raw of sessionIds) {
+    const sid = raw.replace(/^s_/, '')
+    if (sid in nextSessions) {
+      delete nextSessions[sid]
+      mutated = true
+    }
+  }
+  if (mutated) {
+    saveSessionLineageLedger(lineageFilePath, { sessions: nextSessions })
+  }
+}
 
 export function collectCascadedSessionIds(
   rootSessionId: string,
-  knownHeaders: readonly Pick<SessionHeader, 'id' | 'parentSession' | 'origin'>[],
+  knownHeaders: readonly Pick<
+    SessionHeader,
+    'id' | 'parentSession' | 'origin' | 'isSeeded' | 'createdAt'
+  >[],
+  lineageContext?: {
+    readonly ledger?: PersistedSessionLineageLedger
+    readonly rootUserMessageIdBySession?: ReadonlyMap<string, string>
+  },
 ): string[] {
   const cleanRoot = rootSessionId.replace(/^s_/, '')
-  const childrenByParent = new Map<string, string[]>()
+  const childrenByParent = new Map<string, Set<string>>()
+  const addEdge = (pid: string, cid: string): void => {
+    if (!pid || !cid || pid === cid) return
+    let set = childrenByParent.get(pid)
+    if (!set) {
+      set = new Set<string>()
+      childrenByParent.set(pid, set)
+    }
+    set.add(cid)
+  }
 
   for (const h of knownHeaders) {
     if (!h.parentSession) continue
-    const pid = String(h.parentSession)
-    const cid = String(h.id)
-    // Include subagent descendants and any child session recording `parentSession`
-    let list = childrenByParent.get(pid)
-    if (!list) {
-      list = []
-      childrenByParent.set(pid, list)
+    addEdge(String(h.parentSession), String(h.id))
+  }
+
+  const ledger = lineageContext?.ledger
+  const rootMsgMap = new Map<string, string>()
+  const seededSet = new Set<string>()
+
+  for (const h of knownHeaders) {
+    if (h.isSeeded) seededSet.add(String(h.id))
+  }
+
+  if (ledger) {
+    for (const [sid, entry] of Object.entries(ledger.sessions)) {
+      if (entry.parentSessionId) {
+        addEdge(entry.parentSessionId, sid)
+      }
+      if (entry.rootUserMessageId) {
+        rootMsgMap.set(sid, entry.rootUserMessageId)
+      }
+      if (entry.isSeededFork) {
+        seededSet.add(sid)
+      }
     }
-    list.push(cid)
+  }
+
+  if (lineageContext?.rootUserMessageIdBySession) {
+    for (const [sid, msgId] of lineageContext.rootUserMessageIdBySession.entries()) {
+      rootMsgMap.set(sid, msgId)
+    }
+  }
+
+  // Link seeded fork branches (`isSeeded: true`) sharing an exact root human `MessageId` with their ancestor session (`C-P1-07`)
+  for (const [parentSid, parentRootMsg] of rootMsgMap.entries()) {
+    for (const [candidateSid, candidateRootMsg] of rootMsgMap.entries()) {
+      if (
+        candidateSid !== parentSid &&
+        candidateRootMsg === parentRootMsg &&
+        seededSet.has(candidateSid) &&
+        !seededSet.has(parentSid)
+      ) {
+        addEdge(parentSid, candidateSid)
+      }
+    }
   }
 
   const visited = new Set<string>([cleanRoot])
   const queue: string[] = [cleanRoot]
   while (queue.length > 0) {
     const cur = queue.shift()!
-    const kids = childrenByParent.get(cur) ?? []
+    const kids = childrenByParent.get(cur)
+    if (!kids) continue
     for (const kid of kids) {
       if (!visited.has(kid)) {
         visited.add(kid)
@@ -814,9 +992,17 @@ export async function purgeHostSessionArtifactsAsync(options: {
     get(id: SessionId): Session | undefined
     list(): readonly Session[]
     detach?(id: SessionId): boolean
+    enter?: unknown
   }
   readonly agentsSvc?: {
-    get(id: SessionId): { cancel?(cause: unknown): void; dispose?(): Promise<void> | void } | undefined
+    get(id: SessionId):
+      | {
+          cancel?(cause: unknown): void
+          whenIdle?(): Promise<void>
+          dispose?(): Promise<void> | void
+          scope?: { dispose?(): Promise<void> | void }
+        }
+      | undefined
   }
   readonly persistenceSvc?: {
     stat(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
@@ -824,31 +1010,46 @@ export async function purgeHostSessionArtifactsAsync(options: {
   readonly sessionQuerySvc?: {
     searchSessions?(req: { query: string; limit: number }): Promise<unknown>
   }
+  readonly disposeLiveSession?: (sessionId: string) => Promise<void> | void
 }): Promise<number> {
   let purgedPersistedLogs = 0
 
   for (const rawSid of options.sessionIds) {
     const sid = rawSid as SessionId
 
-    // 1. Stop & dispose live Agent / detach live Session so write handles close cleanly before disk removal
+    // 1. Stop & tear down live Agent / Session via real DSH `ReactLoopAgent.scope.dispose()` (`agent-loop` teardown),
+    // explicit caller disposer, or custom stub `dispose` / `detach` (`C-P1-01`).
+    if (options.disposeLiveSession) {
+      await options.disposeLiveSession(rawSid)
+    }
+
     const liveAgent = options.agentsSvc?.get(sid)
     if (liveAgent) {
       try {
         liveAgent.cancel?.({ kind: 'disposed' })
       } catch {
-        // Ignore
+        // Ignore cancel failure during teardown
       }
-      try {
-        await liveAgent.dispose?.()
-      } catch {
-        // Ignore
+      if (typeof liveAgent.dispose === 'function') {
+        await liveAgent.dispose()
+      } else if (typeof liveAgent.scope?.dispose === 'function') {
+        await liveAgent.scope.dispose()
+      } else {
+        await liveAgent.whenIdle?.()
       }
     }
 
-    try {
-      options.sessionsSvc?.detach?.(sid)
-    } catch {
-      // Ignore
+    if (typeof options.sessionsSvc?.detach === 'function') {
+      options.sessionsSvc.detach(sid)
+    }
+
+    // Verify real DSH registries actually released the live Session/Agent; never silently leave a live searchable session behind!
+    const stillInSessionStore = options.sessionsSvc?.get(sid) !== undefined
+    const stillInAgentRegistry = options.agentsSvc?.get(sid) !== undefined
+    if (stillInSessionStore || stillInAgentRegistry) {
+      throw new Error(
+        `[apsis-memory] Cannot delete live session "${rawSid}": session remains active in host registry without a disposable AgentLoop scope or registered lifecycle handle.`,
+      )
     }
 
     // 2. Remove durable JSONL session log directory via `sessionPersistence.stat(sid).location`
@@ -991,12 +1192,88 @@ export function executeSessionMemoryCascadeSync(options: {
   }
 
   if (existsSync(paths.snapshotsDir)) {
+    const scrubPreImportSnapshotDir = (snapRoot: string, dirPath: string): void => {
+      for (const item of readdirSync(dirPath, { withFileTypes: true })) {
+        const abs = join(dirPath, item.name)
+        if (item.isDirectory()) {
+          scrubPreImportSnapshotDir(snapRoot, abs)
+          continue
+        }
+        if (!item.isFile() || !item.name.endsWith('.md')) continue
+
+        const relInSnap = toPosixRelPath(snapRoot, abs)
+        if (item.name === 'HANDOFF.md') {
+          const cur = options.cas.read(abs)
+          const doc = parseHandoffDocument(cur.content)
+          const kept = doc.entries.filter(e => !targetSet.has(e.sessionId.replace(/^s_/, '')))
+          if (kept.length !== doc.entries.length) {
+            options.cas.write(
+              abs,
+              serializeHandoffDocument({ ...doc, entries: kept }),
+              cur.sha256,
+            )
+          }
+        } else if (relInSnap.includes('journal/')) {
+          const cur = options.cas.read(abs)
+          let jDoc = parseJournalDocument(cur.content)
+          let snapRemoved = 0
+          let snapDirty = 0
+          for (const sid of targetSet) {
+            const res = stripJournalParagraphsBySession(jDoc, sid)
+            jDoc = res.doc
+            snapRemoved += res.removedCount
+            snapDirty += res.dirtyMixedCount
+          }
+          if (snapRemoved > 0 || snapDirty > 0) {
+            const hasRemaining = jDoc.blocks.some(b => b.kind === 'paragraph')
+            if (!hasRemaining) {
+              rmSync(abs, { force: true })
+              options.cas.forgetHash(abs)
+            } else {
+              options.cas.write(abs, serializeJournalDocument(jDoc), cur.sha256)
+            }
+          }
+        } else if (relInSnap.includes('items/') || item.name === 'facts.md') {
+          const cur = options.cas.read(abs)
+          const doc = parseAtomicDocument(cur.content)
+          let snapMutated = false
+          const nextNodes = doc.nodes.flatMap((node): AtomicDocNode[] => {
+            if (node.kind !== 'atomic') return [node]
+            const cited = node.item.src.filter(s => isOriginFromSessions(s, targetSet))
+            if (cited.length === 0) return [node]
+            snapMutated = true
+            const rem = node.item.src.filter(s => !isOriginFromSessions(s, targetSet))
+            if (rem.length === 0) return []
+            return [
+              {
+                kind: 'atomic',
+                item: { ...node.item, src: rem, proof: rem.length },
+                explicitProof: true,
+              },
+            ]
+          })
+          if (snapMutated) {
+            options.cas.write(
+              abs,
+              serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
+              cur.sha256,
+            )
+          }
+        }
+      }
+    }
+
     for (const entry of readdirSync(paths.snapshotsDir, { withFileTypes: true })) {
-      if (!entry.isFile()) continue
-      if ([...targetSet].some(sid => entry.name.includes(sid))) {
-        const snapFile = join(paths.snapshotsDir, entry.name)
-        rmSync(snapFile, { force: true })
-        options.cas.forgetHash(snapFile)
+      const snapTarget = join(paths.snapshotsDir, entry.name)
+      if (entry.isFile()) {
+        if ([...targetSet].some(sid => entry.name.includes(sid))) {
+          rmSync(snapTarget, { force: true })
+          options.cas.forgetHash(snapTarget)
+        }
+      } else if (entry.isDirectory() && entry.name.startsWith('pre-import-')) {
+        // Scrub matching session origins inside pre-import backup snapshots (`C-P1-04` / `Spec §5.4.2`);
+        // `persona-versions/` is intentionally untouched because persona drafts carry zero `#s_xxx` items.
+        scrubPreImportSnapshotDir(snapTarget, snapTarget)
       }
     }
   }
@@ -1151,6 +1428,9 @@ export function executeExplicitForgetItemSync(options: {
   ]
 
   let foundItem: AtomicMemoryItem | null = null
+  let hitFilePath: string | null = null
+  let hitReadSha: string | null = null
+  let hitRemainingNodes: AtomicDocNode[] | null = null
   let removedFromRelPath: string | undefined
 
   for (const filePath of candidateFiles) {
@@ -1161,17 +1441,14 @@ export function executeExplicitForgetItemSync(options: {
     if (!hitNode || hitNode.kind !== 'atomic') continue
 
     foundItem = hitNode.item
+    hitFilePath = filePath
+    hitReadSha = curRead.sha256
+    hitRemainingNodes = doc.nodes.filter(n => !(n.kind === 'atomic' && n.item.id === targetId))
     removedFromRelPath = toPosixRelPath(options.topology.memoryRootDir, filePath)
-    const nextNodes = doc.nodes.filter(n => !(n.kind === 'atomic' && n.item.id === targetId))
-    options.cas.write(
-      filePath,
-      serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
-      curRead.sha256,
-    )
     break
   }
 
-  if (!foundItem) {
+  if (!foundItem || !hitFilePath || !hitRemainingNodes) {
     return {
       found: false,
       itemId: targetId,
@@ -1180,29 +1457,49 @@ export function executeExplicitForgetItemSync(options: {
     }
   }
 
+  const isSharedFact = resolve(hitFilePath) === resolve(options.topology.sharedFactsFile)
+  const targetForgottenFile = isSharedFact
+    ? options.topology.sharedForgottenFile
+    : paths.forgottenFile
+
   const nowIso = options.nowIso ?? new Date().toISOString()
   // Scrub any secrets BEFORE extracting desensitized token fingerprint (`Spec §5.4.3`: never store raw secrets in tombstone!)
   const sanitizedItemText = sanitizeSecrets(foundItem.text).sanitizedText
   const fingerprint = buildDesensitizedFingerprint(sanitizedItemText)
   const srcAnchors = foundItem.src.filter(s => s !== 'manual' && s !== 'solo')
-  const tombstoneId = `tomb_${generateDeterministicItemId(`${targetId}:${nowIso}`).slice(2, 10)}`
 
-  const existingTombstones = readAgentTombstones(options.cas, paths.forgottenFile)
-  const curForgottenRead = options.cas.read(paths.forgottenFile)
-  const entry: ForgottenTombstoneEntry = {
-    tombstoneId,
-    itemId: foundItem.id,
-    srcAnchors,
-    tokenFingerprint: fingerprint,
-    createdAt: nowIso,
-    ...(options.reason?.trim()
-      ? { reason: sanitizeSecrets(options.reason.trim()).sanitizedText }
-      : {}),
+  // STEP 1 (`C-P1-05` & `C-P1-03`): Persist idempotent tombstone FIRST (before deleting from `.md`!)
+  // so any transient disk error leaves the item intact for clean retry and shared tombstones protect all Agents!
+  const existingTombstones = readAgentTombstones(options.cas, targetForgottenFile)
+  const alreadyRecorded = existingTombstones.find(t => t.itemId === foundItem!.id)
+  const tombstoneId =
+    alreadyRecorded?.tombstoneId ??
+    `tomb_${generateDeterministicItemId(`${targetId}:${nowIso}`).slice(2, 10)}`
+
+  if (!alreadyRecorded) {
+    const curForgottenRead = options.cas.read(targetForgottenFile)
+    const entry: ForgottenTombstoneEntry = {
+      tombstoneId,
+      itemId: foundItem.id,
+      srcAnchors,
+      tokenFingerprint: fingerprint,
+      createdAt: nowIso,
+      ...(options.reason?.trim()
+        ? { reason: sanitizeSecrets(options.reason.trim()).sanitizedText }
+        : {}),
+    }
+    options.cas.write(
+      targetForgottenFile,
+      serializeForgottenJsonl([...existingTombstones, entry]),
+      curForgottenRead.exists ? curForgottenRead.sha256 : null,
+    )
   }
+
+  // STEP 2: Remove item from `.md` ledger only AFTER tombstone is safely persisted on disk
   options.cas.write(
-    paths.forgottenFile,
-    serializeForgottenJsonl([...existingTombstones, entry]),
-    curForgottenRead.exists ? curForgottenRead.sha256 : null,
+    hitFilePath,
+    serializeAtomicDocument({ nodes: hitRemainingNodes, trailingNewline: true }),
+    hitReadSha,
   )
 
   const refreshedDerivedPages = regenerateAgentDerivedPagesSync({
@@ -1377,4 +1674,100 @@ export function filterPurgedItemsFromRecallMessages<
     )
   }
   return out
+}
+
+/**
+ * Redact purged/forgotten recall items directly on a live DSH `Session` surface BEFORE `AgentLoop.buildRequest`
+ * freezes `options` (`C-P1-02`):
+ * - Uses native DSH `surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }` with zero upstream patching;
+ * - When all recalled items in a node were purged, replaces that node with an empty `developer/message`
+ *   (`content: []`), which DSH `deriveEventMessage()` projects to `null` so it vanishes from LLM requests!
+ */
+export function redactPurgedRecallNodesOnSession(
+  session: Session,
+  purgedItemIds: ReadonlySet<string>,
+  position?: { readonly turn?: number; readonly step?: number },
+): number {
+  if (purgedItemIds.size === 0) return 0
+  const surface = (session as unknown as { surface?: { nodes?: readonly number[] } }).surface
+  const snapshotFn = (session as unknown as { snapshotEvents?: () => readonly SessionEvent[] })
+    .snapshotEvents
+  const appendFn = (session as unknown as { append?: Session['append'] }).append
+  if (!surface || !Array.isArray(surface.nodes) || typeof snapshotFn !== 'function' || typeof appendFn !== 'function') {
+    return 0
+  }
+
+  let events: readonly SessionEvent[]
+  try {
+    events = snapshotFn.call(session)
+  } catch {
+    return 0
+  }
+
+  const eventBySeq = new Map<number, SessionEvent>()
+  let lastPositiveTurn = 1
+  for (const ev of events) {
+    eventBySeq.set(Number(ev.seq), ev)
+    if (ev.type === 'turn/start' && ev.data && typeof ev.data === 'object') {
+      const t = Number((ev.data as { turn?: unknown }).turn ?? 0)
+      if (Number.isInteger(t) && t >= 1) lastPositiveTurn = t
+    }
+  }
+
+  const resolvedTurn = Math.max(1, Math.floor(position?.turn ?? lastPositiveTurn))
+  const resolvedStep = Math.max(1, Math.floor(position?.step ?? 1))
+
+  const activeNodes = [...surface.nodes].map(Number)
+  let redactedCount = 0
+
+  for (const nodeSeq of activeNodes) {
+    const ev = eventBySeq.get(nodeSeq)
+    if (!ev || ev.type !== 'user/message' || !ev.data || typeof ev.data !== 'object') continue
+    const msg = ev.data as Message
+    const src = msg.source as Partial<ApsisMemoryRecallMessageSource> | undefined
+    if (src?.kind !== 'apsis:memory-recall' || !Array.isArray(src.itemIds)) continue
+    if (!src.itemIds.some(id => purgedItemIds.has(id))) continue
+
+    const filtered = filterPurgedItemsFromRecallMessages([msg], purgedItemIds)
+    const seqBranded = SessionSeq(nodeSeq)
+    try {
+      if (filtered.length === 0) {
+        session.append(
+          'developer/message',
+          {
+            turn: resolvedTurn,
+            step: resolvedStep,
+            message: createDeveloperMessage({
+              source: {
+                kind: 'apsis:memory-recall-redacted',
+              } as unknown as ReturnType<typeof createDeveloperMessage>['source'],
+              content: [],
+            }),
+          },
+          {
+            surfaceOp: { op: 'replace', startSeq: seqBranded, endSeq: seqBranded },
+            sourceEventSeqs: [seqBranded],
+          },
+        )
+      } else {
+        const updated = filtered[0]!
+        session.append(
+          'user/message',
+          {
+            ...(updated as unknown as ReturnType<typeof createUserMessage>),
+            id: (msg as { id: ReturnType<typeof createUserMessage>['id'] }).id,
+          },
+          {
+            surfaceOp: { op: 'replace', startSeq: seqBranded, endSeq: seqBranded },
+            sourceEventSeqs: [seqBranded],
+          },
+        )
+      }
+      redactedCount += 1
+    } catch {
+      // Session may be read-only / detached (e.g. unannounced seed); will retry when resumed as live agent
+    }
+  }
+
+  return redactedCount
 }

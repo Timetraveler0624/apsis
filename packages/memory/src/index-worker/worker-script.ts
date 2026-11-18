@@ -59,9 +59,21 @@ export interface SyncEmbeddingsResponseData {
   readonly apiUsage?: EmbeddingUsageMeta
 }
 
+export interface HybridSearchDiagnostics {
+  readonly ftsCandidates: number
+  readonly vecCandidates: number
+  readonly vectorReady: boolean
+  readonly crossCheckDropped: number
+  readonly topNearMissVec?: {
+    readonly itemId: string
+    readonly similarity: number
+  }
+}
+
 export interface HybridSearchResponseData {
   readonly hits: readonly RecalledItemSummary[]
   readonly apiUsage?: EmbeddingUsageMeta
+  readonly diagnostics?: HybridSearchDiagnostics
 }
 
 export type IndexWorkerRequest =
@@ -770,6 +782,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     candidates: VectorScoredCandidate[]
     docVectorsByKey: ReadonlyMap<string, Float32Array>
     queryVec: Float32Array | null
+    topBelowThreshold?: { readonly itemId: string; readonly similarity: number }
     apiUsage?: EmbeddingUsageMeta
   }> => {
     const emptyMap = new Map<string, Float32Array>()
@@ -855,6 +868,8 @@ function bootIndexWorker(init: WorkerInitData): void {
     const hits: VectorScoredCandidate[] = []
     const docVectorsByKey = new Map<string, Float32Array>()
     const seen = new Set<string>()
+    let topBelowSim = -1
+    let topBelowId = ''
 
     for (const row of vecRows) {
       const docVec = blobToFloat32(row.vector_blob)
@@ -863,7 +878,13 @@ function bootIndexWorker(init: WorkerInitData): void {
       const key = `${row.id}::${row.text}`
       if (seen.has(key)) continue
       const sim = dotProductNormalized(queryVec, docVec)
-      if (sim < minSimilarity) continue
+      if (sim < minSimilarity) {
+        if (sim > topBelowSim) {
+          topBelowSim = sim
+          topBelowId = row.id
+        }
+        continue
+      }
       seen.add(key)
       hits.push({ row, similarity: sim, vec: docVec })
     }
@@ -873,6 +894,9 @@ function bootIndexWorker(init: WorkerInitData): void {
       candidates: hits.slice(0, candidateCap),
       docVectorsByKey,
       queryVec,
+      ...(topBelowId
+        ? { topBelowThreshold: { itemId: topBelowId, similarity: Number(topBelowSim.toFixed(4)) } }
+        : {}),
       ...(embedRes.apiUsage ? { apiUsage: embedRes.apiUsage } : {}),
     }
   }
@@ -921,10 +945,19 @@ function bootIndexWorker(init: WorkerInitData): void {
           })
         : rawFtsCandidates
 
+    const diagnostics: HybridSearchDiagnostics = {
+      ftsCandidates: ftsCandidates.length,
+      vecCandidates: vecCandidates.length,
+      vectorReady: vecOutcome.queryVec !== null,
+      crossCheckDropped: Math.max(0, rawFtsCandidates.length - ftsCandidates.length),
+      ...(vecOutcome.topBelowThreshold ? { topNearMissVec: vecOutcome.topBelowThreshold } : {}),
+    }
+
     // Pre-RRF Zero-Recall Hard Gate (`Spec §0 & §4.1`): if neither channel cleared its hard floor -> 0 recall!
     if (ftsCandidates.length === 0 && vecCandidates.length === 0) {
       return {
         hits: [],
+        diagnostics,
         ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
       }
     }
@@ -1078,6 +1111,7 @@ function bootIndexWorker(init: WorkerInitData): void {
 
     return {
       hits,
+      diagnostics,
       ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
     }
   }

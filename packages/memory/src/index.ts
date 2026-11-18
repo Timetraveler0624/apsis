@@ -115,6 +115,7 @@ import {
 } from './growth-cards.js'
 import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
 import { readAgentTombstones } from './tombstone.js'
+import { MemoryTraceLogger, type MemoryTraceEntry, type MemoryTraceEventKind } from './trace-logger.js'
 import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
@@ -148,6 +149,7 @@ export * from './sanitizer.js'
 export * from './sse-bridge.js'
 export * from './tokenizer.js'
 export * from './tombstone.js'
+export * from './trace-logger.js'
 export * from './types.js'
 
 declare module '@deepseek-ai/dsh-session' {
@@ -309,6 +311,13 @@ export interface ApsisMemoryService {
 
   reportError(where: string, err: unknown): ApsisLastError
   clearLastError(): void
+  /** Read externalized diagnostic flight-recorder entries (`$DSH_HOME/logs/memory-trace.jsonl`) for AI troubleshooting. */
+  readDiagnosticTraces(options?: {
+    readonly limit?: number
+    readonly agentId?: string
+    readonly sessionId?: string
+    readonly kind?: MemoryTraceEventKind
+  }): readonly MemoryTraceEntry[]
 
   getSnapshot(): ApsisMemorySnapshot
   subscribe(listener: (snapshot: ApsisMemorySnapshot) => void): () => void
@@ -362,6 +371,7 @@ export const Config = z.object({
     ),
   externalIndexRootDir: z.string().hidden(),
   externalModelsCacheDir: z.string().hidden(),
+  externalTraceLogFile: z.string().hidden(),
   /** Known user/agent display names or aliases safe for vocative greeting short-circuit (`Carry-Over #1`). */
   knownVocatives: z.array(z.string()).default([]).volatile().hidden(),
   /** Quiet window (ms) before untagged user bullets in `.md` files receive persistent `<!-- id:m_... -->` tags. */
@@ -491,6 +501,7 @@ export interface Config {
   memoryRootDir?: string
   externalIndexRootDir?: string
   externalModelsCacheDir?: string
+  externalTraceLogFile?: string
   knownVocatives?: Volatile<readonly string[]> | readonly string[]
   manualTagWritebackQuietMs?: number
   autoDreamOnIdle?: Volatile<boolean> | boolean
@@ -541,11 +552,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...(configuredRoot ? { memoryRootDir: configuredRoot } : {}),
       ...(config.externalIndexRootDir ? { externalIndexRootDir: config.externalIndexRootDir } : {}),
       ...(config.externalModelsCacheDir ? { externalModelsCacheDir: config.externalModelsCacheDir } : {}),
+      ...(config.externalTraceLogFile ? { externalTraceLogFile: config.externalTraceLogFile } : {}),
     },
     (filePath, content) => {
       cas.write(filePath, content, null)
     },
   )
+  const traceLogger = new MemoryTraceLogger(topology.externalTraceLogFile)
 
   const getDefaultAgentId = (): string => {
     const raw = readVolatile(config.defaultAgentId, 'default').trim() || 'default'
@@ -634,6 +647,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   const reportError = (where: string, err: unknown): ApsisLastError => {
     const message = err instanceof Error ? err.message : String(err)
     logger.warn(`[${where}] ${message}`)
+    traceLogger.record({
+      kind: 'error',
+      action: where,
+      outcome: 'error',
+      details: { message },
+    })
     const entry: ApsisLastError = {
       at: Date.now(),
       where,
@@ -1293,6 +1312,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       mode: 'readonly',
       reason: 'fork_readonly',
     })
+    traceLogger.record({
+      kind: 'governance',
+      sessionId: sid,
+      action: 'fork_readonly_locked',
+      outcome: 'readonly',
+    })
     emitChange()
   }
 
@@ -1574,6 +1599,37 @@ export function apply(ctx: Context, config: Config = {}): void {
         timeoutMs: readVolatile(config.recallTimeoutMs, 800),
       })
 
+      const recallOutcomeLabel = outcome.timedOut
+        ? 'timeout'
+        : outcome.shortCircuitedGreeting
+          ? 'greeting_shortcircuit'
+          : outcome.hits.length > 0
+            ? 'hit'
+            : 'gated_out'
+
+      traceLogger.record({
+        kind: 'recall',
+        agentId,
+        sessionId: sid,
+        action: 'pre_step',
+        outcome: recallOutcomeLabel,
+        queryPreview: queryText,
+        elapsedMs: outcome.elapsedMs,
+        details: {
+          mode,
+          turn: payload.turn,
+          step: payload.step,
+          hitCount: outcome.hits.length,
+          hits: outcome.hits.map(h => ({
+            itemId: h.itemId,
+            score: h.score,
+            channel: h.channel,
+            category: h.category,
+          })),
+          ...(outcome.diagnostics ? { diagnostics: outcome.diagnostics } : {}),
+        },
+      })
+
       if (outcome.hits.length === 0) {
         return decision
       }
@@ -1832,6 +1888,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       bumpAgentRevision(agentId)
       emitChange()
 
+      const dreamStartMs = performance.now()
       try {
         const res = await runIncrementalDreaming({
           agentId,
@@ -1862,6 +1919,27 @@ export function apply(ctx: Context, config: Config = {}): void {
         await reconcileAgentIndex(agentId, false, true)
         frozenPromptCache.clear()
 
+        traceLogger.record({
+          kind: 'dreaming',
+          agentId,
+          action: 'run_dreaming',
+          outcome: res.stoppedByTokenBudget ? 'stopped_by_budget' : 'completed',
+          elapsedMs: performance.now() - dreamStartMs,
+          details: {
+            candidateSessionIds: sessions.map(s => s.sessionId),
+            processedSessions: res.processedSessions,
+            skippedSecondaryOnlySessions: res.skippedSecondaryOnlySessions,
+            addedCount: res.addedCount,
+            supersededCount: res.supersededCount,
+            proofIncrementedCount: res.proofIncrementedCount,
+            promotedCount: res.promotedCount,
+            journalAppendedCount: res.journalAppendedCount,
+            growthProposalsCount: res.growthProposalsCount,
+            blockedByTombstoneCount: res.blockedByTombstoneCount,
+            consumedTokens: res.consumedTokens,
+          },
+        })
+
         const doneSt = bumpAgentRevision(agentId)
         doneSt.dreaming = {
           state: 'idle',
@@ -1871,6 +1949,16 @@ export function apply(ctx: Context, config: Config = {}): void {
         emitChange()
         return res
       } catch (err) {
+        traceLogger.record({
+          kind: 'dreaming',
+          agentId,
+          action: 'run_dreaming',
+          outcome: 'aborted_or_failed',
+          elapsedMs: performance.now() - dreamStartMs,
+          details: {
+            reason: err instanceof Error ? err.message : String(err),
+          },
+        })
         const resetSt = bumpAgentRevision(agentId)
         resetSt.dreaming = {
           state: 'idle',
@@ -2273,6 +2361,19 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     redactPurgedRecallsAcrossLiveSessions()
+    traceLogger.scrubSessions(cascadedSessionIds)
+    traceLogger.record({
+      kind: 'governance',
+      agentId: resolvedPrimaryAgentId,
+      action: 'delete_session_cascade',
+      outcome: 'purged',
+      details: {
+        cascadedCount: cascadedSessionIds.length,
+        deletedItemCount: primaryCascadeRes!.deletedItemIds.length,
+        prunedMultiSourceCount: primaryCascadeRes!.prunedMultiSourceItemIds.length,
+        purgedPersistedSessionLogs,
+      },
+    })
     const cascadeRes = primaryCascadeRes!
 
     const toReconcile = new Set<string>([
@@ -2363,6 +2464,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
       }
+      traceLogger.record({
+        kind: 'governance',
+        agentId,
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+        action: 'forget_item',
+        outcome: 'tombstoned',
+        details: {
+          itemId: res.itemId,
+          tombstoneId: res.tombstoneId,
+          removedFromRelPath: res.removedFromRelPath,
+        },
+      })
       emitChange()
     }
     return res
@@ -3183,6 +3296,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     },
     reportError,
     clearLastError,
+    readDiagnosticTraces: opts => traceLogger.readRecent(opts),
     getSnapshot: buildSnapshot,
     subscribe(listener) {
       listeners.add(listener)

@@ -23,6 +23,7 @@ import type {
   RecalledItemSummary,
 } from '../types.js'
 import type {
+  HybridSearchDiagnostics,
   HybridSearchResponseData,
   IndexedFilePayload,
   IndexWorkerRequest,
@@ -30,6 +31,8 @@ import type {
   SyncEmbeddingsResponseData,
   WorkerInitData,
 } from './worker-script.js'
+
+export type { HybridSearchDiagnostics }
 
 export interface SearchFtsOptions {
   readonly query: string
@@ -54,6 +57,7 @@ export interface SearchFtsOutcome {
   readonly shortCircuitedGreeting: boolean
   readonly elapsedMs: number
   readonly apiUsage?: EmbeddingUsageMeta
+  readonly diagnostics?: HybridSearchDiagnostics
 }
 
 export interface MemoryIndexWorkerClientOptions {
@@ -526,6 +530,7 @@ export class MemoryIndexWorkerClient {
         shortCircuitedGreeting: false,
         elapsedMs: Number((performance.now() - start).toFixed(2)),
         ...(data.apiUsage ? { apiUsage: data.apiUsage } : {}),
+        ...(data.diagnostics ? { diagnostics: data.diagnostics } : {}),
       }
     } catch (err) {
       const isTimeout = err instanceof Error && err.message.startsWith('APSIS_WORKER_TIMEOUT:')

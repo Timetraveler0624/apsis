@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
-import { join, posix, relative, resolve, sep } from 'node:path'
+import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { AtomicItemCategory } from './types.js'
 
@@ -78,6 +78,8 @@ export interface MemoryStorageTopology {
   readonly externalIndexRootDir: string
   /** Strictly externalized local ONNX model cache (`$DSH_HOME/cache/models`), never inside `$DSH_HOME/memory/`. */
   readonly externalModelsCacheDir: string
+  /** Strictly externalized diagnostic flight-recorder JSONL (`$DSH_HOME/logs/memory-trace.jsonl`), never inside `$DSH_HOME/memory/`. */
+  readonly externalTraceLogFile: string
   forAgent(agentId: string): AgentMemoryPaths
   ensureAgentScaffold(agentId: string): AgentMemoryPaths
   listAgentIds(): string[]
@@ -92,6 +94,8 @@ export interface CreateTopologyOptions {
   readonly externalIndexRootDir?: string
   /** External ONNX models cache directory (defaults to `$DSH_HOME/cache/models`). */
   readonly externalModelsCacheDir?: string
+  /** External diagnostic trace log file (defaults to `$DSH_HOME/logs/memory-trace.jsonl`). */
+  readonly externalTraceLogFile?: string
 }
 
 const INITIAL_FILE_HEADERS: Readonly<Record<string, string>> = {
@@ -120,6 +124,11 @@ export function createMemoryTopology(
   const externalModelsCacheDir = options.externalModelsCacheDir?.trim()
     ? resolve(options.externalModelsCacheDir.trim())
     : dshHomePath('cache', 'models')
+  const externalTraceLogFile = options.externalTraceLogFile?.trim()
+    ? resolve(options.externalTraceLogFile.trim())
+    : options.externalIndexRootDir?.trim()
+      ? join(dirname(externalIndexRootDir), 'logs', 'memory-trace.jsonl')
+      : dshHomePath('logs', 'memory-trace.jsonl')
 
   const configFile = join(memoryRootDir, 'memory.config.json')
   const sessionLineageFile = join(memoryRootDir, '.session-lineage.json')
@@ -305,6 +314,7 @@ export function createMemoryTopology(
     agentsRootDir,
     externalIndexRootDir,
     externalModelsCacheDir,
+    externalTraceLogFile,
     forAgent,
     ensureAgentScaffold,
     listAgentIds,

@@ -185,6 +185,12 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       expect(recallMessagesInTurn2).toHaveLength(0)
       expect(memory.getSnapshot().lastError).toBeNull()
 
+      // Verify diagnostic flight recorder (`memory-trace.jsonl`) captured both `hit` and `gated_out` recalls outside `memory/`
+      expect(memory.topology.externalTraceLogFile.startsWith(memory.topology.memoryRootDir)).toBe(false)
+      const tracesBeforeDel = memory.readDiagnosticTraces({ sessionId: String(sid) })
+      expect(tracesBeforeDel.some(t => t.kind === 'recall' && t.outcome === 'hit')).toBe(true)
+      expect(tracesBeforeDel.some(t => t.kind === 'recall' && t.outcome === 'gated_out')).toBe(true)
+
       // Verify live session is searchable in real SqliteSessionQueryEngine BEFORE deletion
       const beforeSearch = await ctx.sessionQuery.searchSessions({
         query: 'polarisworkstation77',
@@ -197,6 +203,7 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
       expect(delRes.purgedPersistedSessionLogs).toBeGreaterThanOrEqual(1)
       expect(ctx.agents.get(sid)).toBeUndefined()
       expect(ctx.sessions.get(sid)).toBeUndefined()
+      expect(memory.readDiagnosticTraces({ sessionId: String(sid) })).toHaveLength(0)
 
       const afterSearch = await ctx.sessionQuery.searchSessions({
         query: 'polarisworkstation77',

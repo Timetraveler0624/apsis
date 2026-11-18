@@ -1,18 +1,20 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync } from 'node:fs'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import { readUtf8SyncWithRetry, writeJsonAtomicSync } from './fs-atomic.js'
 import type {
   AuxiliaryModelSlotId,
   DisjointTokenBreakdown,
   UsageBucket,
   UsageLedgerSnapshot,
   UsageRecord,
+  UsageRecordsPage,
 } from './types.js'
 
 /**
- * Reference per-1M-token USD rates for common auxiliary & frontier models.
- * Unknown or self-hosted models safely report `estimatedCostUsd: null` rather than guessing.
+ * Reference per-1M-token USD rates for common auxiliary & frontier models (indicative estimates only).
+ * Exact model match always wins; prefix matching is sorted longest-first with boundary check so
+ * newer sub-models (e.g. `claude-opus-4-5`) never accidentally match older prefixes (`claude-opus-4`).
  */
 export interface ModelPricingRatePerMillion {
   readonly matchPrefix: string
@@ -20,30 +22,39 @@ export interface ModelPricingRatePerMillion {
   readonly cacheReadUsd: number
   readonly cacheWriteUsd: number
   readonly outputUsd: number
+  readonly verifiedAt?: string
 }
+
+export const PRICING_TABLE_VERIFIED_AT = '2026-11' as const
 
 const DEFAULT_PRICING_TABLE: readonly ModelPricingRatePerMillion[] = [
   // Google Gemini family
-  { matchPrefix: 'gemini-2.5-flash-lite', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4 },
-  { matchPrefix: 'gemini-2.5-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5 },
-  { matchPrefix: 'gemini-2.5-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0 },
-  { matchPrefix: 'gemini-3-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5 },
-  { matchPrefix: 'gemini-3-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0 },
-  // Anthropic Claude family
-  { matchPrefix: 'claude-3-5-haiku', inputUsd: 0.8, cacheReadUsd: 0.08, cacheWriteUsd: 1.0, outputUsd: 4.0 },
-  { matchPrefix: 'claude-haiku-4', inputUsd: 1.0, cacheReadUsd: 0.1, cacheWriteUsd: 1.25, outputUsd: 5.0 },
-  { matchPrefix: 'claude-sonnet-4', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0 },
-  { matchPrefix: 'claude-3-7-sonnet', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0 },
-  { matchPrefix: 'claude-opus-4', inputUsd: 15.0, cacheReadUsd: 1.5, cacheWriteUsd: 18.75, outputUsd: 75.0 },
+  { matchPrefix: 'gemini-2.5-flash-lite', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4, verifiedAt: '2026-11' },
+  { matchPrefix: 'gemini-2.5-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5, verifiedAt: '2026-11' },
+  { matchPrefix: 'gemini-2.5-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'gemini-3-flash', inputUsd: 0.3, cacheReadUsd: 0.075, cacheWriteUsd: 0.3, outputUsd: 2.5, verifiedAt: '2026-11' },
+  { matchPrefix: 'gemini-3-pro', inputUsd: 1.25, cacheReadUsd: 0.3125, cacheWriteUsd: 1.25, outputUsd: 10.0, verifiedAt: '2026-11' },
+  // Anthropic Claude family (newer 4.5 / 4.6 models listed explicitly so they never hit legacy Opus 4 rates)
+  { matchPrefix: 'claude-3-5-haiku', inputUsd: 0.8, cacheReadUsd: 0.08, cacheWriteUsd: 1.0, outputUsd: 4.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-haiku-4-5', inputUsd: 1.0, cacheReadUsd: 0.1, cacheWriteUsd: 1.25, outputUsd: 5.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-haiku-4', inputUsd: 1.0, cacheReadUsd: 0.1, cacheWriteUsd: 1.25, outputUsd: 5.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-sonnet-4-5', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-sonnet-4-6', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-sonnet-4', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-3-7-sonnet', inputUsd: 3.0, cacheReadUsd: 0.3, cacheWriteUsd: 3.75, outputUsd: 15.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-opus-4-5', inputUsd: 5.0, cacheReadUsd: 0.5, cacheWriteUsd: 6.25, outputUsd: 25.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-opus-4-6', inputUsd: 5.0, cacheReadUsd: 0.5, cacheWriteUsd: 6.25, outputUsd: 25.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-opus-4-1', inputUsd: 15.0, cacheReadUsd: 1.5, cacheWriteUsd: 18.75, outputUsd: 75.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'claude-opus-4', inputUsd: 15.0, cacheReadUsd: 1.5, cacheWriteUsd: 18.75, outputUsd: 75.0, verifiedAt: '2026-11' },
   // DeepSeek family
-  { matchPrefix: 'deepseek-chat', inputUsd: 0.27, cacheReadUsd: 0.07, cacheWriteUsd: 0.27, outputUsd: 1.1 },
-  { matchPrefix: 'deepseek-reasoner', inputUsd: 0.55, cacheReadUsd: 0.14, cacheWriteUsd: 0.55, outputUsd: 2.19 },
+  { matchPrefix: 'deepseek-chat', inputUsd: 0.27, cacheReadUsd: 0.07, cacheWriteUsd: 0.27, outputUsd: 1.1, verifiedAt: '2026-11' },
+  { matchPrefix: 'deepseek-reasoner', inputUsd: 0.55, cacheReadUsd: 0.14, cacheWriteUsd: 0.55, outputUsd: 2.19, verifiedAt: '2026-11' },
   // OpenAI family
-  { matchPrefix: 'gpt-4.1-nano', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4 },
-  { matchPrefix: 'gpt-4.1-mini', inputUsd: 0.4, cacheReadUsd: 0.1, cacheWriteUsd: 0.4, outputUsd: 1.6 },
-  { matchPrefix: 'gpt-4.1', inputUsd: 2.0, cacheReadUsd: 0.5, cacheWriteUsd: 2.0, outputUsd: 8.0 },
-  { matchPrefix: 'gpt-4o-mini', inputUsd: 0.15, cacheReadUsd: 0.075, cacheWriteUsd: 0.15, outputUsd: 0.6 },
-  { matchPrefix: 'gpt-4o', inputUsd: 2.5, cacheReadUsd: 1.25, cacheWriteUsd: 2.5, outputUsd: 10.0 },
+  { matchPrefix: 'gpt-4.1-nano', inputUsd: 0.1, cacheReadUsd: 0.025, cacheWriteUsd: 0.1, outputUsd: 0.4, verifiedAt: '2026-11' },
+  { matchPrefix: 'gpt-4.1-mini', inputUsd: 0.4, cacheReadUsd: 0.1, cacheWriteUsd: 0.4, outputUsd: 1.6, verifiedAt: '2026-11' },
+  { matchPrefix: 'gpt-4.1', inputUsd: 2.0, cacheReadUsd: 0.5, cacheWriteUsd: 2.0, outputUsd: 8.0, verifiedAt: '2026-11' },
+  { matchPrefix: 'gpt-4o-mini', inputUsd: 0.15, cacheReadUsd: 0.075, cacheWriteUsd: 0.15, outputUsd: 0.6, verifiedAt: '2026-11' },
+  { matchPrefix: 'gpt-4o', inputUsd: 2.5, cacheReadUsd: 1.25, cacheWriteUsd: 2.5, outputUsd: 10.0, verifiedAt: '2026-11' },
 ]
 
 function emptyBucket(): UsageBucket {
@@ -102,18 +113,51 @@ export function normalizeDisjointTokenUsage(usage?: Partial<TokenUsage>): Disjoi
   }
 }
 
+function matchesPrefixBoundary(candidate: string, prefix: string): boolean {
+  if (!candidate.startsWith(prefix)) return false
+  if (candidate.length === prefix.length) return true
+  const nextChar = candidate[prefix.length]
+  return nextChar === '-' || nextChar === '@' || nextChar === ':' || nextChar === '.'
+}
+
+export function matchModelPricingRate(
+  model: string,
+  customRates: readonly ModelPricingRatePerMillion[] = [],
+): ModelPricingRatePerMillion | null {
+  const normalizedModel = model.trim().toLowerCase().replace(/^models\//, '')
+  if (!normalizedModel) return null
+  const basename = normalizedModel.includes('/') ? normalizedModel.split('/').pop()! : normalizedModel
+
+  // 1. Custom exact match -> Default exact match
+  for (const rate of customRates) {
+    const key = rate.matchPrefix.trim().toLowerCase()
+    if (normalizedModel === key || basename === key) return rate
+  }
+  for (const rate of DEFAULT_PRICING_TABLE) {
+    const key = rate.matchPrefix.trim().toLowerCase()
+    if (normalizedModel === key || basename === key) return rate
+  }
+
+  // 2. Longest boundary-aware prefix fallback (custom overrides win on equal length)
+  const sortedPrefixes = [...customRates, ...DEFAULT_PRICING_TABLE].sort(
+    (a, b) => b.matchPrefix.length - a.matchPrefix.length,
+  )
+  for (const rate of sortedPrefixes) {
+    const key = rate.matchPrefix.trim().toLowerCase()
+    if (matchesPrefixBoundary(normalizedModel, key) || matchesPrefixBoundary(basename, key)) {
+      return rate
+    }
+  }
+
+  return null
+}
+
 export function estimateModelCallCostUsd(
   model: string,
   tokens: DisjointTokenBreakdown,
   customRates: readonly ModelPricingRatePerMillion[] = [],
 ): number | null {
-  const normalizedModel = model.trim().toLowerCase().replace(/^models\//, '')
-  const basename = normalizedModel.includes('/') ? normalizedModel.split('/').pop()! : normalizedModel
-
-  const allRates = [...customRates, ...DEFAULT_PRICING_TABLE]
-  const matched = allRates.find(
-    rate => normalizedModel.startsWith(rate.matchPrefix) || basename.startsWith(rate.matchPrefix),
-  )
+  const matched = matchModelPricingRate(model, customRates)
   if (!matched) return null
 
   const usd =
@@ -144,28 +188,40 @@ export interface BackgroundUsageLedgerOptions {
   readonly onChange?: () => void
 }
 
+interface PersistedUsageLedgerFile {
+  readonly totals?: UsageBucket
+  readonly byCategory?: Record<string, UsageBucket>
+  readonly byModel?: Record<string, UsageBucket>
+  readonly recentRecords?: UsageRecord[]
+  readonly updatedAt?: number
+}
+
 export class BackgroundUsageLedger {
   private totals: UsageBucket = emptyBucket()
   private byCategory: Record<string, UsageBucket> = {}
   private byModel: Record<string, UsageBucket> = {}
   private recentRecords: UsageRecord[] = []
   private updatedAt = Date.now()
+  private revision = 1
   private readonly maxRecent: number
   private customRates: ModelPricingRatePerMillion[]
 
   constructor(private readonly options: BackgroundUsageLedgerOptions = {}) {
-    this.maxRecent = Math.max(10, options.maxRecentRecords ?? 150)
+    this.maxRecent = Math.max(10, options.maxRecentRecords ?? 200)
     this.customRates = [...(options.customPricingRates ?? [])]
     this.loadFromDisk()
   }
 
   registerPricingRate(rate: ModelPricingRatePerMillion): void {
-    const idx = this.customRates.findIndex(item => item.matchPrefix === rate.matchPrefix)
+    const normalizedKey = rate.matchPrefix.trim().toLowerCase()
+    const idx = this.customRates.findIndex(item => item.matchPrefix.trim().toLowerCase() === normalizedKey)
     if (idx !== -1) {
       this.customRates[idx] = rate
     } else {
       this.customRates.unshift(rate)
     }
+    this.revision += 1
+    this.options.onChange?.()
   }
 
   record(input: RecordBackgroundUsageInput): UsageRecord {
@@ -200,6 +256,7 @@ export class BackgroundUsageLedger {
     }
 
     this.updatedAt = record.timestamp
+    this.revision += 1
     this.saveToDiskBestEffort()
     this.options.onChange?.()
     return record
@@ -211,17 +268,30 @@ export class BackgroundUsageLedger {
     this.byModel = {}
     this.recentRecords = []
     this.updatedAt = Date.now()
+    this.revision += 1
     this.saveToDiskBestEffort()
     this.options.onChange?.()
   }
 
   getSnapshot(): UsageLedgerSnapshot {
     return {
+      revision: this.revision,
       totals: { ...this.totals },
       byCategory: { ...this.byCategory },
       byModel: { ...this.byModel },
-      recentRecords: [...this.recentRecords],
+      recordCount: this.recentRecords.length,
       updatedAt: this.updatedAt,
+    }
+  }
+
+  getRecordsPage(offset = 0, limit = 50): UsageRecordsPage {
+    const safeOffset = Math.max(0, Math.floor(offset))
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
+    return {
+      offset: safeOffset,
+      limit: safeLimit,
+      total: this.recentRecords.length,
+      records: this.recentRecords.slice(safeOffset, safeOffset + safeLimit),
     }
   }
 
@@ -229,7 +299,7 @@ export class BackgroundUsageLedger {
     const filePath = this.options.storageFilePath
     if (!filePath || !existsSync(filePath)) return
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<UsageLedgerSnapshot>
+      const parsed = JSON.parse(readUtf8SyncWithRetry(filePath)) as PersistedUsageLedgerFile
       if (parsed.totals && typeof parsed.totals === 'object') {
         this.totals = { ...emptyBucket(), ...parsed.totals }
       }
@@ -253,14 +323,17 @@ export class BackgroundUsageLedger {
   private saveToDiskBestEffort(): void {
     const filePath = this.options.storageFilePath
     if (!filePath) return
-    const snapshot = this.getSnapshot()
-    const tmpPath = `${filePath}.${process.pid}.${String(Date.now())}.tmp`
+    const persisted: PersistedUsageLedgerFile = {
+      totals: this.totals,
+      byCategory: this.byCategory,
+      byModel: this.byModel,
+      recentRecords: this.recentRecords,
+      updatedAt: this.updatedAt,
+    }
     try {
-      mkdirSync(dirname(filePath), { recursive: true })
-      writeFileSync(tmpPath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
-      renameSync(tmpPath, filePath)
+      writeJsonAtomicSync(filePath, persisted)
     } catch {
-      rmSync(tmpPath, { force: true })
+      // Best-effort persistence
     }
   }
 }

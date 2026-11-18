@@ -1,16 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync } from 'node:fs'
 import {
   PreemptedByForegroundError,
   SchedulerDisposedError,
   StaleGenerationError,
   TaskCancelledError,
 } from './errors.js'
+import { readUtf8SyncWithRetry, writeJsonAtomicSync } from './fs-atomic.js'
 import type {
   BackgroundTaskPreemptPolicy,
   BackgroundTaskPriority,
   BackgroundTaskSummary,
+  BackgroundTaskTerminalStatus,
+  CompletedTaskRecord,
   SchedulerSnapshot,
 } from './types.js'
 
@@ -20,19 +22,37 @@ const PRIORITY_WEIGHT: Readonly<Record<BackgroundTaskPriority, number>> = {
   low: 2,
 }
 
+export interface AssertCommitOptions {
+  /**
+   * Whether passing this check immediately marks the task as past its point-of-no-return commit barrier.
+   * Once committed, late foreground preemption or generation bumps will NOT abort or re-run the task.
+   * @default true
+   */
+  readonly markCommitted?: boolean
+}
+
 export interface BackgroundTaskExecutionContext {
   readonly taskId: string
   readonly scopeKey: string
   readonly expectedGeneration: number
   readonly attempt: number
   readonly signal: AbortSignal
+  readonly isCommitted: boolean
   /** Returns true iff the task is neither aborted nor superseded by a newer scope generation. */
   isGenerationCurrent(): boolean
   /**
    * Synchronous commit barrier: throws `StaleGenerationError` or the abort reason
    * if the scope generation advanced or the task was preempted/cancelled right before disk write.
+   * By default (`markCommitted: true`), passing this barrier latches the task as committed.
    */
-  assertCommitAllowed(): void
+  assertCommitAllowed(options?: AssertCommitOptions): void
+  /** Explicitly latch the task as committed after synchronous disk writes succeed. */
+  markCommitted(): void
+  /**
+   * Run synchronous disk mutations inside a guarded commit transaction:
+   * checks generation & abort before running `fn`, and latches `isCommitted = true` only if `fn` returns without throwing.
+   */
+  commit<R>(fn: () => R): R
 }
 
 export interface EnqueueBackgroundTaskInput<T> {
@@ -76,6 +96,7 @@ interface InternalTaskEntry<T = unknown> {
   readonly enqueuedAt: number
   readonly seq: number
   preemptCount: number
+  committed: boolean
   startedAt?: number
   abortController?: AbortController
   abortKind?: 'preempt' | 'stale' | 'cancel' | 'dispose'
@@ -87,34 +108,26 @@ interface InternalTaskEntry<T = unknown> {
 
 export interface BackgroundTaskSchedulerOptions {
   readonly generationsFilePath?: string
+  readonly maxRecentFinished?: number
   readonly getYieldCooldownMs: () => number
   readonly getMaxConcurrent: () => number
   readonly isExternalForegroundBusy?: () => boolean
   readonly onChange?: () => void
 }
 
-function writeJsonAtomic(filePath: string, payload: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.${process.pid}.${String(Date.now())}.tmp`
-  try {
-    writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
-    renameSync(tmpPath, filePath)
-  } catch (err) {
-    rmSync(tmpPath, { force: true })
-    throw err
-  }
-}
-
 export class BackgroundTaskScheduler {
   private readonly generations = new Map<string, number>()
   private readonly queue: InternalTaskEntry[] = []
   private readonly running = new Map<string, InternalTaskEntry>()
+  private readonly recentFinished: CompletedTaskRecord[] = []
   private readonly activeRunPromises = new Set<Promise<void>>()
+  private readonly maxRecentFinished: number
 
   private manualForegroundBusy = false
   private cooldownTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
   private nextSeq = 1
+  private revision = 1
 
   private completedCount = 0
   private preemptedCount = 0
@@ -123,6 +136,7 @@ export class BackgroundTaskScheduler {
   private failedCount = 0
 
   constructor(private readonly options: BackgroundTaskSchedulerOptions) {
+    this.maxRecentFinished = Math.max(5, options.maxRecentFinished ?? 25)
     this.loadPersistedGenerations()
   }
 
@@ -144,7 +158,7 @@ export class BackgroundTaskScheduler {
 
   /**
    * Monotonically increment the generation counter for `scopeKey`, immediately
-   * aborting any in-flight tasks and purging queued tasks bound to older generations.
+   * aborting any uncommitted in-flight tasks and purging queued tasks bound to older generations.
    */
   bumpGeneration(scopeKey = 'global'): number {
     const nextGen = this.getGeneration(scopeKey) + 1
@@ -158,13 +172,15 @@ export class BackgroundTaskScheduler {
         this.queue.splice(i, 1)
         this.detachExternalSignal(entry)
         this.staleAbortedCount += 1
-        entry.reject(new StaleGenerationError(scopeKey, entry.expectedGeneration, nextGen))
+        const err = new StaleGenerationError(scopeKey, entry.expectedGeneration, nextGen)
+        this.recordTerminal(entry, 'stale_aborted', err.message)
+        entry.reject(err)
       }
     }
 
-    // 2. Abort running stale tasks for this scope immediately
+    // 2. Abort running uncommitted stale tasks for this scope immediately
     for (const entry of this.running.values()) {
-      if (entry.scopeKey === scopeKey && entry.expectedGeneration !== nextGen) {
+      if (!entry.committed && entry.scopeKey === scopeKey && entry.expectedGeneration !== nextGen) {
         entry.abortKind = 'stale'
         entry.abortController?.abort(new StaleGenerationError(scopeKey, entry.expectedGeneration, nextGen))
       }
@@ -177,7 +193,7 @@ export class BackgroundTaskScheduler {
 
   /**
    * Notify the scheduler of foreground activity changes.
-   * Entering busy state immediately preempts running preemptible tasks;
+   * Entering busy state immediately preempts running uncommitted preemptible tasks;
    * leaving busy state arms the yield cooldown timer before resuming background work.
    */
   notifyForegroundActivity(busyNow?: boolean): void {
@@ -193,7 +209,6 @@ export class BackgroundTaskScheduler {
       return
     }
 
-    // Foreground just became idle -> arm or refresh yield cooldown before draining preemptible tasks
     this.armCooldownTimer()
     this.notifyChanged()
     // Non-preemptible urgent tasks can still run even during cooldown
@@ -218,6 +233,7 @@ export class BackgroundTaskScheduler {
     const scopeKey = input.scopeKey ?? 'global'
     const currentGen = this.getGeneration(scopeKey)
     const expectedGeneration = input.expectedGeneration ?? currentGen
+    const now = Date.now()
 
     let resolveResult!: (value: T) => void
     let rejectResult!: (reason: unknown) => void
@@ -230,7 +246,20 @@ export class BackgroundTaskScheduler {
 
     if (expectedGeneration !== currentGen) {
       this.staleAbortedCount += 1
-      rejectResult(new StaleGenerationError(scopeKey, expectedGeneration, currentGen))
+      const err = new StaleGenerationError(scopeKey, expectedGeneration, currentGen)
+      this.pushTerminalRecord({
+        id,
+        kind: input.kind,
+        label: input.label,
+        scopeKey,
+        expectedGeneration,
+        status: 'stale_aborted',
+        preemptCount: 0,
+        enqueuedAt: now,
+        finishedAt: now,
+        errorMessage: err.message,
+      })
+      rejectResult(err)
       this.notifyChanged()
       return {
         id,
@@ -243,7 +272,20 @@ export class BackgroundTaskScheduler {
 
     if (input.signal?.aborted) {
       this.cancelledCount += 1
-      rejectResult(new TaskCancelledError(id, 'Caller signal already aborted'))
+      const err = new TaskCancelledError(id, 'Caller signal already aborted')
+      this.pushTerminalRecord({
+        id,
+        kind: input.kind,
+        label: input.label,
+        scopeKey,
+        expectedGeneration,
+        status: 'cancelled',
+        preemptCount: 0,
+        enqueuedAt: now,
+        finishedAt: now,
+        errorMessage: err.message,
+      })
+      rejectResult(err)
       this.notifyChanged()
       return {
         id,
@@ -266,9 +308,10 @@ export class BackgroundTaskScheduler {
       maxPreemptRequeues: input.maxPreemptRequeues ?? 16,
       externalSignal: input.signal,
       run: input.run,
-      enqueuedAt: Date.now(),
+      enqueuedAt: now,
       seq: this.nextSeq++,
       preemptCount: 0,
+      committed: false,
       resolve: resolveResult,
       reject: rejectResult,
     }
@@ -301,17 +344,26 @@ export class BackgroundTaskScheduler {
       if (entry) {
         this.detachExternalSignal(entry)
         this.cancelledCount += 1
-        entry.reject(new TaskCancelledError(taskId, reason))
+        const err = new TaskCancelledError(taskId, reason)
+        this.recordTerminal(entry, 'cancelled', err.message)
+        entry.reject(err)
         this.notifyChanged()
         return true
       }
     }
 
     const runningEntry = this.running.get(taskId)
-    if (runningEntry && !runningEntry.abortKind) {
+    // Allow upgrading `'preempt'` -> `'cancel'` so in-flight preempted tasks never requeue after explicit cancel!
+    if (
+      runningEntry &&
+      !runningEntry.committed &&
+      (!runningEntry.abortKind || runningEntry.abortKind === 'preempt')
+    ) {
       runningEntry.abortKind = 'cancel'
       runningEntry.abortReason = reason
-      runningEntry.abortController?.abort(new TaskCancelledError(taskId, reason))
+      if (!runningEntry.abortController?.signal.aborted) {
+        runningEntry.abortController?.abort(new TaskCancelledError(taskId, reason))
+      }
       this.notifyChanged()
       return true
     }
@@ -327,15 +379,23 @@ export class BackgroundTaskScheduler {
         this.queue.splice(i, 1)
         this.detachExternalSignal(entry)
         this.cancelledCount += 1
-        entry.reject(new TaskCancelledError(entry.id, reason))
+        const err = new TaskCancelledError(entry.id, reason)
+        this.recordTerminal(entry, 'cancelled', err.message)
+        entry.reject(err)
         count += 1
       }
     }
     for (const entry of this.running.values()) {
-      if (entry.scopeKey === scopeKey && !entry.abortKind) {
+      if (
+        entry.scopeKey === scopeKey &&
+        !entry.committed &&
+        (!entry.abortKind || entry.abortKind === 'preempt')
+      ) {
         entry.abortKind = 'cancel'
         entry.abortReason = reason
-        entry.abortController?.abort(new TaskCancelledError(entry.id, reason))
+        if (!entry.abortController?.signal.aborted) {
+          entry.abortController?.abort(new TaskCancelledError(entry.id, reason))
+        }
         count += 1
       }
     }
@@ -353,12 +413,14 @@ export class BackgroundTaskScheduler {
     }
 
     return {
+      revision: this.revision,
       foregroundBusy: this.isForegroundBusy,
       yieldCooldownActive: this.isYieldCooldownActive,
       maxConcurrent: this.effectiveMaxConcurrent(),
       yieldCooldownMs: this.effectiveCooldownMs(),
       runningTasks: [...this.running.values()].map(entry => this.toSummary(entry)),
       queuedTasks: this.queue.map(entry => this.toSummary(entry)),
+      recentFinishedTasks: [...this.recentFinished],
       generations: generationsObj,
       stats: {
         completedCount: this.completedCount,
@@ -382,8 +444,10 @@ export class BackgroundTaskScheduler {
     }
 
     for (const entry of this.running.values()) {
-      entry.abortKind = 'dispose'
-      entry.abortController?.abort(new SchedulerDisposedError())
+      if (!entry.committed) {
+        entry.abortKind = 'dispose'
+        entry.abortController?.abort(new SchedulerDisposedError())
+      }
     }
 
     if (this.activeRunPromises.size > 0) {
@@ -427,7 +491,7 @@ export class BackgroundTaskScheduler {
 
   private preemptRunningTasks(): void {
     for (const entry of this.running.values()) {
-      if (entry.preemptible && !entry.abortKind) {
+      if (entry.preemptible && !entry.committed && !entry.abortKind) {
         entry.abortKind = 'preempt'
         entry.abortController?.abort(new PreemptedByForegroundError(entry.id))
       }
@@ -471,7 +535,9 @@ export class BackgroundTaskScheduler {
       if (candidate.expectedGeneration !== currentGen) {
         this.detachExternalSignal(candidate)
         this.staleAbortedCount += 1
-        candidate.reject(new StaleGenerationError(candidate.scopeKey, candidate.expectedGeneration, currentGen))
+        const err = new StaleGenerationError(candidate.scopeKey, candidate.expectedGeneration, currentGen)
+        this.recordTerminal(candidate, 'stale_aborted', err.message)
+        candidate.reject(err)
         this.notifyChanged()
         continue
       }
@@ -485,9 +551,22 @@ export class BackgroundTaskScheduler {
     entry.abortController = abortController
     entry.abortKind = undefined
     entry.abortReason = undefined
+    entry.committed = false
     entry.startedAt = Date.now()
     this.running.set(entry.id, entry)
     this.notifyChanged()
+
+    const checkBarrier = (): void => {
+      if (entry.committed) return
+      const liveGen = this.getGeneration(entry.scopeKey)
+      if (liveGen !== entry.expectedGeneration) {
+        throw new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen)
+      }
+      if (abortController.signal.aborted) {
+        const reason = abortController.signal.reason
+        throw reason instanceof Error ? reason : new TaskCancelledError(entry.id, String(reason ?? 'aborted'))
+      }
+    }
 
     const execCtx: BackgroundTaskExecutionContext = {
       taskId: entry.id,
@@ -495,18 +574,28 @@ export class BackgroundTaskScheduler {
       expectedGeneration: entry.expectedGeneration,
       attempt: entry.preemptCount + 1,
       signal: abortController.signal,
+      get isCommitted(): boolean {
+        return entry.committed
+      },
       isGenerationCurrent: () =>
-        !abortController.signal.aborted &&
-        this.getGeneration(entry.scopeKey) === entry.expectedGeneration,
-      assertCommitAllowed: () => {
-        const liveGen = this.getGeneration(entry.scopeKey)
-        if (liveGen !== entry.expectedGeneration) {
-          throw new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen)
+        entry.committed ||
+        (!abortController.signal.aborted &&
+          this.getGeneration(entry.scopeKey) === entry.expectedGeneration),
+      assertCommitAllowed: (opts?: AssertCommitOptions) => {
+        checkBarrier()
+        if (opts?.markCommitted !== false) {
+          entry.committed = true
         }
-        if (abortController.signal.aborted) {
-          const reason = abortController.signal.reason
-          throw reason instanceof Error ? reason : new TaskCancelledError(entry.id, String(reason ?? 'aborted'))
-        }
+      },
+      markCommitted: () => {
+        checkBarrier()
+        entry.committed = true
+      },
+      commit: <R>(fn: () => R): R => {
+        checkBarrier()
+        const result = fn()
+        entry.committed = true
+        return result
       },
     }
 
@@ -514,67 +603,79 @@ export class BackgroundTaskScheduler {
     runPromise = (async () => {
       try {
         const output = await entry.run(execCtx)
-        // Gate 3: Final generation & cancellation check even if `run` forgot to call `assertCommitAllowed()`
-        const liveGen = this.getGeneration(entry.scopeKey)
-        if (liveGen !== entry.expectedGeneration) {
-          throw new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen)
-        }
-        if (entry.abortKind === 'preempt') {
-          throw new PreemptedByForegroundError(entry.id)
-        }
-        if (entry.abortKind === 'cancel') {
-          throw new TaskCancelledError(entry.id, entry.abortReason)
-        }
-        if (entry.abortKind === 'dispose' || this.disposed) {
-          throw new SchedulerDisposedError()
+        // Gate 3: Final generation & cancellation check ONLY if the task never passed its commit barrier
+        if (!entry.committed) {
+          const liveGen = this.getGeneration(entry.scopeKey)
+          if (liveGen !== entry.expectedGeneration) {
+            throw new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen)
+          }
+          if (entry.abortKind === 'cancel') {
+            throw new TaskCancelledError(entry.id, entry.abortReason)
+          }
+          if (entry.abortKind === 'preempt') {
+            throw new PreemptedByForegroundError(entry.id)
+          }
+          if (entry.abortKind === 'dispose' || this.disposed) {
+            throw new SchedulerDisposedError()
+          }
         }
 
         this.running.delete(entry.id)
         this.detachExternalSignal(entry)
         this.completedCount += 1
+        this.recordTerminal(entry, 'completed')
         entry.resolve(output)
       } catch (err) {
         this.running.delete(entry.id)
 
         const liveGen = this.getGeneration(entry.scopeKey)
         const isStale =
-          entry.abortKind === 'stale' ||
-          err instanceof StaleGenerationError ||
-          liveGen !== entry.expectedGeneration
+          !entry.committed &&
+          (entry.abortKind === 'stale' ||
+            err instanceof StaleGenerationError ||
+            liveGen !== entry.expectedGeneration)
 
-        if (this.disposed || entry.abortKind === 'dispose') {
+        if (!entry.committed && (this.disposed || entry.abortKind === 'dispose')) {
           this.detachExternalSignal(entry)
           entry.reject(err instanceof SchedulerDisposedError ? err : new SchedulerDisposedError())
         } else if (isStale) {
           this.detachExternalSignal(entry)
           this.staleAbortedCount += 1
-          entry.reject(
+          const staleErr =
             err instanceof StaleGenerationError
               ? err
-              : new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen),
-          )
-        } else if (entry.abortKind === 'cancel' || entry.externalSignal?.aborted) {
+              : new StaleGenerationError(entry.scopeKey, entry.expectedGeneration, liveGen)
+          this.recordTerminal(entry, 'stale_aborted', staleErr.message)
+          entry.reject(staleErr)
+        } else if (!entry.committed && (entry.abortKind === 'cancel' || entry.externalSignal?.aborted)) {
           this.detachExternalSignal(entry)
           this.cancelledCount += 1
-          entry.reject(err instanceof TaskCancelledError ? err : new TaskCancelledError(entry.id, entry.abortReason))
-        } else if (entry.abortKind === 'preempt' || err instanceof PreemptedByForegroundError) {
-          this.preemptedCount += 1
+          const cancelErr =
+            err instanceof TaskCancelledError ? err : new TaskCancelledError(entry.id, entry.abortReason)
+          this.recordTerminal(entry, 'cancelled', cancelErr.message)
+          entry.reject(cancelErr)
+        } else if (!entry.committed && (entry.abortKind === 'preempt' || err instanceof PreemptedByForegroundError)) {
           if (entry.onPreempt === 'requeue' && entry.preemptCount < entry.maxPreemptRequeues) {
+            this.preemptedCount += 1
             entry.preemptCount += 1
             entry.startedAt = undefined
             entry.abortController = undefined
             entry.abortKind = undefined
             this.insertIntoQueue(entry, true)
           } else {
+            // Terminal cancellation due to policy or exceeded requeue cap (counted once under cancelledCount)
             this.detachExternalSignal(entry)
             this.cancelledCount += 1
-            entry.reject(
-              err instanceof PreemptedByForegroundError ? err : new PreemptedByForegroundError(entry.id),
-            )
+            const preemptErr =
+              err instanceof PreemptedByForegroundError ? err : new PreemptedByForegroundError(entry.id)
+            this.recordTerminal(entry, 'cancelled', preemptErr.message)
+            entry.reject(preemptErr)
           }
         } else {
           this.detachExternalSignal(entry)
           this.failedCount += 1
+          const msg = err instanceof Error ? err.message : String(err)
+          this.recordTerminal(entry, 'failed', msg)
           entry.reject(err)
         }
       } finally {
@@ -587,6 +688,33 @@ export class BackgroundTaskScheduler {
     })()
 
     this.activeRunPromises.add(runPromise)
+  }
+
+  private recordTerminal(
+    entry: InternalTaskEntry,
+    status: BackgroundTaskTerminalStatus,
+    errorMessage?: string,
+  ): void {
+    this.pushTerminalRecord({
+      id: entry.id,
+      kind: entry.kind,
+      label: entry.label,
+      scopeKey: entry.scopeKey,
+      expectedGeneration: entry.expectedGeneration,
+      status,
+      preemptCount: entry.preemptCount,
+      enqueuedAt: entry.enqueuedAt,
+      ...(entry.startedAt === undefined ? {} : { startedAt: entry.startedAt }),
+      finishedAt: Date.now(),
+      ...(errorMessage === undefined ? {} : { errorMessage }),
+    })
+  }
+
+  private pushTerminalRecord(record: CompletedTaskRecord): void {
+    this.recentFinished.unshift(record)
+    if (this.recentFinished.length > this.maxRecentFinished) {
+      this.recentFinished.length = this.maxRecentFinished
+    }
   }
 
   private detachExternalSignal(entry: InternalTaskEntry): void {
@@ -606,6 +734,7 @@ export class BackgroundTaskScheduler {
       priority: entry.priority,
       preemptible: entry.preemptible,
       preemptCount: entry.preemptCount,
+      committed: entry.committed,
       enqueuedAt: entry.enqueuedAt,
       ...(entry.startedAt === undefined ? {} : { startedAt: entry.startedAt }),
     }
@@ -615,7 +744,7 @@ export class BackgroundTaskScheduler {
     const filePath = this.options.generationsFilePath
     if (!filePath || !existsSync(filePath)) return
     try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+      const parsed = JSON.parse(readUtf8SyncWithRetry(filePath)) as unknown
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
           if (typeof val === 'number' && Number.isInteger(val) && val >= 1) {
@@ -636,13 +765,14 @@ export class BackgroundTaskScheduler {
       obj[k] = v
     }
     try {
-      writeJsonAtomic(filePath, obj)
+      writeJsonAtomicSync(filePath, obj)
     } catch {
       // Best-effort persistence
     }
   }
 
   private notifyChanged(): void {
+    this.revision += 1
     this.options.onChange?.()
   }
 }

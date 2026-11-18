@@ -1,24 +1,57 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
-import type { ApsisCoreInfraSnapshot, ApsisCoreInfraSseFrame } from './types.js'
+import type {
+  ApsisCoreInfraSnapshot,
+  ApsisMultiplexSseFrame,
+  MultiplexTopicEnvelope,
+  UsageRecordsPage,
+} from './types.js'
 
+export const APSIS_MULTIPLEX_STREAM_PATH = '/api/apsis/stream'
+export const APSIS_MULTIPLEX_SNAPSHOT_PATH = '/api/apsis/snapshot'
 export const CORE_INFRA_SNAPSHOT_PATH = '/api/apsis/core-infra/snapshot'
-export const CORE_INFRA_STREAM_PATH = '/api/apsis/core-infra/stream'
+export const CORE_INFRA_USAGE_RECORDS_PATH = '/api/apsis/core-infra/usage-records'
 
-export interface CoreInfraSseBridgeHandle {
-  broadcast(): void
+export interface ApsisStreamHub {
+  /**
+   * Register a topic producer onto the shared `/api/apsis/stream` multiplexed EventSource bus.
+   * Returns an unregister disposer.
+   */
+  registerTopic<T>(topic: string, getSnapshot: () => T): () => void
+  /** Mark `topic` dirty and broadcast its updated slice on the next throttled tick (`150ms`). */
+  publishTopic(topic: string): void
+}
+
+export interface CoreInfraWebBridgeHandle extends ApsisStreamHub {
   dispose(): void
 }
 
+interface RegisteredTopic {
+  revision: number
+  getSnapshot: () => unknown
+}
+
+export interface MountCoreInfraWebRoutesOptions {
+  readonly webServer: WebServer
+  readonly getCoreSnapshot: () => ApsisCoreInfraSnapshot
+  readonly getUsageRecordsPage: (offset: number, limit: number) => UsageRecordsPage
+  readonly rejectUnauthorized: (req: IncomingMessage) => number | undefined
+  /** Stream push coalesce window in milliseconds. @default 150 */
+  readonly throttleMs?: number
+}
+
 /**
- * Mount authenticated JSON snapshot + SSE real-time push routes onto DSH `ctx.webServer`.
+ * Mount the single multiplexed `/api/apsis/stream` SSE hub + JSON snapshot & paginated ledger routes.
  * Every request is gated through the Host `connection.requestRejection(req)` fence (fail-closed).
  */
 export function mountCoreInfraWebRoutes(
-  webServer: WebServer,
-  getSnapshot: () => ApsisCoreInfraSnapshot,
-  rejectUnauthorized: (req: IncomingMessage) => number | undefined,
-): CoreInfraSseBridgeHandle {
+  options: MountCoreInfraWebRoutesOptions,
+): CoreInfraWebBridgeHandle {
+  const { webServer, getCoreSnapshot, getUsageRecordsPage, rejectUnauthorized } = options
+  const throttleMs = Math.max(20, options.throttleMs ?? 150)
+
+  const topics = new Map<string, RegisteredTopic>()
+  const dirtyTopics = new Set<string>()
   const subscribers = new Set<ServerResponse>()
   let throttleTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
@@ -39,7 +72,15 @@ export function mountCoreInfraWebRoutes(
     return false
   }
 
-  const writeSseFrame = (res: ServerResponse, frame: ApsisCoreInfraSseFrame): void => {
+  const sendJson = (res: ServerResponse, status: number, payload: unknown): void => {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    })
+    res.end(JSON.stringify(payload))
+  }
+
+  const writeSseFrame = (res: ServerResponse, frame: ApsisMultiplexSseFrame): void => {
     if (res.writableEnded || res.destroyed) {
       subscribers.delete(res)
       return
@@ -47,17 +88,71 @@ export function mountCoreInfraWebRoutes(
     res.write(`data: ${JSON.stringify(frame)}\n\n`)
   }
 
-  const flushBroadcast = (): void => {
-    throttleTimer = undefined
-    if (disposed || subscribers.size === 0) return
-    const frame: ApsisCoreInfraSseFrame = {
-      type: 'changed',
-      snapshot: getSnapshot(),
-    }
-    for (const res of subscribers) {
-      writeSseFrame(res, frame)
+  const safeReadTopic = (entry: RegisteredTopic): unknown => {
+    try {
+      return entry.getSnapshot()
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : String(err),
+      }
     }
   }
+
+  const flushDirtyTopics = (): void => {
+    throttleTimer = undefined
+    if (disposed || subscribers.size === 0 || dirtyTopics.size === 0) {
+      dirtyTopics.clear()
+      return
+    }
+
+    const pending = [...dirtyTopics]
+    dirtyTopics.clear()
+
+    for (const topic of pending) {
+      const entry = topics.get(topic)
+      if (!entry) continue
+      const frame: ApsisMultiplexSseFrame = {
+        type: 'topic',
+        topic,
+        revision: entry.revision,
+        data: safeReadTopic(entry),
+      }
+      for (const res of subscribers) {
+        writeSseFrame(res, frame)
+      }
+    }
+  }
+
+  const scheduleFlush = (): void => {
+    if (disposed || subscribers.size === 0) return
+    if (throttleTimer !== undefined) return
+    throttleTimer = setTimeout(flushDirtyTopics, throttleMs)
+    throttleTimer.unref?.()
+  }
+
+  const registerTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
+    topics.set(topic, { revision: 1, getSnapshot })
+    if (!disposed && subscribers.size > 0) {
+      dirtyTopics.add(topic)
+      scheduleFlush()
+    }
+    return () => {
+      topics.delete(topic)
+      dirtyTopics.delete(topic)
+    }
+  }
+
+  const publishTopic = (topic: string): void => {
+    const entry = topics.get(topic)
+    if (!entry || disposed) return
+    entry.revision += 1
+    if (subscribers.size === 0) return
+    dirtyTopics.add(topic)
+    scheduleFlush()
+  }
+
+  // Register built-in `core-infra` topic immediately
+  registerTopic('core-infra', getCoreSnapshot)
 
   const heartbeatInterval = setInterval(() => {
     for (const res of subscribers) {
@@ -70,23 +165,18 @@ export function mountCoreInfraWebRoutes(
   }, 20_000)
   heartbeatInterval.unref?.()
 
-  const unregisterSnapshot = webServer.register({
-    kind: 'exact',
-    path: CORE_INFRA_SNAPSHOT_PATH,
-    handler(req, res) {
-      if (!enforceAuth(req, res)) return
-      const body = JSON.stringify(getSnapshot())
-      res.writeHead(200, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-      })
-      res.end(body)
-    },
-  })
+  const parseQueryParams = (req: IncomingMessage): URLSearchParams => {
+    try {
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1')
+      return parsed.searchParams
+    } catch {
+      return new URLSearchParams()
+    }
+  }
 
-  const unregisterStream = webServer.register({
+  const unregisterMultiplexStream = webServer.register({
     kind: 'exact',
-    path: CORE_INFRA_STREAM_PATH,
+    path: APSIS_MULTIPLEX_STREAM_PATH,
     handler(req, res) {
       if (!enforceAuth(req, res)) return
       res.writeHead(200, {
@@ -97,10 +187,18 @@ export function mountCoreInfraWebRoutes(
       })
       res.flushHeaders?.()
 
+      const baselineTopics: Record<string, MultiplexTopicEnvelope> = {}
+      for (const [topicName, entry] of topics.entries()) {
+        baselineTopics[topicName] = {
+          revision: entry.revision,
+          data: safeReadTopic(entry),
+        }
+      }
+
       subscribers.add(res)
       writeSseFrame(res, {
-        type: 'baseline',
-        snapshot: getSnapshot(),
+        type: 'welcome',
+        topics: baselineTopics,
       })
 
       const cleanup = (): void => {
@@ -111,13 +209,55 @@ export function mountCoreInfraWebRoutes(
     },
   })
 
-  return {
-    broadcast(): void {
-      if (disposed || subscribers.size === 0) return
-      if (throttleTimer !== undefined) return
-      throttleTimer = setTimeout(flushBroadcast, 25)
-      throttleTimer.unref?.()
+  const unregisterMultiplexSnapshot = webServer.register({
+    kind: 'exact',
+    path: APSIS_MULTIPLEX_SNAPSHOT_PATH,
+    handler(req, res) {
+      if (!enforceAuth(req, res)) return
+      const params = parseQueryParams(req)
+      const singleTopic = params.get('topic')?.trim()
+      if (singleTopic) {
+        const entry = topics.get(singleTopic)
+        if (!entry) {
+          sendJson(res, 404, { error: `Unknown Apsis stream topic "${singleTopic}"` })
+          return
+        }
+        sendJson(res, 200, { revision: entry.revision, data: safeReadTopic(entry) })
+        return
+      }
+
+      const out: Record<string, MultiplexTopicEnvelope> = {}
+      for (const [topicName, entry] of topics.entries()) {
+        out[topicName] = { revision: entry.revision, data: safeReadTopic(entry) }
+      }
+      sendJson(res, 200, { topics: out })
     },
+  })
+
+  const unregisterCoreSnapshot = webServer.register({
+    kind: 'exact',
+    path: CORE_INFRA_SNAPSHOT_PATH,
+    handler(req, res) {
+      if (!enforceAuth(req, res)) return
+      sendJson(res, 200, getCoreSnapshot())
+    },
+  })
+
+  const unregisterUsageRecords = webServer.register({
+    kind: 'exact',
+    path: CORE_INFRA_USAGE_RECORDS_PATH,
+    handler(req, res) {
+      if (!enforceAuth(req, res)) return
+      const params = parseQueryParams(req)
+      const offset = Number(params.get('offset') ?? '0') || 0
+      const limit = Number(params.get('limit') ?? '50') || 50
+      sendJson(res, 200, getUsageRecordsPage(offset, limit))
+    },
+  })
+
+  return {
+    registerTopic,
+    publishTopic,
     dispose(): void {
       if (disposed) return
       disposed = true
@@ -134,8 +274,12 @@ export function mountCoreInfraWebRoutes(
         }
       }
       subscribers.clear()
-      unregisterSnapshot()
-      unregisterStream()
+      topics.clear()
+      dirtyTopics.clear()
+      unregisterMultiplexStream()
+      unregisterMultiplexSnapshot()
+      unregisterCoreSnapshot()
+      unregisterUsageRecords()
     },
   }
 }

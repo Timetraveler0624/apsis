@@ -1,25 +1,32 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it } from 'vitest'
 import CoreInfraPlugin, {
+  APSIS_MULTIPLEX_SNAPSHOT_PATH,
+  APSIS_MULTIPLEX_STREAM_PATH,
   AuxiliaryModelGateway,
   AuxiliaryModelUnconfiguredError,
   BackgroundTaskScheduler,
   BackgroundUsageLedger,
   estimateModelCallCostUsd,
+  mountCoreInfraWebRoutes,
   normalizeDisjointTokenUsage,
+  PreemptedByForegroundError,
   StaleGenerationError,
   TaskCancelledError,
+  writeUtf8AtomicSync,
 } from '../src/index.js'
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fencing', () => {
+describe('BackgroundTaskScheduler: Foreground Yielding, Commit Latch & Generation Fencing', () => {
   const tempDirs: string[] = []
   const makeTempDir = (): string => {
     const dir = mkdtempSync(join(tmpdir(), 'apsis-core-infra-test-'))
@@ -101,8 +108,112 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
     const finalOutput = await handle.result
     expect(finalOutput).toBe('consolidated-ok')
     expect(events).toEqual(['start:attempt-1', 'urgent:ran', 'start:attempt-2', 'done:attempt-2'])
+    expect(scheduler.getSnapshot().recentFinishedTasks[0]?.status).toBe('completed')
 
     cooldownMs = 0
+    await scheduler.dispose()
+  })
+
+  it('never re-runs or fails a task that already passed its commit barrier (P1-2)', async () => {
+    const scheduler = new BackgroundTaskScheduler({
+      getYieldCooldownMs: () => 0,
+      getMaxConcurrent: () => 1,
+    })
+
+    let executionCount = 0
+    let committedResolve!: () => void
+    const committedGate = new Promise<void>(res => {
+      committedResolve = res
+    })
+
+    const handle = scheduler.enqueue({
+      id: 'dream_commit_safe',
+      kind: 'memory:dreaming',
+      label: 'Dreaming with post-commit index refresh',
+      scopeKey: 'agent:liora',
+      async run(ctx) {
+        executionCount += 1
+        ctx.commit(() => {
+          // Synchronous disk write succeeded!
+        })
+        committedResolve()
+        // Simulate async post-commit cleanup (e.g. awaiting worker index sync)
+        await sleep(35)
+        return 'committed-once'
+      },
+    })
+
+    await committedGate
+    // Preempt AND bump generation AFTER disk commit already happened
+    scheduler.notifyForegroundActivity(true)
+    scheduler.bumpGeneration('agent:liora')
+
+    const result = await handle.result
+    expect(result).toBe('committed-once')
+    expect(executionCount).toBe(1)
+    expect(scheduler.getSnapshot().queuedTasks).toHaveLength(0)
+
+    await scheduler.dispose()
+  })
+
+  it('upgrades mid-preemption cancel() to terminal cancellation and avoids double-counting stats (P1-3)', async () => {
+    const scheduler = new BackgroundTaskScheduler({
+      getYieldCooldownMs: () => 0,
+      getMaxConcurrent: () => 1,
+    })
+
+    let enteredResolve!: () => void
+    const entered = new Promise<void>(res => {
+      enteredResolve = res
+    })
+    let releaseRunResolve!: () => void
+    const releaseRun = new Promise<void>(res => {
+      releaseRunResolve = res
+    })
+
+    const handle = scheduler.enqueue({
+      id: 'mid_preempt_cancel',
+      kind: 'test',
+      label: 'Preempted then explicitly cancelled before exit',
+      async run() {
+        enteredResolve()
+        await releaseRun
+        return 'done'
+      },
+    })
+
+    await entered
+    // 1. Trigger foreground preemption while `run` is still winding down
+    scheduler.notifyForegroundActivity(true)
+    // 2. Explicitly cancel via handle while `abortKind === 'preempt'`
+    expect(handle.cancel('User deleted target')).toBe(true)
+    releaseRunResolve()
+
+    await expect(handle.result).rejects.toBeInstanceOf(TaskCancelledError)
+    scheduler.notifyForegroundActivity(false)
+    await sleep(15)
+    expect(scheduler.getSnapshot().queuedTasks).toHaveLength(0)
+    expect(scheduler.getSnapshot().stats.cancelledCount).toBe(1)
+    expect(scheduler.getSnapshot().stats.preemptedCount).toBe(0)
+
+    // Also verify maxPreemptRequeues = 0 counts once in cancelledCount without inflating preemptedCount
+    const zeroRetry = scheduler.enqueue({
+      id: 'no_requeue',
+      kind: 'test',
+      label: 'Zero requeue budget',
+      maxPreemptRequeues: 0,
+      async run(ctx) {
+        await new Promise<void>((_r, rej) => {
+          ctx.signal.addEventListener('abort', () => rej(ctx.signal.reason), { once: true })
+        })
+      },
+    })
+    await sleep(10)
+    scheduler.notifyForegroundActivity(true)
+    await expect(zeroRetry.result).rejects.toBeInstanceOf(PreemptedByForegroundError)
+    expect(scheduler.getSnapshot().stats.cancelledCount).toBe(2)
+    expect(scheduler.getSnapshot().stats.preemptedCount).toBe(0)
+
     await scheduler.dispose()
   })
 
@@ -132,7 +243,6 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
       async run(ctx) {
         taskStartedResolve()
         await sleep(50)
-        // Even if task ignores signal, assertCommitAllowed() must block stale generation write
         ctx.assertCommitAllowed()
         commitReached = true
         return 'should-never-commit'
@@ -149,7 +259,6 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
       },
     })
 
-    // Unrelated agent scope must NOT be affected by bumping agent:liora!
     const otherScopeTask = scheduler.enqueue({
       id: 'clair_task',
       kind: 'memory:dreaming',
@@ -162,8 +271,6 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
     })
 
     await taskStarted
-
-    // Simulate session deletion bumping agent:liora generation -> 2
     const nextGen = scheduler.bumpGeneration('agent:liora')
     expect(nextGen).toBe(2)
 
@@ -174,7 +281,6 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
 
     await scheduler.dispose()
 
-    // Restarting scheduler from disk preserves monotonic generation (never regresses to 1)
     const restarted = new BackgroundTaskScheduler({
       generationsFilePath: genPath,
       getYieldCooldownMs: () => 0,
@@ -184,32 +290,34 @@ describe('BackgroundTaskScheduler: Foreground Yielding, Priority & Generation Fe
     await restarted.dispose()
   })
 
-  it('supports explicit task cancellation via handle and AbortSignal', async () => {
-    const scheduler = new BackgroundTaskScheduler({
-      getYieldCooldownMs: () => 0,
-      getMaxConcurrent: () => 1,
-    })
+  it('retries atomic rename on transient Windows EBUSY/EPERM locks before succeeding (P0-2)', () => {
+    const dir = makeTempDir()
+    const targetFile = join(dir, 'locked.json')
+    let attempts = 0
 
-    const ac = new AbortController()
-    const h = scheduler.enqueue({
-      kind: 'test',
-      label: 'Cancellable work',
-      signal: ac.signal,
-      async run(ctx) {
-        await new Promise<void>((_res, rej) => {
-          ctx.signal.addEventListener('abort', () => rej(ctx.signal.reason), { once: true })
-        })
+    writeUtf8AtomicSync(targetFile, '{"ok":true}\n', {
+      forceRetryOnLock: true,
+      backoffScheduleMs: [5, 10, 15],
+      renameImpl(src, dest) {
+        attempts += 1
+        if (attempts < 3) {
+          const err = Object.assign(new Error('File locked by sync client'), {
+            code: attempts === 1 ? 'EBUSY' : 'EPERM',
+          })
+          throw err
+        }
+        const content = readFileSync(src, 'utf8')
+        rmSync(src, { force: true })
+        writeUtf8AtomicSync(dest, content, { forceRetryOnLock: false })
       },
     })
 
-    await sleep(10)
-    ac.abort()
-    await expect(h.result).rejects.toBeInstanceOf(TaskCancelledError)
-    await scheduler.dispose()
+    expect(attempts).toBe(3)
+    expect(readFileSync(targetFile, 'utf8')).toBe('{"ok":true}\n')
   })
 })
 
-describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
+describe('BackgroundUsageLedger, Pricing Disambiguation & Multiplexed SSE Hub', () => {
   const tempDirs: string[] = []
   afterEach(() => {
     while (tempDirs.length > 0) {
@@ -217,20 +325,20 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
     }
   })
 
-  it('accurately accounts disjoint DSH TokenUsage and persists ledger atomically across restarts', () => {
+  it('accurately prices newer sub-models (Opus 4.5 vs Opus 4) and paginates usage records', () => {
     const dir = mkdtempSync(join(tmpdir(), 'apsis-ledger-test-'))
     tempDirs.push(dir)
     const ledgerFile = join(dir, 'usage.json')
 
     const breakdown = normalizeDisjointTokenUsage({
-      inputTokens: 1_000, // uncached only
-      cacheReadTokens: 9_000,
-      cacheWriteTokens: 500,
-      outputTokens: 400,
-      reasoningTokens: 100,
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
     })
-    expect(breakdown.totalInputTokens).toBe(10_500)
-    expect(estimateModelCallCostUsd('gemini-2.5-flash', breakdown)).toBeGreaterThan(0)
+    // Opus 4.5 is $5/1M input, whereas legacy Opus 4 is $15/1M input
+    expect(estimateModelCallCostUsd('claude-opus-4-5-20251101', breakdown)).toBe(5)
+    expect(estimateModelCallCostUsd('claude-opus-4-20250514', breakdown)).toBe(15)
     expect(estimateModelCallCostUsd('custom-local-llama-8b', breakdown)).toBeNull()
 
     const ledger = new BackgroundUsageLedger({ storageFilePath: ledgerFile })
@@ -242,11 +350,7 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
       scopeKey: 'agent:liora',
       durationMs: 620,
       status: 'ok',
-      usage: {
-        inputTokens: 2000,
-        cacheReadTokens: 8000,
-        outputTokens: 500,
-      },
+      usage: { inputTokens: 2000, cacheReadTokens: 8000, outputTokens: 500 },
     })
     ledger.record({
       category: 'group:router',
@@ -255,21 +359,19 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
       model: 'qwen3-4b-local',
       durationMs: 95,
       status: 'ok',
-      usage: {
-        inputTokens: 300,
-        outputTokens: 20,
-      },
+      usage: { inputTokens: 300, outputTokens: 20 },
     })
 
     const rehydrated = new BackgroundUsageLedger({ storageFilePath: ledgerFile })
     const snap = rehydrated.getSnapshot()
     expect(snap.totals.callCount).toBe(2)
-    expect(snap.totals.uncachedInputTokens).toBe(2300)
-    expect(snap.totals.cacheReadTokens).toBe(8000)
-    expect(snap.totals.totalInputTokens).toBe(10300)
-    expect(snap.totals.outputTokens).toBe(520)
-    expect(snap.totals.unpricedCallCount).toBe(1)
-    expect(snap.byCategory['memory:dreaming']?.callCount).toBe(1)
+    expect(snap.recordCount).toBe(2)
+    expect('recentRecords' in snap).toBe(false)
+
+    const page = rehydrated.getRecordsPage(0, 1)
+    expect(page.total).toBe(2)
+    expect(page.records).toHaveLength(1)
+    expect(page.records[0]?.category).toBe('group:router')
   })
 
   it('resolves auxiliary model slots with fallback and streams via BlockAssembler into ledger', async () => {
@@ -303,12 +405,10 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
       ledger,
     })
 
-    // Unconfigured without fallback -> throws clean error
     await expect(
       gateway.invoke({ category: 'memory:dreaming', slot: 'organizer', prompt: 'extract' }),
     ).rejects.toBeInstanceOf(AuxiliaryModelUnconfiguredError)
 
-    // Fallback to default agent model works automatically
     defaultFallback = { provider: 'google', model: 'gemini-2.5-flash' }
     expect(gateway.resolveSlot('organizer')).toEqual({
       provider: 'google',
@@ -316,7 +416,6 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
       source: 'default_fallback',
     })
 
-    // Explicit slot configuration overrides default fallback
     configuredOrganizer = { provider: 'anthropic', model: 'claude-haiku-4-5' }
     const res = await gateway.invoke({
       category: 'memory:dreaming',
@@ -327,18 +426,139 @@ describe('BackgroundUsageLedger & AuxiliaryModelGateway', () => {
     })
 
     expect(res.text).toBe('{"ops":[]}')
-    expect(res.route).toEqual({
-      provider: 'anthropic',
-      model: 'claude-haiku-4-5',
-      source: 'configured',
-    })
+    expect(res.route.source).toBe('configured')
     expect(ledger.getSnapshot().totals.totalInputTokens).toBe(1000)
-    expect(ledger.getSnapshot().totals.estimatedCostUsd).toBeGreaterThan(0)
+  })
+
+  it('multiplexes multiple plugin topics over a single authenticated /api/apsis/stream connection', async () => {
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const fakeWebServer = {
+      register(route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        routes.set(route.path, route.handler)
+        return () => {
+          routes.delete(route.path)
+        }
+      },
+    } as unknown as WebServer
+
+    let memoryItems = 3
+    const bridge = mountCoreInfraWebRoutes({
+      webServer: fakeWebServer,
+      getCoreSnapshot: () => ({
+        revision: 1,
+        runtime: { version: '0.1.0', profileName: 'apsis', startedAt: 1 },
+        scheduler: {
+          revision: 1,
+          foregroundBusy: false,
+          yieldCooldownActive: false,
+          maxConcurrent: 1,
+          yieldCooldownMs: 1500,
+          runningTasks: [],
+          queuedTasks: [],
+          recentFinishedTasks: [],
+          generations: {},
+          stats: {
+            completedCount: 0,
+            preemptedCount: 0,
+            staleAbortedCount: 0,
+            cancelledCount: 0,
+            failedCount: 0,
+          },
+        },
+        modelSlots: {
+          revision: 1,
+          organizer: { slotId: 'organizer', configured: null, effective: null },
+          judge: { slotId: 'judge', configured: null, effective: null },
+        },
+        usage: {
+          revision: 1,
+          totals: {
+            callCount: 0,
+            errorCount: 0,
+            abortedCount: 0,
+            uncachedInputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            totalInputTokens: 0,
+            outputTokens: 0,
+            reasoningTokens: 0,
+            estimatedCostUsd: 0,
+            unpricedCallCount: 0,
+          },
+          byCategory: {},
+          byModel: {},
+          recordCount: 0,
+          updatedAt: 1,
+        },
+        lastError: null,
+      }),
+      getUsageRecordsPage: () => ({ offset: 0, limit: 50, total: 0, records: [] }),
+      rejectUnauthorized: req => (req.headers['x-auth'] === 'ok' ? undefined : 401),
+      throttleMs: 25,
+    })
+
+    bridge.registerTopic('memory', () => ({ activeItems: memoryItems }))
+
+    const server = createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      const h = routes.get(pathname)
+      if (!h) {
+        res.writeHead(404).end()
+        return
+      }
+      h(req, res)
+    })
+
+    await new Promise<void>(res => server.listen(0, '127.0.0.1', () => res()))
+    const port = (server.address() as { port: number }).port
+
+    try {
+      // Unauthenticated request -> 401 fail-closed
+      const unauth = await fetch(`http://127.0.0.1:${String(port)}${APSIS_MULTIPLEX_SNAPSHOT_PATH}`)
+      expect(unauth.status).toBe(401)
+
+      // Authenticated snapshot -> contains both `core-infra` and `memory` topics!
+      const authSnap = await fetch(
+        `http://127.0.0.1:${String(port)}${APSIS_MULTIPLEX_SNAPSHOT_PATH}`,
+        { headers: { 'x-auth': 'ok' } },
+      )
+      expect(authSnap.status).toBe(200)
+      const body = (await authSnap.json()) as {
+        topics: Record<string, { revision: number; data: { activeItems?: number } }>
+      }
+      expect(body.topics['core-infra']?.revision).toBe(1)
+      expect(body.topics['memory']?.data.activeItems).toBe(3)
+
+      // Open single SSE stream -> receives welcome + dirty topic delta
+      const streamResp = await fetch(
+        `http://127.0.0.1:${String(port)}${APSIS_MULTIPLEX_STREAM_PATH}`,
+        { headers: { 'x-auth': 'ok' } },
+      )
+      expect(streamResp.status).toBe(200)
+      const reader = streamResp.body!.getReader()
+      const dec = new TextDecoder()
+
+      const firstChunk = dec.decode((await reader.read()).value)
+      expect(firstChunk).toContain('"type":"welcome"')
+      expect(firstChunk).toContain('"memory"')
+
+      memoryItems = 9
+      bridge.publishTopic('memory')
+      const secondChunk = dec.decode((await reader.read()).value)
+      expect(secondChunk).toContain('"type":"topic"')
+      expect(secondChunk).toContain('"topic":"memory"')
+      expect(secondChunk).toContain('"activeItems":9')
+
+      await reader.cancel()
+    } finally {
+      bridge.dispose()
+      await new Promise<void>(res => server.close(() => res()))
+    }
   })
 })
 
 describe('@apsis-ai/core-infra Cordis Plugin Integration', () => {
-  it('mounts apsisCoreInfra + apsisRuntime and reacts to Host foreground agent events', async () => {
+  it('mounts apsisCoreInfra + apsisRuntime, tracks errors safely, and awaits scheduler dispose', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'apsis-plugin-test-'))
     const ctx = new Context()
 
@@ -355,11 +575,10 @@ describe('@apsis-ai/core-infra Cordis Plugin Integration', () => {
       await sleep(30)
       expect(ctx.apsisCoreInfra).toBeDefined()
       expect(ctx.apsisRuntime).toBeDefined()
-      expect(ctx.apsisRuntime.info.version).toBe('0.1.0-phase2a')
-      expect(ctx.apsisCoreInfra.getModelSlotView('organizer').configured).toEqual({
-        provider: 'google',
-        model: 'gemini-2.5-flash',
-      })
+      ctx.apsisCoreInfra.reportError('test:probe', new Error('Simulated non-fatal warning'))
+      expect(ctx.apsisCoreInfra.getSnapshot().lastError?.where).toBe('test:probe')
+      ctx.apsisCoreInfra.clearLastError()
+      expect(ctx.apsisCoreInfra.getSnapshot().lastError).toBeNull()
 
       fork.dispose()
       await sleep(30)

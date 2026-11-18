@@ -20,20 +20,23 @@ import {
   type BackgroundTaskHandle,
   type EnqueueBackgroundTaskInput,
 } from './scheduler.js'
-import { mountCoreInfraWebRoutes, type CoreInfraSseBridgeHandle } from './sse-bridge.js'
+import { mountCoreInfraWebRoutes, type CoreInfraWebBridgeHandle } from './sse-bridge.js'
 import type {
   ApsisCoreInfraSnapshot,
   ApsisFieldUiMeta,
+  ApsisLastError,
   ApsisRuntime,
   ApsisRuntimeInfo,
   AuxiliaryModelSlotId,
   ModelRouteConfig,
   ModelSlotView,
   ResolvedModelRoute,
+  UsageRecordsPage,
 } from './types.js'
 import { BackgroundUsageLedger, type ModelPricingRatePerMillion } from './usage-ledger.js'
 
 export * from './errors.js'
+export * from './fs-atomic.js'
 export * from './model-slots.js'
 export * from './scheduler.js'
 export * from './sse-bridge.js'
@@ -80,6 +83,16 @@ export interface ApsisCoreInfraService {
   getModelSlotView(slotId: AuxiliaryModelSlotId): ModelSlotView
   invokeAuxiliaryModel(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult>
   registerPricingRate(rate: ModelPricingRatePerMillion): void
+  getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
+
+  /** Register a plugin slice onto the shared `/api/apsis/stream` multiplexed SSE bus. */
+  registerStreamTopic<T>(topic: string, getSnapshot: () => T): () => void
+  /** Broadcast a change notification for a registered topic over `/api/apsis/stream`. */
+  publishStreamTopic(topic: string): void
+
+  reportError(where: string, err: unknown): ApsisLastError
+  clearLastError(): void
+
   getSnapshot(): ApsisCoreInfraSnapshot
   subscribe(listener: (snapshot: ApsisCoreInfraSnapshot) => void): () => void
 }
@@ -180,13 +193,20 @@ export function apply(ctx: Context, config: Config = {}): void {
   const generationsFilePath = join(baseStorageDir, 'apsis-generations.json')
 
   const listeners = new Set<(snapshot: ApsisCoreInfraSnapshot) => void>()
-  let sseBridge: CoreInfraSseBridgeHandle | undefined
+  const externalTopics = new Map<string, () => unknown>()
+  const bridgeDisposers = new Map<string, () => void>()
+
+  let sseBridge: CoreInfraWebBridgeHandle | undefined
   let inboxBurstBusy = false
   let inboxBurstResetTimer: ReturnType<typeof setTimeout> | undefined
+  let snapshotRevision = 1
+  let modelSlotsRevision = 1
+  let lastError: ApsisLastError | null = null
 
   const emitChange = (): void => {
     if (disposed) return
-    sseBridge?.broadcast()
+    snapshotRevision += 1
+    sseBridge?.publishTopic('core-infra')
     if (listeners.size > 0) {
       const snap = buildSnapshot()
       for (const listener of listeners) {
@@ -199,11 +219,32 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const reportError = (where: string, err: unknown): ApsisLastError => {
+    const entry: ApsisLastError = {
+      at: Date.now(),
+      where,
+      message: err instanceof Error ? err.message : String(err),
+    }
+    lastError = entry
+    emitChange()
+    return entry
+  }
+
+  const clearLastError = (): void => {
+    if (lastError === null) return
+    lastError = null
+    emitChange()
+  }
+
   const isHostForegroundBusy = (): boolean => {
     if (inboxBurstBusy) return true
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
     if (!agentsSvc) return false
-    return agentsSvc.list().some(agent => isForegroundAgent(agent) && agent.status === 'running')
+    try {
+      return agentsSvc.list().some(agent => isForegroundAgent(agent) && agent.status === 'running')
+    } catch {
+      return false
+    }
   }
 
   const scheduler = new BackgroundTaskScheduler({
@@ -221,11 +262,9 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const models = new AuxiliaryModelGateway({
     getConfiguredSlot: slotId => {
-      const raw =
-        slotId === 'organizer'
-          ? readVolatile(config.organizerModel, { provider: '', model: '' })
-          : readVolatile(config.judgeModel, { provider: '', model: '' })
-      return raw
+      return slotId === 'organizer'
+        ? readVolatile(config.organizerModel, { provider: '', model: '' })
+        : readVolatile(config.judgeModel, { provider: '', model: '' })
     },
     getDefaultModelFallback: () => {
       const defaultModelSvc = (
@@ -246,38 +285,72 @@ export function apply(ctx: Context, config: Config = {}): void {
     ledger,
   })
 
-  // Wire real-time foreground yielding signals from Host root context (events bubble from session scopes)
+  // Wire real-time foreground yielding signals from Host root context (guarded against installFailLoud)
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
-    if (!isForegroundAgent(agent) || message.source.kind !== 'user') return
-    inboxBurstBusy = true
-    if (inboxBurstResetTimer !== undefined) clearTimeout(inboxBurstResetTimer)
-    inboxBurstResetTimer = setTimeout(() => {
-      inboxBurstResetTimer = undefined
-      inboxBurstBusy = false
+    try {
+      if (!isForegroundAgent(agent) || message.source.kind !== 'user') return
+      inboxBurstBusy = true
+      if (inboxBurstResetTimer !== undefined) clearTimeout(inboxBurstResetTimer)
+      inboxBurstResetTimer = setTimeout(() => {
+        try {
+          inboxBurstResetTimer = undefined
+          inboxBurstBusy = false
+          scheduler.notifyForegroundActivity()
+        } catch (err) {
+          reportError('core-infra:inbox-burst-timer', err)
+        }
+      }, 500)
+      inboxBurstResetTimer.unref?.()
       scheduler.notifyForegroundActivity()
-    }, 500)
-    inboxBurstResetTimer.unref?.()
-    scheduler.notifyForegroundActivity()
+    } catch (err) {
+      reportError('core-infra:inbox-inserted', err)
+    }
   })
 
   ctx.on('agent/status', ({ agent, status }) => {
-    if (!isForegroundAgent(agent)) return
-    if (status === 'running') {
-      if (inboxBurstResetTimer !== undefined) {
-        clearTimeout(inboxBurstResetTimer)
-        inboxBurstResetTimer = undefined
+    try {
+      if (!isForegroundAgent(agent)) return
+      if (status === 'running') {
+        if (inboxBurstResetTimer !== undefined) {
+          clearTimeout(inboxBurstResetTimer)
+          inboxBurstResetTimer = undefined
+        }
+        inboxBurstBusy = false
       }
-      inboxBurstBusy = false
+      scheduler.notifyForegroundActivity()
+    } catch (err) {
+      reportError('core-infra:agent-status', err)
     }
-    scheduler.notifyForegroundActivity()
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    if (!isForegroundAgent(agent)) return
-    scheduler.notifyForegroundActivity()
+    try {
+      if (!isForegroundAgent(agent)) return
+      scheduler.notifyForegroundActivity()
+    } catch (err) {
+      reportError('core-infra:agent-disposed', err)
+    }
   })
 
-  // Mount authenticated SSE & JSON snapshot endpoints when `webServer` is active
+  const registerStreamTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
+    externalTopics.set(topic, getSnapshot)
+    if (sseBridge) {
+      bridgeDisposers.get(topic)?.()
+      bridgeDisposers.set(topic, sseBridge.registerTopic(topic, getSnapshot))
+    }
+    return () => {
+      externalTopics.delete(topic)
+      const unreg = bridgeDisposers.get(topic)
+      bridgeDisposers.delete(topic)
+      unreg?.()
+    }
+  }
+
+  const publishStreamTopic = (topic: string): void => {
+    sseBridge?.publishTopic(topic)
+  }
+
+  // Mount authenticated multiplexed SSE & JSON snapshot endpoints when `webServer` is active
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -289,8 +362,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         return conn.requestRejection(req)
       }
 
-      sseBridge = mountCoreInfraWebRoutes(child.webServer, buildSnapshot, rejectUnauthorized)
+      sseBridge = mountCoreInfraWebRoutes({
+        webServer: child.webServer,
+        getCoreSnapshot: buildSnapshot,
+        getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
+        rejectUnauthorized,
+      })
+
+      for (const [topic, producer] of externalTopics.entries()) {
+        bridgeDisposers.set(topic, sseBridge.registerTopic(topic, producer))
+      }
+
       return () => {
+        bridgeDisposers.clear()
         sseBridge?.dispose()
         sseBridge = undefined
       }
@@ -303,15 +387,31 @@ export function apply(ctx: Context, config: Config = {}): void {
     startedAt: Date.now(),
   })
 
+  let lastOrganizerSig = ''
+  let lastJudgeSig = ''
+
   function buildSnapshot(): ApsisCoreInfraSnapshot {
+    const organizer = models.getSlotView('organizer')
+    const judge = models.getSlotView('judge')
+    const orgSig = JSON.stringify(organizer)
+    const judSig = JSON.stringify(judge)
+    if (orgSig !== lastOrganizerSig || judSig !== lastJudgeSig) {
+      lastOrganizerSig = orgSig
+      lastJudgeSig = judSig
+      modelSlotsRevision += 1
+    }
+
     return {
+      revision: snapshotRevision,
       runtime: info,
       scheduler: scheduler.getSnapshot(),
       modelSlots: {
-        organizer: models.getSlotView('organizer'),
-        judge: models.getSlotView('judge'),
+        revision: modelSlotsRevision,
+        organizer,
+        judge,
       },
       usage: ledger.getSnapshot(),
+      lastError,
     }
   }
 
@@ -339,6 +439,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     getModelSlotView: slotId => models.getSlotView(slotId),
     invokeAuxiliaryModel: input => models.invoke(input),
     registerPricingRate: rate => ledger.registerPricingRate(rate),
+    getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
+    registerStreamTopic,
+    publishStreamTopic,
+    reportError,
+    clearLastError,
     getSnapshot: buildSnapshot,
     subscribe(listener) {
       listeners.add(listener)
@@ -351,16 +456,18 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.provide('apsisRuntime', runtimeService)
   ctx.provide('apsisCoreInfra', coreInfraService)
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposed = true
     if (inboxBurstResetTimer !== undefined) {
       clearTimeout(inboxBurstResetTimer)
       inboxBurstResetTimer = undefined
     }
+    bridgeDisposers.clear()
+    externalTopics.clear()
     sseBridge?.dispose()
     sseBridge = undefined
     listeners.clear()
-    void scheduler.dispose()
+    await scheduler.dispose()
   })
 }
 

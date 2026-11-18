@@ -8,13 +8,14 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   ApsisCoreInfraSnapshot,
-  ApsisCoreInfraSseFrame,
+  ApsisMultiplexSseFrame,
   CoreInfraEditableSettings,
   ModelRouteConfig,
 } from '../types.js'
 
-const SNAPSHOT_ENDPOINT = '/api/apsis/core-infra/snapshot'
-const STREAM_ENDPOINT = '/api/apsis/core-infra/stream'
+const MULTIPLEX_STREAM_ENDPOINT = '/api/apsis/stream'
+const MULTIPLEX_SNAPSHOT_ENDPOINT = '/api/apsis/snapshot'
+const CORE_SNAPSHOT_ENDPOINT = '/api/apsis/core-infra/snapshot'
 const SETTINGS_FORM_ID = 'apsis-core-infra'
 export const LOCALE_NS = 'apsis.coreInfra' as const
 
@@ -27,6 +28,7 @@ export type CoreInfraLocaleKey =
   | 'judgeLabel'
   | 'judgeHint'
   | 'followDefaultOption'
+  | 'fallbackEffectiveNotice'
   | 'advancedGroup'
   | 'yieldCooldownLabel'
   | 'maxConcurrentLabel'
@@ -42,6 +44,8 @@ export type CoreInfraLocaleKey =
   | 'cacheHitTokens'
   | 'totalOutputTokens'
   | 'estimatedCost'
+  | 'estimatedCostNote'
+  | 'lastErrorPrefix'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -51,7 +55,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 export interface ApsisCoreInfraClientService {
   readonly store: SnapshotStore<ApsisCoreInfraSnapshot | null>
-  refresh(): Promise<void>
+  /**
+   * Obtain a reactive `SnapshotStore` fed by the single multiplexed `/api/apsis/stream` connection
+   * (preventing HTTP/1.1 connection-pool exhaustion across multiple plugins).
+   */
+  topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
+  refresh(topic?: string): Promise<void>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -65,10 +74,11 @@ const zh: Record<CoreInfraLocaleKey, string> = {
   subtitle: '管理忙时让路后台调度、辅助小任务模型槽位与后台 Token 用量账本。',
   groupModels: '辅助模型槽位',
   organizerLabel: '后台整理模型（离线巩固 / 结构化提取）',
-  organizerHint: '用于空闲期记忆沉淀与结构化整理，建议选择高性价比模型；留空则自动跟随默认主模型。',
+  organizerHint: '用于空闲期记忆沉淀与结构化整理，建议绑定高性价比模型；留空则自动跟随默认主模型。',
   judgeLabel: '轻量判断模型（快速路由 / 微摘要）',
   judgeHint: '用于极低延迟选路与交接微摘要；留空则自动跟随默认主模型。',
   followDefaultOption: '自动（跟随全局默认主模型）',
+  fallbackEffectiveNotice: '当前跟随主模型运行：',
   advancedGroup: '调度器高级选项',
   yieldCooldownLabel: '前台空闲后恢复等待（毫秒）',
   maxConcurrentLabel: '空闲期最大并发后台任务数',
@@ -83,7 +93,9 @@ const zh: Record<CoreInfraLocaleKey, string> = {
   totalInputTokens: '总输入 Tokens（含缓存）',
   cacheHitTokens: '缓存读取命中 Tokens',
   totalOutputTokens: '总输出 Tokens',
-  estimatedCost: '预估累计开销 (USD)',
+  estimatedCost: '预估累计开销 (USD · 估算)',
+  estimatedCostNote: '注：费用按内置参考单价估算，仅供参考。',
+  lastErrorPrefix: '最近后台降级告警',
 }
 
 const en: Record<CoreInfraLocaleKey, string> = {
@@ -95,6 +107,7 @@ const en: Record<CoreInfraLocaleKey, string> = {
   judgeLabel: 'Lightweight Judge Model (Fast Routing & Micro-Summary)',
   judgeHint: 'Used for low-latency routing and handoff micro-summaries. Leave auto to follow default model.',
   followDefaultOption: 'Auto (Follow Default Agent Model)',
+  fallbackEffectiveNotice: 'Currently following primary model: ',
   advancedGroup: 'Advanced Scheduler Options',
   yieldCooldownLabel: 'Foreground Idle Cooldown (ms)',
   maxConcurrentLabel: 'Max Concurrent Background Tasks',
@@ -109,7 +122,9 @@ const en: Record<CoreInfraLocaleKey, string> = {
   totalInputTokens: 'Total Input Tokens (incl. cache)',
   cacheHitTokens: 'Cache Read Tokens',
   totalOutputTokens: 'Total Output Tokens',
-  estimatedCost: 'Estimated Cost (USD)',
+  estimatedCost: 'Estimated Cost (USD · Approx.)',
+  estimatedCostNote: 'Note: Cost is estimated from reference pricing tables and is indicative only.',
+  lastErrorPrefix: 'Recent background warning',
 }
 
 interface CatalogProviderGroup {
@@ -137,34 +152,88 @@ export const name = 'apsis-core-infra-client'
 export const inject = ['slots', 'locale', 'configForms', 'remote']
 
 export function apply(ctx: Context): () => void {
-  const store = createSnapshotStore<ApsisCoreInfraSnapshot | null>(null)
+  const topicStores = new Map<string, SnapshotStore<unknown>>()
   let disposed = false
   let eventSource: EventSource | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 
-  const fetchSnapshotOnce = async (): Promise<void> => {
+  const getOrCreateTopicStore = <T,>(
+    topic: string,
+    fallbackSnapshotUrl?: string,
+  ): SnapshotStore<T | null> => {
+    let existing = topicStores.get(topic) as SnapshotStore<T | null> | undefined
+    if (!existing) {
+      existing = createSnapshotStore<T | null>(null)
+      topicStores.set(topic, existing as SnapshotStore<unknown>)
+      void fetchTopicOnce(topic, fallbackSnapshotUrl)
+    }
+    return existing
+  }
+
+  const fetchTopicOnce = async (topic: string, fallbackUrl?: string): Promise<void> => {
     try {
-      const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
+      const url = fallbackUrl ?? `${MULTIPLEX_SNAPSHOT_ENDPOINT}?topic=${encodeURIComponent(topic)}`
+      const resp = await fetch(url, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
-      const data = (await resp.json()) as ApsisCoreInfraSnapshot
-      if (!disposed) store.set(data)
+      const payload = (await resp.json()) as unknown
+      if (disposed) return
+      const target = topicStores.get(topic)
+      if (!target) return
+      if (
+        payload &&
+        typeof payload === 'object' &&
+        'data' in (payload as Record<string, unknown>) &&
+        'revision' in (payload as Record<string, unknown>)
+      ) {
+        target.set((payload as { data: unknown }).data)
+      } else {
+        target.set(payload)
+      }
     } catch {
-      // Ignore transient bootstrap fetch errors; SSE stream will reconnect
+      // Ignore transient bootstrap fetch errors; multiplexed SSE stream will sync
+    }
+  }
+
+  const refreshAll = async (topic?: string): Promise<void> => {
+    if (topic) {
+      await fetchTopicOnce(topic)
+      return
+    }
+    try {
+      const resp = await fetch(MULTIPLEX_SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
+      if (!resp.ok || disposed) return
+      const body = (await resp.json()) as {
+        topics?: Record<string, { revision: number; data: unknown }>
+      }
+      if (disposed || !body.topics) return
+      for (const [topicName, env] of Object.entries(body.topics)) {
+        const s = getOrCreateTopicStore<unknown>(topicName)
+        s.set(env.data)
+      }
+    } catch {
+      // Ignore transient errors
     }
   }
 
   const connectStream = (): void => {
     if (disposed || typeof EventSource === 'undefined') return
     eventSource?.close()
-    const es = new EventSource(STREAM_ENDPOINT, { withCredentials: true })
+    const es = new EventSource(MULTIPLEX_STREAM_ENDPOINT, { withCredentials: true })
     eventSource = es
 
     es.onmessage = ev => {
       if (disposed) return
       try {
-        const frame = JSON.parse(ev.data as string) as ApsisCoreInfraSseFrame
-        if (frame && (frame.type === 'baseline' || frame.type === 'changed') && frame.snapshot) {
-          store.set(frame.snapshot)
+        const frame = JSON.parse(ev.data as string) as ApsisMultiplexSseFrame
+        if (!frame || typeof frame !== 'object') return
+        if (frame.type === 'welcome' && frame.topics) {
+          for (const [topicName, env] of Object.entries(frame.topics)) {
+            const s = getOrCreateTopicStore<unknown>(topicName)
+            s.set(env.data)
+          }
+        } else if (frame.type === 'topic' && typeof frame.topic === 'string') {
+          const s = getOrCreateTopicStore<unknown>(frame.topic)
+          s.set(frame.data)
         }
       } catch {
         // Ignore malformed frame
@@ -181,22 +250,23 @@ export function apply(ctx: Context): () => void {
     }
   }
 
-  void fetchSnapshotOnce()
+  const coreStore = getOrCreateTopicStore<ApsisCoreInfraSnapshot>('core-infra', CORE_SNAPSHOT_ENDPOINT)
   connectStream()
 
   const clientService: ApsisCoreInfraClientService = {
-    store,
-    refresh: fetchSnapshotOnce,
+    store: coreStore,
+    topicStore: getOrCreateTopicStore,
+    refresh: refreshAll,
   }
   ctx.provide('apsisCoreInfraClient', clientService)
-  ctx.slots.provideRoot({ hooks: { apsisCoreInfra: store } })
+  ctx.slots.provideRoot({ hooks: { apsisCoreInfra: coreStore } })
 
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'apsis-core-infra: locale')
   const t = ctx.locale.bind(LOCALE_NS)
   const form = ctx.configForms.get<CoreInfraEditableSettings>(SETTINGS_FORM_ID)
 
   const CoreInfraSettingsPanel: React.FC = () => {
-    const infraSnap = useSyncExternalStore(store.subscribe, store.getSnapshot)
+    const infraSnap = useSyncExternalStore(coreStore.subscribe, coreStore.getSnapshot)
     const formSnap = useSyncExternalStore(form.subscribe, form.getSnapshot)
     const [catalogGroups, setCatalogGroups] = useState<readonly CatalogProviderGroup[]>([])
     const [showAdvanced, setShowAdvanced] = useState(false)
@@ -240,6 +310,9 @@ export function apply(ctx: Context): () => void {
     const cooldownVal = values.yieldCooldownMs ?? infraSnap?.scheduler.yieldCooldownMs ?? 1500
     const maxConcVal = values.maxConcurrentTasks ?? infraSnap?.scheduler.maxConcurrent ?? 1
 
+    const organizerEffective = infraSnap?.modelSlots.organizer.effective
+    const judgeEffective = infraSnap?.modelSlots.judge.effective
+
     const cardStyle: React.CSSProperties = {
       padding: '16px',
       borderRadius: '10px',
@@ -274,6 +347,7 @@ export function apply(ctx: Context): () => void {
 
     const scheduler = infraSnap?.scheduler
     const usage = infraSnap?.usage.totals
+    const lastError = infraSnap?.lastError
     const statusText = scheduler?.foregroundBusy
       ? t('statusYielding')
       : scheduler?.yieldCooldownActive
@@ -284,6 +358,22 @@ export function apply(ctx: Context): () => void {
       <div style={{ maxWidth: '720px', padding: '8px 4px', lineHeight: 1.55 }}>
         <h2 style={{ margin: '0 0 4px', fontSize: '18px', fontWeight: 600 }}>{t('title')}</h2>
         <p style={{ margin: '0 0 18px', opacity: 0.75, fontSize: '13px' }}>{t('subtitle')}</p>
+
+        {lastError && (
+          <div
+            style={{
+              padding: '8px 12px',
+              borderRadius: '8px',
+              marginBottom: '14px',
+              fontSize: '12px',
+              border: '1px solid rgba(220, 80, 80, 0.35)',
+              background: 'rgba(220, 80, 80, 0.08)',
+            }}
+          >
+            <span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: '50%', background: '#e05252', marginRight: 8 }} />
+            <strong>{t('lastErrorPrefix')} ({lastError.where}):</strong> {lastError.message}
+          </div>
+        )}
 
         <section style={cardStyle}>
           <h3 style={{ margin: '0 0 12px', fontSize: '14px', fontWeight: 600 }}>{t('groupModels')}</h3>
@@ -297,6 +387,12 @@ export function apply(ctx: Context): () => void {
             >
               {renderModelOptions()}
             </select>
+            {organizerEffective?.source === 'default_fallback' && (
+              <div style={{ fontSize: '12px', opacity: 0.78, marginTop: '4px' }}>
+                {t('fallbackEffectiveNotice')}
+                <code>{organizerEffective.provider}/{organizerEffective.model}</code>
+              </div>
+            )}
           </div>
 
           <div>
@@ -309,6 +405,12 @@ export function apply(ctx: Context): () => void {
             >
               {renderModelOptions()}
             </select>
+            {judgeEffective?.source === 'default_fallback' && (
+              <div style={{ fontSize: '12px', opacity: 0.78, marginTop: '4px' }}>
+                {t('fallbackEffectiveNotice')}
+                <code>{judgeEffective.provider}/{judgeEffective.model}</code>
+              </div>
+            )}
           </div>
 
           <div style={{ marginTop: '14px' }}>
@@ -391,6 +493,7 @@ export function apply(ctx: Context): () => void {
               {t('totalOutputTokens')}: <strong>{(usage?.outputTokens ?? 0).toLocaleString()}</strong>
             </div>
           </div>
+          <div style={{ fontSize: '11px', opacity: 0.65, marginTop: '8px' }}>{t('estimatedCostNote')}</div>
         </section>
       </div>
     )
@@ -417,6 +520,7 @@ export function apply(ctx: Context): () => void {
     }
     eventSource?.close()
     eventSource = null
+    topicStores.clear()
   }
 }
 

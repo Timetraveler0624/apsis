@@ -13,6 +13,12 @@ export interface ApsisRuntime {
   readonly isDisposed: boolean
 }
 
+export interface ApsisLastError {
+  readonly at: number
+  readonly where: string
+  readonly message: string
+}
+
 /** UI metadata attached via Schemastery `.extra('apsisUi', meta)` per roadmap §4. */
 export interface ApsisFieldUiMeta {
   readonly group: string
@@ -44,13 +50,16 @@ export type BackgroundTaskPriority = 'high' | 'normal' | 'low'
 
 export type BackgroundTaskPreemptPolicy = 'requeue' | 'cancel'
 
-export type BackgroundTaskStatus =
-  | 'queued'
-  | 'running'
+export type BackgroundTaskTerminalStatus =
   | 'completed'
   | 'cancelled'
   | 'stale_aborted'
   | 'failed'
+
+export type BackgroundTaskStatus =
+  | 'queued'
+  | 'running'
+  | BackgroundTaskTerminalStatus
 
 export interface BackgroundTaskSummary {
   readonly id: string
@@ -61,17 +70,34 @@ export interface BackgroundTaskSummary {
   readonly priority: BackgroundTaskPriority
   readonly preemptible: boolean
   readonly preemptCount: number
+  readonly committed: boolean
   readonly enqueuedAt: number
   readonly startedAt?: number
 }
 
+export interface CompletedTaskRecord {
+  readonly id: string
+  readonly kind: string
+  readonly label: string
+  readonly scopeKey: string
+  readonly expectedGeneration: number
+  readonly status: BackgroundTaskTerminalStatus
+  readonly preemptCount: number
+  readonly enqueuedAt: number
+  readonly startedAt?: number
+  readonly finishedAt: number
+  readonly errorMessage?: string
+}
+
 export interface SchedulerSnapshot {
+  readonly revision: number
   readonly foregroundBusy: boolean
   readonly yieldCooldownActive: boolean
   readonly maxConcurrent: number
   readonly yieldCooldownMs: number
   readonly runningTasks: readonly BackgroundTaskSummary[]
   readonly queuedTasks: readonly BackgroundTaskSummary[]
+  readonly recentFinishedTasks: readonly CompletedTaskRecord[]
   readonly generations: Readonly<Record<string, number>>
   readonly stats: {
     readonly completedCount: number
@@ -115,27 +141,54 @@ export interface UsageBucket extends DisjointTokenBreakdown {
   readonly unpricedCallCount: number
 }
 
+/**
+ * Lightweight summary pushed over SSE (omits bulky `recentRecords` array; fetch records via paginated endpoint).
+ */
 export interface UsageLedgerSnapshot {
+  readonly revision: number
   readonly totals: UsageBucket
   readonly byCategory: Readonly<Record<string, UsageBucket>>
   readonly byModel: Readonly<Record<string, UsageBucket>>
-  readonly recentRecords: readonly UsageRecord[]
+  readonly recordCount: number
   readonly updatedAt: number
 }
 
+export interface UsageRecordsPage {
+  readonly offset: number
+  readonly limit: number
+  readonly total: number
+  readonly records: readonly UsageRecord[]
+}
+
 export interface ApsisCoreInfraSnapshot {
+  readonly revision: number
   readonly runtime: ApsisRuntimeInfo
   readonly scheduler: SchedulerSnapshot
   readonly modelSlots: {
+    readonly revision: number
     readonly organizer: ModelSlotView
     readonly judge: ModelSlotView
   }
   readonly usage: UsageLedgerSnapshot
+  readonly lastError: ApsisLastError | null
 }
 
-export type ApsisCoreInfraSseFrame =
-  | { readonly type: 'baseline'; readonly snapshot: ApsisCoreInfraSnapshot }
-  | { readonly type: 'changed'; readonly snapshot: ApsisCoreInfraSnapshot }
+export interface MultiplexTopicEnvelope<T = unknown> {
+  readonly revision: number
+  readonly data: T
+}
+
+export type ApsisMultiplexSseFrame =
+  | {
+      readonly type: 'welcome'
+      readonly topics: Readonly<Record<string, MultiplexTopicEnvelope>>
+    }
+  | {
+      readonly type: 'topic'
+      readonly topic: string
+      readonly revision: number
+      readonly data: unknown
+    }
 
 export interface CoreInfraEditableSettings {
   organizerModel: ModelRouteConfig

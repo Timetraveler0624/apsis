@@ -1,14 +1,20 @@
 import type { IncomingMessage } from 'node:http'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { ApsisFieldUiMeta } from '@apsis-ai/core-infra'
+import { writeJsonAtomicSync, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  pluginRecordOf,
+  type Session,
+  type SessionEvent,
+  type SessionId,
+} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -22,6 +28,7 @@ import {
   parseHandoffDocument,
   serializeHandoffDocument,
   upsertHandoffEntry,
+  type HandoffDocument,
 } from './handoff.js'
 import { MemoryIndexWorkerClient, type SearchFtsOptions, type SearchFtsOutcome } from './index-worker/client.js'
 import {
@@ -36,6 +43,7 @@ import {
   generateDeterministicItemId,
   parseAtomicDocument,
   serializeAtomicDocument,
+  upsertAtomicItemsById,
 } from './parser/atomic-items.js'
 import { reconcileDerivedPageManualEdit, serializeDerivedPage } from './parser/derived-page.js'
 import {
@@ -45,6 +53,7 @@ import {
   rollbackImportBatch,
   type ExportMemoryBundleResult,
   type ImportExternalMarkdownResult,
+  type ImportIsomorphicOptions,
   type ImportIsomorphicResult,
   type RollbackImportBatchResult,
 } from './porter.js'
@@ -53,13 +62,15 @@ import {
   buildSoloAwayMicroSummary,
   parseGrowthProposalsMarkdown,
 } from './recall-builder.js'
-import { mountMemoryWebRoutes, type MemorySseBridgeHandle } from './sse-bridge.js'
+import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
 import type {
+  AgentMemoryView,
   ApsisMemorySnapshot,
+  DreamingStatusView,
+  GrowthProposalSummary,
   MemoryIndexStats,
   SelfModelSelectionRef,
   SessionMemoryMode,
-  SessionRecallTurnRecord,
 } from './types.js'
 
 export * from './cas-fs.js'
@@ -74,6 +85,38 @@ export * from './recall-builder.js'
 export * from './sse-bridge.js'
 export * from './tokenizer.js'
 export * from './types.js'
+
+declare module '@deepseek-ai/dsh-session' {
+  interface PluginRecordMap {
+    'plugin:apsis-memory/session-mode': {
+      readonly mode: SessionMemoryMode
+      readonly reason?: 'user' | 'fork_readonly'
+    }
+    'plugin:apsis-memory/agent-binding': {
+      readonly agentId: string
+    }
+  }
+}
+
+export class SessionModeLockedError extends Error {
+  readonly code = 'APSIS_MEMORY_SESSION_MODE_LOCKED' as const
+  constructor(sessionId: string) {
+    super(
+      `Session "${sessionId}" has already started; memory mode is locked for the lifetime of this session. Open a new session to switch modes.`,
+    )
+    this.name = 'SessionModeLockedError'
+  }
+}
+
+export class SessionMemoryPermissionError extends Error {
+  readonly code = 'APSIS_MEMORY_PERMISSION_DENIED' as const
+  readonly mode: SessionMemoryMode
+  constructor(sessionId: string, mode: SessionMemoryMode, action: 'read' | 'write') {
+    super(`Session "${sessionId}" is in "${mode}" memory mode; memory ${action} operations are disabled.`)
+    this.name = 'SessionMemoryPermissionError'
+    this.mode = mode
+  }
+}
 
 function uiMeta(meta: ApsisFieldUiMeta): ApsisFieldUiMeta {
   return meta
@@ -97,22 +140,41 @@ export interface ApsisMemoryService {
   readonly isDisposed: boolean
 
   getDefaultAgentId(): string
-  resolveAgentIdForSession(sessionId: string): string
-  getSessionMode(sessionId: string): SessionMemoryMode
-  setSessionMode(sessionId: string, mode: SessionMemoryMode): void
+  resolveAgentIdForSession(sessionOrId: Session | string): string
+  /** Bind a blank session to an explicit `agentId` slug (strictly separate from DSH `agentPreset`). */
+  bindSessionToAgent(sessionOrId: Session | string, agentId: string): void
 
-  reconcileAgentIndex(agentId?: string, forceFull?: boolean): Promise<MemoryIndexStats>
-  searchMemory(options: SearchFtsOptions & { readonly agentId?: string }): Promise<SearchFtsOutcome>
+  getSessionMode(sessionOrId: Session | string): SessionMemoryMode
+  /** Select session memory mode BEFORE the first turn starts; throws `SessionModeLockedError` once started. */
+  setSessionMode(sessionOrId: Session | string, mode: SessionMemoryMode): void
+  /** System-only unilateral `write -> readonly` downgrade used on multi-branch fork detection (Step 2B-2). */
+  lockSessionReadonlyOnFork(sessionOrId: Session | string): void
+
+  reconcileAgentIndex(
+    agentId?: string,
+    forceFull?: boolean,
+    persistNormalizedManualTags?: boolean,
+  ): Promise<MemoryIndexStats>
+  searchMemory(
+    options: SearchFtsOptions & { readonly agentId?: string; readonly sessionId?: string },
+  ): Promise<SearchFtsOutcome>
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   syncSessionHandoff(agent: Agent): void
 
   exportBundle(destinationDir: string, agentId?: string): ExportMemoryBundleResult
-  importBundle(sourceBundleDir: string, agentId?: string): Promise<ImportIsomorphicResult>
+  importBundle(
+    sourceBundleDir: string,
+    agentId?: string,
+    options?: ImportIsomorphicOptions,
+  ): Promise<ImportIsomorphicResult>
   importExternalMarkdown(
     externalSourceDir: string,
     options?: { readonly agentId?: string; readonly batchId?: string },
   ): Promise<ImportExternalMarkdownResult>
   rollbackImportBatch(batchId: string, agentId?: string): Promise<RollbackImportBatchResult>
+
+  reportError(where: string, err: unknown): ApsisLastError
+  clearLastError(): void
 
   getSnapshot(): ApsisMemorySnapshot
   subscribe(listener: (snapshot: ApsisMemorySnapshot) => void): () => void
@@ -143,10 +205,10 @@ export const Config = z.object({
         i18nKey: 'apsis.memory.fields.enabled',
       }),
     ),
+  /** Storage root is fixed at plugin boot (not volatile). */
   memoryRootDir: z
     .string()
     .default('')
-    .volatile()
     .extra(
       'apsisUi',
       uiMeta({
@@ -156,6 +218,8 @@ export const Config = z.object({
       }),
     ),
   externalIndexRootDir: z.string().hidden(),
+  /** Quiet window (ms) before untagged user bullets in `.md` files receive persistent `<!-- id:m_... -->` tags. */
+  manualTagWritebackQuietMs: z.number().default(45_000).hidden(),
   defaultAgentId: z
     .string()
     .default('default')
@@ -256,8 +320,9 @@ export const Config = z.object({
 
 export interface Config {
   enabled?: Volatile<boolean> | boolean
-  memoryRootDir?: Volatile<string> | string
+  memoryRootDir?: string
   externalIndexRootDir?: string
+  manualTagWritebackQuietMs?: number
   defaultAgentId?: Volatile<string> | string
   sharePublicFacts?: Volatile<boolean> | boolean
   journalRolloverHour?: Volatile<number> | number
@@ -273,22 +338,36 @@ interface HostConnectionGate {
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
+interface AgentRuntimeState {
+  revision: number
+  stats: MemoryIndexStats
+  lastHandoffSyncedAt: number | null
+  dreaming: DreamingStatusView
+  duplicateItemIds: readonly string[]
+  handoffCache?: { sha256: string | null; doc: HandoffDocument }
+  proposalsCache?: { sha256: string | null; pending: readonly GrowthProposalSummary[] }
+  soloCache?: { sha256: string | null; summary: string | null }
+}
+
 export function apply(ctx: Context, config: Config = {}): void {
   let disposed = false
+  const logger = ctx.logger('apsis-memory')
 
   ctx.inject(['settings'], child => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
 
   const cas = new CasFileStore()
-  const configuredRoot = readVolatile(config.memoryRootDir, '').trim()
+  const configuredRoot = (config.memoryRootDir ?? '').trim()
+  const quietWritebackMs = Math.max(200, config.manualTagWritebackQuietMs ?? 45_000)
+
   const topology = createMemoryTopology(
     {
       ...(configuredRoot ? { memoryRootDir: configuredRoot } : {}),
       ...(config.externalIndexRootDir ? { externalIndexRootDir: config.externalIndexRootDir } : {}),
     },
     (filePath, content) => {
-      cas.write(filePath, content)
+      cas.write(filePath, content, null)
     },
   )
 
@@ -302,26 +381,99 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
+  const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionAgentBindings = new Map<string, string>()
+  const sessionStartedCache = new Set<string>()
+  const hydratedSessions = new WeakSet<object>()
   const frozenPromptCache = new Map<string, string>()
-  const recentRecallsBySession = new Map<string, SessionRecallTurnRecord[]>()
+  const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const listeners = new Set<(snapshot: ApsisMemorySnapshot) => void>()
 
-  let latestStats: MemoryIndexStats = {
-    agentId: getDefaultAgentId(),
-    activeItemCount: 0,
-    invalidatedItemCount: 0,
-    sharedFactCount: 0,
-    indexedFileCount: 0,
-    lastIndexedAt: null,
-  }
-  let lastHandoffSyncedAt: number | null = null
+  let globalRevision = 1
   let conflictFiles: string[] = []
-  let sseBridge: MemorySseBridgeHandle | undefined
+  let lastError: ApsisLastError | null = null
+  let webBridge: MemoryWebBridgeHandle | undefined
+  let unregisterMultiplexTopic: (() => void) | undefined
+  let handoffCatchUpScheduled = false
+
+  const getCoreInfra = (): Context['apsisCoreInfra'] | undefined => {
+    return (ctx as unknown as { get(k: 'apsisCoreInfra'): Context['apsisCoreInfra'] | undefined }).get(
+      'apsisCoreInfra',
+    )
+  }
+
+  const ensureAgentState = (rawAgentId: string): AgentRuntimeState => {
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    let st = agentStates.get(agentId)
+    if (!st) {
+      st = {
+        revision: 1,
+        stats: {
+          agentId,
+          activeItemCount: 0,
+          invalidatedItemCount: 0,
+          sharedFactCount: 0,
+          indexedFileCount: 0,
+          lastIndexedAt: null,
+        },
+        lastHandoffSyncedAt: null,
+        dreaming: { state: 'idle' },
+        duplicateItemIds: [],
+      }
+      agentStates.set(agentId, st)
+    }
+    return st
+  }
+
+  const bumpAgentRevision = (agentId: string): AgentRuntimeState => {
+    const st = ensureAgentState(agentId)
+    st.revision += 1
+    return st
+  }
+
+  const emitChange = (): void => {
+    if (disposed) return
+    globalRevision += 1
+    getCoreInfra()?.publishStreamTopic('memory')
+    if (listeners.size > 0) {
+      try {
+        const snap = buildSnapshot()
+        for (const fn of listeners) {
+          try {
+            fn(snap)
+          } catch {
+            // Isolate subscriber callback errors
+          }
+        }
+      } catch (err) {
+        logger.warn('Failed to build memory snapshot for listeners:', err)
+      }
+    }
+  }
+
+  const reportError = (where: string, err: unknown): ApsisLastError => {
+    const message = err instanceof Error ? err.message : String(err)
+    logger.warn(`[${where}] ${message}`)
+    const entry: ApsisLastError = {
+      at: Date.now(),
+      where,
+      message,
+    }
+    lastError = entry
+    emitChange()
+    return entry
+  }
+
+  const clearLastError = (): void => {
+    if (lastError === null) return
+    lastError = null
+    emitChange()
+  }
 
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    ensureAgentState(agentId)
     let client = workerClients.get(agentId)
     if (!client) {
       const paths = topology.ensureAgentScaffold(agentId)
@@ -331,45 +483,144 @@ export function apply(ctx: Context, config: Config = {}): void {
     return client
   }
 
-  const emitChange = (): void => {
-    if (disposed) return
-    sseBridge?.broadcast()
-    if (listeners.size > 0) {
-      const snap = buildSnapshot()
-      for (const fn of listeners) {
-        try {
-          fn(snap)
-        } catch {
-          // Isolate listener errors
-        }
-      }
-    }
+  const getAllKnownAgentIds = (): string[] => {
+    const all = new Set<string>([
+      getDefaultAgentId(),
+      ...topology.listAgentIds(),
+      ...workerClients.keys(),
+      ...agentStates.keys(),
+    ])
+    return [...all].sort()
   }
 
-  const reconcileAgentIndex = async (rawAgentId?: string, forceFull = false): Promise<MemoryIndexStats> => {
+  const reconcileAgentIndex = async (
+    rawAgentId?: string,
+    forceFull = false,
+    persistNormalizedManualTags = false,
+  ): Promise<MemoryIndexStats> => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     const worker = getWorkerForAgent(agentId)
     const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-    await worker.reconcileFromPlaintext({
+    const reconcileRes = await worker.reconcileFromPlaintext({
       topology,
       cas,
       todayDate,
       forceFull,
+      persistNormalizedManualTags,
     })
     const stats = await worker.getStats()
-    if (agentId === getDefaultAgentId()) {
-      latestStats = stats
-    }
-    conflictFiles = topology.scanConflictFiles(agentId)
+    const st = bumpAgentRevision(agentId)
+    st.stats = stats
+    st.duplicateItemIds = reconcileRes.duplicateItemIds
+    conflictFiles = topology.scanConflictFiles()
     emitChange()
     return stats
   }
 
-  // Handle manual external file edits (including derived-page block-level diff auto-pinning!)
+  const scheduleQuietManualTagWriteback = (agentId: string): void => {
+    const prev = quietTagTimers.get(agentId)
+    if (prev !== undefined) clearTimeout(prev)
+    const timer = setTimeout(() => {
+      quietTagTimers.delete(agentId)
+      if (disposed) return
+      const runFlush = async (): Promise<void> => {
+        await reconcileAgentIndex(agentId, false, true)
+      }
+      const infra = getCoreInfra()
+      if (infra) {
+        infra.enqueueTask({
+          kind: 'memory:normalize-tags',
+          label: `Persist manual item IDs for ${agentId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'low',
+          preemptible: true,
+          async run() {
+            await runFlush()
+          },
+        })
+      } else {
+        void runFlush().catch(err => reportError('memory:quiet-tag-flush', err))
+      }
+    }, quietWritebackMs)
+    timer.unref?.()
+    quietTagTimers.set(agentId, timer)
+  }
+
+  const recordSuppressedDerivedKeys = (suppressedFilePath: string, keys: readonly string[]): void => {
+    if (keys.length === 0) return
+    let existing: string[] = []
+    if (existsSync(suppressedFilePath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(suppressedFilePath, 'utf8')) as unknown
+        if (Array.isArray(parsed)) {
+          existing = parsed.filter((x): x is string => typeof x === 'string')
+        }
+      } catch {
+        existing = []
+      }
+    }
+    const merged = [...new Set([...existing, ...keys])].sort()
+    writeJsonAtomicSync(suppressedFilePath, merged)
+  }
+
+  const handleAgentDerivedPageEdit = (
+    agentId: string,
+    filePath: string,
+    editedContent: string,
+    diskSha256?: string,
+  ): void => {
+    const paths = topology.ensureAgentScaffold(agentId)
+    const rel = toPosixRelPath(paths.agentDir, filePath)
+    const isDerivedTarget =
+      rel === 'CORE.md' ||
+      rel === 'cognition/self.md' ||
+      rel === 'cognition/worldview.md' ||
+      (rel.startsWith('cognition/relations/') && rel.endsWith('.md'))
+
+    if (!isDerivedTarget) return
+
+    const baselinePath = join(paths.baselineDir, rel)
+    const baselineRead = cas.read(baselinePath)
+    const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const diffRes = reconcileDerivedPageManualEdit(
+      baselineRead.exists ? baselineRead.content : null,
+      editedContent,
+      today,
+    )
+
+    if (diffRes.deletedDerivedKeys.length > 0) {
+      recordSuppressedDerivedKeys(paths.suppressedDerivedFile, diffRes.deletedDerivedKeys)
+    }
+
+    if (diffRes.promotedCount > 0 || diffRes.updatedPinnedCount > 0) {
+      const protectedText = serializeDerivedPage(diffRes.protectedDocument)
+      cas.write(filePath, protectedText, diskSha256)
+      cas.write(baselinePath, protectedText)
+
+      if (diffRes.extractedManualItems.length > 0) {
+        const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
+        const nextFacts = upsertAtomicItemsById(
+          parseAtomicDocument(curFacts.content),
+          diffRes.extractedManualItems,
+        )
+        cas.write(
+          paths.itemFiles.facts_and_prefs,
+          serializeAtomicDocument(nextFacts),
+          curFacts.exists ? curFacts.sha256 : null,
+        )
+      }
+    } else if (diffRes.deletedDerivedKeys.length > 0) {
+      // Update baseline so user's deletion is honored and not re-diffed repeatedly
+      cas.write(baselinePath, editedContent)
+    }
+  }
+
+  // Multi-agent file watcher (`P0-1`, `P0-3`, `P1-8`)
   const watcher = new MemoryFileWatcher({
     watchDirs: [topology.sharedDir, topology.agentsRootDir],
     cas,
     debounceMs: 1500,
+    onError: reportError,
     async onExternalChange(ev) {
       if (disposed) return
       if (ev.isConflictCopy) {
@@ -378,129 +629,316 @@ export function apply(ctx: Context, config: Config = {}): void {
         return
       }
 
-      const defaultId = getDefaultAgentId()
-      const paths = topology.forAgent(defaultId)
-
-      // Check if user edited a derived page (`CORE.md`, `cognition/self.md`, `cognition/worldview.md`)
-      const derivedTargets = [paths.coreFile, paths.selfCognitionFile, paths.worldviewFile]
-      if (!ev.deleted && ev.content !== undefined && derivedTargets.includes(ev.filePath)) {
-        const rel = toPosixRelPath(paths.agentDir, ev.filePath)
-        const baselinePath = join(paths.baselineDir, rel)
-        const baselineRead = cas.read(baselinePath)
-        const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-        const diffRes = reconcileDerivedPageManualEdit(
-          baselineRead.exists ? baselineRead.content : null,
-          ev.content,
-          today,
-        )
-
-        if (diffRes.promotedCount > 0) {
-          const protectedText = serializeDerivedPage(diffRes.protectedDocument)
-          cas.write(ev.filePath, protectedText)
-          cas.write(baselinePath, protectedText)
-
-          if (diffRes.extractedManualItems.length > 0) {
-            const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
-            const nextFacts = appendAtomicItems(
-              parseAtomicDocument(curFacts.content),
-              diffRes.extractedManualItems,
-            )
-            cas.write(
-              paths.itemFiles.facts_and_prefs,
-              serializeAtomicDocument(nextFacts),
-              curFacts.exists ? curFacts.sha256 : undefined,
-            )
-          }
+      const target = topology.resolveFileTarget(ev.filePath)
+      if (target.kind === 'shared') {
+        const agentIds = getAllKnownAgentIds()
+        for (const id of agentIds) {
+          await reconcileAgentIndex(id, false, false)
         }
+        if (!ev.deleted) {
+          scheduleQuietManualTagWriteback(getDefaultAgentId())
+        }
+        return
       }
 
-      await reconcileAgentIndex(defaultId, false)
+      if (target.kind === 'agent') {
+        const { agentId, agentRelPath } = target
+        if (!ev.deleted && ev.content !== undefined) {
+          handleAgentDerivedPageEdit(agentId, ev.filePath, ev.content, ev.sha256)
+        }
+        bumpAgentRevision(agentId)
+        await reconcileAgentIndex(agentId, false, false)
+        if (!ev.deleted && agentRelPath.startsWith('items/')) {
+          scheduleQuietManualTagWriteback(agentId)
+        }
+      }
     },
   })
 
   // Initialize scaffold & kick off non-blocking initial index sync
-  topology.ensureAgentScaffold(getDefaultAgentId())
-  watcher.start()
-  void reconcileAgentIndex(getDefaultAgentId(), false).catch(() => {})
-
-  const resolveAgentIdForSession = (sessionId: string): string => {
-    return sessionAgentBindings.get(sessionId) ?? getDefaultAgentId()
+  try {
+    topology.ensureAgentScaffold(getDefaultAgentId())
+    watcher.start()
+    void reconcileAgentIndex(getDefaultAgentId(), false, false).catch(err =>
+      reportError('memory:initial-reconcile', err),
+    )
+  } catch (err) {
+    reportError('memory:boot', err)
   }
 
-  const getSessionMode = (sessionId: string): SessionMemoryMode => {
-    return sessionModes.get(sessionId) ?? 'write'
+  // Register `'memory'` topic onto `@apsis-ai/core-infra`'s single multiplexed `/api/apsis/stream` when available
+  ctx.inject(['apsisCoreInfra'], child => {
+    child.effect(() => {
+      unregisterMultiplexTopic = child.apsisCoreInfra.registerStreamTopic('memory', buildSnapshot)
+      return () => {
+        unregisterMultiplexTopic?.()
+        unregisterMultiplexTopic = undefined
+      }
+    })
+  })
+
+  // --- Session Mode & Agent Identity Hydration / Locking (`P1-4`) ---
+
+  const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
+    if (typeof sessionOrId !== 'string') return sessionOrId
+    const sessionsSvc = (ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }).get('sessions')
+    const fromSessions = sessionsSvc?.get(sessionOrId as SessionId)
+    if (fromSessions) return fromSessions
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+    return agentsSvc?.get(sessionOrId as SessionId)?.session
   }
 
-  const setSessionMode = (sessionId: string, mode: SessionMemoryMode): void => {
-    sessionModes.set(sessionId, mode)
-    if (mode === 'incognito') {
-      frozenPromptCache.set(sessionId, '')
+  const readSessionEventsSafe = (session: Session): readonly SessionEvent[] => {
+    const maybe = session as unknown as { snapshotEvents?: () => readonly SessionEvent[] }
+    if (typeof maybe.snapshotEvents === 'function') {
+      try {
+        return maybe.snapshotEvents()
+      } catch {
+        return []
+      }
     }
+    return []
+  }
+
+  const hydrateSessionFromLog = (session: Session): void => {
+    if (hydratedSessions.has(session)) return
+    hydratedSessions.add(session)
+    const sid = String(session.id)
+    const events = readSessionEventsSafe(session)
+
+    for (const ev of events) {
+      if (ev.type === 'turn/start') {
+        sessionStartedCache.add(sid)
+      }
+      const rec = pluginRecordOf(ev)
+      if (!rec) continue
+      if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data && typeof rec.data === 'object') {
+        const mode = (rec.data as { mode?: unknown }).mode
+        if (mode === 'write' || mode === 'readonly' || mode === 'incognito') {
+          sessionModes.set(sid, mode)
+        }
+      } else if (rec.type === 'plugin:apsis-memory/agent-binding' && rec.data && typeof rec.data === 'object') {
+        const rawAgent = (rec.data as { agentId?: unknown }).agentId
+        if (typeof rawAgent === 'string') {
+          try {
+            sessionAgentBindings.set(sid, assertSafeAgentSlug(rawAgent))
+          } catch {
+            // Ignore malformed slug in historical record
+          }
+        }
+      }
+    }
+  }
+
+  const hasSessionStarted = (sessionOrId: Session | string): boolean => {
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    if (sessionStartedCache.has(sid)) return true
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) return false
+    hydrateSessionFromLog(session)
+    if (sessionStartedCache.has(sid)) return true
+
+    const events = readSessionEventsSafe(session)
+    if (events.some(ev => ev.type === 'turn/start')) {
+      sessionStartedCache.add(sid)
+      return true
+    }
+
+    // Fallback for lightweight unit-test stub sessions without full `Session` event logs
+    const maybeDerive = session as unknown as { deriveMessages?: () => readonly unknown[] }
+    if (events.length === 0 && typeof maybeDerive.deriveMessages === 'function') {
+      try {
+        const derived = maybeDerive.deriveMessages()
+        if (Array.isArray(derived) && derived.length > 0) {
+          sessionStartedCache.add(sid)
+          return true
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return false
+  }
+
+  const tryAppendPluginRecord = <K extends keyof import('@deepseek-ai/dsh-session').PluginRecordMap>(
+    session: Session | undefined,
+    type: K,
+    data: import('@deepseek-ai/dsh-session').PluginRecordMap[K],
+  ): void => {
+    if (!session) return
+    try {
+      appendPluginRecord(session, type, data)
+    } catch {
+      // Lightweight test doubles or unentered sessions skip durable record append gracefully
+    }
+  }
+
+  const resolveAgentIdForSession = (sessionOrId: Session | string): string => {
+    const session = lookupLiveSession(sessionOrId)
+    if (session) hydrateSessionFromLog(session)
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    return sessionAgentBindings.get(sid) ?? getDefaultAgentId()
+  }
+
+  const bindSessionToAgent = (sessionOrId: Session | string, rawAgentId: string): void => {
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const session = lookupLiveSession(sessionOrId)
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    if (hasSessionStarted(session ?? sid)) {
+      throw new SessionModeLockedError(sid)
+    }
+    sessionAgentBindings.set(sid, agentId)
+    frozenPromptCache.delete(sid)
+    tryAppendPluginRecord(session, 'plugin:apsis-memory/agent-binding', { agentId })
+    topology.ensureAgentScaffold(agentId)
     emitChange()
   }
 
-  /**
-   * Lazy startup handoff catch-up: if another live/recent foreground session advanced past its
-   * recorded `lastEventSeq` in `HANDOFF.md` before the window closed, flush it deterministically first.
-   */
-  const catchUpStaleHandoffs = (agentId: string, excludeSessionId: string): void => {
-    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
-    if (!agentsSvc) return
+  const getSessionMode = (sessionOrId: Session | string): SessionMemoryMode => {
+    const session = lookupLiveSession(sessionOrId)
+    if (session) hydrateSessionFromLog(session)
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    return sessionModes.get(sid) ?? 'write'
+  }
 
-    const paths = topology.ensureAgentScaffold(agentId)
-    const handoffRead = cas.read(paths.handoffFile)
-    let handoffDoc = parseHandoffDocument(handoffRead.content)
-    const knownSeqBySession = new Map(handoffDoc.entries.map(e => [e.sessionId, e.lastEventSeq]))
-    let mutated = false
-
-    for (const liveAgent of agentsSvc.list()) {
-      if (!isForegroundAgent(liveAgent)) continue
-      const sid = String(liveAgent.session.id)
-      if (sid === excludeSessionId || getSessionMode(sid) !== 'write') continue
-
-      const currentSeq = Number(liveAgent.session.seq ?? 0)
-      const recordedSeq = knownSeqBySession.get(sid) ?? 0
-      if (currentSeq <= recordedSeq) continue
-
-      const entry = buildDeterministicSessionHandoff({
-        sessionId: sid,
-        messages: liveAgent.session.deriveMessages(),
-        lastEventSeq: currentSeq,
-      })
-      if (entry) {
-        handoffDoc = upsertHandoffEntry(handoffDoc, entry, 5)
-        mutated = true
-      }
+  const setSessionMode = (sessionOrId: Session | string, mode: SessionMemoryMode): void => {
+    const session = lookupLiveSession(sessionOrId)
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    if (hasSessionStarted(session ?? sid)) {
+      throw new SessionModeLockedError(sid)
     }
+    sessionModes.set(sid, mode)
+    frozenPromptCache.delete(sid)
+    tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: 'user' })
+    emitChange()
+  }
 
-    if (mutated) {
-      cas.write(paths.handoffFile, serializeHandoffDocument(handoffDoc))
-      lastHandoffSyncedAt = Date.now()
+  const lockSessionReadonlyOnFork = (sessionOrId: Session | string): void => {
+    const session = lookupLiveSession(sessionOrId)
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    const current = getSessionMode(session ?? sid)
+    if (current !== 'write') return
+    sessionModes.set(sid, 'readonly')
+    tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+      mode: 'readonly',
+      reason: 'fork_readonly',
+    })
+    emitChange()
+  }
+
+  // Hydrate newly created/resumed sessions & release per-session caches on disposal (`P1-4`, `P2`)
+  ctx.on('session/created', session => {
+    try {
+      if (session.header.origin === 'subagent') return
+      hydrateSessionFromLog(session)
+    } catch (err) {
+      reportError('memory:session-created', err)
+    }
+  })
+
+  const cleanupDisposedSession = (sid: string): void => {
+    frozenPromptCache.delete(sid)
+    sessionModes.delete(sid)
+    sessionAgentBindings.delete(sid)
+    sessionStartedCache.delete(sid)
+  }
+
+  ctx.on('session/disposed', session => {
+    try {
+      cleanupDisposedSession(String(session.id))
+      emitChange()
+    } catch (err) {
+      reportError('memory:session-disposed', err)
+    }
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    try {
+      if (agent?.session?.id) {
+        cleanupDisposedSession(String(agent.session.id))
+      }
+    } catch (err) {
+      reportError('memory:agent-disposed', err)
+    }
+  })
+
+  /**
+   * Lazy background handoff catch-up (moved OUT of `systemPrompt.section` `text()` per `P0-1`).
+   */
+  const catchUpStaleHandoffsSafe = (agentId: string, excludeSessionId: string): void => {
+    try {
+      const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+      if (!agentsSvc) return
+
+      const paths = topology.ensureAgentScaffold(agentId)
+      const handoffRead = cas.read(paths.handoffFile)
+      let handoffDoc = parseHandoffDocument(handoffRead.content)
+      const knownSeqBySession = new Map(handoffDoc.entries.map(e => [e.sessionId, e.lastEventSeq]))
+      let mutated = false
+
+      for (const liveAgent of agentsSvc.list()) {
+        if (!isForegroundAgent(liveAgent)) continue
+        const sid = String(liveAgent.session.id)
+        if (sid === excludeSessionId || getSessionMode(liveAgent.session) !== 'write') continue
+        if (resolveAgentIdForSession(liveAgent.session) !== agentId) continue
+
+        const currentSeq = Number(liveAgent.session.seq ?? 0)
+        const recordedSeq = knownSeqBySession.get(sid) ?? 0
+        if (currentSeq <= recordedSeq) continue
+
+        const entry = buildDeterministicSessionHandoff({
+          sessionId: sid,
+          messages: liveAgent.session.deriveMessages(),
+          lastEventSeq: currentSeq,
+        })
+        if (entry) {
+          handoffDoc = upsertHandoffEntry(handoffDoc, entry, 5)
+          mutated = true
+        }
+      }
+
+      if (mutated) {
+        cas.write(
+          paths.handoffFile,
+          serializeHandoffDocument(handoffDoc),
+          handoffRead.exists ? handoffRead.sha256 : null,
+        )
+        const st = bumpAgentRevision(agentId)
+        st.lastHandoffSyncedAt = Date.now()
+        emitChange()
+      }
+    } catch (err) {
+      reportError('memory:handoff-catchup', err)
     }
   }
 
   const syncSessionHandoff = (agent: Agent): void => {
-    if (!readVolatile(config.enabled, true) || !isForegroundAgent(agent)) return
-    const sid = String(agent.session.id)
-    if (getSessionMode(sid) !== 'write') return
+    try {
+      if (!readVolatile(config.enabled, true) || !isForegroundAgent(agent)) return
+      if (getSessionMode(agent.session) !== 'write') return
 
-    const agentId = resolveAgentIdForSession(sid)
-    const paths = topology.ensureAgentScaffold(agentId)
-    const entry = buildDeterministicSessionHandoff({
-      sessionId: sid,
-      messages: agent.session.deriveMessages(),
-      lastEventSeq: Number(agent.session.seq ?? 0),
-    })
-    if (!entry) return
+      const sid = String(agent.session.id)
+      const agentId = resolveAgentIdForSession(agent.session)
+      const paths = topology.ensureAgentScaffold(agentId)
+      const entry = buildDeterministicSessionHandoff({
+        sessionId: sid,
+        messages: agent.session.deriveMessages(),
+        lastEventSeq: Number(agent.session.seq ?? 0),
+      })
+      if (!entry) return
 
-    const cur = cas.read(paths.handoffFile)
-    const nextDoc = upsertHandoffEntry(parseHandoffDocument(cur.content), entry, 5)
-    cas.write(paths.handoffFile, serializeHandoffDocument(nextDoc))
-    lastHandoffSyncedAt = Date.now()
-    emitChange()
+      const cur = cas.read(paths.handoffFile)
+      const nextDoc = upsertHandoffEntry(parseHandoffDocument(cur.content), entry, 5)
+      cas.write(paths.handoffFile, serializeHandoffDocument(nextDoc), cur.exists ? cur.sha256 : null)
+      const st = bumpAgentRevision(agentId)
+      st.lastHandoffSyncedAt = Date.now()
+      emitChange()
+    } catch (err) {
+      reportError('memory:handoff-sync', err)
+    }
   }
 
-  // 1. Mount Session-Frozen Core Memory + Handoff Snapshot onto `ctx.systemPrompt` (`interpolate: false`!)
+  // 1. Mount Session-Frozen Core Memory + Handoff Snapshot onto `ctx.systemPrompt` (`interpolate: false`, pure read, fail-open!)
   ctx.inject(['systemPrompt'], child => {
     child.effect(() =>
       child.systemPrompt.section({
@@ -508,43 +946,47 @@ export function apply(ctx: Context, config: Config = {}): void {
         order: 250,
         interpolate: false,
         text({ agent }) {
-          if (!readVolatile(config.enabled, true) || !agent || !isForegroundAgent(agent)) {
+          try {
+            if (!readVolatile(config.enabled, true) || !agent || !isForegroundAgent(agent)) {
+              return ''
+            }
+            const sid = String(agent.session.id)
+            if (getSessionMode(agent.session) === 'incognito') {
+              return ''
+            }
+
+            const cached = frozenPromptCache.get(sid)
+            if (cached !== undefined) {
+              return cached
+            }
+
+            const agentId = resolveAgentIdForSession(agent.session)
+            const paths = topology.ensureAgentScaffold(agentId)
+            const sharedMarkdown = readVolatile(config.sharePublicFacts, true)
+              ? cas.read(topology.sharedFactsFile).content
+              : ''
+            const coreMarkdown = cas.read(paths.coreFile).content
+            const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
+            const soloAwaySummary = readVolatile(config.enableAwaySoloSummary, true)
+              ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
+              : null
+
+            const built = buildFrozenMemoryPromptSection({
+              sharedFactsMarkdown: sharedMarkdown,
+              coreMarkdown,
+              handoffDoc,
+              currentSessionId: sid,
+              soloAwaySummary,
+              maxCoreLines: 200,
+              maxSharedItems: 80,
+            })
+
+            frozenPromptCache.set(sid, built)
+            return built
+          } catch (err) {
+            reportError('memory:system-prompt', err)
             return ''
           }
-          const sid = String(agent.session.id)
-          if (getSessionMode(sid) === 'incognito') {
-            return ''
-          }
-
-          const cached = frozenPromptCache.get(sid)
-          if (cached !== undefined) {
-            return cached
-          }
-
-          const agentId = resolveAgentIdForSession(sid)
-          catchUpStaleHandoffs(agentId, sid)
-
-          const paths = topology.ensureAgentScaffold(agentId)
-          const sharedMarkdown = readVolatile(config.sharePublicFacts, true)
-            ? cas.read(topology.sharedFactsFile).content
-            : ''
-          const coreMarkdown = cas.read(paths.coreFile).content
-          const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
-          const soloAwaySummary = readVolatile(config.enableAwaySoloSummary, true)
-            ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
-            : null
-
-          const built = buildFrozenMemoryPromptSection({
-            sharedFactsMarkdown: sharedMarkdown,
-            coreMarkdown,
-            handoffDoc,
-            currentSessionId: sid,
-            soloAwaySummary,
-            maxCoreLines: 200,
-          })
-
-          frozenPromptCache.set(sid, built)
-          return built
         },
       }),
     )
@@ -554,129 +996,159 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
-    if (!readVolatile(config.enabled, true) || !isForegroundAgent(payload.agent)) {
+
+    try {
+      if (!isForegroundAgent(payload.agent)) {
+        return decision
+      }
+
+      const sid = String(payload.agent.session.id)
+      // Once the first step enters, this session's memory mode is permanently locked!
+      sessionStartedCache.add(sid)
+
+      if (!readVolatile(config.enabled, true)) {
+        return decision
+      }
+
+      const mode = getSessionMode(payload.agent.session)
+      if (mode === 'incognito') {
+        return decision
+      }
+
+      const agentId = resolveAgentIdForSession(payload.agent.session)
+
+      // Schedule non-blocking background catch-up of other stale foreground sessions outside prompt rendering
+      if (!handoffCatchUpScheduled && payload.turn <= 1) {
+        handoffCatchUpScheduled = true
+        setImmediate(() => {
+          handoffCatchUpScheduled = false
+          if (!disposed) catchUpStaleHandoffsSafe(agentId, sid)
+        })
+      }
+
+      const userMessages = decision.messages.filter(m => m.source.kind === 'user')
+      if (userMessages.length === 0) {
+        return decision
+      }
+
+      const queryText = userMessages
+        .flatMap(m => m.content)
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join(' ')
+        .trim()
+
+      if (!queryText) return decision
+
+      const worker = getWorkerForAgent(agentId)
+      const outcome = await worker.searchFts({
+        query: queryText,
+        includeShared: readVolatile(config.sharePublicFacts, true),
+        limit: readVolatile(config.maxRecalledItems, 3),
+        timeoutMs: readVolatile(config.recallTimeoutMs, 800),
+      })
+
+      if (outcome.hits.length === 0) {
+        return decision
+      }
+
+      const recallMsg = buildMemoryRecallUserMessage({
+        agentId,
+        hits: outcome.hits,
+      })
+
+      return {
+        ...decision,
+        messages: [recallMsg, ...decision.messages],
+      }
+    } catch (err) {
+      reportError('memory:pre-step-recall', err)
       return decision
-    }
-
-    const sid = String(payload.agent.session.id)
-    if (getSessionMode(sid) === 'incognito') {
-      return decision
-    }
-
-    // Only run recall when a genuine user message is entering on this step
-    const userMessages = decision.messages.filter(m => m.source.kind === 'user')
-    if (userMessages.length === 0) {
-      return decision
-    }
-
-    const queryText = userMessages
-      .flatMap(m => m.content)
-      .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-      .map(b => b.text)
-      .join(' ')
-      .trim()
-
-    if (!queryText) return decision
-
-    const agentId = resolveAgentIdForSession(sid)
-    const worker = getWorkerForAgent(agentId)
-    const outcome = await worker.searchFts({
-      query: queryText,
-      includeShared: readVolatile(config.sharePublicFacts, true),
-      limit: readVolatile(config.maxRecalledItems, 3),
-      timeoutMs: readVolatile(config.recallTimeoutMs, 800),
-    })
-
-    if (outcome.hits.length === 0) {
-      return decision
-    }
-
-    const recallMsg = buildMemoryRecallUserMessage({
-      agentId,
-      hits: outcome.hits,
-    })
-
-    const turnRecord: SessionRecallTurnRecord = {
-      sessionId: sid,
-      turn: payload.turn,
-      timestamp: Date.now(),
-      items: outcome.hits,
-    }
-    const prevRecalls = recentRecallsBySession.get(sid) ?? []
-    recentRecallsBySession.set(sid, [turnRecord, ...prevRecalls].slice(0, 20))
-    emitChange()
-
-    return {
-      ...decision,
-      messages: [recallMsg, ...decision.messages],
     }
   })
 
   // 3. Compaction Side-Channel Guard: strip `apsis:memory-recall` before LLM summarization
   ctx.on('llm/stream', (options, next) => {
-    if ((options as { purpose?: string }).purpose === 'compaction' && Array.isArray(options.messages)) {
-      options.messages = options.messages.filter(
-        msg => !(msg.role === 'user' && (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'),
-      )
+    try {
+      if ((options as { purpose?: string }).purpose === 'compaction' && Array.isArray(options.messages)) {
+        options.messages = options.messages.filter(
+          msg => !(msg.role === 'user' && (msg.source as { kind?: string } | undefined)?.kind === 'apsis:memory-recall'),
+        )
+      }
+    } catch (err) {
+      reportError('memory:compaction-filter', err)
     }
     return next()
   })
 
-  // 4. Zero-Cost Compaction Summary Reuse -> update `HANDOFF.md` immediately upon `compaction/summary`
+  // 4. Track `turn/start` lock & Zero-Cost Compaction Summary Reuse (`P0-1`, `P1-4`, `P2`)
   ctx.on('session/event', (session, event) => {
-    if (!readVolatile(config.enabled, true) || session.header.origin === 'subagent') return
-    if (event.type !== 'compaction/summary') return
+    try {
+      if (session.header.origin === 'subagent') return
+      const sid = String(session.id)
 
-    const sid = String(session.id)
-    if (getSessionMode(sid) !== 'write') return
+      if (event.type === 'turn/start') {
+        sessionStartedCache.add(sid)
+        return
+      }
 
-    const data = event.data as {
-      summary?: readonly ContentBlock[]
-      shadowedSeqs?: readonly number[]
+      if (!readVolatile(config.enabled, true) || event.type !== 'compaction/summary') return
+      if (getSessionMode(session) !== 'write') return
+
+      const data = event.data as {
+        summary?: readonly ContentBlock[]
+        shadowedSeqs?: readonly number[]
+      }
+      if (!data.summary || data.summary.length === 0) return
+
+      const agentId = resolveAgentIdForSession(session)
+      const paths = topology.ensureAgentScaffold(agentId)
+      const entry = buildHandoffFromCompactionSummary({
+        sessionId: sid,
+        summaryBlocks: data.summary,
+        shadowedSeqs: data.shadowedSeqs ?? [],
+        fallbackSeq: Number(event.seq ?? 0),
+      })
+      if (!entry) return
+
+      const cur = cas.read(paths.handoffFile)
+      const nextDoc = upsertHandoffEntry(parseHandoffDocument(cur.content), entry, 5)
+      cas.write(paths.handoffFile, serializeHandoffDocument(nextDoc), cur.exists ? cur.sha256 : null)
+      const st = bumpAgentRevision(agentId)
+      st.lastHandoffSyncedAt = Date.now()
+      emitChange()
+    } catch (err) {
+      reportError('memory:session-event', err)
     }
-    if (!data.summary || data.summary.length === 0) return
-
-    const agentId = resolveAgentIdForSession(sid)
-    const paths = topology.ensureAgentScaffold(agentId)
-    const entry = buildHandoffFromCompactionSummary({
-      sessionId: sid,
-      summaryBlocks: data.summary,
-      shadowedSeqs: data.shadowedSeqs ?? [],
-      fallbackSeq: Number(event.seq ?? 0),
-    })
-    if (!entry) return
-
-    const cur = cas.read(paths.handoffFile)
-    const nextDoc = upsertHandoffEntry(parseHandoffDocument(cur.content), entry, 5)
-    cas.write(paths.handoffFile, serializeHandoffDocument(nextDoc))
-    lastHandoffSyncedAt = Date.now()
-    emitChange()
   })
 
   // 5. Turn-End Handoff Refresh (via `@apsis-ai/core-infra` background scheduler when present)
   ctx.on('agent/turn-stopping', ({ agent }) => {
-    if (!readVolatile(config.enabled, true) || !isForegroundAgent(agent)) return
-    const sid = String(agent.session.id)
-    if (getSessionMode(sid) !== 'write') return
+    try {
+      if (!readVolatile(config.enabled, true) || !isForegroundAgent(agent)) return
+      if (getSessionMode(agent.session) !== 'write') return
 
-    const coreInfra = (ctx as unknown as { get(k: 'apsisCoreInfra'): Context['apsisCoreInfra'] | undefined }).get(
-      'apsisCoreInfra',
-    )
-    if (coreInfra) {
-      const agentId = resolveAgentIdForSession(sid)
-      coreInfra.enqueueTask({
-        kind: 'memory:handoff',
-        label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
-        scopeKey: `agent:${agentId}`,
-        priority: 'high',
-        preemptible: false,
-        async run(taskCtx) {
-          taskCtx.assertCommitAllowed()
-          syncSessionHandoff(agent)
-        },
-      })
-    } else {
-      syncSessionHandoff(agent)
+      const sid = String(agent.session.id)
+      const coreInfra = getCoreInfra()
+      if (coreInfra) {
+        const agentId = resolveAgentIdForSession(agent.session)
+        coreInfra.enqueueTask({
+          kind: 'memory:handoff',
+          label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            taskCtx.commit(() => {
+              syncSessionHandoff(agent)
+            })
+          },
+        })
+      } else {
+        syncSessionHandoff(agent)
+      }
+    } catch (err) {
+      reportError('memory:turn-stopping', err)
     }
   })
 
@@ -685,17 +1157,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     rawAgentId?: string,
     sessionId?: string,
   ): Promise<{ readonly itemId: string }> => {
+    if (sessionId) {
+      const mode = getSessionMode(sessionId)
+      if (mode !== 'write') {
+        throw new SessionMemoryPermissionError(sessionId, mode, 'write')
+      }
+    }
+
     const clean = text.trim()
     if (!clean) throw new Error('Note text cannot be empty.')
-    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const agentId = assertSafeAgentSlug(rawAgentId ?? (sessionId ? resolveAgentIdForSession(sessionId) : getDefaultAgentId()))
     const paths = topology.ensureAgentScaffold(agentId)
     const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
     const srcTag = sessionId ? `s_${sessionId}` : 'manual'
     const itemId = generateDeterministicItemId(`${srcTag}:${String(Date.now())}:${clean}`)
 
-    // Append to inbox quick_notes.md for human review & items/facts_and_prefs.md for immediate recall
     const curNotes = cas.read(paths.quickNotesFile)
-    cas.write(paths.quickNotesFile, `${curNotes.content.trimEnd()}\n- [${today}] ${clean}\n`)
+    cas.write(
+      paths.quickNotesFile,
+      `${curNotes.content.trimEnd()}\n- [${today}] ${clean}\n`,
+      curNotes.exists ? curNotes.sha256 : null,
+    )
 
     const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
     const nextFacts = appendAtomicItems(parseAtomicDocument(curFacts.content), [
@@ -709,39 +1191,75 @@ export function apply(ctx: Context, config: Config = {}): void {
     cas.write(
       paths.itemFiles.facts_and_prefs,
       serializeAtomicDocument(nextFacts),
-      curFacts.exists ? curFacts.sha256 : undefined,
+      curFacts.exists ? curFacts.sha256 : null,
     )
 
-    await reconcileAgentIndex(agentId, false)
+    await reconcileAgentIndex(agentId, false, false)
     return { itemId }
   }
 
-  // 6. Register `/memory` Slash Command for Native UI Transition Period (`@deepseek-ai/dsh-commands`)
+  // 6. Register `/memory` Slash Command with strict `readonly` / `incognito` & blank-lock enforcement (`P1-4`)
   ctx.inject(['commands'], child => {
     child.effect(() =>
       child.commands.register({
         definitionId: '@apsis-ai/memory:memory' as NonNullable<CommandDefinition['definitionId']>,
         name: 'memory',
-        description: 'Inspect, search, note, or manage Apsis long-term memory (/memory status|search|note|handoff|mode|rebuild)',
+        description: 'Inspect, search, note, or select blank-session memory mode (/memory status|search|note|handoff|mode|rebuild)',
         input: { hint: '[status | search <query> | note <text> | handoff | mode <write|readonly|incognito> | rebuild]' },
         async handler({ agent, rawInput }) {
           const trimmed = rawInput.trim()
           const sid = String(agent.session.id)
-          const agentId = resolveAgentIdForSession(sid)
+          const agentId = resolveAgentIdForSession(agent.session)
+          const mode = getSessionMode(agent.session)
+          const locked = hasSessionStarted(agent.session)
 
           if (!trimmed || trimmed === 'status') {
-            const stats = await reconcileAgentIndex(agentId, false)
-            const mode = getSessionMode(sid)
+            if (mode === 'incognito') {
+              return {
+                kind: 'success',
+                text: `[Apsis Memory · agent=${agentId} · mode=incognito (${locked ? 'locked' : 'blank'})] Memory read and write are strictly isolated in incognito mode.`,
+              }
+            }
+            const stats = await reconcileAgentIndex(agentId, false, false)
             const conflictHint =
               conflictFiles.length > 0 ? `\nConflicts isolated: ${conflictFiles.join(', ')}` : ''
             return {
               kind: 'success',
-              text: `[Apsis Memory · agent=${agentId} · mode=${mode}] Active items: ${String(stats.activeItemCount)}, Shared facts: ${String(stats.sharedFactCount)}, Invalidated: ${String(stats.invalidatedItemCount)}, Indexed files: ${String(stats.indexedFileCount)}.${conflictHint}`,
+              text: `[Apsis Memory · agent=${agentId} · mode=${mode} (${locked ? 'locked' : 'blank'})] Active items: ${String(stats.activeItemCount)}, Shared facts: ${String(stats.sharedFactCount)}, Invalidated: ${String(stats.invalidatedItemCount)}, Indexed files: ${String(stats.indexedFileCount)}.${conflictHint}`,
+            }
+          }
+
+          if (trimmed.startsWith('mode ')) {
+            const nextMode = trimmed.slice(5).trim() as SessionMemoryMode
+            if (nextMode !== 'write' && nextMode !== 'readonly' && nextMode !== 'incognito') {
+              return { kind: 'error', text: 'Usage: /memory mode <write|readonly|incognito>' }
+            }
+            try {
+              setSessionMode(agent.session, nextMode)
+              return {
+                kind: 'success',
+                text: `Session memory mode set to "${nextMode}" (will lock once the first message is sent).`,
+              }
+            } catch (err) {
+              if (err instanceof SessionModeLockedError) {
+                return {
+                  kind: 'error',
+                  text: `Session has already started (current mode: "${mode}"). Memory mode cannot be changed mid-session; please open a new session.`,
+                }
+              }
+              throw err
+            }
+          }
+
+          if (mode === 'incognito') {
+            return {
+              kind: 'error',
+              text: 'This session is in "incognito" memory mode; all memory reads and writes are disabled.',
             }
           }
 
           if (trimmed === 'rebuild') {
-            const stats = await reconcileAgentIndex(agentId, true)
+            const stats = await reconcileAgentIndex(agentId, true, true)
             return {
               kind: 'success',
               text: `Rebuilt external SQLite index for "${agentId}": ${String(stats.activeItemCount)} active items indexed.`,
@@ -758,15 +1276,6 @@ export function apply(ctx: Context, config: Config = {}): void {
               e => `• [${e.sessionId.slice(0, 8)} seq:${String(e.lastEventSeq)}] ${e.title}: ${e.summary}`,
             )
             return { kind: 'success', text: lines.join('\n') }
-          }
-
-          if (trimmed.startsWith('mode ')) {
-            const nextMode = trimmed.slice(5).trim() as SessionMemoryMode
-            if (nextMode !== 'write' && nextMode !== 'readonly' && nextMode !== 'incognito') {
-              return { kind: 'error', text: 'Usage: /memory mode <write|readonly|incognito>' }
-            }
-            setSessionMode(sid, nextMode)
-            return { kind: 'success', text: `Session memory mode switched to "${nextMode}".` }
           }
 
           if (trimmed.startsWith('search ')) {
@@ -788,6 +1297,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
           if (trimmed.startsWith('note ')) {
+            if (mode !== 'write') {
+              return {
+                kind: 'error',
+                text: `This session is in "${mode}" memory mode; writing notes is disabled.`,
+              }
+            }
             const noteBody = trimmed.slice(5).trim()
             if (!noteBody) return { kind: 'error', text: 'Usage: /memory note <text>' }
             const { itemId } = await addQuickNote(noteBody, agentId, sid)
@@ -803,7 +1318,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
-  // 7. Register On-Demand Agent Tools: `memory_search` & `memory_read_origin` (`@deepseek-ai/dsh-tools`)
+  // 7. Register On-Demand Agent Tools: `memory_search` & `memory_read_origin` (strict `incognito` & `sharePublicFacts` gates!)
   ctx.inject(['tools'], child => {
     child.effect(() =>
       child.tools.register(
@@ -827,6 +1342,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               type: 'object',
               additionalProperties: false,
               properties: {
+                blockedByMode: { type: 'string' },
                 hits: {
                   type: 'array',
                   items: {
@@ -850,8 +1366,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
           isConcurrencySafe: () => true,
           async execute(args, exec) {
-            const sid = exec.agent ? String(exec.agent.session.id) : ''
-            const agentId = sid ? resolveAgentIdForSession(sid) : getDefaultAgentId()
+            if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
+              return { blockedByMode: 'incognito', hits: [] }
+            }
+            const agentId = exec.agent
+              ? resolveAgentIdForSession(exec.agent.session)
+              : getDefaultAgentId()
             const lim = Math.max(1, Math.min(10, args.limit ?? 5))
             const outcome = await getWorkerForAgent(agentId).searchFts({
               query: args.query,
@@ -882,7 +1402,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             itemId: {
               type: 'string',
               required: true,
-              description: 'Memory item ID such as m_8f3a2c.',
+              description: 'Memory item ID such as m_8f3a2c10ab.',
             },
           },
           output: {
@@ -892,6 +1412,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               properties: {
                 found: { type: 'boolean', required: true },
                 itemId: { type: 'string', required: true },
+                blockedByMode: { type: 'string' },
                 text: { type: 'string' },
                 src: { type: 'array', items: { type: 'string' } },
                 since: { type: 'string' },
@@ -904,11 +1425,20 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
           isConcurrencySafe: () => true,
           async execute(args, exec) {
-            const sid = exec.agent ? String(exec.agent.session.id) : ''
-            const agentId = sid ? resolveAgentIdForSession(sid) : getDefaultAgentId()
+            if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
+              return {
+                found: false,
+                itemId: args.itemId,
+                blockedByMode: 'incognito',
+              }
+            }
+            const agentId = exec.agent
+              ? resolveAgentIdForSession(exec.agent.session)
+              : getDefaultAgentId()
             const paths = topology.forAgent(agentId)
+            const includeShared = readVolatile(config.sharePublicFacts, true)
             const candidateFiles = [
-              topology.sharedFactsFile,
+              ...(includeShared ? [topology.sharedFactsFile] : []),
               ...Object.values(paths.itemFiles),
             ]
 
@@ -939,7 +1469,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
-  // 8. Mount Authenticated SSE + Snapshot Routes on Host `webServer`
+  // 8. Mount Authenticated Standalone Snapshot Route on Host `webServer`
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -949,50 +1479,96 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         return conn.requestRejection(req)
       }
-      sseBridge = mountMemoryWebRoutes(child.webServer, buildSnapshot, rejectUnauthorized)
+      webBridge = mountMemoryWebRoutes(child.webServer, buildSnapshot, rejectUnauthorized)
       return () => {
-        sseBridge?.dispose()
-        sseBridge = undefined
+        webBridge?.dispose()
+        webBridge = undefined
       }
     })
   })
 
+  const buildAgentView = (agentId: string): AgentMemoryView => {
+    const st = ensureAgentState(agentId)
+    const paths = topology.forAgent(agentId)
+
+    // Hash-keyed parse caches prevent repeated disk reads/parses on `buildSnapshot()` (`P2`)
+    const readCachedHandoff = (): HandoffDocument => {
+      const known = cas.getKnownHash(paths.handoffFile)
+      if (known !== undefined && st.handoffCache?.sha256 === known) {
+        return st.handoffCache.doc
+      }
+      const res = cas.read(paths.handoffFile)
+      const doc = parseHandoffDocument(res.content)
+      st.handoffCache = { sha256: res.sha256, doc }
+      return doc
+    }
+
+    const readCachedProposals = (): readonly GrowthProposalSummary[] => {
+      const known = cas.getKnownHash(paths.growthProposalsFile)
+      if (known !== undefined && st.proposalsCache?.sha256 === known) {
+        return st.proposalsCache.pending
+      }
+      const res = cas.read(paths.growthProposalsFile)
+      const pending = parseGrowthProposalsMarkdown(res.content).filter(p => p.status === 'pending')
+      st.proposalsCache = { sha256: res.sha256, pending }
+      return pending
+    }
+
+    const readCachedSolo = (): string | null => {
+      if (!readVolatile(config.enableAwaySoloSummary, true)) return null
+      const known = cas.getKnownHash(paths.itemFiles.experiences)
+      if (known !== undefined && st.soloCache?.sha256 === known) {
+        return st.soloCache.summary
+      }
+      const res = cas.read(paths.itemFiles.experiences)
+      const summary = buildSoloAwayMicroSummary(res.content)
+      st.soloCache = { sha256: res.sha256, summary }
+      return summary
+    }
+
+    return {
+      revision: st.revision,
+      agentId,
+      indexStats: st.stats,
+      handoffEntryCount: readCachedHandoff().entries.length,
+      lastHandoffSyncedAt: st.lastHandoffSyncedAt,
+      pendingGrowthProposals: readCachedProposals(),
+      soloAwaySummary: readCachedSolo(),
+      dreaming: st.dreaming,
+      duplicateItemIds: st.duplicateItemIds,
+    }
+  }
+
   function buildSnapshot(): ApsisMemorySnapshot {
     const defaultAgentId = getDefaultAgentId()
-    const paths = topology.forAgent(defaultAgentId)
-    const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
-    const proposals = parseGrowthProposalsMarkdown(cas.read(paths.growthProposalsFile).content).filter(
-      p => p.status === 'pending',
-    )
-    const soloSummary = readVolatile(config.enableAwaySoloSummary, true)
-      ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
-      : null
+    const agentsRecord: Record<string, AgentMemoryView> = {}
+    for (const id of getAllKnownAgentIds()) {
+      agentsRecord[id] = buildAgentView(id)
+    }
 
     const modesObj: Record<string, SessionMemoryMode> = {}
     for (const [k, v] of sessionModes.entries()) {
       modesObj[k] = v
     }
 
-    const recallsObj: Record<string, readonly SessionRecallTurnRecord[]> = {}
-    for (const [k, v] of recentRecallsBySession.entries()) {
-      recallsObj[k] = v
+    const bindingsObj: Record<string, string> = {}
+    for (const [k, v] of sessionAgentBindings.entries()) {
+      bindingsObj[k] = v
     }
 
     return {
+      revision: globalRevision,
       defaultAgentId,
       memoryRootDir: topology.memoryRootDir,
       externalIndexDir: topology.externalIndexRootDir,
       sharePublicFacts: readVolatile(config.sharePublicFacts, true),
       journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
+      watcherActive: watcher.isActive,
       sessionModes: modesObj,
-      recentRecallsBySession: recallsObj,
-      dreaming: { state: 'idle' },
-      pendingGrowthProposals: proposals,
-      lastHandoffSyncedAt,
-      handoffEntryCount: handoffDoc.entries.length,
-      soloAwaySummary: soloSummary,
+      sessionAgents: bindingsObj,
+      agents: agentsRecord,
       conflictFiles,
-      indexStats: latestStats,
+      lastError,
     }
   }
 
@@ -1004,11 +1580,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     getDefaultAgentId,
     resolveAgentIdForSession,
+    bindSessionToAgent,
     getSessionMode,
     setSessionMode,
+    lockSessionReadonlyOnFork,
     reconcileAgentIndex,
     async searchMemory(opts) {
-      const worker = getWorkerForAgent(opts.agentId)
+      if (opts.sessionId) {
+        const mode = getSessionMode(opts.sessionId)
+        if (mode === 'incognito') {
+          throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
+        }
+      }
+      const targetAgent = opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : undefined)
+      const worker = getWorkerForAgent(targetAgent)
       return worker.searchFts({
         query: opts.query,
         includeShared: opts.includeShared ?? readVolatile(config.sharePublicFacts, true),
@@ -1021,10 +1606,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     addQuickNote,
     syncSessionHandoff,
     exportBundle: (destDir, agentId) => exportMemoryBundle(topology, agentId ?? getDefaultAgentId(), destDir),
-    async importBundle(srcDir, agentId) {
+    async importBundle(srcDir, agentId, options) {
       const targetId = agentId ?? getDefaultAgentId()
-      const res = importIsomorphicBundle(topology, cas, srcDir, targetId)
-      await reconcileAgentIndex(targetId, true)
+      const res = importIsomorphicBundle(topology, cas, srcDir, targetId, options)
+      if (options?.includeShared) {
+        for (const id of getAllKnownAgentIds()) {
+          await reconcileAgentIndex(id, true, false)
+        }
+      } else {
+        await reconcileAgentIndex(targetId, true, false)
+      }
       return res
     },
     async importExternalMarkdown(extDir, opts) {
@@ -1037,15 +1628,17 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...(opts?.batchId ? { batchId: opts.batchId } : {}),
         todayDate: computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4)),
       })
-      await reconcileAgentIndex(targetId, false)
+      await reconcileAgentIndex(targetId, false, false)
       return res
     },
     async rollbackImportBatch(batchId, agentId) {
       const targetId = agentId ?? getDefaultAgentId()
       const res = rollbackImportBatch(topology, cas, targetId, batchId)
-      await reconcileAgentIndex(targetId, true)
+      await reconcileAgentIndex(targetId, true, false)
       return res
     },
+    reportError,
+    clearLastError,
     getSnapshot: buildSnapshot,
     subscribe(listener) {
       listeners.add(listener)
@@ -1059,9 +1652,15 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.effect(() => async () => {
     disposed = true
+    for (const timer of quietTagTimers.values()) {
+      clearTimeout(timer)
+    }
+    quietTagTimers.clear()
     watcher.dispose()
-    sseBridge?.dispose()
-    sseBridge = undefined
+    unregisterMultiplexTopic?.()
+    unregisterMultiplexTopic = undefined
+    webBridge?.dispose()
+    webBridge = undefined
     listeners.clear()
     const clients = [...workerClients.values()]
     workerClients.clear()

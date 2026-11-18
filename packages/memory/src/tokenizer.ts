@@ -1,7 +1,7 @@
 /**
  * Zero-dependency multilingual tokenizer combining built-in `Intl.Segmenter('zh')`
- * with CJK character bigrams (so out-of-vocabulary proper nouns like "星回", "洛洛", "澄澄"
- * never suffer segment-boundary misses) and conversational greeting/stopword gating.
+ * with Concept-Unit CJK character bigrams (so out-of-vocabulary proper nouns like "星回", "团子", "澄澄"
+ * never suffer segment-boundary misses AND cross-word bigrams never dilute recall coverage).
  */
 
 const zhWordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' })
@@ -29,10 +29,13 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   'thx',
   'ty',
   'good morning',
+  'good afternoon',
+  'good evening',
   'good night',
   'gn',
   'gm',
   'bye',
+  'see ya',
   '你好',
   '您好',
   '嗨',
@@ -41,11 +44,15 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   '早安',
   '早上好',
   '午安',
+  '中午好',
   '下午好',
   '晚上好',
   '晚安',
   '在吗',
   '在不在',
+  '忙吗',
+  '在干嘛',
+  '干嘛呢',
   '嗯',
   '嗯嗯',
   '哦',
@@ -61,6 +68,7 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   '收到',
   '明白',
   '知道了',
+  '了解',
   '哈哈',
   '哈哈哈',
   '哈哈哈哈',
@@ -72,18 +80,22 @@ const TRIVIAL_UTTERANCE_EXACT = new Set([
   '辛苦啦',
   '拜拜',
   '再见',
+  '回见',
   '去睡了',
   '我先睡了',
+  '我回来啦',
+  '回来啦',
 ])
 
 const TRIVIAL_UTTERANCE_PATTERNS: readonly RegExp[] = [
-  /^[嗯哦噢啊哈嘿嘻啦呀~～。，！？!?,.\s]+$/u,
-  /^(?:早安|晚安|你好|谢谢|辛苦了|收到|好的)[呀啦哦呢~～!！。.\s]*$/u,
+  /^[嗯哦噢啊哈嘿嘻啦呀诶唔~～。，！？!?,.\s]+$/u,
+  /^(?:早安|晚安|午安|你好|您好|谢谢|多谢|辛苦了|辛苦啦|收到|好的|明白|拜拜|再见)[呀啦哦呢嘛~～!！。.\s]*$/u,
 ]
 
 /**
- * Low-information conversational query stopwords excluded from FTS5 query terms
- * so generic questions like "今天吃什么" or "帮我看看这个怎么弄" never trigger false-positive recalls.
+ * Low-information conversational query stopwords excluded from FTS5 query concept units
+ * so generic questions ("今天吃什么", "为什么这么慢" scaffolding, "喜欢什么" attitude verbs)
+ * never trigger false-positive recalls or dilute entity coverage.
  */
 const QUERY_STOPWORDS = new Set([
   // English function & question words
@@ -143,19 +155,90 @@ const QUERY_STOPWORDS = new Set([
   'help',
   'tell',
   'let',
-  // Chinese high-frequency pronouns, temporal fillers & question scaffolding
+  'like',
+  'want',
+  'need',
+  // Chinese single-char particles, prepositions, copulas & auxiliaries
   '我',
   '你',
   '他',
   '她',
   '它',
+  '您',
+  '咱',
+  '这',
+  '那',
+  '哪',
+  '谁',
+  '啥',
+  '是',
+  '的',
+  '了',
+  '着',
+  '过',
+  '呢',
+  '吗',
+  '吧',
+  '呀',
+  '啦',
+  '哦',
+  '噢',
+  '啊',
+  '嘛',
+  '呗',
+  '用',
+  '有',
+  '没',
+  '无',
+  '在',
+  '从',
+  '向',
+  '往',
+  '把',
+  '被',
+  '给',
+  '让',
+  '叫',
+  '跟',
+  '和',
+  '与',
+  '及',
+  '或',
+  '都',
+  '也',
+  '还',
+  '就',
+  '才',
+  '又',
+  '再',
+  '很',
+  '太',
+  '真',
+  '最',
+  '更',
+  '挺',
+  '蛮',
+  '好',
+  '去',
+  '来',
+  '到',
+  '说',
+  '做',
+  '弄',
+  '搞',
+  '看',
+  '想',
+  '要',
+  '会',
+  '能',
+  // Chinese multi-char pronouns, temporal words, attitude verbs & question scaffolding
   '我们',
   '你们',
   '他们',
+  '她们',
   '咱们',
   '自己',
-  '这',
-  '那',
+  '大家',
   '这个',
   '那个',
   '这些',
@@ -164,53 +247,103 @@ const QUERY_STOPWORDS = new Set([
   '那里',
   '这儿',
   '那儿',
+  '这么',
+  '那么',
+  '这样',
+  '那样',
   '什么',
   '怎么',
   '怎样',
+  '怎么样',
   '为什么',
   '为啥',
   '多少',
   '哪里',
   '哪儿',
   '哪个',
+  '哪些',
+  '来着',
+  '到底',
+  '究竟',
   '是不是',
   '有没有',
   '能不能',
   '可不可以',
   '好不好',
+  '行不行',
   '今天',
   '明天',
   '昨天',
+  '前天',
+  '后天',
   '现在',
   '刚才',
   '最近',
+  '平时',
+  '周末',
+  '早上',
+  '上午',
+  '中午',
+  '下午',
+  '晚上',
+  '夜里',
+  '半夜',
+  '以前',
+  '以后',
+  '之前',
+  '之后',
+  '一会儿',
   '一下',
   '一点',
   '一些',
   '一个',
   '一种',
+  '一起',
+  '一般',
   '可以',
   '需要',
   '应该',
+  '可能',
+  '也许',
+  '大概',
+  '好像',
   '觉得',
   '感觉',
+  '喜欢',
+  '讨厌',
+  '希望',
+  '想要',
+  '打算',
+  '准备',
+  '开始',
+  '继续',
   '看看',
   '帮我',
+  '帮忙',
   '请问',
   '告诉',
   '知道',
+  '记得',
+  '忘记',
   '如果',
+  '要是',
   '因为',
   '所以',
   '但是',
   '不过',
+  '虽然',
   '然后',
   '或者',
   '还是',
+  '而且',
   '已经',
   '正在',
+  '一直',
   '非常',
+  '特别',
   '比较',
+  '有点',
+  '稍微',
 ])
 
 export function isTrivialGreetingOrAck(rawQuery: string): boolean {
@@ -257,73 +390,105 @@ export function tokenizeForFtsIndex(text: string): string {
   return [...tokens].join(' ')
 }
 
+export interface QueryConceptUnit {
+  /** Candidate index tokens that satisfy this single semantic concept unit (any 1 hit = unit matched). */
+  readonly tokens: readonly string[]
+}
+
 export interface PreparedFtsQuery {
+  /** Grouped semantic concept units used as the coverage denominator (prevents cross-word bigram dilution). */
+  readonly conceptUnits: readonly QueryConceptUnit[]
+  /** Flattened unique FTS5 search tokens across all concept units. */
   readonly informativeTerms: readonly string[]
-  /** Safe quoted FTS5 `MATCH` expression (`""` when query holds zero informative terms). */
+  /** Safe quoted FTS5 `MATCH` expression (`""` when query holds zero informative units). */
   readonly ftsMatchExpr: string
 }
 
+function extractCjkBigrams(chars: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    const bg = `${chars[i]!}${chars[i + 1]!}`
+    if (!QUERY_STOPWORDS.has(bg)) {
+      out.push(bg)
+    }
+  }
+  return out
+}
+
 /**
- * Extract informative query terms (stripping stopwords and single-char CJK noise)
- * and build an injection-safe FTS5 `MATCH` expression.
+ * Group a natural-language query into semantic **Concept Units** (`P1-5`):
+ * - Each multi-char non-stopword ICU word forms 1 concept unit (carrying itself + internal CJK bigrams);
+ * - Consecutive 1-char CJK segments (unsegmented proper nouns like "团子", "澄澄", "星回") are grouped
+ *   into 1 concept unit satisfied by ANY of its internal bigrams, so cross-boundary bigrams like "子爱"
+ *   never inflate the denominator!
  */
 export function prepareFtsSearchQuery(rawQuery: string): PreparedFtsQuery {
   if (isTrivialGreetingOrAck(rawQuery)) {
-    return { informativeTerms: [], ftsMatchExpr: '' }
+    return { conceptUnits: [], informativeTerms: [], ftsMatchExpr: '' }
   }
 
-  const candidateTerms: string[] = []
-  const cleanedRuns: string[] = []
+  const conceptUnits: QueryConceptUnit[] = []
+  let singleCjkBuf: string[] = []
+
+  const flushSingleCjk = (): void => {
+    if (singleCjkBuf.length >= 2) {
+      const bgs = extractCjkBigrams(singleCjkBuf)
+      if (bgs.length > 0) {
+        conceptUnits.push({ tokens: [...new Set(bgs)] })
+      }
+    }
+    singleCjkBuf = []
+  }
 
   for (const seg of zhWordSegmenter.segment(rawQuery)) {
-    if (!seg.isWordLike) continue
+    if (!seg.isWordLike) {
+      flushSingleCjk()
+      continue
+    }
+
     const word = seg.segment.trim().toLowerCase()
-    if (!word || QUERY_STOPWORDS.has(word)) continue
+    if (!word || QUERY_STOPWORDS.has(word)) {
+      flushSingleCjk()
+      continue
+    }
 
     if (CJK_CHAR_RE.test(word)) {
-      cleanedRuns.push(word)
-      if ([...word].length >= 2) {
-        candidateTerms.push(word)
+      const chars = [...word]
+      if (chars.length === 1) {
+        singleCjkBuf.push(chars[0]!)
+      } else {
+        flushSingleCjk()
+        const unitTokens = new Set<string>([word, ...extractCjkBigrams(chars)])
+        conceptUnits.push({ tokens: [...unitTokens] })
       }
-    } else if (word.length >= 2 || /^\d+$/.test(word)) {
-      candidateTerms.push(word)
-    }
-  }
-
-  // Extract CJK bigrams from contiguous non-stopword CJK runs (catches unsegmented proper nouns like "星回")
-  for (const match of rawQuery.matchAll(CJK_RUN_RE)) {
-    const run = match[0]
-    if (QUERY_STOPWORDS.has(run)) continue
-    // Strip leading/trailing common stopwords inside run by also checking segments
-    const chars = [...run]
-    for (let i = 0; i < chars.length - 1; i += 1) {
-      const bg = `${chars[i]!}${chars[i + 1]!}`
-      if (!QUERY_STOPWORDS.has(bg)) {
-        candidateTerms.push(bg)
+    } else {
+      flushSingleCjk()
+      if (word.length >= 2 || /^\d+$/.test(word)) {
+        conceptUnits.push({ tokens: [word] })
       }
     }
   }
+  flushSingleCjk()
 
-  // Filter out cross-boundary bigrams formed purely by adjacent stopwords (e.g. "今天吃什么" -> drop "天吃", "吃什")
-  const nonStopJoined = cleanedRuns.join('|')
-  const filtered = candidateTerms.filter(term => {
-    if (!CJK_CHAR_RE.test(term) || [...term].length !== 2) return true
-    // Keep bigram if it appears inside non-stopword segments OR if rawQuery itself is a short 2-4 char noun phrase
-    if ([...rawQuery.trim()].length <= 4) return true
-    return nonStopJoined.includes(term) || nonStopJoined.replace(/\|/g, '').includes(term)
-  })
-
-  const uniqueTerms = [...new Set(filtered)]
-  if (uniqueTerms.length === 0) {
-    return { informativeTerms: [], ftsMatchExpr: '' }
+  if (conceptUnits.length === 0) {
+    return { conceptUnits: [], informativeTerms: [], ftsMatchExpr: '' }
   }
 
-  const ftsMatchExpr = uniqueTerms
+  const allTokens = new Set<string>()
+  for (const unit of conceptUnits) {
+    for (const t of unit.tokens) {
+      allTokens.add(t)
+    }
+  }
+
+  const informativeTerms = [...allTokens]
+  const ftsMatchExpr = informativeTerms
     .map(term => `"${term.replace(/"/g, '""')}"`)
     .join(' OR ')
 
   return {
-    informativeTerms: uniqueTerms,
+    conceptUnits,
+    informativeTerms,
     ftsMatchExpr,
   }
 }

@@ -3,15 +3,12 @@ import type { AtomicMemoryItem } from '../types.js'
 
 /**
  * Parser and human-edit diff protector for derived synthesis pages (`cognition/*.md` and `CORE.md`).
- *
- * Dual protection contract (`05_memory_system_design.md` §3.2):
- * 1. Explicit `<!-- pinned --> ... <!-- /pinned -->` blocks survive re-derivation 100% verbatim.
- * 2. Block-level diff against `.snapshots/baseline/<relPath>`: if a user directly edits a `derived_from`
- *    paragraph in an editor (without writing any comment tags), the paragraph is automatically promoted
- *    to `<!-- pinned -->` AND extracted as a `src:manual` atomic item so re-derivation never overwrites human edits.
  */
 
-const PINNED_BLOCK_RE = /^<!--\s*pinned\s*-->\n([\s\S]*?)\n<!--\s*\/pinned\s*-->$/u
+const PINNED_OPEN_RE = /^<!--\s*pinned(?:\s+id:([^\s<>]+))?\s*-->$/u
+const PINNED_CLOSE_RE = /^<!--\s*\/pinned\s*-->$/u
+const FENCE_OPEN_RE = /^(\s*)(`{3,}|~{3,})/
+const HEADING_LINE_RE = /^\s*#{1,6}\s+\S/u
 const DERIVED_INLINE_RE = /^([\s\S]+?)\s+<!--\s*derived_from:\s*([a-zA-Z0-9_,\s-]+?)\s*-->$/u
 const DERIVED_NEWLINE_RE = /^([\s\S]+?)\n<!--\s*derived_from:\s*([a-zA-Z0-9_,\s-]+?)\s*-->$/u
 
@@ -19,10 +16,21 @@ export type DerivedPageBlock =
   | {
       readonly kind: 'heading'
       readonly raw: string
+      /** True when the heading had no blank line separating it from the next block. */
+      readonly compactAfter?: boolean
+    }
+  | {
+      readonly kind: 'code_fence'
+      readonly raw: string
     }
   | {
       readonly kind: 'pinned'
       readonly content: string
+      readonly itemId?: string
+    }
+  | {
+      readonly kind: 'unclosed_pinned'
+      readonly raw: string
     }
   | {
       readonly kind: 'derived'
@@ -47,93 +55,152 @@ function parseIdList(raw: string): string[] {
     .filter(Boolean)
 }
 
+function classifyParagraphChunk(chunk: string): DerivedPageBlock {
+  const derivedNewlineMatch = DERIVED_NEWLINE_RE.exec(chunk)
+  if (derivedNewlineMatch?.[1] && derivedNewlineMatch[2]) {
+    return {
+      kind: 'derived',
+      content: derivedNewlineMatch[1],
+      derivedFrom: parseIdList(derivedNewlineMatch[2]),
+      placement: 'newline',
+    }
+  }
+
+  const derivedInlineMatch = DERIVED_INLINE_RE.exec(chunk)
+  if (derivedInlineMatch?.[1] && derivedInlineMatch[2]) {
+    return {
+      kind: 'derived',
+      content: derivedInlineMatch[1],
+      derivedFrom: parseIdList(derivedInlineMatch[2]),
+      placement: 'inline',
+    }
+  }
+
+  return {
+    kind: 'freeform',
+    content: chunk,
+  }
+}
+
 export function parseDerivedPage(markdown: string): DerivedPageDocument {
-  const normalized = markdown.replace(/\r\n/g, '\n')
+  const normalized = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
   if (normalized.trim().length === 0) {
     return { blocks: [], trailingNewline: normalized.endsWith('\n') }
   }
 
   const trailingNewline = normalized.endsWith('\n')
   const body = trailingNewline ? normalized.slice(0, -1) : normalized
-
-  // Split by blank lines while keeping multi-line `<!-- pinned --> ... <!-- /pinned -->` intact
-  const chunks: string[] = []
   const lines = body.split('\n')
-  let buffer: string[] = []
-  let insidePinned = false
 
-  const flush = (): void => {
-    if (buffer.length > 0) {
-      chunks.push(buffer.join('\n'))
-      buffer = []
+  const blocks: DerivedPageBlock[] = []
+  let paragraphBuf: string[] = []
+
+  const flushParagraph = (): void => {
+    if (paragraphBuf.length > 0) {
+      blocks.push(classifyParagraphChunk(paragraphBuf.join('\n')))
+      paragraphBuf = []
     }
   }
 
-  for (const line of lines) {
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]!
     const trimmed = line.trim()
-    if (!insidePinned && /^<!--\s*pinned\s*-->$/u.test(trimmed)) {
-      flush()
-      insidePinned = true
-      buffer.push(line)
-      continue
-    }
-    if (insidePinned) {
-      buffer.push(line)
-      if (/^<!--\s*\/pinned\s*-->$/u.test(trimmed)) {
-        insidePinned = false
-        flush()
+
+    // 1. Fenced code block (` ``` ` or `~~~`) — kept atomic even across internal blank lines or `#` comments
+    const fenceMatch = FENCE_OPEN_RE.exec(line)
+    if (fenceMatch?.[2]) {
+      flushParagraph()
+      const marker = fenceMatch[2]
+      const ch = marker[0] as '`' | '~'
+      const len = marker.length
+      const fenceLines: string[] = [line]
+      i += 1
+      while (i < lines.length) {
+        const inner = lines[i]!
+        fenceLines.push(inner)
+        const closeMatch = FENCE_OPEN_RE.exec(inner)
+        if (
+          closeMatch?.[2] &&
+          closeMatch[2][0] === ch &&
+          closeMatch[2].length >= len &&
+          inner.trim() === closeMatch[2]
+        ) {
+          i += 1
+          break
+        }
+        i += 1
       }
+      blocks.push({ kind: 'code_fence', raw: fenceLines.join('\n') })
       continue
     }
+
+    // 2. Explicit `<!-- pinned [id:...] -->` block — verify matching close before next pinned or EOF
+    const pinnedOpen = PINNED_OPEN_RE.exec(trimmed)
+    if (pinnedOpen) {
+      flushParagraph()
+      const itemId = pinnedOpen[1]
+      let closeIdx = -1
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const probe = lines[j]!.trim()
+        if (PINNED_CLOSE_RE.test(probe)) {
+          closeIdx = j
+          break
+        }
+        if (PINNED_OPEN_RE.test(probe)) {
+          break
+        }
+      }
+
+      if (closeIdx !== -1) {
+        const innerContent = lines.slice(i + 1, closeIdx).join('\n')
+        blocks.push({
+          kind: 'pinned',
+          content: innerContent,
+          ...(itemId ? { itemId } : {}),
+        })
+        i = closeIdx + 1
+        continue
+      }
+
+      // Unclosed `<!-- pinned -->`: preserve up to next `<!-- pinned` or blank boundary without corrupting rest of doc
+      const unclosedLines: string[] = [line]
+      i += 1
+      while (i < lines.length && lines[i]!.trim() !== '' && !PINNED_OPEN_RE.test(lines[i]!.trim())) {
+        unclosedLines.push(lines[i]!)
+        i += 1
+      }
+      blocks.push({ kind: 'unclosed_pinned', raw: unclosedLines.join('\n') })
+      continue
+    }
+
+    // 3. Blank line flushes current paragraph
     if (trimmed === '') {
-      flush()
-    } else {
-      buffer.push(line)
-    }
-  }
-  flush()
-
-  const blocks: DerivedPageBlock[] = chunks.map(chunk => {
-    const pinnedMatch = PINNED_BLOCK_RE.exec(chunk)
-    if (pinnedMatch && pinnedMatch[1] !== undefined) {
-      return {
-        kind: 'pinned',
-        content: pinnedMatch[1],
-      }
+      flushParagraph()
+      i += 1
+      continue
     }
 
-    if (/^\s*#/.test(chunk)) {
-      return {
+    // 4. Standalone Markdown heading line (never swallows an adjacent non-blank paragraph!)
+    if (HEADING_LINE_RE.test(line)) {
+      flushParagraph()
+      const nextLine = lines[i + 1]
+      const compactAfter = nextLine !== undefined && nextLine.trim() !== ''
+      blocks.push({
         kind: 'heading',
-        raw: chunk,
-      }
+        raw: line,
+        ...(compactAfter ? { compactAfter: true } : {}),
+      })
+      i += 1
+      continue
     }
 
-    const derivedNewlineMatch = DERIVED_NEWLINE_RE.exec(chunk)
-    if (derivedNewlineMatch?.[1] && derivedNewlineMatch[2]) {
-      return {
-        kind: 'derived',
-        content: derivedNewlineMatch[1],
-        derivedFrom: parseIdList(derivedNewlineMatch[2]),
-        placement: 'newline',
-      }
-    }
+    // 5. Ordinary / derived paragraph line
+    paragraphBuf.push(line)
+    i += 1
+  }
 
-    const derivedInlineMatch = DERIVED_INLINE_RE.exec(chunk)
-    if (derivedInlineMatch?.[1] && derivedInlineMatch[2]) {
-      return {
-        kind: 'derived',
-        content: derivedInlineMatch[1],
-        derivedFrom: parseIdList(derivedInlineMatch[2]),
-        placement: 'inline',
-      }
-    }
-
-    return {
-      kind: 'freeform',
-      content: chunk,
-    }
-  })
+  flushParagraph()
 
   return {
     blocks,
@@ -146,37 +213,66 @@ export function serializeDerivedPage(doc: DerivedPageDocument): string {
     return doc.trailingNewline ? '\n' : ''
   }
 
-  const parts = doc.blocks.map(block => {
+  let out = ''
+  for (let idx = 0; idx < doc.blocks.length; idx += 1) {
+    const block = doc.blocks[idx]!
+    let rendered = ''
     switch (block.kind) {
       case 'heading':
-        return block.raw
-      case 'pinned':
-        return `<!-- pinned -->\n${block.content}\n<!-- /pinned -->`
+        rendered = block.raw
+        break
+      case 'code_fence':
+        rendered = block.raw
+        break
+      case 'pinned': {
+        const openTag = block.itemId ? `<!-- pinned id:${block.itemId} -->` : '<!-- pinned -->'
+        rendered = `${openTag}\n${block.content}\n<!-- /pinned -->`
+        break
+      }
+      case 'unclosed_pinned':
+        rendered = block.raw
+        break
       case 'derived': {
         const ids = block.derivedFrom.join(',')
-        return block.placement === 'newline'
-          ? `${block.content}\n<!-- derived_from: ${ids} -->`
-          : `${block.content} <!-- derived_from: ${ids} -->`
+        rendered =
+          block.placement === 'newline'
+            ? `${block.content}\n<!-- derived_from: ${ids} -->`
+            : `${block.content} <!-- derived_from: ${ids} -->`
+        break
       }
       case 'freeform':
-        return block.content
+        rendered = block.content
+        break
     }
-  })
 
-  const joined = parts.join('\n\n')
-  return doc.trailingNewline ? `${joined}\n` : joined
+    if (idx === 0) {
+      out += rendered
+    } else {
+      const prev = doc.blocks[idx - 1]!
+      const sep = prev.kind === 'heading' && prev.compactAfter ? '\n' : '\n\n'
+      out += `${sep}${rendered}`
+    }
+  }
+
+  return doc.trailingNewline ? `${out}\n` : out
 }
 
 export interface ReconcileDerivedPageEditResult {
   readonly protectedDocument: DerivedPageDocument
   readonly promotedCount: number
+  readonly updatedPinnedCount: number
+  readonly malformedPinnedCount: number
   readonly extractedManualItems: readonly AtomicMemoryItem[]
+  /** Keys (`id1,id2`) of baseline `derived` blocks explicitly deleted by the user (negative signal for Dreaming). */
+  readonly deletedDerivedKeys: readonly string[]
 }
 
 /**
- * Compare user-edited derived page against the last system-written baseline snapshot.
- * Any `derived` block modified by the user (or newly added `freeform` paragraph) is automatically
- * wrapped in `<!-- pinned -->` and extracted into `src:manual` atomic items.
+ * Compare user-edited derived page against the last system-written baseline snapshot:
+ * - Edited `derived` or new `freeform` blocks are wrapped in `<!-- pinned id:m_... -->` & extracted as manual items;
+ * - Re-edited `<!-- pinned id:m_... -->` blocks update their linked manual item text in-place;
+ * - Deleted `derived` blocks emit `deletedDerivedKeys` so Dreaming suppresses re-generating them;
+ * - Fenced code blocks and unclosed `<!-- pinned -->` blocks are preserved safely without corruption.
  */
 export function reconcileDerivedPageManualEdit(
   baselineMarkdown: string | null,
@@ -184,56 +280,90 @@ export function reconcileDerivedPageManualEdit(
   todayDate: string,
 ): ReconcileDerivedPageEditResult {
   const editedDoc = parseDerivedPage(editedMarkdown)
-  const baselineDoc = baselineMarkdown ? parseDerivedPage(baselineMarkdown) : { blocks: [], trailingNewline: true }
+  const baselineDoc = baselineMarkdown
+    ? parseDerivedPage(baselineMarkdown)
+    : { blocks: [], trailingNewline: true }
 
   const baselineDerivedByKey = new Map<string, string>()
-  const baselineDerivedInOrder: string[] = []
+  const baselineDerivedKeysInOrder: string[] = []
+  const baselinePinnedById = new Map<string, string>()
   const baselineFreeformTexts = new Set<string>()
 
   for (const block of baselineDoc.blocks) {
     if (block.kind === 'derived') {
       const key = block.derivedFrom.join(',')
       baselineDerivedByKey.set(key, block.content.trim())
-      baselineDerivedInOrder.push(block.content.trim())
+      baselineDerivedKeysInOrder.push(key)
+    } else if (block.kind === 'pinned' && block.itemId) {
+      baselinePinnedById.set(block.itemId, block.content.trim())
     } else if (block.kind === 'freeform') {
       baselineFreeformTexts.add(block.content.trim())
     }
   }
 
   let promotedCount = 0
+  let updatedPinnedCount = 0
+  let malformedPinnedCount = 0
   const extractedManualItems: AtomicMemoryItem[] = []
+  const accountedDerivedKeys = new Set<string>()
   let derivedCursor = 0
 
-  const recordManualExtraction = (content: string): void => {
+  const makeManualItem = (content: string, existingId?: string): AtomicMemoryItem | null => {
     const clean = content
       .replace(/^-\s+/, '')
       .replace(/\s+/g, ' ')
       .trim()
-    if (!clean) return
-    extractedManualItems.push({
-      id: generateDeterministicItemId(`manual:derived:${clean}`),
+    if (!clean) return null
+    const id = existingId ?? generateDeterministicItemId(`manual:derived:${clean}`)
+    return {
+      id,
       text: clean,
       src: ['manual'],
       since: todayDate,
-    })
+    }
   }
 
   const nextBlocks: DerivedPageBlock[] = editedDoc.blocks.map(block => {
-    if (block.kind === 'heading' || block.kind === 'pinned') {
+    if (block.kind === 'heading' || block.kind === 'code_fence') {
+      return block
+    }
+
+    if (block.kind === 'unclosed_pinned') {
+      malformedPinnedCount += 1
+      return block
+    }
+
+    if (block.kind === 'pinned') {
+      if (block.itemId) {
+        const prevPinnedText = baselinePinnedById.get(block.itemId)
+        if (prevPinnedText !== undefined && prevPinnedText !== block.content.trim()) {
+          const item = makeManualItem(block.content, block.itemId)
+          if (item) {
+            updatedPinnedCount += 1
+            extractedManualItems.push(item)
+          }
+        }
+      }
       return block
     }
 
     if (block.kind === 'derived') {
       const key = block.derivedFrom.join(',')
-      const expectedText = baselineDerivedByKey.get(key) ?? baselineDerivedInOrder[derivedCursor]
+      accountedDerivedKeys.add(key)
+      const fallbackKey = baselineDerivedKeysInOrder[derivedCursor]
+      const expectedText =
+        baselineDerivedByKey.get(key) ??
+        (fallbackKey ? baselineDerivedByKey.get(fallbackKey) : undefined)
       derivedCursor += 1
 
       if (expectedText !== undefined && block.content.trim() !== expectedText) {
         promotedCount += 1
-        recordManualExtraction(block.content)
+        const item = makeManualItem(block.content)
+        if (item) extractedManualItems.push(item)
         return {
           kind: 'pinned',
           content: block.content,
+          ...(item ? { itemId: item.id } : {}),
         }
       }
       return block
@@ -242,15 +372,24 @@ export function reconcileDerivedPageManualEdit(
     // `freeform`: user either stripped the `<!-- derived_from -->` tag while editing or typed a new paragraph
     if (!baselineFreeformTexts.has(block.content.trim())) {
       promotedCount += 1
-      recordManualExtraction(block.content)
+      const item = makeManualItem(block.content)
+      if (item) extractedManualItems.push(item)
       return {
         kind: 'pinned',
         content: block.content,
+        ...(item ? { itemId: item.id } : {}),
       }
     }
 
     return block
   })
+
+  const deletedDerivedKeys: string[] = []
+  for (const key of baselineDerivedByKey.keys()) {
+    if (!accountedDerivedKeys.has(key)) {
+      deletedDerivedKeys.push(key)
+    }
+  }
 
   return {
     protectedDocument: {
@@ -258,6 +397,9 @@ export function reconcileDerivedPageManualEdit(
       trailingNewline: true,
     },
     promotedCount,
+    updatedPinnedCount,
+    malformedPinnedCount,
     extractedManualItems,
+    deletedDerivedKeys,
   }
 }

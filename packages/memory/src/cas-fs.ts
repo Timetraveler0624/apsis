@@ -2,14 +2,17 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
-  renameSync,
   rmSync,
   watch,
   writeFileSync,
   type FSWatcher,
 } from 'node:fs'
 import { dirname, extname, resolve } from 'node:path'
+import {
+  readUtf8SyncWithRetry,
+  renameSyncWithRetry,
+  type RetryFsOptions,
+} from '@apsis-ai/core-infra'
 import { isSyncConflictFilename } from './layout.js'
 
 export class CasConflictError extends Error {
@@ -29,8 +32,11 @@ export class CasConflictError extends Error {
   }
 }
 
+/**
+ * Strip optional UTF-8 BOM (`\uFEFF`, e.g. from Windows Notepad) and normalize CRLF -> LF.
+ */
 export function normalizeLf(text: string): string {
-  return text.replace(/\r\n/g, '\n')
+  return text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
 }
 
 export function sha256Utf8(text: string): string {
@@ -44,27 +50,41 @@ export interface CasReadResult {
   readonly sha256: string | null
 }
 
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'ENOENT')
+}
+
 /**
- * Coordinates atomic `.tmp` + `rename` Compare-and-Swap writes and tracks content hashes
+ * Coordinates atomic `.tmp` + retryable `rename` Compare-and-Swap writes and tracks content hashes
  * so `MemoryFileWatcher` deterministically ignores self-triggered bounce events without relying on mtime.
  */
 export class CasFileStore {
   private readonly knownHashes = new Map<string, string>()
+
+  constructor(private readonly retryOptions: RetryFsOptions = {}) {}
 
   read(filePath: string): CasReadResult {
     const abs = resolve(filePath)
     if (!existsSync(abs)) {
       return { exists: false, content: '', sha256: null }
     }
-    const raw = readFileSync(abs, 'utf8')
-    const content = normalizeLf(raw)
-    const sha256 = sha256Utf8(content)
-    this.knownHashes.set(abs, sha256)
-    return { exists: true, content, sha256 }
+    try {
+      const raw = readUtf8SyncWithRetry(abs, this.retryOptions)
+      const content = normalizeLf(raw)
+      const sha256 = sha256Utf8(content)
+      this.knownHashes.set(abs, sha256)
+      return { exists: true, content, sha256 }
+    } catch (err) {
+      if (isEnoent(err)) {
+        this.knownHashes.delete(abs)
+        return { exists: false, content: '', sha256: null }
+      }
+      throw err
+    }
   }
 
   /**
-   * Atomically write UTF-8 text (normalized to LF) if the current disk content matches `expectedSha256`.
+   * Atomically write UTF-8 text (BOM-free, normalized to LF) if disk content matches `expectedSha256`.
    * Pass `expectedSha256 = undefined` for unconditional atomic write; pass `null` to require non-existence.
    */
   write(filePath: string, nextContent: string, expectedSha256?: string | null): string {
@@ -72,7 +92,15 @@ export class CasFileStore {
     const normalizedNext = normalizeLf(nextContent)
 
     if (expectedSha256 !== undefined) {
-      const current = existsSync(abs) ? sha256Utf8(normalizeLf(readFileSync(abs, 'utf8'))) : null
+      let current: string | null = null
+      if (existsSync(abs)) {
+        try {
+          current = sha256Utf8(normalizeLf(readUtf8SyncWithRetry(abs, this.retryOptions)))
+        } catch (err) {
+          if (!isEnoent(err)) throw err
+          current = null
+        }
+      }
       if (current !== expectedSha256) {
         throw new CasConflictError(abs, expectedSha256, current)
       }
@@ -85,7 +113,7 @@ export class CasFileStore {
 
     try {
       writeFileSync(tmpPath, normalizedNext, 'utf8')
-      renameSync(tmpPath, abs)
+      renameSyncWithRetry(tmpPath, abs, this.retryOptions)
       this.knownHashes.set(abs, nextHash)
       return nextHash
     } catch (err) {
@@ -112,7 +140,19 @@ export class CasFileStore {
       return { changed: true, deleted: true }
     }
 
-    const content = normalizeLf(readFileSync(abs, 'utf8'))
+    let raw: string
+    try {
+      raw = readUtf8SyncWithRetry(abs, this.retryOptions)
+    } catch (err) {
+      if (isEnoent(err)) {
+        if (prevHash === undefined) return { changed: false }
+        this.knownHashes.delete(abs)
+        return { changed: true, deleted: true }
+      }
+      throw err
+    }
+
+    const content = normalizeLf(raw)
     const diskHash = sha256Utf8(content)
     if (diskHash === prevHash) {
       return { changed: false }
@@ -122,8 +162,16 @@ export class CasFileStore {
     return { changed: true, deleted: false, content, sha256: diskHash }
   }
 
+  getKnownHash(filePath: string): string | undefined {
+    return this.knownHashes.get(resolve(filePath))
+  }
+
   rememberHash(filePath: string, sha256: string): void {
     this.knownHashes.set(resolve(filePath), sha256)
+  }
+
+  forgetHash(filePath: string): void {
+    this.knownHashes.delete(resolve(filePath))
   }
 }
 
@@ -141,6 +189,7 @@ export interface MemoryFileWatcherOptions {
   /** Debounce interval in milliseconds (default `1500ms` per spec §3.2). */
   readonly debounceMs?: number
   readonly onExternalChange: (event: ExternalFileChangeEvent) => void | Promise<void>
+  readonly onError?: (where: string, err: unknown) => void
 }
 
 export class MemoryFileWatcher {
@@ -148,22 +197,27 @@ export class MemoryFileWatcher {
   private readonly pendingTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly debounceMs: number
   private disposed = false
+  private watchSupported = false
 
   constructor(private readonly options: MemoryFileWatcherOptions) {
     this.debounceMs = options.debounceMs ?? 1500
   }
 
+  get isActive(): boolean {
+    return !this.disposed && this.watchSupported && this.watchers.length > 0
+  }
+
   start(): void {
     if (this.disposed || this.watchers.length > 0) return
 
+    let succeeded = 0
     for (const dir of this.options.watchDirs) {
       const absDir = resolve(dir)
-      mkdirSync(absDir, { recursive: true })
       try {
+        mkdirSync(absDir, { recursive: true })
         const watcher = watch(absDir, { recursive: true }, (_eventType, relFilename) => {
           if (this.disposed || !relFilename) return
           const relStr = String(relFilename)
-          // Ignore internal snapshot directory and atomic temp files
           if (
             relStr.includes('.snapshots') ||
             relStr.endsWith('.tmp') ||
@@ -174,19 +228,22 @@ export class MemoryFileWatcher {
           const targetAbs = resolve(absDir, relStr)
           this.scheduleCheck(targetAbs, relStr)
         })
-        watcher.on('error', () => {
-          // Tolerate transient OS watch errors
+        watcher.on('error', err => {
+          this.options.onError?.('memory:watcher-stream', err)
         })
         this.watchers.push(watcher)
-      } catch {
-        // Fallback silently on platforms/filesystems without recursive fs.watch
+        succeeded += 1
+      } catch (err) {
+        this.options.onError?.('memory:watcher-start', err)
       }
     }
+    this.watchSupported = succeeded === this.options.watchDirs.length && succeeded > 0
   }
 
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
+    this.watchSupported = false
     for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer)
     }
@@ -200,6 +257,16 @@ export class MemoryFileWatcher {
     }
   }
 
+  private dispatchSafe(ev: ExternalFileChangeEvent): void {
+    try {
+      Promise.resolve(this.options.onExternalChange(ev)).catch(err => {
+        this.options.onError?.('memory:watcher-handler', err)
+      })
+    } catch (err) {
+      this.options.onError?.('memory:watcher-handler', err)
+    }
+  }
+
   private scheduleCheck(absPath: string, relStr: string): void {
     const existing = this.pendingTimers.get(absPath)
     if (existing !== undefined) {
@@ -209,35 +276,40 @@ export class MemoryFileWatcher {
       this.pendingTimers.delete(absPath)
       if (this.disposed) return
 
-      const baseName = relStr.split(/[/\\]/).pop() ?? relStr
-      if (isSyncConflictFilename(baseName)) {
-        if (existsSync(absPath)) {
-          void this.options.onExternalChange({
+      try {
+        const baseName = relStr.split(/[/\\]/).pop() ?? relStr
+        if (isSyncConflictFilename(baseName)) {
+          if (existsSync(absPath)) {
+            this.dispatchSafe({
+              filePath: absPath,
+              deleted: false,
+              isConflictCopy: true,
+            })
+          }
+          return
+        }
+
+        const diff = this.options.cas.inspectExternalChange(absPath)
+        if (!diff.changed) return
+
+        if (diff.deleted) {
+          this.dispatchSafe({
+            filePath: absPath,
+            deleted: true,
+            isConflictCopy: false,
+          })
+        } else {
+          this.dispatchSafe({
             filePath: absPath,
             deleted: false,
-            isConflictCopy: true,
+            content: diff.content,
+            sha256: diff.sha256,
+            isConflictCopy: false,
           })
         }
-        return
-      }
-
-      const diff = this.options.cas.inspectExternalChange(absPath)
-      if (!diff.changed) return
-
-      if (diff.deleted) {
-        void this.options.onExternalChange({
-          filePath: absPath,
-          deleted: true,
-          isConflictCopy: false,
-        })
-      } else {
-        void this.options.onExternalChange({
-          filePath: absPath,
-          deleted: false,
-          content: diff.content,
-          sha256: diff.sha256,
-          isConflictCopy: false,
-        })
+      } catch (err) {
+        // Strictly contain sync FS lock / race errors inside background timer (`installFailLoud` safety)
+        this.options.onError?.('memory:watcher-inspect', err)
       }
     }, this.debounceMs)
     timer.unref?.()

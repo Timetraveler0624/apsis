@@ -1,3 +1,5 @@
+import type { ApsisLastError } from '@apsis-ai/core-infra'
+
 /**
  * Shared neutral contracts for `@apsis-ai/memory` (safe for both Node Host and Browser Client).
  */
@@ -14,7 +16,7 @@ export type AtomicItemCategory =
 export type MemorySourceKind = 'session' | 'import' | 'manual' | 'solo'
 
 export interface AtomicMemoryItem {
-  /** Immutable unique identifier (`m_<hex>`). */
+  /** Immutable unique identifier (`m_<10hex>`, backward-compatible with `m_<6+hex>`). */
   readonly id: string
   /** Plain Markdown item body (without leading `- ` or `[已失效]` prefix). */
   readonly text: string
@@ -28,6 +30,8 @@ export interface AtomicMemoryItem {
   readonly supersedes?: string
   /** Invalidation date (`YYYY-MM-DD`) when superseded or retracted. */
   readonly invalidAt?: string
+  /** Forward-compatible unknown `key:value` metadata tokens preserved verbatim on round-trip. */
+  readonly extraMeta?: Readonly<Record<string, string>>
 }
 
 export interface RecalledItemSummary {
@@ -39,11 +43,11 @@ export interface RecalledItemSummary {
   readonly score: number
 }
 
-export interface SessionRecallTurnRecord {
-  readonly sessionId: string
-  readonly turn: number
-  readonly timestamp: number
-  readonly items: readonly RecalledItemSummary[]
+export interface RecallProvenanceBadgeItem {
+  readonly itemId: string
+  readonly sinceDate: string
+  readonly sourceKind: MemorySourceKind
+  readonly category: AtomicItemCategory
 }
 
 export interface HandoffSessionEntry {
@@ -51,7 +55,10 @@ export interface HandoffSessionEntry {
   readonly title: string
   readonly updatedAt: string
   readonly lastEventSeq: number
+  /** Latest turn deterministic summary (`User / Latest outcome`). */
   readonly summary: string
+  /** Preserved compaction summary so subsequent deterministic turn updates never overwrite it. */
+  readonly compactedSummary?: string
   readonly openThreads?: string
 }
 
@@ -65,9 +72,15 @@ export interface GrowthProposalSummary {
   readonly evidenceSrc: readonly string[]
 }
 
+export interface DreamingProgressView {
+  readonly done: number
+  readonly total: number
+  readonly phase: string
+}
+
 export interface DreamingStatusView {
   readonly state: 'idle' | 'queued' | 'running'
-  readonly activeAgentId?: string
+  readonly progress?: DreamingProgressView
   readonly lastCompletedAt?: number
   readonly processedSessions?: number
 }
@@ -81,30 +94,38 @@ export interface MemoryIndexStats {
   readonly lastIndexedAt: number | null
 }
 
+export interface AgentMemoryView {
+  readonly revision: number
+  readonly agentId: string
+  readonly indexStats: MemoryIndexStats
+  readonly handoffEntryCount: number
+  readonly lastHandoffSyncedAt: number | null
+  readonly pendingGrowthProposals: readonly GrowthProposalSummary[]
+  /** Optional lightweight micro-summary derived from `src:solo` items while user was away. */
+  readonly soloAwaySummary: string | null
+  readonly dreaming: DreamingStatusView
+  /** Duplicate item IDs detected across files for this agent during reconciliation, if any. */
+  readonly duplicateItemIds: readonly string[]
+}
+
 export interface ApsisMemorySnapshot {
+  readonly revision: number
   readonly defaultAgentId: string
   readonly memoryRootDir: string
   readonly externalIndexDir: string
   readonly sharePublicFacts: boolean
   readonly journalRolloverHour: number
-  /** Active mode per live session (`write` by default). */
+  readonly watcherActive: boolean
+  /** Active mode per live session (`write` by default; locked once first turn starts). */
   readonly sessionModes: Readonly<Record<string, SessionMemoryMode>>
-  /** Most recent recall trace per session (for lightweight UI provenance badge). */
-  readonly recentRecallsBySession: Readonly<Record<string, readonly SessionRecallTurnRecord[]>>
-  readonly dreaming: DreamingStatusView
-  readonly pendingGrowthProposals: readonly GrowthProposalSummary[]
-  readonly lastHandoffSyncedAt: number | null
-  readonly handoffEntryCount: number
-  /** Optional lightweight micro-summary derived from `src:solo` items while user was away. */
-  readonly soloAwaySummary: string | null
+  /** Explicit session -> `agentId` bindings (strictly separate from DSH `agentPreset`). */
+  readonly sessionAgents: Readonly<Record<string, string>>
+  /** Per-agent bucketed memory state for side-by-side multi-agent UI views. */
+  readonly agents: Readonly<Record<string, AgentMemoryView>>
   /** Isolated cloud-drive conflict files detected during directory scan. */
   readonly conflictFiles: readonly string[]
-  readonly indexStats: MemoryIndexStats
+  readonly lastError: ApsisLastError | null
 }
-
-export type ApsisMemorySseFrame =
-  | { readonly type: 'baseline'; readonly snapshot: ApsisMemorySnapshot }
-  | { readonly type: 'changed'; readonly snapshot: ApsisMemorySnapshot }
 
 /** UI contract for `source: { kind: 'apsis:memory-recall', form: 'recall', ... }` validated against `ContextBody.tsx`. */
 export interface ApsisMemoryRecallReference {
@@ -120,6 +141,8 @@ export interface ApsisMemoryRecallMessageSource {
   readonly references: readonly ApsisMemoryRecallReference[]
   readonly agentId: string
   readonly itemIds: readonly string[]
+  /** Rich provenance persisted directly in the session log for Phase 4 message badges. */
+  readonly items: readonly RecallProvenanceBadgeItem[]
 }
 
 export interface SelfModelSelectionRef {

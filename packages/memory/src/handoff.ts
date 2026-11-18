@@ -4,6 +4,7 @@ import type { HandoffSessionEntry } from './types.js'
 
 const HANDOFF_HEADING_RE = /^##\s+Session\s+`([^`]+)`(?:\s+·\s+(.*))?$/u
 const HANDOFF_META_RE = /^<!--\s*handoff\s+session:([^\s]+)\s+seq:(\d+)\s+updated_at:([^\s]+)\s*-->$/u
+const COMPACTED_LINE_RE = /^-\s+Compacted Context:\s*(.+)$/u
 const SUMMARY_LINE_RE = /^-\s+Summary:\s*(.+)$/u
 const OPEN_THREADS_LINE_RE = /^-\s+Open Threads:\s*(.+)$/u
 
@@ -12,7 +13,7 @@ export interface HandoffDocument {
 }
 
 export function parseHandoffDocument(markdown: string): HandoffDocument {
-  const normalized = markdown.replace(/\r\n/g, '\n')
+  const normalized = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
   const lines = normalized.split('\n')
   const entries: HandoffSessionEntry[] = []
 
@@ -32,6 +33,7 @@ export function parseHandoffDocument(markdown: string): HandoffDocument {
     let lastEventSeq = 0
     let updatedAt = new Date(0).toISOString()
     let summary = ''
+    let compactedSummary: string | undefined
     let openThreads: string | undefined
 
     while (i < lines.length && !HANDOFF_HEADING_RE.test(lines[i]?.trim() ?? '')) {
@@ -42,26 +44,32 @@ export function parseHandoffDocument(markdown: string): HandoffDocument {
         lastEventSeq = Number(metaMatch[2] ?? 0)
         updatedAt = metaMatch[3] ?? updatedAt
       } else {
-        const sumMatch = SUMMARY_LINE_RE.exec(line)
-        if (sumMatch?.[1]) {
-          summary = sumMatch[1].trim()
+        const compMatch = COMPACTED_LINE_RE.exec(line)
+        if (compMatch?.[1]) {
+          compactedSummary = compMatch[1].trim()
         } else {
-          const openMatch = OPEN_THREADS_LINE_RE.exec(line)
-          if (openMatch?.[1]) {
-            openThreads = openMatch[1].trim()
+          const sumMatch = SUMMARY_LINE_RE.exec(line)
+          if (sumMatch?.[1]) {
+            summary = sumMatch[1].trim()
+          } else {
+            const openMatch = OPEN_THREADS_LINE_RE.exec(line)
+            if (openMatch?.[1]) {
+              openThreads = openMatch[1].trim()
+            }
           }
         }
       }
       i += 1
     }
 
-    if (sessionId && summary) {
+    if (sessionId && (summary || compactedSummary)) {
       entries.push({
         sessionId,
         title,
         updatedAt,
         lastEventSeq,
-        summary,
+        summary: summary || compactedSummary || '',
+        ...(compactedSummary ? { compactedSummary } : {}),
         ...(openThreads ? { openThreads } : {}),
       })
     }
@@ -76,12 +84,20 @@ export function serializeHandoffDocument(doc: HandoffDocument): string {
   for (const entry of doc.entries) {
     const cleanTitle = entry.title.replace(/\r?\n/g, ' ').trim() || 'Conversation'
     const cleanSummary = entry.summary.replace(/\r?\n/g, ' ').trim()
+    const cleanCompacted = entry.compactedSummary?.replace(/\r?\n/g, ' ').trim()
     lines.push('')
     lines.push(`## Session \`${entry.sessionId}\` · ${cleanTitle}`)
     lines.push(
       `<!-- handoff session:${entry.sessionId} seq:${String(Math.max(0, Math.floor(entry.lastEventSeq)))} updated_at:${entry.updatedAt} -->`,
     )
-    lines.push(`- Summary: ${cleanSummary}`)
+    if (cleanCompacted) {
+      lines.push(`- Compacted Context: ${cleanCompacted}`)
+    }
+    if (cleanSummary && cleanSummary !== cleanCompacted) {
+      lines.push(`- Summary: ${cleanSummary}`)
+    } else if (!cleanCompacted && cleanSummary) {
+      lines.push(`- Summary: ${cleanSummary}`)
+    }
     if (entry.openThreads) {
       lines.push(`- Open Threads: ${entry.openThreads.replace(/\r?\n/g, ' ').trim()}`)
     }
@@ -90,13 +106,34 @@ export function serializeHandoffDocument(doc: HandoffDocument): string {
   return `${lines.join('\n')}\n`
 }
 
+/**
+ * Upsert a session entry into `HANDOFF.md` while preserving `compactedSummary` across subsequent
+ * deterministic turn-end updates (preventing turn-end refresh from erasing compaction summaries!).
+ */
 export function upsertHandoffEntry(
   doc: HandoffDocument,
   nextEntry: HandoffSessionEntry,
   maxEntries = 5,
 ): HandoffDocument {
+  const prev = doc.entries.find(e => e.sessionId === nextEntry.sessionId)
   const filtered = doc.entries.filter(e => e.sessionId !== nextEntry.sessionId)
-  const merged = [nextEntry, ...filtered].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+
+  const preservedCompacted = nextEntry.compactedSummary ?? prev?.compactedSummary
+  const preservedOpenThreads = nextEntry.openThreads ?? prev?.openThreads
+  const preservedTitle =
+    nextEntry.title === 'Compacted Session' && prev?.title ? prev.title : nextEntry.title
+
+  const combinedEntry: HandoffSessionEntry = {
+    sessionId: nextEntry.sessionId,
+    title: preservedTitle,
+    updatedAt: nextEntry.updatedAt,
+    lastEventSeq: Math.max(prev?.lastEventSeq ?? 0, nextEntry.lastEventSeq),
+    summary: nextEntry.summary,
+    ...(preservedCompacted ? { compactedSummary: preservedCompacted } : {}),
+    ...(preservedOpenThreads ? { openThreads: preservedOpenThreads } : {}),
+  }
+
+  const merged = [combinedEntry, ...filtered].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   return {
     entries: merged.slice(0, Math.max(1, maxEntries)),
   }
@@ -121,6 +158,32 @@ function extractTextFromBlocks(blocks: readonly ContentBlock[]): string {
 function truncateClean(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
   return `${text.slice(0, maxChars - 1).trimEnd()}…`
+}
+
+/**
+ * Format an ISO timestamp in local system wall-clock time with explicit UTC offset
+ * (e.g. `2026-11-18 07:45 UTC+8`) so the model never misreads UTC timestamps as the previous night.
+ */
+export function formatLocalTimestampWithOffset(isoString: string): string {
+  const parsed = new Date(isoString)
+  if (Number.isNaN(parsed.getTime())) {
+    return isoString.slice(0, 16).replace('T', ' ')
+  }
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  const yyyy = parsed.getFullYear()
+  const mm = pad(parsed.getMonth() + 1)
+  const dd = pad(parsed.getDate())
+  const hh = pad(parsed.getHours())
+  const min = pad(parsed.getMinutes())
+
+  const offsetMin = -parsed.getTimezoneOffset()
+  const sign = offsetMin >= 0 ? '+' : '-'
+  const absMin = Math.abs(offsetMin)
+  const offH = Math.floor(absMin / 60)
+  const offM = absMin % 60
+  const tzLabel = offM === 0 ? `UTC${sign}${String(offH)}` : `UTC${sign}${String(offH)}:${pad(offM)}`
+
+  return `${String(yyyy)}-${mm}-${dd} ${hh}:${min} ${tzLabel}`
 }
 
 /**
@@ -209,13 +272,15 @@ export function buildHandoffFromCompactionSummary(options: {
 
   const maxShadowed =
     options.shadowedSeqs.length > 0 ? Math.max(...options.shadowedSeqs) : options.fallbackSeq
+  const cleanCompacted = truncateClean(text, 280)
 
   return {
     sessionId: options.sessionId,
     title: options.title?.trim() || 'Compacted Session',
     updatedAt: options.nowIso ?? new Date().toISOString(),
     lastEventSeq: Math.max(maxShadowed, options.fallbackSeq),
-    summary: truncateClean(text, 280),
+    summary: cleanCompacted,
+    compactedSummary: cleanCompacted,
   }
 }
 
@@ -227,6 +292,8 @@ export interface FrozenMemoryPromptInput {
   readonly soloAwaySummary?: string | null
   /** Hard ceiling on `CORE.md` lines (`<= 200` per spec §3.1). */
   readonly maxCoreLines?: number
+  /** Hard ceiling on `shared/facts.md` items (`<= 80`). */
+  readonly maxSharedItems?: number
 }
 
 /**
@@ -235,11 +302,12 @@ export interface FrozenMemoryPromptInput {
 export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): string {
   const sections: string[] = []
   const maxCoreLines = Math.max(20, input.maxCoreLines ?? 200)
+  const maxSharedItems = Math.max(10, input.maxSharedItems ?? 80)
 
   if (input.sharedFactsMarkdown) {
     const activeShared = extractAtomicItems(parseAtomicDocument(input.sharedFactsMarkdown), {
       includeInvalidated: false,
-    })
+    }).slice(0, maxSharedItems)
     if (activeShared.length > 0) {
       sections.push(
         `### Shared Environment & Project Facts\n${activeShared.map(i => `- ${i.text}`).join('\n')}`,
@@ -248,6 +316,7 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
   }
 
   const trimmedCore = input.coreMarkdown
+    .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
     .split('\n')
     .filter(line => !/^#\s+Core Memory Snapshot\s*$/i.test(line.trim()))
@@ -264,12 +333,19 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     .slice(0, 2)
 
   if (recentOtherSessions.length > 0) {
-    const handoffBullets = recentOtherSessions.map(
-      e =>
-        `- [${e.updatedAt.slice(0, 16).replace('T', ' ')} · ${e.title}] ${e.summary}${
-          e.openThreads ? ` (Open: ${e.openThreads})` : ''
-        }`,
-    )
+    const handoffBullets = recentOtherSessions.map(e => {
+      const timeStr = formatLocalTimestampWithOffset(e.updatedAt)
+      const bodyParts: string[] = []
+      if (e.compactedSummary) {
+        bodyParts.push(e.compactedSummary)
+      }
+      if (e.summary && e.summary !== e.compactedSummary) {
+        bodyParts.push(e.summary)
+      }
+      return `- [${timeStr} · ${e.title}] ${bodyParts.join(' — ')}${
+        e.openThreads ? ` (Open: ${e.openThreads})` : ''
+      }`
+    })
     sections.push(`### Recent Cross-Session Handoff\n${handoffBullets.join('\n')}`)
   }
 

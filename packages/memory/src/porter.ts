@@ -1,15 +1,17 @@
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, extname, join, resolve } from 'node:path'
 import type { CasFileStore } from './cas-fs.js'
 import {
   computeJournalDate,
   isSyncConflictFilename,
   toPosixRelPath,
+  type AgentMemoryPaths,
   type MemoryStorageTopology,
 } from './layout.js'
 import {
   appendAtomicItems,
+  extractAtomicItems,
   generateDeterministicItemId,
   parseAtomicDocument,
   serializeAtomicDocument,
@@ -25,6 +27,26 @@ import type { AtomicMemoryItem } from './types.js'
 const JOURNAL_DATE_FILENAME_RE = /^(\d{4}-\d{2}-\d{2})\.md$/
 const PERSONA_SKIP_FILENAMES = new Set(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', 'SOUL.md', 'VISION.md', 'README.md'])
 const SKIP_DIRS = new Set(['node_modules', '.git', '.snapshots', 'dist', 'lib', 'cache'])
+
+export class ImportTargetNotEmptyError extends Error {
+  readonly code = 'APSIS_MEMORY_IMPORT_TARGET_NOT_EMPTY' as const
+  constructor(agentId: string) {
+    super(
+      `[apsis-memory] Target agent "${agentId}" already contains memory data. Pass explicit mode: 'merge' | 'replace'.`,
+    )
+    this.name = 'ImportTargetNotEmptyError'
+  }
+}
+
+export class AmbiguousBundleAgentError extends Error {
+  readonly code = 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT' as const
+  constructor(requestedAgentId: string, availableSlugs: readonly string[]) {
+    super(
+      `[apsis-memory] Bundle does not contain "agents/${requestedAgentId}" and holds multiple agents (${availableSlugs.join(', ')}). Specify sourceAgentId explicitly.`,
+    )
+    this.name = 'AmbiguousBundleAgentError'
+  }
+}
 
 export interface ExportMemoryBundleResult {
   readonly exportedFiles: readonly string[]
@@ -64,7 +86,7 @@ export function exportMemoryBundle(
       }
 
       mkdirSync(destRoot, { recursive: true })
-      const text = readFileSync(srcFull, 'utf8').replace(/\r\n/g, '\n')
+      const text = readFileSync(srcFull, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
       writeFileSync(destFull, text, 'utf8')
       exportedFiles.push(`${relBase}/${entry.name}`)
     }
@@ -80,60 +102,223 @@ export function exportMemoryBundle(
   }
 }
 
+export interface ImportIsomorphicOptions {
+  /**
+   * Required when the target agent already contains non-empty memory data (`P1-9`).
+   * - `'merge'`: appends new atomic items, tombstones, and journal paragraphs without clobbering existing ones.
+   * - `'replace'`: backs up existing files to `.snapshots/pre-import-<ts>/` and replaces agent files.
+   */
+  readonly mode?: 'merge' | 'replace'
+  /**
+   * Whether to also import `shared/facts.md` (`false` by default so importing into one agent never silently
+   * clobbers shared facts visible to all other agents!).
+   */
+  readonly includeShared?: boolean
+  /** Explicit source slug when importing from a multi-agent bundle into a differently named agent. */
+  readonly sourceAgentId?: string
+}
+
 export interface ImportIsomorphicResult {
   readonly importedFiles: readonly string[]
+  readonly snapshotDir: string | null
+  readonly modeUsed: 'merge' | 'replace'
+}
+
+function hasNonEmptyAgentMemory(cas: CasFileStore, paths: AgentMemoryPaths): boolean {
+  if (existsSync(paths.forgottenFile) && cas.read(paths.forgottenFile).content.trim().length > 0) {
+    return true
+  }
+  for (const itemFile of Object.values(paths.itemFiles)) {
+    if (!existsSync(itemFile)) continue
+    const doc = parseAtomicDocument(cas.read(itemFile).content)
+    if (doc.nodes.some(n => n.kind === 'atomic' || n.kind === 'untagged_bullet')) {
+      return true
+    }
+  }
+  if (existsSync(paths.journalDir)) {
+    if (readdirSync(paths.journalDir).some(f => f.endsWith('.md'))) {
+      return true
+    }
+  }
+  if (existsSync(paths.coreFile)) {
+    const coreBody = cas
+      .read(paths.coreFile)
+      .content.replace(/^#\s+Core Memory Snapshot\s*$/im, '')
+      .trim()
+    if (coreBody.length > 0) return true
+  }
+  return false
+}
+
+function snapshotTreeBeforeImport(
+  srcDir: string,
+  backupDestDir: string,
+): number {
+  if (!existsSync(srcDir)) return 0
+  let count = 0
+  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+    if (SKIP_DIRS.has(entry.name)) continue
+    const s = join(srcDir, entry.name)
+    const d = join(backupDestDir, entry.name)
+    if (entry.isDirectory()) {
+      count += snapshotTreeBeforeImport(s, d)
+    } else if (entry.isFile() && !entry.name.endsWith('.tmp')) {
+      mkdirSync(backupDestDir, { recursive: true })
+      writeFileSync(d, readFileSync(s))
+      count += 1
+    }
+  }
+  return count
 }
 
 /**
- * Zero-Token isomorphic import from an exported plain-text bundle directory.
+ * Safe zero-Token isomorphic import (`P1-9`):
+ * - Refuses silent overwrite when target agent already holds memories unless `mode: 'merge' | 'replace'` is given;
+ * - Protects `shared/` unless `includeShared: true` is explicitly opted in;
+ * - Automatically snapshots existing files into `agents/<agentId>/.snapshots/pre-import-<ts>/` before writing;
+ * - Refuses arbitrary directory guessing on multi-agent bundles.
  */
 export function importIsomorphicBundle(
   topology: MemoryStorageTopology,
   cas: CasFileStore,
   sourceBundleDir: string,
   agentId: string,
+  options: ImportIsomorphicOptions = {},
 ): ImportIsomorphicResult {
   const absSrc = resolve(sourceBundleDir)
   const agentPaths = topology.ensureAgentScaffold(agentId)
+  const targetNonEmpty = hasNonEmptyAgentMemory(cas, agentPaths)
+
+  if (targetNonEmpty && !options.mode) {
+    throw new ImportTargetNotEmptyError(agentPaths.agentId)
+  }
+
+  const modeUsed: 'merge' | 'replace' = options.mode ?? 'replace'
+  const includeShared = options.includeShared ?? false
+
+  // Resolve source agent directory inside bundle deterministically
+  let srcAgentDir: string | null = null
+  const requestedSrcSlug = options.sourceAgentId ?? agentPaths.agentId
+  const directCandidate = join(absSrc, 'agents', requestedSrcSlug)
+  if (existsSync(directCandidate)) {
+    srcAgentDir = directCandidate
+  } else {
+    const agentsParent = join(absSrc, 'agents')
+    if (existsSync(agentsParent)) {
+      const subdirs = readdirSync(agentsParent, { withFileTypes: true })
+        .filter(d => d.isDirectory())
+        .map(d => d.name)
+        .sort()
+      if (subdirs.length === 1) {
+        srcAgentDir = join(agentsParent, subdirs[0]!)
+      } else if (subdirs.length > 1) {
+        throw new AmbiguousBundleAgentError(requestedSrcSlug, subdirs)
+      }
+    }
+  }
+
+  // Create pre-import backup snapshot whenever target has existing content or shared is opted in
+  let snapshotDir: string | null = null
+  if (targetNonEmpty || includeShared) {
+    const stamp = `${String(Date.now())}-${randomBytes(2).toString('hex')}`
+    const candidateSnap = join(agentPaths.snapshotsDir, `pre-import-${stamp}`)
+    let backedUp = snapshotTreeBeforeImport(agentPaths.agentDir, join(candidateSnap, 'agent'))
+    if (includeShared) {
+      backedUp += snapshotTreeBeforeImport(topology.sharedDir, join(candidateSnap, 'shared'))
+    }
+    if (backedUp > 0) {
+      snapshotDir = candidateSnap
+    }
+  }
+
   const importedFiles: string[] = []
 
-  const importSubtree = (srcDir: string, destDir: string): void => {
+  const applyFile = (srcFull: string, destFull: string, categoryHint: 'atomic' | 'journal' | 'forgotten' | 'doc'): void => {
+    const incoming = readFileSync(srcFull, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+    if (modeUsed === 'replace' || !existsSync(destFull)) {
+      cas.write(destFull, incoming)
+      importedFiles.push(toPosixRelPath(topology.memoryRootDir, destFull))
+      return
+    }
+
+    // Merge mode
+    const existing = cas.read(destFull)
+    if (categoryHint === 'atomic') {
+      const incomingDoc = parseAtomicDocument(incoming)
+      const incomingItems = extractAtomicItems(incomingDoc, { includeInvalidated: true })
+      const mergedDoc = appendAtomicItems(parseAtomicDocument(existing.content), incomingItems)
+      cas.write(destFull, serializeAtomicDocument(mergedDoc), existing.sha256)
+    } else if (categoryHint === 'forgotten') {
+      const lines = new Set([
+        ...existing.content.split('\n').map(l => l.trim()).filter(Boolean),
+        ...incoming.split('\n').map(l => l.trim()).filter(Boolean),
+      ])
+      cas.write(destFull, lines.size > 0 ? `${[...lines].join('\n')}\n` : '', existing.sha256)
+    } else if (categoryHint === 'journal') {
+      let mergedJournal = parseJournalDocument(existing.content)
+      const existingTexts = new Set(
+        mergedJournal.blocks.filter(b => b.kind === 'paragraph').map(b => b.text.trim()),
+      )
+      const incomingJournal = parseJournalDocument(incoming)
+      for (const b of incomingJournal.blocks) {
+        if (b.kind === 'paragraph' && !existingTexts.has(b.text.trim())) {
+          mergedJournal = appendJournalParagraph(mergedJournal, {
+            text: b.text,
+            src: b.src ?? 'manual',
+            placement: b.commentPlacement === 'newline' ? 'newline' : 'inline',
+          })
+        }
+      }
+      cas.write(destFull, serializeJournalDocument(mergedJournal), existing.sha256)
+    } else {
+      // Derived/handoff docs in merge mode: only populate if existing file only had its empty header
+      const stripped = existing.content.replace(/^#.*$/gm, '').trim()
+      if (stripped.length === 0) {
+        cas.write(destFull, incoming, existing.sha256)
+      }
+    }
+    importedFiles.push(toPosixRelPath(topology.memoryRootDir, destFull))
+  }
+
+  const importSubtree = (srcDir: string, destDir: string, relPrefix: string): void => {
     if (!existsSync(srcDir)) return
     for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
       if (SKIP_DIRS.has(entry.name)) continue
       const srcFull = join(srcDir, entry.name)
       const destFull = join(destDir, entry.name)
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       if (entry.isDirectory()) {
-        importSubtree(srcFull, destFull)
+        importSubtree(srcFull, destFull, rel)
         continue
       }
       if (!entry.isFile() || isSyncConflictFilename(entry.name)) continue
       if (extname(entry.name).toLowerCase() !== '.md' && entry.name !== '.forgotten.jsonl') continue
 
-      const content = readFileSync(srcFull, 'utf8')
-      cas.write(destFull, content)
-      importedFiles.push(toPosixRelPath(topology.memoryRootDir, destFull))
+      const hint: 'atomic' | 'journal' | 'forgotten' | 'doc' =
+        entry.name === '.forgotten.jsonl'
+          ? 'forgotten'
+          : rel.startsWith('items/') || rel === 'facts.md'
+            ? 'atomic'
+            : rel.startsWith('journal/')
+              ? 'journal'
+              : 'doc'
+
+      applyFile(srcFull, destFull, hint)
     }
   }
 
-  importSubtree(join(absSrc, 'shared'), topology.sharedDir)
+  if (includeShared) {
+    importSubtree(join(absSrc, 'shared'), topology.sharedDir, '')
+  }
 
-  const directAgentSubdir = join(absSrc, 'agents', agentPaths.agentId)
-  if (existsSync(directAgentSubdir)) {
-    importSubtree(directAgentSubdir, agentPaths.agentDir)
-  } else {
-    // Support importing single-agent directory exported under a different slug
-    const agentsParent = join(absSrc, 'agents')
-    if (existsSync(agentsParent)) {
-      const firstSub = readdirSync(agentsParent, { withFileTypes: true }).find(d => d.isDirectory())
-      if (firstSub) {
-        importSubtree(join(agentsParent, firstSub.name), agentPaths.agentDir)
-      }
-    }
+  if (srcAgentDir) {
+    importSubtree(srcAgentDir, agentPaths.agentDir, '')
   }
 
   return {
     importedFiles: importedFiles.sort(),
+    snapshotDir,
+    modeUsed,
   }
 }
 
@@ -141,7 +326,7 @@ export interface ImportExternalMarkdownOptions {
   readonly topology: MemoryStorageTopology
   readonly cas: CasFileStore
   readonly agentId: string
-  /** Read-only source directory (e.g. `D:\workspace\Liora_home`). Never mutated! */
+  /** Read-only source directory. Never mutated! */
   readonly externalSourceDir: string
   readonly batchId?: string
   readonly todayDate?: string
@@ -172,6 +357,16 @@ function cleanBulletStatement(rawLine: string, currentSectionHeading: string): s
     return `[${currentSectionHeading}] ${body}`
   }
   return body
+}
+
+function summarizeFirstParagraphSnippet(text: string, maxLen = 64): string {
+  const clean = text
+    .replace(/`{3}[\s\S]*?`{3}/g, '')
+    .replace(/[#>*_`~[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (clean.length <= maxLen) return clean
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`
 }
 
 /**
@@ -218,7 +413,7 @@ export function importExternalMarkdownDir(
 
   for (const filePath of mdFiles) {
     const fileName = basename(filePath)
-    const rawContent = readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n')
+    const rawContent = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
     const dateMatch = JOURNAL_DATE_FILENAME_RE.exec(fileName)
 
     if (dateMatch?.[1]) {
@@ -227,18 +422,24 @@ export function importExternalMarkdownDir(
       const existingJournal = options.cas.read(targetJournalPath)
       let journalDoc = parseJournalDocument(existingJournal.content)
 
-      const chunks = rawContent.split(/\n{2,}/).map(c => c.trim()).filter(Boolean)
+      const parsedSourceJournal = parseJournalDocument(rawContent)
       let journalHeadingTitle = journalDate
+      let firstParagraphText = ''
 
-      for (const chunk of chunks) {
-        if (chunk.startsWith('#')) {
-          const titleText = chunk.replace(/^#+\s*/, '').trim()
-          if (titleText) journalHeadingTitle = titleText
+      for (const block of parsedSourceJournal.blocks) {
+        if (block.kind === 'heading') {
+          const titleText = block.rawBlock.replace(/^#+\s*/, '').trim()
+          if (titleText && journalHeadingTitle === journalDate) {
+            journalHeadingTitle = titleText
+          }
           continue
+        }
+        if (!firstParagraphText && block.text.trim()) {
+          firstParagraphText = block.text.trim()
         }
         journalDoc = appendJournalParagraph(journalDoc, {
           dateHeader: journalHeadingTitle,
-          text: chunk,
+          text: block.text,
           src: srcTag,
           placement: 'inline',
         })
@@ -248,12 +449,17 @@ export function importExternalMarkdownDir(
       options.cas.write(
         targetJournalPath,
         serializeJournalDocument(journalDoc),
-        existingJournal.exists ? existingJournal.sha256 : undefined,
+        existingJournal.exists ? existingJournal.sha256 : null,
       )
 
-      // Also record a concise milestone item in `experiences.md` for FTS recall
-      if (journalHeadingTitle) {
-        const expText = `${journalHeadingTitle}（迁入手记 ${journalDate}）`
+      // Avoid useless `2026-11-17（迁入手记 2026-11-17）` when diary heading equals the date (`P2`)
+      const meaningfulSummary =
+        journalHeadingTitle !== journalDate
+          ? journalHeadingTitle
+          : summarizeFirstParagraphSnippet(firstParagraphText)
+
+      if (meaningfulSummary && meaningfulSummary !== journalDate) {
+        const expText = `${meaningfulSummary}（迁入手记 ${journalDate}）`
         const expId = generateDeterministicItemId(`${srcTag}:exp:${journalDate}:${expText}`)
         if (!seenItemIds.has(expId)) {
           seenItemIds.add(expId)
@@ -272,13 +478,14 @@ export function importExternalMarkdownDir(
     let inCodeFence = false
     let currentHeading = basename(fileName, '.md')
     for (const line of rawContent.split('\n')) {
-      if (line.trim().startsWith('```')) {
+      const trimmedLine = line.trim()
+      if (trimmedLine.startsWith('```') || trimmedLine.startsWith('~~~')) {
         inCodeFence = !inCodeFence
         continue
       }
       if (inCodeFence) continue
 
-      const headingMatch = /^#{1,3}\s+(.+)$/u.exec(line.trim())
+      const headingMatch = /^#{1,3}\s+(.+)$/u.exec(trimmedLine)
       if (headingMatch?.[1]) {
         currentHeading = headingMatch[1].trim()
         continue
@@ -306,7 +513,7 @@ export function importExternalMarkdownDir(
     options.cas.write(
       agentPaths.itemFiles.facts_and_prefs,
       serializeAtomicDocument(nextDoc),
-      cur.exists ? cur.sha256 : undefined,
+      cur.exists ? cur.sha256 : null,
     )
   }
 
@@ -316,7 +523,7 @@ export function importExternalMarkdownDir(
     options.cas.write(
       agentPaths.itemFiles.experiences,
       serializeAtomicDocument(nextDoc),
-      cur.exists ? cur.sha256 : undefined,
+      cur.exists ? cur.sha256 : null,
     )
   }
 
@@ -333,10 +540,12 @@ export function importExternalMarkdownDir(
 export interface RollbackImportBatchResult {
   readonly removedItems: number
   readonly removedJournalParagraphs: number
+  readonly removedEmptyJournalFiles: number
 }
 
 /**
- * Deterministically roll back all atomic items and journal paragraphs tagged with `import_<batchId>`.
+ * Deterministically roll back all atomic items and journal paragraphs tagged with `import_<batchId>`,
+ * deleting any journal files left completely empty (heading-only) by the rollback (`P2`).
  */
 export function rollbackImportBatch(
   topology: MemoryStorageTopology,
@@ -349,6 +558,7 @@ export function rollbackImportBatch(
 
   let removedItems = 0
   let removedJournalParagraphs = 0
+  let removedEmptyJournalFiles = 0
 
   for (const itemFile of Object.values(agentPaths.itemFiles)) {
     const cur = cas.read(itemFile)
@@ -405,11 +615,18 @@ export function rollbackImportBatch(
       })
 
       if (changed) {
-        cas.write(
-          jPath,
-          serializeJournalDocument({ blocks: keptBlocks, trailingNewline: jDoc.trailingNewline }),
-          cur.sha256,
-        )
+        const hasRemainingParagraphs = keptBlocks.some(b => b.kind === 'paragraph')
+        if (!hasRemainingParagraphs) {
+          rmSync(jPath, { force: true })
+          cas.forgetHash(jPath)
+          removedEmptyJournalFiles += 1
+        } else {
+          cas.write(
+            jPath,
+            serializeJournalDocument({ blocks: keptBlocks, trailingNewline: jDoc.trailingNewline }),
+            cur.sha256,
+          )
+        }
       }
     }
   }
@@ -417,5 +634,6 @@ export function rollbackImportBatch(
   return {
     removedItems,
     removedJournalParagraphs,
+    removedEmptyJournalFiles,
   }
 }

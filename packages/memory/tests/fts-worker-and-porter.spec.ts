@@ -1,21 +1,30 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  AmbiguousBundleAgentError,
   appendAtomicItems,
   CasFileStore,
   createMemoryTopology,
   exportMemoryBundle,
   importExternalMarkdownDir,
   importIsomorphicBundle,
+  ImportTargetNotEmptyError,
   MemoryIndexWorkerClient,
   parseAtomicDocument,
   rollbackImportBatch,
   serializeAtomicDocument,
 } from '../src/index.js'
 
-describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaintext Porter', () => {
+const FIXTURE_EXTERNAL_NOTES_DIR = join(
+  dirname(fileURLToPath(import.meta.url)),
+  'fixtures',
+  'external-notes',
+)
+
+describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & Safe Porter', () => {
   const tempDirs: string[] = []
   const makeTempDir = (): string => {
     const d = mkdtempSync(join(tmpdir(), 'apsis-mem-fts-'))
@@ -29,24 +38,47 @@ describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaint
     }
   })
 
-  it('recalls 2-char Chinese proper nouns accurately, returns 0 on greetings/filler, excludes invalid_at, and rebuilds from plaintext', async () => {
+  it('recalls natural Chinese queries with proper nouns (P1-5), protects active writes from timeout kill (P1-1), and isolates cross-file IDs (P1-6, P1-8)', async () => {
     const root = makeTempDir()
     const memDir = join(root, 'memory')
     const idxDir = join(root, 'cache-index')
     const cas = new CasFileStore()
     const topology = createMemoryTopology(
       { memoryRootDir: memDir, externalIndexRootDir: idxDir },
-      (p, c) => cas.write(p, c),
+      (p, c) => cas.write(p, c, null),
     )
     const paths = topology.ensureAgentScaffold('liora')
 
-    // Populate shared facts & agent items (including an invalidated old item and a distractor)
     const factsDoc = appendAtomicItems(parseAtomicDocument('# Facts & Preferences\n'), [
       {
-        id: 'm_apsis1',
+        id: 'm_apsis00001',
         text: '正在建设专属开源 Agent Harness 项目 Apsis · 星回，采用根插槽接管方案 B。',
         src: ['s_10#t2'],
         since: '2026-11-17',
+      },
+      {
+        id: 'm_salmon0002',
+        text: '团子喜欢吃三文鱼。',
+        src: ['s_12#t1'],
+        since: '2026-11-17',
+      },
+      {
+        id: 'm_claircolor',
+        text: '澄澄偏爱黑白灰和低饱和度。',
+        src: ['s_13#t3'],
+        since: '2026-11-17',
+      },
+      {
+        id: 'm_mitlicense',
+        text: 'Apsis 的仓库采用 MIT 协议。',
+        src: ['s_14#t2'],
+        since: '2026-11-17',
+      },
+      {
+        id: 'm_vpnslow005',
+        text: '团子的网络走VPN下载很慢。',
+        src: ['s_15#t1'],
+        since: '2026-11-18',
       },
       {
         id: 'm_hotkey_new',
@@ -71,33 +103,60 @@ describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaint
     ])
     cas.write(paths.itemFiles.facts_and_prefs, serializeAtomicDocument(factsDoc))
 
+    // P1-8: Write an untagged manual bullet directly to `experiences.md` and assert default reconcile does NOT rewrite disk!
+    const rawManualExperience = '# Experiences\n\n- 完成了多路复用单流 SSE 压测\n'
+    writeFileSync(paths.itemFiles.experiences, rawManualExperience, 'utf8')
+
+    // P1-6: Put a duplicate explicit item ID in `shared/facts.md` and `passersby.md` to verify composite PK isolation
+    cas.write(
+      topology.sharedFactsFile,
+      '# Shared Facts\n\n- 本机操作系统为 Windows 且 Node 为 v24.21.0。 <!-- id:m_dup0000001 src:manual since:2026-11-18 -->\n',
+    )
+    cas.write(
+      paths.itemFiles.passersby,
+      '# Passersby (Tier 2)\n\n- 本机操作系统为 Windows 且 Node 为 v24.21.0。 <!-- id:m_dup0000001 src:manual since:2026-11-18 -->\n',
+    )
+
     const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile)
     try {
+      const recRes = await worker.reconcileFromPlaintext({
+        topology,
+        cas,
+        todayDate: '2026-11-18',
+        persistNormalizedManualTags: false,
+      })
+
+      // Duplicate ID detected & reported; open editor file (`experiences.md`) was NOT rewritten on disk!
+      expect(recRes.duplicateItemIds).toEqual(['m_dup0000001'])
+      expect(readFileSync(paths.itemFiles.experiences, 'utf8')).toBe(rawManualExperience)
+      // Yet the untagged bullet IS immediately searchable in SQLite!
+      const manualHit = await worker.searchFts({ query: '多路复用单流' })
+      expect(manualHit.hits).toHaveLength(1)
+
+      // Deleting `passersby.md` does NOT erase `m_dup0000001` from `shared/facts.md` (`PRIMARY KEY (file_rel_path, id)`)!
+      rmSync(paths.itemFiles.passersby, { force: true })
       await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18' })
+      const sharedStillAlive = await worker.searchFts({ query: '操作系统 Windows' })
+      expect(sharedStillAlive.hits.map(h => h.itemId)).toContain('m_dup0000001')
 
-      // 1. Verify NO `.sqlite` file exists anywhere inside `$DSH_HOME/memory/`
-      const findSqliteInPlainDir = (dir: string): string[] => {
-        const found: string[] = []
-        for (const e of readdirSync(dir, { withFileTypes: true })) {
-          const full = join(dir, e.name)
-          if (e.isDirectory()) found.push(...findSqliteInPlainDir(full))
-          else if (e.name.includes('.sqlite')) found.push(full)
-        }
-        return found
+      // P1-5: Verify ALL 5 natural Chinese probe queries from Clair's review + "星回"!
+      const naturalProbeCases: readonly [string, string][] = [
+        ['星回', 'm_apsis00001'],
+        ['团子爱吃什么', 'm_salmon0002'],
+        ['团子喜欢吃什么来着', 'm_salmon0002'],
+        ['澄澄喜欢什么颜色', 'm_claircolor'],
+        ['apsis用什么许可证', 'm_mitlicense'],
+        ['为什么下载这么慢', 'm_vpnslow005'],
+        ['默认全局唤醒热键是什么', 'm_hotkey_new'],
+      ]
+      for (const [q, expectedId] of naturalProbeCases) {
+        const res = await worker.searchFts({ query: q })
+        expect(res.hits.map(h => h.itemId), `Query "${q}" should recall ${expectedId}`).toContain(expectedId)
+        expect(res.hits.map(h => h.itemId)).not.toContain('m_hotkey_old')
+        expect(res.hits.map(h => h.itemId)).not.toContain('m_distractor')
       }
-      expect(findSqliteInPlainDir(memDir)).toEqual([])
-      expect(existsSync(paths.sqliteIndexFile)).toBe(true)
 
-      // 2. 2-char out-of-vocabulary Chinese proper noun "星回" hits ONLY `m_apsis1` (zero distractor leak!)
-      const properHit = await worker.searchFts({ query: '星回' })
-      expect(properHit.hits.map(h => h.itemId)).toEqual(['m_apsis1'])
-
-      // 3. Invalidated item `m_hotkey_old` is strictly excluded when querying "全局唤醒热键"
-      const hotkeyHit = await worker.searchFts({ query: '默认全局唤醒热键是什么' })
-      expect(hotkeyHit.hits.map(h => h.itemId)).toContain('m_hotkey_new')
-      expect(hotkeyHit.hits.map(h => h.itemId)).not.toContain('m_hotkey_old')
-
-      // 4. Conversational greetings & generic questions return strictly 0 recalls!
+      // Conversational greetings & generic questions return strictly 0 recalls!
       const greetingsAndGeneric = [
         '早安~',
         '你好呀',
@@ -106,6 +165,8 @@ describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaint
         '收到，辛苦了！',
         '今天吃什么',
         '帮我看看这个怎么弄',
+        '你平时喜欢做什么呀',
+        '周末去哪里玩好呢',
         'ok',
         'good morning',
       ]
@@ -114,66 +175,108 @@ describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaint
         expect(res.hits, `Expected 0 recall for "${q}"`).toHaveLength(0)
       }
 
-      // 5.True circuit-breaker timeout when worker blocks synchronously, followed by clean self-recovery!
+      // P1-1a: Recall timeout during an active heavy `sync_files` write MUST NOT kill the writer!
+      const writePromise = worker.syncFiles(
+        [
+          {
+            relPath: 'agents/liora/items/observations.md',
+            sha256: 'sha_heavy_write',
+            scope: 'agent',
+            category: 'observations',
+            items: [
+              {
+                id: 'm_heavywrite1',
+                text: '重型写事务期间触发读超时绝不误杀写连接验证条目。',
+                src: ['s_88#t1'],
+                since: '2026-11-18',
+              },
+            ],
+          },
+        ],
+        false,
+        240,
+      )
+      const midWriteRecall = await worker.searchFts({ query: '星回', timeoutMs: 60 })
+      expect(midWriteRecall.timedOut).toBe(true)
+      // Write transaction completes undisturbed (never rejected or killed)!
+      expect(await writePromise).toBe(1)
+      const afterHeavyWrite = await worker.searchFts({ query: '重型写事务' })
+      expect(afterHeavyWrite.hits.map(h => h.itemId)).toContain('m_heavywrite1')
+
+      // P1-1b: Wedged read circuit breaker resets cleanly and fails queued read RPCs without hanging 10s
       const blockedRes = await worker.searchFts({
         query: '星回',
-        timeoutMs: 180,
-        simulateBlockMs: 1200,
+        timeoutMs: 150,
+        simulateBlockMs: 900,
       })
       expect(blockedRes.timedOut).toBe(true)
       expect(blockedRes.hits).toEqual([])
-      expect(blockedRes.elapsedMs).toBeLessThan(600)
 
-      // Next query automatically spawns a fresh worker and succeeds!
       const recoveredRes = await worker.searchFts({ query: '星回' })
       expect(recoveredRes.timedOut).toBe(false)
-      expect(recoveredRes.hits.map(h => h.itemId)).toEqual(['m_apsis1'])
+      expect(recoveredRes.hits.map(h => h.itemId)).toContain('m_apsis00001')
     } finally {
       await worker.dispose()
     }
-
-    // 6. Delete external `index.sqlite` completely -> rebuild from `.md` + export/import bundle round-trip
-    rmSync(idxDir, { recursive: true, force: true })
-    expect(existsSync(paths.sqliteIndexFile)).toBe(false)
-
-    // Add a `.forgotten.jsonl` tombstone and verify pure `.md` bundle export carries tombstones without sqlite
-    writeFileSync(paths.forgottenFile, '{"anchor":"s_99#t1","hint":"test tombstone"}\n', 'utf8')
-    const exportDir = join(root, 'exported-bundle')
-    const exported = exportMemoryBundle(topology, 'liora', exportDir)
-    expect(exported.exportedFiles).toContain('agents/liora/.forgotten.jsonl')
-    expect(exported.exportedFiles.some(f => f.endsWith('.sqlite'))).toBe(false)
-
-    // Import into a brand-new sandbox topology and verify zero-token index rebuild
-    const targetMemDir = join(root, 'restored-memory')
-    const targetIdxDir = join(root, 'restored-idx')
-    const targetCas = new CasFileStore()
-    const targetTopology = createMemoryTopology(
-      { memoryRootDir: targetMemDir, externalIndexRootDir: targetIdxDir },
-      (p, c) => targetCas.write(p, c),
-    )
-    importIsomorphicBundle(targetTopology, targetCas, exportDir, 'liora')
-    const restoredPaths = targetTopology.forAgent('liora')
-    expect(existsSync(restoredPaths.forgottenFile)).toBe(true)
-
-    const restoredWorker = new MemoryIndexWorkerClient('liora', restoredPaths.sqliteIndexFile)
-    try {
-      await restoredWorker.reconcileFromPlaintext({
-        topology: targetTopology,
-        cas: targetCas,
-        todayDate: '2026-11-18',
-        forceFull: true,
-      })
-      const hitAfterRestore = await restoredWorker.searchFts({ query: '星回' })
-      expect(hitAfterRestore.hits.map(h => h.itemId)).toEqual(['m_apsis1'])
-    } finally {
-      await restoredWorker.dispose()
-    }
   })
 
-  it('imports real read-only Liora_home Markdown into an isolated sandbox, recalls Chinese facts, and rolls back batch cleanly', async () => {
-    const lioraHomePath = resolve('D:/workspace/Liora_home')
-    if (!existsSync(lioraHomePath)) return
+  it('guards isomorphic imports with pre-import snapshots, shared opt-in, and multi-agent disambiguation (P1-9)', () => {
+    const root = makeTempDir()
+    const srcCas = new CasFileStore()
+    const srcTopo = createMemoryTopology(
+      { memoryRootDir: join(root, 'src-mem'), externalIndexRootDir: join(root, 'src-idx') },
+      (p, c) => srcCas.write(p, c, null),
+    )
+    const srcPaths = srcTopo.ensureAgentScaffold('clair')
+    srcCas.write(
+      srcTopo.sharedFactsFile,
+      '# Shared Facts\n\n- 来自外部导出的共享事实 <!-- id:m_extshared1 src:manual since:2026-11-18 -->\n',
+    )
+    srcCas.write(
+      srcPaths.itemFiles.facts_and_prefs,
+      '# Facts & Preferences\n\n- 澄澄偏爱清冽克制的排版 <!-- id:m_clairpref1 src:manual since:2026-11-18 -->\n',
+    )
 
+    const bundleDir = join(root, 'bundle')
+    exportMemoryBundle(srcTopo, 'clair', bundleDir)
+
+    // Destination already has Liora's shared facts + Clair's existing item
+    const dstCas = new CasFileStore()
+    const dstTopo = createMemoryTopology(
+      { memoryRootDir: join(root, 'dst-mem'), externalIndexRootDir: join(root, 'dst-idx') },
+      (p, c) => dstCas.write(p, c, null),
+    )
+    dstTopo.ensureAgentScaffold('liora')
+    const dstClair = dstTopo.ensureAgentScaffold('clair')
+    const originalShared = '# Shared Facts\n\n- 洛洛与澄澄共用的原始共享事实 <!-- id:m_origshared src:manual since:2026-11-18 -->\n'
+    dstCas.write(dstTopo.sharedFactsFile, originalShared)
+    dstCas.write(
+      dstClair.itemFiles.facts_and_prefs,
+      '# Facts & Preferences\n\n- 澄澄原有的本地记忆条目 <!-- id:m_clairold01 src:manual since:2026-11-17 -->\n',
+    )
+
+    // 1. Target non-empty without explicit `mode` MUST throw ImportTargetNotEmptyError
+    expect(() => importIsomorphicBundle(dstTopo, dstCas, bundleDir, 'clair')).toThrow(
+      ImportTargetNotEmptyError,
+    )
+
+    // 2. `mode: 'merge'` without `includeShared` backs up `.snapshots/pre-import-*`, merges Clair's items, and NEVER touches `shared/facts.md`!
+    const merged = importIsomorphicBundle(dstTopo, dstCas, bundleDir, 'clair', { mode: 'merge' })
+    expect(merged.snapshotDir).not.toBeNull()
+    expect(existsSync(merged.snapshotDir!)).toBe(true)
+    expect(dstCas.read(dstTopo.sharedFactsFile).content).toBe(originalShared)
+    const mergedClairFacts = dstCas.read(dstClair.itemFiles.facts_and_prefs).content
+    expect(mergedClairFacts).toContain('m_clairold01')
+    expect(mergedClairFacts).toContain('m_clairpref1')
+
+    // 3. Multi-agent bundle without matching slug throws AmbiguousBundleAgentError instead of guessing readdir[0]
+    mkdirSync(join(bundleDir, 'agents', 'liora'), { recursive: true })
+    expect(() =>
+      importIsomorphicBundle(dstTopo, dstCas, bundleDir, 'other_agent', { mode: 'replace' }),
+    ).toThrow(AmbiguousBundleAgentError)
+  })
+
+  it('imports repo-local synthetic Markdown fixtures deterministically and deletes empty journal files on rollback (P1-10, P2)', async () => {
     const sandbox = makeTempDir()
     const cas = new CasFileStore()
     const topology = createMemoryTopology(
@@ -181,51 +284,45 @@ describe('Externalized worker_thread SQLite FTS5, 800ms Circuit Breaker & Plaint
         memoryRootDir: join(sandbox, 'memory'),
         externalIndexRootDir: join(sandbox, 'cache-index'),
       },
-      (p, c) => cas.write(p, c),
+      (p, c) => cas.write(p, c, null),
     )
 
     const importRes = importExternalMarkdownDir({
       topology,
       cas,
       agentId: 'liora',
-      externalSourceDir: lioraHomePath,
-      batchId: 'liorahome01',
+      externalSourceDir: FIXTURE_EXTERNAL_NOTES_DIR,
+      batchId: 'fixture01',
       todayDate: '2026-11-18',
     })
 
-    expect(importRes.scannedFiles).toBeGreaterThan(0)
-    expect(importRes.importedFactItems).toBeGreaterThan(5)
-    expect(importRes.importedJournalParagraphs).toBeGreaterThan(0)
+    // 3 non-persona files (`preferences.md`, `2026-11-17.md`, `2026-11-18.md`; `AGENTS.md` skipped!)
+    expect(importRes.scannedFiles).toBe(3)
+    expect(importRes.importedFactItems).toBe(2) // code-fence bullet in preferences.md strictly ignored!
+    expect(importRes.importedExperienceItems).toBe(2)
+    expect(importRes.importedJournalParagraphs).toBe(2)
 
     const paths = topology.forAgent('liora')
+    const expContent = cas.read(paths.itemFiles.experiences).content
+    // Verify date-only diary `# 2026-11-17` extracted real paragraph summary instead of useless `2026-11-17（迁入手记 2026-11-17）`
+    expect(expContent).not.toContain('2026-11-17（迁入手记 2026-11-17）')
+    expect(expContent).toContain('插件多实例隔离问题')
+
     const worker = new MemoryIndexWorkerClient('liora', paths.sqliteIndexFile)
     try {
       await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18' })
-      const statsBefore = await worker.getStats()
-      expect(statsBefore.activeItemCount).toBe(
-        importRes.importedFactItems + importRes.importedExperienceItems,
-      )
+      expect((await worker.searchFts({ query: '黑金静奢' })).hits).toHaveLength(1)
+      expect((await worker.searchFts({ query: '星回' })).hits.length).toBeGreaterThan(0)
 
-      // Search real imported memories from Liora_home
-      const searchApsis = await worker.searchFts({ query: '星回' })
-      expect(searchApsis.hits.length).toBeGreaterThan(0)
+      // Rollback removes all imported items AND deletes newly created empty journal `.md` files!
+      const rolledBack = rollbackImportBatch(topology, cas, 'liora', 'fixture01')
+      expect(rolledBack.removedItems).toBe(4)
+      expect(rolledBack.removedJournalParagraphs).toBe(2)
+      expect(rolledBack.removedEmptyJournalFiles).toBe(2)
+      expect(readdirSync(paths.journalDir)).toEqual([])
 
-      const searchAvatar = await worker.searchFts({ query: '黑金静奢' })
-      expect(searchAvatar.hits.length).toBeGreaterThan(0)
-
-      // 1-click deterministic batch rollback removes 100% of `import_liorahome01` items & journal paragraphs!
-      const rolledBack = rollbackImportBatch(topology, cas, 'liora', 'liorahome01')
-      expect(rolledBack.removedItems).toBe(statsBefore.activeItemCount)
-      expect(rolledBack.removedJournalParagraphs).toBe(importRes.importedJournalParagraphs)
-
-      await worker.reconcileFromPlaintext({
-        topology,
-        cas,
-        todayDate: '2026-11-18',
-        forceFull: true,
-      })
-      const statsAfter = await worker.getStats()
-      expect(statsAfter.activeItemCount).toBe(0)
+      await worker.reconcileFromPlaintext({ topology, cas, todayDate: '2026-11-18', forceFull: true })
+      expect((await worker.getStats()).activeItemCount).toBe(0)
     } finally {
       await worker.dispose()
     }

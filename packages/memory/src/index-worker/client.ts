@@ -8,6 +8,7 @@ import {
   normalizeUntaggedBullets,
   parseAtomicDocument,
   serializeAtomicDocument,
+  type AtomicMarkdownDocument,
 } from '../parser/atomic-items.js'
 import { isTrivialGreetingOrAck } from '../tokenizer.js'
 import type { AtomicItemCategory, MemoryIndexStats, RecalledItemSummary } from '../types.js'
@@ -61,12 +62,17 @@ export class MemoryIndexWorkerClient {
   private pendingTermination: Promise<unknown> | null = null
   private nextReqId = 1
   private readonly pending = new Map<number, PendingRpc>()
+  private activeWriteCount = 0
   private disposed = false
 
   constructor(
     public readonly agentId: string,
     public readonly sqliteFilePath: string,
   ) {}
+
+  get isWriting(): boolean {
+    return this.activeWriteCount > 0
+  }
 
   private ensureWorker(): Worker {
     if (this.disposed) {
@@ -120,7 +126,7 @@ export class MemoryIndexWorkerClient {
 
   private async sendRpc<T>(
     payload: { [K in IndexWorkerRequest as K['type']]: Omit<K, 'id'> }[IndexWorkerRequest['type']],
-    timeoutMs = 10_000,
+    timeoutMs = 15_000,
   ): Promise<T> {
     if (this.pendingTermination) {
       await this.pendingTermination.catch(() => {})
@@ -157,32 +163,59 @@ export class MemoryIndexWorkerClient {
     return this.sendRpc<MemoryIndexStats>({ type: 'get_stats' })
   }
 
-  async syncFiles(files: readonly IndexedFilePayload[], removeMissingRelPaths = false): Promise<number> {
-    const res = await this.sendRpc<{ indexedItems: number }>({
-      type: 'sync_files',
-      files,
-      removeMissingRelPaths,
-    })
-    return res.indexedItems
+  async syncFiles(
+    files: readonly IndexedFilePayload[],
+    removeMissingRelPaths = false,
+    simulateWriteBlockMs?: number,
+  ): Promise<number> {
+    this.activeWriteCount += 1
+    try {
+      const res = await this.sendRpc<{ indexedItems: number }>(
+        {
+          type: 'sync_files',
+          files,
+          removeMissingRelPaths,
+          ...(simulateWriteBlockMs === undefined ? {} : { simulateWriteBlockMs }),
+        },
+        30_000,
+      )
+      return res.indexedItems
+    } finally {
+      this.activeWriteCount = Math.max(0, this.activeWriteCount - 1)
+    }
   }
 
   async removeFile(relPath: string): Promise<void> {
-    await this.sendRpc<boolean>({ type: 'remove_file', relPath })
+    this.activeWriteCount += 1
+    try {
+      await this.sendRpc<boolean>({ type: 'remove_file', relPath }, 15_000)
+    } finally {
+      this.activeWriteCount = Math.max(0, this.activeWriteCount - 1)
+    }
   }
 
   /**
-   * Reconcile plain-text `.md` item ledgers against SQLite watermarks (or full rebuild when forceFull=true
-   * or `index.sqlite` was deleted). Also normalizes any freehand untagged user bullets into `src:manual` items.
+   * Reconcile plain-text `.md` item ledgers against SQLite watermarks:
+   * - Enforces cross-file ID uniqueness (`shared` + `agent` files) and reports any duplicate explicit IDs (`P1-6`);
+   * - By default (`persistNormalizedManualTags = false`), indexes untagged user bullets immediately using
+   *   in-memory derived IDs WITHOUT rewriting the user's open editor file (`P1-8`). Pass `persistNormalizedManualTags = true`
+   *   only after a quiet idle window or during background maintenance.
    */
   async reconcileFromPlaintext(options: {
     readonly topology: MemoryStorageTopology
     readonly cas: CasFileStore
     readonly todayDate: string
     readonly forceFull?: boolean
-  }): Promise<{ readonly syncedFiles: number; readonly normalizedManualItems: number }> {
+    readonly persistNormalizedManualTags?: boolean
+  }): Promise<{
+    readonly syncedFiles: number
+    readonly normalizedManualItems: number
+    readonly duplicateItemIds: readonly string[]
+  }> {
     const sqliteExisted = existsSync(this.sqliteFilePath)
     const watermarks = !options.forceFull && sqliteExisted ? await this.getWatermarks() : {}
     const paths = options.topology.ensureAgentScaffold(this.agentId)
+    const persistTags = options.persistNormalizedManualTags ?? false
 
     const targetFiles: {
       readonly absPath: string
@@ -216,38 +249,84 @@ export class MemoryIndexWorkerClient {
       },
     ]
 
-    const dirtyPayloads: IndexedFilePayload[] = []
+    // Pass 1: Read & parse all existing files to build cross-file `globalUsedIds` and detect explicit duplicate IDs
+    const loadedFiles: {
+      readonly absPath: string
+      readonly relPath: string
+      readonly scope: 'shared' | 'agent'
+      readonly category: AtomicItemCategory
+      sha256: string
+      doc: AtomicMarkdownDocument
+    }[] = []
+    const globalUsedIds = new Set<string>()
+    const duplicates = new Set<string>()
     const allRelPaths = new Set<string>()
-    let normalizedManualItems = 0
 
     for (const entry of targetFiles) {
       if (!existsSync(entry.absPath)) continue
       const relPath = toPosixRelPath(options.topology.memoryRootDir, entry.absPath)
       allRelPaths.add(relPath)
 
-      let readRes = options.cas.read(entry.absPath)
+      const readRes = options.cas.read(entry.absPath)
       if (!readRes.exists || !readRes.sha256) continue
 
-      let doc = parseAtomicDocument(readRes.content)
-      const norm = normalizeUntaggedBullets(doc, { defaultDate: options.todayDate, defaultSrc: 'manual' })
-      if (norm.newlyTaggedItems.length > 0) {
-        normalizedManualItems += norm.newlyTaggedItems.length
-        doc = norm.doc
-        const nextContent = serializeAtomicDocument(doc)
-        const nextHash = options.cas.write(entry.absPath, nextContent, readRes.sha256)
-        readRes = { exists: true, content: nextContent, sha256: nextHash }
+      const doc = parseAtomicDocument(readRes.content)
+      for (const node of doc.nodes) {
+        if (node.kind === 'atomic') {
+          if (globalUsedIds.has(node.item.id)) {
+            duplicates.add(node.item.id)
+          } else {
+            globalUsedIds.add(node.item.id)
+          }
+        }
       }
 
-      if (!options.forceFull && watermarks[relPath] === readRes.sha256) {
+      loadedFiles.push({
+        absPath: entry.absPath,
+        relPath,
+        scope: entry.scope,
+        category: entry.category,
+        sha256: readRes.sha256,
+        doc,
+      })
+    }
+
+    // Pass 2: Normalize untagged bullets (in-memory by default; disk writeback only when `persistTags === true`)
+    const dirtyPayloads: IndexedFilePayload[] = []
+    let normalizedManualItems = 0
+
+    for (const file of loadedFiles) {
+      const norm = normalizeUntaggedBullets(file.doc, {
+        defaultDate: options.todayDate,
+        defaultSrc: 'manual',
+        fileSeed: file.relPath,
+        usedIds: globalUsedIds,
+      })
+
+      if (norm.newlyTaggedItems.length > 0) {
+        normalizedManualItems += norm.newlyTaggedItems.length
+        file.doc = norm.doc
+
+        if (persistTags) {
+          const nextContent = serializeAtomicDocument(file.doc)
+          try {
+            file.sha256 = options.cas.write(file.absPath, nextContent, file.sha256)
+          } catch {
+            // User modified file concurrently during quiet flush -> skip disk writeback safely
+          }
+        }
+      }
+
+      if (!options.forceFull && watermarks[file.relPath] === file.sha256) {
         continue
       }
 
       dirtyPayloads.push({
-        relPath,
-        sha256: readRes.sha256 ?? '',
-        scope: entry.scope,
-        category: entry.category,
-        items: extractAtomicItems(doc, { includeInvalidated: true }),
+        relPath: file.relPath,
+        sha256: file.sha256,
+        scope: file.scope,
+        category: file.category,
+        items: extractAtomicItems(file.doc, { includeInvalidated: true }),
       })
     }
 
@@ -280,13 +359,16 @@ export class MemoryIndexWorkerClient {
     return {
       syncedFiles: dirtyPayloads.length,
       normalizedManualItems,
+      duplicateItemIds: [...duplicates].sort(),
     }
   }
 
   /**
-   * Non-blocking FTS5 search with conversational greeting short-circuit and true `800ms` circuit breaker.
-   * If the worker is blocked in synchronous SQLite I/O past `timeoutMs`, the main thread immediately
-   * resolves `{ hits: [], timedOut: true }` and replaces the stalled worker cleanly in the background.
+   * Non-blocking FTS5 search with conversational greeting short-circuit and true `800ms` circuit breaker (`P1-1`):
+   * - If the worker is currently executing a write transaction (`isWriting`), a timed-out recall simply returns
+   *   `{ hits: [], timedOut: true }` WITHOUT killing the active write transaction!
+   * - If no write is running and a read genuinely wedged past `timeoutMs`, fails all remaining pending RPCs
+   *   immediately and terminates the wedged worker cleanly.
    */
   async searchFts(options: SearchFtsOptions): Promise<SearchFtsOutcome> {
     const start = performance.now()
@@ -320,10 +402,12 @@ export class MemoryIndexWorkerClient {
       }
     } catch (err) {
       const isTimeout = err instanceof Error && err.message.startsWith('APSIS_WORKER_TIMEOUT:')
-      if (isTimeout && this.worker) {
-        // Terminate wedged worker and track promise so next RPC cleanly awaits SQLite file-lock release
+      if (isTimeout && this.worker && this.activeWriteCount === 0) {
         const staleWorker = this.worker
         this.worker = null
+        this.failAllPending(
+          new Error(`[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`),
+        )
         this.pendingTermination = staleWorker.terminate()
       }
       return {

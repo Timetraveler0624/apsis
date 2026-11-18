@@ -55,9 +55,15 @@ export interface AgentMemoryPaths {
   readonly quickNotesFile: string
   readonly snapshotsDir: string
   readonly baselineDir: string
+  readonly suppressedDerivedFile: string
   /** Strictly externalized SQLite shadow index inside `$DSH_HOME/cache/memory-index/<agent_id>/index.sqlite`. */
   readonly sqliteIndexFile: string
 }
+
+export type ResolvedMemoryFileTarget =
+  | { readonly kind: 'shared'; readonly relPath: string }
+  | { readonly kind: 'agent'; readonly agentId: string; readonly agentRelPath: string }
+  | { readonly kind: 'other' }
 
 export interface MemoryStorageTopology {
   readonly memoryRootDir: string
@@ -68,6 +74,8 @@ export interface MemoryStorageTopology {
   readonly externalIndexRootDir: string
   forAgent(agentId: string): AgentMemoryPaths
   ensureAgentScaffold(agentId: string): AgentMemoryPaths
+  listAgentIds(): string[]
+  resolveFileTarget(filePath: string): ResolvedMemoryFileTarget
   scanConflictFiles(agentId?: string): string[]
 }
 
@@ -107,8 +115,14 @@ export function createMemoryTopology(
   const sharedFactsFile = join(sharedDir, 'facts.md')
   const agentsRootDir = join(memoryRootDir, 'agents')
 
+  const cachedPaths = new Map<string, AgentMemoryPaths>()
+  const scaffoldedAgents = new Set<string>()
+
   function forAgent(rawAgentId: string): AgentMemoryPaths {
     const agentId = assertSafeAgentSlug(rawAgentId)
+    const cached = cachedPaths.get(agentId)
+    if (cached) return cached
+
     const agentDir = join(agentsRootDir, agentId)
     const itemsDir = join(agentDir, 'items')
     const archiveDir = join(itemsDir, 'archive')
@@ -118,9 +132,10 @@ export function createMemoryTopology(
     const inboxDir = join(agentDir, 'inbox')
     const snapshotsDir = join(agentDir, '.snapshots')
     const baselineDir = join(snapshotsDir, 'baseline')
+    const suppressedDerivedFile = join(snapshotsDir, 'suppressed_derived.json')
     const sqliteIndexFile = join(externalIndexRootDir, agentId, 'index.sqlite')
 
-    return {
+    const paths: AgentMemoryPaths = {
       agentId,
       agentDir,
       coreFile: join(agentDir, 'CORE.md'),
@@ -144,12 +159,25 @@ export function createMemoryTopology(
       quickNotesFile: join(inboxDir, 'quick_notes.md'),
       snapshotsDir,
       baselineDir,
+      suppressedDerivedFile,
       sqliteIndexFile,
     }
+    cachedPaths.set(agentId, paths)
+    return paths
   }
 
   function ensureAgentScaffold(rawAgentId: string): AgentMemoryPaths {
     const paths = forAgent(rawAgentId)
+    const indexDir = join(externalIndexRootDir, paths.agentId)
+    if (
+      scaffoldedAgents.has(paths.agentId) &&
+      existsSync(paths.agentDir) &&
+      existsSync(indexDir) &&
+      existsSync(sharedFactsFile)
+    ) {
+      return paths
+    }
+
     const dirs = [
       sharedDir,
       paths.agentDir,
@@ -161,7 +189,7 @@ export function createMemoryTopology(
       paths.inboxDir,
       paths.snapshotsDir,
       paths.baselineDir,
-      join(externalIndexRootDir, paths.agentId),
+      indexDir,
     ]
     for (const dir of dirs) {
       mkdirSync(dir, { recursive: true })
@@ -188,7 +216,40 @@ export function createMemoryTopology(
       }
     }
 
+    scaffoldedAgents.add(paths.agentId)
     return paths
+  }
+
+  function listAgentIds(): string[] {
+    if (!existsSync(agentsRootDir)) return []
+    const ids: string[] = []
+    for (const entry of readdirSync(agentsRootDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && AGENT_SLUG_RE.test(entry.name)) {
+        ids.push(entry.name)
+      }
+    }
+    return ids.sort()
+  }
+
+  function resolveFileTarget(filePath: string): ResolvedMemoryFileTarget {
+    const abs = resolve(filePath)
+    const relFromRoot = toPosixRelPath(memoryRootDir, abs)
+    if (relFromRoot.startsWith('..')) {
+      return { kind: 'other' }
+    }
+    if (relFromRoot === 'shared' || relFromRoot.startsWith('shared/')) {
+      return { kind: 'shared', relPath: relFromRoot }
+    }
+    if (relFromRoot.startsWith('agents/')) {
+      const rest = relFromRoot.slice('agents/'.length)
+      const slashIdx = rest.indexOf('/')
+      const slug = slashIdx === -1 ? rest : rest.slice(0, slashIdx)
+      const agentRelPath = slashIdx === -1 ? '' : rest.slice(slashIdx + 1)
+      if (AGENT_SLUG_RE.test(slug)) {
+        return { kind: 'agent', agentId: slug, agentRelPath }
+      }
+    }
+    return { kind: 'other' }
   }
 
   function scanConflictFiles(agentId?: string): string[] {
@@ -223,6 +284,8 @@ export function createMemoryTopology(
     externalIndexRootDir,
     forAgent,
     ensureAgentScaffold,
+    listAgentIds,
+    resolveFileTarget,
     scanConflictFiles,
   }
 }

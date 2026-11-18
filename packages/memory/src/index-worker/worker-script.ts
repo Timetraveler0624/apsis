@@ -11,6 +11,8 @@ import type {
   RecalledItemSummary,
 } from '../types.js'
 
+const SCHEMA_USER_VERSION = 2
+
 export interface WorkerInitData {
   readonly sqliteFilePath: string
   readonly agentId: string
@@ -30,6 +32,8 @@ export type IndexWorkerRequest =
       readonly type: 'sync_files'
       readonly files: readonly IndexedFilePayload[]
       readonly removeMissingRelPaths?: boolean
+      /** Test-only hook to simulate a heavy multi-hundred-ms SQLite write transaction (P1-1). */
+      readonly simulateWriteBlockMs?: number
     }
   | {
       readonly id: number
@@ -77,13 +81,26 @@ function bootIndexWorker(init: WorkerInitData): void {
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 3000;
+  `)
 
+  // Rebuildable shadow index: migrate cleanly via PRAGMA user_version whenever schema changes
+  const verRow = db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined
+  if ((verRow?.user_version ?? 0) !== SCHEMA_USER_VERSION) {
+    db.exec(`
+      DROP TABLE IF EXISTS memory_items_fts;
+      DROP TABLE IF EXISTS memory_vectors;
+      DROP TABLE IF EXISTS file_watermarks;
+      DROP TABLE IF EXISTS memory_items;
+    `)
+  }
+
+  db.exec(`
     CREATE TABLE IF NOT EXISTS memory_items (
-      id TEXT PRIMARY KEY,
+      file_rel_path TEXT NOT NULL,
+      id TEXT NOT NULL,
       agent_id TEXT NOT NULL,
       scope TEXT NOT NULL,
       category TEXT NOT NULL,
-      file_rel_path TEXT NOT NULL,
       text TEXT NOT NULL,
       segmented_text TEXT NOT NULL,
       src_raw TEXT NOT NULL,
@@ -91,13 +108,16 @@ function bootIndexWorker(init: WorkerInitData): void {
       since TEXT NOT NULL,
       supersedes TEXT,
       invalid_at TEXT,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (file_rel_path, id)
     );
 
     CREATE INDEX IF NOT EXISTS idx_memory_items_file ON memory_items(file_rel_path);
     CREATE INDEX IF NOT EXISTS idx_memory_items_active ON memory_items(scope, invalid_at);
+    CREATE INDEX IF NOT EXISTS idx_memory_items_id ON memory_items(id);
 
     CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+      file_rel_path UNINDEXED,
       id UNINDEXED,
       segmented_text,
       tokenize='unicode61'
@@ -110,28 +130,30 @@ function bootIndexWorker(init: WorkerInitData): void {
     );
 
     CREATE TABLE IF NOT EXISTS memory_vectors (
-      item_id TEXT PRIMARY KEY,
+      file_rel_path TEXT NOT NULL,
+      item_id TEXT NOT NULL,
       model_key TEXT NOT NULL,
       dim INTEGER NOT NULL,
       vector_blob BLOB NOT NULL,
-      updated_at INTEGER NOT NULL
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (file_rel_path, item_id)
     );
+
+    PRAGMA user_version = ${String(SCHEMA_USER_VERSION)};
   `)
 
-  const selectIdsByFileStmt = db.prepare(`SELECT id FROM memory_items WHERE file_rel_path = ?`)
   const deleteItemsByFileStmt = db.prepare(`DELETE FROM memory_items WHERE file_rel_path = ?`)
-  const deleteFtsByIdStmt = db.prepare(`DELETE FROM memory_items_fts WHERE id = ?`)
-  const deleteVecByIdStmt = db.prepare(`DELETE FROM memory_vectors WHERE item_id = ?`)
+  const deleteFtsByFileStmt = db.prepare(`DELETE FROM memory_items_fts WHERE file_rel_path = ?`)
+  const deleteVecByFileStmt = db.prepare(`DELETE FROM memory_vectors WHERE file_rel_path = ?`)
   const upsertItemStmt = db.prepare(`
     INSERT INTO memory_items (
-      id, agent_id, scope, category, file_rel_path, text, segmented_text,
+      file_rel_path, id, agent_id, scope, category, text, segmented_text,
       src_raw, proof, since, supersedes, invalid_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
+    ON CONFLICT(file_rel_path, id) DO UPDATE SET
       agent_id = excluded.agent_id,
       scope = excluded.scope,
       category = excluded.category,
-      file_rel_path = excluded.file_rel_path,
       text = excluded.text,
       segmented_text = excluded.segmented_text,
       src_raw = excluded.src_raw,
@@ -141,7 +163,9 @@ function bootIndexWorker(init: WorkerInitData): void {
       invalid_at = excluded.invalid_at,
       updated_at = excluded.updated_at
   `)
-  const insertFtsStmt = db.prepare(`INSERT INTO memory_items_fts (id, segmented_text) VALUES (?, ?)`)
+  const insertFtsStmt = db.prepare(
+    `INSERT INTO memory_items_fts (file_rel_path, id, segmented_text) VALUES (?, ?, ?)`,
+  )
   const upsertWatermarkStmt = db.prepare(`
     INSERT INTO file_watermarks (rel_path, sha256, updated_at)
     VALUES (?, ?, ?)
@@ -151,11 +175,8 @@ function bootIndexWorker(init: WorkerInitData): void {
   const listWatermarksStmt = db.prepare(`SELECT rel_path, sha256, updated_at FROM file_watermarks`)
 
   const removeSingleFile = (relPath: string): void => {
-    const existingRows = selectIdsByFileStmt.all(relPath) as { id: string }[]
-    for (const row of existingRows) {
-      deleteFtsByIdStmt.run(row.id)
-      deleteVecByIdStmt.run(row.id)
-    }
+    deleteFtsByFileStmt.run(relPath)
+    deleteVecByFileStmt.run(relPath)
     deleteItemsByFileStmt.run(relPath)
     deleteWatermarkStmt.run(relPath)
   }
@@ -177,15 +198,19 @@ function bootIndexWorker(init: WorkerInitData): void {
       let indexedItemTotal = 0
       for (const file of files) {
         removeSingleFile(file.relPath)
+        const seenInFile = new Set<string>()
 
         for (const item of file.items) {
+          if (seenInFile.has(item.id)) continue
+          seenInFile.add(item.id)
+
           const segmented = tokenizeForFtsIndex(item.text)
           upsertItemStmt.run(
+            file.relPath,
             item.id,
             init.agentId,
             file.scope,
             file.category,
-            file.relPath,
             item.text,
             segmented,
             item.src.join(','),
@@ -197,7 +222,7 @@ function bootIndexWorker(init: WorkerInitData): void {
           )
           // Only active (non-invalidated) items enter the FTS5 recall table
           if (!item.invalidAt && segmented.length > 0) {
-            insertFtsStmt.run(item.id, segmented)
+            insertFtsStmt.run(file.relPath, item.id, segmented)
           }
           indexedItemTotal += 1
         }
@@ -250,7 +275,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     minCoverage = 0.34,
   ): RecalledItemSummary[] => {
     const prepared = prepareFtsSearchQuery(rawQuery)
-    if (!prepared.ftsMatchExpr || prepared.informativeTerms.length === 0) {
+    if (!prepared.ftsMatchExpr || prepared.conceptUnits.length === 0) {
       return []
     }
 
@@ -265,7 +290,9 @@ function bootIndexWorker(init: WorkerInitData): void {
           m.category,
           bm25(memory_items_fts) AS raw_bm25
         FROM memory_items_fts
-        JOIN memory_items m ON m.id = memory_items_fts.id
+        JOIN memory_items m
+          ON m.file_rel_path = memory_items_fts.file_rel_path
+         AND m.id = memory_items_fts.id
         WHERE memory_items_fts MATCH ?
           AND m.invalid_at IS NULL
         ORDER BY raw_bm25 ASC
@@ -281,7 +308,9 @@ function bootIndexWorker(init: WorkerInitData): void {
           m.category,
           bm25(memory_items_fts) AS raw_bm25
         FROM memory_items_fts
-        JOIN memory_items m ON m.id = memory_items_fts.id
+        JOIN memory_items m
+          ON m.file_rel_path = memory_items_fts.file_rel_path
+         AND m.id = memory_items_fts.id
         WHERE memory_items_fts MATCH ?
           AND m.invalid_at IS NULL
           AND m.scope = 'agent'
@@ -289,7 +318,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         LIMIT ?
       `
 
-    const candidateCap = Math.max(limit * 4, 16)
+    const candidateCap = Math.max(limit * 5, 20)
     const rows = db.prepare(sql).all(prepared.ftsMatchExpr, candidateCap) as {
       id: string
       text: string
@@ -303,26 +332,34 @@ function bootIndexWorker(init: WorkerInitData): void {
     if (rows.length === 0) return []
 
     const results: RecalledItemSummary[] = []
+    const seenResultKey = new Set<string>()
+
     for (const row of rows) {
+      const dedupeKey = `${row.id}::${row.text}`
+      if (seenResultKey.has(dedupeKey)) continue
+
       const docTokenSet = new Set(row.segmented_text.split(' '))
-      let matchedTerms = 0
-      for (const qTerm of prepared.informativeTerms) {
-        if (docTokenSet.has(qTerm)) {
-          matchedTerms += 1
+      let matchedUnits = 0
+      for (const unit of prepared.conceptUnits) {
+        if (unit.tokens.some(tok => docTokenSet.has(tok))) {
+          matchedUnits += 1
         }
       }
-      if (matchedTerms === 0) continue
+      if (matchedUnits === 0) continue
 
-      const coverage = matchedTerms / prepared.informativeTerms.length
-      // Pre-fusion hard gate: require either sufficient term coverage OR >= 2 matched informative terms
-      if (coverage < minCoverage && matchedTerms < 2) {
+      const coverage = matchedUnits / prepared.conceptUnits.length
+      // Pre-fusion hard gate over semantic concept units (never diluted by cross-word bigrams)
+      if (coverage < minCoverage && matchedUnits < 2) {
         continue
       }
 
+      // Smooth hyperbolic BM25 saturation `|bm25| / (|bm25| + 2)` preserves true IDF discrimination
       const bm25Magnitude = Math.abs(Number(row.raw_bm25) || 0)
-      const calibratedScore = Number((coverage * 0.75 + Math.min(1, bm25Magnitude * 100) * 0.25).toFixed(4))
+      const bm25Norm = bm25Magnitude / (bm25Magnitude + 2.0)
+      const calibratedScore = Number((coverage * 0.72 + bm25Norm * 0.28).toFixed(4))
       const srcList = row.src_raw.split(',').filter(Boolean)
 
+      seenResultKey.add(dedupeKey)
       results.push({
         itemId: row.id,
         textPreview: row.text,
@@ -345,6 +382,9 @@ function bootIndexWorker(init: WorkerInitData): void {
     try {
       switch (msg.type) {
         case 'sync_files': {
+          if (msg.simulateWriteBlockMs && msg.simulateWriteBlockMs > 0) {
+            busyBlockMs(msg.simulateWriteBlockMs)
+          }
           const total = syncFiles(msg.files, msg.removeMissingRelPaths ?? false)
           reply({ id: msg.id, ok: true, data: { indexedItems: total } })
           return

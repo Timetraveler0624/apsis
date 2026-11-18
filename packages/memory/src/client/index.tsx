@@ -5,10 +5,14 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
-import type { ApsisMemorySnapshot, ApsisMemorySseFrame, MemoryEditableSettings } from '../types.js'
+import type { ApsisMemorySnapshot, MemoryEditableSettings } from '../types.js'
+
+interface OptionalCoreInfraStreamClient {
+  topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
+  refresh(topic?: string): Promise<void>
+}
 
 const SNAPSHOT_ENDPOINT = '/api/apsis/memory/snapshot'
-const STREAM_ENDPOINT = '/api/apsis/memory/stream'
 const SETTINGS_FORM_ID = 'apsis-memory'
 export const LOCALE_NS = 'apsis.memory' as const
 
@@ -27,6 +31,8 @@ export type MemoryLocaleKey =
   | 'invalidatedItems'
   | 'handoffSessions'
   | 'conflictsWarning'
+  | 'watcherInactiveWarning'
+  | 'lastErrorPrefix'
   | 'advancedToggle'
   | 'rolloverHourLabel'
   | 'recallTimeoutLabel'
@@ -58,16 +64,18 @@ const zh: Record<MemoryLocaleKey, string> = {
   storageGroup: '存储与索引路径（物理分离防网盘锁坏）',
   memoryDirLabel: '明文记忆目录',
   indexDirLabel: '外置影子索引目录',
-  statsGroup: '索引与交接实时状态',
+  statsGroup: '索引与交接实时状态（按角色分桶）',
   activeItems: '生效原子条目',
   sharedFacts: '公共客观事实',
   invalidatedItems: '已失效历史条目',
   handoffSessions: '活跃交接会话',
   conflictsWarning: '检测到同步盘冲突副本（已安全隔离）：',
+  watcherInactiveWarning: '当前文件系统不支持递归实时监听，外部手改可通过 /memory rebuild 手动同步。',
+  lastErrorPrefix: '最近记忆降级告警',
   advancedToggle: '高级检索与日切设置',
   rolloverHourLabel: '手记每日切分时刻（凌晨 0~12 点）',
   recallTimeoutLabel: '单轮召回硬超时熔断（毫秒）',
-  slashHint: '提示：可在聊天输入框直接使用 /memory status、/memory search <关键词> 或 /memory note <内容>。',
+  slashHint: '提示：可在开聊前用 /memory mode <write|readonly|incognito> 选定本窗模式（发首句后自动锁定），或使用 /memory status、/memory search <关键词>、/memory note <内容>。',
 }
 
 const en: Record<MemoryLocaleKey, string> = {
@@ -79,72 +87,58 @@ const en: Record<MemoryLocaleKey, string> = {
   storageGroup: 'Storage & External Index Paths',
   memoryDirLabel: 'Plaintext Memory Root',
   indexDirLabel: 'External SQLite Cache Root',
-  statsGroup: 'Live Index & Handoff Status',
+  statsGroup: 'Live Index & Handoff Status (Per-Agent)',
   activeItems: 'Active Atomic Items',
   sharedFacts: 'Shared Facts',
   invalidatedItems: 'Invalidated Items',
   handoffSessions: 'Handoff Sessions',
   conflictsWarning: 'Isolated sync-conflict files detected:',
+  watcherInactiveWarning: 'Recursive file watching is inactive on this filesystem; use /memory rebuild after manual edits.',
+  lastErrorPrefix: 'Recent memory warning',
   advancedToggle: 'Advanced Retrieval & Rollover Settings',
   rolloverHourLabel: 'Journal Daily Rollover Hour (0-12)',
   recallTimeoutLabel: 'Recall Circuit-Breaker Timeout (ms)',
-  slashHint: 'Tip: Use /memory status, /memory search <query>, or /memory note <text> directly in the chat composer.',
+  slashHint: 'Tip: Select session mode before sending the first message via /memory mode <write|readonly|incognito> (locks once started), or use /memory status, /memory search <q>, /memory note <text>.',
 }
 
 export const name = 'apsis-memory-client'
 export const inject = ['slots', 'locale', 'configForms']
 
 export function apply(ctx: Context): () => void {
-  const store = createSnapshotStore<ApsisMemorySnapshot | null>(null)
   let disposed = false
-  let eventSource: EventSource | null = null
-  let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 
-  const fetchSnapshotOnce = async (): Promise<void> => {
+  // Share `@apsis-ai/core-infra`'s single multiplexed `/api/apsis/stream` connection (`Target 4.4`)
+  const infraClient = (
+    ctx as unknown as { get(k: 'apsisCoreInfraClient'): OptionalCoreInfraStreamClient | undefined }
+  ).get('apsisCoreInfraClient')
+
+  const fallbackStore = infraClient ? null : createSnapshotStore<ApsisMemorySnapshot | null>(null)
+  const store: SnapshotStore<ApsisMemorySnapshot | null> = infraClient
+    ? infraClient.topicStore<ApsisMemorySnapshot>('memory', SNAPSHOT_ENDPOINT)
+    : fallbackStore!
+
+  const refreshSnapshot = async (): Promise<void> => {
+    if (infraClient) {
+      await infraClient.refresh('memory')
+      return
+    }
     try {
       const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
       const data = (await resp.json()) as ApsisMemorySnapshot
-      if (!disposed) store.set(data)
+      if (!disposed && fallbackStore) fallbackStore.set(data)
     } catch {
-      // SSE will reconnect
+      // Ignore transient errors
     }
   }
 
-  const connectStream = (): void => {
-    if (disposed || typeof EventSource === 'undefined') return
-    eventSource?.close()
-    const es = new EventSource(STREAM_ENDPOINT, { withCredentials: true })
-    eventSource = es
-
-    es.onmessage = ev => {
-      if (disposed) return
-      try {
-        const frame = JSON.parse(ev.data as string) as ApsisMemorySseFrame
-        if (frame && (frame.type === 'baseline' || frame.type === 'changed') && frame.snapshot) {
-          store.set(frame.snapshot)
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    }
-
-    es.onerror = () => {
-      es.close()
-      if (disposed || reconnectTimer !== undefined) return
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = undefined
-        connectStream()
-      }, 2500)
-    }
+  if (!infraClient) {
+    void refreshSnapshot()
   }
-
-  void fetchSnapshotOnce()
-  connectStream()
 
   ctx.provide('apsisMemoryClient', {
     store,
-    refresh: fetchSnapshotOnce,
+    refresh: refreshSnapshot,
   })
   ctx.slots.provideRoot({ hooks: { apsisMemory: store } })
 
@@ -163,6 +157,9 @@ export function apply(ctx: Context): () => void {
     const awaySummary = values.enableAwaySoloSummary ?? true
     const rolloverHour = values.journalRolloverHour ?? snap?.journalRolloverHour ?? 4
     const timeoutMs = values.recallTimeoutMs ?? 800
+
+    const defaultAgentView = snap ? snap.agents[snap.defaultAgentId] : undefined
+    const lastError = snap?.lastError
 
     const cardStyle: React.CSSProperties = {
       padding: '16px',
@@ -185,6 +182,22 @@ export function apply(ctx: Context): () => void {
       <div style={{ maxWidth: '720px', padding: '8px 4px', lineHeight: 1.55 }}>
         <h2 style={{ margin: '0 0 4px', fontSize: '18px', fontWeight: 600 }}>{t('title')}</h2>
         <p style={{ margin: '0 0 18px', opacity: 0.75, fontSize: '13px' }}>{t('subtitle')}</p>
+
+        {lastError && (
+          <div
+            style={{
+              padding: '8px 12px',
+              borderRadius: '8px',
+              marginBottom: '14px',
+              fontSize: '12px',
+              border: '1px solid rgba(220, 80, 80, 0.35)',
+              background: 'rgba(220, 80, 80, 0.08)',
+            }}
+          >
+            <span style={{ display: 'inline-block', width: 7, height: 7, borderRadius: '50%', background: '#e05252', marginRight: 8 }} />
+            <strong>{t('lastErrorPrefix')} ({lastError.where}):</strong> {lastError.message}
+          </div>
+        )}
 
         <section style={cardStyle}>
           <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px', fontSize: '13px' }}>
@@ -261,21 +274,28 @@ export function apply(ctx: Context): () => void {
         </section>
 
         <section style={cardStyle}>
-          <h3 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: 600 }}>{t('statsGroup')}</h3>
+          <h3 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: 600 }}>
+            {t('statsGroup')} {snap?.defaultAgentId ? `(${snap.defaultAgentId})` : ''}
+          </h3>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '8px', fontSize: '13px' }}>
             <div>
-              {t('activeItems')}: <strong>{snap?.indexStats.activeItemCount ?? 0}</strong>
+              {t('activeItems')}: <strong>{defaultAgentView?.indexStats.activeItemCount ?? 0}</strong>
             </div>
             <div>
-              {t('sharedFacts')}: <strong>{snap?.indexStats.sharedFactCount ?? 0}</strong>
+              {t('sharedFacts')}: <strong>{defaultAgentView?.indexStats.sharedFactCount ?? 0}</strong>
             </div>
             <div>
-              {t('invalidatedItems')}: <strong>{snap?.indexStats.invalidatedItemCount ?? 0}</strong>
+              {t('invalidatedItems')}: <strong>{defaultAgentView?.indexStats.invalidatedItemCount ?? 0}</strong>
             </div>
             <div>
-              {t('handoffSessions')}: <strong>{snap?.handoffEntryCount ?? 0}</strong>
+              {t('handoffSessions')}: <strong>{defaultAgentView?.handoffEntryCount ?? 0}</strong>
             </div>
           </div>
+          {snap && !snap.watcherActive && (
+            <div style={{ marginTop: '10px', fontSize: '12px', opacity: 0.75 }}>
+              {t('watcherInactiveWarning')}
+            </div>
+          )}
           {snap && snap.conflictFiles.length > 0 && (
             <div style={{ marginTop: '10px', fontSize: '12px', color: '#d97706' }}>
               {t('conflictsWarning')} {snap.conflictFiles.join(', ')}
@@ -313,12 +333,6 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
-    if (reconnectTimer !== undefined) {
-      clearTimeout(reconnectTimer)
-      reconnectTimer = undefined
-    }
-    eventSource?.close()
-    eventSource = null
   }
 }
 

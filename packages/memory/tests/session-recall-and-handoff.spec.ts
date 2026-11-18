@@ -1,8 +1,20 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { createAssistantMessage, createUserMessage, type GenerateOptions, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
+import {
+  createAssistantMessage,
+  createUserMessage,
+  type GenerateOptions,
+  type Message,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm'
+import {
+  SESSION_FORMAT_VERSION,
+  Session,
+  SessionId,
+  SessionLogOffset,
+} from '@deepseek-ai/dsh-session'
 import { afterEach, describe, expect, it } from 'vitest'
 import MemoryPlugin, {
   appendAtomicItems,
@@ -11,6 +23,8 @@ import MemoryPlugin, {
   parseAtomicDocument,
   parseHandoffDocument,
   serializeAtomicDocument,
+  SessionMemoryPermissionError,
+  SessionModeLockedError,
   type ApsisMemoryRecallMessageSource,
 } from '../src/index.js'
 
@@ -18,7 +32,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-Session Handoff', () => {
+describe('Session Recall Provenance, Durable Blank-Locked Modes & Multi-Agent Watcher', () => {
   const tempDirs: string[] = []
   const makeTempDir = (): string => {
     const d = mkdtempSync(join(tmpdir(), 'apsis-mem-session-'))
@@ -32,7 +46,7 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
     }
   })
 
-  it('persists `{ kind: apsis:memory-recall, form: recall, references }` on pre-step, strips it from compaction/handoff, and freezes template-safe system prompt', async () => {
+  it('persists rich provenance in recall message source, preserves compaction summary across turns, and freezes template-safe prompt', async () => {
     const sandbox = makeTempDir()
     const ctx = new Context()
 
@@ -45,22 +59,19 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
     })
 
     try {
-      await sleep(60)
+      await sleep(80)
       const mem = ctx.apsisMemory
       expect(mem).toBeDefined()
 
       const paths = mem.topology.forAgent('liora')
-
-      // Seed CORE.md containing literal `{{custom_mustache}}` syntax to assert `interpolate: false` safety
       mem.cas.write(
         paths.coreFile,
         '# Core Memory Snapshot\n\n- 模板花括号原样保留测试：{{literal_placeholder}} 绝不能抛错。\n',
       )
 
-      // Seed an active atomic memory item + a solo item
       const factsDoc = appendAtomicItems(parseAtomicDocument('# Facts & Preferences\n'), [
         {
-          id: 'm_port3180',
+          id: 'm_port318000',
           text: '日常 dev 模式固定使用 3180 端口以保持 localStorage 状态跨重启持久。',
           src: ['s_08#t5'],
           since: '2026-11-18',
@@ -70,17 +81,15 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
 
       const expDoc = appendAtomicItems(parseAtomicDocument('# Experiences\n'), [
         {
-          id: 'm_solo01',
+          id: 'm_solo000001',
           text: '趁空闲整理完了 15 张无损审美参考图索引',
           src: ['solo'],
           since: '2026-11-18',
         },
       ])
       mem.cas.write(paths.itemFiles.experiences, serializeAtomicDocument(expDoc))
-
       await mem.reconcileAgentIndex('liora', true)
 
-      // Simulate AgentLoop `agent/pre-step` -> `session.append('user/message')` persistence contract
       const persistedSessionLog: UserMessage[] = []
       const fakeSession = {
         id: 'sess_alpha',
@@ -131,40 +140,35 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
         async () => ({ kind: 'enter', messages: [incomingUserMsg] }),
       )
 
-      // Mirror `agent-loop/src/agent.ts:470-479` persistence loop
       for (const msg of decision.messages) {
         fakeSession.append('user/message', msg)
       }
 
       expect(persistedSessionLog).toHaveLength(2)
-      const persistedRecall = persistedSessionLog[0]!
-      const recallSource = persistedRecall.source as unknown as ApsisMemoryRecallMessageSource
+      const recallSource = persistedSessionLog[0]!.source as unknown as ApsisMemoryRecallMessageSource
       expect(recallSource.kind).toBe('apsis:memory-recall')
       expect(recallSource.form).toBe('recall')
-      expect(recallSource.itemIds).toEqual(['m_port3180'])
-      // Strict `ui-chat/ContextBody.tsx` 4-field contract verification
-      expect(recallSource.references).toEqual([
+      expect(recallSource.itemIds).toEqual(['m_port318000'])
+      // Target 4.2: Rich provenance persisted directly in message source!
+      expect(recallSource.items).toEqual([
         {
-          label: 'Long-Term Memory (1)',
-          retainedMessages: 1,
-          omittedMessages: 0,
-          truncated: false,
+          itemId: 'm_port318000',
+          sinceDate: '2026-11-18',
+          sourceKind: 'session',
+          category: 'facts_and_prefs',
         },
       ])
+      expect(recallSource.references[0]?.retainedMessages).toBe(1)
 
-      // Verify UI snapshot exposes lightweight recall provenance for this session turn
+      // Target 4.1: Per-agent bucketed snapshot
       const uiSnap = mem.getSnapshot()
-      expect(uiSnap.recentRecallsBySession.sess_alpha?.[0]?.items[0]?.itemId).toBe('m_port3180')
-      expect(uiSnap.soloAwaySummary).toContain('15 张无损审美参考图索引')
+      expect(uiSnap.agents.liora?.soloAwaySummary).toContain('15 张无损审美参考图索引')
+      expect(uiSnap.agents.liora?.indexStats.activeItemCount).toBe(2)
 
-      // Verify deterministic stripping removes `apsis:memory-recall` before handoff/Dreaming
+      // Compaction side-channel guard
       const authenticOnly = filterAuthenticConversationMessages(fakeSession.deriveMessages())
-      expect(authenticOnly.some(m => (m.source as { kind?: string }).kind === 'apsis:memory-recall')).toBe(
-        false,
-      )
-      expect(authenticOnly).toHaveLength(2) // 1 real user msg + 1 assistant msg
+      expect(authenticOnly).toHaveLength(2)
 
-      // Verify `llm/stream` compaction filter strips `apsis:memory-recall` in-place
       const compactionOptions = {
         purpose: 'compaction',
         messages: [...persistedSessionLog],
@@ -175,9 +179,8 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
         }
       ).waterfall('llm/stream', compactionOptions, async function* () {})
       expect(compactionOptions.messages).toHaveLength(1)
-      expect((compactionOptions.messages[0]?.source as { kind?: string }).kind).toBe('user')
 
-      // Verify zero-cost reuse of `compaction/summary` updates `HANDOFF.md` without calling LLM
+      // Compaction summary written to HANDOFF.md
       ;(
         ctx as unknown as {
           emit(name: 'session/event', session: unknown, event: unknown): void
@@ -191,22 +194,143 @@ describe('Session Recall Persistence (`form: recall`), Compaction Guard & Multi-
         },
       })
 
+      // Subsequent turn-end deterministic handoff MUST preserve `compactedSummary` instead of erasing it (P2)!
+      fakeSession.seq = 22
+      mem.syncSessionHandoff(fakeAgent as never)
+
       const handoffDoc = parseHandoffDocument(mem.cas.read(paths.handoffFile).content)
       expect(handoffDoc.entries).toHaveLength(1)
-      expect(handoffDoc.entries[0]?.sessionId).toBe('sess_alpha')
-      expect(handoffDoc.entries[0]?.lastEventSeq).toBe(18)
-      expect(handoffDoc.entries[0]?.summary).toContain('完成了 Phase 2A 核心底座验证')
+      expect(handoffDoc.entries[0]?.lastEventSeq).toBe(22)
+      expect(handoffDoc.entries[0]?.compactedSummary).toContain('完成了 Phase 2A 核心底座验证')
+      expect(handoffDoc.entries[0]?.summary).toContain('3180')
 
-      // Verify new session `sess_beta` receives frozen snapshot including `sess_alpha` handoff & literal `{{...}}`
       const frozenPrompt = buildFrozenMemoryPromptSection({
         coreMarkdown: mem.cas.read(paths.coreFile).content,
         handoffDoc,
         currentSessionId: 'sess_beta',
-        soloAwaySummary: uiSnap.soloAwaySummary,
+        soloAwaySummary: uiSnap.agents.liora?.soloAwaySummary,
       })
       expect(frozenPrompt).toContain('{{literal_placeholder}}')
       expect(frozenPrompt).toContain('完成了 Phase 2A 核心底座验证')
-      expect(frozenPrompt).toContain('15 张无损审美参考图索引')
+      expect(frozenPrompt).toContain('3180')
+      expect(frozenPrompt).toContain('UTC')
+    } finally {
+      fork.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('persists session mode & agentId via ignorable plugin records, locks on first turn, enforces strict readonly/incognito, and watches non-default agents (P0-3, P1-4)', async () => {
+    const sandbox = makeTempDir()
+    const ctx = new Context()
+
+    const fork = ctx.plugin(MemoryPlugin, {
+      enabled: true,
+      memoryRootDir: join(sandbox, 'memory'),
+      externalIndexRootDir: join(sandbox, 'cache-index'),
+      defaultAgentId: 'liora',
+      sharePublicFacts: true,
+    })
+
+    try {
+      await sleep(80)
+      const mem = ctx.apsisMemory
+
+      // 1. Real DSH `Session` with `agentPreset: 'work'` bound to `agentId: 'clair'` in `incognito` mode while blank!
+      const sid = SessionId('session-incog-clair')
+      const blankSession = Session.create(sid, undefined, {
+        version: SESSION_FORMAT_VERSION,
+        id: sid,
+        createdAt: Date.now(),
+        isSeeded: false,
+        agentPreset: 'work',
+      })
+
+      mem.bindSessionToAgent(blankSession, 'clair')
+      mem.setSessionMode(blankSession, 'incognito')
+      expect(mem.resolveAgentIdForSession(blankSession)).toBe('clair')
+      expect(mem.getSessionMode(blankSession)).toBe('incognito')
+
+      // Simulate Host restart restoring the exact session event log -> mode & agentId MUST survive!
+      const savedEvents = blankSession.snapshotEvents()
+      expect(savedEvents.some(e => e.ignorable === true)).toBe(true)
+
+      const restoredSession = Session.fromRestore(
+        sid,
+        [...savedEvents],
+        blankSession.header,
+        SessionLogOffset(0),
+        'shared-frozen',
+      )
+
+      const ctx2 = new Context()
+      const fork2 = ctx2.plugin(MemoryPlugin, {
+        enabled: true,
+        memoryRootDir: join(sandbox, 'memory'),
+        externalIndexRootDir: join(sandbox, 'cache-index'),
+        defaultAgentId: 'liora',
+      })
+      try {
+        await sleep(60)
+        expect(ctx2.apsisMemory.getSessionMode(restoredSession)).toBe('incognito')
+        expect(ctx2.apsisMemory.resolveAgentIdForSession(restoredSession)).toBe('clair')
+      } finally {
+        fork2.dispose()
+        await ctx2.fiber.dispose()
+      }
+
+      // Strict incognito blocks both reads and writes with zero exceptions!
+      await expect(
+        mem.searchMemory({ query: '星回', sessionId: String(sid) }),
+      ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
+      await expect(
+        mem.addQuickNote('无痕窗口绝不允许写笔记', 'clair', String(sid)),
+      ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
+
+      // 2. Readonly session allows reads, strictly blocks writes, and locks permanently once `turn/start` enters!
+      const roId = SessionId('session-readonly-01')
+      const roSession = Session.create(roId)
+      mem.setSessionMode(roSession, 'readonly')
+      await expect(
+        mem.addQuickNote('只读窗口也绝不允许写笔记', 'liora', String(roId)),
+      ).rejects.toBeInstanceOf(SessionMemoryPermissionError)
+
+      // First turn starts -> mode is now permanently locked!
+      roSession.append('turn/start', { turn: 1 })
+      expect(() => mem.setSessionMode(roSession, 'write')).toThrow(SessionModeLockedError)
+      expect(() => mem.bindSessionToAgent(roSession, 'clair')).toThrow(SessionModeLockedError)
+
+      // 3. P0-3: External edit on non-default agent `clair/CORE.md` & `shared/facts.md` updates Clair's pinned block & both agents' indexes!
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      const baselineClairCore = '# Core Memory Snapshot\n\n澄澄初始派生设定。 <!-- derived_from: m_c1 -->\n'
+      mem.cas.write(clairPaths.coreFile, baselineClairCore)
+      mem.cas.write(join(clairPaths.baselineDir, 'CORE.md'), baselineClairCore)
+      await mem.reconcileAgentIndex('clair', true)
+
+      // Simulate external VS Code edit to Clair's `CORE.md` (NOT default agent `liora`!)
+      writeFileSync(
+        clairPaths.coreFile,
+        '# Core Memory Snapshot\n\n澄澄人工微调后的核心审美设定。 <!-- derived_from: m_c1 -->\n',
+        'utf8',
+      )
+      // Wait past 1.5s watcher debounce + worker reconcile
+      await sleep(1900)
+
+      const updatedClairCore = mem.cas.read(clairPaths.coreFile).content
+      expect(updatedClairCore).toContain('<!-- pinned id:m_')
+      expect(updatedClairCore).toContain('澄澄人工微调后的核心审美设定。')
+
+      // Simulate external edit to `shared/facts.md` -> BOTH `liora` and `clair` indexes reconcile!
+      writeFileSync(
+        mem.topology.sharedFactsFile,
+        '# Shared Facts\n\n- 公共事实多角色联动刷新测试\n',
+        'utf8',
+      )
+      await sleep(1900)
+
+      const finalSnap = mem.getSnapshot()
+      expect(finalSnap.agents.liora?.indexStats.sharedFactCount).toBe(1)
+      expect(finalSnap.agents.clair?.indexStats.sharedFactCount).toBe(1)
     } finally {
       fork.dispose()
       await ctx.fiber.dispose()

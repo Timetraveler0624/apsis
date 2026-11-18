@@ -20,9 +20,11 @@ export interface BuildRecallUserMessageInput {
 }
 
 /**
- * Construct a DSH `UserMessage` carrying `source: { kind: 'apsis:memory-recall', form: 'recall', references: [...] }`.
- * Satisfies `ui-chat/ContextBody.tsx` strict 4-field `references` contract (`label`, `retainedMessages`,
- * `omittedMessages`, `truncated`) so native UI renders a clean collapsible recall row without any client patch.
+ * Construct a DSH `UserMessage` carrying `source: { kind: 'apsis:memory-recall', form: 'recall', references: [...], items: [...] }`.
+ * - Satisfies `ui-chat/ContextBody.tsx` strict 4-field `references` contract (`label`, `retainedMessages`,
+ *   `omittedMessages`, `truncated`) so native UI renders a clean collapsible recall row without any client patch.
+ * - Persists rich per-item provenance (`itemId`, `sinceDate`, `sourceKind`, `category`) directly in `source.items`
+ *   so Phase 4 UI renders badges straight from session history without bloating global snapshots (`Target 4.2`).
  */
 export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput): UserMessage {
   const maxChars = Math.max(200, input.maxChars ?? 1800)
@@ -61,13 +63,19 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
       ],
       agentId: input.agentId,
       itemIds: keptHits.map(h => h.itemId),
+      items: keptHits.map(h => ({
+        itemId: h.itemId,
+        sinceDate: h.sinceDate,
+        sourceKind: h.sourceKind,
+        category: h.category,
+      })),
     },
     content: [{ type: 'text', text: body }],
   })
 }
 
 /**
- * Zero-cost micro-summary derived from active `src:solo` items created since `lastSeenTimestampMs`.
+ * Zero-cost micro-summary derived from active `src:solo` items created since `lastSeenDate`.
  */
 export function buildSoloAwayMicroSummary(
   experiencesMarkdown: string,
@@ -92,7 +100,7 @@ const PROPOSAL_HEADING_RE = /^##\s+\[(pending|accepted|rejected)\]\s+`([^`]+)`\s
 const PROPOSAL_META_RE = /^<!--\s*proposal\s+direction:(agent_to_user|user_to_agent)\s+created_at:([^\s]+)(?:\s+src:([^\s]+))?\s*-->$/u
 
 export function parseGrowthProposalsMarkdown(markdown: string): GrowthProposalSummary[] {
-  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  const lines = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
   const proposals: GrowthProposalSummary[] = []
 
   let i = 0

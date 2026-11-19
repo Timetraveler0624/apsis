@@ -65,6 +65,8 @@ export interface HybridSearchDiagnostics {
   readonly vecCandidates: number
   readonly vectorReady: boolean
   readonly crossCheckDropped: number
+  /** Total distinct (non-twin) qualifying candidates before `limit` / `maxTokens` packing. */
+  readonly distinctCandidates?: number
   readonly topNearMissVec?: {
     readonly itemId: string
     readonly similarity: number
@@ -1127,6 +1129,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     const maxTokens = Math.max(80, opts.maxTokens)
     let usedTokens = 0
     let skippedByBudget: MergedEntry | null = null
+    const budgetSkippedEntries: MergedEntry[] = []
 
     const pairSimilarity = (a: MergedEntry, b: MergedEntry): number => {
       if (a.vec && b.vec && a.vec.length === b.vec.length) {
@@ -1167,6 +1170,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       const itemTokens = estimateItemTokens(picked.row.text)
       if (usedTokens + itemTokens > maxTokens) {
         if (!skippedByBudget) skippedByBudget = picked
+        budgetSkippedEntries.push(picked)
         // Skip-not-break (`refs/hindsight/engine/fact_budget.py`): let shorter items behind it still pack!
         continue
       }
@@ -1178,6 +1182,22 @@ function bootIndexWorker(init: WorkerInitData): void {
     // Floor guarantee: if every qualifying candidate individually exceeded `maxTokens`, return #1 rather than empty
     if (selected.length === 0 && skippedByBudget) {
       selected.push(skippedByBudget)
+    }
+
+    // Count distinct non-twin qualifying candidates so `<apsis-memory-recall omitted="N">` reports true omitted items
+    const distinctPool: MergedEntry[] = [...selected]
+    for (const cand of [...budgetSkippedEntries, ...remaining]) {
+      if (distinctPool.includes(cand)) continue
+      let isTwin = false
+      for (const existing of distinctPool) {
+        if (pairSimilarity(cand, existing) >= NEAR_DUPLICATE_SIM_THRESHOLD) {
+          isTwin = true
+          break
+        }
+      }
+      if (!isTwin) {
+        distinctPool.push(cand)
+      }
     }
 
     const hits: RecalledItemSummary[] = selected.map(entry => {
@@ -1202,7 +1222,10 @@ function bootIndexWorker(init: WorkerInitData): void {
 
     return {
       hits,
-      diagnostics,
+      diagnostics: {
+        ...diagnostics,
+        distinctCandidates: distinctPool.length,
+      },
       ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
     }
   }

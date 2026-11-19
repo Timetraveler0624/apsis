@@ -49,10 +49,12 @@ import {
 } from './layout.js'
 import {
   appendAtomicItems,
+  extractAtomicItems,
   generateDeterministicItemId,
   parseAtomicDocument,
   serializeAtomicDocument,
   upsertAtomicItemsById,
+  type AtomicDocNode,
 } from './parser/atomic-items.js'
 import { reconcileDerivedPageManualEdit, serializeDerivedPage } from './parser/derived-page.js'
 import {
@@ -109,6 +111,7 @@ import {
   purgeHostSessionArtifactsAsync,
   recordMemoryEnabledStateInGovernanceMeta,
   redactPurgedRecallNodesOnSession,
+  regenerateAgentDerivedPagesSync,
   removeSessionsFromLineageLedger,
   saveSessionLineageLedger,
   saveSuppressedDerivedKeysSync,
@@ -129,8 +132,9 @@ import {
   type GrowthProposalRecord,
   type ReviewGrowthProposalResult,
 } from './growth-cards.js'
+import { sanitizeSecrets } from './sanitizer.js'
 import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
-import { readAgentTombstones } from './tombstone.js'
+import { isBlockedByTombstone, readAgentTombstones } from './tombstone.js'
 import { MemoryTraceLogger, type MemoryTraceEntry, type MemoryTraceEventKind } from './trace-logger.js'
 import type {
   AgentMemoryView,
@@ -149,6 +153,9 @@ import type {
   MemoryIndexStats,
   MemoryOriginExcerpt,
   PersonaVersionBackupSummary,
+  RememberableCategory,
+  RememberItemOptions,
+  RememberItemResult,
   SelfModelSelectionRef,
   SessionMemoryMode,
   SessionMemoryModeReason,
@@ -287,6 +294,8 @@ export interface ApsisMemoryService {
     readonly maxSessions?: number
   }): Promise<RunDreamingResult>
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
+  /** Actively persist or supersede an atomic memory item on the spot with session provenance & governance guards. */
+  rememberItem(options: RememberItemOptions): Promise<RememberItemResult>
   syncSessionHandoff(agent: Agent): void
 
   // --- Step 2B-2 Governance, Deletion, Tombstones & Growth Cards ---
@@ -1863,6 +1872,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     setHotSessionMapEntry(sessionModes, sid, 'readonly')
     setHotSessionMapEntry(sessionModeReasons, sid, 'fork_readonly')
+    frozenPromptCache.delete(sid)
 
     upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
       mode: 'readonly',
@@ -2046,7 +2056,8 @@ export function apply(ctx: Context, config: Config = {}): void {
               return ''
             }
             const sid = String(agent.session.id)
-            if (getSessionMode(agent.session) === 'incognito') {
+            const mode = getSessionMode(agent.session)
+            if (mode === 'incognito') {
               return ''
             }
             // Spec §4.1.1: Private CORE.md & HANDOFF.md must NEVER enter a shared multi-agent group prompt!
@@ -2078,6 +2089,8 @@ export function apply(ctx: Context, config: Config = {}): void {
               soloAwaySummary,
               maxCoreLines: 200,
               maxSharedItems: 80,
+              includeUsageGuide: true,
+              sessionMode: mode,
             })
 
             frozenPromptCache.set(sid, built)
@@ -2221,6 +2234,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       const recallMsg = buildMemoryRecallUserMessage({
         agentId,
         hits: outcome.hits,
+        ...(outcome.diagnostics?.distinctCandidates !== undefined
+          ? { totalCandidates: outcome.diagnostics.distinctCandidates }
+          : {}),
         ...(isGroup ? { visibleTo: agentId } : {}),
       })
 
@@ -3408,6 +3424,391 @@ export function apply(ctx: Context, config: Config = {}): void {
     return { itemId }
   }
 
+  const inferCurrentSessionTurnNumber = (session: Session): number | undefined => {
+    const events = readSessionEventsSafe(session)
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (ev?.type === 'turn/start') {
+        const t = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        if (Number.isInteger(t) && t >= 1) return t
+      }
+    }
+    let userCount = 0
+    for (const ev of events) {
+      if (ev.type === 'user/message') {
+        const kind = (ev.data as { source?: { kind?: string } } | undefined)?.source?.kind
+        if (kind === 'user' || kind === 'retry') userCount += 1
+      }
+    }
+    return userCount >= 1 ? userCount : undefined
+  }
+
+  const normalizeRememberDedupKey = (input: string): string =>
+    input
+      .normalize('NFKC')
+      .toLowerCase()
+      .replace(/[\s\p{P}\p{S}]+/gu, '')
+
+  const rememberItem: ApsisMemoryService['rememberItem'] = async opts => {
+    if (!isMemoryEnabled()) {
+      return { saved: false, blockedByMode: 'disabled' }
+    }
+
+    const cleanSid = opts.sessionId ? opts.sessionId.trim().replace(/^s_/, '') : undefined
+    if (cleanSid && openDisabledTurnStartSeqs.has(cleanSid)) {
+      return { saved: false, blockedByMode: 'disabled' }
+    }
+
+    const liveSession = cleanSid ? lookupLiveSession(cleanSid) : undefined
+    if (liveSession && isSubagentSession(liveSession)) {
+      return { saved: false, blockedByMode: getSessionMode(liveSession) }
+    }
+    if (liveSession && isSharedGroupSession(liveSession)) {
+      return { saved: false, blockedByMode: 'group_readonly' }
+    }
+    if (cleanSid) {
+      const mode = getSessionMode(liveSession ?? cleanSid)
+      if (mode !== 'write') {
+        return { saved: false, blockedByMode: mode }
+      }
+    }
+
+    if (
+      opts.category !== undefined &&
+      opts.category !== 'facts_and_prefs' &&
+      opts.category !== 'experiences' &&
+      opts.category !== 'observations'
+    ) {
+      throw badRequestError(`Invalid remember category "${String(opts.category)}".`)
+    }
+
+    const collapsed = opts.text.replace(/\s+/gu, ' ').trim().slice(0, 500)
+    if (!collapsed) {
+      return { saved: false, rejectedReason: 'empty' }
+    }
+
+    const { sanitizedText, redactionCount } = sanitizeSecrets(collapsed)
+    const cleanText = sanitizedText.trim()
+    const nonPlaceholderText = cleanText
+      .replace(/\[REDACTED_[A-Z0-9_]+\]/gu, '')
+      .replace(/[\s:='".,;!?()[\]{}<>/\\|-]+/gu, '')
+      .trim()
+    if (!cleanText || nonPlaceholderText.length === 0) {
+      return {
+        saved: false,
+        rejectedReason: 'secret_only',
+        ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+      }
+    }
+
+    const agentId = assertSafeAgentSlug(
+      opts.agentId ??
+        (cleanSid ? resolveAgentIdForSession(liveSession ?? cleanSid) : getDefaultAgentId()),
+    )
+    const resolvedTurn =
+      opts.turnNumber !== undefined && Number.isInteger(opts.turnNumber) && opts.turnNumber >= 1
+        ? opts.turnNumber
+        : liveSession
+          ? inferCurrentSessionTurnNumber(liveSession)
+          : undefined
+    const srcAnchor = cleanSid
+      ? resolvedTurn !== undefined
+        ? `s_${cleanSid}#t${String(resolvedTurn)}`
+        : `s_${cleanSid}`
+      : 'manual'
+    const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+
+    const coreInfra = getCoreInfra()
+    // Preempt stale in-flight background Dreaming on this agent before committing foreground active write
+    coreInfra?.bumpGeneration(`agent:${agentId}`)
+
+    const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
+      const paths = topology.ensureAgentScaffold(agentId)
+      if (cleanSid) {
+        upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
+          origin: 'foreground',
+          agentId,
+          mode: 'write',
+        })
+      }
+
+      const tombstones = [
+        ...readAgentTombstones(cas, paths.forgottenFile),
+        ...(sharePublicFacts ? readAgentTombstones(cas, topology.sharedForgottenFile) : []),
+      ]
+      if (isBlockedByTombstone(cleanText, [srcAnchor], tombstones)) {
+        return { saved: false, rejectedReason: 'blocked_by_tombstone' }
+      }
+
+      const categories: readonly RememberableCategory[] = [
+        'facts_and_prefs',
+        'experiences',
+        'observations',
+      ]
+      const categoryPaths: Readonly<Record<RememberableCategory, string>> = {
+        facts_and_prefs: paths.itemFiles.facts_and_prefs,
+        experiences: paths.itemFiles.experiences,
+        observations: paths.itemFiles.observations,
+      }
+
+      const buckets = new Map<
+        RememberableCategory,
+        {
+          doc: ReturnType<typeof parseAtomicDocument>
+          initialSha: string | null
+          dirty: boolean
+        }
+      >()
+      const existingIds = new Set<string>()
+      for (const f of [topology.sharedFactsFile, ...Object.values(paths.itemFiles)]) {
+        if (!existsSync(f)) continue
+        const parsed = parseAtomicDocument(cas.read(f).content)
+        for (const node of parsed.nodes) {
+          if (node.kind === 'atomic') existingIds.add(node.item.id)
+        }
+      }
+      for (const cat of categories) {
+        const readRes = cas.read(categoryPaths[cat])
+        buckets.set(cat, {
+          doc: parseAtomicDocument(readRes.content),
+          initialSha: readRes.exists ? readRes.sha256 : null,
+          dirty: false,
+        })
+      }
+
+      const findPrivateItemById = (
+        targetId: string,
+      ): { category: RememberableCategory; item: ReturnType<typeof extractAtomicItems>[number] } | null => {
+        for (const cat of categories) {
+          const b = buckets.get(cat)!
+          for (const node of b.doc.nodes) {
+            if (node.kind === 'atomic' && node.item.id === targetId) {
+              return { category: cat, item: node.item }
+            }
+          }
+        }
+        return null
+      }
+
+      const resolveActiveSupersedeTarget = (
+        rawId: string,
+      ): { category: RememberableCategory; item: ReturnType<typeof extractAtomicItems>[number] } | null => {
+        let curId = rawId.trim()
+        const seen = new Set<string>()
+        for (let hop = 0; hop < 8 && curId && !seen.has(curId); hop += 1) {
+          seen.add(curId)
+          const found = findPrivateItemById(curId)
+          if (!found) return null
+          if (!found.item.invalidAt) return found
+          // Follow forward successor if already superseded earlier
+          let nextId: string | undefined
+          for (const cat of categories) {
+            for (const node of buckets.get(cat)!.doc.nodes) {
+              if (node.kind === 'atomic' && node.item.supersedes === curId && !node.item.invalidAt) {
+                nextId = node.item.id
+                break
+              }
+            }
+            if (nextId) break
+          }
+          if (!nextId) return null
+          curId = nextId
+        }
+        return null
+      }
+
+      const normNew = normalizeRememberDedupKey(cleanText)
+      let supersededId: string | undefined
+      let supersededCategory: RememberableCategory | undefined
+      let carriedExtraMeta: Readonly<Record<string, string>> | undefined
+
+      if (opts.supersedesItemId?.trim()) {
+        const located = resolveActiveSupersedeTarget(opts.supersedesItemId)
+        if (located) {
+          if (normalizeRememberDedupKey(located.item.text) === normNew) {
+            return {
+              saved: true,
+              deduplicated: true,
+              itemId: located.item.id,
+              category: located.category,
+              src: located.item.src[0] ?? srcAnchor,
+              fileRelPath: toPosixRelPath(topology.memoryRootDir, categoryPaths[located.category]),
+              ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+              didMutateDisk: false,
+            }
+          }
+          const oldBucket = buckets.get(located.category)!
+          oldBucket.doc = {
+            ...oldBucket.doc,
+            nodes: oldBucket.doc.nodes.map((node): AtomicDocNode => {
+              if (node.kind === 'atomic' && node.item.id === located.item.id) {
+                return {
+                  kind: 'atomic',
+                  item: {
+                    ...node.item,
+                    invalidAt: today,
+                  },
+                  explicitProof: node.explicitProof,
+                }
+              }
+              return node
+            }),
+          }
+          oldBucket.dirty = true
+          supersededId = located.item.id
+          supersededCategory = located.category
+          carriedExtraMeta = located.item.extraMeta
+        }
+      }
+
+      // Idempotent exact-duplicate check across active items
+      for (const cat of categories) {
+        for (const node of buckets.get(cat)!.doc.nodes) {
+          if (
+            node.kind === 'atomic' &&
+            !node.item.invalidAt &&
+            normalizeRememberDedupKey(node.item.text) === normNew
+          ) {
+            if (supersededId) {
+              for (const [dirtyCat, st] of buckets.entries()) {
+                if (!st.dirty) continue
+                cas.write(categoryPaths[dirtyCat], serializeAtomicDocument(st.doc), st.initialSha)
+              }
+              regenerateAgentDerivedPagesSync({
+                paths,
+                cas,
+                todayDate: today,
+                activeFacts: extractAtomicItems(buckets.get('facts_and_prefs')!.doc, {
+                  includeInvalidated: false,
+                }),
+                activeExperiences: extractAtomicItems(buckets.get('experiences')!.doc, {
+                  includeInvalidated: false,
+                }),
+              })
+            }
+            return {
+              saved: true,
+              deduplicated: true,
+              itemId: node.item.id,
+              category: cat,
+              src: node.item.src[0] ?? srcAnchor,
+              fileRelPath: toPosixRelPath(topology.memoryRootDir, categoryPaths[cat]),
+              ...(supersededId ? { supersededItemId: supersededId } : {}),
+              ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+              didMutateDisk: Boolean(supersededId),
+            }
+          }
+        }
+      }
+
+      const targetCategory: RememberableCategory =
+        opts.category ?? supersededCategory ?? 'facts_and_prefs'
+      let newId = generateDeterministicItemId(`${srcAnchor}:${targetCategory}:${cleanText}`)
+      let salt = 1
+      while (existingIds.has(newId)) {
+        newId = generateDeterministicItemId(`${srcAnchor}:${targetCategory}:${cleanText}#${String(salt)}`)
+        salt += 1
+      }
+
+      const destBucket = buckets.get(targetCategory)!
+      destBucket.doc = appendAtomicItems(destBucket.doc, [
+        {
+          id: newId,
+          text: cleanText,
+          src: [srcAnchor],
+          proof: 1,
+          since: today,
+          ...(supersededId ? { supersedes: supersededId } : {}),
+          ...(carriedExtraMeta ? { extraMeta: carriedExtraMeta } : {}),
+        },
+      ])
+      destBucket.dirty = true
+
+      for (const [cat, st] of buckets.entries()) {
+        if (!st.dirty) continue
+        cas.write(categoryPaths[cat], serializeAtomicDocument(st.doc), st.initialSha)
+      }
+
+      // Refresh derived pages (`CORE.md`, `cognition/*`) + `.snapshots/baseline/` inside the same commit
+      // so `MemoryFileWatcher` NEVER mistakes active AI writes for manual `pinned` edits!
+      regenerateAgentDerivedPagesSync({
+        paths,
+        cas,
+        todayDate: today,
+        activeFacts: extractAtomicItems(buckets.get('facts_and_prefs')!.doc, {
+          includeInvalidated: false,
+        }),
+        activeExperiences: extractAtomicItems(buckets.get('experiences')!.doc, {
+          includeInvalidated: false,
+        }),
+      })
+
+      return {
+        saved: true,
+        itemId: newId,
+        category: targetCategory,
+        src: srcAnchor,
+        fileRelPath: toPosixRelPath(topology.memoryRootDir, categoryPaths[targetCategory]),
+        ...(supersededId ? { supersededItemId: supersededId } : {}),
+        ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+        didMutateDisk: true,
+      }
+    }
+
+    let rawRes: RememberItemResult & { readonly didMutateDisk?: boolean }
+    if (coreInfra) {
+      const handle = coreInfra.enqueueTask({
+        kind: 'memory:remember',
+        label: `Persist active memory item for ${agentId}`,
+        scopeKey: `agent:${agentId}`,
+        priority: 'high',
+        preemptible: false,
+        async run(taskCtx) {
+          return taskCtx.commit(runSync)
+        },
+      })
+      rawRes = await handle.result
+    } else {
+      rawRes = runSync()
+    }
+
+    const { didMutateDisk, ...publicRes } = rawRes
+    if (publicRes.supersededItemId) {
+      purgedItemIds.add(publicRes.supersededItemId)
+    }
+    if (didMutateDisk) {
+      // Preserve Prefix KV Cache for the active session `cleanSid`, while letting newly opened sessions see updated `CORE.md`
+      for (const cachedSid of [...frozenPromptCache.keys()]) {
+        if (cachedSid !== cleanSid) {
+          frozenPromptCache.delete(cachedSid)
+        }
+      }
+      await reconcileAgentIndex(agentId, false, false)
+    }
+
+    traceLogger.record({
+      kind: 'governance',
+      agentId,
+      ...(cleanSid ? { sessionId: cleanSid } : {}),
+      action: 'memory_remember',
+      outcome: publicRes.saved
+        ? publicRes.deduplicated
+          ? 'deduplicated'
+          : 'saved'
+        : (publicRes.blockedByMode ?? publicRes.rejectedReason ?? 'rejected'),
+      queryPreview: cleanText,
+      details: {
+        category: publicRes.category ?? opts.category ?? 'facts_and_prefs',
+        ...(publicRes.itemId ? { itemId: publicRes.itemId } : {}),
+        ...(publicRes.supersededItemId ? { supersededItemId: publicRes.supersededItemId } : {}),
+        ...(publicRes.redactedSecrets ? { redactedSecrets: publicRes.redactedSecrets } : {}),
+      },
+    })
+
+    return publicRes
+  }
+
   // --- Step 2B-2 Governance, Cascade Deletion, Tombstones & Growth Card Implementations ---
 
   const reconcileSessionTurnReplacement: ApsisMemoryService['reconcileSessionTurnReplacement'] =
@@ -4493,14 +4894,14 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     )
   })
 
-  // 7. Register On-Demand Agent Tools: `memory_search` & `memory_read_origin` (strict `incognito` & `sharePublicFacts` gates!)
+  // 7. Register On-Demand Agent Tools: `memory_search`, `memory_read_origin` & `memory_remember` (strict `enabled`, `incognito` & `sharePublicFacts` gates!)
   ctx.inject(['tools'], child => {
     child.effect(() =>
       child.tools.register(
         defineTool({
           name: 'memory_search',
           description:
-            'Search long-term plain-text memory items (facts, preferences, experiences) using Chinese/multilingual FTS5.',
+            'Search long-term memory items by keywords or proper nouns. Relevant items are already auto-recalled per turn in <apsis-memory-recall>; do NOT repeat the same query keywords unless omitted > 0 or pivoting to a different entity/topic.',
           parameters: {
             query: {
               type: 'string',
@@ -4541,6 +4942,9 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           },
           isConcurrencySafe: () => true,
           async execute(args, exec) {
+            if (!isMemoryEnabled()) {
+              return { blockedByMode: 'disabled', hits: [] }
+            }
             if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
               return { blockedByMode: 'incognito', hits: [] }
             }
@@ -4843,6 +5247,13 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           },
           isConcurrencySafe: () => true,
           async execute(args, exec) {
+            if (!isMemoryEnabled()) {
+              return {
+                found: false,
+                itemId: args.itemId,
+                blockedByMode: 'disabled',
+              }
+            }
             if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
               return {
                 found: false,
@@ -4883,6 +5294,86 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               found: false,
               itemId: args.itemId,
             }
+          },
+        }),
+      ),
+    )
+
+    child.effect(() =>
+      child.tools.register(
+        defineTool({
+          name: 'memory_remember',
+          description:
+            'Persist or update a concise, durable atomic memory item immediately in write-mode sessions (without waiting for background Dreaming). Use only when the user explicitly asks to remember/update something on the spot or to capture a high-salience durable fact, preference, or note; never store secrets or transient chatter.',
+          parameters: {
+            text: {
+              type: 'string',
+              required: true,
+              description:
+                'Single-sentence self-contained memory statement in the conversation language (no secrets or credentials).',
+            },
+            category: {
+              type: 'string',
+              enum: ['facts_and_prefs', 'experiences', 'observations'],
+              description:
+                'Target ledger: facts_and_prefs (default), experiences, or observations.',
+            },
+            supersedesItemId: {
+              type: 'string',
+              description:
+                'Optional existing private memory item ID (m_...) superseded/updated by this new statement.',
+            },
+          },
+          output: {
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                saved: { type: 'boolean', required: true },
+                itemId: { type: 'string' },
+                category: { type: 'string' },
+                src: { type: 'string' },
+                fileRelPath: { type: 'string' },
+                supersededItemId: { type: 'string' },
+                deduplicated: { type: 'boolean' },
+                redactedSecrets: { type: 'integer' },
+                blockedByMode: { type: 'string' },
+                rejectedReason: { type: 'string' },
+              },
+            },
+            render(_args, value) {
+              return [{ type: 'text', text: JSON.stringify(value, null, 2) }]
+            },
+          },
+          isConcurrencySafe: () => false,
+          async execute(args, exec) {
+            if (!isMemoryEnabled()) {
+              return { saved: false, blockedByMode: 'disabled' }
+            }
+            if (!exec.agent?.session) {
+              return { saved: false, blockedByMode: 'no_session' }
+            }
+            if (!isForegroundAgent(exec.agent)) {
+              return { saved: false, blockedByMode: getSessionMode(exec.agent.session) }
+            }
+            if (isSharedGroupSession(exec.agent.session)) {
+              return { saved: false, blockedByMode: 'group_readonly' }
+            }
+            const sid = String(exec.agent.session.id)
+            const turnNumber = inferCurrentSessionTurnNumber(exec.agent.session)
+            const cat =
+              args.category === 'facts_and_prefs' ||
+              args.category === 'experiences' ||
+              args.category === 'observations'
+                ? args.category
+                : undefined
+            return rememberItem({
+              text: args.text,
+              ...(cat ? { category: cat } : {}),
+              ...(args.supersedesItemId ? { supersedesItemId: args.supersedesItemId } : {}),
+              sessionId: sid,
+              ...(turnNumber !== undefined ? { turnNumber } : {}),
+            })
           },
         }),
       ),
@@ -5141,6 +5632,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     previewHistoricalSessions,
     consolidateHistoricalSessions,
     addQuickNote,
+    rememberItem,
     syncSessionHandoff,
     reconcileSessionTurnReplacement,
     previewDeleteSessionCascade,

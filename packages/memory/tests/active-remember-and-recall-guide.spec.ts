@@ -1,0 +1,492 @@
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterAll, describe, expect, it } from 'vitest'
+import ApsisCoreInfra from '@apsis-ai/core-infra'
+import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import ApsisMemory, { extractAtomicItems, parseAtomicDocument } from '../src/index.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const repoRoot = resolve(here, '../../..')
+const req = createRequire(join(here, '../package.json'))
+const baseReq = createRequire(
+  realpathSync(
+    join(repoRoot, 'packages/bundle-app/node_modules/@deepseek-ai/dsh-base/package.json'),
+  ),
+)
+const imp = <T = any>(spec: string): Promise<T> => import(pathToFileURL(spec).href) as Promise<T>
+
+const LlmMod = await imp(req.resolve('@deepseek-ai/dsh-llm'))
+const SessionModule = await imp(req.resolve('@deepseek-ai/dsh-session'))
+const AgentRegistry = (await imp(req.resolve('@deepseek-ai/dsh-agent'))).default
+const SystemPrompt = (await imp(req.resolve('@deepseek-ai/dsh-system-prompt'))).default
+const ToolRuntime = (await imp(req.resolve('@deepseek-ai/dsh-tools'))).default
+const AgentLoop = (await imp(baseReq.resolve('@deepseek-ai/dsh-agent-loop'))).default
+const NativeToolExecutorMod = await imp(baseReq.resolve('@deepseek-ai/dsh-tool-executor-native'))
+const NativeToolExecutor = NativeToolExecutorMod.default ?? NativeToolExecutorMod
+const Projections = (await imp(baseReq.resolve('@deepseek-ai/dsh-session-projection'))).default
+const JsonlPersistenceMod = await imp(
+  baseReq.resolve('@deepseek-ai/dsh-session-persistence-jsonl'),
+)
+const JsonlPersistence = JsonlPersistenceMod.default ?? JsonlPersistenceMod
+const SqliteQueryMod = await imp(baseReq.resolve('@deepseek-ai/dsh-session-query-sqlite'))
+const SqliteQuery = SqliteQueryMod.default ?? SqliteQueryMod
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+
+const sandboxes: string[] = []
+function makeSandbox(label: string): string {
+  const dir = mkdtempSync(join(tmpdir(), `apsis-active-mem-${label}-`))
+  sandboxes.push(dir)
+  return dir
+}
+
+afterAll(() => {
+  for (const dir of sandboxes) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+    } catch {
+      // Ignore cleanup errors on Windows
+    }
+  }
+})
+
+async function bootRealHost(label: string, memoryConfig: Record<string, unknown> = {}) {
+  const root = makeSandbox(label)
+  const ctx = new Context()
+  const llmRequests: any[] = []
+
+  await ctx.plugin(LlmMod.default)
+  await ctx.plugin(SessionModule.default)
+  await ctx.plugin(Projections)
+  await ctx.plugin(JsonlPersistence, { root: join(root, 'sessions-jsonl') })
+  await ctx.plugin(SqliteQuery, { path: join(root, 'session-query.sqlite') })
+  await ctx.plugin(SystemPrompt, {})
+  await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolExecutor)
+  await ctx.plugin(AgentRegistry)
+  await ctx.plugin(AgentLoop, { agents: [] })
+
+  class MockAdapter extends LlmAdapter {
+    override resolveModel(provider: string, model: string) {
+      return Promise.resolve({ provider, id: model, name: model })
+    }
+    override async *stream(request: unknown) {
+      llmRequests.push(request)
+      const text = '好的，我已经记下来啦。'
+      yield { type: 'block-start' as const, index: 0, blockType: 'text' as const }
+      yield { type: 'text-delta' as const, index: 0, text }
+      yield { type: 'block-end' as const, index: 0, block: { type: 'text' as const, text } }
+      yield { type: 'usage' as const, usage: { inputTokens: 36, outputTokens: 10 } }
+      yield { type: 'finish' as const, reason: { kind: 'stop' as const } }
+    }
+  }
+  ctx.effect(() => ctx.llm.registerAdapter(['mock'], new MockAdapter()))
+
+  ctx.plugin(ApsisCoreInfra, {
+    storageDir: join(root, 'infra'),
+    yieldCooldownMs: 0,
+  })
+
+  const memScope = ctx.plugin(ApsisMemory, {
+    memoryRootDir: join(root, 'memory'),
+    externalIndexRootDir: join(root, 'cache', 'memory-index'),
+    externalModelsCacheDir: join(root, 'cache', 'models'),
+    externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
+    defaultAgentId: 'liora',
+    embedding: { mode: 'disabled' },
+    autoDreamOnIdle: false,
+    ...memoryConfig,
+  } as any) as any
+
+  await sleep(60)
+  return { root, ctx, mem: ctx.apsisMemory, memScope, llmRequests }
+}
+
+async function say(agent: { followup(m: any): void; whenIdle(): Promise<void> }, text: string) {
+  agent.followup(
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }],
+    }),
+  )
+  await agent.whenIdle()
+}
+
+describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discipline', () => {
+  it('1. actively persists & supersedes items with session `#tN` provenance, refreshes CORE.md without false `pinned` locks, deduplicates in Dreaming, and cascades cleanly on session delete', async () => {
+    const { ctx, mem } = await bootRealHost('e2e-remember')
+    try {
+      const rememberTool = ctx.tools.get('memory_remember')!
+      const searchTool = ctx.tools.get('memory_search')!
+      const originTool = ctx.tools.get('memory_read_origin')!
+      expect(rememberTool).toBeDefined()
+      expect(searchTool).toBeDefined()
+      expect(originTool).toBeDefined()
+
+      const { agent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('remember-main-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+
+      // Turn 1: User states an explicit preference and asks to remember it on the spot
+      await say(agent, '当场记住：我主力包管理器只用 pnpm，严禁用 npm。')
+
+      const saved1 = (await rememberTool.execute(
+        {
+          text: '用户主力包管理器固定使用 pnpm，禁用 npm。',
+          category: 'facts_and_prefs',
+        },
+        { agent } as any,
+      )) as {
+        saved: boolean
+        itemId?: string
+        src?: string
+        category?: string
+      }
+
+      expect(saved1.saved).toBe(true)
+      expect(saved1.itemId).toMatch(/^m_[a-f0-9]+$/)
+      expect(saved1.src).toBe('s_remember-main-01#t1')
+
+      // Verify `CORE.md` updated in-place AND flushing quiet maintenance does NOT falsely mark `pinned`!
+      await mem.flushQuietMaintenance('liora')
+      const paths = mem.topology.forAgent('liora')
+      const coreAfterSave = mem.cas.read(paths.coreFile).content
+      expect(coreAfterSave).toContain('pnpm')
+      expect(coreAfterSave).not.toContain('<!-- pinned')
+
+      // Immediately searchable via `memory_search` AND verbatim `#t1` excerpt readable via `memory_read_origin`
+      const searchOut1 = (await searchTool.execute({ query: 'pnpm' }, { agent } as any)) as {
+        hits: { itemId: string; text: string }[]
+      }
+      expect(searchOut1.hits.some(h => h.itemId === saved1.itemId)).toBe(true)
+
+      const originOut1 = (await originTool.execute(
+        { itemId: saved1.itemId! },
+        { agent } as any,
+      )) as {
+        found: boolean
+        src?: string[]
+        excerpts?: { turnNumber: number; userText: string }[]
+      }
+      expect(originOut1.found).toBe(true)
+      expect(originOut1.src).toEqual(['s_remember-main-01#t1'])
+      expect(originOut1.excerpts?.[0]?.turnNumber).toBe(1)
+      expect(originOut1.excerpts?.[0]?.userText).toContain('严禁用 npm')
+
+      // Turn 2: User updates the rule on the spot -> `supersedesItemId` invalidates old item atomically
+      await say(agent, '改一下刚才那条：现在 pnpm 和 bun 都可以用啦。')
+      const saved2 = (await rememberTool.execute(
+        {
+          text: '用户主力包管理器使用 pnpm 与 bun，禁用 npm。',
+          supersedesItemId: saved1.itemId!,
+        },
+        { agent } as any,
+      )) as {
+        saved: boolean
+        itemId?: string
+        src?: string
+        supersededItemId?: string
+      }
+      expect(saved2.saved).toBe(true)
+      expect(saved2.supersededItemId).toBe(saved1.itemId)
+      expect(saved2.src).toBe('s_remember-main-01#t2')
+
+      // Subsequent offline Dreaming sees existing active item and neither duplicates it nor double-counts proof!
+      let organizerPromptSawExisting = false
+      await mem.runDreaming({
+        agentId: 'liora',
+        async customInvokeLlm(input) {
+          if (input.prompt.includes(saved2.itemId!)) {
+            organizerPromptSawExisting = true
+          }
+          // Even if organizer LLM tries to re-add the exact same text AND increment proof on the same turn `#t2`:
+          return {
+            text: JSON.stringify({
+              operations: [
+                {
+                  op: 'add_item',
+                  target: 'facts_and_prefs',
+                  text: '用户主力包管理器使用 pnpm 与 bun，禁用 npm。',
+                  turnNumbers: [2],
+                },
+                {
+                  op: 'increment_proof',
+                  itemId: saved2.itemId,
+                  turnNumbers: [2],
+                },
+              ],
+            }),
+            totalTokens: 90,
+          }
+        },
+      })
+      expect(organizerPromptSawExisting).toBe(true)
+
+      const activeAfterDream = extractAtomicItems(
+        parseAtomicDocument(mem.cas.read(paths.itemFiles.facts_and_prefs).content),
+        { includeInvalidated: false },
+      )
+      expect(activeAfterDream).toHaveLength(1)
+      expect(activeAfterDream[0]?.id).toBe(saved2.itemId)
+      expect(activeAfterDream[0]?.proof ?? 1).toBe(1)
+
+      // Cascade delete of `remember-main-01` purges BOTH `saved1` (invalidated) and `saved2` (active), plus `CORE.md` & traces!
+      const delRes = await mem.deleteSessionCascade('remember-main-01')
+      expect(delRes.deletedItemIds).toContain(saved1.itemId)
+      expect(delRes.deletedItemIds).toContain(saved2.itemId)
+      expect(mem.cas.read(paths.itemFiles.facts_and_prefs).content).not.toContain('pnpm')
+      expect(mem.cas.read(paths.coreFile).content).not.toContain('pnpm')
+      expect(
+        mem.readDiagnosticTraces({ sessionId: 'remember-main-01' }),
+      ).toHaveLength(0)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('2. enforces disabled, readonly, fork_readonly, incognito, subagent, secret-scrubbing, and tombstone gates', async () => {
+    const { ctx, mem, memScope } = await bootRealHost('remember-gates')
+    try {
+      const rememberTool = ctx.tools.get('memory_remember')!
+      const searchTool = ctx.tools.get('memory_search')!
+      const originTool = ctx.tools.get('memory_read_origin')!
+
+      // A. Readonly session rejects `memory_remember`
+      const { agent: roAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('ro-sess-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      mem.setSessionMode(roAgent.session, 'readonly')
+      await say(roAgent, '只读模式测试。')
+      const roOut = (await rememberTool.execute(
+        { text: '只读模式不允许写入。' },
+        { agent: roAgent } as any,
+      )) as { saved: boolean; blockedByMode?: string }
+      expect(roOut).toEqual({ saved: false, blockedByMode: 'readonly' })
+
+      // B. Incognito session rejects `memory_remember`
+      const { agent: incogAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('incog-sess-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      mem.setSessionMode(incogAgent.session, 'incognito')
+      await say(incogAgent, '无痕模式测试。')
+      const incogOut = (await rememberTool.execute(
+        { text: '无痕模式不允许写入。' },
+        { agent: incogAgent } as any,
+      )) as { saved: boolean; blockedByMode?: string }
+      expect(incogOut).toEqual({ saved: false, blockedByMode: 'incognito' })
+
+      // C. Seeded fork child (`fork_readonly`) & subagent both reject `memory_remember` while parent mainline stays `write`
+      const { agent: mainAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('main-sess-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await say(mainAgent, '主线第一句话。')
+      const events = mainAgent.session.snapshotEvents()
+
+      const { agent: forkChild } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('fork-child-01'),
+        seed: events,
+        inheritedEventCount: SessionModule.SessionLogOffset(events.length),
+        meta: { isSeeded: true },
+        agentOptions: { provider: 'mock', model: 'm' },
+      } as any)
+      const forkOut = (await rememberTool.execute(
+        { text: '分叉子会话不允许污染长期记忆。' },
+        { agent: forkChild } as any,
+      )) as { saved: boolean; blockedByMode?: string }
+      expect(forkOut).toEqual({ saved: false, blockedByMode: 'readonly' })
+      expect(mem.getSessionMode(mainAgent.session)).toBe('write')
+
+      const { agent: subAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('subagent-01'),
+        seed: events,
+        inheritedEventCount: SessionModule.SessionLogOffset(events.length),
+        meta: { isSeeded: true, origin: 'subagent', parentSession: mainAgent.session.id },
+        agentOptions: { provider: 'mock', model: 'm' },
+      } as any)
+      const subOut = (await rememberTool.execute(
+        { text: '子代理不允许直接写入长期记忆。' },
+        { agent: subAgent } as any,
+      )) as { saved: boolean; blockedByMode?: string }
+      expect(subOut).toEqual({ saved: false, blockedByMode: 'readonly' })
+
+      // D. Secret scrubbing: pure secret is rejected (`secret_only`), mixed fact scrubs credential before disk write
+      const pureSecretOut = (await rememberTool.execute(
+        { text: 'sk-proj-1234567890abcdefghijklmnop' },
+        { agent: mainAgent } as any,
+      )) as { saved: boolean; rejectedReason?: string }
+      expect(pureSecretOut.saved).toBe(false)
+      expect(pureSecretOut.rejectedReason).toBe('secret_only')
+
+      const mixedSecretOut = (await rememberTool.execute(
+        { text: '本地测试网关端口是 4310，测试密钥 sk-proj-1234567890abcdefghijklmnop' },
+        { agent: mainAgent } as any,
+      )) as { saved: boolean; itemId?: string; redactedSecrets?: number }
+      expect(mixedSecretOut.saved).toBe(true)
+      expect(mixedSecretOut.redactedSecrets).toBe(1)
+      const factsRaw = mem.cas.read(mem.topology.forAgent('liora').itemFiles.facts_and_prefs).content
+      expect(factsRaw).not.toContain('sk-proj-1234567890')
+      expect(factsRaw).toContain('[REDACTED_API_KEY]')
+
+      // E. Tombstone block: once forgotten via `forgetItem`, `memory_remember` refuses to resurrect the forgotten fact
+      await mem.forgetItem(mixedSecretOut.itemId!, { agentId: 'liora', reason: 'forget gateway port' })
+      const tombBlocked = (await rememberTool.execute(
+        { text: '本地测试网关端口是 4310' },
+        { agent: mainAgent } as any,
+      )) as { saved: boolean; rejectedReason?: string }
+      expect(tombBlocked.saved).toBe(false)
+      expect(tombBlocked.rejectedReason).toBe('blocked_by_tombstone')
+
+      // F. Global `enabled: false` blocks all 3 tools cleanly
+      memScope.update({
+        memoryRootDir: mem.topology.memoryRootDir,
+        externalIndexRootDir: mem.topology.externalIndexRootDir,
+        externalModelsCacheDir: mem.topology.externalModelsCacheDir,
+        externalTraceLogFile: mem.topology.externalTraceLogFile,
+        defaultAgentId: 'liora',
+        embedding: { mode: 'disabled' },
+        autoDreamOnIdle: false,
+        enabled: false,
+      })
+      await sleep(30)
+      expect(
+        await rememberTool.execute({ text: '关闭态禁写' }, { agent: mainAgent } as any),
+      ).toEqual({ saved: false, blockedByMode: 'disabled' })
+      expect(
+        await searchTool.execute({ query: '网关' }, { agent: mainAgent } as any),
+      ).toEqual({ blockedByMode: 'disabled', hits: [] })
+      expect(
+        await originTool.execute({ itemId: 'm_any' }, { agent: mainAgent } as any),
+      ).toEqual({ found: false, itemId: 'm_any', blockedByMode: 'disabled' })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('3. injects session-frozen anti-duplicate discipline (even on Day-1 blank CORE.md) and surfaces exact `<apsis-memory-recall omitted="N">` only when distinct matches exceed budget', async () => {
+    const { ctx, mem, llmRequests } = await bootRealHost('recall-guide', {
+      maxRecalledItems: 2,
+    })
+    try {
+      const extractSystemText = (reqObj: any): string => {
+        const fromField = typeof reqObj?.system === 'string' ? reqObj.system : ''
+        const fromMsgs = (reqObj?.messages ?? [])
+          .filter((m: any) => m.role === 'system')
+          .flatMap((m: any) => m.content ?? [])
+          .map((b: any) => (typeof b?.text === 'string' ? b.text : ''))
+          .join('\n')
+        return [fromField, fromMsgs].filter(Boolean).join('\n')
+      }
+
+      // Day-1 blank Agent in `write` mode STILL receives `### Memory Recall & Tool Discipline`!
+      const { agent: writeAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('guide-write-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await say(writeAgent, '你好呀')
+      const firstSys = extractSystemText(llmRequests.at(-1))
+      expect(firstSys).toContain('### Memory Recall & Tool Discipline')
+      expect(firstSys).toContain('NEVER call `memory_search` repeating keywords/concepts')
+      expect(firstSys).toContain('Call `memory_remember` only when')
+
+      // Readonly session swaps write instruction to explicit `do NOT call memory_remember`, while incognito emits zero memory prompt
+      const { agent: roAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('guide-ro-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      mem.setSessionMode(roAgent.session, 'readonly')
+      await say(roAgent, '只读问候')
+      const roSys = extractSystemText(llmRequests.at(-1))
+      expect(roSys).toContain('do NOT call `memory_remember`')
+
+      const { agent: incogAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('guide-incog-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      mem.setSessionMode(incogAgent.session, 'incognito')
+      await say(incogAgent, '无痕问候')
+      const incogSys = extractSystemText(llmRequests.at(-1))
+      expect(incogSys).not.toContain('<apsis-memory-snapshot>')
+
+      // Seed 11 unrelated background items so 4 matching items stay below the 30% corpus high-DF stopword ceiling (`4/15 < 0.3`)
+      for (const filler of [
+        '日常饮食偏好：早上喜欢喝温热的美式咖啡。',
+        '桌面快捷键设置：截图呼出绑定在 Alt+Shift+S。',
+        '周末休息习惯：下雨天喜欢听白噪音看书。',
+        '显示器的色温夜间固定调到暖色护眼档。',
+        '键盘轴体偏好：平时打字偏爱轻压力线性轴。',
+        '旅行出行习惯：高铁优先选靠窗安静车厢。',
+        '音乐歌单偏好：深夜写代码常听器乐爵士。',
+        '备份归档策略：每周末把照片同步到移动硬盘。',
+        '终端配色主题：习惯低对比度深灰背景配色。',
+        '天气提醒城市：默认关注杭州与上海两地天气。',
+        '运动健身安排：每周三晚上固定慢跑五公里。',
+      ]) {
+        await mem.rememberItem({
+          agentId: 'liora',
+          sessionId: 'guide-write-01',
+          turnNumber: 1,
+          text: filler,
+        })
+      }
+
+      // Seed 2 distinct items matching "星回架构": fits within `maxRecalledItems: 2` -> NO `omitted` attribute!
+      await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'guide-write-01',
+        turnNumber: 1,
+        text: '星回架构第一条：采用明文 Markdown 作为唯一事实源。',
+      })
+      await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'guide-write-01',
+        turnNumber: 1,
+        text: '星回架构第二条：SQLite 影子索引外置到缓存目录隔离运行。',
+      })
+
+      await say(writeAgent, '帮我回顾一下星回架构的设计要点')
+      const reqWith2 = llmRequests.at(-1)
+      const recallWith2 = (reqWith2?.messages ?? []).find(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      expect(recallWith2).toBeDefined()
+      expect(recallWith2.content[0].text).toContain('<apsis-memory-recall>\n')
+      expect(recallWith2.content[0].text).not.toContain('omitted=')
+      expect(recallWith2.source.references[0].omittedMessages).toBe(0)
+
+      // Add 2 more distinct items matching "星回架构" (4 total > `maxRecalledItems: 2`) -> `<apsis-memory-recall omitted="2">`!
+      await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'guide-write-01',
+        turnNumber: 2,
+        text: '星回架构第三条：分叉对话只锁子分支为只读模式保护主线。',
+      })
+      await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'guide-write-01',
+        turnNumber: 2,
+        text: '星回架构第四条：双向受控成长建议卡须经双方共同审批才生效。',
+      })
+
+      await say(writeAgent, '请列出星回架构的要点')
+      const reqWith4 = llmRequests.at(-1)
+      const recallWith4 = (reqWith4?.messages ?? []).findLast(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      expect(recallWith4).toBeDefined()
+      expect(recallWith4.content[0].text).toContain('<apsis-memory-recall omitted="2">')
+      expect(recallWith4.source.references[0].omittedMessages).toBe(2)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})

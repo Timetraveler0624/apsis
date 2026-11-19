@@ -179,6 +179,30 @@ export interface ForgetItemResult {
   readonly refreshedDerivedPages: readonly string[]
 }
 
+export type RememberableCategory = 'facts_and_prefs' | 'experiences' | 'observations'
+
+export interface RememberItemOptions {
+  readonly text: string
+  readonly category?: RememberableCategory
+  readonly supersedesItemId?: string
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly turnNumber?: number
+}
+
+export interface RememberItemResult {
+  readonly saved: boolean
+  readonly itemId?: string
+  readonly category?: RememberableCategory
+  readonly src?: string
+  readonly fileRelPath?: string
+  readonly supersededItemId?: string
+  readonly deduplicated?: boolean
+  readonly redactedSecrets?: number
+  readonly blockedByMode?: string
+  readonly rejectedReason?: 'empty' | 'secret_only' | 'blocked_by_tombstone'
+}
+
 export interface ArchiveExpiredItemsResult {
   readonly agentId: string
   readonly archivedCount: number

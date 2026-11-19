@@ -227,7 +227,7 @@ ${LANGUAGE_PRESERVATION_RULE}
 Ops: add_item(target,text,turnNumbers), supersede_item(oldItemId,newText,turnNumbers), increment_proof(itemId,turnNumbers), append_journal(paragraph,turnNumbers), propose_growth_card(title,summary,turnNumbers). Never cite <secondary-compacted-context>.`
 
 const COMPACTED_SUMMARY_BLOCK_RE = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/giu
-const RECALL_XML_BLOCK_RE = /<apsis-memory-(?:recall|snapshot)>[\s\S]*?<\/apsis-memory-(?:recall|snapshot)>/giu
+const RECALL_XML_BLOCK_RE = /<apsis-memory-(?:recall|snapshot)(?:\s+[^>]*)?>[\s\S]*?<\/apsis-memory-(?:recall|snapshot)>/giu
 
 export function loadPersistedDreamingState(stateFilePath: string): PersistedDreamingState {
   if (!existsSync(stateFilePath)) {

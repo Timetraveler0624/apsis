@@ -2114,6 +2114,9 @@ export function filterPurgedItemsFromRecallMessages<
     const keptBadges = Array.isArray(src.items)
       ? src.items.filter(b => !purgedItemIds.has(b.itemId))
       : []
+    const prevRef = src.references?.[0]
+    const preservedOmitted = Math.max(0, prevRef?.omittedMessages ?? 0)
+    const preservedTruncated = Boolean(prevRef?.truncated)
 
     out.push(
       createUserMessage({
@@ -2124,8 +2127,8 @@ export function filterPurgedItemsFromRecallMessages<
             {
               label: `Long-Term Memory (${String(keptIds.length)})`,
               retainedMessages: keptIds.length,
-              omittedMessages: 0,
-              truncated: false,
+              omittedMessages: preservedOmitted,
+              truncated: preservedTruncated,
             },
           ],
           agentId: src.agentId ?? 'default',

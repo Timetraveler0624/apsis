@@ -49,7 +49,11 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
   const totalCandidates = Math.max(keptHits.length, input.totalCandidates ?? input.hits.length)
   const omittedMessages = Math.max(0, totalCandidates - keptHits.length)
 
-  const body = `<apsis-memory-recall>\n${lines.join('\n')}\n</apsis-memory-recall>`
+  const openTag =
+    omittedMessages > 0 || truncated
+      ? `<apsis-memory-recall omitted="${String(omittedMessages)}">`
+      : '<apsis-memory-recall>'
+  const body = `${openTag}\n${lines.join('\n')}\n</apsis-memory-recall>`
 
   return createUserMessage({
     source: {

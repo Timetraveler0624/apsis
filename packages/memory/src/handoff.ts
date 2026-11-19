@@ -294,6 +294,9 @@ export interface FrozenMemoryPromptInput {
   readonly maxCoreLines?: number
   /** Hard ceiling on `shared/facts.md` items (`<= 80`). */
   readonly maxSharedItems?: number
+  /** Append concise anti-duplicate recall & active write tool discipline (`interpolate: false` safe). */
+  readonly includeUsageGuide?: boolean
+  readonly sessionMode?: 'write' | 'readonly'
 }
 
 /**
@@ -351,6 +354,21 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
 
   if (input.soloAwaySummary) {
     sections.push(`### Notes While Away\n- ${input.soloAwaySummary}`)
+  }
+
+  if (input.includeUsageGuide) {
+    const writeDiscipline =
+      input.sessionMode === 'readonly'
+        ? '- Session memory is read-only (`readonly`); do NOT call `memory_remember`.'
+        : '- Call `memory_remember` only when the user explicitly asks to remember/update something immediately or to capture a durable, high-salience fact, preference, or note on the spot (pass `supersedesItemId` when replacing an outdated `m_...` item; never store secrets or transient chatter).'
+    sections.push(
+      [
+        '### Memory Recall & Tool Discipline',
+        '- Relevant items are auto-injected before each turn in `<apsis-memory-recall>`; NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall omitted="N">` shows `N > 0` or you need to look up a different proper noun/topic not mentioned in the message.',
+        '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',
+        writeDiscipline,
+      ].join('\n'),
+    )
   }
 
   if (sections.length === 0) return ''

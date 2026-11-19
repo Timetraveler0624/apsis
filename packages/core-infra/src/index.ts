@@ -82,6 +82,8 @@ export interface ApsisCoreInfraService {
   resolveModelSlot(target: AuxiliaryModelTarget): ResolvedModelRoute | null
   getModelSlotView(slotId: AuxiliaryModelSlotId): ModelSlotView
   invokeAuxiliaryModel(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult>
+  getDailyTokenBudget(): number
+  isDailyBudgetExceeded(): boolean
   registerPricingRate(rate: ModelPricingRatePerMillion): void
   getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
 
@@ -162,6 +164,21 @@ export const Config = z.object({
         i18nKey: 'apsis.coreInfra.fields.maxConcurrentTasks',
       }),
     ),
+  dailyBackgroundTokenBudget: z
+    .number()
+    .min(0)
+    .max(100_000_000)
+    .default(500_000)
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'scheduler',
+        order: 45,
+        advanced: true,
+        i18nKey: 'apsis.coreInfra.fields.dailyBackgroundTokenBudget',
+      }),
+    ),
 })
 
 export interface Config {
@@ -171,6 +188,7 @@ export interface Config {
   judgeModel?: Volatile<ModelRouteConfig> | ModelRouteConfig
   yieldCooldownMs?: Volatile<number> | number
   maxConcurrentTasks?: Volatile<number> | number
+  dailyBackgroundTokenBudget?: Volatile<number> | number
 }
 
 export const name = 'apsis-core-infra'
@@ -255,8 +273,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     onChange: emitChange,
   })
 
+  const getDailyTokenBudget = (): number =>
+    Math.max(0, Math.floor(readVolatile(config.dailyBackgroundTokenBudget, 500_000)))
+
   const ledger = new BackgroundUsageLedger({
     storageFilePath: usageFilePath,
+    getDailyTokenBudget,
     onChange: emitChange,
   })
 
@@ -282,6 +304,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       return null
     },
     getLlmRuntime: () => (ctx as unknown as { get(k: 'llm'): Context['llm'] | undefined }).get('llm'),
+    getDailyTokenBudget,
     ledger,
   })
 
@@ -438,6 +461,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     resolveModelSlot: target => models.resolveSlot(target),
     getModelSlotView: slotId => models.getSlotView(slotId),
     invokeAuxiliaryModel: input => models.invoke(input),
+    getDailyTokenBudget,
+    isDailyBudgetExceeded: () => ledger.isDailyBudgetExceeded(getDailyTokenBudget()),
     registerPricingRate: rate => ledger.registerPricingRate(rate),
     getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
     registerStreamTopic,

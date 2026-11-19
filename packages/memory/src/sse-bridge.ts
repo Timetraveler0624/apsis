@@ -102,6 +102,14 @@ export function mountMemoryWebRoutes(
         sendJson(res, 405, { ok: false, error: 'Method Not Allowed (expected POST)' })
         return
       }
+      const rawContentType = String(req.headers['content-type'] ?? '').trim()
+      if (!/^application\/json(?:\s*;|$)/i.test(rawContentType)) {
+        sendJson(res, 415, {
+          ok: false,
+          error: 'Unsupported Media Type (expected Content-Type: application/json)',
+        })
+        return
+      }
       if (!dispatchAction) {
         sendJson(res, 501, { ok: false, error: 'Memory action dispatcher not configured' })
         return
@@ -123,14 +131,22 @@ export function mountMemoryWebRoutes(
           sendJson(res, 200, { ok: true, result })
         } catch (err) {
           const code = (err as { code?: string; statusCode?: number } | undefined)?.code
-          const explicitStatus = (err as { statusCode?: number } | undefined)?.statusCode
+          const rawStatus = (err as { statusCode?: number } | undefined)?.statusCode
+          const explicitStatus =
+            typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+              ? rawStatus
+              : undefined
           const status =
             explicitStatus ??
-            (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED'
+            (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' || code === 'APSIS_MEMORY_CONFLICT'
               ? 409
               : code === 'APSIS_MEMORY_PERMISSION_DENIED'
                 ? 403
-                : 400)
+                : code === 'APSIS_MEMORY_NOT_FOUND'
+                  ? 404
+                  : code === 'APSIS_MEMORY_BAD_REQUEST'
+                    ? 400
+                    : 500)
           sendJson(res, status, {
             ok: false,
             ...(code ? { code } : {}),

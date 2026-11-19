@@ -7,7 +7,10 @@ import {
   type RequestMessage,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import { AuxiliaryModelUnconfiguredError } from './errors.js'
+import {
+  AuxiliaryModelUnconfiguredError,
+  DailyBackgroundBudgetExceededError,
+} from './errors.js'
 import type {
   AuxiliaryModelSlotId,
   ModelRouteConfig,
@@ -35,6 +38,8 @@ export interface AuxiliaryModelPromptInput {
   readonly messages?: readonly RequestMessage[]
   readonly maxTokens?: number
   readonly temperature?: number
+  /** Allow explicit user-confirmed foreground/manual maintenance calls to run even when unattended daily budget is reached. */
+  readonly bypassDailyBudget?: boolean
   readonly signal?: AbortSignal
 }
 
@@ -50,6 +55,7 @@ export interface AuxiliaryModelResolverDeps {
   readonly getConfiguredSlot: (slotId: AuxiliaryModelSlotId) => ModelRouteConfig | null
   readonly getDefaultModelFallback: () => ModelRouteConfig | null
   readonly getLlmRuntime: () => LlmRuntime | undefined
+  readonly getDailyTokenBudget?: () => number
   readonly ledger: BackgroundUsageLedger
 }
 
@@ -105,6 +111,16 @@ export class AuxiliaryModelGateway {
     const llm = this.deps.getLlmRuntime()
     if (!llm) {
       throw new Error('[apsis-core-infra] Host LlmRuntime (`ctx.llm`) is not available.')
+    }
+
+    if (!input.bypassDailyBudget) {
+      const budget = this.deps.getDailyTokenBudget?.() ?? 0
+      if (Number.isFinite(budget) && budget > 0) {
+        const usedToday = this.deps.ledger.getTodayTotalTokens()
+        if (usedToday >= budget) {
+          throw new DailyBackgroundBudgetExceededError(usedToday, budget)
+        }
+      }
     }
 
     input.signal?.throwIfAborted()

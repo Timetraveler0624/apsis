@@ -20,8 +20,11 @@ const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
 export function assertSafeAgentSlug(agentId: string): string {
   const trimmed = agentId.trim()
   if (!AGENT_SLUG_RE.test(trimmed)) {
-    throw new Error(
-      `[apsis-memory] Invalid agent_id slug "${agentId}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`,
+    throw Object.assign(
+      new Error(
+        `[apsis-memory] Invalid agent_id slug "${agentId}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`,
+      ),
+      { statusCode: 400, code: 'APSIS_MEMORY_BAD_REQUEST' },
     )
   }
   return trimmed

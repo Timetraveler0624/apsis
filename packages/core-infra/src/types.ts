@@ -150,6 +150,9 @@ export interface UsageLedgerSnapshot {
   readonly byCategory: Readonly<Record<string, UsageBucket>>
   readonly byModel: Readonly<Record<string, UsageBucket>>
   readonly recordCount: number
+  readonly todayDate?: string
+  readonly todayTokens?: number
+  readonly dailyTokenBudget?: number
   readonly updatedAt: number
 }
 
@@ -197,4 +200,5 @@ export interface CoreInfraEditableSettings {
   judgeModel: ModelRouteConfig
   yieldCooldownMs: number
   maxConcurrentTasks: number
+  dailyBackgroundTokenBudget?: number
 }

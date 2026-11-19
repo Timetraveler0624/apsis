@@ -142,9 +142,15 @@ export type IndexWorkerRequest =
       readonly type: 'close'
     }
 
+export type IndexWorkerPushEvent = {
+  readonly event: 'embedding_status'
+  readonly status: MemoryEmbeddingRuntimeStatus
+}
+
 export type IndexWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly data: unknown }
   | { readonly id: number; readonly ok: false; readonly error: string }
+  | IndexWorkerPushEvent
 
 function busyBlockMs(ms: number): void {
   const sab = new SharedArrayBuffer(4)
@@ -221,7 +227,11 @@ function bootIndexWorker(init: WorkerInitData): void {
   mkdirSync(dirname(init.sqliteFilePath), { recursive: true })
   mkdirSync(init.modelsCacheDir, { recursive: true })
   const db = new DatabaseSync(init.sqliteFilePath)
-  const embedEngine = new WorkerEmbeddingEngine(init.modelsCacheDir)
+  let dbClosed = false
+  let pushStatusFn: (() => void) | undefined
+  const embedEngine = new WorkerEmbeddingEngine(init.modelsCacheDir, () => {
+    pushStatusFn?.()
+  })
   let embeddingConfig = normalizeEmbeddingConfig(
     init.initialEmbeddingConfig ?? DEFAULT_MEMORY_EMBEDDING_CONFIG,
   )
@@ -526,6 +536,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       }
       db.exec('COMMIT')
       markVectorCacheDirty()
+      pushStatusFn?.()
     } catch (err) {
       db.exec('ROLLBACK')
       throw err
@@ -825,6 +836,18 @@ function bootIndexWorker(init: WorkerInitData): void {
       vectorizedCount: vecCount,
       activeCount: totalActive,
       coverageRatio,
+    }
+  }
+
+  pushStatusFn = () => {
+    if (dbClosed) return
+    try {
+      parentPort?.postMessage({
+        event: 'embedding_status',
+        status: getEmbeddingStatus(),
+      } satisfies IndexWorkerPushEvent)
+    } catch {
+      // Ignore postMessage failure during shutdown
     }
   }
 
@@ -1209,6 +1232,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       case 'configure_embedding': {
         embeddingConfig = normalizeEmbeddingConfig(msg.config)
         markVectorCacheDirty()
+        pushStatusFn?.()
         return { modelKey: computeEmbeddingModelKey(embeddingConfig) }
       }
       case 'sync_embeddings': {
@@ -1269,6 +1293,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         })
       }
       case 'close': {
+        dbClosed = true
         db.close()
         return true
       }

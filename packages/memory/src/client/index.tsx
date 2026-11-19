@@ -11,6 +11,7 @@ import type {
   DeleteSessionCascadeResult,
   ForgetItemResult,
   GrowthProposalSummary,
+  HistoricalSessionsPreview,
   MemoryClientActionRequest,
   MemoryEditableSettings,
   PersonaVersionBackupSummary,
@@ -82,11 +83,18 @@ export interface ApsisMemoryClientService {
       readonly sessionId?: string
       readonly decision: 'accept' | 'reject'
       readonly feedback?: string
+      readonly targetRelPath?: string
     },
   ): Promise<{ readonly proposal: GrowthProposalSummary; readonly applied: boolean }>
   rollbackPersonaVersion(versionId: string, agentId?: string): Promise<PersonaVersionBackupSummary>
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   runDreaming(agentId?: string): Promise<unknown>
+  previewHistoricalSessions(agentId?: string): Promise<HistoricalSessionsPreview>
+  consolidateHistoricalSessions(options?: {
+    readonly agentId?: string
+    readonly sessionIds?: readonly string[]
+    readonly maxSessions?: number
+  }): Promise<unknown>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -276,6 +284,7 @@ export function apply(ctx: Context): () => void {
         proposalId,
         decision: opts.decision,
         ...(opts.feedback ? { feedback: opts.feedback } : {}),
+        ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
         ...(opts.agentId ? { agentId: opts.agentId } : {}),
         ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
       }),
@@ -296,6 +305,18 @@ export function apply(ctx: Context): () => void {
       invokeAction({
         action: 'run_dreaming',
         ...(agentId ? { agentId } : {}),
+      }),
+    previewHistoricalSessions: agentId =>
+      invokeAction<HistoricalSessionsPreview>({
+        action: 'preview_historical_sessions',
+        ...(agentId ? { agentId } : {}),
+      }),
+    consolidateHistoricalSessions: opts =>
+      invokeAction({
+        action: 'consolidate_historical_sessions',
+        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts?.sessionIds ? { sessionIds: opts.sessionIds } : {}),
+        ...(opts?.maxSessions === undefined ? {} : { maxSessions: opts.maxSessions }),
       }),
   })
   ctx.slots.provideRoot({ hooks: { apsisMemory: store } })

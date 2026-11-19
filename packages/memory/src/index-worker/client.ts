@@ -65,6 +65,7 @@ export interface MemoryIndexWorkerClientOptions {
   readonly modelsCacheDir?: string
   readonly embeddingConfig?: Partial<MemoryEmbeddingConfig>
   readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
+  readonly onEmbeddingStatus?: (status: MemoryEmbeddingRuntimeStatus) => void
 }
 
 interface PendingRpc {
@@ -97,6 +98,7 @@ export class MemoryIndexWorkerClient {
   private embeddingConfig: MemoryEmbeddingConfig
   private readonly modelsCacheDir: string
   private readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
+  private readonly onEmbeddingStatus?: (status: MemoryEmbeddingRuntimeStatus) => void
 
   constructor(
     public readonly agentId: string,
@@ -109,6 +111,7 @@ export class MemoryIndexWorkerClient {
       options?.embeddingConfig ?? DEFAULT_MEMORY_EMBEDDING_CONFIG,
     )
     this.onEmbeddingUsage = options?.onEmbeddingUsage
+    this.onEmbeddingStatus = options?.onEmbeddingStatus
   }
 
   get isWriting(): boolean {
@@ -129,6 +132,12 @@ export class MemoryIndexWorkerClient {
     })
 
     w.on('message', (msg: IndexWorkerResponse) => {
+      if ('event' in msg) {
+        if (msg.event === 'embedding_status') {
+          this.onEmbeddingStatus?.(msg.status)
+        }
+        return
+      }
       const entry = this.pending.get(msg.id)
       if (!entry) return
       this.pending.delete(msg.id)

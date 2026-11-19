@@ -11,6 +11,7 @@ import {
   sanitizePersonSlug,
 } from './governance.js'
 import {
+  normalizeGrowthProposalFields,
   parseGrowthProposalRecords,
   serializeGrowthProposalRecords,
 } from './growth-cards.js'
@@ -51,8 +52,10 @@ export interface DreamSessionInput {
   readonly sessionDate?: string
   readonly isSoloSession?: boolean
   readonly currentSeq: number
-  /** Optional upper `seq` boundary when consolidating pre-readonly turns before a session locked readonly (`CR-P1-1`). */
+  /** Optional upper `seq` boundary. */
   readonly maxEventSeq?: number
+  /** Closed `[startSeq, endSeq]` ranges generated while memory was globally disabled (`R2-P1-02`; permanently excluded). */
+  readonly disabledSeqRanges?: readonly (readonly [number, number])[]
   /** Authentic DSH `SessionEvent[]` log (preferred: preserves exact `#tN` turn numbers across compaction). */
   readonly events?: readonly SessionEvent[]
   /** @internal Synthetic uncompacted test fixtures only; production callers MUST supply `events` (`CR-P2-02`). */
@@ -175,6 +178,8 @@ export interface RunDreamingResult {
   readonly skippedSecondaryOnlySessions: number
   readonly stoppedByTokenBudget: boolean
   readonly consumedTokens: number
+  readonly droppedInvalidOpCount?: number
+  readonly failedParseCount?: number
   /** Remaining dirty sessions / unconsumed turns needing a follow-up Dreaming pass (`CR-P1-2`). */
   readonly remainingBacklogSessions?: number
 }
@@ -274,6 +279,17 @@ function extractCleanPrimaryTextFromBlocks(
  * - Drops `apsis:memory-recall`, `runtime-context`, `compact-checkpoint`, `tool-registry`;
  * - Diverts `<compacted-summary>` blocks into `secondarySummaries` so they NEVER count as primary turns!
  */
+function isSeqInDisabledRanges(
+  seq: number,
+  ranges?: readonly (readonly [number, number])[],
+): boolean {
+  if (!ranges || ranges.length === 0) return false
+  for (const [start, end] of ranges) {
+    if (seq >= start && seq <= end) return true
+  }
+  return false
+}
+
 export function extractAuthenticIncrementalTurns(input: {
   readonly events?: readonly SessionEvent[]
   /** @internal Synthetic uncompacted test fixtures only (`CR-P2-02`). */
@@ -283,6 +299,7 @@ export function extractAuthenticIncrementalTurns(input: {
   readonly dreamedUpToSeq: number
   readonly currentSeq: number
   readonly maxEventSeq?: number
+  readonly disabledSeqRanges?: readonly (readonly [number, number])[]
 }): {
   readonly primaryTurns: readonly DreamSessionTurn[]
   readonly secondarySummaries: readonly string[]
@@ -295,7 +312,12 @@ export function extractAuthenticIncrementalTurns(input: {
 
   if (input.turns && input.turns.length > 0) {
     const filtered = input.turns
-      .filter(t => t.endEventSeq > input.dreamedUpToSeq && t.endEventSeq <= seqCeiling)
+      .filter(
+        t =>
+          t.endEventSeq > input.dreamedUpToSeq &&
+          t.endEventSeq <= seqCeiling &&
+          !isSeqInDisabledRanges(t.endEventSeq, input.disabledSeqRanges),
+      )
       .map(t => {
         const cleanUser = sanitizeSecrets(
           t.userText
@@ -435,7 +457,7 @@ export function extractAuthenticIncrementalTurns(input: {
         continue
       }
 
-      if (shadowedByUserReplacement.has(seq)) {
+      if (shadowedByUserReplacement.has(seq) || isSeqInDisabledRanges(seq, input.disabledSeqRanges)) {
         continue
       }
 
@@ -491,7 +513,8 @@ export function extractAuthenticIncrementalTurns(input: {
         t =>
           (t.userText.length > 0 || t.assistantText.length > 0) &&
           t.endEventSeq > input.dreamedUpToSeq &&
-          t.endEventSeq <= seqCeiling,
+          t.endEventSeq <= seqCeiling &&
+          !isSeqInDisabledRanges(t.endEventSeq, input.disabledSeqRanges),
       )
 
     return {
@@ -592,7 +615,7 @@ export function extractAuthenticIncrementalTurns(input: {
 /**
  * CJK-aware token estimator (`CR-P2-05`): CJK ideographs/fullwidth ~1.05 tokens/char; ASCII/Latin ~0.32 tokens/char.
  */
-function estimatePromptTokens(text: string): number {
+export function estimatePromptTokens(text: string): number {
   if (!text) return 1
   let cjkChars = 0
   let otherChars = 0
@@ -627,26 +650,54 @@ function extractJsonObjectFromText(raw: string): Record<string, unknown> | null 
 
 type ParsedDreamOperationsResult =
   | { readonly ok: true; readonly operations: DreamOperation[]; readonly droppedInvalidCount: number }
-  | { readonly ok: false; readonly error: string }
+  | { readonly ok: false; readonly error: string; readonly droppedInvalidCount: number }
 
 const SAFE_DREAM_GROWTH_REL_RE =
   /^(?:CORE\.md|cognition\/self\.md|cognition\/worldview\.md|cognition\/relations\/[a-z0-9][a-z0-9_-]{0,47}\.md)$/
 
 function sanitizeDreamGrowthTargetRelPath(raw?: string): string | undefined {
   if (!raw) return undefined
-  const normalized = raw.trim().replace(/\\/g, '/')
-  return SAFE_DREAM_GROWTH_REL_RE.test(normalized) ? normalized : 'cognition/self.md'
+  const normalized = raw.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  if (SAFE_DREAM_GROWTH_REL_RE.test(normalized)) {
+    return normalized
+  }
+  // Map `cognition/relations/<personName>[.md]` via `sanitizePersonSlug` (`R2-P2-10`)
+  const relMatch = /^cognition\/relations\/([^/]+?)(?:\.md)?$/iu.exec(normalized)
+  if (relMatch?.[1]) {
+    let rawPerson = relMatch[1].trim()
+    try {
+      rawPerson = decodeURIComponent(rawPerson).trim()
+    } catch {
+      // Keep raw string
+    }
+    const slug = sanitizePersonSlug(rawPerson)
+    if (slug) {
+      const mapped = `cognition/relations/${slug}.md`
+      if (SAFE_DREAM_GROWTH_REL_RE.test(mapped)) {
+        return mapped
+      }
+    }
+  }
+  // Never silently coerce unrecognized targets to `cognition/self.md` (`R2-P2-10`):
+  // leave undefined so the proposal awaits explicit user target selection!
+  return undefined
 }
 
 /**
- * Per-operation tolerant schema validator (`CR-P2-04`):
+ * Per-operation tolerant schema validator (`CR-P2-04` & `R2-P2-09`):
  * - Rejects top-level malformed/truncated JSON (`ok: false`) so broken responses never advance watermarks;
- * - Inside a valid `operations` array, drops individual malformed ops instead of discarding sibling valid ops!
+ * - Inside a valid `operations` array, drops individual malformed ops instead of discarding sibling valid ops;
+ * - If the model returned >= 1 operations and EVERY single op failed validation, treats the batch as a schema failure
+ *   (`ok: false`) so watermarks do NOT advance past unconsolidated turns!
  */
 function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
   const obj = extractJsonObjectFromText(rawText)
   if (!obj || !Array.isArray(obj.operations)) {
-    return { ok: false, error: 'Malformed Dreaming JSON or missing operations array.' }
+    return {
+      ok: false,
+      error: 'Malformed Dreaming JSON or missing operations array.',
+      droppedInvalidCount: 0,
+    }
   }
 
   const validTargets = new Set<AtomicItemCategory>([
@@ -769,6 +820,14 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
       })
     } else {
       droppedInvalidCount += 1
+    }
+  }
+
+  if (obj.operations.length > 0 && ops.length === 0) {
+    return {
+      ok: false,
+      error: `All ${String(obj.operations.length)} Dreaming operation(s) failed schema validation.`,
+      droppedInvalidCount,
     }
   }
 
@@ -1026,6 +1085,7 @@ export async function runIncrementalDreaming(
   const plannedBatches: SessionPlannedBatch[] = []
   const secondaryOnlyWatermarkAdvances: { sessionId: string; seq: number }[] = []
   const failedParseSessions: { sessionId: string; failedSeq: number }[] = []
+  let totalDroppedInvalidOpCount = 0
   let partialTurnSlicedSessions = 0
   let skippedUnexaminedCandidateCount = 0
   let skippedSecondaryOnlySessions = 0
@@ -1088,6 +1148,7 @@ export async function runIncrementalDreaming(
       dreamedUpToSeq: prevWatermark,
       currentSeq: session.currentSeq,
       ...(session.maxEventSeq !== undefined ? { maxEventSeq: session.maxEventSeq } : {}),
+      ...(session.disabledSeqRanges ? { disabledSeqRanges: session.disabledSeqRanges } : {}),
     })
 
     // Layer 3 Hard Gate: if a session only contains `<compacted-summary>` or recall blocks and ZERO primary turns,
@@ -1249,8 +1310,9 @@ export async function runIncrementalDreaming(
       stoppedByTokenBudget = true
     }
 
-    // Hold session watermark if LLM output failed top-level JSON validation (`C-P1-09` & `CR-P2-04`)
+    // Hold session watermark if LLM output failed top-level JSON validation or all ops were invalid (`C-P1-09`, `CR-P2-04`, `R2-P2-09`)
     const parsedOps = parseDreamOperations(llmRes.text)
+    totalDroppedInvalidOpCount += parsedOps.droppedInvalidCount
     if (!parsedOps.ok) {
       failedParseSessions.push({
         sessionId: session.sessionId,
@@ -1783,14 +1845,17 @@ export async function runIncrementalDreaming(
           )
           journalAppendedCount += 1
         } else if (op.op === 'propose_growth_card') {
-          const cleanTitle = sanitizeSecrets(op.title.replace(/\r?\n/g, ' ').trim()).sanitizedText
-          const cleanSummary = sanitizeSecrets(op.summary.trim()).sanitizedText
-          const cleanProposed = op.proposedContent
-            ? sanitizeSecrets(op.proposedContent.trim()).sanitizedText
-            : undefined
-          if (!cleanTitle || !cleanSummary) continue
+          const normProp = normalizeGrowthProposalFields({
+            title: sanitizeSecrets(op.title).sanitizedText,
+            summary: sanitizeSecrets(op.summary).sanitizedText,
+            ...(op.proposedContent
+              ? { proposedContent: sanitizeSecrets(op.proposedContent).sanitizedText }
+              : {}),
+            ...(op.targetRelPath ? { targetRelPath: op.targetRelPath } : {}),
+          })
+          if (!normProp.title || !normProp.summary) continue
 
-          const propId = `gp_${generateDeterministicItemId(`${srcAnchor}:${cleanTitle}`).slice(2, 10)}`
+          const propId = `gp_${generateDeterministicItemId(`${srcAnchor}:${normProp.title}`).slice(2, 10)}`
           const curProps = options.cas.read(paths.growthProposalsFile)
           const existingProps = parseGrowthProposalRecords(curProps.content)
           if (!existingProps.some(p => p.id === propId)) {
@@ -1803,10 +1868,10 @@ export async function runIncrementalDreaming(
                 status: 'pending' as const,
                 createdAt: nowIso,
                 updatedAt: nowIso,
-                title: cleanTitle,
-                summary: cleanSummary,
-                ...(cleanProposed ? { proposedContent: cleanProposed } : {}),
-                ...(op.targetRelPath ? { targetRelPath: op.targetRelPath } : {}),
+                title: normProp.title,
+                summary: normProp.summary,
+                ...(normProp.proposedContent ? { proposedContent: normProp.proposedContent } : {}),
+                ...(normProp.targetRelPath ? { targetRelPath: normProp.targetRelPath } : {}),
                 evidenceSrc: [srcAnchor],
                 userApproved: false,
                 agentApproved: true,
@@ -1926,6 +1991,8 @@ export async function runIncrementalDreaming(
       skippedSecondaryOnlySessions,
       stoppedByTokenBudget,
       consumedTokens,
+      droppedInvalidOpCount: totalDroppedInvalidOpCount,
+      failedParseCount: failedParseSessions.length,
       remainingBacklogSessions,
     }
   })

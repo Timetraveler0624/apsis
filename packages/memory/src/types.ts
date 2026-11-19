@@ -116,6 +116,14 @@ export interface DeleteSessionCascadePreview {
   readonly isLive: boolean
 }
 
+export interface HistoricalSessionsPreview {
+  readonly agentId: string
+  readonly sessionIds: readonly string[]
+  readonly sessionCount: number
+  readonly totalTurns: number
+  readonly estimatedInputTokens: number
+}
+
 export interface DeleteSessionCascadeResult {
   readonly sessionId: string
   readonly agentId: string
@@ -230,6 +238,8 @@ export interface ApsisMemorySnapshot {
   readonly sessionModeReasons?: Readonly<Record<string, SessionMemoryModeReason>>
   /** Explicit session -> `agentId` bindings (strictly separate from DSH `agentPreset`). */
   readonly sessionAgents: Readonly<Record<string, string>>
+  /** Sessions with interrupted deletion awaiting retry (`R2-P2-04`; treated as read-only). */
+  readonly pendingDeleteSessionIds?: readonly string[]
   /** Per-agent bucketed memory state for side-by-side multi-agent UI views. */
   readonly agents: Readonly<Record<string, AgentMemoryView>>
   /** Isolated cloud-drive conflict files detected during directory scan. */
@@ -282,6 +292,7 @@ export type MemoryClientActionRequest =
       readonly sessionId?: string
       readonly decision: 'accept' | 'reject'
       readonly feedback?: string
+      readonly targetRelPath?: string
     }
   | {
       readonly action: 'rollback_persona_version'
@@ -297,6 +308,16 @@ export type MemoryClientActionRequest =
   | {
       readonly action: 'run_dreaming'
       readonly agentId?: string
+    }
+  | {
+      readonly action: 'preview_historical_sessions'
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'consolidate_historical_sessions'
+      readonly agentId?: string
+      readonly sessionIds?: readonly string[]
+      readonly maxSessions?: number
     }
 
 /** UI contract for `source: { kind: 'apsis:memory-recall', form: 'recall', ... }` validated against `ContextBody.tsx`. */

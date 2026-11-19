@@ -1,11 +1,10 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { writeJsonAtomicSync } from '@apsis-ai/core-infra'
 import { createDeveloperMessage, createUserMessage, type ContentBlock, type Message } from '@deepseek-ai/dsh-llm'
 import {
   SessionSeq,
   isReplacementSurfaceEvent,
-  pluginRecordOf,
   type Session,
   type SessionEvent,
   type SessionHeader,
@@ -507,21 +506,6 @@ export function regenerateAgentDerivedPagesSync(options: {
 
 // --- 1. Multi-Branch Fork & Lineage Detection (`Spec §5.3` + Option ② Child-Only Lock) ---
 
-/**
- * Explicit allowlist of fork-declaring plugin records (`CR-P2-01`).
- * Never guess by `/branch` substring so unrelated community plugins (e.g. `plugin:git-helper/branch`) never lock sessions!
- */
-const EXPLICIT_FORK_PLUGIN_RECORD_TYPES: ReadonlySet<string> = new Set([
-  'plugin:apsis-memory/fork-branch',
-  'plugin:dsh-session/fork',
-])
-
-export function isBranchingPluginEvent(event: SessionEvent): boolean {
-  const rec = pluginRecordOf(event)
-  if (!rec) return false
-  return EXPLICIT_FORK_PLUGIN_RECORD_TYPES.has(rec.type)
-}
-
 export function isSeededForkSession(
   session: Session,
   events: readonly SessionEvent[],
@@ -540,9 +524,6 @@ export function isSeededForkSession(
       typeof ev.data === 'object' &&
       (ev.data as { inherited?: unknown }).inherited === true
     ) {
-      return true
-    }
-    if (isBranchingPluginEvent(ev)) {
       return true
     }
   }
@@ -888,12 +869,12 @@ export interface PersistedSessionLineageEntry {
   readonly parentSessionId?: string
   readonly rootUserMessageId?: string
   readonly isSeededFork?: boolean
-  /** Highest event `seq` before transitioning to `readonly`, allowing pre-readonly turns to finish Dreaming (`CR-P1-1`). */
-  readonly readonlyBoundarySeq?: number
   /** Latest observed session `seq` for cold-session Dreaming catch-up (`CR-P1-2`). */
   readonly lastKnownSeq?: number
   /** Highest cold `seq` already confirmed caught up with `dreamedUpToSeq` to avoid redundant cold I/O. */
   readonly dreamCaughtUpSeq?: number
+  /** Closed `[startSeq, endSeq]` ranges generated while memory was globally disabled (`R2-P1-02`; never retroactively consolidated). */
+  readonly disabledSeqRanges?: readonly (readonly [number, number])[]
   /** Retry-safe tombstone intent written BEFORE cascade so transient `EPERM` retries never lose `agentId` (`CR-P1-3`). */
   readonly pendingDelete?: PendingSessionDeleteIntent | null
   readonly updatedAt: number
@@ -903,20 +884,79 @@ export interface PersistedSessionLineageLedger {
   readonly sessions: Record<string, PersistedSessionLineageEntry>
 }
 
+interface LineageCacheSlot {
+  readonly mtimeMs: number
+  readonly size: number
+  readonly ledger: PersistedSessionLineageLedger
+}
+
+const lineageCacheByPath = new Map<string, LineageCacheSlot>()
+
+export function mergeDisabledSeqRanges(
+  existing: readonly (readonly [number, number])[] | undefined,
+  addRange: readonly [number, number],
+): readonly (readonly [number, number])[] {
+  const s = Math.max(0, Math.floor(Math.min(addRange[0], addRange[1])))
+  const e = Math.max(0, Math.floor(Math.max(addRange[0], addRange[1])))
+  if (e <= 0) return existing ? [...existing] : []
+
+  const all: [number, number][] = [
+    ...(existing ?? []).map((r): [number, number] => [Math.min(r[0], r[1]), Math.max(r[0], r[1])]),
+    [s, e],
+  ]
+  all.sort((a, b) => a[0] - b[0] || a[1] - b[1])
+
+  const merged: [number, number][] = []
+  for (const cur of all) {
+    const prev = merged.at(-1)
+    if (!prev || cur[0] > prev[1] + 1) {
+      merged.push(cur)
+    } else if (cur[1] > prev[1]) {
+      prev[1] = cur[1]
+    }
+  }
+  return merged
+}
+
 export function loadSessionLineageLedger(lineageFilePath: string): PersistedSessionLineageLedger {
-  if (!existsSync(lineageFilePath)) {
+  const key = resolve(lineageFilePath)
+  let st: ReturnType<typeof statSync>
+  try {
+    st = statSync(key)
+  } catch {
+    lineageCacheByPath.delete(key)
     return { sessions: {} }
   }
+
+  const cached = lineageCacheByPath.get(key)
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.ledger
+  }
+
   try {
-    const raw = JSON.parse(
-      readFileSync(lineageFilePath, 'utf8'),
-    ) as Partial<PersistedSessionLineageLedger>
-    if (raw && raw.sessions && typeof raw.sessions === 'object') {
-      return { sessions: { ...raw.sessions } }
+    const rawText = readFileSync(key, 'utf8')
+    const raw = JSON.parse(rawText) as Partial<PersistedSessionLineageLedger>
+    if (raw && raw.sessions && typeof raw.sessions === 'object' && !Array.isArray(raw.sessions)) {
+      const ledger: PersistedSessionLineageLedger = { sessions: { ...raw.sessions } }
+      lineageCacheByPath.set(key, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        ledger,
+      })
+      return ledger
     }
   } catch {
-    // Rebuild cleanly if malformed
+    // Fall through to quarantine below
   }
+
+  // Quarantine corrupted lineage file instead of silently overwriting it on next upsert (`R2-P2-03`)!
+  try {
+    const quarantinePath = `${key}.corrupt.${String(Date.now())}.json`
+    renameSync(key, quarantinePath)
+  } catch {
+    // Ignore quarantine rename error if concurrently removed
+  }
+  lineageCacheByPath.delete(key)
   return { sessions: {} }
 }
 
@@ -924,7 +964,18 @@ export function saveSessionLineageLedger(
   lineageFilePath: string,
   ledger: PersistedSessionLineageLedger,
 ): void {
-  writeJsonAtomicSync(lineageFilePath, ledger)
+  const key = resolve(lineageFilePath)
+  writeJsonAtomicSync(key, ledger)
+  try {
+    const st = statSync(key)
+    lineageCacheByPath.set(key, {
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+      ledger: { sessions: { ...ledger.sessions } },
+    })
+  } catch {
+    lineageCacheByPath.delete(key)
+  }
 }
 
 export function upsertSessionLineageEntry(
@@ -959,9 +1010,10 @@ export function upsertSessionLineageEntry(
     prev.parentSessionId === nextEntry.parentSessionId &&
     prev.rootUserMessageId === nextEntry.rootUserMessageId &&
     prev.isSeededFork === nextEntry.isSeededFork &&
-    prev.readonlyBoundarySeq === nextEntry.readonlyBoundarySeq &&
     prev.lastKnownSeq === nextEntry.lastKnownSeq &&
     prev.dreamCaughtUpSeq === nextEntry.dreamCaughtUpSeq &&
+    JSON.stringify(prev.disabledSeqRanges ?? null) ===
+      JSON.stringify(nextEntry.disabledSeqRanges ?? null) &&
     JSON.stringify(prev.pendingDelete ?? null) === JSON.stringify(nextEntry.pendingDelete ?? null)
 
   if (unchanged) return current
@@ -983,10 +1035,17 @@ export function removeSessionsFromLineageLedger(
   if (!existsSync(lineageFilePath) || sessionIds.length === 0) return
   const current = loadSessionLineageLedger(lineageFilePath)
   let mutated = false
+  const removedSet = new Set(sessionIds.map(r => r.replace(/^s_/, '')))
   const nextSessions = { ...current.sessions }
-  for (const raw of sessionIds) {
-    const sid = raw.replace(/^s_/, '')
+  for (const sid of removedSet) {
     if (sid in nextSessions) {
+      delete nextSessions[sid]
+      mutated = true
+    }
+  }
+  // Also prune any legacy `subagent` clutter entries (`R2-P2-03`)
+  for (const [sid, entry] of Object.entries(nextSessions)) {
+    if (entry.origin === 'subagent') {
       delete nextSessions[sid]
       mutated = true
     }

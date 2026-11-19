@@ -38,27 +38,95 @@ interface PersistedPersonaVersionIndexEntry {
 const SAFE_RELATION_CARD_REL_RE = /^cognition\/relations\/[a-z0-9][a-z0-9_-]{0,47}\.md$/
 const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:/
 
+function makeClientError(
+  message: string,
+  statusCode: 400 | 403 | 404 | 409,
+  code:
+    | 'APSIS_MEMORY_BAD_REQUEST'
+    | 'APSIS_MEMORY_PERMISSION_DENIED'
+    | 'APSIS_MEMORY_NOT_FOUND'
+    | 'APSIS_MEMORY_CONFLICT',
+): Error {
+  return Object.assign(new Error(message), { statusCode, code })
+}
+
+export interface NormalizedGrowthProposalFields {
+  readonly title: string
+  readonly summary: string
+  readonly proposedContent?: string
+  readonly targetRelPath?: string
+}
+
+/**
+ * Single canonical field normalizer shared by creation, serialization, parsing, and SHA content signing (`R2-P1-04`).
+ * Guarantees `parse(serialize(rec))` produces identical normalized fields and stable approval signatures across round-trips!
+ */
+export function normalizeGrowthProposalFields(input: {
+  readonly title?: string
+  readonly summary: string
+  readonly proposedContent?: string
+  readonly targetRelPath?: string
+}): NormalizedGrowthProposalFields {
+  const title = (input.title ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+  const summary = input.summary
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line.length > 0 && !line.startsWith('# '))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^(?:<!--\s*proposal\b|#{1,3}\s+)/iu, '')
+    .trim()
+    .slice(0, 400)
+  const rawProposed = (input.proposedContent ?? '').replace(/\r\n/g, '\n').trim()
+  const rawTarget = (input.targetRelPath ?? '').trim().replace(/\\/g, '/')
+  return {
+    title,
+    summary,
+    ...(rawProposed ? { proposedContent: rawProposed } : {}),
+    ...(rawTarget ? { targetRelPath: rawTarget } : {}),
+  }
+}
+
+/**
+ * Compute 12-hex unkeyed SHA-256 content integrity guard over canonicalized proposal fields (`CR-P2-06` & `R2-P1-04`).
+ * Protects against accidental plain-text drift or unreviewed wording edits (not intended as cryptographic auth against local disk writers).
+ */
 export function computeGrowthProposalContentSig(input: {
   readonly title?: string
   readonly proposedContent?: string
   readonly summary: string
   readonly targetRelPath?: string
 }): string {
-  const normalizedTarget = (input.targetRelPath?.trim() || 'cognition/self.md').replace(/\\/g, '/')
-  const normalizedTitle = (input.title ?? '').replace(/\r?\n/g, ' ').trim()
-  const normalizedSummary = input.summary.replace(/\r\n/g, '\n').trim()
-  const normalizedBody = (input.proposedContent ?? '').replace(/\r\n/g, '\n').trim()
+  const norm = normalizeGrowthProposalFields(input)
   return createHash('sha256')
-    .update(`${normalizedTarget}\n---\n${normalizedTitle}\n---\n${normalizedSummary}\n---\n${normalizedBody}`)
+    .update(
+      `${norm.targetRelPath ?? ''}\n---\n${norm.title}\n---\n${norm.summary}\n---\n${norm.proposedContent ?? ''}`,
+    )
     .digest('hex')
     .slice(0, 12)
+}
+
+function buildOuterBacktickFence(content: string): string {
+  let maxRun = 2
+  const runs = content.match(/`+/g)
+  if (runs) {
+    for (const r of runs) {
+      if (r.length > maxRun) maxRun = r.length
+    }
+  }
+  return '`'.repeat(maxRun + 1)
 }
 
 const PROPOSAL_HEADING_RE = /^##\s+\[(pending|accepted|rejected)\]\s+`([^`]+)`\s+·\s+(.+)$/iu
 const PROPOSAL_META_COMMENT_RE = /^<!--\s*proposal\s+([^<>]+?)\s*-->$/u
 const SUBSECTION_PROPOSED_RE = /^###\s+Proposed Content\s*$/iu
 const SUBSECTION_FEEDBACK_RE = /^###\s+Agent Feedback\s*$/iu
-const FENCE_RE = /^(`{3,}|~{3,})/
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})/
 
 function decodeMetaToken(raw: string): string {
   try {
@@ -86,7 +154,7 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
 
     const status = (head[1]?.toLowerCase() ?? 'pending') as GrowthProposalRecord['status']
     const id = head[2] ?? ''
-    const title = (head[3] ?? '').trim()
+    const rawHeadingTitle = (head[3] ?? '').trim()
     i += 1
 
     let direction: GrowthProposalRecord['direction'] = 'agent_to_user'
@@ -104,16 +172,16 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
     const proposedLines: string[] = []
     const feedbackLines: string[] = []
     let section: 'summary' | 'proposed' | 'feedback' = 'summary'
-    let inCodeFence = false
+    let activeFence: { readonly char: string; readonly len: number } | null = null
 
     while (i < lines.length) {
       const rawLine = lines[i] ?? ''
       const trimmed = rawLine.trim()
-      if (!inCodeFence && PROPOSAL_HEADING_RE.test(trimmed)) {
+      if (!activeFence && PROPOSAL_HEADING_RE.test(trimmed)) {
         break
       }
 
-      if (!inCodeFence) {
+      if (!activeFence) {
         const metaMatch = PROPOSAL_META_COMMENT_RE.exec(trimmed)
         if (metaMatch?.[1]) {
           for (const tok of metaMatch[1].trim().split(/\s+/)) {
@@ -171,10 +239,22 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
         }
       }
 
-      if (section === 'proposed' && FENCE_RE.test(trimmed)) {
-        inCodeFence = !inCodeFence
-        i += 1
-        continue
+      if (section === 'proposed') {
+        if (!activeFence) {
+          const openMatch = FENCE_OPEN_RE.exec(trimmed)
+          if (openMatch?.[1]) {
+            activeFence = { char: openMatch[1][0]!, len: openMatch[1].length }
+            i += 1
+            continue
+          }
+        } else {
+          const closeRe = new RegExp(`^\\${activeFence.char}{${String(activeFence.len)},}\\s*$`)
+          if (closeRe.test(trimmed)) {
+            activeFence = null
+            i += 1
+            continue
+          }
+        }
       }
 
       if (section === 'summary') {
@@ -190,19 +270,18 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
       i += 1
     }
 
-    if (!id || !title) continue
-
-    const summary = summaryLines.join(' ').slice(0, 400)
-    const proposedContent = proposedLines.join('\n').trim()
-    const agentFeedback = feedbackLines.join('\n').trim()
-    const currentSig = computeGrowthProposalContentSig({
-      title,
-      ...(proposedContent ? { proposedContent } : {}),
-      summary,
+    const norm = normalizeGrowthProposalFields({
+      title: rawHeadingTitle,
+      summary: summaryLines.join('\n'),
+      proposedContent: proposedLines.join('\n'),
       ...(targetRelPath ? { targetRelPath } : {}),
     })
+    if (!id || !norm.title) continue
 
-    // Bind approvals to content SHA signature (`CR-P2-06`): if someone edits `Proposed Content` or `target`
+    const agentFeedback = feedbackLines.join('\n').trim()
+    const currentSig = computeGrowthProposalContentSig(norm)
+
+    // Bind approvals to content SHA signature (`CR-P2-06` & `R2-P1-04`): if someone edits `Proposed Content` or `target`
     // in plain text after signing, stale signatures mismatch `currentSig` and automatically invalidate!
     const rawUserBool =
       userApproved ?? (status === 'accepted' ? true : direction === 'user_to_agent')
@@ -229,14 +308,14 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
       status,
       createdAt,
       updatedAt: updatedAt ?? createdAt,
-      title,
-      summary,
+      title: norm.title,
+      summary: norm.summary,
       evidenceSrc,
       userApproved: resolvedUserApproved,
       agentApproved: resolvedAgentApproved,
-      ...(proposedContent ? { proposedContent } : {}),
+      ...(norm.proposedContent ? { proposedContent: norm.proposedContent } : {}),
       ...(agentFeedback ? { agentFeedback } : {}),
-      ...(targetRelPath ? { targetRelPath } : {}),
+      ...(norm.targetRelPath ? { targetRelPath: norm.targetRelPath } : {}),
       ...(backupVersionId ? { backupVersionId } : {}),
     })
   }
@@ -251,15 +330,16 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
   }
 
   for (const rec of records) {
-    lines.push('')
-    lines.push(`## [${rec.status}] \`${rec.id}\` · ${rec.title.replace(/\r?\n/g, ' ').trim()}`)
-
-    const contentSig = computeGrowthProposalContentSig({
+    const norm = normalizeGrowthProposalFields({
       title: rec.title,
-      ...(rec.proposedContent ? { proposedContent: rec.proposedContent } : {}),
       summary: rec.summary,
+      ...(rec.proposedContent ? { proposedContent: rec.proposedContent } : {}),
       ...(rec.targetRelPath ? { targetRelPath: rec.targetRelPath } : {}),
     })
+    lines.push('')
+    lines.push(`## [${rec.status}] \`${rec.id}\` · ${norm.title}`)
+
+    const contentSig = computeGrowthProposalContentSig(norm)
     const metaParts: string[] = [
       `direction:${rec.direction}`,
       `created_at:${rec.createdAt}`,
@@ -273,8 +353,8 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
     if (rec.agentApproved) {
       metaParts.push(`agent_sig:${contentSig}`)
     }
-    if (rec.targetRelPath) {
-      metaParts.push(`target:${encodeMetaToken(rec.targetRelPath)}`)
+    if (norm.targetRelPath) {
+      metaParts.push(`target:${encodeMetaToken(norm.targetRelPath)}`)
     }
     if (rec.backupVersionId) {
       metaParts.push(`backup:${encodeMetaToken(rec.backupVersionId)}`)
@@ -284,16 +364,17 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
     }
     lines.push(`<!-- proposal ${metaParts.join(' ')} -->`)
 
-    if (rec.summary.trim()) {
-      lines.push(rec.summary.trim())
+    if (norm.summary) {
+      lines.push(norm.summary)
     }
 
-    if (rec.proposedContent?.trim()) {
+    if (norm.proposedContent) {
+      const fence = buildOuterBacktickFence(norm.proposedContent)
       lines.push('')
       lines.push('### Proposed Content')
-      lines.push('```markdown')
-      lines.push(rec.proposedContent.trim())
-      lines.push('```')
+      lines.push(`${fence}markdown`)
+      lines.push(norm.proposedContent)
+      lines.push(fence)
     }
 
     if (rec.agentFeedback?.trim()) {
@@ -318,17 +399,15 @@ export interface CreateUserGrowthDraftInput {
 }
 
 export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): GrowthProposalRecord {
-  const cleanTitle = sanitizeSecrets(input.title.replace(/\r?\n/g, ' ').trim()).sanitizedText
-  const cleanProposed = sanitizeSecrets(input.proposedContent.trim()).sanitizedText
-  const cleanSummary = sanitizeSecrets(
-    (input.summary?.trim() || cleanProposed.split('\n')[0] || cleanTitle).trim(),
-  ).sanitizedText
-
-  if (!cleanTitle || !cleanProposed) {
-    throw new Error('[apsis-memory] Growth draft requires both a non-empty title and proposedContent.')
-  }
-
+  const sanitizedTitle = sanitizeSecrets(input.title).sanitizedText
+  const sanitizedProposed = sanitizeSecrets(input.proposedContent).sanitizedText
+  const rawSummarySource =
+    input.summary && input.summary.trim()
+      ? input.summary
+      : sanitizedProposed.split(/\r?\n/)[0] || sanitizedTitle
+  const sanitizedSummary = sanitizeSecrets(rawSummarySource).sanitizedText
   const normalizedTargetRel = (input.targetRelPath?.trim() || 'cognition/self.md').replace(/\\/g, '/')
+
   if (
     normalizedTargetRel.startsWith('/') ||
     normalizedTargetRel.startsWith('..') ||
@@ -341,11 +420,30 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     normalizedTargetRel.startsWith('.snapshots/') ||
     !normalizedTargetRel.toLowerCase().endsWith('.md')
   ) {
-    throw new Error(`[apsis-memory] Unsafe growth draft targetRelPath "${normalizedTargetRel}".`)
+    throw makeClientError(
+      `[apsis-memory] Unsafe growth draft targetRelPath "${normalizedTargetRel}".`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
+  }
+
+  const norm = normalizeGrowthProposalFields({
+    title: sanitizedTitle,
+    summary: sanitizedSummary,
+    proposedContent: sanitizedProposed,
+    targetRelPath: normalizedTargetRel,
+  })
+
+  if (!norm.title || !norm.proposedContent) {
+    throw makeClientError(
+      '[apsis-memory] Growth draft requires both a non-empty title and proposedContent.',
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
   }
 
   const nowIso = input.nowIso ?? new Date().toISOString()
-  const id = `gp_${generateDeterministicItemId(`user_to_agent:${nowIso}:${cleanTitle}`).slice(2, 10)}`
+  const id = `gp_${generateDeterministicItemId(`user_to_agent:${nowIso}:${norm.title}`).slice(2, 10)}`
   const curRead = input.cas.read(input.paths.growthProposalsFile)
   const existing = parseGrowthProposalRecords(curRead.content)
 
@@ -355,11 +453,11 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     status: 'pending',
     createdAt: nowIso,
     updatedAt: nowIso,
-    title: cleanTitle,
-    summary: cleanSummary,
-    proposedContent: cleanProposed,
+    title: norm.title,
+    summary: norm.summary,
+    proposedContent: norm.proposedContent,
     evidenceSrc: ['manual'],
-    targetRelPath: normalizedTargetRel,
+    ...(norm.targetRelPath ? { targetRelPath: norm.targetRelPath } : {}),
     userApproved: true,
     agentApproved: false,
   }
@@ -422,13 +520,19 @@ export function applyAgentEvaluationToProposal(options: {
   const records = parseGrowthProposalRecords(curRead.content)
   const idx = records.findIndex(r => r.id === options.proposalId)
   if (idx === -1) {
-    throw new Error(`[apsis-memory] Growth proposal "${options.proposalId}" not found.`)
+    throw makeClientError(
+      `[apsis-memory] Growth proposal "${options.proposalId}" not found.`,
+      404,
+      'APSIS_MEMORY_NOT_FOUND',
+    )
   }
 
   const prev = records[idx]!
   if (prev.status !== 'pending') {
-    throw new Error(
+    throw makeClientError(
       `[apsis-memory] Growth proposal "${options.proposalId}" is already ${prev.status}.`,
+      409,
+      'APSIS_MEMORY_CONFLICT',
     )
   }
 
@@ -532,8 +636,10 @@ export function resolveSafeTargetPersonaFile(
   if (explicitAllowedPersonaFile) {
     const abs = resolve(explicitAllowedPersonaFile)
     if (!abs.toLowerCase().endsWith('.md')) {
-      throw new Error(
+      throw makeClientError(
         `[apsis-memory] Refusing non-Markdown explicit persona target "${explicitAllowedPersonaFile}".`,
+        400,
+        'APSIS_MEMORY_BAD_REQUEST',
       )
     }
     const sameRoot = parsePath(abs).root.toLowerCase() === agentRootNormalized
@@ -545,8 +651,10 @@ export function resolveSafeTargetPersonaFile(
       !WINDOWS_DRIVE_PREFIX_RE.test(relInsideAgent) &&
       !isAbsolute(relInsideAgent)
     if (insideAgent && !isManagedDerivedRelPath(relInsideAgent)) {
-      throw new Error(
+      throw makeClientError(
         `[apsis-memory] Refusing explicit persona target "${relInsideAgent}" pointing to protected internal memory ledger.`,
+        400,
+        'APSIS_MEMORY_BAD_REQUEST',
       )
     }
     return {
@@ -567,14 +675,20 @@ export function resolveSafeTargetPersonaFile(
     rel.includes(':') ||
     isAbsolute(rel)
   ) {
-    throw new Error(
+    throw makeClientError(
       `[apsis-memory] Refusing unsafe growth target "${rel}". Pass explicitPersonaFilePath for host-configured external AGENTS.md.`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
     )
   }
 
   const abs = resolve(paths.agentDir, rel)
   if (parsePath(abs).root.toLowerCase() !== agentRootNormalized) {
-    throw new Error(`[apsis-memory] Target "${rel}" crosses filesystem root boundary.`)
+    throw makeClientError(
+      `[apsis-memory] Target "${rel}" crosses filesystem root boundary.`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
   }
 
   const normalizedRel = toPosixRelPath(paths.agentDir, abs)
@@ -583,8 +697,10 @@ export function resolveSafeTargetPersonaFile(
     WINDOWS_DRIVE_PREFIX_RE.test(normalizedRel) ||
     !isManagedDerivedRelPath(normalizedRel)
   ) {
-    throw new Error(
+    throw makeClientError(
       `[apsis-memory] Growth target "${rel}" is outside the managed derived-page allowlist (CORE.md, cognition/self.md, cognition/worldview.md, cognition/relations/*.md).`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
     )
   }
 
@@ -602,6 +718,8 @@ export interface ReviewGrowthProposalOptions {
   readonly actor: 'user' | 'agent'
   readonly decision: 'accept' | 'reject'
   readonly feedback?: string
+  /** Optional target selection when accepting a proposal whose `targetRelPath` was left unassigned (`R2-P2-10`). */
+  readonly targetRelPath?: string
   /** Optional explicit external persona file (e.g. `<profile>/AGENTS.md` or `SOUL.md`) to update once mutually confirmed. */
   readonly explicitPersonaFilePath?: string
   readonly nowIso?: string
@@ -627,13 +745,19 @@ export function reviewAndApplyGrowthProposal(
   const records = parseGrowthProposalRecords(curRead.content)
   const idx = records.findIndex(r => r.id === options.proposalId)
   if (idx === -1) {
-    throw new Error(`[apsis-memory] Growth proposal "${options.proposalId}" not found.`)
+    throw makeClientError(
+      `[apsis-memory] Growth proposal "${options.proposalId}" not found.`,
+      404,
+      'APSIS_MEMORY_NOT_FOUND',
+    )
   }
 
   const prev = records[idx]!
   if (prev.status !== 'pending') {
-    throw new Error(
+    throw makeClientError(
       `[apsis-memory] Growth proposal "${options.proposalId}" is already ${prev.status}.`,
+      409,
+      'APSIS_MEMORY_CONFLICT',
     )
   }
 
@@ -665,11 +789,13 @@ export function reviewAndApplyGrowthProposal(
   const mutuallyConfirmed = nextUserApproved && nextAgentApproved
 
   if (!mutuallyConfirmed) {
+    const chosenTarget = options.targetRelPath?.trim() || prev.targetRelPath
     const stillPending: GrowthProposalRecord = {
       ...prev,
       status: 'pending',
       userApproved: nextUserApproved,
       agentApproved: nextAgentApproved,
+      ...(chosenTarget ? { targetRelPath: chosenTarget } : {}),
       ...(options.feedback?.trim()
         ? { agentFeedback: sanitizeSecrets(options.feedback.trim()).sanitizedText }
         : {}),
@@ -686,9 +812,18 @@ export function reviewAndApplyGrowthProposal(
   }
 
   // --- Mutual Confirmation Reached (`userApproved && agentApproved`): Backup first, then Apply! ---
+  const selectedTargetRel = options.targetRelPath?.trim() || prev.targetRelPath?.trim()
+  if (!selectedTargetRel && !options.explicitPersonaFilePath) {
+    throw makeClientError(
+      `[apsis-memory] Growth proposal "${prev.id}" has no target file assigned yet; please select a targetRelPath (e.g. cognition/self.md or cognition/relations/<slug>.md) when accepting.`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
+  }
+
   const targetInfo = resolveSafeTargetPersonaFile(
     options.paths,
-    prev.targetRelPath,
+    selectedTargetRel,
     options.explicitPersonaFilePath,
   )
   const targetBefore = options.cas.read(targetInfo.absPath)
@@ -746,10 +881,15 @@ export function reviewAndApplyGrowthProposal(
     const baselinePath = join(options.paths.baselineDir, targetInfo.relLabel)
     options.cas.write(baselinePath, rendered)
   } else {
-    const baseText = targetBefore.content.trimEnd()
-    const appended = baseText
-      ? `${baseText}\n\n<!-- apsis-growth:${prev.id} confirmed_at:${nowIso} -->\n${contentToApply}\n`
-      : `<!-- apsis-growth:${prev.id} confirmed_at:${nowIso} -->\n${contentToApply}\n`
+    // Wrap external persona file additions in paired `apsis-growth:start` / `apsis-growth:end` markers (`R2-P2-05`)
+    // so rollback removes ONLY this card's block and NEVER overwrites subsequent manual edits!
+    const baseText = targetBefore.content.replace(/\r\n/g, '\n').trimEnd()
+    const markedBlock = [
+      `<!-- apsis-growth:start id:${prev.id} confirmed_at:${nowIso} -->`,
+      contentToApply,
+      `<!-- apsis-growth:end id:${prev.id} -->`,
+    ].join('\n')
+    const appended = baseText ? `${baseText}\n\n${markedBlock}\n` : `${markedBlock}\n`
     options.cas.write(
       targetInfo.absPath,
       appended,
@@ -800,6 +940,46 @@ export function listPersonaVersionBackups(paths: AgentMemoryPaths): PersonaVersi
   }))
 }
 
+function stripExternalGrowthMarkerBlock(
+  fileContent: string,
+  proposalId: string,
+): { readonly found: boolean; readonly remainingContent: string } {
+  const normalized = fileContent.replace(/\r\n/g, '\n')
+  const escapedId = proposalId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pairedRe = new RegExp(
+    `<!--\\s*apsis-growth:start\\s+id:${escapedId}\\b[^>]*-->\\n[\\s\\S]*?\\n<!--\\s*apsis-growth:end\\s+id:${escapedId}\\s*-->`,
+    'u',
+  )
+  if (pairedRe.test(normalized)) {
+    const removed = normalized
+      .replace(pairedRe, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    return {
+      found: true,
+      remainingContent: removed ? `${removed}\n` : '',
+    }
+  }
+
+  // Backward-compatible legacy single-marker block (only up to next `<!-- apsis-growth:` or EOF)
+  const legacyRe = new RegExp(
+    `<!--\\s*apsis-growth:${escapedId}\\b[^>]*-->\\n[\\s\\S]*?(?=\\n\\n<!--\\s*apsis-growth:|$)`,
+    'u',
+  )
+  if (legacyRe.test(normalized)) {
+    const removed = normalized
+      .replace(legacyRe, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+    return {
+      found: true,
+      remainingContent: removed ? `${removed}\n` : '',
+    }
+  }
+
+  return { found: false, remainingContent: normalized }
+}
+
 export function rollbackPersonaToVersion(options: {
   readonly paths: AgentMemoryPaths
   readonly cas: CasFileStore
@@ -808,13 +988,21 @@ export function rollbackPersonaToVersion(options: {
   const index = loadPersonaVersionIndex(options.paths)
   const entry = index.find(e => e.versionId === options.versionId)
   if (!entry) {
-    throw new Error(`[apsis-memory] Persona backup version "${options.versionId}" not found.`)
+    throw makeClientError(
+      `[apsis-memory] Persona backup version "${options.versionId}" not found.`,
+      404,
+      'APSIS_MEMORY_NOT_FOUND',
+    )
   }
 
   const backupFilePath = join(options.paths.personaVersionsDir, entry.backupFileName)
   const backupRead = options.cas.read(backupFilePath)
   if (!backupRead.exists) {
-    throw new Error(`[apsis-memory] Backup snapshot file missing for "${options.versionId}".`)
+    throw makeClientError(
+      `[apsis-memory] Backup snapshot file missing for "${options.versionId}".`,
+      404,
+      'APSIS_MEMORY_NOT_FOUND',
+    )
   }
 
   const sameRoot =
@@ -854,27 +1042,30 @@ export function rollbackPersonaToVersion(options: {
         }
       }
     }
-  } else if (!entry.existedBefore) {
-    // External persona file did NOT exist prior to this growth card -> strip marker block, delete file if empty (`CR-P2-08`)!
-    if (curTarget.exists) {
-      const markerRe = new RegExp(
-        `(?:\\n\\n|^)<!--\\s*apsis-growth:${entry.proposalId.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\b[^>]*-->\\n[\\s\\S]*?(?=\\n\\n<!--\\s*apsis-growth:|$)`,
-        'u',
-      )
-      const stripped = curTarget.content.replace(markerRe, '').trim()
-      if (!stripped) {
-        rmSync(entry.targetFilePath, { force: true })
-        options.cas.forgetHash(entry.targetFilePath)
-      } else {
-        options.cas.write(entry.targetFilePath, `${stripped}\n`, curTarget.sha256)
-      }
-    }
   } else {
-    options.cas.write(
-      entry.targetFilePath,
-      backupRead.content,
-      curTarget.exists ? curTarget.sha256 : null,
-    )
+    // External persona files (`R2-P2-05`): ALWAYS undo strictly by `apsis-growth` marker block
+    // (regardless of `existedBefore`), NEVER overwriting subsequent manual edits with an old whole-file backup!
+    if (!curTarget.exists) {
+      throw makeClientError(
+        `[apsis-memory] Target persona file "${entry.targetRelPath}" no longer exists; refusing blind whole-file restore.`,
+        409,
+        'APSIS_MEMORY_CONFLICT',
+      )
+    }
+    const strippedRes = stripExternalGrowthMarkerBlock(curTarget.content, entry.proposalId)
+    if (!strippedRes.found) {
+      throw makeClientError(
+        `[apsis-memory] Cannot rollback proposal "${entry.proposalId}" automatically because its apsis-growth marker block was manually modified or removed in "${entry.targetRelPath}". Refusing whole-file overwrite to protect manual edits.`,
+        409,
+        'APSIS_MEMORY_CONFLICT',
+      )
+    }
+    if (!entry.existedBefore && !strippedRes.remainingContent.trim()) {
+      rmSync(entry.targetFilePath, { force: true })
+      options.cas.forgetHash(entry.targetFilePath)
+    } else {
+      options.cas.write(entry.targetFilePath, strippedRes.remainingContent, curTarget.sha256)
+    }
   }
 
   return {

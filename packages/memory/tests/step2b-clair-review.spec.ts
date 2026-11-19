@@ -204,15 +204,15 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
       })
       expect(organizerPrompts.some(p => p.includes('杭州'))).toBe(true)
 
-      // Boundary guard (`CR-P1-1`): Even if a session is explicitly locked `readonly` mid-session,
-      // any undreamed turns prior to `readonlyBoundarySeq` still consolidate cleanly!
+      // Option ② invariant (`R2-P2-02`): `lockSessionReadonlyOnFork` ONLY locks seeded child fork branches;
+      // non-seeded mainline sessions stay `'write'` without in-memory vs post-restart flip-flopping!
       const { agent: midLockAgent } = await ctx.agents.create({
         sessionId: brandString<SessionId>('mid-lock-session'),
         agentOptions: { provider: 'mock', model: 'm' },
       })
       await say(midLockAgent, '我的常用键盘配列是 75%。')
       mem.lockSessionReadonlyOnFork(midLockAgent.session)
-      expect(mem.getSessionMode(midLockAgent.session)).toBe('readonly')
+      expect(mem.getSessionMode(midLockAgent.session)).toBe('write')
 
       const midPrompts: string[] = []
       await mem.runDreaming({

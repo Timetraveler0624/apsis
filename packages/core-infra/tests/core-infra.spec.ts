@@ -13,6 +13,7 @@ import CoreInfraPlugin, {
   AuxiliaryModelUnconfiguredError,
   BackgroundTaskScheduler,
   BackgroundUsageLedger,
+  DailyBackgroundBudgetExceededError,
   estimateModelCallCostUsd,
   mountCoreInfraWebRoutes,
   normalizeDisjointTokenUsage,
@@ -457,6 +458,47 @@ describe('BackgroundUsageLedger, Pricing Disambiguation & Multiplexed SSE Hub', 
     expect(res.text).toBe('{"ops":[]}')
     expect(res.route.source).toBe('configured')
     expect(ledger.getSnapshot().totals.totalInputTokens).toBe(1000)
+
+    // R2-P1-03: Daily background token budget survives 200-record ring truncation and blocks unattended calls,
+    // while allowing foreground/explicit user-confirmed calls with `bypassDailyBudget: true`!
+    for (let i = 0; i < 210; i += 1) {
+      ledger.record({
+        category: 'memory:dreaming',
+        slot: 'organizer',
+        provider: 'anthropic',
+        model: 'claude-haiku-4-5',
+        durationMs: 10,
+        status: 'ok',
+        usage: { inputTokens: 100, outputTokens: 20 },
+      })
+    }
+    // 1050 + 210 * 120 = 26,250 tokens today (even though recentRecords capped at 200 -> 24,000)
+    expect(ledger.getTodayTotalTokens()).toBe(26_250)
+    expect(ledger.isDailyBudgetExceeded(25_000)).toBe(true)
+
+    const budgetedGateway = new AuxiliaryModelGateway({
+      getConfiguredSlot: slotId => (slotId === 'organizer' ? configuredOrganizer : null),
+      getDefaultModelFallback: () => defaultFallback,
+      getLlmRuntime: () => fakeLlm,
+      ledger,
+      getDailyTokenBudget: () => 25_000,
+    })
+
+    await expect(
+      budgetedGateway.invoke({
+        category: 'memory:dreaming',
+        slot: 'organizer',
+        prompt: 'unattended background call',
+      }),
+    ).rejects.toBeInstanceOf(DailyBackgroundBudgetExceededError)
+
+    const bypassed = await budgetedGateway.invoke({
+      category: 'memory:self-cognition',
+      slot: 'organizer',
+      prompt: 'explicit user-confirmed call',
+      bypassDailyBudget: true,
+    })
+    expect(bypassed.text).toBe('{"ops":[]}')
   })
 
   it('multiplexes multiple plugin topics over a single authenticated /api/apsis/stream connection', async () => {

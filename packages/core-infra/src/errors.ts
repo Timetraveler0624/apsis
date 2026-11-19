@@ -52,3 +52,18 @@ export class AuxiliaryModelUnconfiguredError extends Error {
     this.name = 'AuxiliaryModelUnconfiguredError'
   }
 }
+
+export class DailyBackgroundBudgetExceededError extends Error {
+  readonly code = 'APSIS_DAILY_BUDGET_EXCEEDED' as const
+  readonly usedTokens: number
+  readonly budgetTokens: number
+
+  constructor(usedTokens: number, budgetTokens: number) {
+    super(
+      `Daily background token budget exceeded (${String(usedTokens)} / ${String(budgetTokens)} tokens used today).`,
+    )
+    this.name = 'DailyBackgroundBudgetExceededError'
+    this.usedTokens = usedTokens
+    this.budgetTokens = budgetTokens
+  }
+}

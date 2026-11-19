@@ -185,7 +185,13 @@ export interface BackgroundUsageLedgerOptions {
   readonly storageFilePath?: string
   readonly maxRecentRecords?: number
   readonly customPricingRates?: readonly ModelPricingRatePerMillion[]
+  readonly getDailyTokenBudget?: () => number
   readonly onChange?: () => void
+}
+
+interface PersistedDailyUsageCounter {
+  readonly date: string
+  readonly totalTokens: number
 }
 
 interface PersistedUsageLedgerFile {
@@ -193,7 +199,16 @@ interface PersistedUsageLedgerFile {
   readonly byCategory?: Record<string, UsageBucket>
   readonly byModel?: Record<string, UsageBucket>
   readonly recentRecords?: UsageRecord[]
+  readonly dailyUsage?: PersistedDailyUsageCounter
   readonly updatedAt?: number
+}
+
+function formatLocalCalendarDate(tsMs: number): string {
+  const d = new Date(tsMs)
+  const y = String(d.getFullYear())
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
 }
 
 export class BackgroundUsageLedger {
@@ -201,6 +216,10 @@ export class BackgroundUsageLedger {
   private byCategory: Record<string, UsageBucket> = {}
   private byModel: Record<string, UsageBucket> = {}
   private recentRecords: UsageRecord[] = []
+  private dailyUsage: PersistedDailyUsageCounter = {
+    date: formatLocalCalendarDate(Date.now()),
+    totalTokens: 0,
+  }
   private updatedAt = Date.now()
   private revision = 1
   private readonly maxRecent: number
@@ -250,6 +269,20 @@ export class BackgroundUsageLedger {
     )
     this.byModel[modelKey] = accumulateBucket(this.byModel[modelKey] ?? emptyBucket(), record)
 
+    const todayStr = formatLocalCalendarDate(record.timestamp)
+    const callTokens = record.totalInputTokens + record.outputTokens + record.reasoningTokens
+    if (this.dailyUsage.date === todayStr) {
+      this.dailyUsage = {
+        date: todayStr,
+        totalTokens: this.dailyUsage.totalTokens + callTokens,
+      }
+    } else {
+      this.dailyUsage = {
+        date: todayStr,
+        totalTokens: callTokens,
+      }
+    }
+
     this.recentRecords.unshift(record)
     if (this.recentRecords.length > this.maxRecent) {
       this.recentRecords.length = this.maxRecent
@@ -262,11 +295,33 @@ export class BackgroundUsageLedger {
     return record
   }
 
+  getTodayTotalTokens(nowMs = Date.now()): number {
+    const todayStr = formatLocalCalendarDate(nowMs)
+    const counterVal = this.dailyUsage.date === todayStr ? this.dailyUsage.totalTokens : 0
+    let fromRecent = 0
+    for (const rec of this.recentRecords) {
+      if (formatLocalCalendarDate(rec.timestamp) === todayStr) {
+        fromRecent += rec.totalInputTokens + rec.outputTokens + rec.reasoningTokens
+      }
+    }
+    return Math.max(counterVal, fromRecent)
+  }
+
+  isDailyBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
+    const rawBudget = budgetOverride ?? this.options.getDailyTokenBudget?.() ?? 0
+    if (!Number.isFinite(rawBudget) || rawBudget <= 0) return false
+    return this.getTodayTotalTokens(nowMs) >= rawBudget
+  }
+
   reset(): void {
     this.totals = emptyBucket()
     this.byCategory = {}
     this.byModel = {}
     this.recentRecords = []
+    this.dailyUsage = {
+      date: formatLocalCalendarDate(Date.now()),
+      totalTokens: 0,
+    }
     this.updatedAt = Date.now()
     this.revision += 1
     this.saveToDiskBestEffort()
@@ -274,12 +329,19 @@ export class BackgroundUsageLedger {
   }
 
   getSnapshot(): UsageLedgerSnapshot {
+    const nowMs = Date.now()
+    const todayDate = formatLocalCalendarDate(nowMs)
+    const todayTokens = this.getTodayTotalTokens(nowMs)
+    const dailyTokenBudget = this.options.getDailyTokenBudget?.()
     return {
       revision: this.revision,
       totals: { ...this.totals },
       byCategory: { ...this.byCategory },
       byModel: { ...this.byModel },
       recordCount: this.recentRecords.length,
+      todayDate,
+      todayTokens,
+      ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
       updatedAt: this.updatedAt,
     }
   }
@@ -312,6 +374,17 @@ export class BackgroundUsageLedger {
       if (Array.isArray(parsed.recentRecords)) {
         this.recentRecords = parsed.recentRecords.slice(0, this.maxRecent)
       }
+      if (
+        parsed.dailyUsage &&
+        typeof parsed.dailyUsage === 'object' &&
+        typeof parsed.dailyUsage.date === 'string' &&
+        typeof parsed.dailyUsage.totalTokens === 'number'
+      ) {
+        this.dailyUsage = {
+          date: parsed.dailyUsage.date,
+          totalTokens: Math.max(0, Math.floor(parsed.dailyUsage.totalTokens)),
+        }
+      }
       if (typeof parsed.updatedAt === 'number') {
         this.updatedAt = parsed.updatedAt
       }
@@ -328,6 +401,7 @@ export class BackgroundUsageLedger {
       byCategory: this.byCategory,
       byModel: this.byModel,
       recentRecords: this.recentRecords,
+      dailyUsage: this.dailyUsage,
       updatedAt: this.updatedAt,
     }
     try {

@@ -325,6 +325,7 @@ async function downloadFileStreamingWithResume(
       const ws = createWriteStream(partPath, { flags: isPartial ? 'a' : 'w' })
       let settled = false
       let lastLockTouchAt = Date.now()
+      let lastLockVerifyAt = 0
 
       const fail = (e: unknown): void => {
         if (settled) return
@@ -344,8 +345,11 @@ async function downloadFileStreamingWithResume(
             if (done) break
             if (!value || value.byteLength === 0) continue
 
-            options?.lock?.assertStillOwnsLock()
             const nowMs = Date.now()
+            if (lastLockVerifyAt === 0 || nowMs - lastLockVerifyAt >= 500) {
+              lastLockVerifyAt = nowMs
+              options?.lock?.assertStillOwnsLock()
+            }
             if (nowMs - lastLockTouchAt >= 150) {
               lastLockTouchAt = nowMs
               options?.lock?.refresh()

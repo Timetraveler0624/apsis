@@ -290,6 +290,58 @@ function isSeqInDisabledRanges(
   return false
 }
 
+/**
+ * Returns `true` if a compaction summary or checkpoint (`shadowedRange` / `shadowedSeqs`)
+ * overlaps ANY disabled-memory window (`R3-P1-02`), preventing disabled-window transcripts
+ * from leaking into Dreaming `<secondary-compacted-context>` or `HANDOFF.md` via compaction!
+ */
+export function doesCompactionOverlapDisabledRanges(input: {
+  readonly eventSeq: number
+  readonly shadowedRange?: { readonly start?: unknown; readonly end?: unknown } | null
+  readonly shadowedSeqs?: readonly unknown[] | null
+  readonly disabledSeqRanges?: readonly (readonly [number, number])[]
+}): boolean {
+  const ranges = input.disabledSeqRanges
+  if (!ranges || ranges.length === 0) return false
+  if (isSeqInDisabledRanges(input.eventSeq, ranges)) return true
+
+  let hasExplicitSpan = false
+  const rawStart = Number(input.shadowedRange?.start)
+  const rawEnd = Number(input.shadowedRange?.end)
+  if (Number.isFinite(rawStart) && Number.isFinite(rawEnd) && rawStart >= 1 && rawEnd >= 1) {
+    hasExplicitSpan = true
+    const lo = Math.min(rawStart, rawEnd)
+    const hi = Math.max(rawStart, rawEnd)
+    for (const [dLo, dHi] of ranges) {
+      if (Math.max(lo, dLo) <= Math.min(hi, dHi)) {
+        return true
+      }
+    }
+  }
+
+  if (Array.isArray(input.shadowedSeqs) && input.shadowedSeqs.length > 0) {
+    hasExplicitSpan = true
+    for (const rawSeq of input.shadowedSeqs) {
+      const n = Number(rawSeq)
+      if (Number.isFinite(n) && isSeqInDisabledRanges(n, ranges)) {
+        return true
+      }
+    }
+  }
+
+  // Conservative fallback when a summary/checkpoint omits explicit `shadowedRange`/`shadowedSeqs`
+  if (!hasExplicitSpan && input.eventSeq > 1) {
+    const fallbackHi = input.eventSeq - 1
+    for (const [dLo, dHi] of ranges) {
+      if (Math.max(1, dLo) <= Math.min(fallbackHi, dHi)) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
 export function extractAuthenticIncrementalTurns(input: {
   readonly events?: readonly SessionEvent[]
   /** @internal Synthetic uncompacted test fixtures only (`CR-P2-02`). */
@@ -424,11 +476,31 @@ export function extractAuthenticIncrementalTurns(input: {
     }
 
     let openTurn: number | null = null
+    const taintedCompactionIds = new Set<string>()
     for (const ev of evs) {
       const seq = Number(ev.seq)
       if (seq > seqCeiling) break
       if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
-        const blocks = (ev.data as { summary?: readonly ContentBlock[] }).summary
+        const d = ev.data as {
+          compactionId?: unknown
+          summary?: readonly ContentBlock[]
+          shadowedRange?: { start?: unknown; end?: unknown }
+          shadowedSeqs?: readonly unknown[]
+        }
+        if (
+          doesCompactionOverlapDisabledRanges({
+            eventSeq: seq,
+            shadowedRange: d.shadowedRange,
+            shadowedSeqs: d.shadowedSeqs,
+            disabledSeqRanges: input.disabledSeqRanges,
+          })
+        ) {
+          if (typeof d.compactionId === 'string' && d.compactionId) {
+            taintedCompactionIds.add(d.compactionId)
+          }
+          continue
+        }
+        const blocks = d.summary
         if (Array.isArray(blocks)) {
           const text = blocks
             .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
@@ -462,9 +534,29 @@ export function extractAuthenticIncrementalTurns(input: {
       }
 
       if (ev.type === 'user/message' && ev.data && typeof ev.data === 'object') {
-        const msg = ev.data as { source?: { kind?: string }; content?: readonly ContentBlock[] }
+        const msg = ev.data as {
+          source?: { kind?: string; compactionId?: unknown }
+          content?: readonly ContentBlock[]
+        }
         const kind: string | undefined = msg.source?.kind
         if (kind === 'compact-checkpoint') {
+          const cpId = msg.source?.compactionId
+          const repOp =
+            ev.surfaceOp && ev.surfaceOp !== 'append'
+              ? { start: ev.surfaceOp.startSeq, end: ev.surfaceOp.endSeq }
+              : undefined
+          const citedSeqs = (ev as { sourceEventSeqs?: readonly unknown[] }).sourceEventSeqs
+          if (
+            (typeof cpId === 'string' && taintedCompactionIds.has(cpId)) ||
+            doesCompactionOverlapDisabledRanges({
+              eventSeq: seq,
+              shadowedRange: repOp,
+              shadowedSeqs: citedSeqs,
+              disabledSeqRanges: input.disabledSeqRanges,
+            })
+          ) {
+            continue
+          }
           if (Array.isArray(msg.content)) {
             extractCleanPrimaryTextFromBlocks(msg.content, secondarySummaries)
           }

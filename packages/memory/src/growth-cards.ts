@@ -72,16 +72,23 @@ export function normalizeGrowthProposalFields(input: {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 200)
-  const summary = input.summary
+    .trimEnd()
+  let cleanSummary = input.summary
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(line => line.trim())
     .filter(line => line.length > 0 && !line.startsWith('# '))
     .join(' ')
     .replace(/\s+/g, ' ')
-    .replace(/^(?:<!--\s*proposal\b|#{1,3}\s+)/iu, '')
     .trim()
-    .slice(0, 400)
+  while (true) {
+    const next = cleanSummary
+      .replace(/^(?:<!--\s*proposal\b[^>]*-->\s*|<!--\s*proposal\b\s*|#+\s*)/iu, '')
+      .trim()
+    if (next === cleanSummary) break
+    cleanSummary = next
+  }
+  const summary = cleanSummary.slice(0, 400).trimEnd()
   const rawProposed = (input.proposedContent ?? '').replace(/\r\n/g, '\n').trim()
   const rawTarget = (input.targetRelPath ?? '').trim().replace(/\\/g, '/')
   return {
@@ -784,12 +791,41 @@ export function reviewAndApplyGrowthProposal(
     return { proposal: rejected, applied: false }
   }
 
-  const nextUserApproved = options.actor === 'user' ? true : prev.userApproved
-  const nextAgentApproved = options.actor === 'agent' ? true : prev.agentApproved
+  const callerTargetRel = options.targetRelPath?.trim().replace(/\\/g, '/') || undefined
+  const existingTargetRel = prev.targetRelPath?.trim().replace(/\\/g, '/') || undefined
+
+  // Validate any caller-supplied target up front before recording state (`R2-P2-10` & `R3-P2-02`)!
+  let validatedCallerTargetLabel: string | undefined
+  if (callerTargetRel || options.explicitPersonaFilePath) {
+    const validated = resolveSafeTargetPersonaFile(
+      options.paths,
+      callerTargetRel ?? existingTargetRel,
+      options.explicitPersonaFilePath,
+    )
+    validatedCallerTargetLabel = validated.relLabel
+  }
+
+  // `R3-P2-02`: If `prev.targetRelPath` was ALREADY assigned and caller changes the target
+  // (either via a different `targetRelPath` or redirecting an internal derived page to an external file),
+  // clear the counterparty's prior approval and keep `status: 'pending'` until the counterparty confirms the new target!
+  const isRetargeted =
+    existingTargetRel !== undefined &&
+    ((callerTargetRel !== undefined && callerTargetRel !== existingTargetRel) ||
+      (options.explicitPersonaFilePath !== undefined &&
+        isManagedDerivedRelPath(existingTargetRel) &&
+        validatedCallerTargetLabel !== existingTargetRel))
+
+  const nextUserApproved =
+    options.actor === 'user' ? true : isRetargeted ? false : prev.userApproved
+  const nextAgentApproved =
+    options.actor === 'agent' ? true : isRetargeted ? false : prev.agentApproved
   const mutuallyConfirmed = nextUserApproved && nextAgentApproved
 
   if (!mutuallyConfirmed) {
-    const chosenTarget = options.targetRelPath?.trim() || prev.targetRelPath
+    const chosenTarget =
+      (isRetargeted ? validatedCallerTargetLabel : undefined) ??
+      callerTargetRel ??
+      existingTargetRel
     const stillPending: GrowthProposalRecord = {
       ...prev,
       status: 'pending',
@@ -812,7 +848,7 @@ export function reviewAndApplyGrowthProposal(
   }
 
   // --- Mutual Confirmation Reached (`userApproved && agentApproved`): Backup first, then Apply! ---
-  const selectedTargetRel = options.targetRelPath?.trim() || prev.targetRelPath?.trim()
+  const selectedTargetRel = callerTargetRel ?? existingTargetRel
   if (!selectedTargetRel && !options.explicitPersonaFilePath) {
     throw makeClientError(
       `[apsis-memory] Growth proposal "${prev.id}" has no target file assigned yet; please select a targetRelPath (e.g. cognition/self.md or cognition/relations/<slug>.md) when accepting.`,
@@ -826,7 +862,9 @@ export function reviewAndApplyGrowthProposal(
     selectedTargetRel,
     options.explicitPersonaFilePath,
   )
-  const targetBefore = options.cas.read(targetInfo.absPath)
+  const targetBefore = targetInfo.isAgentDerivedPage
+    ? options.cas.read(targetInfo.absPath)
+    : options.cas.readVerbatim(targetInfo.absPath)
   const contentToApply = (prev.proposedContent?.trim() || prev.summary.trim()).trim()
 
   mkdirSync(options.paths.personaVersionsDir, { recursive: true })
@@ -836,7 +874,11 @@ export function reviewAndApplyGrowthProposal(
   const backupFilePath = join(options.paths.personaVersionsDir, backupFileName)
   const pinId = `m_${prev.id.replace(/^gp_/, 'gp')}`
 
-  options.cas.write(backupFilePath, targetBefore.content, null)
+  if (targetInfo.isAgentDerivedPage) {
+    options.cas.write(backupFilePath, targetBefore.content, null)
+  } else {
+    options.cas.writeVerbatim(backupFilePath, targetBefore.content, null)
+  }
   const prevIndex = loadPersonaVersionIndex(options.paths)
   savePersonaVersionIndex(options.paths, [
     ...prevIndex,
@@ -881,16 +923,26 @@ export function reviewAndApplyGrowthProposal(
     const baselinePath = join(options.paths.baselineDir, targetInfo.relLabel)
     options.cas.write(baselinePath, rendered)
   } else {
-    // Wrap external persona file additions in paired `apsis-growth:start` / `apsis-growth:end` markers (`R2-P2-05`)
-    // so rollback removes ONLY this card's block and NEVER overwrites subsequent manual edits!
-    const baseText = targetBefore.content.replace(/\r\n/g, '\n').trimEnd()
+    // Wrap external persona file additions in paired `apsis-growth:start` / `apsis-growth:end` markers (`R2-P2-05` & `R3-P3-02`)
+    // preserving existing CRLF/LF line endings and surrounding user whitespace verbatim!
+    const rawExisting = targetBefore.content
+    const eol = rawExisting.includes('\r\n') ? '\r\n' : '\n'
     const markedBlock = [
       `<!-- apsis-growth:start id:${prev.id} confirmed_at:${nowIso} -->`,
-      contentToApply,
+      contentToApply.replace(/\r?\n/g, eol),
       `<!-- apsis-growth:end id:${prev.id} -->`,
-    ].join('\n')
-    const appended = baseText ? `${baseText}\n\n${markedBlock}\n` : `${markedBlock}\n`
-    options.cas.write(
+    ].join(eol)
+    let appended: string
+    if (rawExisting.length === 0) {
+      appended = `${markedBlock}${eol}`
+    } else if (rawExisting.endsWith(`${eol}${eol}`)) {
+      appended = `${rawExisting}${markedBlock}${eol}`
+    } else if (rawExisting.endsWith(eol)) {
+      appended = `${rawExisting}${eol}${markedBlock}${eol}`
+    } else {
+      appended = `${rawExisting}${eol}${eol}${markedBlock}${eol}`
+    }
+    options.cas.writeVerbatim(
       targetInfo.absPath,
       appended,
       targetBefore.exists ? targetBefore.sha256 : null,
@@ -944,40 +996,53 @@ function stripExternalGrowthMarkerBlock(
   fileContent: string,
   proposalId: string,
 ): { readonly found: boolean; readonly remainingContent: string } {
-  const normalized = fileContent.replace(/\r\n/g, '\n')
   const escapedId = proposalId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // Splice ONLY the targeted `apsis-growth` marker block and its immediate separator,
+  // preserving the rest of the user's file (including CRLF/LF and blank lines) 100% verbatim (`R3-P3-02`)!
   const pairedRe = new RegExp(
-    `<!--\\s*apsis-growth:start\\s+id:${escapedId}\\b[^>]*-->\\n[\\s\\S]*?\\n<!--\\s*apsis-growth:end\\s+id:${escapedId}\\s*-->`,
+    `(?:\\r?\\n\\r?\\n|\\r?\\n)?<!--\\s*apsis-growth:start\\s+id:${escapedId}\\b[^>]*-->\\r?\\n[\\s\\S]*?\\r?\\n<!--\\s*apsis-growth:end\\s+id:${escapedId}\\s*-->(?:\\r?\\n)?`,
     'u',
   )
-  if (pairedRe.test(normalized)) {
-    const removed = normalized
-      .replace(pairedRe, '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
+  const pairedMatch = pairedRe.exec(fileContent)
+  if (pairedMatch) {
+    const before = fileContent.slice(0, pairedMatch.index)
+    const after = fileContent.slice(pairedMatch.index + pairedMatch[0].length)
+    const eol = fileContent.includes('\r\n') ? '\r\n' : '\n'
+    let joined: string
+    if (before.length > 0 && after.length === 0) {
+      joined = before.endsWith(eol) ? before : `${before}${eol}`
+    } else if (
+      before.length > 0 &&
+      after.length > 0 &&
+      !before.endsWith(eol) &&
+      !after.startsWith(eol)
+    ) {
+      joined = `${before}${eol}${after}`
+    } else {
+      joined = `${before}${after}`
+    }
     return {
       found: true,
-      remainingContent: removed ? `${removed}\n` : '',
+      remainingContent: joined,
     }
   }
 
   // Backward-compatible legacy single-marker block (only up to next `<!-- apsis-growth:` or EOF)
   const legacyRe = new RegExp(
-    `<!--\\s*apsis-growth:${escapedId}\\b[^>]*-->\\n[\\s\\S]*?(?=\\n\\n<!--\\s*apsis-growth:|$)`,
+    `(?:\\r?\\n\\r?\\n|\\r?\\n)?<!--\\s*apsis-growth:${escapedId}\\b[^>]*-->\\r?\\n[\\s\\S]*?(?=\\r?\\n\\r?\\n<!--\\s*apsis-growth:|$)`,
     'u',
   )
-  if (legacyRe.test(normalized)) {
-    const removed = normalized
-      .replace(legacyRe, '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim()
+  const legacyMatch = legacyRe.exec(fileContent)
+  if (legacyMatch) {
+    const before = fileContent.slice(0, legacyMatch.index)
+    const after = fileContent.slice(legacyMatch.index + legacyMatch[0].length)
     return {
       found: true,
-      remainingContent: removed ? `${removed}\n` : '',
+      remainingContent: `${before}${after}`,
     }
   }
 
-  return { found: false, remainingContent: normalized }
+  return { found: false, remainingContent: fileContent }
 }
 
 export function rollbackPersonaToVersion(options: {
@@ -1015,7 +1080,9 @@ export function rollbackPersonaToVersion(options: {
     sameRoot && !relInsideAgent.startsWith('..') && isManagedDerivedRelPath(relInsideAgent)
   const baselinePath = isDerived ? join(options.paths.baselineDir, relInsideAgent) : null
 
-  const curTarget = options.cas.read(entry.targetFilePath)
+  const curTarget = isDerived
+    ? options.cas.read(entry.targetFilePath)
+    : options.cas.readVerbatim(entry.targetFilePath)
 
   // Block-level undo on managed derived pages (`CR-P2-08`): remove ONLY this card's `pinned` block
   // so subsequent derived updates and other accepted growth cards remain intact!
@@ -1064,7 +1131,7 @@ export function rollbackPersonaToVersion(options: {
       rmSync(entry.targetFilePath, { force: true })
       options.cas.forgetHash(entry.targetFilePath)
     } else {
-      options.cas.write(entry.targetFilePath, strippedRes.remainingContent, curTarget.sha256)
+      options.cas.writeVerbatim(entry.targetFilePath, strippedRes.remainingContent, curTarget.sha256)
     }
   }
 

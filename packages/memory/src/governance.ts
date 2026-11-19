@@ -5,6 +5,7 @@ import { createDeveloperMessage, createUserMessage, type ContentBlock, type Mess
 import {
   SessionSeq,
   isReplacementSurfaceEvent,
+  pluginRecordOf,
   type Session,
   type SessionEvent,
   type SessionHeader,
@@ -16,7 +17,12 @@ import {
   serializeGrowthProposalRecords,
 } from './growth-cards.js'
 import { parseHandoffDocument, serializeHandoffDocument } from './handoff.js'
-import { toPosixRelPath, type AgentMemoryPaths, type MemoryStorageTopology } from './layout.js'
+import {
+  assertSafeAgentSlug,
+  toPosixRelPath,
+  type AgentMemoryPaths,
+  type MemoryStorageTopology,
+} from './layout.js'
 import {
   appendAtomicItems,
   extractAtomicItems,
@@ -875,6 +881,8 @@ export interface PersistedSessionLineageEntry {
   readonly dreamCaughtUpSeq?: number
   /** Closed `[startSeq, endSeq]` ranges generated while memory was globally disabled (`R2-P1-02`; never retroactively consolidated). */
   readonly disabledSeqRanges?: readonly (readonly [number, number])[]
+  /** Consecutive cold `observeSession` read failures so unreadable/deleted entries never starve real backlog (`R3-P2-03`). */
+  readonly coldReadFailures?: number
   /** Retry-safe tombstone intent written BEFORE cascade so transient `EPERM` retries never lose `agentId` (`CR-P1-3`). */
   readonly pendingDelete?: PendingSessionDeleteIntent | null
   readonly updatedAt: number
@@ -884,13 +892,136 @@ export interface PersistedSessionLineageLedger {
   readonly sessions: Record<string, PersistedSessionLineageEntry>
 }
 
+export interface PersistedMemoryGovernanceMeta {
+  /** Unix epoch ms when `@apsis-ai/memory` first booted or became enabled (`R3-P1-01`). */
+  readonly firstEnabledAt?: number
+  /** Global `[startMs, endMsOrNull]` intervals while `@apsis-ai/memory` ran with `enabled === false` (`R3-P1-01`). */
+  readonly disabledTimeIntervals?: readonly (readonly [number, number | null])[]
+  /** Set `true` when `.session-lineage.json` was quarantined and awaits reconstruction from session event logs (`R3-P2-01`). */
+  readonly lineageQuarantinedNeedsRebuild?: boolean
+}
+
+export interface ExtractedSessionLogGovernanceMeta {
+  readonly agentId?: string
+  readonly mode?: 'write' | 'readonly' | 'incognito'
+  readonly modeReason?: 'user' | 'fork_readonly'
+  readonly sawBlankUserReadonly: boolean
+  readonly sawTurnStart: boolean
+  readonly sawMemoryPluginRecord: boolean
+  readonly sawDisabledWindowRecord: boolean
+  readonly disabledSeqRanges: readonly (readonly [number, number])[]
+}
+
 interface LineageCacheSlot {
   readonly mtimeMs: number
   readonly size: number
   readonly ledger: PersistedSessionLineageLedger
+  readonly pendingDeleteSet: ReadonlySet<string>
 }
 
 const lineageCacheByPath = new Map<string, LineageCacheSlot>()
+
+function buildPendingDeleteSet(ledger: PersistedSessionLineageLedger): ReadonlySet<string> {
+  const out = new Set<string>()
+  for (const [sid, entry] of Object.entries(ledger.sessions)) {
+    if (entry.pendingDelete) {
+      out.add(sid)
+      for (const cSid of entry.pendingDelete.cascadedSessionIds) {
+        out.add(cSid.replace(/^s_/, ''))
+      }
+    }
+  }
+  return out
+}
+
+export function resolveGovernanceMetaFilePath(memoryRootDir: string): string {
+  return join(resolve(memoryRootDir), '.governance-meta.json')
+}
+
+export function loadGovernanceMeta(memoryRootDir: string): PersistedMemoryGovernanceMeta {
+  const filePath = resolveGovernanceMetaFilePath(memoryRootDir)
+  try {
+    if (!existsSync(filePath)) return {}
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PersistedMemoryGovernanceMeta>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return {
+      ...(typeof parsed.firstEnabledAt === 'number' && Number.isFinite(parsed.firstEnabledAt)
+        ? { firstEnabledAt: parsed.firstEnabledAt }
+        : {}),
+      ...(Array.isArray(parsed.disabledTimeIntervals)
+        ? { disabledTimeIntervals: parsed.disabledTimeIntervals }
+        : {}),
+      ...(typeof parsed.lineageQuarantinedNeedsRebuild === 'boolean'
+        ? { lineageQuarantinedNeedsRebuild: parsed.lineageQuarantinedNeedsRebuild }
+        : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
+export function saveGovernanceMeta(
+  memoryRootDir: string,
+  meta: PersistedMemoryGovernanceMeta,
+): void {
+  writeJsonAtomicSync(resolveGovernanceMetaFilePath(memoryRootDir), meta)
+}
+
+export function recordMemoryEnabledStateInGovernanceMeta(
+  memoryRootDir: string,
+  enabled: boolean,
+  nowMs = Date.now(),
+): PersistedMemoryGovernanceMeta {
+  const cur = loadGovernanceMeta(memoryRootDir)
+  const intervals: [number, number | null][] = (cur.disabledTimeIntervals ?? []).map(pair => [
+    Number(pair[0]),
+    pair[1] === null ? null : Number(pair[1]),
+  ])
+  let mutated = false
+  let firstEnabledAt = cur.firstEnabledAt
+
+  if (enabled) {
+    if (firstEnabledAt === undefined) {
+      firstEnabledAt = nowMs
+      mutated = true
+    }
+    const last = intervals.at(-1)
+    if (last && last[1] === null) {
+      last[1] = Math.max(last[0], nowMs)
+      mutated = true
+    }
+  } else {
+    const last = intervals.at(-1)
+    if (!last || last[1] !== null) {
+      intervals.push([nowMs, null])
+      mutated = true
+    }
+  }
+
+  if (!mutated) return cur
+
+  const next: PersistedMemoryGovernanceMeta = {
+    ...(firstEnabledAt === undefined ? {} : { firstEnabledAt }),
+    ...(intervals.length > 0 ? { disabledTimeIntervals: intervals } : {}),
+    ...(cur.lineageQuarantinedNeedsRebuild === undefined
+      ? {}
+      : { lineageQuarantinedNeedsRebuild: cur.lineageQuarantinedNeedsRebuild }),
+  }
+  saveGovernanceMeta(memoryRootDir, next)
+  return next
+}
+
+export function markLineageQuarantinedInGovernanceMeta(
+  memoryRootDir: string,
+  needsRebuild: boolean,
+): void {
+  const cur = loadGovernanceMeta(memoryRootDir)
+  if (Boolean(cur.lineageQuarantinedNeedsRebuild) === needsRebuild) return
+  saveGovernanceMeta(memoryRootDir, {
+    ...cur,
+    lineageQuarantinedNeedsRebuild: needsRebuild,
+  })
+}
 
 export function mergeDisabledSeqRanges(
   existing: readonly (readonly [number, number])[] | undefined,
@@ -918,6 +1049,114 @@ export function mergeDisabledSeqRanges(
   return merged
 }
 
+export function mergeDisabledRangeLists(
+  first: readonly (readonly [number, number])[] | undefined,
+  second: readonly (readonly [number, number])[] | undefined,
+): readonly (readonly [number, number])[] {
+  let out: readonly (readonly [number, number])[] = first ? [...first] : []
+  if (!second || second.length === 0) return out
+  for (const r of second) {
+    out = mergeDisabledSeqRanges(out, r)
+  }
+  return out
+}
+
+export function computeTimeWindowDisabledSeqRanges(
+  events: readonly SessionEvent[],
+  intervals: readonly (readonly [number, number | null])[] | undefined,
+): readonly (readonly [number, number])[] {
+  if (!intervals || intervals.length === 0 || events.length === 0) return []
+  const isTimeDisabled = (tMs: number): boolean =>
+    Number.isFinite(tMs) &&
+    tMs > 0 &&
+    intervals.some(([startMs, endMs]) => tMs >= startMs && (endMs === null || tMs < endMs))
+
+  let out: readonly (readonly [number, number])[] = []
+  let lastTurnEndSeq = 0
+  let curTurnStartMs = 0
+  for (const ev of events) {
+    const seq = Number(ev.seq)
+    if (ev.type === 'turn/start') {
+      curTurnStartMs = Number((ev as { time?: unknown }).time ?? 0)
+    } else if (ev.type === 'turn/end' && seq > 0) {
+      const endMs = Number((ev as { time?: unknown }).time ?? 0)
+      if (isTimeDisabled(curTurnStartMs) || isTimeDisabled(endMs)) {
+        out = mergeDisabledSeqRanges(out, [lastTurnEndSeq + 1, seq])
+      }
+      lastTurnEndSeq = seq
+      curTurnStartMs = 0
+    }
+  }
+  return out
+}
+
+export function extractSessionLogGovernanceMeta(
+  events: readonly SessionEvent[],
+): ExtractedSessionLogGovernanceMeta {
+  let agentId: string | undefined
+  let mode: 'write' | 'readonly' | 'incognito' | undefined
+  let modeReason: 'user' | 'fork_readonly' | undefined
+  let sawTurnStart = false
+  let sawBlankUserReadonly = false
+  let sawMemoryPluginRecord = false
+  let sawDisabledWindowRecord = false
+  let disabledSeqRanges: readonly (readonly [number, number])[] = []
+
+  for (const ev of events) {
+    if (ev.type === 'turn/start') {
+      sawTurnStart = true
+    }
+    const rec = pluginRecordOf(ev) as { type?: string; data?: unknown } | undefined
+    if (!rec?.type || !rec.data || typeof rec.data !== 'object') continue
+    if (rec.type === 'plugin:apsis-memory/session-mode') {
+      sawMemoryPluginRecord = true
+      const m = (rec.data as { mode?: unknown }).mode
+      const r = (rec.data as { reason?: unknown }).reason
+      if (m === 'write' || m === 'readonly' || m === 'incognito') {
+        mode = m
+        modeReason = r === 'fork_readonly' || r === 'user' ? r : undefined
+        if (m === 'readonly' && r !== 'fork_readonly' && !sawTurnStart) {
+          sawBlankUserReadonly = true
+        }
+      }
+    } else if (rec.type === 'plugin:apsis-memory/agent-binding') {
+      sawMemoryPluginRecord = true
+      const rawAgent = (rec.data as { agentId?: unknown }).agentId
+      if (typeof rawAgent === 'string') {
+        try {
+          agentId = assertSafeAgentSlug(rawAgent)
+        } catch {
+          // Ignore malformed slug in historical record
+        }
+      }
+    } else if (rec.type === 'plugin:apsis-memory/disabled-window') {
+      sawMemoryPluginRecord = true
+      sawDisabledWindowRecord = true
+      const s = Number((rec.data as { startSeq?: unknown }).startSeq)
+      const e = Number((rec.data as { endSeq?: unknown }).endSeq)
+      if (Number.isFinite(s) && Number.isFinite(e) && e > 0) {
+        disabledSeqRanges = mergeDisabledSeqRanges(disabledSeqRanges, [Math.max(1, s), e])
+      }
+    }
+  }
+
+  return {
+    ...(agentId ? { agentId } : {}),
+    ...(mode ? { mode } : {}),
+    ...(modeReason ? { modeReason } : {}),
+    sawBlankUserReadonly,
+    sawTurnStart,
+    sawMemoryPluginRecord,
+    sawDisabledWindowRecord,
+    disabledSeqRanges,
+  }
+}
+
+export function getPendingDeleteSessionSet(lineageFilePath: string): ReadonlySet<string> {
+  loadSessionLineageLedger(lineageFilePath)
+  return lineageCacheByPath.get(resolve(lineageFilePath))?.pendingDeleteSet ?? new Set<string>()
+}
+
 export function loadSessionLineageLedger(lineageFilePath: string): PersistedSessionLineageLedger {
   const key = resolve(lineageFilePath)
   let st: ReturnType<typeof statSync>
@@ -942,6 +1181,7 @@ export function loadSessionLineageLedger(lineageFilePath: string): PersistedSess
         mtimeMs: st.mtimeMs,
         size: st.size,
         ledger,
+        pendingDeleteSet: buildPendingDeleteSet(ledger),
       })
       return ledger
     }
@@ -949,12 +1189,18 @@ export function loadSessionLineageLedger(lineageFilePath: string): PersistedSess
     // Fall through to quarantine below
   }
 
-  // Quarantine corrupted lineage file instead of silently overwriting it on next upsert (`R2-P2-03`)!
+  // Quarantine corrupted lineage file instead of silently overwriting it on next upsert (`R2-P2-03`),
+  // and flag `lineageQuarantinedNeedsRebuild: true` so managed sessions reconstruct `agentId`/`disabledSeqRanges` (`R3-P2-01`)!
   try {
     const quarantinePath = `${key}.corrupt.${String(Date.now())}.json`
     renameSync(key, quarantinePath)
   } catch {
     // Ignore quarantine rename error if concurrently removed
+  }
+  try {
+    markLineageQuarantinedInGovernanceMeta(dirname(key), true)
+  } catch {
+    // Ignore governance meta write error on read-only fs
   }
   lineageCacheByPath.delete(key)
   return { sessions: {} }
@@ -968,10 +1214,12 @@ export function saveSessionLineageLedger(
   writeJsonAtomicSync(key, ledger)
   try {
     const st = statSync(key)
+    const normalizedLedger: PersistedSessionLineageLedger = { sessions: { ...ledger.sessions } }
     lineageCacheByPath.set(key, {
       mtimeMs: st.mtimeMs,
       size: st.size,
-      ledger: { sessions: { ...ledger.sessions } },
+      ledger: normalizedLedger,
+      pendingDeleteSet: buildPendingDeleteSet(normalizedLedger),
     })
   } catch {
     lineageCacheByPath.delete(key)
@@ -1012,6 +1260,7 @@ export function upsertSessionLineageEntry(
     prev.isSeededFork === nextEntry.isSeededFork &&
     prev.lastKnownSeq === nextEntry.lastKnownSeq &&
     prev.dreamCaughtUpSeq === nextEntry.dreamCaughtUpSeq &&
+    prev.coldReadFailures === nextEntry.coldReadFailures &&
     JSON.stringify(prev.disabledSeqRanges ?? null) ===
       JSON.stringify(nextEntry.disabledSeqRanges ?? null) &&
     JSON.stringify(prev.pendingDelete ?? null) === JSON.stringify(nextEntry.pendingDelete ?? null)

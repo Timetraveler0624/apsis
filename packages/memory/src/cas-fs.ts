@@ -127,6 +127,73 @@ export class CasFileStore {
   }
 
   /**
+   * Read an external file verbatim (preserving original CRLF/LF and whitespace without `normalizeLf`),
+   * used for external user persona files like `<profile>/AGENTS.md` (`R3-P3-02`).
+   */
+  readVerbatim(filePath: string): CasReadResult {
+    const abs = resolve(filePath)
+    if (!existsSync(abs)) {
+      return { exists: false, content: '', sha256: null }
+    }
+    try {
+      const raw = readUtf8SyncWithRetry(abs, this.retryOptions).replace(/^\uFEFF/, '')
+      const sha256 = sha256Utf8(raw)
+      this.knownHashes.set(abs, sha256Utf8(normalizeLf(raw)))
+      return { exists: true, content: raw, sha256 }
+    } catch (err) {
+      if (isEnoent(err)) {
+        this.knownHashes.delete(abs)
+        return { exists: false, content: '', sha256: null }
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Atomically write an external file verbatim (preserving exact CRLF/LF line endings) with CAS hash verification (`R3-P3-02`).
+   */
+  writeVerbatim(filePath: string, nextContent: string, expectedSha256?: string | null): string {
+    const abs = resolve(filePath)
+    const cleanNext = nextContent.replace(/^\uFEFF/, '')
+
+    if (expectedSha256 !== undefined) {
+      let current: string | null = null
+      if (existsSync(abs)) {
+        try {
+          current = sha256Utf8(
+            readUtf8SyncWithRetry(abs, this.retryOptions).replace(/^\uFEFF/, ''),
+          )
+        } catch (err) {
+          if (!isEnoent(err)) throw err
+          current = null
+        }
+      }
+      if (current !== expectedSha256) {
+        throw new CasConflictError(abs, expectedSha256, current)
+      }
+    }
+
+    const rawHash = sha256Utf8(cleanNext)
+    mkdirSync(dirname(abs), { recursive: true })
+    const nonce = randomBytes(4).toString('hex')
+    const tmpPath = `${abs}.${process.pid}.${nonce}.tmp`
+
+    try {
+      writeFileSync(tmpPath, cleanNext, 'utf8')
+      renameSyncWithRetry(tmpPath, abs, this.retryOptions)
+      this.knownHashes.set(abs, sha256Utf8(normalizeLf(cleanNext)))
+      return rawHash
+    } catch (err) {
+      try {
+        rmSync(tmpPath, { force: true })
+      } catch {
+        // Ignore cleanup error
+      }
+      throw err
+    }
+  }
+
+  /**
    * Check whether a disk file genuinely changed compared to the last known self-written or scanned hash.
    */
   inspectExternalChange(filePath: string):

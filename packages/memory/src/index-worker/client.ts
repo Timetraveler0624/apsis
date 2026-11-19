@@ -19,6 +19,7 @@ import { isTrivialGreetingOrAck } from '../tokenizer.js'
 import type {
   AtomicItemCategory,
   MemoryEmbeddingConfig,
+  MemoryEmbeddingRuntimeStatus,
   MemoryIndexStats,
   RecalledItemSummary,
 } from '../types.js'
@@ -267,6 +268,10 @@ export class MemoryIndexWorkerClient {
 
   async getStats(): Promise<MemoryIndexStats> {
     return this.sendRpc<MemoryIndexStats>({ type: 'get_stats' })
+  }
+
+  async getEmbeddingStatus(): Promise<MemoryEmbeddingRuntimeStatus> {
+    return this.sendRpc<MemoryEmbeddingRuntimeStatus>({ type: 'get_embedding_status' })
   }
 
   async syncFiles(

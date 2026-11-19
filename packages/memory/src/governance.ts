@@ -86,6 +86,23 @@ export function loadSuppressedDerivedKeySet(suppressedFilePath: string): Set<str
   return new Set()
 }
 
+export function saveSuppressedDerivedKeysSync(
+  suppressedFilePath: string,
+  keys: readonly string[],
+): void {
+  if (keys.length === 0) return
+  const existing = loadSuppressedDerivedKeySet(suppressedFilePath)
+  let added = false
+  for (const k of keys) {
+    if (!existing.has(k)) {
+      existing.add(k)
+      added = true
+    }
+  }
+  if (!added && existsSync(suppressedFilePath)) return
+  writeJsonAtomicSync(suppressedFilePath, [...existing].sort())
+}
+
 function preserveTopAndPinnedBlocks(
   existingMarkdown: string,
   defaultH1: string,
@@ -124,11 +141,11 @@ export function renderCoreDerivedMarkdown(
 ): string {
   const nextBlocks = preserveTopAndPinnedBlocks(existingCoreMarkdown, '# Core Memory Snapshot')
 
+  // Filter suppressed keys BEFORE slicing so suppressed items never consume top-30 / top-8 slots (`CR-P2-14`)!
   const topFacts = [...activeFacts]
-    .filter(item => item.extraMeta?.tier !== '1')
+    .filter(item => item.extraMeta?.tier !== '1' && !suppressedKeys.has(item.id))
     .sort((a, b) => (b.proof ?? 1) - (a.proof ?? 1) || b.since.localeCompare(a.since))
     .slice(0, 30)
-    .filter(item => !suppressedKeys.has(item.id))
 
   if (topFacts.length > 0) {
     nextBlocks.push({
@@ -146,9 +163,9 @@ export function renderCoreDerivedMarkdown(
   }
 
   const topExp = [...activeExperiences]
+    .filter(item => !suppressedKeys.has(item.id))
     .sort((a, b) => b.since.localeCompare(a.since))
     .slice(0, 8)
-    .filter(item => !suppressedKeys.has(item.id))
 
   if (topExp.length > 0) {
     nextBlocks.push({
@@ -165,12 +182,47 @@ export function renderCoreDerivedMarkdown(
     }
   }
 
-  const rendered = serializeDerivedPage({
-    blocks: nextBlocks,
+  // Block-safe 200-line cap (`CR-P2-14`): trim ONLY auto-derived blocks from the tail,
+  // NEVER slicing a `<!-- pinned ... -->` or code-fence block in half!
+  const trimBlocksToLineCap = (blocks: DerivedPageBlock[], maxLines: number): DerivedPageBlock[] => {
+    const working = [...blocks]
+    while (working.length > 1) {
+      const candidateText = serializeDerivedPage({ blocks: working, trailingNewline: true })
+      if (candidateText.split('\n').length <= maxLines) {
+        return working
+      }
+      let lastDerivedIdx = -1
+      for (let i = working.length - 1; i >= 0; i -= 1) {
+        if (working[i]?.kind === 'derived') {
+          lastDerivedIdx = i
+          break
+        }
+      }
+      if (lastDerivedIdx === -1) {
+        // Remaining content is exclusively H1 + user `pinned` blocks -> keep user text intact without corrupting markers!
+        break
+      }
+      working.splice(lastDerivedIdx, 1)
+      // Drop orphaned H2 section header if all derived bullets under it were trimmed
+      for (let i = working.length - 1; i >= 1; i -= 1) {
+        const cur = working[i]
+        const next = working[i + 1]
+        if (
+          cur?.kind === 'heading' &&
+          /^##\s+/u.test(cur.raw.trim()) &&
+          (!next || (next.kind === 'heading' && /^##\s+/u.test(next.raw.trim())))
+        ) {
+          working.splice(i, 1)
+        }
+      }
+    }
+    return working
+  }
+
+  return serializeDerivedPage({
+    blocks: trimBlocksToLineCap(nextBlocks, 200),
     trailingNewline: true,
   })
-  const lines = rendered.split('\n')
-  return lines.length <= 200 ? rendered : `${lines.slice(0, 199).join('\n')}\n`
 }
 
 export function renderSelfCognitionDerivedMarkdown(
@@ -308,9 +360,16 @@ export function regenerateAgentDerivedPagesSync(options: {
     let baseContent = curPage.content
     let expectedSha = curPage.exists ? curPage.sha256 : null
 
-    // If user edited the derived page concurrently before quiet-window flush ran, auto-pin their edit first so zero manual text is ever lost!
+    // If user edited the derived page concurrently before quiet-window flush ran, auto-pin their edit AND record
+    // any deleted derived keys (`CR-P2-13`) so zero manual edits/deletions are overwritten!
     if (curPage.exists && curBaseline.exists && curPage.sha256 !== curBaseline.sha256) {
       const diff = reconcileDerivedPageManualEdit(curBaseline.content, curPage.content, todayDate)
+      if (diff.deletedDerivedKeys.length > 0) {
+        saveSuppressedDerivedKeysSync(paths.suppressedDerivedFile, diff.deletedDerivedKeys)
+        for (const key of diff.deletedDerivedKeys) {
+          suppressedKeys.add(key)
+        }
+      }
       if (diff.promotedCount > 0 || diff.updatedPinnedCount > 0) {
         baseContent = serializeDerivedPage(diff.protectedDocument)
         expectedSha = cas.write(absPagePath, baseContent, expectedSha)
@@ -446,14 +505,21 @@ export function regenerateAgentDerivedPagesSync(options: {
   return refreshedRelPaths
 }
 
-// --- 1. Multi-Branch Fork & Lineage Detection (`Spec §5.3`) ---
+// --- 1. Multi-Branch Fork & Lineage Detection (`Spec §5.3` + Option ② Child-Only Lock) ---
 
-const BRANCHING_PLUGIN_EVENT_RE = /^plugin:(?!apsis-memory\/session-mode)[a-z0-9._/-]*\/(?:fork|branch|tree-branch)(?:$|[-_/])/iu
+/**
+ * Explicit allowlist of fork-declaring plugin records (`CR-P2-01`).
+ * Never guess by `/branch` substring so unrelated community plugins (e.g. `plugin:git-helper/branch`) never lock sessions!
+ */
+const EXPLICIT_FORK_PLUGIN_RECORD_TYPES: ReadonlySet<string> = new Set([
+  'plugin:apsis-memory/fork-branch',
+  'plugin:dsh-session/fork',
+])
 
 export function isBranchingPluginEvent(event: SessionEvent): boolean {
   const rec = pluginRecordOf(event)
   if (!rec) return false
-  return BRANCHING_PLUGIN_EVENT_RE.test(rec.type)
+  return EXPLICIT_FORK_PLUGIN_RECORD_TYPES.has(rec.type)
 }
 
 export function isSeededForkSession(
@@ -808,12 +874,28 @@ export function executeLinearTurnReplacementSync(options: {
 
 // --- 3. Lightweight Persistent Session Lineage Ledger & Generation-Fenced Full-Scope Deletion (`Spec §5.3 & §5.4.2`) ---
 
+export interface PendingSessionDeleteIntent {
+  readonly primaryAgentId: string
+  readonly affectedAgentIds: readonly string[]
+  readonly cascadedSessionIds: readonly string[]
+}
+
 export interface PersistedSessionLineageEntry {
   readonly agentId?: string
   readonly mode?: 'write' | 'readonly' | 'incognito'
+  readonly modeReason?: 'user' | 'fork_readonly'
+  readonly origin?: 'subagent' | 'foreground'
   readonly parentSessionId?: string
   readonly rootUserMessageId?: string
   readonly isSeededFork?: boolean
+  /** Highest event `seq` before transitioning to `readonly`, allowing pre-readonly turns to finish Dreaming (`CR-P1-1`). */
+  readonly readonlyBoundarySeq?: number
+  /** Latest observed session `seq` for cold-session Dreaming catch-up (`CR-P1-2`). */
+  readonly lastKnownSeq?: number
+  /** Highest cold `seq` already confirmed caught up with `dreamedUpToSeq` to avoid redundant cold I/O. */
+  readonly dreamCaughtUpSeq?: number
+  /** Retry-safe tombstone intent written BEFORE cascade so transient `EPERM` retries never lose `agentId` (`CR-P1-3`). */
+  readonly pendingDelete?: PendingSessionDeleteIntent | null
   readonly updatedAt: number
 }
 
@@ -854,18 +936,33 @@ export function upsertSessionLineageEntry(
   if (!sid) return loadSessionLineageLedger(lineageFilePath)
   const current = loadSessionLineageLedger(lineageFilePath)
   const prev = current.sessions[sid]
-  const nextEntry: PersistedSessionLineageEntry = {
+  const definedPatch = Object.fromEntries(
+    Object.entries(patch).filter(([, v]) => v !== undefined),
+  ) as Partial<Omit<PersistedSessionLineageEntry, 'updatedAt'>>
+
+  const mergedBase: Record<string, unknown> = {
     ...(prev ?? {}),
-    ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)),
+    ...definedPatch,
     updatedAt: Date.now(),
   }
+  if (patch.pendingDelete === null) {
+    delete mergedBase.pendingDelete
+  }
+  const nextEntry = mergedBase as unknown as PersistedSessionLineageEntry
+
   const unchanged =
     prev !== undefined &&
     prev.agentId === nextEntry.agentId &&
     prev.mode === nextEntry.mode &&
+    prev.modeReason === nextEntry.modeReason &&
+    prev.origin === nextEntry.origin &&
     prev.parentSessionId === nextEntry.parentSessionId &&
     prev.rootUserMessageId === nextEntry.rootUserMessageId &&
-    prev.isSeededFork === nextEntry.isSeededFork
+    prev.isSeededFork === nextEntry.isSeededFork &&
+    prev.readonlyBoundarySeq === nextEntry.readonlyBoundarySeq &&
+    prev.lastKnownSeq === nextEntry.lastKnownSeq &&
+    prev.dreamCaughtUpSeq === nextEntry.dreamCaughtUpSeq &&
+    JSON.stringify(prev.pendingDelete ?? null) === JSON.stringify(nextEntry.pendingDelete ?? null)
 
   if (unchanged) return current
 
@@ -930,20 +1027,28 @@ export function collectCascadedSessionIds(
   const ledger = lineageContext?.ledger
   const rootMsgMap = new Map<string, string>()
   const seededSet = new Set<string>()
+  const subagentSet = new Set<string>()
 
   for (const h of knownHeaders) {
-    if (h.isSeeded) seededSet.add(String(h.id))
+    if (h.origin === 'subagent') {
+      subagentSet.add(String(h.id))
+    } else if (h.isSeeded) {
+      seededSet.add(String(h.id))
+    }
   }
 
   if (ledger) {
     for (const [sid, entry] of Object.entries(ledger.sessions)) {
+      if (entry.origin === 'subagent') {
+        subagentSet.add(sid)
+      }
       if (entry.parentSessionId) {
         addEdge(entry.parentSessionId, sid)
       }
-      if (entry.rootUserMessageId) {
+      if (entry.rootUserMessageId && entry.origin !== 'subagent' && !subagentSet.has(sid)) {
         rootMsgMap.set(sid, entry.rootUserMessageId)
       }
-      if (entry.isSeededFork) {
+      if (entry.isSeededFork && entry.origin !== 'subagent' && !subagentSet.has(sid)) {
         seededSet.add(sid)
       }
     }
@@ -951,11 +1056,13 @@ export function collectCascadedSessionIds(
 
   if (lineageContext?.rootUserMessageIdBySession) {
     for (const [sid, msgId] of lineageContext.rootUserMessageIdBySession.entries()) {
-      rootMsgMap.set(sid, msgId)
+      if (!subagentSet.has(sid)) {
+        rootMsgMap.set(sid, msgId)
+      }
     }
   }
 
-  // Link seeded fork branches (`isSeeded: true`) sharing an exact root human `MessageId` with their ancestor session (`C-P1-07`)
+  // Link foreground seeded fork branches (`isSeeded: true`) sharing an exact root human `MessageId` with their ancestor session (`C-P1-07`)
   for (const [parentSid, parentRootMsg] of rootMsgMap.entries()) {
     for (const [candidateSid, candidateRootMsg] of rootMsgMap.entries()) {
       if (
@@ -986,6 +1093,74 @@ export function collectCascadedSessionIds(
   return [...visited]
 }
 
+function matchesDedicatedSessionDirName(parentDirName: string, rawSid: string): boolean {
+  if (!parentDirName || !rawSid) return false
+  if (parentDirName === rawSid) return true
+  if (parentDirName === `session-${rawSid}` || parentDirName === `s_${rawSid}`) return true
+  // Exact delimiter boundary check (`<prefix>--<sid>` or `<prefix>_<sid>`), NEVER substring `.includes()` (`CR-P2-03`)!
+  const escaped = rawSid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|[-_.])${escaped}$`, 'u').test(parentDirName)
+}
+
+export async function teardownLiveHostSessionsAsync(options: {
+  readonly sessionIds: readonly string[]
+  readonly sessionsSvc?: {
+    get(id: SessionId): Session | undefined
+    list(): readonly Session[]
+    detach?(id: SessionId): boolean
+    enter?: unknown
+  }
+  readonly agentsSvc?: {
+    get(id: SessionId):
+      | {
+          cancel?(cause: unknown): void
+          whenIdle?(): Promise<void>
+          dispose?(): Promise<void> | void
+          scope?: { dispose?(): Promise<void> | void }
+        }
+      | undefined
+  }
+  readonly disposeLiveSession?: (sessionId: string) => Promise<void> | void
+}): Promise<void> {
+  for (const rawSid of options.sessionIds) {
+    const sid = rawSid as SessionId
+    const wasActive =
+      options.sessionsSvc?.get(sid) !== undefined || options.agentsSvc?.get(sid) !== undefined
+
+    if (wasActive && options.disposeLiveSession) {
+      await options.disposeLiveSession(rawSid)
+    }
+
+    const liveAgent = options.agentsSvc?.get(sid)
+    if (liveAgent) {
+      try {
+        liveAgent.cancel?.({ kind: 'disposed' })
+      } catch {
+        // Ignore cancel failure during teardown
+      }
+      if (typeof liveAgent.dispose === 'function') {
+        await liveAgent.dispose()
+      } else if (typeof liveAgent.scope?.dispose === 'function') {
+        await liveAgent.scope.dispose()
+      } else {
+        await liveAgent.whenIdle?.()
+      }
+    }
+
+    if (typeof options.sessionsSvc?.detach === 'function') {
+      options.sessionsSvc.detach(sid)
+    }
+
+    const stillInSessionStore = options.sessionsSvc?.get(sid) !== undefined
+    const stillInAgentRegistry = options.agentsSvc?.get(sid) !== undefined
+    if (stillInSessionStore || stillInAgentRegistry) {
+      throw new Error(
+        `[apsis-memory] Cannot delete live session "${rawSid}": session remains active in host registry without a disposable AgentLoop scope or registered lifecycle handle.`,
+      )
+    }
+  }
+}
+
 export async function purgeHostSessionArtifactsAsync(options: {
   readonly sessionIds: readonly string[]
   readonly sessionsSvc?: {
@@ -1012,71 +1187,52 @@ export async function purgeHostSessionArtifactsAsync(options: {
   }
   readonly disposeLiveSession?: (sessionId: string) => Promise<void> | void
 }): Promise<number> {
+  await teardownLiveHostSessionsAsync(options)
+
   let purgedPersistedLogs = 0
 
   for (const rawSid of options.sessionIds) {
     const sid = rawSid as SessionId
+    if (!options.persistenceSvc) continue
 
-    // 1. Stop & tear down live Agent / Session via real DSH `ReactLoopAgent.scope.dispose()` (`agent-loop` teardown),
-    // explicit caller disposer, or custom stub `dispose` / `detach` (`C-P1-01`).
-    if (options.disposeLiveSession) {
-      await options.disposeLiveSession(rawSid)
-    }
-
-    const liveAgent = options.agentsSvc?.get(sid)
-    if (liveAgent) {
-      try {
-        liveAgent.cancel?.({ kind: 'disposed' })
-      } catch {
-        // Ignore cancel failure during teardown
+    let snap: { location?: { kind: string; path: string } } | undefined
+    try {
+      snap = await options.persistenceSvc.stat(sid)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT' || /not[-_ ]?found/i.test(String(err))) {
+        continue
       }
-      if (typeof liveAgent.dispose === 'function') {
-        await liveAgent.dispose()
-      } else if (typeof liveAgent.scope?.dispose === 'function') {
-        await liveAgent.scope.dispose()
-      } else {
-        await liveAgent.whenIdle?.()
-      }
+      throw err
     }
 
-    if (typeof options.sessionsSvc?.detach === 'function') {
-      options.sessionsSvc.detach(sid)
-    }
+    const locPath = snap?.location?.path
+    if (!locPath || !existsSync(locPath)) continue
 
-    // Verify real DSH registries actually released the live Session/Agent; never silently leave a live searchable session behind!
-    const stillInSessionStore = options.sessionsSvc?.get(sid) !== undefined
-    const stillInAgentRegistry = options.agentsSvc?.get(sid) !== undefined
-    if (stillInSessionStore || stillInAgentRegistry) {
-      throw new Error(
-        `[apsis-memory] Cannot delete live session "${rawSid}": session remains active in host registry without a disposable AgentLoop scope or registered lifecycle handle.`,
-      )
-    }
+    const absLoc = resolve(locPath)
+    const parentDir = dirname(absLoc)
+    const parentName = basename(parentDir)
+    const targetToRemove = matchesDedicatedSessionDirName(parentName, rawSid) ? parentDir : absLoc
 
-    // 2. Remove durable JSONL session log directory via `sessionPersistence.stat(sid).location`
-    if (options.persistenceSvc) {
-      try {
-        const snap = await options.persistenceSvc.stat(sid)
-        const locPath = snap?.location?.path
-        if (locPath && existsSync(locPath)) {
-          const absLoc = resolve(locPath)
-          const parentDir = dirname(absLoc)
-          const parentName = basename(parentDir)
-          // Safety check: JSONL backend places each session in its own per-session directory (`parentName` contains/matches `sid`),
-          // otherwise remove only the exact artifact file!
-          if (parentName === rawSid || parentName.includes(rawSid)) {
-            rmSync(parentDir, { recursive: true, force: true })
-          } else {
-            rmSync(absLoc, { force: true })
-          }
-          purgedPersistedLogs += 1
-        }
-      } catch {
-        // Ignore if session was never materialized to disk
+    try {
+      rmSync(targetToRemove, {
+        recursive: targetToRemove === parentDir,
+        force: false,
+        maxRetries: 3,
+        retryDelay: 60,
+      })
+      purgedPersistedLogs += 1
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT') {
+        throw new Error(
+          `[apsis-memory] Failed to purge persisted host session log for "${rawSid}" at "${targetToRemove}": ${err instanceof Error ? err.message : String(err)}`,
+        )
       }
     }
   }
 
-  // 3. Trigger immediate `session-query-sqlite` reconciliation so `persisted_docs` & `live_docs` FTS rows are purged now!
+  // Trigger immediate `session-query-sqlite` reconciliation so `persisted_docs` & `live_docs` FTS rows are purged now!
   if (options.sessionQuerySvc && typeof options.sessionQuerySvc.searchSessions === 'function') {
     try {
       await options.sessionQuerySvc.searchSessions({

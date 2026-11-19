@@ -5,7 +5,17 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
-import type { ApsisMemorySnapshot, MemoryEditableSettings } from '../types.js'
+import type {
+  ApsisMemorySnapshot,
+  DeleteSessionCascadePreview,
+  DeleteSessionCascadeResult,
+  ForgetItemResult,
+  GrowthProposalSummary,
+  MemoryClientActionRequest,
+  MemoryEditableSettings,
+  PersonaVersionBackupSummary,
+  SessionMemoryMode,
+} from '../types.js'
 
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
@@ -13,6 +23,7 @@ interface OptionalCoreInfraStreamClient {
 }
 
 const SNAPSHOT_ENDPOINT = '/api/apsis/memory/snapshot'
+const ACTIONS_ENDPOINT = '/api/apsis/memory/actions'
 const SETTINGS_FORM_ID = 'apsis-memory'
 export const LOCALE_NS = 'apsis.memory' as const
 
@@ -47,6 +58,35 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export interface ApsisMemoryClientService {
   readonly store: SnapshotStore<ApsisMemorySnapshot | null>
   refresh(): Promise<void>
+  invokeAction<R = unknown>(request: MemoryClientActionRequest): Promise<R>
+  setSessionMode(sessionId: string, mode: SessionMemoryMode): Promise<void>
+  bindSessionToAgent(sessionId: string, agentId: string): Promise<void>
+  forgetItem(
+    itemId: string,
+    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
+  ): Promise<ForgetItemResult>
+  previewDeleteSession(sessionId: string, agentId?: string): Promise<DeleteSessionCascadePreview>
+  deleteSession(sessionId: string, agentId?: string): Promise<DeleteSessionCascadeResult>
+  proposeGrowthDraft(options: {
+    readonly agentId?: string
+    readonly sessionId?: string
+    readonly title: string
+    readonly summary?: string
+    readonly proposedContent: string
+    readonly targetRelPath?: string
+  }): Promise<GrowthProposalSummary>
+  reviewGrowthProposal(
+    proposalId: string,
+    options: {
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly decision: 'accept' | 'reject'
+      readonly feedback?: string
+    },
+  ): Promise<{ readonly proposal: GrowthProposalSummary; readonly applied: boolean }>
+  rollbackPersonaVersion(versionId: string, agentId?: string): Promise<PersonaVersionBackupSummary>
+  addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
+  runDreaming(agentId?: string): Promise<unknown>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -168,9 +208,95 @@ export function apply(ctx: Context): () => void {
     void refreshSnapshot()
   }
 
+  const invokeAction = async <R = unknown>(request: MemoryClientActionRequest): Promise<R> => {
+    const resp = await fetch(ACTIONS_ENDPOINT, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    const payload = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean
+      result?: R
+      error?: string
+      code?: string
+    }
+    if (!resp.ok || payload.ok === false) {
+      const err = new Error(payload.error || `HTTP ${String(resp.status)} calling ${request.action}`)
+      if (payload.code) {
+        ;(err as Error & { code?: string }).code = payload.code
+      }
+      throw err
+    }
+    await refreshSnapshot()
+    return payload.result as R
+  }
+
   ctx.provide('apsisMemoryClient', {
     store,
     refresh: refreshSnapshot,
+    invokeAction,
+    setSessionMode: (sessionId, mode) =>
+      invokeAction<void>({ action: 'set_session_mode', sessionId, mode }),
+    bindSessionToAgent: (sessionId, agentId) =>
+      invokeAction<void>({ action: 'bind_session_agent', sessionId, agentId }),
+    forgetItem: (itemId, opts) =>
+      invokeAction<ForgetItemResult>({
+        action: 'forget_item',
+        itemId,
+        ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+        ...(opts?.reason ? { reason: opts.reason } : {}),
+      }),
+    previewDeleteSession: (sessionId, agentId) =>
+      invokeAction<DeleteSessionCascadePreview>({
+        action: 'preview_delete_session',
+        sessionId,
+        ...(agentId ? { agentId } : {}),
+      }),
+    deleteSession: (sessionId, agentId) =>
+      invokeAction<DeleteSessionCascadeResult>({
+        action: 'delete_session',
+        sessionId,
+        ...(agentId ? { agentId } : {}),
+      }),
+    proposeGrowthDraft: opts =>
+      invokeAction<GrowthProposalSummary>({
+        action: 'propose_growth_draft',
+        title: opts.title,
+        proposedContent: opts.proposedContent,
+        ...(opts.summary ? { summary: opts.summary } : {}),
+        ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      }),
+    reviewGrowthProposal: (proposalId, opts) =>
+      invokeAction<{ readonly proposal: GrowthProposalSummary; readonly applied: boolean }>({
+        action: 'review_growth_proposal',
+        proposalId,
+        decision: opts.decision,
+        ...(opts.feedback ? { feedback: opts.feedback } : {}),
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      }),
+    rollbackPersonaVersion: (versionId, agentId) =>
+      invokeAction<PersonaVersionBackupSummary>({
+        action: 'rollback_persona_version',
+        versionId,
+        ...(agentId ? { agentId } : {}),
+      }),
+    addQuickNote: (text, agentId, sessionId) =>
+      invokeAction<{ readonly itemId: string }>({
+        action: 'add_quick_note',
+        text,
+        ...(agentId ? { agentId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }),
+    runDreaming: agentId =>
+      invokeAction({
+        action: 'run_dreaming',
+        ...(agentId ? { agentId } : {}),
+      }),
   })
   ctx.slots.provideRoot({ hooks: { apsisMemory: store } })
 

@@ -157,9 +157,9 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
       liveSessions.set('sess_fork_child', childForkSession)
       root.emit('session/created', childForkSession)
 
-      // BOTH the forked child AND the diverged source parent are automatically locked to `readonly`!
+      // Approved Option ②: ONLY the forked child branch is locked `readonly`; main-line parent stays `write`!
       expect(memory.getSessionMode(childForkSession)).toBe('readonly')
-      expect(memory.getSessionMode(parentSession)).toBe('readonly')
+      expect(memory.getSessionMode(parentSession)).toBe('write')
 
       // `readonly` blocks all writes (`addQuickNote` & `forgetItem`) while keeping `searchMemory` open!
       await expect(

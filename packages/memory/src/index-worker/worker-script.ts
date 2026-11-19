@@ -23,6 +23,7 @@ import type {
   AtomicItemCategory,
   AtomicMemoryItem,
   MemoryEmbeddingConfig,
+  MemoryEmbeddingRuntimeStatus,
   MemoryIndexStats,
   RecallMatchChannel,
   RecalledItemSummary,
@@ -107,6 +108,10 @@ export type IndexWorkerRequest =
   | {
       readonly id: number
       readonly type: 'get_stats'
+    }
+  | {
+      readonly id: number
+      readonly type: 'get_embedding_status'
     }
   | {
       readonly id: number
@@ -358,11 +363,26 @@ function bootIndexWorker(init: WorkerInitData): void {
     `SELECT doc FROM memory_items_fts_vocab WHERE term = ?`,
   )
 
+  interface CachedVectorEntry {
+    readonly scope: 'shared' | 'agent'
+    readonly row: CandidateRow
+    readonly vec: Float32Array
+  }
+
+  let cachedVectorModelKey = ''
+  let vectorCacheDirty = true
+  let cachedVectorEntries: CachedVectorEntry[] = []
+
+  const markVectorCacheDirty = (): void => {
+    vectorCacheDirty = true
+  }
+
   const removeSingleFile = (relPath: string): void => {
     deleteFtsByFileStmt.run(relPath)
     deleteVecByFileStmt.run(relPath)
     deleteItemsByFileStmt.run(relPath)
     deleteWatermarkStmt.run(relPath)
+    markVectorCacheDirty()
   }
 
   const syncFiles = (files: readonly IndexedFilePayload[], removeMissing = false): number => {
@@ -418,6 +438,7 @@ function bootIndexWorker(init: WorkerInitData): void {
 
       pruneOrphanVectorsStmt.run()
       db.exec('COMMIT')
+      markVectorCacheDirty()
       return indexedItemTotal
     } catch (err) {
       db.exec('ROLLBACK')
@@ -440,9 +461,12 @@ function bootIndexWorker(init: WorkerInitData): void {
     // Purge stale vectors from any previously configured embedding model synchronously
     db.exec('BEGIN IMMEDIATE')
     try {
-      pruneStaleModelVectorsStmt.run(modelKey)
-      pruneOrphanVectorsStmt.run()
+      const staleRes = pruneStaleModelVectorsStmt.run(modelKey)
+      const orphanRes = pruneOrphanVectorsStmt.run()
       db.exec('COMMIT')
+      if (Number(staleRes.changes ?? 0) > 0 || Number(orphanRes.changes ?? 0) > 0) {
+        markVectorCacheDirty()
+      }
     } catch (err) {
       db.exec('ROLLBACK')
       throw err
@@ -501,6 +525,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         )
       }
       db.exec('COMMIT')
+      markVectorCacheDirty()
     } catch (err) {
       db.exec('ROLLBACK')
       throw err
@@ -772,6 +797,93 @@ function bootIndexWorker(init: WorkerInitData): void {
     return out.slice(0, candidateCap)
   }
 
+  const getEmbeddingStatus = (): MemoryEmbeddingRuntimeStatus => {
+    const engineSt = embedEngine.getRuntimeStatus(embeddingConfig)
+    const totalActive = Number(
+      (countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0,
+    )
+    const vecCount = engineSt.modelKey
+      ? Number(
+          (
+            db
+              .prepare(`SELECT COUNT(*) AS cnt FROM memory_vectors WHERE model_key = ?`)
+              .get(engineSt.modelKey) as { cnt?: number } | undefined
+          )?.cnt ?? 0,
+        )
+      : 0
+    const coverageRatio =
+      totalActive > 0 ? Number(Math.min(1, vecCount / totalActive).toFixed(4)) : 1
+
+    return {
+      mode: engineSt.mode,
+      modelKey: engineSt.modelKey,
+      state: engineSt.state,
+      ...(engineSt.downloadedBytes > 0 ? { downloadedBytes: engineSt.downloadedBytes } : {}),
+      ...(engineSt.totalBytes > 0 ? { totalBytes: engineSt.totalBytes } : {}),
+      ...(engineSt.errorMessage ? { errorMessage: engineSt.errorMessage } : {}),
+      ...(engineSt.retryAfterMs !== undefined ? { retryAfterMs: engineSt.retryAfterMs } : {}),
+      vectorizedCount: vecCount,
+      activeCount: totalActive,
+      coverageRatio,
+    }
+  }
+
+  const ensureInMemoryVectorCache = (modelKey: string): readonly CachedVectorEntry[] => {
+    if (!vectorCacheDirty && cachedVectorModelKey === modelKey) {
+      return cachedVectorEntries
+    }
+    const rows = db
+      .prepare(
+        `
+        SELECT
+          m.scope,
+          m.file_rel_path,
+          m.id,
+          m.text,
+          m.segmented_text,
+          m.since,
+          m.src_raw,
+          m.proof,
+          m.category,
+          v.vector_blob
+        FROM memory_vectors v
+        JOIN memory_items m
+          ON m.file_rel_path = v.file_rel_path
+         AND m.id = v.item_id
+        WHERE v.model_key = ?
+          AND m.invalid_at IS NULL
+      `,
+      )
+      .all(modelKey) as unknown as (CandidateRow & {
+      scope: 'shared' | 'agent'
+      vector_blob: Uint8Array
+    })[]
+
+    cachedVectorEntries = rows.map(r => {
+      // Copy into aligned standalone Float32Array once so subsequent queries pay zero decode cost (`CR-P2-12`)
+      const decoded = blobToFloat32(r.vector_blob)
+      const owned = new Float32Array(decoded.length)
+      owned.set(decoded)
+      return {
+        scope: r.scope,
+        row: {
+          file_rel_path: r.file_rel_path,
+          id: r.id,
+          text: r.text,
+          segmented_text: r.segmented_text,
+          since: r.since,
+          src_raw: r.src_raw,
+          proof: r.proof,
+          category: r.category,
+        },
+        vec: owned,
+      }
+    })
+    cachedVectorModelKey = modelKey
+    vectorCacheDirty = false
+    return cachedVectorEntries
+  }
+
   const runGatedVectorArm = async (
     rawQuery: string,
     includeShared: boolean,
@@ -789,69 +901,25 @@ function bootIndexWorker(init: WorkerInitData): void {
     const modelKey = computeEmbeddingModelKey(embeddingConfig)
     if (!modelKey) return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
 
-    const queryVectorRows = (): (CandidateRow & { vector_blob: Uint8Array })[] =>
-      (includeShared
-        ? db
-            .prepare(
-              `
-              SELECT
-                m.file_rel_path,
-                m.id,
-                m.text,
-                m.segmented_text,
-                m.since,
-                m.src_raw,
-                m.proof,
-                m.category,
-                v.vector_blob
-              FROM memory_vectors v
-              JOIN memory_items m
-                ON m.file_rel_path = v.file_rel_path
-               AND m.id = v.item_id
-              WHERE v.model_key = ?
-                AND m.invalid_at IS NULL
-            `,
-            )
-            .all(modelKey)
-        : db
-            .prepare(
-              `
-              SELECT
-                m.file_rel_path,
-                m.id,
-                m.text,
-                m.segmented_text,
-                m.since,
-                m.src_raw,
-                m.proof,
-                m.category,
-                v.vector_blob
-              FROM memory_vectors v
-              JOIN memory_items m
-                ON m.file_rel_path = v.file_rel_path
-               AND m.id = v.item_id
-              WHERE v.model_key = ?
-                AND m.invalid_at IS NULL
-                AND m.scope = 'agent'
-            `,
-            )
-            .all(modelKey)) as unknown as (CandidateRow & { vector_blob: Uint8Array })[]
+    const filterScope = (all: readonly CachedVectorEntry[]): readonly CachedVectorEntry[] =>
+      includeShared ? all : all.filter(e => e.scope === 'agent')
 
-    let vecRows = queryVectorRows()
+    let allCached = ensureInMemoryVectorCache(modelKey)
     const totalActive = Number(
       (countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0,
     )
 
-    if (vecRows.length < totalActive) {
+    if (allCached.length < totalActive) {
       if (allowDownloadWait) {
         await syncEmbeddings(64, true).catch(() => undefined)
-        vecRows = queryVectorRows()
+        allCached = ensureInMemoryVectorCache(modelKey)
       } else {
         // Non-blocking retry/backfill when initial background download had previously failed or recently completed
         void syncEmbeddings(24, false).catch(() => undefined)
       }
     }
 
+    const vecRows = filterScope(allCached)
     if (vecRows.length === 0) {
       return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
     }
@@ -871,8 +939,8 @@ function bootIndexWorker(init: WorkerInitData): void {
     let topBelowSim = -1
     let topBelowId = ''
 
-    for (const row of vecRows) {
-      const docVec = blobToFloat32(row.vector_blob)
+    for (const entry of vecRows) {
+      const { row, vec: docVec } = entry
       docVectorsByKey.set(`${row.file_rel_path}::${row.id}`, docVec)
 
       const key = `${row.id}::${row.text}`
@@ -1140,6 +1208,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       }
       case 'configure_embedding': {
         embeddingConfig = normalizeEmbeddingConfig(msg.config)
+        markVectorCacheDirty()
         return { modelKey: computeEmbeddingModelKey(embeddingConfig) }
       }
       case 'sync_embeddings': {
@@ -1155,6 +1224,9 @@ function bootIndexWorker(init: WorkerInitData): void {
       }
       case 'get_stats': {
         return getStats()
+      }
+      case 'get_embedding_status': {
+        return getEmbeddingStatus()
       }
       case 'search_fts': {
         if (msg.simulateBlockMs && msg.simulateBlockMs > 0) {

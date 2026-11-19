@@ -479,7 +479,8 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
         SessionLogOffset(0),
         'shared-frozen',
       )
-      expect(ctx2.apsisMemory.getSessionMode(restoredParent)).toBe('readonly')
+      // Option ②: Restored parent stays in `'write'` mode while retaining delete-cascade edge to `cold-child-fork`!
+      expect(ctx2.apsisMemory.getSessionMode(restoredParent)).toBe('write')
 
       const cascadeParent = await ctx2.apsisMemory.deleteSessionCascade('cold-parent-01')
       expect(cascadeParent.cascadedSessionIds).toEqual(

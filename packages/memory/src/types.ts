@@ -6,6 +6,8 @@ import type { ApsisLastError } from '@apsis-ai/core-infra'
 
 export type SessionMemoryMode = 'write' | 'readonly' | 'incognito'
 
+export type SessionMemoryModeReason = 'user' | 'fork_readonly'
+
 export type AtomicItemCategory =
   | 'shared_facts'
   | 'facts_and_prefs'
@@ -106,6 +108,14 @@ export interface PersonaVersionBackupSummary {
   readonly backupFilePath: string
 }
 
+export interface DeleteSessionCascadePreview {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly cascadedSessionIds: readonly string[]
+  readonly affectedAgentIds: readonly string[]
+  readonly isLive: boolean
+}
+
 export interface DeleteSessionCascadeResult {
   readonly sessionId: string
   readonly agentId: string
@@ -118,6 +128,27 @@ export interface DeleteSessionCascadeResult {
   readonly prunedMultiSourceItemIds: readonly string[]
   readonly refreshedDerivedPages: readonly string[]
   readonly purgedPersistedSessionLogs: number
+}
+
+export interface MemoryOriginExcerpt {
+  readonly anchor: string
+  readonly sessionId: string
+  readonly turnNumber: number
+  readonly userText: string
+  readonly assistantText: string
+}
+
+export interface MemoryEmbeddingRuntimeStatus {
+  readonly mode: EmbeddingProviderMode
+  readonly modelKey: string
+  readonly state: 'disabled' | 'idle' | 'downloading' | 'ready' | 'failed'
+  readonly downloadedBytes?: number
+  readonly totalBytes?: number
+  readonly errorMessage?: string
+  readonly retryAfterMs?: number
+  readonly vectorizedCount: number
+  readonly activeCount: number
+  readonly coverageRatio: number
 }
 
 export interface LinearTurnReplacementResult {
@@ -174,6 +205,7 @@ export interface AgentMemoryView {
   readonly revision: number
   readonly agentId: string
   readonly indexStats: MemoryIndexStats
+  readonly embeddingStatus?: MemoryEmbeddingRuntimeStatus
   readonly handoffEntryCount: number
   readonly lastHandoffSyncedAt: number | null
   readonly pendingGrowthProposals: readonly GrowthProposalSummary[]
@@ -192,8 +224,10 @@ export interface ApsisMemorySnapshot {
   readonly sharePublicFacts: boolean
   readonly journalRolloverHour: number
   readonly watcherActive: boolean
-  /** Active mode per live session (`write` by default; locked once first turn starts). */
+  /** Active mode per live/recent session (`write` by default; locked once first turn starts). */
   readonly sessionModes: Readonly<Record<string, SessionMemoryMode>>
+  /** Mode lock reason per session (`user` explicit selection vs `fork_readonly` child branch). */
+  readonly sessionModeReasons?: Readonly<Record<string, SessionMemoryModeReason>>
   /** Explicit session -> `agentId` bindings (strictly separate from DSH `agentPreset`). */
   readonly sessionAgents: Readonly<Record<string, string>>
   /** Per-agent bucketed memory state for side-by-side multi-agent UI views. */
@@ -202,6 +236,68 @@ export interface ApsisMemorySnapshot {
   readonly conflictFiles: readonly string[]
   readonly lastError: ApsisLastError | null
 }
+
+/** Browser-to-Host authenticated write/governance action contract (`POST /api/apsis/memory/actions`). */
+export type MemoryClientActionRequest =
+  | {
+      readonly action: 'set_session_mode'
+      readonly sessionId: string
+      readonly mode: SessionMemoryMode
+    }
+  | {
+      readonly action: 'bind_session_agent'
+      readonly sessionId: string
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'forget_item'
+      readonly itemId: string
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly reason?: string
+    }
+  | {
+      readonly action: 'preview_delete_session'
+      readonly sessionId: string
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'delete_session'
+      readonly sessionId: string
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'propose_growth_draft'
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly title: string
+      readonly summary?: string
+      readonly proposedContent: string
+      readonly targetRelPath?: string
+    }
+  | {
+      readonly action: 'review_growth_proposal'
+      readonly proposalId: string
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly decision: 'accept' | 'reject'
+      readonly feedback?: string
+    }
+  | {
+      readonly action: 'rollback_persona_version'
+      readonly versionId: string
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'add_quick_note'
+      readonly text: string
+      readonly agentId?: string
+      readonly sessionId?: string
+    }
+  | {
+      readonly action: 'run_dreaming'
+      readonly agentId?: string
+    }
 
 /** UI contract for `source: { kind: 'apsis:memory-recall', form: 'recall', ... }` validated against `ContextBody.tsx`. */
 export interface ApsisMemoryRecallReference {

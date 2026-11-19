@@ -1,12 +1,11 @@
 import type { IncomingMessage } from 'node:http'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   PreemptedByForegroundError,
   SchedulerDisposedError,
   StaleGenerationError,
   TaskCancelledError,
-  writeJsonAtomicSync,
   type ApsisFieldUiMeta,
   type ApsisLastError,
   type ModelRouteConfig,
@@ -72,6 +71,8 @@ import {
   parseGrowthProposalsMarkdown,
 } from './recall-builder.js'
 import {
+  extractAuthenticIncrementalTurns,
+  loadPersistedDreamingState,
   runIncrementalDreaming,
   type DreamingLlmCallInput,
   type DreamingLlmCallOutput,
@@ -99,7 +100,11 @@ import {
   purgeHostSessionArtifactsAsync,
   redactPurgedRecallNodesOnSession,
   removeSessionsFromLineageLedger,
+  saveSessionLineageLedger,
+  saveSuppressedDerivedKeysSync,
+  teardownLiveHostSessionsAsync,
   upsertSessionLineageEntry,
+  type PersistedSessionLineageEntry,
 } from './governance.js'
 import {
   applyAgentEvaluationToProposal,
@@ -120,16 +125,21 @@ import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
   ArchiveExpiredItemsResult,
+  DeleteSessionCascadePreview,
   DeleteSessionCascadeResult,
   DreamingStatusView,
   ForgetItemResult,
   GrowthProposalSummary,
   LinearTurnReplacementResult,
+  MemoryClientActionRequest,
   MemoryEmbeddingConfig,
+  MemoryEmbeddingRuntimeStatus,
   MemoryIndexStats,
+  MemoryOriginExcerpt,
   PersonaVersionBackupSummary,
   SelfModelSelectionRef,
   SessionMemoryMode,
+  SessionMemoryModeReason,
 } from './types.js'
 
 export * from './cas-fs.js'
@@ -211,10 +221,11 @@ export interface ApsisMemoryService {
   bindSessionToAgent(sessionOrId: Session | string, agentId: string): void
 
   getSessionMode(sessionOrId: Session | string): SessionMemoryMode
+  getSessionModeReason(sessionOrId: Session | string): SessionMemoryModeReason | undefined
   /** Select session memory mode BEFORE the first turn starts; throws `SessionModeLockedError` once started. */
   setSessionMode(sessionOrId: Session | string, mode: SessionMemoryMode): void
-  /** System-only unilateral `write -> readonly` downgrade used on multi-branch fork detection (Step 2B-2). */
-  lockSessionReadonlyOnFork(sessionOrId: Session | string): void
+  /** System-only unilateral `write -> readonly` downgrade used on child fork branch detection (`Option ②`). */
+  lockSessionReadonlyOnFork(sessionOrId: Session | string, boundarySeq?: number): void
 
   reconcileAgentIndex(
     agentId?: string,
@@ -245,6 +256,10 @@ export interface ApsisMemoryService {
     readonly replacedTurnNumbers: readonly number[]
     readonly rewindDreamSeqTo?: number
   }): Promise<LinearTurnReplacementResult>
+  previewDeleteSessionCascade(
+    sessionId: string,
+    options?: { readonly agentId?: string },
+  ): Promise<DeleteSessionCascadePreview>
   deleteSessionCascade(
     sessionId: string,
     options?: { readonly agentId?: string },
@@ -527,6 +542,7 @@ interface HostConnectionGate {
 interface AgentRuntimeState {
   revision: number
   stats: MemoryIndexStats
+  embeddingStatus?: MemoryEmbeddingRuntimeStatus
   lastHandoffSyncedAt: number | null
   dreaming: DreamingStatusView
   duplicateItemIds: readonly string[]
@@ -572,6 +588,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
   const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
+  const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
+  const sessionReadonlyBoundaries = new Map<string, number>()
   const sessionAgentBindings = new Map<string, string>()
   const sessionStartedCache = new Set<string>()
   const sessionRootUserMsgIds = new Map<string, string>()
@@ -581,6 +599,15 @@ export function apply(ctx: Context, config: Config = {}): void {
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const pendingDerivedPagesByAgent = new Map<string, Set<string>>()
   const listeners = new Set<(snapshot: ApsisMemorySnapshot) => void>()
+
+  const MAX_HOT_SESSION_CACHE = 64
+  const trimHotSessionMap = <V>(map: Map<string, V>): void => {
+    while (map.size > MAX_HOT_SESSION_CACHE) {
+      const oldestKey = map.keys().next().value
+      if (oldestKey === undefined) break
+      map.delete(oldestKey)
+    }
+  }
 
   let globalRevision = 1
   let conflictFiles: string[] = []
@@ -746,8 +773,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       persistNormalizedManualTags,
     })
     const stats = await worker.getStats()
+    const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
     const st = bumpAgentRevision(agentId)
     st.stats = stats
+    if (embeddingStatus) {
+      st.embeddingStatus = embeddingStatus
+    }
     st.duplicateItemIds = reconcileRes.duplicateItemIds
     conflictFiles = topology.scanConflictFiles()
     emitChange()
@@ -766,23 +797,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       reportError(where, err)
     })
-  }
-
-  const recordSuppressedDerivedKeys = (suppressedFilePath: string, keys: readonly string[]): void => {
-    if (keys.length === 0) return
-    let existing: string[] = []
-    if (existsSync(suppressedFilePath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(suppressedFilePath, 'utf8')) as unknown
-        if (Array.isArray(parsed)) {
-          existing = parsed.filter((x): x is string => typeof x === 'string')
-        }
-      } catch {
-        existing = []
-      }
-    }
-    const merged = [...new Set([...existing, ...keys])].sort()
-    writeJsonAtomicSync(suppressedFilePath, merged)
   }
 
   const isDerivedTargetRelPath = (rel: string): boolean =>
@@ -813,7 +827,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
 
     if (diffRes.deletedDerivedKeys.length > 0) {
-      recordSuppressedDerivedKeys(paths.suppressedDerivedFile, diffRes.deletedDerivedKeys)
+      saveSuppressedDerivedKeysSync(paths.suppressedDerivedFile, diffRes.deletedDerivedKeys)
     }
 
     if (diffRes.promotedCount > 0 || diffRes.updatedPinnedCount > 0) {
@@ -1024,7 +1038,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   })
 
-  // Initialize scaffold, warm forgotten tombstones + session lineage, & kick off non-blocking initial index sync
+  // Initialize scaffold, warm forgotten tombstones, migrate any mis-locked parent sessions (`CR-P0-1` + Option ②),
+  // & kick off non-blocking initial index sync + cold Dreaming catch-up (`CR-P1-2`)!
   try {
     const bootAgentId = getDefaultAgentId()
     topology.ensureAgentScaffold(bootAgentId)
@@ -1038,11 +1053,31 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (t.itemId) purgedItemIds.add(t.itemId)
       }
     }
+    // Migrate historical parent sessions mis-locked by subagent fork or Option ① parent-lock (`CR-P0-1`)
+    // AND avoid flooding `sessionModes` / `sessionAgentBindings` with all cold ledger history (`CR-P2-15`)!
     const bootLineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    let lineageMigrated = false
+    const migratedSessions: Record<string, PersistedSessionLineageEntry> = { ...bootLineage.sessions }
     for (const [sid, entry] of Object.entries(bootLineage.sessions)) {
-      if (entry.mode) sessionModes.set(sid, entry.mode)
-      if (entry.agentId) sessionAgentBindings.set(sid, entry.agentId)
-      if (entry.rootUserMessageId) sessionRootUserMsgIds.set(sid, entry.rootUserMessageId)
+      if (entry.origin !== 'subagent' && entry.rootUserMessageId) {
+        sessionRootUserMsgIds.set(sid, entry.rootUserMessageId)
+      }
+      if (
+        !entry.isSeededFork &&
+        entry.mode === 'readonly' &&
+        entry.modeReason === 'fork_readonly'
+      ) {
+        migratedSessions[sid] = {
+          ...entry,
+          mode: 'write',
+          modeReason: 'user',
+          updatedAt: Date.now(),
+        }
+        lineageMigrated = true
+      }
+    }
+    if (lineageMigrated) {
+      saveSessionLineageLedger(topology.sessionLineageFile, { sessions: migratedSessions })
     }
     watcher.start()
     void reconcileAgentIndex(bootAgentId, false, false).catch(err =>
@@ -1065,13 +1100,17 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   // --- Session Mode & Agent Identity Hydration / Locking (`P1-4`) ---
 
+  const isSubagentSession = (session?: Pick<Session, 'header'> | null): boolean =>
+    session?.header?.origin === 'subagent'
+
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
     if (typeof sessionOrId !== 'string') return sessionOrId
+    const clean = sessionOrId.replace(/^s_/, '')
     const sessionsSvc = (ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }).get('sessions')
-    const fromSessions = sessionsSvc?.get(sessionOrId as SessionId)
+    const fromSessions = sessionsSvc?.get(clean as SessionId)
     if (fromSessions) return fromSessions
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
-    return agentsSvc?.get(sessionOrId as SessionId)?.session
+    return agentsSvc?.get(clean as SessionId)?.session
   }
 
   const readSessionEventsSafe = (session: Session): readonly SessionEvent[] => {
@@ -1086,14 +1125,31 @@ export function apply(ctx: Context, config: Config = {}): void {
     return []
   }
 
+  const computeLastCompletedTurnSeq = (events: readonly SessionEvent[], fallbackSeq: number): number => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      if (events[i]?.type === 'turn/end') {
+        return Number(events[i]!.seq)
+      }
+    }
+    return Math.max(0, fallbackSeq)
+  }
+
   const recordForkLineageAndLockIfDiverged = (
     sid: string,
     session: Session,
     events: readonly SessionEvent[],
   ): void => {
+    // Hard subagent guard (`CR-P0-1`): DSH `subagent-fork-in-process` copies parent prefix events & root `MessageId`
+    // into a child with `origin: 'subagent'`. NEVER mistake a subagent for a user conversation branch!
+    if (isSubagentSession(session)) return
+
     const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
     for (const [knownSid, entry] of Object.entries(ledger.sessions)) {
-      if (entry.rootUserMessageId && !sessionRootUserMsgIds.has(knownSid)) {
+      if (
+        entry.origin !== 'subagent' &&
+        entry.rootUserMessageId &&
+        !sessionRootUserMsgIds.has(knownSid)
+      ) {
         sessionRootUserMsgIds.set(knownSid, entry.rootUserMessageId)
       }
     }
@@ -1107,38 +1163,50 @@ export function apply(ctx: Context, config: Config = {}): void {
     const explicitParent = session.header?.parentSession ? String(session.header.parentSession) : undefined
 
     upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      origin: 'foreground',
       ...(rootMsgId ? { rootUserMessageId: rootMsgId } : {}),
       ...(seededFork ? { isSeededFork: true } : {}),
       ...(explicitParent ? { parentSessionId: explicitParent } : {}),
     })
 
+    // Approved Option ② (`11_phase2b_code_review_clair.md §7`):
+    // Lock ONLY the branched child session (`seededFork === true`) into `readonly`;
+    // the parent main-line conversation stays in `'write'` mode and consolidates normally!
     if (seededFork) {
-      lockSessionReadonlyOnFork(session)
-      if (explicitParent) {
-        lockSessionReadonlyOnFork(explicitParent)
-      }
+      lockSessionReadonlyOnFork(session, 0)
     }
 
     if (rootMsgId) {
+      const latestLedger = loadSessionLineageLedger(topology.sessionLineageFile)
       for (const [otherSid, otherRootMsgId] of sessionRootUserMsgIds.entries()) {
-        if (otherSid !== sid && otherRootMsgId === rootMsgId) {
-          lockSessionReadonlyOnFork(session)
-          lockSessionReadonlyOnFork(otherSid)
-          // Persist parent-child fork edge in `.session-lineage.json` even when parent was offline/cold (`C-P1-07`)
-          const otherSeeded = Boolean(
-            loadSessionLineageLedger(topology.sessionLineageFile).sessions[otherSid]?.isSeededFork,
-          )
-          if (seededFork && !otherSeeded) {
-            upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
-              parentSessionId: otherSid,
-              isSeededFork: true,
-            })
-          } else if (!seededFork && otherSeeded) {
-            upsertSessionLineageEntry(topology.sessionLineageFile, otherSid, {
-              parentSessionId: sid,
-              isSeededFork: true,
-            })
-          }
+        if (otherSid === sid || otherRootMsgId !== rootMsgId) continue
+        const otherLive = lookupLiveSession(otherSid)
+        if (isSubagentSession(otherLive) || latestLedger.sessions[otherSid]?.origin === 'subagent') {
+          continue
+        }
+
+        const otherEvents = otherLive ? readSessionEventsSafe(otherLive) : []
+        const otherSeeded =
+          (otherLive ? isSeededForkSession(otherLive, otherEvents) : false) ||
+          Boolean(latestLedger.sessions[otherSid]?.isSeededFork)
+
+        // Persist parent -> child fork edge in `.session-lineage.json` for delete-cascade (`C-P1-07`)
+        // while locking ONLY the seeded fork child (`Option ②`)!
+        if (seededFork && !otherSeeded) {
+          upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+            parentSessionId: otherSid,
+            isSeededFork: true,
+          })
+          lockSessionReadonlyOnFork(session, 0)
+        } else if (!seededFork && otherSeeded) {
+          upsertSessionLineageEntry(topology.sessionLineageFile, otherSid, {
+            parentSessionId: sid,
+            isSeededFork: true,
+          })
+          lockSessionReadonlyOnFork(otherLive ?? otherSid, 0)
+        } else if (seededFork && otherSeeded) {
+          lockSessionReadonlyOnFork(session, 0)
+          lockSessionReadonlyOnFork(otherLive ?? otherSid, 0)
         }
       }
     }
@@ -1148,10 +1216,23 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (hydratedSessions.has(session)) return
     hydratedSessions.add(session)
     const sid = String(session.id)
+
+    // Subagent fast-path (`CR-P0-1`): record `origin: 'subagent'` & `parentSessionId` for cascade deletion,
+    // NEVER run foreground fork detection or pollute root user message maps!
+    if (isSubagentSession(session)) {
+      const parentSid = session.header?.parentSession ? String(session.header.parentSession) : undefined
+      upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+        origin: 'subagent',
+        ...(parentSid ? { parentSessionId: parentSid } : {}),
+      })
+      return
+    }
+
     const events = readSessionEventsSafe(session)
     const persistedEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
 
     let logMode: SessionMemoryMode | undefined
+    let logReason: SessionMemoryModeReason | undefined
     let logAgentId: string | undefined
 
     for (const ev of events) {
@@ -1162,8 +1243,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!rec) continue
       if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data && typeof rec.data === 'object') {
         const mode = (rec.data as { mode?: unknown }).mode
+        const reason = (rec.data as { reason?: unknown }).reason
         if (mode === 'write' || mode === 'readonly' || mode === 'incognito') {
           logMode = mode
+          logReason =
+            reason === 'fork_readonly' || reason === 'user'
+              ? reason
+              : undefined
         }
       } else if (rec.type === 'plugin:apsis-memory/agent-binding' && rec.data && typeof rec.data === 'object') {
         const rawAgent = (rec.data as { agentId?: unknown }).agentId
@@ -1177,33 +1263,68 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    const seededFork = isSeededForkSession(session, events) || Boolean(persistedEntry?.isSeededFork)
     const effectiveAgentId = logAgentId ?? persistedEntry?.agentId
     if (effectiveAgentId) {
       sessionAgentBindings.set(sid, effectiveAgentId)
+      trimHotSessionMap(sessionAgentBindings)
     }
 
-    // Honor offline `readonly` fork downgrade persisted in `.session-lineage.json` even if cold log had `'write'`
-    const effectiveMode: SessionMemoryMode | undefined =
-      persistedEntry?.mode === 'readonly' && (logMode === undefined || logMode === 'write')
-        ? 'readonly'
-        : (logMode ?? persistedEntry?.mode)
+    // Auto-heal migration (`CR-P0-1` + Option ②): if a non-forked main-line session was previously locked
+    // `readonly` with reason `fork_readonly` (e.g. by a subagent fork or old Option ①), restore it to `'write'`!
+    const wasMisLockedMainline =
+      !seededFork &&
+      ((logMode === 'readonly' && logReason === 'fork_readonly') ||
+        (persistedEntry?.mode === 'readonly' && persistedEntry?.modeReason === 'fork_readonly'))
+
+    let effectiveMode: SessionMemoryMode | undefined
+    let effectiveReason: SessionMemoryModeReason | undefined
+    if (wasMisLockedMainline) {
+      effectiveMode = 'write'
+      effectiveReason = 'user'
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+        mode: 'write',
+        reason: 'user',
+      })
+    } else if (
+      seededFork &&
+      persistedEntry?.mode === 'readonly' &&
+      (logMode === undefined || logMode === 'write')
+    ) {
+      effectiveMode = 'readonly'
+      effectiveReason = persistedEntry.modeReason ?? 'fork_readonly'
+    } else {
+      effectiveMode = logMode ?? persistedEntry?.mode
+      effectiveReason = logReason ?? persistedEntry?.modeReason
+    }
+
     if (effectiveMode) {
       sessionModes.set(sid, effectiveMode)
+      trimHotSessionMap(sessionModes)
+    }
+    if (effectiveReason) {
+      sessionModeReasons.set(sid, effectiveReason)
+      trimHotSessionMap(sessionModeReasons)
+    }
+    if (persistedEntry?.readonlyBoundarySeq !== undefined && !wasMisLockedMainline) {
+      sessionReadonlyBoundaries.set(sid, persistedEntry.readonlyBoundarySeq)
     }
 
-    if (effectiveAgentId || effectiveMode) {
-      upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
-        ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
-        ...(effectiveMode ? { mode: effectiveMode } : {}),
-      })
-    }
+    const currentSeq = Number(session.seq ?? events.at(-1)?.seq ?? 0)
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      origin: 'foreground',
+      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+      ...(effectiveMode ? { mode: effectiveMode } : {}),
+      ...(effectiveReason ? { modeReason: effectiveReason } : {}),
+      ...(currentSeq > 0 ? { lastKnownSeq: currentSeq } : {}),
+    })
 
-    // Spec §5.3: Autonomous multi-branch fork detection from session event log
+    // Autonomous fork detection from session event log (Option ②: locks child branch only)
     recordForkLineageAndLockIfDiverged(sid, session, events)
   }
 
   const hasSessionStarted = (sessionOrId: Session | string): boolean => {
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     if (sessionStartedCache.has(sid)) return true
     const session = lookupLiveSession(sessionOrId)
     if (!session) return false
@@ -1246,27 +1367,48 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const resolveAgentIdForSession = (sessionOrId: Session | string): string => {
-    const session = lookupLiveSession(sessionOrId)
-    if (session) hydrateSessionFromLog(session)
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
-    const cached = sessionAgentBindings.get(sid)
-    if (cached) return cached
-    const persisted = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]?.agentId
-    if (persisted) {
-      sessionAgentBindings.set(sid, persisted)
-      return persisted
+    const visited = new Set<string>()
+    let curTarget: Session | string | undefined = sessionOrId
+    const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+
+    while (curTarget !== undefined && visited.size < 16) {
+      const live: Session | undefined = lookupLiveSession(curTarget)
+      if (live) hydrateSessionFromLog(live)
+      const sid: string = (
+        typeof curTarget === 'string' ? curTarget : String(curTarget.id)
+      ).replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      const cached = sessionAgentBindings.get(sid)
+      if (cached) return cached
+
+      const entry: PersistedSessionLineageEntry | undefined = ledger.sessions[sid]
+      if (entry?.agentId) {
+        sessionAgentBindings.set(sid, entry.agentId)
+        trimHotSessionMap(sessionAgentBindings)
+        return entry.agentId
+      }
+
+      // Inherit `agentId` upward along `parentSession` chain so subagents & child forks read the parent Agent's partition (`CR-P0-1`)!
+      const nextParent: string | undefined =
+        (live?.header?.parentSession ? String(live.header.parentSession) : undefined) ??
+        entry?.parentSessionId
+      curTarget = nextParent
     }
+
     return getDefaultAgentId()
   }
 
   const bindSessionToAgent = (sessionOrId: Session | string, rawAgentId: string): void => {
     const agentId = assertSafeAgentSlug(rawAgentId)
     const session = lookupLiveSession(sessionOrId)
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     if (hasSessionStarted(session ?? sid)) {
       throw new SessionModeLockedError(sid)
     }
     sessionAgentBindings.set(sid, agentId)
+    trimHotSessionMap(sessionAgentBindings)
     frozenPromptCache.delete(sid)
     upsertSessionLineageEntry(topology.sessionLineageFile, sid, { agentId })
     tryAppendPluginRecord(session, 'plugin:apsis-memory/agent-binding', { agentId })
@@ -1277,37 +1419,102 @@ export function apply(ctx: Context, config: Config = {}): void {
   const getSessionMode = (sessionOrId: Session | string): SessionMemoryMode => {
     const session = lookupLiveSession(sessionOrId)
     if (session) hydrateSessionFromLog(session)
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+
     const cached = sessionModes.get(sid)
     if (cached) return cached
-    const persisted = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]?.mode
-    if (persisted) {
-      sessionModes.set(sid, persisted)
-      return persisted
+
+    const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+    const entry = ledger.sessions[sid]
+    if (entry?.mode) {
+      sessionModes.set(sid, entry.mode)
+      trimHotSessionMap(sessionModes)
+      if (entry.modeReason) {
+        sessionModeReasons.set(sid, entry.modeReason)
+        trimHotSessionMap(sessionModeReasons)
+      }
+      return entry.mode
     }
+
+    // Subagent sessions inherit `incognito` from an incognito ancestor; otherwise they run `'readonly'` (`CR-P0-1`)
+    if (isSubagentSession(session) || entry?.origin === 'subagent') {
+      const parentSid =
+        (session?.header?.parentSession ? String(session.header.parentSession) : undefined) ??
+        entry?.parentSessionId
+      if (parentSid) {
+        const parentMode = getSessionMode(parentSid)
+        if (parentMode === 'incognito') return 'incognito'
+      }
+      return 'readonly'
+    }
+
     return 'write'
+  }
+
+  const getSessionModeReason = (
+    sessionOrId: Session | string,
+  ): SessionMemoryModeReason | undefined => {
+    const session = lookupLiveSession(sessionOrId)
+    if (session) hydrateSessionFromLog(session)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+    const cached = sessionModeReasons.get(sid)
+    if (cached) return cached
+    const persisted = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]?.modeReason
+    if (persisted) {
+      sessionModeReasons.set(sid, persisted)
+      trimHotSessionMap(sessionModeReasons)
+    }
+    return persisted
   }
 
   const setSessionMode = (sessionOrId: Session | string, mode: SessionMemoryMode): void => {
     const session = lookupLiveSession(sessionOrId)
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     if (hasSessionStarted(session ?? sid)) {
       throw new SessionModeLockedError(sid)
     }
     sessionModes.set(sid, mode)
+    sessionModeReasons.set(sid, 'user')
+    trimHotSessionMap(sessionModes)
+    trimHotSessionMap(sessionModeReasons)
     frozenPromptCache.delete(sid)
-    upsertSessionLineageEntry(topology.sessionLineageFile, sid, { mode })
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, { mode, modeReason: 'user' })
     tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: 'user' })
     emitChange()
   }
 
-  const lockSessionReadonlyOnFork = (sessionOrId: Session | string): void => {
+  const lockSessionReadonlyOnFork = (
+    sessionOrId: Session | string,
+    explicitBoundarySeq?: number,
+  ): void => {
     const session = lookupLiveSession(sessionOrId)
-    const sid = typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    if (isSubagentSession(session)) return
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     const current = getSessionMode(session ?? sid)
     if (current !== 'write') return
+
+    const events = session ? readSessionEventsSafe(session) : []
+    const isChildSeed = session ? isSeededForkSession(session, events) : false
+    const boundarySeq =
+      explicitBoundarySeq !== undefined
+        ? Math.max(0, explicitBoundarySeq)
+        : isChildSeed
+          ? 0
+          : computeLastCompletedTurnSeq(events, Number(session?.seq ?? 0))
+
     sessionModes.set(sid, 'readonly')
-    upsertSessionLineageEntry(topology.sessionLineageFile, sid, { mode: 'readonly' })
+    sessionModeReasons.set(sid, 'fork_readonly')
+    trimHotSessionMap(sessionModes)
+    trimHotSessionMap(sessionModeReasons)
+    if (boundarySeq > 0) {
+      sessionReadonlyBoundaries.set(sid, boundarySeq)
+    }
+
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      mode: 'readonly',
+      modeReason: 'fork_readonly',
+      readonlyBoundarySeq: boundarySeq,
+    })
     tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
       mode: 'readonly',
       reason: 'fork_readonly',
@@ -1317,14 +1524,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       sessionId: sid,
       action: 'fork_readonly_locked',
       outcome: 'readonly',
+      details: { readonlyBoundarySeq: boundarySeq },
     })
     emitChange()
   }
 
-  // Hydrate newly created/resumed sessions & release per-session caches on disposal (`P1-4`, `P2`)
+  // Hydrate newly created/resumed sessions & release per-session caches + disposer handles on disposal (`CR-P1-4`)
   ctx.on('session/created', session => {
     try {
-      if (session.header.origin === 'subagent') return
       hydrateSessionFromLog(session)
     } catch (err) {
       reportError('memory:session-created', err)
@@ -1338,8 +1545,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       const live = lookupLiveSession(sid)
       if (live) hydratedSessions.delete(live)
     }
+    // Always release retained lifecycle handles on normal close to prevent closure memory leaks (`CR-P1-4`)!
+    registeredSessionDisposers.delete(sid)
+    capturedSessionDetachers.delete(sid)
     frozenPromptCache.delete(sid)
     sessionModes.delete(sid)
+    sessionModeReasons.delete(sid)
+    sessionReadonlyBoundaries.delete(sid)
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
@@ -1685,6 +1897,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         return
       }
 
+      if (event.type === 'turn/end') {
+        const seqNum = Number(event.seq ?? session.seq ?? 0)
+        if (seqNum > 0 && getSessionMode(session) === 'write') {
+          upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+            origin: 'foreground',
+            agentId: resolveAgentIdForSession(session),
+            mode: 'write',
+            lastKnownSeq: seqNum,
+          })
+        }
+        return
+      }
+
       if (isBranchingPluginEvent(event)) {
         lockSessionReadonlyOnFork(session)
         return
@@ -1700,18 +1925,46 @@ export function apply(ctx: Context, config: Config = {}): void {
       ) {
         const msgId = (event.data as { id: string }).id
         sessionRootUserMsgIds.set(sid, msgId)
+        const thisEvents = readSessionEventsSafe(session)
+        const thisSeeded = isSeededForkSession(session, thisEvents)
         const ledger = upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+          origin: 'foreground',
           rootUserMessageId: msgId,
+          ...(thisSeeded ? { isSeededFork: true } : {}),
         })
         for (const [knownSid, entry] of Object.entries(ledger.sessions)) {
-          if (entry.rootUserMessageId) {
+          if (entry.origin !== 'subagent' && entry.rootUserMessageId) {
             sessionRootUserMsgIds.set(knownSid, entry.rootUserMessageId)
           }
         }
+        if (thisSeeded) {
+          lockSessionReadonlyOnFork(session, 0)
+        }
         for (const [otherSid, otherMsgId] of sessionRootUserMsgIds.entries()) {
-          if (otherSid !== sid && otherMsgId === msgId) {
-            lockSessionReadonlyOnFork(session)
-            lockSessionReadonlyOnFork(otherSid)
+          if (otherSid === sid || otherMsgId !== msgId) continue
+          const otherLive = lookupLiveSession(otherSid)
+          if (isSubagentSession(otherLive) || ledger.sessions[otherSid]?.origin === 'subagent') {
+            continue
+          }
+          const otherSeeded =
+            (otherLive ? isSeededForkSession(otherLive, readSessionEventsSafe(otherLive)) : false) ||
+            Boolean(ledger.sessions[otherSid]?.isSeededFork)
+          // Option ②: lock ONLY the seeded fork child branch; keep main-line parent in `write` mode!
+          if (thisSeeded && !otherSeeded) {
+            upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+              parentSessionId: otherSid,
+              isSeededFork: true,
+            })
+            lockSessionReadonlyOnFork(session, 0)
+          } else if (!thisSeeded && otherSeeded) {
+            upsertSessionLineageEntry(topology.sessionLineageFile, otherSid, {
+              parentSessionId: sid,
+              isSeededFork: true,
+            })
+            lockSessionReadonlyOnFork(otherLive ?? otherSid, 0)
+          } else if (thisSeeded && otherSeeded) {
+            lockSessionReadonlyOnFork(session, 0)
+            lockSessionReadonlyOnFork(otherLive ?? otherSid, 0)
           }
         }
       }
@@ -1767,45 +2020,259 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
-  const collectDreamSessionsForAgent = (agentId: string): DreamSessionInput[] => {
-    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
-    if (!agentsSvc) return []
-
-    const collected: DreamSessionInput[] = []
-    for (const liveAgent of agentsSvc.list()) {
-      if (!isForegroundAgent(liveAgent)) continue
-      if (getSessionMode(liveAgent.session) !== 'write') continue
-      if (resolveAgentIdForSession(liveAgent.session) !== agentId) continue
-
-      const sid = String(liveAgent.session.id)
-      const currentSeq = Number(liveAgent.session.seq ?? 0)
-      if (currentSeq <= 0) continue
-
-      const events = readSessionEventsSafe(liveAgent.session)
-      const compactedSummaries: string[] = []
-      for (const ev of events) {
-        if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
-          const blocks = (ev.data as { summary?: readonly ContentBlock[] }).summary
-          if (Array.isArray(blocks)) {
-            const text = blocks
-              .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-              .map(b => b.text)
-              .join('\n')
-              .trim()
-            if (text) compactedSummaries.push(text)
-          }
+  const extractCompactedSummariesFromEvents = (events: readonly SessionEvent[]): string[] => {
+    const compactedSummaries: string[] = []
+    for (const ev of events) {
+      if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
+        const blocks = (ev.data as { summary?: readonly ContentBlock[] }).summary
+        if (Array.isArray(blocks)) {
+          const text = blocks
+            .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+            .map(b => b.text)
+            .join('\n')
+            .trim()
+          if (text) compactedSummaries.push(text)
         }
       }
+    }
+    return compactedSummaries
+  }
 
+  /**
+   * Unified live + cold persisted Dreaming candidate collector (`CR-P1-1`, `CR-P1-2`, `CR-P2-02`):
+   * - Supplies ONLY authentic `SessionEvent[]` (`events`) without redundant `deriveMessages()`;
+   * - Includes pre-readonly turns (`maxEventSeq: readonlyBoundarySeq`) if a session was mid-flight locked readonly;
+   * - Inspects cold persisted sessions via `sessionQuery.observeSession` so closed sessions & pre-exit tails never drop!
+   */
+  const collectDreamSessionsForAgentAsync = async (agentId: string): Promise<DreamSessionInput[]> => {
+    const paths = topology.ensureAgentScaffold(agentId)
+    const dreamState = loadPersistedDreamingState(paths.dreamingStateFile)
+    const lineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    const defaultAgent = getDefaultAgentId()
+
+    const collected: DreamSessionInput[] = []
+    const seenSessionIds = new Set<string>()
+
+    const tryBuildFromLiveSession = (session: Session): void => {
+      if (isSubagentSession(session)) return
+      const sid = String(session.id)
+      if (seenSessionIds.has(sid)) return
+
+      const mode = getSessionMode(session)
+      const boundarySeq =
+        sessionReadonlyBoundaries.get(sid) ?? lineage.sessions[sid]?.readonlyBoundarySeq
+      const canConsolidate =
+        mode === 'write' || (mode === 'readonly' && boundarySeq !== undefined && boundarySeq > 0)
+      if (!canConsolidate) return
+      if (resolveAgentIdForSession(session) !== agentId) return
+
+      const events = readSessionEventsSafe(session)
+      const currentSeq = Number(session.seq ?? events.at(-1)?.seq ?? 0)
+      if (currentSeq <= 0) return
+
+      const maxEventSeq = mode === 'readonly' ? boundarySeq : undefined
+      const effectiveCeiling =
+        maxEventSeq !== undefined ? Math.min(currentSeq, maxEventSeq) : currentSeq
+      const prevDreamed = dreamState.sessions[sid]?.dreamedUpToSeq ?? 0
+      seenSessionIds.add(sid)
+      if (effectiveCeiling <= prevDreamed) return
+
+      const compactedSummaries = extractCompactedSummariesFromEvents(events)
       collected.push({
         sessionId: sid,
         currentSeq,
+        ...(maxEventSeq !== undefined ? { maxEventSeq } : {}),
         events,
-        messages: liveAgent.session.deriveMessages(),
         ...(compactedSummaries.length > 0 ? { compactedSummaries } : {}),
       })
     }
+
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+    if (agentsSvc) {
+      for (const liveAgent of agentsSvc.list()) {
+        if (!isForegroundAgent(liveAgent)) continue
+        tryBuildFromLiveSession(liveAgent.session)
+      }
+    }
+
+    const sessionsSvc = (ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }).get(
+      'sessions',
+    )
+    if (sessionsSvc) {
+      for (const liveSession of sessionsSvc.list()) {
+        tryBuildFromLiveSession(liveSession)
+      }
+    }
+
+    // Cold session catch-up (`CR-P1-2`): scan lineage ledger + persisted session headers for closed/offline sessions
+    const sessionQuerySvc = (
+      ctx as unknown as {
+        get(k: 'sessionQuery'):
+          | {
+              observeSession?(
+                id: SessionId,
+              ): Promise<{ header: Session['header']; events: readonly SessionEvent[]; [Symbol.dispose]?: () => void }>
+            }
+          | undefined
+      }
+    ).get('sessionQuery')
+    const persistenceSvc = (
+      ctx as unknown as {
+        get(k: 'sessionPersistence'):
+          | { list(): Promise<readonly { header: Session['header'] }[]> }
+          | undefined
+      }
+    ).get('sessionPersistence')
+
+    if (sessionQuerySvc?.observeSession) {
+      const candidateColdIds = new Set<string>()
+      for (const [sid, entry] of Object.entries(lineage.sessions)) {
+        if (seenSessionIds.has(sid) || entry.origin === 'subagent' || entry.pendingDelete) continue
+        const boundAgent = entry.agentId ?? defaultAgent
+        if (boundAgent !== agentId) continue
+        const mode = entry.mode ?? 'write'
+        const canDream =
+          mode === 'write' ||
+          (mode === 'readonly' && (entry.readonlyBoundarySeq ?? 0) > 0)
+        if (!canDream) continue
+        const prevDreamed = dreamState.sessions[sid]?.dreamedUpToSeq ?? 0
+        if (
+          entry.lastKnownSeq !== undefined &&
+          entry.lastKnownSeq <= prevDreamed
+        ) {
+          continue
+        }
+        if (
+          entry.dreamCaughtUpSeq !== undefined &&
+          entry.lastKnownSeq !== undefined &&
+          entry.dreamCaughtUpSeq >= entry.lastKnownSeq &&
+          entry.dreamCaughtUpSeq <= prevDreamed
+        ) {
+          continue
+        }
+        candidateColdIds.add(sid)
+      }
+
+      if (persistenceSvc && agentId === defaultAgent) {
+        try {
+          const persistedHeaders = await persistenceSvc.list()
+          for (const snap of persistedHeaders) {
+            const sid = String(snap.header?.id ?? '')
+            if (!sid || seenSessionIds.has(sid) || snap.header.origin === 'subagent') continue
+            if (snap.header.isSeeded) continue
+            const existingEntry = lineage.sessions[sid]
+            if (existingEntry?.agentId && existingEntry.agentId !== agentId) continue
+            if (existingEntry?.mode && existingEntry.mode !== 'write') continue
+            if (
+              existingEntry?.dreamCaughtUpSeq !== undefined &&
+              (dreamState.sessions[sid]?.dreamedUpToSeq ?? 0) >= existingEntry.dreamCaughtUpSeq &&
+              (existingEntry.lastKnownSeq === undefined ||
+                existingEntry.dreamCaughtUpSeq >= existingEntry.lastKnownSeq)
+            ) {
+              continue
+            }
+            candidateColdIds.add(sid)
+          }
+        } catch {
+          // Ignore persistence scan errors on memory-only hosts
+        }
+      }
+
+      for (const coldSid of candidateColdIds) {
+        try {
+          const obs = await sessionQuerySvc.observeSession(coldSid as SessionId)
+          try {
+            if (obs.header?.origin === 'subagent') continue
+            const coldEvents = obs.events
+            const coldSeq = Number(coldEvents.at(-1)?.seq ?? 0)
+            if (coldSeq <= 0) continue
+
+            let coldAgent = lineage.sessions[coldSid]?.agentId
+            let coldMode: SessionMemoryMode | undefined = lineage.sessions[coldSid]?.mode
+            for (const ev of coldEvents) {
+              const rec = pluginRecordOf(ev)
+              if (!rec) continue
+              if (
+                rec.type === 'plugin:apsis-memory/agent-binding' &&
+                rec.data &&
+                typeof (rec.data as { agentId?: unknown }).agentId === 'string'
+              ) {
+                try {
+                  coldAgent = assertSafeAgentSlug((rec.data as { agentId: string }).agentId)
+                } catch {
+                  // Ignore
+                }
+              } else if (
+                rec.type === 'plugin:apsis-memory/session-mode' &&
+                rec.data &&
+                typeof (rec.data as { mode?: unknown }).mode === 'string'
+              ) {
+                const m = (rec.data as { mode: string }).mode
+                if (m === 'write' || m === 'readonly' || m === 'incognito') {
+                  coldMode = m
+                }
+              }
+            }
+
+            if ((coldAgent ?? defaultAgent) !== agentId) continue
+            const effectiveMode = coldMode ?? (obs.header.isSeeded ? 'readonly' : 'write')
+            const boundarySeq = lineage.sessions[coldSid]?.readonlyBoundarySeq
+            const canDream =
+              effectiveMode === 'write' ||
+              (effectiveMode === 'readonly' && boundarySeq !== undefined && boundarySeq > 0)
+            if (!canDream) continue
+
+            const maxEventSeq = effectiveMode === 'readonly' ? boundarySeq : undefined
+            const ceiling = maxEventSeq !== undefined ? Math.min(coldSeq, maxEventSeq) : coldSeq
+            const prevDreamed = dreamState.sessions[coldSid]?.dreamedUpToSeq ?? 0
+            if (ceiling <= prevDreamed) {
+              upsertSessionLineageEntry(topology.sessionLineageFile, coldSid, {
+                origin: 'foreground',
+                agentId: coldAgent ?? defaultAgent,
+                mode: effectiveMode,
+                lastKnownSeq: coldSeq,
+                dreamCaughtUpSeq: coldSeq,
+              })
+              continue
+            }
+
+            const compactedSummaries = extractCompactedSummariesFromEvents(coldEvents)
+            collected.push({
+              sessionId: coldSid,
+              currentSeq: coldSeq,
+              ...(maxEventSeq !== undefined ? { maxEventSeq } : {}),
+              events: coldEvents,
+              ...(compactedSummaries.length > 0 ? { compactedSummaries } : {}),
+            })
+          } finally {
+            obs[Symbol.dispose]?.()
+          }
+        } catch {
+          // Cold session may have been deleted concurrently
+        }
+      }
+    }
+
     return collected
+  }
+
+  const scheduleIdleDreaming = (agentId: string, delayMs = 30_000): void => {
+    if (!readVolatile(config.autoDreamOnIdle, true)) return
+    const coreInfra = getCoreInfra()
+    if (!coreInfra || !coreInfra.resolveModelSlot('organizer')) return
+
+    const prev = idleDreamTimers.get(agentId)
+    if (prev !== undefined) clearTimeout(prev)
+
+    const timer = setTimeout(() => {
+      idleDreamTimers.delete(agentId)
+      if (disposed) return
+      void runDreaming({ agentId }).catch(() => {
+        // Handled via attachTaskErrorReporter
+      })
+    }, Math.max(250, delayMs))
+    timer.unref?.()
+    idleDreamTimers.set(agentId, timer)
   }
 
   const resolveAgentPrimaryModelFallback = (agentId: string): ModelRouteConfig | null => {
@@ -1843,7 +2310,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const runDreaming: ApsisMemoryService['runDreaming'] = async opts => {
     const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
     const coreInfra = getCoreInfra()
-    const sessions = opts?.sessions ?? collectDreamSessionsForAgent(agentId)
+    const isExplicitCallerSessions = opts?.sessions !== undefined
+    const sessions = opts?.sessions ?? (await collectDreamSessionsForAgentAsync(agentId))
 
     const defaultInvokeLlm = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
       if (!coreInfra) {
@@ -1896,6 +2364,21 @@ export function apply(ctx: Context, config: Config = {}): void {
           cas,
           sessions,
           invokeLlm: invokeFn,
+          respectFailureBackoff: !isExplicitCallerSessions && !opts?.customInvokeLlm,
+          async findRelevantItemIds(queryText) {
+            const out = await getWorkerForAgent(agentId).searchHybrid({
+              query: queryText,
+              includeShared: readVolatile(config.sharePublicFacts, true),
+              limit: 24,
+              maxTokens: 4_000,
+              minCoverage: 0.2,
+              minVectorSimilarity: 0.45,
+              knownVocatives: getKnownVocativeList(),
+              allowDownloadWait: false,
+              timeoutMs: 1_500,
+            })
+            return out.hits.map(h => h.itemId)
+          },
           selfCognitionModel: selfModelCfg,
           agentPrimaryModel: primaryRoute,
           ...(opts?.agentPersonaPrompt ? { agentPersonaPrompt: opts.agentPersonaPrompt } : {}),
@@ -1937,6 +2420,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             growthProposalsCount: res.growthProposalsCount,
             blockedByTombstoneCount: res.blockedByTombstoneCount,
             consumedTokens: res.consumedTokens,
+            remainingBacklogSessions: res.remainingBacklogSessions ?? 0,
           },
         })
 
@@ -1947,6 +2431,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           processedSessions: res.processedSessions,
         }
         emitChange()
+
+        // Self-schedule continuation pass if backlog remains beyond `slice(-K)` or token budget (`CR-P1-2`)!
+        if (!isExplicitCallerSessions && (res.remainingBacklogSessions ?? 0) > 0) {
+          scheduleIdleDreaming(agentId, 5_000)
+        }
         return res
       } catch (err) {
         traceLogger.record({
@@ -1993,24 +2482,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     return executeCore()
   }
 
-  const scheduleIdleDreaming = (agentId: string): void => {
-    if (!readVolatile(config.autoDreamOnIdle, true)) return
-    const coreInfra = getCoreInfra()
-    if (!coreInfra || !coreInfra.resolveModelSlot('organizer')) return
-
-    const prev = idleDreamTimers.get(agentId)
-    if (prev !== undefined) clearTimeout(prev)
-
-    const timer = setTimeout(() => {
-      idleDreamTimers.delete(agentId)
-      if (disposed) return
-      void runDreaming({ agentId }).catch(() => {
-        // Handled via attachTaskErrorReporter
-      })
-    }, 30_000)
-    timer.unref?.()
-    idleDreamTimers.set(agentId, timer)
-  }
+  // Kick off one low-priority boot sweep for any cold sessions left undreamed before last exit (`CR-P1-2`)
+  ctx.inject(['apsisCoreInfra'], child => {
+    child.effect(() => {
+      const bootSweepTimer = setTimeout(() => {
+        if (disposed || !readVolatile(config.autoDreamOnIdle, true)) return
+        for (const id of getAllKnownAgentIds()) {
+          scheduleIdleDreaming(id, 2_000)
+        }
+      }, 2_500)
+      bootSweepTimer.unref?.()
+      return () => {
+        clearTimeout(bootSweepTimer)
+      }
+    })
+  })
 
   // 5. Turn-End Handoff Refresh + Idle Dreaming Schedule (via `@apsis-ai/core-infra` background scheduler)
   ctx.on('agent/turn-stopping', ({ agent }) => {
@@ -2020,6 +2506,15 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const sid = String(agent.session.id)
       const agentId = resolveAgentIdForSession(agent.session)
+      const curSeq = Number(agent.session.seq ?? 0)
+      if (curSeq > 0) {
+        upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+          origin: 'foreground',
+          agentId,
+          mode: 'write',
+          lastKnownSeq: curSeq,
+        })
+      }
       const coreInfra = getCoreInfra()
       if (coreInfra) {
         const handle = coreInfra.enqueueTask({
@@ -2145,9 +2640,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       return res
     }
 
-  const deleteSessionCascade: ApsisMemoryService['deleteSessionCascade'] = async (
-    rawSessionId,
-    opts,
+  const resolveCascadeScopeForSession = async (
+    rawSessionId: string,
+    opts?: { readonly agentId?: string },
   ) => {
     const cleanSid = rawSessionId.trim().replace(/^s_/, '')
     if (!cleanSid) {
@@ -2160,8 +2655,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     const lineageLedger = loadSessionLineageLedger(topology.sessionLineageFile)
+    const existingPending = lineageLedger.sessions[cleanSid]?.pendingDelete ?? undefined
     const persistedBoundAgent =
-      sessionAgentBindings.get(cleanSid) ?? lineageLedger.sessions[cleanSid]?.agentId
+      existingPending?.primaryAgentId ??
+      sessionAgentBindings.get(cleanSid) ??
+      lineageLedger.sessions[cleanSid]?.agentId
 
     if (opts?.agentId !== undefined && persistedBoundAgent !== undefined) {
       const requestedSlug = assertSafeAgentSlug(opts.agentId)
@@ -2172,28 +2670,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    const agentId = assertSafeAgentSlug(
+    const fallbackAgentId = assertSafeAgentSlug(
       opts?.agentId ?? persistedBoundAgent ?? getDefaultAgentId(),
     )
-    const coreInfra = getCoreInfra()
 
-    // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any `await` so in-flight Dreaming
-    // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
-    let generationAfterBump: number | null = null
-    const allKnownBeforeDelete = new Set<string>([agentId, ...getAllKnownAgentIds()])
-    for (const entry of Object.values(lineageLedger.sessions)) {
-      if (entry.agentId) allKnownBeforeDelete.add(entry.agentId)
-    }
-    if (coreInfra) {
-      generationAfterBump = coreInfra.bumpGeneration(`agent:${agentId}`)
-      for (const otherId of allKnownBeforeDelete) {
-        if (otherId !== agentId) {
-          coreInfra.bumpGeneration(`agent:${otherId}`)
-        }
-      }
-    }
-
-    // STEP 1B: Collect live & persisted session headers + lineage edges to find forked/subagent child sessions (`C-P1-07`)
     const sessionsSvc = (
       ctx as unknown as {
         get(k: 'sessions'):
@@ -2238,9 +2718,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (sessionsSvc) {
       for (const s of sessionsSvc.list()) {
         if (s.header) knownHeaders.push(s.header)
-        const evs = readSessionEventsSafe(s)
-        const rMsg = extractRootUserMessageId(evs)
-        if (rMsg) sessionRootUserMsgIds.set(String(s.id), rMsg)
+        if (!isSubagentSession(s)) {
+          const evs = readSessionEventsSafe(s)
+          const rMsg = extractRootUserMessageId(evs)
+          if (rMsg) sessionRootUserMsgIds.set(String(s.id), rMsg)
+        }
       }
     }
     if (persistenceSvc) {
@@ -2254,14 +2736,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // Also inspect cold persisted observation of `cleanSid` if its `agentId` or `rootUserMessageId` wasn't cached yet
     let coldObservedAgentId: string | undefined
-    if (sessionQuerySvc?.observeSession && !sessionRootUserMsgIds.has(cleanSid)) {
+    if (
+      sessionQuerySvc?.observeSession &&
+      persistedBoundAgent === undefined &&
+      !sessionRootUserMsgIds.has(cleanSid)
+    ) {
       try {
         const obs = await sessionQuerySvc.observeSession(cleanSid as SessionId)
         try {
-          const rMsg = extractRootUserMessageId(obs.events)
-          if (rMsg) sessionRootUserMsgIds.set(cleanSid, rMsg)
+          if (obs.header?.origin !== 'subagent') {
+            const rMsg = extractRootUserMessageId(obs.events)
+            if (rMsg) sessionRootUserMsgIds.set(cleanSid, rMsg)
+          }
           for (const ev of obs.events) {
             const rec = pluginRecordOf(ev)
             if (
@@ -2284,46 +2771,132 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const resolvedPrimaryAgentId =
       opts?.agentId !== undefined
-        ? agentId
-        : (persistedBoundAgent ?? coldObservedAgentId ?? agentId)
+        ? fallbackAgentId
+        : (persistedBoundAgent ?? coldObservedAgentId ?? fallbackAgentId)
 
-    const cascadedSessionIds = collectCascadedSessionIds(cleanSid, knownHeaders, {
+    const freshCascaded = collectCascadedSessionIds(cleanSid, knownHeaders, {
       ledger: lineageLedger,
       rootUserMessageIdBySession: sessionRootUserMsgIds,
     })
+    const cascadedSessionIds = [
+      ...new Set([...(existingPending?.cascadedSessionIds ?? []), ...freshCascaded]),
+    ]
 
-    // Purge live Agent/Session handles, physical JSONL logs, and reconcile `session-query-sqlite` FTS rows (`C-P1-01`)
-    const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({
-      sessionIds: cascadedSessionIds,
-      ...(sessionsSvc ? { sessionsSvc } : {}),
-      ...(agentsSvc ? { agentsSvc } : {}),
-      ...(persistenceSvc ? { persistenceSvc } : {}),
-      ...(sessionQuerySvc ? { sessionQuerySvc } : {}),
-      async disposeLiveSession(sidToDispose) {
-        const fn = registeredSessionDisposers.get(sidToDispose)
-        if (fn) {
-          registeredSessionDisposers.delete(sidToDispose)
-          await fn()
-        }
-        const detachFn = capturedSessionDetachers.get(sidToDispose)
-        if (detachFn) {
-          capturedSessionDetachers.delete(sidToDispose)
-          detachFn()
-        }
-      },
-    })
-
-    // Determine all Agent partitions touched by `cascadedSessionIds` (`C-P1-06`)
-    const affectedAgentIds = new Set<string>([resolvedPrimaryAgentId])
+    const affectedAgentIds = new Set<string>([
+      resolvedPrimaryAgentId,
+      ...(existingPending?.affectedAgentIds ?? []),
+    ])
     for (const sid of cascadedSessionIds) {
       const bound = sessionAgentBindings.get(sid) ?? lineageLedger.sessions[sid]?.agentId
       if (bound) affectedAgentIds.add(bound)
-      cleanupDisposedSession(sid)
     }
-    removeSessionsFromLineageLedger(topology.sessionLineageFile, cascadedSessionIds)
-    frozenPromptCache.clear()
 
-    // STEP 2: Deterministic plain-text cascade + derived synthesis page regeneration + baseline sync
+    const isLive = cascadedSessionIds.some(
+      sid =>
+        sessionsSvc?.get(sid as SessionId) !== undefined ||
+        agentsSvc?.get(sid as SessionId) !== undefined,
+    )
+
+    return {
+      cleanSid,
+      lineageLedger,
+      resolvedPrimaryAgentId,
+      cascadedSessionIds,
+      affectedAgentIds: [...affectedAgentIds],
+      isLive,
+      sessionsSvc,
+      agentsSvc,
+      persistenceSvc,
+      sessionQuerySvc,
+    }
+  }
+
+  const previewDeleteSessionCascade: ApsisMemoryService['previewDeleteSessionCascade'] = async (
+    rawSessionId,
+    opts,
+  ) => {
+    const scope = await resolveCascadeScopeForSession(rawSessionId, opts)
+    return {
+      sessionId: scope.cleanSid,
+      agentId: scope.resolvedPrimaryAgentId,
+      cascadedSessionIds: scope.cascadedSessionIds,
+      affectedAgentIds: scope.affectedAgentIds,
+      isLive: scope.isLive,
+    }
+  }
+
+  const deleteSessionCascade: ApsisMemoryService['deleteSessionCascade'] = async (
+    rawSessionId,
+    opts,
+  ) => {
+    const scope = await resolveCascadeScopeForSession(rawSessionId, opts)
+    const {
+      cleanSid,
+      lineageLedger,
+      resolvedPrimaryAgentId,
+      cascadedSessionIds,
+      affectedAgentIds,
+      sessionsSvc,
+      agentsSvc,
+      persistenceSvc,
+      sessionQuerySvc,
+    } = scope
+    const coreInfra = getCoreInfra()
+
+    // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
+    // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
+    let generationAfterBump: number | null = null
+    const allKnownBeforeDelete = new Set<string>([
+      ...affectedAgentIds,
+      ...getAllKnownAgentIds(),
+    ])
+    for (const entry of Object.values(lineageLedger.sessions)) {
+      if (entry.agentId) allKnownBeforeDelete.add(entry.agentId)
+    }
+    if (coreInfra) {
+      generationAfterBump = coreInfra.bumpGeneration(`agent:${resolvedPrimaryAgentId}`)
+      for (const otherId of allKnownBeforeDelete) {
+        if (otherId !== resolvedPrimaryAgentId) {
+          coreInfra.bumpGeneration(`agent:${otherId}`)
+        }
+      }
+    }
+
+    // STEP 1B (`CR-P1-3`): Persist `pendingDelete` intent in `.session-lineage.json` BEFORE running the plain-text cascade!
+    // If a file lock (`EPERM` / `EBUSY`) interrupts `executeSessionMemoryCascadeSync`, the retry still knows
+    // the exact `primaryAgentId`, `affectedAgentIds`, and `cascadedSessionIds`!
+    upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
+      agentId: resolvedPrimaryAgentId,
+      pendingDelete: {
+        primaryAgentId: resolvedPrimaryAgentId,
+        affectedAgentIds,
+        cascadedSessionIds,
+      },
+    })
+
+    // STEP 2: Stop & detach live in-memory Agent/Session handles so no live turn can write during cascade,
+    // while keeping durable JSONL logs & lineage ledger intact until plain-text cascade succeeds!
+    const disposeLiveCallback = async (sidToDispose: string): Promise<void> => {
+      const fn = registeredSessionDisposers.get(sidToDispose)
+      if (fn) {
+        registeredSessionDisposers.delete(sidToDispose)
+        await fn()
+      }
+      const detachFn = capturedSessionDetachers.get(sidToDispose)
+      if (detachFn) {
+        capturedSessionDetachers.delete(sidToDispose)
+        detachFn()
+      }
+    }
+
+    await teardownLiveHostSessionsAsync({
+      sessionIds: cascadedSessionIds,
+      ...(sessionsSvc ? { sessionsSvc } : {}),
+      ...(agentsSvc ? { agentsSvc } : {}),
+      disposeLiveSession: disposeLiveCallback,
+    })
+
+    // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST!
     const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
     const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
 
@@ -2359,6 +2932,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         primaryCascadeRes = resForAgent
       }
     }
+
+    // STEP 4: Only AFTER plain-text cascade succeeds across all Agent partitions, purge host JSONL logs & lineage ledger!
+    const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({
+      sessionIds: cascadedSessionIds,
+      ...(sessionsSvc ? { sessionsSvc } : {}),
+      ...(agentsSvc ? { agentsSvc } : {}),
+      ...(persistenceSvc ? { persistenceSvc } : {}),
+      ...(sessionQuerySvc ? { sessionQuerySvc } : {}),
+      disposeLiveSession: disposeLiveCallback,
+    })
+
+    for (const sid of cascadedSessionIds) {
+      cleanupDisposedSession(sid)
+    }
+    removeSessionsFromLineageLedger(topology.sessionLineageFile, cascadedSessionIds)
+    frozenPromptCache.clear()
 
     redactPurgedRecallsAcrossLiveSessions()
     traceLogger.scrubSessions(cascadedSessionIds)
@@ -2716,14 +3305,32 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     return restored
   }
 
-  // 6. Register `/memory` Slash Command with strict `readonly` / `incognito` & blank-lock enforcement (`P1-4`)
+  const resolveHostIsZh = (): boolean => {
+    const localeSvc = (
+      ctx as unknown as { get(k: 'locale'): { current?: string | (() => string) } | undefined }
+    ).get('locale')
+    const raw =
+      typeof localeSvc?.current === 'function'
+        ? localeSvc.current()
+        : typeof localeSvc?.current === 'string'
+          ? localeSvc.current
+          : process.env.APSIS_LOCALE ?? ''
+    return /^zh/i.test(raw.trim())
+  }
+
+  const cmdText = (enText: string, zhText: string): string =>
+    resolveHostIsZh() ? zhText : enText
+
+  // 6. Register `/memory` Slash Command with strict `readonly` / `incognito`, self-delete guard (`CR-P2-09`), & i18n (`CR-P2-15`)
   ctx.inject(['commands'], child => {
     child.effect(() =>
       child.commands.register({
         definitionId: '@apsis-ai/memory:memory' as NonNullable<CommandDefinition['definitionId']>,
         name: 'memory',
-        description:
+        description: cmdText(
           'Inspect, search, note, forget, govern, or select blank-session memory mode (/memory status|search|note|forget|delete-session|proposals|handoff|dream|mode|rebuild)',
+          '查看、检索、速记、遗忘、治理长期记忆，或在开聊前切换会话记忆模式 (/memory status|search|note|forget|delete-session|proposals|handoff|dream|mode|rebuild)',
+        ),
         input: {
           hint: '[status | search <q> | note <text> | forget <itemId> [reason] | delete-session <sid> | proposals | handoff | dream | mode <write|readonly|incognito> | rebuild]',
         },
@@ -2738,7 +3345,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             if (mode === 'incognito') {
               return {
                 kind: 'success',
-                text: `[Apsis Memory · agent=${agentId} · mode=incognito (${locked ? 'locked' : 'blank'})] Memory read and write are strictly isolated in incognito mode.`,
+                text: cmdText(
+                  `[Apsis Memory · agent=${agentId} · mode=incognito (${locked ? 'locked' : 'blank'})] Memory read and write are strictly isolated in incognito mode.`,
+                  `[Apsis 记忆 · 角色=${agentId} · 模式=incognito (${locked ? '已锁定' : '未开聊'})] 无痕模式下长期记忆读写已完全隔离。`,
+                ),
               }
             }
             const stats = await reconcileAgentIndex(agentId, false, false)
@@ -2746,7 +3356,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               conflictFiles.length > 0 ? `\nConflicts isolated: ${conflictFiles.join(', ')}` : ''
             return {
               kind: 'success',
-              text: `[Apsis Memory · agent=${agentId} · mode=${mode} (${locked ? 'locked' : 'blank'})] Active items: ${String(stats.activeItemCount)}, Shared facts: ${String(stats.sharedFactCount)}, Invalidated: ${String(stats.invalidatedItemCount)}, Indexed files: ${String(stats.indexedFileCount)}.${conflictHint}`,
+              text: cmdText(
+                `[Apsis Memory · agent=${agentId} · mode=${mode} (${locked ? 'locked' : 'blank'})] Active items: ${String(stats.activeItemCount)}, Shared facts: ${String(stats.sharedFactCount)}, Invalidated: ${String(stats.invalidatedItemCount)}, Indexed files: ${String(stats.indexedFileCount)}.${conflictHint}`,
+                `[Apsis 记忆 · 角色=${agentId} · 模式=${mode} (${locked ? '已锁定' : '未开聊'})] 生效条目: ${String(stats.activeItemCount)}, 公共事实: ${String(stats.sharedFactCount)}, 已失效: ${String(stats.invalidatedItemCount)}, 已索引文件: ${String(stats.indexedFileCount)}。${conflictHint}`,
+              ),
             }
           }
 
@@ -2759,13 +3372,19 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               setSessionMode(agent.session, nextMode)
               return {
                 kind: 'success',
-                text: `Session memory mode set to "${nextMode}" (will lock once the first message is sent).`,
+                text: cmdText(
+                  `Session memory mode set to "${nextMode}" (will lock once the first message is sent).`,
+                  `当前会话记忆模式已设为 "${nextMode}"（发送首条消息后自动锁定）。`,
+                ),
               }
             } catch (err) {
               if (err instanceof SessionModeLockedError) {
                 return {
                   kind: 'error',
-                  text: `Session has already started (current mode: "${mode}"). Memory mode cannot be changed mid-session; please open a new session.`,
+                  text: cmdText(
+                    `Session has already started (current mode: "${mode}"). Memory mode cannot be changed mid-session; please open a new session.`,
+                    `会话已开始（当前模式: "${mode}"），中途不可切换记忆模式；请新开对话选择模式。`,
+                  ),
                 }
               }
               throw err
@@ -2775,7 +3394,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           if (mode === 'incognito') {
             return {
               kind: 'error',
-              text: 'This session is in "incognito" memory mode; all memory reads and writes are disabled.',
+              text: cmdText(
+                'This session is in "incognito" memory mode; all memory reads and writes are disabled.',
+                '当前处于 "incognito" 无痕模式，所有长期记忆读写均已禁用。',
+              ),
             }
           }
 
@@ -2786,7 +3408,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             const stats = await reconcileAgentIndex(agentId, true, mode === 'write')
             return {
               kind: 'success',
-              text: `Rebuilt external SQLite index for "${agentId}": ${String(stats.activeItemCount)} active items indexed.`,
+              text: cmdText(
+                `Rebuilt external SQLite index for "${agentId}": ${String(stats.activeItemCount)} active items indexed.`,
+                `已重建 "${agentId}" 的外置 SQLite 索引：共索引 ${String(stats.activeItemCount)} 条生效记忆。`,
+              ),
             }
           }
 
@@ -2794,7 +3419,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             const paths = topology.forAgent(agentId)
             const doc = parseHandoffDocument(cas.read(paths.handoffFile).content)
             if (doc.entries.length === 0) {
-              return { kind: 'success', text: 'HANDOFF.md currently has no recorded sessions.' }
+              return {
+                kind: 'success',
+                text: cmdText('HANDOFF.md currently has no recorded sessions.', 'HANDOFF.md 当前暂无交接记录。'),
+              }
             }
             const lines = doc.entries.map(
               e => `• [${e.sessionId.slice(0, 8)} seq:${String(e.lastEventSeq)}] ${e.title}: ${e.summary}`,
@@ -2806,7 +3434,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             if (mode !== 'write') {
               return {
                 kind: 'error',
-                text: `This session is in "${mode}" memory mode; Dreaming consolidation is disabled.`,
+                text: cmdText(
+                  `This session is in "${mode}" memory mode; Dreaming consolidation is disabled.`,
+                  `当前会话处于 "${mode}" 模式，后台记忆整理（Dreaming）已禁用。`,
+                ),
               }
             }
             const dreamRes = await runDreaming({ agentId })
@@ -2825,7 +3456,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               knownVocatives: getKnownVocativeList(),
             })
             if (res.hits.length === 0) {
-              return { kind: 'success', text: `No memory items matched "${q}".` }
+              return {
+                kind: 'success',
+                text: cmdText(`No memory items matched "${q}".`, `未检索到匹配 "${q}" 的记忆条目。`),
+              }
             }
             return {
               kind: 'success',
@@ -2842,20 +3476,32 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             if (mode !== 'write') {
               return {
                 kind: 'error',
-                text: `This session is in "${mode}" memory mode; writing notes is disabled.`,
+                text: cmdText(
+                  `This session is in "${mode}" memory mode; writing notes is disabled.`,
+                  `当前会话处于 "${mode}" 模式，不可写入速记。`,
+                ),
               }
             }
             const noteBody = trimmed.slice(5).trim()
             if (!noteBody) return { kind: 'error', text: 'Usage: /memory note <text>' }
             const { itemId } = await addQuickNote(noteBody, agentId, sid)
-            return { kind: 'success', text: `Saved atomic memory item ${itemId} to facts_and_prefs.md & inbox.` }
+            return {
+              kind: 'success',
+              text: cmdText(
+                `Saved atomic memory item ${itemId} to facts_and_prefs.md & inbox.`,
+                `已保存原子记忆条目 ${itemId} 至 facts_and_prefs.md 与收件箱。`,
+              ),
+            }
           }
 
           if (trimmed.startsWith('forget ')) {
             if (mode !== 'write') {
               return {
                 kind: 'error',
-                text: `This session is in "${mode}" memory mode; forgetting items is disabled.`,
+                text: cmdText(
+                  `This session is in "${mode}" memory mode; forgetting items is disabled.`,
+                  `当前会话处于 "${mode}" 模式，不可执行遗忘操作。`,
+                ),
               }
             }
             const rest = trimmed.slice(7).trim()
@@ -2871,11 +3517,17 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               ...(reason ? { reason } : {}),
             })
             if (!fRes.found) {
-              return { kind: 'error', text: `Memory item "${targetItemId}" not found.` }
+              return {
+                kind: 'error',
+                text: cmdText(`Memory item "${targetItemId}" not found.`, `未找到记忆条目 "${targetItemId}"。`),
+              }
             }
             return {
               kind: 'success',
-              text: `Explicitly forgot item ${fRes.itemId} -> tombstone ${fRes.tombstoneId ?? ''} recorded in .forgotten.jsonl.`,
+              text: cmdText(
+                `Explicitly forgot item ${fRes.itemId} -> tombstone ${fRes.tombstoneId ?? ''} recorded in .forgotten.jsonl.`,
+                `已显式遗忘条目 ${fRes.itemId} -> 墓碑 ${fRes.tombstoneId ?? ''} 已写入 .forgotten.jsonl。`,
+              ),
             }
           }
 
@@ -2883,12 +3535,25 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             if (mode !== 'write') {
               return {
                 kind: 'error',
-                text: `This session is in "${mode}" memory mode; session deletion cascade is disabled.`,
+                text: cmdText(
+                  `This session is in "${mode}" memory mode; session deletion cascade is disabled.`,
+                  `当前会话处于 "${mode}" 模式，不可执行级联删除会话操作。`,
+                ),
               }
             }
             const targetSid = trimmed.slice('delete-session '.length).trim()
             if (!targetSid) {
               return { kind: 'error', text: 'Usage: /memory delete-session <sessionId>' }
+            }
+            // Self-delete deadlock guard (`CR-P2-09`): forbid deleting the active session executing this command!
+            if (targetSid.replace(/^s_/, '') === sid.replace(/^s_/, '')) {
+              return {
+                kind: 'error',
+                text: cmdText(
+                  'Cannot delete the currently active session from within itself. Switch to another session or close this session first.',
+                  '不能在当前对话内直接删除自身会话；请切换到其他对话或关闭当前对话后再删除。',
+                ),
+              }
             }
             const delRes = await deleteSessionCascade(targetSid)
             return {
@@ -3026,12 +3691,78 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       ),
     )
 
+    const readOriginTurnExcerpts = async (
+      srcAnchors: readonly string[],
+      allowedAgentId: string,
+    ): Promise<MemoryOriginExcerpt[]> => {
+      const excerpts: MemoryOriginExcerpt[] = []
+      const sessionQuerySvc = (
+        ctx as unknown as {
+          get(k: 'sessionQuery'):
+            | {
+                observeSession?(
+                  id: SessionId,
+                ): Promise<{ header: Session['header']; events: readonly SessionEvent[]; [Symbol.dispose]?: () => void }>
+              }
+            | undefined
+        }
+      ).get('sessionQuery')
+
+      for (const anchor of srcAnchors.slice(0, 5)) {
+        const m = /^s_([^#]+)#t(\d+)(?:-(\d+))?$/u.exec(anchor.trim())
+        if (!m?.[1] || !m[2]) continue
+        const targetSid = m[1]
+        const startTurn = Number(m[2])
+        const endTurn = m[3] ? Number(m[3]) : startTurn
+
+        let events: readonly SessionEvent[] | undefined
+        const live = lookupLiveSession(targetSid)
+        if (live) {
+          if (resolveAgentIdForSession(live) !== allowedAgentId && !readVolatile(config.sharePublicFacts, true)) {
+            continue
+          }
+          events = readSessionEventsSafe(live)
+        } else if (sessionQuerySvc?.observeSession) {
+          try {
+            const obs = await sessionQuerySvc.observeSession(targetSid as SessionId)
+            try {
+              events = obs.events
+            } finally {
+              obs[Symbol.dispose]?.()
+            }
+          } catch {
+            events = undefined
+          }
+        }
+
+        if (!events || events.length === 0) continue
+        const maxSeq = Number(events.at(-1)?.seq ?? 0)
+        const parsed = extractAuthenticIncrementalTurns({
+          events,
+          dreamedUpToSeq: 0,
+          currentSeq: Math.max(1, maxSeq),
+        })
+        for (const t of parsed.primaryTurns) {
+          if (t.turnNumber >= startTurn && t.turnNumber <= endTurn) {
+            excerpts.push({
+              anchor,
+              sessionId: targetSid,
+              turnNumber: t.turnNumber,
+              userText: t.userText.slice(0, 1_200),
+              assistantText: t.assistantText.slice(0, 1_200),
+            })
+          }
+        }
+      }
+      return excerpts
+    }
+
     child.effect(() =>
       child.tools.register(
         defineTool({
           name: 'memory_read_origin',
           description:
-            'Inspect the full atomic item metadata and origin anchors (`src`) for a specific memory item ID (`m_...`).',
+            'Inspect the full atomic item metadata, origin anchors (`src`), and original conversation turn excerpts (`#tN`) for a specific memory item ID (`m_...`).',
           parameters: {
             itemId: {
               type: 'string',
@@ -3051,6 +3782,20 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
                 src: { type: 'array', items: { type: 'string' } },
                 since: { type: 'string' },
                 fileRelPath: { type: 'string' },
+                excerpts: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      anchor: { type: 'string', required: true },
+                      sessionId: { type: 'string', required: true },
+                      turnNumber: { type: 'integer', required: true },
+                      userText: { type: 'string', required: true },
+                      assistantText: { type: 'string', required: true },
+                    },
+                  },
+                },
               },
             },
             render(_args, value) {
@@ -3081,6 +3826,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
               const doc = parseAtomicDocument(cas.read(f).content)
               for (const node of doc.nodes) {
                 if (node.kind === 'atomic' && node.item.id === args.itemId) {
+                  const excerpts = await readOriginTurnExcerpts(node.item.src, agentId)
                   return {
                     found: true,
                     itemId: node.item.id,
@@ -3088,6 +3834,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
                     src: [...node.item.src],
                     since: node.item.since,
                     fileRelPath: toPosixRelPath(topology.memoryRootDir, f),
+                    excerpts,
                   }
                 }
               }
@@ -3103,7 +3850,73 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     )
   })
 
-  // 8. Mount Authenticated Standalone Snapshot Route on Host `webServer`
+  const dispatchMemoryClientAction = async (req: MemoryClientActionRequest): Promise<unknown> => {
+    switch (req.action) {
+      case 'set_session_mode': {
+        if (req.mode !== 'write' && req.mode !== 'readonly' && req.mode !== 'incognito') {
+          throw new Error(`Invalid session memory mode "${String(req.mode)}".`)
+        }
+        setSessionMode(req.sessionId, req.mode)
+        return { sessionId: req.sessionId, mode: req.mode }
+      }
+      case 'bind_session_agent': {
+        bindSessionToAgent(req.sessionId, req.agentId)
+        return { sessionId: req.sessionId, agentId: req.agentId }
+      }
+      case 'forget_item': {
+        return forgetItem(req.itemId, {
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+          ...(req.reason ? { reason: req.reason } : {}),
+        })
+      }
+      case 'preview_delete_session': {
+        return previewDeleteSessionCascade(
+          req.sessionId,
+          req.agentId ? { agentId: req.agentId } : undefined,
+        )
+      }
+      case 'delete_session': {
+        return deleteSessionCascade(
+          req.sessionId,
+          req.agentId ? { agentId: req.agentId } : undefined,
+        )
+      }
+      case 'propose_growth_draft': {
+        return proposeUserGrowthDraft({
+          title: req.title,
+          proposedContent: req.proposedContent,
+          ...(req.summary ? { summary: req.summary } : {}),
+          ...(req.targetRelPath ? { targetRelPath: req.targetRelPath } : {}),
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+        })
+      }
+      case 'review_growth_proposal': {
+        return reviewGrowthProposal(req.proposalId, {
+          actor: 'user',
+          decision: req.decision,
+          ...(req.feedback ? { feedback: req.feedback } : {}),
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+        })
+      }
+      case 'rollback_persona_version': {
+        return rollbackPersonaVersion(req.versionId, req.agentId)
+      }
+      case 'add_quick_note': {
+        return addQuickNote(req.text, req.agentId, req.sessionId)
+      }
+      case 'run_dreaming': {
+        return runDreaming(req.agentId ? { agentId: req.agentId } : undefined)
+      }
+      default: {
+        throw new Error(`Unsupported memory action "${String((req as { action?: unknown }).action)}".`)
+      }
+    }
+  }
+
+  // 8. Mount Authenticated Standalone Snapshot + Write/Governance Action Routes on Host `webServer` (`CR-P1-7`)
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -3113,7 +3926,12 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         }
         return conn.requestRejection(req)
       }
-      webBridge = mountMemoryWebRoutes(child.webServer, buildSnapshot, rejectUnauthorized)
+      webBridge = mountMemoryWebRoutes(
+        child.webServer,
+        buildSnapshot,
+        rejectUnauthorized,
+        dispatchMemoryClientAction,
+      )
       return () => {
         webBridge?.dispose()
         webBridge = undefined
@@ -3164,6 +3982,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       revision: st.revision,
       agentId,
       indexStats: st.stats,
+      ...(st.embeddingStatus ? { embeddingStatus: st.embeddingStatus } : {}),
       handoffEntryCount: readCachedHandoff().entries.length,
       lastHandoffSyncedAt: st.lastHandoffSyncedAt,
       pendingGrowthProposals: readCachedProposals(),
@@ -3185,6 +4004,11 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       modesObj[k] = v
     }
 
+    const reasonsObj: Record<string, SessionMemoryModeReason> = {}
+    for (const [k, v] of sessionModeReasons.entries()) {
+      reasonsObj[k] = v
+    }
+
     const bindingsObj: Record<string, string> = {}
     for (const [k, v] of sessionAgentBindings.entries()) {
       bindingsObj[k] = v
@@ -3199,6 +4023,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
       watcherActive: watcher.isActive,
       sessionModes: modesObj,
+      sessionModeReasons: reasonsObj,
       sessionAgents: bindingsObj,
       agents: agentsRecord,
       conflictFiles,
@@ -3216,6 +4041,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     resolveAgentIdForSession,
     bindSessionToAgent,
     getSessionMode,
+    getSessionModeReason,
     setSessionMode,
     lockSessionReadonlyOnFork,
     reconcileAgentIndex,
@@ -3251,6 +4077,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     addQuickNote,
     syncSessionHandoff,
     reconcileSessionTurnReplacement,
+    previewDeleteSessionCascade,
     deleteSessionCascade,
     registerSessionDisposer,
     forgetItem,
@@ -3319,6 +4146,8 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
     idleDreamTimers.clear()
     pendingDerivedPagesByAgent.clear()
+    registeredSessionDisposers.clear()
+    capturedSessionDetachers.clear()
     watcher.dispose()
     unregisterMultiplexTopic?.()
     unregisterMultiplexTopic = undefined

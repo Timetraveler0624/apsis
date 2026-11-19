@@ -1,4 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { MemoryEmbeddingConfig } from '../types.js'
 
@@ -115,30 +126,190 @@ export function areLocalModelFilesCached(modelsCacheRootDir: string, modelId: st
   return REQUIRED_LOCAL_ONNX_FILES.every(rel => existsSync(join(dir, rel)))
 }
 
-async function downloadFileAtomic(url: string, destPath: string, timeoutMs = 180_000): Promise<void> {
+export interface EmbeddingEngineRuntimeState {
+  readonly mode: MemoryEmbeddingConfig['mode']
+  readonly modelKey: string
+  readonly state: 'disabled' | 'idle' | 'downloading' | 'ready' | 'failed'
+  readonly downloadedBytes: number
+  readonly totalBytes: number
+  readonly errorMessage?: string
+  readonly retryAfterMs?: number
+}
+
+const STALE_LOCK_MS = 240_000
+const BACKOFF_SCHEDULE_MS = [0, 15_000, 60_000, 180_000] as const
+
+function tryAcquireDownloadLock(lockPath: string): (() => void) | null {
+  mkdirSync(dirname(lockPath), { recursive: true })
+  try {
+    const fd = openSync(lockPath, 'wx')
+    try {
+      writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }))
+    } finally {
+      closeSync(fd)
+    }
+    return () => {
+      try {
+        rmSync(lockPath, { force: true })
+      } catch {
+        // Ignore cleanup race
+      }
+    }
+  } catch {
+    try {
+      const st = statSync(lockPath)
+      if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
+        rmSync(lockPath, { force: true })
+        return tryAcquireDownloadLock(lockPath)
+      }
+    } catch {
+      // Lock vanished concurrently
+    }
+    return null
+  }
+}
+
+function looksLikeHtmlGatewayPage(headBytes: Uint8Array, contentType: string): boolean {
+  if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+    return true
+  }
+  const sample = Buffer.from(headBytes).toString('utf8').trimStart().slice(0, 96).toLowerCase()
+  return sample.startsWith('<!doctype html') || sample.startsWith('<html') || sample.startsWith('<head')
+}
+
+async function downloadFileStreamingWithResume(
+  url: string,
+  destPath: string,
+  options?: {
+    readonly timeoutMs?: number
+    readonly onProgress?: (deltaBytes: number, expectedFileTotal: number) => void
+  },
+): Promise<void> {
   if (existsSync(destPath)) return
   mkdirSync(dirname(destPath), { recursive: true })
 
+  const partPath = `${destPath}.part`
+  let resumeOffset = 0
+  if (existsSync(partPath)) {
+    try {
+      resumeOffset = Math.max(0, statSync(partPath).size)
+    } catch {
+      resumeOffset = 0
+    }
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 300_000
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   timer.unref?.()
 
-  const tmpPath = `${destPath}.${String(process.pid)}.${String(Date.now())}.tmp`
   try {
-    const res = await fetch(url, { signal: ctrl.signal })
+    const headers: Record<string, string> = {}
+    if (resumeOffset > 0) {
+      headers.range = `bytes=${String(resumeOffset)}-`
+    }
+
+    const res = await fetch(url, { headers, signal: ctrl.signal })
+    // HTTP 416 Range Not Satisfiable -> reset corrupt `.part` and retry cleanly from byte 0
+    if (res.status === 416 && resumeOffset > 0) {
+      rmSync(partPath, { force: true })
+      clearTimeout(timer)
+      return downloadFileStreamingWithResume(url, destPath, options)
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${String(res.status)} downloading ${url}`)
     }
-    const buf = Buffer.from(await res.arrayBuffer())
-    writeFileSync(tmpPath, buf)
-    renameSync(tmpPath, destPath)
-  } catch (err) {
-    try {
-      if (existsSync(tmpPath)) rmSync(tmpPath, { force: true })
-    } catch {
-      // Ignore cleanup error
+
+    const contentType = res.headers.get('content-type') ?? ''
+    if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+      throw new Error(`Proxy/gateway returned HTML instead of model artifact for ${url}`)
     }
-    throw err
+
+    const isPartial = res.status === 206 && resumeOffset > 0
+    const effectiveStart = isPartial ? resumeOffset : 0
+    const rawContentLen = Number(res.headers.get('content-length') ?? '0')
+    const expectedTotal =
+      Number.isFinite(rawContentLen) && rawContentLen > 0 ? effectiveStart + rawContentLen : 0
+
+    if (!res.body) {
+      throw new Error(`Empty response body downloading ${url}`)
+    }
+
+    await new Promise<void>((resolveStream, rejectStream) => {
+      const ws = createWriteStream(partPath, { flags: isPartial ? 'a' : 'w' })
+      let settled = false
+      const fail = (e: unknown): void => {
+        if (settled) return
+        settled = true
+        ws.destroy()
+        rejectStream(e instanceof Error ? e : new Error(String(e)))
+      }
+
+      ws.on('error', fail)
+
+      void (async () => {
+        const reader = res.body!.getReader()
+        let checkedHeader = isPartial
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+
+            if (!checkedHeader) {
+              checkedHeader = true
+              if (looksLikeHtmlGatewayPage(value.subarray(0, Math.min(128, value.byteLength)), contentType)) {
+                rmSync(partPath, { force: true })
+                throw new Error(`Gateway returned HTML body instead of binary/JSON artifact for ${url}`)
+              }
+            }
+
+            options?.onProgress?.(value.byteLength, expectedTotal)
+            if (!ws.write(value)) {
+              await new Promise<void>(r => ws.once('drain', r))
+            }
+          }
+          ws.end(() => {
+            if (!settled) {
+              settled = true
+              resolveStream()
+            }
+          })
+        } catch (err) {
+          try {
+            await reader.cancel()
+          } catch {
+            // Ignore reader cancel error
+          }
+          fail(err)
+        }
+      })()
+    })
+
+    const finalSize = statSync(partPath).size
+    if (finalSize === 0 || (expectedTotal > 0 && finalSize !== expectedTotal)) {
+      throw new Error(
+        `Incomplete download for ${url} (got ${String(finalSize)} bytes, expected ${String(expectedTotal)})`,
+      )
+    }
+
+    // Integrity check before promoting `.part` -> final cache path (`CR-P2-11`)
+    if (destPath.endsWith('.json')) {
+      try {
+        const parsed = JSON.parse(readFileSync(partPath, 'utf8')) as unknown
+        if (!parsed || typeof parsed !== 'object') {
+          throw new Error('Parsed JSON is not an object')
+        }
+      } catch (e) {
+        rmSync(partPath, { force: true })
+        throw new Error(`Corrupt JSON artifact downloaded from ${url}: ${String(e)}`)
+      }
+    } else if (destPath.endsWith('.onnx') && finalSize < 64) {
+      rmSync(partPath, { force: true })
+      throw new Error(`Suspiciously small ONNX binary (${String(finalSize)}B) from ${url}`)
+    }
+
+    renameSync(partPath, destPath)
   } finally {
     clearTimeout(timer)
   }
@@ -149,21 +320,122 @@ interface LoadedOnnxRuntime {
   readonly encodeOne: (text: string) => Promise<Float32Array>
 }
 
+interface DownloadBackoffEntry {
+  consecutiveFailures: number
+  nextRetryAt: number
+  lastError: string
+}
+
 /**
  * Worker-resident Dual-Mode Embedding Engine:
  * - Lazily loads `onnxruntime-node` + `@huggingface/tokenizers` strictly inside `worker_thread`
  *   so Host main thread pays zero memory/CPU overhead;
  * - Never blocks foreground `800ms` recall if the local 129MB ONNX model is not downloaded yet
  *   (warms up asynchronously while FTS5 serves immediately);
- * - Supports seamless runtime switching between `'local'`, `'openai_compatible'` (OpenAI / Ollama),
- *   `'gemini'`, and `'disabled'`.
+ * - Streaming `.part` + `Range` resume, cross-worker `.download.lock` single-flight, HTML proxy
+ *   interception guard, and exponential retry backoff (`CR-P2-11`).
  */
 export class WorkerEmbeddingEngine {
   private loadedLocal: LoadedOnnxRuntime | null = null
   private loadingPromise: Promise<LoadedOnnxRuntime | null> | null = null
   private loadingModelKey = ''
+  private downloadedBytes = 0
+  private totalBytes = 0
+  private readonly backoffByKey = new Map<string, DownloadBackoffEntry>()
 
   constructor(private readonly modelsCacheRootDir: string) {}
+
+  getRuntimeStatus(rawConfig: MemoryEmbeddingConfig): EmbeddingEngineRuntimeState {
+    const cfg = normalizeEmbeddingConfig(rawConfig)
+    const modelKey = computeEmbeddingModelKey(cfg)
+    if (cfg.mode === 'disabled' || !modelKey) {
+      return {
+        mode: 'disabled',
+        modelKey: '',
+        state: 'disabled',
+        downloadedBytes: 0,
+        totalBytes: 0,
+      }
+    }
+
+    if (cfg.mode !== 'local') {
+      return {
+        mode: cfg.mode,
+        modelKey,
+        state: 'ready',
+        downloadedBytes: 0,
+        totalBytes: 0,
+      }
+    }
+
+    if (
+      (this.loadedLocal && this.loadedLocal.modelId === cfg.localModel) ||
+      areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)
+    ) {
+      return {
+        mode: 'local',
+        modelKey,
+        state: 'ready',
+        downloadedBytes: this.downloadedBytes,
+        totalBytes: this.totalBytes,
+      }
+    }
+
+    if (this.loadingPromise && this.loadingModelKey === modelKey) {
+      return {
+        mode: 'local',
+        modelKey,
+        state: 'downloading',
+        downloadedBytes: this.downloadedBytes,
+        totalBytes: this.totalBytes,
+      }
+    }
+
+    const backoff = this.backoffByKey.get(modelKey)
+    if (backoff && backoff.consecutiveFailures > 0) {
+      const retryAfterMs = Math.max(0, backoff.nextRetryAt - Date.now())
+      return {
+        mode: 'local',
+        modelKey,
+        state: 'failed',
+        downloadedBytes: this.downloadedBytes,
+        totalBytes: this.totalBytes,
+        errorMessage: backoff.lastError,
+        ...(retryAfterMs > 0 ? { retryAfterMs } : {}),
+      }
+    }
+
+    return {
+      mode: 'local',
+      modelKey,
+      state: 'idle',
+      downloadedBytes: 0,
+      totalBytes: 0,
+    }
+  }
+
+  private recordDownloadFailure(key: string, err: unknown): void {
+    const prev = this.backoffByKey.get(key)
+    const count = (prev?.consecutiveFailures ?? 0) + 1
+    // 1st transient failure allows immediate retry (`0ms` for fast glitch recovery); 2nd+ backs off (`15s -> 60s -> 180s`)
+    const delayMs = BACKOFF_SCHEDULE_MS[Math.min(count - 1, BACKOFF_SCHEDULE_MS.length - 1)] ?? 180_000
+    this.backoffByKey.set(key, {
+      consecutiveFailures: count,
+      nextRetryAt: Date.now() + delayMs,
+      lastError: err instanceof Error ? err.message : String(err),
+    })
+  }
+
+  private clearDownloadFailure(key: string): void {
+    this.backoffByKey.delete(key)
+  }
+
+  private isInBackoffWindow(key: string, forceWait: boolean): boolean {
+    if (forceWait) return false
+    const entry = this.backoffByKey.get(key)
+    if (!entry) return false
+    return Date.now() < entry.nextRetryAt
+  }
 
   private async ensureLocalLoaded(
     cfg: MemoryEmbeddingConfig,
@@ -176,11 +448,12 @@ export class WorkerEmbeddingEngine {
 
     const alreadyCached = areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)
     if (!alreadyCached && !allowDownloadWait) {
-      // Kick off non-blocking background download so future turns get vectors without stalling this turn;
-      // always clear `loadingPromise` upon completion/failure so transient HTTP errors can retry cleanly!
+      if (this.isInBackoffWindow(key, false)) {
+        return null
+      }
       if (!this.loadingPromise || this.loadingModelKey !== key) {
         this.loadingModelKey = key
-        this.loadingPromise = this.loadLocalInternal(cfg)
+        this.loadingPromise = this.loadLocalInternal(cfg, false)
           .catch(() => null)
           .finally(() => {
             if (this.loadingModelKey === key) {
@@ -196,7 +469,7 @@ export class WorkerEmbeddingEngine {
     }
 
     this.loadingModelKey = key
-    this.loadingPromise = this.loadLocalInternal(cfg).finally(() => {
+    this.loadingPromise = this.loadLocalInternal(cfg, true).finally(() => {
       if (this.loadingModelKey === key) {
         this.loadingPromise = null
       }
@@ -204,14 +477,54 @@ export class WorkerEmbeddingEngine {
     return this.loadingPromise
   }
 
-  private async loadLocalInternal(cfg: MemoryEmbeddingConfig): Promise<LoadedOnnxRuntime | null> {
+  private async loadLocalInternal(
+    cfg: MemoryEmbeddingConfig,
+    waitIfLockedByOtherWorker: boolean,
+  ): Promise<LoadedOnnxRuntime | null> {
+    const key = `local:${cfg.localModel}`
     const modelDir = resolveLocalModelDir(this.modelsCacheRootDir, cfg.localModel)
     const baseUrl = `${cfg.hfEndpoint}/${cfg.localModel}/resolve/main`
+    const lockPath = join(modelDir, '.download.lock')
 
-    for (const rel of REQUIRED_LOCAL_ONNX_FILES) {
-      const target = join(modelDir, rel)
-      if (!existsSync(target)) {
-        await downloadFileAtomic(`${baseUrl}/${rel}`, target)
+    if (!areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)) {
+      let releaseLock = tryAcquireDownloadLock(lockPath)
+      if (!releaseLock) {
+        if (!waitIfLockedByOtherWorker) {
+          // Another worker is already downloading this shared model; yield cleanly without duplicate HTTP traffic!
+          return null
+        }
+        const deadline = Date.now() + STALE_LOCK_MS
+        while (!releaseLock && Date.now() < deadline) {
+          if (areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)) break
+          await new Promise(r => setTimeout(r, 150))
+          releaseLock = tryAcquireDownloadLock(lockPath)
+        }
+      }
+
+      try {
+        this.downloadedBytes = 0
+        this.totalBytes = 0
+        for (const rel of REQUIRED_LOCAL_ONNX_FILES) {
+          const target = join(modelDir, rel)
+          if (!existsSync(target)) {
+            let fileExpectedAdded = false
+            await downloadFileStreamingWithResume(`${baseUrl}/${rel}`, target, {
+              onProgress: (delta, expectedTotal) => {
+                this.downloadedBytes += delta
+                if (!fileExpectedAdded && expectedTotal > 0) {
+                  fileExpectedAdded = true
+                  this.totalBytes += expectedTotal
+                }
+              },
+            })
+          }
+        }
+        this.clearDownloadFailure(key)
+      } catch (err) {
+        this.recordDownloadFailure(key, err)
+        throw err
+      } finally {
+        releaseLock?.()
       }
     }
 

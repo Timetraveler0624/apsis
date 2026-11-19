@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { isAbsolute, join, parse as parsePath, resolve } from 'node:path'
 import { writeJsonAtomicSync } from '@apsis-ai/core-infra'
 import type { CasFileStore } from './cas-fs.js'
 import { toPosixRelPath, type AgentMemoryPaths } from './layout.js'
@@ -31,6 +32,26 @@ interface PersistedPersonaVersionIndexEntry {
   readonly existedBefore: boolean
   readonly createdAt: string
   readonly backupFileName: string
+  readonly pinnedBlockId?: string
+}
+
+const SAFE_RELATION_CARD_REL_RE = /^cognition\/relations\/[a-z0-9][a-z0-9_-]{0,47}\.md$/
+const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:/
+
+export function computeGrowthProposalContentSig(input: {
+  readonly title?: string
+  readonly proposedContent?: string
+  readonly summary: string
+  readonly targetRelPath?: string
+}): string {
+  const normalizedTarget = (input.targetRelPath?.trim() || 'cognition/self.md').replace(/\\/g, '/')
+  const normalizedTitle = (input.title ?? '').replace(/\r?\n/g, ' ').trim()
+  const normalizedSummary = input.summary.replace(/\r\n/g, '\n').trim()
+  const normalizedBody = (input.proposedContent ?? '').replace(/\r\n/g, '\n').trim()
+  return createHash('sha256')
+    .update(`${normalizedTarget}\n---\n${normalizedTitle}\n---\n${normalizedSummary}\n---\n${normalizedBody}`)
+    .digest('hex')
+    .slice(0, 12)
 }
 
 const PROPOSAL_HEADING_RE = /^##\s+\[(pending|accepted|rejected)\]\s+`([^`]+)`\s+·\s+(.+)$/iu
@@ -74,6 +95,8 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
     let evidenceSrc: string[] = []
     let userApproved: boolean | undefined
     let agentApproved: boolean | undefined
+    let userSig: string | undefined
+    let agentSig: string | undefined
     let targetRelPath: string | undefined
     let backupVersionId: string | undefined
 
@@ -117,6 +140,12 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
                 break
               case 'agent_approved':
                 agentApproved = v === 'true'
+                break
+              case 'user_sig':
+                userSig = v
+                break
+              case 'agent_sig':
+                agentSig = v
                 break
               case 'target':
                 targetRelPath = decodeMetaToken(v)
@@ -163,12 +192,36 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
 
     if (!id || !title) continue
 
-    const resolvedUserApproved =
-      userApproved ?? (status === 'accepted' ? true : direction === 'user_to_agent')
-    const resolvedAgentApproved =
-      agentApproved ?? (status === 'accepted' ? true : direction === 'agent_to_user')
+    const summary = summaryLines.join(' ').slice(0, 400)
     const proposedContent = proposedLines.join('\n').trim()
     const agentFeedback = feedbackLines.join('\n').trim()
+    const currentSig = computeGrowthProposalContentSig({
+      title,
+      ...(proposedContent ? { proposedContent } : {}),
+      summary,
+      ...(targetRelPath ? { targetRelPath } : {}),
+    })
+
+    // Bind approvals to content SHA signature (`CR-P2-06`): if someone edits `Proposed Content` or `target`
+    // in plain text after signing, stale signatures mismatch `currentSig` and automatically invalidate!
+    const rawUserBool =
+      userApproved ?? (status === 'accepted' ? true : direction === 'user_to_agent')
+    const rawAgentBool =
+      agentApproved ?? (status === 'accepted' ? true : direction === 'agent_to_user')
+
+    let resolvedUserApproved: boolean
+    let resolvedAgentApproved: boolean
+    if (status === 'accepted') {
+      resolvedUserApproved = true
+      resolvedAgentApproved = true
+    } else {
+      const userSigValid =
+        userSig !== undefined ? userSig === currentSig : direction === 'user_to_agent' && !rawAgentBool
+      const agentSigValid =
+        agentSig !== undefined ? agentSig === currentSig : direction === 'agent_to_user' && !rawUserBool
+      resolvedUserApproved = Boolean(rawUserBool && userSigValid)
+      resolvedAgentApproved = Boolean(rawAgentBool && agentSigValid)
+    }
 
     records.push({
       id,
@@ -177,7 +230,7 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
       createdAt,
       updatedAt: updatedAt ?? createdAt,
       title,
-      summary: summaryLines.join(' ').slice(0, 400),
+      summary,
       evidenceSrc,
       userApproved: resolvedUserApproved,
       agentApproved: resolvedAgentApproved,
@@ -201,6 +254,12 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
     lines.push('')
     lines.push(`## [${rec.status}] \`${rec.id}\` · ${rec.title.replace(/\r?\n/g, ' ').trim()}`)
 
+    const contentSig = computeGrowthProposalContentSig({
+      title: rec.title,
+      ...(rec.proposedContent ? { proposedContent: rec.proposedContent } : {}),
+      summary: rec.summary,
+      ...(rec.targetRelPath ? { targetRelPath: rec.targetRelPath } : {}),
+    })
     const metaParts: string[] = [
       `direction:${rec.direction}`,
       `created_at:${rec.createdAt}`,
@@ -208,6 +267,12 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
       `user_approved:${String(rec.userApproved)}`,
       `agent_approved:${String(rec.agentApproved)}`,
     ]
+    if (rec.userApproved) {
+      metaParts.push(`user_sig:${contentSig}`)
+    }
+    if (rec.agentApproved) {
+      metaParts.push(`agent_sig:${contentSig}`)
+    }
     if (rec.targetRelPath) {
       metaParts.push(`target:${encodeMetaToken(rec.targetRelPath)}`)
     }
@@ -263,6 +328,22 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     throw new Error('[apsis-memory] Growth draft requires both a non-empty title and proposedContent.')
   }
 
+  const normalizedTargetRel = (input.targetRelPath?.trim() || 'cognition/self.md').replace(/\\/g, '/')
+  if (
+    normalizedTargetRel.startsWith('/') ||
+    normalizedTargetRel.startsWith('..') ||
+    normalizedTargetRel.includes('/../') ||
+    WINDOWS_DRIVE_PREFIX_RE.test(normalizedTargetRel) ||
+    normalizedTargetRel.includes(':') ||
+    isAbsolute(normalizedTargetRel) ||
+    normalizedTargetRel.startsWith('items/') ||
+    normalizedTargetRel.startsWith('inbox/') ||
+    normalizedTargetRel.startsWith('.snapshots/') ||
+    !normalizedTargetRel.toLowerCase().endsWith('.md')
+  ) {
+    throw new Error(`[apsis-memory] Unsafe growth draft targetRelPath "${normalizedTargetRel}".`)
+  }
+
   const nowIso = input.nowIso ?? new Date().toISOString()
   const id = `gp_${generateDeterministicItemId(`user_to_agent:${nowIso}:${cleanTitle}`).slice(2, 10)}`
   const curRead = input.cas.read(input.paths.growthProposalsFile)
@@ -278,7 +359,7 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     summary: cleanSummary,
     proposedContent: cleanProposed,
     evidenceSrc: ['manual'],
-    targetRelPath: input.targetRelPath?.trim() || 'cognition/self.md',
+    targetRelPath: normalizedTargetRel,
     userApproved: true,
     agentApproved: false,
   }
@@ -437,19 +518,37 @@ function isManagedDerivedRelPath(rel: string): boolean {
     rel === 'CORE.md' ||
     rel === 'cognition/self.md' ||
     rel === 'cognition/worldview.md' ||
-    (rel.startsWith('cognition/relations/') && rel.endsWith('.md'))
+    SAFE_RELATION_CARD_REL_RE.test(rel)
   )
 }
 
-function resolveSafeTargetPersonaFile(
+export function resolveSafeTargetPersonaFile(
   paths: AgentMemoryPaths,
   targetSpec?: string,
   explicitAllowedPersonaFile?: string,
 ): { absPath: string; relLabel: string; isAgentDerivedPage: boolean } {
+  const agentRootNormalized = parsePath(resolve(paths.agentDir)).root.toLowerCase()
+
   if (explicitAllowedPersonaFile) {
     const abs = resolve(explicitAllowedPersonaFile)
-    const relInsideAgent = toPosixRelPath(paths.agentDir, abs)
-    const insideAgent = !relInsideAgent.startsWith('..') && !isAbsolute(relInsideAgent)
+    if (!abs.toLowerCase().endsWith('.md')) {
+      throw new Error(
+        `[apsis-memory] Refusing non-Markdown explicit persona target "${explicitAllowedPersonaFile}".`,
+      )
+    }
+    const sameRoot = parsePath(abs).root.toLowerCase() === agentRootNormalized
+    const relInsideAgent = sameRoot ? toPosixRelPath(paths.agentDir, abs) : '..'
+    const insideAgent =
+      sameRoot &&
+      relInsideAgent.length > 0 &&
+      !relInsideAgent.startsWith('..') &&
+      !WINDOWS_DRIVE_PREFIX_RE.test(relInsideAgent) &&
+      !isAbsolute(relInsideAgent)
+    if (insideAgent && !isManagedDerivedRelPath(relInsideAgent)) {
+      throw new Error(
+        `[apsis-memory] Refusing explicit persona target "${relInsideAgent}" pointing to protected internal memory ledger.`,
+      )
+    }
     return {
       absPath: abs,
       relLabel: insideAgent ? relInsideAgent : abs,
@@ -458,20 +557,41 @@ function resolveSafeTargetPersonaFile(
   }
 
   const rel = (targetSpec?.trim() || 'cognition/self.md').replace(/\\/g, '/')
-  if (rel.startsWith('..') || rel.includes('/../') || isAbsolute(rel)) {
+  // Hard boundary (`CR-P2-07`): block Windows drive-relative paths (`D:foo.md`), UNC, traversal, and non-allowlisted files!
+  if (
+    !rel ||
+    rel.startsWith('/') ||
+    rel.startsWith('..') ||
+    rel.includes('/../') ||
+    WINDOWS_DRIVE_PREFIX_RE.test(rel) ||
+    rel.includes(':') ||
+    isAbsolute(rel)
+  ) {
     throw new Error(
-      `[apsis-memory] Refusing unsafe relative growth target "${rel}". Pass explicitPersonaFilePath for external AGENTS.md.`,
+      `[apsis-memory] Refusing unsafe growth target "${rel}". Pass explicitPersonaFilePath for host-configured external AGENTS.md.`,
     )
   }
+
   const abs = resolve(paths.agentDir, rel)
-  const normalizedRel = toPosixRelPath(paths.agentDir, abs)
-  if (normalizedRel.startsWith('..')) {
-    throw new Error(`[apsis-memory] Target "${rel}" escapes agent directory.`)
+  if (parsePath(abs).root.toLowerCase() !== agentRootNormalized) {
+    throw new Error(`[apsis-memory] Target "${rel}" crosses filesystem root boundary.`)
   }
+
+  const normalizedRel = toPosixRelPath(paths.agentDir, abs)
+  if (
+    normalizedRel.startsWith('..') ||
+    WINDOWS_DRIVE_PREFIX_RE.test(normalizedRel) ||
+    !isManagedDerivedRelPath(normalizedRel)
+  ) {
+    throw new Error(
+      `[apsis-memory] Growth target "${rel}" is outside the managed derived-page allowlist (CORE.md, cognition/self.md, cognition/worldview.md, cognition/relations/*.md).`,
+    )
+  }
+
   return {
     absPath: abs,
     relLabel: normalizedRel,
-    isAgentDerivedPage: isManagedDerivedRelPath(normalizedRel),
+    isAgentDerivedPage: true,
   }
 }
 
@@ -579,6 +699,7 @@ export function reviewAndApplyGrowthProposal(
   const versionId = `pv_${compactTs}_${prev.id.replace(/^gp_/, '')}`
   const backupFileName = `${versionId}.bak.md`
   const backupFilePath = join(options.paths.personaVersionsDir, backupFileName)
+  const pinId = `m_${prev.id.replace(/^gp_/, 'gp')}`
 
   options.cas.write(backupFilePath, targetBefore.content, null)
   const prevIndex = loadPersonaVersionIndex(options.paths)
@@ -592,13 +713,13 @@ export function reviewAndApplyGrowthProposal(
       existedBefore: targetBefore.exists,
       createdAt: nowIso,
       backupFileName,
+      ...(targetInfo.isAgentDerivedPage ? { pinnedBlockId: pinId } : {}),
     },
   ])
 
   if (targetInfo.isAgentDerivedPage) {
     // Wrap mutually confirmed growth block inside `<!-- pinned id:m_gp_... -->` so future Dreaming preserves it 100% verbatim!
     const parsedDoc = parseDerivedPage(targetBefore.content)
-    const pinId = `m_${prev.id.replace(/^gp_/, 'gp')}`
     const nextBlocks = [...parsedDoc.blocks]
     if (nextBlocks.length === 0) {
       nextBlocks.push({
@@ -696,17 +817,64 @@ export function rollbackPersonaToVersion(options: {
     throw new Error(`[apsis-memory] Backup snapshot file missing for "${options.versionId}".`)
   }
 
-  const curTarget = options.cas.read(entry.targetFilePath)
-  options.cas.write(
-    entry.targetFilePath,
-    backupRead.content,
-    curTarget.exists ? curTarget.sha256 : null,
-  )
+  const sameRoot =
+    parsePath(resolve(entry.targetFilePath)).root.toLowerCase() ===
+    parsePath(resolve(options.paths.agentDir)).root.toLowerCase()
+  const relInsideAgent = sameRoot
+    ? toPosixRelPath(options.paths.agentDir, entry.targetFilePath)
+    : '..'
+  const isDerived =
+    sameRoot && !relInsideAgent.startsWith('..') && isManagedDerivedRelPath(relInsideAgent)
+  const baselinePath = isDerived ? join(options.paths.baselineDir, relInsideAgent) : null
 
-  const relInsideAgent = toPosixRelPath(options.paths.agentDir, entry.targetFilePath)
-  if (!relInsideAgent.startsWith('..') && isManagedDerivedRelPath(relInsideAgent)) {
-    const baselinePath = join(options.paths.baselineDir, relInsideAgent)
-    options.cas.write(baselinePath, backupRead.content)
+  const curTarget = options.cas.read(entry.targetFilePath)
+
+  // Block-level undo on managed derived pages (`CR-P2-08`): remove ONLY this card's `pinned` block
+  // so subsequent derived updates and other accepted growth cards remain intact!
+  if (isDerived) {
+    const targetPinId = entry.pinnedBlockId ?? `m_${entry.proposalId.replace(/^gp_/, 'gp')}`
+    if (curTarget.exists) {
+      const parsed = parseDerivedPage(curTarget.content)
+      const filteredBlocks = parsed.blocks.filter(
+        b => !(b.kind === 'pinned' && (b.itemId === targetPinId || b.itemIds?.includes(targetPinId))),
+      )
+      const hasAnyBody = filteredBlocks.some(b => b.kind !== 'heading')
+      if (!entry.existedBefore && !hasAnyBody) {
+        rmSync(entry.targetFilePath, { force: true })
+        options.cas.forgetHash(entry.targetFilePath)
+        if (baselinePath) {
+          rmSync(baselinePath, { force: true })
+          options.cas.forgetHash(baselinePath)
+        }
+      } else {
+        const rendered = serializeDerivedPage({ blocks: filteredBlocks, trailingNewline: true })
+        options.cas.write(entry.targetFilePath, rendered, curTarget.sha256)
+        if (baselinePath) {
+          options.cas.write(baselinePath, rendered)
+        }
+      }
+    }
+  } else if (!entry.existedBefore) {
+    // External persona file did NOT exist prior to this growth card -> strip marker block, delete file if empty (`CR-P2-08`)!
+    if (curTarget.exists) {
+      const markerRe = new RegExp(
+        `(?:\\n\\n|^)<!--\\s*apsis-growth:${entry.proposalId.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}\\b[^>]*-->\\n[\\s\\S]*?(?=\\n\\n<!--\\s*apsis-growth:|$)`,
+        'u',
+      )
+      const stripped = curTarget.content.replace(markerRe, '').trim()
+      if (!stripped) {
+        rmSync(entry.targetFilePath, { force: true })
+        options.cas.forgetHash(entry.targetFilePath)
+      } else {
+        options.cas.write(entry.targetFilePath, `${stripped}\n`, curTarget.sha256)
+      }
+    }
+  } else {
+    options.cas.write(
+      entry.targetFilePath,
+      backupRead.content,
+      curTarget.exists ? curTarget.sha256 : null,
+    )
   }
 
   return {

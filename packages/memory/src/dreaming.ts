@@ -30,6 +30,7 @@ import {
   serializeJournalDocument,
 } from './parser/journal-doc.js'
 import { sanitizeSecrets } from './sanitizer.js'
+import { prepareFtsSearchQuery, tokenizeForFtsIndex } from './tokenizer.js'
 import { isBlockedByTombstone, readAgentTombstones } from './tombstone.js'
 import type {
   AtomicItemCategory,
@@ -50,9 +51,11 @@ export interface DreamSessionInput {
   readonly sessionDate?: string
   readonly isSoloSession?: boolean
   readonly currentSeq: number
+  /** Optional upper `seq` boundary when consolidating pre-readonly turns before a session locked readonly (`CR-P1-1`). */
+  readonly maxEventSeq?: number
   /** Authentic DSH `SessionEvent[]` log (preferred: preserves exact `#tN` turn numbers across compaction). */
   readonly events?: readonly SessionEvent[]
-  /** Primary conversation messages or pre-parsed turns. */
+  /** @internal Synthetic uncompacted test fixtures only; production callers MUST supply `events` (`CR-P2-02`). */
   readonly messages?: readonly Message[]
   readonly turns?: readonly DreamSessionTurn[]
   /** Optional read-only `<compacted-summary>` background context (strictly forbidden as sole source!). */
@@ -114,6 +117,12 @@ export interface DreamingLlmCallOutput {
   readonly totalTokens?: number
 }
 
+export interface PersistedDreamFailureRecord {
+  readonly count: number
+  readonly lastFailedSeq: number
+  readonly nextRetryAfter: number
+}
+
 export interface PersistedDreamingState {
   readonly sessions: Record<
     string,
@@ -122,6 +131,7 @@ export interface PersistedDreamingState {
       readonly lastDreamedAt: number
     }
   >
+  readonly failedAttempts?: Record<string, PersistedDreamFailureRecord>
   readonly lastRunAt?: number
 }
 
@@ -131,6 +141,10 @@ export interface RunDreamingOptions {
   readonly cas: CasFileStore
   readonly sessions: readonly DreamSessionInput[]
   readonly invokeLlm: (input: DreamingLlmCallInput) => Promise<DreamingLlmCallOutput>
+  /** Optional hybrid retrieval hook returning semantically/lexically related item IDs across large stores (`CR-P1-5`). */
+  readonly findRelevantItemIds?: (queryText: string) => Promise<readonly string[]>
+  /** Honor exponential retry backoff & 3-strike dead-letter guard on background idle runs (`CR-P2-04`). */
+  readonly respectFailureBackoff?: boolean
   readonly selfCognitionModel?: SelfModelSelectionRef
   readonly agentPrimaryModel?: ModelRouteConfig | null
   readonly agentPersonaPrompt?: string
@@ -161,6 +175,8 @@ export interface RunDreamingResult {
   readonly skippedSecondaryOnlySessions: number
   readonly stoppedByTokenBudget: boolean
   readonly consumedTokens: number
+  /** Remaining dirty sessions / unconsumed turns needing a follow-up Dreaming pass (`CR-P1-2`). */
+  readonly remainingBacklogSessions?: number
 }
 
 /**
@@ -217,6 +233,9 @@ export function loadPersistedDreamingState(stateFilePath: string): PersistedDrea
     if (raw && raw.sessions && typeof raw.sessions === 'object') {
       return {
         sessions: raw.sessions,
+        ...(raw.failedAttempts && typeof raw.failedAttempts === 'object'
+          ? { failedAttempts: raw.failedAttempts }
+          : {}),
         ...(typeof raw.lastRunAt === 'number' ? { lastRunAt: raw.lastRunAt } : {}),
       }
     }
@@ -257,11 +276,13 @@ function extractCleanPrimaryTextFromBlocks(
  */
 export function extractAuthenticIncrementalTurns(input: {
   readonly events?: readonly SessionEvent[]
+  /** @internal Synthetic uncompacted test fixtures only (`CR-P2-02`). */
   readonly messages?: readonly Message[]
   readonly turns?: readonly DreamSessionTurn[]
   readonly compactedSummaries?: readonly string[]
   readonly dreamedUpToSeq: number
   readonly currentSeq: number
+  readonly maxEventSeq?: number
 }): {
   readonly primaryTurns: readonly DreamSessionTurn[]
   readonly secondarySummaries: readonly string[]
@@ -269,10 +290,12 @@ export function extractAuthenticIncrementalTurns(input: {
   const secondarySummaries: string[] = (input.compactedSummaries ?? [])
     .map(s => sanitizeSecrets(s.trim()).sanitizedText)
     .filter(Boolean)
+  const seqCeiling =
+    input.maxEventSeq !== undefined ? Math.min(input.currentSeq, input.maxEventSeq) : input.currentSeq
 
   if (input.turns && input.turns.length > 0) {
     const filtered = input.turns
-      .filter(t => t.endEventSeq > input.dreamedUpToSeq)
+      .filter(t => t.endEventSeq > input.dreamedUpToSeq && t.endEventSeq <= seqCeiling)
       .map(t => {
         const cleanUser = sanitizeSecrets(
           t.userText
@@ -313,6 +336,7 @@ export function extractAuthenticIncrementalTurns(input: {
 
     for (const ev of evs) {
       const seq = Number(ev.seq)
+      if (seq > seqCeiling) break
       if (ev.type === 'turn/start') {
         sawExplicitTurnStart = true
         const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
@@ -380,6 +404,7 @@ export function extractAuthenticIncrementalTurns(input: {
     let openTurn: number | null = null
     for (const ev of evs) {
       const seq = Number(ev.seq)
+      if (seq > seqCeiling) break
       if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
         const blocks = (ev.data as { summary?: readonly ContentBlock[] }).summary
         if (Array.isArray(blocks)) {
@@ -465,7 +490,8 @@ export function extractAuthenticIncrementalTurns(input: {
       .filter(
         t =>
           (t.userText.length > 0 || t.assistantText.length > 0) &&
-          t.endEventSeq > input.dreamedUpToSeq,
+          t.endEventSeq > input.dreamedUpToSeq &&
+          t.endEventSeq <= seqCeiling,
       )
 
     return {
@@ -474,7 +500,35 @@ export function extractAuthenticIncrementalTurns(input: {
     }
   }
 
+  // Test-only synthetic `Message[]` path (`CR-P2-02`): refuse compacted `deriveMessages()` without `events`
+  // when post-compaction primary messages are present, preventing `#tN` turn-numbering drift!
   const msgs = input.messages ?? []
+  let sawCompactCheckpoint = false
+  let sawPrimaryMessage = false
+  for (const m of msgs) {
+    if (m.role === 'user') {
+      const k = (m.source as { kind?: string } | undefined)?.kind
+      if (k === 'compact-checkpoint') {
+        sawCompactCheckpoint = true
+      } else if (
+        k !== 'apsis:memory-recall' &&
+        k !== 'runtime-context' &&
+        k !== 'tool-registry'
+      ) {
+        const cleaned = extractCleanPrimaryTextFromBlocks(m.content, [])
+        if (cleaned) sawPrimaryMessage = true
+      }
+    } else if (m.role === 'assistant') {
+      const cleaned = extractCleanPrimaryTextFromBlocks(m.content, [])
+      if (cleaned) sawPrimaryMessage = true
+    }
+  }
+  if (sawCompactCheckpoint && sawPrimaryMessage) {
+    throw new Error(
+      '[apsis-memory] Compaction-replaced `messages` cannot preserve exact `#tN` turn numbers; pass `events: SessionEvent[]` instead.',
+    )
+  }
+
   const turns: DreamSessionTurn[] = []
   let turnIdx = 0
   let pendingUserParts: string[] = []
@@ -497,14 +551,17 @@ export function extractAuthenticIncrementalTurns(input: {
 
   for (let i = 0; i < msgs.length; i += 1) {
     const msg = msgs[i]!
-    const approxSeq = Math.max(1, Math.round(((i + 1) / Math.max(1, msgs.length)) * input.currentSeq))
+    const approxSeq = Math.max(1, Math.round(((i + 1) / Math.max(1, msgs.length)) * seqCeiling))
 
     if (msg.role === 'user') {
       const kind = (msg.source as { kind?: string } | undefined)?.kind
+      if (kind === 'compact-checkpoint') {
+        extractCleanPrimaryTextFromBlocks(msg.content, secondarySummaries)
+        continue
+      }
       if (
         kind === 'apsis:memory-recall' ||
         kind === 'runtime-context' ||
-        kind === 'compact-checkpoint' ||
         kind === 'tool-registry'
       ) {
         continue
@@ -523,17 +580,31 @@ export function extractAuthenticIncrementalTurns(input: {
       }
     }
   }
-  flushTurn(input.currentSeq)
+  flushTurn(seqCeiling)
 
-  const incremental = turns.filter(t => t.endEventSeq > input.dreamedUpToSeq)
+  const incremental = turns.filter(t => t.endEventSeq > input.dreamedUpToSeq && t.endEventSeq <= seqCeiling)
   return {
     primaryTurns: incremental,
     secondarySummaries,
   }
 }
 
+/**
+ * CJK-aware token estimator (`CR-P2-05`): CJK ideographs/fullwidth ~1.05 tokens/char; ASCII/Latin ~0.32 tokens/char.
+ */
 function estimatePromptTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 2.6))
+  if (!text) return 1
+  let cjkChars = 0
+  let otherChars = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0
+    if ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef)) {
+      cjkChars += 1
+    } else {
+      otherChars += 1
+    }
+  }
+  return Math.max(1, Math.ceil(cjkChars * 1.05 + otherChars * 0.32))
 }
 
 function extractJsonObjectFromText(raw: string): Record<string, unknown> | null {
@@ -555,9 +626,23 @@ function extractJsonObjectFromText(raw: string): Record<string, unknown> | null 
 }
 
 type ParsedDreamOperationsResult =
-  | { readonly ok: true; readonly operations: DreamOperation[] }
+  | { readonly ok: true; readonly operations: DreamOperation[]; readonly droppedInvalidCount: number }
   | { readonly ok: false; readonly error: string }
 
+const SAFE_DREAM_GROWTH_REL_RE =
+  /^(?:CORE\.md|cognition\/self\.md|cognition\/worldview\.md|cognition\/relations\/[a-z0-9][a-z0-9_-]{0,47}\.md)$/
+
+function sanitizeDreamGrowthTargetRelPath(raw?: string): string | undefined {
+  if (!raw) return undefined
+  const normalized = raw.trim().replace(/\\/g, '/')
+  return SAFE_DREAM_GROWTH_REL_RE.test(normalized) ? normalized : 'cognition/self.md'
+}
+
+/**
+ * Per-operation tolerant schema validator (`CR-P2-04`):
+ * - Rejects top-level malformed/truncated JSON (`ok: false`) so broken responses never advance watermarks;
+ * - Inside a valid `operations` array, drops individual malformed ops instead of discarding sibling valid ops!
+ */
 function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
   const obj = extractJsonObjectFromText(rawText)
   if (!obj || !Array.isArray(obj.operations)) {
@@ -573,9 +658,12 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
   ])
 
   const ops: DreamOperation[] = []
+  let droppedInvalidCount = 0
+
   for (const entry of obj.operations) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      return { ok: false, error: 'Invalid non-object entry inside operations array.' }
+      droppedInvalidCount += 1
+      continue
     }
     const rec = entry as Record<string, unknown>
     const op = rec.op
@@ -586,7 +674,8 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
       : []
 
     if (rawTurns.length === 0) {
-      return { ok: false, error: `Operation "${String(op)}" missing valid integer turnNumbers.` }
+      droppedInvalidCount += 1
+      continue
     }
 
     if (op === 'add_item') {
@@ -595,7 +684,8 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
       const person = typeof rec.person === 'string' && rec.person.trim() ? rec.person.trim() : undefined
       const topic = rec.topic === 'self' || rec.topic === 'worldview' ? rec.topic : undefined
       if (!validTargets.has(target) || typeof rec.text !== 'string' || text.length < 2) {
-        return { ok: false, error: 'Invalid add_item target or text.' }
+        droppedInvalidCount += 1
+        continue
       }
       ops.push({
         op: 'add_item',
@@ -612,7 +702,8 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
         ? (rec.target as AtomicItemCategory)
         : undefined
       if (!oldItemId || (rec.newText !== undefined && typeof rec.newText !== 'string')) {
-        return { ok: false, error: 'Invalid supersede_item oldItemId or newText.' }
+        droppedInvalidCount += 1
+        continue
       }
       ops.push({
         op: 'supersede_item',
@@ -629,7 +720,8 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
           : undefined
       const person = typeof rec.person === 'string' && rec.person.trim() ? rec.person.trim() : undefined
       if (!itemId) {
-        return { ok: false, error: 'Invalid increment_proof itemId.' }
+        droppedInvalidCount += 1
+        continue
       }
       ops.push({
         op: 'increment_proof',
@@ -642,7 +734,8 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
       const paragraph = typeof rec.paragraph === 'string' ? rec.paragraph.trim() : ''
       const date = typeof rec.date === 'string' ? rec.date.trim() : undefined
       if (typeof rec.paragraph !== 'string' || paragraph.length < 4) {
-        return { ok: false, error: 'Invalid append_journal paragraph.' }
+        droppedInvalidCount += 1
+        continue
       }
       ops.push({
         op: 'append_journal',
@@ -657,27 +750,114 @@ function parseDreamOperations(rawText: string): ParsedDreamOperationsResult {
         typeof rec.proposedContent === 'string' && rec.proposedContent.trim()
           ? rec.proposedContent.trim()
           : undefined
-      const targetRelPath =
+      const rawTargetRel =
         typeof rec.targetRelPath === 'string' && rec.targetRelPath.trim()
           ? rec.targetRelPath.trim()
           : undefined
+      const safeTargetRel = sanitizeDreamGrowthTargetRelPath(rawTargetRel)
       if (!title || !summary) {
-        return { ok: false, error: 'Invalid propose_growth_card title or summary.' }
+        droppedInvalidCount += 1
+        continue
       }
       ops.push({
         op: 'propose_growth_card',
         title,
         summary,
         ...(proposedContent ? { proposedContent } : {}),
-        ...(targetRelPath ? { targetRelPath } : {}),
+        ...(safeTargetRel ? { targetRelPath: safeTargetRel } : {}),
         turnNumbers: rawTurns,
       })
     } else {
-      return { ok: false, error: `Unknown Dreaming operation "${String(op)}".` }
+      droppedInvalidCount += 1
     }
   }
 
-  return { ok: true, operations: ops }
+  return { ok: true, operations: ops, droppedInvalidCount }
+}
+
+/**
+ * Relevance-guided active item selector for Organizer context (`CR-P1-5`):
+ * Breaks the blind first-80 file-order slice on large memory stores by prioritizing:
+ * 1. Hybrid semantic+FTS worker hits (if `semanticHitIds` provided);
+ * 2. Items already citing the current session (`s_<sessionId>`);
+ * 3. Items lexically overlapping with the current batch's conversation tokens / person entities;
+ * 4. High-proof & most-recent fallback items up to `cap` (`80`).
+ */
+function selectRelevantActiveItemsForOrganizer(
+  workingActiveItems: readonly { category: AtomicItemCategory; item: AtomicMemoryItem }[],
+  sessionId: string,
+  turns: readonly DreamSessionTurn[],
+  semanticHitIds: ReadonlySet<string>,
+  cap = 80,
+): readonly { category: AtomicItemCategory; item: AtomicMemoryItem }[] {
+  if (workingActiveItems.length <= cap) {
+    return workingActiveItems
+  }
+
+  const cleanSid = sessionId.replace(/^s_/, '')
+  const sessionSrcPrefix = `s_${cleanSid}`
+  const combinedTurnText = turns
+    .map(t => `${t.userText} ${t.assistantText}`)
+    .join('\n')
+    .slice(0, 6_000)
+
+  const prepared = prepareFtsSearchQuery(combinedTurnText)
+  const queryTokens = new Set<string>()
+  for (const unit of prepared.conceptUnits) {
+    for (const tok of unit.tokens) {
+      if (tok.length >= 2 || /^[a-z0-9]+$/iu.test(tok)) {
+        queryTokens.add(tok.toLowerCase())
+      }
+    }
+  }
+  for (const tok of tokenizeForFtsIndex(combinedTurnText).split(' ')) {
+    if (tok.length >= 2) queryTokens.add(tok.toLowerCase())
+  }
+
+  const scored = workingActiveItems.map((entry, originalIdx) => {
+    const { item } = entry
+    let score = 0
+    if (semanticHitIds.has(item.id)) {
+      score += 100
+    }
+    if (item.src.some(s => s === sessionSrcPrefix || s.startsWith(`${sessionSrcPrefix}#`))) {
+      score += 60
+    }
+    const personName = item.extraMeta?.person_name
+      ? decodeURIComponent(item.extraMeta.person_name).toLowerCase()
+      : item.extraMeta?.person?.toLowerCase()
+    if (personName && personName.length >= 2 && combinedTurnText.toLowerCase().includes(personName)) {
+      score += 40
+    }
+
+    if (queryTokens.size > 0) {
+      const itemTokens = new Set(
+        tokenizeForFtsIndex(item.text)
+          .split(' ')
+          .filter(Boolean)
+          .map(t => t.toLowerCase()),
+      )
+      let overlap = 0
+      for (const qt of queryTokens) {
+        if (itemTokens.has(qt)) {
+          // Boost specific ASCII identifiers/versions (`node`, `rtx`, `v24`) over common words
+          overlap += /^[a-z0-9._-]+$/iu.test(qt) ? 3 : 1
+        }
+      }
+      score += overlap * 5
+    }
+
+    return { entry, originalIdx, score }
+  })
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score
+    const sinceCmp = b.entry.item.since.localeCompare(a.entry.item.since)
+    if (sinceCmp !== 0) return sinceCmp
+    return (b.entry.item.proof ?? 1) - (a.entry.item.proof ?? 1) || a.originalIdx - b.originalIdx
+  })
+
+  return scored.slice(0, cap).map(s => s.entry)
 }
 
 function buildDeterministicSrcTag(
@@ -732,10 +912,28 @@ export async function runIncrementalDreaming(
       : []),
   ]
 
-  // Filter sessions that have new events past `dreamedUpToSeq`, capped at the most recent `K = 3`
-  const candidateSessions = options.sessions
-    .filter(s => s.currentSeq > (persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0))
-    .slice(-maxSessions)
+  const nowAtStart = Date.now()
+  // Filter sessions that have new events past `dreamedUpToSeq` (honoring `maxEventSeq` readonly boundary + 3-strike backoff)
+  const eligibleDirtySessions = options.sessions.filter(s => {
+    const effectiveCeiling =
+      s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
+    const prevWatermark = persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    if (effectiveCeiling <= prevWatermark) return false
+
+    if (options.respectFailureBackoff) {
+      const failRec = persistedState.failedAttempts?.[s.sessionId]
+      if (failRec && failRec.lastFailedSeq >= effectiveCeiling) {
+        // 3 consecutive malformed JSON failures at the same seq -> dead-letter until new turns arrive (`CR-P2-04`)
+        if (failRec.count >= 3 || nowAtStart < failRec.nextRetryAfter) {
+          return false
+        }
+      }
+    }
+    return true
+  })
+
+  const candidateSessions = eligibleDirtySessions.slice(-maxSessions)
+  const unscheduledSliceCount = Math.max(0, eligibleDirtySessions.length - candidateSessions.length)
 
   if (candidateSessions.length === 0) {
     const runArchiveOnly = options.commitSync ?? (<R>(fn: () => R): R => fn())
@@ -761,6 +959,7 @@ export async function runIncrementalDreaming(
       skippedSecondaryOnlySessions: 0,
       stoppedByTokenBudget: false,
       consumedTokens: 0,
+      remainingBacklogSessions: 0,
     }
   }
 
@@ -826,6 +1025,9 @@ export async function runIncrementalDreaming(
 
   const plannedBatches: SessionPlannedBatch[] = []
   const secondaryOnlyWatermarkAdvances: { sessionId: string; seq: number }[] = []
+  const failedParseSessions: { sessionId: string; failedSeq: number }[] = []
+  let partialTurnSlicedSessions = 0
+  let skippedUnexaminedCandidateCount = 0
   let skippedSecondaryOnlySessions = 0
   let stoppedByTokenBudget = false
   let consumedTokens = 0
@@ -873,6 +1075,10 @@ export async function runIncrementalDreaming(
   for (let idx = 0; idx < candidateSessions.length; idx += 1) {
     options.signal?.throwIfAborted()
     const session = candidateSessions[idx]!
+    const effectiveSessionCeiling =
+      session.maxEventSeq !== undefined
+        ? Math.min(session.currentSeq, session.maxEventSeq)
+        : session.currentSeq
     const prevWatermark = persistedState.sessions[session.sessionId]?.dreamedUpToSeq ?? 0
     const extracted = extractAuthenticIncrementalTurns({
       events: session.events,
@@ -881,6 +1087,7 @@ export async function runIncrementalDreaming(
       compactedSummaries: session.compactedSummaries,
       dreamedUpToSeq: prevWatermark,
       currentSeq: session.currentSeq,
+      ...(session.maxEventSeq !== undefined ? { maxEventSeq: session.maxEventSeq } : {}),
     })
 
     // Layer 3 Hard Gate: if a session only contains `<compacted-summary>` or recall blocks and ZERO primary turns,
@@ -889,15 +1096,35 @@ export async function runIncrementalDreaming(
       skippedSecondaryOnlySessions += 1
       secondaryOnlyWatermarkAdvances.push({
         sessionId: session.sessionId,
-        seq: session.currentSeq,
+        seq: effectiveSessionCeiling,
       })
       continue
     }
 
     const sessionDate = session.sessionDate ?? todayDate
-    // Always scrub `<existing-active-items>` before sending to LLM (`C-P1-14`)
-    const existingLines = workingActiveItems
-      .slice(0, 80)
+    let semanticHitIds = new Set<string>()
+    if (options.findRelevantItemIds && workingActiveItems.length > 80) {
+      try {
+        const querySample = extracted.primaryTurns
+          .map(t => `${t.userText} ${t.assistantText}`)
+          .join(' ')
+          .slice(0, 1_500)
+        const hitList = await options.findRelevantItemIds(querySample)
+        semanticHitIds = new Set(hitList)
+      } catch {
+        // Fallback cleanly to deterministic lexical selector
+      }
+    }
+
+    // Select top-80 most relevant existing items (`CR-P1-5`) and scrub secrets (`C-P1-14`)
+    const selectedExistingItems = selectRelevantActiveItemsForOrganizer(
+      workingActiveItems,
+      session.sessionId,
+      extracted.primaryTurns,
+      semanticHitIds,
+      80,
+    )
+    const existingLines = selectedExistingItems
       .map(
         x =>
           `- [${x.item.id} · ${x.category} · since:${x.item.since} · proof:${String(x.item.proof ?? 1)}] ${sanitizeSecrets(x.item.text).sanitizedText}`,
@@ -911,6 +1138,7 @@ export async function runIncrementalDreaming(
     const remainingInputBudget = maxTokens - consumedTokens - outputHeadroom
     if (consumedTokens > 0 && remainingInputBudget < 200) {
       stoppedByTokenBudget = true
+      skippedUnexaminedCandidateCount += candidateSessions.length - idx
       break
     }
 
@@ -947,9 +1175,10 @@ export async function runIncrementalDreaming(
         if (consumedTokens > 0) {
           // Defer to next run where full `maxTokens` budget is available
           stoppedByTokenBudget = true
+          skippedUnexaminedCandidateCount += candidateSessions.length - idx
           break
         }
-        // Single giant turn exceeds `maxTokens` on a fresh budget: clip turn text to fit budget without deadlocking!
+        // Single giant turn exceeds `maxTokens` on a fresh budget: clip turn text to fit CJK/ASCII budget without deadlocking!
         const firstTurn = extracted.primaryTurns[0]!
         const emptyEnvelopePrompt = renderUserPromptForTurns(
           session,
@@ -960,7 +1189,7 @@ export async function runIncrementalDreaming(
         )
         const envelopeTokens = estimatePromptTokens(activeSystemPrompt + emptyEnvelopePrompt)
         const availableTurnTokens = Math.max(48, effectiveInputCeiling - envelopeTokens)
-        const maxTurnChars = Math.max(80, Math.floor(availableTurnTokens * 2.2))
+        const maxTurnChars = Math.max(48, Math.floor(availableTurnTokens * 0.92))
         const clippedUser = firstTurn.userText.slice(0, Math.ceil(maxTurnChars * 0.7))
         const remChars = Math.max(0, maxTurnChars - clippedUser.length)
         const clippedAssistant = firstTurn.assistantText.slice(0, remChars)
@@ -980,6 +1209,9 @@ export async function runIncrementalDreaming(
         )
         estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
         stoppedByTokenBudget = true
+        if (extracted.primaryTurns.length > 1) {
+          partialTurnSlicedSessions += 1
+        }
       } else {
         selectedTurns = extracted.primaryTurns.slice(0, fitCount)
         userPrompt = renderUserPromptForTurns(
@@ -992,6 +1224,7 @@ export async function runIncrementalDreaming(
         estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
         if (fitCount < extracted.primaryTurns.length) {
           stoppedByTokenBudget = true
+          partialTurnSlicedSessions += 1
         }
       }
     }
@@ -999,7 +1232,7 @@ export async function runIncrementalDreaming(
     const watermarkTargetSeq =
       selectedTurns.length < extracted.primaryTurns.length
         ? selectedTurns[selectedTurns.length - 1]!.endEventSeq
-        : session.currentSeq
+        : effectiveSessionCeiling
 
     options.onProgress?.(idx, candidateSessions.length, `consolidating:${session.sessionId}`)
 
@@ -1016,10 +1249,17 @@ export async function runIncrementalDreaming(
       stoppedByTokenBudget = true
     }
 
-    // Hold session watermark if LLM output failed strict JSON/schema validation (`C-P1-09`)
+    // Hold session watermark if LLM output failed top-level JSON validation (`C-P1-09` & `CR-P2-04`)
     const parsedOps = parseDreamOperations(llmRes.text)
     if (!parsedOps.ok) {
-      if (stoppedByTokenBudget) break
+      failedParseSessions.push({
+        sessionId: session.sessionId,
+        failedSeq: effectiveSessionCeiling,
+      })
+      if (stoppedByTokenBudget) {
+        skippedUnexaminedCandidateCount += Math.max(0, candidateSessions.length - idx - 1)
+        break
+      }
       continue
     }
 
@@ -1109,6 +1349,7 @@ export async function runIncrementalDreaming(
     })
 
     if (stoppedByTokenBudget) {
+      skippedUnexaminedCandidateCount += Math.max(0, candidateSessions.length - idx - 1)
       break
     }
   }
@@ -1255,7 +1496,36 @@ export async function runIncrementalDreaming(
       return item.text !== preText
     }
 
+    // PASS 1 (`CR-P1-6`): Pre-scan every planned session batch for concurrent manual-edit conflicts!
+    // If ANY op in a session batch touches an externally edited item, skip the ENTIRE session batch atomically
+    // so sibling ops (`append_journal`, `add_item`) are NEVER written twice on the deferred retry run!
     for (const batch of plannedBatches) {
+      let hasManualConflict = false
+      for (const op of batch.ops) {
+        if (op.op === 'supersede_item') {
+          const located = findItemAcrossCategories(op.oldItemId)
+          if (located && wasExternallyEditedDuringInference(located.item)) {
+            hasManualConflict = true
+            break
+          }
+        } else if (op.op === 'increment_proof') {
+          const located = findItemAcrossCategories(op.itemId)
+          if (located && wasExternallyEditedDuringInference(located.item)) {
+            hasManualConflict = true
+            break
+          }
+        }
+      }
+      if (hasManualConflict) {
+        deferredByManualEditSessionIds.add(batch.session.sessionId)
+      }
+    }
+
+    // PASS 2: Apply ONLY non-conflicting batches atomically!
+    for (const batch of plannedBatches) {
+      if (deferredByManualEditSessionIds.has(batch.session.sessionId)) {
+        continue
+      }
       for (const op of batch.ops) {
         const srcAnchor = buildDeterministicSrcTag(
           batch.session.sessionId,
@@ -1489,7 +1759,18 @@ export async function runIncrementalDreaming(
             op.date && /^\d{4}-\d{2}-\d{2}$/u.test(op.date) ? op.date : batch.sessionDate
           const journalPath = join(paths.journalDir, `${journalDate}.md`)
           const curJournal = options.cas.read(journalPath)
-          const nextJournal = appendJournalParagraph(parseJournalDocument(curJournal.content), {
+          const parsedJournal = parseJournalDocument(curJournal.content)
+          const normNewPara = normalizeTextForExactDedup(cleanPara)
+          const alreadyHasIdenticalPara = parsedJournal.blocks.some(
+            b =>
+              b.kind === 'paragraph' &&
+              b.src === srcAnchor &&
+              normalizeTextForExactDedup(b.text) === normNewPara,
+          )
+          if (alreadyHasIdenticalPara) {
+            continue
+          }
+          const nextJournal = appendJournalParagraph(parsedJournal, {
             dateHeader: journalDate,
             text: cleanPara,
             src: srcAnchor,
@@ -1577,10 +1858,28 @@ export async function runIncrementalDreaming(
       })
     }
 
-    // Persist updated `dreamedUpToSeq` session watermarks
+    // Persist updated `dreamedUpToSeq` session watermarks + failure retry backoff (`CR-P2-04`)
     const now = Date.now()
     const nextSessions = { ...persistedState.sessions }
+    const nextFailed: Record<string, PersistedDreamFailureRecord> = {
+      ...(persistedState.failedAttempts ?? {}),
+    }
+
+    for (const f of failedParseSessions) {
+      const prevFail = nextFailed[f.sessionId]
+      const nextCount =
+        prevFail && prevFail.lastFailedSeq === f.failedSeq ? prevFail.count + 1 : 1
+      const backoffMs =
+        nextCount === 1 ? 30_000 : nextCount === 2 ? 120_000 : 600_000
+      nextFailed[f.sessionId] = {
+        count: nextCount,
+        lastFailedSeq: f.failedSeq,
+        nextRetryAfter: now + backoffMs,
+      }
+    }
+
     for (const s of secondaryOnlyWatermarkAdvances) {
+      delete nextFailed[s.sessionId]
       nextSessions[s.sessionId] = {
         dreamedUpToSeq: Math.max(nextSessions[s.sessionId]?.dreamedUpToSeq ?? 0, s.seq),
         lastDreamedAt: now,
@@ -1592,6 +1891,7 @@ export async function runIncrementalDreaming(
         continue
       }
       committedSessions += 1
+      delete nextFailed[batch.session.sessionId]
       nextSessions[batch.session.sessionId] = {
         dreamedUpToSeq: Math.max(
           nextSessions[batch.session.sessionId]?.dreamedUpToSeq ?? 0,
@@ -1603,8 +1903,15 @@ export async function runIncrementalDreaming(
 
     writeJsonAtomicSync(paths.dreamingStateFile, {
       sessions: nextSessions,
+      ...(Object.keys(nextFailed).length > 0 ? { failedAttempts: nextFailed } : {}),
       lastRunAt: now,
     } satisfies PersistedDreamingState)
+
+    const remainingBacklogSessions =
+      unscheduledSliceCount +
+      skippedUnexaminedCandidateCount +
+      partialTurnSlicedSessions +
+      deferredByManualEditSessionIds.size
 
     return {
       processedSessions: committedSessions,
@@ -1619,6 +1926,7 @@ export async function runIncrementalDreaming(
       skippedSecondaryOnlySessions,
       stoppedByTokenBudget,
       consumedTokens,
+      remainingBacklogSessions,
     }
   })
 }

@@ -176,4 +176,51 @@ export class MemoryTraceLogger {
 
     return removedLines
   }
+
+  scrubItems(itemIds: readonly string[]): number {
+    const cleanedIds = itemIds.map(id => id.trim()).filter(Boolean)
+    if (cleanedIds.length === 0) return 0
+    const targetSet = new Set(cleanedIds)
+    let removedLines = 0
+
+    const referencesTargetItem = (details: Record<string, unknown> | undefined): boolean => {
+      if (!details) return false
+      if (typeof details.itemId === 'string' && targetSet.has(details.itemId)) return true
+      if (typeof details.supersededItemId === 'string' && targetSet.has(details.supersededItemId)) {
+        return true
+      }
+      return false
+    }
+
+    for (const file of [this.prevFilePath, this.traceFilePath]) {
+      if (!existsSync(file)) continue
+      try {
+        const raw = readFileSync(file, 'utf8')
+        const kept: string[] = []
+        let mutated = false
+        for (const line of raw.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          try {
+            const obj = JSON.parse(trimmed) as { details?: Record<string, unknown> }
+            if (referencesTargetItem(obj.details)) {
+              mutated = true
+              removedLines += 1
+              continue
+            }
+          } catch {
+            // Keep unparsed line
+          }
+          kept.push(trimmed)
+        }
+        if (mutated) {
+          writeFileSync(file, kept.length > 0 ? `${kept.join('\n')}\n` : '', 'utf8')
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    return removedLines
+  }
 }

@@ -604,9 +604,10 @@ interface AgentRuntimeState {
 export function apply(ctx: Context, config: Config = {}): void {
   let disposed = false
   const logger = ctx.logger('apsis-memory')
+  const liveCfg = (): Config =>
+    (ctx.fiber as unknown as { config?: Config } | undefined)?.config ?? config
   const isMemoryEnabled = (): boolean => {
-    const scopeCfg = (ctx.fiber as unknown as { config?: Config } | undefined)?.config
-    return readVolatile(scopeCfg?.enabled ?? config.enabled, true)
+    return readVolatile(liveCfg().enabled ?? config.enabled, true)
   }
 
   ctx.inject(['settings'], child => {
@@ -793,7 +794,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   const workerEmbeddingSignatures = new Map<string, string>()
 
   const getEffectiveEmbeddingConfig = (): MemoryEmbeddingConfig =>
-    normalizeEmbeddingConfig(readVolatile(config.embedding, DEFAULT_MEMORY_EMBEDDING_CONFIG))
+    normalizeEmbeddingConfig(
+      readVolatile(liveCfg().embedding ?? config.embedding, DEFAULT_MEMORY_EMBEDDING_CONFIG),
+    )
 
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
@@ -2185,14 +2188,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!queryText) return decision
 
       const worker = getWorkerForAgent(agentId)
+      const curCfg = liveCfg()
       const outcome = await worker.searchHybrid({
         query: queryText,
-        includeShared: readVolatile(config.sharePublicFacts, true),
-        limit: readVolatile(config.maxRecalledItems, 3),
+        includeShared: readVolatile(curCfg.sharePublicFacts ?? config.sharePublicFacts, true),
+        limit: readVolatile(curCfg.maxRecalledItems ?? config.maxRecalledItems, 3),
         maxTokens: 600,
         knownVocatives: getKnownVocativeList(),
         allowDownloadWait: false,
-        timeoutMs: readVolatile(config.recallTimeoutMs, 800),
+        timeoutMs: readVolatile(curCfg.recallTimeoutMs ?? config.recallTimeoutMs, 800),
       })
 
       const recallOutcomeLabel = outcome.timedOut
@@ -2226,7 +2230,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         },
       })
 
-      if (outcome.hits.length === 0) {
+      if (outcome.hits.length === 0 && !outcome.timedOut) {
         return decision
       }
 
@@ -2234,6 +2238,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const recallMsg = buildMemoryRecallUserMessage({
         agentId,
         hits: outcome.hits,
+        timedOut: outcome.timedOut,
         ...(outcome.diagnostics?.distinctCandidates !== undefined
           ? { totalCandidates: outcome.diagnostics.distinctCandidates }
           : {}),
@@ -3625,41 +3630,47 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (opts.supersedesItemId?.trim()) {
         const located = resolveActiveSupersedeTarget(opts.supersedesItemId)
-        if (located) {
-          if (normalizeRememberDedupKey(located.item.text) === normNew) {
-            return {
-              saved: true,
-              deduplicated: true,
-              itemId: located.item.id,
-              category: located.category,
-              src: located.item.src[0] ?? srcAnchor,
-              fileRelPath: toPosixRelPath(topology.memoryRootDir, categoryPaths[located.category]),
-              ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
-              didMutateDisk: false,
-            }
+        if (!located) {
+          return {
+            saved: false,
+            rejectedReason: 'supersede_target_not_found',
+            hint: `Target private memory item "${opts.supersedesItemId.trim()}" was not found (or is a shared/non-private item). Check itemId via memory_search or omit supersedesItemId to append a new item.`,
+            didMutateDisk: false,
           }
-          const oldBucket = buckets.get(located.category)!
-          oldBucket.doc = {
-            ...oldBucket.doc,
-            nodes: oldBucket.doc.nodes.map((node): AtomicDocNode => {
-              if (node.kind === 'atomic' && node.item.id === located.item.id) {
-                return {
-                  kind: 'atomic',
-                  item: {
-                    ...node.item,
-                    invalidAt: today,
-                  },
-                  explicitProof: node.explicitProof,
-                }
-              }
-              return node
-            }),
-          }
-          oldBucket.dirty = true
-          supersededId = located.item.id
-          supersededCategory = located.category
-          carriedExtraMeta = located.item.extraMeta
         }
+        if (normalizeRememberDedupKey(located.item.text) === normNew) {
+          return {
+            saved: true,
+            deduplicated: true,
+            itemId: located.item.id,
+            category: located.category,
+            src: located.item.src[0] ?? srcAnchor,
+            fileRelPath: toPosixRelPath(topology.memoryRootDir, categoryPaths[located.category]),
+            ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+            didMutateDisk: false,
+          }
+        }
+        const oldBucket = buckets.get(located.category)!
+        oldBucket.doc = {
+          ...oldBucket.doc,
+          nodes: oldBucket.doc.nodes.map((node): AtomicDocNode => {
+            if (node.kind === 'atomic' && node.item.id === located.item.id) {
+              return {
+                kind: 'atomic',
+                item: {
+                  ...node.item,
+                  invalidAt: today,
+                },
+                explicitProof: node.explicitProof,
+              }
+            }
+            return node
+          }),
+        }
+        oldBucket.dirty = true
+        supersededId = located.item.id
+        supersededCategory = located.category
+        carriedExtraMeta = located.item.extraMeta
       }
 
       // Idempotent exact-duplicate check across active items
@@ -3774,9 +3785,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     const { didMutateDisk, ...publicRes } = rawRes
-    if (publicRes.supersededItemId) {
-      purgedItemIds.add(publicRes.supersededItemId)
-    }
+    // Note (`S-P3-02`): Superseding an item (`invalid_at`) is fact evolution rather than explicit forgetting (`purgedItemIds`);
+    // keeping historical recall nodes intact preserves the active session's Prefix KV Cache while `reconcileAgentIndex` drops old item from future recalls.
     if (didMutateDisk) {
       // Preserve Prefix KV Cache for the active session `cleanSid`, while letting newly opened sessions see updated `CORE.md`
       for (const cachedSid of [...frozenPromptCache.keys()]) {
@@ -3797,7 +3807,8 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? 'deduplicated'
           : 'saved'
         : (publicRes.blockedByMode ?? publicRes.rejectedReason ?? 'rejected'),
-      queryPreview: cleanText,
+      // Never log raw candidate text when rejected/blocked (especially `blocked_by_tombstone`, `S-P3-03`)!
+      ...(publicRes.saved ? { queryPreview: cleanText } : {}),
       details: {
         category: publicRes.category ?? opts.category ?? 'facts_and_prefs',
         ...(publicRes.itemId ? { itemId: publicRes.itemId } : {}),
@@ -4175,6 +4186,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     redactPurgedRecallsAcrossLiveSessions()
     traceLogger.scrubSessions(cascadedSessionIds)
+    traceLogger.scrubItems(primaryCascadeRes!.deletedItemIds)
     traceLogger.record({
       kind: 'governance',
       agentId: resolvedPrimaryAgentId,
@@ -4277,6 +4289,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
       }
+      traceLogger.scrubItems([res.itemId])
       traceLogger.record({
         kind: 'governance',
         agentId,
@@ -4901,7 +4914,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         defineTool({
           name: 'memory_search',
           description:
-            'Search long-term memory items by keywords or proper nouns. Relevant items are already auto-recalled per turn in <apsis-memory-recall>; do NOT repeat the same query keywords unless omitted > 0 or pivoting to a different entity/topic.',
+            'Search long-term memory items by keywords or proper nouns. Relevant items are already auto-recalled per turn in <apsis-memory-recall>; do NOT repeat the same query keywords unless status="timeout", omitted > 0, or pivoting to a different entity/topic.',
           parameters: {
             query: {
               type: 'string',
@@ -5339,6 +5352,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
                 redactedSecrets: { type: 'integer' },
                 blockedByMode: { type: 'string' },
                 rejectedReason: { type: 'string' },
+                hint: { type: 'string' },
               },
             },
             render(_args, value) {

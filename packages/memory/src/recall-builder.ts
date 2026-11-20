@@ -16,6 +16,7 @@ declare module '@deepseek-ai/dsh-llm' {
 export interface BuildRecallUserMessageInput {
   readonly agentId: string
   readonly hits: readonly RecalledItemSummary[]
+  readonly timedOut?: boolean
   readonly totalCandidates?: number
   readonly maxChars?: number
   readonly visibleTo?: string
@@ -29,6 +30,28 @@ export interface BuildRecallUserMessageInput {
  *   so Phase 4 UI renders badges straight from session history without bloating global snapshots (`Target 4.2`).
  */
 export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput): UserMessage {
+  if (input.timedOut && input.hits.length === 0) {
+    return createUserMessage({
+      source: {
+        kind: 'apsis:memory-recall',
+        form: 'recall',
+        references: [
+          {
+            label: 'Long-Term Memory (timeout)',
+            retainedMessages: 0,
+            omittedMessages: 0,
+            truncated: true,
+          },
+        ],
+        agentId: input.agentId,
+        itemIds: [],
+        items: [],
+        ...(input.visibleTo ? { visibleTo: input.visibleTo } : {}),
+      },
+      content: [{ type: 'text', text: '<apsis-memory-recall status="timeout">\n</apsis-memory-recall>' }],
+    })
+  }
+
   const maxChars = Math.max(200, input.maxChars ?? 1800)
   const lines: string[] = []
   let charCount = 0

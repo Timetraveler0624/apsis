@@ -200,7 +200,12 @@ export interface RememberItemResult {
   readonly deduplicated?: boolean
   readonly redactedSecrets?: number
   readonly blockedByMode?: string
-  readonly rejectedReason?: 'empty' | 'secret_only' | 'blocked_by_tombstone'
+  readonly rejectedReason?:
+    | 'empty'
+    | 'secret_only'
+    | 'blocked_by_tombstone'
+    | 'supersede_target_not_found'
+  readonly hint?: string
 }
 
 export interface ArchiveExpiredItemsResult {

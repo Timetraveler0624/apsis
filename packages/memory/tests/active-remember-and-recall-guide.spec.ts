@@ -1,4 +1,5 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -487,6 +488,214 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(recallWith4.source.references[0].omittedMessages).toBe(2)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('4. closes S-P3-01..04: rejects missing supersede target, preserves live session recall KV cache on supersede, withholds/scrubs forgotten plaintext in trace logs, and injects <apsis-memory-recall status="timeout"> on recall timeout', async () => {
+    // Spin up a slow loopback embedding mock (`160ms` delay) so we can deterministically trigger a `35ms` auto-recall timeout while `memory_search` (`2500ms`) succeeds!
+    let embedDelayMs = 0
+    const embedServer = createServer((reqHttp, resHttp) => {
+      let body = ''
+      reqHttp.on('data', chunk => {
+        body += String(chunk)
+      })
+      reqHttp.on('end', () => {
+        let count = 1
+        try {
+          const parsed = JSON.parse(body) as { input?: unknown }
+          if (Array.isArray(parsed.input)) count = parsed.input.length
+        } catch {
+          // Ignore
+        }
+        setTimeout(() => {
+          resHttp.writeHead(200, { 'content-type': 'application/json' })
+          resHttp.end(
+            JSON.stringify({
+              data: Array.from({ length: count }, (_, idx) => ({
+                index: idx,
+                embedding: [0.6, 0.8, 0.0, 0.0],
+              })),
+              usage: { prompt_tokens: 8, total_tokens: 8 },
+            }),
+          )
+        }, embedDelayMs)
+      })
+    })
+    await new Promise<void>(resolveListen => embedServer.listen(0, '127.0.0.1', resolveListen))
+    const addr = embedServer.address() as { port: number }
+
+    const { ctx, mem, memScope, llmRequests } = await bootRealHost('sp3-closure', {
+      embedding: {
+        mode: 'openai_compatible',
+        apiBaseUrl: `http://127.0.0.1:${String(addr.port)}/v1`,
+        apiModel: 'mock-embed',
+        apiKey: 'test-key',
+      },
+      recallTimeoutMs: 800,
+    })
+
+    try {
+      const rememberTool = ctx.tools.get('memory_remember')!
+      const searchTool = ctx.tools.get('memory_search')!
+      expect(searchTool.description).toContain('status="timeout"')
+
+      const { agent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('sp3-sess-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+
+      // --- S-P3-01: Missing or shared `supersedesItemId` returns `supersede_target_not_found` without mutating disk ---
+      await say(agent, '准备测试覆盖目标校验。')
+      const paths = mem.topology.forAgent('liora')
+      mem.cas.write(
+        mem.topology.sharedFactsFile,
+        '# Shared Facts\n\n- 公共时区固定为东八区。 <!-- id:m_sharedtz01 src:manual since:2026-11-20 -->\n',
+        mem.cas.read(mem.topology.sharedFactsFile).exists
+          ? mem.cas.read(mem.topology.sharedFactsFile).sha256
+          : null,
+      )
+      await mem.reconcileAgentIndex('liora', true, false)
+
+      const typoRes = (await rememberTool.execute(
+        {
+          text: '试图覆盖不存在的旧条目。',
+          supersedesItemId: 'm_typo999999',
+        },
+        { agent } as any,
+      )) as { saved: boolean; rejectedReason?: string; hint?: string }
+      expect(typoRes.saved).toBe(false)
+      expect(typoRes.rejectedReason).toBe('supersede_target_not_found')
+      expect(typoRes.hint).toContain('m_typo999999')
+
+      const sharedSupersedeRes = (await rememberTool.execute(
+        {
+          text: '试图覆盖公共共享事实条目。',
+          supersedesItemId: 'm_sharedtz01',
+        },
+        { agent } as any,
+      )) as { saved: boolean; rejectedReason?: string }
+      expect(sharedSupersedeRes.saved).toBe(false)
+      expect(sharedSupersedeRes.rejectedReason).toBe('supersede_target_not_found')
+      expect(
+        mem.cas.read(paths.itemFiles.facts_and_prefs).content,
+      ).not.toContain('试图覆盖')
+
+      // --- S-P3-02: Superseding an item preserves historical recall nodes on the live session surface (Prefix KV Cache intact!) ---
+      const v1 = await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'sp3-sess-01',
+        turnNumber: 1,
+        text: '测试编译器目标版本：当前固定锁定 ES2022。',
+      })
+      expect(v1.saved).toBe(true)
+
+      await say(agent, '查一下我们的测试编译器目标版本是多少？')
+      const reqBeforeSupersede = llmRequests.at(-1)
+      const firstRecallMsg = (reqBeforeSupersede?.messages ?? []).find(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      expect(firstRecallMsg).toBeDefined()
+      expect(firstRecallMsg.source.itemIds).toContain(v1.itemId)
+
+      const v2 = await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'sp3-sess-01',
+        turnNumber: 2,
+        text: '测试编译器目标版本：已升级为 ES2024。',
+        supersedesItemId: v1.itemId,
+      })
+      expect(v2.saved).toBe(true)
+      expect(v2.supersededItemId).toBe(v1.itemId)
+
+      await say(agent, '再确认一次测试编译器目标版本')
+      const reqAfterSupersede = llmRequests.at(-1)
+      const allRecallsInReq = (reqAfterSupersede?.messages ?? []).filter(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      // Historical Turn-2 recall node STILL carries `v1.itemId` untouched (KV prefix preserved!), while new turn recalls `v2.itemId`!
+      expect(allRecallsInReq.length).toBeGreaterThanOrEqual(2)
+      expect(allRecallsInReq[0].source.itemIds).toContain(v1.itemId)
+      expect(allRecallsInReq.at(-1).source.itemIds).toContain(v2.itemId)
+      expect(allRecallsInReq.at(-1).source.itemIds).not.toContain(v1.itemId)
+
+      // --- S-P3-03: `forgetItem` scrubs existing `itemId` trace rows, and `blocked_by_tombstone` NEVER writes raw text into `memory-trace.jsonl` ---
+      const secretPhraseSaved = await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'sp3-sess-01',
+        turnNumber: 3,
+        text: '私人暗语备忘：秋日银杏书签夹在第三卷。',
+      })
+      expect(secretPhraseSaved.saved).toBe(true)
+      expect(
+        readFileSync(mem.topology.externalTraceLogFile, 'utf8'),
+      ).toContain('秋日银杏书签')
+
+      await mem.forgetItem(secretPhraseSaved.itemId!, {
+        agentId: 'liora',
+        reason: 'user requested forget',
+      })
+      // Prior `memory_remember` row referencing `secretPhraseSaved.itemId` is scrubbed from `memory-trace.jsonl`!
+      expect(
+        readFileSync(mem.topology.externalTraceLogFile, 'utf8'),
+      ).not.toContain('秋日银杏书签')
+
+      const reRememberBlocked = await mem.rememberItem({
+        agentId: 'liora',
+        sessionId: 'sp3-sess-01',
+        turnNumber: 3,
+        text: '私人暗语备忘：秋日银杏书签夹在第三卷。',
+      })
+      expect(reRememberBlocked.saved).toBe(false)
+      expect(reRememberBlocked.rejectedReason).toBe('blocked_by_tombstone')
+      expect(existsSync(mem.topology.externalTraceLogFile)).toBe(true)
+      expect(
+        readFileSync(mem.topology.externalTraceLogFile, 'utf8'),
+      ).not.toContain('秋日银杏书签')
+
+      // --- S-P3-04: Auto-recall timeout (`110ms` < `280ms` embed delay) injects `<apsis-memory-recall status="timeout">` while `memory_search` still finds the item ---
+      embedDelayMs = 280
+      memScope.update({
+        memoryRootDir: mem.topology.memoryRootDir,
+        externalIndexRootDir: mem.topology.externalIndexRootDir,
+        externalModelsCacheDir: mem.topology.externalModelsCacheDir,
+        externalTraceLogFile: mem.topology.externalTraceLogFile,
+        defaultAgentId: 'liora',
+        embedding: {
+          mode: 'openai_compatible',
+          apiBaseUrl: `http://127.0.0.1:${String(addr.port)}/v1`,
+          apiModel: 'mock-embed',
+          apiKey: 'test-key',
+        },
+        autoDreamOnIdle: false,
+        recallTimeoutMs: 110,
+      })
+      await sleep(30)
+
+      await say(agent, '编译器目标版本现在是什么？')
+      const timedOutReq = llmRequests.at(-1)
+      const timeoutRecallMsg = (timedOutReq?.messages ?? []).findLast(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      expect(timeoutRecallMsg).toBeDefined()
+      expect(timeoutRecallMsg.content[0].text).toBe(
+        '<apsis-memory-recall status="timeout">\n</apsis-memory-recall>',
+      )
+      expect(timeoutRecallMsg.source.references[0]).toEqual({
+        label: 'Long-Term Memory (timeout)',
+        retainedMessages: 0,
+        omittedMessages: 0,
+        truncated: true,
+      })
+
+      // Following the `<apsis-memory-recall status="timeout">` fallback rule, `memory_search` (`2500ms` budget) succeeds cleanly!
+      const fallbackSearch = (await searchTool.execute(
+        { query: '编译器目标版本' },
+        { agent } as any,
+      )) as { hits: { itemId: string }[] }
+      expect(fallbackSearch.hits.some(h => h.itemId === v2.itemId)).toBe(true)
+    } finally {
+      await ctx.fiber.dispose()
+      await new Promise<void>(resolveClose => embedServer.close(() => resolveClose()))
     }
   })
 })

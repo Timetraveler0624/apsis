@@ -364,7 +364,7 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     sections.push(
       [
         '### Memory Recall & Tool Discipline',
-        '- Relevant items are auto-injected before each turn in `<apsis-memory-recall>`; NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall omitted="N">` shows `N > 0` or you need to look up a different proper noun/topic not mentioned in the message.',
+        '- Relevant items are auto-injected before each turn in `<apsis-memory-recall>`; NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall status="timeout">` is present, `<apsis-memory-recall omitted="N">` shows `N > 0`, or you need to look up a different proper noun/topic not mentioned in the message.',
         '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',
         writeDiscipline,
       ].join('\n'),

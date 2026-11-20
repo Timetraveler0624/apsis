@@ -1,0 +1,37 @@
+# Agent preset `apsis-chat`: lightweight conversational mode without heavy coding/shell/subagent/plan tools.
+- insert:
+    - id: preset-apsis-chat
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: apsis-chat
+        name: Chat Mode / 对话模式
+        description: Lightweight conversation with memory and web tools only (no shell, file mutation, or heavy coding skills).
+        order: 0
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a helpful AI assistant powered by the {{model}} model.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
+          - id: apsis-chat-skills
+            name: '@apsis-ai/agent-profile/chat-skills'

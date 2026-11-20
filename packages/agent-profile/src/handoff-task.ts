@@ -1,0 +1,156 @@
+import type { Context } from '@deepseek-ai/cordis'
+import { createUserMessage, type ContentBlock, type Message, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { TaskHandoffRecord } from './types.js'
+
+export interface ApsisTaskHandoffMessageSource {
+  readonly kind: 'apsis:task-handoff'
+  readonly form: 'notice'
+  readonly summary: string
+  readonly fromSessionId: string
+  readonly agentId: string
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'apsis:task-handoff': ApsisTaskHandoffMessageSource
+  }
+}
+
+function extractTextFromBlocks(blocks: readonly ContentBlock[] | undefined): string {
+  if (!Array.isArray(blocks)) return ''
+  const parts: string[] = []
+  for (const b of blocks) {
+    if (b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string') {
+      const t = b.text.trim()
+      if (t) parts.push(t)
+    }
+  }
+  return parts.join('\n').trim()
+}
+
+function truncateLine(text: string, maxChars: number): string {
+  const collapsed = text.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) return collapsed
+  return `${collapsed.slice(0, Math.max(20, maxChars - 1))}…`
+}
+
+/**
+ * Pure deterministic fallback summarizer for `handoffToTaskSession`:
+ * extracts recent genuine user/assistant dialogue turns while filtering out internal recall/catalog injections.
+ */
+export function buildDeterministicChatSummary(
+  messages: readonly Message[],
+  options: { readonly maxTurns?: number; readonly maxTotalChars?: number } = {},
+): string {
+  const maxEntries = Math.max(2, (options.maxTurns ?? 6) * 2)
+  const maxChars = Math.max(300, options.maxTotalChars ?? 1600)
+
+  const dialogue: { readonly role: 'User' | 'Assistant'; readonly text: string }[] = []
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue
+    if (msg.role === 'user') {
+      const srcKind = (msg.source as { kind?: string } | undefined)?.kind
+      if (srcKind && srcKind !== 'user' && srcKind !== 'retry') continue
+      const text = extractTextFromBlocks(msg.content)
+      if (text) dialogue.push({ role: 'User', text })
+    } else if (msg.role === 'assistant') {
+      const text = extractTextFromBlocks(msg.content)
+      if (text) dialogue.push({ role: 'Assistant', text })
+    }
+  }
+
+  if (dialogue.length === 0) {
+    return 'Handoff from previous chat session (no prior dialogue messages recorded).'
+  }
+
+  const tail = dialogue.slice(-maxEntries)
+  const lines: string[] = []
+  let usedChars = 0
+  for (const entry of tail) {
+    const line = `- **${entry.role}**: ${truncateLine(entry.text, 280)}`
+    if (usedChars + line.length > maxChars && lines.length > 0) break
+    lines.push(line)
+    usedChars += line.length + 1
+  }
+  return lines.join('\n')
+}
+
+export async function summarizeSessionForTaskHandoff(options: {
+  readonly ctx: Context
+  readonly agentId: string
+  readonly messages: readonly Message[]
+  readonly note?: string
+  readonly useAuxiliaryLlm?: boolean
+}): Promise<string> {
+  const deterministic = buildDeterministicChatSummary(options.messages)
+  if (options.useAuxiliaryLlm === false || options.messages.length === 0) {
+    return deterministic
+  }
+
+  const coreInfra = (
+    options.ctx as unknown as {
+      get(k: 'apsisCoreInfra'): Context['apsisCoreInfra'] | undefined
+    }
+  ).get('apsisCoreInfra')
+  if (!coreInfra) return deterministic
+
+  // Only attempt auxiliary LLM summarization when a route is actually configured/resolvable,
+  // with a tight 3500ms timeout so task handoff always feels instant!
+  const route = coreInfra.resolveModelSlot('judge')
+  if (!route) return deterministic
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(new Error('Task handoff summary timeout')), 3500)
+  timer.unref?.()
+
+  try {
+    const res = await coreInfra.invokeAuxiliaryModel({
+      category: 'agent:task-handoff',
+      slot: 'judge',
+      scopeKey: `agent:${options.agentId}`,
+      system:
+        'Summarize the key goals, decisions, constraints, and open action items from this conversation so a newly opened Task Mode coding session can immediately execute them. Output concise bullet points in the same language as the conversation (max 250 words).',
+      prompt: [
+        '<conversation-excerpt>',
+        deterministic,
+        '</conversation-excerpt>',
+        ...(options.note?.trim()
+          ? [`<user-handoff-note>\n${options.note.trim()}\n</user-handoff-note>`]
+          : []),
+      ].join('\n\n'),
+      temperature: 0.2,
+      signal: controller.signal,
+    })
+    const cleaned = res.text
+      .replace(/<think>[\s\S]*?<\/think>/giu, '')
+      .trim()
+    return cleaned.length > 0 ? cleaned.slice(0, 2000) : deterministic
+  } catch {
+    return deterministic
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export function buildTaskHandoffNoticeMessage(record: TaskHandoffRecord): UserMessage {
+  const lines = [
+    `<apsis-task-handoff from_session="${record.fromSessionId}" agent="${record.agentId}" created_at="${record.createdAt}">`,
+    'Context carried over from your previous Chat Mode discussion with the user:',
+    record.summary.trim(),
+    ...(record.note?.trim() ? ['', `Task Handoff Note: ${record.note.trim()}`] : []),
+    '</apsis-task-handoff>',
+  ]
+  const summaryOneLine = record.note?.trim()
+    ? `Task handoff from ${record.fromSessionId.slice(0, 8)}: ${record.note.trim().slice(0, 120)}`
+    : `Task handoff context from chat session ${record.fromSessionId.slice(0, 8)}`
+  return createUserMessage({
+    source: {
+      kind: 'apsis:task-handoff',
+      form: 'notice',
+      summary: summaryOneLine,
+      fromSessionId: record.fromSessionId,
+      agentId: record.agentId,
+    },
+    content: [{ type: 'text', text: lines.join('\n') }],
+  })
+}

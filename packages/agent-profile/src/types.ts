@@ -1,0 +1,247 @@
+import type { ApsisLastError, ModelRouteConfig } from '@apsis-ai/core-infra'
+
+/** Default session mode an Agent opens in when a new conversation is started for it. */
+export type AgentDefaultMode = 'chat' | 'task'
+
+/** High-level session capability mode classification surfaced to Phase 4 UI. */
+export type SessionModeKind = 'chat' | 'task' | 'creator' | 'custom' | 'legacy'
+
+/** Dual-track persona source: internal managed `SOUL.md` or linked external `.md` file. */
+export type PersonaSourceConfig =
+  | {
+      readonly kind: 'managed'
+      readonly relPath: string
+    }
+  | {
+      readonly kind: 'external'
+      readonly filePath: string
+    }
+
+/** Fine-grained per-Agent skill visibility filter for shared `~/.agents/skills` & `$DSH_HOME/skills`. */
+export interface SkillFilterConfig {
+  /**
+   * Skills explicitly permitted inside `apsis-chat` (Chat Mode).
+   * Empty or omitted means pure conversation with zero `<available_skills>` engineering catalog.
+   */
+  readonly chatAllowedSkills?: readonly string[]
+  /** Skills hidden across all modes for this Agent. */
+  readonly blockedSkills?: readonly string[]
+}
+
+/** Durable Agent Profile entry stored in `$DSH_HOME/agents/profiles.json`. */
+export interface AgentProfileRecord {
+  /** Immutable kebab/snake safe slug (`1:1` with `@apsis-ai/memory` partition directory). */
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor: string
+  readonly bio: string
+  readonly personaSource: PersonaSourceConfig
+  readonly primaryModel?: ModelRouteConfig
+  /** Optional initial `cwd` suggestion for new sessions; never restricts read access outside it. */
+  readonly defaultWorkspace?: string
+  readonly defaultMode: AgentDefaultMode
+  readonly skillFilter?: SkillFilterConfig
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Non-blocking runtime status of an Agent's persona source. */
+export interface PersonaStatusView {
+  readonly state: 'ready' | 'empty' | 'cached_fallback' | 'missing_empty'
+  readonly targetFilePath: string
+  readonly charCount: number
+  readonly warning?: string
+  readonly lastSyncedAt?: string
+}
+
+/** Read result returned by `readPersonaPrompt(agentId)`. */
+export interface PersonaReadResult {
+  readonly agentId: string
+  readonly content: string
+  readonly source: PersonaSourceConfig
+  readonly status: PersonaStatusView
+}
+
+/** Wire-safe Agent Profile summary projected onto `/api/apsis/stream` (`topic: 'agents'`). */
+export interface AgentProfileSummary extends AgentProfileRecord {
+  readonly personaStatus: PersonaStatusView
+}
+
+/** Persisted `profiles.json` envelope on disk. */
+export interface PersistedAgentProfilesFile {
+  readonly schemaVersion: 1
+  readonly activeAgentId: string
+  readonly profiles: readonly AgentProfileRecord[]
+}
+
+/** Input for creating a new Agent Profile. */
+export interface CreateAgentProfileInput {
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly personaSource?: PersonaSourceConfig
+  readonly initialPersonaContent?: string
+  readonly primaryModel?: ModelRouteConfig | null
+  readonly defaultWorkspace?: string | null
+  readonly defaultMode?: AgentDefaultMode
+  readonly skillFilter?: SkillFilterConfig
+}
+
+/** Input for mutating an existing Agent Profile (`agentId` is immutable!). */
+export interface UpdateAgentProfileInput {
+  readonly displayName?: string
+  readonly avatar?: string | null
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly personaSource?: PersonaSourceConfig
+  readonly primaryModel?: ModelRouteConfig | null
+  readonly defaultWorkspace?: string | null
+  readonly defaultMode?: AgentDefaultMode
+  readonly skillFilter?: SkillFilterConfig | null
+}
+
+/** Registered preset entry projected for UI mode pickers. */
+export interface ModePresetView {
+  readonly presetId: string
+  readonly modeKind: SessionModeKind
+  readonly name?: string
+  readonly description?: string
+  readonly isDefault: boolean
+  readonly broken?: string
+}
+
+/** Durable provenance payload written to `plugin:apsis-agent-profile/task-handoff`. */
+export interface TaskHandoffRecord {
+  readonly fromSessionId: string
+  readonly agentId: string
+  readonly summary: string
+  readonly note?: string
+  readonly createdAt: string
+}
+
+/** Live foreground session state projected onto SSE `agents` topic. */
+export interface SessionAgentModeView {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly presetId: string | null
+  readonly modeKind: SessionModeKind
+  readonly locked: boolean
+  readonly planModeActive: boolean
+  readonly planModePending: boolean
+  readonly handoffFromSessionId?: string
+  readonly handoffSummary?: string
+  readonly handoffNote?: string
+  readonly handoffCreatedAt?: string
+}
+
+/** Result returned by `handoffToTaskSession`. */
+export interface TaskHandoffResult {
+  readonly fromSessionId: string
+  readonly taskSessionId: string
+  readonly agentId: string
+  readonly presetId: string
+  readonly cwd: string
+  readonly summary: string
+  readonly note?: string
+  readonly createdAt: string
+}
+
+/** Snapshot metadata for a backed-up custom bundle under `$DSH_HOME/profiles/apsis/.custom-bundle-backups/`. */
+export interface CustomBundleBackupSummary {
+  readonly backupId: string
+  readonly bundleId: string
+  readonly bundleDir: string
+  readonly existedBefore: boolean
+  readonly createdAt: string
+  readonly note?: string
+}
+
+/** Complete `/api/apsis/stream` (`topic: 'agents'`) & `/api/apsis/agents/snapshot` state slice. */
+export interface ApsisAgentProfileSnapshot {
+  readonly revision: number
+  readonly defaultAgentId: string
+  readonly activeAgentId: string
+  readonly profiles: readonly AgentProfileSummary[]
+  readonly availablePresets: readonly ModePresetView[]
+  readonly sessions: Readonly<Record<string, SessionAgentModeView>>
+  readonly customBundleBackups: readonly CustomBundleBackupSummary[]
+  readonly lastError: ApsisLastError | null
+}
+
+/** Discriminated action union accepted by `POST /api/apsis/agents/actions`. */
+export type AgentProfileClientActionRequest =
+  | { readonly action: 'list_profiles' }
+  | {
+      readonly action: 'get_profile'
+      readonly agentId: string
+      readonly includePersonaContent?: boolean
+    }
+  | {
+      readonly action: 'create_profile'
+      readonly input: CreateAgentProfileInput
+    }
+  | {
+      readonly action: 'update_profile'
+      readonly agentId: string
+      readonly patch: UpdateAgentProfileInput
+    }
+  | {
+      readonly action: 'delete_profile'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'set_active_agent'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'write_managed_persona'
+      readonly agentId: string
+      readonly content: string
+    }
+  | {
+      readonly action: 'link_external_persona'
+      readonly agentId: string
+      readonly filePath: string
+    }
+  | {
+      readonly action: 'unlink_external_persona'
+      readonly agentId: string
+      readonly copyCachedToManaged?: boolean
+    }
+  | {
+      readonly action: 'refresh_external_persona'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'bind_session'
+      readonly sessionId: string
+      readonly agentId: string
+      readonly preservePreset?: boolean
+    }
+  | {
+      readonly action: 'select_session_mode'
+      readonly sessionId: string
+      readonly mode: string
+    }
+  | {
+      readonly action: 'handoff_to_task'
+      readonly fromSessionId: string
+      readonly summary?: string
+      readonly note?: string
+      readonly cwd?: string
+    }
+  | {
+      readonly action: 'backup_custom_bundle'
+      readonly bundleId: string
+      readonly note?: string
+    }
+  | {
+      readonly action: 'list_custom_bundle_backups'
+    }
+  | {
+      readonly action: 'rollback_custom_bundle'
+      readonly backupId: string
+    }

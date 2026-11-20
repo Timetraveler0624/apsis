@@ -23,11 +23,15 @@
     "bundle": {
       "patch": [
         "./cordis.patch.yml",
+        "./presets/apsis-chat.patch.yml",
+        "./presets/apsis-task.patch.yml",
+        "./presets/apsis-creator.patch.yml",
         "./presets/apsis.patch.yml"
       ]
     }
   },
   "dependencies": {
+    "@apsis-ai/agent-profile": "workspace:*",
     "@apsis-ai/core-infra": "workspace:*",
     "@apsis-ai/memory": "workspace:*",
     "@apsis-ai/ui-shell": "workspace:*",
@@ -35,6 +39,7 @@
     "@deepseek-ai/schemastery": "catalog:",
     "@deepseek-ai/dsh-agent-preset": "catalog:",
     "@deepseek-ai/dsh-base": "catalog:",
+    "@deepseek-ai/dsh-tool-cordis": "catalog:",
     "@deepseek-ai/dsh-web-app": "catalog:",
     "dsh-spotlight": "catalog:",
     "dshmarket": "catalog:"

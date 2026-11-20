@@ -845,9 +845,35 @@ export function apply(ctx: Context, config: Config = {}): void {
     return client
   }
 
+  interface LooseAgentProfileService {
+    listProfiles?(): readonly {
+      readonly agentId: string
+      readonly displayName: string
+      readonly primaryModel?: { readonly provider: string; readonly model: string }
+    }[]
+    getProfile?(agentId: string):
+      | {
+          readonly agentId: string
+          readonly displayName: string
+          readonly primaryModel?: { readonly provider: string; readonly model: string }
+        }
+      | undefined
+    readPersonaPrompt?(agentId?: string): { readonly content: string }
+    resolvePersonaTargetFilePath?(agentId: string): string
+    notifyPersonaMutated?(agentId: string): void
+  }
+
+  const getAgentProfileSvc = (): LooseAgentProfileService | undefined => {
+    return (
+      ctx as unknown as { get(k: 'apsisAgentProfile'): LooseAgentProfileService | undefined }
+    ).get('apsisAgentProfile')
+  }
+
   const getAllKnownAgentIds = (): string[] => {
+    const profileIds = (getAgentProfileSvc()?.listProfiles?.() ?? []).map(p => p.agentId)
     const all = new Set<string>([
       getDefaultAgentId(),
+      ...profileIds,
       ...topology.listAgentIds(),
       ...workerClients.keys(),
       ...agentStates.keys(),
@@ -857,7 +883,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const getKnownVocativeList = (): string[] => {
     const configured = readVolatile<readonly string[]>(config.knownVocatives, [])
-    return [...new Set([...getAllKnownAgentIds(), ...configured])]
+    const displayNames = (getAgentProfileSvc()?.listProfiles?.() ?? [])
+      .map(p => p.displayName.trim())
+      .filter(Boolean)
+    return [...new Set([...getAllKnownAgentIds(), ...displayNames, ...configured])]
   }
 
   const reconcileAgentIndex = async (
@@ -2813,6 +2842,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const resolveAgentPrimaryModelFallback = (agentId: string): ModelRouteConfig | null => {
+    const profileModel = getAgentProfileSvc()?.getProfile?.(agentId)?.primaryModel
+    if (profileModel?.provider?.trim() && profileModel?.model?.trim()) {
+      return {
+        provider: profileModel.provider.trim(),
+        model: profileModel.model.trim(),
+      }
+    }
     const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
     if (agentsSvc) {
       for (const liveAgent of agentsSvc.list()) {
@@ -2969,7 +3005,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
           selfCognitionModel: selfModelCfg,
           agentPrimaryModel: primaryRoute,
-          ...(opts?.agentPersonaPrompt ? { agentPersonaPrompt: opts.agentPersonaPrompt } : {}),
+          ...(() => {
+            const resolvedPersona =
+              opts?.agentPersonaPrompt ??
+              getAgentProfileSvc()?.readPersonaPrompt?.(agentId)?.content?.trim()
+            return resolvedPersona ? { agentPersonaPrompt: resolvedPersona } : {}
+          })(),
           sharePublicFacts: readVolatile(config.sharePublicFacts, true),
           journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
           maxSessionsPerRun: maxPerRun,
@@ -4402,8 +4443,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const selfMarkdown = cas.read(paths.selfCognitionFile).content.slice(0, 2000)
       const coreMarkdown = cas.read(paths.coreFile).content.slice(0, 2000)
-      const personaHeader = opts?.agentPersonaPrompt?.trim()
-        ? `Persona Identity Reference:\n${opts.agentPersonaPrompt.trim().slice(0, 1500)}\n\n`
+      const effectivePersonaPrompt =
+        opts?.agentPersonaPrompt?.trim() ||
+        getAgentProfileSvc()?.readPersonaPrompt?.(agentId)?.content?.trim() ||
+        ''
+      const personaHeader = effectivePersonaPrompt
+        ? `Persona Identity Reference:\n${effectivePersonaPrompt.slice(0, 1500)}\n\n`
         : ''
 
       const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by your user partner.
@@ -4487,8 +4532,24 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     const paths = topology.ensureAgentScaffold(agentId)
     const coreInfra = getCoreInfra()
 
-    const runReview = (): ReviewGrowthProposalResult =>
-      reviewAndApplyGrowthProposal({
+    const runReview = (): ReviewGrowthProposalResult => {
+      let resolvedExplicitPersonaFile = opts.explicitPersonaFilePath
+      if (!resolvedExplicitPersonaFile) {
+        const existingProps = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+        const targetProp = existingProps.find(p => p.id === proposalId)
+        const rawTargetSpec = (opts.targetRelPath ?? targetProp?.targetRelPath ?? '')
+          .trim()
+          .replace(/\\/g, '/')
+        if (
+          rawTargetSpec === 'SOUL.md' ||
+          rawTargetSpec === 'PERSONA.md' ||
+          rawTargetSpec === 'EXTERNAL_PERSONA'
+        ) {
+          resolvedExplicitPersonaFile =
+            getAgentProfileSvc()?.resolvePersonaTargetFilePath?.(agentId)
+        }
+      }
+      return reviewAndApplyGrowthProposal({
         paths,
         cas,
         proposalId,
@@ -4496,10 +4557,11 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         decision: opts.decision,
         ...(opts.feedback ? { feedback: opts.feedback } : {}),
         ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
-        ...(opts.explicitPersonaFilePath
-          ? { explicitPersonaFilePath: opts.explicitPersonaFilePath }
+        ...(resolvedExplicitPersonaFile
+          ? { explicitPersonaFilePath: resolvedExplicitPersonaFile }
           : {}),
       })
+    }
 
     const res = coreInfra
       ? await coreInfra.enqueueTask({
@@ -4516,6 +4578,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
 
     if (res.applied) {
       frozenPromptCache.clear()
+      getAgentProfileSvc()?.notifyPersonaMutated?.(agentId)
       await reconcileAgentIndex(agentId, false, false)
     }
     bumpAgentRevision(agentId)
@@ -4540,6 +4603,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       versionId,
     })
     frozenPromptCache.clear()
+    getAgentProfileSvc()?.notifyPersonaMutated?.(agentId)
     await reconcileAgentIndex(agentId, false, false)
     bumpAgentRevision(agentId)
     emitChange()

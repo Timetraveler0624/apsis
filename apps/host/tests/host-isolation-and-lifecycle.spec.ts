@@ -85,26 +85,58 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
 })
 
 describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
-  it('keeps preset-apsis plugin roster aligned with upstream preset-standard and preserves full plan-mode protocol', () => {
+  it('keeps preset-apsis & preset-apsis-task aligned with upstream preset-standard, preset-apsis-creator aligned with preset-cordis, and preset-apsis-chat lightweight', () => {
     const apsisPresetPath = fileURLToPath(
       new URL('../../../packages/bundle-app/presets/apsis.patch.yml', import.meta.url),
+    )
+    const apsisTaskPresetPath = fileURLToPath(
+      new URL('../../../packages/bundle-app/presets/apsis-task.patch.yml', import.meta.url),
+    )
+    const apsisCreatorPresetPath = fileURLToPath(
+      new URL('../../../packages/bundle-app/presets/apsis-creator.patch.yml', import.meta.url),
+    )
+    const apsisChatPresetPath = fileURLToPath(
+      new URL('../../../packages/bundle-app/presets/apsis-chat.patch.yml', import.meta.url),
     )
     const upstreamStandardPresetPath = requireFromHost.resolve(
       '@deepseek-ai/dsh-web-app/presets/standard.patch.yml',
     )
+    const upstreamCordisPresetPath = requireFromHost.resolve(
+      '@deepseek-ai/dsh-web-app/presets/cordis.patch.yml',
+    )
 
     const apsisYaml = readFileSync(apsisPresetPath, 'utf8')
-    const upstreamYaml = readFileSync(upstreamStandardPresetPath, 'utf8')
+    const apsisTaskYaml = readFileSync(apsisTaskPresetPath, 'utf8')
+    const apsisCreatorYaml = readFileSync(apsisCreatorPresetPath, 'utf8')
+    const apsisChatYaml = readFileSync(apsisChatPresetPath, 'utf8')
+    const upstreamStandardYaml = readFileSync(upstreamStandardPresetPath, 'utf8')
+    const upstreamCordisYaml = readFileSync(upstreamCordisPresetPath, 'utf8')
 
-    // Skip index 0 (`preset-apsis` vs `preset-standard` root row id) and compare all inner plugin & group IDs
+    // Skip index 0 (`preset-*` root row id) and compare all inner plugin & group IDs
     const apsisPluginIds = extractPresetPluginIds(apsisYaml).slice(1)
-    const upstreamPluginIds = extractPresetPluginIds(upstreamYaml).slice(1)
-    expect(apsisPluginIds).toEqual(upstreamPluginIds)
+    const apsisTaskPluginIds = extractPresetPluginIds(apsisTaskYaml).slice(1)
+    const upstreamStandardIds = extractPresetPluginIds(upstreamStandardYaml).slice(1)
+    expect(apsisPluginIds).toEqual(upstreamStandardIds)
+    expect(apsisTaskPluginIds).toEqual(upstreamStandardIds)
+
+    const apsisCreatorPluginIds = extractPresetPluginIds(apsisCreatorYaml).slice(1)
+    const upstreamCordisIds = extractPresetPluginIds(upstreamCordisYaml).slice(1)
+    expect(apsisCreatorPluginIds).toEqual(upstreamCordisIds)
+
+    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/plan plugins
+    const chatPluginIds = extractPresetPluginIds(apsisChatYaml).slice(1)
+    expect(chatPluginIds).not.toContain('tool-bash')
+    expect(chatPluginIds).not.toContain('tool-pwsh')
+    expect(chatPluginIds).not.toContain('tool-fs')
+    expect(chatPluginIds).not.toContain('plan-mode')
+    expect(chatPluginIds).not.toContain('tool-subagent')
+    expect(chatPluginIds).toContain('tool-web')
+    expect(chatPluginIds).toContain('apsis-chat-skills')
 
     // Verify protocol-critical plan-mode clauses were not accidentally summarized away
-    expect(apsisYaml).toContain('Make exit_plan_mode the only and final tool call in that assistant response')
-    expect(apsisYaml).toContain('Do not use todo_write to track this planning phase')
-    expect(apsisYaml).toContain('conversational agreement')
+    expect(apsisTaskYaml).toContain('Make exit_plan_mode the only and final tool call in that assistant response')
+    expect(apsisTaskYaml).toContain('Do not use todo_write to track this planning phase')
+    expect(apsisTaskYaml).toContain('conversational agreement')
   })
 })
 
@@ -153,18 +185,34 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + memory + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + agent-profile + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
         expect(getService('apsisMemory')).toBeDefined()
+        expect(getService('apsisAgentProfile')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
 
-        // Verify core-infra & memory snapshot endpoints enforce authentication (unauthenticated -> 401/403)
+        // Verify `apsis-chat`, `apsis-task`, `apsis-creator` presets all activate cleanly without broken diagnostics
+        const presetsSvc = getService('agentPresets') as {
+          defaultId: string
+          list(): Promise<{ id: string; broken?: string }[]>
+        }
+        expect(presetsSvc.defaultId).toBe('apsis-task')
+        const roster = await presetsSvc.list()
+        for (const expectedId of ['apsis-chat', 'apsis-task', 'apsis-creator', 'apsis']) {
+          const found = roster.find(p => p.id === expectedId)
+          expect(found, `expected preset ${expectedId} to be registered`).toBeDefined()
+          expect(found?.broken).toBeUndefined()
+        }
+
+        // Verify core-infra, memory & agent-profile snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthSnapshot.status)
         const unauthMemSnapshot = await fetch(`${host.url}api/apsis/memory/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthMemSnapshot.status)
+        const unauthAgentSnapshot = await fetch(`${host.url}api/apsis/agents/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthAgentSnapshot.status)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

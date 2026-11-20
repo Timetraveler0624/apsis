@@ -4,7 +4,7 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: apsis
-        order: 0
+        order: 99
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'

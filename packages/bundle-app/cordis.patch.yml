@@ -3,6 +3,7 @@
 
 - id: system-prompt
   config:
+    includeHarnessIdentity: false
     personaPrefix: >-
       You are a helpful AI assistant powered by the {{model}} model.
 
@@ -20,12 +21,12 @@
     openBrowser: !!js ctx.webStartup.openBrowser
     printUrl: !!js "process.env.APSIS_PRINT_ENTRY_URL !== '0'"
 
-# Default new sessions to the neutral Apsis preset while keeping official presets available.
+# Default new sessions to `apsis-task` while exposing `apsis-chat`, `apsis-task`, `apsis-creator`, and custom presets.
 - id: agent-preset-registry
   config:
-    default: apsis
+    default: apsis-task
 
-# Mount Apsis shared background infrastructure (`apsisRuntime` + `apsisCoreInfra`) and vetted MIT community plugins.
+# Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, and vetted MIT community plugins.
 - insert:
     - id: apsis-core-infra
       name: '@apsis-ai/core-infra'
@@ -34,6 +35,9 @@
 
     - id: apsis-memory
       name: '@apsis-ai/memory'
+
+    - id: apsis-agent-profile
+      name: '@apsis-ai/agent-profile'
 
     - id: dsh-market
       name: 'dshmarket'

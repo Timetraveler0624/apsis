@@ -282,10 +282,12 @@ export function apply(ctx: Context): () => void {
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'apsis-core-infra: locale')
   const t = ctx.locale.bind(LOCALE_NS)
   const form = ctx.configForms.get<CoreInfraEditableSettings>(SETTINGS_FORM_ID)
+  const subscribeForm = (listener: () => void): (() => void) => form.subscribe(listener)
+  const getFormSnapshot = () => form.getSnapshot()
 
   const CoreInfraSettingsPanel: React.FC = () => {
     const infraSnap = useSyncExternalStore(coreStore.subscribe, coreStore.getSnapshot)
-    const formSnap = useSyncExternalStore(form.subscribe, form.getSnapshot)
+    const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot)
     const [catalogGroups, setCatalogGroups] = useState<readonly CatalogProviderGroup[]>([])
     const [showAdvanced, setShowAdvanced] = useState(false)
 
@@ -318,7 +320,7 @@ export function apply(ctx: Context): () => void {
       }
     }, [])
 
-    const values = (formSnap as unknown as { values?: Partial<CoreInfraEditableSettings> })?.values ?? {}
+    const values: Partial<CoreInfraEditableSettings> = formSnap.value ?? {}
     const organizerEncoded = encodeModelRoute(
       values.organizerModel ?? infraSnap?.modelSlots.organizer.configured ?? undefined,
     )

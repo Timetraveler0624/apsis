@@ -4,8 +4,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: apsis-creator
-        name: Creator Mode / 创造模式
-        description: AI-guided customization of Apsis presets, tools, and local bundles via live runtime inspection.
+        name: 创造模式 (Creator)
+        description: 和 AI 对话定制 Apsis：实时自省运行时状态，组合工具、提示词与自定义模式预设。
         order: 2
         plugins:
           - id: persona

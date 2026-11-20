@@ -4,6 +4,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: apsis
+        name: Apsis 兼容基准
+        description: 兼容基准预设（日常使用请优先选择对话模式或任务模式）。
         order: 99
         plugins:
           - id: persona

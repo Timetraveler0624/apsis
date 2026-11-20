@@ -324,13 +324,15 @@ export function apply(ctx: Context): () => void {
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'apsis-memory: locale')
   const t = ctx.locale.bind(LOCALE_NS)
   const form = ctx.configForms.get<MemoryEditableSettings>(SETTINGS_FORM_ID)
+  const subscribeForm = (listener: () => void): (() => void) => form.subscribe(listener)
+  const getFormSnapshot = () => form.getSnapshot()
 
   const MemorySettingsPanel: React.FC = () => {
     const snap = useSyncExternalStore(store.subscribe, store.getSnapshot)
-    const formSnap = useSyncExternalStore(form.subscribe, form.getSnapshot)
+    const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot)
     const [showAdvanced, setShowAdvanced] = useState(false)
 
-    const values = (formSnap as unknown as { values?: Partial<MemoryEditableSettings> })?.values ?? {}
+    const values: Partial<MemoryEditableSettings> = formSnap.value ?? {}
     const enabled = values.enabled ?? true
     const shareFacts = values.sharePublicFacts ?? snap?.sharePublicFacts ?? true
     const awaySummary = values.enableAwaySoloSummary ?? true

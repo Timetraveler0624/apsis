@@ -4,8 +4,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: apsis-task
-        name: Task Mode / 任务模式
-        description: Full workspace, file, terminal, subagent, skill, and /plan workflow.
+        name: 任务模式 (Task)
+        description: 完整工程与创作工作台，包含文件读写、终端执行、子代理协作、技能与 /plan 规划。
         order: 1
         plugins:
           - id: persona

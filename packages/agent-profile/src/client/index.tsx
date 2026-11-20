@@ -274,18 +274,19 @@ export function apply(ctx: Context): () => void {
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'apsis-agent-profile: locale')
   const t = ctx.locale.bind(LOCALE_NS)
   const form = ctx.configForms.get<AgentProfileEditableSettings>(SETTINGS_FORM_ID)
+  const subscribeForm = (listener: () => void): (() => void) => form.subscribe(listener)
+  const getFormSnapshot = () => form.getSnapshot()
 
   const AgentProfileSettingsPanel: React.FC = () => {
     const snap = useSyncExternalStore(store.subscribe, store.getSnapshot)
-    const formSnap = useSyncExternalStore(form.subscribe, form.getSnapshot)
+    const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot)
     const [newSlug, setNewSlug] = useState('')
     const [newName, setNewName] = useState('')
     const [newExtPath, setNewExtPath] = useState('')
     const [newMode, setNewMode] = useState<'chat' | 'task'>('chat')
     const [feedback, setFeedback] = useState<string | null>(null)
 
-    const values =
-      (formSnap as unknown as { values?: Partial<AgentProfileEditableSettings> })?.values ?? {}
+    const values: Partial<AgentProfileEditableSettings> = formSnap.value ?? {}
     const autoApply = values.autoApplyActiveAgentOnNewSession ?? true
 
     const cardStyle: React.CSSProperties = {

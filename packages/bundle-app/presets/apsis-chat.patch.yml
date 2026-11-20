@@ -4,8 +4,8 @@
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: apsis-chat
-        name: Chat Mode / 对话模式
-        description: Lightweight conversation with memory and web tools only (no shell, file mutation, or heavy coding skills).
+        name: 对话模式 (Chat)
+        description: 纯净日常交流，仅开启长期记忆与联网检索，不挂载终端、文件修改或重型工程技能。
         order: 0
         plugins:
           - id: persona

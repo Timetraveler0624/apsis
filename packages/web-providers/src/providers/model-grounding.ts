@@ -1,0 +1,942 @@
+import type { Context } from '@deepseek-ai/cordis'
+import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import {
+  WebError,
+  type WebSearchProvider,
+  type WebSearchRequest,
+  type WebSearchResult,
+  type WebSearchSource,
+} from '@deepseek-ai/dsh-web'
+import type { BackgroundUsageLedger } from '@apsis-ai/core-infra'
+import { readPiAiRouteHints, resolveAnthropicApiKeyOnly, resolvePiAiApiKey } from '../credentials.js'
+import {
+  clampMaxResults,
+  isRecord,
+  isValidHttpUrl,
+  nonEmptyString,
+  normalizeBaseUrl,
+  normalizeSources,
+  requestJson,
+  type FetchLike,
+} from '../http.js'
+import type { ModelGroundingProviderId } from '../types.js'
+
+export const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash'
+
+export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+export const DEFAULT_OPENAI_MODEL = 'gpt-4.1-mini'
+
+export const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
+export const DEFAULT_ANTHROPIC_MODEL = 'claude-haiku-4-5'
+export const DEFAULT_ANTHROPIC_VERSION = '2023-06-01'
+
+export const DEFAULT_OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
+export const DEFAULT_OPENROUTER_MODEL = 'openai/gpt-4o-mini'
+
+export const WEB_GROUNDING_LEDGER_CATEGORY = 'web:grounding' as const
+
+export interface ModelGroundingRuntimeConfig {
+  readonly enableWebSearch: boolean
+  readonly requestTimeoutMs: number
+  readonly geminiGroundingEnabled: boolean
+  readonly geminiModel: string
+  readonly geminiBaseURL: string
+  readonly geminiApiKeyEnv: string
+  readonly openaiWebSearchEnabled: boolean
+  readonly openaiModel: string
+  readonly openaiBaseURL: string
+  readonly openaiApiKeyEnv: string
+  readonly openaiSearchContextSize: 'low' | 'medium' | 'high'
+  readonly claudeWebSearchEnabled: boolean
+  readonly claudeModel: string
+  readonly claudeBaseURL: string
+  readonly claudeApiKeyEnv: string
+  readonly claudeMaxUses: number
+  readonly openrouterOnlineEnabled: boolean
+  readonly openrouterModel: string
+  readonly openrouterBaseURL: string
+  readonly openrouterApiKeyEnv: string
+}
+
+export interface ModelGroundingProviderDeps {
+  readonly ctx: Context
+  readonly getConfig: () => ModelGroundingRuntimeConfig
+  readonly getLedger: () => BackgroundUsageLedger | undefined
+  readonly fetchImpl?: FetchLike
+  readonly onSearchComplete?: (info: {
+    readonly providerId: ModelGroundingProviderId
+    readonly query: string
+    readonly result?: WebSearchResult
+    readonly durationMs: number
+    readonly status: 'ok' | 'aborted' | 'error'
+    readonly errorMessage?: string
+  }) => void
+}
+
+function assertSearchEnabled(cfg: ModelGroundingRuntimeConfig): void {
+  if (!cfg.enableWebSearch) {
+    throw new WebError(
+      'Web search is disabled in Apsis settings (enableWebSearch: false). Local web_fetch remains active.',
+      'WEB_SEARCH_DISABLED',
+    )
+  }
+}
+
+function toSafeInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
+}
+
+function recordGroundingUsage(
+  getLedger: () => BackgroundUsageLedger | undefined,
+  params: {
+    readonly provider: string
+    readonly model: string
+    readonly durationMs: number
+    readonly status: 'ok' | 'aborted' | 'error'
+    readonly usage?: Partial<TokenUsage>
+  },
+): void {
+  const ledger = getLedger()
+  if (!ledger) return
+  try {
+    ledger.record({
+      category: WEB_GROUNDING_LEDGER_CATEGORY,
+      slot: 'custom',
+      provider: params.provider,
+      model: params.model,
+      durationMs: params.durationMs,
+      status: params.status,
+      ...(params.usage ? { usage: params.usage } : {}),
+    })
+  } catch {
+    // Ledger persistence failures must never fail the search result
+  }
+}
+
+function buildSearchPrompt(query: string, maxResults: number): string {
+  return [
+    'Perform a live web search for the query below and provide a concise, factual summary grounded in up-to-date web sources.',
+    `Aim to cover up to ${String(maxResults)} authoritative sources when available.`,
+    `Query: ${query}`,
+  ].join('\n')
+}
+
+/**
+ * Parse Gemini `generateContent` response with `google_search` grounding metadata.
+ */
+export function mapGeminiGroundingResponse(payload: unknown): {
+  readonly result: WebSearchResult
+  readonly usage?: Partial<TokenUsage>
+} {
+  if (!isRecord(payload)) {
+    throw new WebError('Gemini grounding returned an invalid JSON payload', 'WEB_PROVIDER_ERROR')
+  }
+
+  const candidates = Array.isArray(payload.candidates) ? payload.candidates : []
+  const first = candidates.length > 0 && isRecord(candidates[0]) ? candidates[0] : undefined
+  const contentObj = first && isRecord(first.content) ? first.content : undefined
+  const parts = Array.isArray(contentObj?.parts) ? contentObj.parts : []
+
+  const textParts: string[] = []
+  for (const part of parts) {
+    if (!isRecord(part)) continue
+    if (part.thought === true) continue
+    const text = nonEmptyString(part.text)
+    if (text) textParts.push(text)
+  }
+  const content = textParts.length > 0 ? textParts.join('\n\n') : undefined
+
+  const grounding = first && isRecord(first.groundingMetadata) ? first.groundingMetadata : undefined
+  const chunks = Array.isArray(grounding?.groundingChunks) ? grounding.groundingChunks : []
+  const supports = Array.isArray(grounding?.groundingSupports) ? grounding.groundingSupports : []
+
+  // Map chunk index -> grounded support text snippet
+  const snippetByChunkIdx = new Map<number, string[]>()
+  for (const support of supports) {
+    if (!isRecord(support)) continue
+    const segment = isRecord(support.segment) ? nonEmptyString(support.segment.text) : undefined
+    const indices = Array.isArray(support.groundingChunkIndices) ? support.groundingChunkIndices : []
+    if (!segment) continue
+    for (const idx of indices) {
+      if (typeof idx === 'number' && Number.isInteger(idx)) {
+        const list = snippetByChunkIdx.get(idx) ?? []
+        if (list.length < 2 && !list.includes(segment)) {
+          list.push(segment)
+          snippetByChunkIdx.set(idx, list)
+        }
+      }
+    }
+  }
+
+  const sourceCandidates: (Partial<WebSearchSource> & { url?: string })[] = []
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]
+    if (!isRecord(chunk) || !isRecord(chunk.web)) continue
+    const url = nonEmptyString(chunk.web.uri) ?? nonEmptyString(chunk.web.url)
+    if (!url) continue
+    const title = nonEmptyString(chunk.web.title)
+    const snippets = snippetByChunkIdx.get(i)
+    const snippet = snippets && snippets.length > 0 ? snippets.join(' ') : undefined
+    sourceCandidates.push({
+      url,
+      ...(title !== undefined ? { title } : {}),
+      ...(snippet !== undefined ? { snippet } : {}),
+    })
+  }
+
+  let usage: Partial<TokenUsage> | undefined
+  if (isRecord(payload.usageMetadata)) {
+    const promptTotal = toSafeInt(payload.usageMetadata.promptTokenCount)
+    const cached = toSafeInt(payload.usageMetadata.cachedContentTokenCount)
+    const output = toSafeInt(payload.usageMetadata.candidatesTokenCount)
+    const reasoning = toSafeInt(payload.usageMetadata.thoughtsTokenCount)
+    usage = {
+      inputTokens: Math.max(0, promptTotal - cached),
+      cacheReadTokens: cached,
+      cacheWriteTokens: 0,
+      outputTokens: output,
+      reasoningTokens: reasoning,
+    }
+  }
+
+  return {
+    result: {
+      ...(content !== undefined ? { content } : {}),
+      sources: normalizeSources(sourceCandidates),
+      truncated: false,
+    },
+    ...(usage ? { usage } : {}),
+  }
+}
+
+/**
+ * Parse OpenAI Responses API output with `web_search_preview` tool and `url_citation` annotations.
+ */
+export function mapOpenAiWebSearchResponse(payload: unknown): {
+  readonly result: WebSearchResult
+  readonly usage?: Partial<TokenUsage>
+} {
+  if (!isRecord(payload)) {
+    throw new WebError('OpenAI web search returned an invalid JSON payload', 'WEB_PROVIDER_ERROR')
+  }
+
+  const textParts: string[] = []
+  const sourceCandidates: (Partial<WebSearchSource> & { url?: string })[] = []
+
+  const outputItems = Array.isArray(payload.output) ? payload.output : []
+  for (const item of outputItems) {
+    if (!isRecord(item)) continue
+    if (item.type === 'message' && Array.isArray(item.content)) {
+      for (const block of item.content) {
+        if (!isRecord(block)) continue
+        const blockText =
+          block.type === 'output_text' || block.type === 'text' ? nonEmptyString(block.text) : undefined
+        if (blockText) textParts.push(blockText)
+
+        if (Array.isArray(block.annotations)) {
+          for (const ann of block.annotations) {
+            if (!isRecord(ann)) continue
+            if (ann.type !== 'url_citation') continue
+            const url = nonEmptyString(ann.url)
+            if (!url) continue
+            const title = nonEmptyString(ann.title)
+            let snippet: string | undefined
+            if (
+              blockText &&
+              typeof ann.start_index === 'number' &&
+              typeof ann.end_index === 'number' &&
+              ann.end_index > ann.start_index
+            ) {
+              const start = Math.max(0, Math.floor(ann.start_index) - 40)
+              const end = Math.min(blockText.length, Math.floor(ann.end_index) + 80)
+              snippet = nonEmptyString(blockText.slice(start, end))
+            }
+            sourceCandidates.push({
+              url,
+              ...(title !== undefined ? { title } : {}),
+              ...(snippet !== undefined ? { snippet } : {}),
+            })
+          }
+        }
+      }
+    } else if (item.type === 'web_search_call' && isRecord(item.action) && Array.isArray(item.action.sources)) {
+      for (const src of item.action.sources) {
+        if (!isRecord(src)) continue
+        const url = nonEmptyString(src.url)
+        if (!url) continue
+        const title = nonEmptyString(src.title)
+        sourceCandidates.push({ url, ...(title !== undefined ? { title } : {}) })
+      }
+    }
+  }
+
+  const topOutputText = nonEmptyString(payload.output_text)
+  const content = textParts.length > 0 ? textParts.join('\n\n') : topOutputText
+
+  let usage: Partial<TokenUsage> | undefined
+  if (isRecord(payload.usage)) {
+    const inputTotal = toSafeInt(payload.usage.input_tokens)
+    const inputDetails = isRecord(payload.usage.input_tokens_details) ? payload.usage.input_tokens_details : undefined
+    const cached = toSafeInt(inputDetails?.cached_tokens)
+    const output = toSafeInt(payload.usage.output_tokens)
+    const outputDetails = isRecord(payload.usage.output_tokens_details)
+      ? payload.usage.output_tokens_details
+      : undefined
+    const reasoning = toSafeInt(outputDetails?.reasoning_tokens)
+    usage = {
+      inputTokens: Math.max(0, inputTotal - cached),
+      cacheReadTokens: cached,
+      cacheWriteTokens: 0,
+      outputTokens: output,
+      reasoningTokens: reasoning,
+    }
+  }
+
+  return {
+    result: {
+      ...(content !== undefined ? { content } : {}),
+      sources: normalizeSources(sourceCandidates),
+      truncated: false,
+    },
+    ...(usage ? { usage } : {}),
+  }
+}
+
+/**
+ * Parse Anthropic Messages API response with native `web_search_20250305` server tool.
+ */
+export function mapClaudeWebSearchResponse(payload: unknown): {
+  readonly result: WebSearchResult
+  readonly usage?: Partial<TokenUsage>
+} {
+  if (!isRecord(payload)) {
+    throw new WebError('Claude web search returned an invalid JSON payload', 'WEB_PROVIDER_ERROR')
+  }
+
+  const blocks = Array.isArray(payload.content) ? payload.content : []
+  const textParts: string[] = []
+  const citedSnippetByUrl = new Map<string, string>()
+  const fallbackCitations: (Partial<WebSearchSource> & { url?: string })[] = []
+
+  for (const block of blocks) {
+    if (!isRecord(block)) continue
+    if (block.type === 'text') {
+      const text = nonEmptyString(block.text)
+      if (text) textParts.push(text)
+      if (Array.isArray(block.citations)) {
+        for (const cite of block.citations) {
+          if (!isRecord(cite)) continue
+          const url = nonEmptyString(cite.url)
+          if (!url) continue
+          const citedText = nonEmptyString(cite.cited_text)
+          const title = nonEmptyString(cite.title)
+          if (citedText && !citedSnippetByUrl.has(url)) {
+            citedSnippetByUrl.set(url, citedText)
+          }
+          fallbackCitations.push({
+            url,
+            ...(title !== undefined ? { title } : {}),
+            ...(citedText !== undefined ? { snippet: citedText } : {}),
+          })
+        }
+      }
+    }
+  }
+
+  const sourceCandidates: (Partial<WebSearchSource> & { url?: string })[] = []
+  for (const block of blocks) {
+    if (!isRecord(block) || block.type !== 'web_search_tool_result') continue
+    if (!Array.isArray(block.content)) continue
+    for (const item of block.content) {
+      if (!isRecord(item) || item.type !== 'web_search_result') continue
+      const url = nonEmptyString(item.url)
+      if (!url) continue
+      const title = nonEmptyString(item.title)
+      const publishedAt = nonEmptyString(item.page_age)
+      const snippet = citedSnippetByUrl.get(url)
+      sourceCandidates.push({
+        url,
+        ...(title !== undefined ? { title } : {}),
+        ...(snippet !== undefined ? { snippet } : {}),
+        ...(publishedAt !== undefined ? { publishedAt } : {}),
+      })
+    }
+  }
+
+  // Merge any direct URL citations that didn't appear in tool result items
+  for (const cite of fallbackCitations) {
+    sourceCandidates.push(cite)
+  }
+
+  const content = textParts.length > 0 ? textParts.join('\n\n') : undefined
+
+  let usage: Partial<TokenUsage> | undefined
+  if (isRecord(payload.usage)) {
+    usage = {
+      inputTokens: toSafeInt(payload.usage.input_tokens),
+      cacheReadTokens: toSafeInt(payload.usage.cache_read_input_tokens),
+      cacheWriteTokens: toSafeInt(payload.usage.cache_creation_input_tokens),
+      outputTokens: toSafeInt(payload.usage.output_tokens),
+      reasoningTokens: 0,
+    }
+  }
+
+  return {
+    result: {
+      ...(content !== undefined ? { content } : {}),
+      sources: normalizeSources(sourceCandidates),
+      truncated: false,
+    },
+    ...(usage ? { usage } : {}),
+  }
+}
+
+/**
+ * Parse OpenRouter Chat Completions response with `plugins: [{ id: 'web' }]` / `:online` `url_citation` annotations.
+ */
+export function mapOpenRouterOnlineResponse(payload: unknown): {
+  readonly result: WebSearchResult
+  readonly usage?: Partial<TokenUsage>
+} {
+  if (!isRecord(payload)) {
+    throw new WebError('OpenRouter online search returned an invalid JSON payload', 'WEB_PROVIDER_ERROR')
+  }
+
+  const choices = Array.isArray(payload.choices) ? payload.choices : []
+  const firstChoice = choices.length > 0 && isRecord(choices[0]) ? choices[0] : undefined
+  const message = firstChoice && isRecord(firstChoice.message) ? firstChoice.message : undefined
+
+  let content: string | undefined
+  if (typeof message?.content === 'string') {
+    content = nonEmptyString(message.content)
+  } else if (Array.isArray(message?.content)) {
+    const parts = message.content
+      .map(part => (isRecord(part) && typeof part.text === 'string' ? part.text.trim() : ''))
+      .filter(Boolean)
+    if (parts.length > 0) content = parts.join('\n\n')
+  }
+
+  const sourceCandidates: (Partial<WebSearchSource> & { url?: string })[] = []
+  const annotations = Array.isArray(message?.annotations) ? message.annotations : []
+  for (const ann of annotations) {
+    if (!isRecord(ann)) continue
+    if (ann.type !== 'url_citation') continue
+    const nested = isRecord(ann.url_citation) ? ann.url_citation : ann
+    const url = nonEmptyString(nested.url)
+    if (!url) continue
+    const title = nonEmptyString(nested.title)
+    const snippet = nonEmptyString(nested.content) ?? nonEmptyString(nested.snippet)
+    sourceCandidates.push({
+      url,
+      ...(title !== undefined ? { title } : {}),
+      ...(snippet !== undefined ? { snippet } : {}),
+    })
+  }
+
+  // Also support legacy top-level `citations: string[]` returned by some OpenRouter web models (e.g. Perplexity)
+  if (Array.isArray(payload.citations)) {
+    for (const rawUrl of payload.citations) {
+      const url = nonEmptyString(rawUrl)
+      if (url) sourceCandidates.push({ url })
+    }
+  }
+
+  let usage: Partial<TokenUsage> | undefined
+  if (isRecord(payload.usage)) {
+    const promptTotal = toSafeInt(payload.usage.prompt_tokens)
+    const promptDetails = isRecord(payload.usage.prompt_tokens_details) ? payload.usage.prompt_tokens_details : undefined
+    const cached = toSafeInt(promptDetails?.cached_tokens)
+    const completion = toSafeInt(payload.usage.completion_tokens)
+    const compDetails = isRecord(payload.usage.completion_tokens_details)
+      ? payload.usage.completion_tokens_details
+      : undefined
+    const reasoning = toSafeInt(compDetails?.reasoning_tokens)
+    usage = {
+      inputTokens: Math.max(0, promptTotal - cached),
+      cacheReadTokens: cached,
+      cacheWriteTokens: 0,
+      outputTokens: completion,
+      reasoningTokens: reasoning,
+    }
+  }
+
+  return {
+    result: {
+      ...(content !== undefined ? { content } : {}),
+      sources: normalizeSources(sourceCandidates),
+      truncated: false,
+    },
+    ...(usage ? { usage } : {}),
+  }
+}
+
+export function createGeminiGroundingProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
+  const resolveBase = (cfg: ModelGroundingRuntimeConfig): string => {
+    const hints = readPiAiRouteHints(deps.ctx, ['google', 'gemini'])
+    return normalizeBaseUrl(nonEmptyString(cfg.geminiBaseURL) ?? hints.baseURL ?? DEFAULT_GEMINI_BASE_URL)
+  }
+
+  return {
+    id: 'gemini-grounding',
+    title: 'Gemini Google Search Grounding / Gemini 原生联网',
+    description: {
+      en: 'Stateless Route-A Gemini generateContent call with native Google Search grounding. Preserves main-chat KV cache and records usage to ledger.',
+      zh: '通过独立幕后请求调用 Gemini 原生 Google Search 联网（路线 A），保护主对话 KV 缓存并计入后台用量账本。',
+    },
+    available: () => isValidHttpUrl(resolveBase(deps.getConfig())),
+    ready: async () => {
+      const cfg = deps.getConfig()
+      if (!cfg.enableWebSearch || !cfg.geminiGroundingEnabled) return false
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['google', 'gemini'],
+        overrideRef: cfg.geminiApiKeyEnv,
+        defaultEnvRefs: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+        readValue: false,
+      })
+      return cred.configured
+    },
+    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      const startedAt = Date.now()
+      const cfg = deps.getConfig()
+      assertSearchEnabled(cfg)
+      if (!cfg.geminiGroundingEnabled) {
+        throw new WebError('Gemini grounding search is disabled in settings.', 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE')
+      }
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['google', 'gemini'],
+        overrideRef: cfg.geminiApiKeyEnv,
+        defaultEnvRefs: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+        readValue: true,
+      })
+      if (!cred.value) {
+        throw new WebError(
+          `Gemini grounding search requires a Gemini API key (checked ${cred.sourceRef ?? 'GEMINI_API_KEY'} and llm-pi-ai/google).`,
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
+      }
+
+      const model = nonEmptyString(cfg.geminiModel) ?? DEFAULT_GEMINI_MODEL
+      const normalizedModel = model.replace(/^models\//u, '')
+      const baseURL = resolveBase(cfg)
+      const endpoint = `${baseURL}/models/${encodeURIComponent(normalizedModel)}:generateContent`
+      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+
+      try {
+        const resp = await requestJson({
+          url: endpoint,
+          method: 'POST',
+          headers: {
+            'x-goog-api-key': cred.value,
+          },
+          body: {
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: buildSearchPrompt(request.query, maxResults) }],
+              },
+            ],
+            tools: [{ google_search: {} }],
+            generationConfig: {
+              temperature: 0.2,
+            },
+          },
+          timeoutMs: cfg.requestTimeoutMs,
+          signal,
+          secretsToRedact: [cred.value],
+          providerLabel: 'gemini-grounding',
+          fetchImpl: deps.fetchImpl,
+        })
+        const { result, usage } = mapGeminiGroundingResponse(resp.data)
+        const durationMs = Date.now() - startedAt
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'google',
+          model: normalizedModel,
+          durationMs,
+          status: 'ok',
+          ...(usage ? { usage } : {}),
+        })
+        deps.onSearchComplete?.({
+          providerId: 'gemini-grounding',
+          query: request.query,
+          result,
+          durationMs,
+          status: 'ok',
+        })
+        return result
+      } catch (error) {
+        const durationMs = Date.now() - startedAt
+        const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'google',
+          model: normalizedModel,
+          durationMs,
+          status,
+        })
+        deps.onSearchComplete?.({
+          providerId: 'gemini-grounding',
+          query: request.query,
+          durationMs,
+          status,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+  }
+}
+
+export function createOpenAiWebSearchProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
+  const resolveBase = (cfg: ModelGroundingRuntimeConfig): string => {
+    const hints = readPiAiRouteHints(deps.ctx, ['openai'])
+    return normalizeBaseUrl(nonEmptyString(cfg.openaiBaseURL) ?? hints.baseURL ?? DEFAULT_OPENAI_BASE_URL)
+  }
+
+  return {
+    id: 'openai-web-search',
+    title: 'OpenAI Web Search (Responses API)',
+    description: {
+      en: 'Stateless Route-A OpenAI Responses API call with native web_search_preview. Preserves main-chat KV cache and records usage to ledger.',
+      zh: '通过独立幕后请求调用 OpenAI Responses API 原生 web_search_preview（路线 A），保护主对话 KV 缓存并计入账本。',
+    },
+    available: () => isValidHttpUrl(resolveBase(deps.getConfig())),
+    ready: async () => {
+      const cfg = deps.getConfig()
+      if (!cfg.enableWebSearch || !cfg.openaiWebSearchEnabled) return false
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['openai'],
+        overrideRef: cfg.openaiApiKeyEnv,
+        defaultEnvRefs: ['OPENAI_API_KEY'],
+        readValue: false,
+      })
+      return cred.configured
+    },
+    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      const startedAt = Date.now()
+      const cfg = deps.getConfig()
+      assertSearchEnabled(cfg)
+      if (!cfg.openaiWebSearchEnabled) {
+        throw new WebError('OpenAI web search is disabled in settings.', 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE')
+      }
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['openai'],
+        overrideRef: cfg.openaiApiKeyEnv,
+        defaultEnvRefs: ['OPENAI_API_KEY'],
+        readValue: true,
+      })
+      if (!cred.value) {
+        throw new WebError(
+          `OpenAI web search requires an OpenAI API key (checked ${cred.sourceRef ?? 'OPENAI_API_KEY'} and llm-pi-ai/openai).`,
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
+      }
+
+      const model = nonEmptyString(cfg.openaiModel) ?? DEFAULT_OPENAI_MODEL
+      const baseURL = resolveBase(cfg)
+      const endpoint = baseURL.endsWith('/responses') ? baseURL : `${baseURL}/responses`
+      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+
+      try {
+        const resp = await requestJson({
+          url: endpoint,
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${cred.value}`,
+          },
+          body: {
+            model,
+            input: buildSearchPrompt(request.query, maxResults),
+            tools: [
+              {
+                type: 'web_search_preview',
+                search_context_size: cfg.openaiSearchContextSize || 'medium',
+              },
+            ],
+          },
+          timeoutMs: cfg.requestTimeoutMs,
+          signal,
+          secretsToRedact: [cred.value],
+          providerLabel: 'openai-web-search',
+          fetchImpl: deps.fetchImpl,
+        })
+        const { result, usage } = mapOpenAiWebSearchResponse(resp.data)
+        const durationMs = Date.now() - startedAt
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'openai',
+          model,
+          durationMs,
+          status: 'ok',
+          ...(usage ? { usage } : {}),
+        })
+        deps.onSearchComplete?.({
+          providerId: 'openai-web-search',
+          query: request.query,
+          result,
+          durationMs,
+          status: 'ok',
+        })
+        return result
+      } catch (error) {
+        const durationMs = Date.now() - startedAt
+        const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'openai',
+          model,
+          durationMs,
+          status,
+        })
+        deps.onSearchComplete?.({
+          providerId: 'openai-web-search',
+          query: request.query,
+          durationMs,
+          status,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+  }
+}
+
+export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
+  const resolveBase = (cfg: ModelGroundingRuntimeConfig): string => {
+    const hints = readPiAiRouteHints(deps.ctx, ['anthropic'])
+    return normalizeBaseUrl(nonEmptyString(cfg.claudeBaseURL) ?? hints.baseURL ?? DEFAULT_ANTHROPIC_BASE_URL)
+  }
+
+  return {
+    id: 'claude-web-search',
+    title: 'Claude Web Search (Anthropic API Key Only)',
+    description: {
+      en: 'Stateless Route-A Anthropic Messages API call with native web_search_20250305. Uses standard ANTHROPIC_API_KEY only and strictly refuses personal OAuth grants.',
+      zh: '通过独立幕后请求调用 Anthropic Messages 原生 web_search_20250305（路线 A）。仅接受标准 ANTHROPIC_API_KEY，严禁触碰个人订阅 OAuth。',
+    },
+    available: () => isValidHttpUrl(resolveBase(deps.getConfig())),
+    ready: async () => {
+      const cfg = deps.getConfig()
+      if (!cfg.enableWebSearch || !cfg.claudeWebSearchEnabled) return false
+      const cred = await resolveAnthropicApiKeyOnly(deps.ctx, {
+        overrideRef: cfg.claudeApiKeyEnv,
+        readValue: false,
+      })
+      return cred.configured
+    },
+    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      const startedAt = Date.now()
+      const cfg = deps.getConfig()
+      assertSearchEnabled(cfg)
+      if (!cfg.claudeWebSearchEnabled) {
+        throw new WebError('Claude web search is disabled in settings.', 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE')
+      }
+      const cred = await resolveAnthropicApiKeyOnly(deps.ctx, {
+        overrideRef: cfg.claudeApiKeyEnv,
+        readValue: true,
+      })
+      if (!cred.value) {
+        const oauthNote = cred.oauthRejected
+          ? ' Personal OAuth / subscription tokens are strictly disallowed for claude-web-search; configure a standard ANTHROPIC_API_KEY or use a third-party search engine.'
+          : ''
+        throw new WebError(
+          `Claude web search requires a standard Anthropic API key (${cred.sourceRef ?? 'ANTHROPIC_API_KEY'}).${oauthNote}`,
+          cred.oauthRejected ? 'WEB_PROVIDER_OAUTH_DISALLOWED' : 'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
+      }
+
+      const model = nonEmptyString(cfg.claudeModel) ?? DEFAULT_ANTHROPIC_MODEL
+      const baseURL = resolveBase(cfg)
+      const endpoint = baseURL.endsWith('/messages')
+        ? baseURL
+        : baseURL.endsWith('/v1')
+          ? `${baseURL}/messages`
+          : `${baseURL}/v1/messages`
+      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+      const maxUses = Math.max(1, Math.min(10, Math.floor(cfg.claudeMaxUses || 3)))
+
+      try {
+        const resp = await requestJson({
+          url: endpoint,
+          method: 'POST',
+          headers: {
+            'x-api-key': cred.value,
+            'anthropic-version': DEFAULT_ANTHROPIC_VERSION,
+          },
+          body: {
+            model,
+            max_tokens: 2048,
+            messages: [
+              {
+                role: 'user',
+                content: buildSearchPrompt(request.query, maxResults),
+              },
+            ],
+            tools: [
+              {
+                type: 'web_search_20250305',
+                name: 'web_search',
+                max_uses: maxUses,
+              },
+            ],
+          },
+          timeoutMs: cfg.requestTimeoutMs,
+          signal,
+          secretsToRedact: [cred.value],
+          providerLabel: 'claude-web-search',
+          fetchImpl: deps.fetchImpl,
+        })
+        const { result, usage } = mapClaudeWebSearchResponse(resp.data)
+        const durationMs = Date.now() - startedAt
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'anthropic',
+          model,
+          durationMs,
+          status: 'ok',
+          ...(usage ? { usage } : {}),
+        })
+        deps.onSearchComplete?.({
+          providerId: 'claude-web-search',
+          query: request.query,
+          result,
+          durationMs,
+          status: 'ok',
+        })
+        return result
+      } catch (error) {
+        const durationMs = Date.now() - startedAt
+        const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'anthropic',
+          model,
+          durationMs,
+          status,
+        })
+        deps.onSearchComplete?.({
+          providerId: 'claude-web-search',
+          query: request.query,
+          durationMs,
+          status,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+  }
+}
+
+export function createOpenRouterOnlineProvider(deps: ModelGroundingProviderDeps): WebSearchProvider {
+  const resolveBase = (cfg: ModelGroundingRuntimeConfig): string => {
+    const hints = readPiAiRouteHints(deps.ctx, ['openrouter'])
+    return normalizeBaseUrl(nonEmptyString(cfg.openrouterBaseURL) ?? hints.baseURL ?? DEFAULT_OPENROUTER_BASE_URL)
+  }
+
+  return {
+    id: 'openrouter-online',
+    title: 'OpenRouter Web Plugin (:online)',
+    description: {
+      en: 'Stateless Route-A OpenRouter Chat Completions call with plugins: [{ id: "web" }] pass-through and full url_citation annotation extraction.',
+      zh: '通过独立幕后请求透传 OpenRouter 联网插件（plugins: [{ id: "web" }] / :online），完整提取 url_citation 引用并计入账本。',
+    },
+    available: () => isValidHttpUrl(resolveBase(deps.getConfig())),
+    ready: async () => {
+      const cfg = deps.getConfig()
+      if (!cfg.enableWebSearch || !cfg.openrouterOnlineEnabled) return false
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['openrouter'],
+        overrideRef: cfg.openrouterApiKeyEnv,
+        defaultEnvRefs: ['OPENROUTER_API_KEY'],
+        readValue: false,
+      })
+      return cred.configured
+    },
+    async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
+      const startedAt = Date.now()
+      const cfg = deps.getConfig()
+      assertSearchEnabled(cfg)
+      if (!cfg.openrouterOnlineEnabled) {
+        throw new WebError('OpenRouter online search is disabled in settings.', 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE')
+      }
+      const cred = await resolvePiAiApiKey(deps.ctx, {
+        piProviderIds: ['openrouter'],
+        overrideRef: cfg.openrouterApiKeyEnv,
+        defaultEnvRefs: ['OPENROUTER_API_KEY'],
+        readValue: true,
+      })
+      if (!cred.value) {
+        throw new WebError(
+          `OpenRouter online search requires an OpenRouter API key (checked ${cred.sourceRef ?? 'OPENROUTER_API_KEY'} and llm-pi-ai/openrouter).`,
+          'WEB_PROVIDER_CREDENTIAL_MISSING',
+        )
+      }
+
+      const rawModel = nonEmptyString(cfg.openrouterModel) ?? DEFAULT_OPENROUTER_MODEL
+      const baseURL = resolveBase(cfg)
+      const endpoint = baseURL.endsWith('/chat/completions') ? baseURL : `${baseURL}/chat/completions`
+      const maxResults = clampMaxResults(request.maxResults, 8, 20)
+
+      try {
+        const resp = await requestJson({
+          url: endpoint,
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${cred.value}`,
+            'http-referer': 'https://apsis.local',
+            'x-title': 'Apsis',
+          },
+          body: {
+            model: rawModel,
+            messages: [
+              {
+                role: 'user',
+                content: buildSearchPrompt(request.query, maxResults),
+              },
+            ],
+            plugins: [
+              {
+                id: 'web',
+                max_results: maxResults,
+              },
+            ],
+          },
+          timeoutMs: cfg.requestTimeoutMs,
+          signal,
+          secretsToRedact: [cred.value],
+          providerLabel: 'openrouter-online',
+          fetchImpl: deps.fetchImpl,
+        })
+        const { result, usage } = mapOpenRouterOnlineResponse(resp.data)
+        const durationMs = Date.now() - startedAt
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'openrouter',
+          model: rawModel,
+          durationMs,
+          status: 'ok',
+          ...(usage ? { usage } : {}),
+        })
+        deps.onSearchComplete?.({
+          providerId: 'openrouter-online',
+          query: request.query,
+          result,
+          durationMs,
+          status: 'ok',
+        })
+        return result
+      } catch (error) {
+        const durationMs = Date.now() - startedAt
+        const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+        recordGroundingUsage(deps.getLedger, {
+          provider: 'openrouter',
+          model: rawModel,
+          durationMs,
+          status,
+        })
+        deps.onSearchComplete?.({
+          providerId: 'openrouter-online',
+          query: request.query,
+          durationMs,
+          status,
+          errorMessage: error instanceof Error ? error.message : String(error),
+        })
+        throw error
+      }
+    },
+  }
+}

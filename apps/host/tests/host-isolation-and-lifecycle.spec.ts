@@ -185,13 +185,34 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + memory + agent-profile + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
         expect(getService('apsisMemory')).toBeDefined()
         expect(getService('apsisAgentProfile')).toBeDefined()
+        expect(getService('apsisWebProviders')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
+
+        // Verify all 9 Apsis search providers + local free `http` fetch provider registered cleanly on `ctx.web`
+        const webSvc = getService('web') as {
+          listProviders(): { search: { id: string }[]; fetch: { id: string }[] }
+        }
+        const registeredSearchIds = webSvc.listProviders().search.map(p => p.id)
+        for (const expectedSearchId of [
+          'apsis-auto',
+          'gemini-grounding',
+          'openai-web-search',
+          'claude-web-search',
+          'openrouter-online',
+          'bocha',
+          'tavily',
+          'brave',
+          'searxng',
+        ]) {
+          expect(registeredSearchIds).toContain(expectedSearchId)
+        }
+        expect(webSvc.listProviders().fetch.map(p => p.id)).toContain('http')
 
         // Verify `apsis-chat`, `apsis-task`, `apsis-creator` presets all activate cleanly without broken diagnostics
         const presetsSvc = getService('agentPresets') as {
@@ -206,13 +227,15 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           expect(found?.broken).toBeUndefined()
         }
 
-        // Verify core-infra, memory & agent-profile snapshot endpoints enforce authentication (unauthenticated -> 401/403)
+        // Verify core-infra, memory, agent-profile & web-providers snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthSnapshot.status)
         const unauthMemSnapshot = await fetch(`${host.url}api/apsis/memory/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthMemSnapshot.status)
         const unauthAgentSnapshot = await fetch(`${host.url}api/apsis/agents/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthAgentSnapshot.status)
+        const unauthWebSnapshot = await fetch(`${host.url}api/apsis/web/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthWebSnapshot.status)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

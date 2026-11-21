@@ -35,6 +35,7 @@
     "@apsis-ai/core-infra": "workspace:*",
     "@apsis-ai/memory": "workspace:*",
     "@apsis-ai/ui-shell": "workspace:*",
+    "@apsis-ai/web-providers": "workspace:*",
     "@deepseek-ai/cordis": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "@deepseek-ai/dsh-agent-preset": "catalog:",

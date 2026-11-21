@@ -26,7 +26,14 @@
   config:
     default: apsis-task
 
-# Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, and vetted MIT community plugins.
+# Keep `id: web` and local free `http` web_fetch permanently active, and pin searchProvider to `apsis-auto`
+# to prevent multi-provider WEB_PROVIDER_AMBIGUOUS errors while preserving native Settings picker compatibility.
+- id: web
+  config:
+    searchProvider: apsis-auto
+    fetchProvider: http
+
+# Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, web providers, and vetted MIT community plugins.
 - insert:
     - id: apsis-core-infra
       name: '@apsis-ai/core-infra'
@@ -38,6 +45,9 @@
 
     - id: apsis-agent-profile
       name: '@apsis-ai/agent-profile'
+
+    - id: apsis-web-providers
+      name: '@apsis-ai/web-providers'
 
     - id: dsh-market
       name: 'dshmarket'

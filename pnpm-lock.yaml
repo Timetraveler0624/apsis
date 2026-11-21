@@ -60,10 +60,16 @@ catalogs:
     '@deepseek-ai/dsh-compaction':
       specifier: 0.2.2-rc.3
       version: 0.2.2-rc.3
+    '@deepseek-ai/dsh-credentials':
+      specifier: 0.2.2-rc.3
+      version: 0.2.2-rc.3
     '@deepseek-ai/dsh-home-paths':
       specifier: 0.2.2-rc.3
       version: 0.2.2-rc.3
     '@deepseek-ai/dsh-host-webserver':
+      specifier: 0.2.2-rc.3
+      version: 0.2.2-rc.3
+    '@deepseek-ai/dsh-launch-environment':
       specifier: 0.2.2-rc.3
       version: 0.2.2-rc.3
     '@deepseek-ai/dsh-llm':
@@ -94,6 +100,9 @@ catalogs:
       specifier: 0.2.2-rc.3
       version: 0.2.2-rc.3
     '@deepseek-ai/dsh-tools':
+      specifier: 0.2.2-rc.3
+      version: 0.2.2-rc.3
+    '@deepseek-ai/dsh-web':
       specifier: 0.2.2-rc.3
       version: 0.2.2-rc.3
     '@deepseek-ai/dsh-web-app':
@@ -378,6 +387,9 @@ importers:
       '@apsis-ai/ui-shell':
         specifier: workspace:*
         version: link:../ui-shell
+      '@apsis-ai/web-providers':
+        specifier: workspace:*
+        version: link:../web-providers
       '@deepseek-ai/cordis':
         specifier: 4.1.0
         version: 4.1.0(@deepseek-ai/cordis-plugin-include@1.1.0)(@deepseek-ai/cordis-plugin-loader@1.1.0)
@@ -616,6 +628,85 @@ importers:
       typescript:
         specifier: 'catalog:'
         version: 6.0.3
+
+  packages/web-providers:
+    dependencies:
+      '@apsis-ai/core-infra':
+        specifier: workspace:*
+        version: link:../core-infra
+      '@deepseek-ai/cordis':
+        specifier: 4.1.0
+        version: 4.1.0(@deepseek-ai/cordis-plugin-include@1.1.0)(@deepseek-ai/cordis-plugin-loader@1.1.0)
+      '@deepseek-ai/cordis-plugin-loader':
+        specifier: 1.1.0
+        version: 1.1.0(@deepseek-ai/cordis@4.1.0)(node-addon-require-builtin@0.1.9)
+      '@deepseek-ai/dsh-agent':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(cbef900d773c0d0ee336f7e4f4030cb2)
+      '@deepseek-ai/dsh-agent-default-model':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(d4b828f7671d030145ecf40545e0f784)
+      '@deepseek-ai/dsh-client-store':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-client-ui-slots':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-credentials':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-host-webserver':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-launch-environment':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-llm':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.2-rc.3(@deepseek-ai/cordis@4.1.0))
+      '@deepseek-ai/dsh-settings':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(d8422040b9706114b984e3e3cf213016)
+      '@deepseek-ai/dsh-web':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-llm@0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)))
+      '@deepseek-ai/schemastery':
+        specifier: 3.19.0
+        version: 3.19.0
+      react:
+        specifier: 'catalog:'
+        version: 18.3.1
+      react-dom:
+        specifier: 'catalog:'
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      '@deepseek-ai/dsh-client-locale':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-client-ui-renderer':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-client-ui-settings':
+        specifier: 'catalog:'
+        version: 0.2.2-rc.3(@deepseek-ai/cordis@4.1.0)
+      '@types/node':
+        specifier: 'catalog:'
+        version: 24.19.2
+      '@types/react':
+        specifier: 'catalog:'
+        version: 18.3.31
+      '@types/react-dom':
+        specifier: 'catalog:'
+        version: 18.3.0
+      tsdown:
+        specifier: 'catalog:'
+        version: 0.22.14(tsx@4.23.15)(typescript@6.0.3)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 4.1.11(@opentelemetry/api@1.10.0)(@types/node@24.19.2)(vite@8.3.8(@types/node@24.19.2)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))
 
 packages:
 

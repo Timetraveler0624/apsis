@@ -2,9 +2,11 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import type { LlmRuntime, StreamChunk } from '@deepseek-ai/dsh-llm'
+import z from '@deepseek-ai/schemastery'
 import { afterEach, describe, expect, it } from 'vitest'
 import CoreInfraPlugin, {
   APSIS_MULTIPLEX_SNAPSHOT_PATH,
@@ -13,8 +15,12 @@ import CoreInfraPlugin, {
   AuxiliaryModelUnconfiguredError,
   BackgroundTaskScheduler,
   BackgroundUsageLedger,
+  computeRecordTotalTokens,
+  createApsisActionHandler,
+  createApsisSnapshotHandler,
   DailyBackgroundBudgetExceededError,
   estimateModelCallCostUsd,
+  inferUsageBudgetClass,
   mountCoreInfraWebRoutes,
   normalizeDisjointTokenUsage,
   PreemptedByForegroundError,
@@ -667,5 +673,229 @@ describe('@apsis-ai/core-infra Cordis Plugin Integration', () => {
       await ctx.fiber.dispose()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Phase 3 Review Batch 1: Budget Isolation (§5-②), Reasoning Token Accounting (W-P2-04) & Shared HTTP Action Helper', () => {
+  const tempDirs: string[] = []
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true })
+    }
+  })
+
+  it('does not double-count reasoningTokens (subset of outputTokens) and accounts per-call extraCostUsd (W-P2-04)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-ledger-reasoning-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'usage.json')
+    const ledger = new BackgroundUsageLedger({ storageFilePath: filePath })
+
+    // OpenAI / DSH invariant: outputTokens=1700 already includes reasoningTokens=1500 -> real total is 2700
+    const rec = ledger.record({
+      category: 'web:grounding',
+      slot: 'custom',
+      provider: 'openai',
+      model: 'gpt-4.1-mini',
+      durationMs: 120,
+      status: 'ok',
+      usage: { inputTokens: 1000, outputTokens: 1700, reasoningTokens: 1500 },
+      extraCostUsd: 0.01,
+    })
+
+    expect(computeRecordTotalTokens(rec)).toBe(2700)
+    expect(ledger.getTodayTotalTokens()).toBe(2700)
+    expect(ledger.getTodayForegroundTokens()).toBe(2700)
+    expect(ledger.getTodayBackgroundTokens()).toBe(0)
+    // Token cost: (1000 * 0.4 + 1700 * 1.6) / 1e6 = 0.00312, plus $0.01 search surcharge = 0.01312
+    expect(rec.estimatedCostUsd).toBeCloseTo(0.01312, 8)
+    expect(rec.budgetClass).toBe('foreground')
+
+    const reloaded = new BackgroundUsageLedger({ storageFilePath: filePath })
+    expect(reloaded.getTodayTotalTokens()).toBe(2700)
+    expect(reloaded.getTodayForegroundTokens()).toBe(2700)
+    expect(reloaded.getTodayBackgroundTokens()).toBe(0)
+  })
+
+  it('isolates foreground auxiliary calls from the daily background Dreaming token budget (§5-②)', async () => {
+    expect(inferUsageBudgetClass('web:grounding')).toBe('foreground')
+    expect(inferUsageBudgetClass('group:router')).toBe('foreground')
+    expect(inferUsageBudgetClass('group:compaction')).toBe('foreground')
+    expect(inferUsageBudgetClass('agent:handoff')).toBe('foreground')
+    expect(inferUsageBudgetClass('memory:dreaming')).toBe('background')
+    expect(inferUsageBudgetClass('memory:embedding')).toBe('background')
+
+    let fgBudget = 0
+    const ledger = new BackgroundUsageLedger({
+      getDailyTokenBudget: () => 5_000,
+      getDailyForegroundTokenBudget: () => fgBudget,
+    })
+
+    const fakeLlm = {
+      async prepareCall(cfg: { provider: string; model: string }) {
+        return {
+          config: cfg,
+          async *stream(): AsyncIterable<StreamChunk> {
+            yield { type: 'block-start', index: 0, blockType: 'text' }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+            yield { type: 'usage', usage: { inputTokens: 2000, outputTokens: 1000 } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }
+      },
+    } as unknown as LlmRuntime
+
+    const gateway = new AuxiliaryModelGateway({
+      getConfiguredSlot: () => ({ provider: 'mock', model: 'm' }),
+      getDefaultModelFallback: () => null,
+      getLlmRuntime: () => fakeLlm,
+      getDailyTokenBudget: () => 5_000,
+      getDailyForegroundTokenBudget: () => fgBudget,
+      ledger,
+    })
+
+    // 1. Heavy foreground web/group usage (20,000 tokens >> 5,000 background cap) must NOT trip Dreaming!
+    ledger.record({
+      category: 'web:grounding',
+      slot: 'custom',
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+      durationMs: 50,
+      status: 'ok',
+      usage: { inputTokens: 15_000, outputTokens: 5_000 },
+    })
+    expect(ledger.getTodayForegroundTokens()).toBe(20_000)
+    expect(ledger.getTodayBackgroundTokens()).toBe(0)
+    expect(ledger.isDailyBudgetExceeded()).toBe(false)
+
+    // Background Dreaming calls still proceed normally
+    const bg1 = await gateway.invoke({ category: 'memory:dreaming', slot: 'organizer', prompt: 'dream 1' })
+    expect(bg1.text).toBe('ok')
+    expect(ledger.getTodayBackgroundTokens()).toBe(3_000)
+    expect(ledger.isDailyBudgetExceeded()).toBe(false)
+
+    const bg2 = await gateway.invoke({ category: 'memory:dreaming', slot: 'organizer', prompt: 'dream 2' })
+    expect(bg2.text).toBe('ok')
+    expect(ledger.getTodayBackgroundTokens()).toBe(6_000)
+    expect(ledger.isDailyBudgetExceeded()).toBe(true)
+
+    // 2. Now background Dreaming is tripped, BUT foreground router/compaction/handoff keep working!
+    await expect(
+      gateway.invoke({ category: 'memory:dreaming', slot: 'organizer', prompt: 'dream 3' }),
+    ).rejects.toMatchObject({ name: 'DailyBackgroundBudgetExceededError', budgetClass: 'background' })
+
+    const fgRes = await gateway.invoke({ category: 'group:router', slot: 'judge', prompt: 'route' })
+    expect(fgRes.text).toBe('ok')
+    expect(fgRes.ledgerRecord.budgetClass).toBe('foreground')
+
+    // 3. Optional foreground cap independently enforces foreground calls when configured > 0
+    fgBudget = 20_000
+    expect(ledger.isDailyForegroundBudgetExceeded()).toBe(true)
+    await expect(
+      gateway.invoke({ category: 'agent:handoff', slot: 'judge', prompt: 'handoff' }),
+    ).rejects.toMatchObject({ name: 'DailyBackgroundBudgetExceededError', budgetClass: 'foreground' })
+
+    const snap = ledger.getSnapshot()
+    expect(snap.todayBackgroundTokens).toBe(6_000)
+    expect(snap.todayForegroundTokens).toBe(23_000)
+    expect(snap.todayTokens).toBe(29_000)
+    expect(snap.byBudgetClass?.background.callCount).toBe(2)
+    expect(snap.byBudgetClass?.foreground.callCount).toBe(2)
+  })
+
+  it('standardizes HTTP snapshot & action validation (401/405/415/413/400) and shields raw internal TypeErrors', async () => {
+    const callMock = async (
+      handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>,
+      opts: { method?: string; headers?: Record<string, string>; body?: string },
+    ) => {
+      const req = Readable.from(opts.body ? [Buffer.from(opts.body)] : []) as unknown as IncomingMessage
+      Object.assign(req, {
+        method: opts.method ?? 'POST',
+        url: '/api/test',
+        headers: opts.headers ?? {},
+      })
+      const mockRes = {
+        statusCode: 0,
+        headers: {} as Record<string, string>,
+        body: '',
+        setHeader(k: string, v: string) {
+          this.headers[k.toLowerCase()] = v
+        },
+        end(b?: string) {
+          this.body = String(b ?? '')
+        },
+      }
+      await handler(req, mockRes as unknown as ServerResponse)
+      return {
+        status: mockRes.statusCode,
+        headers: mockRes.headers,
+        body: JSON.parse(mockRes.body) as Record<string, unknown>,
+      }
+    }
+
+    const snapHandler = createApsisSnapshotHandler({
+      rejectUnauthorized: req => (req.headers['x-auth'] === 'ok' ? undefined : 401),
+      getSnapshot: () => ({ healthy: true }),
+    })
+
+    expect((await callMock(snapHandler, { method: 'GET' })).status).toBe(401)
+    const delSnap = await callMock(snapHandler, { method: 'DELETE', headers: { 'x-auth': 'ok' } })
+    expect(delSnap.status).toBe(405)
+    expect(delSnap.headers.allow).toBe('GET')
+    const okSnap = await callMock(snapHandler, { method: 'GET', headers: { 'x-auth': 'ok' } })
+    expect(okSnap.status).toBe(200)
+    expect(okSnap.body.healthy).toBe(true)
+
+    const actionHandler = createApsisActionHandler<{ action: string; count?: number; nullableField?: string | null }>({
+      rejectUnauthorized: req => (req.headers['x-auth'] === 'ok' ? undefined : 503),
+      maxBodyBytes: 256,
+      actionSchemas: {
+        update: {
+          schema: z.object({
+            action: z.const('update').required(),
+            count: z.number().min(1).required(),
+            nullableField: z.string(),
+          }),
+          allowNullPaths: ['nullableField'],
+        },
+        explode: z.object({ action: z.const('explode').required() }),
+      },
+      async dispatch(payload) {
+        if (payload.action === 'explode') {
+          throw new TypeError("Cannot read properties of null (reading 'secretInternal')")
+        }
+        return { echoed: payload.count, nullableField: payload.nullableField ?? null }
+      },
+    })
+
+    const authHeaders = { 'x-auth': 'ok', 'content-type': 'application/json' }
+    expect((await callMock(actionHandler, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(503)
+    expect((await callMock(actionHandler, { method: 'GET', headers: authHeaders })).status).toBe(405)
+    expect((await callMock(actionHandler, { method: 'POST', headers: { 'x-auth': 'ok', 'content-type': 'text/plain' }, body: '{"action":"update","count":1}' })).status).toBe(415)
+    expect((await callMock(actionHandler, { method: 'POST', headers: { 'x-auth': 'ok' }, body: '{"action":"update","count":1}' })).status).toBe(415)
+    expect((await callMock(actionHandler, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'update', count: 1, pad: 'x'.repeat(400) }) })).status).toBe(413)
+    expect((await callMock(actionHandler, { method: 'POST', headers: authHeaders, body: '{"action":' })).status).toBe(400)
+    expect((await callMock(actionHandler, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'nope' }) })).status).toBe(400)
+    // Wrong field type (`"three"` instead of number) -> 400
+    expect((await callMock(actionHandler, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'update', count: 'three' }) })).status).toBe(400)
+    // Disallowed null on non-nullable field -> 400
+    expect((await callMock(actionHandler, { method: 'POST', headers: authHeaders, body: JSON.stringify({ action: 'update', count: null }) })).status).toBe(400)
+    // Allowed null path passes cleanly
+    const validWithNull = await callMock(actionHandler, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'update', count: 3, nullableField: null }),
+    })
+    expect(validWithNull.status).toBe(200)
+    expect(validWithNull.body).toEqual({ ok: true, result: { echoed: 3, nullableField: null } })
+
+    // Internal TypeError returns safe 500 without leaking raw internal message
+    const exploded = await callMock(actionHandler, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ action: 'explode' }),
+    })
+    expect(exploded.status).toBe(500)
+    expect(exploded.body.error).toBe('Internal server error')
+    expect(String(exploded.body.error)).not.toContain('Cannot read properties')
   })
 })

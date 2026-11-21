@@ -37,6 +37,7 @@ import { BackgroundUsageLedger, type ModelPricingRatePerMillion } from './usage-
 
 export * from './errors.js'
 export * from './fs-atomic.js'
+export * from './http-action.js'
 export * from './model-slots.js'
 export * from './scheduler.js'
 export * from './sse-bridge.js'
@@ -84,6 +85,8 @@ export interface ApsisCoreInfraService {
   invokeAuxiliaryModel(input: AuxiliaryModelPromptInput): Promise<AuxiliaryModelCallResult>
   getDailyTokenBudget(): number
   isDailyBudgetExceeded(): boolean
+  getDailyForegroundTokenBudget(): number
+  isDailyForegroundBudgetExceeded(): boolean
   registerPricingRate(rate: ModelPricingRatePerMillion): void
   getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
 
@@ -179,6 +182,21 @@ export const Config = z.object({
         i18nKey: 'apsis.coreInfra.fields.dailyBackgroundTokenBudget',
       }),
     ),
+  dailyForegroundTokenBudget: z
+    .number()
+    .min(0)
+    .max(100_000_000)
+    .default(0)
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'scheduler',
+        order: 46,
+        advanced: true,
+        i18nKey: 'apsis.coreInfra.fields.dailyForegroundTokenBudget',
+      }),
+    ),
 })
 
 export interface Config {
@@ -189,6 +207,7 @@ export interface Config {
   yieldCooldownMs?: Volatile<number> | number
   maxConcurrentTasks?: Volatile<number> | number
   dailyBackgroundTokenBudget?: Volatile<number> | number
+  dailyForegroundTokenBudget?: Volatile<number> | number
 }
 
 export const name = 'apsis-core-infra'
@@ -276,9 +295,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   const getDailyTokenBudget = (): number =>
     Math.max(0, Math.floor(readVolatile(config.dailyBackgroundTokenBudget, 500_000)))
 
+  const getDailyForegroundTokenBudget = (): number =>
+    Math.max(0, Math.floor(readVolatile(config.dailyForegroundTokenBudget, 0)))
+
   const ledger = new BackgroundUsageLedger({
     storageFilePath: usageFilePath,
     getDailyTokenBudget,
+    getDailyForegroundTokenBudget,
     onChange: emitChange,
   })
 
@@ -305,6 +328,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     getLlmRuntime: () => (ctx as unknown as { get(k: 'llm'): Context['llm'] | undefined }).get('llm'),
     getDailyTokenBudget,
+    getDailyForegroundTokenBudget,
     ledger,
   })
 
@@ -463,6 +487,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     invokeAuxiliaryModel: input => models.invoke(input),
     getDailyTokenBudget,
     isDailyBudgetExceeded: () => ledger.isDailyBudgetExceeded(getDailyTokenBudget()),
+    getDailyForegroundTokenBudget,
+    isDailyForegroundBudgetExceeded: () =>
+      ledger.isDailyForegroundBudgetExceeded(getDailyForegroundTokenBudget()),
     registerPricingRate: rate => ledger.registerPricingRate(rate),
     getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
     registerStreamTopic,

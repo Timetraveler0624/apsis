@@ -6,7 +6,7 @@ import type { ApsisLastError } from '@apsis-ai/core-infra'
 
 export type SessionMemoryMode = 'write' | 'readonly' | 'incognito'
 
-export type SessionMemoryModeReason = 'user' | 'fork_readonly'
+export type SessionMemoryModeReason = 'user' | 'fork_readonly' | 'group'
 
 export type AtomicItemCategory =
   | 'shared_facts'
@@ -263,7 +263,7 @@ export interface ApsisMemorySnapshot {
   readonly watcherActive: boolean
   /** Active mode per live/recent session (`write` by default; locked once first turn starts). */
   readonly sessionModes: Readonly<Record<string, SessionMemoryMode>>
-  /** Mode lock reason per session (`user` explicit selection vs `fork_readonly` child branch). */
+  /** Mode lock reason per session (`user` explicit selection, `fork_readonly` child branch, or `group` shared room). */
   readonly sessionModeReasons?: Readonly<Record<string, SessionMemoryModeReason>>
   /** Explicit session -> `agentId` bindings (strictly separate from DSH `agentPreset`). */
   readonly sessionAgents: Readonly<Record<string, string>>

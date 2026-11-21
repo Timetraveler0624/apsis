@@ -185,7 +185,7 @@ declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:apsis-memory/session-mode': {
       readonly mode: SessionMemoryMode
-      readonly reason?: 'user' | 'fork_readonly'
+      readonly reason?: SessionMemoryModeReason
     }
     'plugin:apsis-memory/agent-binding': {
       readonly agentId: string
@@ -658,6 +658,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
+  const groupSessionIds = new Set<string>()
   const sessionLastKnownSeqs = new Map<string, number>()
   const openDisabledTurnStartSeqs = new Map<string, number>()
   const sessionAgentBindings = new Map<string, string>()
@@ -1334,6 +1335,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     return getPendingDeleteSessionSet(topology.sessionLineageFile).has(clean)
   }
 
+  const isGroupHeaderOrEvents = (
+    header: { readonly origin?: string } | undefined,
+    events: readonly SessionEvent[],
+  ): boolean => {
+    const origin = header?.origin
+    if (origin === 'group-chat' || origin === 'group') return true
+    return events.some(ev => {
+      const rec = pluginRecordOf(ev)
+      return (rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session'
+    })
+  }
+
   /**
    * Reconstruct `.session-lineage.json` from persisted session event logs (`agent-binding`, `session-mode`,
    * `disabled-window`, `isSeeded`) whenever `.session-lineage.json` was quarantined due to corruption (`R3-P2-01`)!
@@ -1392,6 +1405,16 @@ export function apply(ctx: Context, config: Config = {}): void {
             try {
               if (obs.header?.origin === 'subagent') continue
               const logMeta = extractSessionLogGovernanceMeta(obs.events)
+              if (logMeta.isGroupSession || isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)) {
+                rebuiltSessions[sid] = {
+                  origin: 'foreground',
+                  mode: logMeta.mode === 'incognito' ? 'incognito' : 'readonly',
+                  modeReason: logMeta.mode === 'incognito' ? (logMeta.modeReason ?? 'user') : 'group',
+                  isGroupSession: true,
+                  updatedAt: Date.now(),
+                }
+                continue
+              }
               const createdAfterEnable =
                 govMeta.firstEnabledAt !== undefined &&
                 typeof obs.header?.createdAt === 'number' &&
@@ -1497,6 +1520,61 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return []
+  }
+
+  const markSessionAsGroup = (sid: string, session?: Session): void => {
+    const cleanSid = sid.replace(/^s_/, '')
+    if (!cleanSid) return
+    groupSessionIds.add(cleanSid)
+    frozenPromptCache.delete(cleanSid)
+    sessionLastKnownSeqs.delete(cleanSid)
+
+    const existingMode = sessionModes.get(cleanSid)
+    if (existingMode !== 'incognito') {
+      setHotSessionMapEntry(sessionModes, cleanSid, 'readonly')
+      setHotSessionMapEntry(sessionModeReasons, cleanSid, 'group')
+    }
+
+    const existingLedger = loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanSid]
+    if (
+      existingLedger &&
+      (!existingLedger.isGroupSession ||
+        (existingLedger.mode !== 'incognito' &&
+          (existingLedger.mode !== 'readonly' || existingLedger.modeReason !== 'group')))
+    ) {
+      upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
+        mode: existingLedger.mode === 'incognito' ? 'incognito' : 'readonly',
+        modeReason: existingLedger.mode === 'incognito' ? (existingLedger.modeReason ?? 'user') : 'group',
+        isGroupSession: true,
+      })
+    }
+    if (session) {
+      hydratedSessions.add(session)
+      hydratedDisabledSessions.add(session)
+    }
+  }
+
+  const isSharedGroupSession = (sessionOrId: Session | string): boolean => {
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+    if (sid && groupSessionIds.has(sid)) return true
+
+    const live = lookupLiveSession(sessionOrId)
+    if (live) {
+      const events = readSessionEventsSafe(live)
+      if (isGroupHeaderOrEvents(live.header as { origin?: string } | undefined, events)) {
+        if (sid) markSessionAsGroup(sid, live)
+        return true
+      }
+    }
+
+    if (sid) {
+      const entry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+      if (entry?.isGroupSession || entry?.modeReason === 'group') {
+        groupSessionIds.add(sid)
+        return true
+      }
+    }
+    return false
   }
 
   const computeLastCompletedTurnSeq = (events: readonly SessionEvent[], fallbackSeq: number): number => {
@@ -1606,6 +1684,25 @@ export function apply(ctx: Context, config: Config = {}): void {
     const logMeta = extractSessionLogGovernanceMeta(events)
     if (logMeta.sawTurnStart) {
       sessionStartedCache.add(sid)
+    }
+
+    // Shared group-chat guard (`P3-P0-01`, Approved §5-① Option A):
+    // v1 group sessions are uniformly `readonly` (`modeReason: 'group'`, unless explicitly `'incognito'`).
+    // Never auto-heal them to `'write'`, never register them as writable in `.session-lineage.json`, and never run fork detection.
+    if (
+      logMeta.isGroupSession ||
+      isGroupHeaderOrEvents(session.header as { origin?: string } | undefined, events) ||
+      persistedEntry?.isGroupSession ||
+      persistedEntry?.modeReason === 'group'
+    ) {
+      const groupMode: SessionMemoryMode =
+        logMeta.mode === 'incognito' || persistedEntry?.mode === 'incognito' ? 'incognito' : 'readonly'
+      const groupReason: SessionMemoryModeReason =
+        groupMode === 'incognito' ? (logMeta.modeReason ?? persistedEntry?.modeReason ?? 'user') : 'group'
+      setHotSessionMapEntry(sessionModes, sid, groupMode)
+      setHotSessionMapEntry(sessionModeReasons, sid, groupReason)
+      markSessionAsGroup(sid, session)
+      return
     }
 
     const logMode = logMeta.mode
@@ -1813,6 +1910,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agentId = assertSafeAgentSlug(rawAgentId)
     const session = lookupLiveSession(sessionOrId)
     const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+    if (isSharedGroupSession(session ?? sid)) {
+      throw badRequestError('Group chat sessions cannot be bound to a single agent.')
+    }
     if (hasSessionStarted(session ?? sid)) {
       throw new SessionModeLockedError(sid)
     }
@@ -1829,6 +1929,19 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (session) hydrateSessionFromLog(session)
     const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     const pendingDel = hasPendingDeleteFlag(sid)
+
+    // Shared group sessions are always `readonly` (`modeReason: 'group'`) in v1 unless explicitly `'incognito'` (`P3-P0-01`).
+    if (isSharedGroupSession(session ?? sid)) {
+      const existingMode =
+        sessionModes.get(sid) ?? loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]?.mode
+      if (existingMode === 'incognito') {
+        setHotSessionMapEntry(sessionModes, sid, 'incognito')
+        return 'incognito'
+      }
+      setHotSessionMapEntry(sessionModes, sid, 'readonly')
+      setHotSessionMapEntry(sessionModeReasons, sid, 'group')
+      return 'readonly'
+    }
 
     const cached = sessionModes.get(sid)
     if (cached) {
@@ -1871,6 +1984,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     const session = lookupLiveSession(sessionOrId)
     if (session) hydrateSessionFromLog(session)
     const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+    if (isSharedGroupSession(session ?? sid)) {
+      const currentMode = getSessionMode(session ?? sid)
+      if (currentMode !== 'incognito') {
+        setHotSessionMapEntry(sessionModeReasons, sid, 'group')
+        return 'group'
+      }
+    }
     const cached = sessionModeReasons.get(sid)
     if (cached) {
       setHotSessionMapEntry(sessionModeReasons, sid, cached)
@@ -1886,14 +2006,23 @@ export function apply(ctx: Context, config: Config = {}): void {
   const setSessionMode = (sessionOrId: Session | string, mode: SessionMemoryMode): void => {
     const session = lookupLiveSession(sessionOrId)
     const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
+    const isGroup = isSharedGroupSession(session ?? sid)
+    if (isGroup && mode === 'write') {
+      throw new SessionMemoryPermissionError(sid, 'readonly', 'write')
+    }
     if (hasSessionStarted(session ?? sid)) {
       throw new SessionModeLockedError(sid)
     }
+    const effectiveReason: SessionMemoryModeReason = isGroup && mode === 'readonly' ? 'group' : 'user'
     setHotSessionMapEntry(sessionModes, sid, mode)
-    setHotSessionMapEntry(sessionModeReasons, sid, 'user')
+    setHotSessionMapEntry(sessionModeReasons, sid, effectiveReason)
     frozenPromptCache.delete(sid)
-    upsertSessionLineageEntry(topology.sessionLineageFile, sid, { mode, modeReason: 'user' })
-    tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: 'user' })
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      mode,
+      modeReason: effectiveReason,
+      ...(isGroup ? { isGroupSession: true } : {}),
+    })
+    tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: effectiveReason })
     emitChange()
   }
 
@@ -1952,15 +2081,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionLastKnownSeqs.delete(sid)
     openDisabledTurnStartSeqs.delete(sid)
 
+    const isGroupDisposed = groupSessionIds.has(sid) || (session ? isSharedGroupSession(session) : false)
+
     if (
       !skipSeqFlush &&
+      !isGroupDisposed &&
       pendingSeq !== undefined &&
       pendingSeq > 0 &&
       isMemoryEnabled() &&
       !hasPendingDeleteFlag(sid)
     ) {
       const existing = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
-      if (existing && (existing.mode ?? 'write') === 'write') {
+      if (existing && !existing.isGroupSession && (existing.mode ?? 'write') === 'write') {
         upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
           lastKnownSeq: Math.max(existing.lastKnownSeq ?? 0, pendingSeq),
         })
@@ -1979,6 +2111,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     frozenPromptCache.delete(sid)
     sessionModes.delete(sid)
     sessionModeReasons.delete(sid)
+    groupSessionIds.delete(sid)
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
@@ -2020,7 +2153,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       for (const liveAgent of agentsSvc.list()) {
         if (!isForegroundAgent(liveAgent)) continue
         const sid = String(liveAgent.session.id)
-        if (sid === excludeSessionId || getSessionMode(liveAgent.session) !== 'write') continue
+        if (
+          sid === excludeSessionId ||
+          isSharedGroupSession(liveAgent.session) ||
+          getSessionMode(liveAgent.session) !== 'write'
+        ) {
+          continue
+        }
         if (resolveAgentIdForSession(liveAgent.session) !== agentId) continue
 
         const currentSeq = Number(liveAgent.session.seq ?? 0)
@@ -2056,7 +2195,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const syncSessionHandoff = (agent: Agent): void => {
     try {
       if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
-      if (getSessionMode(agent.session) !== 'write') return
+      if (isSharedGroupSession(agent.session) || getSessionMode(agent.session) !== 'write') return
 
       const sid = String(agent.session.id)
       const agentId = resolveAgentIdForSession(agent.session)
@@ -2077,16 +2216,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     } catch (err) {
       reportError('memory:handoff-sync', err)
     }
-  }
-
-  const isSharedGroupSession = (session: Session): boolean => {
-    const origin = (session.header as { origin?: string } | undefined)?.origin
-    if (origin === 'group-chat' || origin === 'group') return true
-    const events = readSessionEventsSafe(session)
-    return events.some(ev => {
-      const rec = pluginRecordOf(ev)
-      return (rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session'
-    })
   }
 
   // 1. Mount Session-Frozen Core Memory + Handoff Snapshot onto `ctx.systemPrompt` (`interpolate: false`, pure read, fail-open!)
@@ -2202,6 +2331,11 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const mode = getSessionMode(payload.agent.session)
       if (mode === 'incognito') {
+        return decision
+      }
+
+      // Group chats perform per-speaker isolated recall inside `@apsis-ai/group-chat`; never inject default-agent recall here (`P3-P0-01`).
+      if (isSharedGroupSession(payload.agent.session)) {
         return decision
       }
 
@@ -2326,6 +2460,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     try {
       if (session.header.origin === 'subagent') return
       const sid = String(session.id)
+
+      // Detect newly tagged shared group-chat sessions immediately (`P3-P0-01`): lock to `readonly` (`modeReason: 'group'`)
+      // and never register them as writable in `.session-lineage.json`.
+      const evPluginRec = pluginRecordOf(event) as { type?: string } | undefined
+      if (evPluginRec?.type === 'plugin:apsis-group-chat/session') {
+        markSessionAsGroup(sid, session)
+        emitChange()
+        return
+      }
+
       const memoryEnabled = isMemoryEnabled()
       syncEnabledGovernanceMeta()
 
@@ -2400,7 +2544,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           return
         }
 
-        if (seqNum > 0 && !hasPendingDeleteFlag(sid) && getSessionMode(session) === 'write') {
+        if (
+          seqNum > 0 &&
+          !hasPendingDeleteFlag(sid) &&
+          !isSharedGroupSession(session) &&
+          getSessionMode(session) === 'write'
+        ) {
           // Record in-memory first and coalesce disk flush into `agent/turn-stopping` / `session/disposed` (`R2-P2-03`)!
           sessionLastKnownSeqs.set(sid, seqNum)
         }
@@ -2408,6 +2557,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       if (!memoryEnabled) return
+      if (isSharedGroupSession(session)) return
 
       if (
         event.type === 'user/message' &&
@@ -2563,7 +2713,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     const govMeta = syncEnabledGovernanceMeta()
     const paths = topology.ensureAgentScaffold(agentId)
     const dreamState = loadPersistedDreamingState(paths.dreamingStateFile)
-    const lineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    let lineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    if (loadGovernanceMeta(topology.memoryRootDir).lineageQuarantinedNeedsRebuild) {
+      await ensureQuarantinedLineageRebuiltAsync()
+      lineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    }
     const defaultAgent = getDefaultAgentId()
     const nowMs = Date.now()
 
@@ -2571,7 +2725,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const seenSessionIds = new Set<string>()
 
     const tryBuildFromLiveSession = (session: Session): void => {
-      if (isSubagentSession(session)) return
+      if (isSubagentSession(session) || isSharedGroupSession(session)) return
       const sid = String(session.id)
       if (seenSessionIds.has(sid) || hasPendingDeleteFlag(sid)) return
 
@@ -2651,7 +2805,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (sessionQuerySvc?.observeSession) {
       const candidateColdEntries: { sid: string; entry: PersistedSessionLineageEntry }[] = []
       for (const [sid, entry] of Object.entries(lineage.sessions)) {
-        if (seenSessionIds.has(sid) || entry.origin === 'subagent' || entry.pendingDelete) continue
+        if (
+          seenSessionIds.has(sid) ||
+          entry.origin === 'subagent' ||
+          entry.pendingDelete ||
+          entry.isGroupSession ||
+          entry.modeReason === 'group'
+        ) {
+          continue
+        }
         if (hasPendingDeleteFlag(sid)) continue
         const boundAgent = entry.agentId ?? defaultAgent
         if (boundAgent !== agentId) continue
@@ -2721,6 +2883,20 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
             const coldEvents = obs.events
+            const coldLogMeta = extractSessionLogGovernanceMeta(coldEvents)
+            if (
+              coldLogMeta.isGroupSession ||
+              isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, coldEvents)
+            ) {
+              upsertSessionLineageEntry(topology.sessionLineageFile, coldSid, {
+                mode: coldLogMeta.mode === 'incognito' ? 'incognito' : 'readonly',
+                modeReason:
+                  coldLogMeta.mode === 'incognito' ? (coldLogMeta.modeReason ?? 'user') : 'group',
+                isGroupSession: true,
+              })
+              closedStaleColdCount += 1
+              continue
+            }
             const coldSeq = Number(coldEvents.at(-1)?.seq ?? 0)
             if (coldSeq <= 0) {
               upsertSessionLineageEntry(topology.sessionLineageFile, coldSid, {
@@ -2732,7 +2908,6 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
 
-            const coldLogMeta = extractSessionLogGovernanceMeta(coldEvents)
             const coldAgent = coldLogMeta.agentId ?? coldEntry.agentId
             const coldMode = coldLogMeta.mode ?? coldEntry.mode
 
@@ -2942,7 +3117,13 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const maxPerRun = opts?.maxSessionsPerRun ?? (config.maxDreamSessionsPerRun ?? 3)
     const collectedInfo = opts?.sessions
-      ? { sessions: opts.sessions, unreadColdCandidates: 0, closedStaleColdCount: 0 }
+      ? {
+          sessions: opts.sessions.filter(
+            s => !isGroupHeaderOrEvents(undefined, s.events ?? []),
+          ),
+          unreadColdCandidates: 0,
+          closedStaleColdCount: 0,
+        }
       : await collectDreamSessionsForAgentAsync(agentId, maxPerRun, isBackgroundAuto)
     const sessions = collectedInfo.sessions
 
@@ -3253,6 +3434,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
           const logMeta = extractSessionLogGovernanceMeta(obs.events)
+          if (
+            logMeta.isGroupSession ||
+            isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)
+          ) {
+            continue
+          }
           // Respect session's own `agent-binding` — never offer or import another Agent's session (`R3-P2-01`)!
           if (logMeta.agentId !== undefined && logMeta.agentId !== targetAgentId) {
             continue
@@ -3398,7 +3585,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     try {
       if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
       const sid = String(agent.session.id)
-      if (hasPendingDeleteFlag(sid) || getSessionMode(agent.session) !== 'write') return
+      if (
+        hasPendingDeleteFlag(sid) ||
+        isSharedGroupSession(agent.session) ||
+        getSessionMode(agent.session) !== 'write'
+      ) {
+        return
+      }
 
       const agentId = resolveAgentIdForSession(agent.session)
       const curSeq = Math.max(
@@ -3523,7 +3716,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (liveSession && isSubagentSession(liveSession)) {
       return { saved: false, blockedByMode: getSessionMode(liveSession) }
     }
-    if (liveSession && isSharedGroupSession(liveSession)) {
+    if ((liveSession && isSharedGroupSession(liveSession)) || (cleanSid && isSharedGroupSession(cleanSid))) {
       return { saved: false, blockedByMode: 'group_readonly' }
     }
     if (cleanSid) {
@@ -5640,6 +5833,13 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     const reasonsObj: Record<string, SessionMemoryModeReason> = {}
     for (const [k, v] of sessionModeReasons.entries()) {
       reasonsObj[k] = v
+    }
+
+    for (const gSid of groupSessionIds) {
+      if (modesObj[gSid] !== 'incognito') {
+        modesObj[gSid] = 'readonly'
+        reasonsObj[gSid] = 'group'
+      }
     }
 
     const bindingsObj: Record<string, string> = {}

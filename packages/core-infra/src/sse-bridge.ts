@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import { enforceApsisAuth, enforceApsisMethod, sendApsisJson } from './http-action.js'
 import type {
   ApsisCoreInfraSnapshot,
   ApsisMultiplexSseFrame,
@@ -56,28 +57,11 @@ export function mountCoreInfraWebRoutes(
   let throttleTimer: ReturnType<typeof setTimeout> | undefined
   let disposed = false
 
-  const enforceAuth = (req: IncomingMessage, res: ServerResponse): boolean => {
-    let status: number | undefined
-    try {
-      status = rejectUnauthorized(req)
-    } catch {
-      status = 403
-    }
-    if (status === undefined) return true
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    })
-    res.end(JSON.stringify({ error: status === 401 ? 'Authentication required' : 'Forbidden' }))
-    return false
-  }
+  const enforceAuth = (req: IncomingMessage, res: ServerResponse): boolean =>
+    enforceApsisAuth(req, res, rejectUnauthorized)
 
   const sendJson = (res: ServerResponse, status: number, payload: unknown): void => {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    })
-    res.end(JSON.stringify(payload))
+    sendApsisJson(res, status, payload)
   }
 
   const writeSseFrame = (res: ServerResponse, frame: ApsisMultiplexSseFrame): void => {
@@ -197,6 +181,7 @@ export function mountCoreInfraWebRoutes(
     path: APSIS_MULTIPLEX_STREAM_PATH,
     handler(req, res) {
       if (!enforceAuth(req, res)) return
+      if (!enforceApsisMethod(req, res, 'GET')) return
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-store, no-transform',
@@ -229,6 +214,7 @@ export function mountCoreInfraWebRoutes(
     path: APSIS_MULTIPLEX_SNAPSHOT_PATH,
     handler(req, res) {
       if (!enforceAuth(req, res)) return
+      if (!enforceApsisMethod(req, res, 'GET')) return
       const params = parseQueryParams(req)
       const singleTopic = params.get('topic')?.trim()
       if (singleTopic) {
@@ -255,6 +241,7 @@ export function mountCoreInfraWebRoutes(
     path: CORE_INFRA_SNAPSHOT_PATH,
     handler(req, res) {
       if (!enforceAuth(req, res)) return
+      if (!enforceApsisMethod(req, res, 'GET')) return
       sendJson(res, 200, getCoreSnapshot())
     },
   })
@@ -264,6 +251,7 @@ export function mountCoreInfraWebRoutes(
     path: CORE_INFRA_USAGE_RECORDS_PATH,
     handler(req, res) {
       if (!enforceAuth(req, res)) return
+      if (!enforceApsisMethod(req, res, 'GET')) return
       const params = parseQueryParams(req)
       const offset = Number(params.get('offset') ?? '0') || 0
       const limit = Number(params.get('limit') ?? '50') || 50

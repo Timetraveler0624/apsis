@@ -870,11 +870,13 @@ export interface PendingSessionDeleteIntent {
 export interface PersistedSessionLineageEntry {
   readonly agentId?: string
   readonly mode?: 'write' | 'readonly' | 'incognito'
-  readonly modeReason?: 'user' | 'fork_readonly'
+  readonly modeReason?: 'user' | 'fork_readonly' | 'group'
   readonly origin?: 'subagent' | 'foreground'
   readonly parentSessionId?: string
   readonly rootUserMessageId?: string
   readonly isSeededFork?: boolean
+  /** True when the session is a shared multi-agent group chat (v1 always `readonly`, `P3-P0-01`). */
+  readonly isGroupSession?: boolean
   /** Latest observed session `seq` for cold-session Dreaming catch-up (`CR-P1-2`). */
   readonly lastKnownSeq?: number
   /** Highest cold `seq` already confirmed caught up with `dreamedUpToSeq` to avoid redundant cold I/O. */
@@ -904,7 +906,8 @@ export interface PersistedMemoryGovernanceMeta {
 export interface ExtractedSessionLogGovernanceMeta {
   readonly agentId?: string
   readonly mode?: 'write' | 'readonly' | 'incognito'
-  readonly modeReason?: 'user' | 'fork_readonly'
+  readonly modeReason?: 'user' | 'fork_readonly' | 'group'
+  readonly isGroupSession: boolean
   readonly sawBlankUserReadonly: boolean
   readonly sawTurnStart: boolean
   readonly sawMemoryPluginRecord: boolean
@@ -1095,7 +1098,8 @@ export function extractSessionLogGovernanceMeta(
 ): ExtractedSessionLogGovernanceMeta {
   let agentId: string | undefined
   let mode: 'write' | 'readonly' | 'incognito' | undefined
-  let modeReason: 'user' | 'fork_readonly' | undefined
+  let modeReason: 'user' | 'fork_readonly' | 'group' | undefined
+  let isGroupSession = false
   let sawTurnStart = false
   let sawBlankUserReadonly = false
   let sawMemoryPluginRecord = false
@@ -1107,15 +1111,20 @@ export function extractSessionLogGovernanceMeta(
       sawTurnStart = true
     }
     const rec = pluginRecordOf(ev) as { type?: string; data?: unknown } | undefined
-    if (!rec?.type || !rec.data || typeof rec.data !== 'object') continue
+    if (!rec?.type) continue
+    if (rec.type === 'plugin:apsis-group-chat/session') {
+      isGroupSession = true
+      continue
+    }
+    if (!rec.data || typeof rec.data !== 'object') continue
     if (rec.type === 'plugin:apsis-memory/session-mode') {
       sawMemoryPluginRecord = true
       const m = (rec.data as { mode?: unknown }).mode
       const r = (rec.data as { reason?: unknown }).reason
       if (m === 'write' || m === 'readonly' || m === 'incognito') {
         mode = m
-        modeReason = r === 'fork_readonly' || r === 'user' ? r : undefined
-        if (m === 'readonly' && r !== 'fork_readonly' && !sawTurnStart) {
+        modeReason = r === 'fork_readonly' || r === 'user' || r === 'group' ? r : undefined
+        if (m === 'readonly' && r !== 'fork_readonly' && r !== 'group' && !sawTurnStart) {
           sawBlankUserReadonly = true
         }
       }
@@ -1144,6 +1153,7 @@ export function extractSessionLogGovernanceMeta(
     ...(agentId ? { agentId } : {}),
     ...(mode ? { mode } : {}),
     ...(modeReason ? { modeReason } : {}),
+    isGroupSession,
     sawBlankUserReadonly,
     sawTurnStart,
     sawMemoryPluginRecord,
@@ -1258,6 +1268,7 @@ export function upsertSessionLineageEntry(
     prev.parentSessionId === nextEntry.parentSessionId &&
     prev.rootUserMessageId === nextEntry.rootUserMessageId &&
     prev.isSeededFork === nextEntry.isSeededFork &&
+    prev.isGroupSession === nextEntry.isGroupSession &&
     prev.lastKnownSeq === nextEntry.lastKnownSeq &&
     prev.dreamCaughtUpSeq === nextEntry.dreamCaughtUpSeq &&
     prev.coldReadFailures === nextEntry.coldReadFailures &&

@@ -6,6 +6,7 @@ import type {
   AuxiliaryModelSlotId,
   DisjointTokenBreakdown,
   UsageBucket,
+  UsageBudgetClass,
   UsageLedgerSnapshot,
   UsageRecord,
   UsageRecordsPage,
@@ -92,6 +93,55 @@ function accumulateBucket(prev: UsageBucket, rec: UsageRecord): UsageBucket {
   }
 }
 
+function mergeBuckets(a: UsageBucket, b: UsageBucket): UsageBucket {
+  return {
+    callCount: a.callCount + b.callCount,
+    errorCount: a.errorCount + b.errorCount,
+    abortedCount: a.abortedCount + b.abortedCount,
+    uncachedInputTokens: a.uncachedInputTokens + b.uncachedInputTokens,
+    cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
+    cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+    totalInputTokens: a.totalInputTokens + b.totalInputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    reasoningTokens: a.reasoningTokens + b.reasoningTokens,
+    estimatedCostUsd: Number((a.estimatedCostUsd + b.estimatedCostUsd).toFixed(8)),
+    unpricedCallCount: a.unpricedCallCount + b.unpricedCallCount,
+  }
+}
+
+const FOREGROUND_AUX_CATEGORIES = new Set<string>([
+  'web:grounding',
+  'group:router',
+  'group:compaction',
+  'agent:handoff',
+])
+
+/**
+ * Classify an auxiliary call category into `'foreground'` vs `'background'` (`§5-②`):
+ * Interactive user-driven auxiliary calls (`web:grounding`, `group:router`, `group:compaction`,
+ * `agent:handoff`) are tracked in the foreground bucket and MUST NOT consume the unattended
+ * daily Dreaming background token cap.
+ */
+export function inferUsageBudgetClass(category: string): UsageBudgetClass {
+  const norm = category.trim().toLowerCase()
+  if (
+    FOREGROUND_AUX_CATEGORIES.has(norm) ||
+    norm.startsWith('web:') ||
+    norm.startsWith('foreground:')
+  ) {
+    return 'foreground'
+  }
+  return 'background'
+}
+
+/**
+ * Total billed/consumed tokens for a single usage record under DSH `TokenUsage` semantics:
+ * `reasoningTokens` is a subset of `outputTokens` (never added on top of `outputTokens`, fixing `W-P2-04`).
+ */
+export function computeRecordTotalTokens(tokens: DisjointTokenBreakdown): number {
+  return tokens.totalInputTokens + Math.max(tokens.outputTokens, tokens.reasoningTokens)
+}
+
 /**
  * Normalize DSH `TokenUsage` where `inputTokens` is strictly disjoint from `cacheReadTokens` and `cacheWriteTokens`.
  */
@@ -172,6 +222,8 @@ export function estimateModelCallCostUsd(
 
 export interface RecordBackgroundUsageInput {
   readonly category: string
+  /** Optional explicit budget bucket override; inferred from `category` when omitted. */
+  readonly budgetClass?: UsageBudgetClass
   readonly slot: AuxiliaryModelSlotId | 'custom'
   readonly provider: string
   readonly model: string
@@ -179,6 +231,8 @@ export interface RecordBackgroundUsageInput {
   readonly durationMs: number
   readonly status: 'ok' | 'aborted' | 'error'
   readonly usage?: Partial<TokenUsage>
+  /** Optional per-request surcharge in USD (e.g. Anthropic/Gemini/OpenRouter web search fees). */
+  readonly extraCostUsd?: number
 }
 
 export interface BackgroundUsageLedgerOptions {
@@ -186,16 +240,24 @@ export interface BackgroundUsageLedgerOptions {
   readonly maxRecentRecords?: number
   readonly customPricingRates?: readonly ModelPricingRatePerMillion[]
   readonly getDailyTokenBudget?: () => number
+  readonly getDailyForegroundTokenBudget?: () => number
   readonly onChange?: () => void
 }
 
 interface PersistedDailyUsageCounter {
   readonly date: string
+  /** Daily background token total (enforced against `dailyBackgroundTokenBudget`). */
   readonly totalTokens: number
+  /** Daily foreground auxiliary token total (tracked separately from Dreaming budget). */
+  readonly foregroundTokens?: number
 }
 
 interface PersistedUsageLedgerFile {
   readonly totals?: UsageBucket
+  readonly byBudgetClass?: {
+    readonly background?: UsageBucket
+    readonly foreground?: UsageBucket
+  }
   readonly byCategory?: Record<string, UsageBucket>
   readonly byModel?: Record<string, UsageBucket>
   readonly recentRecords?: UsageRecord[]
@@ -211,14 +273,25 @@ function formatLocalCalendarDate(tsMs: number): string {
   return `${y}-${m}-${day}`
 }
 
+function resolveRecordBudgetClass(rec: Pick<UsageRecord, 'budgetClass' | 'category'>): UsageBudgetClass {
+  return rec.budgetClass === 'foreground' || rec.budgetClass === 'background'
+    ? rec.budgetClass
+    : inferUsageBudgetClass(rec.category)
+}
+
 export class BackgroundUsageLedger {
   private totals: UsageBucket = emptyBucket()
+  private byBudgetClass: { background: UsageBucket; foreground: UsageBucket } = {
+    background: emptyBucket(),
+    foreground: emptyBucket(),
+  }
   private byCategory: Record<string, UsageBucket> = {}
   private byModel: Record<string, UsageBucket> = {}
   private recentRecords: UsageRecord[] = []
   private dailyUsage: PersistedDailyUsageCounter = {
     date: formatLocalCalendarDate(Date.now()),
     totalTokens: 0,
+    foregroundTokens: 0,
   }
   private updatedAt = Date.now()
   private revision = 1
@@ -245,13 +318,25 @@ export class BackgroundUsageLedger {
 
   record(input: RecordBackgroundUsageInput): UsageRecord {
     const breakdown = normalizeDisjointTokenUsage(input.usage)
-    const estimatedCostUsd = estimateModelCallCostUsd(input.model, breakdown, this.customRates)
+    const tokenCostUsd = estimateModelCallCostUsd(input.model, breakdown, this.customRates)
+    const extraUsd =
+      typeof input.extraCostUsd === 'number' && Number.isFinite(input.extraCostUsd) && input.extraCostUsd > 0
+        ? input.extraCostUsd
+        : 0
+    const estimatedCostUsd =
+      tokenCostUsd !== null
+        ? Number((tokenCostUsd + extraUsd).toFixed(8))
+        : extraUsd > 0
+          ? Number(extraUsd.toFixed(8))
+          : null
     const modelKey = `${input.provider}/${input.model}`
+    const budgetClass: UsageBudgetClass = input.budgetClass ?? inferUsageBudgetClass(input.category)
 
     const record: UsageRecord = {
       id: `u_${randomUUID().slice(0, 10)}`,
       timestamp: Date.now(),
       category: input.category,
+      budgetClass,
       slot: input.slot,
       provider: input.provider,
       model: input.model,
@@ -263,6 +348,10 @@ export class BackgroundUsageLedger {
     }
 
     this.totals = accumulateBucket(this.totals, record)
+    this.byBudgetClass = {
+      ...this.byBudgetClass,
+      [budgetClass]: accumulateBucket(this.byBudgetClass[budgetClass], record),
+    }
     this.byCategory[input.category] = accumulateBucket(
       this.byCategory[input.category] ?? emptyBucket(),
       record,
@@ -270,17 +359,14 @@ export class BackgroundUsageLedger {
     this.byModel[modelKey] = accumulateBucket(this.byModel[modelKey] ?? emptyBucket(), record)
 
     const todayStr = formatLocalCalendarDate(record.timestamp)
-    const callTokens = record.totalInputTokens + record.outputTokens + record.reasoningTokens
-    if (this.dailyUsage.date === todayStr) {
-      this.dailyUsage = {
-        date: todayStr,
-        totalTokens: this.dailyUsage.totalTokens + callTokens,
-      }
-    } else {
-      this.dailyUsage = {
-        date: todayStr,
-        totalTokens: callTokens,
-      }
+    const callTokens = computeRecordTotalTokens(record)
+    const sameDay = this.dailyUsage.date === todayStr
+    const prevBg = sameDay ? this.dailyUsage.totalTokens : 0
+    const prevFg = sameDay ? (this.dailyUsage.foregroundTokens ?? 0) : 0
+    this.dailyUsage = {
+      date: todayStr,
+      totalTokens: budgetClass === 'background' ? prevBg + callTokens : prevBg,
+      foregroundTokens: budgetClass === 'foreground' ? prevFg + callTokens : prevFg,
     }
 
     this.recentRecords.unshift(record)
@@ -295,32 +381,70 @@ export class BackgroundUsageLedger {
     return record
   }
 
-  getTodayTotalTokens(nowMs = Date.now()): number {
+  getTodayBackgroundTokens(nowMs = Date.now()): number {
     const todayStr = formatLocalCalendarDate(nowMs)
     const counterVal = this.dailyUsage.date === todayStr ? this.dailyUsage.totalTokens : 0
     let fromRecent = 0
     for (const rec of this.recentRecords) {
-      if (formatLocalCalendarDate(rec.timestamp) === todayStr) {
-        fromRecent += rec.totalInputTokens + rec.outputTokens + rec.reasoningTokens
+      if (
+        formatLocalCalendarDate(rec.timestamp) === todayStr &&
+        resolveRecordBudgetClass(rec) === 'background'
+      ) {
+        fromRecent += computeRecordTotalTokens(rec)
       }
     }
     return Math.max(counterVal, fromRecent)
   }
 
-  isDailyBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
+  getTodayForegroundTokens(nowMs = Date.now()): number {
+    const todayStr = formatLocalCalendarDate(nowMs)
+    const counterVal = this.dailyUsage.date === todayStr ? (this.dailyUsage.foregroundTokens ?? 0) : 0
+    let fromRecent = 0
+    for (const rec of this.recentRecords) {
+      if (
+        formatLocalCalendarDate(rec.timestamp) === todayStr &&
+        resolveRecordBudgetClass(rec) === 'foreground'
+      ) {
+        fromRecent += computeRecordTotalTokens(rec)
+      }
+    }
+    return Math.max(counterVal, fromRecent)
+  }
+
+  getTodayTotalTokens(nowMs = Date.now()): number {
+    return this.getTodayBackgroundTokens(nowMs) + this.getTodayForegroundTokens(nowMs)
+  }
+
+  isDailyBackgroundBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
     const rawBudget = budgetOverride ?? this.options.getDailyTokenBudget?.() ?? 0
     if (!Number.isFinite(rawBudget) || rawBudget <= 0) return false
-    return this.getTodayTotalTokens(nowMs) >= rawBudget
+    return this.getTodayBackgroundTokens(nowMs) >= rawBudget
+  }
+
+  isDailyForegroundBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
+    const rawBudget = budgetOverride ?? this.options.getDailyForegroundTokenBudget?.() ?? 0
+    if (!Number.isFinite(rawBudget) || rawBudget <= 0) return false
+    return this.getTodayForegroundTokens(nowMs) >= rawBudget
+  }
+
+  /** Checks the unattended daily background token circuit-breaker budget (excludes foreground auxiliary calls). */
+  isDailyBudgetExceeded(budgetOverride?: number, nowMs = Date.now()): boolean {
+    return this.isDailyBackgroundBudgetExceeded(budgetOverride, nowMs)
   }
 
   reset(): void {
     this.totals = emptyBucket()
+    this.byBudgetClass = {
+      background: emptyBucket(),
+      foreground: emptyBucket(),
+    }
     this.byCategory = {}
     this.byModel = {}
     this.recentRecords = []
     this.dailyUsage = {
       date: formatLocalCalendarDate(Date.now()),
       totalTokens: 0,
+      foregroundTokens: 0,
     }
     this.updatedAt = Date.now()
     this.revision += 1
@@ -331,17 +455,27 @@ export class BackgroundUsageLedger {
   getSnapshot(): UsageLedgerSnapshot {
     const nowMs = Date.now()
     const todayDate = formatLocalCalendarDate(nowMs)
-    const todayTokens = this.getTodayTotalTokens(nowMs)
+    const todayBackgroundTokens = this.getTodayBackgroundTokens(nowMs)
+    const todayForegroundTokens = this.getTodayForegroundTokens(nowMs)
+    const todayTokens = todayBackgroundTokens + todayForegroundTokens
     const dailyTokenBudget = this.options.getDailyTokenBudget?.()
+    const dailyForegroundTokenBudget = this.options.getDailyForegroundTokenBudget?.()
     return {
       revision: this.revision,
       totals: { ...this.totals },
+      byBudgetClass: {
+        background: { ...this.byBudgetClass.background },
+        foreground: { ...this.byBudgetClass.foreground },
+      },
       byCategory: { ...this.byCategory },
       byModel: { ...this.byModel },
       recordCount: this.recentRecords.length,
       todayDate,
       todayTokens,
+      todayBackgroundTokens,
+      todayForegroundTokens,
       ...(dailyTokenBudget !== undefined ? { dailyTokenBudget } : {}),
+      ...(dailyForegroundTokenBudget !== undefined ? { dailyForegroundTokenBudget } : {}),
       updatedAt: this.updatedAt,
     }
   }
@@ -368,6 +502,25 @@ export class BackgroundUsageLedger {
       if (parsed.byCategory && typeof parsed.byCategory === 'object') {
         this.byCategory = { ...parsed.byCategory }
       }
+      if (parsed.byBudgetClass && typeof parsed.byBudgetClass === 'object') {
+        this.byBudgetClass = {
+          background: { ...emptyBucket(), ...(parsed.byBudgetClass.background ?? {}) },
+          foreground: { ...emptyBucket(), ...(parsed.byBudgetClass.foreground ?? {}) },
+        }
+      } else {
+        // Backfill budgetClass breakdown from legacy `byCategory` buckets
+        let bg = emptyBucket()
+        let fg = emptyBucket()
+        for (const [cat, bucket] of Object.entries(this.byCategory)) {
+          const merged = { ...emptyBucket(), ...bucket }
+          if (inferUsageBudgetClass(cat) === 'foreground') {
+            fg = mergeBuckets(fg, merged)
+          } else {
+            bg = mergeBuckets(bg, merged)
+          }
+        }
+        this.byBudgetClass = { background: bg, foreground: fg }
+      }
       if (parsed.byModel && typeof parsed.byModel === 'object') {
         this.byModel = { ...parsed.byModel }
       }
@@ -380,9 +533,30 @@ export class BackgroundUsageLedger {
         typeof parsed.dailyUsage.date === 'string' &&
         typeof parsed.dailyUsage.totalTokens === 'number'
       ) {
-        this.dailyUsage = {
-          date: parsed.dailyUsage.date,
-          totalTokens: Math.max(0, Math.floor(parsed.dailyUsage.totalTokens)),
+        const hasExplicitFg = typeof parsed.dailyUsage.foregroundTokens === 'number'
+        if (hasExplicitFg) {
+          this.dailyUsage = {
+            date: parsed.dailyUsage.date,
+            totalTokens: Math.max(0, Math.floor(parsed.dailyUsage.totalTokens)),
+            foregroundTokens: Math.max(0, Math.floor(parsed.dailyUsage.foregroundTokens!)),
+          }
+        } else {
+          // Legacy ledger combined background + foreground in `totalTokens`; separate any same-day recent foreground records cleanly
+          let recentFg = 0
+          for (const rec of this.recentRecords) {
+            if (
+              formatLocalCalendarDate(rec.timestamp) === parsed.dailyUsage.date &&
+              resolveRecordBudgetClass(rec) === 'foreground'
+            ) {
+              recentFg += computeRecordTotalTokens(rec)
+            }
+          }
+          const rawTotal = Math.max(0, Math.floor(parsed.dailyUsage.totalTokens))
+          this.dailyUsage = {
+            date: parsed.dailyUsage.date,
+            totalTokens: Math.max(0, rawTotal - recentFg),
+            foregroundTokens: recentFg,
+          }
         }
       }
       if (typeof parsed.updatedAt === 'number') {
@@ -398,6 +572,7 @@ export class BackgroundUsageLedger {
     if (!filePath) return
     const persisted: PersistedUsageLedgerFile = {
       totals: this.totals,
+      byBudgetClass: this.byBudgetClass,
       byCategory: this.byCategory,
       byModel: this.byModel,
       recentRecords: this.recentRecords,

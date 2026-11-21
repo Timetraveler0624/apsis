@@ -119,17 +119,21 @@ export interface DisjointTokenBreakdown {
   readonly reasoningTokens: number
 }
 
+export type UsageBudgetClass = 'background' | 'foreground'
+
 export interface UsageRecord extends DisjointTokenBreakdown {
   readonly id: string
   readonly timestamp: number
   readonly category: string
+  /** Budget classification: `'background'` shares the unattended daily Dreaming cap; `'foreground'` is tracked separately. */
+  readonly budgetClass?: UsageBudgetClass
   readonly slot: AuxiliaryModelSlotId | 'custom'
   readonly provider: string
   readonly model: string
   readonly scopeKey?: string
   readonly durationMs: number
   readonly status: 'ok' | 'aborted' | 'error'
-  /** Estimated cost in USD when model matches pricing table; `null` when model pricing is unknown. */
+  /** Estimated cost in USD when model matches pricing table (or explicit surcharge provided); `null` when unknown. */
   readonly estimatedCostUsd: number | null
 }
 
@@ -147,12 +151,22 @@ export interface UsageBucket extends DisjointTokenBreakdown {
 export interface UsageLedgerSnapshot {
   readonly revision: number
   readonly totals: UsageBucket
+  readonly byBudgetClass?: Readonly<{
+    readonly background: UsageBucket
+    readonly foreground: UsageBucket
+  }>
   readonly byCategory: Readonly<Record<string, UsageBucket>>
   readonly byModel: Readonly<Record<string, UsageBucket>>
   readonly recordCount: number
   readonly todayDate?: string
+  /** Combined today tokens across background + foreground auxiliary calls. */
   readonly todayTokens?: number
+  /** Today background tokens counted against `dailyTokenBudget` (e.g. Dreaming circuit breaker). */
+  readonly todayBackgroundTokens?: number
+  /** Today foreground auxiliary tokens (`web:grounding`, `group:router`, `group:compaction`, `agent:handoff`). */
+  readonly todayForegroundTokens?: number
   readonly dailyTokenBudget?: number
+  readonly dailyForegroundTokenBudget?: number
   readonly updatedAt: number
 }
 
@@ -201,4 +215,5 @@ export interface CoreInfraEditableSettings {
   yieldCooldownMs: number
   maxConcurrentTasks: number
   dailyBackgroundTokenBudget?: number
+  dailyForegroundTokenBudget?: number
 }

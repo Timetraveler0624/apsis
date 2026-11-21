@@ -1,3 +1,5 @@
+import type { UsageBudgetClass } from './types.js'
+
 /**
  * Structured error classes for background task scheduling, generation fencing, and auxiliary model calls.
  */
@@ -57,13 +59,16 @@ export class DailyBackgroundBudgetExceededError extends Error {
   readonly code = 'APSIS_DAILY_BUDGET_EXCEEDED' as const
   readonly usedTokens: number
   readonly budgetTokens: number
+  readonly budgetClass: UsageBudgetClass
 
-  constructor(usedTokens: number, budgetTokens: number) {
+  constructor(usedTokens: number, budgetTokens: number, budgetClass: UsageBudgetClass = 'background') {
+    const label = budgetClass === 'foreground' ? 'foreground auxiliary' : 'background'
     super(
-      `Daily background token budget exceeded (${String(usedTokens)} / ${String(budgetTokens)} tokens used today).`,
+      `Daily ${label} token budget exceeded (${String(usedTokens)} / ${String(budgetTokens)} tokens used today).`,
     )
     this.name = 'DailyBackgroundBudgetExceededError'
     this.usedTokens = usedTokens
     this.budgetTokens = budgetTokens
+    this.budgetClass = budgetClass
   }
 }

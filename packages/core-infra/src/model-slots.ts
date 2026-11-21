@@ -16,9 +16,10 @@ import type {
   ModelRouteConfig,
   ModelSlotView,
   ResolvedModelRoute,
+  UsageBudgetClass,
   UsageRecord,
 } from './types.js'
-import type { BackgroundUsageLedger } from './usage-ledger.js'
+import { inferUsageBudgetClass, type BackgroundUsageLedger } from './usage-ledger.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface LlmRequestPurposeMap {
@@ -31,6 +32,8 @@ export type AuxiliaryModelTarget = AuxiliaryModelSlotId | ModelRouteConfig
 export interface AuxiliaryModelPromptInput {
   /** Logical category for ledger attribution (e.g. `'memory:dreaming'`, `'memory:handoff'`, `'group:router'`). */
   readonly category: string
+  /** Optional explicit budget classification; inferred from `category` when omitted (`§5-②`). */
+  readonly budgetClass?: UsageBudgetClass
   readonly slot: AuxiliaryModelTarget
   readonly scopeKey?: string
   readonly system?: string
@@ -56,6 +59,7 @@ export interface AuxiliaryModelResolverDeps {
   readonly getDefaultModelFallback: () => ModelRouteConfig | null
   readonly getLlmRuntime: () => LlmRuntime | undefined
   readonly getDailyTokenBudget?: () => number
+  readonly getDailyForegroundTokenBudget?: () => number
   readonly ledger: BackgroundUsageLedger
 }
 
@@ -113,12 +117,24 @@ export class AuxiliaryModelGateway {
       throw new Error('[apsis-core-infra] Host LlmRuntime (`ctx.llm`) is not available.')
     }
 
+    const budgetClass: UsageBudgetClass = input.budgetClass ?? inferUsageBudgetClass(input.category)
+
     if (!input.bypassDailyBudget) {
-      const budget = this.deps.getDailyTokenBudget?.() ?? 0
-      if (Number.isFinite(budget) && budget > 0) {
-        const usedToday = this.deps.ledger.getTodayTotalTokens()
-        if (usedToday >= budget) {
-          throw new DailyBackgroundBudgetExceededError(usedToday, budget)
+      if (budgetClass === 'background') {
+        const budget = this.deps.getDailyTokenBudget?.() ?? 0
+        if (Number.isFinite(budget) && budget > 0) {
+          const usedToday = this.deps.ledger.getTodayBackgroundTokens()
+          if (usedToday >= budget) {
+            throw new DailyBackgroundBudgetExceededError(usedToday, budget, 'background')
+          }
+        }
+      } else {
+        const fgBudget = this.deps.getDailyForegroundTokenBudget?.() ?? 0
+        if (Number.isFinite(fgBudget) && fgBudget > 0) {
+          const usedFgToday = this.deps.ledger.getTodayForegroundTokens()
+          if (usedFgToday >= fgBudget) {
+            throw new DailyBackgroundBudgetExceededError(usedFgToday, fgBudget, 'foreground')
+          }
         }
       }
     }
@@ -171,6 +187,7 @@ export class AuxiliaryModelGateway {
             : new Error(finish.kind === 'aborted' ? finish.failure.message : 'Auxiliary model call aborted')
         const ledgerRecord = this.deps.ledger.record({
           category: input.category,
+          budgetClass,
           slot: slotTag,
           provider: route.provider,
           model: route.model,
@@ -189,6 +206,7 @@ export class AuxiliaryModelGateway {
         )
         const ledgerRecord = this.deps.ledger.record({
           category: input.category,
+          budgetClass,
           slot: slotTag,
           provider: route.provider,
           model: route.model,
@@ -209,6 +227,7 @@ export class AuxiliaryModelGateway {
 
       const ledgerRecord = this.deps.ledger.record({
         category: input.category,
+        budgetClass,
         slot: slotTag,
         provider: route.provider,
         model: route.model,
@@ -231,6 +250,7 @@ export class AuxiliaryModelGateway {
         const isAbort = Boolean(input.signal?.aborted)
         this.deps.ledger.record({
           category: input.category,
+          budgetClass,
           slot: slotTag,
           provider: route.provider,
           model: route.model,

@@ -14,6 +14,16 @@ import type {
   WebSearchTestResult,
 } from '../types.js'
 
+import {
+  en,
+  LOCALE_DICTS,
+  LOCALE_NS,
+  zh,
+  type WebProvidersLocaleKey,
+} from './locales.js'
+
+export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type WebProvidersLocaleKey }
+
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
@@ -22,35 +32,6 @@ interface OptionalCoreInfraStreamClient {
 const SNAPSHOT_ENDPOINT = '/api/apsis/web/snapshot'
 const ACTIONS_ENDPOINT = '/api/apsis/web/actions'
 const SETTINGS_FORM_ID = 'apsis-web-providers'
-export const LOCALE_NS = 'apsis.webProviders' as const
-
-export type WebProvidersLocaleKey =
-  | 'title'
-  | 'subtitle'
-  | 'enableWebSearchLabel'
-  | 'enableWebSearchHint'
-  | 'preferNativeLabel'
-  | 'fallbackLabel'
-  | 'fallbackAuto'
-  | 'routeCardTitle'
-  | 'activeSearchProvider'
-  | 'activeFetchProvider'
-  | 'fetchHealthyTag'
-  | 'resolvedBackend'
-  | 'providersCardTitle'
-  | 'statusReady'
-  | 'statusUnconfigured'
-  | 'statusDisabled'
-  | 'thirdPartyCardTitle'
-  | 'saveKeyButton'
-  | 'clearKeyButton'
-  | 'testButton'
-  | 'searxngUrlLabel'
-  | 'searxngPlaceholder'
-  | 'recentCardTitle'
-  | 'noRecentSearches'
-  | 'claudeOauthNotice'
-  | 'lastErrorPrefix'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -82,68 +63,6 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface RootHooks {
     apsisWeb: SnapshotStore<ApsisWebProvidersSnapshot | null>
   }
-}
-
-const zh: Record<WebProvidersLocaleKey, string> = {
-  title: '联网搜索与原生检索路由',
-  subtitle: '统一管理 apsis-auto 防歧义智能路由、御三家与 OpenRouter 幕后原生联网（路线 A）以及博查 / Tavily / Brave / SearXNG 第三方引擎。',
-  enableWebSearchLabel: '启用联网搜索能力（web_search）',
-  enableWebSearchHint: '关闭此项仅隐藏搜索工具并保持 ctx.web 总线活跃，本地免费网页抓取（web_fetch）始终不受影响。',
-  preferNativeLabel: '优先复用当前对话模型的原生联网能力（DeepSeek / Gemini / OpenAI / Claude 标准 API Key / OpenRouter）',
-  fallbackLabel: '其他 42+ 模型与自定义中转的默认第三方回退源',
-  fallbackAuto: '自动挑选首个已配置的第三方引擎（博查 → Tavily → Brave → SearXNG）',
-  routeCardTitle: '当前生效联网路由',
-  activeSearchProvider: '搜索总线配置',
-  activeFetchProvider: '网页抓取后端',
-  fetchHealthyTag: '本地免费抓取正常',
-  resolvedBackend: '实际解析后端',
-  providersCardTitle: '全部已注册搜索源状态',
-  statusReady: '已就绪',
-  statusUnconfigured: '未配置密钥/地址',
-  statusDisabled: '已关闭',
-  thirdPartyCardTitle: '第三方搜索引擎密钥与地址',
-  saveKeyButton: '安全保存密钥',
-  clearKeyButton: '清除',
-  testButton: '连通性测试',
-  searxngUrlLabel: '自建 SearXNG 实例地址',
-  searxngPlaceholder: '例如 http://127.0.0.1:8080',
-  recentCardTitle: '最近联网记录',
-  noRecentSearches: '本次启动尚未发起联网搜索。',
-  claudeOauthNotice: '安全守则：claude-web-search 仅接受标准 ANTHROPIC_API_KEY，严禁读取个人订阅 OAuth 令牌。',
-  lastErrorPrefix: '最近联网告警',
-}
-
-const en: Record<WebProvidersLocaleKey, string> = {
-  title: 'Web Search & Native Grounding Router',
-  subtitle:
-    'Manage apsis-auto routing, Route-A model-native grounding (Gemini, OpenAI, Claude API-key-only, OpenRouter :online), and third-party search engines (Bocha, Tavily, Brave, SearXNG).',
-  enableWebSearchLabel: 'Enable web search tool (web_search)',
-  enableWebSearchHint:
-    'Disabling hides web_search cleanly without unloading ctx.web; free local web_fetch remains unaffected.',
-  preferNativeLabel:
-    'Prefer native search of the active conversation model (DeepSeek / Gemini / OpenAI / Claude API key / OpenRouter)',
-  fallbackLabel: 'Fallback third-party engine for all other 42+ providers & custom gateways',
-  fallbackAuto: 'Auto-pick first configured third-party engine (Bocha → Tavily → Brave → SearXNG)',
-  routeCardTitle: 'Effective Search Routing',
-  activeSearchProvider: 'Configured Search Provider',
-  activeFetchProvider: 'Configured Fetch Provider',
-  fetchHealthyTag: 'Local HTTP Fetch Ready',
-  resolvedBackend: 'Resolved Backend',
-  providersCardTitle: 'Registered Search Providers',
-  statusReady: 'Ready',
-  statusUnconfigured: 'Not Configured',
-  statusDisabled: 'Disabled',
-  thirdPartyCardTitle: 'Third-Party Search Credentials & Endpoints',
-  saveKeyButton: 'Save Key',
-  clearKeyButton: 'Clear',
-  testButton: 'Test',
-  searxngUrlLabel: 'Self-hosted SearXNG Base URL',
-  searxngPlaceholder: 'e.g. http://127.0.0.1:8080',
-  recentCardTitle: 'Recent Web Searches',
-  noRecentSearches: 'No web searches recorded since startup.',
-  claudeOauthNotice:
-    'Security guard: claude-web-search accepts standard ANTHROPIC_API_KEY only and strictly refuses personal OAuth grants.',
-  lastErrorPrefix: 'Last Web Search Notice',
 }
 
 export const name = 'apsis-web-providers-client'

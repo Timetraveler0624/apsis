@@ -13,39 +13,20 @@ import type {
   ModelRouteConfig,
 } from '../types.js'
 
+import {
+  en,
+  LOCALE_DICTS,
+  LOCALE_NS,
+  zh,
+  type CoreInfraLocaleKey,
+} from './locales.js'
+
+export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type CoreInfraLocaleKey }
+
 const MULTIPLEX_STREAM_ENDPOINT = '/api/apsis/stream'
 const MULTIPLEX_SNAPSHOT_ENDPOINT = '/api/apsis/snapshot'
 const CORE_SNAPSHOT_ENDPOINT = '/api/apsis/core-infra/snapshot'
 const SETTINGS_FORM_ID = 'apsis-core-infra'
-export const LOCALE_NS = 'apsis.coreInfra' as const
-
-export type CoreInfraLocaleKey =
-  | 'title'
-  | 'subtitle'
-  | 'groupModels'
-  | 'organizerLabel'
-  | 'organizerHint'
-  | 'judgeLabel'
-  | 'judgeHint'
-  | 'followDefaultOption'
-  | 'fallbackEffectiveNotice'
-  | 'advancedGroup'
-  | 'yieldCooldownLabel'
-  | 'maxConcurrentLabel'
-  | 'schedulerGroup'
-  | 'statusIdle'
-  | 'statusYielding'
-  | 'statusCooldown'
-  | 'runningTasks'
-  | 'queuedTasks'
-  | 'ledgerGroup'
-  | 'totalCalls'
-  | 'totalInputTokens'
-  | 'cacheHitTokens'
-  | 'totalOutputTokens'
-  | 'estimatedCost'
-  | 'estimatedCostNote'
-  | 'lastErrorPrefix'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -67,64 +48,6 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     apsisCoreInfraClient: ApsisCoreInfraClientService
   }
-}
-
-const zh: Record<CoreInfraLocaleKey, string> = {
-  title: '后台任务与辅助模型',
-  subtitle: '管理忙时让路后台调度、辅助小任务模型槽位与后台 Token 用量账本。',
-  groupModels: '辅助模型槽位',
-  organizerLabel: '后台整理模型（离线巩固 / 结构化提取）',
-  organizerHint: '用于空闲期记忆沉淀与结构化整理，建议绑定高性价比模型；留空则自动跟随默认主模型。',
-  judgeLabel: '轻量判断模型（快速路由 / 微摘要）',
-  judgeHint: '用于极低延迟选路与交接微摘要；留空则自动跟随默认主模型。',
-  followDefaultOption: '自动（跟随全局默认主模型）',
-  fallbackEffectiveNotice: '当前跟随主模型运行：',
-  advancedGroup: '调度器高级选项',
-  yieldCooldownLabel: '前台空闲后恢复等待（毫秒）',
-  maxConcurrentLabel: '空闲期最大并发后台任务数',
-  schedulerGroup: '后台队列实时状态',
-  statusIdle: '空闲待命（可运行后台任务）',
-  statusYielding: '前台对话进行中（后台已自动让路）',
-  statusCooldown: '前台刚结束（冷却缓冲中）',
-  runningTasks: '运行中任务',
-  queuedTasks: '排队等待任务',
-  ledgerGroup: '后台任务累计用量账本',
-  totalCalls: '累计调用次数',
-  totalInputTokens: '总输入 Tokens（含缓存）',
-  cacheHitTokens: '缓存读取命中 Tokens',
-  totalOutputTokens: '总输出 Tokens',
-  estimatedCost: '预估累计开销 (USD · 估算)',
-  estimatedCostNote: '注：费用按内置参考单价估算，仅供参考。',
-  lastErrorPrefix: '最近后台降级告警',
-}
-
-const en: Record<CoreInfraLocaleKey, string> = {
-  title: 'Background Tasks & Auxiliary Models',
-  subtitle: 'Configure foreground-yielding scheduler, auxiliary model slots, and background token usage ledger.',
-  groupModels: 'Auxiliary Model Slots',
-  organizerLabel: 'Background Organizer Model (Consolidation & Extraction)',
-  organizerHint: 'Used for offline memory consolidation and structured extraction. Leave auto to follow default model.',
-  judgeLabel: 'Lightweight Judge Model (Fast Routing & Micro-Summary)',
-  judgeHint: 'Used for low-latency routing and handoff micro-summaries. Leave auto to follow default model.',
-  followDefaultOption: 'Auto (Follow Default Agent Model)',
-  fallbackEffectiveNotice: 'Currently following primary model: ',
-  advancedGroup: 'Advanced Scheduler Options',
-  yieldCooldownLabel: 'Foreground Idle Cooldown (ms)',
-  maxConcurrentLabel: 'Max Concurrent Background Tasks',
-  schedulerGroup: 'Live Background Queue Status',
-  statusIdle: 'Idle (Ready for background work)',
-  statusYielding: 'Foreground Busy (Yielding)',
-  statusCooldown: 'Foreground Cooldown Active',
-  runningTasks: 'Running Tasks',
-  queuedTasks: 'Queued Tasks',
-  ledgerGroup: 'Cumulative Background Usage Ledger',
-  totalCalls: 'Total Calls',
-  totalInputTokens: 'Total Input Tokens (incl. cache)',
-  cacheHitTokens: 'Cache Read Tokens',
-  totalOutputTokens: 'Total Output Tokens',
-  estimatedCost: 'Estimated Cost (USD · Approx.)',
-  estimatedCostNote: 'Note: Cost is estimated from reference pricing tables and is indicative only.',
-  lastErrorPrefix: 'Recent background warning',
 }
 
 interface CatalogProviderGroup {

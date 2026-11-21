@@ -18,6 +18,16 @@ import type {
   SessionMemoryMode,
 } from '../types.js'
 
+import {
+  en,
+  LOCALE_DICTS,
+  LOCALE_NS,
+  zh,
+  type MemoryLocaleKey,
+} from './locales.js'
+
+export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type MemoryLocaleKey }
+
 interface OptionalCoreInfraStreamClient {
   topicStore<T>(topic: string, fallbackSnapshotUrl?: string): SnapshotStore<T | null>
   refresh(topic?: string): Promise<void>
@@ -26,29 +36,6 @@ interface OptionalCoreInfraStreamClient {
 const SNAPSHOT_ENDPOINT = '/api/apsis/memory/snapshot'
 const ACTIONS_ENDPOINT = '/api/apsis/memory/actions'
 const SETTINGS_FORM_ID = 'apsis-memory'
-export const LOCALE_NS = 'apsis.memory' as const
-
-export type MemoryLocaleKey =
-  | 'title'
-  | 'subtitle'
-  | 'enableLabel'
-  | 'shareFactsLabel'
-  | 'awaySummaryLabel'
-  | 'storageGroup'
-  | 'memoryDirLabel'
-  | 'indexDirLabel'
-  | 'statsGroup'
-  | 'activeItems'
-  | 'sharedFacts'
-  | 'invalidatedItems'
-  | 'handoffSessions'
-  | 'conflictsWarning'
-  | 'watcherInactiveWarning'
-  | 'lastErrorPrefix'
-  | 'advancedToggle'
-  | 'rolloverHourLabel'
-  | 'recallTimeoutLabel'
-  | 'slashHint'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -101,52 +88,6 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     apsisMemoryClient: ApsisMemoryClientService
   }
-}
-
-const zh: Record<MemoryLocaleKey, string> = {
-  title: '长期记忆系统',
-  subtitle: '100% 纯明文 Markdown 事实源与独立线程外置 SQLite 检索索引。',
-  enableLabel: '启用跨会话长期记忆召回与交接',
-  shareFactsLabel: '共享公共客观环境事实（shared/facts.md）',
-  awaySummaryLabel: '展示空闲期独处微摘要',
-  storageGroup: '存储与索引路径（物理分离防网盘锁坏）',
-  memoryDirLabel: '明文记忆目录',
-  indexDirLabel: '外置影子索引目录',
-  statsGroup: '索引与交接实时状态（按角色分桶）',
-  activeItems: '生效原子条目',
-  sharedFacts: '公共客观事实',
-  invalidatedItems: '已失效历史条目',
-  handoffSessions: '活跃交接会话',
-  conflictsWarning: '检测到同步盘冲突副本（已安全隔离）：',
-  watcherInactiveWarning: '当前文件系统不支持递归实时监听，外部手改可通过 /memory rebuild 手动同步。',
-  lastErrorPrefix: '最近记忆降级告警',
-  advancedToggle: '高级检索与日切设置',
-  rolloverHourLabel: '手记每日切分时刻（凌晨 0~12 点）',
-  recallTimeoutLabel: '单轮召回硬超时熔断（毫秒）',
-  slashHint: '提示：可在开聊前用 /memory mode <write|readonly|incognito> 选定本窗模式（发首句后自动锁定），或使用 /memory status、/memory search <关键词>、/memory note <内容>。',
-}
-
-const en: Record<MemoryLocaleKey, string> = {
-  title: 'Long-Term Memory',
-  subtitle: '100% plain Markdown source of truth paired with externalized worker SQLite FTS5 index.',
-  enableLabel: 'Enable cross-session memory recall & handoff',
-  shareFactsLabel: 'Share public objective facts (shared/facts.md)',
-  awaySummaryLabel: 'Include while-away solo micro-summary',
-  storageGroup: 'Storage & External Index Paths',
-  memoryDirLabel: 'Plaintext Memory Root',
-  indexDirLabel: 'External SQLite Cache Root',
-  statsGroup: 'Live Index & Handoff Status (Per-Agent)',
-  activeItems: 'Active Atomic Items',
-  sharedFacts: 'Shared Facts',
-  invalidatedItems: 'Invalidated Items',
-  handoffSessions: 'Handoff Sessions',
-  conflictsWarning: 'Isolated sync-conflict files detected:',
-  watcherInactiveWarning: 'Recursive file watching is inactive on this filesystem; use /memory rebuild after manual edits.',
-  lastErrorPrefix: 'Recent memory warning',
-  advancedToggle: 'Advanced Retrieval & Rollover Settings',
-  rolloverHourLabel: 'Journal Daily Rollover Hour (0-12)',
-  recallTimeoutLabel: 'Recall Circuit-Breaker Timeout (ms)',
-  slashHint: 'Tip: Select session mode before sending the first message via /memory mode <write|readonly|incognito> (locks once started), or use /memory status, /memory search <q>, /memory note <text>.',
 }
 
 export const name = 'apsis-memory-client'

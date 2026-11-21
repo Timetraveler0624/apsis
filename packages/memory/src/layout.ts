@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { isWindowsReservedDeviceName } from '@apsis-ai/core-infra'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { AtomicItemCategory } from './types.js'
 
@@ -19,10 +20,10 @@ const SYNC_CONFLICT_PATTERNS: readonly RegExp[] = [
 
 export function assertSafeAgentSlug(agentId: string): string {
   const trimmed = agentId.trim()
-  if (!AGENT_SLUG_RE.test(trimmed)) {
+  if (!AGENT_SLUG_RE.test(trimmed) || isWindowsReservedDeviceName(trimmed)) {
     throw Object.assign(
       new Error(
-        `[apsis-memory] Invalid agent_id slug "${agentId}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/.`,
+        `[apsis-memory] Invalid agent_id slug "${agentId}". Must match /^[a-z0-9][a-z0-9_-]{0,63}$/ and not be a Windows reserved device name.`,
       ),
       { statusCode: 400, code: 'APSIS_MEMORY_BAD_REQUEST' },
     )

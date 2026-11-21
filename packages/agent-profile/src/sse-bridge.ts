@@ -1,5 +1,13 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
+import {
+  ApsisHttpError,
+  createApsisActionHandler,
+  createApsisSnapshotHandler,
+  type ApsisActionSchemaEntry,
+} from '@apsis-ai/core-infra'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
+import z from '@deepseek-ai/schemastery'
+import { AgentProfileError } from './store.js'
 import type { AgentProfileClientActionRequest, ApsisAgentProfileSnapshot } from './types.js'
 
 export const AGENT_PROFILE_SNAPSHOT_PATH = '/api/apsis/agents/snapshot'
@@ -11,45 +19,165 @@ export interface AgentProfileWebBridgeHandle {
   dispose(): void
 }
 
-async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = []
-    let total = 0
-    let done = false
+const personaSourceSchema = z.union([
+  z.object({
+    kind: z.const('managed').required(),
+    relPath: z.string().required(),
+  }),
+  z.object({
+    kind: z.const('external').required(),
+    filePath: z.string().required(),
+  }),
+])
 
-    req.on('data', (chunk: Buffer | string) => {
-      if (done) return
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      total += buf.byteLength
-      if (total > maxBytes) {
-        done = true
-        reject(Object.assign(new Error('Request payload too large'), { statusCode: 413 }))
-        return
-      }
-      chunks.push(buf)
-    })
+const modelRouteSchema = z.object({
+  provider: z.string().required(),
+  model: z.string().required(),
+})
 
-    req.on('end', () => {
-      if (done) return
-      done = true
-      try {
-        const text = Buffer.concat(chunks).toString('utf8').trim()
-        if (!text) {
-          reject(Object.assign(new Error('Empty JSON request body'), { statusCode: 400 }))
-          return
-        }
-        resolve(JSON.parse(text) as unknown)
-      } catch {
-        reject(Object.assign(new Error('Malformed JSON request body'), { statusCode: 400 }))
-      }
-    })
+const skillFilterSchema = z.object({
+  chatAllowedSkills: z.array(z.string()),
+  blockedSkills: z.array(z.string()),
+})
 
-    req.on('error', err => {
-      if (done) return
-      done = true
-      reject(err)
-    })
-  })
+const createProfileInputSchema = z.object({
+  agentId: z.string().required(),
+  displayName: z.string().required(),
+  avatar: z.string(),
+  accentColor: z.string(),
+  bio: z.string(),
+  personaSource: z.union([personaSourceSchema, z.const(undefined)]),
+  initialPersonaContent: z.string(),
+  primaryModel: z.union([modelRouteSchema, z.const(null), z.const(undefined)]),
+  defaultWorkspace: z.union([z.string(), z.const(null), z.const(undefined)]),
+  defaultMode: z.union([z.const('chat'), z.const('task'), z.const(undefined)]),
+  skillFilter: z.union([skillFilterSchema, z.const(undefined)]),
+})
+
+const updateProfilePatchSchema = z.object({
+  displayName: z.string(),
+  avatar: z.union([z.string(), z.const(null), z.const(undefined)]),
+  accentColor: z.string(),
+  bio: z.string(),
+  personaSource: z.union([personaSourceSchema, z.const(undefined)]),
+  primaryModel: z.union([modelRouteSchema, z.const(null), z.const(undefined)]),
+  defaultWorkspace: z.union([z.string(), z.const(null), z.const(undefined)]),
+  defaultMode: z.union([z.const('chat'), z.const('task'), z.const(undefined)]),
+  skillFilter: z.union([skillFilterSchema, z.const(null), z.const(undefined)]),
+})
+
+const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEntry>> = {
+  list_profiles: {
+    schema: z.object({ action: z.const('list_profiles').required() }),
+  },
+  get_profile: {
+    schema: z.object({
+      action: z.const('get_profile').required(),
+      agentId: z.string().required(),
+      includePersonaContent: z.boolean(),
+    }),
+  },
+  create_profile: {
+    schema: z.object({
+      action: z.const('create_profile').required(),
+      input: createProfileInputSchema.required(),
+    }),
+    allowNullPaths: ['input.primaryModel', 'input.defaultWorkspace'],
+  },
+  update_profile: {
+    schema: z.object({
+      action: z.const('update_profile').required(),
+      agentId: z.string().required(),
+      patch: updateProfilePatchSchema.required(),
+    }),
+    allowNullPaths: [
+      'patch.avatar',
+      'patch.primaryModel',
+      'patch.defaultWorkspace',
+      'patch.skillFilter',
+    ],
+  },
+  delete_profile: {
+    schema: z.object({
+      action: z.const('delete_profile').required(),
+      agentId: z.string().required(),
+    }),
+  },
+  set_active_agent: {
+    schema: z.object({
+      action: z.const('set_active_agent').required(),
+      agentId: z.string().required(),
+    }),
+  },
+  write_managed_persona: {
+    schema: z.object({
+      action: z.const('write_managed_persona').required(),
+      agentId: z.string().required(),
+      content: z.string().required(),
+    }),
+  },
+  link_external_persona: {
+    schema: z.object({
+      action: z.const('link_external_persona').required(),
+      agentId: z.string().required(),
+      filePath: z.string().required(),
+    }),
+  },
+  unlink_external_persona: {
+    schema: z.object({
+      action: z.const('unlink_external_persona').required(),
+      agentId: z.string().required(),
+      copyCachedToManaged: z.boolean(),
+    }),
+  },
+  refresh_external_persona: {
+    schema: z.object({
+      action: z.const('refresh_external_persona').required(),
+      agentId: z.string().required(),
+    }),
+  },
+  bind_session: {
+    schema: z.object({
+      action: z.const('bind_session').required(),
+      sessionId: z.string().required(),
+      agentId: z.string().required(),
+      preservePreset: z.boolean(),
+    }),
+  },
+  select_session_mode: {
+    schema: z.object({
+      action: z.const('select_session_mode').required(),
+      sessionId: z.string().required(),
+      mode: z.string().required(),
+    }),
+  },
+  handoff_to_task: {
+    schema: z.object({
+      action: z.const('handoff_to_task').required(),
+      fromSessionId: z.string().required(),
+      summary: z.string(),
+      note: z.string(),
+      cwd: z.string(),
+    }),
+  },
+  backup_custom_bundle: {
+    schema: z.object({
+      action: z.const('backup_custom_bundle').required(),
+      bundleId: z.string().required(),
+      note: z.string(),
+    }),
+  },
+  list_custom_bundle_backups: {
+    schema: z.object({
+      action: z.const('list_custom_bundle_backups').required(),
+    }),
+  },
+  rollback_custom_bundle: {
+    schema: z.object({
+      action: z.const('rollback_custom_bundle').required(),
+      backupId: z.string().required(),
+    }),
+  },
 }
 
 export function mountAgentProfileWebRoutes(
@@ -58,32 +186,32 @@ export function mountAgentProfileWebRoutes(
   rejectUnauthorized: (req: IncomingMessage) => number | undefined,
   dispatchAction: (payload: AgentProfileClientActionRequest) => Promise<unknown>,
 ): AgentProfileWebBridgeHandle {
-  const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    })
-    res.end(JSON.stringify(body))
-  }
+  const snapshotHandler = createApsisSnapshotHandler({
+    rejectUnauthorized,
+    getSnapshot: () => getSnapshot(),
+  })
 
-  const enforceAuth = (req: IncomingMessage, res: ServerResponse): boolean => {
-    let status: number | undefined
-    try {
-      status = rejectUnauthorized(req)
-    } catch {
-      status = 403
-    }
-    if (status === undefined) return true
-    sendJson(res, status, { error: status === 401 ? 'Authentication required' : 'Forbidden' })
-    return false
-  }
+  const actionHandler = createApsisActionHandler({
+    rejectUnauthorized,
+    maxBodyBytes: MAX_ACTION_BODY_BYTES,
+    actionSchemas: AGENT_PROFILE_ACTION_SCHEMAS,
+    dispatch: payload => dispatchAction(payload as AgentProfileClientActionRequest),
+    mapError(err) {
+      if (err instanceof ApsisHttpError) {
+        return { status: err.statusCode, code: err.code, message: err.message }
+      }
+      if (err instanceof AgentProfileError) {
+        return { status: err.statusCode, code: err.code, message: err.message }
+      }
+      return undefined
+    },
+  })
 
   const unregisterSnapshot = webServer.register({
     kind: 'exact',
     path: AGENT_PROFILE_SNAPSHOT_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
-      sendJson(res, 200, getSnapshot())
+      void snapshotHandler(req, res)
     },
   })
 
@@ -91,62 +219,7 @@ export function mountAgentProfileWebRoutes(
     kind: 'exact',
     path: AGENT_PROFILE_ACTIONS_PATH,
     handler(req, res) {
-      if (!enforceAuth(req, res)) return
-      if ((req.method ?? 'GET').toUpperCase() !== 'POST') {
-        sendJson(res, 405, { ok: false, error: 'Method Not Allowed (expected POST)' })
-        return
-      }
-      const rawContentType = String(req.headers['content-type'] ?? '').trim()
-      if (!/^application\/json(?:\s*;|$)/i.test(rawContentType)) {
-        sendJson(res, 415, {
-          ok: false,
-          error: 'Unsupported Media Type (expected Content-Type: application/json)',
-        })
-        return
-      }
-
-      void (async () => {
-        try {
-          const parsed = await readBoundedJsonBody(req, MAX_ACTION_BODY_BYTES)
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            sendJson(res, 400, { ok: false, error: 'Expected JSON object payload' })
-            return
-          }
-          const actionObj = parsed as AgentProfileClientActionRequest
-          if (typeof (actionObj as { action?: unknown }).action !== 'string') {
-            sendJson(res, 400, { ok: false, error: 'Missing string "action" field' })
-            return
-          }
-          const result = await dispatchAction(actionObj)
-          sendJson(res, 200, { ok: true, result })
-        } catch (err) {
-          const code = (err as { code?: string; statusCode?: number } | undefined)?.code
-          const rawStatus = (err as { statusCode?: number } | undefined)?.statusCode
-          const explicitStatus =
-            typeof rawStatus === 'number' &&
-            Number.isInteger(rawStatus) &&
-            rawStatus >= 400 &&
-            rawStatus <= 599
-              ? rawStatus
-              : undefined
-          const status =
-            explicitStatus ??
-            (code === 'APSIS_AGENT_SESSION_LOCKED' || code === 'APSIS_AGENT_CONFLICT'
-              ? 409
-              : code === 'APSIS_AGENT_FORBIDDEN_PATH'
-                ? 403
-                : code === 'APSIS_AGENT_NOT_FOUND'
-                  ? 404
-                  : code === 'APSIS_AGENT_BAD_REQUEST'
-                    ? 400
-                    : 500)
-          sendJson(res, status, {
-            ok: false,
-            ...(code ? { code } : {}),
-            error: err instanceof Error ? err.message : String(err),
-          })
-        }
-      })()
+      void actionHandler(req, res)
     },
   })
 

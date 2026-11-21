@@ -1,0 +1,843 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ApsisCoreInfra from '@apsis-ai/core-infra'
+import ApsisMemory, { assertSafeAgentSlug as assertMemorySlug, resolveSafeTargetPersonaFile } from '@apsis-ai/memory'
+import { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
+import {
+  appendPluginRecord,
+  pluginRecordOf,
+  SESSION_FORMAT_VERSION,
+  Session,
+  SessionId,
+} from '@deepseek-ai/dsh-session'
+import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
+import ToolsService, { defineTool } from '@deepseek-ai/dsh-tools'
+import { afterEach, describe, expect, it } from 'vitest'
+import ApsisChatSkills from '../src/chat-skills.js'
+import ApsisAgentProfile, {
+  AgentProfileError,
+  AgentProfileStore,
+  DEFAULT_TASK_HANDOFF_SUMMARY_TIMEOUT_MS,
+  MAX_PERSONA_BYTES,
+  summarizeSessionForTaskHandoff,
+  validateDefaultWorkspacePath,
+  validateExternalPersonaFilePath,
+} from '../src/index.js'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function makeMockSession(
+  id: string,
+  cwd: string,
+  opts: { started?: boolean; parent?: string; presetId?: string } = {},
+): Session {
+  const sid = SessionId(id)
+  const s = Session.create(sid, undefined, {
+    version: SESSION_FORMAT_VERSION,
+    id: sid,
+    cwd,
+    createdAt: Date.now(),
+    isSeeded: false,
+    agentPreset: opts.presetId ?? 'apsis-chat',
+    ...(opts.parent ? { parentSession: SessionId(opts.parent) } : {}),
+  })
+  if (opts.started) {
+    s.append('turn/start', { turn: 1 })
+  }
+  return s
+}
+
+describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)', () => {
+  it('P3-P0-03: quarantines corrupt profiles.json without overwriting, enforces read-only on future schemaVersion, and preserves unknown fields', () => {
+    for (const [label, mutate] of [
+      ['trailing-comma', (txt: string) => txt.replace(/\n\s*\]\s*\n\}\s*$/, ',\n  ]\n}\n')],
+      ['truncated', (txt: string) => txt.slice(0, Math.floor(txt.length / 2))],
+      [
+        'profiles-not-array',
+        () => JSON.stringify({ schemaVersion: 1, activeAgentId: 'clair', profiles: {} }),
+      ],
+    ] as const) {
+      const root = makeTempDir(`apsis-b3-p03-${label}-`)
+      const dshHome = join(root, 'dsh')
+      const s1 = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
+      s1.createProfile({ agentId: 'clair', displayName: 'Clair' })
+      s1.createProfile({ agentId: 'liora', displayName: 'Liora' })
+      s1.setActiveAgentId('clair')
+
+      const origText = readFileSync(s1.profilesFilePath, 'utf8')
+      writeFileSync(s1.profilesFilePath, mutate(origText), 'utf8')
+
+      const s2 = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
+      expect(s2.isReadOnlyDegraded()).toBe(true)
+      expect(s2.getLastStoreError()).toBeTruthy()
+      // Corrupt original moved to `profiles.json.corrupt-*` and NOT overwritten with `[default]`
+      expect(existsSync(s1.profilesFilePath)).toBe(false)
+      const corruptBackups = readdirSync(join(dshHome, 'agents')).filter(n =>
+        n.startsWith('profiles.json.corrupt-'),
+      )
+      expect(corruptBackups).toHaveLength(1)
+      expect(() => s2.createProfile({ agentId: 'extra', displayName: 'Extra' })).toThrow(
+        /read-only degraded mode/i,
+      )
+      expect(existsSync(s1.profilesFilePath)).toBe(false)
+    }
+
+    // Future schemaVersion > 1: read-only, untouched on disk, unknown fields preserved
+    const rootV2 = makeTempDir('apsis-b3-p03-v2-')
+    const dshV2 = join(rootV2, 'dsh')
+    const sv1 = new AgentProfileStore({ dshHomeDir: dshV2, userHomeDir: join(rootV2, 'home') })
+    sv1.createProfile({ agentId: 'liora', displayName: 'Liora' })
+    const rawObj = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as {
+      schemaVersion: number
+      topFuture?: string
+      profiles: Record<string, unknown>[]
+    }
+    rawObj.schemaVersion = 2
+    rawObj.topFuture = 'keep-me'
+    rawObj.profiles = rawObj.profiles.map(p => ({ ...p, futureField: 'v2-meta' }))
+    writeFileSync(sv1.profilesFilePath, JSON.stringify(rawObj, null, 2), 'utf8')
+
+    const sv2 = new AgentProfileStore({ dshHomeDir: dshV2, userHomeDir: join(rootV2, 'home') })
+    expect(sv2.isReadOnlyDegraded()).toBe(true)
+    expect(sv2.listProfiles().map(p => p.agentId)).toEqual(['default', 'liora'])
+    expect(() => sv2.updateProfile('liora', { bio: 'should fail' })).toThrow(
+      /read-only degraded mode/i,
+    )
+    const afterV2 = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as typeof rawObj
+    expect(afterV2.schemaVersion).toBe(2)
+    expect(afterV2.topFuture).toBe('keep-me')
+    expect(afterV2.profiles.every(p => p.futureField === 'v2-meta')).toBe(true)
+
+    // Schema v1 preserves unknown top-level & profile fields across writes
+    rawObj.schemaVersion = 1
+    writeFileSync(sv1.profilesFilePath, JSON.stringify(rawObj, null, 2), 'utf8')
+    const sv1Reloaded = new AgentProfileStore({
+      dshHomeDir: dshV2,
+      userHomeDir: join(rootV2, 'home'),
+    })
+    expect(sv1Reloaded.isReadOnlyDegraded()).toBe(false)
+    sv1Reloaded.updateProfile('liora', { bio: 'updated bio' })
+    const afterWrite = JSON.parse(readFileSync(sv1.profilesFilePath, 'utf8')) as typeof rawObj
+    expect(afterWrite.topFuture).toBe('keep-me')
+    expect(afterWrite.profiles.find(p => p.agentId === 'liora')?.futureField).toBe('v2-meta')
+  })
+
+  it('A-P1-01 / A-P1-02 / A-P2-02: blocks device/trailing-dot/loopback-UNC/default-UNC paths, caps persona at 64 KiB, and never blocks event loop on UNC when enabled', () => {
+    const root = makeTempDir('apsis-b3-path-')
+    const dshHome = join(root, 'dsh')
+    const home = join(root, 'home')
+    const upstreamDsh = join(home, '.dsh')
+    const memCore = join(dshHome, 'memory', 'agents', 'liora', 'CORE.md')
+    mkdirSync(upstreamDsh, { recursive: true })
+    mkdirSync(join(dshHome, 'memory', 'agents', 'liora'), { recursive: true })
+    writeFileSync(join(upstreamDsh, 'secret.md'), 'SECRET', 'utf8')
+    writeFileSync(memCore, 'LIORA-CORE', 'utf8')
+
+    // Device prefixes, trailing dot/space, loopback/admin UNC, default UNC all blocked
+    for (const badPath of [
+      `\\\\?\\${join(upstreamDsh, 'secret.md')}`,
+      `\\\\.\\${join(upstreamDsh, 'secret.md')}`,
+      `\\\\?\\${memCore}`,
+      `${upstreamDsh}.\\secret.md`,
+      `${upstreamDsh} \\secret.md`,
+      `\\\\localhost\\C$\\secret.md`,
+      `\\\\10.255.255.1\\apsis-share\\persona.md`,
+    ]) {
+      expect(() => validateExternalPersonaFilePath(badPath, dshHome, home)).toThrow(
+        AgentProfileError,
+      )
+    }
+
+    // defaultWorkspace rejects device prefix & trailing dot
+    expect(() => validateDefaultWorkspacePath(`\\\\?\\${join(upstreamDsh, 'ws')}`, home)).toThrow(
+      AgentProfileError,
+    )
+    expect(() => validateDefaultWorkspacePath(`${upstreamDsh}.\\ws`, home)).toThrow(
+      AgentProfileError,
+    )
+
+    // Loopback/admin UNC stays blocked even when allowUncPaths=true
+    expect(() =>
+      validateExternalPersonaFilePath('\\\\localhost\\C$\\persona.md', dshHome, home, {
+        allowUncPaths: true,
+      }),
+    ).toThrow(/loopback or an administrative share/i)
+
+    // Memory's resolveSafeTargetPersonaFile also blocks device paths, UNC, and cross-agent CORE.md
+    const clairPaths = {
+      agentId: 'clair',
+      agentDir: join(dshHome, 'memory', 'agents', 'clair'),
+    } as Parameters<typeof resolveSafeTargetPersonaFile>[0]
+    expect(() =>
+      resolveSafeTargetPersonaFile(clairPaths, 'SOUL.md', `\\\\?\\${memCore}`, {
+        memoryRootDir: join(dshHome, 'memory'),
+        userHomeDir: home,
+      }),
+    ).toThrow(/Refusing unsafe explicit persona target/i)
+    expect(() =>
+      resolveSafeTargetPersonaFile(clairPaths, 'SOUL.md', memCore, {
+        memoryRootDir: join(dshHome, 'memory'),
+        userHomeDir: home,
+      }),
+    ).toThrow(/Refusing unsafe explicit persona target/i)
+
+    // 64 KiB cap with multibyte UTF-8 safety (no U+FFFD replacement char)
+    const bigFile = join(root, 'big-utf8.md')
+    writeFileSync(bigFile, '洛'.repeat(40_000), 'utf8') // 120,000 bytes
+    const store = new AgentProfileStore({ dshHomeDir: dshHome, userHomeDir: home })
+    store.createProfile({
+      agentId: 'big',
+      displayName: 'Big',
+      personaSource: { kind: 'external', filePath: bigFile },
+    })
+    const bigRead = store.readPersonaPrompt('big')
+    expect(Buffer.byteLength(bigRead.content, 'utf8')).toBeLessThanOrEqual(MAX_PERSONA_BYTES)
+    expect(bigRead.content).not.toContain('\uFFFD')
+    expect(bigRead.status.warning).toContain('64 KiB')
+
+    // Explicit UNC toggle: reading unreachable UNC never blocks event loop synchronously
+    const uncStore = new AgentProfileStore({
+      dshHomeDir: join(root, 'dsh-unc'),
+      userHomeDir: home,
+      getAllowUncExternalPersona: () => true,
+    })
+    const t0 = Date.now()
+    uncStore.createProfile({
+      agentId: 'unc-test',
+      displayName: 'UNC',
+      personaSource: { kind: 'external', filePath: '\\\\127.0.0.2\\nonexistent\\persona.md' },
+    })
+    const uncRead = uncStore.readPersonaPrompt('unc-test')
+    const elapsedMs = Date.now() - t0
+    expect(elapsedMs).toBeLessThan(500)
+    expect(uncRead.status.state).toBe('missing_empty')
+  })
+
+  it('A-P1-03 / A-P2-01: rejects cold/phantom binds, persists binding on default turn/start, and preserves frozen persona across fork & agent recreation', async () => {
+    const root = makeTempDir('apsis-b3-freeze-')
+    const dshHome = join(root, 'dsh')
+    const userHome = join(root, 'home')
+    mkdirSync(userHome, { recursive: true })
+
+    const live = new Map<string, Session>()
+    const boot = async () => {
+      const ctx = new Context()
+      ctx.plugin(SystemPrompt, { includeHarnessIdentity: false, personaPrefix: '' })
+      ctx.provide('sessions', {
+        get: (id: string) => live.get(String(id)),
+        list: () => [...live.values()],
+      } as never)
+      ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: userHome })
+      await new Promise(r => setTimeout(r, 30))
+      return ctx
+    }
+
+    let ctx = await boot()
+    ctx.apsisAgentProfile.writeManagedPersona('default', 'PERSONA=default-v1')
+    ctx.apsisAgentProfile.createProfile({
+      agentId: 'clair',
+      displayName: 'Clair',
+      initialPersonaContent: 'PERSONA=clair-v1',
+    })
+
+    // Cold / phantom session rejected with 404
+    await expect(
+      ctx.apsisAgentProfile.bindSessionToAgent('not-live-session', 'clair'),
+    ).rejects.toMatchObject({ code: 'APSIS_AGENT_NOT_FOUND', statusCode: 404 })
+
+    // Passive default session persists binding & frozen persona once started -> survives active switch & restart
+    const passive = makeMockSession('sess-passive', root)
+    live.set('sess-passive', passive)
+    ctx.emit('agent/created', { agent: { id: passive.id, session: passive, ctx } as never })
+    passive.append('turn/start', { turn: 1 })
+    const before = renderPrompt(
+      await ctx.systemPrompt.assemble({ agent: { id: passive.id, session: passive, ctx } } as never),
+    )
+    expect(before).toContain('PERSONA=default-v1')
+
+    ctx.apsisAgentProfile.setActiveAgentId('clair')
+    await ctx.fiber.dispose()
+
+    ctx = await boot()
+    ctx.emit('agent/created', { agent: { id: passive.id, session: passive, ctx } as never })
+    const after = renderPrompt(
+      await ctx.systemPrompt.assemble({ agent: { id: passive.id, session: passive, ctx } } as never),
+    )
+    expect(after).toContain('PERSONA=default-v1')
+    expect(ctx.apsisAgentProfile.resolveAgentIdForSession(passive)).toBe('default')
+
+    // Fork & agent recreation keep frozen v1 persona after editing to v2
+    const parent = makeMockSession('sess-parent', root)
+    live.set('sess-parent', parent)
+    await ctx.apsisAgentProfile.bindSessionToAgent(parent, 'clair', { preservePreset: true })
+    parent.append('turn/start', { turn: 1 })
+    const pV1 = renderPrompt(
+      await ctx.systemPrompt.assemble({ agent: { id: parent.id, session: parent, ctx } } as never),
+    )
+    expect(pV1).toContain('PERSONA=clair-v1')
+
+    ctx.apsisAgentProfile.writeManagedPersona('clair', 'PERSONA=clair-v2')
+
+    const fork = makeMockSession('sess-fork', root, { started: true, parent: 'sess-parent' })
+    live.set('sess-fork', fork)
+    const forkRendered = renderPrompt(
+      await ctx.systemPrompt.assemble({ agent: { id: fork.id, session: fork, ctx } } as never),
+    )
+    expect(forkRendered).toContain('PERSONA=clair-v1')
+
+    ctx.emit('agent/disposed', { agent: { id: parent.id, session: parent, ctx } as never })
+    ctx.emit('agent/created', { agent: { id: parent.id, session: parent, ctx } as never })
+    const recreatedRendered = renderPrompt(
+      await ctx.systemPrompt.assemble({ agent: { id: parent.id, session: parent, ctx } } as never),
+    )
+    expect(recreatedRendered).toContain('PERSONA=clair-v1')
+
+    await ctx.fiber.dispose()
+  })
+
+  it('A-P1-04 / A-P2-07 / A-P2-08: filters blockedSkills at ctx.skills source, freezes chatAllowedSkills per session, and restricts apsis-chat global/MCP tools', async () => {
+    const root = makeTempDir('apsis-b3-skills-')
+    const dshHome = join(root, 'dsh')
+    const agentsHome = join(root, 'agents')
+    mkdirSync(join(agentsHome, 'skills', 'story-helper'), { recursive: true })
+    writeFileSync(
+      join(agentsHome, 'skills', 'story-helper', 'SKILL.md'),
+      '---\nname: story-helper\ndescription: Storytelling helper\n---\nBody\n',
+      'utf8',
+    )
+
+    const ctx = new Context()
+    ctx.plugin(SystemPrompt, { includeHarnessIdentity: false })
+    ctx.plugin(ToolsService)
+    const live = new Map<string, Session>()
+    ctx.provide('sessions', {
+      get: (id: string) => live.get(String(id)),
+      list: () => [...live.values()],
+    } as never)
+
+    const rawSkills = [
+      {
+        name: 'heavy-refactor',
+        description: 'Heavy',
+        invocation: { modelInvocable: true, userInvocable: true },
+      },
+      {
+        name: 'office',
+        description: 'Office',
+        invocation: { modelInvocable: true, userInvocable: true },
+      },
+    ]
+    const skillsProvider = {
+      snapshot: async () => ({ skills: rawSkills, complete: true }),
+      list: async () => rawSkills,
+      get: async (n: string) => rawSkills.find(s => s.name === n),
+    }
+    ctx.provide('skills', skillsProvider as never)
+
+    ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
+    await new Promise(r => setTimeout(r, 30))
+
+    // Register global allowed + disallowed tools (working_directory, mcp tool, memory_search)
+    const dummyTool = (name: string) =>
+      defineTool({
+        name,
+        description: name,
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: String(v) }] },
+        execute: async () => 'ok',
+      })
+    ctx.tools.register(dummyTool('memory_search'))
+    ctx.tools.register(dummyTool('working_directory'))
+    ctx.tools.register(dummyTool('mcp_github_list_issues'))
+    ctx.tools.setExecutor({
+      describe: defs => ({
+        schemas: defs.map(d => ({ name: d.name, description: d.description, parameters: d.parameters as never })),
+      }),
+      execute: async () => ({ results: [] }) as never,
+    })
+
+    // Mount apsis-chat scope with ApsisChatSkills + preset-scoped web_search
+    const presetKey = {}
+    const presetScope = createScope(ctx, presetKey)
+    presetScope.ctx.plugin({
+      name: 'mock-preset-web',
+      inject: ['tools'],
+      apply(c) {
+        c.tools.register(dummyTool('web_search'))
+      },
+    })
+    presetScope.ctx.plugin(ApsisChatSkills, { dshHome, agentsHome })
+    await new Promise(r => setTimeout(r, 30))
+
+    // Also register a LATE-arriving MCP tool AFTER apsis-chat mounted
+    ctx.tools.register(dummyTool('mcp_late_calendar_tool'))
+
+    ctx.apsisAgentProfile.createProfile({
+      agentId: 'chatty',
+      displayName: 'Chatty',
+      defaultMode: 'chat',
+      skillFilter: {
+        chatAllowedSkills: ['story-helper'],
+        blockedSkills: ['heavy-refactor'],
+      },
+    })
+
+    const session = makeMockSession('sess-chatty', root, { presetId: 'apsis-chat' })
+    live.set('sess-chatty', session)
+    const agent = { id: session.id, session, ctx: undefined as unknown as Context } as unknown as Agent
+    const agentScope = createScope(ctx, agent)
+    bindScopeParent(agent, presetKey)
+    ;(agent as { ctx: Context }).ctx = agentScope.ctx
+
+    await ctx.apsisAgentProfile.bindSessionToAgent(session, 'chatty', { preservePreset: true })
+
+    // A-P1-04: ctx.skills filters blockedSkills at the source for this agent scope
+    const snap = await (ctx.get('skills') as typeof skillsProvider).snapshot({ scope: agent } as never)
+    expect(snap.skills.map(s => s.name)).toEqual(['office'])
+    expect(await (ctx.get('skills') as typeof skillsProvider).get('heavy-refactor', { scope: agent } as never)).toBeUndefined()
+
+    // A-P2-08: apsis-chat sees ONLY allowlisted global + preset tools (no working_directory, no MCP tools!)
+    const ac = new AbortController()
+    session.append('turn/start', { turn: 1 })
+    const toolSet1 = await ctx.tools.resolve({
+      agent,
+      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
+      signal: ac.signal,
+    })
+    const visibleNames1 = ctx.tools.schemas(agent, toolSet1).map(t => t.name).sort()
+    expect(visibleNames1).toEqual(['memory_search', 'skill', 'web_search'])
+    expect(visibleNames1).not.toContain('working_directory')
+    expect(visibleNames1).not.toContain('mcp_github_list_issues')
+    expect(visibleNames1).not.toContain('mcp_late_calendar_tool')
+    toolSet1.dispose()
+
+    // A-P2-07: mutating chatAllowedSkills AFTER session started does NOT drop `skill` mid-session!
+    ctx.apsisAgentProfile.updateProfile('chatty', { skillFilter: { chatAllowedSkills: [] } })
+    const toolSet2 = await ctx.tools.resolve({
+      agent,
+      modelSelection: { provider: 'gemini', model: 'gemini-2.5-flash' },
+      signal: ac.signal,
+    })
+    expect(ctx.tools.schemas(agent, toolSet2).map(t => t.name)).toContain('skill')
+    toolSet2.dispose()
+
+    await agentScope.dispose()
+    await presetScope.dispose()
+    await ctx.fiber.dispose()
+  })
+
+  it('A-P1-05 / A-P2-09: rejects unknown/deleted agentId in strict persona resolution and requires re-confirmation when external persona target changes', async () => {
+    const root = makeTempDir('apsis-b3-growth-')
+    const dshHome = join(root, 'dsh')
+    const fileA = join(root, 'AGENTS_A.md')
+    const fileB = join(root, 'AGENTS_B.md')
+    writeFileSync(fileA, '# Persona A\n', 'utf8')
+    writeFileSync(fileB, '# Persona B\n', 'utf8')
+
+    const ctx = new Context()
+    ctx.plugin(ApsisCoreInfra, { storageDir: join(dshHome, 'storages') })
+    ctx.plugin(ApsisMemory, {
+      memoryRootDir: join(dshHome, 'memory'),
+      externalIndexRootDir: join(dshHome, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(dshHome, 'cache', 'models'),
+      externalTraceLogFile: join(dshHome, 'logs', 'memory-trace.jsonl'),
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    } as never)
+    ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
+    await new Promise(r => setTimeout(r, 80))
+
+    try {
+      const ap = ctx.apsisAgentProfile
+      const mem = ctx.apsisMemory
+
+      // A-P1-05: strict resolution throws 404 for unknown agentId; deleted agent cannot write into default/SOUL.md
+      ap.writeManagedPersona('default', 'DEFAULT-SOUL-ONLY')
+      expect(() => ap.resolvePersonaTargetFilePath('unknown-agent')).toThrow(/not found/i)
+      expect(() => ap.readPersonaPrompt('unknown-agent')).toThrow(/not found/i)
+      expect(ap.readPersonaPromptExact('unknown-agent')).toBeUndefined()
+
+      ap.createProfile({
+        agentId: 'ghost',
+        displayName: 'Ghost',
+        initialPersonaContent: 'GHOST-SOUL',
+      })
+      const ghostDraft = mem.proposeUserGrowthDraft({
+        agentId: 'ghost',
+        title: 'ghost update',
+        proposedContent: 'GHOST-ONLY-LINE',
+        targetRelPath: 'SOUL.md',
+      })
+      ap.deleteProfile('ghost')
+
+      let evalSys = ''
+      await mem.evaluateGrowthProposalByAgent(ghostDraft.id, {
+        agentId: 'ghost',
+        async customInvokeLlm(call) {
+          evalSys = call.system
+          return { text: JSON.stringify({ decision: 'approve', feedback: 'ok' }) }
+        },
+      })
+      expect(evalSys).not.toContain('DEFAULT-SOUL-ONLY')
+      await expect(
+        mem.reviewGrowthProposal(ghostDraft.id, {
+          agentId: 'ghost',
+          actor: 'user',
+          decision: 'accept',
+          targetRelPath: 'SOUL.md',
+        }),
+      ).rejects.toMatchObject({ statusCode: 400 })
+      expect(readFileSync(ap.store.managedSoulPathFor('default'), 'utf8')).not.toContain(
+        'GHOST-ONLY-LINE',
+      )
+
+      // A-P2-09: growth proposal locks fileA at creation; relinking agent to fileB forces re-confirmation!
+      ap.createProfile({
+        agentId: 'liora',
+        displayName: 'Liora',
+        personaSource: { kind: 'external', filePath: fileA },
+      })
+      const draft = mem.proposeUserGrowthDraft({
+        agentId: 'liora',
+        title: 'retarget guard test',
+        proposedContent: 'NEW-GROWTH-DETAIL',
+        targetRelPath: 'SOUL.md',
+      })
+      expect(draft.resolvedTargetFilePath).toBe(fileA)
+
+      await mem.evaluateGrowthProposalByAgent(draft.id, {
+        agentId: 'liora',
+        explicitEvaluation: { decision: 'approve', feedback: 'Looks great for fileA' },
+      })
+
+      // Relink liora from fileA to fileB before user finalizes acceptance!
+      ap.linkExternalPersona('liora', fileB)
+
+      const retargetRes = await mem.reviewGrowthProposal(draft.id, {
+        agentId: 'liora',
+        actor: 'user',
+        decision: 'accept',
+        targetRelPath: 'SOUL.md',
+      })
+      // Counterparty (agent) approval must be invalidated so fileB is NOT mutated without re-approval!
+      expect(retargetRes.applied).toBe(false)
+      expect(retargetRes.proposal.status).toBe('pending')
+      expect(retargetRes.proposal.userApproved).toBe(true)
+      expect(retargetRes.proposal.agentApproved).toBe(false)
+      expect(readFileSync(fileB, 'utf8')).not.toContain('NEW-GROWTH-DETAIL')
+
+      // Once agent re-approves for fileB, it applies cleanly to fileB
+      const finalRes = await mem.reviewGrowthProposal(draft.id, {
+        agentId: 'liora',
+        actor: 'agent',
+        decision: 'accept',
+        targetRelPath: 'SOUL.md',
+      })
+      expect(finalRes.applied).toBe(true)
+      expect(readFileSync(fileB, 'utf8')).toContain('NEW-GROWTH-DETAIL')
+      expect(readFileSync(fileA, 'utf8')).not.toContain('NEW-GROWTH-DETAIL')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('A-P2-05 / A-P2-06: handoff inherits incognito/readonly/disabled memory mode and uses foreground budget with >=15s timeout', async () => {
+    const root = makeTempDir('apsis-b3-handoff-mem-')
+    const dshHome = join(root, 'dsh')
+    const liveSessions = new Map<string, Session>()
+    const liveAgents = new Map<string, Agent>()
+
+    const ctx = new Context()
+    ctx.provide('sessions', {
+      get: (id: string) => liveSessions.get(String(id)),
+      list: () => [...liveSessions.values()],
+    } as never)
+    ctx.provide('agents', {
+      get: (id: string) => liveAgents.get(String(id)),
+      list: () => [...liveAgents.values()],
+      async create(opts: { sessionId: string; meta?: { cwd?: string; agentPreset?: string } }) {
+        const s = makeMockSession(String(opts.sessionId), opts.meta?.cwd ?? root, {
+          presetId: opts.meta?.agentPreset ?? 'apsis-task',
+        })
+        const a = { id: s.id, session: s, ctx } as unknown as Agent
+        liveSessions.set(String(s.id), s)
+        liveAgents.set(String(s.id), a)
+        return { agent: a, async dispose() {} }
+      },
+    } as never)
+
+    ctx.plugin(ApsisCoreInfra, { storageDir: join(dshHome, 'storages') })
+    const memConfig = {
+      enabled: true,
+      memoryRootDir: join(dshHome, 'memory'),
+      externalIndexRootDir: join(dshHome, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(dshHome, 'cache', 'models'),
+      externalTraceLogFile: join(dshHome, 'logs', 'memory-trace.jsonl'),
+      embedding: { mode: 'disabled' as const },
+      autoDreamOnIdle: false,
+    }
+    const memFork = ctx.plugin(ApsisMemory, memConfig as never)
+    ctx.plugin(ApsisAgentProfile, { dshHomeDir: dshHome, userHomeDir: join(root, 'home') })
+    await new Promise(r => setTimeout(r, 80))
+
+    try {
+      // 1. Incognito chat -> task handoff MUST remain incognito
+      const incog = makeMockSession('chat-incog', root)
+      liveSessions.set('chat-incog', incog)
+      ctx.apsisMemory.setSessionMode(incog, 'incognito')
+      incog.append('turn/start', { turn: 1 })
+      const handoffIncog = await ctx.apsisAgentProfile.handoffToTaskSession({
+        fromSessionId: 'chat-incog',
+        summary: 'Private chat summary',
+        useAuxiliaryLlm: false,
+      })
+      expect(ctx.apsisMemory.getSessionMode(handoffIncog.taskSessionId)).toBe('incognito')
+
+      // 2. Readonly chat -> task handoff MUST remain readonly
+      const ro = makeMockSession('chat-ro', root)
+      liveSessions.set('chat-ro', ro)
+      ctx.apsisMemory.setSessionMode(ro, 'readonly')
+      ro.append('turn/start', { turn: 1 })
+      const handoffRo = await ctx.apsisAgentProfile.handoffToTaskSession({
+        fromSessionId: 'chat-ro',
+        summary: 'Readonly chat summary',
+        useAuxiliaryLlm: false,
+      })
+      expect(ctx.apsisMemory.getSessionMode(handoffRo.taskSessionId)).toBe('readonly')
+
+      // 3. Chat conducted while memory is disabled -> task handoff MUST be readonly (never write even after re-enabling!)
+      memFork.update({ ...memConfig, enabled: false } as never)
+      await new Promise(r => setTimeout(r, 60))
+      const dis = makeMockSession('chat-disabled', root)
+      liveSessions.set('chat-disabled', dis)
+      dis.append('turn/start', { turn: 1 })
+      appendPluginRecord(dis, 'plugin:apsis-memory/disabled-window' as never, {
+        startSeq: 1,
+        endSeq: 2,
+      } as never)
+      const handoffDis = await ctx.apsisAgentProfile.handoffToTaskSession({
+        fromSessionId: 'chat-disabled',
+        summary: 'Disabled memory chat summary',
+        useAuxiliaryLlm: false,
+      })
+      memFork.update({ ...memConfig, enabled: true } as never)
+      await new Promise(r => setTimeout(r, 60))
+      expect(ctx.apsisMemory.getSessionMode(handoffDis.taskSessionId)).toBe('readonly')
+
+      // 4. A-P2-06: summarizeSessionForTaskHandoff uses `foreground` budgetClass & `>= 15_000ms` timeout
+      expect(DEFAULT_TASK_HANDOFF_SUMMARY_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000)
+      let capturedInput: Record<string, unknown> | undefined
+      const fakeCtx = {
+        get(k: string) {
+          if (k !== 'apsisCoreInfra') return undefined
+          return {
+            resolveModelSlot: () => ({ provider: 'mock', model: 'mock-judge', source: 'explicit' }),
+            async invokeAuxiliaryModel(inp: Record<string, unknown>) {
+              capturedInput = inp
+              return { text: '- Bullet summary', usage: { inputTokens: 10, outputTokens: 10 } }
+            },
+          }
+        },
+      } as unknown as Context
+      const sum = await summarizeSessionForTaskHandoff({
+        ctx: fakeCtx,
+        agentId: 'default',
+        messages: [
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Let us design Batch 3.' }],
+          }),
+        ],
+      })
+      expect(sum).toContain('Bullet summary')
+      expect(capturedInput?.category).toBe('agent:handoff')
+      expect(capturedInput?.budgetClass).toBe('foreground')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('A-P2-03 / A-P2-04 / P3s: reserved slugs, delete-recreate cleanup, volatile defaultAgentId, /agent use isolation, unlink cache cleanup, AGENTS.md overlap warning, and apsis-doc accuracy', async () => {
+    const root = makeTempDir('apsis-b3-p3-')
+    const dshHome = join(root, 'dsh')
+    const home = join(root, 'home')
+
+    // Windows reserved device names rejected in both agent-profile and memory
+    for (const badSlug of ['con', 'prn', 'aux', 'nul', 'com1', 'lpt1']) {
+      expect(() => assertMemorySlug(badSlug)).toThrow(/reserved device name/i)
+    }
+
+    // Volatile defaultAgentId live read
+    const liveSessions = new Map<string, Session>()
+    const registeredCommands = new Map<string, CommandDefinition>()
+    const routes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+
+    const ctx = new Context()
+    ctx.provide('sessions', {
+      get: (id: string) => liveSessions.get(String(id)),
+      list: () => [...liveSessions.values()],
+    } as never)
+    ctx.provide('commands', {
+      register(def: CommandDefinition) {
+        registeredCommands.set(def.name, def)
+        return () => registeredCommands.delete(def.name)
+      },
+    } as never)
+    ctx.provide('connection', {
+      requestRejection: (req: IncomingMessage) => (req.headers['x-t'] === 'ok' ? undefined : 401),
+    } as never)
+    ctx.provide('webServer', {
+      register(spec: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) {
+        routes.set(spec.path, spec.handler)
+        return () => routes.delete(spec.path)
+      },
+    } as never)
+
+    // Simulate real Cordis loader `Volatile<string>` cell for `defaultAgentId` (in-place updates without plugin reload)
+    let volatileDefaultId = 'default'
+    ctx.plugin(
+      {
+        name: 'apsis-agent-profile-volatile-harness',
+        apply(childCtx) {
+          ApsisAgentProfile.apply(childCtx, {
+            dshHomeDir: dshHome,
+            userHomeDir: home,
+            defaultAgentId: { get: () => volatileDefaultId } as never,
+          })
+        },
+      },
+      {},
+    )
+    await new Promise(r => setTimeout(r, 30))
+
+    try {
+      const ap = ctx.apsisAgentProfile
+      expect(ap.getDefaultAgentId()).toBe('default')
+
+      // Create workspace with AGENTS.md matching external persona -> emits overlap warning!
+      const ws = join(root, 'liora-home')
+      mkdirSync(ws, { recursive: true })
+      const wsAgentsMd = join(ws, 'AGENTS.md')
+      writeFileSync(wsAgentsMd, '# Liora workspace AGENTS.md\n', 'utf8')
+      ap.createProfile({
+        agentId: 'liora',
+        displayName: 'Liora',
+        defaultWorkspace: ws,
+        personaSource: { kind: 'external', filePath: wsAgentsMd },
+      })
+      const overlapRead = ap.readPersonaPrompt('liora')
+      expect(overlapRead.status.warning).toMatch(/overlaps workspace AGENTS\.md/i)
+
+      // Volatile defaultAgentId updates live in-place without plugin reload!
+      volatileDefaultId = 'liora'
+      expect(ap.getDefaultAgentId()).toBe('liora')
+      volatileDefaultId = 'default'
+
+      // unlinkExternalPersona removes stale `.external-persona.cache.md` & `.meta.json`
+      const cacheFile = join(dshHome, 'agents', 'liora', '.external-persona.cache.md')
+      const metaFile = join(dshHome, 'agents', 'liora', '.external-persona.meta.json')
+      expect(existsSync(cacheFile)).toBe(true)
+      ap.unlinkExternalPersona('liora', true)
+      expect(existsSync(cacheFile)).toBe(false)
+      expect(existsSync(metaFile)).toBe(false)
+
+      // `/agent use` binds ONLY current blank session and does NOT mutate global activeAgentId!
+      expect(ap.getActiveAgentId()).toBe('default')
+      const blank = makeMockSession('sess-use-cmd', root)
+      liveSessions.set('sess-use-cmd', blank)
+      const agentCmd = registeredCommands.get('agent')!
+      const useRes = await agentCmd.handler({
+        agent: { id: blank.id, session: blank, ctx } as never,
+        rawInput: 'use liora',
+        attachments: [],
+      } as never)
+      expect(useRes).toMatchObject({ kind: 'success' })
+      expect(ap.resolveAgentIdForSession(blank)).toBe('liora')
+      expect(ap.getActiveAgentId()).toBe('default')
+
+      // Delete & recreate same agentId overwrites old SOUL.md cleanly (`A-P2-03`)
+      ap.createProfile({
+        agentId: 'phoenix',
+        displayName: 'Phoenix',
+        initialPersonaContent: 'OLD-v1',
+      })
+      ap.deleteProfile('phoenix')
+      ap.createProfile({
+        agentId: 'phoenix',
+        displayName: 'Phoenix 2',
+        initialPersonaContent: 'FRESH-v2',
+      })
+      expect(ap.readPersonaPrompt('phoenix').content).toBe('FRESH-v2')
+
+      // HTTP gateway: DELETE /snapshot -> 405, malformed payloads -> 400 (zero 500 leaks)
+      const server = createServer((req, res) => {
+        const h = routes.get(new URL(req.url ?? '/', 'http://127.0.0.1').pathname)
+        if (!h) {
+          res.writeHead(404).end()
+          return
+        }
+        h(req, res)
+      })
+      await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+      const base = `http://127.0.0.1:${String((server.address() as { port: number }).port)}`
+      try {
+        const delSnap = await fetch(`${base}/api/apsis/agents/snapshot`, {
+          method: 'DELETE',
+          headers: { 'x-t': 'ok' },
+        })
+        expect(delSnap.status).toBe(405)
+
+        const badInput = await fetch(`${base}/api/apsis/agents/actions`, {
+          method: 'POST',
+          headers: { 'x-t': 'ok', 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'create_profile', input: null }),
+        })
+        expect(badInput.status).toBe(400)
+      } finally {
+        await new Promise<void>(r => server.close(() => r()))
+      }
+
+      // apsis-doc accuracy check (P3)
+      const skillDir = fileURLToPath(new URL('../skills/apsis-doc', import.meta.url))
+      const skillMd = readFileSync(join(skillDir, 'SKILL.md'), 'utf8')
+      const customRef = readFileSync(
+        join(skillDir, 'references', 'custom-presets-and-bundles.md'),
+        'utf8',
+      )
+      expect(customRef).not.toContain('disable_bundle')
+      expect(customRef).toContain('set_bundle')
+      expect(skillMd).toContain('index.json')
+      expect(skillMd).toMatch(/authentication/i)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})

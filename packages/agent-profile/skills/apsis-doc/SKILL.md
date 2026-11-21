@@ -15,7 +15,8 @@ Use this skill alongside `dsh-doc` whenever answering questions about **Apsis** 
    - In Cordis YAML patches, `- id: <rowId>` replaces the **entire** `config` object (never a partial merge).
    - Always author user customizations as isolated local bundles inside `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` and install/enable them via `plugin_manager` (`action: install_bundle`).
 3. **Always Snapshot Before Mutating Custom Bundles**:
-   - Before modifying an existing `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` directory, trigger a backup via `POST /api/apsis/agents/actions` (`{ "action": "backup_custom_bundle", "bundleId": "<bundle-id>" }`) or copy a timestamped backup under `$DSH_HOME/profiles/apsis/.custom-bundle-backups/` so the user can roll back at any time.
+   - Backups must be registered in `$DSH_HOME/profiles/apsis/.custom-bundle-backups/index.json` so `rollback_custom_bundle` can discover and restore them (do **not** manually copy directories outside the index).
+   - Note that `POST /api/apsis/agents/actions` (`{ "action": "backup_custom_bundle", "bundleId": "<bundle-id>" }`) requires Host authentication and cannot be called unauthenticated by the model directly; ask the user to trigger a backup in the Apsis UI / via an authenticated request (or invoke `apsisAgentProfile.createCustomBundleBackup` from trusted host code) before overwriting an existing custom bundle.
 4. **Never Touch Upstream `~/.dsh`**:
    - Apsis strictly isolates `$DSH_HOME` (default `~/.apsis-dev` in dev, dedicated app profile in production). Never read from or write to `~/.dsh`.
 5. **Respect Session-Start Preset Locking**:

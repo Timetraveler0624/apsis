@@ -12,7 +12,7 @@ When the user asks in natural language to create or tweak a custom session mode 
 Choose a clean kebab-case `bundleId` such as `custom-lit-review`.
 Target directory: `$DSH_HOME/profiles/apsis/custom-bundles/<bundleId>/`.
 
-If that directory already exists, back it up BEFORE overwriting any file by calling `apsisAgentProfile.createCustomBundleBackup('<bundleId>', 'Before updating preset')` (or copying the directory into `$DSH_HOME/profiles/apsis/.custom-bundle-backups/<timestamp>-<bundleId>/bundle`).
+If that directory already exists, make sure a registered backup is recorded BEFORE overwriting any file. Backups MUST go through `apsisAgentProfile.createCustomBundleBackup('<bundleId>', 'Before updating preset')` or the user's authenticated Apsis UI / `POST /api/apsis/agents/actions` (`{ "action": "backup_custom_bundle", "bundleId": "<bundleId>" }`) so the entry is indexed in `$DSH_HOME/profiles/apsis/.custom-bundle-backups/index.json` (manual directory copies are NOT tracked in `index.json` and cannot be restored by `rollback_custom_bundle`). Note that `/api/apsis/agents/actions` requires Host authentication, so the AI cannot call it directly without user credentials—remind the user to snapshot in the UI first if needed.
 
 ## Step 3: Write the Minimal Two-File Bundle
 
@@ -94,5 +94,8 @@ Always declare a standalone `- insert:` preset with a `custom-*` `id` rather tha
 ## Step 5: Rollback When Needed
 
 If a custom bundle fails activation or the user wants to undo a customization:
-1. Restore the prior snapshot (`rollback_custom_bundle`) and re-run `plugin_manager` `install_bundle`, **or**
-2. Disable/remove the bundle cleanly via `plugin_manager` (`action: "remove_bundle"` or `"disable_bundle"`). Built-in presets (`apsis-chat`, `apsis-task`, `apsis-creator`) remain untouched at all times.
+1. Ask the user to restore the prior indexed snapshot (`rollback_custom_bundle` via the Apsis UI or authenticated `POST /api/apsis/agents/actions`) and re-run `plugin_manager` `install_bundle`, **or**
+2. Disable or remove the bundle cleanly via `plugin_manager`:
+   - Disable: `{ "action": "set_bundle", "target": "<bundle-package-name>", "enabled": false }`
+   - Remove: `{ "action": "remove_bundle", "target": "<bundle-package-name>" }`
+   Built-in presets (`apsis-chat`, `apsis-task`, `apsis-creator`) remain untouched at all times.

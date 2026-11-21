@@ -1,7 +1,8 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, rmSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
-import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { ApsisFieldUiMeta, ApsisLastError } from '@apsis-ai/core-infra'
+import { isUncNetworkPath, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
@@ -22,12 +23,11 @@ import {
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
+import type { SkillCatalogSnapshot, SkillDefinition, SkillSummary, SkillViewOptions } from '@deepseek-ai/dsh-skill'
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { randomUUID } from 'node:crypto'
 import {
-  buildDeterministicChatSummary,
   buildTaskHandoffNoticeMessage,
   summarizeSessionForTaskHandoff,
 } from './handoff-task.js'
@@ -62,11 +62,18 @@ import type {
   UpdateAgentProfileInput,
 } from './types.js'
 
-export { parseSimpleSkillMarkdown } from './chat-skills.js'
+export { APSIS_CHAT_ALLOWED_TOOL_NAMES, parseSimpleSkillMarkdown } from './chat-skills.js'
 export * from './handoff-task.js'
 export * from './sse-bridge.js'
 export * from './store.js'
 export * from './types.js'
+
+export interface FrozenPersonaRecord {
+  readonly agentId: string
+  readonly sha256: string
+  readonly text: string
+  readonly frozenAt: string
+}
 
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
@@ -74,6 +81,7 @@ declare module '@deepseek-ai/dsh-session' {
       readonly agentId: string
       readonly boundAt: string
     }
+    'plugin:apsis-agent-profile/frozen-persona': FrozenPersonaRecord
     'plugin:apsis-agent-profile/task-handoff': TaskHandoffRecord
   }
 }
@@ -96,10 +104,17 @@ export interface ApsisAgentProfileService {
   writeManagedPersona(agentId: string, content: string): PersonaReadResult
   linkExternalPersona(agentId: string, filePath: string): PersonaReadResult
   unlinkExternalPersona(agentId: string, copyCachedToManaged?: boolean): PersonaReadResult
+  refreshExternalPersona(
+    agentId: string,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<PersonaReadResult>
   readPersonaPrompt(agentId?: string): PersonaReadResult
+  readPersonaPromptExact(agentId: string): PersonaReadResult | undefined
+  readPersonaPromptForSession(agentId?: string): PersonaReadResult
   resolvePersonaTargetFilePath(agentId: string): string
   notifyPersonaMutated(agentId: string): void
 
+  hasSessionStarted(sessionOrId: Session | string): boolean
   resolveAgentIdForSession(sessionOrId: Session | string): string
   getSessionModeKind(presetId: string | null | undefined): SessionModeKind
   resolvePresetIdForMode(modeInput: string): string
@@ -205,6 +220,18 @@ export const Config = z.object({
         i18nKey: 'apsis.agentProfile.fields.autoApplyActiveAgentOnNewSession',
       }),
     ),
+  allowUncExternalPersona: z
+    .boolean()
+    .default(false)
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'agents',
+        order: 30,
+        i18nKey: 'apsis.agentProfile.fields.allowUncExternalPersona',
+      }),
+    ),
 })
 
 export interface Config {
@@ -212,15 +239,28 @@ export interface Config {
   userHomeDir?: string
   defaultAgentId?: Volatile<string> | string
   autoApplyActiveAgentOnNewSession?: Volatile<boolean> | boolean
+  allowUncExternalPersona?: Volatile<boolean> | boolean
 }
+
+type LooseMemoryMode = 'write' | 'readonly' | 'incognito'
 
 interface LooseMemoryService {
   bindSessionToAgent?(sessionOrId: Session | string, agentId: string): void
   resolveAgentIdForSession?(sessionOrId: Session | string): string
+  getSessionMode?(sessionOrId: Session | string): LooseMemoryMode
+  setSessionMode?(sessionOrId: Session | string, mode: LooseMemoryMode): void
+  isMemoryEnabled?(): boolean
+  resolveInheritedHandoffMemoryMode?(sessionOrId: Session | string): LooseMemoryMode
 }
 
 interface HostConnectionGate {
   requestRejection?(req: IncomingMessage): number | undefined
+}
+
+interface LooseSkillsRegistry {
+  snapshot?(options?: SkillViewOptions): Promise<SkillCatalogSnapshot>
+  list?(options?: SkillViewOptions): Promise<SkillSummary[]>
+  get?(name: string, options?: SkillViewOptions): Promise<SkillDefinition | undefined>
 }
 
 export const name = 'apsis-agent-profile'
@@ -265,26 +305,29 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.inject(['settings'], child => {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
+  ctx.on('loader/volatile-update' as never, () => {
+    emitChange()
+  })
 
   const dshHomeDir = config.dshHomeDir ? resolve(config.dshHomeDir) : resolveDshHome()
-  const initialDefaultId = (() => {
+  const readVolatileDefaultAgentId = (): string => {
     const raw = readVolatile(config.defaultAgentId, 'default').trim() || 'default'
     try {
       return assertSafeAgentSlug(raw)
     } catch {
       return 'default'
     }
-  })()
-
-  const store = new AgentProfileStore({
-    dshHomeDir,
-    ...(config.userHomeDir ? { userHomeDir: config.userHomeDir } : {}),
-    defaultAgentId: initialDefaultId,
-  })
+  }
+  const readAllowUncExternalPersona = (): boolean =>
+    Boolean(readVolatile(config.allowUncExternalPersona, false))
 
   const sessionBindings = new Map<string, string>()
+  const persistedBindingSessions = new Set<string>()
   const sessionHandoffs = new Map<string, TaskHandoffRecord>()
-  const frozenPersonaBySession = new Map<string, string>()
+  const frozenPersonaBySession = new Map<string, FrozenPersonaRecord>()
+  const persistedFrozenSessions = new Set<string>()
+  const frozenBlockedSkillsBySession = new Map<string, readonly string[]>()
+  const warnedOverlapSessions = new Set<string>()
   const startedSessions = new Set<string>()
   const listeners = new Set<(snapshot: ApsisAgentProfileSnapshot) => void>()
 
@@ -351,6 +394,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
   }
+
+  const store = new AgentProfileStore({
+    dshHomeDir,
+    ...(config.userHomeDir ? { userHomeDir: config.userHomeDir } : {}),
+    defaultAgentId: readVolatileDefaultAgentId(),
+    getDefaultAgentId: readVolatileDefaultAgentId,
+    getAllowUncExternalPersona: readAllowUncExternalPersona,
+    onExternalCacheUpdated: () => {
+      emitChange()
+    },
+  })
 
   const reportError = (where: string, err: unknown): ApsisLastError => {
     const message = err instanceof Error ? err.message : String(err)
@@ -435,6 +489,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ) {
         try {
           sessionBindings.set(sid, assertSafeAgentSlug((rec.data as { agentId: string }).agentId))
+          persistedBindingSessions.add(sid)
         } catch {
           // Ignore malformed slug
         }
@@ -448,6 +503,28 @@ export function apply(ctx: Context, config: Config = {}): void {
           sessionBindings.set(sid, assertSafeAgentSlug((rec.data as { agentId: string }).agentId))
         } catch {
           // Ignore
+        }
+      } else if (
+        rec.type === 'plugin:apsis-agent-profile/frozen-persona' &&
+        rec.data &&
+        typeof (rec.data as { agentId?: unknown }).agentId === 'string' &&
+        typeof (rec.data as { text?: unknown }).text === 'string'
+      ) {
+        try {
+          const data = rec.data as FrozenPersonaRecord
+          const safeId = assertSafeAgentSlug(data.agentId)
+          frozenPersonaBySession.set(sid, {
+            agentId: safeId,
+            sha256:
+              typeof data.sha256 === 'string' && data.sha256
+                ? data.sha256
+                : createHash('sha256').update(data.text).digest('hex'),
+            text: data.text,
+            frozenAt: typeof data.frozenAt === 'string' ? data.frozenAt : new Date().toISOString(),
+          })
+          persistedFrozenSessions.add(sid)
+        } catch {
+          // Ignore malformed frozen persona record
         }
       } else if (
         rec.type === 'plugin:apsis-agent-profile/task-handoff' &&
@@ -517,10 +594,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     session: Session | undefined,
     type: K,
     data: import('@deepseek-ai/dsh-session').PluginRecordMap[K],
-  ): void => {
-    if (!session) return
+  ): boolean => {
+    if (!session) return false
     try {
       appendPluginRecord(session, type, data)
+      return true
     } catch (err) {
       const msg = err instanceof Error ? err.message : ''
       if (msg.includes('cannot reenter') || msg.includes('before session/created completes')) {
@@ -532,7 +610,9 @@ export function apply(ctx: Context, config: Config = {}): void {
             // Safe skip if detached
           }
         })
+        return true
       }
+      return false
     }
   }
 
@@ -606,6 +686,102 @@ export function apply(ctx: Context, config: Config = {}): void {
     return store.getActiveAgentId()
   }
 
+  /**
+   * Look up a frozen persona record on this session or along its `parentSession` fork lineage (`A-P2-01`).
+   */
+  const findInheritedFrozenPersona = (
+    session: Session,
+    expectedAgentId: string,
+  ): FrozenPersonaRecord | undefined => {
+    const visited = new Set<string>()
+    let cur: Session | string | undefined = session
+
+    while (cur !== undefined && visited.size < 16) {
+      const live = lookupLiveSession(cur)
+      if (live) hydrateSessionRecords(live)
+      const sid = (typeof cur === 'string' ? cur : String(cur.id)).trim().replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      const rec = frozenPersonaBySession.get(sid)
+      if (rec && rec.agentId === expectedAgentId) {
+        return rec
+      }
+
+      const parentId = live?.header?.parentSession ? String(live.header.parentSession) : undefined
+      cur = parentId
+    }
+    return undefined
+  }
+
+  const warnIfWorkspaceAgentsMdOverlaps = (session: Session, agentId: string): void => {
+    const sid = String(session.id).replace(/^s_/, '')
+    if (warnedOverlapSessions.has(sid)) return
+    const profile = store.getProfile(agentId)
+    if (!profile) return
+    const cwd = session.header?.cwd
+    const warning = store.detectWorkspaceAgentsMdOverlap(profile, cwd)
+    if (warning) {
+      warnedOverlapSessions.add(sid)
+      logger.warn(warning)
+    }
+  }
+
+  /**
+   * Persist both session identity binding (even for `default`!) and frozen persona text/sha256
+   * into ignorable session plugin records once a session starts (`A-P1-03` & `A-P2-01`).
+   */
+  const ensureSessionIdentityAndPersonaFrozen = (session: Session): FrozenPersonaRecord | undefined => {
+    if (session.header?.origin === 'subagent' || isSharedGroupSession(session)) {
+      return undefined
+    }
+    hydrateSessionRecords(session)
+    const sid = String(session.id).replace(/^s_/, '')
+    const agentId = resolveAgentIdForSession(session)
+
+    if (!sessionBindings.has(sid)) {
+      sessionBindings.set(sid, agentId)
+    }
+    if (!persistedBindingSessions.has(sid)) {
+      if (
+        tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/binding', {
+          agentId,
+          boundAt: new Date().toISOString(),
+        })
+      ) {
+        persistedBindingSessions.add(sid)
+      }
+    }
+
+    let frozen = findInheritedFrozenPersona(session, agentId)
+    if (!frozen) {
+      const rendered = store
+        .readPersonaPromptForSession(agentId, { preferCache: true })
+        .content.trim()
+      frozen = {
+        agentId,
+        sha256: createHash('sha256').update(rendered).digest('hex'),
+        text: rendered,
+        frozenAt: new Date().toISOString(),
+      }
+    }
+
+    frozenPersonaBySession.set(sid, frozen)
+    if (!persistedFrozenSessions.has(sid)) {
+      if (tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/frozen-persona', frozen)) {
+        persistedFrozenSessions.add(sid)
+      }
+    }
+
+    if (!frozenBlockedSkillsBySession.has(sid)) {
+      const blocked = store.getProfile(agentId)?.skillFilter?.blockedSkills ?? []
+      frozenBlockedSkillsBySession.set(sid, [...blocked])
+    }
+
+    warnIfWorkspaceAgentsMdOverlaps(session, agentId)
+    return frozen
+  }
+
   const getTaskHandoffForSession = (sessionOrId: Session | string): TaskHandoffRecord | undefined => {
     const live = lookupLiveSession(sessionOrId)
     if (live) hydrateSessionRecords(live)
@@ -636,23 +812,42 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const requireOpenBlankLiveSession = (sessionOrId: Session | string): {
+    readonly sid: string
+    readonly session: Session
+    readonly liveAgent: Agent | undefined
+  } => {
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!sid) {
+      throw new AgentProfileError(
+        'sessionId cannot be empty.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new AgentProfileError(
+        `Session "${sid}" is not an active open session in memory; cannot mutate closed, cold, or nonexistent sessions.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+    const liveAgent = lookupLiveAgent(session)
+    if (hasSessionStarted(session)) {
+      throw new AgentSessionLockedError(sid)
+    }
+    return { sid, session, liveAgent }
+  }
+
   const selectSessionMode: ApsisAgentProfileService['selectSessionMode'] = async (
     sessionOrId,
     modeInput,
   ) => {
     const targetPresetId = normalizeModeToPresetId(modeInput)
-    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
-      .trim()
-      .replace(/^s_/, '')
-    const session = lookupLiveSession(sessionOrId)
-    const liveAgent = lookupLiveAgent(sessionOrId)
-
-    if (hasSessionStarted(session ?? sid)) {
-      throw new AgentSessionLockedError(
-        sid,
-        `Session "${sid}" has already started; mode preset cannot be changed mid-session (preserves KV Cache and thinking signatures).`,
-      )
-    }
+    const { sid, session, liveAgent } = requireOpenBlankLiveSession(sessionOrId)
 
     const presetsSvc = getPresetsSvc()
     if (presetsSvc && liveAgent) {
@@ -666,9 +861,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    if (session && typeof (session as { append?: unknown }).append === 'function') {
+    if (typeof (session as { append?: unknown }).append === 'function') {
       try {
-        ;(session as Session).append('agent-preset/selected', { agentPreset: targetPresetId })
+        session.append('agent-preset/selected', { agentPreset: targetPresetId })
       } catch {
         // Stub session without full event map
       }
@@ -687,27 +882,33 @@ export function apply(ctx: Context, config: Config = {}): void {
     options,
   ) => {
     const profile = store.requireProfile(rawAgentId)
-    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
-      .trim()
-      .replace(/^s_/, '')
-    const session = lookupLiveSession(sessionOrId)
-    const liveAgent = lookupLiveAgent(sessionOrId)
+    const { sid, session, liveAgent } = requireOpenBlankLiveSession(sessionOrId)
 
-    if (hasSessionStarted(session ?? sid)) {
-      throw new AgentSessionLockedError(sid)
+    if (isSharedGroupSession(session)) {
+      throw new AgentProfileError(
+        `Session "${sid}" is a shared group chat session and cannot be bound to a single agent.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
     }
 
     sessionBindings.set(sid, profile.agentId)
     frozenPersonaBySession.delete(sid)
-    tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/binding', {
-      agentId: profile.agentId,
-      boundAt: new Date().toISOString(),
-    })
+    persistedFrozenSessions.delete(sid)
+    frozenBlockedSkillsBySession.delete(sid)
+    if (
+      tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/binding', {
+        agentId: profile.agentId,
+        boundAt: new Date().toISOString(),
+      })
+    ) {
+      persistedBindingSessions.add(sid)
+    }
 
     const memSvc = getMemorySvc()
     if (memSvc?.bindSessionToAgent) {
       try {
-        memSvc.bindSessionToAgent(session ?? sid, profile.agentId)
+        memSvc.bindSessionToAgent(session, profile.agentId)
       } catch {
         // Ignore if memory is disabled
       }
@@ -729,9 +930,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         } else {
           finalPreset = wantedPreset
-          if (session && typeof (session as { append?: unknown }).append === 'function') {
+          if (typeof (session as { append?: unknown }).append === 'function') {
             try {
-              ;(session as Session).append('agent-preset/selected', { agentPreset: wantedPreset })
+              session.append('agent-preset/selected', { agentPreset: wantedPreset })
             } catch {
               // Stub session without full event map
             }
@@ -748,17 +949,44 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const inferMemoryModeFromEvents = (events: readonly SessionEvent[]): LooseMemoryMode | undefined => {
+    let explicitMode: LooseMemoryMode | undefined
+    let hasDisabledWindow = false
+    for (const ev of events) {
+      const rec = pluginRecordOf(ev)
+      if (!rec) continue
+      if (
+        rec.type === 'plugin:apsis-memory/session-mode' &&
+        rec.data &&
+        typeof (rec.data as { mode?: unknown }).mode === 'string'
+      ) {
+        const m = (rec.data as { mode: string }).mode
+        if (m === 'write' || m === 'readonly' || m === 'incognito') {
+          explicitMode = m
+        }
+      } else if (rec.type === 'plugin:apsis-memory/disabled-window') {
+        hasDisabledWindow = true
+      }
+    }
+    if (explicitMode === 'incognito') return 'incognito'
+    if (explicitMode === 'readonly' || hasDisabledWindow) return 'readonly'
+    return explicitMode
+  }
+
   const extractMessagesFromSession = async (
     fromSessionId: string,
   ): Promise<{
     readonly agentId: string
     readonly cwd?: string
     readonly messages: readonly Message[]
+    readonly eventInferredMemoryMode?: LooseMemoryMode
+    readonly isGroup?: boolean
   }> => {
     const cleanSid = fromSessionId.trim().replace(/^s_/, '')
     const liveSession = lookupLiveSession(cleanSid)
     if (liveSession) {
       hydrateSessionRecords(liveSession)
+      const events = readSessionEventsSafe(liveSession)
       const agentId = resolveAgentIdForSession(liveSession)
       let messages: readonly Message[] = []
       if (typeof liveSession.deriveMessages === 'function') {
@@ -772,6 +1000,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         agentId,
         ...(liveSession.header?.cwd ? { cwd: liveSession.header.cwd } : {}),
         messages,
+        ...(inferMemoryModeFromEvents(events)
+          ? { eventInferredMemoryMode: inferMemoryModeFromEvents(events) }
+          : {}),
+        isGroup: isSharedGroupSession(liveSession),
       }
     }
 
@@ -794,6 +1026,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const obs = await sessionQuerySvc.observeSession(cleanSid as SessionId)
         try {
           let boundId: string | undefined
+          let isGroup = false
           const collected: Message[] = []
           for (const ev of obs.events) {
             const rec = pluginRecordOf(ev)
@@ -802,15 +1035,20 @@ export function apply(ctx: Context, config: Config = {}): void {
               typeof (rec.data as { agentId?: unknown })?.agentId === 'string'
             ) {
               boundId = (rec.data as { agentId: string }).agentId
+            } else if ((rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session') {
+              isGroup = true
             }
             if ((ev.type === 'user/message' || ev.type === 'assistant/message') && ev.data) {
               collected.push(ev.data as unknown as Message)
             }
           }
+          const inferred = inferMemoryModeFromEvents(obs.events)
           return {
             agentId: boundId && store.getProfile(boundId) ? boundId : store.getActiveAgentId(),
             ...(obs.header?.cwd ? { cwd: obs.header.cwd } : {}),
             messages: collected,
+            ...(inferred ? { eventInferredMemoryMode: inferred } : {}),
+            isGroup,
           }
         } finally {
           obs[Symbol.dispose]?.()
@@ -825,6 +1063,51 @@ export function apply(ctx: Context, config: Config = {}): void {
       'APSIS_AGENT_NOT_FOUND',
       404,
     )
+  }
+
+  const resolveInheritedMemoryModeForHandoff = (
+    fromSessionId: string,
+    sourceData: {
+      readonly eventInferredMemoryMode?: LooseMemoryMode
+      readonly isGroup?: boolean
+    },
+  ): LooseMemoryMode | undefined => {
+    const memSvc = getMemorySvc()
+    if (memSvc) {
+      if (typeof memSvc.resolveInheritedHandoffMemoryMode === 'function') {
+        try {
+          const inherited = memSvc.resolveInheritedHandoffMemoryMode(fromSessionId)
+          if (inherited === 'incognito' || inherited === 'readonly') {
+            return inherited
+          }
+        } catch {
+          // Fall through
+        }
+      }
+      if (typeof memSvc.getSessionMode === 'function') {
+        try {
+          const mode = memSvc.getSessionMode(fromSessionId)
+          if (mode === 'incognito' || mode === 'readonly') {
+            return mode
+          }
+        } catch {
+          // Fall through
+        }
+      }
+      if (typeof memSvc.isMemoryEnabled === 'function') {
+        try {
+          if (!memSvc.isMemoryEnabled()) {
+            return 'readonly'
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    if (sourceData.eventInferredMemoryMode === 'incognito') return 'incognito'
+    if (sourceData.eventInferredMemoryMode === 'readonly' || sourceData.isGroup) return 'readonly'
+    return undefined
   }
 
   const handoffToTaskSession: ApsisAgentProfileService['handoffToTaskSession'] = async opts => {
@@ -842,9 +1125,32 @@ export function apply(ctx: Context, config: Config = {}): void {
       store.getProfile(sourceData.agentId) ?? store.requireProfile(store.getDefaultAgentId())
 
     const resolvedCwd = opts.cwd?.trim()
-      ? validateDefaultWorkspacePath(opts.cwd)
+      ? validateDefaultWorkspacePath(opts.cwd, config.userHomeDir, {
+          allowUncPaths: readAllowUncExternalPersona(),
+        })
       : (profile.defaultWorkspace ?? sourceData.cwd ?? process.cwd())
-    mkdirSync(resolvedCwd, { recursive: true })
+
+    const sessionController = (
+      ctx as unknown as {
+        get(k: 'sessionController'): Context['sessionController'] | undefined
+      }
+    ).get('sessionController')
+    const agentsSvc = getAgentsSvc()
+
+    // `A-P2-04`: Validate session creation backend BEFORE creating directories on disk!
+    const canUseController = Boolean(
+      sessionController && typeof sessionController.create === 'function',
+    )
+    const canUseAgents = Boolean(agentsSvc && typeof agentsSvc.create === 'function')
+    if (!canUseController && !canUseAgents) {
+      throw new AgentProfileError(
+        'Host AgentRegistry is unavailable to create a task session.',
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    const inheritedMemoryMode = resolveInheritedMemoryModeForHandoff(cleanFromSid, sourceData)
 
     const summary = opts.summary?.trim()
       ? opts.summary.trim()
@@ -866,85 +1172,106 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    // Track the topmost newly created directory so any failure cleans up cleanly (`A-P2-04`)
+    const createdRootDir = mkdirSync(resolvedCwd, { recursive: true })
     let taskSessionId: string
-    const sessionController = (
-      ctx as unknown as {
-        get(k: 'sessionController'): Context['sessionController'] | undefined
-      }
-    ).get('sessionController')
-
-    if (sessionController && typeof sessionController.create === 'function') {
-      const created = await sessionController.create({
-        cwd: resolvedCwd,
-        agentPreset: targetPresetId,
-      })
-      taskSessionId = String(created.sessionId).replace(/^s_/, '')
-    } else {
-      const agentsSvc = getAgentsSvc()
-      if (!agentsSvc || typeof agentsSvc.create !== 'function') {
-        throw new AgentProfileError(
-          'Host AgentRegistry is unavailable to create a task session.',
-          'APSIS_AGENT_CONFLICT',
-          409,
-        )
-      }
-      const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
-      const defaultModelSvc = (
-        ctx as unknown as {
-          get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
-        }
-      ).get('agentDefaultModel')
-      const fallbackSel = profile.primaryModel ??
-        defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
-
-      await agentsSvc.create({
-        sessionId: mintedId,
-        meta: {
+    try {
+      if (canUseController) {
+        const created = await sessionController!.create({
           cwd: resolvedCwd,
           agentPreset: targetPresetId,
-        },
-        agentOptions: {
-          provider: fallbackSel.provider,
-          model: fallbackSel.model,
-        },
-        setup: async agentCtx => {
-          installModelSelection(agentCtx)
-          if (presetsSvc) {
-            try {
-              await presetsSvc.mount(agentCtx, targetPresetId)
-            } catch {
-              // Allow preset-free unit test harnesses
-            }
+        })
+        taskSessionId = String(created.sessionId).replace(/^s_/, '')
+      } else {
+        const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
+        const defaultModelSvc = (
+          ctx as unknown as {
+            get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
           }
-        },
-      })
-      taskSessionId = String(mintedId)
-    }
+        ).get('agentDefaultModel')
+        const fallbackSel = profile.primaryModel ??
+          defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
 
-    await bindSessionToAgent(taskSessionId, profile.agentId, { preservePreset: true })
+        await agentsSvc!.create({
+          sessionId: mintedId,
+          meta: {
+            cwd: resolvedCwd,
+            agentPreset: targetPresetId,
+          },
+          agentOptions: {
+            provider: fallbackSel.provider,
+            model: fallbackSel.model,
+          },
+          setup: async agentCtx => {
+            installModelSelection(agentCtx)
+            if (presetsSvc) {
+              try {
+                await presetsSvc.mount(agentCtx, targetPresetId)
+              } catch {
+                // Allow preset-free unit test harnesses
+              }
+            }
+          },
+        })
+        taskSessionId = String(mintedId)
+      }
 
-    const createdAt = new Date().toISOString()
-    const handoffRecord: TaskHandoffRecord = {
-      fromSessionId: cleanFromSid,
-      agentId: profile.agentId,
-      summary,
-      ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
-      createdAt,
-    }
-    sessionHandoffs.set(taskSessionId, handoffRecord)
-    const newSession = lookupLiveSession(taskSessionId)
-    tryAppendPluginRecord(newSession, 'plugin:apsis-agent-profile/task-handoff', handoffRecord)
+      await bindSessionToAgent(taskSessionId, profile.agentId, { preservePreset: true })
 
-    emitChange()
-    return {
-      fromSessionId: cleanFromSid,
-      taskSessionId,
-      agentId: profile.agentId,
-      presetId: targetPresetId,
-      cwd: resolvedCwd,
-      summary,
-      ...(handoffRecord.note ? { note: handoffRecord.note } : {}),
-      createdAt,
+      const newSession = lookupLiveSession(taskSessionId)
+      // `A-P2-05`: Propagate `incognito` / `readonly` / disabled-memory mode from source session
+      if (inheritedMemoryMode === 'incognito' || inheritedMemoryMode === 'readonly') {
+        const memSvc = getMemorySvc()
+        if (memSvc?.setSessionMode) {
+          try {
+            memSvc.setSessionMode(newSession ?? taskSessionId, inheritedMemoryMode)
+          } catch {
+            tryAppendPluginRecord(
+              newSession,
+              'plugin:apsis-memory/session-mode' as never,
+              { mode: inheritedMemoryMode, reason: 'user' } as never,
+            )
+          }
+        } else {
+          tryAppendPluginRecord(
+            newSession,
+            'plugin:apsis-memory/session-mode' as never,
+            { mode: inheritedMemoryMode, reason: 'user' } as never,
+          )
+        }
+      }
+
+      const createdAt = new Date().toISOString()
+      const handoffRecord: TaskHandoffRecord = {
+        fromSessionId: cleanFromSid,
+        agentId: profile.agentId,
+        summary,
+        ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
+        createdAt,
+      }
+      sessionHandoffs.set(taskSessionId, handoffRecord)
+      tryAppendPluginRecord(newSession, 'plugin:apsis-agent-profile/task-handoff', handoffRecord)
+
+      emitChange()
+      return {
+        fromSessionId: cleanFromSid,
+        taskSessionId,
+        agentId: profile.agentId,
+        presetId: targetPresetId,
+        cwd: resolvedCwd,
+        summary,
+        ...(handoffRecord.note ? { note: handoffRecord.note } : {}),
+        createdAt,
+      }
+    } catch (err) {
+      if (createdRootDir) {
+        try {
+          rmSync(createdRootDir, { recursive: true, force: true })
+        } catch {
+          // Best-effort cleanup of newly created handoff directory
+        }
+      }
+      throw err
     }
   }
 
@@ -1003,6 +1330,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    const storeErrMsg = store.getLastStoreError()
+    const effectiveLastError: ApsisLastError | null =
+      lastError ??
+      (storeErrMsg
+        ? {
+            at: Date.now(),
+            where: 'agent-profile:store',
+            message: storeErrMsg,
+          }
+        : null)
+
     return {
       revision,
       defaultAgentId: store.getDefaultAgentId(),
@@ -1011,7 +1349,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       availablePresets: cachedPresets,
       sessions: sessionsMap,
       customBundleBackups: store.listCustomBundleBackups(),
-      lastError,
+      lastError: effectiveLastError,
     }
   }
 
@@ -1022,14 +1360,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     } catch {
       return
     }
+    store.invalidateExternalPersonaCache(agentId)
     const profile = store.getProfile(agentId)
     if (profile?.personaSource.kind === 'external') {
-      store.readPersonaPrompt(agentId)
-    }
-    // Clear cached persona ONLY for sessions that have NOT started yet so active conversations keep 100% KV Cache!
-    for (const cachedSid of [...frozenPersonaBySession.keys()]) {
-      if (!startedSessions.has(cachedSid)) {
-        frozenPersonaBySession.delete(cachedSid)
+      if (isUncNetworkPath(profile.personaSource.filePath)) {
+        void store.refreshExternalPersonaAsync(agentId)
+      } else {
+        store.readPersonaPromptExact(agentId, { preferCache: false })
       }
     }
     emitChange()
@@ -1080,9 +1417,17 @@ export function apply(ctx: Context, config: Config = {}): void {
       notifyPersonaMutated(res.agentId)
       return res
     },
+    async refreshExternalPersona(agentId, options) {
+      const refreshed = await store.refreshExternalPersonaAsync(agentId, options)
+      emitChange()
+      return refreshed
+    },
     readPersonaPrompt: agentId => store.readPersonaPrompt(agentId),
+    readPersonaPromptExact: agentId => store.readPersonaPromptExact(agentId),
+    readPersonaPromptForSession: agentId => store.readPersonaPromptForSession(agentId),
     resolvePersonaTargetFilePath: agentId => store.resolvePersonaTargetFilePath(agentId),
     notifyPersonaMutated,
+    hasSessionStarted,
     resolveAgentIdForSession,
     getSessionModeKind: classifyPresetModeKind,
     resolvePresetIdForMode: normalizeModeToPresetId,
@@ -1121,8 +1466,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       webBridge = undefined
       listeners.clear()
       sessionBindings.clear()
+      persistedBindingSessions.clear()
       sessionHandoffs.clear()
       frozenPersonaBySession.clear()
+      persistedFrozenSessions.clear()
+      frozenBlockedSkillsBySession.clear()
+      warnedOverlapSessions.clear()
       startedSessions.clear()
       ctx.apsisAgentProfile = undefined as unknown as ApsisAgentProfileService
     }
@@ -1147,7 +1496,96 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   })
 
-  // Mount `apsis:agent-persona` (`order: 100`, `interpolate: false`, `skipSubagents: true`, frozen per started session!)
+  // `A-P1-04`: Filter `blockedSkills` at the source (`ctx.skills` registry wrapper keyed by `options.scope`!)
+  // instead of mutating `skill-catalog` messages post-hoc, so upstream `dsh-tool-skill`'s digest matches on every step!
+  const resolveBlockedSkillsForScope = (scope: unknown): ReadonlySet<string> | null => {
+    if (!scope || typeof scope !== 'object' || !('session' in scope)) return null
+    const agent = scope as Agent
+    if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return null
+    const sid = String(agent.session.id).replace(/^s_/, '')
+    const started = hasSessionStarted(agent.session)
+    if (started) {
+      const frozen = frozenBlockedSkillsBySession.get(sid)
+      if (frozen) {
+        return frozen.length > 0 ? new Set(frozen) : null
+      }
+    }
+    const agentId = resolveAgentIdForSession(agent.session)
+    const blocked = store.getProfile(agentId)?.skillFilter?.blockedSkills ?? []
+    if (started) {
+      frozenBlockedSkillsBySession.set(sid, [...blocked])
+    }
+    return blocked.length > 0 ? new Set(blocked) : null
+  }
+
+  ctx.inject(['skills'], child => {
+    child.effect(() => {
+      const skillsSvc = child.skills as unknown as LooseSkillsRegistry | undefined
+      if (!skillsSvc || typeof skillsSvc !== 'object') return () => {}
+
+      const hasOwnSnapshot = Object.prototype.hasOwnProperty.call(skillsSvc, 'snapshot')
+      const hasOwnList = Object.prototype.hasOwnProperty.call(skillsSvc, 'list')
+      const hasOwnGet = Object.prototype.hasOwnProperty.call(skillsSvc, 'get')
+
+      const origSnapshot = typeof skillsSvc.snapshot === 'function' ? skillsSvc.snapshot : undefined
+      const origList = typeof skillsSvc.list === 'function' ? skillsSvc.list : undefined
+      const origGet = typeof skillsSvc.get === 'function' ? skillsSvc.get : undefined
+
+      if (origSnapshot) {
+        skillsSvc.snapshot = async function wrappedSnapshot(
+          this: unknown,
+          options?: SkillViewOptions,
+        ): Promise<SkillCatalogSnapshot> {
+          const res = await origSnapshot.call(this, options)
+          const blocked = resolveBlockedSkillsForScope(options?.scope)
+          if (!blocked || blocked.size === 0) return res
+          const filtered = res.skills.filter(s => !blocked.has(s.name))
+          return filtered.length === res.skills.length ? res : { ...res, skills: filtered }
+        }
+      }
+
+      if (origList) {
+        skillsSvc.list = async function wrappedList(
+          this: unknown,
+          options?: SkillViewOptions,
+        ): Promise<SkillSummary[]> {
+          const res = await origList.call(this, options)
+          const blocked = resolveBlockedSkillsForScope(options?.scope)
+          if (!blocked || blocked.size === 0) return res
+          return res.filter(s => !blocked.has(s.name))
+        }
+      }
+
+      if (origGet) {
+        skillsSvc.get = async function wrappedGet(
+          this: unknown,
+          skillName: string,
+          options?: SkillViewOptions,
+        ): Promise<SkillDefinition | undefined> {
+          const blocked = resolveBlockedSkillsForScope(options?.scope)
+          if (blocked?.has(skillName)) return undefined
+          return origGet.call(this, skillName, options)
+        }
+      }
+
+      return () => {
+        if (origSnapshot) {
+          if (hasOwnSnapshot) skillsSvc.snapshot = origSnapshot
+          else delete (skillsSvc as Record<string, unknown>).snapshot
+        }
+        if (origList) {
+          if (hasOwnList) skillsSvc.list = origList
+          else delete (skillsSvc as Record<string, unknown>).list
+        }
+        if (origGet) {
+          if (hasOwnGet) skillsSvc.get = origGet
+          else delete (skillsSvc as Record<string, unknown>).get
+        }
+      }
+    })
+  })
+
+  // Mount `apsis:agent-persona` (`order: 100`, `interpolate: false`, `skipSubagents: true`, durably frozen per started session!)
   ctx.inject(['systemPrompt'], child => {
     child.effect(() =>
       child.systemPrompt.section({
@@ -1160,26 +1598,20 @@ export function apply(ctx: Context, config: Config = {}): void {
             if (!isForegroundAgent(agent)) {
               return ''
             }
-            // Shared Group Chat sessions inject speaker-specific persona per turn in Step 3C `projectMessagesForSpeaker`!
+            // Shared Group Chat sessions inject speaker-specific persona per turn in `projectMessagesForSpeaker`!
             if (isSharedGroupSession(agent.session)) {
               return ''
             }
 
-            const sid = String(agent.session.id).replace(/^s_/, '')
             const started = hasSessionStarted(agent.session)
             if (started) {
-              const frozen = frozenPersonaBySession.get(sid)
-              if (frozen !== undefined) {
-                return frozen
-              }
+              const frozen = ensureSessionIdentityAndPersonaFrozen(agent.session)
+              return frozen?.text ?? ''
             }
 
             const agentId = resolveAgentIdForSession(agent.session)
-            const rendered = store.readPersonaPrompt(agentId).content.trim()
-            if (started) {
-              frozenPersonaBySession.set(sid, rendered)
-            }
-            return rendered
+            warnIfWorkspaceAgentsMdOverlaps(agent.session, agentId)
+            return store.readPersonaPromptForSession(agentId, { preferCache: true }).content.trim()
           } catch (err) {
             reportError('agent-profile:system-prompt', err)
             return ''
@@ -1230,16 +1662,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     })
   })
 
-  // Enforce `blockedSkills` guard on `skill` tool across all modes
+  // Defense-in-depth `blockedSkills` guard on `skill` tool across all modes
   ctx.inject(['tools'], child => {
     child.effect(() =>
       child.tools.guard(exec => {
         if (exec.name !== 'skill' || !isForegroundAgent(exec.agent)) return undefined
         const requestedName = (exec.arguments as { name?: unknown } | undefined)?.name
         if (typeof requestedName !== 'string') return undefined
-        const agentId = resolveAgentIdForSession(exec.agent.session)
-        const blocked = store.getProfile(agentId)?.skillFilter?.blockedSkills
-        if (blocked?.includes(requestedName)) {
+        const blocked = resolveBlockedSkillsForScope(exec.agent)
+        if (blocked?.has(requestedName)) {
+          const agentId = resolveAgentIdForSession(exec.agent.session)
           return `Skill "${requestedName}" is blocked for agent profile "${agentId}".`
         }
         return undefined
@@ -1247,7 +1679,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
   })
 
-  // Session lifecycle & `agent/pre-step` Turn 1 Step 1 `<apsis-task-handoff>` injection + `blockedSkills` catalog filter
+  // Session lifecycle & `agent/pre-step` Turn 1 Step 1 `<apsis-task-handoff>` injection
   ctx.on('session/created', session => {
     try {
       if (session.header?.origin === 'subagent') return
@@ -1262,7 +1694,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return
       hydrateSessionRecords(agent.session)
       const sid = String(agent.session.id).replace(/^s_/, '')
-      if (hasSessionStarted(agent.session)) return
+      if (hasSessionStarted(agent.session)) {
+        ensureSessionIdentityAndPersonaFrozen(agent.session)
+        return
+      }
 
       if (
         !sessionBindings.has(sid) &&
@@ -1274,12 +1709,17 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (activeProfile) {
           sessionBindings.set(sid, activeId)
           applyPrimaryModelToBlankAgent(agent, activeProfile)
-          // Avoid appending disk records to untouched passive `default` tabs unless activeId !== default
+          // Avoid appending disk records to untouched passive `default` tabs until the first turn actually starts;
+          // once `turn/start` fires, `ensureSessionIdentityAndPersonaFrozen` ALWAYS persists the binding (even for `default`)!
           if (activeId !== store.getDefaultAgentId()) {
-            tryAppendPluginRecord(agent.session, 'plugin:apsis-agent-profile/binding', {
-              agentId: activeId,
-              boundAt: new Date().toISOString(),
-            })
+            if (
+              tryAppendPluginRecord(agent.session, 'plugin:apsis-agent-profile/binding', {
+                agentId: activeId,
+                boundAt: new Date().toISOString(),
+              })
+            ) {
+              persistedBindingSessions.add(sid)
+            }
             getMemorySvc()?.bindSessionToAgent?.(agent.session, activeId)
           }
         }
@@ -1293,8 +1733,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   const cleanupSession = (sidRaw: string): void => {
     const sid = sidRaw.replace(/^s_/, '')
     sessionBindings.delete(sid)
+    persistedBindingSessions.delete(sid)
     sessionHandoffs.delete(sid)
     frozenPersonaBySession.delete(sid)
+    persistedFrozenSessions.delete(sid)
+    frozenBlockedSkillsBySession.delete(sid)
+    warnedOverlapSessions.delete(sid)
     startedSessions.delete(sid)
   }
 
@@ -1315,6 +1759,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sid = String(session.id).replace(/^s_/, '')
     if (event.type === 'turn/start') {
       startedSessions.add(sid)
+      ensureSessionIdentityAndPersonaFrozen(session)
       emitChange()
     } else if (
       event.type === 'agent-preset/selected' ||
@@ -1334,49 +1779,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       const sid = String(payload.agent.session.id).replace(/^s_/, '')
       if (!startedSessions.has(sid)) {
         startedSessions.add(sid)
-        if (!frozenPersonaBySession.has(sid) && !isSharedGroupSession(payload.agent.session)) {
-          const boundAgentId = resolveAgentIdForSession(payload.agent.session)
-          frozenPersonaBySession.set(sid, store.readPersonaPrompt(boundAgentId).content.trim())
-        }
+      }
+      if (!isSharedGroupSession(payload.agent.session)) {
+        ensureSessionIdentityAndPersonaFrozen(payload.agent.session)
       }
 
       let messages = decision.messages
-
-      // Filter `blockedSkills` from `skill-catalog` reminders if configured on the Agent profile
-      const agentId = resolveAgentIdForSession(payload.agent.session)
-      const blocked = store.getProfile(agentId)?.skillFilter?.blockedSkills
-      if (blocked && blocked.length > 0) {
-        const blockedSet = new Set(blocked)
-        messages = messages.map(msg => {
-          if ((msg.source as { kind?: string } | undefined)?.kind !== 'skill-catalog') return msg
-          const rawEntries = (
-            msg.source as { entries?: readonly { name: string; description: string }[] }
-          ).entries
-          if (!Array.isArray(rawEntries)) return msg
-          const filtered = rawEntries.filter(e => !blockedSet.has(e.name))
-          if (filtered.length === rawEntries.length) return msg
-          const filteredLines = filtered.map(e => `- \`${e.name}\`: ${e.description}`)
-          const updatedText = msg.content.map(b =>
-            b.type === 'text'
-              ? {
-                  ...b,
-                  text: b.text.replace(
-                    /<available_skills>[\s\S]*?<\/available_skills>/,
-                    `<available_skills>\n${filteredLines.join('\n')}\n</available_skills>`,
-                  ),
-                }
-              : b,
-          )
-          return {
-            ...msg,
-            content: updatedText,
-            source: {
-              ...(msg.source as unknown as Record<string, unknown>),
-              entries: filtered,
-            } as unknown as typeof msg.source,
-          }
-        })
-      }
 
       // Inject `<apsis-task-handoff>` context on Turn 1 Step 1 for task sessions spawned via `handoffToTaskSession`
       if (payload.turn === 1 && payload.step === 1) {
@@ -1422,11 +1830,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           '@apsis-ai/agent-profile:agent' as NonNullable<CommandDefinition['definitionId']>,
         name: 'agent',
         description: cmdText(
-          'Manage agent profiles, external .md personas, and blank-session identity binding (/agent list|use|create|link|unlink|model)',
-          '查看与管理多角色档案、外部 .md 人设关联及新会话角色绑定 (/agent list|use|create|link|unlink|model)',
+          'Manage agent profiles, external .md personas, and blank-session identity binding (/agent list|use|active|create|link|unlink|model)',
+          '查看与管理多角色档案、外部 .md 人设关联及新会话角色绑定 (/agent list|use|active|create|link|unlink|model)',
         ),
         input: {
-          hint: '[list | use <agentId> | create <id> <name> | link <id> <path.md> | unlink <id> | model <id> <provider>/<model>|clear]',
+          hint: '[list | use <agentId> | active <agentId> | create <id> <name> | link <id> <path.md> | unlink <id> | model <id> <provider>/<model>|clear]',
         },
         async handler({ agent, rawInput }) {
           const trimmed = rawInput.trim()
@@ -1459,14 +1867,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           if (trimmed.startsWith('use ')) {
             const targetId = trimmed.slice(4).trim()
             try {
+              // `/agent use` binds ONLY the current blank session without mutating the global default active agent (P3)
               const res = await bindSessionToAgent(agent.session, targetId)
-              store.setActiveAgentId(res.agentId)
-              emitChange()
               return {
                 kind: 'success',
                 text: cmdText(
-                  `Bound session to agent "@${res.agentId}" (preset: ${res.presetId ?? 'unchanged'}).`,
-                  `已将当前空白会话绑定至角色 "@${res.agentId}"（模式预设：${res.presetId ?? '保持不变'}）。`,
+                  `Bound current blank session to agent "@${res.agentId}" (preset: ${res.presetId ?? 'unchanged'}). Global default active agent remains "@${store.getActiveAgentId()}".`,
+                  `已将当前空白会话绑定至角色 "@${res.agentId}"（模式预设：${res.presetId ?? '保持不变'}）；全局新窗默认角色仍为 "@${store.getActiveAgentId()}"。`,
                 ),
               }
             } catch (err) {
@@ -1483,6 +1890,22 @@ export function apply(ctx: Context, config: Config = {}): void {
                 kind: 'error',
                 text: err instanceof Error ? err.message : String(err),
               }
+            }
+          }
+
+          if (trimmed.startsWith('active ') || trimmed.startsWith('default ')) {
+            const targetId = trimmed.slice(trimmed.indexOf(' ') + 1).trim()
+            try {
+              const nextActive = service.setActiveAgentId(targetId)
+              return {
+                kind: 'success',
+                text: cmdText(
+                  `Set global default active agent for new sessions to "@${nextActive}".`,
+                  `已将全局新窗默认角色设为 "@${nextActive}"。`,
+                ),
+              }
+            } catch (err) {
+              return { kind: 'error', text: err instanceof Error ? err.message : String(err) }
             }
           }
 
@@ -1605,7 +2028,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
           return {
             kind: 'error',
-            text: `Unknown /agent subcommand (session=${sid}). Supported: list, use <id>, create <id> <name>, link <id> <path.md>, unlink <id>, model <id> <provider>/<model>|clear.`,
+            text: `Unknown /agent subcommand (session=${sid}). Supported: list, use <id>, active <id>, create <id> <name>, link <id> <path.md>, unlink <id>, model <id> <provider>/<model>|clear.`,
           }
         },
       }),
@@ -1744,11 +2167,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             payload.agentId,
             payload.copyCachedToManaged ?? true,
           )
-        case 'refresh_external_persona': {
-          const refreshed = store.readPersonaPrompt(payload.agentId)
-          emitChange()
-          return refreshed
-        }
+        case 'refresh_external_persona':
+          return service.refreshExternalPersona(payload.agentId)
         case 'bind_session':
           return bindSessionToAgent(payload.sessionId, payload.agentId, {
             ...(payload.preservePreset === undefined

@@ -97,6 +97,8 @@ export interface GrowthProposalSummary {
   readonly agentFeedback?: string
   readonly proposedContent?: string
   readonly targetRelPath?: string
+  /** Canonical physical persona file path locked when the proposal was drafted/approved (`A-P2-09`). */
+  readonly resolvedTargetFilePath?: string
   readonly backupVersionId?: string
 }
 

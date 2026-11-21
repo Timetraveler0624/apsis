@@ -75,12 +75,15 @@ export function buildDeterministicChatSummary(
   return lines.join('\n')
 }
 
+export const DEFAULT_TASK_HANDOFF_SUMMARY_TIMEOUT_MS = 15_000
+
 export async function summarizeSessionForTaskHandoff(options: {
   readonly ctx: Context
   readonly agentId: string
   readonly messages: readonly Message[]
   readonly note?: string
   readonly useAuxiliaryLlm?: boolean
+  readonly timeoutMs?: number
 }): Promise<string> {
   const deterministic = buildDeterministicChatSummary(options.messages)
   if (options.useAuxiliaryLlm === false || options.messages.length === 0) {
@@ -95,17 +98,19 @@ export async function summarizeSessionForTaskHandoff(options: {
   if (!coreInfra) return deterministic
 
   // Only attempt auxiliary LLM summarization when a route is actually configured/resolvable,
-  // with a tight 3500ms timeout so task handoff always feels instant!
+  // with a realistic foreground timeout (`A-P2-06`) and `budgetClass: 'foreground'` (§5-②).
   const route = coreInfra.resolveModelSlot('judge')
   if (!route) return deterministic
 
+  const timeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_TASK_HANDOFF_SUMMARY_TIMEOUT_MS)
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error('Task handoff summary timeout')), 3500)
+  const timer = setTimeout(() => controller.abort(new Error('Task handoff summary timeout')), timeoutMs)
   timer.unref?.()
 
   try {
     const res = await coreInfra.invokeAuxiliaryModel({
-      category: 'agent:task-handoff',
+      category: 'agent:handoff',
+      budgetClass: 'foreground',
       slot: 'judge',
       scopeKey: `agent:${options.agentId}`,
       system:

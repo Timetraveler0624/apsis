@@ -5,7 +5,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type UserMessage } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  pluginRecordOf,
+  SessionSeq,
+  type Session,
+  type SessionEvent,
+  type UserMessage,
+} from '@deepseek-ai/dsh-session'
 import {
   escapeText,
   isSkillName,
@@ -17,6 +24,35 @@ import z from '@deepseek-ai/schemastery'
 
 export const name = 'apsis-chat-skills'
 export const inject = ['tools']
+
+/**
+ * Exact Chat Mode (`apsis-chat`) tool allowlist (`A-P2-08`):
+ * - Memory tools: `memory_search`, `memory_remember`, `memory_read_origin`
+ * - Web tools: `web_search`, `web_fetch`
+ * - Conversational UI tools: `ask_user_question`, `present`
+ * - Opt-in allowlisted conversational skills: `skill` (further gated by frozen `chatAllowedSkills`)
+ */
+export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'memory_search',
+  'memory_remember',
+  'memory_read_origin',
+  'web_search',
+  'web_fetch',
+  'ask_user_question',
+  'present',
+  'skill',
+])
+
+declare module '@deepseek-ai/dsh-session' {
+  interface PluginRecordMap {
+    'plugin:apsis-agent-profile/chat-skills-freeze': {
+      readonly agentId: string
+      readonly chatAllowedSkills: readonly string[]
+      readonly blockedSkills: readonly string[]
+      readonly frozenAt: string
+    }
+  }
+}
 
 export interface Config {
   readonly dshHome?: string
@@ -42,6 +78,7 @@ interface DiscoveredChatSkill {
 
 interface AgentProfileLookup {
   resolveAgentIdForSession(sessionOrId: unknown): string
+  hasSessionStarted?(sessionOrId: unknown): boolean
   getProfile(agentId: string):
     | {
         readonly skillFilter?: {
@@ -211,6 +248,46 @@ function digestEntries(entries: readonly { readonly name: string; readonly descr
   return createHash('sha256').update(canonical).digest('hex')
 }
 
+function readSessionEventsSafe(session: Session | undefined): readonly SessionEvent[] {
+  if (!session) return []
+  const maybe = session as unknown as { snapshotEvents?: () => readonly SessionEvent[] }
+  if (typeof maybe.snapshotEvents === 'function') {
+    try {
+      return maybe.snapshotEvents()
+    } catch {
+      return []
+    }
+  }
+  return []
+}
+
+function readPersistedChatSkillFreeze(
+  session: Session | undefined,
+): { readonly allowed: Set<string>; readonly blocked: Set<string> } | undefined {
+  const events = readSessionEventsSafe(session)
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const rec = pluginRecordOf(events[i]!)
+    if (rec?.type !== 'plugin:apsis-agent-profile/chat-skills-freeze' || !rec.data) continue
+    const data = rec.data as {
+      chatAllowedSkills?: unknown
+      blockedSkills?: unknown
+    }
+    const allowed = Array.isArray(data.chatAllowedSkills)
+      ? data.chatAllowedSkills.filter((x): x is string => typeof x === 'string')
+      : []
+    const blocked = Array.isArray(data.blockedSkills)
+      ? data.blockedSkills.filter((x): x is string => typeof x === 'string')
+      : []
+    return { allowed: new Set(allowed), blocked: new Set(blocked) }
+  }
+  return undefined
+}
+
+function isSessionStartedFallback(session: Session): boolean {
+  const events = readSessionEventsSafe(session)
+  return events.some(ev => ev.type === 'turn/start')
+}
+
 function lastPublishedCatalogDigest(agent: Agent): { visibleDigest?: string; published: boolean } {
   const visible = new Set(agent.session.surface?.nodes ?? [])
   let published = false
@@ -240,10 +317,11 @@ function lastPublishedCatalogDigest(agent: Agent): { visibleDigest?: string; pub
 
 /**
  * Scoped companion plugin mounted inside `apsis-chat` (`presets/apsis-chat.patch.yml`):
+ * - Denies non-allowlisted global host/MCP tools (`A-P2-08`) while preserving preset-scoped chat tools;
  * - Keeps `apsis-chat` 100% free of heavy `~/.agents/skills` coding & office catalogs by default;
  * - Exposes `skill` tool & `<available_skills>` ONLY when the bound Agent explicitly allowlists
- *   conversational skills in `skillFilter.chatAllowedSkills` (minus `blockedSkills`), preserving
- *   strict per-session KV Cache stability!
+ *   conversational skills in `skillFilter.chatAllowedSkills` (minus `blockedSkills`), frozen per
+ *   started session (`A-P2-07`) so mid-conversation profile edits never bust tool catalog KV Cache!
  */
 export function apply(ctx: Context, config: Config = {}): void {
   const dshHome = resolveDshHome(config.dshHome)
@@ -257,14 +335,75 @@ export function apply(ctx: Context, config: Config = {}): void {
     join(agentsHome, 'skills'),
   ]
 
-  // Deny Desktop Python `workspace_dependencies` if registered on the global Host layer
-  if (ctx.tools.get('workspace_dependencies') !== undefined) {
+  // `A-P2-08`: Deny every non-allowlisted global tool (including `working_directory`, `workspace_dependencies`,
+  // MCP resource tools, and all MCP server tools) dynamically without touching `apsis-chat`'s own preset tools!
+  // Note: In DSH `ToolsService.view(agent)`, a preset-layer `allow` would reject preset-layer tools when viewed
+  // from child `agent` scopes, whereas a dynamically maintained `deny` of all non-allowlisted global tools
+  // strictly enforces the exact `APSIS_CHAT_ALLOWED_TOOL_NAMES` allowlist while keeping preset tools visible.
+  let currentDenyKey = ''
+  let disposeGlobalDeny: (() => void) | undefined
+  let syncingDeny = false
+
+  const syncChatGlobalToolRestriction = (): void => {
+    if (syncingDeny) return
+    syncingDeny = true
     try {
-      ctx.tools.restrict({ deny: ['workspace_dependencies'] })
-    } catch {
-      // Safe fallback if global tool disappeared concurrently
+      // Inspect global tool layer (`definitions(undefined)`) to find every global tool outside the chat allowlist
+      const globalDefs = ctx.tools.definitions(undefined)
+      const denyList = globalDefs
+        .map(def => def.name)
+        .filter(toolName => !APSIS_CHAT_ALLOWED_TOOL_NAMES.has(toolName))
+        .sort()
+      const nextKey = denyList.join('\0')
+      if (nextKey === currentDenyKey) return
+
+      const prevDispose = disposeGlobalDeny
+      disposeGlobalDeny = undefined
+      currentDenyKey = nextKey
+      prevDispose?.()
+
+      if (denyList.length > 0) {
+        try {
+          disposeGlobalDeny = ctx.tools.restrict({ deny: denyList })
+        } catch {
+          currentDenyKey = ''
+        }
+      }
+    } finally {
+      syncingDeny = false
     }
   }
+
+  syncChatGlobalToolRestriction()
+  ctx.on('tools/change', () => {
+    syncChatGlobalToolRestriction()
+  })
+  ctx.effect(() => () => {
+    disposeGlobalDeny?.()
+    disposeGlobalDeny = undefined
+    currentDenyKey = ''
+  })
+
+  // Per-session frozen `chatAllowedSkills` / `blockedSkills` cache (`A-P2-07`)
+  const frozenFiltersBySession = new Map<
+    string,
+    { readonly allowed: Set<string>; readonly blocked: Set<string> }
+  >()
+
+  const cleanupSessionFreeze = (sidRaw: string | undefined): void => {
+    if (!sidRaw) return
+    frozenFiltersBySession.delete(sidRaw.replace(/^s_/, ''))
+  }
+
+  ctx.on('session/disposed', session => {
+    cleanupSessionFreeze(String(session.id))
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    cleanupSessionFreeze(agent?.session?.id ? String(agent.session.id) : undefined)
+  })
+  ctx.effect(() => () => {
+    frozenFiltersBySession.clear()
+  })
 
   const getAllowedSetsForAgent = (
     agent: Agent | undefined,
@@ -275,12 +414,45 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!agent || !profileSvc) {
       return { allowed: new Set(), blocked: new Set() }
     }
+
+    const sid = String(agent.session.id).replace(/^s_/, '')
+    const started =
+      profileSvc.hasSessionStarted?.(agent.session) ?? isSessionStartedFallback(agent.session)
+
+    if (started) {
+      const cached = frozenFiltersBySession.get(sid)
+      if (cached) {
+        return { allowed: new Set(cached.allowed), blocked: new Set(cached.blocked) }
+      }
+      const persisted = readPersistedChatSkillFreeze(agent.session)
+      if (persisted) {
+        frozenFiltersBySession.set(sid, persisted)
+        return { allowed: new Set(persisted.allowed), blocked: new Set(persisted.blocked) }
+      }
+    }
+
     const agentId = profileSvc.resolveAgentIdForSession(agent.session)
     const filter = profileSvc.getProfile(agentId)?.skillFilter
-    return {
+    const resolved = {
       allowed: new Set(filter?.chatAllowedSkills ?? []),
       blocked: new Set(filter?.blockedSkills ?? []),
     }
+
+    if (started) {
+      frozenFiltersBySession.set(sid, resolved)
+      try {
+        appendPluginRecord(agent.session, 'plugin:apsis-agent-profile/chat-skills-freeze', {
+          agentId,
+          chatAllowedSkills: [...resolved.allowed],
+          blockedSkills: [...resolved.blocked],
+          frozenAt: new Date().toISOString(),
+        })
+      } catch {
+        // Safe skip for reentrant/stub sessions
+      }
+    }
+
+    return { allowed: new Set(resolved.allowed), blocked: new Set(resolved.blocked) }
   }
 
   const chatSkillTool = defineTool({
@@ -340,8 +512,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.tools.register(chatSkillTool, {
     when: ({ agent }) => {
       const { allowed, blocked } = getAllowedSetsForAgent(agent)
-      for (const name of allowed) {
-        if (!blocked.has(name)) return true
+      for (const skillName of allowed) {
+        if (!blocked.has(skillName)) return true
       }
       return false
     },

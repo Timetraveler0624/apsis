@@ -32,6 +32,8 @@ export interface RetryFsOptions {
   readonly backoffScheduleMs?: readonly number[]
   readonly renameImpl?: (src: string, dest: string) => void
   readonly readImpl?: (filePath: string, encoding: BufferEncoding) => string
+  /** Optional POSIX file mode passed to `writeFileSync` (e.g. `0o600` for private persona/cache files). */
+  readonly mode?: number
 }
 
 /**
@@ -98,7 +100,11 @@ export function writeUtf8AtomicSync(
   const nonce = randomBytes(4).toString('hex')
   const tmpPath = `${filePath}.${process.pid}.${nonce}.tmp`
   try {
-    writeFileSync(tmpPath, content, 'utf8')
+    writeFileSync(
+      tmpPath,
+      content,
+      options.mode !== undefined ? { encoding: 'utf8', mode: options.mode } : 'utf8',
+    )
     renameSyncWithRetry(tmpPath, filePath, options)
   } catch (err) {
     try {

@@ -1,16 +1,30 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import {
+  closeSync,
   cpSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
-  realpathSync,
+  readSync,
   rmSync,
   statSync,
 } from 'node:fs'
+import { open as fsOpen } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { writeJsonAtomicSync, writeUtf8AtomicSync } from '@apsis-ai/core-infra'
+import { basename, dirname, join, resolve, sep } from 'node:path'
+import {
+  canonicalizePathWithNativeRealpath,
+  isSubpathOrSameCanonical,
+  isTransientFsLockError,
+  isUncNetworkPath,
+  isWindowsReservedDeviceName,
+  readUtf8SyncWithRetry,
+  renameSyncWithRetry,
+  validateApsisExternalPath,
+  writeJsonAtomicSync,
+  writeUtf8AtomicSync,
+} from '@apsis-ai/core-infra'
 import { isSkillName } from '@deepseek-ai/dsh-skill'
 import type {
   AgentDefaultMode,
@@ -28,8 +42,32 @@ import type {
 
 const SAFE_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const SAFE_BUNDLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
-const WINDOWS_DRIVE_RELATIVE_RE = /^[a-zA-Z]:(?![\\/])/
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+
+/** Maximum persona content size loaded into prompt/cache (matches upstream `agent-instructions` 64 KiB cap). */
+export const MAX_PERSONA_BYTES = 64 * 1024
+
+/** Default async refresh timeout for external persona files so remote mounts never hang the Host. */
+export const DEFAULT_EXTERNAL_PERSONA_TIMEOUT_MS = 4_000
+
+const PRIVATE_FILE_MODE = 0o600
+const EXTERNAL_CACHE_REFRESH_COOLDOWN_MS = 2_000
+
+const KNOWN_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'activeAgentId', 'profiles'])
+const KNOWN_PROFILE_KEYS = new Set([
+  'agentId',
+  'displayName',
+  'avatar',
+  'accentColor',
+  'bio',
+  'personaSource',
+  'primaryModel',
+  'defaultWorkspace',
+  'defaultMode',
+  'skillFilter',
+  'createdAt',
+  'updatedAt',
+])
 
 /** Curated warm low-saturation accent palette aligned with Apsis VISION.md. */
 export const DEFAULT_ACCENT_PALETTE: readonly string[] = [
@@ -49,6 +87,7 @@ export type AgentProfileErrorCode =
   | 'APSIS_AGENT_CONFLICT'
   | 'APSIS_AGENT_SESSION_LOCKED'
   | 'APSIS_AGENT_FORBIDDEN_PATH'
+  | 'APSIS_AGENT_READONLY_STORAGE'
 
 export class AgentProfileError extends Error {
   readonly code: AgentProfileErrorCode
@@ -87,6 +126,13 @@ export function assertSafeAgentSlug(raw: string): string {
       400,
     )
   }
+  if (isWindowsReservedDeviceName(trimmed)) {
+    throw new AgentProfileError(
+      `Invalid agentId "${raw}": Windows reserved device names (con, prn, aux, nul, com1-com9, lpt1-lpt9) are not allowed.`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
   return trimmed
 }
 
@@ -99,125 +145,199 @@ export function assertSafeBundleId(raw: string): string {
       400,
     )
   }
-  return trimmed
-}
-
-function isSubpathOrSame(parentDir: string, candidatePath: string): boolean {
-  const normParent = resolve(parentDir)
-  const normCandidate = resolve(candidatePath)
-  const isWin = process.platform === 'win32'
-  const p = isWin ? normParent.toLowerCase() : normParent
-  const c = isWin ? normCandidate.toLowerCase() : normCandidate
-  if (p === c) return true
-  const rel = relative(p, c)
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
-}
-
-function resolveRealOrLexical(targetPath: string): string {
-  const lex = resolve(targetPath)
-  if (!existsSync(lex)) return lex
-  try {
-    return realpathSync(lex)
-  } catch {
-    return lex
-  }
-}
-
-function assertNotForbiddenExternalTarget(
-  absPath: string,
-  dshHomeDir: string,
-  userHomeDir: string,
-): void {
-  const upstreamDsh = join(userHomeDir, '.dsh')
-  const memoryRoot = join(dshHomeDir, 'memory')
-  const realTarget = resolveRealOrLexical(absPath)
-  const realUpstreamDsh = resolveRealOrLexical(upstreamDsh)
-  const realMemoryRoot = resolveRealOrLexical(memoryRoot)
-
-  if (
-    isSubpathOrSame(upstreamDsh, absPath) ||
-    isSubpathOrSame(realUpstreamDsh, realTarget)
-  ) {
+  if (isWindowsReservedDeviceName(trimmed)) {
     throw new AgentProfileError(
-      `Path "${absPath}" points inside personal upstream ~/.dsh, which is strictly off-limits.`,
-      'APSIS_AGENT_FORBIDDEN_PATH',
-      403,
-    )
-  }
-
-  if (
-    isSubpathOrSame(memoryRoot, absPath) ||
-    isSubpathOrSame(realMemoryRoot, realTarget)
-  ) {
-    throw new AgentProfileError(
-      `Path "${absPath}" points inside $DSH_HOME/memory (already managed by @apsis-ai/memory); link a standalone persona .md file instead.`,
-      'APSIS_AGENT_FORBIDDEN_PATH',
+      `Invalid custom bundleId "${raw}": Windows reserved device names are not allowed.`,
+      'APSIS_AGENT_BAD_REQUEST',
       400,
     )
   }
+  return trimmed
+}
+
+export interface ExternalPathValidationOptions {
+  readonly allowUncPaths?: boolean
 }
 
 export function validateExternalPersonaFilePath(
   rawPath: string,
   dshHomeDir: string,
   userHomeDir = homedir(),
+  options: ExternalPathValidationOptions = {},
 ): string {
-  const trimmed = rawPath.trim()
-  if (
-    !trimmed ||
-    trimmed.includes('\0') ||
-    WINDOWS_DRIVE_RELATIVE_RE.test(trimmed) ||
-    !isAbsolute(trimmed)
-  ) {
-    throw new AgentProfileError(
-      `External persona path "${rawPath}" must be a complete absolute path (drive-relative or relative paths are not allowed).`,
-      'APSIS_AGENT_BAD_REQUEST',
-      400,
-    )
+  const res = validateApsisExternalPath({
+    rawPath,
+    requireMarkdownExtension: true,
+    allowUncPaths: options.allowUncPaths ?? false,
+    forbiddenRoots: [
+      {
+        rootDir: join(userHomeDir, '.dsh'),
+        label: '~/.dsh',
+        statusCode: 403,
+        detail: `Path "${rawPath}" points inside personal upstream ~/.dsh, which is strictly off-limits.`,
+      },
+      {
+        rootDir: join(dshHomeDir, 'memory'),
+        label: '$DSH_HOME/memory',
+        statusCode: 400,
+        detail: `Path "${rawPath}" points inside $DSH_HOME/memory (already managed by @apsis-ai/memory); link a standalone persona .md file instead.`,
+      },
+    ],
+  })
+
+  if (!res.ok) {
+    const code: AgentProfileErrorCode =
+      res.reason === 'invalid_path' || res.reason === 'invalid_extension'
+        ? 'APSIS_AGENT_BAD_REQUEST'
+        : 'APSIS_AGENT_FORBIDDEN_PATH'
+    throw new AgentProfileError(res.message, code, res.statusCode)
   }
-  const lower = trimmed.toLowerCase()
-  if (!lower.endsWith('.md') && !lower.endsWith('.markdown')) {
-    throw new AgentProfileError(
-      `External persona path "${rawPath}" must end with .md or .markdown.`,
-      'APSIS_AGENT_BAD_REQUEST',
-      400,
-    )
-  }
-  const abs = resolve(trimmed)
-  assertNotForbiddenExternalTarget(abs, dshHomeDir, userHomeDir)
-  return abs
+
+  return res.resolvedPath
 }
 
 export function validateDefaultWorkspacePath(
   rawPath: string,
   userHomeDir = homedir(),
+  options: ExternalPathValidationOptions = {},
 ): string {
-  const trimmed = rawPath.trim()
-  if (
-    !trimmed ||
-    trimmed.includes('\0') ||
-    WINDOWS_DRIVE_RELATIVE_RE.test(trimmed) ||
-    !isAbsolute(trimmed)
-  ) {
-    throw new AgentProfileError(
-      `Default workspace "${rawPath}" must be an absolute directory path.`,
-      'APSIS_AGENT_BAD_REQUEST',
-      400,
-    )
+  const res = validateApsisExternalPath({
+    rawPath,
+    requireMarkdownExtension: false,
+    allowUncPaths: options.allowUncPaths ?? false,
+    forbiddenRoots: [
+      {
+        rootDir: join(userHomeDir, '.dsh'),
+        label: '~/.dsh',
+        statusCode: 403,
+        detail: `Default workspace "${rawPath}" cannot point inside upstream ~/.dsh.`,
+      },
+    ],
+  })
+
+  if (!res.ok) {
+    const code: AgentProfileErrorCode =
+      res.reason === 'invalid_path' ? 'APSIS_AGENT_BAD_REQUEST' : 'APSIS_AGENT_FORBIDDEN_PATH'
+    throw new AgentProfileError(res.message, code, res.statusCode)
   }
-  const abs = resolve(trimmed)
-  const upstreamDsh = join(userHomeDir, '.dsh')
-  if (
-    isSubpathOrSame(upstreamDsh, abs) ||
-    isSubpathOrSame(resolveRealOrLexical(upstreamDsh), resolveRealOrLexical(abs))
-  ) {
-    throw new AgentProfileError(
-      `Default workspace "${rawPath}" cannot point inside upstream ~/.dsh.`,
-      'APSIS_AGENT_FORBIDDEN_PATH',
-      403,
-    )
+
+  return res.resolvedPath
+}
+
+/**
+ * Decode up to `maxBytes` of UTF-8 cleanly without splitting a trailing multi-byte code point.
+ */
+function decodeBoundedUtf8(buf: Buffer, bytesRead: number, maxBytes: number): {
+  readonly content: string
+  readonly truncated: boolean
+} {
+  const truncated = bytesRead > maxBytes
+  let end = Math.min(bytesRead, maxBytes)
+  if (truncated && end > 0) {
+    // Walk back past any incomplete trailing UTF-8 continuation/leading sequence
+    let lead = end - 1
+    while (lead >= 0 && (buf[lead]! & 0xc0) === 0x80 && end - lead < 4) {
+      lead -= 1
+    }
+    if (lead >= 0) {
+      const first = buf[lead]!
+      let expectedLen = 1
+      if ((first & 0xe0) === 0xc0) expectedLen = 2
+      else if ((first & 0xf0) === 0xe0) expectedLen = 3
+      else if ((first & 0xf8) === 0xf0) expectedLen = 4
+      if (lead + expectedLen > end) {
+        end = lead
+      }
+    }
   }
-  return abs
+  const content = buf.subarray(0, end).toString('utf8').replace(/^\uFEFF/, '')
+  return { content, truncated }
+}
+
+function readBoundedUtf8Sync(
+  filePath: string,
+  maxBytes = MAX_PERSONA_BYTES,
+): { readonly content: string; readonly truncated: boolean } {
+  const fd = openSync(filePath, 'r')
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes + 1)
+    let offset = 0
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset)
+      if (n <= 0) break
+      offset += n
+    }
+    return decodeBoundedUtf8(buf, offset, maxBytes)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+async function readBoundedUtf8Async(
+  filePath: string,
+  maxBytes = MAX_PERSONA_BYTES,
+  timeoutMs = DEFAULT_EXTERNAL_PERSONA_TIMEOUT_MS,
+): Promise<{ readonly content: string; readonly truncated: boolean; readonly mtimeMs: number; readonly size: number }> {
+  let timedOut = false
+  let handle: Awaited<ReturnType<typeof fsOpen>> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const work = (async () => {
+    handle = await fsOpen(filePath, 'r')
+    if (timedOut) {
+      await handle.close().catch(() => {})
+      throw new Error(`Timed out reading external persona file "${filePath}" after ${String(timeoutMs)}ms.`)
+    }
+    const st = await handle.stat()
+    if (!st.isFile()) {
+      throw new Error(`External persona path "${filePath}" is not a regular file.`)
+    }
+    const buf = Buffer.allocUnsafe(maxBytes + 1)
+    let offset = 0
+    while (offset < buf.length) {
+      if (timedOut) {
+        throw new Error(`Timed out reading external persona file "${filePath}" after ${String(timeoutMs)}ms.`)
+      }
+      const res = await handle.read(buf, offset, buf.length - offset, offset)
+      if (res.bytesRead <= 0) break
+      offset += res.bytesRead
+    }
+    const decoded = decodeBoundedUtf8(buf, offset, maxBytes)
+    const closedHandle = handle
+    handle = undefined
+    await closedHandle.close().catch(() => {})
+    return {
+      ...decoded,
+      mtimeMs: st.mtimeMs,
+      size: st.size,
+    }
+  })()
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true
+      const pending = handle
+      handle = undefined
+      void pending?.close().catch(() => {})
+      reject(
+        new Error(
+          `Timed out reading external persona file "${filePath}" after ${String(timeoutMs)}ms.`,
+        ),
+      )
+    }, Math.max(100, timeoutMs))
+    timer.unref?.()
+  })
+
+  try {
+    return await Promise.race([work, timeoutPromise])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (handle !== undefined) {
+      const remaining = handle
+      handle = undefined
+      await remaining.close().catch(() => {})
+    }
+  }
 }
 
 function normalizeSkillList(list: readonly string[] | undefined): readonly string[] | undefined {
@@ -259,17 +379,62 @@ function normalizeDefaultMode(raw: unknown, fallback: AgentDefaultMode = 'task')
   return raw === 'chat' || raw === 'task' ? raw : fallback
 }
 
+function extractUnknownFields(
+  obj: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> {
+  const extras: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(obj)) {
+    if (!knownKeys.has(k) && v !== undefined) {
+      extras[k] = v
+    }
+  }
+  return extras
+}
+
+function joinWarnings(...parts: readonly (string | undefined)[]): string | undefined {
+  const clean = parts.map(p => p?.trim()).filter((p): p is string => Boolean(p))
+  return clean.length > 0 ? clean.join(' ') : undefined
+}
+
+export function isSameCanonicalPath(pathA: string, pathB: string): boolean {
+  if (isUncNetworkPath(pathA) || isUncNetworkPath(pathB)) {
+    const a = resolve(pathA)
+    const b = resolve(pathB)
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+  }
+  const a = canonicalizePathWithNativeRealpath(pathA).canonicalPath
+  const b = canonicalizePathWithNativeRealpath(pathB).canonicalPath
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
 interface ExternalPersonaCacheMeta {
   readonly sourceFilePath: string
   readonly sha256: string
   readonly mtimeMs: number
+  readonly size?: number
+  readonly truncated?: boolean
   readonly syncedAt: string
+}
+
+interface ExternalPersonaMemoryEntry {
+  readonly filePath: string
+  readonly result: PersonaReadResult
+  readonly checkedAtMs: number
+  readonly sourceMtimeMs?: number
+  readonly sourceSize?: number
 }
 
 export interface AgentProfileStoreOptions {
   readonly dshHomeDir: string
   readonly userHomeDir?: string
   readonly defaultAgentId?: string
+  /** Optional dynamic getter so volatile `defaultAgentId` changes take effect live. */
+  readonly getDefaultAgentId?: () => string
+  /** Optional dynamic getter for §5-③ `allowUncExternalPersona` toggle (default `false`). */
+  readonly getAllowUncExternalPersona?: () => boolean
+  /** Optional callback invoked when an async external persona refresh updates cached content/status. */
+  readonly onExternalCacheUpdated?: (agentId: string) => void
 }
 
 export class AgentProfileStore {
@@ -279,12 +444,31 @@ export class AgentProfileStore {
   readonly customBundlesRootDir: string
   readonly customBundleBackupsDir: string
   private readonly userHomeDir: string
-  private readonly defaultAgentId: string
+  private readonly staticDefaultAgentId: string
+  private readonly defaultAgentIdGetter?: () => string
+  private readonly allowUncGetter?: () => boolean
+  private readonly onExternalCacheUpdated?: (agentId: string) => void
+
+  // In-memory registry cache (`P3-P0-03`) keyed by `(mtimeMs, size)`
+  private cachedState: PersistedAgentProfilesFile | null = null
+  private cachedMtimeMs: number | null = null
+  private cachedSize: number | null = null
+  private cachedTopLevelExtras: Record<string, unknown> = {}
+  private cachedProfileExtras = new Map<string, Record<string, unknown>>()
+  private degradedReadOnlyReason: 'corrupt' | 'future_schema' | 'io_error' | null = null
+  private lastStoreError: string | null = null
+
+  // In-memory external persona cache & in-flight async refreshes (`A-P1-02`)
+  private readonly externalMemoryCache = new Map<string, ExternalPersonaMemoryEntry>()
+  private readonly inFlightExternalRefreshes = new Map<string, Promise<PersonaReadResult>>()
 
   constructor(options: AgentProfileStoreOptions) {
     this.dshHomeDir = resolve(options.dshHomeDir)
     this.userHomeDir = resolve(options.userHomeDir ?? homedir())
-    this.defaultAgentId = assertSafeAgentSlug(options.defaultAgentId ?? 'default')
+    this.staticDefaultAgentId = assertSafeAgentSlug(options.defaultAgentId ?? 'default')
+    this.defaultAgentIdGetter = options.getDefaultAgentId
+    this.allowUncGetter = options.getAllowUncExternalPersona
+    this.onExternalCacheUpdated = options.onExternalCacheUpdated
     this.agentsRootDir = join(this.dshHomeDir, 'agents')
     this.profilesFilePath = join(this.agentsRootDir, 'profiles.json')
     this.customBundlesRootDir = join(this.dshHomeDir, 'profiles', 'apsis', 'custom-bundles')
@@ -298,7 +482,31 @@ export class AgentProfileStore {
   }
 
   getDefaultAgentId(): string {
-    return this.defaultAgentId
+    if (this.defaultAgentIdGetter) {
+      try {
+        const raw = this.defaultAgentIdGetter().trim()
+        if (raw) return assertSafeAgentSlug(raw)
+      } catch {
+        // Fallback to static default if volatile value is temporarily invalid
+      }
+    }
+    return this.staticDefaultAgentId
+  }
+
+  isUncExternalPersonaAllowed(): boolean {
+    try {
+      return Boolean(this.allowUncGetter?.())
+    } catch {
+      return false
+    }
+  }
+
+  getLastStoreError(): string | null {
+    return this.lastStoreError
+  }
+
+  isReadOnlyDegraded(): boolean {
+    return this.degradedReadOnlyReason !== null
   }
 
   agentDirFor(rawAgentId: string): string {
@@ -317,48 +525,360 @@ export class AgentProfileStore {
     return join(this.agentDirFor(agentId), '.external-persona.meta.json')
   }
 
-  ensureBootstrapped(): PersistedAgentProfilesFile {
-    mkdirSync(this.agentsRootDir, { recursive: true })
-    const loaded = this.readPersistedFileRaw()
-    if (loaded) {
-      let mutated = false
-      const profiles = [...loaded.profiles]
-      if (!profiles.some(p => p.agentId === this.defaultAgentId)) {
-        profiles.unshift(this.buildSeededDefaultProfile())
-        mutated = true
+  private clearExternalCacheFilesAndMemory(agentId: string): void {
+    this.externalMemoryCache.delete(agentId)
+    for (const p of [
+      this.externalCacheContentPathFor(agentId),
+      this.externalCacheMetaPathFor(agentId),
+    ]) {
+      try {
+        if (existsSync(p)) rmSync(p, { force: true })
+      } catch {
+        // Best-effort cleanup
       }
-      const activeExists = profiles.some(p => p.agentId === loaded.activeAgentId)
-      const activeAgentId = activeExists ? loaded.activeAgentId : this.defaultAgentId
-      if (!activeExists) mutated = true
-
-      this.ensureManagedFileExists(this.defaultAgentId)
-      if (mutated) {
-        const repaired: PersistedAgentProfilesFile = {
-          schemaVersion: 1,
-          activeAgentId,
-          profiles,
-        }
-        writeJsonAtomicSync(this.profilesFilePath, repaired)
-        return repaired
-      }
-      return loaded
     }
-
-    const seededProfile = this.buildSeededDefaultProfile()
-    this.ensureManagedFileExists(seededProfile.agentId)
-    const initial: PersistedAgentProfilesFile = {
-      schemaVersion: 1,
-      activeAgentId: seededProfile.agentId,
-      profiles: [seededProfile],
-    }
-    writeJsonAtomicSync(this.profilesFilePath, initial)
-    return initial
   }
 
-  private buildSeededDefaultProfile(): AgentProfileRecord {
+  invalidateExternalPersonaCache(rawAgentId: string): void {
+    try {
+      const slug = assertSafeAgentSlug(rawAgentId)
+      this.externalMemoryCache.delete(slug)
+    } catch {
+      // Ignore invalid slug
+    }
+  }
+
+  private assertWritable(): void {
+    // Refresh disk status first in case the user manually repaired a corrupt file or replaced it
+    this.ensureBootstrapped()
+    if (this.degradedReadOnlyReason !== null) {
+      throw new AgentProfileError(
+        `Agent profile registry is currently in read-only degraded mode (${this.degradedReadOnlyReason}): ${this.lastStoreError ?? 'manual recovery required'}.`,
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+  }
+
+  private persistState(state: PersistedAgentProfilesFile): void {
+    const serializedProfiles = state.profiles.map(p => {
+      const extras = this.cachedProfileExtras.get(p.agentId)
+      return extras ? { ...extras, ...p } : p
+    })
+    const payload = {
+      ...this.cachedTopLevelExtras,
+      schemaVersion: 1,
+      activeAgentId: state.activeAgentId,
+      profiles: serializedProfiles,
+    }
+    writeJsonAtomicSync(this.profilesFilePath, payload, { mode: PRIVATE_FILE_MODE })
+    this.cachedState = state
+    this.degradedReadOnlyReason = null
+    this.lastStoreError = null
+    try {
+      const st = statSync(this.profilesFilePath)
+      this.cachedMtimeMs = st.mtimeMs
+      this.cachedSize = st.size
+    } catch {
+      this.cachedMtimeMs = null
+      this.cachedSize = null
+    }
+  }
+
+  private buildFallbackReadOnlyState(): PersistedAgentProfilesFile {
+    const seeded = this.buildSeededDefaultProfile()
+    return {
+      schemaVersion: 1,
+      activeAgentId: seeded.agentId,
+      profiles: [seeded],
+    }
+  }
+
+  private quarantineCorruptProfilesFile(reason: string): PersistedAgentProfilesFile {
+    const ts = `${String(Date.now())}-${randomBytes(2).toString('hex')}`
+    const corruptName = `profiles.json.corrupt-${ts}`
+    const corruptPath = join(this.agentsRootDir, corruptName)
+    let movedMsg = ''
+    try {
+      renameSyncWithRetry(this.profilesFilePath, corruptPath)
+      movedMsg = ` Original file preserved at "${corruptName}".`
+    } catch (renameErr) {
+      movedMsg = ` Failed to rename corrupt file (${renameErr instanceof Error ? renameErr.message : String(renameErr)}); left untouched.`
+    }
+    this.degradedReadOnlyReason = 'corrupt'
+    this.lastStoreError = `Failed to load profiles.json (${reason}); entered read-only fallback without overwriting.${movedMsg}`
+    this.cachedMtimeMs = null
+    this.cachedSize = null
+    this.cachedState = this.cachedState ?? this.buildFallbackReadOnlyState()
+    return this.cachedState
+  }
+
+  private parseProfilesEnvelope(
+    raw: Record<string, unknown>,
+  ): {
+    readonly state: PersistedAgentProfilesFile
+    readonly topExtras: Record<string, unknown>
+    readonly profileExtras: Map<string, Record<string, unknown>>
+    readonly futureSchemaVersion: number | null
+  } {
+    const schemaVersionRaw = raw.schemaVersion
+    const futureSchemaVersion =
+      typeof schemaVersionRaw === 'number' &&
+      Number.isFinite(schemaVersionRaw) &&
+      schemaVersionRaw > 1
+        ? schemaVersionRaw
+        : null
+
+    const topExtras = extractUnknownFields(raw, KNOWN_TOP_LEVEL_KEYS)
+    const profileExtras = new Map<string, Record<string, unknown>>()
+    const allowUncPaths = this.isUncExternalPersonaAllowed()
+    const profiles: AgentProfileRecord[] = []
+    const seen = new Set<string>()
+    const rawList = raw.profiles as readonly unknown[]
+
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const entry = rawList[idx] as Record<string, unknown> | undefined
+      if (!entry || typeof entry !== 'object' || typeof entry.agentId !== 'string') continue
+      let slug: string
+      try {
+        slug = assertSafeAgentSlug(entry.agentId)
+      } catch {
+        continue
+      }
+      if (seen.has(slug)) continue
+      seen.add(slug)
+
+      const extras = extractUnknownFields(entry, KNOWN_PROFILE_KEYS)
+      if (Object.keys(extras).length > 0) {
+        profileExtras.set(slug, extras)
+      }
+
+      const rawSource = entry.personaSource as Record<string, unknown> | undefined
+      let personaSource: PersonaSourceConfig = { kind: 'managed', relPath: 'SOUL.md' }
+      if (rawSource?.kind === 'external' && typeof rawSource.filePath === 'string') {
+        try {
+          personaSource = {
+            kind: 'external',
+            filePath: validateExternalPersonaFilePath(
+              rawSource.filePath,
+              this.dshHomeDir,
+              this.userHomeDir,
+              { allowUncPaths },
+            ),
+          }
+        } catch {
+          personaSource = { kind: 'managed', relPath: 'SOUL.md' }
+        }
+      }
+
+      const rawPrimary = entry.primaryModel as Record<string, unknown> | undefined
+      const primaryModel =
+        rawPrimary &&
+        typeof rawPrimary.provider === 'string' &&
+        rawPrimary.provider.trim() &&
+        typeof rawPrimary.model === 'string' &&
+        rawPrimary.model.trim()
+          ? { provider: rawPrimary.provider.trim(), model: rawPrimary.model.trim() }
+          : undefined
+
+      let defaultWorkspace: string | undefined
+      if (typeof entry.defaultWorkspace === 'string' && entry.defaultWorkspace.trim()) {
+        try {
+          defaultWorkspace = validateDefaultWorkspacePath(
+            entry.defaultWorkspace,
+            this.userHomeDir,
+            { allowUncPaths },
+          )
+        } catch {
+          defaultWorkspace = undefined
+        }
+      }
+
+      let skillFilter: SkillFilterConfig | undefined
+      if (entry.skillFilter && typeof entry.skillFilter === 'object') {
+        try {
+          skillFilter = normalizeSkillFilter(entry.skillFilter as SkillFilterConfig)
+        } catch {
+          skillFilter = undefined
+        }
+      }
+
+      const now = new Date().toISOString()
+      profiles.push({
+        agentId: slug,
+        displayName:
+          typeof entry.displayName === 'string' && entry.displayName.trim()
+            ? entry.displayName.trim().slice(0, 80)
+            : slug,
+        ...(typeof entry.avatar === 'string' && entry.avatar.trim()
+          ? { avatar: entry.avatar.trim().slice(0, 512) }
+          : {}),
+        accentColor: normalizeAccentColor(
+          typeof entry.accentColor === 'string' ? entry.accentColor : undefined,
+          idx,
+        ),
+        bio: typeof entry.bio === 'string' ? entry.bio.trim().slice(0, 500) : '',
+        personaSource,
+        ...(primaryModel ? { primaryModel } : {}),
+        ...(defaultWorkspace ? { defaultWorkspace } : {}),
+        defaultMode: normalizeDefaultMode(entry.defaultMode, 'task'),
+        ...(skillFilter ? { skillFilter } : {}),
+        createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : now,
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : now,
+      })
+    }
+
+    const defaultId = this.getDefaultAgentId()
+    const activeAgentId =
+      typeof raw.activeAgentId === 'string' && seen.has(raw.activeAgentId.trim())
+        ? raw.activeAgentId.trim()
+        : defaultId
+
+    return {
+      state: {
+        schemaVersion: 1,
+        activeAgentId,
+        profiles,
+      },
+      topExtras,
+      profileExtras,
+      futureSchemaVersion,
+    }
+  }
+
+  ensureBootstrapped(): PersistedAgentProfilesFile {
+    mkdirSync(this.agentsRootDir, { recursive: true })
+
+    let fileStat: ReturnType<typeof statSync> | null = null
+    try {
+      fileStat = statSync(this.profilesFilePath)
+    } catch (err) {
+      const code = (err as { code?: string } | undefined)?.code
+      if (code === 'ENOENT') {
+        // NEVER overwrite/reseed after we quarantined a corrupt file!
+        if (this.degradedReadOnlyReason === 'corrupt' && this.cachedState) {
+          return this.cachedState
+        }
+        // Genuine brand-new installation -> seed initial `profiles.json`
+        const seededProfile = this.buildSeededDefaultProfile()
+        this.ensureManagedFileExists(seededProfile.agentId)
+        const initial: PersistedAgentProfilesFile = {
+          schemaVersion: 1,
+          activeAgentId: seededProfile.agentId,
+          profiles: [seededProfile],
+        }
+        this.cachedTopLevelExtras = {}
+        this.cachedProfileExtras.clear()
+        this.persistState(initial)
+        return initial
+      }
+
+      // Transient Windows lock or permission error on stat: keep cached state, NEVER overwrite!
+      this.lastStoreError = `Transient I/O error inspecting profiles.json: ${err instanceof Error ? err.message : String(err)}`
+      if (this.cachedState) {
+        return this.cachedState
+      }
+      this.degradedReadOnlyReason = 'io_error'
+      this.cachedState = this.buildFallbackReadOnlyState()
+      return this.cachedState
+    }
+
+    // Fast path: in-memory cache hit when `(mtimeMs, size)` is unchanged -> 0 `readFileSync` calls!
+    if (
+      this.cachedState !== null &&
+      this.cachedMtimeMs === fileStat.mtimeMs &&
+      this.cachedSize === fileStat.size
+    ) {
+      return this.cachedState
+    }
+
+    let rawText: string
+    try {
+      rawText = readUtf8SyncWithRetry(this.profilesFilePath)
+    } catch (err) {
+      // Transient Windows AV/indexer/sync lock (`EBUSY`/`EPERM`/`EACCES`) or unreadable file:
+      // NEVER quarantine or overwrite the file!
+      const msg = err instanceof Error ? err.message : String(err)
+      this.lastStoreError = isTransientFsLockError(err)
+        ? `Transient file lock reading profiles.json (${msg}); using fallback without overwriting.`
+        : `Failed to read profiles.json (${msg}); using read-only fallback without overwriting.`
+      if (this.cachedState) {
+        return this.cachedState
+      }
+      this.degradedReadOnlyReason = 'io_error'
+      this.cachedState = this.buildFallbackReadOnlyState()
+      return this.cachedState
+    }
+
+    let rawObj: unknown
+    try {
+      rawObj = JSON.parse(rawText) as unknown
+    } catch (err) {
+      return this.quarantineCorruptProfilesFile(
+        `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    if (
+      !rawObj ||
+      typeof rawObj !== 'object' ||
+      Array.isArray(rawObj) ||
+      !Array.isArray((rawObj as Record<string, unknown>).profiles)
+    ) {
+      return this.quarantineCorruptProfilesFile(
+        'expected top-level JSON object with array "profiles"',
+      )
+    }
+
+    const parsed = this.parseProfilesEnvelope(rawObj as Record<string, unknown>)
+    this.cachedTopLevelExtras = parsed.topExtras
+    this.cachedProfileExtras = parsed.profileExtras
+
+    // Future schemaVersion > 1: load read-only without rewriting or stripping unknown fields!
+    if (parsed.futureSchemaVersion !== null) {
+      this.degradedReadOnlyReason = 'future_schema'
+      this.lastStoreError = `profiles.json uses newer schemaVersion ${String(parsed.futureSchemaVersion)} (this runtime supports v1); writes are disabled to preserve unknown fields.`
+      this.cachedState = parsed.state
+      this.cachedMtimeMs = fileStat.mtimeMs
+      this.cachedSize = fileStat.size
+      return parsed.state
+    }
+
+    const defaultId = this.getDefaultAgentId()
+    let mutated = false
+    const profiles = [...parsed.state.profiles]
+    if (!profiles.some(p => p.agentId === defaultId)) {
+      profiles.unshift(this.buildSeededDefaultProfile(defaultId))
+      mutated = true
+    }
+    const activeExists = profiles.some(p => p.agentId === parsed.state.activeAgentId)
+    const activeAgentId = activeExists ? parsed.state.activeAgentId : defaultId
+    if (!activeExists) mutated = true
+
+    this.ensureManagedFileExists(defaultId)
+    const nextState: PersistedAgentProfilesFile = {
+      schemaVersion: 1,
+      activeAgentId,
+      profiles,
+    }
+
+    if (mutated) {
+      this.persistState(nextState)
+      return nextState
+    }
+
+    this.degradedReadOnlyReason = null
+    this.lastStoreError = null
+    this.cachedState = nextState
+    this.cachedMtimeMs = fileStat.mtimeMs
+    this.cachedSize = fileStat.size
+    return nextState
+  }
+
+  private buildSeededDefaultProfile(agentId = this.getDefaultAgentId()): AgentProfileRecord {
     const now = new Date().toISOString()
     return {
-      agentId: this.defaultAgentId,
+      agentId,
       displayName: 'Assistant',
       accentColor: DEFAULT_ACCENT_PALETTE[0]!,
       bio: '',
@@ -374,112 +894,9 @@ export class AgentProfileStore {
     mkdirSync(dir, { recursive: true })
     const soulPath = join(dir, 'SOUL.md')
     if (!existsSync(soulPath)) {
-      writeUtf8AtomicSync(soulPath, initialContent)
+      writeUtf8AtomicSync(soulPath, initialContent, { mode: PRIVATE_FILE_MODE })
     }
     return soulPath
-  }
-
-  private readPersistedFileRaw(): PersistedAgentProfilesFile | null {
-    if (!existsSync(this.profilesFilePath)) return null
-    try {
-      const raw = JSON.parse(readFileSync(this.profilesFilePath, 'utf8')) as Record<string, unknown>
-      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.profiles)) return null
-      const profiles: AgentProfileRecord[] = []
-      const seen = new Set<string>()
-      for (let idx = 0; idx < raw.profiles.length; idx += 1) {
-        const entry = raw.profiles[idx] as Record<string, unknown> | undefined
-        if (!entry || typeof entry !== 'object' || typeof entry.agentId !== 'string') continue
-        let slug: string
-        try {
-          slug = assertSafeAgentSlug(entry.agentId)
-        } catch {
-          continue
-        }
-        if (seen.has(slug)) continue
-        seen.add(slug)
-
-        const rawSource = entry.personaSource as Record<string, unknown> | undefined
-        let personaSource: PersonaSourceConfig = { kind: 'managed', relPath: 'SOUL.md' }
-        if (rawSource?.kind === 'external' && typeof rawSource.filePath === 'string') {
-          try {
-            personaSource = {
-              kind: 'external',
-              filePath: validateExternalPersonaFilePath(
-                rawSource.filePath,
-                this.dshHomeDir,
-                this.userHomeDir,
-              ),
-            }
-          } catch {
-            personaSource = { kind: 'managed', relPath: 'SOUL.md' }
-          }
-        }
-
-        const rawPrimary = entry.primaryModel as Record<string, unknown> | undefined
-        const primaryModel =
-          rawPrimary &&
-          typeof rawPrimary.provider === 'string' &&
-          rawPrimary.provider.trim() &&
-          typeof rawPrimary.model === 'string' &&
-          rawPrimary.model.trim()
-            ? { provider: rawPrimary.provider.trim(), model: rawPrimary.model.trim() }
-            : undefined
-
-        let defaultWorkspace: string | undefined
-        if (typeof entry.defaultWorkspace === 'string' && entry.defaultWorkspace.trim()) {
-          try {
-            defaultWorkspace = validateDefaultWorkspacePath(entry.defaultWorkspace, this.userHomeDir)
-          } catch {
-            defaultWorkspace = undefined
-          }
-        }
-
-        let skillFilter: SkillFilterConfig | undefined
-        if (entry.skillFilter && typeof entry.skillFilter === 'object') {
-          try {
-            skillFilter = normalizeSkillFilter(entry.skillFilter as SkillFilterConfig)
-          } catch {
-            skillFilter = undefined
-          }
-        }
-
-        const now = new Date().toISOString()
-        profiles.push({
-          agentId: slug,
-          displayName:
-            typeof entry.displayName === 'string' && entry.displayName.trim()
-              ? entry.displayName.trim().slice(0, 80)
-              : slug,
-          ...(typeof entry.avatar === 'string' && entry.avatar.trim()
-            ? { avatar: entry.avatar.trim().slice(0, 512) }
-            : {}),
-          accentColor: normalizeAccentColor(
-            typeof entry.accentColor === 'string' ? entry.accentColor : undefined,
-            idx,
-          ),
-          bio: typeof entry.bio === 'string' ? entry.bio.trim().slice(0, 500) : '',
-          personaSource,
-          ...(primaryModel ? { primaryModel } : {}),
-          ...(defaultWorkspace ? { defaultWorkspace } : {}),
-          defaultMode: normalizeDefaultMode(entry.defaultMode, 'task'),
-          ...(skillFilter ? { skillFilter } : {}),
-          createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : now,
-          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : now,
-        })
-      }
-
-      const activeAgentId =
-        typeof raw.activeAgentId === 'string' && seen.has(raw.activeAgentId.trim())
-          ? raw.activeAgentId.trim()
-          : this.defaultAgentId
-      return {
-        schemaVersion: 1,
-        activeAgentId,
-        profiles,
-      }
-    } catch {
-      return null
-    }
   }
 
   getActiveAgentId(): string {
@@ -488,6 +905,7 @@ export class AgentProfileStore {
 
   setActiveAgentId(rawAgentId: string): string {
     const agentId = assertSafeAgentSlug(rawAgentId)
+    this.assertWritable()
     const state = this.ensureBootstrapped()
     if (!state.profiles.some(p => p.agentId === agentId)) {
       throw new AgentProfileError(
@@ -497,7 +915,7 @@ export class AgentProfileStore {
       )
     }
     if (state.activeAgentId !== agentId) {
-      writeJsonAtomicSync(this.profilesFilePath, {
+      this.persistState({
         ...state,
         activeAgentId: agentId,
       })
@@ -509,11 +927,15 @@ export class AgentProfileStore {
     return this.ensureBootstrapped().profiles
   }
 
+  /**
+   * Snapshot-safe profile summaries: reads cached registry once and reads external personas
+   * non-blockingly from memory/local cache (scheduling background async refresh when stale).
+   */
   listProfileSummaries(): readonly AgentProfileSummary[] {
-    const profiles = this.listProfiles()
-    return profiles.map(profile => ({
+    const state = this.ensureBootstrapped()
+    return state.profiles.map(profile => ({
       ...profile,
-      personaStatus: this.readPersonaPrompt(profile.agentId).status,
+      personaStatus: this.readPersonaForProfile(profile, { preferCache: true }).status,
     }))
   }
 
@@ -542,6 +964,7 @@ export class AgentProfileStore {
 
   createProfile(input: CreateAgentProfileInput): AgentProfileRecord {
     const agentId = assertSafeAgentSlug(input.agentId)
+    this.assertWritable()
     const state = this.ensureBootstrapped()
     if (state.profiles.some(p => p.agentId === agentId)) {
       throw new AgentProfileError(
@@ -560,6 +983,7 @@ export class AgentProfileStore {
       )
     }
 
+    const allowUncPaths = this.isUncExternalPersonaAllowed()
     let personaSource: PersonaSourceConfig = { kind: 'managed', relPath: 'SOUL.md' }
     if (input.personaSource?.kind === 'external') {
       personaSource = {
@@ -568,6 +992,7 @@ export class AgentProfileStore {
           input.personaSource.filePath,
           this.dshHomeDir,
           this.userHomeDir,
+          { allowUncPaths },
         ),
       }
     }
@@ -584,7 +1009,7 @@ export class AgentProfileStore {
 
     const defaultWorkspace =
       typeof input.defaultWorkspace === 'string' && input.defaultWorkspace.trim()
-        ? validateDefaultWorkspacePath(input.defaultWorkspace, this.userHomeDir)
+        ? validateDefaultWorkspacePath(input.defaultWorkspace, this.userHomeDir, { allowUncPaths })
         : undefined
 
     const skillFilter = normalizeSkillFilter(input.skillFilter)
@@ -605,15 +1030,27 @@ export class AgentProfileStore {
       updatedAt: now,
     }
 
-    this.ensureManagedFileExists(agentId, input.initialPersonaContent ?? '')
-    if (personaSource.kind === 'external') {
-      this.syncExternalPersonaCacheSafe(agentId, personaSource.filePath)
-    }
+    // `A-P2-03`: Always overwrite SOUL.md and clear stale external cache when creating (including re-creating a previously deleted id)
+    this.clearExternalCacheFilesAndMemory(agentId)
+    const soulDir = this.agentDirFor(agentId)
+    mkdirSync(soulDir, { recursive: true })
+    const initialPersona = (input.initialPersonaContent ?? '').replace(/\r\n/g, '\n')
+    writeUtf8AtomicSync(join(soulDir, 'SOUL.md'), initialPersona, { mode: PRIVATE_FILE_MODE })
 
-    writeJsonAtomicSync(this.profilesFilePath, {
+    this.cachedProfileExtras.delete(agentId)
+    this.persistState({
       ...state,
       profiles: [...state.profiles, created],
     })
+
+    if (personaSource.kind === 'external') {
+      if (isUncNetworkPath(personaSource.filePath)) {
+        void this.refreshExternalPersonaAsync(agentId)
+      } else {
+        this.readPersonaForProfile(created, { preferCache: false })
+      }
+    }
+
     return created
   }
 
@@ -630,6 +1067,7 @@ export class AgentProfileStore {
       }
     }
 
+    this.assertWritable()
     const state = this.ensureBootstrapped()
     const index = state.profiles.findIndex(p => p.agentId === agentId)
     if (index === -1) {
@@ -668,19 +1106,24 @@ export class AgentProfileStore {
 
     const nextBio = patch.bio !== undefined ? patch.bio.trim().slice(0, 500) : current.bio
 
+    const allowUncPaths = this.isUncExternalPersonaAllowed()
     let nextPersonaSource = current.personaSource
+    let switchedToExternalPath: string | null = null
     if (patch.personaSource !== undefined) {
       if (patch.personaSource.kind === 'external') {
         const validExt = validateExternalPersonaFilePath(
           patch.personaSource.filePath,
           this.dshHomeDir,
           this.userHomeDir,
+          { allowUncPaths },
         )
         nextPersonaSource = { kind: 'external', filePath: validExt }
-        this.syncExternalPersonaCacheSafe(agentId, validExt)
+        switchedToExternalPath = validExt
+        this.externalMemoryCache.delete(agentId)
       } else {
         this.ensureManagedFileExists(agentId)
         nextPersonaSource = { kind: 'managed', relPath: 'SOUL.md' }
+        this.clearExternalCacheFilesAndMemory(agentId)
       }
     }
 
@@ -701,7 +1144,9 @@ export class AgentProfileStore {
         ? undefined
         : patch.defaultWorkspace !== undefined
           ? patch.defaultWorkspace.trim()
-            ? validateDefaultWorkspacePath(patch.defaultWorkspace, this.userHomeDir)
+            ? validateDefaultWorkspacePath(patch.defaultWorkspace, this.userHomeDir, {
+                allowUncPaths,
+              })
             : undefined
           : current.defaultWorkspace
 
@@ -734,22 +1179,33 @@ export class AgentProfileStore {
 
     const nextProfiles = [...state.profiles]
     nextProfiles[index] = updated
-    writeJsonAtomicSync(this.profilesFilePath, {
+    this.persistState({
       ...state,
       profiles: nextProfiles,
     })
+
+    if (switchedToExternalPath !== null) {
+      if (isUncNetworkPath(switchedToExternalPath)) {
+        void this.refreshExternalPersonaAsync(agentId)
+      } else {
+        this.readPersonaForProfile(updated, { preferCache: false })
+      }
+    }
+
     return updated
   }
 
   deleteProfile(rawAgentId: string): { readonly deletedAgentId: string; readonly activeAgentId: string } {
     const agentId = assertSafeAgentSlug(rawAgentId)
-    if (agentId === this.defaultAgentId) {
+    const defaultId = this.getDefaultAgentId()
+    if (agentId === defaultId) {
       throw new AgentProfileError(
-        `Default agent profile "${this.defaultAgentId}" cannot be deleted.`,
+        `Default agent profile "${defaultId}" cannot be deleted.`,
         'APSIS_AGENT_CONFLICT',
         409,
       )
     }
+    this.assertWritable()
     const state = this.ensureBootstrapped()
     if (!state.profiles.some(p => p.agentId === agentId)) {
       throw new AgentProfileError(
@@ -760,8 +1216,10 @@ export class AgentProfileStore {
     }
 
     const nextProfiles = state.profiles.filter(p => p.agentId !== agentId)
-    const nextActive = state.activeAgentId === agentId ? this.defaultAgentId : state.activeAgentId
-    writeJsonAtomicSync(this.profilesFilePath, {
+    const nextActive = state.activeAgentId === agentId ? defaultId : state.activeAgentId
+    this.externalMemoryCache.delete(agentId)
+    this.cachedProfileExtras.delete(agentId)
+    this.persistState({
       ...state,
       activeAgentId: nextActive,
       profiles: nextProfiles,
@@ -773,7 +1231,7 @@ export class AgentProfileStore {
     const profile = this.requireProfile(rawAgentId)
     const normalized = content.replace(/\r\n/g, '\n')
     const soulPath = this.ensureManagedFileExists(profile.agentId, normalized)
-    writeUtf8AtomicSync(soulPath, normalized)
+    writeUtf8AtomicSync(soulPath, normalized, { mode: PRIVATE_FILE_MODE })
     if (profile.personaSource.kind !== 'managed') {
       this.updateProfile(profile.agentId, {
         personaSource: { kind: 'managed', relPath: 'SOUL.md' },
@@ -788,6 +1246,7 @@ export class AgentProfileStore {
       externalFilePath,
       this.dshHomeDir,
       this.userHomeDir,
+      { allowUncPaths: this.isUncExternalPersonaAllowed() },
     )
     this.updateProfile(profile.agentId, {
       personaSource: { kind: 'external', filePath: validPath },
@@ -798,146 +1257,120 @@ export class AgentProfileStore {
   unlinkExternalPersona(rawAgentId: string, copyCachedToManaged = true): PersonaReadResult {
     const profile = this.requireProfile(rawAgentId)
     if (copyCachedToManaged && profile.personaSource.kind === 'external') {
-      const currentRead = this.readPersonaPrompt(profile.agentId)
+      const currentRead = this.readPersonaForProfile(profile, { preferCache: true })
       if (currentRead.content.trim().length > 0) {
         const soulPath = this.ensureManagedFileExists(profile.agentId)
-        writeUtf8AtomicSync(soulPath, currentRead.content)
+        writeUtf8AtomicSync(soulPath, currentRead.content, { mode: PRIVATE_FILE_MODE })
       }
     }
+    // Remove stale external cache snapshot and meta on unlink (P3)
+    this.clearExternalCacheFilesAndMemory(profile.agentId)
     this.updateProfile(profile.agentId, {
       personaSource: { kind: 'managed', relPath: 'SOUL.md' },
     })
     return this.readPersonaPrompt(profile.agentId)
   }
 
+  /**
+   * Strict target file resolution (`A-P1-05`): throws `404 APSIS_AGENT_NOT_FOUND` for unknown or
+   * deleted `agentId` so callers like `@apsis-ai/memory` growth cards NEVER fall back into `default/SOUL.md`.
+   */
   resolvePersonaTargetFilePath(rawAgentId: string): string {
-    const profile = this.getProfile(rawAgentId) ?? this.requireProfile(this.defaultAgentId)
+    const profile = this.requireProfile(rawAgentId)
     if (profile.personaSource.kind === 'external') {
-      return profile.personaSource.filePath
+      return validateExternalPersonaFilePath(
+        profile.personaSource.filePath,
+        this.dshHomeDir,
+        this.userHomeDir,
+        { allowUncPaths: this.isUncExternalPersonaAllowed() },
+      )
     }
     return this.managedSoulPathFor(profile.agentId)
   }
 
-  private syncExternalPersonaCacheSafe(
-    agentId: string,
-    externalPath: string,
-  ): {
-    readonly ok: true
-    readonly content: string
-    readonly syncedAt: string
-  } | {
-    readonly ok: false
-    readonly errorMessage: string
-  } {
-    try {
-      assertNotForbiddenExternalTarget(externalPath, this.dshHomeDir, this.userHomeDir)
-      const stat = statSync(externalPath)
-      if (!stat.isFile()) {
-        return { ok: false, errorMessage: `External persona path "${externalPath}" is not a regular file.` }
-      }
-      const content = readFileSync(externalPath, 'utf8').replace(/^\uFEFF/, '')
-      const sha256 = createHash('sha256').update(content).digest('hex')
-      const cacheMetaPath = this.externalCacheMetaPathFor(agentId)
-      const cacheContentPath = this.externalCacheContentPathFor(agentId)
-      mkdirSync(this.agentDirFor(agentId), { recursive: true })
-
-      let prevMeta: ExternalPersonaCacheMeta | null = null
-      if (existsSync(cacheMetaPath)) {
-        try {
-          prevMeta = JSON.parse(readFileSync(cacheMetaPath, 'utf8')) as ExternalPersonaCacheMeta
-        } catch {
-          prevMeta = null
-        }
-      }
-
-      const nowIso = new Date().toISOString()
-      if (
-        !prevMeta ||
-        prevMeta.sha256 !== sha256 ||
-        prevMeta.sourceFilePath !== externalPath ||
-        !existsSync(cacheContentPath)
-      ) {
-        writeUtf8AtomicSync(cacheContentPath, content)
-        const nextMeta: ExternalPersonaCacheMeta = {
-          sourceFilePath: externalPath,
-          sha256,
-          mtimeMs: stat.mtimeMs,
-          syncedAt: nowIso,
-        }
-        writeJsonAtomicSync(cacheMetaPath, nextMeta)
-        return { ok: true, content, syncedAt: nowIso }
-      }
-
-      return { ok: true, content, syncedAt: prevMeta.syncedAt }
-    } catch (err) {
-      return {
-        ok: false,
-        errorMessage: err instanceof Error ? err.message : String(err),
+  /**
+   * Detect when an external persona file points to the exact same file as `<workspace>/AGENTS.md`,
+   * which upstream `@deepseek-ai/dsh-agent-instructions` also loads in Task/Creator modes.
+   */
+  detectWorkspaceAgentsMdOverlap(
+    profile: AgentProfileRecord,
+    workspaceCwd?: string,
+  ): string | undefined {
+    if (profile.personaSource.kind !== 'external') return undefined
+    const candidateDirs = new Set<string>()
+    if (profile.defaultWorkspace) candidateDirs.add(profile.defaultWorkspace)
+    if (workspaceCwd?.trim()) candidateDirs.add(workspaceCwd.trim())
+    for (const dir of candidateDirs) {
+      const agentsMd = join(dir, 'AGENTS.md')
+      if (isSameCanonicalPath(profile.personaSource.filePath, agentsMd)) {
+        return `External persona "${profile.personaSource.filePath}" overlaps workspace AGENTS.md ("${agentsMd}"); in Task/Creator mode agent-instructions may inject it a second time.`
       }
     }
+    return undefined
   }
 
-  /**
-   * Non-blocking persona reader:
-   * - `managed`: reads `$DSH_HOME/agents/<agentId>/SOUL.md`
-   * - `external`: reads linked `.md` and refreshes `.external-persona.cache.md`; if temporarily
-   *   unreachable, falls back smoothly to cached snapshot without ever throwing or blocking sessions!
-   */
-  readPersonaPrompt(rawAgentId?: string): PersonaReadResult {
-    const profile =
-      (rawAgentId ? this.getProfile(rawAgentId) : undefined) ??
-      this.getProfile(this.defaultAgentId) ??
-      this.buildSeededDefaultProfile()
+  private writeExternalCacheFiles(
+    agentId: string,
+    externalPath: string,
+    content: string,
+    mtimeMs: number,
+    size: number,
+    truncated: boolean,
+  ): string {
+    const sha256 = createHash('sha256').update(content).digest('hex')
+    const cacheMetaPath = this.externalCacheMetaPathFor(agentId)
+    const cacheContentPath = this.externalCacheContentPathFor(agentId)
+    mkdirSync(this.agentDirFor(agentId), { recursive: true })
 
-    if (profile.personaSource.kind === 'managed') {
-      const soulPath = this.ensureManagedFileExists(profile.agentId)
-      let content = ''
+    let prevMeta: ExternalPersonaCacheMeta | null = null
+    if (existsSync(cacheMetaPath)) {
       try {
-        content = readFileSync(soulPath, 'utf8').replace(/^\uFEFF/, '')
+        prevMeta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as ExternalPersonaCacheMeta
       } catch {
-        content = ''
-      }
-      const trimmed = content.trim()
-      const status: PersonaStatusView = {
-        state: trimmed.length > 0 ? 'ready' : 'empty',
-        targetFilePath: soulPath,
-        charCount: trimmed.length,
-      }
-      return {
-        agentId: profile.agentId,
-        content,
-        source: profile.personaSource,
-        status,
+        prevMeta = null
       }
     }
 
-    const extPath = profile.personaSource.filePath
-    const synced = this.syncExternalPersonaCacheSafe(profile.agentId, extPath)
-    if (synced.ok) {
-      const trimmed = synced.content.trim()
-      return {
-        agentId: profile.agentId,
-        content: synced.content,
-        source: profile.personaSource,
-        status: {
-          state: trimmed.length > 0 ? 'ready' : 'empty',
-          targetFilePath: extPath,
-          charCount: trimmed.length,
-          lastSyncedAt: synced.syncedAt,
-        },
+    const nowIso = new Date().toISOString()
+    if (
+      !prevMeta ||
+      prevMeta.sha256 !== sha256 ||
+      prevMeta.sourceFilePath !== externalPath ||
+      !existsSync(cacheContentPath)
+    ) {
+      writeUtf8AtomicSync(cacheContentPath, content, { mode: PRIVATE_FILE_MODE })
+      const nextMeta: ExternalPersonaCacheMeta = {
+        sourceFilePath: externalPath,
+        sha256,
+        mtimeMs,
+        size,
+        ...(truncated ? { truncated: true } : {}),
+        syncedAt: nowIso,
       }
+      writeJsonAtomicSync(cacheMetaPath, nextMeta, { mode: PRIVATE_FILE_MODE })
+      return nowIso
     }
+    return prevMeta.syncedAt
+  }
 
-    // Offline / unreachable fallback -> `.external-persona.cache.md`
+  private buildExternalFallbackResult(
+    profile: AgentProfileRecord,
+    extPath: string,
+    errorMessage: string,
+    overlapWarning?: string,
+  ): PersonaReadResult {
     const cacheContentPath = this.externalCacheContentPathFor(profile.agentId)
     const cacheMetaPath = this.externalCacheMetaPathFor(profile.agentId)
     if (existsSync(cacheContentPath)) {
       try {
-        const cached = readFileSync(cacheContentPath, 'utf8')
+        const { content: cached, truncated } = readBoundedUtf8Sync(
+          cacheContentPath,
+          MAX_PERSONA_BYTES,
+        )
         let lastSyncedAt: string | undefined
         if (existsSync(cacheMetaPath)) {
           try {
-            const meta = JSON.parse(readFileSync(cacheMetaPath, 'utf8')) as ExternalPersonaCacheMeta
+            const meta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as ExternalPersonaCacheMeta
             lastSyncedAt = meta.syncedAt
           } catch {
             // Ignore malformed cache meta
@@ -951,7 +1384,11 @@ export class AgentProfileStore {
             state: 'cached_fallback',
             targetFilePath: extPath,
             charCount: cached.trim().length,
-            warning: `External persona file "${extPath}" is temporarily unreachable (${synced.errorMessage}); using last cached snapshot.`,
+            warning: joinWarnings(
+              `External persona file "${extPath}" is temporarily unreachable (${errorMessage}); using last cached snapshot.`,
+              truncated ? 'Cached snapshot exceeded 64 KiB cap and was truncated.' : undefined,
+              overlapWarning,
+            ),
             ...(lastSyncedAt ? { lastSyncedAt } : {}),
           },
         }
@@ -968,9 +1405,385 @@ export class AgentProfileStore {
         state: 'missing_empty',
         targetFilePath: extPath,
         charCount: 0,
-        warning: `External persona file "${extPath}" is unreachable (${synced.errorMessage}) and no cached snapshot exists yet.`,
+        warning: joinWarnings(
+          `External persona file "${extPath}" is unreachable (${errorMessage}) and no cached snapshot exists yet.`,
+          overlapWarning,
+        ),
       },
     }
+  }
+
+  private syncExternalPersonaCacheSafe(
+    agentId: string,
+    externalPath: string,
+  ): {
+    readonly ok: true
+    readonly content: string
+    readonly truncated: boolean
+    readonly mtimeMs: number
+    readonly size: number
+    readonly syncedAt: string
+  } | {
+    readonly ok: false
+    readonly errorMessage: string
+  } {
+    try {
+      validateExternalPersonaFilePath(externalPath, this.dshHomeDir, this.userHomeDir, {
+        allowUncPaths: this.isUncExternalPersonaAllowed(),
+      })
+      if (isUncNetworkPath(externalPath)) {
+        return {
+          ok: false,
+          errorMessage: 'UNC external persona reads are performed asynchronously in the background',
+        }
+      }
+      const stat = statSync(externalPath)
+      if (!stat.isFile()) {
+        return {
+          ok: false,
+          errorMessage: `External persona path "${externalPath}" is not a regular file.`,
+        }
+      }
+      const mem = this.externalMemoryCache.get(agentId)
+      if (
+        mem &&
+        mem.filePath === externalPath &&
+        mem.sourceMtimeMs === stat.mtimeMs &&
+        mem.sourceSize === stat.size &&
+        (mem.result.status.state === 'ready' || mem.result.status.state === 'empty')
+      ) {
+        return {
+          ok: true,
+          content: mem.result.content,
+          truncated: Boolean(mem.result.status.warning?.includes('64 KiB')),
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          syncedAt: mem.result.status.lastSyncedAt ?? new Date().toISOString(),
+        }
+      }
+      const { content, truncated } = readBoundedUtf8Sync(externalPath, MAX_PERSONA_BYTES)
+      const syncedAt = this.writeExternalCacheFiles(
+        agentId,
+        externalPath,
+        content,
+        stat.mtimeMs,
+        stat.size,
+        truncated,
+      )
+      return {
+        ok: true,
+        content,
+        truncated,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        syncedAt,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  /**
+   * Asynchronous background refresh for external persona files (`A-P1-02`):
+   * bounded by `timeoutMs` and `64 KiB` max size, updates both memory cache and disk snapshot
+   * without ever blocking the Host event loop.
+   */
+  async refreshExternalPersonaAsync(
+    rawAgentId: string,
+    options: { readonly timeoutMs?: number } = {},
+  ): Promise<PersonaReadResult> {
+    const profile = this.requireProfile(rawAgentId)
+    if (profile.personaSource.kind !== 'external') {
+      return this.readManagedPersonaInternal(profile)
+    }
+
+    const existing = this.inFlightExternalRefreshes.get(profile.agentId)
+    if (existing) return existing
+
+    const extPath = profile.personaSource.filePath
+    const overlapWarning = this.detectWorkspaceAgentsMdOverlap(profile)
+    const timeoutMs = options.timeoutMs ?? DEFAULT_EXTERNAL_PERSONA_TIMEOUT_MS
+
+    const task = (async (): Promise<PersonaReadResult> => {
+      const prevContent = this.externalMemoryCache.get(profile.agentId)?.result.content
+      const prevState = this.externalMemoryCache.get(profile.agentId)?.result.status.state
+      let result: PersonaReadResult
+      let sourceMtimeMs: number | undefined
+      let sourceSize: number | undefined
+
+      try {
+        validateExternalPersonaFilePath(extPath, this.dshHomeDir, this.userHomeDir, {
+          allowUncPaths: this.isUncExternalPersonaAllowed(),
+        })
+        const readRes = await readBoundedUtf8Async(extPath, MAX_PERSONA_BYTES, timeoutMs)
+        sourceMtimeMs = readRes.mtimeMs
+        sourceSize = readRes.size
+        const syncedAt = this.writeExternalCacheFiles(
+          profile.agentId,
+          extPath,
+          readRes.content,
+          readRes.mtimeMs,
+          readRes.size,
+          readRes.truncated,
+        )
+        const trimmed = readRes.content.trim()
+        const warning = joinWarnings(
+          readRes.truncated
+            ? `External persona file "${extPath}" exceeded 64 KiB cap and was truncated.`
+            : undefined,
+          overlapWarning,
+        )
+        result = {
+          agentId: profile.agentId,
+          content: readRes.content,
+          source: profile.personaSource,
+          status: {
+            state: trimmed.length > 0 ? 'ready' : 'empty',
+            targetFilePath: extPath,
+            charCount: trimmed.length,
+            ...(warning ? { warning } : {}),
+            lastSyncedAt: syncedAt,
+          },
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        result = this.buildExternalFallbackResult(profile, extPath, msg, overlapWarning)
+      }
+
+      this.externalMemoryCache.set(profile.agentId, {
+        filePath: extPath,
+        result,
+        checkedAtMs: Date.now(),
+        ...(sourceMtimeMs !== undefined ? { sourceMtimeMs } : {}),
+        ...(sourceSize !== undefined ? { sourceSize } : {}),
+      })
+
+      if (prevContent !== result.content || prevState !== result.status.state) {
+        try {
+          this.onExternalCacheUpdated?.(profile.agentId)
+        } catch {
+          // Listener isolation
+        }
+      }
+      return result
+    })()
+
+    this.inFlightExternalRefreshes.set(profile.agentId, task)
+    try {
+      return await task
+    } finally {
+      if (this.inFlightExternalRefreshes.get(profile.agentId) === task) {
+        this.inFlightExternalRefreshes.delete(profile.agentId)
+      }
+    }
+  }
+
+  private readManagedPersonaInternal(profile: AgentProfileRecord): PersonaReadResult {
+    const soulPath = this.ensureManagedFileExists(profile.agentId)
+    let content = ''
+    let truncated = false
+    try {
+      const read = readBoundedUtf8Sync(soulPath, MAX_PERSONA_BYTES)
+      content = read.content
+      truncated = read.truncated
+    } catch {
+      content = ''
+    }
+    const trimmed = content.trim()
+    const status: PersonaStatusView = {
+      state: trimmed.length > 0 ? 'ready' : 'empty',
+      targetFilePath: soulPath,
+      charCount: trimmed.length,
+      ...(truncated
+        ? { warning: `Managed SOUL.md exceeded 64 KiB cap and was truncated to 64 KiB.` }
+        : {}),
+    }
+    return {
+      agentId: profile.agentId,
+      content,
+      source: profile.personaSource,
+      status,
+    }
+  }
+
+  private readPersonaForProfile(
+    profile: AgentProfileRecord,
+    options: { readonly preferCache?: boolean } = {},
+  ): PersonaReadResult {
+    if (profile.personaSource.kind === 'managed') {
+      return this.readManagedPersonaInternal(profile)
+    }
+
+    const extPath = profile.personaSource.filePath
+    const overlapWarning = this.detectWorkspaceAgentsMdOverlap(profile)
+    const now = Date.now()
+    const cachedMem = this.externalMemoryCache.get(profile.agentId)
+
+    // UNC paths NEVER perform synchronous filesystem I/O on the Host event loop (`A-P1-02`)
+    if (isUncNetworkPath(extPath)) {
+      if (!cachedMem || cachedMem.filePath !== extPath || now - cachedMem.checkedAtMs >= EXTERNAL_CACHE_REFRESH_COOLDOWN_MS) {
+        void this.refreshExternalPersonaAsync(profile.agentId)
+      }
+      if (cachedMem && cachedMem.filePath === extPath) {
+        return cachedMem.result
+      }
+      const fallback = this.buildExternalFallbackResult(
+        profile,
+        extPath,
+        'refreshing UNC persona asynchronously',
+        overlapWarning,
+      )
+      this.externalMemoryCache.set(profile.agentId, {
+        filePath: extPath,
+        result: fallback,
+        checkedAtMs: now,
+      })
+      return fallback
+    }
+
+    // Snapshot/prompt fast path: serve from in-memory cache and schedule async refresh if stale
+    if (options.preferCache) {
+      if (cachedMem && cachedMem.filePath === extPath) {
+        if (now - cachedMem.checkedAtMs >= EXTERNAL_CACHE_REFRESH_COOLDOWN_MS) {
+          void this.refreshExternalPersonaAsync(profile.agentId)
+        }
+        return cachedMem.result
+      }
+      // If a disk cache already exists, serve it immediately and refresh asynchronously in background
+      if (existsSync(this.externalCacheContentPathFor(profile.agentId))) {
+        void this.refreshExternalPersonaAsync(profile.agentId)
+        try {
+          const { content: diskCached, truncated } = readBoundedUtf8Sync(
+            this.externalCacheContentPathFor(profile.agentId),
+            MAX_PERSONA_BYTES,
+          )
+          let lastSyncedAt: string | undefined
+          const metaPath = this.externalCacheMetaPathFor(profile.agentId)
+          if (existsSync(metaPath)) {
+            try {
+              const meta = JSON.parse(readUtf8SyncWithRetry(metaPath)) as ExternalPersonaCacheMeta
+              lastSyncedAt = meta.syncedAt
+            } catch {
+              // Ignore malformed meta
+            }
+          }
+          const trimmed = diskCached.trim()
+          const warning = joinWarnings(
+            truncated ? 'Cached external persona exceeded 64 KiB cap and was truncated.' : undefined,
+            overlapWarning,
+          )
+          const seededResult: PersonaReadResult = {
+            agentId: profile.agentId,
+            content: diskCached,
+            source: profile.personaSource,
+            status: {
+              state: trimmed.length > 0 ? 'ready' : 'empty',
+              targetFilePath: extPath,
+              charCount: trimmed.length,
+              ...(warning ? { warning } : {}),
+              ...(lastSyncedAt ? { lastSyncedAt } : {}),
+            },
+          }
+          this.externalMemoryCache.set(profile.agentId, {
+            filePath: extPath,
+            result: seededResult,
+            checkedAtMs: now,
+          })
+          return seededResult
+        } catch {
+          // Fall through to bounded local sync read
+        }
+      }
+    }
+
+    const synced = this.syncExternalPersonaCacheSafe(profile.agentId, extPath)
+    if (synced.ok) {
+      const trimmed = synced.content.trim()
+      const warning = joinWarnings(
+        synced.truncated
+          ? `External persona file "${extPath}" exceeded 64 KiB cap and was truncated.`
+          : undefined,
+        overlapWarning,
+      )
+      const readyResult: PersonaReadResult = {
+        agentId: profile.agentId,
+        content: synced.content,
+        source: profile.personaSource,
+        status: {
+          state: trimmed.length > 0 ? 'ready' : 'empty',
+          targetFilePath: extPath,
+          charCount: trimmed.length,
+          ...(warning ? { warning } : {}),
+          lastSyncedAt: synced.syncedAt,
+        },
+      }
+      this.externalMemoryCache.set(profile.agentId, {
+        filePath: extPath,
+        result: readyResult,
+        checkedAtMs: now,
+        sourceMtimeMs: synced.mtimeMs,
+        sourceSize: synced.size,
+      })
+      return readyResult
+    }
+
+    const fallback = this.buildExternalFallbackResult(
+      profile,
+      extPath,
+      synced.errorMessage,
+      overlapWarning,
+    )
+    this.externalMemoryCache.set(profile.agentId, {
+      filePath: extPath,
+      result: fallback,
+      checkedAtMs: now,
+    })
+    return fallback
+  }
+
+  /**
+   * Strict persona reader (`A-P1-05`):
+   * - When `rawAgentId` is explicitly supplied, requires that exact profile and throws `404 APSIS_AGENT_NOT_FOUND`
+   *   if unknown or deleted (NEVER falls back to `default`).
+   * - When `rawAgentId` is omitted, reads the current default profile.
+   */
+  readPersonaPrompt(rawAgentId?: string): PersonaReadResult {
+    const profile =
+      rawAgentId !== undefined
+        ? this.requireProfile(rawAgentId)
+        : (this.getProfile(this.getDefaultAgentId()) ?? this.buildSeededDefaultProfile())
+    return this.readPersonaForProfile(profile, { preferCache: false })
+  }
+
+  /**
+   * Exact non-throwing persona reader (`A-P1-05`): returns `undefined` when `rawAgentId` does not exist,
+   * never substituting `default`'s persona for another or deleted agent.
+   */
+  readPersonaPromptExact(
+    rawAgentId: string,
+    options: { readonly preferCache?: boolean } = {},
+  ): PersonaReadResult | undefined {
+    const profile = this.getProfile(rawAgentId)
+    if (!profile) return undefined
+    return this.readPersonaForProfile(profile, options)
+  }
+
+  /**
+   * Session-rendering fallback reader (`A-P1-05`): used solely when rendering an active session's system prompt
+   * so deleting a profile cannot crash an existing session.
+   */
+  readPersonaPromptForSession(
+    rawAgentId?: string,
+    options: { readonly preferCache?: boolean } = {},
+  ): PersonaReadResult {
+    const profile =
+      (rawAgentId ? this.getProfile(rawAgentId) : undefined) ??
+      this.getProfile(this.getDefaultAgentId()) ??
+      this.buildSeededDefaultProfile()
+    return this.readPersonaForProfile(profile, options)
   }
 
   // --- Custom Bundle Snapshot Backup & Rollback (`Step 3A` AI-guided customization safety net) ---
@@ -983,7 +1796,7 @@ export class AgentProfileStore {
     const idxFile = this.customBundleBackupIndexFile()
     if (!existsSync(idxFile)) return []
     try {
-      const raw = JSON.parse(readFileSync(idxFile, 'utf8')) as unknown
+      const raw = JSON.parse(readUtf8SyncWithRetry(idxFile)) as unknown
       if (!Array.isArray(raw)) return []
       return raw as CustomBundleBackupSummary[]
     } catch {
@@ -1071,3 +1884,5 @@ export class AgentProfileStore {
     return target
   }
 }
+
+export { isSubpathOrSameCanonical }

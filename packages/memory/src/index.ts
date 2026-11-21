@@ -126,10 +126,12 @@ import {
   listPersonaVersionBackups,
   parseAgentGrowthEvaluationJson,
   parseGrowthProposalRecords,
+  resolveSafeTargetPersonaFile,
   reviewAndApplyGrowthProposal,
   rollbackPersonaToVersion,
   type AgentGrowthEvaluationOutput,
   type GrowthProposalRecord,
+  type ResolvePersonaFileGuardOptions,
   type ReviewGrowthProposalResult,
 } from './growth-cards.js'
 import { sanitizeSecrets } from './sanitizer.js'
@@ -261,6 +263,13 @@ export interface ApsisMemoryService {
 
   getSessionMode(sessionOrId: Session | string): SessionMemoryMode
   getSessionModeReason(sessionOrId: Session | string): SessionMemoryModeReason | undefined
+  /** Whether the global long-term memory system is currently enabled. */
+  isMemoryEnabled(): boolean
+  /**
+   * Determine the memory mode a task-handoff session must inherit from its source session (`A-P2-05`):
+   * preserves `incognito` / `readonly` and shields conversations produced while memory was disabled.
+   */
+  resolveInheritedHandoffMemoryMode(sessionOrId: Session | string): SessionMemoryMode
   /** Select session memory mode BEFORE the first turn starts; throws `SessionModeLockedError` once started. */
   setSessionMode(sessionOrId: Session | string, mode: SessionMemoryMode): void
   /** System-only unilateral `write -> readonly` downgrade used on child fork branch detection (`Option ②`). */
@@ -861,6 +870,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   interface LooseAgentProfileService {
+    readonly store?: {
+      isUncExternalPersonaAllowed?(): boolean
+    }
     listProfiles?(): readonly {
       readonly agentId: string
       readonly displayName: string
@@ -874,6 +886,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       | undefined
     readPersonaPrompt?(agentId?: string): { readonly content: string }
+    readPersonaPromptExact?(agentId: string): { readonly content: string } | undefined
     resolvePersonaTargetFilePath?(agentId: string): string
     notifyPersonaMutated?(agentId: string): void
   }
@@ -882,6 +895,56 @@ export function apply(ctx: Context, config: Config = {}): void {
     return (
       ctx as unknown as { get(k: 'apsisAgentProfile'): LooseAgentProfileService | undefined }
     ).get('apsisAgentProfile')
+  }
+
+  const getPersonaGuardOptions = (): ResolvePersonaFileGuardOptions => ({
+    memoryRootDir: topology.memoryRootDir,
+    allowUncPaths: Boolean(getAgentProfileSvc()?.store?.isUncExternalPersonaAllowed?.()),
+  })
+
+  /**
+   * Strictly read the persona prompt belonging to `agentId` ONLY (`A-P1-05`):
+   * NEVER falls back to `default`'s persona when `agentId` is unknown or deleted.
+   */
+  const readStrictAgentPersonaPrompt = (agentId: string): string => {
+    const profileSvc = getAgentProfileSvc()
+    if (!profileSvc) return ''
+    if (typeof profileSvc.readPersonaPromptExact === 'function') {
+      return profileSvc.readPersonaPromptExact(agentId)?.content?.trim() ?? ''
+    }
+    if (typeof profileSvc.getProfile === 'function' && !profileSvc.getProfile(agentId)) {
+      return ''
+    }
+    try {
+      return profileSvc.readPersonaPrompt?.(agentId)?.content?.trim() ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  /**
+   * Strictly resolve the persona target file for `agentId` (`A-P1-05`):
+   * throws `400 APSIS_MEMORY_BAD_REQUEST` if `agentId` has no active profile (or was deleted).
+   */
+  const resolveStrictPersonaTargetFilePath = (agentId: string): string => {
+    const profileSvc = getAgentProfileSvc()
+    if (!profileSvc || typeof profileSvc.resolvePersonaTargetFilePath !== 'function') {
+      throw badRequestError(
+        `[apsis-memory] Cannot resolve persona target file for agent "${agentId}": @apsis-ai/agent-profile is not mounted.`,
+      )
+    }
+    if (typeof profileSvc.getProfile === 'function' && !profileSvc.getProfile(agentId)) {
+      throw badRequestError(
+        `[apsis-memory] Agent profile "${agentId}" does not exist or has been deleted; refusing to apply persona growth card.`,
+      )
+    }
+    try {
+      return profileSvc.resolvePersonaTargetFilePath(agentId)
+    } catch (err) {
+      throw badRequestError(
+        `[apsis-memory] Unable to resolve persona target file for agent "${agentId}": ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
   }
 
   const getAllKnownAgentIds = (): string[] => {
@@ -2001,6 +2064,38 @@ export function apply(ctx: Context, config: Config = {}): void {
       setHotSessionMapEntry(sessionModeReasons, sid, persisted)
     }
     return persisted
+  }
+
+  const resolveInheritedHandoffMemoryMode = (
+    sessionOrId: Session | string,
+  ): SessionMemoryMode => {
+    const currentMode = getSessionMode(sessionOrId)
+    if (currentMode === 'incognito') return 'incognito'
+    if (currentMode === 'readonly') return 'readonly'
+    if (!isMemoryEnabled()) return 'readonly'
+
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(
+      /^s_/,
+      '',
+    )
+    if (openDisabledTurnStartSeqs.has(sid)) return 'readonly'
+
+    const ledgerEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    if (ledgerEntry?.disabledSeqRanges && ledgerEntry.disabledSeqRanges.length > 0) {
+      return 'readonly'
+    }
+
+    const session = lookupLiveSession(sessionOrId)
+    if (session) {
+      const events = readSessionEventsSafe(session)
+      const logMeta = extractSessionLogGovernanceMeta(events)
+      if (logMeta.disabledSeqRanges.length > 0) return 'readonly'
+      const govMeta = loadGovernanceMeta(topology.memoryRootDir)
+      const timeRanges = computeTimeWindowDisabledSeqRanges(events, govMeta.disabledTimeIntervals)
+      if (timeRanges.length > 0) return 'readonly'
+    }
+
+    return 'write'
   }
 
   const setSessionMode = (sessionOrId: Session | string, mode: SessionMemoryMode): void => {
@@ -3202,8 +3297,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           agentPrimaryModel: primaryRoute,
           ...(() => {
             const resolvedPersona =
-              opts?.agentPersonaPrompt ??
-              getAgentProfileSvc()?.readPersonaPrompt?.(agentId)?.content?.trim()
+              opts?.agentPersonaPrompt ?? readStrictAgentPersonaPrompt(agentId)
             return resolvedPersona ? { agentPersonaPrompt: resolvedPersona } : {}
           })(),
           sharePublicFacts: readVolatile(config.sharePublicFacts, true),
@@ -4617,6 +4711,24 @@ export function apply(ctx: Context, config: Config = {}): void {
       opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
     )
     const paths = topology.ensureAgentScaffold(agentId)
+    const normalizedTargetSpec = (opts.targetRelPath ?? '').trim().replace(/\\/g, '/')
+    let lockedTargetFilePath: string | undefined
+    if (
+      (normalizedTargetSpec === 'SOUL.md' ||
+        normalizedTargetSpec === 'PERSONA.md' ||
+        normalizedTargetSpec === 'EXTERNAL_PERSONA') &&
+      getAgentProfileSvc()
+    ) {
+      // `A-P1-05` & `A-P2-09`: Resolve and lock the exact physical target file at proposal creation time
+      const candidateTarget = resolveStrictPersonaTargetFilePath(agentId)
+      const validated = resolveSafeTargetPersonaFile(
+        paths,
+        normalizedTargetSpec,
+        candidateTarget,
+        getPersonaGuardOptions(),
+      )
+      lockedTargetFilePath = validated.absPath
+    }
     const created = createUserGrowthDraft({
       paths,
       cas,
@@ -4624,6 +4736,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...(opts.summary ? { summary: opts.summary } : {}),
       proposedContent: opts.proposedContent,
       ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
+      ...(lockedTargetFilePath ? { resolvedTargetFilePath: lockedTargetFilePath } : {}),
     })
     bumpAgentRevision(agentId)
     emitChange()
@@ -4651,9 +4764,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const selfMarkdown = cas.read(paths.selfCognitionFile).content.slice(0, 2000)
       const coreMarkdown = cas.read(paths.coreFile).content.slice(0, 2000)
       const effectivePersonaPrompt =
-        opts?.agentPersonaPrompt?.trim() ||
-        getAgentProfileSvc()?.readPersonaPrompt?.(agentId)?.content?.trim() ||
-        ''
+        opts?.agentPersonaPrompt?.trim() || readStrictAgentPersonaPrompt(agentId)
       const personaHeader = effectivePersonaPrompt
         ? `Persona Identity Reference:\n${effectivePersonaPrompt.slice(0, 1500)}\n\n`
         : ''
@@ -4752,8 +4863,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           rawTargetSpec === 'PERSONA.md' ||
           rawTargetSpec === 'EXTERNAL_PERSONA'
         ) {
-          resolvedExplicitPersonaFile =
-            getAgentProfileSvc()?.resolvePersonaTargetFilePath?.(agentId)
+          resolvedExplicitPersonaFile = resolveStrictPersonaTargetFilePath(agentId)
         }
       }
       return reviewAndApplyGrowthProposal({
@@ -4762,6 +4872,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         proposalId,
         actor: opts.actor,
         decision: opts.decision,
+        guardOptions: getPersonaGuardOptions(),
         ...(opts.feedback ? { feedback: opts.feedback } : {}),
         ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
         ...(resolvedExplicitPersonaFile
@@ -5889,6 +6000,8 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     bindSessionToAgent,
     getSessionMode,
     getSessionModeReason,
+    isMemoryEnabled,
+    resolveInheritedHandoffMemoryMode,
     setSessionMode,
     lockSessionReadonlyOnFork,
     reconcileAgentIndex,

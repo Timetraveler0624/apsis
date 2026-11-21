@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
-import { isAbsolute, join, parse as parsePath, resolve } from 'node:path'
-import { writeJsonAtomicSync } from '@apsis-ai/core-infra'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, parse as parsePath, resolve } from 'node:path'
+import {
+  canonicalizePathWithNativeRealpath,
+  isSubpathOrSameCanonical,
+  validateApsisExternalPath,
+  writeJsonAtomicSync,
+} from '@apsis-ai/core-infra'
 import type { CasFileStore } from './cas-fs.js'
 import { toPosixRelPath, type AgentMemoryPaths } from './layout.js'
 import { generateDeterministicItemId } from './parser/atomic-items.js'
@@ -55,6 +61,7 @@ export interface NormalizedGrowthProposalFields {
   readonly summary: string
   readonly proposedContent?: string
   readonly targetRelPath?: string
+  readonly resolvedTargetFilePath?: string
 }
 
 /**
@@ -66,6 +73,7 @@ export function normalizeGrowthProposalFields(input: {
   readonly summary: string
   readonly proposedContent?: string
   readonly targetRelPath?: string
+  readonly resolvedTargetFilePath?: string
 }): NormalizedGrowthProposalFields {
   const title = (input.title ?? '')
     .replace(/\r?\n/g, ' ')
@@ -91,28 +99,39 @@ export function normalizeGrowthProposalFields(input: {
   const summary = cleanSummary.slice(0, 400).trimEnd()
   const rawProposed = (input.proposedContent ?? '').replace(/\r\n/g, '\n').trim()
   const rawTarget = (input.targetRelPath ?? '').trim().replace(/\\/g, '/')
+  const rawResolvedFile = (input.resolvedTargetFilePath ?? '').trim()
   return {
     title,
     summary,
     ...(rawProposed ? { proposedContent: rawProposed } : {}),
     ...(rawTarget ? { targetRelPath: rawTarget } : {}),
+    ...(rawResolvedFile ? { resolvedTargetFilePath: rawResolvedFile } : {}),
   }
 }
 
+function canonicalTargetFileKey(filePath: string): string {
+  const canon = canonicalizePathWithNativeRealpath(filePath).canonicalPath
+  return process.platform === 'win32' ? canon.toLowerCase() : canon
+}
+
 /**
- * Compute 12-hex unkeyed SHA-256 content integrity guard over canonicalized proposal fields (`CR-P2-06` & `R2-P1-04`).
- * Protects against accidental plain-text drift or unreviewed wording edits (not intended as cryptographic auth against local disk writers).
+ * Compute 12-hex unkeyed SHA-256 content integrity guard over canonicalized proposal fields (`CR-P2-06`, `R2-P1-04`, `A-P2-09`).
+ * Protects against accidental plain-text drift, unreviewed wording edits, or retargeting the underlying persona file.
  */
 export function computeGrowthProposalContentSig(input: {
   readonly title?: string
   readonly proposedContent?: string
   readonly summary: string
   readonly targetRelPath?: string
+  readonly resolvedTargetFilePath?: string
 }): string {
   const norm = normalizeGrowthProposalFields(input)
+  const fileSuffix = norm.resolvedTargetFilePath
+    ? `\n---file---\n${canonicalTargetFileKey(norm.resolvedTargetFilePath)}`
+    : ''
   return createHash('sha256')
     .update(
-      `${norm.targetRelPath ?? ''}\n---\n${norm.title}\n---\n${norm.summary}\n---\n${norm.proposedContent ?? ''}`,
+      `${norm.targetRelPath ?? ''}\n---\n${norm.title}\n---\n${norm.summary}\n---\n${norm.proposedContent ?? ''}${fileSuffix}`,
     )
     .digest('hex')
     .slice(0, 12)
@@ -173,6 +192,7 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
     let userSig: string | undefined
     let agentSig: string | undefined
     let targetRelPath: string | undefined
+    let resolvedTargetFilePath: string | undefined
     let backupVersionId: string | undefined
 
     const summaryLines: string[] = []
@@ -224,6 +244,9 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
                 break
               case 'target':
                 targetRelPath = decodeMetaToken(v)
+                break
+              case 'target_file':
+                resolvedTargetFilePath = decodeMetaToken(v)
                 break
               case 'backup':
                 backupVersionId = decodeMetaToken(v)
@@ -282,6 +305,7 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
       summary: summaryLines.join('\n'),
       proposedContent: proposedLines.join('\n'),
       ...(targetRelPath ? { targetRelPath } : {}),
+      ...(resolvedTargetFilePath ? { resolvedTargetFilePath } : {}),
     })
     if (!id || !norm.title) continue
 
@@ -323,6 +347,7 @@ export function parseGrowthProposalRecords(markdown: string): GrowthProposalReco
       ...(norm.proposedContent ? { proposedContent: norm.proposedContent } : {}),
       ...(agentFeedback ? { agentFeedback } : {}),
       ...(norm.targetRelPath ? { targetRelPath: norm.targetRelPath } : {}),
+      ...(norm.resolvedTargetFilePath ? { resolvedTargetFilePath: norm.resolvedTargetFilePath } : {}),
       ...(backupVersionId ? { backupVersionId } : {}),
     })
   }
@@ -342,6 +367,7 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
       summary: rec.summary,
       ...(rec.proposedContent ? { proposedContent: rec.proposedContent } : {}),
       ...(rec.targetRelPath ? { targetRelPath: rec.targetRelPath } : {}),
+      ...(rec.resolvedTargetFilePath ? { resolvedTargetFilePath: rec.resolvedTargetFilePath } : {}),
     })
     lines.push('')
     lines.push(`## [${rec.status}] \`${rec.id}\` · ${norm.title}`)
@@ -362,6 +388,9 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
     }
     if (norm.targetRelPath) {
       metaParts.push(`target:${encodeMetaToken(norm.targetRelPath)}`)
+    }
+    if (norm.resolvedTargetFilePath) {
+      metaParts.push(`target_file:${encodeMetaToken(norm.resolvedTargetFilePath)}`)
     }
     if (rec.backupVersionId) {
       metaParts.push(`backup:${encodeMetaToken(rec.backupVersionId)}`)
@@ -402,6 +431,8 @@ export interface CreateUserGrowthDraftInput {
   readonly proposedContent: string
   /** Relative target inside agent dir (defaults to `'cognition/self.md'`) or explicit persona path. */
   readonly targetRelPath?: string
+  /** Canonical physical persona file locked at proposal creation time (`A-P2-09`). */
+  readonly resolvedTargetFilePath?: string
   readonly nowIso?: string
 }
 
@@ -439,6 +470,7 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     summary: sanitizedSummary,
     proposedContent: sanitizedProposed,
     targetRelPath: normalizedTargetRel,
+    ...(input.resolvedTargetFilePath ? { resolvedTargetFilePath: input.resolvedTargetFilePath } : {}),
   })
 
   if (!norm.title || !norm.proposedContent) {
@@ -465,6 +497,7 @@ export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): Growth
     proposedContent: norm.proposedContent,
     evidenceSrc: ['manual'],
     ...(norm.targetRelPath ? { targetRelPath: norm.targetRelPath } : {}),
+    ...(norm.resolvedTargetFilePath ? { resolvedTargetFilePath: norm.resolvedTargetFilePath } : {}),
     userApproved: true,
     agentApproved: false,
   }
@@ -633,41 +666,66 @@ function isManagedDerivedRelPath(rel: string): boolean {
   )
 }
 
+export interface ResolvePersonaFileGuardOptions {
+  readonly memoryRootDir?: string
+  readonly userHomeDir?: string
+  readonly allowUncPaths?: boolean
+}
+
+function inferMemoryRootDirFromAgentPaths(paths: AgentMemoryPaths): string {
+  const agentDirAbs = resolve(paths.agentDir)
+  const parent = dirname(agentDirAbs)
+  if (basename(parent).toLowerCase() === 'agents') {
+    return dirname(parent)
+  }
+  return parent
+}
+
 export function resolveSafeTargetPersonaFile(
   paths: AgentMemoryPaths,
   targetSpec?: string,
   explicitAllowedPersonaFile?: string,
+  guardOptions?: ResolvePersonaFileGuardOptions,
 ): { absPath: string; relLabel: string; isAgentDerivedPage: boolean } {
   const agentRootNormalized = parsePath(resolve(paths.agentDir)).root.toLowerCase()
+  const memoryRootDir = guardOptions?.memoryRootDir
+    ? resolve(guardOptions.memoryRootDir)
+    : inferMemoryRootDirFromAgentPaths(paths)
+  const userHomeDir = guardOptions?.userHomeDir ? resolve(guardOptions.userHomeDir) : homedir()
 
   if (explicitAllowedPersonaFile) {
-    const abs = resolve(explicitAllowedPersonaFile)
-    if (!abs.toLowerCase().endsWith('.md')) {
+    // Hardened cross-platform guard (`A-P1-01` & `p09`):
+    // Permanently blocks Windows device paths (`\\?\`, `\\.\`), 8.3 short names, trailing dot/space,
+    // default-denies UNC, and strictly forbids targets inside `~/.dsh` or ANY `$DSH_HOME/memory` partition!
+    const guardRes = validateApsisExternalPath({
+      rawPath: explicitAllowedPersonaFile,
+      requireMarkdownExtension: true,
+      allowUncPaths: guardOptions?.allowUncPaths ?? false,
+      forbiddenRoots: [
+        {
+          rootDir: join(userHomeDir, '.dsh'),
+          label: '~/.dsh',
+          statusCode: 400,
+        },
+        {
+          rootDir: memoryRootDir,
+          label: '$DSH_HOME/memory',
+          statusCode: 400,
+        },
+      ],
+    })
+    if (!guardRes.ok) {
       throw makeClientError(
-        `[apsis-memory] Refusing non-Markdown explicit persona target "${explicitAllowedPersonaFile}".`,
+        `[apsis-memory] Refusing unsafe explicit persona target "${explicitAllowedPersonaFile}": ${guardRes.message}`,
         400,
         'APSIS_MEMORY_BAD_REQUEST',
       )
     }
-    const sameRoot = parsePath(abs).root.toLowerCase() === agentRootNormalized
-    const relInsideAgent = sameRoot ? toPosixRelPath(paths.agentDir, abs) : '..'
-    const insideAgent =
-      sameRoot &&
-      relInsideAgent.length > 0 &&
-      !relInsideAgent.startsWith('..') &&
-      !WINDOWS_DRIVE_PREFIX_RE.test(relInsideAgent) &&
-      !isAbsolute(relInsideAgent)
-    if (insideAgent && !isManagedDerivedRelPath(relInsideAgent)) {
-      throw makeClientError(
-        `[apsis-memory] Refusing explicit persona target "${relInsideAgent}" pointing to protected internal memory ledger.`,
-        400,
-        'APSIS_MEMORY_BAD_REQUEST',
-      )
-    }
+
     return {
-      absPath: abs,
-      relLabel: insideAgent ? relInsideAgent : abs,
-      isAgentDerivedPage: insideAgent && isManagedDerivedRelPath(relInsideAgent),
+      absPath: guardRes.resolvedPath,
+      relLabel: guardRes.resolvedPath,
+      isAgentDerivedPage: false,
     }
   }
 
@@ -693,6 +751,13 @@ export function resolveSafeTargetPersonaFile(
   if (parsePath(abs).root.toLowerCase() !== agentRootNormalized) {
     throw makeClientError(
       `[apsis-memory] Target "${rel}" crosses filesystem root boundary.`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
+  }
+  if (!isSubpathOrSameCanonical(paths.agentDir, abs)) {
+    throw makeClientError(
+      `[apsis-memory] Target "${rel}" resolves outside the agent memory directory.`,
       400,
       'APSIS_MEMORY_BAD_REQUEST',
     )
@@ -729,6 +794,7 @@ export interface ReviewGrowthProposalOptions {
   readonly targetRelPath?: string
   /** Optional explicit external persona file (e.g. `<profile>/AGENTS.md` or `SOUL.md`) to update once mutually confirmed. */
   readonly explicitPersonaFilePath?: string
+  readonly guardOptions?: ResolvePersonaFileGuardOptions
   readonly nowIso?: string
 }
 
@@ -794,26 +860,39 @@ export function reviewAndApplyGrowthProposal(
   const callerTargetRel = options.targetRelPath?.trim().replace(/\\/g, '/') || undefined
   const existingTargetRel = prev.targetRelPath?.trim().replace(/\\/g, '/') || undefined
 
-  // Validate any caller-supplied target up front before recording state (`R2-P2-10` & `R3-P2-02`)!
+  // Validate any caller-supplied target up front before recording state (`R2-P2-10`, `R3-P2-02`, `A-P2-09`)!
   let validatedCallerTargetLabel: string | undefined
+  let validatedCallerAbsPath: string | undefined
   if (callerTargetRel || options.explicitPersonaFilePath) {
     const validated = resolveSafeTargetPersonaFile(
       options.paths,
       callerTargetRel ?? existingTargetRel,
       options.explicitPersonaFilePath,
+      options.guardOptions,
     )
     validatedCallerTargetLabel = validated.relLabel
+    if (!validated.isAgentDerivedPage) {
+      validatedCallerAbsPath = validated.absPath
+    }
   }
 
-  // `R3-P2-02`: If `prev.targetRelPath` was ALREADY assigned and caller changes the target
-  // (either via a different `targetRelPath` or redirecting an internal derived page to an external file),
-  // clear the counterparty's prior approval and keep `status: 'pending'` until the counterparty confirms the new target!
+  // `R3-P2-02` & `A-P2-09`: If `prev.targetRelPath` was ALREADY assigned and caller changes the target
+  // OR if the underlying external persona file locked at proposal creation (`prev.resolvedTargetFilePath`)
+  // was relinked to a different physical file, clear the counterparty's prior approval and keep
+  // `status: 'pending'` until the counterparty confirms the new target!
+  const physicalTargetRetargeted =
+    prev.resolvedTargetFilePath !== undefined &&
+    validatedCallerAbsPath !== undefined &&
+    canonicalTargetFileKey(prev.resolvedTargetFilePath) !==
+      canonicalTargetFileKey(validatedCallerAbsPath)
+
   const isRetargeted =
-    existingTargetRel !== undefined &&
-    ((callerTargetRel !== undefined && callerTargetRel !== existingTargetRel) ||
-      (options.explicitPersonaFilePath !== undefined &&
-        isManagedDerivedRelPath(existingTargetRel) &&
-        validatedCallerTargetLabel !== existingTargetRel))
+    physicalTargetRetargeted ||
+    (existingTargetRel !== undefined &&
+      ((callerTargetRel !== undefined && callerTargetRel !== existingTargetRel) ||
+        (options.explicitPersonaFilePath !== undefined &&
+          isManagedDerivedRelPath(existingTargetRel) &&
+          validatedCallerTargetLabel !== existingTargetRel)))
 
   const nextUserApproved =
     options.actor === 'user' ? true : isRetargeted ? false : prev.userApproved
@@ -823,15 +902,17 @@ export function reviewAndApplyGrowthProposal(
 
   if (!mutuallyConfirmed) {
     const chosenTarget =
-      (isRetargeted ? validatedCallerTargetLabel : undefined) ??
+      (isRetargeted && !physicalTargetRetargeted ? validatedCallerTargetLabel : undefined) ??
       callerTargetRel ??
       existingTargetRel
+    const nextResolvedFile = validatedCallerAbsPath ?? prev.resolvedTargetFilePath
     const stillPending: GrowthProposalRecord = {
       ...prev,
       status: 'pending',
       userApproved: nextUserApproved,
       agentApproved: nextAgentApproved,
       ...(chosenTarget ? { targetRelPath: chosenTarget } : {}),
+      ...(nextResolvedFile ? { resolvedTargetFilePath: nextResolvedFile } : {}),
       ...(options.feedback?.trim()
         ? { agentFeedback: sanitizeSecrets(options.feedback.trim()).sanitizedText }
         : {}),
@@ -861,6 +942,7 @@ export function reviewAndApplyGrowthProposal(
     options.paths,
     selectedTargetRel,
     options.explicitPersonaFilePath,
+    options.guardOptions,
   )
   const targetBefore = targetInfo.isAgentDerivedPage
     ? options.cas.read(targetInfo.absPath)
@@ -955,6 +1037,7 @@ export function reviewAndApplyGrowthProposal(
     userApproved: true,
     agentApproved: true,
     targetRelPath: targetInfo.relLabel,
+    ...(!targetInfo.isAgentDerivedPage ? { resolvedTargetFilePath: targetInfo.absPath } : {}),
     backupVersionId: versionId,
     ...(options.feedback?.trim()
       ? { agentFeedback: sanitizeSecrets(options.feedback.trim()).sanitizedText }

@@ -543,7 +543,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   const orchestrator = new GroupOrchestrator({
     getLlm: getLlmSvc,
     getRosterMembers: resolveRosterMembers,
-    readPersonaPrompt: agentId => getProfileSvc().readPersonaPrompt(agentId).content,
+    readPersonaPrompt: agentId => {
+      const profileSvc = getProfileSvc()
+      if (typeof profileSvc.readPersonaPromptExact === 'function') {
+        return profileSvc.readPersonaPromptExact(agentId)?.content ?? ''
+      }
+      try {
+        return profileSvc.readPersonaPrompt(agentId).content
+      } catch {
+        return ''
+      }
+    },
     resolveModelForMember: member => {
       if (member.primaryModel?.provider && member.primaryModel?.model) {
         return member.primaryModel

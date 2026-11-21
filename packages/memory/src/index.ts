@@ -276,6 +276,20 @@ export interface ApsisMemoryService {
   searchMemory(
     options: SearchFtsOptions & { readonly agentId?: string; readonly sessionId?: string },
   ): Promise<SearchFtsOutcome>
+  /**
+   * Pure read-only helper rendering one specific agent's frozen private memory snapshot
+   * (`CORE.md` + `HANDOFF.md` + optional `shared/facts.md`) for isolated speaker prompt assembly
+   * in multi-agent group chat without polluting shared session state.
+   */
+  buildFrozenMemoryForAgent(
+    agentId: string,
+    options?: {
+      readonly sessionId?: string
+      readonly includeShared?: boolean
+      readonly includeUsageGuide?: boolean
+      readonly sessionMode?: 'write' | 'readonly'
+    },
+  ): string
   runDreaming(options?: {
     readonly agentId?: string
     readonly sessions?: readonly DreamSessionInput[]
@@ -5704,6 +5718,33 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           : { allowDownloadWait: opts.allowDownloadWait }),
         ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
         ...(opts.simulateBlockMs === undefined ? {} : { simulateBlockMs: opts.simulateBlockMs }),
+      })
+    },
+    buildFrozenMemoryForAgent(agentId, opts) {
+      if (!isMemoryEnabled()) return ''
+      if (opts?.sessionId && getSessionMode(opts.sessionId) === 'incognito') {
+        return ''
+      }
+      const safeAgentId = assertSafeAgentSlug(agentId)
+      const paths = topology.ensureAgentScaffold(safeAgentId)
+      const includeShared = opts?.includeShared ?? readVolatile(config.sharePublicFacts, true)
+      const sharedMarkdown = includeShared ? cas.read(topology.sharedFactsFile).content : ''
+      const coreMarkdown = cas.read(paths.coreFile).content
+      const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
+      const soloAwaySummary = readVolatile(config.enableAwaySoloSummary, true)
+        ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
+        : null
+      const mode: 'write' | 'readonly' = opts?.sessionMode ?? 'readonly'
+      return buildFrozenMemoryPromptSection({
+        sharedFactsMarkdown: sharedMarkdown,
+        coreMarkdown,
+        handoffDoc,
+        currentSessionId: opts?.sessionId ?? 'group-chat',
+        soloAwaySummary,
+        maxCoreLines: 200,
+        maxSharedItems: 80,
+        includeUsageGuide: opts?.includeUsageGuide ?? false,
+        sessionMode: mode,
       })
     },
     runDreaming,

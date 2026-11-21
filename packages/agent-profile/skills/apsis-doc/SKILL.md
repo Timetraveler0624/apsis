@@ -10,7 +10,7 @@ Use this skill alongside `dsh-doc` whenever answering questions about **Apsis** 
 ## Golden Safety Rules for Conversational Customization
 
 1. **Inspect Live Runtime First**:
-   - In `apsis-creator` (Creator Mode), call `cordis_inspect_list` and `cordis_inspect_query` to inspect exact mounted services (`apsisCoreInfra`, `apsisMemory`, `apsisAgentProfile`, `apsisWebProviders`, `agentPresets`, `web`, `tools`), Config schemas, and active preset rows instead of guessing or scanning entire `node_modules`.
+   - In `apsis-creator` (Creator Mode), call `cordis_inspect_list` and `cordis_inspect_query` to inspect exact mounted services (`apsisCoreInfra`, `apsisMemory`, `apsisAgentProfile`, `apsisWebProviders`, `apsisGroupChat`, `agentPresets`, `web`, `tools`), Config schemas, and active preset rows instead of guessing or scanning entire `node_modules`.
 2. **Never Raw-Edit Core `@apsis-ai/bundle-app` Files or Active Profile `cordis.patch.yml` Directly**:
    - In Cordis YAML patches, `- id: <rowId>` replaces the **entire** `config` object (never a partial merge).
    - Always author user customizations as isolated local bundles inside `$DSH_HOME/profiles/apsis/custom-bundles/<bundle-id>/` and install/enable them via `plugin_manager` (`action: install_bundle`).

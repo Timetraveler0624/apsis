@@ -185,14 +185,28 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + group-chat + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
         expect(getService('apsisMemory')).toBeDefined()
         expect(getService('apsisAgentProfile')).toBeDefined()
         expect(getService('apsisWebProviders')).toBeDefined()
+        expect(getService('apsisGroupChat')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
+
+        const groupSvc = getService('apsisGroupChat') as {
+          getSnapshot(): {
+            defaultRoutingMode: string
+            defaultMaxRelayHops: number
+            memoryConnected: boolean
+            groups: unknown[]
+          }
+        }
+        const groupSnap = groupSvc.getSnapshot()
+        expect(groupSnap.defaultRoutingMode).toBe('mention_and_judge')
+        expect(groupSnap.defaultMaxRelayHops).toBe(3)
+        expect(groupSnap.memoryConnected).toBe(true)
 
         // Verify all 9 Apsis search providers + local free `http` fetch provider registered cleanly on `ctx.web`
         const webSvc = getService('web') as {
@@ -227,7 +241,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           expect(found?.broken).toBeUndefined()
         }
 
-        // Verify core-infra, memory, agent-profile & web-providers snapshot endpoints enforce authentication (unauthenticated -> 401/403)
+        // Verify core-infra, memory, agent-profile, web-providers & group-chat snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthSnapshot.status)
         const unauthMemSnapshot = await fetch(`${host.url}api/apsis/memory/snapshot`, { redirect: 'manual' })
@@ -236,6 +250,8 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect([401, 403]).toContain(unauthAgentSnapshot.status)
         const unauthWebSnapshot = await fetch(`${host.url}api/apsis/web/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthWebSnapshot.status)
+        const unauthGroupSnapshot = await fetch(`${host.url}api/apsis/groups/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthGroupSnapshot.status)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

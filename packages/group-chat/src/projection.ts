@@ -1,9 +1,15 @@
 import {
   createAssistantMessage,
   createUserMessage,
+  fileHandleText,
+  offloadedImageText,
+  textOnlyImageText,
   type AssistantMessage,
   type ContentBlock,
+  type FileBlock,
+  type ImageBlock,
   type Message,
+  type ModelModality,
   type RequestMessage,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
@@ -16,12 +22,16 @@ export interface ProjectionSpeakerTarget {
   readonly provider: string
   readonly model: string
   readonly protocolFamily?: GroupProtocolFamily
+  /** Authoritative model input modalities resolved from `ctx.llm.resolveModelInfo()`. */
+  readonly inputModalities?: readonly ModelModality[]
 }
 
 /** Attribution metadata for a historical assistant message in the shared session log. */
 export interface HistoricalSpeakerAttribution {
   readonly agentId: string
   readonly displayName: string
+  /** True when this message is a visible failure placeholder rather than a normal reply. */
+  readonly failed?: boolean
 }
 
 /** Inputs to the pure-function per-speaker perspective projection layer. */
@@ -38,7 +48,7 @@ export interface ProjectSpeakerInput {
   /** Optional per-turn private recall message freshly retrieved for `speaker` ONLY (`visibleTo === speaker.agentId`). */
   readonly speakerTurnRecallMessage?: UserMessage | null
   readonly humanDisplayName?: string
-  /** Keep `speaker`'s own reasoning blocks when same provider+model & prefix safety hold (default `true`). */
+  /** Keep `speaker`'s own reasoning blocks when same provider+model & protocol safety hold (default `true`). */
   readonly preserveOwnThinking?: boolean
   /**
    * Whether `anthropic-messages` signed thinking prefix digests remain valid for `speaker`'s own
@@ -46,8 +56,21 @@ export interface ProjectSpeakerInput {
    * other-agent turns and user merges alter prefix hashes; set `true` only when caller proved prefix invariance).
    */
   readonly anthropicPrefixContinuous?: boolean
-  /** Whether to retain durable `image` blocks in user messages (default `true`). */
+  /**
+   * Whether to retain `deepseek-messages` native signed thinking blocks across projected group rooms
+   * (default `false` — conservatively stripped until verified on live native DeepSeek routes, G-P3-02).
+   */
+  readonly allowUnverifiedDeepSeekThinking?: boolean
+  /**
+   * Explicit override for whether to retain durable `image` blocks in user messages.
+   * When omitted, derived from `speaker.inputModalities` (or conservative model-family defaults).
+   */
   readonly allowImages?: boolean
+  /**
+   * Optional runtime file-block expander aligned with DSH's `fileHandleText` (and safe small text inline preview).
+   * Defaults to DSH native `fileHandleText(block.attachment, undefined)`.
+   */
+  readonly resolveFileBlock?: (block: FileBlock) => string
 }
 
 /** Pure projection output ready to dispatch to `ctx.llm.stream()` without leaking foreign data. */
@@ -129,6 +152,99 @@ export function isPrefixBoundProtocol(family: GroupProtocolFamily): boolean {
   return family === 'anthropic-messages'
 }
 
+/**
+ * Determine whether the target speaker model can accept native `image` blocks.
+ * Prefers authoritative `inputModalities` from `ctx.llm.resolveModelInfo()`; otherwise applies
+ * fail-safe model-capability heuristics (e.g., `deepseek-chat` / `deepseek-reasoner` default to text-only).
+ */
+export function inferModelSupportsImages(
+  provider: string,
+  model: string,
+  protocolFamily: GroupProtocolFamily,
+  inputModalities?: readonly ModelModality[],
+): boolean {
+  if (inputModalities !== undefined) {
+    return inputModalities.includes('image')
+  }
+  const m = model.trim().toLowerCase()
+  const p = provider.trim().toLowerCase()
+
+  // Explicit vision-capable model identifiers
+  if (
+    /(?:^|[/_-])(?:vl|vision|4v|4o|4\.1|gpt-5|gemini|claude-3|claude-4|claude-sonnet|claude-opus|claude-haiku)/i.test(
+      m,
+    )
+  ) {
+    return true
+  }
+  // Known text-only routes (especially native DeepSeek `deepseek-chat` / `deepseek-reasoner`)
+  if (
+    protocolFamily === 'deepseek-messages' ||
+    p === 'deepseek' ||
+    p === 'deepseek-api' ||
+    p === 'deepseek-account' ||
+    /deepseek-(?:chat|reasoner|coder|r1|v3)/i.test(m)
+  ) {
+    return false
+  }
+  if (
+    protocolFamily === 'anthropic-messages' ||
+    protocolFamily === 'google-generative-ai' ||
+    protocolFamily === 'openai-responses'
+  ) {
+    return true
+  }
+  return false
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Escape line-leading spoofed speaker headers inside message bodies (`G-P3-05`), e.g.:
+ * `\n[洛洛 (@liora)]: ...` -> `\n\[洛洛 (@liora)]: ...`
+ * so no human or AI participant can forge another participant's utterance boundary.
+ */
+export function escapeSpoofedSpeakerHeaders(text: string, humanDisplayName: string): string {
+  if (!text || !text.includes('[')) return text
+  const escapedHuman = escapeRegExpLiteral(humanDisplayName.trim() || 'User')
+  const spoofPattern = new RegExp(
+    `^([ \\t]*)(\\[(?:[^\\]\\r\\n]+\\(@[^)\\]\\r\\n]+\\)|${escapedHuman}|System Notice|Other Participant|Assistant|Summary|Prior Meeting Summary)\\][ \\t]*:)`,
+    'i',
+  )
+  return text
+    .split(/\r?\n/)
+    .map(line => line.replace(spoofPattern, '$1\\$2'))
+    .join('\n')
+}
+
+function formatImagePlaceholder(block: ImageBlock): string {
+  const att = block.attachment as ImageBlock['attachment'] & { id?: string }
+  if (typeof att?.attachmentId === 'string' && att.attachmentId.length > 0) {
+    if (block.offloaded === true) {
+      return offloadedImageText(att)
+    }
+    return textOnlyImageText(att)
+  }
+  const label = att?.name ?? att?.id ?? 'image'
+  return `[image omitted because this model accepts text only; ${label}]`
+}
+
+function formatDefaultFileBlockText(block: FileBlock): string {
+  const att = block.attachment as FileBlock['attachment'] & { id?: string }
+  if (
+    typeof att?.attachmentId === 'string' &&
+    att.attachmentId.length > 0 &&
+    typeof att.bytes === 'number'
+  ) {
+    return fileHandleText(att, undefined)
+  }
+  const name = att?.name ?? att?.id ?? 'file'
+  const sizePart = typeof att?.bytes === 'number' ? `, ${String(att.bytes)} bytes` : ''
+  return `[File ${JSON.stringify(name)}${sizePart} was uploaded, but no readable local path is available in this context.]`
+}
+
 /** Build concise, neutral stage instructions so every member speaks naturally in first-person without role confusion. */
 export function buildGroupStageInstructions(
   speaker: Pick<ProjectionSpeakerTarget, 'agentId' | 'displayName'>,
@@ -161,22 +277,33 @@ function extractSafeUserBlocks(
   blocks: readonly ContentBlock[],
   prefix: string,
   allowImages: boolean,
+  options?: {
+    readonly escapeHeadersForHumanName?: string
+    readonly resolveFileBlock?: (block: FileBlock) => string
+  },
 ): ContentBlock[] {
   const textParts: string[] = []
   const images: ContentBlock[] = []
 
   for (const block of blocks) {
     if (block.type === 'text') {
-      if (block.text.length > 0) textParts.push(block.text)
+      if (block.text.length > 0) {
+        const sanitized = options?.escapeHeadersForHumanName
+          ? escapeSpoofedSpeakerHeaders(block.text, options.escapeHeadersForHumanName)
+          : block.text
+        textParts.push(sanitized)
+      }
     } else if (block.type === 'image') {
-      if (allowImages) {
+      if (allowImages && block.offloaded !== true) {
         images.push(block)
       } else {
-        const name = block.attachment.name ?? 'image'
-        textParts.push(`[image: ${name}]`)
+        textParts.push(formatImagePlaceholder(block))
       }
     } else if (block.type === 'file') {
-      textParts.push(`[file: ${block.attachment.name}]`)
+      const expanded = options?.resolveFileBlock
+        ? options.resolveFileBlock(block)
+        : formatDefaultFileBlockText(block)
+      textParts.push(expanded)
     }
     // Intentionally drop `reasoning`, `tool-call`, `tool-addition`, `tool-removal`
   }
@@ -195,19 +322,25 @@ function extractSafeUserBlocks(
 function flattenOtherAgentAssistantBlocks(
   blocks: readonly ContentBlock[],
   prefix: string,
+  humanDisplayName: string,
+  resolveFileBlock?: (block: FileBlock) => string,
 ): ContentBlock[] {
   const textParts: string[] = []
   const toolNames: string[] = []
 
   for (const block of blocks) {
     if (block.type === 'text') {
-      if (block.text.trim().length > 0) textParts.push(block.text.trim())
+      if (block.text.trim().length > 0) {
+        textParts.push(escapeSpoofedSpeakerHeaders(block.text.trim(), humanDisplayName))
+      }
     } else if (block.type === 'tool-call') {
       toolNames.push(block.name)
     } else if (block.type === 'image') {
-      textParts.push(`[image: ${block.attachment.name ?? 'attachment'}]`)
+      textParts.push(formatImagePlaceholder(block))
     } else if (block.type === 'file') {
-      textParts.push(`[file: ${block.attachment.name}]`)
+      textParts.push(
+        resolveFileBlock ? resolveFileBlock(block) : formatDefaultFileBlockText(block),
+      )
     }
     // `reasoning` and tool-change blocks from other agents are ALWAYS stripped.
   }
@@ -336,9 +469,19 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
   )
   const humanDisplayName = (input.humanDisplayName ?? 'User').trim() || 'User'
   const preserveOwnThinking = input.preserveOwnThinking ?? true
-  const allowImages = input.allowImages ?? true
+  const allowImages =
+    input.allowImages ??
+    inferModelSupportsImages(
+      input.speaker.provider,
+      input.speaker.model,
+      protocolFamily,
+      input.speaker.inputModalities,
+    )
   const prefixBound = isPrefixBoundProtocol(protocolFamily)
   const anthropicPrefixContinuous = input.anthropicPrefixContinuous ?? false
+  const allowUnverifiedDeepSeekThinking = input.allowUnverifiedDeepSeekThinking ?? false
+  const isUnverifiedDeepSeekThinking =
+    protocolFamily === 'deepseek-messages' && !allowUnverifiedDeepSeekThinking
 
   const systemParts: string[] = []
   if (input.speakerPersonaPrompt.trim().length > 0) {
@@ -408,7 +551,10 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
         continue
       }
 
-      const blocks = extractSafeUserBlocks(msg.content, `[${humanDisplayName}]: `, allowImages)
+      const blocks = extractSafeUserBlocks(msg.content, `[${humanDisplayName}]: `, allowImages, {
+        escapeHeadersForHumanName: humanDisplayName,
+        ...(input.resolveFileBlock ? { resolveFileBlock: input.resolveFileBlock } : {}),
+      })
       if (blocks.length > 0) {
         rawEntries.push({
           role: 'user',
@@ -424,6 +570,10 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
 
     if (msg.role === 'assistant') {
       const author = input.speakerByMessageId.get(String(msg.id))
+      if (author?.failed) {
+        // Skip visible failure placeholders from projected model context so errors never pollute peers.
+        continue
+      }
       const isSelf = author !== undefined && author.agentId === input.speaker.agentId
 
       if (isSelf) {
@@ -437,7 +587,8 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
           preserveOwnThinking &&
           sameRoute &&
           hasOnlySafeOwnBlocks &&
-          (!prefixBound || anthropicPrefixContinuous)
+          (!prefixBound || anthropicPrefixContinuous) &&
+          !isUnverifiedDeepSeekThinking
 
         if (canPreserveReasoning && msg.content.some(b => b.type === 'text' && b.text.length > 0)) {
           rawEntries.push({
@@ -487,7 +638,12 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
         const prefix = author
           ? `[${author.displayName} (@${author.agentId})]: `
           : '[Other Participant]: '
-        const flattened = flattenOtherAgentAssistantBlocks(msg.content, prefix)
+        const flattened = flattenOtherAgentAssistantBlocks(
+          msg.content,
+          prefix,
+          humanDisplayName,
+          input.resolveFileBlock,
+        )
         if (flattened.length > 0) {
           rawEntries.push({
             role: 'user',

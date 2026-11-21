@@ -46,7 +46,11 @@ export interface GroupTurnSpeakerEnvelope {
   readonly provider?: string
   readonly model?: string
   readonly recallSummary?: readonly GroupRecallSummaryBadge[]
+  readonly error?: { readonly code: string; readonly message: string }
 }
+
+/** Whether a group session is open in live memory or discovered from durable persistence. */
+export type GroupSessionLoadState = 'loaded' | 'indexed'
 
 /** Safe, non-secret metadata describing a speaker's private recall hit for UI attribution badges. */
 export interface GroupRecallSummaryBadge {
@@ -74,6 +78,8 @@ export interface GroupRelayLiveState {
   readonly activeTurn: number
   readonly currentRelayHop: number
   readonly lastSpeakerAgentId: string | null
+  /** Active `agent/assistant-stream` attempt ID while a speaker is streaming, or `null` when idle. */
+  readonly activeAttemptId?: string | null
 }
 
 /** Projected speaker attribution row exposed to clients for bubble rendering. */
@@ -85,6 +91,8 @@ export interface GroupSpeakerAttributionView {
   readonly relayHop: number
   readonly provider?: string
   readonly model?: string
+  readonly recallSummary?: readonly GroupRecallSummaryBadge[]
+  readonly error?: { readonly code: string; readonly message: string }
 }
 
 /** Complete read-only view of one group chat session in the SSE snapshot. */
@@ -92,6 +100,7 @@ export interface GroupSessionView {
   readonly sessionId: string
   readonly groupId: string
   readonly title: string
+  readonly state: GroupSessionLoadState
   readonly memberAgentIds: readonly string[]
   readonly members: readonly GroupMemberInfo[]
   readonly maxRelayHops: number
@@ -99,8 +108,20 @@ export interface GroupSessionView {
   readonly presetId: 'apsis-chat'
   readonly relay: GroupRelayLiveState
   readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
+  /** Total known speaker attribution rows for this session (may exceed bounded SSE snapshot map). */
+  readonly speakerAttributionCount: number
+  /** True when `speakerByMessageId` in this view was truncated to recent entries; fetch full map via `get_speakers`. */
+  readonly speakersTruncated?: boolean
   readonly createdAt: string
   readonly updatedAt: string
+}
+
+/** Immediate acknowledgement returned by non-blocking HTTP `send_message` action. */
+export interface EnqueuedGroupTurnResult {
+  readonly accepted: true
+  readonly sessionId: string
+  readonly turn: number
+  readonly mode: 'agent' | 'direct'
 }
 
 /** Editable plugin configuration mirrored by Settings Form UI. */
@@ -159,6 +180,12 @@ export type GroupChatClientActionRequest =
       readonly action: 'compact_group'
       readonly sessionId: string
       readonly keepRecentMessages?: number
+    }
+  | {
+      readonly action: 'get_speakers'
+      readonly sessionId: string
+      readonly messageIds?: readonly string[]
+      readonly sinceTurn?: number
     }
 
 /** Typed service error carrying stable error codes and HTTP status codes. */

@@ -165,7 +165,8 @@ describe('Five-Protocol-Family Golden Regression Fixtures (projectMessagesForSpe
       switchedModel: 'deepseek-chat',
       expectedFamily: 'deepseek-messages',
       replayEnvelopeKind: 'deepseek-messages',
-      expectThinkingStrippedOnPrefixBound: false,
+      // G-P3-02: Conservatively strip unverified DeepSeek thinking blocks by default in projected group rooms
+      expectThinkingStrippedOnPrefixBound: true,
     },
     {
       label: 'Domestic Reasoning Models (Qwen / GLM / Kimi)',

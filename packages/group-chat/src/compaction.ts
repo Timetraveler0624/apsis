@@ -12,7 +12,10 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { stripReasoningAndCodeFences } from './router.js'
-import type { HistoricalSpeakerAttribution } from './projection.js'
+import {
+  escapeSpoofedSpeakerHeaders,
+  type HistoricalSpeakerAttribution,
+} from './projection.js'
 
 /** Input message entry formatted cleanly for neutral third-party group compaction. */
 export interface NeutralGroupTranscriptLine {
@@ -28,6 +31,45 @@ export interface NeutralGroupTranscriptResult {
   readonly strippedReasoningBlockCount: number
 }
 
+/**
+ * Lightweight, multilingual token estimator (CJK ~1.5 chars/token, ASCII ~4 chars/token)
+ * used by automatic neutral group compaction to gauge pressure against each member's context window.
+ */
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0
+  let asciiCount = 0
+  let nonAsciiCount = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) <= 0x7f) {
+      asciiCount += 1
+    } else {
+      nonAsciiCount += 1
+    }
+  }
+  return Math.ceil(asciiCount / 4 + nonAsciiCount / 1.5)
+}
+
+/** Estimate total input tokens of a projected per-speaker LLM request. */
+export function estimateProjectedRequestTokens(
+  system: string,
+  messages: readonly RequestMessage[],
+): number {
+  let total = estimateTextTokens(system) + 16
+  for (const msg of messages) {
+    total += 6
+    for (const block of msg.content) {
+      if (block.type === 'text' || block.type === 'reasoning') {
+        total += estimateTextTokens(block.text)
+      } else if (block.type === 'image') {
+        total += 1000
+      } else if (block.type === 'tool-call') {
+        total += estimateTextTokens(block.name) + estimateTextTokens(block.arguments) + 8
+      }
+    }
+  }
+  return total
+}
+
 function isMemoryRecallMessage(msg: Message | RequestMessage): boolean {
   if (msg.role !== 'user') return false
   const src = (msg as { source?: { kind?: string } }).source
@@ -41,6 +83,25 @@ function isRuntimeOrToolMetaUserMessage(msg: Message | RequestMessage): boolean 
     src?.kind === 'runtime-context' ||
     src?.kind === 'tool-registry' ||
     src?.kind === 'skill-catalog'
+  )
+}
+
+/**
+ * Detect DSH `compaction-basic`'s appended synthetic `COMPACTION_INSTRUCTION` user message
+ * (`role: 'user'`, no durable `id` or `source`) so side-channel rewriting never mislabels it as human speech (`G-P3-01`).
+ */
+function isUpstreamCompactionInstructionMessage(msg: Message | RequestMessage): boolean {
+  if (msg.role !== 'user') return false
+  const hasDurableMeta =
+    ('id' in msg && msg.id !== undefined) || ('source' in msg && msg.source !== undefined)
+  if (hasDurableMeta) return false
+  const joined = msg.content
+    .filter((b): b is Extract<(typeof msg.content)[number], { type: 'text' }> => b.type === 'text')
+    .map(b => b.text)
+    .join('\n')
+  return (
+    /acting as a compaction engine/i.test(joined) ||
+    /condense the conversation above into a structured checkpoint/i.test(joined)
   )
 }
 
@@ -70,6 +131,17 @@ export function buildNeutralGroupTranscript(
     if (isRuntimeOrToolMetaUserMessage(msg)) {
       continue
     }
+    if (isUpstreamCompactionInstructionMessage(msg)) {
+      continue
+    }
+
+    if (msg.role === 'assistant') {
+      const id = 'id' in msg ? String(msg.id) : ''
+      const author = id ? speakerByMessageId.get(id) : undefined
+      if (author?.failed) {
+        continue
+      }
+    }
 
     const textParts: string[] = []
     for (const block of msg.content) {
@@ -94,7 +166,7 @@ export function buildNeutralGroupTranscript(
         (msg as { source?: { kind?: string } }).source?.kind === 'compact-checkpoint'
       lines.push({
         label: isPriorCheckpoint ? '[Prior Meeting Summary]' : `[${cleanHuman}]`,
-        text: body,
+        text: isPriorCheckpoint ? body : escapeSpoofedSpeakerHeaders(body, cleanHuman),
       })
     } else if (msg.role === 'assistant') {
       const id = 'id' in msg ? String(msg.id) : ''
@@ -102,7 +174,7 @@ export function buildNeutralGroupTranscript(
       const label = author
         ? `[${author.displayName} (@${author.agentId})]`
         : '[Assistant]'
-      lines.push({ label, text: body })
+      lines.push({ label, text: escapeSpoofedSpeakerHeaders(body, cleanHuman) })
     }
   }
 
@@ -122,7 +194,9 @@ export function buildNeutralGroupTranscript(
 export function buildNeutralCompactionPrompt(
   transcriptText: string,
   participants: readonly string[],
+  options?: { readonly wrapSummaryTag?: boolean },
 ): { readonly system: string; readonly prompt: string } {
+  const wrapSummaryTag = options?.wrapSummaryTag ?? true
   const rosterSummary = participants.length > 0 ? participants.join(', ') : 'the group participants'
   const system = [
     'You are a strictly neutral third-party meeting recorder summarizing a multi-participant group chat.',
@@ -132,11 +206,15 @@ export function buildNeutralCompactionPrompt(
     '- NEVER use first-person pronouns ("I", "me", "my", "我", "本人") to speak as any participant or assistant.',
     '- Only record facts, decisions, disagreements, preferences, and open questions that were explicitly stated in the public transcript.',
     '- NEVER invent or reference private memories that do not appear in the transcript.',
-    '- Wrap the final concise structured summary inside <summary>...</summary> tags.',
+    wrapSummaryTag
+      ? '- Wrap the final concise structured summary inside <summary>...</summary> tags.'
+      : '- Output clean structured Markdown minutes directly without outer <summary> or <compacted-summary> wrapper tags.',
   ].join('\n')
 
   const prompt = [
-    'Condense the following public group chat transcript into a neutral third-party meeting summary wrapped in <summary>...</summary>.',
+    wrapSummaryTag
+      ? 'Condense the following public group chat transcript into a neutral third-party meeting summary wrapped in <summary>...</summary>.'
+      : 'Condense the following public group chat transcript into neutral third-party meeting minutes in plain Markdown (no <summary> wrapper tags).',
     'Include sections: Key Topics, Participant Positions & Consensus, Decisions & Open Questions.',
     '',
     '### Public Group Transcript',
@@ -334,7 +412,11 @@ export function rewriteCompactionStreamOptionsForGroup(
     speakerByMessageId,
     humanDisplayName,
   )
-  const neutral = buildNeutralCompactionPrompt(transcript.text, participantLabels)
+  // Upstream `compaction-basic` wraps model output in `<compacted-summary>` itself (`frameSummary`),
+  // so disable `<summary>` wrapping here to avoid double-wrapped summary tags (`G-P3-01`).
+  const neutral = buildNeutralCompactionPrompt(transcript.text, participantLabels, {
+    wrapSummaryTag: false,
+  })
   options.system = neutral.system
   options.messages = [
     createUserMessage({

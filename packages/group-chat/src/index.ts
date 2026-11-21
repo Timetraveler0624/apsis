@@ -1,14 +1,26 @@
 import { randomUUID } from 'node:crypto'
+import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import type { ApsisAgentProfileService } from '@apsis-ai/agent-profile'
 import type { ApsisCoreInfraService, ApsisFieldUiMeta, ApsisLastError } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
-import type {} from '@deepseek-ai/dsh-agent'
+import {
+  emitAgentEvent,
+  type Agent,
+  type AgentRegistry,
+  type AssistantStreamFrame,
+} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import type { ContentBlock, LlmRuntime } from '@deepseek-ai/dsh-llm'
+import {
+  createUserMessage,
+  fileHandleText,
+  type ContentBlock,
+  type FileBlock,
+  type LlmRuntime,
+} from '@deepseek-ai/dsh-llm'
 import {
   appendPluginRecord,
   pluginRecordOf,
@@ -26,6 +38,7 @@ import {
 } from './compaction.js'
 import {
   GroupOrchestrator,
+  computeNextTurnNumber,
   type OptionalGroupMemoryProvider,
   type RunGroupTurnResult,
 } from './orchestrator.js'
@@ -40,12 +53,14 @@ import {
 import {
   GroupChatError,
   type ApsisGroupChatSnapshot,
+  type EnqueuedGroupTurnResult,
   type GroupChatClientActionRequest,
   type GroupMemberInfo,
   type GroupRelayLiveState,
   type GroupRosterUpdatedEnvelope,
   type GroupRoutingMode,
   type GroupSessionEnvelope,
+  type GroupSessionLoadState,
   type GroupSessionView,
   type GroupSpeakerAttributionView,
   type GroupTurnSpeakerEnvelope,
@@ -81,13 +96,25 @@ export interface UpdateGroupRosterInput {
   readonly routingMode?: GroupRoutingMode
 }
 
+export interface GetGroupSpeakersOptions {
+  readonly messageIds?: readonly string[]
+  readonly sinceTurn?: number
+}
+
 export interface ApsisGroupChatService {
   readonly isDisposed: boolean
 
   isGroupSession(sessionOrId: Session | string): boolean
   listGroups(): readonly GroupSessionView[]
   getGroup(sessionOrId: Session | string): GroupSessionView | undefined
+  getGroupSpeakers(
+    sessionOrId: Session | string,
+    options?: GetGroupSpeakersOptions,
+  ): Readonly<Record<string, GroupSpeakerAttributionView>>
   getRelayState(sessionOrId: Session | string): GroupRelayLiveState
+
+  /** Re-scan persisted sessions to refresh the lightweight indexed group list (`G-P1-04`). */
+  refreshPersistedGroups(): Promise<void>
 
   createGroupSession(input: CreateGroupSessionInput): GroupSessionView
   updateGroupRoster(sessionOrId: Session | string, patch: UpdateGroupRosterInput): GroupSessionView
@@ -99,6 +126,15 @@ export interface ApsisGroupChatService {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): Promise<RunGroupTurnResult>
+
+  /** Enqueue a human message and return immediately with accepted turn metadata (`G-P2-04`). */
+  enqueueGroupMessage(
+    sessionOrId: Session | string,
+    text: string,
+    options?: {
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    },
+  ): EnqueuedGroupTurnResult
 
   stopGroupRelay(
     sessionOrId: Session | string,
@@ -154,6 +190,9 @@ const VALID_ROUTING_MODES = new Set<GroupRoutingMode>([
   'mention_only',
   'round_robin',
 ])
+
+const SSE_SPEAKER_WINDOW = 16
+const MAX_INLINE_TEXT_FILE_BYTES = 16 * 1024
 
 export const Config = z.object({
   defaultRoutingMode: z
@@ -248,9 +287,9 @@ export const name = 'apsis-group-chat'
 /**
  * Cordis 4.1 dependency contract (`18_phase3_design_and_execution_plan.md` §2.3.1):
  * Only hard dependencies live in top-level `inject`. In Cordis 4.1 every key in `inject`
- * gates activation (`Fiber._refresh`), so optional `@apsis-ai/memory` and `@apsis-ai/core-infra`
- * are consumed purely via runtime `ctx.get(...)` / child `ctx.inject(...)` scopes to guarantee
- * zero-crash degradation when either optional plugin is absent or disabled.
+ * gates activation (`Fiber._refresh`), so optional `@apsis-ai/memory`, `@apsis-ai/core-infra`,
+ * `sessionPersistence`, `sessionQuery`, `agents`, and `attachments` are consumed purely via
+ * runtime `ctx.get(...)` / child `ctx.inject(...)` scopes to guarantee zero-crash degradation.
  */
 export const inject = ['sessions', 'llm', 'apsisAgentProfile'] as const
 
@@ -258,9 +297,46 @@ interface HostConnectionGate {
   requestRejection?(req: IncomingMessage): number | undefined
 }
 
+interface OptionalSessionHandle {
+  readonly id: SessionId
+  readonly header: Session['header']
+  read(offset?: number, length?: number): Promise<{ readonly events: readonly SessionEvent[] }>
+  append(events: readonly SessionEvent[]): Promise<void>
+  flush(): Promise<void>
+  close(): Promise<void>
+}
+
+interface OptionalSessionPersistence {
+  list(): Promise<readonly { readonly header: Session['header']; readonly revision?: unknown }[]>
+  create(
+    header: Session['header'],
+    options?: { readonly inheritedEventCount?: number },
+  ): Promise<OptionalSessionHandle>
+  open(id: SessionId, access: 'read' | 'write'): Promise<OptionalSessionHandle>
+}
+
+interface OptionalSessionQuery {
+  listSessions?(): Promise<readonly { readonly id: SessionId; readonly header: Session['header'] }[]>
+  observeSession?(id: SessionId): Promise<{
+    readonly header: Session['header']
+    readonly events: readonly SessionEvent[]
+    [Symbol.dispose]?: () => void
+  }>
+}
+
+interface OptionalAttachmentStore {
+  fileHostPath?(ref: FileBlock['attachment']): string | undefined
+}
+
+interface OptionalFsMapper {
+  processPathFromHostPath?(hostPath: string): string | undefined
+}
+
 interface InternalGroupRecord {
   readonly sessionId: string
   readonly groupId: string
+  state: GroupSessionLoadState
+  persisted: boolean
   title: string
   memberAgentIds: string[]
   maxRelayHops: number
@@ -269,6 +345,86 @@ interface InternalGroupRecord {
   updatedAt: string
   readonly speakerAttributions: Map<string, GroupSpeakerAttributionView>
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+}
+
+function assertValidMaxRelayHops(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    throw new GroupChatError(
+      'Invalid maxRelayHops: expected a finite integer between 1 and 10.',
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  if (raw < 1 || raw > 10) {
+    throw new GroupChatError(
+      `Invalid maxRelayHops "${String(raw)}": must be between 1 and 10.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function assertOptionalString(raw: unknown, fieldName: string): string | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string') {
+    throw new GroupChatError(
+      `Invalid "${fieldName}": expected a string.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function assertNonEmptyString(raw: unknown, fieldName: string): string {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new GroupChatError(
+      `Invalid "${fieldName}": expected a non-empty string.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw.trim()
+}
+
+function assertOptionalKeepRecent(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
+    throw new GroupChatError(
+      'Invalid keepRecentMessages: expected a non-negative integer.',
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function readSmallUtf8TextFileSafe(hostPath: string): string | null {
+  let fd: number | undefined
+  try {
+    const st = statSync(hostPath)
+    if (!st.isFile() || st.size === 0 || st.size > MAX_INLINE_TEXT_FILE_BYTES) {
+      return null
+    }
+    fd = openSync(hostPath, 'r')
+    const buf = Buffer.allocUnsafe(st.size)
+    const bytesRead = readSync(fd, buf, 0, st.size, 0)
+    const slice = buf.subarray(0, bytesRead)
+    // Reject binary files containing NUL bytes
+    if (slice.includes(0)) return null
+    return slice.toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
 }
 
 export function apply(ctx: Context, config: Config = {}): void {
@@ -280,6 +436,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   const groupsBySessionId = new Map<string, InternalGroupRecord>()
+  /** Negative cache for live non-group sessions so pre-step / inbox / snapshots stay O(1) (`G-P2-03`). */
+  const nonGroupSessionIds = new Set<string>()
+  /** Persisted revision cache to avoid re-reading unchanged cold JSONL logs. */
+  const persistedScannedRevisions = new Map<string, string>()
+  /** Owned persistence handles for standalone `createGroupSession()` sessions without an `Agent`. */
+  const ownedPersistenceHandles = new Map<string, OptionalSessionHandle>()
+  const pendingPersistenceInit = new Map<string, Promise<void>>()
+  /** Sessions whose live relay was interrupted by a new human inbox message and must wake on idle (`G-P1-01`). */
+  const pendingWakeOnIdle = new Set<string>()
+  const resumingInboxSessions = new Set<string>()
+
   const listeners = new Set<(snapshot: ApsisGroupChatSnapshot) => void>()
   const requestObservers = new Set<
     (info: {
@@ -294,6 +461,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   let lastError: ApsisLastError | null = null
   let webBridge: GroupChatWebBridgeHandle | undefined
   let unregisterStreamTopic: (() => void) | undefined
+  let activeIndexScan: Promise<void> | null = null
 
   const getSessionsSvc = (): SessionStore =>
     (ctx as unknown as { get(k: 'sessions'): SessionStore }).get('sessions')
@@ -321,6 +489,27 @@ export function apply(ctx: Context, config: Config = {}): void {
       ctx as unknown as { get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined }
     ).get('agentDefaultModel')
 
+  const getAgentsSvc = (): AgentRegistry | undefined =>
+    (ctx as unknown as { get(k: 'agents'): AgentRegistry | undefined }).get('agents')
+
+  const getSessionPersistenceSvc = (): OptionalSessionPersistence | undefined =>
+    (
+      ctx as unknown as { get(k: 'sessionPersistence'): OptionalSessionPersistence | undefined }
+    ).get('sessionPersistence')
+
+  const getSessionQuerySvc = (): OptionalSessionQuery | undefined =>
+    (ctx as unknown as { get(k: 'sessionQuery'): OptionalSessionQuery | undefined }).get(
+      'sessionQuery',
+    )
+
+  const getAttachmentsSvc = (): OptionalAttachmentStore | undefined =>
+    (ctx as unknown as { get(k: 'attachments'): OptionalAttachmentStore | undefined }).get(
+      'attachments',
+    )
+
+  const getFsMapperSvc = (): OptionalFsMapper | undefined =>
+    (ctx as unknown as { get(k: 'fs'): OptionalFsMapper | undefined }).get('fs')
+
   const getDefaultRoutingMode = (): GroupRoutingMode => {
     const raw = readVolatile(config.defaultRoutingMode, 'mention_and_judge')
     return VALID_ROUTING_MODES.has(raw) ? raw : 'mention_and_judge'
@@ -333,7 +522,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const getHumanDisplayName = (): string => {
-    const raw = readVolatile(config.humanDisplayName, 'User').trim()
+    const raw = String(readVolatile(config.humanDisplayName, 'User')).trim()
     return raw || 'User'
   }
 
@@ -346,15 +535,24 @@ export function apply(ctx: Context, config: Config = {}): void {
   const getSharePublicFacts = (): boolean =>
     Boolean(readVolatile(config.sharePublicFactsInGroup, true))
 
-  const normalizeSessionId = (sessionOrId: Session | string): string =>
-    (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
-      .trim()
-      .replace(/^s_/, '')
+  const normalizeSessionId = (sessionOrId: Session | string): string => {
+    if (typeof sessionOrId === 'string') {
+      return sessionOrId.trim().replace(/^s_/, '')
+    }
+    return String(sessionOrId.id).trim().replace(/^s_/, '')
+  }
 
   const lookupLiveSession = (sessionOrId: Session | string): Session | undefined => {
     if (typeof sessionOrId !== 'string') return sessionOrId
     const clean = normalizeSessionId(sessionOrId)
     return getSessionsSvc().get(clean as SessionId)
+  }
+
+  const lookupLiveAgent = (sessionId: string): Agent | undefined => {
+    const agents = getAgentsSvc()
+    if (!agents) return undefined
+    const clean = sessionId.replace(/^s_/, '')
+    return agents.get(clean as SessionId)
   }
 
   const readSessionEventsSafe = (session: Session): readonly SessionEvent[] => {
@@ -367,6 +565,62 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
     return []
+  }
+
+  const flushSessionSafe = async (session: Session): Promise<void> => {
+    const sid = normalizeSessionId(session)
+    const pendingInit = pendingPersistenceInit.get(sid)
+    if (pendingInit) {
+      await pendingInit.catch(() => {})
+    }
+    const store = getSessionsSvc() as SessionStore & {
+      flush?(s: Session): Promise<boolean>
+    }
+    if (typeof store.flush === 'function') {
+      await store.flush(session).catch(() => {})
+    }
+  }
+
+  const attachOwnedPersistenceHandle = (session: Session): void => {
+    const persistence = getSessionPersistenceSvc()
+    if (!persistence) return
+    const sid = normalizeSessionId(session)
+    if (ownedPersistenceHandles.has(sid) || pendingPersistenceInit.has(sid)) return
+
+    const initPromise = (async () => {
+      try {
+        const handle = await persistence.create(session.header, {
+          inheritedEventCount: session.inheritedEventCount,
+        })
+        // Immediately snapshot events that landed before `persistence.create` adopted this writer
+        const preAdoptEvents = readSessionEventsSafe(session)
+        ownedPersistenceHandles.set(sid, handle)
+        const existingRec = groupsBySessionId.get(sid)
+        if (existingRec) {
+          existingRec.persisted = true
+        }
+        if (preAdoptEvents.length > 0) {
+          await handle.append(preAdoptEvents)
+        }
+        await handle.flush()
+      } catch (err) {
+        const nameStr = err instanceof Error ? err.name : ''
+        // Ignore if another owner (e.g., AgentLoop) already created/owns this session id
+        if (
+          nameStr === 'SessionAlreadyExistsError' ||
+          nameStr === 'SessionAlreadyOwnedError'
+        ) {
+          const existingRec = groupsBySessionId.get(sid)
+          if (existingRec) existingRec.persisted = true
+          return
+        }
+        logger.warn(`Failed to attach persistence handle for group "${sid}": ${String(err)}`)
+      } finally {
+        pendingPersistenceInit.delete(sid)
+      }
+    })()
+
+    pendingPersistenceInit.set(sid, initPromise)
   }
 
   const emitChange = (): void => {
@@ -424,15 +678,38 @@ export function apply(ctx: Context, config: Config = {}): void {
     return members
   }
 
-  const hydrateGroupFromSession = (session: Session): InternalGroupRecord | undefined => {
-    const sid = normalizeSessionId(session)
-    const events = readSessionEventsSafe(session)
+  const toAttributionView = (sp: GroupTurnSpeakerEnvelope): GroupSpeakerAttributionView => ({
+    messageId: sp.messageId,
+    turn: sp.turn,
+    agentId: sp.agentId,
+    displayName: sp.displayName || sp.agentId,
+    relayHop: sp.relayHop,
+    ...(sp.provider ? { provider: sp.provider } : {}),
+    ...(sp.model ? { model: sp.model } : {}),
+    ...(sp.recallSummary && sp.recallSummary.length > 0
+      ? { recallSummary: sp.recallSummary }
+      : {}),
+    ...(sp.error ? { error: sp.error } : {}),
+  })
+
+  const buildGroupRecordFromEvents = (
+    sid: string,
+    headerCreatedAt: number,
+    events: readonly SessionEvent[],
+    state: GroupSessionLoadState,
+    persisted: boolean,
+  ): InternalGroupRecord | undefined => {
     let base: GroupSessionEnvelope | undefined
     let latestRoster: GroupRosterUpdatedEnvelope | undefined
     const attributions = new Map<string, GroupSpeakerAttributionView>()
     const speakerMap = new Map<string, HistoricalSpeakerAttribution>()
+    let lastEventTs: number | undefined
 
     for (const ev of events) {
+      const evTime = (ev as { time?: number; timestamp?: number }).time ?? (ev as { timestamp?: number }).timestamp
+      if (typeof evTime === 'number' && Number.isFinite(evTime)) {
+        lastEventTs = evTime
+      }
       const rec = pluginRecordOf(ev)
       if (!rec) continue
       if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
@@ -442,18 +719,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
         const sp = rec.data as GroupTurnSpeakerEnvelope
         if (sp.messageId && sp.agentId) {
-          attributions.set(sp.messageId, {
-            messageId: sp.messageId,
-            turn: sp.turn,
-            agentId: sp.agentId,
-            displayName: sp.displayName || sp.agentId,
-            relayHop: sp.relayHop,
-            ...(sp.provider ? { provider: sp.provider } : {}),
-            ...(sp.model ? { model: sp.model } : {}),
-          })
+          attributions.set(sp.messageId, toAttributionView(sp))
           speakerMap.set(sp.messageId, {
             agentId: sp.agentId,
             displayName: sp.displayName || sp.agentId,
+            ...(sp.error ? { failed: true } : {}),
           })
         }
       }
@@ -464,42 +734,228 @@ export function apply(ctx: Context, config: Config = {}): void {
     const activeMembers = latestRoster?.memberAgentIds ?? base.memberAgentIds
     const activeTitle =
       latestRoster?.title ?? base.title ?? `Group (${activeMembers.join(', ')})`
-    const activeMaxHops = latestRoster?.maxRelayHops ?? base.maxRelayHops ?? getDefaultMaxRelayHops()
+    const rawHops = latestRoster?.maxRelayHops ?? base.maxRelayHops ?? getDefaultMaxRelayHops()
+    const safeHops =
+      typeof rawHops === 'number' && Number.isFinite(rawHops)
+        ? Math.max(1, Math.min(10, Math.floor(rawHops)))
+        : getDefaultMaxRelayHops()
     const activeMode = latestRoster?.routingMode ?? base.routingMode ?? getDefaultRoutingMode()
-    const createdAt = base.createdAt ?? new Date(session.header.createdAt).toISOString()
-    const updatedAt = latestRoster?.updatedAt ?? createdAt
+    const createdAt = base.createdAt ?? new Date(headerCreatedAt || Date.now()).toISOString()
+    const updatedAt =
+      latestRoster?.updatedAt ??
+      (lastEventTs !== undefined ? new Date(lastEventTs).toISOString() : createdAt)
 
-    const record: InternalGroupRecord = {
+    return {
       sessionId: sid,
       groupId: base.groupId,
+      state,
+      persisted,
       title: activeTitle,
       memberAgentIds: [...activeMembers],
-      maxRelayHops: Math.max(1, Math.min(10, Math.floor(activeMaxHops))),
+      maxRelayHops: safeHops,
       routingMode: VALID_ROUTING_MODES.has(activeMode) ? activeMode : 'mention_and_judge',
       createdAt,
       updatedAt,
       speakerAttributions: attributions,
       speakerByMessageId: speakerMap,
     }
-    groupsBySessionId.set(sid, record)
-    return record
+  }
+
+  const hydrateGroupFromSession = (session: Session): InternalGroupRecord | undefined => {
+    const sid = normalizeSessionId(session)
+    if (session.header.origin === 'subagent') {
+      nonGroupSessionIds.add(sid)
+      return undefined
+    }
+    const events = readSessionEventsSafe(session)
+    const prev = groupsBySessionId.get(sid)
+    const built = buildGroupRecordFromEvents(
+      sid,
+      session.header.createdAt,
+      events,
+      'loaded',
+      Boolean(prev?.persisted || ownedPersistenceHandles.has(sid)),
+    )
+    if (!built) {
+      nonGroupSessionIds.add(sid)
+      return undefined
+    }
+    nonGroupSessionIds.delete(sid)
+    groupsBySessionId.set(sid, built)
+    return built
   }
 
   const ensureGroupRecord = (sessionOrId: Session | string): InternalGroupRecord | undefined => {
     const sid = normalizeSessionId(sessionOrId)
     const cached = groupsBySessionId.get(sid)
-    if (cached) return cached
+    if (cached) {
+      // Upgrade indexed -> loaded if the live session is now open in memory
+      if (cached.state === 'indexed') {
+        const live = lookupLiveSession(sessionOrId)
+        if (live) {
+          return hydrateGroupFromSession(live) ?? cached
+        }
+      }
+      return cached
+    }
+    if (nonGroupSessionIds.has(sid)) {
+      return undefined
+    }
     const session = lookupLiveSession(sessionOrId)
     if (!session) return undefined
     return hydrateGroupFromSession(session)
   }
 
-  const validateMemberAgentIds = (rawIds: readonly string[]): string[] => {
+  /**
+   * Scan durable persistence / sessionQuery for persisted group sessions so restarting the Host
+   * immediately restores the sidebar group list with `state: 'indexed'` (`G-P1-04`).
+   */
+  const refreshPersistedGroupIndex = async (): Promise<void> => {
+    if (disposed) return
+    if (activeIndexScan) {
+      await activeIndexScan
+      return
+    }
+
+    const scan = (async () => {
+      const persistence = getSessionPersistenceSvc()
+      const sessionQuery = getSessionQuerySvc()
+      if (!persistence && !sessionQuery?.listSessions) return
+
+      let changed = false
+      try {
+        if (persistence) {
+          const snaps = await persistence.list()
+          for (const snap of snaps) {
+            if (disposed) return
+            if (snap.header.origin === 'subagent') continue
+            const sid = String(snap.header.id).trim().replace(/^s_/, '')
+            if (!sid) continue
+
+            const live = getSessionsSvc().get(snap.header.id)
+            const existing = groupsBySessionId.get(sid)
+            if (live && existing?.state === 'loaded') {
+              existing.persisted = true
+              continue
+            }
+
+            const revKey = snap.revision === undefined ? '' : String(snap.revision)
+            if (revKey && persistedScannedRevisions.get(sid) === revKey) {
+              continue
+            }
+
+            let events: readonly SessionEvent[] = []
+            let readOk = false
+            try {
+              const handle = await persistence.open(snap.header.id, 'read')
+              try {
+                const res = await handle.read(0)
+                events = res.events
+                readOk = true
+              } finally {
+                await handle.close().catch(() => {})
+              }
+            } catch {
+              // Fallback to sessionQuery observation if direct persistence read failed
+              if (sessionQuery?.observeSession) {
+                try {
+                  const obs = await sessionQuery.observeSession(snap.header.id)
+                  try {
+                    events = obs.events
+                    readOk = true
+                  } finally {
+                    obs[Symbol.dispose]?.()
+                  }
+                } catch {
+                  // Ignore unreadable/corrupt individual session
+                }
+              }
+            }
+
+            if (!readOk) continue
+            if (revKey) persistedScannedRevisions.set(sid, revKey)
+
+            const built = buildGroupRecordFromEvents(
+              sid,
+              snap.header.createdAt,
+              events,
+              live ? 'loaded' : 'indexed',
+              true,
+            )
+            if (built) {
+              nonGroupSessionIds.delete(sid)
+              groupsBySessionId.set(sid, built)
+              changed = true
+            }
+          }
+        } else if (sessionQuery?.listSessions && sessionQuery.observeSession) {
+          const listed = await sessionQuery.listSessions()
+          for (const item of listed) {
+            if (disposed) return
+            if (item.header.origin === 'subagent') continue
+            const sid = String(item.id).trim().replace(/^s_/, '')
+            if (!sid) continue
+            const existing = groupsBySessionId.get(sid)
+            if (existing?.state === 'loaded') continue
+            try {
+              const obs = await sessionQuery.observeSession(item.id)
+              try {
+                const live = getSessionsSvc().get(item.id)
+                const built = buildGroupRecordFromEvents(
+                  sid,
+                  obs.header.createdAt,
+                  obs.events,
+                  live ? 'loaded' : 'indexed',
+                  true,
+                )
+                if (built) {
+                  nonGroupSessionIds.delete(sid)
+                  groupsBySessionId.set(sid, built)
+                  changed = true
+                }
+              } finally {
+                obs[Symbol.dispose]?.()
+              }
+            } catch {
+              // Ignore unreadable individual session
+            }
+          }
+        }
+      } catch (err) {
+        logger.warn(`Failed to scan persisted group sessions: ${String(err)}`)
+      }
+
+      if (changed && !disposed) {
+        emitChange()
+      }
+    })().finally(() => {
+      activeIndexScan = null
+    })
+
+    activeIndexScan = scan
+    await scan
+  }
+
+  const validateMemberAgentIds = (rawIds: unknown): string[] => {
+    if (!Array.isArray(rawIds)) {
+      throw new GroupChatError(
+        'Invalid "memberAgentIds": expected an array of agent ID strings.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
     const profiles = getProfileSvc()
     const unique: string[] = []
     const seen = new Set<string>()
     for (const raw of rawIds) {
-      const id = String(raw).trim()
+      if (typeof raw !== 'string') {
+        throw new GroupChatError(
+          'Invalid "memberAgentIds": every element must be a string.',
+          'APSIS_GROUP_BAD_REQUEST',
+          400,
+        )
+      }
+      const id = raw.trim()
       if (!id || seen.has(id)) continue
       if (!profiles.getProfile(id)) {
         throw new GroupChatError(
@@ -530,6 +986,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const result = await coreInfra.invokeAuxiliaryModel({
         slot: 'judge',
         category: 'group:router',
+        budgetClass: 'foreground',
         system: input.system,
         prompt: input.prompt,
         maxTokens: 256,
@@ -537,6 +994,73 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...(input.signal ? { signal: input.signal } : {}),
       })
       return result.text
+    }
+  }
+
+  const resolveFileBlockForGroup = (block: FileBlock): string => {
+    const att = block.attachment as FileBlock['attachment'] & { id?: string }
+    let hostPath: string | undefined
+    try {
+      hostPath = getAttachmentsSvc()?.fileHostPath?.(att)
+    } catch {
+      hostPath = undefined
+    }
+    const mappedPath =
+      hostPath !== undefined
+        ? (getFsMapperSvc()?.processPathFromHostPath?.(hostPath) ?? hostPath)
+        : undefined
+
+    const handleLine =
+      typeof att?.attachmentId === 'string' &&
+      att.attachmentId.length > 0 &&
+      typeof att.bytes === 'number'
+        ? fileHandleText(att, mappedPath)
+        : `[File ${JSON.stringify(att?.name ?? att?.id ?? 'file')}${typeof att?.bytes === 'number' ? ` (${String(att.bytes)} bytes)` : ''}${mappedPath ? `: saved at ${JSON.stringify(mappedPath)}` : ''}]`
+
+    // Group speakers run without file tools in v1 (`G-P3-03`), so safely inline small UTF-8 text files
+    // alongside DSH's canonical handle so members can actually read uploaded text attachments (`G-P2-02`).
+    if (hostPath) {
+      const inlineText = readSmallUtf8TextFileSafe(hostPath)
+      if (inlineText !== null) {
+        return `${handleLine}\n<file-content name=${JSON.stringify(att.name)}>\n${inlineText}\n</file-content>`
+      }
+    }
+    return handleLine
+  }
+
+  const createCompactionModelSummarizer = (
+    fallbackOnError: boolean,
+  ):
+    | ((input: {
+        readonly system: string
+        readonly prompt: string
+        readonly signal?: AbortSignal
+      }) => Promise<string>)
+    | undefined => {
+    const coreInfra = getCoreInfra()
+    if (!coreInfra || coreInfra.isDisposed || !coreInfra.resolveModelSlot('organizer')) {
+      return undefined
+    }
+    return async input => {
+      try {
+        const res = await coreInfra.invokeAuxiliaryModel({
+          slot: 'organizer',
+          category: 'group:compaction',
+          budgetClass: 'foreground',
+          system: input.system,
+          prompt: input.prompt,
+          maxTokens: 1200,
+          temperature: 0.2,
+          ...(input.signal ? { signal: input.signal } : {}),
+        })
+        return res.text
+      } catch (err) {
+        if (!fallbackOnError) throw err
+        reportError('group-chat:auto-compact-model', err)
+        // Return empty so caller falls back cleanly if needed; compactGroupSession will rethrow if called directly,
+        // so for auto-compaction we handle fallback at the caller.
+        throw err
+      }
     }
   }
 
@@ -581,24 +1105,60 @@ export function apply(ctx: Context, config: Config = {}): void {
     getInterruptActiveStreamOnUserMessage: getInterruptActiveStream,
     getEnablePerTurnMemoryRecall: getEnablePerTurnRecall,
     getSharePublicFactsInGroup: getSharePublicFacts,
+    resolveFileBlock: resolveFileBlockForGroup,
+    resolveLiveAgent: lookupLiveAgent,
+    emitAssistantStreamFrame: (agent: Agent, frame: AssistantStreamFrame) => {
+      try {
+        emitAgentEvent(ctx, agent, 'agent/assistant-stream', { frame })
+      } catch (err) {
+        logger.warn(`Failed to emit agent/assistant-stream frame: ${String(err)}`)
+      }
+    },
+    autoCompactSession: async ({ runCtx, keepRecentMessages, signal }) => {
+      const members = resolveRosterMembers(runCtx.memberAgentIds)
+      const participantLabels = [
+        getHumanDisplayName(),
+        ...members.map(m => `${m.displayName} (@${m.agentId})`),
+      ]
+      const modelSummarizer = createCompactionModelSummarizer(true)
+      try {
+        const res = await compactGroupSession({
+          session: runCtx.session,
+          speakerByMessageId: runCtx.speakerByMessageId,
+          participantLabels,
+          humanDisplayName: getHumanDisplayName(),
+          ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
+          ...(modelSummarizer ? { summarizeWithModel: modelSummarizer } : {}),
+          signal,
+        })
+        if (res.compacted) emitChange()
+        return { compacted: res.compacted }
+      } catch (err) {
+        if (signal.aborted) throw err
+        // Fallback to deterministic neutral compaction so long group chats never go silent (`G-P1-03`)
+        const res = await compactGroupSession({
+          session: runCtx.session,
+          speakerByMessageId: runCtx.speakerByMessageId,
+          participantLabels,
+          humanDisplayName: getHumanDisplayName(),
+          ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
+          signal,
+        })
+        if (res.compacted) emitChange()
+        return { compacted: res.compacted }
+      }
+    },
     onRelayStateChange: () => {
       emitChange()
     },
     onSpeakerMessageCommitted: (sid, rec) => {
       const group = groupsBySessionId.get(sid)
       if (group) {
-        group.speakerAttributions.set(rec.messageId, {
-          messageId: rec.messageId,
-          turn: rec.turn,
-          agentId: rec.agentId,
-          displayName: rec.displayName,
-          relayHop: rec.relayHop,
-          ...(rec.provider ? { provider: rec.provider } : {}),
-          ...(rec.model ? { model: rec.model } : {}),
-        })
+        group.speakerAttributions.set(rec.messageId, toAttributionView(rec))
         group.speakerByMessageId.set(rec.messageId, {
           agentId: rec.agentId,
           displayName: rec.displayName,
+          ...(rec.error ? { failed: true } : {}),
         })
         group.updatedAt = new Date().toISOString()
       }
@@ -618,16 +1178,29 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   })
 
-  const toGroupView = (rec: InternalGroupRecord): GroupSessionView => {
+  const toGroupView = (
+    rec: InternalGroupRecord,
+    options?: { readonly includeAllSpeakers?: boolean },
+  ): GroupSessionView => {
     const members = resolveRosterMembers(rec.memberAgentIds)
+    const totalCount = rec.speakerAttributions.size
+    const includeAll = options?.includeAllSpeakers === true
+    const entries = [...rec.speakerAttributions.entries()]
+    const selectedEntries =
+      includeAll || entries.length <= SSE_SPEAKER_WINDOW
+        ? entries
+        : entries.slice(-SSE_SPEAKER_WINDOW)
+    const truncated = !includeAll && entries.length > SSE_SPEAKER_WINDOW
+
     const speakerRecord: Record<string, GroupSpeakerAttributionView> = {}
-    for (const [mid, attr] of rec.speakerAttributions) {
+    for (const [mid, attr] of selectedEntries) {
       speakerRecord[mid] = attr
     }
     return {
       sessionId: rec.sessionId,
       groupId: rec.groupId,
       title: rec.title,
+      state: rec.state,
       memberAgentIds: [...rec.memberAgentIds],
       members,
       maxRelayHops: rec.maxRelayHops,
@@ -635,22 +1208,31 @@ export function apply(ctx: Context, config: Config = {}): void {
       presetId: 'apsis-chat',
       relay: orchestrator.getRelayState(rec.sessionId),
       speakerByMessageId: speakerRecord,
+      speakerAttributionCount: totalCount,
+      ...(truncated ? { speakersTruncated: true } : {}),
       createdAt: rec.createdAt,
       updatedAt: rec.updatedAt,
     }
   }
 
-  const buildSnapshot = (): ApsisGroupChatSnapshot => {
-    // Ensure any already-open live sessions carrying group records are hydrated
+  const buildSnapshot = (options?: {
+    readonly fullSpeakersForSessionId?: string
+  }): ApsisGroupChatSnapshot => {
+    // Only inspect live sessions that are neither known groups nor in the O(1) negative cache (`G-P2-03`)
     for (const session of getSessionsSvc().list()) {
       const sid = normalizeSessionId(session)
-      if (!groupsBySessionId.has(sid)) {
+      if (!groupsBySessionId.has(sid) && !nonGroupSessionIds.has(sid)) {
         hydrateGroupFromSession(session)
       }
     }
+    const targetFullSid = options?.fullSpeakersForSessionId?.trim().replace(/^s_/, '')
     const groups = [...groupsBySessionId.values()]
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(toGroupView)
+      .map(rec =>
+        toGroupView(rec, {
+          includeAllSpeakers: targetFullSid !== undefined && rec.sessionId === targetFullSid,
+        }),
+      )
 
     return {
       revision,
@@ -666,31 +1248,69 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const getGroupSpeakers = (
+    sessionOrId: Session | string,
+    options?: GetGroupSpeakersOptions,
+  ): Readonly<Record<string, GroupSpeakerAttributionView>> => {
+    const rec = ensureGroupRecord(sessionOrId)
+    if (!rec) {
+      throw new GroupChatError(
+        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    const messageIdSet =
+      options?.messageIds !== undefined ? new Set(options.messageIds.map(String)) : null
+    const sinceTurn =
+      options?.sinceTurn !== undefined && Number.isFinite(options.sinceTurn)
+        ? options.sinceTurn
+        : null
+
+    const out: Record<string, GroupSpeakerAttributionView> = {}
+    for (const [mid, attr] of rec.speakerAttributions) {
+      if (messageIdSet && !messageIdSet.has(mid)) continue
+      if (sinceTurn !== null && attr.turn < sinceTurn) continue
+      out[mid] = attr
+    }
+    return out
+  }
+
   const createGroupSession = (input: CreateGroupSessionInput): GroupSessionView => {
+    if (!input || typeof input !== 'object') {
+      throw new GroupChatError(
+        'Invalid createGroupSession input: expected an object.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
     const members = validateMemberAgentIds(input.memberAgentIds)
     const routingMode = input.routingMode ?? getDefaultRoutingMode()
-    if (!VALID_ROUTING_MODES.has(routingMode)) {
+    if (typeof routingMode !== 'string' || !VALID_ROUTING_MODES.has(routingMode)) {
       throw new GroupChatError(
         `Invalid routingMode "${String(routingMode)}". Expected mention_and_judge | mention_only | round_robin.`,
         'APSIS_GROUP_BAD_REQUEST',
         400,
       )
     }
-    const maxRelayHops = Math.max(
-      1,
-      Math.min(10, Math.floor(input.maxRelayHops ?? getDefaultMaxRelayHops())),
-    )
+    const maxRelayHops =
+      input.maxRelayHops === undefined
+        ? getDefaultMaxRelayHops()
+        : assertValidMaxRelayHops(input.maxRelayHops)
+    const rawTitle = assertOptionalString(input.title, 'title')
+    const rawCwd = assertOptionalString(input.cwd, 'cwd')
+
     const groupId = `grp_${randomUUID().slice(0, 8)}`
     const createdAt = new Date().toISOString()
     const memberNames = resolveRosterMembers(members).map(m => m.displayName)
-    const title = input.title?.trim() || `${memberNames.join(' & ')}`
+    const title = rawTitle?.trim() || `${memberNames.join(' & ')}`
 
-    // v1 Discipline: Group sessions strictly lock to `apsis-chat` (pure conversation, zero coding/shell tools)
+    // v1 Discipline: Group sessions strictly mark `agentPreset: 'apsis-chat'`
     // and NEVER set `header.origin = 'group-chat'` (DSH `validateSessionHeader` only admits `'subagent'`).
     const session = getSessionsSvc().create(brandString<SessionId>(randomUUID()), {
       meta: {
         agentPreset: 'apsis-chat',
-        ...(input.cwd ? { cwd: input.cwd } : {}),
+        ...(rawCwd && rawCwd.trim() ? { cwd: rawCwd.trim() } : {}),
       },
     })
 
@@ -708,6 +1328,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     const rec: InternalGroupRecord = {
       sessionId: sid,
       groupId,
+      state: 'loaded',
+      persisted: false,
       title,
       memberAgentIds: [...members],
       maxRelayHops,
@@ -717,22 +1339,38 @@ export function apply(ctx: Context, config: Config = {}): void {
       speakerAttributions: new Map(),
       speakerByMessageId: new Map(),
     }
+    nonGroupSessionIds.delete(sid)
     groupsBySessionId.set(sid, rec)
+    attachOwnedPersistenceHandle(session)
     emitChange()
-    return toGroupView(rec)
+    return toGroupView(rec, { includeAllSpeakers: true })
   }
 
   const updateGroupRoster = (
     sessionOrId: Session | string,
     patch: UpdateGroupRosterInput,
   ): GroupSessionView => {
-    const session = lookupLiveSession(sessionOrId)
+    if (!patch || typeof patch !== 'object') {
+      throw new GroupChatError(
+        'Invalid updateGroupRoster patch: expected an object.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
     const rec = ensureGroupRecord(sessionOrId)
-    if (!session || !rec) {
+    if (!rec) {
       throw new GroupChatError(
         `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
+      )
+    }
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it before editing.`,
+        'APSIS_GROUP_NOT_LOADED',
+        409,
       )
     }
 
@@ -741,7 +1379,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? validateMemberAgentIds(patch.memberAgentIds)
         : rec.memberAgentIds
     const nextMode = patch.routingMode ?? rec.routingMode
-    if (!VALID_ROUTING_MODES.has(nextMode)) {
+    if (typeof nextMode !== 'string' || !VALID_ROUTING_MODES.has(nextMode)) {
       throw new GroupChatError(
         `Invalid routingMode "${String(nextMode)}".`,
         'APSIS_GROUP_BAD_REQUEST',
@@ -750,17 +1388,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const nextMaxHops =
       patch.maxRelayHops !== undefined
-        ? Math.max(1, Math.min(10, Math.floor(patch.maxRelayHops)))
+        ? assertValidMaxRelayHops(patch.maxRelayHops)
         : rec.maxRelayHops
-    const nextTitle = patch.title !== undefined ? patch.title.trim() || rec.title : rec.title
+    const rawTitle = assertOptionalString(patch.title, 'title')
+    const nextTitle = rawTitle !== undefined ? rawTitle.trim() || rec.title : rec.title
     const updatedAt = new Date().toISOString()
 
-    rec.memberAgentIds = [...nextMembers]
-    rec.routingMode = nextMode
-    rec.maxRelayHops = nextMaxHops
-    rec.title = nextTitle
-    rec.updatedAt = updatedAt
-
+    // G-P2-01: Strictly persist durable event BEFORE mutating in-memory state so a failed write
+    // can never leave corrupted/NaN fields in live memory.
     appendPluginRecord(session, 'plugin:apsis-group-chat/roster-updated', {
       groupId: rec.groupId,
       title: nextTitle,
@@ -770,8 +1405,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       updatedAt,
     })
 
+    rec.memberAgentIds = [...nextMembers]
+    rec.routingMode = nextMode
+    rec.maxRelayHops = nextMaxHops
+    rec.title = nextTitle
+    rec.updatedAt = updatedAt
+
     emitChange()
-    return toGroupView(rec)
+    return toGroupView(rec, { includeAllSpeakers: true })
   }
 
   const sendGroupMessage = async (
@@ -781,20 +1422,30 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): Promise<RunGroupTurnResult> => {
-    const cleanText = text.trim()
-    if (!cleanText) {
-      throw new GroupChatError('Message text cannot be empty.', 'APSIS_GROUP_BAD_REQUEST', 400)
-    }
-    const session = lookupLiveSession(sessionOrId)
+    const cleanText = assertNonEmptyString(text, 'text')
     const rec = ensureGroupRecord(sessionOrId)
-    if (!session || !rec) {
+    if (!rec) {
       throw new GroupChatError(
         `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
-    return orchestrator.runHumanTurn(
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
+        'APSIS_GROUP_NOT_LOADED',
+        409,
+      )
+    }
+
+    const pendingInit = pendingPersistenceInit.get(rec.sessionId)
+    if (pendingInit) {
+      await pendingInit.catch(() => {})
+    }
+
+    const result = await orchestrator.runHumanTurn(
       {
         session,
         groupId: rec.groupId,
@@ -809,13 +1460,97 @@ export function apply(ctx: Context, config: Config = {}): void {
         ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
       },
     )
+    await flushSessionSafe(session)
+    return result
+  }
+
+  const enqueueGroupMessage = (
+    sessionOrId: Session | string,
+    text: string,
+    options?: {
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    },
+  ): EnqueuedGroupTurnResult => {
+    const cleanText = assertNonEmptyString(text, 'text')
+    const rec = ensureGroupRecord(sessionOrId)
+    if (!rec) {
+      throw new GroupChatError(
+        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
+        'APSIS_GROUP_NOT_LOADED',
+        409,
+      )
+    }
+
+    const liveAgent = lookupLiveAgent(rec.sessionId)
+    if (liveAgent && !options?.customJudgeInvoker) {
+      const predictedTurn = Math.max(
+        computeNextTurnNumber(session),
+        orchestrator.getRelayState(rec.sessionId).activeTurn + 1,
+      )
+      liveAgent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: cleanText }],
+          source: { kind: 'user' },
+        }),
+      )
+      return {
+        accepted: true,
+        sessionId: rec.sessionId,
+        turn: predictedTurn,
+        mode: 'agent',
+      }
+    }
+
+    const started = orchestrator.startHumanTurnAsync(
+      {
+        session,
+        groupId: rec.groupId,
+        memberAgentIds: rec.memberAgentIds,
+        maxRelayHops: rec.maxRelayHops,
+        routingMode: rec.routingMode,
+        speakerByMessageId: rec.speakerByMessageId,
+      },
+      cleanText,
+      {
+        appendHumanMessage: true,
+        ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+        onSettled: () => {
+          void flushSessionSafe(session)
+        },
+      },
+    )
+    return {
+      accepted: true,
+      sessionId: rec.sessionId,
+      turn: started.turn,
+      mode: 'direct',
+    }
   }
 
   const stopGroupRelay = (
     sessionOrId: Session | string,
     options?: { readonly abortActiveStream?: boolean },
   ): boolean => {
-    return orchestrator.interruptRelay(normalizeSessionId(sessionOrId), options)
+    const sid = normalizeSessionId(sessionOrId)
+    const stoppedOrchestrator = orchestrator.interruptRelay(sid, options)
+    // If a live DSH agent owns the active group turn and caller wants immediate stream abort, cancel it too
+    const shouldAbort = options?.abortActiveStream ?? getInterruptActiveStream()
+    if (shouldAbort) {
+      const liveAgent = lookupLiveAgent(sid)
+      if (liveAgent && liveAgent.status === 'running') {
+        liveAgent.cancel({ kind: 'user' })
+        return true
+      }
+    }
+    return stoppedOrchestrator
   }
 
   const runCompactGroupSession = async (
@@ -829,70 +1564,171 @@ export function apply(ctx: Context, config: Config = {}): void {
       }) => Promise<string>
     },
   ): Promise<CompactGroupSessionResult> => {
-    const session = lookupLiveSession(sessionOrId)
+    const keepRecentMessages = assertOptionalKeepRecent(options?.keepRecentMessages)
     const rec = ensureGroupRecord(sessionOrId)
-    if (!session || !rec) {
+    if (!rec) {
       throw new GroupChatError(
         `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
         404,
       )
     }
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
+        'APSIS_GROUP_NOT_LOADED',
+        409,
+      )
+    }
+
+    const pendingInit = pendingPersistenceInit.get(rec.sessionId)
+    if (pendingInit) {
+      await pendingInit.catch(() => {})
+    }
+
     const members = resolveRosterMembers(rec.memberAgentIds)
     const participantLabels = [
       getHumanDisplayName(),
       ...members.map(m => `${m.displayName} (@${m.agentId})`),
     ]
 
-    const coreInfra = getCoreInfra()
     const summarizeWithModel =
-      options?.customSummarize ??
-      (coreInfra && !coreInfra.isDisposed && coreInfra.resolveModelSlot('organizer')
-        ? async (input: { readonly system: string; readonly prompt: string; readonly signal?: AbortSignal }) => {
-            const res = await coreInfra.invokeAuxiliaryModel({
-              slot: 'organizer',
-              category: 'group:compaction',
-              system: input.system,
-              prompt: input.prompt,
-              maxTokens: 1200,
-              temperature: 0.2,
-              ...(input.signal ? { signal: input.signal } : {}),
-            })
-            return res.text
-          }
-        : undefined)
+      options?.customSummarize ?? createCompactionModelSummarizer(false)
 
     const result = await compactGroupSession({
       session,
       speakerByMessageId: rec.speakerByMessageId,
       participantLabels,
       humanDisplayName: getHumanDisplayName(),
-      ...(options?.keepRecentMessages === undefined
-        ? {}
-        : { keepRecentMessages: options.keepRecentMessages }),
+      ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
       ...(summarizeWithModel ? { summarizeWithModel } : {}),
     })
+    await flushSessionSafe(session)
     emitChange()
     return result
   }
 
-  // Hydrate existing group sessions on startup
+  // Hydrate existing live sessions on startup (seeding both positive map and O(1) negative cache)
   for (const session of getSessionsSvc().list()) {
     hydrateGroupFromSession(session)
   }
 
+  // Trigger durable persisted group index scan on startup and whenever persistence/query mounts (`G-P1-04`)
+  void refreshPersistedGroupIndex()
+  ctx.inject(['sessionPersistence' as never], child => {
+    child.effect(() => {
+      void refreshPersistedGroupIndex()
+      return () => {}
+    })
+  })
+  ctx.inject(['sessionQuery' as never], child => {
+    child.effect(() => {
+      void refreshPersistedGroupIndex()
+      return () => {}
+    })
+  })
+
+  // Refresh snapshot when volatile settings change
+  ctx.on('loader/volatile-update' as never, () => {
+    emitChange()
+  })
+
   ctx.on('session/created', session => {
-    if (session.header.origin === 'subagent') return
+    const sid = normalizeSessionId(session)
+    if (session.header.origin === 'subagent') {
+      nonGroupSessionIds.add(sid)
+      return
+    }
     if (hydrateGroupFromSession(session)) {
       emitChange()
+    }
+  })
+
+  // O(1) incremental listener: catches late `plugin:apsis-group-chat/*` records (including after `session/created`)
+  // and keeps the negative cache & live attribution index accurate without full-log rescans (`G-P2-03`).
+  ctx.on('session/event', (session, event) => {
+    if (session.header.origin === 'subagent') return
+    const rec = pluginRecordOf(event)
+    if (!rec) return
+    if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
+      const sid = normalizeSessionId(session)
+      nonGroupSessionIds.delete(sid)
+      if (!groupsBySessionId.has(sid)) {
+        const env = rec.data as GroupSessionEnvelope
+        const createdAt = env.createdAt ?? new Date(session.header.createdAt).toISOString()
+        const rawHops = env.maxRelayHops ?? getDefaultMaxRelayHops()
+        const safeHops =
+          typeof rawHops === 'number' && Number.isFinite(rawHops)
+            ? Math.max(1, Math.min(10, Math.floor(rawHops)))
+            : getDefaultMaxRelayHops()
+        groupsBySessionId.set(sid, {
+          sessionId: sid,
+          groupId: env.groupId,
+          state: 'loaded',
+          persisted: ownedPersistenceHandles.has(sid),
+          title: env.title ?? `Group (${env.memberAgentIds.join(', ')})`,
+          memberAgentIds: [...env.memberAgentIds],
+          maxRelayHops: safeHops,
+          routingMode: VALID_ROUTING_MODES.has(env.routingMode)
+            ? env.routingMode
+            : getDefaultRoutingMode(),
+          createdAt,
+          updatedAt: createdAt,
+          speakerAttributions: new Map(),
+          speakerByMessageId: new Map(),
+        })
+        emitChange()
+      }
+    } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
+      const sid = normalizeSessionId(session)
+      const existing = groupsBySessionId.get(sid)
+      if (existing) {
+        const upd = rec.data as GroupRosterUpdatedEnvelope
+        if (Array.isArray(upd.memberAgentIds)) existing.memberAgentIds = [...upd.memberAgentIds]
+        if (typeof upd.title === 'string' && upd.title.trim()) existing.title = upd.title.trim()
+        if (typeof upd.maxRelayHops === 'number' && Number.isFinite(upd.maxRelayHops)) {
+          existing.maxRelayHops = Math.max(1, Math.min(10, Math.floor(upd.maxRelayHops)))
+        }
+        if (VALID_ROUTING_MODES.has(upd.routingMode)) existing.routingMode = upd.routingMode
+        if (typeof upd.updatedAt === 'string') existing.updatedAt = upd.updatedAt
+        emitChange()
+      }
+    } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
+      const sid = normalizeSessionId(session)
+      const existing = groupsBySessionId.get(sid)
+      const sp = rec.data as GroupTurnSpeakerEnvelope
+      if (existing && sp.messageId && sp.agentId) {
+        existing.speakerAttributions.set(sp.messageId, toAttributionView(sp))
+        existing.speakerByMessageId.set(sp.messageId, {
+          agentId: sp.agentId,
+          displayName: sp.displayName || sp.agentId,
+          ...(sp.error ? { failed: true } : {}),
+        })
+      }
     }
   })
 
   ctx.on('session/disposed', session => {
     const sid = normalizeSessionId(session)
     orchestrator.cleanupSession(sid)
-    if (groupsBySessionId.delete(sid)) {
-      emitChange()
+    nonGroupSessionIds.delete(sid)
+    pendingWakeOnIdle.delete(sid)
+    const ownedHandle = ownedPersistenceHandles.get(sid)
+    if (ownedHandle) {
+      ownedPersistenceHandles.delete(sid)
+      void ownedHandle.close().catch(() => {})
+    }
+    const existing = groupsBySessionId.get(sid)
+    if (existing) {
+      // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
+      if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
+        existing.state = 'indexed'
+        emitChange()
+      } else {
+        groupsBySessionId.delete(sid)
+        emitChange()
+      }
     }
   })
 
@@ -901,18 +1737,51 @@ export function apply(ctx: Context, config: Config = {}): void {
     try {
       if (agent.session.header.origin === 'subagent') return
       if (message.source.kind !== 'user') return
+      const sid = normalizeSessionId(agent.session)
+      if (resumingInboxSessions.has(sid)) return
       const rec = ensureGroupRecord(agent.session)
       if (!rec) return
-      orchestrator.interruptRelay(rec.sessionId, {
+      const interrupted = orchestrator.interruptRelay(rec.sessionId, {
         abortActiveStream: getInterruptActiveStream(),
       })
+      if (interrupted) {
+        // ReactLoopAgent exits `kick()` without re-checking inbox when `pre-step` returns `messages: []`
+        // at `step === 0` (`agent.ts:362`), so schedule an exact wake once this turn returns to `idle`.
+        pendingWakeOnIdle.add(sid)
+      }
     } catch (err) {
       reportError('group-chat:inbox-brake', err)
     }
   })
 
+  // 1b. Resume queued human interruption messages immediately when the braked turn settles to `idle` (`G-P1-01`)
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status !== 'idle') return
+    const sid = normalizeSessionId(agent.session)
+    if (!pendingWakeOnIdle.delete(sid)) return
+    if (resumingInboxSessions.has(sid)) return
+    if (agent.inbox.nextStep.length === 0 && agent.inbox.nextTurn.length === 0) return
+
+    resumingInboxSessions.add(sid)
+    try {
+      const nextSteps = agent.inbox.splice('next-step', 0, Infinity, [])
+      const nextTurns = agent.inbox.splice('next-turn', 0, Infinity, [])
+      for (const msg of nextSteps) {
+        agent.steer(msg)
+      }
+      for (const msg of nextTurns) {
+        agent.followup(msg)
+      }
+    } catch (err) {
+      reportError('group-chat:resume-inbox', err)
+    } finally {
+      resumingInboxSessions.delete(sid)
+    }
+  })
+
   // 2. Intercept default single-agent ReactLoopAgent step on group sessions (`prepend: true`)
-  //    and hand off cleanly to `GroupOrchestrator` without triggering single-agent recall or LLM calls.
+  //    Synchronously await `GroupOrchestrator` inside `agent/pre-step`, reusing the outer loop's
+  //    `turn`, `step`, cancellation `signal`, and emitting canonical `agent/assistant-stream` frames (`G-P1-01`/`G-P1-02`).
   ctx.on(
     'agent/pre-step',
     async (payload, next) => {
@@ -924,35 +1793,42 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (userMsgs.length === 0) {
         return { kind: 'enter', messages: [] }
       }
-      const combinedText = userMsgs
-        .flatMap(m => m.content)
-        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
-        .map(b => b.text)
-        .join('\n')
-        .trim()
 
-      // Persist human message immediately, then trigger multi-agent orchestrator asynchronously
-      // so the single-agent loop closes cleanly with zero model call (`step === 0 && messages.length === 0`).
+      const textParts: string[] = []
+      let hasNonTextAttachment = false
       for (const msg of userMsgs) {
         payload.agent.session.append('user/message', msg, { surfaceOp: 'append' })
+        for (const block of msg.content) {
+          if (block.type === 'text' && block.text.trim().length > 0) {
+            textParts.push(block.text.trim())
+          } else if (block.type === 'image' || block.type === 'file') {
+            hasNonTextAttachment = true
+          }
+        }
       }
+
+      const combinedText = textParts.join('\n').trim() || (hasNonTextAttachment ? '[attachment]' : '')
       if (combinedText.length > 0) {
-        void orchestrator
-          .runHumanTurn(
-            {
-              session: payload.agent.session,
-              groupId: rec.groupId,
-              memberAgentIds: rec.memberAgentIds,
-              maxRelayHops: rec.maxRelayHops,
-              routingMode: rec.routingMode,
-              speakerByMessageId: rec.speakerByMessageId,
+        await orchestrator.runHumanTurn(
+          {
+            session: payload.agent.session,
+            groupId: rec.groupId,
+            memberAgentIds: rec.memberAgentIds,
+            maxRelayHops: rec.maxRelayHops,
+            routingMode: rec.routingMode,
+            speakerByMessageId: rec.speakerByMessageId,
+          },
+          combinedText,
+          {
+            appendHumanMessage: false,
+            externalTurn: {
+              turn: payload.turn,
+              startStep: payload.step,
+              agent: payload.agent,
+              signal: payload.signal,
             },
-            combinedText,
-            { appendHumanMessage: false },
-          )
-          .catch(err => {
-            reportError('group-chat:pre-step-relay', err)
-          })
+          },
+        )
       }
       return { kind: 'enter', messages: [] }
     },
@@ -1014,7 +1890,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       webBridge?.dispose()
       webBridge = mountGroupChatWebRoutes(
         child.webServer,
-        () => buildSnapshot(),
+        req => {
+          let fullSessionId: string | undefined
+          try {
+            const parsedUrl = new URL(req.url ?? GROUP_CHAT_SNAPSHOT_PATH, 'http://localhost')
+            const sidParam = parsedUrl.searchParams.get('sessionId')?.trim()
+            if (sidParam) fullSessionId = sidParam
+          } catch {
+            // Ignore malformed URL query
+          }
+          return buildSnapshot(
+            fullSessionId ? { fullSpeakersForSessionId: fullSessionId } : undefined,
+          )
+        },
         rejectUnauthorized,
         async (payload: GroupChatClientActionRequest) => {
           switch (payload.action) {
@@ -1022,7 +1910,9 @@ export function apply(ctx: Context, config: Config = {}): void {
               return createGroupSession({
                 ...(payload.title === undefined ? {} : { title: payload.title }),
                 memberAgentIds: payload.memberAgentIds,
-                ...(payload.maxRelayHops === undefined ? {} : { maxRelayHops: payload.maxRelayHops }),
+                ...(payload.maxRelayHops === undefined
+                  ? {}
+                  : { maxRelayHops: payload.maxRelayHops }),
                 ...(payload.routingMode === undefined ? {} : { routingMode: payload.routingMode }),
                 ...(payload.cwd === undefined ? {} : { cwd: payload.cwd }),
               })
@@ -1032,11 +1922,14 @@ export function apply(ctx: Context, config: Config = {}): void {
                 ...(payload.memberAgentIds === undefined
                   ? {}
                   : { memberAgentIds: payload.memberAgentIds }),
-                ...(payload.maxRelayHops === undefined ? {} : { maxRelayHops: payload.maxRelayHops }),
+                ...(payload.maxRelayHops === undefined
+                  ? {}
+                  : { maxRelayHops: payload.maxRelayHops }),
                 ...(payload.routingMode === undefined ? {} : { routingMode: payload.routingMode }),
               })
             case 'send_message':
-              return sendGroupMessage(payload.sessionId, payload.text)
+              // G-P2-04: Return immediately with accepted turn metadata; relay progress streams via SSE + agent/assistant-stream.
+              return enqueueGroupMessage(payload.sessionId, payload.text)
             case 'stop_relay':
               return {
                 stopped: stopGroupRelay(payload.sessionId, {
@@ -1051,6 +1944,14 @@ export function apply(ctx: Context, config: Config = {}): void {
                   ? {}
                   : { keepRecentMessages: payload.keepRecentMessages }),
               })
+            case 'get_speakers':
+              return {
+                sessionId: normalizeSessionId(payload.sessionId),
+                speakerByMessageId: getGroupSpeakers(payload.sessionId, {
+                  ...(payload.messageIds === undefined ? {} : { messageIds: payload.messageIds }),
+                  ...(payload.sinceTurn === undefined ? {} : { sinceTurn: payload.sinceTurn }),
+                }),
+              }
             default:
               throw new GroupChatError(
                 `Unsupported group-chat action "${String((payload as { action?: unknown }).action)}"`,
@@ -1058,6 +1959,9 @@ export function apply(ctx: Context, config: Config = {}): void {
                 400,
               )
           }
+        },
+        err => {
+          reportError('group-chat:http-bridge', err)
         },
       )
 
@@ -1092,9 +1996,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
           const lines = all.map(
             g =>
-              `- ${g.title} (session: ${g.sessionId}, mode: ${g.routingMode}, maxHops: ${String(g.maxRelayHops)}, members: ${g.memberAgentIds.join(', ')})`,
+              `- ${g.title} [${g.state}] (session: ${g.sessionId}, mode: ${g.routingMode}, maxHops: ${String(g.maxRelayHops)}, members: ${g.memberAgentIds.join(', ')})`,
           )
-          return { kind: 'success', text: `Active Group Chats:\n${lines.join('\n')}` }
+          return { kind: 'success', text: `Group Chats:\n${lines.join('\n')}` }
         }
 
         if (sub === 'create') {
@@ -1207,12 +2111,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     listGroups: () => buildSnapshot().groups,
     getGroup: sessionOrId => {
       const rec = ensureGroupRecord(sessionOrId)
-      return rec ? toGroupView(rec) : undefined
+      return rec ? toGroupView(rec, { includeAllSpeakers: true }) : undefined
     },
+    getGroupSpeakers,
     getRelayState: sessionOrId => orchestrator.getRelayState(normalizeSessionId(sessionOrId)),
+    refreshPersistedGroups: refreshPersistedGroupIndex,
     createGroupSession,
     updateGroupRoster,
     sendGroupMessage,
+    enqueueGroupMessage,
     stopGroupRelay,
     compactGroupSession: runCompactGroupSession,
     onSpeakerRequest(listener) {
@@ -1221,7 +2128,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         requestObservers.delete(listener)
       }
     },
-    getSnapshot: buildSnapshot,
+    getSnapshot: () => buildSnapshot(),
     subscribe(listener) {
       listeners.add(listener)
       return () => {
@@ -1232,14 +2139,27 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.provide('apsisGroupChat', service)
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposed = true
     orchestrator.disposeAll()
     unregisterStreamTopic?.()
     unregisterStreamTopic = undefined
     webBridge?.dispose()
     webBridge = undefined
+    const pendingInits = [...pendingPersistenceInit.values()]
+    if (pendingInits.length > 0) {
+      await Promise.allSettled(pendingInits)
+    }
+    const openHandles = [...ownedPersistenceHandles.values()]
+    ownedPersistenceHandles.clear()
+    if (openHandles.length > 0) {
+      await Promise.allSettled(openHandles.map(h => h.close()))
+    }
     groupsBySessionId.clear()
+    nonGroupSessionIds.clear()
+    persistedScannedRevisions.clear()
+    pendingWakeOnIdle.clear()
+    resumingInboxSessions.clear()
     listeners.clear()
     requestObservers.clear()
   })

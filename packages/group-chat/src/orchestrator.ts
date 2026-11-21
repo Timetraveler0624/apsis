@@ -1,14 +1,35 @@
+import type { Agent, AssistantStreamFrame } from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import {
+  AssistantStreamAccumulator,
   BlockAssembler,
+  CONTEXT_WINDOW_EXCEEDED_CODE,
+  LlmError,
   createAssistantMessage,
   createUserMessage,
+  isContextWindowExceededError,
+  type AssistantStreamRecord,
+  type ContentBlock,
+  type FileBlock,
+  type FinishReason,
   type GenerateOptions,
+  type LlmAttemptId,
+  type LlmFailure,
+  type LlmResolvedModelInfo,
   type LlmRuntime,
   type Message,
+  type ReplayEnvelope,
   type StreamChunk,
+  type TokenUsage,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm'
-import { appendPluginRecord, type Session } from '@deepseek-ai/dsh-session'
+import {
+  appendPluginRecord,
+  type Session,
+  type SessionId,
+  type SessionSeq,
+} from '@deepseek-ai/dsh-session'
+import { estimateProjectedRequestTokens } from './compaction.js'
 import {
   projectMessagesForSpeaker,
   type HistoricalSpeakerAttribution,
@@ -77,6 +98,14 @@ export interface GroupOrchestratorDeps {
   readonly getInterruptActiveStreamOnUserMessage: () => boolean
   readonly getEnablePerTurnMemoryRecall: () => boolean
   readonly getSharePublicFactsInGroup: () => boolean
+  readonly resolveFileBlock?: (block: FileBlock) => string
+  readonly resolveLiveAgent?: (sessionId: string) => Agent | undefined
+  readonly emitAssistantStreamFrame?: (agent: Agent, frame: AssistantStreamFrame) => void
+  readonly autoCompactSession?: (input: {
+    readonly runCtx: GroupSessionRunContext
+    readonly keepRecentMessages?: number
+    readonly signal: AbortSignal
+  }) => Promise<{ readonly compacted: boolean }>
   readonly onRelayStateChange: (sessionId: string) => void
   readonly onSpeakerMessageCommitted: (sessionId: string, record: GroupTurnSpeakerEnvelope) => void
   readonly onSpeakerRequestBuilt?: (info: {
@@ -105,9 +134,17 @@ export interface RunGroupTurnResult {
   readonly relayHopsUsed: number
 }
 
+export interface ExternalTurnOwnership {
+  readonly turn: number
+  readonly startStep: number
+  readonly agent?: Agent
+  readonly signal: AbortSignal
+}
+
 interface ActiveRelayController {
   runId: number
   thinkingAgentId: string | null
+  activeAttemptId: string | null
   queuedAgentIds: string[]
   remainingRelayHops: number
   interruptedByUser: boolean
@@ -117,11 +154,142 @@ interface ActiveRelayController {
   abortController: AbortController | null
   cancelQueuedOnly: boolean
   activePromise: Promise<void> | null
+  attemptCounter: number
+  streamRevision: number
+}
+
+/**
+ * Mirrors upstream DSH `AssistantStreamAttempt` (`dsh-agent-loop/src/assistant-stream.ts`)
+ * so group speakers emit canonical `agent/assistant-stream` frames and commit durable stream records.
+ */
+class GroupAssistantStreamAttempt {
+  private readonly accumulator = new AssistantStreamAccumulator()
+  private readonly assembler = new BlockAssembler()
+  private index = 0
+  private started = false
+  private terminal = false
+  readonly attemptId: LlmAttemptId
+
+  constructor(
+    sessionId: SessionId,
+    attempt: number,
+    private readonly nextRevision: () => number,
+    readonly turn: number,
+    readonly step: number,
+    private readonly emit?: (frame: AssistantStreamFrame) => void,
+  ) {
+    this.attemptId = brandString<LlmAttemptId>(`${String(sessionId)}:grp:${String(attempt)}`)
+  }
+
+  get hasStarted(): boolean {
+    return this.started
+  }
+
+  get ended(): boolean {
+    return this.terminal
+  }
+
+  start(): void {
+    if (this.started) return
+    this.started = true
+    this.emit?.({
+      type: 'start',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      turn: this.turn,
+      step: this.step,
+    })
+  }
+
+  push(chunk: StreamChunk): void {
+    const normalized: StreamChunk =
+      (chunk.type === 'text-delta' ||
+        chunk.type === 'reasoning-delta' ||
+        chunk.type === 'tool-call-delta' ||
+        chunk.type === 'block-start' ||
+        chunk.type === 'block-end') &&
+      (typeof chunk.index !== 'number' || !Number.isSafeInteger(chunk.index) || chunk.index < 0)
+        ? ({ ...chunk, index: 0 } as StreamChunk)
+        : chunk
+    const timed = this.accumulator.push({ time: Date.now(), chunk: normalized })
+    this.assembler.push(timed.chunk)
+    this.emit?.({
+      type: 'chunk',
+      attemptId: this.attemptId,
+      revision: this.nextRevision(),
+      index: this.index++,
+      time: timed.time,
+      chunk: timed.chunk,
+    })
+  }
+
+  settle(
+    eventType: 'assistant/message' | 'assistant/attempt',
+    append: () => SessionSeq,
+  ): SessionSeq {
+    let seq: SessionSeq
+    try {
+      seq = append()
+    } catch (error: unknown) {
+      this.abandon()
+      throw error
+    }
+    this.terminal = true
+    if (this.started) {
+      this.emit?.({
+        type: 'end',
+        attemptId: this.attemptId,
+        revision: this.nextRevision(),
+        index: this.index,
+        outcome: { kind: 'committed', eventType, seq },
+      })
+    }
+    return seq
+  }
+
+  abandon(): void {
+    if (this.terminal) return
+    this.terminal = true
+    if (this.started) {
+      this.emit?.({
+        type: 'end',
+        attemptId: this.attemptId,
+        revision: this.nextRevision(),
+        index: this.index,
+        outcome: { kind: 'abandoned' },
+      })
+    }
+  }
+
+  get stream(): AssistantStreamRecord[] {
+    return [...this.accumulator.snapshot()]
+  }
+
+  blocks(): ContentBlock[] {
+    return this.assembler.blocks()
+  }
+
+  interruptedBlocks(): ContentBlock[] {
+    return this.assembler.interruptedBlocks()
+  }
+
+  get usage(): TokenUsage | undefined {
+    return this.assembler.usage
+  }
+
+  get finish(): FinishReason {
+    return this.assembler.finish
+  }
+
+  get replayState(): ReplayEnvelope | undefined {
+    return this.assembler.replayState
+  }
 }
 
 function defaultRelayState(): GroupRelayLiveState {
   return {
     thinkingAgentId: null,
+    activeAttemptId: null,
     queuedAgentIds: [],
     remainingRelayHops: 0,
     interruptedByUser: false,
@@ -178,7 +346,7 @@ function buildSpeakerPrivateRecallMessage(
   return { message, badges }
 }
 
-function computeNextTurnNumber(session: Session): number {
+export function computeNextTurnNumber(session: Session): number {
   let maxTurn = 0
   const events = session.snapshotEvents()
   for (const ev of events) {
@@ -214,9 +382,10 @@ function buildRecentTranscript(
         text,
       })
     } else if (msg.role === 'assistant') {
+      const author = speakerByMessageId.get(String(msg.id))
+      if (author?.failed) continue
       const text = extractPlainText(msg)
       if (!text) continue
-      const author = speakerByMessageId.get(String(msg.id))
       out.push({
         speakerLabel: author ? `[${author.displayName} (@${author.agentId})]` : '[Assistant]',
         agentId: author?.agentId ?? null,
@@ -227,10 +396,50 @@ function buildRecentTranscript(
   return out
 }
 
+function normalizeFailure(err: unknown): { readonly error: Error; readonly failure: LlmFailure } {
+  if (err instanceof LlmError) {
+    return { error: err, failure: err.failure }
+  }
+  const message = err instanceof Error ? err.message : String(err)
+  const rawCode = (err as { code?: unknown } | undefined)?.code
+  const code = typeof rawCode === 'string' && rawCode.trim().length > 0 ? rawCode.trim() : 'GROUP_SPEAKER_ERROR'
+  const error = err instanceof Error ? err : new Error(message)
+  return { error, failure: { message, code } }
+}
+
+function isOverflowFailure(failure: LlmFailure): boolean {
+  return (
+    failure.code === CONTEXT_WINDOW_EXCEEDED_CODE ||
+    isContextWindowExceededError(failure.message)
+  )
+}
+
+type SpeakerStepOutcome =
+  | {
+      readonly status: 'spoken'
+      readonly messageId: string
+      readonly replyText: string
+      readonly speakerRecord: GroupTurnSpeakerEnvelope
+    }
+  | {
+      readonly status: 'aborted'
+      readonly messageId?: string
+      readonly speakerRecord?: GroupTurnSpeakerEnvelope
+    }
+  | {
+      readonly status: 'failed'
+      readonly error: Error
+      readonly failure: LlmFailure
+      readonly messageId: string
+      readonly speakerRecord: GroupTurnSpeakerEnvelope
+    }
+
 /**
  * Per-session group relay orchestrator enforcing:
  * - hard `maxRelayHops` ceiling,
  * - strict per-speaker isolated prompt & memory projection,
+ * - synchronous outer-turn reuse + native `agent/assistant-stream` frames + Stop support,
+ * - proactive & overflow-triggered neutral compaction + visible failure reporting,
  * - instant millisecond human-interruption cancellation of queued hops (and optional active stream abort).
  */
 export class GroupOrchestrator {
@@ -246,6 +455,7 @@ export class GroupOrchestrator {
       ctrl = {
         runId: 0,
         thinkingAgentId: null,
+        activeAttemptId: null,
         queuedAgentIds: [],
         remainingRelayHops: 0,
         interruptedByUser: false,
@@ -255,6 +465,8 @@ export class GroupOrchestrator {
         abortController: null,
         cancelQueuedOnly: false,
         activePromise: null,
+        attemptCounter: 0,
+        streamRevision: 0,
       }
       this.controllers.set(cleanId, ctrl)
     }
@@ -266,6 +478,7 @@ export class GroupOrchestrator {
     if (!ctrl) return defaultRelayState()
     return {
       thinkingAgentId: ctrl.thinkingAgentId,
+      activeAttemptId: ctrl.activeAttemptId,
       queuedAgentIds: [...ctrl.queuedAgentIds],
       remainingRelayHops: ctrl.remainingRelayHops,
       interruptedByUser: ctrl.interruptedByUser,
@@ -327,9 +540,47 @@ export class GroupOrchestrator {
   }
 
   /**
+   * Start a human turn asynchronously and immediately return the accepted turn number
+   * so HTTP `send_message` never blocks across multi-hop model calls (`G-P2-04`).
+   */
+  startHumanTurnAsync(
+    runCtx: GroupSessionRunContext,
+    humanText: string,
+    options?: {
+      readonly appendHumanMessage?: boolean
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly onSettled?: () => void
+    },
+  ): { readonly turn: number; readonly promise: Promise<RunGroupTurnResult> } {
+    const sid = String(runCtx.session.id).replace(/^s_/, '')
+    const ctrl = this.getOrCreateController(sid)
+    const predictedTurn = Math.max(computeNextTurnNumber(runCtx.session), ctrl.activeTurn + 1)
+    const promise = this.runHumanTurn(runCtx, humanText, {
+      ...(options?.appendHumanMessage === undefined
+        ? {}
+        : { appendHumanMessage: options.appendHumanMessage }),
+      ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+    })
+      .catch(err => {
+        this.deps.onError('group-chat:send-message-async', err)
+        return {
+          turn: predictedTurn,
+          spokenAgentIds: [],
+          messageIds: [],
+          interrupted: false,
+          relayHopsUsed: 0,
+        }
+      })
+      .finally(() => {
+        options?.onSettled?.()
+      })
+    return { turn: predictedTurn, promise }
+  }
+
+  /**
    * Execute one full human-triggered group conversation relay cycle up to `maxRelayHops`.
-   * If a prior relay is running on this session, it is interrupted first so the new human
-   * message immediately takes precedence.
+   * When `externalTurn` is supplied (from DSH `agent/pre-step`), the orchestrator reuses the
+   * outer `ReactLoopAgent`'s turn boundary & cancellation signal instead of opening a nested turn.
    */
   async runHumanTurn(
     runCtx: GroupSessionRunContext,
@@ -338,10 +589,13 @@ export class GroupOrchestrator {
       /** When true, appends `humanText` as a new `user/message` before routing (false if caller already appended it). */
       readonly appendHumanMessage?: boolean
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      /** Outer DSH `ReactLoopAgent` turn ownership (`G-P1-01` / `G-P1-02`). */
+      readonly externalTurn?: ExternalTurnOwnership
     },
   ): Promise<RunGroupTurnResult> {
     const sid = String(runCtx.session.id).replace(/^s_/, '')
     const ctrl = this.getOrCreateController(sid)
+    const externalTurn = options?.externalTurn
 
     // Preempt any running or queued relay from an earlier human message
     const prevPromise = ctrl.activePromise
@@ -356,21 +610,44 @@ export class GroupOrchestrator {
     const abortController = new AbortController()
     const maxHops = Math.max(1, Math.min(10, Math.floor(runCtx.maxRelayHops)))
 
+    const onExternalAbort = (): void => {
+      ctrl.queuedAgentIds = []
+      ctrl.remainingRelayHops = 0
+      ctrl.interruptedByUser = true
+      ctrl.cancelQueuedOnly = true
+      if (!abortController.signal.aborted) {
+        abortController.abort(externalTurn?.signal.reason ?? { kind: 'user' })
+      }
+      this.deps.onRelayStateChange(sid)
+    }
+
+    if (externalTurn) {
+      if (externalTurn.signal.aborted) {
+        onExternalAbort()
+      } else {
+        externalTurn.signal.addEventListener('abort', onExternalAbort, { once: true })
+      }
+    }
+
     ctrl.runId = myRunId
     ctrl.abortController = abortController
-    ctrl.cancelQueuedOnly = false
-    ctrl.interruptedByUser = false
+    ctrl.cancelQueuedOnly = externalTurn?.signal.aborted ?? false
+    ctrl.interruptedByUser = externalTurn?.signal.aborted ?? false
     ctrl.queuedAgentIds = []
-    ctrl.remainingRelayHops = maxHops
+    ctrl.remainingRelayHops = abortController.signal.aborted ? 0 : maxHops
     ctrl.currentRelayHop = 0
     ctrl.thinkingAgentId = null
+    ctrl.activeAttemptId = null
 
-    const turn = computeNextTurnNumber(runCtx.session)
+    const turn = externalTurn ? externalTurn.turn : computeNextTurnNumber(runCtx.session)
     ctrl.activeTurn = turn
 
+    const liveAgent = externalTurn?.agent ?? this.deps.resolveLiveAgent?.(sid)
     const spokenAgentIds: string[] = []
     const messageIds: string[] = []
     let relayHopsUsed = 0
+    let failedSpeakersCount = 0
+    let lastSpeakerFailure: Error | null = null
 
     const runWork = async (): Promise<void> => {
       const roster = this.deps.getRosterMembers(runCtx.memberAgentIds)
@@ -379,8 +656,14 @@ export class GroupOrchestrator {
       const humanDisplayName = this.deps.getHumanDisplayName()
       const memberMap = new Map(roster.map(m => [m.agentId, m]))
 
-      runCtx.session.append('turn/start', { turn })
-      let turnEndedReason: { kind: 'completed' } | { kind: 'aborted'; reason: { kind: 'user' } } | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
+      if (!externalTurn) {
+        runCtx.session.append('turn/start', { turn })
+      }
+
+      let turnEndedReason:
+        | { kind: 'completed' }
+        | { kind: 'aborted'; reason: { kind: 'user' } }
+        | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
 
       try {
         if (options?.appendHumanMessage !== false && humanText.trim().length > 0) {
@@ -389,6 +672,11 @@ export class GroupOrchestrator {
             source: { kind: 'user' },
           })
           runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
+        }
+
+        if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
+          turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
+          return
         }
 
         const judgeInvoker = options?.customJudgeInvoker ?? this.deps.getJudgeInvoker()
@@ -418,7 +706,7 @@ export class GroupOrchestrator {
         ctrl.queuedAgentIds = [...queue]
         this.deps.onRelayStateChange(sid)
 
-        let step = 0
+        let step = (externalTurn?.startStep ?? 1) - 1
         while (queue.length > 0 && relayHopsUsed < maxHops) {
           if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
             turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
@@ -429,24 +717,44 @@ export class GroupOrchestrator {
           const speaker = memberMap.get(nextAgentId)
           if (!speaker) continue
 
-          const route = this.deps.resolveModelForMember(speaker)
-          if (!route) {
-            this.deps.onError(
-              'group-chat:resolve-model',
-              new Error(`No provider/model available for group member "${speaker.agentId}"`),
-            )
-            continue
-          }
-
           relayHopsUsed += 1
           step += 1
           ctrl.currentRelayHop = relayHopsUsed
           ctrl.thinkingAgentId = speaker.agentId
+          ctrl.activeAttemptId = null
           ctrl.queuedAgentIds = [...queue]
           ctrl.remainingRelayHops = Math.max(0, maxHops - relayHopsUsed)
           this.deps.onRelayStateChange(sid)
 
-          const committed = await this.executeSpeakerStep({
+          const route = this.deps.resolveModelForMember(speaker)
+          if (!route) {
+            const missingRouteErr = new Error(
+              `No provider/model available for group member "${speaker.agentId}"`,
+            )
+            this.deps.onError('group-chat:resolve-model', missingRouteErr)
+            const failureInfo = {
+              code: 'APSIS_GROUP_NO_MODEL',
+              message: missingRouteErr.message,
+            }
+            const failedRecord = this.appendVisibleSpeakerFailure({
+              runCtx,
+              speaker,
+              turn,
+              step,
+              relayHop: relayHopsUsed,
+              failure: failureInfo,
+            })
+            failedSpeakersCount += 1
+            lastSpeakerFailure = missingRouteErr
+            this.deps.onSpeakerMessageCommitted(sid, failedRecord)
+            ctrl.thinkingAgentId = null
+            ctrl.activeAttemptId = null
+            this.deps.onRelayStateChange(sid)
+            continue
+          }
+
+          const outcome = await this.executeSpeakerStep({
+            ctrl,
             runCtx,
             speaker,
             roster,
@@ -457,15 +765,25 @@ export class GroupOrchestrator {
             latestTriggerText: humanText,
             humanDisplayName,
             signal: abortController.signal,
+            ...(liveAgent ? { liveAgent } : {}),
           })
 
           ctrl.thinkingAgentId = null
+          ctrl.activeAttemptId = null
 
-          if (committed) {
+          if (outcome.status === 'spoken') {
             spokenAgentIds.push(speaker.agentId)
-            messageIds.push(committed.messageId)
+            messageIds.push(outcome.messageId)
             ctrl.lastSpeakerAgentId = speaker.agentId
-            this.deps.onSpeakerMessageCommitted(sid, committed.speakerRecord)
+            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
+          } else if (outcome.status === 'aborted') {
+            if (outcome.speakerRecord) {
+              this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
+            }
+          } else if (outcome.status === 'failed') {
+            failedSpeakersCount += 1
+            lastSpeakerFailure = outcome.error
+            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
           }
 
           this.deps.onRelayStateChange(sid)
@@ -477,12 +795,17 @@ export class GroupOrchestrator {
           }
 
           // If queue is empty and we still have remaining relay budget, ask router whether another member should chime in
-          if (queue.length === 0 && relayHopsUsed < maxHops && committed && committed.replyText.length > 0) {
+          if (
+            queue.length === 0 &&
+            relayHopsUsed < maxHops &&
+            outcome.status === 'spoken' &&
+            outcome.replyText.length > 0
+          ) {
             const remaining = maxHops - relayHopsUsed
             const followUp = await selectNextGroupSpeakers({
               routingMode: runCtx.routingMode,
               members: roster,
-              latestText: committed.replyText,
+              latestText: outcome.replyText,
               isAiRelayHop: true,
               lastSpeakerAgentId: speaker.agentId,
               roundRobinAnchorAgentId: speaker.agentId,
@@ -512,28 +835,46 @@ export class GroupOrchestrator {
             }
           }
         }
+
+        // G-P1-03: If every attempted speaker in this relay round failed (zero successful replies),
+        // propagate the failure so `turn/end` accurately records `error` instead of `completed`.
+        if (
+          failedSpeakersCount > 0 &&
+          spokenAgentIds.length === 0 &&
+          !abortController.signal.aborted &&
+          !ctrl.cancelQueuedOnly &&
+          lastSpeakerFailure
+        ) {
+          throw lastSpeakerFailure
+        }
       } catch (err) {
         if (abortController.signal.aborted || ctrl.cancelQueuedOnly) {
           turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
         } else {
+          const { failure } = normalizeFailure(err)
           this.deps.onError('group-chat:run-turn', err)
           turnEndedReason = {
             kind: 'error',
             error: {
-              message: err instanceof Error ? err.message : String(err),
-              code: 'GROUP_CHAT_ERROR',
+              message: failure.message,
+              code: failure.code,
             },
           }
           throw err
         }
       } finally {
-        try {
-          runCtx.session.append('turn/end', { turn, reason: turnEndedReason })
-        } catch {
-          // Best-effort durable close
+        if (externalTurn) {
+          externalTurn.signal.removeEventListener('abort', onExternalAbort)
+        } else {
+          try {
+            runCtx.session.append('turn/end', { turn, reason: turnEndedReason })
+          } catch {
+            // Best-effort durable close
+          }
         }
         if (ctrl.runId === myRunId) {
           ctrl.thinkingAgentId = null
+          ctrl.activeAttemptId = null
           ctrl.queuedAgentIds = []
           ctrl.remainingRelayHops = 0
           ctrl.abortController = null
@@ -556,7 +897,88 @@ export class GroupOrchestrator {
     }
   }
 
+  private appendVisibleSpeakerFailure(input: {
+    readonly runCtx: GroupSessionRunContext
+    readonly speaker: GroupMemberInfo
+    readonly turn: number
+    readonly step: number
+    readonly relayHop: number
+    readonly provider?: string
+    readonly model?: string
+    readonly failure: { readonly code: string; readonly message: string }
+    readonly live?: GroupAssistantStreamAttempt
+  }): GroupTurnSpeakerEnvelope {
+    const { runCtx, speaker, turn, step, relayHop, provider, model, failure, live } = input
+    const noticeText = `[${speaker.displayName} (@${speaker.agentId}) failed to reply (${failure.code}): ${failure.message}]`
+    const assistantMsg = createAssistantMessage({
+      content: [{ type: 'text', text: noticeText }],
+      source: {
+        provider: provider ?? 'group-chat',
+        model: model ?? 'unavailable',
+      },
+    })
+
+    const appendMsg = (): SessionSeq =>
+      runCtx.session.append(
+        'assistant/message',
+        {
+          turn,
+          step,
+          message: assistantMsg,
+          interrupted: true as const,
+          stream: live ? live.stream : [],
+          ...(live?.usage === undefined ? {} : { usage: live.usage }),
+        },
+        { surfaceOp: 'append' },
+      ).seq
+
+    if (live && live.hasStarted && !live.ended) {
+      live.settle('assistant/message', appendMsg)
+    } else {
+      appendMsg()
+    }
+
+    const speakerRecord: GroupTurnSpeakerEnvelope = {
+      turn,
+      messageId: String(assistantMsg.id),
+      agentId: speaker.agentId,
+      displayName: speaker.displayName,
+      relayHop,
+      ...(provider ? { provider } : {}),
+      ...(model ? { model } : {}),
+      error: failure,
+    }
+    appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
+    runCtx.speakerByMessageId.set(String(assistantMsg.id), {
+      agentId: speaker.agentId,
+      displayName: speaker.displayName,
+      failed: true,
+    })
+    return speakerRecord
+  }
+
+  private async resolveModelInfoSafe(
+    provider: string,
+    model: string,
+    signal: AbortSignal,
+  ): Promise<LlmResolvedModelInfo | undefined> {
+    const llm = this.deps.getLlm() as LlmRuntime & {
+      resolveModelInfo?: (
+        provider: string,
+        model: string,
+        signal?: AbortSignal,
+      ) => Promise<LlmResolvedModelInfo>
+    }
+    if (typeof llm.resolveModelInfo !== 'function') return undefined
+    try {
+      return await llm.resolveModelInfo(provider, model, signal)
+    } catch {
+      return undefined
+    }
+  }
+
   private async executeSpeakerStep(input: {
+    readonly ctrl: ActiveRelayController
     readonly runCtx: GroupSessionRunContext
     readonly speaker: GroupMemberInfo
     readonly roster: readonly GroupMemberInfo[]
@@ -567,12 +989,9 @@ export class GroupOrchestrator {
     readonly latestTriggerText: string
     readonly humanDisplayName: string
     readonly signal: AbortSignal
-  }): Promise<{
-    readonly messageId: string
-    readonly replyText: string
-    readonly speakerRecord: GroupTurnSpeakerEnvelope
-  } | null> {
-    const { runCtx, speaker, roster, route, turn, step, relayHop, signal } = input
+    readonly liveAgent?: Agent
+  }): Promise<SpeakerStepOutcome> {
+    const { ctrl, runCtx, speaker, roster, route, turn, step, relayHop, signal, liveAgent } = input
     const sid = String(runCtx.session.id).replace(/^s_/, '')
 
     const personaPrompt = this.deps.readPersonaPrompt(speaker.agentId)
@@ -644,23 +1063,66 @@ export class GroupOrchestrator {
       }
     }
 
-    if (signal.aborted) return null
+    if (signal.aborted) return { status: 'aborted' }
 
-    const projected = projectMessagesForSpeaker({
-      speaker: {
-        agentId: speaker.agentId,
-        displayName: speaker.displayName,
-        provider: route.provider,
-        model: route.model,
-      },
-      roster,
-      speakerPersonaPrompt: personaPrompt,
-      speakerFrozenMemoryPrompt: frozenMemoryPrompt,
-      historyMessages: runCtx.session.deriveMessages(),
-      speakerByMessageId: runCtx.speakerByMessageId,
-      speakerTurnRecallMessage: turnRecallMsg,
-      humanDisplayName: input.humanDisplayName,
-    })
+    // Resolve member model capabilities (inputModalities for G-P2-02, contextWindow for G-P1-03)
+    const modelInfo = await this.resolveModelInfoSafe(route.provider, route.model, signal)
+    if (signal.aborted) return { status: 'aborted' }
+
+    const buildProjected = (): ProjectedSpeakerRequest =>
+      projectMessagesForSpeaker({
+        speaker: {
+          agentId: speaker.agentId,
+          displayName: speaker.displayName,
+          provider: route.provider,
+          model: route.model,
+          ...(modelInfo?.inputModalities !== undefined
+            ? { inputModalities: modelInfo.inputModalities }
+            : {}),
+        },
+        roster,
+        speakerPersonaPrompt: personaPrompt,
+        speakerFrozenMemoryPrompt: frozenMemoryPrompt,
+        historyMessages: runCtx.session.deriveMessages(),
+        speakerByMessageId: runCtx.speakerByMessageId,
+        speakerTurnRecallMessage: turnRecallMsg,
+        humanDisplayName: input.humanDisplayName,
+        ...(this.deps.resolveFileBlock ? { resolveFileBlock: this.deps.resolveFileBlock } : {}),
+      })
+
+    let projected = buildProjected()
+
+    // G-P1-03: Proactive per-speaker context pressure check -> automatic neutral third-party compaction
+    const contextWindow = modelInfo?.context?.contextWindow
+    if (
+      typeof contextWindow === 'number' &&
+      Number.isFinite(contextWindow) &&
+      contextWindow > 0 &&
+      this.deps.autoCompactSession
+    ) {
+      const reservedOutput =
+        typeof modelInfo?.defaultMaxTokens === 'number' && modelInfo.defaultMaxTokens > 0
+          ? Math.min(modelInfo.defaultMaxTokens, Math.floor(contextWindow * 0.35))
+          : Math.min(4096, Math.floor(contextWindow * 0.2))
+      const thresholdTokens = Math.max(128, Math.floor((contextWindow - reservedOutput) * 0.8))
+      const estimatedTokens = estimateProjectedRequestTokens(projected.system, projected.messages)
+      if (estimatedTokens >= thresholdTokens) {
+        try {
+          const compactRes = await this.deps.autoCompactSession({
+            runCtx,
+            keepRecentMessages: 4,
+            signal,
+          })
+          if (signal.aborted) return { status: 'aborted' }
+          if (compactRes.compacted) {
+            projected = buildProjected()
+          }
+        } catch (err) {
+          if (signal.aborted) return { status: 'aborted' }
+          this.deps.onError('group-chat:auto-compact', err)
+        }
+      }
+    }
 
     this.deps.onSpeakerRequestBuilt?.({
       sessionId: sid,
@@ -670,94 +1132,274 @@ export class GroupOrchestrator {
     })
 
     runCtx.session.append('step/start', { turn, step })
-    const assembler = new BlockAssembler()
-    let abortedMidStream = false
 
+    const emitFrame =
+      liveAgent && this.deps.emitAssistantStreamFrame
+        ? (frame: AssistantStreamFrame): void => {
+            this.deps.emitAssistantStreamFrame?.(liveAgent, frame)
+          }
+        : undefined
+
+    let overflowRetried = false
     try {
-      const llmOptions: GenerateOptions = {
-        provider: projected.provider,
-        model: projected.model,
-        system: projected.system,
-        messages: [...projected.messages],
-        sessionId: runCtx.session.id,
-        signal,
-      }
+      while (true) {
+        const live = new GroupAssistantStreamAttempt(
+          runCtx.session.id,
+          ++ctrl.attemptCounter,
+          () => ++ctrl.streamRevision,
+          turn,
+          step,
+          emitFrame,
+        )
+        ctrl.activeAttemptId = String(live.attemptId)
+        this.deps.onRelayStateChange(sid)
 
-      const stream: AsyncIterable<StreamChunk> = this.deps.getLlm().stream(llmOptions)
-      for await (const chunk of stream) {
-        if (signal.aborted) {
-          abortedMidStream = true
-          break
+        let abortedMidStream = false
+        let thrownError: unknown = null
+
+        try {
+          const llmOptions: GenerateOptions = {
+            provider: projected.provider,
+            model: projected.model,
+            system: projected.system,
+            messages: [...projected.messages],
+            sessionId: runCtx.session.id,
+            signal,
+          }
+
+          const stream: AsyncIterable<StreamChunk> = this.deps.getLlm().stream(llmOptions)
+          if (signal.aborted) {
+            return { status: 'aborted' }
+          }
+          live.start()
+          for await (const chunk of stream) {
+            if (signal.aborted) {
+              abortedMidStream = true
+              break
+            }
+            live.push(chunk)
+          }
+        } catch (err) {
+          if (signal.aborted) {
+            abortedMidStream = true
+          } else {
+            thrownError = err
+          }
         }
-        assembler.push(chunk)
-      }
-    } catch (err) {
-      if (signal.aborted) {
-        abortedMidStream = true
-      } else {
-        runCtx.session.append('step/end', { turn, step })
-        throw err
-      }
-    }
 
-    const blocks = assembler.blocks()
-    const replyText = blocks
-      .filter((b): b is Extract<(typeof blocks)[number], { type: 'text' }> => b.type === 'text')
-      .map(b => b.text)
-      .join('\n')
-      .trim()
+        // 1. Handle user/external abort cleanly (matching DSH agent-loop settlement)
+        if (abortedMidStream || signal.aborted) {
+          const partialBlocks = live.interruptedBlocks()
+          if (partialBlocks.length > 0) {
+            const assistantMsg = createAssistantMessage({
+              content: partialBlocks,
+              source: {
+                provider: projected.provider,
+                model: projected.model,
+                ...(live.replayState === undefined ? {} : { replayState: live.replayState }),
+              },
+            })
+            live.settle('assistant/message', () =>
+              runCtx.session.append(
+                'assistant/message',
+                {
+                  turn,
+                  step,
+                  message: assistantMsg,
+                  interrupted: true as const,
+                  stream: live.stream,
+                  ...(live.usage === undefined ? {} : { usage: live.usage }),
+                },
+                { surfaceOp: 'append' },
+              ).seq,
+            )
+            const speakerRecord: GroupTurnSpeakerEnvelope = {
+              turn,
+              messageId: String(assistantMsg.id),
+              agentId: speaker.agentId,
+              displayName: speaker.displayName,
+              relayHop,
+              provider: projected.provider,
+              model: projected.model,
+              ...(recallBadges.length > 0 ? { recallSummary: recallBadges } : {}),
+            }
+            appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
+            runCtx.speakerByMessageId.set(String(assistantMsg.id), {
+              agentId: speaker.agentId,
+              displayName: speaker.displayName,
+            })
+            return { status: 'aborted', messageId: String(assistantMsg.id), speakerRecord }
+          }
+          if (live.hasStarted && !live.ended) {
+            live.settle('assistant/attempt', () =>
+              runCtx.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+            )
+          }
+          return { status: 'aborted' }
+        }
 
-    if (blocks.length === 0) {
+        // 2. Inspect terminal finish / thrown error (`G-P1-03` explicit failure handling)
+        const finish = live.finish
+        const terminalFailure: LlmFailure | null =
+          thrownError !== null
+            ? normalizeFailure(thrownError).failure
+            : finish.kind === 'error'
+              ? finish.failure
+              : finish.kind === 'aborted'
+                ? finish.failure
+                : null
+
+        if (terminalFailure !== null) {
+          if (finish.kind === 'aborted' && signal.aborted) {
+            if (live.hasStarted && !live.ended) {
+              live.settle('assistant/attempt', () =>
+                runCtx.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+              )
+            }
+            return { status: 'aborted' }
+          }
+
+          // Reactive context-overflow recovery: run emergency neutral compaction once and retry
+          if (
+            !overflowRetried &&
+            isOverflowFailure(terminalFailure) &&
+            this.deps.autoCompactSession
+          ) {
+            overflowRetried = true
+            if (live.hasStarted && !live.ended) {
+              live.settle('assistant/attempt', () =>
+                runCtx.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
+              )
+            }
+            try {
+              const compactRes = await this.deps.autoCompactSession({
+                runCtx,
+                keepRecentMessages: 2,
+                signal,
+              })
+              if (signal.aborted) return { status: 'aborted' }
+              if (compactRes.compacted) {
+                projected = buildProjected()
+                this.deps.onSpeakerRequestBuilt?.({
+                  sessionId: sid,
+                  speaker,
+                  relayHop,
+                  request: projected,
+                })
+                continue
+              }
+            } catch (compactErr) {
+              this.deps.onError('group-chat:overflow-compact', compactErr)
+            }
+          }
+
+          const failureError =
+            thrownError !== null
+              ? normalizeFailure(thrownError).error
+              : LlmError.fromFailure(terminalFailure)
+          this.deps.onError('group-chat:speaker-step', failureError)
+          const failedRecord = this.appendVisibleSpeakerFailure({
+            runCtx,
+            speaker,
+            turn,
+            step,
+            relayHop,
+            provider: projected.provider,
+            model: projected.model,
+            failure: { code: terminalFailure.code, message: terminalFailure.message },
+            live,
+          })
+          return {
+            status: 'failed',
+            error: failureError,
+            failure: terminalFailure,
+            messageId: failedRecord.messageId,
+            speakerRecord: failedRecord,
+          }
+        }
+
+        // 3. Normal completion: assemble blocks & settle live stream
+        const blocks = live.blocks()
+        const replyText = blocks
+          .filter((b): b is Extract<(typeof blocks)[number], { type: 'text' }> => b.type === 'text')
+          .map(b => b.text)
+          .join('\n')
+          .trim()
+
+        if (blocks.length === 0) {
+          const emptyErr = new Error(
+            `Model "${projected.provider}/${projected.model}" returned an empty response`,
+          )
+          this.deps.onError('group-chat:speaker-empty', emptyErr)
+          const failedRecord = this.appendVisibleSpeakerFailure({
+            runCtx,
+            speaker,
+            turn,
+            step,
+            relayHop,
+            provider: projected.provider,
+            model: projected.model,
+            failure: { code: 'EMPTY_RESPONSE', message: emptyErr.message },
+            live,
+          })
+          return {
+            status: 'failed',
+            error: emptyErr,
+            failure: { code: 'EMPTY_RESPONSE', message: emptyErr.message },
+            messageId: failedRecord.messageId,
+            speakerRecord: failedRecord,
+          }
+        }
+
+        const assistantMsg = createAssistantMessage({
+          content: blocks,
+          source: {
+            provider: projected.provider,
+            model: projected.model,
+            ...(live.replayState === undefined ? {} : { replayState: live.replayState }),
+          },
+        })
+
+        live.settle('assistant/message', () =>
+          runCtx.session.append(
+            'assistant/message',
+            {
+              turn,
+              step,
+              message: assistantMsg,
+              stream: live.stream,
+              ...(live.usage === undefined ? {} : { usage: live.usage }),
+            },
+            { surfaceOp: 'append' },
+          ).seq,
+        )
+
+        const speakerRecord: GroupTurnSpeakerEnvelope = {
+          turn,
+          messageId: String(assistantMsg.id),
+          agentId: speaker.agentId,
+          displayName: speaker.displayName,
+          relayHop,
+          provider: projected.provider,
+          model: projected.model,
+          ...(recallBadges.length > 0 ? { recallSummary: recallBadges } : {}),
+        }
+
+        appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
+        runCtx.speakerByMessageId.set(String(assistantMsg.id), {
+          agentId: speaker.agentId,
+          displayName: speaker.displayName,
+        })
+
+        return {
+          status: 'spoken',
+          messageId: String(assistantMsg.id),
+          replyText,
+          speakerRecord,
+        }
+      }
+    } finally {
       runCtx.session.append('step/end', { turn, step })
-      return null
-    }
-
-    const assistantMsg = createAssistantMessage({
-      content: blocks,
-      source: {
-        provider: projected.provider,
-        model: projected.model,
-        ...(assembler.replayState === undefined ? {} : { replayState: assembler.replayState }),
-      },
-    })
-
-    runCtx.session.append(
-      'assistant/message',
-      {
-        turn,
-        step,
-        message: assistantMsg,
-        stream: [],
-        ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
-        ...(abortedMidStream ? { interrupted: true as const } : {}),
-      },
-      { surfaceOp: 'append' },
-    )
-
-    const speakerRecord: GroupTurnSpeakerEnvelope = {
-      turn,
-      messageId: String(assistantMsg.id),
-      agentId: speaker.agentId,
-      displayName: speaker.displayName,
-      relayHop,
-      provider: projected.provider,
-      model: projected.model,
-      ...(recallBadges.length > 0 ? { recallSummary: recallBadges } : {}),
-    }
-
-    appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/turn-speaker', speakerRecord)
-
-    runCtx.speakerByMessageId.set(String(assistantMsg.id), {
-      agentId: speaker.agentId,
-      displayName: speaker.displayName,
-    })
-
-    runCtx.session.append('step/end', { turn, step })
-
-    return {
-      messageId: String(assistantMsg.id),
-      replyText,
-      speakerRecord,
     }
   }
 }

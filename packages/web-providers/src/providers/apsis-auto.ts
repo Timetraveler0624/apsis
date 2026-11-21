@@ -8,8 +8,17 @@ import {
   type WebSearchResult,
   type WebSearchSource,
 } from '@deepseek-ai/dsh-web'
-import { isDeepSeekSearchReady, resolveDeepSeekSearchAuth } from '../credentials.js'
-import { clampMaxResults, isRecord, nonEmptyString, normalizeSources, requestJson, type FetchLike } from '../http.js'
+import { isDeepSeekSearchReady, resolveDeepSeekSearchAuth, resolveDeepSeekSearchTarget } from '../credentials.js'
+import {
+  ApsisWebHttpError,
+  clampMaxResults,
+  isRecord,
+  nonEmptyString,
+  normalizeSources,
+  requestJson,
+  throwIfAborted,
+  type FetchLike,
+} from '../http.js'
 import {
   APSIS_AUTO_PROVIDER_ID,
   DEEPSEEK_SEARCH_API_PROVIDER_ID,
@@ -130,11 +139,80 @@ export function mapDeepSeekSearchApiResponse(payload: unknown): WebSearchResult 
   }
 }
 
+const DEEPSEEK_ORI_QUESTION_MAX_CHARS = 128
+
+function boundedOriginalQuestion(question: string | undefined): string | undefined {
+  const collapsed = question?.replace(/\s+/gu, ' ').trim() ?? ''
+  if (collapsed.length === 0) return undefined
+  return Array.from(collapsed).slice(0, DEEPSEEK_ORI_QUESTION_MAX_CHARS).join('')
+}
+
+function readLatestUserQuestionFromSession(ctx: Context): string | undefined {
+  try {
+    const agentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get('agents')
+    const session = agentsSvc?.currentInitiator()?.session
+    if (!session || typeof session.deriveMessages !== 'function') return undefined
+    const messages = session.deriveMessages()
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i]
+      if (!msg || msg.role !== 'user') continue
+      const sourceKind = (msg as { source?: { kind?: unknown } }).source?.kind
+      if (sourceKind !== 'user') continue
+      if (Array.isArray(msg.content)) {
+        const texts = msg.content
+          .filter((block): block is { type: 'text'; text: string } => block?.type === 'text' && typeof block.text === 'string')
+          .map(block => block.text)
+        const joined = texts.join('\n').trim()
+        if (joined.length > 0) return joined
+      }
+    }
+  } catch {
+    // Ignore when agents/session services are absent
+  }
+  return undefined
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise(resolve => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export function createDeepSeekNativeDelegate(
   ctx: Context,
   getTimeoutMs: () => number,
   fetchImpl?: FetchLike,
 ): DeepSeekSearchDelegate {
+  // Sliding 1-second start-time window matching upstream @deepseek-ai/dsh-web-deepseek-api (5 req/s default) (W-P2-03)
+  const starts: number[] = []
+
+  const waitForRequestSlot = async (limit: number, signal?: AbortSignal): Promise<void> => {
+    const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 5
+    for (;;) {
+      throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
+      const now = performance.now()
+      let oldest = starts[0]
+      while (oldest !== undefined && oldest < now - 1_000) {
+        starts.shift()
+        oldest = starts[0]
+      }
+      if (oldest === undefined || starts.length < safeLimit) {
+        starts.push(now)
+        return
+      }
+      await abortableDelay(oldest + 1_001 - now, signal)
+    }
+  }
+
   return {
     async isReady(llmProvider: string | undefined): Promise<boolean> {
       return isDeepSeekSearchReady(ctx, llmProvider)
@@ -144,6 +222,7 @@ export function createDeepSeekNativeDelegate(
       llmProvider: string | undefined,
       signal?: AbortSignal,
     ): Promise<WebSearchResult> {
+      const target = resolveDeepSeekSearchTarget(ctx)
       const auth = await resolveDeepSeekSearchAuth(ctx, llmProvider)
       if (!auth) {
         throw new WebError(
@@ -151,24 +230,135 @@ export function createDeepSeekNativeDelegate(
           'WEB_PROVIDER_CREDENTIAL_MISSING',
         )
       }
-      const resp = await requestJson({
-        url: auth.endpoint,
-        method: 'POST',
-        headers: auth.headers,
-        body: {
-          query: request.query,
-          count: clampMaxResults(request.maxResults, 10, 50),
-          need_content: false,
-        },
-        timeoutMs: getTimeoutMs(),
-        signal,
-        secretsToRedact: [auth.secret],
-        providerLabel: DEEPSEEK_SEARCH_API_PROVIDER_ID,
-        fetchImpl,
-      })
-      return mapDeepSeekSearchApiResponse(resp.data)
+
+      await waitForRequestSlot(target.requestsPerSecond, signal)
+      throwIfAborted(signal, DEEPSEEK_SEARCH_API_PROVIDER_ID)
+
+      const countBound = Math.min(target.count, clampMaxResults(request.maxResults, target.count, 50))
+      const oriQuestion = target.sendOriginalQuestion
+        ? boundedOriginalQuestion(readLatestUserQuestionFromSession(ctx) ?? request.query)
+        : undefined
+
+      try {
+        const resp = await requestJson({
+          url: auth.endpoint,
+          method: 'POST',
+          headers: auth.headers,
+          body: {
+            query: request.query,
+            count: countBound,
+            need_content: false,
+            ...(oriQuestion !== undefined ? { ori_question: oriQuestion } : {}),
+          },
+          timeoutMs: getTimeoutMs(),
+          signal,
+          secretsToRedact: [auth.secret],
+          providerLabel: DEEPSEEK_SEARCH_API_PROVIDER_ID,
+          fetchImpl,
+        })
+        return mapDeepSeekSearchApiResponse(resp.data)
+      } catch (error) {
+        // Align with upstream transport.ts: HTTP 401 with an account token invalidates the rejected token
+        if (error instanceof ApsisWebHttpError && error.httpStatus === 401 && auth.kind === 'account') {
+          try {
+            await auth.rejectToken?.()
+          } catch {
+            // Report the original 401 failure even if credential removal fails
+          }
+        }
+        throw error
+      }
     },
   }
+}
+
+async function resolveThirdPartyFallback(
+  deps: ApsisAutoRouterDeps,
+  llmProvider: string | undefined,
+): Promise<{ readonly providerId: ThirdPartyProviderId; readonly resolution: WebRouteResolution } | null> {
+  const cfg = deps.getConfig()
+  const fallbackChoice = cfg.fallbackThirdPartyProvider
+  if (fallbackChoice !== 'auto') {
+    const chosen = deps.thirdPartyProviders[fallbackChoice]
+    if (chosen.available() && (await chosen.ready?.(llmProvider))) {
+      return {
+        providerId: fallbackChoice,
+        resolution: {
+          requestedProvider: APSIS_AUTO_PROVIDER_ID,
+          ...(llmProvider ? { llmProvider } : {}),
+          resolvedProviderId: fallbackChoice,
+          kind: 'third-party',
+          reason: llmProvider
+            ? `Routed ${llmProvider} conversation to configured fallback third-party engine (${fallbackChoice}).`
+            : `Using configured fallback third-party search engine (${fallbackChoice}).`,
+        },
+      }
+    }
+    return null
+  }
+
+  for (const thirdPartyId of THIRD_PARTY_PROVIDER_IDS) {
+    const candidate = deps.thirdPartyProviders[thirdPartyId]
+    if (candidate.available() && (await candidate.ready?.(llmProvider))) {
+      return {
+        providerId: thirdPartyId,
+        resolution: {
+          requestedProvider: APSIS_AUTO_PROVIDER_ID,
+          ...(llmProvider ? { llmProvider } : {}),
+          resolvedProviderId: thirdPartyId,
+          kind: 'third-party',
+          reason: llmProvider
+            ? `Routed ${llmProvider} conversation to configured third-party search engine (${thirdPartyId}).`
+            : `Using configured third-party search engine (${thirdPartyId}).`,
+        },
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Determine whether a runtime native search failure should smoothly fall back to a configured
+ * third-party search engine under `apsis-auto` (W-P2-06).
+ */
+export function isFallbackableNativeSearchError(error: unknown): boolean {
+  if (error instanceof WebError) {
+    if (
+      error.code === 'WEB_ABORTED' ||
+      error.code === 'WEB_SEARCH_DISABLED' ||
+      error.code === 'WEB_BUDGET_EXCEEDED'
+    ) {
+      return false
+    }
+    if (
+      error.code === 'WEB_PROVIDER_OAUTH_DISALLOWED' ||
+      error.code === 'WEB_PROVIDER_CREDENTIAL_MISSING' ||
+      error.code === 'WEB_PROVIDER_UNSUPPORTED_TOOL'
+    ) {
+      return true
+    }
+  }
+  if (error instanceof ApsisWebHttpError) {
+    if (error.httpStatus === 401 || error.httpStatus === 403 || error.httpStatus === 404) {
+      return true
+    }
+    if (
+      error.httpStatus === 400 &&
+      /tool|web_search|google_search|grounding|plugin|not supported|unsupported|unknown field|invalid.*tool/iu.test(
+        error.message,
+      )
+    ) {
+      return true
+    }
+  }
+  if (
+    error instanceof WebError &&
+    error.code === 'WEB_PROVIDER_ERROR' &&
+    /tool.*not.*support|unsupported.*tool|web_search_tool_result_error/iu.test(error.message)
+  ) {
+    return true
+  }
+  return false
 }
 
 export async function resolveAutoRoute(
@@ -214,40 +404,17 @@ export async function resolveAutoRoute(
 
   // 2. Smooth fallback to explicitly configured third-party search engine (zero implicit unknown-provider leakage)
   const fallbackChoice = cfg.fallbackThirdPartyProvider
+  const fallbackHit = await resolveThirdPartyFallback(deps, llmProvider)
+  if (fallbackHit) {
+    return fallbackHit.resolution
+  }
   if (fallbackChoice !== 'auto') {
-    const chosen = deps.thirdPartyProviders[fallbackChoice]
-    if (chosen.available() && (await chosen.ready?.(llmProvider))) {
-      return {
-        requestedProvider: APSIS_AUTO_PROVIDER_ID,
-        ...(llmProvider ? { llmProvider } : {}),
-        resolvedProviderId: fallbackChoice,
-        kind: 'third-party',
-        reason: llmProvider
-          ? `Routed ${llmProvider} conversation to configured fallback third-party engine (${fallbackChoice}).`
-          : `Using configured fallback third-party search engine (${fallbackChoice}).`,
-      }
-    }
     return {
       requestedProvider: APSIS_AUTO_PROVIDER_ID,
       ...(llmProvider ? { llmProvider } : {}),
       resolvedProviderId: null,
       kind: 'unconfigured',
       reason: `Fallback third-party provider "${fallbackChoice}" is not configured or ready.`,
-    }
-  }
-
-  for (const thirdPartyId of THIRD_PARTY_PROVIDER_IDS) {
-    const candidate = deps.thirdPartyProviders[thirdPartyId]
-    if (candidate.available() && (await candidate.ready?.(llmProvider))) {
-      return {
-        requestedProvider: APSIS_AUTO_PROVIDER_ID,
-        ...(llmProvider ? { llmProvider } : {}),
-        resolvedProviderId: thirdPartyId,
-        kind: 'third-party',
-        reason: llmProvider
-          ? `Routed ${llmProvider} conversation to configured third-party search engine (${thirdPartyId}).`
-          : `Using configured third-party search engine (${thirdPartyId}).`,
-      }
     }
   }
 
@@ -313,6 +480,43 @@ export function createApsisAutoSearchProvider(deps: ApsisAutoRouterDeps): WebSea
       })
       return { result, resolution }
     } catch (error) {
+      // W-P2-06: On runtime 401/403/404 or unsupported-tool failure from a native search backend,
+      // smoothly fall back to a ready third-party search engine before surfacing an error.
+      const isNativeAttempt = resolution.kind === 'model-grounding' || resolution.kind === 'deepseek-native'
+      if (isNativeAttempt && !signal?.aborted && isFallbackableNativeSearchError(error)) {
+        const fallback = await resolveThirdPartyFallback(deps, effectiveLlmProvider)
+        if (fallback) {
+          const fallbackResolution: WebRouteResolution = {
+            ...fallback.resolution,
+            reason: `Native search (${targetId}) failed at runtime (${error instanceof Error ? error.message.slice(0, 120) : String(error)}); fell back to ${fallback.providerId}.`,
+          }
+          try {
+            const fallbackResult = await deps.thirdPartyProviders[fallback.providerId].search(request, signal)
+            deps.onRouteExecuted?.({
+              query: request.query,
+              ...(effectiveLlmProvider ? { llmProvider: effectiveLlmProvider } : {}),
+              resolution: fallbackResolution,
+              result: fallbackResult,
+              durationMs: Date.now() - startedAt,
+              status: 'ok',
+            })
+            return { result: fallbackResult, resolution: fallbackResolution }
+          } catch (fallbackError) {
+            const fbStatus =
+              fallbackError instanceof WebError && fallbackError.code === 'WEB_ABORTED' ? 'aborted' : 'error'
+            deps.onRouteExecuted?.({
+              query: request.query,
+              ...(effectiveLlmProvider ? { llmProvider: effectiveLlmProvider } : {}),
+              resolution: fallbackResolution,
+              durationMs: Date.now() - startedAt,
+              status: fbStatus,
+              errorMessage: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+            })
+            throw fallbackError
+          }
+        }
+      }
+
       const status = error instanceof WebError && error.code === 'WEB_ABORTED' ? 'aborted' : 'error'
       deps.onRouteExecuted?.({
         query: request.query,

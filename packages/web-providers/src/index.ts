@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { IncomingMessage } from 'node:http'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -17,17 +17,27 @@ import {
   type WebSearchResult,
 } from '@deepseek-ai/dsh-web'
 import z from '@deepseek-ai/schemastery'
-import type { ApsisCoreInfraService, ApsisFieldUiMeta } from '@apsis-ai/core-infra'
+import {
+  createApsisActionHandler,
+  createApsisSnapshotHandler,
+  type ApsisCoreInfraService,
+  type ApsisFieldUiMeta,
+} from '@apsis-ai/core-infra'
 import {
   ANTHROPIC_FORBIDDEN_OAUTH_REFS,
+  isAnthropicOAuthTokenValue,
   isCredentialRefConfigured,
   isDeepSeekSearchReady,
-  readPiAiRouteHints,
-  resolveAnthropicApiKeyOnly,
   resolveDeepSeekSearchTarget,
-  resolvePiAiApiKey,
+  resolveModelGroundingEndpointAndCredential,
 } from './credentials.js'
-import { isRecord, isValidHttpUrl, nonEmptyString, normalizeBaseUrl, type FetchLike } from './http.js'
+import {
+  isValidHttpUrl,
+  nonEmptyString,
+  redactSecrets,
+  sanitizeEndpointForDisplay,
+  type FetchLike,
+} from './http.js'
 import {
   classifyNativeLlmProvider,
   createApsisAutoSearchProvider,
@@ -91,6 +101,7 @@ export * from './types.js'
 export {
   ANTHROPIC_FORBIDDEN_OAUTH_REFS,
   classifyNativeLlmProvider,
+  isAnthropicOAuthTokenValue,
   mapBochaResponse,
   mapBraveResponse,
   mapClaudeWebSearchResponse,
@@ -181,8 +192,8 @@ export const Config = z.object({
   requestTimeoutMs: z
     .number()
     .min(3_000)
-    .max(120_000)
-    .default(25_000)
+    .max(180_000)
+    .default(45_000)
     .volatile()
     .extra(
       'apsisUi',
@@ -634,29 +645,42 @@ interface HostConnectionGate {
 }
 
 const MAX_RECENT_SEARCHES = 20
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000
+const MAX_WEB_ACTION_BODY_BYTES = 64 * 1024
 
-function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
-  const body = JSON.stringify(payload)
-  res.statusCode = statusCode
-  res.setHeader('content-type', 'application/json; charset=utf-8')
-  res.setHeader('cache-control', 'no-store')
-  res.end(body)
-}
+/** Standard credential references managed by `@apsis-ai/web-providers`. */
+const BASE_MANAGED_CREDENTIAL_REFS: readonly string[] = [
+  'BOCHA_API_KEY',
+  'TAVILY_API_KEY',
+  'BRAVE_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'OPENROUTER_API_KEY',
+  'DEEPSEEK_API_KEY',
+]
 
-async function readJsonBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<unknown> {
-  const chunks: Buffer[] = []
-  let total = 0
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    total += buf.length
-    if (total > maxBytes) {
-      throw new Error('Request payload too large')
-    }
-    chunks.push(buf)
-  }
-  const text = Buffer.concat(chunks).toString('utf8').trim()
-  if (!text) return {}
-  return JSON.parse(text) as unknown
+const WEB_ACTION_SCHEMAS = {
+  set_credential: z.object({
+    action: z.const('set_credential'),
+    ref: z.string().required(),
+    value: z.string().required(),
+  }),
+  unset_credential: z.object({
+    action: z.const('unset_credential'),
+    ref: z.string().required(),
+  }),
+  probe_route: z.object({
+    action: z.const('probe_route'),
+    llmProvider: z.string(),
+  }),
+  test_search: z.object({
+    action: z.const('test_search'),
+    providerId: z.string(),
+    query: z.string(),
+    llmProvider: z.string(),
+  }),
 }
 
 function queryPreview(query: string): string {
@@ -664,10 +688,15 @@ function queryPreview(query: string): string {
   return clean.length > 96 ? `${clean.slice(0, 93)}...` : clean
 }
 
-function readActiveWebSelection(ctx: Context): { readonly searchProvider: string; readonly fetchProvider: string } {
+function readActiveWebSelection(ctx: Context): {
+  readonly configuredSearchProvider: string | undefined
+  readonly searchProvider: string
+  readonly fetchProvider: string
+} {
+  let configuredSearchProvider: string | undefined
+  let configuredFetchProvider: string | undefined
+
   const loader = ctx.get('loader')
-  let searchProvider = process.env.DSH_WEB_SEARCH_PROVIDER ?? APSIS_AUTO_PROVIDER_ID
-  let fetchProvider = process.env.DSH_WEB_FETCH_PROVIDER ?? 'http'
   if (loader) {
     try {
       for (const entry of loader.entries()) {
@@ -675,10 +704,10 @@ function readActiveWebSelection(ctx: Context): { readonly searchProvider: string
           const cfg = entry.fiber.effectiveConfig as
             | { searchProvider?: Volatile<string | undefined> | string; fetchProvider?: Volatile<string | undefined> | string }
             | undefined
-          const sp = readVolatile(cfg?.searchProvider, undefined)
-          const fp = readVolatile(cfg?.fetchProvider, undefined)
-          if (sp) searchProvider = sp
-          if (fp) fetchProvider = fp
+          const sp = nonEmptyString(readVolatile(cfg?.searchProvider, undefined))
+          const fp = nonEmptyString(readVolatile(cfg?.fetchProvider, undefined))
+          if (sp) configuredSearchProvider = sp
+          if (fp) configuredFetchProvider = fp
           break
         }
       }
@@ -686,7 +715,42 @@ function readActiveWebSelection(ctx: Context): { readonly searchProvider: string
       // Ignore loader inspection errors
     }
   }
-  return { searchProvider, fetchProvider }
+
+  // Also inspect WebRuntime's direct config when mounted standalone without cordis-plugin-loader (W-P2-07)
+  if (configuredSearchProvider === undefined || configuredFetchProvider === undefined) {
+    try {
+      const webRuntime = ctx.web as unknown as {
+        config?: { searchProvider?: Volatile<string | undefined> | string; fetchProvider?: Volatile<string | undefined> | string }
+        searchProviderEnv?: string
+        fetchProviderEnv?: string
+      }
+      if (configuredSearchProvider === undefined) {
+        configuredSearchProvider =
+          nonEmptyString(readVolatile(webRuntime.config?.searchProvider, undefined)) ??
+          nonEmptyString(webRuntime.searchProviderEnv)
+      }
+      if (configuredFetchProvider === undefined) {
+        configuredFetchProvider =
+          nonEmptyString(readVolatile(webRuntime.config?.fetchProvider, undefined)) ??
+          nonEmptyString(webRuntime.fetchProviderEnv)
+      }
+    } catch {
+      // Ignore runtime config inspection failures
+    }
+  }
+
+  if (configuredSearchProvider === undefined) {
+    configuredSearchProvider = nonEmptyString(process.env.DSH_WEB_SEARCH_PROVIDER)
+  }
+  if (configuredFetchProvider === undefined) {
+    configuredFetchProvider = nonEmptyString(process.env.DSH_WEB_FETCH_PROVIDER)
+  }
+
+  return {
+    configuredSearchProvider,
+    searchProvider: configuredSearchProvider ?? APSIS_AUTO_PROVIDER_ID,
+    fetchProvider: configuredFetchProvider ?? 'http',
+  }
 }
 
 export function createApsisWebProvidersPlugin(overrides: WebProvidersRuntimeOverrides = {}) {
@@ -720,7 +784,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     enableWebSearch: readVolatile(config.enableWebSearch, true),
     preferNativeModelSearch: readVolatile(config.preferNativeModelSearch, true),
     fallbackThirdPartyProvider: readVolatile<FallbackThirdPartyChoice>(config.fallbackThirdPartyProvider, 'auto'),
-    requestTimeoutMs: readVolatile(config.requestTimeoutMs, 25_000),
+    requestTimeoutMs: readVolatile(config.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS),
     geminiGroundingEnabled: readVolatile(config.geminiGroundingEnabled, true),
     geminiModel: readVolatile(config.geminiModel, DEFAULT_GEMINI_MODEL),
     geminiBaseURL: readVolatile(config.geminiBaseURL, ''),
@@ -760,6 +824,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     getOptionalService<ApsisCoreInfraService>(ctx, 'apsisCoreInfra')
 
   const getLedger = () => getCoreInfra()?.ledger
+  const isForegroundBudgetExceeded = (): boolean => getCoreInfra()?.isDailyForegroundBudgetExceeded() === true
 
   let cachedSnapshot: ApsisWebProvidersSnapshot = {
     revision: snapshotRevision,
@@ -794,17 +859,22 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
   }
 
   const pushSearchEvent = (event: RecentWebSearchEvent): void => {
-    recentSearches.unshift(event)
+    const safeErrorMessage = event.errorMessage ? redactSecrets(event.errorMessage) : undefined
+    const safeEvent: RecentWebSearchEvent = {
+      ...event,
+      ...(safeErrorMessage !== undefined ? { errorMessage: safeErrorMessage } : {}),
+    }
+    recentSearches.unshift(safeEvent)
     if (recentSearches.length > MAX_RECENT_SEARCHES) {
       recentSearches.length = MAX_RECENT_SEARCHES
     }
-    if (event.status === 'error' && event.errorMessage) {
+    if (safeEvent.status === 'error' && safeEvent.errorMessage) {
       lastError = {
-        at: event.timestamp,
-        where: `web:${event.resolvedProviderId}`,
-        message: event.errorMessage,
+        at: safeEvent.timestamp,
+        where: `web:${safeEvent.resolvedProviderId}`,
+        message: safeEvent.errorMessage,
       }
-    } else if (event.status === 'ok') {
+    } else if (safeEvent.status === 'ok') {
       lastError = null
     }
     cachedSnapshot = {
@@ -823,24 +893,28 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       ctx,
       getConfig: readSettings,
       getLedger,
+      isForegroundBudgetExceeded,
       fetchImpl: overrides.fetchImpl,
     }),
     'openai-web-search': createOpenAiWebSearchProvider({
       ctx,
       getConfig: readSettings,
       getLedger,
+      isForegroundBudgetExceeded,
       fetchImpl: overrides.fetchImpl,
     }),
     'claude-web-search': createClaudeWebSearchProvider({
       ctx,
       getConfig: readSettings,
       getLedger,
+      isForegroundBudgetExceeded,
       fetchImpl: overrides.fetchImpl,
     }),
     'openrouter-online': createOpenRouterOnlineProvider({
       ctx,
       getConfig: readSettings,
       getLedger,
+      isForegroundBudgetExceeded,
       fetchImpl: overrides.fetchImpl,
     }),
   }
@@ -893,7 +967,10 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     },
   })
 
-  // Direct-invocation wrapper so explicit provider selections also record telemetry
+  // Direct-invocation wrapper so explicit provider selections also record telemetry.
+  // W-P2-07: Only report `available() === true` to WebRuntime when explicitly pinned by `searchProvider`.
+  // On standalone installs with no `searchProvider` pin, `apsis-auto` is the sole `available()` provider,
+  // preventing `WEB_PROVIDER_AMBIGUOUS` while keeping all 9 providers visible in `listProviders()`.
   const wrapDirectProvider = (
     raw: WebSearchProvider,
     kind: WebRouteResolutionKind,
@@ -901,7 +978,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     id: raw.id,
     ...(raw.title !== undefined ? { title: raw.title } : {}),
     ...(raw.description !== undefined ? { description: raw.description } : {}),
-    available: () => raw.available(),
+    available: () => readActiveWebSelection(ctx).configuredSearchProvider === raw.id && raw.available(),
     ...(raw.ready ? { ready: (llmProvider: string | undefined) => raw.ready!(llmProvider) } : {}),
     async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
       const startedAt = Date.now()
@@ -980,6 +1057,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     // 2. Native DeepSeek Search API status
     const dsTarget = resolveDeepSeekSearchTarget(ctx)
     const dsReady = await isDeepSeekSearchReady(ctx, llmProvider)
+    const dsDisplayEndpoint = sanitizeEndpointForDisplay(dsTarget.baseURL)
     statuses.push({
       id: DEEPSEEK_SEARCH_API_PROVIDER_ID,
       kind: 'deepseek-native',
@@ -988,98 +1066,106 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       configured: dsReady,
       ready: cfg.enableWebSearch && dsReady,
       credentialRef: dsTarget.apiKeyEnv,
-      endpoint: dsTarget.baseURL,
+      ...(dsDisplayEndpoint ? { endpoint: dsDisplayEndpoint } : {}),
     })
 
-    // 3. Route-A model-native grounding providers
-    const geminiCred = await resolvePiAiApiKey(ctx, {
+    // 3. Route-A model-native grounding providers (strictly same-origin paired resolution: W-P1-01 / P3-P0-02)
+    const geminiResolved = await resolveModelGroundingEndpointAndCredential(ctx, {
       piProviderIds: ['google', 'gemini'],
-      overrideRef: cfg.geminiApiKeyEnv,
+      defaultBaseURL: DEFAULT_GEMINI_BASE_URL,
+      overrideBaseURL: cfg.geminiBaseURL,
+      overrideApiKeyEnv: cfg.geminiApiKeyEnv,
       defaultEnvRefs: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
       readValue: false,
     })
-    const geminiBase = normalizeBaseUrl(
-      nonEmptyString(cfg.geminiBaseURL) ?? readPiAiRouteHints(ctx, ['google', 'gemini']).baseURL ?? DEFAULT_GEMINI_BASE_URL,
-    )
+    const geminiDisplayEndpoint = sanitizeEndpointForDisplay(geminiResolved.baseURL)
     statuses.push({
       id: 'gemini-grounding',
       kind: 'model-grounding',
       title: rawModelProviders['gemini-grounding'].title ?? 'gemini-grounding',
       enabled: cfg.enableWebSearch && cfg.geminiGroundingEnabled,
-      configured: geminiCred.configured,
-      ready: cfg.enableWebSearch && cfg.geminiGroundingEnabled && geminiCred.configured,
-      ...(geminiCred.sourceRef ? { credentialRef: geminiCred.sourceRef } : {}),
-      endpoint: geminiBase,
+      configured: geminiResolved.configured,
+      ready: cfg.enableWebSearch && cfg.geminiGroundingEnabled && geminiResolved.configured && isValidHttpUrl(geminiResolved.baseURL),
+      ...(geminiResolved.sourceRef ? { credentialRef: geminiResolved.sourceRef } : {}),
+      ...(geminiDisplayEndpoint ? { endpoint: geminiDisplayEndpoint } : {}),
       model: nonEmptyString(cfg.geminiModel) ?? DEFAULT_GEMINI_MODEL,
+      ...(geminiResolved.misconfiguredReason ? { note: geminiResolved.misconfiguredReason } : {}),
     })
 
-    const openaiCred = await resolvePiAiApiKey(ctx, {
+    const openaiResolved = await resolveModelGroundingEndpointAndCredential(ctx, {
       piProviderIds: ['openai'],
-      overrideRef: cfg.openaiApiKeyEnv,
+      defaultBaseURL: DEFAULT_OPENAI_BASE_URL,
+      overrideBaseURL: cfg.openaiBaseURL,
+      overrideApiKeyEnv: cfg.openaiApiKeyEnv,
       defaultEnvRefs: ['OPENAI_API_KEY'],
       readValue: false,
     })
-    const openaiBase = normalizeBaseUrl(
-      nonEmptyString(cfg.openaiBaseURL) ?? readPiAiRouteHints(ctx, ['openai']).baseURL ?? DEFAULT_OPENAI_BASE_URL,
-    )
+    const openaiDisplayEndpoint = sanitizeEndpointForDisplay(openaiResolved.baseURL)
     statuses.push({
       id: 'openai-web-search',
       kind: 'model-grounding',
       title: rawModelProviders['openai-web-search'].title ?? 'openai-web-search',
       enabled: cfg.enableWebSearch && cfg.openaiWebSearchEnabled,
-      configured: openaiCred.configured,
-      ready: cfg.enableWebSearch && cfg.openaiWebSearchEnabled && openaiCred.configured,
-      ...(openaiCred.sourceRef ? { credentialRef: openaiCred.sourceRef } : {}),
-      endpoint: openaiBase,
+      configured: openaiResolved.configured,
+      ready: cfg.enableWebSearch && cfg.openaiWebSearchEnabled && openaiResolved.configured && isValidHttpUrl(openaiResolved.baseURL),
+      ...(openaiResolved.sourceRef ? { credentialRef: openaiResolved.sourceRef } : {}),
+      ...(openaiDisplayEndpoint ? { endpoint: openaiDisplayEndpoint } : {}),
       model: nonEmptyString(cfg.openaiModel) ?? DEFAULT_OPENAI_MODEL,
+      ...(openaiResolved.misconfiguredReason ? { note: openaiResolved.misconfiguredReason } : {}),
     })
 
-    const claudeCred = await resolveAnthropicApiKeyOnly(ctx, {
-      overrideRef: cfg.claudeApiKeyEnv,
+    const claudeResolved = await resolveModelGroundingEndpointAndCredential(ctx, {
+      piProviderIds: ['anthropic'],
+      defaultBaseURL: DEFAULT_ANTHROPIC_BASE_URL,
+      overrideBaseURL: cfg.claudeBaseURL,
+      overrideApiKeyEnv: cfg.claudeApiKeyEnv,
+      defaultEnvRefs: ['ANTHROPIC_API_KEY'],
       readValue: false,
+      strictAnthropicApiKeyOnly: true,
     })
-    const claudeBase = normalizeBaseUrl(
-      nonEmptyString(cfg.claudeBaseURL) ?? readPiAiRouteHints(ctx, ['anthropic']).baseURL ?? DEFAULT_ANTHROPIC_BASE_URL,
-    )
+    const claudeDisplayEndpoint = sanitizeEndpointForDisplay(claudeResolved.baseURL)
+    const claudeNote = claudeResolved.oauthRejected
+      ? 'OAuth/subscription tokens (sk-ant-oat*) are ignored; configure a standard ANTHROPIC_API_KEY to enable.'
+      : claudeResolved.misconfiguredReason
     statuses.push({
       id: 'claude-web-search',
       kind: 'model-grounding',
       title: rawModelProviders['claude-web-search'].title ?? 'claude-web-search',
       enabled: cfg.enableWebSearch && cfg.claudeWebSearchEnabled,
-      configured: claudeCred.configured,
-      ready: cfg.enableWebSearch && cfg.claudeWebSearchEnabled && claudeCred.configured,
-      ...(claudeCred.sourceRef ? { credentialRef: claudeCred.sourceRef } : {}),
-      endpoint: claudeBase,
+      configured: claudeResolved.configured,
+      ready: cfg.enableWebSearch && cfg.claudeWebSearchEnabled && claudeResolved.configured && isValidHttpUrl(claudeResolved.baseURL),
+      ...(claudeResolved.sourceRef ? { credentialRef: claudeResolved.sourceRef } : {}),
+      ...(claudeDisplayEndpoint ? { endpoint: claudeDisplayEndpoint } : {}),
       model: nonEmptyString(cfg.claudeModel) ?? DEFAULT_ANTHROPIC_MODEL,
-      ...(claudeCred.oauthRejected
-        ? { note: 'OAuth/subscription tokens are ignored; configure a standard ANTHROPIC_API_KEY to enable.' }
-        : {}),
+      ...(claudeNote ? { note: claudeNote } : {}),
     })
 
-    const orCred = await resolvePiAiApiKey(ctx, {
+    const orResolved = await resolveModelGroundingEndpointAndCredential(ctx, {
       piProviderIds: ['openrouter'],
-      overrideRef: cfg.openrouterApiKeyEnv,
+      defaultBaseURL: DEFAULT_OPENROUTER_BASE_URL,
+      overrideBaseURL: cfg.openrouterBaseURL,
+      overrideApiKeyEnv: cfg.openrouterApiKeyEnv,
       defaultEnvRefs: ['OPENROUTER_API_KEY'],
       readValue: false,
     })
-    const orBase = normalizeBaseUrl(
-      nonEmptyString(cfg.openrouterBaseURL) ?? readPiAiRouteHints(ctx, ['openrouter']).baseURL ?? DEFAULT_OPENROUTER_BASE_URL,
-    )
+    const orDisplayEndpoint = sanitizeEndpointForDisplay(orResolved.baseURL)
     statuses.push({
       id: 'openrouter-online',
       kind: 'model-grounding',
       title: rawModelProviders['openrouter-online'].title ?? 'openrouter-online',
       enabled: cfg.enableWebSearch && cfg.openrouterOnlineEnabled,
-      configured: orCred.configured,
-      ready: cfg.enableWebSearch && cfg.openrouterOnlineEnabled && orCred.configured,
-      ...(orCred.sourceRef ? { credentialRef: orCred.sourceRef } : {}),
-      endpoint: orBase,
+      configured: orResolved.configured,
+      ready: cfg.enableWebSearch && cfg.openrouterOnlineEnabled && orResolved.configured && isValidHttpUrl(orResolved.baseURL),
+      ...(orResolved.sourceRef ? { credentialRef: orResolved.sourceRef } : {}),
+      ...(orDisplayEndpoint ? { endpoint: orDisplayEndpoint } : {}),
       model: nonEmptyString(cfg.openrouterModel) ?? DEFAULT_OPENROUTER_MODEL,
+      ...(orResolved.misconfiguredReason ? { note: orResolved.misconfiguredReason } : {}),
     })
 
-    // 4. Third-party search engines
+    // 4. Third-party search engines (all endpoints stripped of userinfo/query/hash via sanitizeEndpointForDisplay: W-P1-02)
     const bochaRef = cfg.bochaApiKeyEnv || 'BOCHA_API_KEY'
     const bochaConfigured = await isCredentialRefConfigured(ctx, bochaRef)
+    const bochaDisplayEndpoint = sanitizeEndpointForDisplay(cfg.bochaBaseURL || DEFAULT_BOCHA_BASE_URL)
     statuses.push({
       id: 'bocha',
       kind: 'third-party',
@@ -1088,11 +1174,12 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       configured: bochaConfigured,
       ready: cfg.enableWebSearch && bochaConfigured,
       credentialRef: bochaRef,
-      endpoint: cfg.bochaBaseURL || DEFAULT_BOCHA_BASE_URL,
+      ...(bochaDisplayEndpoint ? { endpoint: bochaDisplayEndpoint } : {}),
     })
 
     const tavilyRef = cfg.tavilyApiKeyEnv || 'TAVILY_API_KEY'
     const tavilyConfigured = await isCredentialRefConfigured(ctx, tavilyRef)
+    const tavilyDisplayEndpoint = sanitizeEndpointForDisplay(cfg.tavilyBaseURL || DEFAULT_TAVILY_BASE_URL)
     statuses.push({
       id: 'tavily',
       kind: 'third-party',
@@ -1101,11 +1188,12 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       configured: tavilyConfigured,
       ready: cfg.enableWebSearch && tavilyConfigured,
       credentialRef: tavilyRef,
-      endpoint: cfg.tavilyBaseURL || DEFAULT_TAVILY_BASE_URL,
+      ...(tavilyDisplayEndpoint ? { endpoint: tavilyDisplayEndpoint } : {}),
     })
 
     const braveRef = cfg.braveApiKeyEnv || 'BRAVE_API_KEY'
     const braveConfigured = await isCredentialRefConfigured(ctx, braveRef)
+    const braveDisplayEndpoint = sanitizeEndpointForDisplay(cfg.braveBaseURL || DEFAULT_BRAVE_BASE_URL)
     statuses.push({
       id: 'brave',
       kind: 'third-party',
@@ -1114,10 +1202,11 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       configured: braveConfigured,
       ready: cfg.enableWebSearch && braveConfigured,
       credentialRef: braveRef,
-      endpoint: cfg.braveBaseURL || DEFAULT_BRAVE_BASE_URL,
+      ...(braveDisplayEndpoint ? { endpoint: braveDisplayEndpoint } : {}),
     })
 
     const searxngConfigured = isValidHttpUrl(cfg.searxngBaseURL)
+    const searxngDisplayEndpoint = searxngConfigured ? sanitizeEndpointForDisplay(cfg.searxngBaseURL) : undefined
     statuses.push({
       id: 'searxng',
       kind: 'third-party',
@@ -1125,7 +1214,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       enabled: cfg.enableWebSearch,
       configured: searxngConfigured,
       ready: cfg.enableWebSearch && searxngConfigured,
-      ...(searxngConfigured ? { endpoint: normalizeBaseUrl(cfg.searxngBaseURL) } : {}),
+      ...(searxngDisplayEndpoint ? { endpoint: searxngDisplayEndpoint } : {}),
     })
 
     return statuses
@@ -1171,10 +1260,13 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     }
   }
 
-  const refreshSnapshot = async (llmProvider?: string): Promise<ApsisWebProvidersSnapshot> => {
+  const buildSnapshotView = async (
+    llmProviderOverride?: string,
+    revision = snapshotRevision,
+  ): Promise<ApsisWebProvidersSnapshot> => {
     const cfg = readSettings()
     const selection = readActiveWebSelection(ctx)
-    const effectiveLlm = llmProvider ?? resolveCurrentLlmProvider(ctx)
+    const effectiveLlm = llmProviderOverride ?? resolveCurrentLlmProvider(ctx)
     const [providers, currentRoute] = await Promise.all([
       buildProviderStatuses(effectiveLlm),
       resolveRouteForDisplay(effectiveLlm),
@@ -1182,8 +1274,8 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     const fetchList = ctx.web.listProviders().fetch
     const fetchHealthy = fetchList.length > 0 && (await ctx.web.fetchReady(effectiveLlm))
 
-    cachedSnapshot = {
-      revision: ++snapshotRevision,
+    return {
+      revision,
       enableWebSearch: cfg.enableWebSearch,
       preferNativeModelSearch: cfg.preferNativeModelSearch,
       fallbackThirdPartyProvider: cfg.fallbackThirdPartyProvider,
@@ -1196,6 +1288,16 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       recentSearches: [...recentSearches],
       lastError,
     }
+  }
+
+  const refreshSnapshot = async (llmProvider?: string): Promise<ApsisWebProvidersSnapshot> => {
+    const explicitLlm = nonEmptyString(llmProvider)
+    if (explicitLlm !== undefined) {
+      // Request-scoped preview must NOT overwrite global cachedSnapshot.currentRoute or push misleading SSE ticks
+      return buildSnapshotView(explicitLlm, snapshotRevision)
+    }
+    const nextSnap = await buildSnapshotView(undefined, ++snapshotRevision)
+    cachedSnapshot = nextSnap
     notifySubscribers()
     return cachedSnapshot
   }
@@ -1210,11 +1312,32 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
         lastError = {
           at: Date.now(),
           where: 'web:refresh',
-          message: err instanceof Error ? err.message : String(err),
+          message: redactSecrets(err instanceof Error ? err.message : String(err)),
         }
       })
     }, 30)
     refreshTimer.unref?.()
+  }
+
+  const getAllowedCredentialRefs = (): Set<string> => {
+    const cfg = readSettings()
+    const allowed = new Set<string>(BASE_MANAGED_CREDENTIAL_REFS)
+    const configuredRefs = [
+      cfg.bochaApiKeyEnv,
+      cfg.tavilyApiKeyEnv,
+      cfg.braveApiKeyEnv,
+      cfg.geminiApiKeyEnv,
+      cfg.openaiApiKeyEnv,
+      cfg.claudeApiKeyEnv,
+      cfg.openrouterApiKeyEnv,
+    ]
+    for (const rawRef of configuredRefs) {
+      const clean = nonEmptyString(rawRef)
+      if (clean && isCredentialRefName(clean) && !ANTHROPIC_FORBIDDEN_OAUTH_REFS.has(clean.toUpperCase())) {
+        allowed.add(clean)
+      }
+    }
+    return allowed
   }
 
   const setCredential = async (ref: string, value: string): Promise<void> => {
@@ -1232,6 +1355,18 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     if (cleanValue.length === 0) {
       throw new WebError('Credential value must be non-empty.', 'WEB_INVALID_CREDENTIAL_VALUE')
     }
+    if (isAnthropicOAuthTokenValue(cleanValue)) {
+      throw new WebError(
+        'Personal Anthropic OAuth / subscription tokens (sk-ant-oat*) are strictly disallowed in web-providers credentials.',
+        'WEB_PROVIDER_OAUTH_DISALLOWED',
+      )
+    }
+    if (!getAllowedCredentialRefs().has(cleanRef)) {
+      throw new WebError(
+        `Credential reference "${cleanRef}" is outside @apsis-ai/web-providers scope and cannot be modified through this endpoint.`,
+        'WEB_CREDENTIAL_REF_OUT_OF_SCOPE',
+      )
+    }
     const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
     if (!credentials) {
       throw new WebError(
@@ -1247,6 +1382,18 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     const cleanRef = ref.trim()
     if (!isCredentialRefName(cleanRef)) {
       throw new WebError(`Invalid credential reference name "${cleanRef}".`, 'WEB_INVALID_CREDENTIAL_REF')
+    }
+    if (ANTHROPIC_FORBIDDEN_OAUTH_REFS.has(cleanRef.toUpperCase())) {
+      throw new WebError(
+        `Ref "${cleanRef}" is an Anthropic OAuth/subscription token and is strictly disallowed here.`,
+        'WEB_PROVIDER_OAUTH_DISALLOWED',
+      )
+    }
+    if (!getAllowedCredentialRefs().has(cleanRef)) {
+      throw new WebError(
+        `Credential reference "${cleanRef}" is outside @apsis-ai/web-providers scope and cannot be removed through this endpoint.`,
+        'WEB_CREDENTIAL_REF_OUT_OF_SCOPE',
+      )
     }
     const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
     if (!credentials) {
@@ -1283,7 +1430,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       result = await provider.search({ query, maxResults: 3 }, options.signal)
     }
 
-    await refreshSnapshot(options.llmProvider)
+    await refreshSnapshot()
     return {
       providerId: targetId,
       resolvedProviderId,
@@ -1323,7 +1470,7 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
     })
   })
 
-  // Mount authenticated HTTP routes for snapshot and management actions
+  // Mount authenticated HTTP routes for snapshot and management actions via shared Batch-1 core-infra helper (W-P2-01)
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -1335,92 +1482,67 @@ function applyWithOverrides(ctx: Context, config: Config, overrides: WebProvider
       const offSnapshot = child.webServer.register({
         kind: 'exact',
         path: '/api/apsis/web/snapshot',
-        async handler(req, res) {
-          const rejected = rejectUnauthorized(req)
-          if (rejected !== undefined) {
-            sendJson(res, rejected, { ok: false, error: 'Unauthorized' })
-            return
-          }
-          if (req.method !== 'GET') {
-            sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
-            return
-          }
-          try {
+        handler: createApsisSnapshotHandler({
+          rejectUnauthorized,
+          async getSnapshot(req) {
             const url = new URL(req.url ?? '/api/apsis/web/snapshot', 'http://127.0.0.1')
             const llmProvider = nonEmptyString(url.searchParams.get('llmProvider'))
-            const snap = await refreshSnapshot(llmProvider)
-            sendJson(res, 200, snap)
-          } catch (err) {
-            sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) })
-          }
-        },
+            return llmProvider ? buildSnapshotView(llmProvider) : refreshSnapshot()
+          },
+        }),
       })
 
       const offActions = child.webServer.register({
         kind: 'exact',
         path: '/api/apsis/web/actions',
-        async handler(req, res) {
-          const rejected = rejectUnauthorized(req)
-          if (rejected !== undefined) {
-            sendJson(res, rejected, { ok: false, error: 'Unauthorized' })
-            return
-          }
-          if (req.method !== 'POST') {
-            sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
-            return
-          }
-          try {
-            const body = await readJsonBody(req)
-            if (!isRecord(body) || typeof body.action !== 'string') {
-              sendJson(res, 400, { ok: false, error: 'Invalid action payload' })
-              return
-            }
-            const request = body as unknown as WebProvidersClientActionRequest
-            let result: unknown
+        handler: createApsisActionHandler<WebProvidersClientActionRequest>({
+          rejectUnauthorized,
+          maxBodyBytes: MAX_WEB_ACTION_BODY_BYTES,
+          actionSchemas: WEB_ACTION_SCHEMAS,
+          async dispatch(request) {
             switch (request.action) {
               case 'set_credential': {
-                await setCredential(String(request.ref ?? ''), String(request.value ?? ''))
-                result = { ref: request.ref, configured: true }
-                break
+                await setCredential(request.ref, request.value)
+                return { ref: request.ref.trim(), configured: true }
               }
               case 'unset_credential': {
-                await unsetCredential(String(request.ref ?? ''))
-                result = { ref: request.ref, configured: false }
-                break
+                await unsetCredential(request.ref)
+                return { ref: request.ref.trim(), configured: false }
               }
               case 'probe_route': {
-                result = await resolveRouteForDisplay(nonEmptyString(request.llmProvider))
-                break
+                return resolveRouteForDisplay(nonEmptyString(request.llmProvider))
               }
               case 'test_search': {
-                result = await testSearch({
+                return testSearch({
                   ...(nonEmptyString(request.providerId) ? { providerId: request.providerId } : {}),
                   ...(nonEmptyString(request.query) ? { query: request.query } : {}),
                   ...(nonEmptyString(request.llmProvider) ? { llmProvider: request.llmProvider } : {}),
                 })
-                break
-              }
-              default: {
-                sendJson(res, 400, { ok: false, error: `Unknown action "${String((body as { action: unknown }).action)}"` })
-                return
               }
             }
-            sendJson(res, 200, { ok: true, result })
-          } catch (err) {
-            const code = err instanceof WebError ? err.code : undefined
-            const status =
-              code === 'WEB_INVALID_CREDENTIAL_REF' ||
-              code === 'WEB_INVALID_CREDENTIAL_VALUE' ||
-              code === 'WEB_PROVIDER_OAUTH_DISALLOWED'
-                ? 400
-                : 500
-            sendJson(res, status, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-              ...(code ? { code } : {}),
-            })
-          }
-        },
+          },
+          mapError(err) {
+            if (err instanceof WebError) {
+              const code = err.code
+              if (
+                code === 'WEB_INVALID_CREDENTIAL_REF' ||
+                code === 'WEB_INVALID_CREDENTIAL_VALUE' ||
+                code === 'WEB_PROVIDER_OAUTH_DISALLOWED' ||
+                code === 'WEB_PROVIDER_CONFIGURED_MISSING'
+              ) {
+                return { status: 400, code, message: redactSecrets(err.message) }
+              }
+              if (code === 'WEB_CREDENTIAL_REF_OUT_OF_SCOPE') {
+                return { status: 403, code, message: redactSecrets(err.message) }
+              }
+              if (code === 'WEB_CREDENTIALS_UNAVAILABLE') {
+                return { status: 503, code, message: redactSecrets(err.message) }
+              }
+              return { status: 500, code, message: redactSecrets(err.message) }
+            }
+            return undefined
+          },
+        }),
       })
 
       return () => {

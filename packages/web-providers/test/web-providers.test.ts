@@ -185,9 +185,10 @@ describe('@apsis-ai/web-providers pure response mappers', () => {
       inputTokens: 120,
       cacheReadTokens: 30,
       cacheWriteTokens: 0,
-      outputTokens: 80,
+      outputTokens: 100,
       reasoningTokens: 20,
     })
+    expect(mapped.searchFeeUsd).toBe(0.035)
   })
 
   it('maps OpenAI Responses API web_search_preview annotations and usage', () => {

@@ -14,6 +14,7 @@ import {
   nonEmptyString,
   normalizeBaseUrl,
   normalizeSources,
+  redactSecrets,
   requestJson,
   type FetchLike,
 } from '../http.js'
@@ -159,7 +160,18 @@ export function mapBraveResponse(payload: unknown): WebSearchResult {
     })
   }
 
-  const infobox = isRecord(payload.infobox) ? nonEmptyString(payload.infobox.description) : undefined
+  // Brave Search API returns infoboxes under `infobox.results[]` (`long_desc` / `description`), not `infobox.description`.
+  let infobox: string | undefined
+  if (isRecord(payload.infobox) && Array.isArray(payload.infobox.results)) {
+    for (const entry of payload.infobox.results) {
+      if (!isRecord(entry)) continue
+      const desc = nonEmptyString(entry.long_desc) ?? nonEmptyString(entry.description)
+      if (desc) {
+        infobox = desc
+        break
+      }
+    }
+  }
   return {
     ...(infobox !== undefined ? { content: infobox } : {}),
     sources: normalizeSources(candidates),
@@ -478,7 +490,7 @@ export function createSearxngSearchProvider(deps: ThirdPartyProviderDeps): WebSe
           query: request.query,
           durationMs: Date.now() - startedAt,
           status,
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorMessage: redactSecrets(error instanceof Error ? error.message : String(error)),
         })
         throw error
       }

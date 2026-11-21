@@ -9,7 +9,7 @@ import {
   type CredentialRecord,
 } from '@deepseek-ai/dsh-credentials'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
-import { isRecord, isValidHttpUrl, nonEmptyString, normalizeBaseUrl } from './http.js'
+import { isRecord, isSameHttpOrigin, isValidHttpUrl, nonEmptyString, normalizeBaseUrl } from './http.js'
 
 const FIBER_STATE_ACTIVE = 2
 const LLM_PI_AI_RECORD_SCOPE = 'llm-pi-ai'
@@ -17,11 +17,21 @@ const LLM_PI_AI_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai'
 const WEB_DEEPSEEK_API_PACKAGE = '@deepseek-ai/dsh-web-deepseek-api'
 const LLM_DEEPSEEK_API_KEY_PACKAGE = '@deepseek-ai/dsh-llm-deepseek-api-key'
 
-/** Strictly forbidden Anthropic OAuth / subscription token env names. */
+/** Strictly forbidden Anthropic OAuth / subscription token env names (P3-P0-02). */
 export const ANTHROPIC_FORBIDDEN_OAUTH_REFS = new Set<string>([
   'ANTHROPIC_OAUTH_TOKEN',
   'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN',
 ])
+
+/**
+ * Value-level Anthropic OAuth / personal subscription token detector (aligned with pi-ai's
+ * `isOAuthToken`: any credential value containing `sk-ant-oat`, case-insensitive).
+ */
+export function isAnthropicOAuthTokenValue(value: string | undefined): boolean {
+  if (typeof value !== 'string') return false
+  return /sk-ant-oat/iu.test(value)
+}
 
 export interface PiAiRouteHints {
   readonly apiKeyEnv?: string
@@ -36,15 +46,25 @@ export interface ResolvedApiCredential {
   readonly oauthRejected?: boolean
 }
 
+export interface ResolvedEndpointAndCredential extends ResolvedApiCredential {
+  readonly baseURL: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly misconfiguredReason?: string
+}
+
 export interface DeepSeekSearchTarget {
   readonly baseURL: string
   readonly billing: 'auto' | 'account' | 'api-key'
   readonly apiKeyEnv: string
   readonly customEndpoint: boolean
+  readonly count: number
+  readonly requestsPerSecond: number
+  readonly sendOriginalQuestion: boolean
 }
 
 interface OptionalDeepSeekAccountService {
   resolveToken?(endpoint: string): Promise<string | undefined>
+  rejectToken?(token: string): Promise<void>
 }
 
 function getOptionalService<T>(ctx: Context, name: string): T | undefined {
@@ -72,34 +92,34 @@ function readAmbientEnv(ctx: Context, name: string): string | undefined {
 export async function isCredentialRefConfigured(ctx: Context, refName: string | undefined): Promise<boolean> {
   const clean = nonEmptyString(refName)
   if (!clean) return false
-  if (isCredentialRefName(clean)) {
-    const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
-    if (credentials !== undefined) {
-      try {
-        const info = await credentials.describe(credentialRef(clean))
-        if (info.configured) return true
-      } catch {
-        // Fall through to ambient environment check only if store read fails
-      }
+  const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
+  if (credentials !== undefined) {
+    if (!isCredentialRefName(clean)) return false
+    try {
+      const info = await credentials.describe(credentialRef(clean))
+      return info.configured
+    } catch {
+      return false
     }
   }
+  // Only when the credentials seam is absent does the ambient environment serve as the credential plane
   return readAmbientEnv(ctx, clean) !== undefined
 }
 
 export async function resolveCredentialRefValue(ctx: Context, refName: string | undefined): Promise<string | undefined> {
   const clean = nonEmptyString(refName)
   if (!clean) return undefined
-  if (isCredentialRefName(clean)) {
-    const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
-    if (credentials !== undefined) {
-      try {
-        const resolved = await credentials.resolve(credentialRef(clean))
-        if (resolved !== undefined && resolved.value.length > 0) return resolved.value
-      } catch {
-        // Ignore store error here and allow caller to handle missing credential cleanly
-      }
+  const credentials = getOptionalService<CredentialProvider>(ctx, 'credentials')
+  if (credentials !== undefined) {
+    if (!isCredentialRefName(clean)) return undefined
+    try {
+      const resolved = await credentials.resolve(credentialRef(clean))
+      return resolved !== undefined && resolved.value.length > 0 ? resolved.value : undefined
+    } catch {
+      return undefined
     }
   }
+  // Only when the credentials seam is absent does the ambient environment serve as the credential plane
   return readAmbientEnv(ctx, clean)
 }
 
@@ -159,148 +179,62 @@ async function readPiAiStoredRecord(ctx: Context, providerId: string): Promise<C
   }
 }
 
-export async function resolvePiAiApiKey(
+/**
+ * Resolve a model-native grounding endpoint AND its bound credential strictly as a same-origin pair (W-P1-01).
+ *
+ * Security invariants:
+ * 1. Once a custom `baseURL` (non-official origin) or explicit `apiKeyEnv` (via Apsis override or `llm-pi-ai` route)
+ *    is declared, missing that named credential NEVER falls back to an official vendor default key or stored login
+ *    record — preventing official API keys from ever being shipped to a third-party relay host.
+ * 2. When `strictAnthropicApiKeyOnly` is true (P3-P0-02), EVERY candidate credential is inspected by BOTH ref name
+ *    (`ANTHROPIC_FORBIDDEN_OAUTH_REFS`) AND actual value (`/sk-ant-oat/i`), even during `ready()` (`readValue: false`).
+ *    Any OAuth token hit marks `oauthRejected = true` and is skipped without ever being returned.
+ */
+export async function resolveModelGroundingEndpointAndCredential(
   ctx: Context,
   options: {
     readonly piProviderIds: readonly string[]
-    readonly overrideRef?: string
+    readonly defaultBaseURL: string
+    readonly overrideBaseURL?: string
+    readonly overrideApiKeyEnv?: string
     readonly defaultEnvRefs: readonly string[]
     readonly readValue: boolean
+    readonly strictAnthropicApiKeyOnly?: boolean
   },
-): Promise<ResolvedApiCredential> {
-  const hints = readPiAiRouteHints(ctx, options.piProviderIds)
-  const candidateRefs: string[] = []
-  const pushRef = (ref: string | undefined): void => {
-    const clean = nonEmptyString(ref)
-    if (clean && !candidateRefs.includes(clean)) candidateRefs.push(clean)
-  }
-
-  pushRef(options.overrideRef)
-  pushRef(hints.apiKeyEnv)
-
-  // First check explicit override & route-level apiKeyEnv
-  for (const ref of candidateRefs) {
-    if (options.readValue) {
-      const val = await resolveCredentialRefValue(ctx, ref)
-      if (val) return { value: val, configured: true, sourceRef: ref }
-    } else if (await isCredentialRefConfigured(ctx, ref)) {
-      return { configured: true, sourceRef: ref }
-    }
-  }
-
-  // Next check stored llm-pi-ai api-key record (never touching OAuth grant payloads)
-  for (const piId of options.piProviderIds) {
-    const record = await readPiAiStoredRecord(ctx, piId)
-    if (record?.kind === 'api-key') {
-      const storedKey = nonEmptyString(record.key)
-      if (storedKey) {
-        return {
-          ...(options.readValue ? { value: storedKey } : {}),
-          configured: true,
-          sourceRef: `${LLM_PI_AI_RECORD_SCOPE}/${piId}`,
-        }
-      }
-      if (record.env) {
-        for (const envName of options.defaultEnvRefs) {
-          const val = nonEmptyString(record.env[envName])
-          if (val) {
-            return {
-              ...(options.readValue ? { value: val } : {}),
-              configured: true,
-              sourceRef: `${LLM_PI_AI_RECORD_SCOPE}/${piId}:${envName}`,
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Finally check standard provider environment / credential refs
-  for (const ref of options.defaultEnvRefs) {
-    if (candidateRefs.includes(ref)) continue
-    if (options.readValue) {
-      const val = await resolveCredentialRefValue(ctx, ref)
-      if (val) return { value: val, configured: true, sourceRef: ref }
-    } else if (await isCredentialRefConfigured(ctx, ref)) {
-      return { configured: true, sourceRef: ref }
-    }
-  }
-
-  return {
-    configured: false,
-    ...(options.overrideRef ? { sourceRef: options.overrideRef } : { sourceRef: options.defaultEnvRefs[0] }),
-  }
-}
-
-/**
- * Strictly resolve a standard Anthropic API key ONLY.
- * Explicitly rejects OAuth / personal subscription `grant` records and `ANTHROPIC_OAUTH_TOKEN` / `ANTHROPIC_AUTH_TOKEN`.
- */
-export async function resolveAnthropicApiKeyOnly(
-  ctx: Context,
-  options: {
-    readonly overrideRef?: string
-    readonly readValue: boolean
-  },
-): Promise<ResolvedApiCredential> {
+): Promise<ResolvedEndpointAndCredential> {
+  const strictAnthropic = options.strictAnthropicApiKeyOnly === true
   let oauthRejected = false
-  const hints = readPiAiRouteHints(ctx, ['anthropic'])
 
-  const checkAllowedRef = (ref: string | undefined): string | undefined => {
-    const clean = nonEmptyString(ref)
-    if (!clean) return undefined
-    if (ANTHROPIC_FORBIDDEN_OAUTH_REFS.has(clean.toUpperCase())) {
+  const checkSingleRef = async (
+    rawRef: string | undefined,
+  ): Promise<{ readonly value?: string; readonly configured: boolean; readonly sourceRef?: string } | null> => {
+    const clean = nonEmptyString(rawRef)
+    if (!clean) return null
+    if (strictAnthropic && ANTHROPIC_FORBIDDEN_OAUTH_REFS.has(clean.toUpperCase())) {
       oauthRejected = true
-      return undefined
+      return null
     }
-    return clean
-  }
-
-  const candidateRefs: string[] = []
-  const addRef = (ref: string | undefined): void => {
-    const allowed = checkAllowedRef(ref)
-    if (allowed && !candidateRefs.includes(allowed)) candidateRefs.push(allowed)
-  }
-
-  addRef(options.overrideRef)
-  addRef(hints.apiKeyEnv)
-
-  for (const ref of candidateRefs) {
-    if (options.readValue) {
-      const val = await resolveCredentialRefValue(ctx, ref)
-      if (val) return { value: val, configured: true, sourceRef: ref }
-    } else if (await isCredentialRefConfigured(ctx, ref)) {
-      return { configured: true, sourceRef: ref }
-    }
-  }
-
-  // Inspect stored llm-pi-ai/anthropic record: accept ONLY `kind === 'api-key'`, strictly reject `kind === 'grant'`
-  const record = await readPiAiStoredRecord(ctx, 'anthropic')
-  if (record?.kind === 'grant') {
-    oauthRejected = true
-  } else if (record?.kind === 'api-key') {
-    const storedKey = nonEmptyString(record.key) ?? nonEmptyString(record.env?.ANTHROPIC_API_KEY)
-    if (storedKey) {
+    if (strictAnthropic || options.readValue) {
+      const val = await resolveCredentialRefValue(ctx, clean)
+      if (!val) return null
+      if (strictAnthropic && isAnthropicOAuthTokenValue(val)) {
+        oauthRejected = true
+        return null
+      }
       return {
-        ...(options.readValue ? { value: storedKey } : {}),
+        ...(options.readValue ? { value: val } : {}),
         configured: true,
-        sourceRef: `${LLM_PI_AI_RECORD_SCOPE}/anthropic`,
+        sourceRef: clean,
       }
     }
-  }
-
-  // Standard Anthropic API key env ref only
-  if (!candidateRefs.includes('ANTHROPIC_API_KEY')) {
-    if (options.readValue) {
-      const val = await resolveCredentialRefValue(ctx, 'ANTHROPIC_API_KEY')
-      if (val) return { value: val, configured: true, sourceRef: 'ANTHROPIC_API_KEY' }
-    } else if (await isCredentialRefConfigured(ctx, 'ANTHROPIC_API_KEY')) {
-      return { configured: true, sourceRef: 'ANTHROPIC_API_KEY' }
+    if (await isCredentialRefConfigured(ctx, clean)) {
+      return { configured: true, sourceRef: clean }
     }
+    return null
   }
 
-  // Detect if only forbidden OAuth env tokens exist so diagnostics can explain why Claude search was skipped
-  if (!oauthRejected) {
+  const detectAnthropicForbiddenEnvFallback = async (): Promise<void> => {
+    if (!strictAnthropic || oauthRejected) return
     for (const forbiddenRef of ANTHROPIC_FORBIDDEN_OAUTH_REFS) {
       if (await isCredentialRefConfigured(ctx, forbiddenRef)) {
         oauthRejected = true
@@ -309,10 +243,222 @@ export async function resolveAnthropicApiKeyOnly(
     }
   }
 
+  const tryOfficialDiscovery = async (
+    baseURL: string,
+    headers?: Readonly<Record<string, string>>,
+  ): Promise<ResolvedEndpointAndCredential> => {
+    // 1. Check stored llm-pi-ai api-key record (never touching OAuth grant payloads)
+    for (const piId of options.piProviderIds) {
+      const record = await readPiAiStoredRecord(ctx, piId)
+      if (!record) continue
+      if (strictAnthropic && record.kind === 'grant') {
+        oauthRejected = true
+        continue
+      }
+      if (record.kind === 'api-key') {
+        const storedKey = nonEmptyString(record.key)
+        if (storedKey) {
+          if (strictAnthropic && isAnthropicOAuthTokenValue(storedKey)) {
+            oauthRejected = true
+          } else {
+            return {
+              baseURL,
+              ...(headers ? { headers } : {}),
+              ...(options.readValue ? { value: storedKey } : {}),
+              configured: true,
+              sourceRef: `${LLM_PI_AI_RECORD_SCOPE}/${piId}`,
+            }
+          }
+        }
+        if (record.env) {
+          for (const envName of options.defaultEnvRefs) {
+            const val = nonEmptyString(record.env[envName])
+            if (!val) continue
+            if (strictAnthropic && isAnthropicOAuthTokenValue(val)) {
+              oauthRejected = true
+              continue
+            }
+            return {
+              baseURL,
+              ...(headers ? { headers } : {}),
+              ...(options.readValue ? { value: val } : {}),
+              configured: true,
+              sourceRef: `${LLM_PI_AI_RECORD_SCOPE}/${piId}:${envName}`,
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Check standard vendor environment / credential refs
+    for (const ref of options.defaultEnvRefs) {
+      const hit = await checkSingleRef(ref)
+      if (hit) {
+        return {
+          baseURL,
+          ...(headers ? { headers } : {}),
+          ...hit,
+        }
+      }
+    }
+
+    await detectAnthropicForbiddenEnvFallback()
+    return {
+      baseURL,
+      ...(headers ? { headers } : {}),
+      configured: false,
+      sourceRef: options.defaultEnvRefs[0],
+      ...(oauthRejected ? { oauthRejected: true } : {}),
+    }
+  }
+
+  const cleanOverrideBase = nonEmptyString(options.overrideBaseURL)
+  const cleanOverrideRef = nonEmptyString(options.overrideApiKeyEnv)
+  const hints = readPiAiRouteHints(ctx, options.piProviderIds)
+
+  // Case 1: Explicit Apsis overrideBaseURL set
+  if (cleanOverrideBase !== undefined) {
+    const baseURL = normalizeBaseUrl(cleanOverrideBase)
+    if (cleanOverrideRef !== undefined) {
+      const hit = await checkSingleRef(cleanOverrideRef)
+      if (hit) return { baseURL, ...hit }
+      return {
+        baseURL,
+        configured: false,
+        sourceRef: cleanOverrideRef,
+        ...(oauthRejected ? { oauthRejected: true } : {}),
+      }
+    }
+    if (isSameHttpOrigin(baseURL, options.defaultBaseURL)) {
+      return tryOfficialDiscovery(baseURL)
+    }
+    return {
+      baseURL,
+      configured: false,
+      misconfiguredReason:
+        'Custom baseURL uses a non-official origin without an explicit apiKeyEnv; refusing to send official vendor API key.',
+    }
+  }
+
+  // Case 2: Explicit Apsis overrideApiKeyEnv set (no overrideBaseURL)
+  if (cleanOverrideRef !== undefined) {
+    // Only reuse pi-ai's baseURL if the route names the exact same apiKeyEnv (or shares official origin)
+    const canPairWithRouteBase =
+      hints.baseURL !== undefined &&
+      (hints.apiKeyEnv === cleanOverrideRef || isSameHttpOrigin(hints.baseURL, options.defaultBaseURL))
+    const baseURL = normalizeBaseUrl(canPairWithRouteBase ? hints.baseURL! : options.defaultBaseURL)
+    const hit = await checkSingleRef(cleanOverrideRef)
+    if (hit) {
+      return {
+        baseURL,
+        ...(canPairWithRouteBase && hints.headers ? { headers: hints.headers } : {}),
+        ...hit,
+      }
+    }
+    return {
+      baseURL,
+      ...(canPairWithRouteBase && hints.headers ? { headers: hints.headers } : {}),
+      configured: false,
+      sourceRef: cleanOverrideRef,
+      ...(oauthRejected ? { oauthRejected: true } : {}),
+    }
+  }
+
+  // Case 3: Inherit from mounted llm-pi-ai route (strictly paired)
+  const routeHasCustomOrigin =
+    hints.baseURL !== undefined && !isSameHttpOrigin(hints.baseURL, options.defaultBaseURL)
+
+  if (hints.apiKeyEnv !== undefined) {
+    // Upstream llm-pi-ai contract: once apiKeyEnv is named on a route, a miss MUST NOT fall back to ambient vendor keys
+    const baseURL = normalizeBaseUrl(hints.baseURL ?? options.defaultBaseURL)
+    const hit = await checkSingleRef(hints.apiKeyEnv)
+    if (hit) {
+      return {
+        baseURL,
+        ...(hints.headers ? { headers: hints.headers } : {}),
+        ...hit,
+      }
+    }
+    return {
+      baseURL,
+      ...(hints.headers ? { headers: hints.headers } : {}),
+      configured: false,
+      sourceRef: hints.apiKeyEnv,
+      ...(oauthRejected ? { oauthRejected: true } : {}),
+    }
+  }
+
+  if (routeHasCustomOrigin) {
+    // Custom relay baseURL without any named apiKeyEnv: NEVER send official vendor key to the relay
+    return {
+      baseURL: normalizeBaseUrl(hints.baseURL!),
+      ...(hints.headers ? { headers: hints.headers } : {}),
+      configured: false,
+      misconfiguredReason:
+        'Inherited pi-ai route uses a custom relay baseURL without apiKeyEnv; refusing to send official vendor API key.',
+    }
+  }
+
+  // Case 4: Standard official vendor endpoint + discovery
+  const officialBase = normalizeBaseUrl(hints.baseURL ?? options.defaultBaseURL)
+  return tryOfficialDiscovery(officialBase, hints.headers)
+}
+
+export async function resolvePiAiApiKey(
+  ctx: Context,
+  options: {
+    readonly piProviderIds: readonly string[]
+    readonly overrideRef?: string
+    readonly defaultEnvRefs: readonly string[]
+    readonly readValue: boolean
+    readonly defaultBaseURL?: string
+    readonly overrideBaseURL?: string
+  },
+): Promise<ResolvedApiCredential> {
+  const res = await resolveModelGroundingEndpointAndCredential(ctx, {
+    piProviderIds: options.piProviderIds,
+    defaultBaseURL: options.defaultBaseURL ?? 'https://api.openai.com/v1',
+    overrideBaseURL: options.overrideBaseURL,
+    overrideApiKeyEnv: options.overrideRef,
+    defaultEnvRefs: options.defaultEnvRefs,
+    readValue: options.readValue,
+    strictAnthropicApiKeyOnly: false,
+  })
   return {
-    configured: false,
-    sourceRef: checkAllowedRef(options.overrideRef) ?? 'ANTHROPIC_API_KEY',
-    ...(oauthRejected ? { oauthRejected: true } : {}),
+    ...(res.value !== undefined ? { value: res.value } : {}),
+    configured: res.configured,
+    ...(res.sourceRef !== undefined ? { sourceRef: res.sourceRef } : {}),
+  }
+}
+
+/**
+ * Strictly resolve a standard Anthropic API key ONLY (P3-P0-02).
+ * Rejects OAuth / personal subscription `grant` records, forbidden env names
+ * (`ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`),
+ * and any credential VALUE matching `/sk-ant-oat/i` across all resolution paths.
+ */
+export async function resolveAnthropicApiKeyOnly(
+  ctx: Context,
+  options: {
+    readonly overrideRef?: string
+    readonly overrideBaseURL?: string
+    readonly readValue: boolean
+  },
+): Promise<ResolvedApiCredential> {
+  const res = await resolveModelGroundingEndpointAndCredential(ctx, {
+    piProviderIds: ['anthropic'],
+    defaultBaseURL: 'https://api.anthropic.com',
+    overrideBaseURL: options.overrideBaseURL,
+    overrideApiKeyEnv: options.overrideRef,
+    defaultEnvRefs: ['ANTHROPIC_API_KEY'],
+    readValue: options.readValue,
+    strictAnthropicApiKeyOnly: true,
+  })
+  return {
+    ...(res.value !== undefined ? { value: res.value } : {}),
+    configured: res.configured,
+    ...(res.sourceRef !== undefined ? { sourceRef: res.sourceRef } : {}),
+    ...(res.oauthRejected ? { oauthRejected: true } : {}),
   }
 }
 
@@ -324,12 +470,24 @@ export function resolveDeepSeekSearchTarget(ctx: Context): DeepSeekSearchTarget 
   const billing: 'auto' | 'account' | 'api-key' =
     billingRaw === 'account' || billingRaw === 'api-key' ? billingRaw : 'auto'
 
+  const rawCount = unwrapVolatile(webCfg?.count)
+  const count =
+    typeof rawCount === 'number' && Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 50 ? rawCount : 10
+  const rawRps = unwrapVolatile(webCfg?.searchRequestsPerSecond)
+  const requestsPerSecond =
+    typeof rawRps === 'number' && Number.isInteger(rawRps) && rawRps >= 1 ? rawRps : 5
+  const rawSendOri = unwrapVolatile(webCfg?.sendOriginalQuestion)
+  const sendOriginalQuestion = typeof rawSendOri === 'boolean' ? rawSendOri : true
+
   if (ownBase !== undefined || ownRef !== undefined) {
     return {
       baseURL: normalizeBaseUrl(ownBase ?? 'https://api.deepseek.com/v1/tools'),
       billing: 'api-key',
       apiKeyEnv: ownRef ?? 'DEEPSEEK_API_KEY',
       customEndpoint: true,
+      count,
+      requestsPerSecond,
+      sendOriginalQuestion,
     }
   }
 
@@ -352,6 +510,9 @@ export function resolveDeepSeekSearchTarget(ctx: Context): DeepSeekSearchTarget 
     billing,
     apiKeyEnv: officialKeyEnv,
     customEndpoint: false,
+    count,
+    requestsPerSecond,
+    sendOriginalQuestion,
   }
 }
 
@@ -395,6 +556,7 @@ export async function resolveDeepSeekSearchAuth(
   readonly endpoint: string
   readonly headers: Readonly<Record<string, string>>
   readonly secret: string
+  readonly rejectToken?: () => Promise<void>
 } | null> {
   const target = resolveDeepSeekSearchTarget(ctx)
   const endpoint = `${target.baseURL}/search`
@@ -405,6 +567,7 @@ export async function resolveDeepSeekSearchAuth(
     readonly endpoint: string
     readonly headers: Readonly<Record<string, string>>
     readonly secret: string
+    readonly rejectToken?: () => Promise<void>
   } | null> => {
     if (!account || typeof account.resolveToken !== 'function') return null
     try {
@@ -415,6 +578,9 @@ export async function resolveDeepSeekSearchAuth(
           endpoint,
           headers: { 'x-dsh-auth-token': token },
           secret: token,
+          ...(typeof account.rejectToken === 'function'
+            ? { rejectToken: async () => { await account.rejectToken!(token) } }
+            : {}),
         }
       }
     } catch {

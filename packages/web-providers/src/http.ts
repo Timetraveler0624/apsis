@@ -4,12 +4,30 @@ export type FetchLike = typeof fetch
 
 export const APSIS_WEB_USER_AGENT = 'apsis-web-providers/0.1.0 (+https://github.com/deepseek-ai)'
 
+/** Strict upper bound on buffered JSON response size to prevent host memory exhaustion (W-P2-02). */
+export const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+/**
+ * WebError subclass carrying the upstream HTTP status code so callers (e.g. DeepSeek 401 token
+ * invalidation and apsis-auto runtime fallback on 401/403/404) can react cleanly without parsing messages.
+ */
+export class ApsisWebHttpError extends WebError {
+  readonly httpStatus: number
+
+  constructor(message: string, httpStatus: number, code = 'WEB_PROVIDER_ERROR', options?: { cause?: unknown }) {
+    super(message, code, options)
+    this.name = 'ApsisWebHttpError'
+    this.httpStatus = httpStatus
+  }
+}
+
 export interface JsonRequestOptions {
   readonly url: string
   readonly method?: 'GET' | 'POST'
   readonly headers?: Readonly<Record<string, string>>
   readonly body?: unknown
   readonly timeoutMs: number
+  readonly maxResponseBytes?: number
   readonly signal?: AbortSignal
   readonly secretsToRedact?: readonly string[]
   readonly providerLabel: string
@@ -47,6 +65,80 @@ export function isValidHttpUrl(value: string | undefined): boolean {
   }
 }
 
+export function isSameHttpOrigin(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false
+  try {
+    return new URL(a.trim()).origin.toLowerCase() === new URL(b.trim()).origin.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strip embedded userinfo (`user:pass@`), query string, and hash from a URL before exposing it
+ * in snapshots or diagnostics (W-P1-02). Returns `origin + normalizedPath`.
+ */
+export function sanitizeEndpointForDisplay(rawUrl: string | undefined): string | undefined {
+  const clean = nonEmptyString(rawUrl)
+  if (!clean) return undefined
+  try {
+    const parsed = new URL(clean)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
+    const path = parsed.pathname.replace(/\/+$/u, '')
+    return path.length > 0 ? `${parsed.origin}${path}` : parsed.origin
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Extract URL-embedded basic-auth credentials (`http://user:pass@host`) into an explicit
+ * `Authorization: Basic ...` header and return a credential-free URL + secret list for redaction (W-P1-02).
+ */
+export function prepareUrlAndBasicAuth(rawUrl: string): {
+  readonly cleanUrl: string
+  readonly authHeader?: string
+  readonly secrets: readonly string[]
+} {
+  try {
+    const parsed = new URL(rawUrl)
+    if (!parsed.username && !parsed.password) {
+      return { cleanUrl: rawUrl, secrets: [] }
+    }
+    const rawUser = parsed.username
+    const rawPass = parsed.password
+    let decodedUser = rawUser
+    let decodedPass = rawPass
+    try {
+      decodedUser = decodeURIComponent(rawUser)
+    } catch {
+      // Keep raw username if not percent-encoded
+    }
+    try {
+      decodedPass = decodeURIComponent(rawPass)
+    } catch {
+      // Keep raw password if not percent-encoded
+    }
+    const encoded = Buffer.from(`${decodedUser}:${decodedPass}`, 'utf8').toString('base64')
+    const authHeader = `Basic ${encoded}`
+    const secrets: string[] = []
+    for (const candidate of [rawPass, decodedPass, encoded, authHeader]) {
+      if (candidate.length > 0 && !secrets.includes(candidate)) {
+        secrets.push(candidate)
+      }
+    }
+    parsed.username = ''
+    parsed.password = ''
+    return {
+      cleanUrl: parsed.toString(),
+      authHeader,
+      secrets,
+    }
+  } catch {
+    return { cleanUrl: rawUrl, secrets: [] }
+  }
+}
+
 export function redactSecrets(input: string, secrets: readonly string[] = []): string {
   let output = input
   for (const raw of secrets) {
@@ -55,6 +147,9 @@ export function redactSecrets(input: string, secrets: readonly string[] = []): s
       output = output.split(secret).join('[REDACTED]')
     }
   }
+  // Redact embedded URL userinfo (`https://user:pass@host` or `https://token@host`) (W-P1-02)
+  output = output.replace(/\b(https?:\/\/)([^/\s"'`@:]+):([^/\s"'`@]+)@/giu, '$1$2:[REDACTED]@')
+  output = output.replace(/\b(https?:\/\/)([^/\s"'`@:]+)@/giu, '$1[REDACTED]@')
   // Also defensively strip any query string API keys (`?key=...` or `&api_key=...`)
   output = output.replace(/([?&](?:key|api_key|token|apikey)=)[^&\s"'`]+/giu, '$1[REDACTED]')
   return output
@@ -120,6 +215,72 @@ function extractApiErrorDetail(data: unknown, rawText: string): string | undefin
   return snippet.length > 0 ? snippet.slice(0, 240) : undefined
 }
 
+function hasHeaderCaseInsensitive(headers: Readonly<Record<string, string>>, targetLower: string): boolean {
+  return Object.keys(headers).some(k => k.toLowerCase() === targetLower)
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  providerLabel: string,
+): Promise<string> {
+  const declaredLen = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try {
+      await response.body?.cancel()
+    } catch {
+      // Ignore cancel errors
+    }
+    throw new WebError(
+      `${providerLabel}: response body exceeded maximum allowed size of ${String(maxBytes)} bytes`,
+      'WEB_PROVIDER_ERROR',
+    )
+  }
+
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new WebError(
+        `${providerLabel}: response body exceeded maximum allowed size of ${String(maxBytes)} bytes`,
+        'WEB_PROVIDER_ERROR',
+      )
+    }
+    return text
+  }
+
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        try {
+          await reader.cancel()
+        } catch {
+          // Ignore cancel errors on aborting oversized body
+        }
+        throw new WebError(
+          `${providerLabel}: response body exceeded maximum allowed size of ${String(maxBytes)} bytes`,
+          'WEB_PROVIDER_ERROR',
+        )
+      }
+      chunks.push(value)
+    }
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // Already released
+    }
+  }
+
+  return Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8')
+}
+
 export async function requestJson(options: JsonRequestOptions): Promise<JsonResponseEnvelope> {
   const {
     url,
@@ -127,6 +288,7 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
     headers = {},
     body,
     timeoutMs,
+    maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
     signal: callerSignal,
     secretsToRedact = [],
     providerLabel,
@@ -135,22 +297,32 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
 
   throwIfAborted(callerSignal, providerLabel)
 
+  const preparedUrl = prepareUrlAndBasicAuth(url)
+  const effectiveSecrets =
+    preparedUrl.secrets.length > 0 ? [...secretsToRedact, ...preparedUrl.secrets] : secretsToRedact
+  const mergedHeaders: Record<string, string> = {
+    accept: 'application/json',
+    'user-agent': APSIS_WEB_USER_AGENT,
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    ...(preparedUrl.authHeader && !hasHeaderCaseInsensitive(headers, 'authorization')
+      ? { authorization: preparedUrl.authHeader }
+      : {}),
+    ...headers,
+  }
+  const safeMaxBytes = Math.max(1024, Math.floor(maxResponseBytes))
+
   const combined = buildCombinedSignal(callerSignal, timeoutMs)
   try {
     let response: Response
     try {
       const init: RequestInit = {
         method,
-        headers: {
-          accept: 'application/json',
-          'user-agent': APSIS_WEB_USER_AGENT,
-          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-          ...headers,
-        },
+        redirect: 'error',
+        headers: mergedHeaders,
         signal: combined.signal,
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }
-      response = await fetchImpl(url, init)
+      response = await fetchImpl(preparedUrl.cleanUrl, init)
     } catch (error) {
       if (callerSignal?.aborted) {
         throw new WebError(`${providerLabel}: web search aborted`, 'WEB_ABORTED', { cause: error })
@@ -163,7 +335,7 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
       if (isAbortError(error)) {
         throw new WebError(`${providerLabel}: web search aborted`, 'WEB_ABORTED', { cause: error })
       }
-      const safeErr = redactSecrets(error instanceof Error ? error.message : String(error), secretsToRedact)
+      const safeErr = redactSecrets(error instanceof Error ? error.message : String(error), effectiveSecrets)
       throw new WebError(`${providerLabel}: network request failed: ${safeErr}`, 'WEB_PROVIDER_ERROR', {
         cause: error,
       })
@@ -171,8 +343,11 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
 
     let rawText = ''
     try {
-      rawText = await response.text()
+      rawText = await readBoundedResponseText(response, safeMaxBytes, providerLabel)
     } catch (error) {
+      if (error instanceof WebError) {
+        throw error
+      }
       if (callerSignal?.aborted) {
         throw new WebError(`${providerLabel}: web search aborted`, 'WEB_ABORTED', { cause: error })
       }
@@ -181,7 +356,7 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
           cause: error,
         })
       }
-      const safeErr = redactSecrets(error instanceof Error ? error.message : String(error), secretsToRedact)
+      const safeErr = redactSecrets(error instanceof Error ? error.message : String(error), effectiveSecrets)
       throw new WebError(`${providerLabel}: failed reading response body: ${safeErr}`, 'WEB_PROVIDER_ERROR', {
         cause: error,
       })
@@ -202,9 +377,9 @@ export async function requestJson(options: JsonRequestOptions): Promise<JsonResp
         detail
           ? `${providerLabel}: HTTP ${String(response.status)} — ${detail}`
           : `${providerLabel}: HTTP ${String(response.status)}`,
-        secretsToRedact,
+        effectiveSecrets,
       )
-      throw new WebError(safeMessage, 'WEB_PROVIDER_ERROR')
+      throw new ApsisWebHttpError(safeMessage, response.status, 'WEB_PROVIDER_ERROR')
     }
 
     if (data === undefined) {

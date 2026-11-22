@@ -1089,4 +1089,56 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       await ctx.fiber.dispose()
     }
   })
+
+  it('P3R3-P1-03: rejected unlinkExternalPersona and writeManagedPersona in readonly recovery preserve local SOUL.md and external cache intact', () => {
+    const root = makeTempDir('apsis-r3-readonly-unlink-')
+    const options = { dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') }
+    const extSource = join(root, 'external.md')
+    writeFileSync(extSource, 'Linked text.', 'utf8')
+
+    const initial = new AgentProfileStore(options)
+    initial.createProfile({
+      agentId: 'alpha',
+      displayName: 'Alpha',
+      initialPersonaContent: 'Original local draft.',
+    })
+    initial.linkExternalPersona('alpha', extSource)
+
+    // Introduce a corrupt/partial row into profiles.json so next boot enters read-only degraded mode
+    const rawEnvelope = JSON.parse(readFileSync(initial.profilesFilePath, 'utf8')) as {
+      profiles: unknown[]
+    }
+    rawEnvelope.profiles.push({ displayName: 'Partially recovered row' })
+    writeFileSync(initial.profilesFilePath, JSON.stringify(rawEnvelope), 'utf8')
+
+    const store = new AgentProfileStore(options)
+    expect(store.isReadOnlyDegraded()).toBe(true)
+
+    const soulPath = store.managedSoulPathFor('alpha')
+    const cachePath = join(store.agentDirFor('alpha'), '.external-persona.cache.md')
+    const metaPath = join(store.agentDirFor('alpha'), '.external-persona.meta.json')
+
+    const beforeRegistry = readFileSync(store.profilesFilePath, 'utf8')
+    const beforeSoul = readFileSync(soulPath, 'utf8')
+    const beforeCache = readFileSync(cachePath, 'utf8')
+    const beforeMeta = readFileSync(metaPath, 'utf8')
+
+    expect(beforeSoul).toBe('Original local draft.')
+
+    expect(() => store.unlinkExternalPersona('alpha', true)).toThrowError(
+      expect.objectContaining({ code: 'APSIS_AGENT_READONLY_STORAGE' }),
+    )
+    expect(() => store.writeManagedPersona('alpha', 'Overwritten draft')).toThrowError(
+      expect.objectContaining({ code: 'APSIS_AGENT_READONLY_STORAGE' }),
+    )
+    expect(() => store.linkExternalPersona('alpha', extSource)).toThrowError(
+      expect.objectContaining({ code: 'APSIS_AGENT_READONLY_STORAGE' }),
+    )
+
+    expect(readFileSync(store.profilesFilePath, 'utf8')).toBe(beforeRegistry)
+    expect(readFileSync(soulPath, 'utf8')).toBe(beforeSoul)
+    expect(readFileSync(cachePath, 'utf8')).toBe(beforeCache)
+    expect(readFileSync(metaPath, 'utf8')).toBe(beforeMeta)
+    expect(store.getProfile('alpha')?.personaSource.kind).toBe('external')
+  })
 })

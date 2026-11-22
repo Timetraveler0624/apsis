@@ -1496,4 +1496,624 @@ describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Owner
       await ctx2.fiber.dispose()
     }
   })
+
+  it('P3R3-P0-01: keeps contiguous turns after Stop + requeue and after mixing sendGroupMessage/enqueueGroupMessage on cold-resumed rooms', async () => {
+    const root = makeTempDir('apsis-r3-p001-')
+    const jsonlDir = join(root, 'sessions')
+    const dshDir = join(root, 'dsh')
+
+    const bootFull = async (onStream?: (callIndex: number, opts: GenerateOptions) => Promise<void>) => {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      await ctx.plugin(SystemPrompt)
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(AgentLoop, { agents: [] })
+      let callIdx = 0
+      class ControlledAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(opts: GenerateOptions): AsyncIterable<StreamChunk> {
+          callIdx += 1
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          if (onStream) await onStream(callIdx, opts)
+          if (opts.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError')
+          }
+          yield { type: 'text-delta', index: 0, text: `Reply-${callIdx}` }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: `Reply-${callIdx}` } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new ControlledAdapter()))
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 1,
+      })
+      for (const id of ['alpha', 'beta']) {
+        if (!ctx.apsisAgentProfile.getProfile(id)) {
+          ctx.apsisAgentProfile.createProfile({
+            agentId: id,
+            displayName: id,
+            primaryModel: { provider: 'mock', model: id },
+            managedPersonaContent: `You are ${id}.`,
+          })
+        }
+      }
+      return ctx
+    }
+
+    // Path A: Stop queued turn then immediately enqueue a fresh turn -> contiguous S1 E1 S2 E2 and reopenable
+    let stopSid = ''
+    {
+      let enteredFirst!: () => void
+      const firstEntered = new Promise<void>(r => {
+        enteredFirst = r
+      })
+      let releaseFirst!: () => void
+      const firstGate = new Promise<void>(r => {
+        releaseFirst = r
+      })
+      const ctx = await bootFull(async n => {
+        if (n === 1) {
+          enteredFirst()
+          await firstGate
+        }
+      })
+      try {
+        stopSid = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        }).sessionId
+        const agent = ctx.agents.get(stopSid as SessionId)!
+        const session = ctx.sessions.get(stopSid as SessionId)!
+
+        ctx.apsisGroupChat.enqueueGroupMessage(stopSid, '@alpha First')
+        await firstEntered
+        ctx.apsisGroupChat.enqueueGroupMessage(stopSid, '@beta Queued before Stop')
+        const stopped = ctx.apsisGroupChat.stopGroupRelay(stopSid, { abortActiveStream: true })
+        expect(stopped).toBe(true)
+        ctx.apsisGroupChat.enqueueGroupMessage(stopSid, '@beta Fresh after Stop')
+        releaseFirst()
+
+        await agent.whenIdle()
+        await (ctx.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(session)
+        expect(turnBoundarySequence(session)).toEqual(['S1', 'E1', 'S2', 'E2'])
+      } finally {
+        releaseFirst()
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // Reopen Path A room and continue writing S3 E3
+    {
+      const ctx = await bootFull()
+      try {
+        const { agent } = await ctx.agents.resume({
+          resumeSessionId: stopSid as SessionId,
+          agentOptions: { provider: 'mock', model: 'alpha' },
+        })
+        const res = await ctx.apsisGroupChat.sendGroupMessage(stopSid, '@alpha Continue after stop')
+        expect(res.turn).toBe(3)
+        expect(turnBoundarySequence(agent.session)).toEqual(['S1', 'E1', 'S2', 'E2', 'S3', 'E3'])
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // Path B: Cold-resumed room mixes awaited `sendGroupMessage` and async `enqueueGroupMessage` -> S1 E1 S2 E2 S3 E3
+    let mixedSid = ''
+    {
+      const ctx = await bootFull()
+      try {
+        mixedSid = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        }).sessionId
+        await ctx.apsisGroupChat.sendGroupMessage(mixedSid, '@alpha Before restart')
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+    {
+      const ctx = await bootFull()
+      try {
+        const { agent } = await ctx.agents.resume({
+          resumeSessionId: mixedSid as SessionId,
+          agentOptions: { provider: 'mock', model: 'alpha' },
+        })
+        const awaited = await ctx.apsisGroupChat.sendGroupMessage(mixedSid, '@alpha Awaited')
+        const queued = ctx.apsisGroupChat.enqueueGroupMessage(mixedSid, '@beta Queued')
+        await agent.whenIdle()
+        await (ctx.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(agent.session)
+        expect(awaited.turn).toBe(2)
+        expect(queued.turn).toBe(3)
+        expect(queued.mode).toBe('agent')
+        expect(turnBoundarySequence(agent.session)).toEqual(['S1', 'E1', 'S2', 'E2', 'S3', 'E3'])
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+    // Verify persisted JSONL log reopens cleanly on third boot
+    {
+      const ctx = await bootFull()
+      try {
+        const { agent } = await ctx.agents.resume({
+          resumeSessionId: mixedSid as SessionId,
+          agentOptions: { provider: 'mock', model: 'alpha' },
+        })
+        const res = await ctx.apsisGroupChat.sendGroupMessage(mixedSid, '@alpha Final turn')
+        expect(res.turn).toBe(4)
+        expect(turnBoundarySequence(agent.session)).toEqual([
+          'S1',
+          'E1',
+          'S2',
+          'E2',
+          'S3',
+          'E3',
+          'S4',
+          'E4',
+        ])
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+  })
+
+  it('P3R3-P1-01 / P3R3-P1-02: propagates transient persistence failure with retry recovery and flushes turn/end (aborted) on mid-reply shutdown', async () => {
+    const root = makeTempDir('apsis-r3-p101-p102-')
+    const jsonlDir = join(root, 'sessions')
+    const dshDir = join(root, 'dsh')
+
+    const boot = async (onStream?: () => Promise<void>) => {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      await ctx.plugin(AgentRegistry)
+      class MockAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(opts: GenerateOptions): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          if (onStream) await onStream()
+          if (opts.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError')
+          }
+          yield { type: 'text-delta', index: 0, text: 'Done.' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new MockAdapter()))
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 1,
+      })
+      for (const id of ['alpha', 'beta']) {
+        if (!ctx.apsisAgentProfile.getProfile(id)) {
+          ctx.apsisAgentProfile.createProfile({
+            agentId: id,
+            displayName: id,
+            primaryModel: { provider: 'mock', model: id },
+            managedPersonaContent: `You are ${id}.`,
+          })
+        }
+      }
+      return ctx
+    }
+
+    // 1) Transient `sessionPersistence.create` EIO -> first send rejects (1 attempt), second retries & persists
+    let recoveredSid = ''
+    {
+      const ctx = await boot()
+      const persistence = (
+        ctx as unknown as {
+          sessionPersistence: {
+            create: (...args: unknown[]) => Promise<unknown>
+            open: (id: string, mode: string) => Promise<{
+              read(offset?: number): Promise<{ events: Array<{ type: string; data: { turn?: number; reason?: { kind: string } } }> }>
+              close(): Promise<void>
+            }>
+          }
+        }
+      ).sessionPersistence
+      const origCreate = persistence.create
+      let failCount = 0
+      persistence.create = async () => {
+        failCount += 1
+        throw Object.assign(new Error('Transient EIO'), { code: 'EIO' })
+      }
+      try {
+        try {
+          recoveredSid = ctx.apsisGroupChat.createGroupSession({
+            memberAgentIds: ['alpha', 'beta'],
+          }).sessionId
+          await expect(
+            ctx.apsisGroupChat.sendGroupMessage(recoveredSid, '@alpha First'),
+          ).rejects.toThrow(/Transient EIO/)
+        } finally {
+          persistence.create = origCreate
+        }
+        expect(failCount).toBe(1)
+        expect(ctx.apsisGroupChat.getSnapshot().lastError?.where).toBe('group-chat:persistence-create')
+        const second = await ctx.apsisGroupChat.sendGroupMessage(recoveredSid, '@beta After recovery')
+        expect(second.spokenAgentIds).toEqual(['beta'])
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // Confirm recovered room exists in persistence after restart
+    {
+      const ctx = await boot()
+      try {
+        await ctx.apsisGroupChat.refreshPersistedGroups()
+        expect(ctx.apsisGroupChat.getGroup(recoveredSid)?.state).toBe('indexed')
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // 2) Orderly shutdown mid-reply flushes paired `turn/start 1` + `turn/end 1 (aborted)`
+    let shutdownSid = ''
+    {
+      let entered!: () => void
+      const enteredP = new Promise<void>(r => {
+        entered = r
+      })
+      let release!: () => void
+      const releaseP = new Promise<void>(r => {
+        release = r
+      })
+      const ctx = await boot(async () => {
+        entered()
+        await releaseP
+      })
+      shutdownSid = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+      }).sessionId
+      const session = ctx.sessions.get(shutdownSid as SessionId)!
+      ctx.apsisGroupChat.enqueueGroupMessage(shutdownSid, '@beta Mid-reply shutdown')
+      await enteredP
+      await (ctx.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(session)
+
+      const closing = ctx.fiber.dispose()
+      await sleep(20)
+      release()
+      await closing
+    }
+
+    {
+      const ctx = await boot()
+      try {
+        const persistence = (
+          ctx as unknown as {
+            sessionPersistence: {
+              open: (id: string, mode: string) => Promise<{
+                read(offset?: number): Promise<{ events: Array<{ type: string; data: { turn?: number; reason?: { kind: string } } }> }>
+                close(): Promise<void>
+              }>
+            }
+          }
+        ).sessionPersistence
+        const reader = await persistence.open(shutdownSid, 'read')
+        try {
+          const events = (await reader.read(0)).events
+          const bounds = events
+            .filter(e => e.type === 'turn/start' || e.type === 'turn/end')
+            .map(e => `${e.type} ${String(e.data.turn)}`)
+          expect(bounds).toEqual(['turn/start 1', 'turn/end 1'])
+          expect(events.find(e => e.type === 'turn/end')?.data.reason?.kind).toBe('aborted')
+        } finally {
+          await reader.close()
+        }
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+  })
+
+  it('P3R3-P1-04 / P3R3-P2-01 / P3R3-P2-02: persists durable inbox splices, stops while waiting for writer, and gates on agent/created and runMaintenance', async () => {
+    const root = makeTempDir('apsis-r3-gates-')
+    const jsonlDir = join(root, 'sessions')
+    const dshDir = join(root, 'dsh')
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
+    await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+    await ctx.plugin(AgentRegistry)
+
+    let modelCalls = 0
+    let pauseFirstCall = false
+    let enteredFirst!: () => void
+    let firstEntered = new Promise<void>(r => {
+      enteredFirst = r
+    })
+    let releaseFirst!: () => void
+    let firstGate = new Promise<void>(r => {
+      releaseFirst = r
+    })
+
+    class GateAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(opts: GenerateOptions): AsyncIterable<StreamChunk> {
+        modelCalls += 1
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        if (pauseFirstCall) {
+          pauseFirstCall = false
+          enteredFirst()
+          await firstGate
+        }
+        if (opts.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError')
+        }
+        yield { type: 'text-delta', index: 0, text: 'Ok.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Ok.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new GateAdapter()))
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+    await ctx.plugin(GroupChatPlugin, {
+      defaultRoutingMode: 'mention_only',
+      defaultMaxRelayHops: 1,
+    })
+
+    try {
+      for (const id of ['alpha', 'beta']) {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: id,
+          displayName: id,
+          primaryModel: { provider: 'mock', model: id },
+          managedPersonaContent: `You are ${id}.`,
+        })
+      }
+
+      // 1) Durable inbox splice visibility while Turn 1 is active (`P3R3-P1-04`)
+      pauseFirstCall = true
+      const { sessionId: inboxSid } = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+      })
+      const inboxAgent = ctx.agents.get(inboxSid as SessionId)!
+      const inboxSession = ctx.sessions.get(inboxSid as SessionId)!
+      inboxAgent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: '@alpha First' }],
+          source: { kind: 'user', rpcId: 'req-1' } as never,
+        }),
+      )
+      await firstEntered
+      inboxAgent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: '@beta Queued' }],
+          source: { kind: 'user', rpcId: 'req-2' } as never,
+        }),
+      )
+      expect(inboxAgent.inbox.nextTurn).toHaveLength(1)
+      const splicedWithReq2 = inboxSession
+        .snapshotEvents()
+        .some(
+          e =>
+            e.type === 'agent/inbox/spliced' &&
+            Array.isArray((e.data as { inserted?: Array<{ source?: { rpcId?: string } }> }).inserted) &&
+            (e.data as { inserted: Array<{ source?: { rpcId?: string } }> }).inserted.some(
+              m => m.source?.rpcId === 'req-2',
+            ),
+        )
+      expect(splicedWithReq2).toBe(true)
+      releaseFirst()
+      await inboxAgent.whenIdle()
+      expect(turnBoundarySequence(inboxSession)).toEqual(['S1', 'E1', 'S2', 'E2'])
+
+      // 2) `runMaintenance` holds follow-ups in inbox until maintenance completes (`P3R3-P2-02`)
+      const callsBeforeMaint = modelCalls
+      const { sessionId: maintSid } = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+      })
+      const maintAgent = ctx.agents.get(maintSid as SessionId)!
+      const maintSession = ctx.sessions.get(maintSid as SessionId)!
+      await (ctx.sessions as unknown as { flush(s: Session): Promise<boolean> }).flush(maintSession)
+      let releaseMaint!: () => void
+      const maintDone = maintAgent.runMaintenance(
+        () =>
+          new Promise<void>(r => {
+            releaseMaint = r
+          }),
+      )
+      maintAgent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: '@alpha Held during maintenance' }],
+          source: { kind: 'user' },
+        }),
+      )
+      await sleep(40)
+      expect(maintAgent.inbox.nextTurn).toHaveLength(1)
+      expect(modelCalls).toBe(callsBeforeMaint)
+      releaseMaint()
+      await maintDone
+      await maintAgent.whenIdle()
+      expect(modelCalls).toBe(callsBeforeMaint + 1)
+
+      // 3) `agent/created` gate holds early prompt until listeners complete (`P3R3-P2-02`)
+      const callsBeforeGate = modelCalls
+      let releaseCreated!: () => void
+      const createdGate = new Promise<void>(r => {
+        releaseCreated = r
+      })
+      let enteredCreated!: () => void
+      const createdEntered = new Promise<void>(r => {
+        enteredCreated = r
+      })
+      const offCreated = ctx.on(
+        'agent/created',
+        async () => {
+          enteredCreated()
+          await createdGate
+        },
+        { global: true },
+      )
+      try {
+        const { sessionId: gateSid } = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        })
+        const gateAgent = ctx.agents.get(gateSid as SessionId)!
+        await createdEntered
+        gateAgent.followup(
+          createUserMessage({
+            content: [{ type: 'text', text: '@alpha Early message' }],
+            source: { kind: 'user' },
+          }),
+        )
+        await sleep(40)
+        expect(modelCalls).toBe(callsBeforeGate)
+        releaseCreated()
+        await gateAgent.whenIdle()
+        expect(modelCalls).toBe(callsBeforeGate + 1)
+      } finally {
+        offCreated()
+      }
+
+      // 4) Stop while awaiting writer creation prevents model call (`P3R3-P2-01`)
+      const callsBeforeWriterStop = modelCalls
+      const persistence = (
+        ctx as unknown as {
+          sessionPersistence: { create: (...args: unknown[]) => Promise<unknown> }
+        }
+      ).sessionPersistence
+      const origCreate = persistence.create
+      let releaseWriter!: () => void
+      const writerGate = new Promise<void>(r => {
+        releaseWriter = r
+      })
+      persistence.create = async function (...args: unknown[]) {
+        await writerGate
+        return origCreate.apply(this, args)
+      }
+      try {
+        const { sessionId: writerSid } = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+        })
+        const writerAgent = ctx.agents.get(writerSid as SessionId)!
+        ctx.apsisGroupChat.enqueueGroupMessage(writerSid, '@alpha Stop before writer ready')
+        await sleep(5)
+        expect(writerAgent.status).toBe('running')
+        expect(ctx.apsisGroupChat.stopGroupRelay(writerSid, { abortActiveStream: true })).toBe(true)
+        releaseWriter()
+        await writerAgent.whenIdle()
+        expect(modelCalls).toBe(callsBeforeWriterStop)
+      } finally {
+        releaseWriter()
+        persistence.create = origCreate
+      }
+    } finally {
+      releaseFirst()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('P3R3-P2-03: admits images for mixed-roster groups regardless of member order while keeping text-only members stripped of images', async () => {
+    const root = makeTempDir('apsis-r3-p203-')
+    const dshDir = join(root, 'dsh')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
+    await ctx.plugin(AgentRegistry)
+
+    const recordedCalls: Array<{ model: string; images: number }> = []
+    class ModalityAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        const inputModalities: readonly ModelModality[] =
+          model === 'vision' ? ['text', 'image'] : ['text']
+        return Promise.resolve({ provider, id: model, name: model, inputModalities })
+      }
+      override async *stream(opts: GenerateOptions): AsyncIterable<StreamChunk> {
+        const images = opts.messages
+          .flatMap(m => m.content)
+          .filter(b => b.type === 'image').length
+        recordedCalls.push({ model: opts.model, images })
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Seen.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Seen.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['fixture'], new ModalityAdapter()))
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+    await ctx.plugin(GroupChatPlugin, {
+      defaultRoutingMode: 'mention_only',
+      defaultMaxRelayHops: 1,
+    })
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        primaryModel: { provider: 'fixture', model: 'text' },
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'beta',
+        displayName: 'Beta',
+        primaryModel: { provider: 'fixture', model: 'vision' },
+      })
+
+      // Text-only member first, vision member second
+      const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+      })
+      const agent = ctx.agents.get(sessionId as SessionId)!
+      await waitUntil(
+        () => agent.model.current()?.model === 'vision',
+        'vision model admission selection',
+      )
+      expect(agent.model.current()).toEqual({ provider: 'fixture', model: 'vision' })
+
+      const fakeImageBlock = {
+        type: 'image' as const,
+        attachment: {
+          attachmentId: 'att-1',
+          mediaType: 'image/png',
+          bytes: 68,
+          sha256: 'abc',
+        },
+      }
+
+      // Mention vision member -> receives 1 image block
+      agent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: '@beta Inspect image' }, fakeImageBlock as never],
+          source: { kind: 'user' },
+        }),
+      )
+      await agent.whenIdle()
+
+      // Mention text-only member -> image block is stripped (0 images sent to text model)
+      agent.followup(
+        createUserMessage({
+          content: [{ type: 'text', text: '@alpha Inspect image' }, fakeImageBlock as never],
+          source: { kind: 'user' },
+        }),
+      )
+      await agent.whenIdle()
+
+      expect(recordedCalls).toEqual([
+        { model: 'vision', images: 1 },
+        { model: 'text', images: 0 },
+      ])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })

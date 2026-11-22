@@ -143,8 +143,14 @@ export interface ExternalTurnOwnership {
 }
 
 interface QueuedTurnEntry {
-  readonly turn: number
+  readonly predictedTurn: number
   canceled: boolean
+}
+
+export interface OwnedTurnClaimBatch {
+  readonly userMessages: readonly UserMessage[]
+  readonly triggerText: string
+  readonly customJudgeInvoker?: JudgeRouterInvoker
 }
 
 interface ActiveRelayController {
@@ -155,7 +161,6 @@ interface ActiveRelayController {
   remainingRelayHops: number
   interruptedByUser: boolean
   activeTurn: number
-  reservedTurn: number
   currentRelayHop: number
   lastSpeakerAgentId: string | null
   abortController: AbortController | null
@@ -469,7 +474,6 @@ export class GroupOrchestrator {
         remainingRelayHops: 0,
         interruptedByUser: false,
         activeTurn: 0,
-        reservedTurn: 0,
         currentRelayHop: 0,
         lastSpeakerAgentId: null,
         abortController: null,
@@ -524,9 +528,6 @@ export class GroupOrchestrator {
         entry.canceled = true
       }
       ctrl.pendingQueue.clear()
-      if (ctrl.activePromise === null) {
-        ctrl.reservedTurn = ctrl.activeTurn
-      }
     }
 
     const wasActive =
@@ -553,6 +554,48 @@ export class GroupOrchestrator {
     return wasActive
   }
 
+  /**
+   * Signal all active turns and pending queues to abort for orderly host shutdown WITHOUT
+   * deleting controller entries yet so in-flight turns can cleanly write `turn/end (aborted)`
+   * before persistence handles are flushed and closed (`P3R3-P1-02`).
+   */
+  abortAllForShutdown(): void {
+    for (const ctrl of this.controllers.values()) {
+      for (const entry of ctrl.pendingQueue) {
+        entry.canceled = true
+      }
+      ctrl.pendingQueue.clear()
+      ctrl.queuedAgentIds = []
+      ctrl.remainingRelayHops = 0
+      ctrl.interruptedByUser = true
+      ctrl.cancelQueuedOnly = true
+      if (ctrl.abortController && !ctrl.abortController.signal.aborted) {
+        ctrl.abortController.abort({ kind: 'disposed' })
+      }
+    }
+  }
+
+  /** Wait for one session's currently executing turn and queue tail to finish settling (`P3R3-P1-02`). */
+  async waitSessionIdle(sessionId: string): Promise<void> {
+    const ctrl = this.controllers.get(sessionId.replace(/^s_/, ''))
+    if (!ctrl) return
+    const pending: Promise<unknown>[] = [ctrl.turnQueueTail]
+    if (ctrl.activePromise) pending.push(ctrl.activePromise)
+    await Promise.allSettled(pending)
+  }
+
+  /** Wait for all currently executing turns and queue tails to finish settling (`P3R3-P1-02`). */
+  async waitAllIdle(): Promise<void> {
+    const pending: Promise<unknown>[] = []
+    for (const ctrl of this.controllers.values()) {
+      if (ctrl.activePromise) pending.push(ctrl.activePromise)
+      pending.push(ctrl.turnQueueTail)
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending)
+    }
+  }
+
   cleanupSession(sessionId: string): void {
     const cleanId = sessionId.replace(/^s_/, '')
     const ctrl = this.controllers.get(cleanId)
@@ -575,9 +618,9 @@ export class GroupOrchestrator {
   }
 
   /**
-   * Synchronously reserve the next monotonic turn number and chain execution onto the
-   * per-session FIFO queue so rapid consecutive sends never receive duplicate turn receipts
-   * or interleave `turn/start` / `turn/end` boundaries (`P3R2-P1-02`).
+   * Chain execution onto the per-session FIFO queue for direct (agentless) calls while
+   * deferring real `turn` allocation until the turn actually opens so canceling queued
+   * messages never leaves gaps in `turn/start` numbering (`P3R3-P0-01`, `P3R3-P2-01`).
    */
   private enqueueSerializedTurn(
     runCtx: GroupSessionRunContext,
@@ -594,14 +637,8 @@ export class GroupOrchestrator {
     const sid = String(runCtx.session.id).replace(/^s_/, '')
     const ctrl = this.getOrCreateController(sid)
 
-    const assignedTurn = Math.max(
-      computeNextTurnNumber(runCtx.session),
-      ctrl.activeTurn + 1,
-      ctrl.reservedTurn + 1,
-    )
-    ctrl.reservedTurn = assignedTurn
-
-    const queueEntry: QueuedTurnEntry = { turn: assignedTurn, canceled: false }
+    const predictedTurn = computeNextTurnNumber(runCtx.session) + ctrl.pendingQueue.size
+    const queueEntry: QueuedTurnEntry = { predictedTurn, canceled: false }
 
     // Preempt any currently running relay without canceling earlier queued human turns
     if (ctrl.activePromise !== null) {
@@ -623,10 +660,9 @@ export class GroupOrchestrator {
     const promise = (async (): Promise<RunGroupTurnResult> => {
       try {
         await prevTail
-        ctrl.pendingQueue.delete(queueEntry)
         if (this.controllers.get(sid) !== ctrl || queueEntry.canceled) {
           return {
-            turn: assignedTurn,
+            turn: predictedTurn,
             spokenAgentIds: [],
             messageIds: [],
             interrupted: true,
@@ -636,17 +672,19 @@ export class GroupOrchestrator {
         if (options?.beforeStart) {
           await options.beforeStart()
         }
+        ctrl.pendingQueue.delete(queueEntry)
         if (this.controllers.get(sid) !== ctrl || queueEntry.canceled) {
           return {
-            turn: assignedTurn,
+            turn: predictedTurn,
             spokenAgentIds: [],
             messageIds: [],
             interrupted: true,
             relayHopsUsed: 0,
           }
         }
+        const actualTurn = computeNextTurnNumber(runCtx.session)
         return await this.executeHumanTurnExclusive(ctrl, sid, runCtx, humanText, {
-          assignedTurn,
+          assignedTurn: actualTurn,
           ...(options?.appendHumanMessage === undefined
             ? {}
             : { appendHumanMessage: options.appendHumanMessage }),
@@ -660,15 +698,37 @@ export class GroupOrchestrator {
         })
       } finally {
         ctrl.pendingQueue.delete(queueEntry)
-        if (ctrl.pendingQueue.size === 0 && ctrl.activePromise === null) {
-          ctrl.reservedTurn = Math.max(ctrl.activeTurn, computeNextTurnNumber(runCtx.session) - 1)
-        }
         releaseSelf()
         options?.onSettled?.()
       }
     })()
 
-    return { turn: assignedTurn, promise }
+    return { turn: predictedTurn, promise }
+  }
+
+  /**
+   * Execute a single exclusive turn owned directly by `GroupSessionAgent`'s serial pump
+   * (`P3R3-P0-01` / `P3R3-P1-04`). Allocates the contiguous `turn` right as `turn/start` opens
+   * and synchronously invokes `onTurnOpened(turn)` to claim messages from the durable inbox.
+   */
+  async runOwnedTurnExclusive(
+    runCtx: GroupSessionRunContext,
+    options: {
+      readonly liveAgent: Agent
+      readonly signal: AbortSignal
+      readonly onTurnOpened: (turn: number) => OwnedTurnClaimBatch
+    },
+  ): Promise<RunGroupTurnResult> {
+    const sid = String(runCtx.session.id).replace(/^s_/, '')
+    const ctrl = this.getOrCreateController(sid)
+    const actualTurn = computeNextTurnNumber(runCtx.session)
+    return await this.executeHumanTurnExclusive(ctrl, sid, runCtx, '', {
+      assignedTurn: actualTurn,
+      appendHumanMessage: true,
+      liveAgent: options.liveAgent,
+      turnSignal: options.signal,
+      onTurnOpened: options.onTurnOpened,
+    })
   }
 
   /**
@@ -777,9 +837,12 @@ export class GroupOrchestrator {
       readonly customJudgeInvoker?: JudgeRouterInvoker
       readonly liveAgent?: Agent
       readonly externalTurn?: ExternalTurnOwnership
+      readonly turnSignal?: AbortSignal
+      readonly onTurnOpened?: (turn: number) => OwnedTurnClaimBatch
     },
   ): Promise<RunGroupTurnResult> {
     const externalTurn = options.externalTurn
+    const upstreamSignal = externalTurn?.signal ?? options.turnSignal
     const myRunId = this.nextRunId++
     const abortController = new AbortController()
     const maxHops = Math.max(1, Math.min(10, Math.floor(runCtx.maxRelayHops)))
@@ -790,23 +853,23 @@ export class GroupOrchestrator {
       ctrl.interruptedByUser = true
       ctrl.cancelQueuedOnly = true
       if (!abortController.signal.aborted) {
-        abortController.abort(externalTurn?.signal.reason ?? { kind: 'user' })
+        abortController.abort(upstreamSignal?.reason ?? { kind: 'user' })
       }
       this.deps.onRelayStateChange(sid)
     }
 
-    if (externalTurn) {
-      if (externalTurn.signal.aborted) {
+    if (upstreamSignal) {
+      if (upstreamSignal.aborted) {
         onExternalAbort()
       } else {
-        externalTurn.signal.addEventListener('abort', onExternalAbort, { once: true })
+        upstreamSignal.addEventListener('abort', onExternalAbort, { once: true })
       }
     }
 
     ctrl.runId = myRunId
     ctrl.abortController = abortController
-    ctrl.cancelQueuedOnly = externalTurn?.signal.aborted ?? false
-    ctrl.interruptedByUser = externalTurn?.signal.aborted ?? false
+    ctrl.cancelQueuedOnly = upstreamSignal?.aborted ?? false
+    ctrl.interruptedByUser = upstreamSignal?.aborted ?? false
     ctrl.queuedAgentIds = []
     ctrl.remainingRelayHops = abortController.signal.aborted ? 0 : maxHops
     ctrl.currentRelayHop = 0
@@ -815,9 +878,6 @@ export class GroupOrchestrator {
 
     const turn = options.assignedTurn
     ctrl.activeTurn = turn
-    if (turn > ctrl.reservedTurn) {
-      ctrl.reservedTurn = turn
-    }
 
     const liveAgent = options.liveAgent ?? externalTurn?.agent ?? this.deps.resolveLiveAgent?.(sid)
     const spokenAgentIds: string[] = []
@@ -837,17 +897,36 @@ export class GroupOrchestrator {
         runCtx.session.append('turn/start', { turn })
       }
 
+      let effectiveHumanText = humanText
+      let effectiveCustomJudgeInvoker = options.customJudgeInvoker
       let turnEndedReason:
         | { kind: 'completed' }
         | { kind: 'aborted'; reason: { kind: 'user' } }
         | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
 
       try {
-        if (options.appendHumanMessage !== false && (options.prebuiltUserMessage || humanText.trim().length > 0)) {
+        if (options.onTurnOpened) {
+          const claimed = options.onTurnOpened(turn)
+          effectiveHumanText = claimed.triggerText
+          if (claimed.customJudgeInvoker) {
+            effectiveCustomJudgeInvoker = claimed.customJudgeInvoker
+          }
+          if (options.appendHumanMessage !== false) {
+            for (const userMsg of claimed.userMessages) {
+              runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
+            }
+          }
+          if (claimed.userMessages.length === 0 || effectiveHumanText.trim().length === 0) {
+            return
+          }
+        } else if (
+          options.appendHumanMessage !== false &&
+          (options.prebuiltUserMessage || effectiveHumanText.trim().length > 0)
+        ) {
           const userMsg =
             options.prebuiltUserMessage ??
             createUserMessage({
-              content: [{ type: 'text', text: humanText.trim() }],
+              content: [{ type: 'text', text: effectiveHumanText.trim() }],
               source: { kind: 'user' },
             })
           runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
@@ -858,11 +937,11 @@ export class GroupOrchestrator {
           return
         }
 
-        const judgeInvoker = options?.customJudgeInvoker ?? this.deps.getJudgeInvoker()
+        const judgeInvoker = effectiveCustomJudgeInvoker ?? this.deps.getJudgeInvoker()
         const initialSelection = await selectNextGroupSpeakers({
           routingMode: runCtx.routingMode,
           members: roster,
-          latestText: humanText,
+          latestText: effectiveHumanText,
           isAiRelayHop: false,
           lastSpeakerAgentId: ctrl.lastSpeakerAgentId,
           roundRobinAnchorAgentId: ctrl.lastSpeakerAgentId,
@@ -941,7 +1020,7 @@ export class GroupOrchestrator {
             turn,
             step,
             relayHop: relayHopsUsed,
-            latestTriggerText: humanText,
+            latestTriggerText: effectiveHumanText,
             humanDisplayName,
             signal: abortController.signal,
             ...(liveAgent ? { liveAgent } : {}),
@@ -1042,9 +1121,10 @@ export class GroupOrchestrator {
           throw err
         }
       } finally {
-        if (externalTurn) {
-          externalTurn.signal.removeEventListener('abort', onExternalAbort)
-        } else {
+        if (upstreamSignal) {
+          upstreamSignal.removeEventListener('abort', onExternalAbort)
+        }
+        if (!externalTurn) {
           try {
             runCtx.session.append('turn/end', { turn, reason: turnEndedReason })
           } catch {

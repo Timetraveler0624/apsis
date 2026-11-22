@@ -437,19 +437,56 @@ export function apply(ctx: Context, config: Config = {}): void {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
 
+  // Track the tightest optional Cordis scope so per-room composite lifecycle effects
+  // unwind BEFORE `sessionPersistence` and `agents` tear down (`P3R3-P1-02`).
+  let persistenceScopeCtx: Context | undefined
+  let persistenceAndAgentsScopeCtx: Context | undefined
+  ctx.inject(['sessionPersistence'], child => {
+    persistenceScopeCtx = child
+    child.effect(() => () => {
+      if (persistenceScopeCtx === child) {
+        persistenceScopeCtx = undefined
+      }
+    })
+    child.inject(['agents'], grand => {
+      persistenceAndAgentsScopeCtx = grand
+      grand.effect(() => () => {
+        if (persistenceAndAgentsScopeCtx === grand) {
+          persistenceAndAgentsScopeCtx = undefined
+        }
+      })
+    })
+  })
+
   const groupsBySessionId = new Map<string, InternalGroupRecord>()
   /** Negative cache for live non-group sessions so pre-step / inbox / snapshots stay O(1) (`G-P2-03`). */
   const nonGroupSessionIds = new Set<string>()
   /** Persisted revision cache to avoid re-reading unchanged cold JSONL logs. */
   const persistedScannedRevisions = new Map<string, string>()
+  /** Sessions created via `createGroupSession()` whose write handles belong to this plugin. */
+  const ownedPersistenceSessions = new Set<string>()
   /** Owned persistence handles for standalone `createGroupSession()` sessions without a `ReactLoopAgent`. */
   const ownedPersistenceHandles = new Map<string, OptionalSessionHandle>()
   const pendingPersistenceInit = new Map<string, Promise<void>>()
+  /** Initial persistence creation error awaiting consumption by the first turn attempt (`P3R3-P1-01`). */
+  const unreportedPersistenceError = new Map<string, unknown>()
   /** First-class DSH `Agent` instances registered for `createGroupSession()` rooms (`P3R2-P1-01`). */
   const ownedGroupAgents = new Map<
     string,
     { readonly agent: GroupSessionAgent; readonly detach: () => void }
   >()
+  /** Waiters & custom judge hooks attached to messages routed through an external `ReactLoopAgent` (`P3R3-P0-01`). */
+  const pendingExternalTurnResults = new Map<
+    string,
+    {
+      readonly sessionId: string
+      readonly resolve: (result: RunGroupTurnResult) => void
+      readonly reject: (err: unknown) => void
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    }
+  >()
+  /** Cached image-modality support per `provider\0model` for mixed-roster admission (`P3R3-P2-03`). */
+  const modelVisionSupportCache = new Map<string, boolean>()
   /** Sessions whose live relay was interrupted or handled in `agent/pre-step` and must wake remaining inbox items on idle (`G-P1-01`, `P3R2-P1-02`). */
   const pendingWakeOnIdle = new Set<string>()
   const groupPreStepWakeCandidates = new Set<string>()
@@ -576,31 +613,40 @@ export function apply(ctx: Context, config: Config = {}): void {
     return []
   }
 
-  const ensurePersistenceReady = async (sid: string): Promise<void> => {
-    const pendingInit = pendingPersistenceInit.get(sid)
-    if (pendingInit) {
-      await pendingInit.catch(() => {})
+  const waitWithAbort = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+    if (!signal) return await promise
+    if (signal.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
     }
+    return await new Promise<T>((resolvePromise, rejectPromise) => {
+      const onAbort = (): void => {
+        rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        val => {
+          signal.removeEventListener('abort', onAbort)
+          resolvePromise(val)
+        },
+        err => {
+          signal.removeEventListener('abort', onAbort)
+          rejectPromise(err)
+        },
+      )
+    })
   }
 
-  const flushSessionSafe = async (session: Session): Promise<void> => {
-    const sid = normalizeSessionId(session)
-    await ensurePersistenceReady(sid)
-    const store = getSessionsSvc() as SessionStore & {
-      flush?(s: Session): Promise<boolean>
-    }
-    if (typeof store.flush === 'function') {
-      await store.flush(session).catch(() => {})
-    }
-  }
-
-  const attachOwnedPersistenceHandle = (session: Session): void => {
+  const attachOwnedPersistenceHandle = (session: Session): Promise<void> => {
     const persistence = getSessionPersistenceSvc()
-    if (!persistence) return
+    if (!persistence) return Promise.resolve()
     const sid = normalizeSessionId(session)
-    if (ownedPersistenceHandles.has(sid) || pendingPersistenceInit.has(sid)) return
+    if (ownedPersistenceHandles.has(sid)) return Promise.resolve()
+    const existingPending = pendingPersistenceInit.get(sid)
+    if (existingPending) return existingPending
 
-    const initPromise = (async () => {
+    unreportedPersistenceError.delete(sid)
+    let initPromise!: Promise<void>
+    initPromise = (async () => {
       try {
         const handle = await persistence.create(session.header, {
           inheritedEventCount: session.inheritedEventCount,
@@ -608,6 +654,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         // Immediately snapshot events that landed before `persistence.create` adopted this writer
         const preAdoptEvents = readSessionEventsSafe(session)
         ownedPersistenceHandles.set(sid, handle)
+        unreportedPersistenceError.delete(sid)
         const existingRec = groupsBySessionId.get(sid)
         if (existingRec) {
           existingRec.persisted = true
@@ -623,17 +670,88 @@ export function apply(ctx: Context, config: Config = {}): void {
           nameStr === 'SessionAlreadyExistsError' ||
           nameStr === 'SessionAlreadyOwnedError'
         ) {
+          unreportedPersistenceError.delete(sid)
           const existingRec = groupsBySessionId.get(sid)
           if (existingRec) existingRec.persisted = true
           return
         }
-        logger.warn(`Failed to attach persistence handle for group "${sid}": ${String(err)}`)
+        unreportedPersistenceError.set(sid, err)
+        reportError('group-chat:persistence-create', err)
+        throw err
       } finally {
-        pendingPersistenceInit.delete(sid)
+        if (pendingPersistenceInit.get(sid) === initPromise) {
+          pendingPersistenceInit.delete(sid)
+        }
       }
     })()
 
+    // Prevent unhandled rejections when callers trigger persistence creation in the background
+    initPromise.catch(() => {})
     pendingPersistenceInit.set(sid, initPromise)
+    return initPromise
+  }
+
+  const ensurePersistenceReady = async (sid: string, signal?: AbortSignal): Promise<void> => {
+    const persistence = getSessionPersistenceSvc()
+    if (!persistence) return
+    if (!ownedPersistenceSessions.has(sid)) return
+    const rec = groupsBySessionId.get(sid)
+    if (ownedPersistenceHandles.has(sid) || rec?.persisted) return
+
+    const pendingInit = pendingPersistenceInit.get(sid)
+    if (pendingInit) {
+      try {
+        await waitWithAbort(pendingInit, signal)
+      } catch (err) {
+        if (!signal?.aborted) {
+          unreportedPersistenceError.delete(sid)
+        }
+        throw err
+      }
+      return
+    }
+
+    if (unreportedPersistenceError.has(sid)) {
+      const priorErr = unreportedPersistenceError.get(sid)
+      unreportedPersistenceError.delete(sid)
+      throw priorErr
+    }
+
+    if (disposed) return
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    }
+
+    const session = lookupLiveSession(sid)
+    if (!session) return
+
+    const retryPromise = attachOwnedPersistenceHandle(session)
+    try {
+      await waitWithAbort(retryPromise, signal)
+    } catch (err) {
+      if (!signal?.aborted) {
+        unreportedPersistenceError.delete(sid)
+      }
+      throw err
+    }
+  }
+
+  const flushSessionSafe = async (session: Session): Promise<void> => {
+    if (disposed) return
+    const sid = normalizeSessionId(session)
+    const pendingInit = pendingPersistenceInit.get(sid)
+    if (pendingInit) {
+      await pendingInit.catch(() => {})
+    }
+    if (disposed) return
+    const store = (
+      ctx as unknown as {
+        get(k: 'sessions'): (SessionStore & { flush?(s: Session): Promise<boolean> }) | undefined
+      }
+    ).get('sessions')
+    if (store && typeof store.flush === 'function') {
+      await store.flush(session).catch(() => {})
+    }
   }
 
   const emitChange = (): void => {
@@ -1320,13 +1438,26 @@ export function apply(ctx: Context, config: Config = {}): void {
     return out
   }
 
+  const modelCacheKey = (route: { readonly provider: string; readonly model: string }): string =>
+    `${route.provider}\0${route.model}`
+
   const resolveFallbackModelForGroup = (
     memberAgentIds: readonly string[],
   ): { readonly provider: string; readonly model: string } | undefined => {
-    for (const member of resolveRosterMembers(memberAgentIds)) {
+    const members = resolveRosterMembers(memberAgentIds)
+    let firstRoute: { readonly provider: string; readonly model: string } | undefined
+    for (const member of members) {
       if (member.primaryModel?.provider && member.primaryModel?.model) {
-        return member.primaryModel
+        if (!firstRoute) {
+          firstRoute = member.primaryModel
+        }
+        if (modelVisionSupportCache.get(modelCacheKey(member.primaryModel)) === true) {
+          return member.primaryModel
+        }
       }
+    }
+    if (firstRoute) {
+      return firstRoute
     }
     const defSvc = getDefaultModelSvc()
     if (defSvc) {
@@ -1346,6 +1477,83 @@ export function apply(ctx: Context, config: Config = {}): void {
     return undefined
   }
 
+  /**
+   * Probe member models for image input modality so mixed-roster groups (e.g. text-only first,
+   * vision member second) admit image prompts at the native DSH session-controller gate while
+   * each individual speaker still projects inputs through its own modality limits (`P3R3-P2-03`).
+   */
+  const probeGroupVisionModels = (rec: InternalGroupRecord, liveAgent?: Agent): void => {
+    const llm = (
+      ctx as unknown as {
+        get(k: 'llm'):
+          | (LlmRuntime & {
+              resolveModelInfo?: (
+                provider: string,
+                model: string,
+              ) => Promise<{ readonly inputModalities?: readonly string[] }>
+            })
+          | undefined
+      }
+    ).get('llm')
+    if (!llm || typeof llm.resolveModelInfo !== 'function') return
+
+    const members = resolveRosterMembers(rec.memberAgentIds)
+    const routes: Array<{ readonly provider: string; readonly model: string }> = []
+    const seen = new Set<string>()
+    for (const m of members) {
+      if (m.primaryModel?.provider && m.primaryModel?.model) {
+        const key = modelCacheKey(m.primaryModel)
+        if (!seen.has(key)) {
+          seen.add(key)
+          routes.push(m.primaryModel)
+        }
+      }
+    }
+    if (routes.length === 0) return
+
+    const tasks = routes.map(async route => {
+      const key = modelCacheKey(route)
+      const cached = modelVisionSupportCache.get(key)
+      if (cached !== undefined) {
+        return { route, supportsImage: cached }
+      }
+      try {
+        const info = await llm.resolveModelInfo!(route.provider, route.model)
+        const supportsImage =
+          info.inputModalities !== undefined && info.inputModalities.includes('image')
+        modelVisionSupportCache.set(key, supportsImage)
+        return { route, supportsImage }
+      } catch {
+        return { route, supportsImage: false }
+      }
+    })
+
+    void Promise.all(tasks)
+      .then(results => {
+        if (disposed) return
+        const first = results[0]
+        const vision = results.find(r => r.supportsImage)
+        if (!vision || !first || first.supportsImage) return
+        const owned = ownedGroupAgents.get(rec.sessionId)
+        if (owned) {
+          owned.agent.syncDefaultVisionModel(vision.route)
+          return
+        }
+        const targetAgent = liveAgent ?? lookupLiveAgent(rec.sessionId)
+        if (targetAgent) {
+          const cur = targetAgent.model.current()
+          if (!cur || modelVisionSupportCache.get(modelCacheKey(cur)) === false) {
+            try {
+              targetAgent.model.select(vision.route)
+            } catch {
+              // Best-effort durable sync
+            }
+          }
+        }
+      })
+      .catch(() => {})
+  }
+
   const registerOwnedGroupAgent = (
     session: Session,
     rec: InternalGroupRecord,
@@ -1357,9 +1565,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     let groupAgent!: GroupSessionAgent
     groupAgent = new GroupSessionAgent(ctx, session, {
-      enqueueTurn: input => {
+      beforeTurnStart: signal => ensurePersistenceReady(sid, signal),
+      executeClaimedTurn: async ({ signal, claimBatch }) => {
         const currentRec = groupsBySessionId.get(sid) ?? rec
-        return orchestrator.startHumanTurnAsync(
+        return await orchestrator.runOwnedTurnExclusive(
           {
             session,
             groupId: currentRec.groupId,
@@ -1368,22 +1577,26 @@ export function apply(ctx: Context, config: Config = {}): void {
             routingMode: currentRec.routingMode,
             speakerByMessageId: currentRec.speakerByMessageId,
           },
-          input.text,
           {
-            appendHumanMessage: true,
-            ...(input.userMessage ? { prebuiltUserMessage: input.userMessage } : {}),
-            ...(input.customJudgeInvoker ? { customJudgeInvoker: input.customJudgeInvoker } : {}),
             liveAgent: groupAgent,
-            beforeStart: () => ensurePersistenceReady(sid),
-            suppressErrors: input.suppressErrors,
-            onSettled: () => {
-              void flushSessionSafe(session)
-            },
+            signal,
+            onTurnOpened: claimBatch,
           },
         )
       },
+      onNewHumanInputWhileRunning: () => {
+        orchestrator.interruptRelay(sid, {
+          abortActiveStream: getInterruptActiveStream(),
+          cancelPendingQueue: false,
+        })
+      },
       cancelRelay: options => {
         orchestrator.interruptRelay(sid, options)
+      },
+      onTurnSettled: () => {
+        if (!disposed) {
+          void flushSessionSafe(session)
+        }
       },
       resolveFallbackModel: () => {
         const currentRec = groupsBySessionId.get(sid) ?? rec
@@ -1396,11 +1609,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const detach = agents.enter(groupAgent)
     ownedGroupAgents.set(sid, { agent: groupAgent, detach })
-    void agents.announce(groupAgent, 'startup').catch(err => {
+    const announcePromise = agents.announce(groupAgent, 'startup').catch(err => {
       if (!disposed) {
         logger.warn(`Failed to announce group agent "${sid}": ${String(err)}`)
       }
     })
+    groupAgent.attachReadyGate(announcePromise)
     return groupAgent
   }
 
@@ -1438,12 +1652,106 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // v1 Discipline: Group sessions strictly mark `agentPreset: 'apsis-chat'`
     // and NEVER set `header.origin = 'group-chat'` (DSH `validateSessionHeader` only admits `'subagent'`).
-    const session = getSessionsSvc().create(brandString<SessionId>(randomUUID()), {
-      meta: {
-        agentPreset: 'apsis-chat',
-        cwd: resolvedCwd,
-      },
-    })
+    const sessionsStore = getSessionsSvc() as SessionStore & {
+      prepare?: SessionStore['prepare']
+      enter?: SessionStore['enter']
+      announce?: SessionStore['announce']
+    }
+    const supportsCompositeLifecycle =
+      typeof sessionsStore.prepare === 'function' &&
+      typeof sessionsStore.enter === 'function' &&
+      typeof sessionsStore.announce === 'function'
+
+    const sessionId = brandString<SessionId>(randomUUID())
+    const sid = normalizeSessionId(sessionId)
+    let session!: Session
+    let detachSession: (() => void) | undefined
+    let ownedAgent: GroupSessionAgent | undefined
+
+    if (supportsCompositeLifecycle) {
+      session = sessionsStore.prepare!(sessionId, {
+        meta: {
+          agentPreset: 'apsis-chat',
+          cwd: resolvedCwd,
+        },
+      })
+      const ownerCtx = persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? ctx
+      // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`):
+      // 1. Abort active turn & wait for `turn/end (aborted)` to emit while session & writer stay live
+      // 2. Dispose & detach GroupSessionAgent
+      // 3. Flush & close owned JSONL write handle
+      // 4. Detach session from SessionStore last
+      ownerCtx.effect(function* () {
+        yield () => {
+          detachSession?.()
+          detachSession = undefined
+        }
+        yield async () => {
+          const pendingInit = pendingPersistenceInit.get(sid)
+          if (pendingInit) {
+            await pendingInit.catch(() => {})
+          }
+          const handle = ownedPersistenceHandles.get(sid)
+          if (handle) {
+            ownedPersistenceHandles.delete(sid)
+            try {
+              await handle.flush()
+            } catch {
+              // Ignore flush errors on teardown; close() also drains buffered events
+            } finally {
+              await handle.close().catch(() => {})
+            }
+          }
+        }
+        yield () => {
+          const ownedEntry = ownedGroupAgents.get(sid)
+          if (ownedEntry) {
+            ownedGroupAgents.delete(sid)
+            ownedEntry.agent.dispose()
+            ownedEntry.detach()
+          } else {
+            ownedAgent?.dispose()
+          }
+        }
+        yield async () => {
+          const ownedEntry = ownedGroupAgents.get(sid)
+          const activeAgent = ownedEntry?.agent ?? ownedAgent
+          activeAgent?.prepareShutdown()
+          orchestrator.interruptRelay(sid, {
+            abortActiveStream: true,
+            cancelPendingQueue: true,
+          })
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const drain = Promise.allSettled([
+            activeAgent ? activeAgent.whenIdle() : Promise.resolve(),
+            orchestrator.waitSessionIdle(sid),
+          ])
+          const timeout = new Promise<void>(resolveTimeout => {
+            timer = setTimeout(resolveTimeout, 4000)
+            if (typeof timer === 'object' && typeof timer.unref === 'function') {
+              timer.unref()
+            }
+          })
+          try {
+            await Promise.race([drain, timeout])
+          } finally {
+            if (timer !== undefined) {
+              clearTimeout(timer)
+            }
+          }
+        }
+      }, `apsisGroupChat.room(${sid})`)
+
+      detachSession = sessionsStore.enter!(session)
+      sessionsStore.announce!(session)
+    } else {
+      session = sessionsStore.create(sessionId, {
+        meta: {
+          agentPreset: 'apsis-chat',
+          cwd: resolvedCwd,
+        },
+      })
+    }
 
     const envelope: GroupSessionEnvelope = {
       groupId,
@@ -1455,7 +1763,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     appendPluginRecord(session, 'plugin:apsis-group-chat/session', envelope)
 
-    const sid = normalizeSessionId(session)
     const rec: InternalGroupRecord = {
       sessionId: sid,
       groupId,
@@ -1472,8 +1779,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     nonGroupSessionIds.delete(sid)
     groupsBySessionId.set(sid, rec)
-    attachOwnedPersistenceHandle(session)
-    registerOwnedGroupAgent(session, rec)
+    ownedPersistenceSessions.add(sid)
+    void attachOwnedPersistenceHandle(session)
+    ownedAgent = registerOwnedGroupAgent(session, rec)
+    probeGroupVisionModels(rec, ownedAgent)
     emitChange()
     return toGroupView(rec, { includeAllSpeakers: true })
   }
@@ -1543,6 +1852,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     rec.title = nextTitle
     rec.updatedAt = updatedAt
 
+    probeGroupVisionModels(rec, lookupLiveAgent(rec.sessionId))
     emitChange()
     return toGroupView(rec, { includeAllSpeakers: true })
   }
@@ -1573,9 +1883,35 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     const owned = ownedGroupAgents.get(rec.sessionId)
-    const result = owned
-      ? await owned.agent.sendText(cleanText, options)
-      : await orchestrator.runHumanTurn(
+    let result: RunGroupTurnResult
+    if (owned) {
+      result = await owned.agent.sendText(cleanText, options)
+    } else {
+      const liveAgent = lookupLiveAgent(rec.sessionId)
+      if (liveAgent) {
+        // P3R3-P0-01: Never bypass a live `ReactLoopAgent` by writing `turn/start` directly;
+        // route through `liveAgent.followup()` so turn ownership stays strictly singular.
+        const msg = createUserMessage({
+          content: [{ type: 'text', text: cleanText }],
+          source: { kind: 'user' },
+        })
+        const turnResultPromise = new Promise<RunGroupTurnResult>((resolveResult, rejectResult) => {
+          pendingExternalTurnResults.set(String(msg.id), {
+            sessionId: rec.sessionId,
+            resolve: resolveResult,
+            reject: rejectResult,
+            ...(options?.customJudgeInvoker
+              ? { customJudgeInvoker: options.customJudgeInvoker }
+              : {}),
+          })
+        })
+        liveAgent.followup(msg)
+        result = await turnResultPromise
+        // Wait for the outer `ReactLoopAgent` to commit `turn/end` and settle before returning
+        // so immediate subsequent `enqueueGroupMessage` / flush calls see the closed boundary.
+        await liveAgent.whenIdle()
+      } else {
+        result = await orchestrator.runHumanTurn(
           {
             session,
             groupId: rec.groupId,
@@ -1588,9 +1924,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           {
             appendHumanMessage: true,
             beforeStart: () => ensurePersistenceReady(rec.sessionId),
-            ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+            ...(options?.customJudgeInvoker
+              ? { customJudgeInvoker: options.customJudgeInvoker }
+              : {}),
           },
         )
+      }
+    }
     await flushSessionSafe(session)
     return result
   }
@@ -1632,18 +1972,23 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     const liveAgent = lookupLiveAgent(rec.sessionId)
-    if (liveAgent && !options?.customJudgeInvoker) {
-      const baseNextTurn = Math.max(
-        computeNextTurnNumber(session),
-        orchestrator.getRelayState(rec.sessionId).activeTurn + 1,
-      )
-      const predictedTurn = baseNextTurn + liveAgent.inbox.nextTurn.length
-      liveAgent.followup(
-        createUserMessage({
-          content: [{ type: 'text', text: cleanText }],
-          source: { kind: 'user' },
-        }),
-      )
+    if (liveAgent) {
+      const predictedTurn = computeNextTurnNumber(session) + liveAgent.inbox.nextTurn.length
+      const msg = createUserMessage({
+        content: [{ type: 'text', text: cleanText }],
+        source: { kind: 'user' },
+      })
+      if (options?.customJudgeInvoker) {
+        pendingExternalTurnResults.set(String(msg.id), {
+          sessionId: rec.sessionId,
+          resolve: () => {},
+          reject: err => {
+            reportError('group-chat:send-message-async', err)
+          },
+          customJudgeInvoker: options.customJudgeInvoker,
+        })
+      }
+      liveAgent.followup(msg)
       return {
         accepted: true,
         sessionId: rec.sessionId,
@@ -1684,18 +2029,42 @@ export function apply(ctx: Context, config: Config = {}): void {
     options?: { readonly abortActiveStream?: boolean },
   ): boolean => {
     const sid = normalizeSessionId(sessionOrId)
+    const shouldAbort = options?.abortActiveStream ?? getInterruptActiveStream()
+
+    const owned = ownedGroupAgents.get(sid)
+    if (owned) {
+      const relayState = orchestrator.getRelayState(sid)
+      const wasActive =
+        owned.agent.hasActiveOrPendingWork() ||
+        relayState.thinkingAgentId !== null ||
+        relayState.queuedAgentIds.length > 0 ||
+        relayState.remainingRelayHops > 0
+      if (shouldAbort) {
+        owned.agent.cancel({ kind: 'user' })
+      } else {
+        owned.agent.cancelQueuedOnly()
+      }
+      return wasActive
+    }
+
     const stoppedOrchestrator = orchestrator.interruptRelay(sid, {
       ...(options?.abortActiveStream === undefined
         ? {}
         : { abortActiveStream: options.abortActiveStream }),
       cancelPendingQueue: true,
     })
-    // If a live DSH agent owns the active group turn and caller wants immediate stream abort, cancel it too
-    const shouldAbort = options?.abortActiveStream ?? getInterruptActiveStream()
-    if (shouldAbort) {
-      const liveAgent = lookupLiveAgent(sid)
-      if (liveAgent && liveAgent.status === 'running') {
+    const liveAgent = lookupLiveAgent(sid)
+    if (liveAgent) {
+      const hasAgentWork =
+        liveAgent.status === 'running' ||
+        liveAgent.inbox.nextTurn.length > 0 ||
+        liveAgent.inbox.nextStep.length > 0
+      if (shouldAbort && hasAgentWork) {
         liveAgent.cancel({ kind: 'user' })
+        return true
+      }
+      if (!shouldAbort && (liveAgent.inbox.nextTurn.length > 0 || liveAgent.inbox.nextStep.length > 0)) {
+        liveAgent.inbox.clear()
         return true
       }
     }
@@ -1876,6 +2245,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     nonGroupSessionIds.delete(sid)
     pendingWakeOnIdle.delete(sid)
     groupPreStepWakeCandidates.delete(sid)
+    ownedPersistenceSessions.delete(sid)
+    unreportedPersistenceError.delete(sid)
+    for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
+      if (waiter.sessionId === sid) {
+        pendingExternalTurnResults.delete(msgId)
+        waiter.resolve({
+          turn: 0,
+          spokenAgentIds: [],
+          messageIds: [],
+          interrupted: true,
+          relayHopsUsed: 0,
+        })
+      }
+    }
     const ownedAgent = ownedGroupAgents.get(sid)
     if (ownedAgent) {
       ownedGroupAgents.delete(sid)
@@ -1900,6 +2283,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  // 0. Keep mixed-roster vision admission synced when a cold group resumes as a native ReactLoopAgent
+  ctx.on('agent/created', ({ agent }) => {
+    try {
+      if (agent.session.header.origin === 'subagent') return
+      const sid = normalizeSessionId(agent.session)
+      if (ownedGroupAgents.get(sid)?.agent === agent) return
+      const rec = ensureGroupRecord(agent.session)
+      if (!rec) return
+      probeGroupVisionModels(rec, agent)
+    } catch {
+      // Best-effort vision probe on resume
+    }
+  })
+
   // 1. Millisecond human-interruption brake when a user submits a new message into a live ReactLoopAgent group inbox
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     try {
@@ -1921,6 +2318,23 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     } catch (err) {
       reportError('group-chat:inbox-brake', err)
+    }
+  })
+
+  // 1a. Resolve pending external `sendGroupMessage` waiters if their queued message is canceled/discarded
+  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+    const sid = normalizeSessionId(agent.session)
+    if (resumingInboxSessions.has(sid)) return
+    const waiter = pendingExternalTurnResults.get(String(message.id))
+    if (waiter) {
+      pendingExternalTurnResults.delete(String(message.id))
+      waiter.resolve({
+        turn: 0,
+        spokenAgentIds: [],
+        messageIds: [],
+        interrupted: true,
+        relayHopsUsed: 0,
+      })
     }
   })
 
@@ -1967,9 +2381,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         return { kind: 'enter', messages: [] }
       }
 
+      const waiters: Array<{
+        readonly resolve: (result: RunGroupTurnResult) => void
+        readonly reject: (err: unknown) => void
+      }> = []
+      let customJudgeInvoker: JudgeRouterInvoker | undefined
       const textParts: string[] = []
       let hasNonTextAttachment = false
       for (const msg of userMsgs) {
+        const waiter = pendingExternalTurnResults.get(String(msg.id))
+        if (waiter) {
+          pendingExternalTurnResults.delete(String(msg.id))
+          waiters.push(waiter)
+          if (waiter.customJudgeInvoker && !customJudgeInvoker) {
+            customJudgeInvoker = waiter.customJudgeInvoker
+          }
+        }
         payload.agent.session.append('user/message', msg, { surfaceOp: 'append' })
         for (const block of msg.content) {
           if (block.type === 'text' && block.text.trim().length > 0) {
@@ -1982,26 +2409,47 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const combinedText = textParts.join('\n').trim() || (hasNonTextAttachment ? '[attachment]' : '')
       if (combinedText.length > 0) {
-        await orchestrator.runHumanTurn(
-          {
-            session: payload.agent.session,
-            groupId: rec.groupId,
-            memberAgentIds: rec.memberAgentIds,
-            maxRelayHops: rec.maxRelayHops,
-            routingMode: rec.routingMode,
-            speakerByMessageId: rec.speakerByMessageId,
-          },
-          combinedText,
-          {
-            appendHumanMessage: false,
-            externalTurn: {
-              turn: payload.turn,
-              startStep: payload.step,
-              agent: payload.agent,
-              signal: payload.signal,
+        try {
+          const turnResult = await orchestrator.runHumanTurn(
+            {
+              session: payload.agent.session,
+              groupId: rec.groupId,
+              memberAgentIds: rec.memberAgentIds,
+              maxRelayHops: rec.maxRelayHops,
+              routingMode: rec.routingMode,
+              speakerByMessageId: rec.speakerByMessageId,
             },
-          },
-        )
+            combinedText,
+            {
+              appendHumanMessage: false,
+              ...(customJudgeInvoker ? { customJudgeInvoker } : {}),
+              externalTurn: {
+                turn: payload.turn,
+                startStep: payload.step,
+                agent: payload.agent,
+                signal: payload.signal,
+              },
+            },
+          )
+          for (const w of waiters) {
+            w.resolve(turnResult)
+          }
+        } catch (err) {
+          for (const w of waiters) {
+            w.reject(err)
+          }
+          throw err
+        }
+      } else {
+        for (const w of waiters) {
+          w.resolve({
+            turn: payload.turn,
+            spokenAgentIds: [],
+            messageIds: [],
+            interrupted: false,
+            relayHopsUsed: 0,
+          })
+        }
       }
       groupPreStepWakeCandidates.add(rec.sessionId)
       return { kind: 'enter', messages: [] }
@@ -2315,17 +2763,37 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.effect(() => async () => {
     disposed = true
-    orchestrator.disposeAll()
-    const agentsToDetach = [...ownedGroupAgents.values()]
-    ownedGroupAgents.clear()
-    for (const entry of agentsToDetach) {
-      entry.agent.dispose()
-      entry.detach()
+
+    // Phase 1 (`P3R3-P1-02`): Signal all active group agents and turns to abort without
+    // tearing down persistence handles or controllers yet, so in-flight turns can emit
+    // their paired `turn/end (aborted)` events cleanly.
+    const activeEntries = [...ownedGroupAgents.values()]
+    for (const entry of activeEntries) {
+      entry.agent.prepareShutdown()
     }
-    unregisterStreamTopic?.()
-    unregisterStreamTopic = undefined
-    webBridge?.dispose()
-    webBridge = undefined
+    orchestrator.abortAllForShutdown()
+
+    // Phase 2: Wait for in-flight turns to finish writing terminal events (bounded safety cap)
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    const drainWork = Promise.allSettled([
+      ...activeEntries.map(entry => entry.agent.whenIdle()),
+      orchestrator.waitAllIdle(),
+    ])
+    const drainTimeout = new Promise<void>(resolveTimeout => {
+      drainTimer = setTimeout(resolveTimeout, 4000)
+      if (typeof drainTimer === 'object' && typeof drainTimer.unref === 'function') {
+        drainTimer.unref()
+      }
+    })
+    try {
+      await Promise.race([drainWork, drainTimeout])
+    } finally {
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer)
+      }
+    }
+
+    // Phase 3: Flush and close owned persistence handles AFTER terminal turn events landed
     const pendingInits = [...pendingPersistenceInit.values()]
     if (pendingInits.length > 0) {
       await Promise.allSettled(pendingInits)
@@ -2333,11 +2801,47 @@ export function apply(ctx: Context, config: Config = {}): void {
     const openHandles = [...ownedPersistenceHandles.values()]
     ownedPersistenceHandles.clear()
     if (openHandles.length > 0) {
-      await Promise.allSettled(openHandles.map(h => h.close()))
+      await Promise.allSettled(
+        openHandles.map(async h => {
+          try {
+            await h.flush()
+          } finally {
+            await h.close()
+          }
+        }),
+      )
     }
+
+    // Phase 4: Detach agents, dispose orchestrator, and clear remaining state
+    const agentsToDetach = [...ownedGroupAgents.values()]
+    ownedGroupAgents.clear()
+    for (const entry of agentsToDetach) {
+      entry.agent.dispose()
+      entry.detach()
+    }
+    orchestrator.disposeAll()
+
+    for (const waiter of pendingExternalTurnResults.values()) {
+      waiter.resolve({
+        turn: 0,
+        spokenAgentIds: [],
+        messageIds: [],
+        interrupted: true,
+        relayHopsUsed: 0,
+      })
+    }
+    pendingExternalTurnResults.clear()
+
+    unregisterStreamTopic?.()
+    unregisterStreamTopic = undefined
+    webBridge?.dispose()
+    webBridge = undefined
     groupsBySessionId.clear()
     nonGroupSessionIds.clear()
     persistedScannedRevisions.clear()
+    ownedPersistenceSessions.clear()
+    unreportedPersistenceError.clear()
+    modelVisionSupportCache.clear()
     pendingWakeOnIdle.clear()
     groupPreStepWakeCandidates.clear()
     resumingInboxSessions.clear()

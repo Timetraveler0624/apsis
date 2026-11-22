@@ -1298,30 +1298,45 @@ export class AgentProfileStore {
 
     const nextProfiles = state.profiles.filter(p => p.agentId !== agentId)
     const nextActive = state.activeAgentId === agentId ? defaultId : state.activeAgentId
-    this.clearExternalCacheFilesAndMemory(agentId)
-    this.cachedProfileExtras.delete(agentId)
     this.persistState({
       ...state,
       activeAgentId: nextActive,
       profiles: nextProfiles,
     })
+    this.clearExternalCacheFilesAndMemory(agentId)
+    this.cachedProfileExtras.delete(agentId)
     return { deletedAgentId: agentId, activeAgentId: nextActive }
   }
 
   writeManagedPersona(rawAgentId: string, content: string): PersonaReadResult {
+    this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
     const normalized = content.replace(/\r\n/g, '\n')
-    const soulPath = this.ensureManagedFileExists(profile.agentId, normalized)
-    writeUtf8AtomicSync(soulPath, normalized, { mode: PRIVATE_FILE_MODE })
+    const soulPath = this.managedSoulPathFor(profile.agentId)
+    const hadPrevSoul = existsSync(soulPath)
+    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulPath) : null
+
     if (profile.personaSource.kind !== 'managed') {
-      this.updateProfile(profile.agentId, {
-        personaSource: { kind: 'managed', relPath: 'SOUL.md' },
-      })
+      const targetPath = this.ensureManagedFileExists(profile.agentId, normalized)
+      writeUtf8AtomicSync(targetPath, normalized, { mode: PRIVATE_FILE_MODE })
+      try {
+        this.updateProfile(profile.agentId, {
+          personaSource: { kind: 'managed', relPath: 'SOUL.md' },
+        })
+      } catch (err) {
+        this.restoreManagedSoulFileBestEffort(targetPath, hadPrevSoul, prevSoulContent)
+        throw err
+      }
+      this.clearExternalCacheFilesAndMemory(profile.agentId)
+    } else {
+      const targetPath = this.ensureManagedFileExists(profile.agentId, normalized)
+      writeUtf8AtomicSync(targetPath, normalized, { mode: PRIVATE_FILE_MODE })
     }
     return this.readPersonaPrompt(profile.agentId)
   }
 
   linkExternalPersona(rawAgentId: string, externalFilePath: string): PersonaReadResult {
+    this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
     const validPath = validateExternalPersonaFilePath(
       externalFilePath,
@@ -1336,20 +1351,52 @@ export class AgentProfileStore {
   }
 
   unlinkExternalPersona(rawAgentId: string, copyCachedToManaged = true): PersonaReadResult {
+    this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
+    const soulPath = this.managedSoulPathFor(profile.agentId)
+    const hadPrevSoul = existsSync(soulPath)
+    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulPath) : null
+    let wroteManagedSoul = false
+
     if (copyCachedToManaged && profile.personaSource.kind === 'external') {
       const currentRead = this.readPersonaForProfile(profile, { preferCache: true })
       if (currentRead.content.trim().length > 0) {
-        const soulPath = this.ensureManagedFileExists(profile.agentId)
-        writeUtf8AtomicSync(soulPath, currentRead.content, { mode: PRIVATE_FILE_MODE })
+        const targetPath = this.ensureManagedFileExists(profile.agentId)
+        writeUtf8AtomicSync(targetPath, currentRead.content, { mode: PRIVATE_FILE_MODE })
+        wroteManagedSoul = true
       }
     }
-    // Remove stale external cache snapshot and meta on unlink (P3)
+
+    try {
+      this.updateProfile(profile.agentId, {
+        personaSource: { kind: 'managed', relPath: 'SOUL.md' },
+      })
+    } catch (err) {
+      if (wroteManagedSoul) {
+        this.restoreManagedSoulFileBestEffort(soulPath, hadPrevSoul, prevSoulContent)
+      }
+      throw err
+    }
+
+    // Remove stale external cache snapshot and meta ONLY after registry commit succeeds (`P3R3-P1-03`)
     this.clearExternalCacheFilesAndMemory(profile.agentId)
-    this.updateProfile(profile.agentId, {
-      personaSource: { kind: 'managed', relPath: 'SOUL.md' },
-    })
     return this.readPersonaPrompt(profile.agentId)
+  }
+
+  private restoreManagedSoulFileBestEffort(
+    soulPath: string,
+    hadPrevSoul: boolean,
+    prevSoulContent: string | null,
+  ): void {
+    try {
+      if (hadPrevSoul && prevSoulContent !== null) {
+        writeUtf8AtomicSync(soulPath, prevSoulContent, { mode: PRIVATE_FILE_MODE })
+      } else if (!hadPrevSoul && existsSync(soulPath)) {
+        rmSync(soulPath, { force: true })
+      }
+    } catch {
+      // Best-effort rollback on storage commit failure
+    }
   }
 
   /**

@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -1140,5 +1141,67 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
     expect(readFileSync(cachePath, 'utf8')).toBe(beforeCache)
     expect(readFileSync(metaPath, 'utf8')).toBe(beforeMeta)
     expect(store.getProfile('alpha')?.personaSource.kind).toBe('external')
+  })
+
+  it('P3R4-P1-02: failed registry commit during unlink, writeManagedPersona, or relink preserves offline external cache and local draft', () => {
+    const root = makeTempDir('apsis-r4-commit-fail-')
+    for (const action of ['unlink', 'write_managed', 'relink'] as const) {
+      const dir = join(root, action)
+      mkdirSync(dir, { recursive: true })
+      const options = { dshHomeDir: join(dir, 'dsh'), userHomeDir: join(dir, 'home') }
+      const source = join(dir, 'external.md')
+      const nextSource = join(dir, 'alternative.md')
+      writeFileSync(source, 'Last saved external persona.', 'utf8')
+      writeFileSync(nextSource, 'Alternative external persona.', 'utf8')
+
+      const store = new AgentProfileStore(options)
+      store.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha',
+        initialPersonaContent: 'Local draft.',
+      })
+      store.linkExternalPersona('alpha', source)
+      const cachePath = join(store.agentDirFor('alpha'), '.external-persona.cache.md')
+      const metaPath = join(store.agentDirFor('alpha'), '.external-persona.meta.json')
+      const beforeRegistry = readFileSync(store.profilesFilePath, 'utf8')
+      expect(readFileSync(cachePath, 'utf8')).toBe('Last saved external persona.')
+      expect(existsSync(metaPath)).toBe(true)
+
+      // Move source offline and verify a fresh store falls back to the cached copy
+      renameSync(source, join(dir, 'offline.md'))
+      expect(new AgentProfileStore(options).readPersonaPrompt('alpha').content).toBe(
+        'Last saved external persona.',
+      )
+
+      const storeInternal = store as unknown as { persistState: (...args: unknown[]) => void }
+      const originalPersist = storeInternal.persistState
+      storeInternal.persistState = () => {
+        throw Object.assign(new Error('simulated EIO'), { code: 'EIO' })
+      }
+      try {
+        if (action === 'unlink') {
+          expect(() => store.unlinkExternalPersona('alpha', true)).toThrowError(/simulated EIO/)
+        } else if (action === 'write_managed') {
+          expect(() => store.writeManagedPersona('alpha', 'New local body.')).toThrowError(
+            /simulated EIO/,
+          )
+        } else {
+          expect(() => store.linkExternalPersona('alpha', nextSource)).toThrowError(/simulated EIO/)
+        }
+      } finally {
+        storeInternal.persistState = originalPersist
+      }
+
+      expect(readFileSync(store.profilesFilePath, 'utf8')).toBe(beforeRegistry)
+      expect(readFileSync(store.managedSoulPathFor('alpha'), 'utf8')).toBe('Local draft.')
+      expect(existsSync(cachePath)).toBe(true)
+      expect(existsSync(metaPath)).toBe(true)
+
+      const reopened = new AgentProfileStore(options)
+      const readAfter = reopened.readPersonaPrompt('alpha')
+      expect(reopened.getProfile('alpha')?.personaSource.kind).toBe('external')
+      expect(readAfter.content).toBe('Last saved external persona.')
+      expect(readAfter.status.state).toBe('cached_fallback')
+    }
   })
 })

@@ -35,6 +35,7 @@ export interface GroupSessionAgentCallbacks {
   readonly onTurnSettled: () => void
   readonly resolveFallbackModel: () => ModelSelection | undefined
   readonly onError: (where: string, err: unknown) => void
+  readonly onInitFailed?: (err: unknown) => void
 }
 
 interface PendingMessageCallback {
@@ -72,6 +73,7 @@ function sameModelSelection(
 class GroupAgentModel implements Model {
   private selected: ModelSelection | null = null
   private userSelected = false
+  private probePending = false
 
   constructor(
     private readonly session: Session,
@@ -80,22 +82,34 @@ class GroupAgentModel implements Model {
 
   current(): Readonly<ModelSelection> | undefined {
     if (this.selected) return { ...this.selected }
+    if (this.probePending) return undefined
     const fallback = this.resolveFallback()
     return fallback ? { ...fallback } : undefined
   }
 
   select(selection: Readonly<ModelSelection>): void {
     this.userSelected = true
+    this.probePending = false
     this.applySelection(selection)
   }
 
-  /**
-   * Synchronize a roster-derived vision-capable model into durable `model/selection`
-   * when the user has not explicitly picked a model, so cold-resumed `ReactLoopAgent`
-   * sessions inherit the same image admission capability (`P3R3-P2-03`).
-   */
-  syncDefaultSelectionIfUnset(selection: Readonly<ModelSelection>): void {
+  setProbePending(pending: boolean): void {
     if (this.userSelected) return
+    this.probePending = pending
+  }
+
+  /**
+   * Synchronize a roster-derived effective model (vision-capable member when present,
+   * or downgraded text fallback after roster changes) into durable `model/selection`
+   * when the user has not explicitly picked a model (`P3R3-P2-03`, `P3R4-P2-03`).
+   */
+  syncDefaultSelectionIfUnset(selection: Readonly<ModelSelection> | null): void {
+    if (this.userSelected) return
+    this.probePending = false
+    if (!selection) {
+      this.selected = null
+      return
+    }
     this.applySelection(selection)
   }
 
@@ -248,8 +262,12 @@ class GroupAgentInbox implements Inbox {
 
     list.splice(normStart, normDelete, ...inserted)
     if (discardRemoved) {
+      // Preserve pending callbacks for same-ID in-place edits (`updateQueue` -> `inbox.replace`, `P3R4-P2-01`)
+      const insertedIds = new Set(inserted.map(m => String(m.id)))
       for (const msg of removed) {
-        this.onDiscarded(msg)
+        if (!insertedIds.has(String(msg.id))) {
+          this.onDiscarded(msg)
+        }
         this.dispatch.emit('agent/inbox/discarded', { message: msg })
       }
     }
@@ -283,9 +301,11 @@ export class GroupSessionAgent implements Agent {
   private readonly inboxImpl: GroupAgentInbox
   private readonly dispatch: AgentEventDispatch
   private readonly pendingCallbacks = new Map<string, PendingMessageCallback>()
+  private readonly wakeupMessageIds = new Set<string>()
 
   private ready = true
   private readyPromise: Promise<void> | null = null
+  private initFailure: unknown | null = null
   private running = false
   private pumpPromise: Promise<void> | null = null
   private activeTurnAbort: AbortController | null = null
@@ -308,9 +328,11 @@ export class GroupSessionAgent implements Agent {
     this.modelImpl = new GroupAgentModel(session, callbacks.resolveFallbackModel)
     this.model = this.modelImpl
     this.inboxImpl = new GroupAgentInbox(session, this.dispatch, msg => {
-      const cb = this.pendingCallbacks.get(String(msg.id))
+      const msgId = String(msg.id)
+      this.wakeupMessageIds.delete(msgId)
+      const cb = this.pendingCallbacks.get(msgId)
       if (cb) {
-        this.pendingCallbacks.delete(String(msg.id))
+        this.pendingCallbacks.delete(msgId)
         cb.resolve({
           turn: 0,
           spokenAgentIds: [],
@@ -332,31 +354,78 @@ export class GroupSessionAgent implements Agent {
     return this.running || this.inboxImpl.hasPending || this.maintenanceAbort !== null
   }
 
-  /** Sync a roster-derived vision-capable model selection if the user has not chosen one. */
-  syncDefaultVisionModel(selection: Readonly<ModelSelection>): void {
+  /** Mark whether initial/roster model capability probing is in flight (`P3R4-P2-03`). */
+  setModelProbePending(pending: boolean): void {
+    if (this.disposed || this.shuttingDown) return
+    this.modelImpl.setProbePending(pending)
+  }
+
+  /** Sync a roster-derived effective model selection if the user has not chosen one. */
+  syncDefaultVisionModel(selection: Readonly<ModelSelection> | null): void {
     if (this.disposed || this.shuttingDown) return
     this.modelImpl.syncDefaultSelectionIfUnset(selection)
+  }
+
+  private hasWakeupPending(): boolean {
+    return this.wakeupMessageIds.size > 0 && this.inboxImpl.hasPending
+  }
+
+  private failAllPendingOnInitError(err: unknown): void {
+    const callbacks = [...this.pendingCallbacks.values()]
+    this.pendingCallbacks.clear()
+    this.wakeupMessageIds.clear()
+    try {
+      this.inboxImpl.clear()
+    } catch {
+      // Ignore cleanup errors if the underlying session was already disposed
+    }
+    for (const cb of callbacks) {
+      if (cb.suppressErrors) {
+        cb.resolve({
+          turn: 0,
+          spokenAgentIds: [],
+          messageIds: [],
+          interrupted: true,
+          relayHopsUsed: 0,
+        })
+      } else {
+        cb.reject(err)
+      }
+    }
   }
 
   /**
    * Hold turn execution until `agents.announce(this, 'startup')` (and all serial `agent/created`
    * listeners) settle, while still accepting and durably recording queued inputs (`P3R3-P2-02`).
+   * If any creation listener rejects, retain the terminal failed state and reject queued/future
+   * sends instead of executing model calls on an uninitialized room (`P3R4-P1-05`).
    */
   attachReadyGate(announcePromise: Promise<unknown>): void {
     if (this.disposed || this.shuttingDown) return
     this.ready = false
-    const gate = announcePromise
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
+    let gate!: Promise<void>
+    gate = announcePromise.then(
+      () => {
         if (this.readyPromise === gate) {
           this.readyPromise = null
         }
-        this.ready = true
-        this.kick()
-      })
+        if (!this.disposed && !this.shuttingDown && this.initFailure === null) {
+          this.ready = true
+          this.kick()
+        }
+      },
+      err => {
+        if (this.readyPromise === gate) {
+          this.readyPromise = null
+        }
+        if (!this.disposed && !this.shuttingDown) {
+          this.initFailure = err
+          this.failAllPendingOnInitError(err)
+          this.callbacks.onError('group-chat:agent-created', err)
+          this.callbacks.onInitFailed?.(err)
+        }
+      },
+    )
     this.readyPromise = gate
   }
 
@@ -408,10 +477,30 @@ export class GroupSessionAgent implements Agent {
   }
 
   private admitMessage(message: UserMessage, target: InboxTarget, wakeup: boolean): void {
-    if (this.disposed || this.shuttingDown) {
-      const cb = this.pendingCallbacks.get(String(message.id))
+    const msgId = String(message.id)
+    if (this.initFailure !== null) {
+      const cb = this.pendingCallbacks.get(msgId)
       if (cb) {
-        this.pendingCallbacks.delete(String(message.id))
+        this.pendingCallbacks.delete(msgId)
+        if (cb.suppressErrors) {
+          cb.resolve({
+            turn: 0,
+            spokenAgentIds: [],
+            messageIds: [],
+            interrupted: true,
+            relayHopsUsed: 0,
+          })
+        } else {
+          cb.reject(this.initFailure)
+        }
+        return
+      }
+      throw this.initFailure
+    }
+    if (this.disposed || this.shuttingDown) {
+      const cb = this.pendingCallbacks.get(msgId)
+      if (cb) {
+        this.pendingCallbacks.delete(msgId)
         cb.resolve({
           turn: 0,
           spokenAgentIds: [],
@@ -422,7 +511,17 @@ export class GroupSessionAgent implements Agent {
       }
       return
     }
-    this.inboxImpl.append(target, message)
+    if (wakeup) {
+      this.wakeupMessageIds.add(msgId)
+    }
+    try {
+      this.inboxImpl.append(target, message)
+    } catch (err) {
+      if (wakeup) {
+        this.wakeupMessageIds.delete(msgId)
+      }
+      throw err
+    }
     if (wakeup) {
       if (this.running) {
         this.callbacks.onNewHumanInputWhileRunning()
@@ -435,10 +534,11 @@ export class GroupSessionAgent implements Agent {
     if (
       this.disposed ||
       this.shuttingDown ||
+      this.initFailure !== null ||
       !this.ready ||
       this.maintenanceAbort !== null ||
       this.pumpPromise !== null ||
-      !this.inboxImpl.hasPending
+      !this.hasWakeupPending()
     ) {
       return
     }
@@ -503,9 +603,10 @@ export class GroupSessionAgent implements Agent {
       while (
         !this.disposed &&
         !this.shuttingDown &&
+        this.initFailure === null &&
         this.ready &&
         this.maintenanceAbort === null &&
-        this.inboxImpl.hasPending
+        this.hasWakeupPending()
       ) {
         const turnAbort = new AbortController()
         this.activeTurnAbort = turnAbort
@@ -527,9 +628,10 @@ export class GroupSessionAgent implements Agent {
           turnAbort.signal.aborted ||
           this.disposed ||
           this.shuttingDown ||
+          this.initFailure !== null ||
           !this.ready ||
           this.maintenanceAbort !== null ||
-          !this.inboxImpl.hasPending
+          !this.hasWakeupPending()
         ) {
           if (this.activeTurnAbort === turnAbort) {
             this.activeTurnAbort = null
@@ -548,9 +650,11 @@ export class GroupSessionAgent implements Agent {
               const textParts: string[] = []
               let hasNonTextAttachment = false
               for (const msg of claimed) {
-                const cb = this.pendingCallbacks.get(String(msg.id))
+                const msgId = String(msg.id)
+                this.wakeupMessageIds.delete(msgId)
+                const cb = this.pendingCallbacks.get(msgId)
                 if (cb) {
-                  this.pendingCallbacks.delete(String(msg.id))
+                  this.pendingCallbacks.delete(msgId)
                   callbacks.push(cb)
                   if (cb.customJudgeInvoker && !customJudgeInvoker) {
                     customJudgeInvoker = cb.customJudgeInvoker
@@ -620,9 +724,10 @@ export class GroupSessionAgent implements Agent {
       if (
         !this.disposed &&
         !this.shuttingDown &&
+        this.initFailure === null &&
         this.ready &&
         this.maintenanceAbort === null &&
-        this.inboxImpl.hasPending
+        this.hasWakeupPending()
       ) {
         this.kick()
       }
@@ -703,13 +808,22 @@ export class GroupSessionAgent implements Agent {
   }
 
   runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    if (this.initFailure !== null) {
+      return Promise.reject(this.initFailure)
+    }
     if (this.running || this.pumpPromise !== null || this.maintenanceAbort !== null) {
       throw new Error(`agent "${this.id}" already has active work`)
     }
     const abort = new AbortController()
     this.maintenanceAbort = abort
-    let settledPromise!: Promise<void>
-    const run = (async () => {
+    // Register the settlement barrier BEFORE invoking `task` so a synchronous throw
+    // clears `maintenancePromise` cleanly instead of stranding a settled slot (`P3R4-P1-03`).
+    let resolveSettled!: () => void
+    const settledPromise = new Promise<void>(resolve => {
+      resolveSettled = resolve
+    })
+    this.maintenancePromise = settledPromise
+    return (async () => {
       try {
         return await task(abort.signal)
       } finally {
@@ -719,15 +833,10 @@ export class GroupSessionAgent implements Agent {
         if (this.maintenancePromise === settledPromise) {
           this.maintenancePromise = null
         }
+        resolveSettled()
         this.kick()
       }
     })()
-    settledPromise = run.then(
-      () => undefined,
-      () => undefined,
-    )
-    this.maintenancePromise = settledPromise
-    return run
   }
 
   dispose(): void {
@@ -745,5 +854,6 @@ export class GroupSessionAgent implements Agent {
       })
     }
     this.pendingCallbacks.clear()
+    this.wakeupMessageIds.clear()
   }
 }

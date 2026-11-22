@@ -475,7 +475,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     string,
     { readonly agent: GroupSessionAgent; readonly detach: () => void }
   >()
-  /** Waiters & custom judge hooks attached to messages routed through an external `ReactLoopAgent` (`P3R3-P0-01`). */
+  /** Waiters & custom judge hooks attached to messages routed through an external `ReactLoopAgent` (`P3R3-P0-01`, `P3R4-P1-04`). */
   const pendingExternalTurnResults = new Map<
     string,
     {
@@ -483,10 +483,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       readonly resolve: (result: RunGroupTurnResult) => void
       readonly reject: (err: unknown) => void
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      claimedTurn?: number
     }
   >()
+  /** Terminal `agent/created` initialization failure per owned group session (`P3R4-P1-05`). */
+  const failedInitGroupErrors = new Map<string, unknown>()
   /** Cached image-modality support per `provider\0model` for mixed-roster admission (`P3R3-P2-03`). */
   const modelVisionSupportCache = new Map<string, boolean>()
+  /** In-flight vision capability probe & monotonic revision per group session (`P3R4-P2-03`). */
+  const pendingVisionProbes = new Map<string, Promise<void>>()
+  const visionProbeRevision = new Map<string, number>()
   /** Sessions whose live relay was interrupted or handled in `agent/pre-step` and must wake remaining inbox items on idle (`G-P1-01`, `P3R2-P1-02`). */
   const pendingWakeOnIdle = new Set<string>()
   const groupPreStepWakeCandidates = new Set<string>()
@@ -640,29 +646,44 @@ export function apply(ctx: Context, config: Config = {}): void {
     const persistence = getSessionPersistenceSvc()
     if (!persistence) return Promise.resolve()
     const sid = normalizeSessionId(session)
-    if (ownedPersistenceHandles.has(sid)) return Promise.resolve()
+    const currentRec = groupsBySessionId.get(sid)
+    if (ownedPersistenceHandles.has(sid) && (currentRec === undefined || currentRec.persisted)) {
+      return Promise.resolve()
+    }
     const existingPending = pendingPersistenceInit.get(sid)
     if (existingPending) return existingPending
 
     unreportedPersistenceError.delete(sid)
     let initPromise!: Promise<void>
     initPromise = (async () => {
+      let handle: OptionalSessionHandle | null = null
+      let materialized = false
       try {
-        const handle = await persistence.create(session.header, {
-          inheritedEventCount: session.inheritedEventCount,
-        })
-        // Immediately snapshot events that landed before `persistence.create` adopted this writer
-        const preAdoptEvents = readSessionEventsSafe(session)
-        ownedPersistenceHandles.set(sid, handle)
+        const existingHandle = ownedPersistenceHandles.get(sid)
+        if (existingHandle) {
+          handle = existingHandle
+          materialized = true
+          await handle.flush()
+        } else {
+          handle = await persistence.create(session.header, {
+            inheritedEventCount: session.inheritedEventCount,
+          })
+          // Capture the exact prefix emitted before `persistence.create` adopted live routing.
+          const preAdoptEvents = readSessionEventsSafe(session)
+          if (preAdoptEvents.length > 0) {
+            await handle.append(preAdoptEvents)
+            materialized = true
+          }
+          await handle.flush()
+          materialized = true
+          ownedPersistenceHandles.set(sid, handle)
+        }
+        // Only mark the room persisted AFTER initial seed history & flush commit durably (`P3R4-P1-01`).
         unreportedPersistenceError.delete(sid)
         const existingRec = groupsBySessionId.get(sid)
         if (existingRec) {
           existingRec.persisted = true
         }
-        if (preAdoptEvents.length > 0) {
-          await handle.append(preAdoptEvents)
-        }
-        await handle.flush()
       } catch (err) {
         const nameStr = err instanceof Error ? err.name : ''
         // Ignore if another owner (e.g., AgentLoop) already created/owns this session id
@@ -674,6 +695,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           const existingRec = groupsBySessionId.get(sid)
           if (existingRec) existingRec.persisted = true
           return
+        }
+        if (handle !== null && !materialized) {
+          // Release unmaterialized writer claim so subsequent retry creates cleanly from seq 0
+          // instead of stranding a cursor=0 writer that fails contiguity on later events (`P3R4-P1-01`).
+          await handle.close().catch(() => {})
+        } else if (handle !== null && materialized && !ownedPersistenceHandles.has(sid)) {
+          ownedPersistenceHandles.set(sid, handle)
         }
         unreportedPersistenceError.set(sid, err)
         reportError('group-chat:persistence-create', err)
@@ -696,7 +724,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!persistence) return
     if (!ownedPersistenceSessions.has(sid)) return
     const rec = groupsBySessionId.get(sid)
-    if (ownedPersistenceHandles.has(sid) || rec?.persisted) return
+    if (rec?.persisted) return
 
     const pendingInit = pendingPersistenceInit.get(sid)
     if (pendingInit) {
@@ -1477,12 +1505,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     return undefined
   }
 
+  const waitForVisionProbe = async (sid: string, signal?: AbortSignal): Promise<void> => {
+    const pending = pendingVisionProbes.get(sid)
+    if (!pending) return
+    try {
+      await waitWithAbort(pending, signal)
+    } catch (err) {
+      if (signal?.aborted) throw err
+    }
+  }
+
   /**
-   * Probe member models for image input modality so mixed-roster groups (e.g. text-only first,
-   * vision member second) admit image prompts at the native DSH session-controller gate while
-   * each individual speaker still projects inputs through its own modality limits (`P3R3-P2-03`).
+   * Probe member models for image input modality so mixed-roster groups admit image prompts
+   * consistently across creation, roster edits, cold restart, and in-flight capability queries
+   * while each individual speaker still projects inputs through its own modality limits
+   * (`P3R3-P2-03`, `P3R4-P2-03`).
    */
-  const probeGroupVisionModels = (rec: InternalGroupRecord, liveAgent?: Agent): void => {
+  const probeGroupVisionModels = (rec: InternalGroupRecord, liveAgent?: Agent): Promise<void> => {
+    const sid = rec.sessionId
+    const nextRev = (visionProbeRevision.get(sid) ?? 0) + 1
+    visionProbeRevision.set(sid, nextRev)
+
     const llm = (
       ctx as unknown as {
         get(k: 'llm'):
@@ -1495,23 +1538,100 @@ export function apply(ctx: Context, config: Config = {}): void {
           | undefined
       }
     ).get('llm')
-    if (!llm || typeof llm.resolveModelInfo !== 'function') return
 
     const members = resolveRosterMembers(rec.memberAgentIds)
     const routes: Array<{ readonly provider: string; readonly model: string }> = []
-    const seen = new Set<string>()
+    const routeKeys = new Set<string>()
     for (const m of members) {
       if (m.primaryModel?.provider && m.primaryModel?.model) {
         const key = modelCacheKey(m.primaryModel)
-        if (!seen.has(key)) {
-          seen.add(key)
+        if (!routeKeys.has(key)) {
+          routeKeys.add(key)
           routes.push(m.primaryModel)
         }
       }
     }
-    if (routes.length === 0) return
 
-    const tasks = routes.map(async route => {
+    const owned = ownedGroupAgents.get(sid)
+    const externalAgent = owned ? undefined : (liveAgent ?? lookupLiveAgent(sid))
+
+    if (!llm || typeof llm.resolveModelInfo !== 'function' || routes.length === 0) {
+      const fallback = resolveFallbackModelForGroup(rec.memberAgentIds) ?? null
+      if (owned) {
+        owned.agent.syncDefaultVisionModel(fallback)
+      }
+      pendingVisionProbes.delete(sid)
+      return Promise.resolve()
+    }
+
+    const applyResults = (
+      results: readonly {
+        readonly route: { readonly provider: string; readonly model: string }
+        readonly supportsImage: boolean
+      }[],
+    ): void => {
+      if (disposed) return
+      if (visionProbeRevision.get(sid) !== nextRev) return
+      const vision = results.find(r => r.supportsImage)
+      const effectiveRoute =
+        vision?.route ?? results[0]?.route ?? resolveFallbackModelForGroup(rec.memberAgentIds) ?? null
+
+      const currentOwned = ownedGroupAgents.get(sid)
+      if (currentOwned) {
+        currentOwned.agent.syncDefaultVisionModel(effectiveRoute)
+        return
+      }
+      const targetAgent = liveAgent ?? lookupLiveAgent(sid)
+      if (!targetAgent) return
+      const cur = targetAgent.model.current()
+      const curKey = cur ? modelCacheKey(cur) : null
+      const curSupportsImage = curKey !== null ? modelVisionSupportCache.get(curKey) : undefined
+      if (vision) {
+        if (!cur || curSupportsImage !== true) {
+          try {
+            targetAgent.model.select(vision.route)
+          } catch {
+            // Best-effort durable sync
+          }
+        }
+      } else if (effectiveRoute) {
+        if (!cur || (curSupportsImage === true && !routeKeys.has(curKey!))) {
+          try {
+            targetAgent.model.select(effectiveRoute)
+          } catch {
+            // Best-effort downgrade after removing the last vision member
+          }
+        }
+      }
+    }
+
+    const extraCurRoute = externalAgent?.model.current()
+    const extraCurNeedsLookup =
+      extraCurRoute !== undefined && !modelVisionSupportCache.has(modelCacheKey(extraCurRoute))
+    const allRoutesCached =
+      routes.every(r => modelVisionSupportCache.has(modelCacheKey(r))) && !extraCurNeedsLookup
+
+    if (allRoutesCached) {
+      const cachedResults = routes.map(route => ({
+        route,
+        supportsImage: modelVisionSupportCache.get(modelCacheKey(route)) === true,
+      }))
+      applyResults(cachedResults)
+      pendingVisionProbes.delete(sid)
+      return Promise.resolve()
+    }
+
+    // Hold fallback model exposure during async resolution so the first image prompt does not
+    // get prematurely rejected by an unconfirmed text-only first member (`P3R4-P2-03`).
+    if (owned) {
+      const curOwnedModel = owned.agent.model.current()
+      if (curOwnedModel && !routeKeys.has(modelCacheKey(curOwnedModel))) {
+        owned.agent.syncDefaultVisionModel(null)
+      }
+      owned.agent.setModelProbePending(true)
+    }
+
+    const lookupOne = async (route: { readonly provider: string; readonly model: string }) => {
       const key = modelCacheKey(route)
       const cached = modelVisionSupportCache.get(key)
       if (cached !== undefined) {
@@ -1526,32 +1646,30 @@ export function apply(ctx: Context, config: Config = {}): void {
       } catch {
         return { route, supportsImage: false }
       }
-    })
+    }
 
-    void Promise.all(tasks)
-      .then(results => {
-        if (disposed) return
-        const first = results[0]
-        const vision = results.find(r => r.supportsImage)
-        if (!vision || !first || first.supportsImage) return
-        const owned = ownedGroupAgents.get(rec.sessionId)
-        if (owned) {
-          owned.agent.syncDefaultVisionModel(vision.route)
-          return
+    let probePromise!: Promise<void>
+    probePromise = (async () => {
+      try {
+        const [results] = await Promise.all([
+          Promise.all(routes.map(lookupOne)),
+          extraCurNeedsLookup && extraCurRoute ? lookupOne(extraCurRoute) : Promise.resolve(null),
+        ])
+        applyResults(results)
+      } catch {
+        // Best-effort probe; fallback still applies on next resolution
+      } finally {
+        if (pendingVisionProbes.get(sid) === probePromise) {
+          pendingVisionProbes.delete(sid)
         }
-        const targetAgent = liveAgent ?? lookupLiveAgent(rec.sessionId)
-        if (targetAgent) {
-          const cur = targetAgent.model.current()
-          if (!cur || modelVisionSupportCache.get(modelCacheKey(cur)) === false) {
-            try {
-              targetAgent.model.select(vision.route)
-            } catch {
-              // Best-effort durable sync
-            }
-          }
+        if (visionProbeRevision.get(sid) === nextRev) {
+          ownedGroupAgents.get(sid)?.agent.setModelProbePending(false)
         }
-      })
-      .catch(() => {})
+      }
+    })()
+
+    pendingVisionProbes.set(sid, probePromise)
+    return probePromise
   }
 
   const registerOwnedGroupAgent = (
@@ -1565,7 +1683,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     let groupAgent!: GroupSessionAgent
     groupAgent = new GroupSessionAgent(ctx, session, {
-      beforeTurnStart: signal => ensurePersistenceReady(sid, signal),
+      beforeTurnStart: async signal => {
+        await waitForVisionProbe(sid, signal)
+        await ensurePersistenceReady(sid, signal)
+      },
       executeClaimedTurn: async ({ signal, claimBatch }) => {
         const currentRec = groupsBySessionId.get(sid) ?? rec
         return await orchestrator.runOwnedTurnExclusive(
@@ -1605,15 +1726,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       onError: (where, err) => {
         reportError(where, err)
       },
+      onInitFailed: err => {
+        failedInitGroupErrors.set(sid, err)
+        if (!disposed) {
+          logger.warn(`Failed to announce group agent "${sid}": ${String(err)}`)
+        }
+        const entry = ownedGroupAgents.get(sid)
+        if (entry && entry.agent === groupAgent) {
+          ownedGroupAgents.delete(sid)
+          entry.detach()
+        }
+      },
     })
 
     const detach = agents.enter(groupAgent)
     ownedGroupAgents.set(sid, { agent: groupAgent, detach })
-    const announcePromise = agents.announce(groupAgent, 'startup').catch(err => {
-      if (!disposed) {
-        logger.warn(`Failed to announce group agent "${sid}": ${String(err)}`)
-      }
-    })
+    const announcePromise = agents.announce(groupAgent, 'startup')
     groupAgent.attachReadyGate(announcePromise)
     return groupAgent
   }
@@ -1722,18 +1850,29 @@ export function apply(ctx: Context, config: Config = {}): void {
             cancelPendingQueue: true,
           })
           let timer: ReturnType<typeof setTimeout> | undefined
+          let timedOut = false
           const drain = Promise.allSettled([
             activeAgent ? activeAgent.whenIdle() : Promise.resolve(),
             orchestrator.waitSessionIdle(sid),
-          ])
+          ]).then(() => undefined)
           const timeout = new Promise<void>(resolveTimeout => {
-            timer = setTimeout(resolveTimeout, 4000)
+            timer = setTimeout(() => {
+              timedOut = true
+              resolveTimeout()
+            }, 4000)
             if (typeof timer === 'object' && typeof timer.unref === 'function') {
               timer.unref()
             }
           })
           try {
             await Promise.race([drain, timeout])
+            if (timedOut) {
+              // Bounded 4s shutdown cap (`P3R4-P2-04`): leave open turn recovery to DSH startup replay
+              // rather than blocking host exit indefinitely or forging a concurrent `turn/end`.
+              logger.warn(
+                `Group chat room "${sid}" exceeded 4000ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
+              )
+            }
           } finally {
             if (timer !== undefined) {
               clearTimeout(timer)
@@ -1881,6 +2020,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         409,
       )
     }
+    if (failedInitGroupErrors.has(rec.sessionId)) {
+      throw failedInitGroupErrors.get(rec.sessionId)
+    }
 
     const owned = ownedGroupAgents.get(rec.sessionId)
     let result: RunGroupTurnResult
@@ -1958,6 +2100,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         'APSIS_GROUP_NOT_LOADED',
         409,
       )
+    }
+    if (failedInitGroupErrors.has(rec.sessionId)) {
+      throw failedInitGroupErrors.get(rec.sessionId)
     }
 
     const owned = ownedGroupAgents.get(rec.sessionId)
@@ -2163,10 +2308,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // O(1) incremental listener: catches late `plugin:apsis-group-chat/*` records (including after `session/created`)
-  // and keeps the negative cache & live attribution index accurate without full-log rescans (`G-P2-03`).
+  // O(1) incremental listener: catches late `plugin:apsis-group-chat/*` records (including after `session/created`),
+  // keeps the negative cache & live attribution index accurate without full-log rescans (`G-P2-03`),
+  // and settles external `sendGroupMessage` waiters if a claimed native turn aborts before `agent/pre-step` (`P3R4-P1-04`).
   ctx.on('session/event', (session, event) => {
     if (session.header.origin === 'subagent') return
+    if (event.type === 'turn/end') {
+      const sid = normalizeSessionId(session)
+      const endedTurn = (event.data as { readonly turn?: number } | undefined)?.turn
+      if (typeof endedTurn === 'number') {
+        for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
+          if (waiter.sessionId === sid && waiter.claimedTurn === endedTurn) {
+            pendingExternalTurnResults.delete(msgId)
+            waiter.resolve({
+              turn: endedTurn,
+              spokenAgentIds: [],
+              messageIds: [],
+              interrupted: true,
+              relayHopsUsed: 0,
+            })
+          }
+        }
+      }
+      return
+    }
     const rec = pluginRecordOf(event)
     if (!rec) return
     if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
@@ -2247,6 +2412,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     groupPreStepWakeCandidates.delete(sid)
     ownedPersistenceSessions.delete(sid)
     unreportedPersistenceError.delete(sid)
+    failedInitGroupErrors.delete(sid)
+    pendingVisionProbes.delete(sid)
+    visionProbeRevision.delete(sid)
     for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
       if (waiter.sessionId === sid) {
         pendingExternalTurnResults.delete(msgId)
@@ -2283,15 +2451,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 0. Keep mixed-roster vision admission synced when a cold group resumes as a native ReactLoopAgent
-  ctx.on('agent/created', ({ agent }) => {
+  // 0. Keep mixed-roster vision admission synced before cold-resumed ReactLoopAgent publication completes (`P3R4-P2-03`)
+  ctx.on('agent/created', async ({ agent }) => {
     try {
       if (agent.session.header.origin === 'subagent') return
       const sid = normalizeSessionId(agent.session)
       if (ownedGroupAgents.get(sid)?.agent === agent) return
       const rec = ensureGroupRecord(agent.session)
       if (!rec) return
-      probeGroupVisionModels(rec, agent)
+      await probeGroupVisionModels(rec, agent)
     } catch {
       // Best-effort vision probe on resume
     }
@@ -2321,13 +2489,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 1a. Resolve pending external `sendGroupMessage` waiters if their queued message is canceled/discarded
+  // 1a-0. Bind claimed message IDs to their native turn number so aborts before `agent/pre-step`
+  // settle `sendGroupMessage` waiters immediately on `turn/end` (`P3R4-P1-04`).
+  ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+    const sid = normalizeSessionId(agent.session)
+    if (ownedGroupAgents.get(sid)?.agent === agent) return
+    const waiter = pendingExternalTurnResults.get(String(message.id))
+    if (waiter && waiter.sessionId === sid) {
+      waiter.claimedTurn = turn
+    }
+  })
+
+  // 1a. Resolve pending external `sendGroupMessage` waiters if their queued message is genuinely removed/canceled
+  //     (ignoring same-ID in-place edits via `updateQueue`, `P3R4-P2-01`).
   ctx.on('agent/inbox/discarded', ({ agent, message }) => {
     const sid = normalizeSessionId(agent.session)
     if (resumingInboxSessions.has(sid)) return
-    const waiter = pendingExternalTurnResults.get(String(message.id))
+    const msgId = String(message.id)
+    const stillPending =
+      agent.inbox.nextTurn.some(m => String(m.id) === msgId) ||
+      agent.inbox.nextStep.some(m => String(m.id) === msgId)
+    if (stillPending) return
+    const waiter = pendingExternalTurnResults.get(msgId)
     if (waiter) {
-      pendingExternalTurnResults.delete(String(message.id))
+      pendingExternalTurnResults.delete(msgId)
       waiter.resolve({
         turn: 0,
         spokenAgentIds: [],

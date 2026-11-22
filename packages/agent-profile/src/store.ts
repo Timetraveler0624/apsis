@@ -1183,6 +1183,8 @@ export class AgentProfileStore {
     const allowUncPaths = this.isUncExternalPersonaAllowed()
     let nextPersonaSource = current.personaSource
     let switchedToExternalPath: string | null = null
+    let personaCacheAction: 'none' | 'clear' | 'bump' = 'none'
+    let ensureManagedAfterCommit = false
     if (patch.personaSource !== undefined) {
       if (patch.personaSource.kind === 'external') {
         const validExt = validateExternalPersonaFilePath(
@@ -1195,16 +1197,11 @@ export class AgentProfileStore {
           current.personaSource.kind === 'external' ? current.personaSource.filePath : null
         nextPersonaSource = { kind: 'external', filePath: validExt }
         switchedToExternalPath = validExt
-        if (prevExtPath !== validExt) {
-          this.clearExternalCacheFilesAndMemory(agentId)
-        } else {
-          this.bumpPersonaGeneration(agentId)
-          this.externalMemoryCache.delete(agentId)
-        }
+        personaCacheAction = prevExtPath !== validExt ? 'clear' : 'bump'
       } else {
-        this.ensureManagedFileExists(agentId)
         nextPersonaSource = { kind: 'managed', relPath: 'SOUL.md' }
-        this.clearExternalCacheFilesAndMemory(agentId)
+        ensureManagedAfterCommit = true
+        personaCacheAction = 'clear'
       }
     }
 
@@ -1264,6 +1261,17 @@ export class AgentProfileStore {
       ...state,
       profiles: nextProfiles,
     })
+
+    // Apply filesystem / external-cache side effects ONLY after registry commit succeeds (`P3R4-P1-02`).
+    if (ensureManagedAfterCommit) {
+      this.ensureManagedFileExists(agentId)
+    }
+    if (personaCacheAction === 'clear') {
+      this.clearExternalCacheFilesAndMemory(agentId)
+    } else if (personaCacheAction === 'bump') {
+      this.bumpPersonaGeneration(agentId)
+      this.externalMemoryCache.delete(agentId)
+    }
 
     if (switchedToExternalPath !== null) {
       if (isUncNetworkPath(switchedToExternalPath)) {

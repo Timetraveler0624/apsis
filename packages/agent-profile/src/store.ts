@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   rmSync,
@@ -458,9 +459,17 @@ export class AgentProfileStore {
   private degradedReadOnlyReason: 'corrupt' | 'future_schema' | 'io_error' | null = null
   private lastStoreError: string | null = null
 
-  // In-memory external persona cache & in-flight async refreshes (`A-P1-02`)
+  // In-memory external persona cache & in-flight async refreshes (`A-P1-02`, `P3R2-P1-06`)
   private readonly externalMemoryCache = new Map<string, ExternalPersonaMemoryEntry>()
-  private readonly inFlightExternalRefreshes = new Map<string, Promise<PersonaReadResult>>()
+  private readonly inFlightExternalRefreshes = new Map<
+    string,
+    {
+      readonly filePath: string
+      readonly generation: number
+      readonly promise: Promise<PersonaReadResult>
+    }
+  >()
+  private readonly personaLinkGeneration = new Map<string, number>()
 
   constructor(options: AgentProfileStoreOptions) {
     this.dshHomeDir = resolve(options.dshHomeDir)
@@ -525,7 +534,25 @@ export class AgentProfileStore {
     return join(this.agentDirFor(agentId), '.external-persona.meta.json')
   }
 
+  private bumpPersonaGeneration(agentId: string): number {
+    const next = (this.personaLinkGeneration.get(agentId) ?? 0) + 1
+    this.personaLinkGeneration.set(agentId, next)
+    this.inFlightExternalRefreshes.delete(agentId)
+    return next
+  }
+
+  private listCorruptQuarantineFiles(): string[] {
+    try {
+      return readdirSync(this.agentsRootDir).filter(name =>
+        name.startsWith('profiles.json.corrupt-'),
+      )
+    } catch {
+      return []
+    }
+  }
+
   private clearExternalCacheFilesAndMemory(agentId: string): void {
+    this.bumpPersonaGeneration(agentId)
     this.externalMemoryCache.delete(agentId)
     for (const p of [
       this.externalCacheContentPathFor(agentId),
@@ -620,6 +647,7 @@ export class AgentProfileStore {
     readonly topExtras: Record<string, unknown>
     readonly profileExtras: Map<string, Record<string, unknown>>
     readonly futureSchemaVersion: number | null
+    readonly corruptEntryReasons: readonly string[]
   } {
     const schemaVersionRaw = raw.schemaVersion
     const futureSchemaVersion =
@@ -634,18 +662,30 @@ export class AgentProfileStore {
     const allowUncPaths = this.isUncExternalPersonaAllowed()
     const profiles: AgentProfileRecord[] = []
     const seen = new Set<string>()
+    const corruptEntryReasons: string[] = []
     const rawList = raw.profiles as readonly unknown[]
 
     for (let idx = 0; idx < rawList.length; idx += 1) {
       const entry = rawList[idx] as Record<string, unknown> | undefined
-      if (!entry || typeof entry !== 'object' || typeof entry.agentId !== 'string') continue
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        corruptEntryReasons.push(`profiles[${String(idx)}]: expected object`)
+        continue
+      }
+      if (typeof entry.agentId !== 'string') {
+        corruptEntryReasons.push(`profiles[${String(idx)}]: missing string agentId`)
+        continue
+      }
       let slug: string
       try {
         slug = assertSafeAgentSlug(entry.agentId)
       } catch {
+        corruptEntryReasons.push(`profiles[${String(idx)}]: invalid agentId`)
         continue
       }
-      if (seen.has(slug)) continue
+      if (seen.has(slug)) {
+        corruptEntryReasons.push(`profiles[${String(idx)}]: duplicate agentId "${slug}"`)
+        continue
+      }
       seen.add(slug)
 
       const extras = extractUnknownFields(entry, KNOWN_PROFILE_KEYS)
@@ -743,6 +783,7 @@ export class AgentProfileStore {
       topExtras,
       profileExtras,
       futureSchemaVersion,
+      corruptEntryReasons,
     }
   }
 
@@ -755,8 +796,17 @@ export class AgentProfileStore {
     } catch (err) {
       const code = (err as { code?: string } | undefined)?.code
       if (code === 'ENOENT') {
-        // NEVER overwrite/reseed after we quarantined a corrupt file!
+        // NEVER overwrite/reseed after we quarantined a corrupt file (including across restarts, `P3R2-P1-04`)!
         if (this.degradedReadOnlyReason === 'corrupt' && this.cachedState) {
+          return this.cachedState
+        }
+        const quarantineFiles = this.listCorruptQuarantineFiles()
+        if (quarantineFiles.length > 0) {
+          this.degradedReadOnlyReason = 'corrupt'
+          this.lastStoreError = `profiles.json is missing while quarantined backup(s) exist (${quarantineFiles.join(', ')}); remaining in read-only degraded mode until repaired or restored.`
+          this.cachedMtimeMs = null
+          this.cachedSize = null
+          this.cachedState = this.cachedState ?? this.buildFallbackReadOnlyState()
           return this.cachedState
         }
         // Genuine brand-new installation -> seed initial `profiles.json`
@@ -842,6 +892,30 @@ export class AgentProfileStore {
       this.cachedMtimeMs = fileStat.mtimeMs
       this.cachedSize = fileStat.size
       return parsed.state
+    }
+
+    // Partial corruption (`P3R2-P1-05`): keep valid profiles readable in-memory, enter read-only degraded mode
+    // WITHOUT rewriting profiles.json so damaged entries' recoverable metadata stays intact on disk.
+    if (parsed.corruptEntryReasons.length > 0) {
+      const defaultId = this.getDefaultAgentId()
+      const readonlyProfiles = [...parsed.state.profiles]
+      if (!readonlyProfiles.some(p => p.agentId === defaultId)) {
+        readonlyProfiles.unshift(this.buildSeededDefaultProfile(defaultId))
+      }
+      const readonlyActive = readonlyProfiles.some(p => p.agentId === parsed.state.activeAgentId)
+        ? parsed.state.activeAgentId
+        : defaultId
+      const readonlyState: PersistedAgentProfilesFile = {
+        schemaVersion: 1,
+        activeAgentId: readonlyActive,
+        profiles: readonlyProfiles,
+      }
+      this.degradedReadOnlyReason = 'corrupt'
+      this.lastStoreError = `profiles.json contains invalid profile entries (${parsed.corruptEntryReasons.join('; ')}); writes are disabled to preserve recoverable metadata.`
+      this.cachedState = readonlyState
+      this.cachedMtimeMs = fileStat.mtimeMs
+      this.cachedSize = fileStat.size
+      return readonlyState
     }
 
     const defaultId = this.getDefaultAgentId()
@@ -1117,9 +1191,16 @@ export class AgentProfileStore {
           this.userHomeDir,
           { allowUncPaths },
         )
+        const prevExtPath =
+          current.personaSource.kind === 'external' ? current.personaSource.filePath : null
         nextPersonaSource = { kind: 'external', filePath: validExt }
         switchedToExternalPath = validExt
-        this.externalMemoryCache.delete(agentId)
+        if (prevExtPath !== validExt) {
+          this.clearExternalCacheFilesAndMemory(agentId)
+        } else {
+          this.bumpPersonaGeneration(agentId)
+          this.externalMemoryCache.delete(agentId)
+        }
       } else {
         this.ensureManagedFileExists(agentId)
         nextPersonaSource = { kind: 'managed', relPath: 'SOUL.md' }
@@ -1217,7 +1298,7 @@ export class AgentProfileStore {
 
     const nextProfiles = state.profiles.filter(p => p.agentId !== agentId)
     const nextActive = state.activeAgentId === agentId ? defaultId : state.activeAgentId
-    this.externalMemoryCache.delete(agentId)
+    this.clearExternalCacheFilesAndMemory(agentId)
     this.cachedProfileExtras.delete(agentId)
     this.persistState({
       ...state,
@@ -1353,6 +1434,25 @@ export class AgentProfileStore {
     return prevMeta.syncedAt
   }
 
+  private readMatchingExternalCacheMeta(agentId: string, expectedSourcePath: string): ExternalPersonaCacheMeta | null {
+    const cacheMetaPath = this.externalCacheMetaPathFor(agentId)
+    if (!existsSync(cacheMetaPath)) return null
+    try {
+      const meta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as Partial<ExternalPersonaCacheMeta>
+      if (
+        !meta ||
+        typeof meta !== 'object' ||
+        typeof meta.sourceFilePath !== 'string' ||
+        meta.sourceFilePath !== expectedSourcePath
+      ) {
+        return null
+      }
+      return meta as ExternalPersonaCacheMeta
+    } catch {
+      return null
+    }
+  }
+
   private buildExternalFallbackResult(
     profile: AgentProfileRecord,
     extPath: string,
@@ -1360,22 +1460,14 @@ export class AgentProfileStore {
     overlapWarning?: string,
   ): PersonaReadResult {
     const cacheContentPath = this.externalCacheContentPathFor(profile.agentId)
-    const cacheMetaPath = this.externalCacheMetaPathFor(profile.agentId)
-    if (existsSync(cacheContentPath)) {
+    const matchingMeta = this.readMatchingExternalCacheMeta(profile.agentId, extPath)
+    if (matchingMeta && existsSync(cacheContentPath)) {
       try {
         const { content: cached, truncated } = readBoundedUtf8Sync(
           cacheContentPath,
           MAX_PERSONA_BYTES,
         )
-        let lastSyncedAt: string | undefined
-        if (existsSync(cacheMetaPath)) {
-          try {
-            const meta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as ExternalPersonaCacheMeta
-            lastSyncedAt = meta.syncedAt
-          } catch {
-            // Ignore malformed cache meta
-          }
-        }
+        const lastSyncedAt = matchingMeta.syncedAt
         return {
           agentId: profile.agentId,
           content: cached,
@@ -1500,16 +1592,32 @@ export class AgentProfileStore {
       return this.readManagedPersonaInternal(profile)
     }
 
-    const existing = this.inFlightExternalRefreshes.get(profile.agentId)
-    if (existing) return existing
-
     const extPath = profile.personaSource.filePath
+    const generation = this.personaLinkGeneration.get(profile.agentId) ?? 0
+    const existing = this.inFlightExternalRefreshes.get(profile.agentId)
+    if (existing && existing.filePath === extPath && existing.generation === generation) {
+      return existing.promise
+    }
+
     const overlapWarning = this.detectWorkspaceAgentsMdOverlap(profile)
     const timeoutMs = options.timeoutMs ?? DEFAULT_EXTERNAL_PERSONA_TIMEOUT_MS
 
+    const isStillCurrent = (): boolean => {
+      if ((this.personaLinkGeneration.get(profile.agentId) ?? 0) !== generation) {
+        return false
+      }
+      const latest = this.getProfile(profile.agentId)
+      return Boolean(
+        latest &&
+          latest.personaSource.kind === 'external' &&
+          latest.personaSource.filePath === extPath,
+      )
+    }
+
     const task = (async (): Promise<PersonaReadResult> => {
-      const prevContent = this.externalMemoryCache.get(profile.agentId)?.result.content
-      const prevState = this.externalMemoryCache.get(profile.agentId)?.result.status.state
+      const prevMem = this.externalMemoryCache.get(profile.agentId)
+      const prevContent = prevMem?.filePath === extPath ? prevMem.result.content : undefined
+      const prevState = prevMem?.filePath === extPath ? prevMem.result.status.state : undefined
       let result: PersonaReadResult
       let sourceMtimeMs: number | undefined
       let sourceSize: number | undefined
@@ -1519,6 +1627,30 @@ export class AgentProfileStore {
           allowUncPaths: this.isUncExternalPersonaAllowed(),
         })
         const readRes = await readBoundedUtf8Async(extPath, MAX_PERSONA_BYTES, timeoutMs)
+        // Guard against relink/unlink/delete that happened while the async read was in flight (`P3R2-P1-06`).
+        if (!isStillCurrent()) {
+          const latest = this.getProfile(profile.agentId)
+          if (latest) {
+            return latest.personaSource.kind === 'managed'
+              ? this.readManagedPersonaInternal(latest)
+              : (this.externalMemoryCache.get(profile.agentId)?.result ??
+                  this.buildExternalFallbackResult(
+                    latest,
+                    latest.personaSource.filePath,
+                    'superseded by newer persona link',
+                  ))
+          }
+          return {
+            agentId: profile.agentId,
+            content: '',
+            source: profile.personaSource,
+            status: {
+              state: 'missing_empty',
+              targetFilePath: extPath,
+              charCount: 0,
+            },
+          }
+        }
         sourceMtimeMs = readRes.mtimeMs
         sourceSize = readRes.size
         const syncedAt = this.writeExternalCacheFiles(
@@ -1549,8 +1681,25 @@ export class AgentProfileStore {
           },
         }
       } catch (err) {
+        if (!isStillCurrent()) {
+          const latest = this.getProfile(profile.agentId)
+          if (latest) {
+            return latest.personaSource.kind === 'managed'
+              ? this.readManagedPersonaInternal(latest)
+              : (this.externalMemoryCache.get(profile.agentId)?.result ??
+                  this.buildExternalFallbackResult(
+                    latest,
+                    latest.personaSource.filePath,
+                    'superseded by newer persona link',
+                  ))
+          }
+        }
         const msg = err instanceof Error ? err.message : String(err)
         result = this.buildExternalFallbackResult(profile, extPath, msg, overlapWarning)
+      }
+
+      if (!isStillCurrent()) {
+        return this.externalMemoryCache.get(profile.agentId)?.result ?? result
       }
 
       this.externalMemoryCache.set(profile.agentId, {
@@ -1571,11 +1720,12 @@ export class AgentProfileStore {
       return result
     })()
 
-    this.inFlightExternalRefreshes.set(profile.agentId, task)
+    const entry = { filePath: extPath, generation, promise: task }
+    this.inFlightExternalRefreshes.set(profile.agentId, entry)
     try {
       return await task
     } finally {
-      if (this.inFlightExternalRefreshes.get(profile.agentId) === task) {
+      if (this.inFlightExternalRefreshes.get(profile.agentId) === entry) {
         this.inFlightExternalRefreshes.delete(profile.agentId)
       }
     }
@@ -1652,24 +1802,17 @@ export class AgentProfileStore {
         }
         return cachedMem.result
       }
-      // If a disk cache already exists, serve it immediately and refresh asynchronously in background
-      if (existsSync(this.externalCacheContentPathFor(profile.agentId))) {
+      // If a disk cache already exists AND matches the current target file path (`P3R2-P1-06`),
+      // serve it immediately and refresh asynchronously in background.
+      const matchingMeta = this.readMatchingExternalCacheMeta(profile.agentId, extPath)
+      if (matchingMeta && existsSync(this.externalCacheContentPathFor(profile.agentId))) {
         void this.refreshExternalPersonaAsync(profile.agentId)
         try {
           const { content: diskCached, truncated } = readBoundedUtf8Sync(
             this.externalCacheContentPathFor(profile.agentId),
             MAX_PERSONA_BYTES,
           )
-          let lastSyncedAt: string | undefined
-          const metaPath = this.externalCacheMetaPathFor(profile.agentId)
-          if (existsSync(metaPath)) {
-            try {
-              const meta = JSON.parse(readUtf8SyncWithRetry(metaPath)) as ExternalPersonaCacheMeta
-              lastSyncedAt = meta.syncedAt
-            } catch {
-              // Ignore malformed meta
-            }
-          }
+          const lastSyncedAt = matchingMeta.syncedAt
           const trimmed = diskCached.trim()
           const warning = joinWarnings(
             truncated ? 'Cached external persona exceeded 64 KiB cap and was truncated.' : undefined,

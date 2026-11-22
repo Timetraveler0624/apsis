@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, rmSync } from 'node:fs'
+import { mkdirSync, rmdirSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { isUncNetworkPath, type ApsisFieldUiMeta, type ApsisLastError } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import { installModelSelection, type Agent, type ModelSelection } from '@deepseek-ai/dsh-agent'
@@ -15,11 +15,14 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { Message } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import {
+  Session,
   appendPluginRecord,
+  deriveEventMessage,
+  foldSurface,
   pluginRecordOf,
-  type Session,
   type SessionEvent,
   type SessionId,
+  type SessionLogOffset,
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -1027,7 +1030,6 @@ export function apply(ctx: Context, config: Config = {}): void {
         try {
           let boundId: string | undefined
           let isGroup = false
-          const collected: Message[] = []
           for (const ev of obs.events) {
             const rec = pluginRecordOf(ev)
             if (
@@ -1038,8 +1040,35 @@ export function apply(ctx: Context, config: Config = {}): void {
             } else if ((rec as { type?: string } | undefined)?.type === 'plugin:apsis-group-chat/session') {
               isGroup = true
             }
-            if ((ev.type === 'user/message' || ev.type === 'assistant/message') && ev.data) {
-              collected.push(ev.data as unknown as Message)
+          }
+          // `P3R2-P2-02`: Reconstruct the exact effective model-visible transcript via DSH Session surface
+          // so assistant replies, retractions, replacements, and compactions match live sessions 1-to-1.
+          const projections = getSessionsSvc()?.messageProjections
+          const inheritedCount = (obs as { inheritedEventCount?: SessionLogOffset }).inheritedEventCount
+          let collected: Message[] = []
+          try {
+            const detached = Session.create(
+              obs.header?.id ?? brandString<SessionId>(cleanSid),
+              obs.events,
+              obs.header,
+              inheritedCount,
+              projections,
+            )
+            collected = detached.deriveMessages()
+          } catch {
+            try {
+              const folded = foldSurface(obs.events, projections)
+              for (const seq of folded.nodes) {
+                const ev = obs.events[seq]
+                if (!ev) continue
+                const msg = deriveEventMessage(ev, folded.projectedMessages)
+                if (msg) collected.push(msg)
+              }
+            } catch {
+              for (const ev of obs.events) {
+                const msg = deriveEventMessage(ev)
+                if (msg) collected.push(msg)
+              }
             }
           }
           const inferred = inferMemoryModeFromEvents(obs.events)
@@ -1265,10 +1294,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     } catch (err) {
       if (createdRootDir) {
-        try {
-          rmSync(createdRootDir, { recursive: true, force: true })
-        } catch {
-          // Best-effort cleanup of newly created handoff directory
+        // `P3R2-P1-07`: Remove only empty directories created by this call from leaf back to createdRootDir,
+        // preserving any concurrent files written by other actors.
+        const stopRoot = resolve(createdRootDir)
+        const samePath = (a: string, b: string): boolean =>
+          process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+        let current = resolve(resolvedCwd)
+        while (true) {
+          try {
+            rmdirSync(current)
+          } catch {
+            break
+          }
+          if (samePath(current, stopRoot)) break
+          const parent = dirname(current)
+          if (samePath(parent, current)) break
+          current = parent
         }
       }
       throw err

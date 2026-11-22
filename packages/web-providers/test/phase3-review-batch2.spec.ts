@@ -28,6 +28,7 @@ import {
 } from '../src/index.js'
 import { requestJson } from '../src/http.js'
 import { createDeepSeekNativeDelegate } from '../src/providers/apsis-auto.js'
+import { createClaudeWebSearchProvider } from '../src/providers/model-grounding.js'
 
 class MemoryCredentialProvider extends CredentialProvider {
   private readonly refs = new Map<string, string>()
@@ -767,5 +768,127 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       web: { results: [{ url: 'https://brave.example/1', title: 'B', description: 'desc' }] },
     })
     expect(brave.content).toBe('Brave infobox summary.')
+  })
+
+  it('P3R2-P2-04: preserves completed turn usage and search fee in foreground ledger when Claude pause_turn continuation succeeds, errors, or aborts', async () => {
+    const firstTurnUsage = {
+      input_tokens: 40,
+      output_tokens: 15,
+      server_tool_use: { web_search_requests: 1 },
+    }
+    const stubCtx = {
+      get: (k: string) =>
+        k === 'credentials'
+          ? {
+              async describe() {
+                return { configured: true }
+              },
+              async resolve() {
+                return { value: 'sk-ant-api03-cont' }
+              },
+            }
+          : undefined,
+    } as unknown as Context
+
+    // 1. Continuation fails with 503 -> ledger records status: 'error' WITH completed segment tokens + search fee
+    {
+      const records: Array<Record<string, unknown>> = []
+      let reqs = 0
+      const provider = createClaudeWebSearchProvider({
+        ctx: stubCtx,
+        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
+        fetchImpl: async () => {
+          reqs += 1
+          if (reqs === 2) return new Response('temporarily unavailable', { status: 503 })
+          return makeJsonResponse({
+            stop_reason: 'pause_turn',
+            usage: firstTurnUsage,
+            content: [{ type: 'text', text: 'Part 1.' }],
+          })
+        },
+      })
+      await expect(provider.search({ query: 'cont-error' })).rejects.toThrow()
+      expect(reqs).toBe(2)
+      expect(records).toHaveLength(1)
+      expect(records[0]?.status).toBe('error')
+      expect((records[0]?.usage as { inputTokens?: number; outputTokens?: number })?.inputTokens).toBe(40)
+      expect((records[0]?.usage as { inputTokens?: number; outputTokens?: number })?.outputTokens).toBe(15)
+      expect(records[0]?.extraCostUsd).toBeGreaterThan(0)
+    }
+
+    // 2. Continuation aborted via AbortSignal -> ledger records status: 'aborted' WITH completed segment tokens + search fee
+    {
+      const records: Array<Record<string, unknown>> = []
+      const ac = new AbortController()
+      let reqs = 0
+      const provider = createClaudeWebSearchProvider({
+        ctx: stubCtx,
+        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
+        fetchImpl: async (_url, init) => {
+          reqs += 1
+          if (reqs === 1) {
+            setTimeout(() => ac.abort(), 5)
+            return makeJsonResponse({
+              stop_reason: 'pause_turn',
+              usage: firstTurnUsage,
+              content: [{ type: 'text', text: 'Part 1.' }],
+            })
+          }
+          await new Promise<void>((_, reject) => {
+            if (init?.signal?.aborted) {
+              reject(new DOMException('Aborted', 'AbortError'))
+              return
+            }
+            init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+              once: true,
+            })
+          })
+          return makeJsonResponse({})
+        },
+      })
+      await expect(provider.search({ query: 'cont-abort' }, ac.signal)).rejects.toThrow()
+      expect(reqs).toBe(2)
+      expect(records).toHaveLength(1)
+      expect(records[0]?.status).toBe('aborted')
+      expect((records[0]?.usage as { inputTokens?: number })?.inputTokens).toBe(40)
+      expect((records[0]?.usage as { outputTokens?: number })?.outputTokens).toBe(15)
+      expect(records[0]?.extraCostUsd).toBeGreaterThan(0)
+    }
+
+    // 3. Continuation succeeds -> ledger records single status: 'ok' with combined totals
+    {
+      const records: Array<Record<string, unknown>> = []
+      let reqs = 0
+      const provider = createClaudeWebSearchProvider({
+        ctx: stubCtx,
+        getConfig: () => ({ enableWebSearch: true, claudeWebSearchEnabled: true, requestTimeoutMs: 5_000 }) as never,
+        getLedger: () => ({ record: (r: Record<string, unknown>) => records.push(r) }) as never,
+        fetchImpl: async () => {
+          reqs += 1
+          if (reqs === 1) {
+            return makeJsonResponse({
+              stop_reason: 'pause_turn',
+              usage: firstTurnUsage,
+              content: [{ type: 'text', text: 'Part 1.' }],
+            })
+          }
+          return makeJsonResponse({
+            stop_reason: 'end_turn',
+            usage: { input_tokens: 60, output_tokens: 25, server_tool_use: { web_search_requests: 1 } },
+            content: [{ type: 'text', text: 'Part 2.' }],
+          })
+        },
+      })
+      const res = await provider.search({ query: 'cont-ok' })
+      expect(reqs).toBe(2)
+      expect(res.content).toContain('Part 2.')
+      expect(records).toHaveLength(1)
+      expect(records[0]?.status).toBe('ok')
+      expect((records[0]?.usage as { inputTokens?: number })?.inputTokens).toBe(100)
+      expect((records[0]?.usage as { outputTokens?: number })?.outputTokens).toBe(40)
+      expect(records[0]?.extraCostUsd).toBeGreaterThan(0.015)
+    }
   })
 })

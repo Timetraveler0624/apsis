@@ -16,7 +16,7 @@ import ApsisMemory, { assertSafeAgentSlug as assertMemorySlug, resolveSafeTarget
 import { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
 import {
   appendPluginRecord,
@@ -836,6 +836,255 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
       expect(customRef).toContain('set_bundle')
       expect(skillMd).toContain('index.json')
       expect(skillMd).toMatch(/authentication/i)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('P3R2-P1-04: keeps read-only protection across restarts after corrupt profiles.json quarantine and preserves SOUL.md until restored', () => {
+    const root = makeTempDir('apsis-r2-p104-')
+    const opts = { dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') }
+    const store = new AgentProfileStore(opts)
+    store.createProfile({
+      agentId: 'alpha',
+      displayName: 'Alpha',
+      initialPersonaContent: 'Original Alpha SOUL.',
+    })
+    const validRaw = readFileSync(store.profilesFilePath, 'utf8')
+    writeFileSync(store.profilesFilePath, validRaw.slice(0, -4), 'utf8')
+
+    // First boot quarantines corrupt file & enters read-only
+    const quarantined = new AgentProfileStore(opts)
+    expect(quarantined.isReadOnlyDegraded()).toBe(true)
+
+    // Restarted store MUST stay read-only while quarantine backup exists and profiles.json is missing
+    const restarted = new AgentProfileStore(opts)
+    expect(restarted.isReadOnlyDegraded()).toBe(true)
+    expect(existsSync(store.profilesFilePath)).toBe(false)
+    expect(() =>
+      restarted.createProfile({
+        agentId: 'alpha',
+        displayName: 'Alpha Overwrite',
+        initialPersonaContent: 'WIPED',
+      }),
+    ).toThrow(/read-only/i)
+    expect(readFileSync(store.managedSoulPathFor('alpha'), 'utf8')).toBe('Original Alpha SOUL.')
+
+    // Restoring valid profiles.json automatically exits read-only degraded mode
+    writeFileSync(store.profilesFilePath, validRaw, 'utf8')
+    expect(restarted.listProfiles().some(p => p.agentId === 'alpha')).toBe(true)
+    expect(restarted.isReadOnlyDegraded()).toBe(false)
+    expect(restarted.updateProfile('alpha', { bio: 'Restored cleanly' }).bio).toBe('Restored cleanly')
+  })
+
+  it('P3R2-P1-05: enters read-only degraded mode when a single registry entry is corrupt or duplicated so recoverable metadata is never silently dropped', () => {
+    const root = makeTempDir('apsis-r2-p105-')
+    const opts = { dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') }
+    const store = new AgentProfileStore(opts)
+    store.createProfile({ agentId: 'alpha', displayName: 'Alpha' })
+    store.createProfile({ agentId: 'beta', displayName: 'Beta', bio: 'Preserve this metadata.' })
+
+    const damaged = JSON.parse(readFileSync(store.profilesFilePath, 'utf8')) as {
+      profiles: Array<Record<string, unknown>>
+    }
+    delete damaged.profiles.find(p => p.agentId === 'beta')!.agentId
+    writeFileSync(store.profilesFilePath, JSON.stringify(damaged), 'utf8')
+
+    const reloaded = new AgentProfileStore(opts)
+    expect(reloaded.isReadOnlyDegraded()).toBe(true)
+    expect(reloaded.getProfile('alpha')?.displayName).toBe('Alpha')
+    expect(() => reloaded.updateProfile('alpha', { bio: 'Edit while damaged' })).toThrow(/read-only/i)
+    expect(readFileSync(store.profilesFilePath, 'utf8')).toContain('Preserve this metadata.')
+  })
+
+  it('P3R2-P1-06: prevents stale async external persona refreshes from overwriting cache after relink/unlink and validates disk cache sourceFilePath', async () => {
+    const root = makeTempDir('apsis-r2-p106-')
+    const store = new AgentProfileStore({ dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') })
+    const first = join(root, 'first.md')
+    const second = join(root, 'second.md')
+    writeFileSync(first, 'First persona.', 'utf8')
+    writeFileSync(second, 'Second persona.', 'utf8')
+
+    store.createProfile({
+      agentId: 'alpha',
+      displayName: 'Alpha',
+      personaSource: { kind: 'external', filePath: first },
+    })
+
+    // 1. Relink while async refresh of `first.md` is in flight
+    const pendingRelink = store.refreshExternalPersonaAsync('alpha')
+    const linked = store.linkExternalPersona('alpha', second)
+    expect(linked.content).toBe('Second persona.')
+    await pendingRelink
+
+    const metaPath = join(store.agentDirFor('alpha'), '.external-persona.meta.json')
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { sourceFilePath: string }
+    expect(meta.sourceFilePath).toBe(second)
+    expect(store.readPersonaPromptForSession('alpha', { preferCache: true }).content).toBe('Second persona.')
+
+    // 2. Unlink while async refresh of `second.md` is in flight
+    const pendingUnlink = store.refreshExternalPersonaAsync('alpha')
+    store.unlinkExternalPersona('alpha', true)
+    await pendingUnlink
+    expect(existsSync(metaPath)).toBe(false)
+    expect(store.readPersonaPromptForSession('alpha', { preferCache: true }).content).toBe('Second persona.')
+
+    // 3. Stale disk cache with mismatched sourceFilePath is ignored by preferCache & fallback
+    store.linkExternalPersona('alpha', second)
+    writeFileSync(join(store.agentDirFor('alpha'), '.external-persona.cache.md'), 'STALE FIRST', 'utf8')
+    writeFileSync(
+      metaPath,
+      JSON.stringify({ sourceFilePath: first, sha256: 'x', mtimeMs: 1, size: 11, syncedAt: new Date().toISOString() }),
+      'utf8',
+    )
+    store.invalidateExternalPersonaCache('alpha')
+    expect(store.readPersonaPromptForSession('alpha', { preferCache: true }).content).toBe('Second persona.')
+  })
+
+  it('P3R2-P1-07: handoffToTaskSession rollback removes empty created directories but preserves concurrent files written inside ancestor dirs', async () => {
+    const root = makeTempDir('apsis-r2-p107-')
+    const ctx = new Context()
+    const live = new Map<string, Session>()
+    ctx.provide('sessions', {
+      get: (id: string) => live.get(String(id)),
+      list: () => [...live.values()],
+    } as never)
+    ctx.plugin(ApsisAgentProfile, { dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') })
+    await new Promise(r => setTimeout(r, 30))
+
+    try {
+      const source = makeMockSession('src-rollback', root)
+      live.set('src-rollback', source)
+      let onCreate: () => Promise<never> = async () => {
+        throw new Error('boom-empty')
+      }
+      ctx.provide('sessionController', {
+        create: async () => onCreate(),
+      } as never)
+
+      // Case A: empty nested directory is cleaned up completely on failure
+      const emptyTop = join(root, 'empty-ws')
+      const emptyLeaf = join(emptyTop, 'task')
+      await expect(
+        ctx.apsisAgentProfile.handoffToTaskSession({
+          fromSessionId: 'src-rollback',
+          cwd: emptyLeaf,
+          summary: 'S',
+          useAuxiliaryLlm: false,
+        }),
+      ).rejects.toThrow('boom-empty')
+      expect(existsSync(emptyLeaf)).toBe(false)
+      expect(existsSync(emptyTop)).toBe(false)
+
+      // Case B: independent file written into newly created ancestor dir is preserved, while empty leaf is still removed
+      const sharedTop = join(root, 'shared-ws')
+      const sharedLeaf = join(sharedTop, 'task')
+      const independentFile = join(sharedTop, 'notes.txt')
+      onCreate = async () => {
+        writeFileSync(independentFile, 'keep me', 'utf8')
+        throw new Error('boom-shared')
+      }
+      await expect(
+        ctx.apsisAgentProfile.handoffToTaskSession({
+          fromSessionId: 'src-rollback',
+          cwd: sharedLeaf,
+          summary: 'S',
+          useAuxiliaryLlm: false,
+        }),
+      ).rejects.toThrow('boom-shared')
+      expect(existsSync(sharedLeaf)).toBe(false)
+      expect(existsSync(independentFile)).toBe(true)
+      expect(readFileSync(independentFile, 'utf8')).toBe('keep me')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('P3R2-P2-02: cold handoffToTaskSession reconstructs effective surface messages (including assistant replies & replacements) identically to live sessions', async () => {
+    const root = makeTempDir('apsis-r2-p202-')
+    const ctx = new Context()
+    const live = new Map<string, Session>()
+    let createdCounter = 0
+    ctx.provide('sessions', {
+      get: (id: string) => live.get(String(id)),
+      list: () => [...live.values()],
+    } as never)
+    ctx.provide('sessionController', {
+      create: async (opts: { cwd?: string }) => {
+        createdCounter += 1
+        const sid = `task-out-${String(createdCounter)}`
+        const s = makeMockSession(sid, opts.cwd ?? root, { presetId: 'apsis-task' })
+        live.set(sid, s)
+        return { sessionId: sid }
+      },
+    } as never)
+
+    const source = Session.create('cold-src' as SessionId, [], {
+      version: SESSION_FORMAT_VERSION,
+      id: 'cold-src' as SessionId,
+      createdAt: Date.now(),
+      cwd: root,
+      isSeeded: false,
+    })
+    source.append('turn/start', { turn: 1 })
+    const u1 = source.append(
+      'user/message',
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Draft question' }] }),
+      { surfaceOp: 'append' },
+    )
+    // Replace u1 to ensure surface replacement is respected in cold handoff too
+    source.append(
+      'user/message',
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'What is the final plan?' }] }),
+      { surfaceOp: { op: 'replace', startSeq: u1.seq, endSeq: u1.seq }, sourceEventSeqs: [u1.seq] },
+    )
+    source.append('step/start', { turn: 1, step: 1 })
+    source.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        message: createAssistantMessage({
+          source: { kind: 'model', provider: 'mock', model: 'm' },
+          content: [{ type: 'text', text: 'Ship Batch A then Batch B.' }],
+        }),
+        stream: [],
+      },
+      { surfaceOp: 'append' },
+    )
+    source.append('step/end', { turn: 1, step: 1 })
+    source.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+
+    const coldEvents = source.snapshotEvents()
+    const coldHeader = source.header
+    ctx.provide('sessionQuery', {
+      observeSession: async (id: string) => {
+        if (String(id) !== 'cold-src') throw new Error('not found')
+        return { header: coldHeader, events: coldEvents, [Symbol.dispose]() {} }
+      },
+    } as never)
+
+    ctx.plugin(ApsisAgentProfile, { dshHomeDir: join(root, 'dsh'), userHomeDir: join(root, 'home') })
+    await new Promise(r => setTimeout(r, 30))
+
+    try {
+      live.set('cold-src', source)
+      const liveHandoff = await ctx.apsisAgentProfile.handoffToTaskSession({
+        fromSessionId: 'cold-src',
+        cwd: root,
+        useAuxiliaryLlm: false,
+      })
+      live.delete('cold-src')
+      const coldHandoff = await ctx.apsisAgentProfile.handoffToTaskSession({
+        fromSessionId: 'cold-src',
+        cwd: root,
+        useAuxiliaryLlm: false,
+      })
+
+      expect(liveHandoff.summary).toContain('What is the final plan?')
+      expect(liveHandoff.summary).toContain('Ship Batch A then Batch B.')
+      expect(liveHandoff.summary).not.toContain('Draft question')
+      expect(coldHandoff.summary).toBe(liveHandoff.summary)
     } finally {
       await ctx.fiber.dispose()
     }

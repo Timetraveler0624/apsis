@@ -368,4 +368,58 @@ describe('Phase 3 Review Batch 1 (P3-P0-01): Shared Group Chat Write-Side Isolat
       bridge.dispose()
     }
   })
+
+  it('P3R2-P2-03 & explicit Dreaming guard: negative-caches ordinary sessions to avoid O(N^2) snapshotEvents scans, flips immediately on late group tag, and filters known group sessionId even when events are omitted', async () => {
+    const root = makeSandbox('solo-neg-cache')
+    const { ctx, organizerCalls } = await bootHost(root, { memoryEnabled: true })
+    try {
+      const session = ctx.sessions.create('ordinary-solo' as SessionId, { meta: { cwd: root } })
+      expect(ctx.apsisMemory.getSessionMode(session)).toBe('write')
+
+      const origSnapshot = session.snapshotEvents.bind(session)
+      let snapshots = 0
+      session.snapshotEvents = ((...args: Parameters<typeof origSnapshot>) => {
+        snapshots += 1
+        return origSnapshot(...args)
+      }) as typeof session.snapshotEvents
+
+      for (let i = 0; i < 128; i += 1) {
+        appendPluginRecord(session, 'plugin:review/progress' as any, { index: i } as any)
+      }
+      expect(snapshots).toBeLessThanOrEqual(1)
+
+      snapshots = 0
+      for (let i = 0; i < 25; i += 1) {
+        expect(ctx.apsisMemory.getSessionMode(session)).toBe('write')
+      }
+      expect(snapshots).toBe(0)
+
+      // Late group tagging on the same session still flips immediately to readonly (modeReason: group)
+      appendPluginRecord(session, 'plugin:apsis-group-chat/session' as any, {
+        groupId: 'grp_late',
+        title: 'Late Group',
+        memberAgentIds: ['clair', 'liora'],
+        maxRelayHops: 2,
+        routingMode: 'mention_only',
+      } as any)
+      expect(ctx.apsisMemory.getSessionMode(session)).toBe('readonly')
+      expect(ctx.apsisMemory.getSessionModeReason(session)).toBe('group')
+
+      // Explicit runDreaming omitting `events` still skips known group sessionId
+      const explicitRes = await ctx.apsisMemory.runDreaming({
+        agentId: 'liora',
+        sessions: [
+          {
+            sessionId: String(session.id),
+            currentSeq: Number(session.seq),
+          },
+        ],
+      })
+      expect(explicitRes.processedSessions).toBe(0)
+      expect(organizerCalls).toHaveLength(0)
+    } finally {
+      await ctx.fiber.dispose()
+      await sleep(50)
+    }
+  })
 })

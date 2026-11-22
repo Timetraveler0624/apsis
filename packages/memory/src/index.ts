@@ -668,6 +668,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
   const groupSessionIds = new Set<string>()
+  const nonGroupSessionIds = new Set<string>()
   const sessionLastKnownSeqs = new Map<string, number>()
   const openDisabledTurnStartSeqs = new Map<string, number>()
   const sessionAgentBindings = new Map<string, string>()
@@ -1588,6 +1589,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const markSessionAsGroup = (sid: string, session?: Session): void => {
     const cleanSid = sid.replace(/^s_/, '')
     if (!cleanSid) return
+    nonGroupSessionIds.delete(cleanSid)
     groupSessionIds.add(cleanSid)
     frozenPromptCache.delete(cleanSid)
     sessionLastKnownSeqs.delete(cleanSid)
@@ -1620,6 +1622,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const isSharedGroupSession = (sessionOrId: Session | string): boolean => {
     const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)).replace(/^s_/, '')
     if (sid && groupSessionIds.has(sid)) return true
+    if (sid && nonGroupSessionIds.has(sid)) return false
 
     const live = lookupLiveSession(sessionOrId)
     if (live) {
@@ -1633,8 +1636,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (sid) {
       const entry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
       if (entry?.isGroupSession || entry?.modeReason === 'group') {
+        nonGroupSessionIds.delete(sid)
         groupSessionIds.add(sid)
         return true
+      }
+      // Cache negative result for store-managed live sessions (`P3R2-P2-03`): late group tagging is
+      // intercepted incrementally by `session/event` -> `markSessionAsGroup`, and cleared on `session/disposed`.
+      if (live && lookupLiveSession(sid) === live) {
+        nonGroupSessionIds.add(sid)
       }
     }
     return false
@@ -1733,10 +1742,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (memoryEnabled && hydratedSessions.has(session)) return
     if (!memoryEnabled && hydratedDisabledSessions.has(session)) return
     const sid = String(session.id)
+    const cleanSid = sid.replace(/^s_/, '')
 
     // Subagent fast-path (`CR-P0-1` & `R2-P2-03`): inherit parent Agent/mode dynamically via `header.parentSession`
     // without writing permanent clutter entries into `.session-lineage.json`!
     if (isSubagentSession(session)) {
+      if (cleanSid && lookupLiveSession(cleanSid) === session) {
+        nonGroupSessionIds.add(cleanSid)
+      }
       hydratedSessions.add(session)
       hydratedDisabledSessions.add(session)
       return
@@ -1766,6 +1779,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       setHotSessionMapEntry(sessionModeReasons, sid, groupReason)
       markSessionAsGroup(sid, session)
       return
+    }
+
+    if (cleanSid && lookupLiveSession(cleanSid) === session) {
+      nonGroupSessionIds.add(cleanSid)
     }
 
     const logMode = logMeta.mode
@@ -2206,7 +2223,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     frozenPromptCache.delete(sid)
     sessionModes.delete(sid)
     sessionModeReasons.delete(sid)
+    const cleanSid = sid.replace(/^s_/, '')
     groupSessionIds.delete(sid)
+    groupSessionIds.delete(cleanSid)
+    nonGroupSessionIds.delete(sid)
+    nonGroupSessionIds.delete(cleanSid)
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
@@ -3214,7 +3235,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const collectedInfo = opts?.sessions
       ? {
           sessions: opts.sessions.filter(
-            s => !isGroupHeaderOrEvents(undefined, s.events ?? []),
+            s => !isGroupHeaderOrEvents(undefined, s.events ?? []) && !isSharedGroupSession(s.sessionId),
           ),
           unreadColdCandidates: 0,
           closedStaleColdCount: 0,

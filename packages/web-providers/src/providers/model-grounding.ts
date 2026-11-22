@@ -872,6 +872,9 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
       const maxUses = Math.max(1, Math.min(10, Math.floor(cfg.claudeMaxUses || 3)))
       const deadline = startedAt + Math.max(1_000, cfg.requestTimeoutMs)
 
+      let totalUsage: Partial<TokenUsage> | undefined
+      let totalSearchFeeUsd = 0
+
       try {
         const messages: Array<{ role: 'user' | 'assistant'; content: unknown }> = [
           {
@@ -880,8 +883,6 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
           },
         ]
 
-        let totalUsage: Partial<TokenUsage> | undefined
-        let totalSearchFeeUsd = 0
         const aggregatedTextParts: string[] = []
         const aggregatedSources: WebSearchSource[] = []
         let truncated = false
@@ -966,6 +967,8 @@ export function createClaudeWebSearchProvider(deps: ModelGroundingProviderDeps):
           model,
           durationMs,
           status,
+          ...(totalUsage ? { usage: totalUsage } : {}),
+          ...(totalSearchFeeUsd > 0 ? { extraCostUsd: Number(totalSearchFeeUsd.toFixed(8)) } : {}),
         })
         deps.onSearchComplete?.({
           providerId: 'claude-web-search',

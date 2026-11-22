@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -1055,6 +1055,445 @@ describe('Batch 4 · G-P2-02 & G-P3-01/02/05/06: Modalities, File Expansion, Com
       expect(attr!.recallSummary!.length).toBeGreaterThanOrEqual(1)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+})
+
+describe('Round 2 · Batch B (P3R2-P1-01/02/03 & P3R2-P2-01): Native Agent Ownership, Serialized Turn Queue, Global Memory Toggle & Deleted Cold Index Pruning', () => {
+  async function waitUntil(predicate: () => boolean, label: string, timeoutMs = 4000): Promise<void> {
+    const start = Date.now()
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error(`Timed out waiting for ${label}`)
+      }
+      await sleep(10)
+    }
+  }
+
+  it('P3R2-P1-01: registers a live Agent for createGroupSession rooms with default absolute cwd, emits first-turn stream frames, honors native Stop, and resumes cleanly after restart', async () => {
+    const root = makeTempDir('apsis-r2-p101-')
+    const jsonlDir = join(root, 'sessions')
+    const dshDir = join(root, 'dsh')
+    const infraDir = join(root, 'infra')
+
+    const bootFull = async (streamDelayMs: number) => {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      await ctx.plugin(SystemPrompt, {})
+      await ctx.plugin(ToolRuntime)
+      await ctx.plugin(NativeToolExecutor)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(AgentLoop, { agents: [] })
+
+      class DelayedAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string) {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          if (streamDelayMs > 0) {
+            await new Promise<void>(resolveWait => {
+              const t = setTimeout(resolveWait, streamDelayMs)
+              options.signal?.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(t)
+                  resolveWait()
+                },
+                { once: true },
+              )
+            })
+          }
+          if (options.signal?.aborted) {
+            throw Object.assign(new Error('stopped'), { name: 'AbortError' })
+          }
+          const text = `Reply from ${options.model}`
+          yield { type: 'text-delta', index: 0, text }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new DelayedAdapter()))
+      await ctx.plugin(CoreInfraPlugin, { storageDir: infraDir })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 2,
+      })
+      for (const id of ['alpha', 'beta']) {
+        if (!ctx.apsisAgentProfile.getProfile(id)) {
+          ctx.apsisAgentProfile.createProfile({
+            agentId: id,
+            displayName: id,
+            primaryModel: { provider: 'mock', model: `${id}-m` },
+            managedPersonaContent: `You are ${id}.`,
+          })
+        }
+      }
+      return ctx
+    }
+
+    let defaultRoomSid = ''
+    {
+      const ctx = await bootFull(35)
+      try {
+        // Default room with omitted `cwd` MUST still receive an absolute `cwd` and registered Agent
+        const room = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          title: 'Default CWD Room',
+        })
+        defaultRoomSid = room.sessionId
+        const session = ctx.sessions.get(defaultRoomSid as SessionId)!
+        expect(typeof session.header.cwd).toBe('string')
+        expect(isAbsolute(session.header.cwd!)).toBe(true)
+
+        const registered = ctx.agents.get(defaultRoomSid as SessionId)
+        expect(registered).toBeDefined()
+
+        const frames: string[] = []
+        ctx.on(
+          'agent/assistant-stream',
+          ({ agent, frame }) => {
+            if (agent.session.id === defaultRoomSid) frames.push(frame.type)
+          },
+          { global: true },
+        )
+
+        const receipt = ctx.apsisGroupChat.enqueueGroupMessage(defaultRoomSid, '@alpha First turn')
+        expect(receipt.mode).toBe('agent')
+        expect(receipt.turn).toBe(1)
+
+        await waitUntil(() => turnBoundarySequence(session).includes('E1'), 'first group turn')
+        await ctx.sessions.flush(session)
+
+        expect(frames).toContain('start')
+        expect(frames).toContain('chunk')
+        expect(frames).toContain('end')
+        expect(session.snapshotEvents().filter(e => e.type === 'assistant/message').length).toBe(1)
+
+        // Native `agent.cancel({ kind: 'user' })` aborts an in-flight turn on the freshly created room
+        const beforeStopReplies = session
+          .snapshotEvents()
+          .filter(e => e.type === 'assistant/message' && !e.data.interrupted).length
+        ctx.apsisGroupChat.enqueueGroupMessage(defaultRoomSid, '@alpha @beta Cancel me')
+        await waitUntil(
+          () => ctx.apsisGroupChat.getRelayState(defaultRoomSid).activeAttemptId !== null,
+          'active attempt before native stop',
+        )
+        registered!.cancel({ kind: 'user' })
+        await registered!.whenIdle()
+        const afterStopReplies = session
+          .snapshotEvents()
+          .filter(e => e.type === 'assistant/message' && !e.data.interrupted).length
+        expect(afterStopReplies).toBe(beforeStopReplies)
+        expect(session.snapshotEvents().filter(e => e.type === 'turn/end').at(-1)?.data.reason.kind).toBe(
+          'aborted',
+        )
+        await ctx.sessions.flush(session)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // Restart Host -> cold `indexed` room resumes cleanly via native `ctx.agents.resume` and continues chatting
+    const ctx2 = await bootFull(0)
+    try {
+      await ctx2.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx2.apsisGroupChat.getGroup(defaultRoomSid)?.state).toBe('indexed')
+      const resumed = await ctx2.agents.resume({
+        resumeSessionId: defaultRoomSid as SessionId,
+        agentOptions: { provider: 'mock', model: 'alpha-m' },
+      })
+      try {
+        const postResumeFrames: string[] = []
+        ctx2.on(
+          'agent/assistant-stream',
+          ({ agent, frame }) => {
+            if (agent.session.id === defaultRoomSid) postResumeFrames.push(frame.type)
+          },
+          { global: true },
+        )
+        resumed.agent.followup(
+          createUserMessage({ content: [{ type: 'text', text: '@beta After restart' }], source: { kind: 'user' } }),
+        )
+        await resumed.agent.whenIdle()
+        expect(postResumeFrames).toContain('chunk')
+        expect(
+          resumed.agent.session
+            .snapshotEvents()
+            .filter(e => e.type === 'assistant/message' && !e.data.interrupted).length,
+        ).toBe(2)
+      } finally {
+        await resumed.dispose()
+      }
+    } finally {
+      await ctx2.fiber.dispose()
+    }
+  })
+
+  it('P3R2-P1-02: serializes rapid consecutive sends to 1,2,3 receipts and S1,E1,S2,E2,S3,E3 in both agent and direct modes', async () => {
+    for (const withAgents of [true, false]) {
+      const root = makeTempDir(`apsis-r2-p102-${withAgents ? 'agent' : 'direct'}-`)
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      if (withAgents) {
+        await ctx.plugin(Projections)
+        await ctx.plugin(SystemPrompt, {})
+        await ctx.plugin(ToolRuntime)
+        await ctx.plugin(NativeToolExecutor)
+        await ctx.plugin(AgentRegistry)
+        await ctx.plugin(AgentLoop, { agents: [] })
+      }
+      class SlowStreamAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string) {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          await new Promise<void>(resolveWait => {
+            const t = setTimeout(resolveWait, 70)
+            options.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t)
+                resolveWait()
+              },
+              { once: true },
+            )
+          })
+          if (options.signal?.aborted) {
+            throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+          }
+          yield { type: 'text-delta', index: 0, text: 'Done.' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new SlowStreamAdapter()))
+      await ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 1,
+      })
+
+      try {
+        for (const id of ['alpha', 'beta']) {
+          ctx.apsisAgentProfile.createProfile({
+            agentId: id,
+            displayName: id,
+            primaryModel: { provider: 'mock', model: 'reply' },
+            managedPersonaContent: `You are ${id}.`,
+          })
+        }
+        const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+          memberAgentIds: ['alpha', 'beta'],
+          cwd: root,
+        })
+        const session = ctx.sessions.get(sessionId as SessionId)!
+        const first = ctx.apsisGroupChat.enqueueGroupMessage(sessionId, '@alpha First')
+        await waitUntil(
+          () => ctx.apsisGroupChat.getRelayState(sessionId).activeAttemptId !== null,
+          'first streaming reply',
+        )
+        const second = ctx.apsisGroupChat.enqueueGroupMessage(sessionId, '@alpha Second')
+        const third = ctx.apsisGroupChat.enqueueGroupMessage(sessionId, '@alpha Third')
+
+        await waitUntil(
+          () => session.snapshotEvents().filter(e => e.type === 'turn/end').length >= 3,
+          'three turns to settle',
+        )
+
+        expect([first.turn, second.turn, third.turn]).toEqual([1, 2, 3])
+        expect(turnBoundarySequence(session)).toEqual(['S1', 'E1', 'S2', 'E2', 'S3', 'E3'])
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+  })
+
+  it('P3R2-P1-03: respects global memory toggle on -> off -> on without calling searchMemory or injecting frozen memory when disabled', async () => {
+    const root = makeTempDir('apsis-r2-p103-')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    class OkAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string) {
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(): AsyncIterable<StreamChunk> {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text: 'Ack.' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Ack.' } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new OkAdapter()))
+    await ctx.plugin(CoreInfraPlugin, { storageDir: join(root, 'infra') })
+    await ctx.plugin(MemoryPlugin, {
+      enabled: true,
+      autoDreamOnIdle: false,
+      memoryRootDir: join(root, 'memory'),
+      externalIndexRootDir: join(root, 'index'),
+      externalModelsCacheDir: join(root, 'models'),
+      embedding: { mode: 'disabled' },
+    })
+    await ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    await ctx.plugin(GroupChatPlugin, {
+      defaultRoutingMode: 'mention_only',
+      defaultMaxRelayHops: 1,
+      enablePerTurnMemoryRecall: true,
+    })
+
+    try {
+      for (const id of ['alpha', 'beta']) {
+        ctx.apsisAgentProfile.createProfile({
+          agentId: id,
+          displayName: id,
+          primaryModel: { provider: 'mock', model: 'reply' },
+          managedPersonaContent: `You are ${id}.`,
+        })
+      }
+      await ctx.apsisMemory.addQuickNote('TOGGLE_CANARY_FACT_99', 'alpha')
+      await ctx.apsisMemory.reconcileAgentIndex('alpha', true)
+
+      const { sessionId } = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['alpha', 'beta'],
+        cwd: root,
+      })
+
+      const mem = ctx.apsisMemory
+      let searches = 0
+      let frozenCalls = 0
+      let memoryEnabledOverride = true
+      const origEnabled = mem.isMemoryEnabled.bind(mem)
+      const origSearch = mem.searchMemory.bind(mem)
+      const origFrozen = mem.buildFrozenMemoryForAgent.bind(mem)
+      mem.isMemoryEnabled = () => memoryEnabledOverride && origEnabled()
+      mem.searchMemory = async (...args) => {
+        searches += 1
+        return origSearch(...args)
+      }
+      mem.buildFrozenMemoryForAgent = (...args) => {
+        frozenCalls += 1
+        return origFrozen(...args)
+      }
+
+      // 1) Enabled -> recalls & frozen memory execute
+      await ctx.apsisGroupChat.sendGroupMessage(sessionId, '@alpha TOGGLE_CANARY_FACT_99')
+      expect(searches).toBe(1)
+      expect(frozenCalls).toBe(1)
+
+      // 2) Toggled OFF -> zero automatic searches and zero frozen memory lookups
+      memoryEnabledOverride = false
+      await ctx.apsisGroupChat.sendGroupMessage(sessionId, '@alpha TOGGLE_CANARY_FACT_99')
+      expect(searches).toBe(1)
+      expect(frozenCalls).toBe(1)
+
+      // 3) Toggled back ON -> resumes cleanly
+      memoryEnabledOverride = true
+      await ctx.apsisGroupChat.sendGroupMessage(sessionId, '@alpha TOGGLE_CANARY_FACT_99')
+      expect(searches).toBe(2)
+      expect(frozenCalls).toBe(2)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('P3R2-P2-01: prunes deleted cold indexed groups on refreshPersistedGroups while keeping intact rooms', async () => {
+    const root = makeTempDir('apsis-r2-p201-')
+    const jsonlDir = join(root, 'sessions')
+    const dshDir = join(root, 'dsh')
+    const infraDir = join(root, 'infra')
+    const memRoot = join(root, 'memory')
+    const idxRoot = join(root, 'index')
+    const mdlRoot = join(root, 'models')
+
+    const bootWithMemory = async () => {
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(Projections)
+      await ctx.plugin(JsonlPersistence, { root: jsonlDir })
+      class AckAdapter extends LlmAdapter {
+        override resolveModel(provider: string, model: string) {
+          return Promise.resolve({ provider, id: model, name: model })
+        }
+        override async *stream(): AsyncIterable<StreamChunk> {
+          yield { type: 'block-start', index: 0, blockType: 'text' }
+          yield { type: 'text-delta', index: 0, text: 'ok' }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'ok' } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        }
+      }
+      ctx.effect(() => ctx.llm.registerAdapter(['mock'], new AckAdapter()))
+      await ctx.plugin(CoreInfraPlugin, { storageDir: infraDir })
+      await ctx.plugin(MemoryPlugin, {
+        enabled: true,
+        autoDreamOnIdle: false,
+        memoryRootDir: memRoot,
+        externalIndexRootDir: idxRoot,
+        externalModelsCacheDir: mdlRoot,
+        embedding: { mode: 'disabled' },
+      })
+      await ctx.plugin(AgentProfilePlugin, { dshHomeDir: dshDir })
+      await ctx.plugin(GroupChatPlugin, {
+        defaultRoutingMode: 'mention_only',
+        defaultMaxRelayHops: 1,
+      })
+      for (const id of ['alpha', 'beta']) {
+        if (!ctx.apsisAgentProfile.getProfile(id)) {
+          ctx.apsisAgentProfile.createProfile({
+            agentId: id,
+            displayName: id,
+            primaryModel: { provider: 'mock', model: 'reply' },
+            managedPersonaContent: `You are ${id}.`,
+          })
+        }
+      }
+      return ctx
+    }
+
+    let deletedSid = ''
+    let keptSid = ''
+    {
+      const ctx = await bootWithMemory()
+      try {
+        deletedSid = ctx.apsisGroupChat.createGroupSession({
+          title: 'To Be Deleted',
+          memberAgentIds: ['alpha', 'beta'],
+          cwd: root,
+        }).sessionId
+        keptSid = ctx.apsisGroupChat.createGroupSession({
+          title: 'Stays Alive',
+          memberAgentIds: ['alpha', 'beta'],
+          cwd: root,
+        }).sessionId
+        await ctx.apsisGroupChat.sendGroupMessage(deletedSid, '@alpha Bye')
+        await ctx.apsisGroupChat.sendGroupMessage(keptSid, '@alpha Stay')
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    const ctx2 = await bootWithMemory()
+    try {
+      await ctx2.apsisGroupChat.refreshPersistedGroups()
+      expect(ctx2.apsisGroupChat.getGroup(deletedSid)?.state).toBe('indexed')
+      expect(ctx2.apsisGroupChat.getGroup(keptSid)?.state).toBe('indexed')
+
+      await ctx2.apsisMemory.deleteSessionCascade(deletedSid)
+      await ctx2.apsisGroupChat.refreshPersistedGroups()
+
+      expect(ctx2.apsisGroupChat.getGroup(deletedSid)).toBeUndefined()
+      expect(ctx2.apsisGroupChat.listGroups().some(g => g.sessionId === deletedSid)).toBe(false)
+      expect(ctx2.apsisGroupChat.getGroup(keptSid)?.state).toBe('indexed')
+    } finally {
+      await ctx2.fiber.dispose()
     }
   })
 })

@@ -51,6 +51,7 @@ import type {
 /** Loose optional interface for `@apsis-ai/memory` — strictly non-binding (`required: false`). */
 export interface OptionalGroupMemoryProvider {
   readonly isDisposed?: boolean
+  isMemoryEnabled?(): boolean
   getSessionMode?(sessionOrId: Session | string): 'write' | 'readonly' | 'incognito'
   buildFrozenMemoryForAgent?(
     agentId: string,
@@ -141,6 +142,11 @@ export interface ExternalTurnOwnership {
   readonly signal: AbortSignal
 }
 
+interface QueuedTurnEntry {
+  readonly turn: number
+  canceled: boolean
+}
+
 interface ActiveRelayController {
   runId: number
   thinkingAgentId: string | null
@@ -149,11 +155,14 @@ interface ActiveRelayController {
   remainingRelayHops: number
   interruptedByUser: boolean
   activeTurn: number
+  reservedTurn: number
   currentRelayHop: number
   lastSpeakerAgentId: string | null
   abortController: AbortController | null
   cancelQueuedOnly: boolean
   activePromise: Promise<void> | null
+  turnQueueTail: Promise<void>
+  pendingQueue: Set<QueuedTurnEntry>
   attemptCounter: number
   streamRevision: number
 }
@@ -460,11 +469,14 @@ export class GroupOrchestrator {
         remainingRelayHops: 0,
         interruptedByUser: false,
         activeTurn: 0,
+        reservedTurn: 0,
         currentRelayHop: 0,
         lastSpeakerAgentId: null,
         abortController: null,
         cancelQueuedOnly: false,
         activePromise: null,
+        turnQueueTail: Promise.resolve(),
+        pendingQueue: new Set(),
         attemptCounter: 0,
         streamRevision: 0,
       }
@@ -495,13 +507,30 @@ export class GroupOrchestrator {
    */
   interruptRelay(
     sessionId: string,
-    options?: { readonly abortActiveStream?: boolean },
+    options?: {
+      readonly abortActiveStream?: boolean
+      /** When true (default), also cancels queued unstarted turns waiting in the FIFO turn queue. */
+      readonly cancelPendingQueue?: boolean
+    },
   ): boolean {
     const cleanId = sessionId.replace(/^s_/, '')
     const ctrl = this.controllers.get(cleanId)
     if (!ctrl) return false
 
+    const cancelPendingQueue = options?.cancelPendingQueue ?? true
+    const hadPendingTurns = cancelPendingQueue && ctrl.pendingQueue.size > 0
+    if (cancelPendingQueue) {
+      for (const entry of ctrl.pendingQueue) {
+        entry.canceled = true
+      }
+      ctrl.pendingQueue.clear()
+      if (ctrl.activePromise === null) {
+        ctrl.reservedTurn = ctrl.activeTurn
+      }
+    }
+
     const wasActive =
+      hadPendingTurns ||
       ctrl.thinkingAgentId !== null ||
       ctrl.queuedAgentIds.length > 0 ||
       ctrl.remainingRelayHops > 0 ||
@@ -527,8 +556,14 @@ export class GroupOrchestrator {
   cleanupSession(sessionId: string): void {
     const cleanId = sessionId.replace(/^s_/, '')
     const ctrl = this.controllers.get(cleanId)
-    if (ctrl?.abortController && !ctrl.abortController.signal.aborted) {
-      ctrl.abortController.abort({ kind: 'disposed' })
+    if (ctrl) {
+      for (const entry of ctrl.pendingQueue) {
+        entry.canceled = true
+      }
+      ctrl.pendingQueue.clear()
+      if (ctrl.abortController && !ctrl.abortController.signal.aborted) {
+        ctrl.abortController.abort({ kind: 'disposed' })
+      }
     }
     this.controllers.delete(cleanId)
   }
@@ -540,41 +575,134 @@ export class GroupOrchestrator {
   }
 
   /**
-   * Start a human turn asynchronously and immediately return the accepted turn number
-   * so HTTP `send_message` never blocks across multi-hop model calls (`G-P2-04`).
+   * Synchronously reserve the next monotonic turn number and chain execution onto the
+   * per-session FIFO queue so rapid consecutive sends never receive duplicate turn receipts
+   * or interleave `turn/start` / `turn/end` boundaries (`P3R2-P1-02`).
+   */
+  private enqueueSerializedTurn(
+    runCtx: GroupSessionRunContext,
+    humanText: string,
+    options?: {
+      readonly appendHumanMessage?: boolean
+      readonly prebuiltUserMessage?: UserMessage
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly liveAgent?: Agent
+      readonly beforeStart?: () => Promise<void>
+      readonly onSettled?: () => void
+    },
+  ): { readonly turn: number; readonly promise: Promise<RunGroupTurnResult> } {
+    const sid = String(runCtx.session.id).replace(/^s_/, '')
+    const ctrl = this.getOrCreateController(sid)
+
+    const assignedTurn = Math.max(
+      computeNextTurnNumber(runCtx.session),
+      ctrl.activeTurn + 1,
+      ctrl.reservedTurn + 1,
+    )
+    ctrl.reservedTurn = assignedTurn
+
+    const queueEntry: QueuedTurnEntry = { turn: assignedTurn, canceled: false }
+
+    // Preempt any currently running relay without canceling earlier queued human turns
+    if (ctrl.activePromise !== null) {
+      this.interruptRelay(sid, {
+        abortActiveStream: this.deps.getInterruptActiveStreamOnUserMessage(),
+        cancelPendingQueue: false,
+      })
+    }
+
+    ctrl.pendingQueue.add(queueEntry)
+
+    const prevTail = ctrl.turnQueueTail
+    let releaseSelf!: () => void
+    const myGate = new Promise<void>(resolve => {
+      releaseSelf = resolve
+    })
+    ctrl.turnQueueTail = myGate
+
+    const promise = (async (): Promise<RunGroupTurnResult> => {
+      try {
+        await prevTail
+        ctrl.pendingQueue.delete(queueEntry)
+        if (this.controllers.get(sid) !== ctrl || queueEntry.canceled) {
+          return {
+            turn: assignedTurn,
+            spokenAgentIds: [],
+            messageIds: [],
+            interrupted: true,
+            relayHopsUsed: 0,
+          }
+        }
+        if (options?.beforeStart) {
+          await options.beforeStart()
+        }
+        if (this.controllers.get(sid) !== ctrl || queueEntry.canceled) {
+          return {
+            turn: assignedTurn,
+            spokenAgentIds: [],
+            messageIds: [],
+            interrupted: true,
+            relayHopsUsed: 0,
+          }
+        }
+        return await this.executeHumanTurnExclusive(ctrl, sid, runCtx, humanText, {
+          assignedTurn,
+          ...(options?.appendHumanMessage === undefined
+            ? {}
+            : { appendHumanMessage: options.appendHumanMessage }),
+          ...(options?.prebuiltUserMessage
+            ? { prebuiltUserMessage: options.prebuiltUserMessage }
+            : {}),
+          ...(options?.customJudgeInvoker
+            ? { customJudgeInvoker: options.customJudgeInvoker }
+            : {}),
+          ...(options?.liveAgent ? { liveAgent: options.liveAgent } : {}),
+        })
+      } finally {
+        ctrl.pendingQueue.delete(queueEntry)
+        if (ctrl.pendingQueue.size === 0 && ctrl.activePromise === null) {
+          ctrl.reservedTurn = Math.max(ctrl.activeTurn, computeNextTurnNumber(runCtx.session) - 1)
+        }
+        releaseSelf()
+        options?.onSettled?.()
+      }
+    })()
+
+    return { turn: assignedTurn, promise }
+  }
+
+  /**
+   * Start a human turn asynchronously and immediately return the accepted monotonic turn number
+   * so HTTP `send_message` and `enqueueGroupMessage` never block across multi-hop model calls (`G-P2-04`, `P3R2-P1-02`).
    */
   startHumanTurnAsync(
     runCtx: GroupSessionRunContext,
     humanText: string,
     options?: {
       readonly appendHumanMessage?: boolean
+      readonly prebuiltUserMessage?: UserMessage
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly liveAgent?: Agent
+      readonly beforeStart?: () => Promise<void>
+      readonly suppressErrors?: boolean
       readonly onSettled?: () => void
     },
   ): { readonly turn: number; readonly promise: Promise<RunGroupTurnResult> } {
-    const sid = String(runCtx.session.id).replace(/^s_/, '')
-    const ctrl = this.getOrCreateController(sid)
-    const predictedTurn = Math.max(computeNextTurnNumber(runCtx.session), ctrl.activeTurn + 1)
-    const promise = this.runHumanTurn(runCtx, humanText, {
-      ...(options?.appendHumanMessage === undefined
-        ? {}
-        : { appendHumanMessage: options.appendHumanMessage }),
-      ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+    const started = this.enqueueSerializedTurn(runCtx, humanText, options)
+    if (options?.suppressErrors === false) {
+      return started
+    }
+    const safePromise = started.promise.catch(err => {
+      this.deps.onError('group-chat:send-message-async', err)
+      return {
+        turn: started.turn,
+        spokenAgentIds: [],
+        messageIds: [],
+        interrupted: false,
+        relayHopsUsed: 0,
+      }
     })
-      .catch(err => {
-        this.deps.onError('group-chat:send-message-async', err)
-        return {
-          turn: predictedTurn,
-          spokenAgentIds: [],
-          messageIds: [],
-          interrupted: false,
-          relayHopsUsed: 0,
-        }
-      })
-      .finally(() => {
-        options?.onSettled?.()
-      })
-    return { turn: predictedTurn, promise }
+    return { turn: started.turn, promise: safePromise }
   }
 
   /**
@@ -588,24 +716,70 @@ export class GroupOrchestrator {
     options?: {
       /** When true, appends `humanText` as a new `user/message` before routing (false if caller already appended it). */
       readonly appendHumanMessage?: boolean
+      readonly prebuiltUserMessage?: UserMessage
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly liveAgent?: Agent
+      readonly beforeStart?: () => Promise<void>
       /** Outer DSH `ReactLoopAgent` turn ownership (`G-P1-01` / `G-P1-02`). */
       readonly externalTurn?: ExternalTurnOwnership
     },
   ): Promise<RunGroupTurnResult> {
+    const externalTurn = options?.externalTurn
+    if (!externalTurn) {
+      const started = this.enqueueSerializedTurn(runCtx, humanText, {
+        ...(options?.appendHumanMessage === undefined
+          ? {}
+          : { appendHumanMessage: options.appendHumanMessage }),
+        ...(options?.prebuiltUserMessage
+          ? { prebuiltUserMessage: options.prebuiltUserMessage }
+          : {}),
+        ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+        ...(options?.liveAgent ? { liveAgent: options.liveAgent } : {}),
+        ...(options?.beforeStart ? { beforeStart: options.beforeStart } : {}),
+      })
+      return await started.promise
+    }
+
     const sid = String(runCtx.session.id).replace(/^s_/, '')
     const ctrl = this.getOrCreateController(sid)
-    const externalTurn = options?.externalTurn
 
-    // Preempt any running or queued relay from an earlier human message
+    // Preempt any running direct relay before entering the outer-owned turn
     const prevPromise = ctrl.activePromise
     if (prevPromise) {
       this.interruptRelay(sid, {
         abortActiveStream: this.deps.getInterruptActiveStreamOnUserMessage(),
+        cancelPendingQueue: false,
       })
       await prevPromise.catch(() => {})
     }
 
+    return await this.executeHumanTurnExclusive(ctrl, sid, runCtx, humanText, {
+      assignedTurn: externalTurn.turn,
+      externalTurn,
+      ...(options?.appendHumanMessage === undefined
+        ? {}
+        : { appendHumanMessage: options.appendHumanMessage }),
+      ...(options?.prebuiltUserMessage ? { prebuiltUserMessage: options.prebuiltUserMessage } : {}),
+      ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+      ...(options?.liveAgent ? { liveAgent: options.liveAgent } : {}),
+    })
+  }
+
+  private async executeHumanTurnExclusive(
+    ctrl: ActiveRelayController,
+    sid: string,
+    runCtx: GroupSessionRunContext,
+    humanText: string,
+    options: {
+      readonly assignedTurn: number
+      readonly appendHumanMessage?: boolean
+      readonly prebuiltUserMessage?: UserMessage
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly liveAgent?: Agent
+      readonly externalTurn?: ExternalTurnOwnership
+    },
+  ): Promise<RunGroupTurnResult> {
+    const externalTurn = options.externalTurn
     const myRunId = this.nextRunId++
     const abortController = new AbortController()
     const maxHops = Math.max(1, Math.min(10, Math.floor(runCtx.maxRelayHops)))
@@ -639,10 +813,13 @@ export class GroupOrchestrator {
     ctrl.thinkingAgentId = null
     ctrl.activeAttemptId = null
 
-    const turn = externalTurn ? externalTurn.turn : computeNextTurnNumber(runCtx.session)
+    const turn = options.assignedTurn
     ctrl.activeTurn = turn
+    if (turn > ctrl.reservedTurn) {
+      ctrl.reservedTurn = turn
+    }
 
-    const liveAgent = externalTurn?.agent ?? this.deps.resolveLiveAgent?.(sid)
+    const liveAgent = options.liveAgent ?? externalTurn?.agent ?? this.deps.resolveLiveAgent?.(sid)
     const spokenAgentIds: string[] = []
     const messageIds: string[] = []
     let relayHopsUsed = 0
@@ -666,11 +843,13 @@ export class GroupOrchestrator {
         | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
 
       try {
-        if (options?.appendHumanMessage !== false && humanText.trim().length > 0) {
-          const userMsg = createUserMessage({
-            content: [{ type: 'text', text: humanText.trim() }],
-            source: { kind: 'user' },
-          })
+        if (options.appendHumanMessage !== false && (options.prebuiltUserMessage || humanText.trim().length > 0)) {
+          const userMsg =
+            options.prebuiltUserMessage ??
+            createUserMessage({
+              content: [{ type: 'text', text: humanText.trim() }],
+              source: { kind: 'user' },
+            })
           runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
         }
 
@@ -1000,7 +1179,7 @@ export class GroupOrchestrator {
     let turnRecallMsg: UserMessage | null = null
     let recallBadges: readonly GroupRecallSummaryBadge[] = []
 
-    if (memorySvc && !memorySvc.isDisposed) {
+    if (memorySvc && !memorySvc.isDisposed && memorySvc.isMemoryEnabled?.() !== false) {
       const memMode = memorySvc.getSessionMode?.(runCtx.session) ?? 'write'
       if (memMode !== 'incognito') {
         const includeShared = this.deps.getSharePublicFactsInGroup()

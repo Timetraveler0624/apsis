@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
+import { resolve } from 'node:path'
 import type { ApsisAgentProfileService } from '@apsis-ai/agent-profile'
 import type { ApsisCoreInfraService, ApsisFieldUiMeta, ApsisLastError } from '@apsis-ai/core-infra'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
@@ -36,6 +37,7 @@ import {
   rewriteCompactionStreamOptionsForGroup,
   type CompactGroupSessionResult,
 } from './compaction.js'
+import { GroupSessionAgent } from './group-agent.js'
 import {
   GroupOrchestrator,
   computeNextTurnNumber,
@@ -440,11 +442,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   const nonGroupSessionIds = new Set<string>()
   /** Persisted revision cache to avoid re-reading unchanged cold JSONL logs. */
   const persistedScannedRevisions = new Map<string, string>()
-  /** Owned persistence handles for standalone `createGroupSession()` sessions without an `Agent`. */
+  /** Owned persistence handles for standalone `createGroupSession()` sessions without a `ReactLoopAgent`. */
   const ownedPersistenceHandles = new Map<string, OptionalSessionHandle>()
   const pendingPersistenceInit = new Map<string, Promise<void>>()
-  /** Sessions whose live relay was interrupted by a new human inbox message and must wake on idle (`G-P1-01`). */
+  /** First-class DSH `Agent` instances registered for `createGroupSession()` rooms (`P3R2-P1-01`). */
+  const ownedGroupAgents = new Map<
+    string,
+    { readonly agent: GroupSessionAgent; readonly detach: () => void }
+  >()
+  /** Sessions whose live relay was interrupted or handled in `agent/pre-step` and must wake remaining inbox items on idle (`G-P1-01`, `P3R2-P1-02`). */
   const pendingWakeOnIdle = new Set<string>()
+  const groupPreStepWakeCandidates = new Set<string>()
   const resumingInboxSessions = new Set<string>()
 
   const listeners = new Set<(snapshot: ApsisGroupChatSnapshot) => void>()
@@ -462,6 +470,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   let webBridge: GroupChatWebBridgeHandle | undefined
   let unregisterStreamTopic: (() => void) | undefined
   let activeIndexScan: Promise<void> | null = null
+  let rescanPersistedRequested = false
 
   const getSessionsSvc = (): SessionStore =>
     (ctx as unknown as { get(k: 'sessions'): SessionStore }).get('sessions')
@@ -567,12 +576,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     return []
   }
 
-  const flushSessionSafe = async (session: Session): Promise<void> => {
-    const sid = normalizeSessionId(session)
+  const ensurePersistenceReady = async (sid: string): Promise<void> => {
     const pendingInit = pendingPersistenceInit.get(sid)
     if (pendingInit) {
       await pendingInit.catch(() => {})
     }
+  }
+
+  const flushSessionSafe = async (session: Session): Promise<void> => {
+    const sid = normalizeSessionId(session)
+    await ensurePersistenceReady(sid)
     const store = getSessionsSvc() as SessionStore & {
       flush?(s: Session): Promise<boolean>
     }
@@ -808,12 +821,18 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   /**
    * Scan durable persistence / sessionQuery for persisted group sessions so restarting the Host
-   * immediately restores the sidebar group list with `state: 'indexed'` (`G-P1-04`).
+   * immediately restores the sidebar group list with `state: 'indexed'` (`G-P1-04`), and prune
+   * stale `indexed` entries whose persisted session logs have been deleted (`P3R2-P2-01`).
    */
   const refreshPersistedGroupIndex = async (): Promise<void> => {
     if (disposed) return
     if (activeIndexScan) {
+      rescanPersistedRequested = true
       await activeIndexScan
+      if (!disposed && rescanPersistedRequested) {
+        rescanPersistedRequested = false
+        await refreshPersistedGroupIndex()
+      }
       return
     }
 
@@ -823,14 +842,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!persistence && !sessionQuery?.listSessions) return
 
       let changed = false
+      let listCompleted = false
+      const seenPersistedIds = new Set<string>()
       try {
         if (persistence) {
           const snaps = await persistence.list()
+          listCompleted = true
           for (const snap of snaps) {
             if (disposed) return
-            if (snap.header.origin === 'subagent') continue
             const sid = String(snap.header.id).trim().replace(/^s_/, '')
             if (!sid) continue
+            seenPersistedIds.add(sid)
+            if (snap.header.origin === 'subagent') continue
 
             const live = getSessionsSvc().get(snap.header.id)
             const existing = groupsBySessionId.get(sid)
@@ -890,11 +913,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         } else if (sessionQuery?.listSessions && sessionQuery.observeSession) {
           const listed = await sessionQuery.listSessions()
+          listCompleted = true
           for (const item of listed) {
             if (disposed) return
-            if (item.header.origin === 'subagent') continue
             const sid = String(item.id).trim().replace(/^s_/, '')
             if (!sid) continue
+            seenPersistedIds.add(sid)
+            if (item.header.origin === 'subagent') continue
             const existing = groupsBySessionId.get(sid)
             if (existing?.state === 'loaded') continue
             try {
@@ -918,6 +943,25 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             } catch {
               // Ignore unreadable individual session
+            }
+          }
+        }
+
+        // P3R2-P2-01: Prune stale cold `indexed` groups once a full persistence list succeeds,
+        // while preserving live sessions and unreadable sessions that still exist on disk.
+        if (listCompleted && !disposed) {
+          for (const [sid, rec] of [...groupsBySessionId.entries()]) {
+            if (rec.state !== 'indexed') continue
+            if (seenPersistedIds.has(sid)) continue
+            if (getSessionsSvc().get(sid as SessionId)) continue
+            groupsBySessionId.delete(sid)
+            persistedScannedRevisions.delete(sid)
+            nonGroupSessionIds.delete(sid)
+            changed = true
+          }
+          for (const sid of [...persistedScannedRevisions.keys()]) {
+            if (!seenPersistedIds.has(sid)) {
+              persistedScannedRevisions.delete(sid)
             }
           }
         }
@@ -1276,6 +1320,90 @@ export function apply(ctx: Context, config: Config = {}): void {
     return out
   }
 
+  const resolveFallbackModelForGroup = (
+    memberAgentIds: readonly string[],
+  ): { readonly provider: string; readonly model: string } | undefined => {
+    for (const member of resolveRosterMembers(memberAgentIds)) {
+      if (member.primaryModel?.provider && member.primaryModel?.model) {
+        return member.primaryModel
+      }
+    }
+    const defSvc = getDefaultModelSvc()
+    if (defSvc) {
+      try {
+        const sel = defSvc.currentSelection()
+        if (sel.provider && sel.model) {
+          return { provider: sel.provider, model: sel.model }
+        }
+      } catch {
+        // Ignore unset default model
+      }
+    }
+    const coreRoute = getCoreInfra()?.resolveModelSlot('organizer')
+    if (coreRoute) {
+      return { provider: coreRoute.provider, model: coreRoute.model }
+    }
+    return undefined
+  }
+
+  const registerOwnedGroupAgent = (
+    session: Session,
+    rec: InternalGroupRecord,
+  ): GroupSessionAgent | undefined => {
+    const agents = getAgentsSvc()
+    if (!agents) return undefined
+    const sid = rec.sessionId
+    if (ownedGroupAgents.has(sid) || agents.get(session.id)) return undefined
+
+    let groupAgent!: GroupSessionAgent
+    groupAgent = new GroupSessionAgent(ctx, session, {
+      enqueueTurn: input => {
+        const currentRec = groupsBySessionId.get(sid) ?? rec
+        return orchestrator.startHumanTurnAsync(
+          {
+            session,
+            groupId: currentRec.groupId,
+            memberAgentIds: currentRec.memberAgentIds,
+            maxRelayHops: currentRec.maxRelayHops,
+            routingMode: currentRec.routingMode,
+            speakerByMessageId: currentRec.speakerByMessageId,
+          },
+          input.text,
+          {
+            appendHumanMessage: true,
+            ...(input.userMessage ? { prebuiltUserMessage: input.userMessage } : {}),
+            ...(input.customJudgeInvoker ? { customJudgeInvoker: input.customJudgeInvoker } : {}),
+            liveAgent: groupAgent,
+            beforeStart: () => ensurePersistenceReady(sid),
+            suppressErrors: input.suppressErrors,
+            onSettled: () => {
+              void flushSessionSafe(session)
+            },
+          },
+        )
+      },
+      cancelRelay: options => {
+        orchestrator.interruptRelay(sid, options)
+      },
+      resolveFallbackModel: () => {
+        const currentRec = groupsBySessionId.get(sid) ?? rec
+        return resolveFallbackModelForGroup(currentRec.memberAgentIds)
+      },
+      onError: (where, err) => {
+        reportError(where, err)
+      },
+    })
+
+    const detach = agents.enter(groupAgent)
+    ownedGroupAgents.set(sid, { agent: groupAgent, detach })
+    void agents.announce(groupAgent, 'startup').catch(err => {
+      if (!disposed) {
+        logger.warn(`Failed to announce group agent "${sid}": ${String(err)}`)
+      }
+    })
+    return groupAgent
+  }
+
   const createGroupSession = (input: CreateGroupSessionInput): GroupSessionView => {
     if (!input || typeof input !== 'object') {
       throw new GroupChatError(
@@ -1299,6 +1427,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         : assertValidMaxRelayHops(input.maxRelayHops)
     const rawTitle = assertOptionalString(input.title, 'title')
     const rawCwd = assertOptionalString(input.cwd, 'cwd')
+    // P3R2-P1-01: Always populate an absolute `cwd` in `session.header` so native
+    // `sessionController.resumeObserved` and persistence backends never reject default rooms.
+    const resolvedCwd = resolve(rawCwd?.trim() || process.cwd())
 
     const groupId = `grp_${randomUUID().slice(0, 8)}`
     const createdAt = new Date().toISOString()
@@ -1310,7 +1441,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const session = getSessionsSvc().create(brandString<SessionId>(randomUUID()), {
       meta: {
         agentPreset: 'apsis-chat',
-        ...(rawCwd && rawCwd.trim() ? { cwd: rawCwd.trim() } : {}),
+        cwd: resolvedCwd,
       },
     })
 
@@ -1342,6 +1473,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     nonGroupSessionIds.delete(sid)
     groupsBySessionId.set(sid, rec)
     attachOwnedPersistenceHandle(session)
+    registerOwnedGroupAgent(session, rec)
     emitChange()
     return toGroupView(rec, { includeAllSpeakers: true })
   }
@@ -1440,26 +1572,25 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    const pendingInit = pendingPersistenceInit.get(rec.sessionId)
-    if (pendingInit) {
-      await pendingInit.catch(() => {})
-    }
-
-    const result = await orchestrator.runHumanTurn(
-      {
-        session,
-        groupId: rec.groupId,
-        memberAgentIds: rec.memberAgentIds,
-        maxRelayHops: rec.maxRelayHops,
-        routingMode: rec.routingMode,
-        speakerByMessageId: rec.speakerByMessageId,
-      },
-      cleanText,
-      {
-        appendHumanMessage: true,
-        ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
-      },
-    )
+    const owned = ownedGroupAgents.get(rec.sessionId)
+    const result = owned
+      ? await owned.agent.sendText(cleanText, options)
+      : await orchestrator.runHumanTurn(
+          {
+            session,
+            groupId: rec.groupId,
+            memberAgentIds: rec.memberAgentIds,
+            maxRelayHops: rec.maxRelayHops,
+            routingMode: rec.routingMode,
+            speakerByMessageId: rec.speakerByMessageId,
+          },
+          cleanText,
+          {
+            appendHumanMessage: true,
+            beforeStart: () => ensurePersistenceReady(rec.sessionId),
+            ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+          },
+        )
     await flushSessionSafe(session)
     return result
   }
@@ -1489,12 +1620,24 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
+    const owned = ownedGroupAgents.get(rec.sessionId)
+    if (owned) {
+      const started = owned.agent.enqueueText(cleanText, options)
+      return {
+        accepted: true,
+        sessionId: rec.sessionId,
+        turn: started.turn,
+        mode: 'agent',
+      }
+    }
+
     const liveAgent = lookupLiveAgent(rec.sessionId)
     if (liveAgent && !options?.customJudgeInvoker) {
-      const predictedTurn = Math.max(
+      const baseNextTurn = Math.max(
         computeNextTurnNumber(session),
         orchestrator.getRelayState(rec.sessionId).activeTurn + 1,
       )
+      const predictedTurn = baseNextTurn + liveAgent.inbox.nextTurn.length
       liveAgent.followup(
         createUserMessage({
           content: [{ type: 'text', text: cleanText }],
@@ -1521,6 +1664,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       cleanText,
       {
         appendHumanMessage: true,
+        beforeStart: () => ensurePersistenceReady(rec.sessionId),
         ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
         onSettled: () => {
           void flushSessionSafe(session)
@@ -1540,7 +1684,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     options?: { readonly abortActiveStream?: boolean },
   ): boolean => {
     const sid = normalizeSessionId(sessionOrId)
-    const stoppedOrchestrator = orchestrator.interruptRelay(sid, options)
+    const stoppedOrchestrator = orchestrator.interruptRelay(sid, {
+      ...(options?.abortActiveStream === undefined
+        ? {}
+        : { abortActiveStream: options.abortActiveStream }),
+      cancelPendingQueue: true,
+    })
     // If a live DSH agent owns the active group turn and caller wants immediate stream abort, cancel it too
     const shouldAbort = options?.abortActiveStream ?? getInterruptActiveStream()
     if (shouldAbort) {
@@ -1709,11 +1858,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  ctx.on('session/flush', async session => {
+    const sid = normalizeSessionId(session)
+    const pendingInit = pendingPersistenceInit.get(sid)
+    if (pendingInit) {
+      await pendingInit.catch(() => {})
+      const ownedHandle = ownedPersistenceHandles.get(sid)
+      if (ownedHandle) {
+        await ownedHandle.flush().catch(() => {})
+      }
+    }
+  })
+
   ctx.on('session/disposed', session => {
     const sid = normalizeSessionId(session)
     orchestrator.cleanupSession(sid)
     nonGroupSessionIds.delete(sid)
     pendingWakeOnIdle.delete(sid)
+    groupPreStepWakeCandidates.delete(sid)
+    const ownedAgent = ownedGroupAgents.get(sid)
+    if (ownedAgent) {
+      ownedGroupAgents.delete(sid)
+      ownedAgent.agent.dispose()
+      ownedAgent.detach()
+    }
     const ownedHandle = ownedPersistenceHandles.get(sid)
     if (ownedHandle) {
       ownedPersistenceHandles.delete(sid)
@@ -1732,17 +1900,19 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 1. Millisecond human-interruption brake when a user submits a new message into a live group agent inbox
+  // 1. Millisecond human-interruption brake when a user submits a new message into a live ReactLoopAgent group inbox
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
     try {
       if (agent.session.header.origin === 'subagent') return
       if (message.source.kind !== 'user') return
       const sid = normalizeSessionId(agent.session)
+      if (ownedGroupAgents.get(sid)?.agent === agent) return
       if (resumingInboxSessions.has(sid)) return
       const rec = ensureGroupRecord(agent.session)
       if (!rec) return
       const interrupted = orchestrator.interruptRelay(rec.sessionId, {
         abortActiveStream: getInterruptActiveStream(),
+        cancelPendingQueue: false,
       })
       if (interrupted) {
         // ReactLoopAgent exits `kick()` without re-checking inbox when `pre-step` returns `messages: []`
@@ -1754,12 +1924,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  // 1b. Resume queued human interruption messages immediately when the braked turn settles to `idle` (`G-P1-01`)
+  // 1b. Resume queued human messages immediately when a ReactLoopAgent group turn settles to `idle` (`G-P1-01`, `P3R2-P1-02`)
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return
     const sid = normalizeSessionId(agent.session)
-    if (!pendingWakeOnIdle.delete(sid)) return
-    if (resumingInboxSessions.has(sid)) return
+    if (ownedGroupAgents.get(sid)?.agent === agent) return
+    const shouldWake = pendingWakeOnIdle.delete(sid) || groupPreStepWakeCandidates.delete(sid)
+    if (!shouldWake) return
+    if (disposed || resumingInboxSessions.has(sid)) return
+    if (getAgentsSvc()?.get(agent.id) !== agent) return
     if (agent.inbox.nextStep.length === 0 && agent.inbox.nextTurn.length === 0) return
 
     resumingInboxSessions.add(sid)
@@ -1830,6 +2003,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
         )
       }
+      groupPreStepWakeCandidates.add(rec.sessionId)
       return { kind: 'enter', messages: [] }
     },
     { prepend: true },
@@ -2142,6 +2316,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.effect(() => async () => {
     disposed = true
     orchestrator.disposeAll()
+    const agentsToDetach = [...ownedGroupAgents.values()]
+    ownedGroupAgents.clear()
+    for (const entry of agentsToDetach) {
+      entry.agent.dispose()
+      entry.detach()
+    }
     unregisterStreamTopic?.()
     unregisterStreamTopic = undefined
     webBridge?.dispose()
@@ -2159,6 +2339,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     nonGroupSessionIds.clear()
     persistedScannedRevisions.clear()
     pendingWakeOnIdle.clear()
+    groupPreStepWakeCandidates.clear()
     resumingInboxSessions.clear()
     listeners.clear()
     requestObservers.clear()

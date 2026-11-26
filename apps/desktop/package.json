@@ -7,9 +7,9 @@
   "type": "module",
   "main": "./lib/main.js",
   "scripts": {
-    "build": "tsc",
-    "dev": "tsc && electron ./lib/main.js --mode dev",
-    "dev:clean": "tsc && electron ./lib/main.js --mode clean",
+    "build": "tsc && node -e \"require('node:fs').copyFileSync('src/preload.cjs', 'lib/preload.cjs')\"",
+    "dev": "pnpm run build && electron ./lib/main.js --mode dev",
+    "dev:clean": "pnpm run build && electron ./lib/main.js --mode clean",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "vitest run"
   },

@@ -20,8 +20,17 @@ import {
   zh,
   type CoreInfraLocaleKey,
 } from './locales.js'
+import { createUiModeClientBridge, registerUiModeClientEntries } from './ui-mode-client.js'
 
 export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type CoreInfraLocaleKey }
+export {
+  createUiModeClientBridge,
+  registerUiModeClientEntries,
+  UI_MODE_ENDPOINT,
+  UI_MODE_SHORTCUT_DEFAULTS,
+  UI_MODE_SHORTCUT_ID,
+  UI_MODE_SLASH_COMMAND_NAME,
+} from './ui-mode-client.js'
 
 const MULTIPLEX_STREAM_ENDPOINT = '/api/apsis/stream'
 const MULTIPLEX_SNAPSHOT_ENDPOINT = '/api/apsis/snapshot'
@@ -204,6 +213,11 @@ export function apply(ctx: Context): () => void {
 
   ctx.effect(() => ctx.locale.register(LOCALE_NS, { zh, en }), 'apsis-core-infra: locale')
   const t = ctx.locale.bind(LOCALE_NS)
+
+  const uiModeBridge = createUiModeClientBridge()
+  void uiModeBridge.syncMode()
+  registerUiModeClientEntries({ ctx, t, bridge: uiModeBridge })
+
   const form = ctx.configForms.get<CoreInfraEditableSettings>(SETTINGS_FORM_ID)
   const subscribeForm = (listener: () => void): (() => void) => form.subscribe(listener)
   const getFormSnapshot = () => form.getSnapshot()
@@ -457,6 +471,7 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
+    uiModeBridge.dispose()
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer)
       reconnectTimer = undefined

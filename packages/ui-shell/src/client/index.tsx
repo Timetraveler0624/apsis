@@ -1,12 +1,133 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import '../styles/tokens.css?prepend'
+import '../../lib/fonts/fonts.css'
+import './theme/host-overrides.css'
+import { mountApsisStyles } from 'virtual:apsis-styles'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
+import {
+  APSIS_SHELL_LOCALES,
+  APSIS_SHELL_LOCALE_NS,
+  createShellTranslator,
+  type ApsisShellLocaleKey,
+  type ShellTranslate,
+} from './i18n.js'
+import {
+  createApsisLayoutStore,
+  DEFAULT_SHELL_METRICS,
+  readShellMetrics,
+  resolveRightbarEscapeAction,
+  resolveShellGeometry,
+  shouldHandleSidebarToggleKeydown,
+  type ApsisLayoutStore,
+  type HostObservable,
+  type PanelInfo,
+  type ShellMetrics,
+} from './shell/layout-store.js'
+import {
+  ApsisShellView,
+  DocumentTitle,
+  type SessionsSnapshotLike,
+} from './shell/ApsisShellFrame.js'
+import {
+  ShellErrorBoundary,
+  SlotErrorBoundary,
+  type SlotCrashInfo,
+} from './shell/SlotErrorBoundary.js'
+import { buildApsisThemeOverrides } from './theme/dsw-mapping.js'
+import { ApsisThemePresenter, type ThemeSnapshotLike } from './theme/theme-presenter.js'
 
-interface PanelInfo {
-  readonly activePanelId: string | null
+export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
+export type { ApsisShellViewProps } from './shell/ApsisShellFrame.js'
+export {
+  ShellCrashScreen,
+  ShellErrorBoundary,
+  SlotCrashFallback,
+  SlotErrorBoundary,
+} from './shell/SlotErrorBoundary.js'
+export { APSIS_BOKEH_DOTS, generateBokehDots } from './shell/bokeh.js'
+export {
+  createApsisLayoutStore,
+  DEFAULT_SHELL_METRICS,
+  DRAWER_BREAKPOINT,
+  readShellMetrics,
+  resolveRightbarEscapeAction,
+  resolveShellGeometry,
+  RIGHTBAR_MAX_RATIO,
+  RIGHTBAR_MIN_WIDTH,
+  shouldHandleSidebarToggleKeydown,
+} from './shell/layout-store.js'
+export {
+  APSIS_SHELL_EN,
+  APSIS_SHELL_LOCALE_NS,
+  APSIS_SHELL_LOCALES,
+  APSIS_SHELL_ZH,
+  createShellTranslator,
+} from './i18n.js'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+type PublicSlotName =
+  | 'sidebar'
+  | 'main'
+  | 'rightbar'
+  | 'shell.bottom'
+  | 'shell.leading'
+  | 'shell.overlay'
+
+type SupervisedSlotName = Exclude<PublicSlotName, 'shell.overlay'>
+
+type InternalHostSlotName =
+  | 'apsis.slot.sidebar'
+  | 'apsis.slot.main'
+  | 'apsis.slot.rightbar'
+  | 'apsis.slot.bottom'
+  | 'apsis.slot.leading'
+  | 'apsis.slot.overlay'
+
+const INTERNAL_HOST_SLOTS: Readonly<Record<PublicSlotName, InternalHostSlotName>> = {
+  sidebar: 'apsis.slot.sidebar',
+  main: 'apsis.slot.main',
+  rightbar: 'apsis.slot.rightbar',
+  'shell.bottom': 'apsis.slot.bottom',
+  'shell.leading': 'apsis.slot.leading',
+  'shell.overlay': 'apsis.slot.overlay',
 }
 
-interface HostObservable<T> {
-  getSnapshot(): T
-  subscribe(listener: () => void): () => void
+const PUBLIC_SLOT_SPECS: Readonly<Record<PublicSlotName, { readonly kind: string; readonly scope: string }>> = {
+  sidebar: { kind: 'single', scope: 'root' },
+  main: { kind: 'keyed', scope: 'root' },
+  rightbar: { kind: 'single', scope: 'root' },
+  'shell.bottom': { kind: 'single', scope: 'root' },
+  'shell.leading': { kind: 'single', scope: 'root' },
+  'shell.overlay': { kind: 'list', scope: 'root' },
+}
+
+const SUPERVISED_SLOTS = new Set<string>([
+  'sidebar',
+  'main',
+  'rightbar',
+  'shell.bottom',
+  'shell.leading',
+])
+
+interface StoredSlotEntryLike {
+  readonly options: { readonly key?: string; readonly id?: string }
+  readonly registrant?: string
+}
+
+interface SidebarRightControllerLike {
+  isExpanded(): boolean
+  toggleExpanded(): void
+  commandTarget(element?: Element | null): unknown
+  toggleFullscreen(target: unknown): void
 }
 
 interface ApsisLayoutService {
@@ -18,56 +139,100 @@ interface ApsisLayoutService {
   closeRightbar(): void
 }
 
-interface ThemeSnapshotLike {
-  readonly preference?: string
-  readonly active: {
-    readonly colorScheme: 'light' | 'dark'
-    readonly tokens: Record<string, string>
-  }
-  readonly fontSizes?: Record<string, number>
-  readonly fontFamilies?: Record<string, string>
-}
-
 interface ClientContextLike {
   readonly slots: {
     provideRoot(payload: { hooks: { panelInfo: HostObservable<PanelInfo> } }): () => void
     register(
       options: {
         name: string
+        locale?: string
         children?: Record<string, { kind: string; scope: string }>
       },
-      component: (props: RootShellProps) => ReactNode,
+      component: (props: never) => ReactNode,
     ): () => void
-    entries(slotName: string): readonly { options: { key?: string } }[]
+    entries(slotName: string): readonly StoredSlotEntryLike[]
+    entriesOfSlot?(slotName: string): readonly StoredSlotEntryLike[]
+    subscribe(slotName: string, listener: () => void): () => void
+    onEntryError?(
+      listener: (
+        key: string,
+        registration: StoredSlotEntryLike,
+        error: unknown,
+        info: { readonly abdicated: boolean },
+      ) => void,
+    ): () => void
   }
   readonly theme: {
     getTheme(): ThemeSnapshotLike
+    overrideTokens(
+      source: string,
+      overrides: Readonly<Record<string, { readonly light: string; readonly dark: string }>>,
+    ): () => void
+  }
+  readonly locale: {
+    register(namespace: string, dicts: Readonly<Record<string, Readonly<Record<string, string>>>>): () => void
+    bind(namespace: string): ShellTranslate
+  }
+  readonly shortcuts: {
+    register(command: {
+      readonly id: string
+      readonly label: () => string
+      readonly aliases?: readonly string[]
+      readonly defaults: Readonly<
+        Record<string, { readonly code: string; readonly modifiers: readonly string[] }>
+      >
+      readonly regions: readonly string[]
+      readonly modals: readonly string[]
+      readonly resolve: (ctx: { readonly modal: string | null }) =>
+        | { readonly status: 'pass' }
+        | { readonly status: 'handled'; readonly run: () => void }
+    }): () => void
   }
   readonly reflect: {
     provide(name: string, value: unknown): () => Promise<void> | void
   }
+  get?(name: string): unknown
   effect(fn: () => () => void, label?: string): void
   on(event: string, listener: (snapshot: ThemeSnapshotLike) => void): () => void
 }
 
-interface RootShellProps {
-  renderSlot: (
-    name: string,
-    ownerProps?: Record<string, unknown>,
-    options?: { entryKey?: string },
-  ) => ReactNode
-  usePanelInfo?: <R>(selector: (info: PanelInfo) => R) => R
+interface RenderSlotFn {
+  (name: string, ownerProps?: Record<string, unknown>, options?: { entryKey?: string }): ReactNode
 }
 
-function createObservableState<T>(initial: T): {
-  observable: HostObservable<T>
-  set(next: T): void
+interface RootShellProps {
+  readonly renderSlot: RenderSlotFn
+  readonly usePanelInfo?: <R>(selector: (info: PanelInfo) => R) => R
+  readonly useSessions?: <R>(selector: (state: SessionsSnapshotLike) => R) => R
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+interface SlotCrashRecord extends SlotCrashInfo {
+  readonly entryKey?: string
+}
+
+type SlotCrashMap = Readonly<Partial<Record<SupervisedSlotName, SlotCrashRecord>>>
+
+interface SlotSupervisor {
+  readonly crashes: HostObservable<SlotCrashMap>
+  reloadSlot(slotName: PublicSlotName): void
+  getOccupantPluginId(slotName: PublicSlotName, entryKey?: string): string | undefined
+}
+
+function createCrashStore(): {
+  readonly observable: HostObservable<SlotCrashMap>
+  setCrash(slot: SupervisedSlotName, record: SlotCrashRecord): void
+  clearCrash(slot: SupervisedSlotName): void
+  clearAll(): void
 } {
-  let current = initial
+  let map: SlotCrashMap = {}
   const listeners = new Set<() => void>()
+  const emit = (): void => {
+    for (const listener of [...listeners]) listener()
+  }
   return {
     observable: {
-      getSnapshot: () => current,
+      getSnapshot: () => map,
       subscribe: (listener) => {
         listeners.add(listener)
         return () => {
@@ -75,87 +240,379 @@ function createObservableState<T>(initial: T): {
         }
       },
     },
-    set(next: T) {
-      if (Object.is(current, next)) return
-      current = next
-      for (const listener of [...listeners]) listener()
+    setCrash(slot, record) {
+      map = { ...map, [slot]: record }
+      emit()
+    },
+    clearCrash(slot) {
+      if (!(slot in map)) return
+      const next = { ...map }
+      delete next[slot]
+      map = next
+      emit()
+    },
+    clearAll() {
+      if (Object.keys(map).length === 0) return
+      map = {}
+      emit()
     },
   }
 }
 
-function applyThemeSnapshotToDom(snapshot: ThemeSnapshotLike, appliedTokens: string[]): string[] {
-  if (typeof document === 'undefined') return []
-  const scheme = snapshot.active.colorScheme
-  document.documentElement.style.colorScheme = scheme
-  document.documentElement.setAttribute(
-    'data-ds-theme-source',
-    snapshot.preference === 'system' ? 'system' : scheme,
-  )
-  const body = document.body
-  if (scheme === 'dark') body.setAttribute('data-ds-dark-theme', '')
-  else body.removeAttribute('data-ds-dark-theme')
-
-  for (const prev of appliedTokens) {
-    body.style.removeProperty(prev)
-  }
-  const nextApplied: string[] = []
-  for (const [token, value] of Object.entries(snapshot.active.tokens)) {
-    body.style.setProperty(token, value)
-    nextApplied.push(token)
-  }
-  return nextApplied
+interface PassthroughProps {
+  readonly renderSlot: RenderSlotFn
+  readonly ownerProps?: Record<string, unknown>
+  readonly entryKey?: string
 }
 
-function ApsisRootShell(props: RootShellProps) {
-  const activePanelId = props.usePanelInfo ? props.usePanelInfo(info => info.activePanelId) : null
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+function createPassthroughComponent(publicSlot: PublicSlotName): (props: PassthroughProps) => ReactNode {
+  return function ApsisSlotPassthrough({ renderSlot, ownerProps, entryKey }: PassthroughProps): ReactNode {
+    if (publicSlot === 'main') {
+      return renderSlot('main', ownerProps ?? {}, { entryKey: entryKey ?? 'conversation' })
+    }
+    return renderSlot(publicSlot, ownerProps ?? {})
+  }
+}
+
+interface ConnectedShellBodyProps {
+  readonly rootProps: RootShellProps
+  readonly layoutStore: ApsisLayoutStore
+  readonly supervisor: SlotSupervisor
+  readonly getSidebarRight: () => SidebarRightControllerLike | undefined
+  readonly t: ShellTranslate
+}
+
+function ConnectedApsisShellBody({
+  rootProps,
+  layoutStore,
+  supervisor,
+  getSidebarRight,
+  t,
+}: ConnectedShellBodyProps): ReactNode {
+  const layoutState = useSyncExternalStore(
+    layoutStore.state.subscribe,
+    layoutStore.state.getSnapshot,
+    layoutStore.state.getSnapshot,
+  )
+  const slotCrashes = useSyncExternalStore(
+    supervisor.crashes.subscribe,
+    supervisor.crashes.getSnapshot,
+    supervisor.crashes.getSnapshot,
+  )
+
+  const shellRef = useRef<HTMLDivElement>(null)
+  const rightbarRef = useRef<HTMLElement>(null)
+  const [metrics, setMetrics] = useState<ShellMetrics>(DEFAULT_SHELL_METRICS)
+  const metricsRef = useRef<ShellMetrics>(metrics)
+  metricsRef.current = metrics
+
+  // Measure the app container width via ResizeObserver (never screen.width) + read CSS tokens.
+  useIsomorphicLayoutEffect(() => {
+    const el = shellRef.current
+    if (!el) return
+    let rafId: number | null = null
+    let disposed = false
+
+    const syncMeasurements = (): void => {
+      const nextMetrics = readShellMetrics(el)
+      setMetrics((prev) =>
+        prev.sideW === nextMetrics.sideW &&
+        prev.panelW === nextMetrics.panelW &&
+        prev.frameGap === nextMetrics.frameGap &&
+        prev.panelBreakpoint === nextMetrics.panelBreakpoint &&
+        prev.readW === nextMetrics.readW &&
+        prev.gutterMin === nextMetrics.gutterMin
+          ? prev
+          : nextMetrics,
+      )
+      const width = el.getBoundingClientRect().width
+      if (width > 0) {
+        layoutStore.setAppWidth(width, nextMetrics)
+      }
+    }
+
+    syncMeasurements()
+
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => {
+      if (disposed) return
+      if (rafId === null) {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          syncMeasurements()
+        })
+      }
+    })
+    observer.observe(el)
+
+    return () => {
+      disposed = true
+      observer.disconnect()
+      if (rafId !== null) cancelAnimationFrame(rafId)
+    }
+  }, [layoutStore])
+
+  const geometry = useMemo(
+    () => resolveShellGeometry(layoutState, metrics),
+    [layoutState, metrics],
+  )
+  const geometryRef = useRef(geometry)
+  geometryRef.current = geometry
+
+  // Safety net: if downward crossing of 1600 raised pendingCollapseRightbar and native rightbar
+  // didn't already collapse via `canShow: false` in its own useLayoutEffect, collapse it here.
+  useEffect(() => {
+    if (!layoutState.pendingCollapseRightbar) return
+    const sidebarRight = getSidebarRight()
+    if (sidebarRight?.isExpanded()) {
+      try {
+        sidebarRight.toggleExpanded()
+      } catch {
+        // Session may have unmounted concurrently.
+      }
+    }
+    layoutStore.clearPendingCollapseRightbar()
+  }, [layoutState.pendingCollapseRightbar, getSidebarRight, layoutStore])
+
+  // Track discrete sidebar / rightbar-dock toggles for smooth transitions (never during resize or drag).
+  const [dragging, setDragging] = useState(false)
+  const [animating, setAnimating] = useState(0)
+  const toggleSignature = `${String(geometry.sidebarInFlow)}:${String(geometry.rightbarMode === 'docked')}`
+  const prevToggleRef = useRef(toggleSignature)
+  const prevWidthRef = useRef(layoutState.appWidth)
+  const animateLayout =
+    !dragging &&
+    prevWidthRef.current === layoutState.appWidth &&
+    (animating > 0 || prevToggleRef.current !== toggleSignature)
+
+  useIsomorphicLayoutEffect(() => {
+    const widthChanged = prevWidthRef.current !== layoutState.appWidth
+    prevWidthRef.current = layoutState.appWidth
+    if (widthChanged) {
+      prevToggleRef.current = toggleSignature
+      setAnimating(0)
+      return
+    }
+    if (prevToggleRef.current === toggleSignature) return
+    prevToggleRef.current = toggleSignature
+    setAnimating(count => count + 1)
+  }, [toggleSignature, layoutState.appWidth])
 
   useEffect(() => {
-    const handler = () => {
-      setSidebarCollapsed(prev => !prev)
-    }
-    window.addEventListener('apsis:ui-shell:toggle-sidebar', handler)
+    if (animating === 0) return
+    const timer = setTimeout(() => {
+      setAnimating(0)
+    }, 520)
     return () => {
-      window.removeEventListener('apsis:ui-shell:toggle-sidebar', handler)
+      clearTimeout(timer)
     }
+  }, [animating])
+
+  // Rightbar left-edge resize gesture
+  const rightbarDragOriginW = useRef(geometry.rightbarVisibleW)
+  const handleRightbarResizeStart = useCallback(() => {
+    rightbarDragOriginW.current = geometryRef.current.rightbarVisibleW
+    setDragging(true)
+  }, [])
+  const handleRightbarResizeDelta = useCallback(
+    (dx: number) => {
+      layoutStore.setRightbarWidth(rightbarDragOriginW.current - dx, metricsRef.current)
+    },
+    [layoutStore],
+  )
+  const handleRightbarResizeEnd = useCallback(() => {
+    setDragging(false)
   }, [])
 
-  return (
-    <div
-      data-apsis-root-shell="active"
-      style={{
-        display: 'grid',
-        gridTemplateColumns: sidebarCollapsed ? '0px 1fr auto' : '260px 1fr auto',
-        width: '100vw',
-        height: '100vh',
-        overflow: 'hidden',
-        position: 'relative',
-      }}
-    >
-      <aside data-apsis-slot="sidebar" style={{ overflow: 'hidden', height: '100%' }}>
-        {props.renderSlot('sidebar', {
-          collapsed: sidebarCollapsed,
-          width: sidebarCollapsed ? 0 : 260,
-          drawer: false,
-        })}
-      </aside>
-      <main data-apsis-slot="main" style={{ overflow: 'hidden', height: '100%', position: 'relative' }}>
-        {props.renderSlot('main', {}, { entryKey: activePanelId ?? 'conversation' })}
-      </main>
-      <aside data-apsis-slot="rightbar" style={{ height: '100%', position: 'relative' }}>
-        {props.renderSlot('rightbar', {
-          width: 360,
-          viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
-          canShow: true,
-        })}
-      </aside>
-      <div
-        data-apsis-slot="shell.overlay"
-        style={{ position: 'fixed', inset: 0, pointerEvents: 'none', zIndex: 1000 }}
+  // §7 C #4 Rightbar Esc handler (float -> close, fullscreen -> exit fullscreen, docked -> ignore)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const action = resolveRightbarEscapeAction(
+        event,
+        rightbarRef.current,
+        geometryRef.current.rightbarMode,
+        typeof document !== 'undefined' ? document : null,
+      )
+      if (action === 'ignore') return
+      const sidebarRight = getSidebarRight()
+      if (!sidebarRight) return
+      try {
+        if (action === 'close') {
+          if (sidebarRight.isExpanded()) {
+            event.preventDefault()
+            sidebarRight.toggleExpanded()
+          }
+        } else {
+          const target = sidebarRight.commandTarget(null)
+          if (target !== undefined) {
+            event.preventDefault()
+            sidebarRight.toggleFullscreen(target)
+          }
+        }
+      } catch (err) {
+        console.error('[apsis-ui-shell] rightbar Escape handling failed:', err)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [getSidebarRight])
+
+  const activePanelId = rootProps.usePanelInfo
+    ? rootProps.usePanelInfo(info => info.activePanelId)
+    : layoutState.panelInfo.activePanelId
+  const activeMainKey = activePanelId ?? 'conversation'
+
+  const mainCrash =
+    slotCrashes.main &&
+    (slotCrashes.main.entryKey === undefined || slotCrashes.main.entryKey === activeMainKey)
+      ? slotCrashes.main
+      : null
+
+  const sidebarContent = useMemo(
+    () => (
+      <SlotErrorBoundary
+        slotName="sidebar"
+        pluginId={supervisor.getOccupantPluginId('sidebar')}
+        externalCrash={slotCrashes.sidebar ?? null}
+        onReload={() => supervisor.reloadSlot('sidebar')}
+        t={t}
       >
-        {props.renderSlot('shell.overlay')}
-      </div>
-    </div>
+        {rootProps.renderSlot(INTERNAL_HOST_SLOTS.sidebar, {
+          ownerProps: {
+            collapsed: geometry.sidebarCollapsed,
+            width: geometry.sidebarContentWidth,
+            drawer: geometry.isDrawer,
+          },
+        })}
+      </SlotErrorBoundary>
+    ),
+    [
+      rootProps.renderSlot,
+      geometry.sidebarCollapsed,
+      geometry.sidebarContentWidth,
+      geometry.isDrawer,
+      slotCrashes.sidebar,
+      supervisor,
+      t,
+    ],
+  )
+
+  const mainContent = useMemo(
+    () => (
+      <SlotErrorBoundary
+        slotName="main"
+        pluginId={supervisor.getOccupantPluginId('main', activeMainKey)}
+        externalCrash={mainCrash}
+        onReload={() => supervisor.reloadSlot('main')}
+        t={t}
+      >
+        {rootProps.renderSlot(INTERNAL_HOST_SLOTS.main, {
+          entryKey: activeMainKey,
+        })}
+      </SlotErrorBoundary>
+    ),
+    [rootProps.renderSlot, activeMainKey, mainCrash, supervisor, t],
+  )
+
+  const rightbarContent = useMemo(
+    () => (
+      <SlotErrorBoundary
+        slotName="rightbar"
+        pluginId={supervisor.getOccupantPluginId('rightbar')}
+        externalCrash={slotCrashes.rightbar ?? null}
+        onReload={() => supervisor.reloadSlot('rightbar')}
+        t={t}
+      >
+        {rootProps.renderSlot(INTERNAL_HOST_SLOTS.rightbar, {
+          ownerProps: {
+            width: geometry.rightbarVisibleW,
+            viewportWidth: layoutState.appWidth,
+            canShow: geometry.rightbarCanShow,
+          },
+        })}
+      </SlotErrorBoundary>
+    ),
+    [
+      rootProps.renderSlot,
+      geometry.rightbarVisibleW,
+      layoutState.appWidth,
+      geometry.rightbarCanShow,
+      slotCrashes.rightbar,
+      supervisor,
+      t,
+    ],
+  )
+
+  const bottomContent = useMemo(
+    () => (
+      <SlotErrorBoundary
+        slotName="shell.bottom"
+        pluginId={supervisor.getOccupantPluginId('shell.bottom')}
+        externalCrash={slotCrashes['shell.bottom'] ?? null}
+        onReload={() => supervisor.reloadSlot('shell.bottom')}
+        t={t}
+      >
+        {rootProps.renderSlot(INTERNAL_HOST_SLOTS['shell.bottom'], {})}
+      </SlotErrorBoundary>
+    ),
+    [rootProps.renderSlot, slotCrashes['shell.bottom'], supervisor, t],
+  )
+
+  const leadingContent = useMemo(
+    () => (
+      <SlotErrorBoundary
+        slotName="shell.leading"
+        pluginId={supervisor.getOccupantPluginId('shell.leading')}
+        externalCrash={slotCrashes['shell.leading'] ?? null}
+        onReload={() => supervisor.reloadSlot('shell.leading')}
+        t={t}
+      >
+        {rootProps.renderSlot(INTERNAL_HOST_SLOTS['shell.leading'], {})}
+      </SlotErrorBoundary>
+    ),
+    [rootProps.renderSlot, slotCrashes['shell.leading'], supervisor, t],
+  )
+
+  const overlayContent = useMemo(
+    () => rootProps.renderSlot(INTERNAL_HOST_SLOTS['shell.overlay'], {}),
+    [rootProps.renderSlot],
+  )
+
+  const handleCloseDrawer = useCallback(() => {
+    layoutStore.closeDrawer()
+  }, [layoutStore])
+
+  return (
+    <>
+      <DocumentTitle
+        productTitle={t('brand.title')}
+        useSessions={rootProps.useSessions}
+        usePanelInfo={rootProps.usePanelInfo}
+      />
+      <ApsisShellView
+        geometry={geometry}
+        metrics={metrics}
+        drawerOpen={layoutState.drawerOpen}
+        dragging={dragging}
+        animateLayout={animateLayout}
+        shellRef={shellRef}
+        rightbarRef={rightbarRef}
+        onCloseDrawer={handleCloseDrawer}
+        onRightbarResizeStart={handleRightbarResizeStart}
+        onRightbarResizeDelta={handleRightbarResizeDelta}
+        onRightbarResizeEnd={handleRightbarResizeEnd}
+        sidebarContent={sidebarContent}
+        mainContent={mainContent}
+        rightbarContent={rightbarContent}
+        bottomContent={bottomContent}
+        leadingContent={leadingContent}
+        overlayContent={overlayContent}
+        t={t}
+      />
+    </>
   )
 }
 
@@ -163,12 +620,81 @@ export const name = 'apsis-ui-shell-client'
 export const inject = ['slots', 'theme', 'locale', 'shortcuts']
 
 export function apply(ctx: ClientContextLike): void {
+  // 1. Register Apsis shell i18n dictionary (falls back to 'common' automatically in ui-locale).
+  ctx.effect(
+    () => ctx.locale.register(APSIS_SHELL_LOCALE_NS, APSIS_SHELL_LOCALES),
+    'apsis-ui-shell: locale dictionaries',
+  )
+
+  // 2. Mount lifecycle-managed CSS (<style data-apsis-style>) & Apsis theme takeover.
+  // Retracts in exact reverse order on dispose: presenter -> theme overrides -> styles.
   ctx.effect(() => {
-    const panelState = createObservableState<PanelInfo>({ activePanelId: null })
+    const disposeStyles = mountApsisStyles()
+    let disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+    let refreshingOverrides = false
+
+    const refreshOverrides = (): void => {
+      if (refreshingOverrides) return
+      refreshingOverrides = true
+      try {
+        disposeOverrides()
+        disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
+      } finally {
+        refreshingOverrides = false
+      }
+    }
+
+    const presenter = new ApsisThemePresenter({
+      onApsisThemeChange: refreshOverrides,
+    })
+    presenter.start()
+    presenter.apply(ctx.theme.getTheme())
+
+    const offTheme = ctx.on('theme/change', (snapshot) => {
+      presenter.apply(snapshot)
+    })
+
+    return () => {
+      offTheme()
+      presenter.dispose()
+      disposeOverrides()
+      disposeStyles()
+    }
+  }, 'apsis-ui-shell: styles and theme takeover')
+
+  // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.
+  ctx.effect(() => {
+    const layoutStore = createApsisLayoutStore()
+    const crashStore = createCrashStore()
     let navAbort = new AbortController()
+    let reloadingSlot: PublicSlotName | null = null
+    let shortcutHandledTimestamp = -1
+
+    const boundTranslate = ctx.locale.bind(APSIS_SHELL_LOCALE_NS)
+    const fallbackTranslate = createShellTranslator()
+    const resolveT = (slotT?: (key: string, params?: Record<string, unknown>) => string): ShellTranslate => {
+      if (slotT) {
+        return (key: ApsisShellLocaleKey, params) => slotT(key, params as Record<string, unknown> | undefined)
+      }
+      return (key, params) => {
+        try {
+          return boundTranslate(key, params)
+        } catch {
+          return fallbackTranslate(key, params)
+        }
+      }
+    }
+
+    const retainMainPanels = (): void => {
+      if (reloadingSlot === 'main') return
+      const keys = ctx.slots
+        .entries('main')
+        .flatMap(entry => (entry.options.key === undefined ? [] : [entry.options.key]))
+      layoutStore.retainMainPanels(keys)
+    }
 
     const layout: ApsisLayoutService = {
-      panelInfo: panelState.observable,
+      panelInfo: layoutStore.panelInfo,
       selectPanel(panelId: string | null) {
         if (panelId !== null) {
           const exists = ctx.slots.entries('main').some(entry => entry.options.key === panelId)
@@ -177,7 +703,7 @@ export function apply(ctx: ClientContextLike): void {
           }
         }
         navAbort.abort()
-        panelState.set({ activePanelId: panelId })
+        layoutStore.selectPanel(panelId)
       },
       beginNavigation() {
         navAbort.abort()
@@ -185,57 +711,209 @@ export function apply(ctx: ClientContextLike): void {
         return navAbort.signal
       },
       toggleSidebar() {
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('apsis:ui-shell:toggle-sidebar'))
-        }
+        layoutStore.toggleSidebar()
       },
-      openRightbar(_track: boolean, _fullscreen: boolean) {
-        // Track state reserved for Phase 4 full shell layout store.
+      openRightbar(track: boolean, fullscreen: boolean) {
+        layoutStore.openRightbar(track, fullscreen)
       },
       closeRightbar() {
-        // Track state reserved for Phase 4 full shell layout store.
+        layoutStore.closeRightbar()
       },
+    }
+
+    const hostDisposers = new Map<PublicSlotName, () => void>()
+
+    const registerPublicSlotHost = (publicSlot: PublicSlotName): void => {
+      hostDisposers.get(publicSlot)?.()
+      const internalSlot = INTERNAL_HOST_SLOTS[publicSlot]
+      const spec = PUBLIC_SLOT_SPECS[publicSlot]
+      const dispose = ctx.slots.register(
+        {
+          name: internalSlot,
+          children: {
+            [publicSlot]: { kind: spec.kind, scope: spec.scope },
+          },
+        },
+        createPassthroughComponent(publicSlot) as (props: never) => ReactNode,
+      )
+      hostDisposers.set(publicSlot, dispose)
+    }
+
+    const supervisor: SlotSupervisor = {
+      crashes: crashStore.observable,
+      reloadSlot(slotName: PublicSlotName) {
+        reloadingSlot = slotName
+        try {
+          if (SUPERVISED_SLOTS.has(slotName)) {
+            crashStore.clearCrash(slotName as SupervisedSlotName)
+          }
+          hostDisposers.get(slotName)?.()
+          hostDisposers.delete(slotName)
+          registerPublicSlotHost(slotName)
+        } finally {
+          reloadingSlot = null
+        }
+        if (slotName === 'main') {
+          retainMainPanels()
+        }
+      },
+      getOccupantPluginId(slotName: PublicSlotName, entryKey?: string): string | undefined {
+        const list = ctx.slots.entriesOfSlot?.(slotName) ?? ctx.slots.entries(slotName)
+        if (slotName === 'main' && entryKey !== undefined) {
+          return (
+            list.find(entry => entry.options.key === entryKey)?.registrant ??
+            ctx.slots.entries(slotName).find(entry => entry.options.key === entryKey)?.registrant
+          )
+        }
+        return list[0]?.registrant ?? ctx.slots.entries(slotName)[0]?.registrant
+      },
+    }
+
+    const getSidebarRight = (): SidebarRightControllerLike | undefined => {
+      const candidate = ctx.get?.('sidebarRight') as Partial<SidebarRightControllerLike> | undefined
+      if (
+        candidate &&
+        typeof candidate.isExpanded === 'function' &&
+        typeof candidate.toggleExpanded === 'function' &&
+        typeof candidate.commandTarget === 'function' &&
+        typeof candidate.toggleFullscreen === 'function'
+      ) {
+        return candidate as SidebarRightControllerLike
+      }
+      return undefined
+    }
+
+    const ApsisRootShell = (props: RootShellProps): ReactNode => {
+      const t = resolveT(props.t)
+      return (
+        <ShellErrorBoundary t={t}>
+          <ConnectedApsisShellBody
+            rootProps={props}
+            layoutStore={layoutStore}
+            supervisor={supervisor}
+            getSidebarRight={getSidebarRight}
+            t={t}
+          />
+        </ShellErrorBoundary>
+      )
     }
 
     const disposePanelRoot = ctx.slots.provideRoot({
       hooks: { panelInfo: layout.panelInfo },
     })
     const disposeLayoutService = ctx.reflect.provide('layout', layout)
+
     const disposeRootSlot = ctx.slots.register(
       {
         name: 'root',
+        locale: APSIS_SHELL_LOCALE_NS,
         children: {
-          sidebar: { kind: 'single', scope: 'root' },
-          main: { kind: 'keyed', scope: 'root' },
-          rightbar: { kind: 'single', scope: 'root' },
-          'shell.bottom': { kind: 'single', scope: 'root' },
-          'shell.overlay': { kind: 'list', scope: 'root' },
-          'shell.leading': { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS.sidebar]: { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS.main]: { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS.rightbar]: { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS['shell.bottom']]: { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS['shell.leading']]: { kind: 'single', scope: 'root' },
+          [INTERNAL_HOST_SLOTS['shell.overlay']]: { kind: 'single', scope: 'root' },
         },
       },
-      ApsisRootShell,
+      ApsisRootShell as (props: never) => ReactNode,
     )
 
+    // Register all 6 single-slot passthrough hosts synchronously so `ctx.slots.inject(...)`
+    // fires immediately for every child plugin (sidebar, main, rightbar, bottom, leading, overlay).
+    for (const publicSlot of Object.keys(INTERNAL_HOST_SLOTS) as PublicSlotName[]) {
+      registerPublicSlotHost(publicSlot)
+    }
+
+    const disposeEntryError =
+      ctx.slots.onEntryError?.((slotKey, registration, error) => {
+        const pluginId = registration.registrant ?? 'unknown'
+        if (slotKey === 'shell.overlay') {
+          // §7 C #6: overlay list items log only; never take over the viewport.
+          console.error(`[apsis-ui-shell] overlay slot entry crashed (plugin: ${pluginId}):`, error)
+          return
+        }
+        if (!SUPERVISED_SLOTS.has(slotKey)) return
+
+        const supervised = slotKey as SupervisedSlotName
+        const survivors = ctx.slots.entriesOfSlot?.(slotKey) ?? []
+        const hasSurvivor =
+          supervised === 'main'
+            ? survivors.some(entry => entry.options.key === registration.options.key)
+            : survivors.length > 0
+        if (hasSurvivor) return
+
+        console.error(`[apsis-ui-shell] slot "${slotKey}" crashed (plugin: ${pluginId}):`, error)
+        crashStore.setCrash(supervised, {
+          pluginId,
+          error,
+          entryKey: registration.options.key,
+        })
+      }) ?? (() => {})
+
+    const disposeMainSub = ctx.slots.subscribe('main', retainMainPanels)
+    retainMainPanels()
+
+    // Register native `sidebar.left.toggle` shortcut + §7 C #4 Ctrl+B / Cmd+B fallback listener.
+    const disposeShortcut = ctx.shortcuts.register({
+      id: 'sidebar.left.toggle',
+      label: () => boundTranslate('shortcut.toggleSidebar'),
+      aliases: ['sidebar', 'toggle left sidebar'],
+      defaults: {
+        'desktop:macos': { code: 'KeyB', modifiers: ['primary'] },
+        'desktop:windows': { code: 'KeyB', modifiers: ['primary'] },
+        'desktop:linux': { code: 'KeyB', modifiers: ['primary'] },
+        'web:macos': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+        'web:windows': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+      },
+      regions: ['page', 'editable'],
+      modals: ['sidebar'],
+      resolve: ({ modal }) =>
+        modal !== null && modal !== 'sidebar'
+          ? { status: 'pass' }
+          : {
+              status: 'handled',
+              run: () => {
+                shortcutHandledTimestamp =
+                  typeof performance !== 'undefined' ? performance.now() : Date.now()
+                layout.toggleSidebar()
+              },
+            },
+    })
+
+    const onFallbackKeyDown = (event: KeyboardEvent): void => {
+      if (!shouldHandleSidebarToggleKeydown(event, typeof document !== 'undefined' ? document : null)) {
+        return
+      }
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      // Never double-toggle if `ctx.shortcuts` just handled this keydown event.
+      if (shortcutHandledTimestamp >= 0 && now - shortcutHandledTimestamp < 32) {
+        return
+      }
+      event.preventDefault()
+      layout.toggleSidebar()
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('keydown', onFallbackKeyDown)
+    }
+
     return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('keydown', onFallbackKeyDown)
+      }
+      disposeShortcut()
       navAbort.abort()
+      disposeMainSub()
+      disposeEntryError()
+      crashStore.clearAll()
+      for (const disposeHost of [...hostDisposers.values()].reverse()) {
+        disposeHost()
+      }
+      hostDisposers.clear()
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
     }
-  }, 'apsis-ui-shell: root slot takeover')
-
-  ctx.effect(() => {
-    let appliedTokens = applyThemeSnapshotToDom(ctx.theme.getTheme(), [])
-    const off = ctx.on('theme/change', (snapshot) => {
-      appliedTokens = applyThemeSnapshotToDom(snapshot, appliedTokens)
-    })
-    return () => {
-      off()
-      if (typeof document !== 'undefined') {
-        for (const token of appliedTokens) {
-          document.body.style.removeProperty(token)
-        }
-      }
-    }
-  }, 'apsis-ui-shell: theme token sync')
+  }, 'apsis-ui-shell: root shell takeover')
 }

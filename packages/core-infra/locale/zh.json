@@ -2,5 +2,10 @@
   "meta": {
     "title": "后台任务与辅助模型",
     "description": "提供忙时让路后台任务调度器、双辅助模型槽位配置与后台 Token 用量账本。"
+  },
+  "uiMode": {
+    "switchToApsis": "切换到 Apsis 界面",
+    "switchToNative": "切换到原生界面",
+    "toggleShortcutLabel": "切换 Apsis / 原生界面"
   }
 }

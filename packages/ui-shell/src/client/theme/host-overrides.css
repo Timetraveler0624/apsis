@@ -1,0 +1,77 @@
+/*
+ * Scoped unlayered host-surface overrides for Apsis Phase 4 Batch 0.
+ *
+ * Every rule is strictly gated on `[data-apsis-root-shell]` and bundled through
+ * `virtual:apsis-styles` (removed automatically on plugin dispose -> zero residue).
+ * Upstream targets and line numbers are tracked in `./HOST_OVERRIDES.md`.
+ */
+
+/* 1. Override host `body, body *` 0.5px elevation tokens (`ui-theme/src/styles/gradient-shadow-text.css:31-40`)
+ *    with 1px `--apsis-line-width` and Apsis glass/float shadows, including body portals (Menu/Modal/Settings). */
+[data-apsis-root-shell],
+[data-apsis-root-shell] *,
+body:has([data-apsis-root-shell]) > :not(#root),
+body:has([data-apsis-root-shell]) > :not(#root) * {
+  --dsw-elevation-stroke: 0 0 0 var(--apsis-line-width) var(--dsw-elevation-stroke-color);
+  --dsw-elevation-panel: var(--dsw-elevation-stroke), var(--apsis-shadow-glass);
+  --dsw-elevation-prominent: var(--dsw-elevation-stroke), var(--apsis-shadow-float);
+  --dsw-elevation-soft: var(--dsw-elevation-stroke), var(--apsis-shadow-glass);
+}
+
+/* 2a. Native ConversationMainPanel root (`ConversationRoot.module.css:1-8`, `ConversationMainPanel.tsx:38`):
+ *     make transparent so Apsis `.far` scenery shows behind the reading column. */
+[data-apsis-root-shell] [data-slot='main'] > [data-phase],
+[data-apsis-root-shell] [data-apsis-slot='main'] > [data-phase] {
+  background: transparent;
+}
+
+/* 2b. Native SidebarRoot root & `.scrollFade` (`SidebarRoot.module.css:9-26, 609-616`, `SidebarRoot.tsx:308, 414, 460`):
+ *     let Apsis `.side.glass` own the translucent material without double-tinting or opaque fade bar. */
+[data-apsis-root-shell] [data-slot='sidebar'] > div:has(> [data-window-drag]),
+[data-apsis-root-shell] [data-apsis-slot='sidebar'] > div:has(> [data-window-drag]) {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='sidebar'] [data-sidebar-scrollport] + span[aria-hidden='true'] {
+  display: none;
+}
+
+/* 2c. Native ui-dockkit docked pane / empty host backgrounds & 0.5px left seam (`dockkit.module.css:170-177`, `TabLayout.tsx:83-92, 152`):
+ *     transparent so Apsis `.panel.glass` shows through; floating windows (`[data-dockkit-float]`) keep solid surface. */
+[data-apsis-root-shell] [data-dockkit-host='dock'] > [data-dockkit-content],
+[data-apsis-root-shell] [data-dockkit-pane]:not([data-dockkit-float]),
+[data-apsis-root-shell] [data-dockkit-empty] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-host='dock'][data-dockkit-column='0'] > [data-dockkit-content] {
+  border-left: none;
+}
+
+/* 3. Native SidebarRight fullscreen panel (`SidebarRight.tsx:342-345`):
+ *    constrain inline `width: 100vw` into Apsis's main-area fullscreen rightbar frame (leaving sidebar visible). */
+[data-apsis-root-shell] [data-sidebar-right-panel='fullscreen'] {
+  inset: 0 !important;
+  width: 100% !important;
+  max-width: 100% !important;
+}
+
+/* 4. Native SidebarRight docked `translateX` slide transition (`SidebarRight.module.css:52-80`):
+ *    disable native transition so Apsis §2.3 docked/float animations do not fight upstream motion. */
+[data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-host='dock'],
+[data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-empty],
+[data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-divider],
+[data-apsis-root-shell] [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-host='dock'],
+[data-apsis-root-shell] [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-empty],
+[data-apsis-root-shell] [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-divider] {
+  transition: none;
+}
+
+/* 5. Native SidebarRight dock layer z-index (`SidebarRight.module.css:31-32, 82-84`):
+ *    override `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]` in float/fullscreen
+ *    modes so docked panes render at `calc(var(--apsis-z-panel-float) + 1)` (21) above `.panelBackdrop` (20)
+ *    instead of being shadowed by upstream `.panel { --dsh-dockkit-dock-layer: 10 }`. */
+[data-apsis-root-shell] [data-apsis-rightbar-surface='float'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel] {
+  --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
+}

@@ -1,9 +1,9 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, globalShortcut, Menu, nativeImage, shell, Tray } from 'electron'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
 import { createApsisOrbitIconPng } from './icon.js'
 
 interface DesktopFlags {
@@ -30,6 +30,18 @@ interface HostReadyPayload {
 
 export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
 export const DEFAULT_DESKTOP_DEV_PORT = 3180
+export const DESKTOP_NATIVE_THEME_CHANNEL = 'apsis:desktop:native-theme-set'
+
+const VALID_NATIVE_THEME_SOURCES = new Set<typeof nativeTheme.themeSource>(['light', 'dark', 'system'])
+
+function resolvePreloadPath(): string {
+  const currentDir = dirname(fileURLToPath(import.meta.url))
+  const sibling = join(currentDir, 'preload.cjs')
+  if (existsSync(sibling)) return sibling
+  const srcFallback = resolve(currentDir, '../src/preload.cjs')
+  if (existsSync(srcFallback)) return srcFallback
+  return sibling
+}
 
 function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
   let mode: 'dev' | 'clean' | 'custom' = 'dev'
@@ -345,11 +357,39 @@ async function bootstrapDesktop(): Promise<void> {
     icon: iconImage,
     autoHideMenuBar: true,
     webPreferences: {
+      preload: resolvePreloadPath(),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
   })
+
+  const preloadErrors: string[] = []
+  mainWindow.webContents.on('preload-error', (_event, preloadPath, error) => {
+    const detail = `${preloadPath}: ${error instanceof Error ? error.message : String(error)}`
+    preloadErrors.push(detail)
+    console.error('[apsis-desktop] Preload error:', detail)
+  })
+
+  const handleNativeThemeSet = (event: Electron.IpcMainEvent, rawSource: unknown): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) return
+    if (event.sender !== mainWindow.webContents) return
+    if (event.senderFrame !== mainWindow.webContents.mainFrame) return
+    const senderUrl = event.senderFrame?.url ?? event.sender.getURL()
+    try {
+      if (new URL(senderUrl).origin !== hostOrigin) return
+    } catch {
+      return
+    }
+    if (
+      typeof rawSource !== 'string' ||
+      !VALID_NATIVE_THEME_SOURCES.has(rawSource as typeof nativeTheme.themeSource)
+    ) {
+      return
+    }
+    nativeTheme.themeSource = rawSource as typeof nativeTheme.themeSource
+  }
+  ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
 
   // External popup windows open in system default browser instead of hijacking the app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -422,6 +462,7 @@ async function bootstrapDesktop(): Promise<void> {
     if (cleanedUp) return
     cleanedUp = true
     isQuitting = true
+    ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
     globalShortcut.unregisterAll()
     tray?.destroy()
     tray = null
@@ -440,7 +481,45 @@ async function bootstrapDesktop(): Promise<void> {
   await mainWindow.loadURL(hostInfo.entryUrl)
 
   if (flags.smoke) {
+    const waitForThemeSource = async (
+      expected: typeof nativeTheme.themeSource,
+      timeoutMs = 1500,
+    ): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (nativeTheme.themeSource === expected) return true
+        await new Promise(r => setTimeout(r, 25))
+      }
+      return nativeTheme.themeSource === expected
+    }
+
     const pageTitle = await mainWindow.webContents.executeJavaScript('document.title')
+    const hasDataPlatformAttr = Boolean(
+      await mainWindow.webContents.executeJavaScript("document.documentElement.hasAttribute('data-platform')"),
+    )
+
+    // Exercise preload MutationObserver -> IPC -> nativeTheme.themeSource allowlist roundtrip
+    await mainWindow.webContents.executeJavaScript(
+      "document.documentElement.setAttribute('data-ds-theme-source', 'dark')",
+    )
+    const nativeThemeMirroredDark = await waitForThemeSource('dark')
+
+    await mainWindow.webContents.executeJavaScript(
+      "document.documentElement.setAttribute('data-ds-theme-source', 'light')",
+    )
+    const nativeThemeMirroredLight = await waitForThemeSource('light')
+
+    await mainWindow.webContents.executeJavaScript(
+      "document.documentElement.setAttribute('data-ds-theme-source', 'invalid-source')",
+    )
+    await new Promise(r => setTimeout(r, 80))
+    const nativeThemeRejectedInvalid = nativeTheme.themeSource === 'light'
+
+    await mainWindow.webContents.executeJavaScript(
+      "document.documentElement.setAttribute('data-ds-theme-source', 'system')",
+    )
+    const nativeThemeMirroredSystem = await waitForThemeSource('system')
+
     process.stdout.write(
       '__APSIS_DESKTOP_SMOKE__' +
         JSON.stringify({
@@ -451,6 +530,12 @@ async function bootstrapDesktop(): Promise<void> {
           trayActive: tray !== null,
           registeredHotkey,
           pageTitle,
+          preloadErrors,
+          hasDataPlatformAttr,
+          nativeThemeMirroredDark,
+          nativeThemeMirroredLight,
+          nativeThemeRejectedInvalid,
+          nativeThemeMirroredSystem,
         }) +
         '\n',
     )

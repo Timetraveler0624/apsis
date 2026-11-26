@@ -2,5 +2,10 @@
   "meta": {
     "title": "Background Tasks & Auxiliary Models",
     "description": "Foreground-yielding background task scheduler, auxiliary model slots, and background token usage ledger."
+  },
+  "uiMode": {
+    "switchToApsis": "Switch to Apsis UI",
+    "switchToNative": "Switch to native UI",
+    "toggleShortcutLabel": "Toggle Apsis / Native UI"
   }
 }

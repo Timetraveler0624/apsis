@@ -27,6 +27,11 @@ export type CoreInfraLocaleKey =
   | 'estimatedCost'
   | 'estimatedCostNote'
   | 'lastErrorPrefix'
+  | 'uiMode.switchToApsis'
+  | 'uiMode.switchToNative'
+  | 'uiMode.switchToApsisDesc'
+  | 'uiMode.switchToNativeDesc'
+  | 'uiMode.toggleShortcutLabel'
   | 'fields.organizerModel'
   | 'fields.organizerModel.hint'
   | 'fields.judgeModel'
@@ -67,6 +72,11 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   estimatedCost: '预估累计开销 (USD · 估算)',
   estimatedCostNote: '注：费用按内置参考单价估算，仅供参考。',
   lastErrorPrefix: '最近后台降级告警',
+  'uiMode.switchToApsis': '切换到 Apsis 界面',
+  'uiMode.switchToNative': '切换到原生界面',
+  'uiMode.switchToApsisDesc': '热切换到 Apsis 界面布局，免重启并自动记住选择。',
+  'uiMode.switchToNativeDesc': '热切换回原生界面布局，免重启并自动记住选择。',
+  'uiMode.toggleShortcutLabel': '切换 Apsis / 原生界面',
   'fields.organizerModel': '后台整理模型',
   'fields.organizerModel.hint': '用于空闲期记忆巩固与结构化提取；留空则自动跟随默认主模型。',
   'fields.judgeModel': '轻量判断模型',
@@ -108,6 +118,11 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   estimatedCost: 'Estimated Cost (USD · Approx.)',
   estimatedCostNote: 'Note: Cost is estimated from reference pricing tables and is indicative only.',
   lastErrorPrefix: 'Recent background warning',
+  'uiMode.switchToApsis': 'Switch to Apsis UI',
+  'uiMode.switchToNative': 'Switch to native UI',
+  'uiMode.switchToApsisDesc': 'Hot-switch to the Apsis UI shell without restarting and persist across launches.',
+  'uiMode.switchToNativeDesc': 'Hot-switch back to the native UI layout without restarting and persist across launches.',
+  'uiMode.toggleShortcutLabel': 'Toggle Apsis / Native UI',
   'fields.organizerModel': 'Background Organizer Model',
   'fields.organizerModel.hint': 'Used for idle-time memory consolidation and structured extraction. Leave empty to follow the default primary model.',
   'fields.judgeModel': 'Lightweight Judge Model',

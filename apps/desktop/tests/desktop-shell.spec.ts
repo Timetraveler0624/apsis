@@ -52,6 +52,12 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           agentsHomeDir: string
           trayActive: boolean
           pageTitle: string
+          preloadErrors: string[]
+          hasDataPlatformAttr: boolean
+          nativeThemeMirroredDark: boolean
+          nativeThemeMirroredLight: boolean
+          nativeThemeRejectedInvalid: boolean
+          nativeThemeMirroredSystem: boolean
         }>((resolve, reject) => {
           const child = spawn(
             electronBinary,
@@ -97,6 +103,12 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.trayActive).toBe(true)
         expect(result.hostPid).toBeGreaterThan(0)
         expect(result.agentsHomeDir).toBe(join(result.homeDir, '.agents'))
+        expect(result.preloadErrors).toEqual([])
+        expect(result.hasDataPlatformAttr).toBe(false)
+        expect(result.nativeThemeMirroredDark).toBe(true)
+        expect(result.nativeThemeMirroredLight).toBe(true)
+        expect(result.nativeThemeRejectedInvalid).toBe(true)
+        expect(result.nativeThemeMirroredSystem).toBe(true)
 
         // Allow brief OS handle teardown and assert zero zombie Host process remains
         await new Promise(r => setTimeout(r, 250))

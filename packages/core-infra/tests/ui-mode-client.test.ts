@@ -1,0 +1,490 @@
+import { Context } from '@deepseek-ai/cordis'
+import {
+  bindingIssue,
+  isWebBindingAllowed,
+  normalizeBinding,
+  overlappingBindings,
+  parseShortcutDefinitions,
+  presentBinding,
+  resolveShortcutDefault,
+  type ShortcutBinding,
+  type ShortcutCommandId,
+  type ShortcutDefinition,
+  type ShortcutPlatform,
+  type ShortcutRuntime,
+} from '@deepseek-ai/dsh-client-shortcuts/protocol'
+import type { ShortcutCommand, Shortcuts } from '@deepseek-ai/dsh-client-shortcuts/client'
+import type { CommandContribution, CommandUiContract } from '@deepseek-ai/dsh-client-ui-commands/client'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  createUiModeClientBridge,
+  registerUiModeClientEntries,
+  UI_MODE_ENDPOINT,
+  UI_MODE_SHORTCUT_DEFAULTS,
+  UI_MODE_SHORTCUT_ID,
+  UI_MODE_SLASH_COMMAND_NAME,
+} from '../src/client/ui-mode-client.js'
+import { en, zh, type CoreInfraLocaleKey } from '../src/client/locales.js'
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/** Snapshot of all default bindings registered by DSH 0.2.2-rc.3 host client plugins. */
+const ALL_DSH_HOST_SHORTCUTS: readonly ShortcutDefinition[] = [
+  {
+    id: 'shortcuts.open' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'Slash', modifiers: ['primary'] },
+      'desktop:windows': { code: 'Slash', modifiers: ['primary'] },
+      'desktop:linux': { code: 'Slash', modifiers: ['primary'] },
+      'web:macos': { code: 'Slash', modifiers: ['primary'] },
+      'web:windows': { code: 'Slash', modifiers: ['primary'] },
+      'web:linux': { code: 'Slash', modifiers: ['primary'] },
+    },
+  },
+  {
+    id: 'sidebar.left.toggle' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyB', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyB', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyB', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'sidebar.right.toggle' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+      'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+      'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'alt'] },
+      'web:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+      'web:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+    },
+  },
+  {
+    id: 'settings.open' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'Comma', modifiers: ['primary'] },
+      'desktop:windows': { code: 'Comma', modifiers: ['primary'] },
+      'desktop:linux': { code: 'Comma', modifiers: ['primary'] },
+      'web:macos': { code: 'Comma', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'Comma', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'session.toggleRead' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyU', modifiers: ['primary', 'shift'] },
+      'desktop:windows': { code: 'KeyU', modifiers: ['primary', 'shift'] },
+      'web:macos': { code: 'KeyU', modifiers: ['primary', 'shift'] },
+      'web:windows': { code: 'KeyU', modifiers: ['primary', 'shift'] },
+    },
+  },
+  {
+    id: 'session.new' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyN', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyN', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyN', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyN', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyN', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'session.search' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyK', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyK', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyK', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyK', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyK', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'workspace.add' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyO', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyO', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyO', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyO', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyO', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'workspace.openLocal' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyO', modifiers: ['primary', 'alt'] },
+      'desktop:windows': { code: 'KeyO', modifiers: ['primary', 'alt'] },
+      'desktop:linux': { code: 'KeyO', modifiers: ['primary', 'alt'] },
+      'web:macos': { code: 'KeyO', modifiers: ['primary', 'shift'] },
+      'web:windows': { code: 'KeyO', modifiers: ['primary', 'shift'] },
+    },
+  },
+  {
+    id: 'session.rename' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyG', modifiers: ['primary', 'alt'] },
+      'desktop:windows': { code: 'KeyG', modifiers: ['primary', 'alt'] },
+      'desktop:linux': { code: 'KeyG', modifiers: ['primary', 'alt'] },
+      'web:macos': { code: 'KeyG', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyG', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'session.fork' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyF', modifiers: ['primary', 'alt'] },
+      'desktop:windows': { code: 'KeyF', modifiers: ['primary', 'alt'] },
+      'desktop:linux': { code: 'KeyF', modifiers: ['primary', 'alt'] },
+      'web:macos': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+      'web:windows': { code: 'KeyF', modifiers: ['primary', 'shift'] },
+    },
+  },
+  {
+    id: 'session.archive' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyA', modifiers: ['primary', 'shift'] },
+      'desktop:windows': { code: 'KeyA', modifiers: ['primary', 'shift'] },
+      'desktop:linux': { code: 'KeyA', modifiers: ['primary', 'shift'] },
+      'web:macos': { code: 'KeyA', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyA', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'pane.split' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'Backslash', modifiers: ['primary'] },
+      'desktop:windows': { code: 'Backslash', modifiers: ['primary'] },
+      'desktop:linux': { code: 'Backslash', modifiers: ['primary'] },
+      'web:macos': { code: 'Backslash', modifiers: ['primary'] },
+      'web:windows': { code: 'Backslash', modifiers: ['primary'] },
+    },
+  },
+  {
+    id: 'pane.fullscreen.toggle' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'Enter', modifiers: ['primary', 'alt'] },
+      'desktop:windows': { code: 'Enter', modifiers: ['primary', 'alt'] },
+      'desktop:linux': { code: 'Enter', modifiers: ['primary', 'alt'] },
+      'web:macos': { code: 'Enter', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'Enter', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'page.close' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyW', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyW', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyW', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyW', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyW', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'page.refresh' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyR', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyR', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyR', modifiers: ['primary'] },
+      'web:windows': { code: 'KeyR', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'browser.new' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyT', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyT', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyT', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyT', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyT', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'workspace.files' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'KeyP', modifiers: ['primary'] },
+      'desktop:windows': { code: 'KeyP', modifiers: ['primary'] },
+      'desktop:linux': { code: 'KeyP', modifiers: ['primary'] },
+      'web:macos': { code: 'KeyP', modifiers: ['primary', 'alt'] },
+      'web:windows': { code: 'KeyP', modifiers: ['primary', 'alt'] },
+    },
+  },
+  {
+    id: 'terminal.new' as ShortcutCommandId,
+    defaults: {
+      'desktop:macos': { code: 'Backquote', modifiers: ['control'] },
+      'desktop:windows': { code: 'Backquote', modifiers: ['control'] },
+      'desktop:linux': { code: 'Backquote', modifiers: ['control'] },
+      'web:macos': { code: 'Backquote', modifiers: ['control'] },
+      'web:windows': { code: 'Backquote', modifiers: ['control'] },
+    },
+  },
+]
+
+describe('UI Mode Client Shortcut Validation (DSH 0.2.2-rc.3 Protocol)', () => {
+  it('passes DSH protocol validation across all runtimes/platforms with zero host or Alt+Shift+S conflicts', () => {
+    const apsisDef: ShortcutDefinition = {
+      id: UI_MODE_SHORTCUT_ID,
+      defaults: UI_MODE_SHORTCUT_DEFAULTS,
+    }
+
+    // Must pass strict IPC catalog validation alongside every DSH host shortcut
+    expect(() => parseShortcutDefinitions([...ALL_DSH_HOST_SHORTCUTS, apsisDef])).not.toThrow()
+
+    const desktopGlobalHotkey: ShortcutBinding = { code: 'KeyS', modifiers: ['alt', 'shift'] }
+
+    for (const runtime of ['desktop', 'web'] as readonly ShortcutRuntime[]) {
+      for (const platform of ['macos', 'windows', 'linux'] as readonly ShortcutPlatform[]) {
+        const raw = resolveShortcutDefault(apsisDef, runtime, platform)
+        if (runtime === 'web' && platform === 'linux') {
+          expect(raw).toBeUndefined()
+          continue
+        }
+        expect(raw).toBeDefined()
+        const normalized = normalizeBinding(raw!, platform)
+        if (runtime === 'web') {
+          expect(isWebBindingAllowed(normalized, platform)).toBe(true)
+        }
+        expect(bindingIssue(normalized, runtime, platform)).toBeNull()
+        expect(overlappingBindings(normalized, normalizeBinding(desktopGlobalHotkey, platform))).toBe(false)
+      }
+    }
+
+    expect(presentBinding(normalizeBinding(UI_MODE_SHORTCUT_DEFAULTS['web:windows']!, 'windows'), 'windows').keys).toEqual([
+      'Ctrl',
+      '+',
+      'Alt',
+      '+',
+      'Shift',
+      '+',
+      'U',
+    ])
+    expect(presentBinding(normalizeBinding(UI_MODE_SHORTCUT_DEFAULTS['web:macos']!, 'macos'), 'macos').keys).toEqual([
+      '⌥',
+      '⇧',
+      '⌘',
+      'U',
+    ])
+  })
+})
+
+describe('UI Mode Client Bridge, Soft Injection & Dynamic Labels', () => {
+  it('tracks live DOM shell presence + server sync, toggles atomically, and deduplicates in-flight switches', async () => {
+    let apsisDomActive = false
+    let serverMode: 'apsis' | 'native' = 'native'
+    const calls: Array<{ method: string; url: string; body?: unknown }> = []
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as { action?: string; mode?: 'apsis' | 'native' }) : undefined
+      calls.push({ method, url, body })
+
+      if (method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            mode: serverMode,
+            hotSwitchAvailable: true,
+            overriddenByCliPatch: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+
+      // Simulate slight async delay for POST so in-flight dedup is exercised
+      await sleep(20)
+      if (body?.mode) {
+        serverMode = body.mode
+        apsisDomActive = body.mode === 'apsis'
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            mode: serverMode,
+            requestedMode: serverMode,
+            changed: true,
+            hotSwitched: true,
+            restartRequired: false,
+            overriddenByCliPatch: false,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as unknown as typeof fetch
+
+    const fakeDoc = {
+      querySelector(selector: string) {
+        if (selector === '[data-apsis-root-shell="active"]') {
+          return apsisDomActive ? {} : null
+        }
+        return null
+      },
+    } as unknown as Document
+
+    const bridge = createUiModeClientBridge({
+      fetchImpl: mockFetch,
+      getDocument: () => fakeDoc,
+    })
+
+    expect(bridge.getCurrentMode()).toBe('native')
+    expect(await bridge.syncMode()).toBe('native')
+
+    // Concurrent calls share a single in-flight POST toggle (native -> apsis)
+    const [r1, r2] = await Promise.all([bridge.switchMode(), bridge.switchMode()])
+    expect(r1?.mode).toBe('apsis')
+    expect(r2?.mode).toBe('apsis')
+    expect(calls.filter(c => c.method === 'POST')).toHaveLength(1)
+    expect(calls.find(c => c.method === 'POST')).toEqual({
+      method: 'POST',
+      url: UI_MODE_ENDPOINT,
+      body: { action: 'setUiMode', mode: 'apsis' },
+    })
+    expect(bridge.getCurrentMode()).toBe('apsis')
+
+    // External unmount (e.g. ErrorBoundary fallback switched back to native) reflects synchronously from DOM
+    apsisDomActive = false
+    expect(bridge.getCurrentMode()).toBe('native')
+
+    // Toggle again (server is still apsis -> syncMode reads authoritative 'apsis' -> switches to 'native')
+    const r3 = await bridge.switchMode()
+    expect(r3?.mode).toBe('native')
+    expect(bridge.getCurrentMode()).toBe('native')
+
+    bridge.dispose()
+  })
+
+  it('soft-injects slash command and global shortcut without blocking when absent, updates labels dynamically, and disposes cleanly', async () => {
+    const ctx = new Context()
+    let currentMode: 'apsis' | 'native' = 'native'
+    const switchSpy = vi.fn(async () => {
+      currentMode = currentMode === 'apsis' ? 'native' : 'apsis'
+      return {
+        mode: currentMode,
+        requestedMode: currentMode,
+        changed: true,
+        hotSwitched: true,
+        restartRequired: false,
+        overriddenByCliPatch: false,
+      }
+    })
+
+    const bridge = {
+      getCurrentMode: () => currentMode,
+      syncMode: async () => currentMode,
+      switchMode: switchSpy,
+      dispose: () => {},
+    }
+
+    let activeDict: Record<CoreInfraLocaleKey, string> = zh
+    const t = (key: CoreInfraLocaleKey): string => activeDict[key]
+
+    try {
+      const fork = ctx.plugin(child => {
+        registerUiModeClientEntries({ ctx: child, t, bridge })
+      })
+
+      // Neither `commandUi` nor `shortcuts` is mounted yet — plugin must stay healthy and non-blocking
+      await sleep(20)
+
+      const registeredCommands = new Map<string, CommandContribution>()
+      const registeredShortcuts = new Map<string, ShortcutCommand>()
+
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('commandUi', {
+        register(c: CommandContribution) {
+          registeredCommands.set(c.name, c)
+          return () => {
+            registeredCommands.delete(c.name)
+          }
+        },
+        decorate: () => () => {},
+        dismiss: () => {},
+        popupFor: () => null,
+      } satisfies CommandUiContract)
+
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('shortcuts', {
+        register(cmd: ShortcutCommand) {
+          registeredShortcuts.set(cmd.id, cmd)
+          return () => {
+            registeredShortcuts.delete(cmd.id)
+          }
+        },
+      } as unknown as Shortcuts)
+
+      await sleep(20)
+
+      // Slash command registered with dynamic bilingual label
+      const slash = registeredCommands.get(UI_MODE_SLASH_COMMAND_NAME)
+      expect(slash).toBeDefined()
+      expect(slash!.label?.()).toBe('切换到 Apsis 界面')
+      activeDict = en
+      expect(slash!.label?.()).toBe('Switch to Apsis UI')
+
+      // Invoking slash action toggles mode and flips dynamic label immediately
+      expect(slash!.ui.kind).toBe('action')
+      if (slash!.ui.kind === 'action') {
+        slash!.ui.run({} as never)
+      }
+      await sleep(10)
+      expect(switchSpy).toHaveBeenCalledTimes(1)
+      expect(slash!.label?.()).toBe('Switch to native UI')
+      activeDict = zh
+      expect(slash!.label?.()).toBe('切换到原生界面')
+
+      // Global shortcut registered with Settings/empty-screen modal coverage and invokes toggle
+      const shortcut = registeredShortcuts.get(UI_MODE_SHORTCUT_ID)
+      expect(shortcut).toBeDefined()
+      expect(shortcut!.label()).toBe('切换 Apsis / 原生界面')
+      expect(shortcut!.regions).toEqual(['page', 'editable', 'terminal'])
+      expect(shortcut!.modals).toContain('settings')
+      expect(shortcut!.modals).toContain('shortcuts')
+
+      const resolution = shortcut!.resolve({
+        region: 'page',
+        modal: 'settings',
+        target: null,
+      })
+      expect(resolution.status).toBe('handled')
+      if (resolution.status === 'handled') {
+        resolution.run()
+      }
+      await sleep(10)
+      expect(switchSpy).toHaveBeenCalledTimes(2)
+      expect(currentMode).toBe('native')
+
+      // Disposing plugin unregisters BOTH slash command and shortcut cleanly
+      fork.dispose()
+      await sleep(20)
+      expect(registeredCommands.size).toBe(0)
+      expect(registeredShortcuts.size).toBe(0)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('logs a warning without throwing when POST /api/apsis/ui-mode fails', async () => {
+    const warnings: string[] = []
+    const failingFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET') {
+        return new Response(JSON.stringify({ ok: true, mode: 'native' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'Forbidden' }), { status: 403 })
+    }) as unknown as typeof fetch
+
+    const bridge = createUiModeClientBridge({
+      fetchImpl: failingFetch,
+      getDocument: () => undefined,
+      onWarn: msg => warnings.push(msg),
+    })
+
+    const res = await bridge.switchMode()
+    expect(res).toBeNull()
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('Forbidden')
+    expect(bridge.getCurrentMode()).toBe('native')
+    bridge.dispose()
+  })
+})

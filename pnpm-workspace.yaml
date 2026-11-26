@@ -91,7 +91,9 @@ catalog:
   '@deepseek-ai/dsh-client-connection': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-locale': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-modules': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-shortcuts': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-store': 0.2.2-rc.3
+  '@deepseek-ai/dsh-client-ui-commands': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-ui-renderer': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-ui-settings': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-ui-slots': 0.2.2-rc.3
@@ -104,17 +106,26 @@ catalog:
   dsh-spotlight: 1.0.2
   dsh-testkit: 0.4.4
 
+  # Offline UI fonts (SIL OFL 1.1)
+  '@fontsource/inter': 5.3.0
+  '@fontsource/jetbrains-mono': 5.3.0
+  '@fontsource/noto-sans-sc': 5.3.1
+
   # Local ONNX multilingual embedding runtime (MIT / Apache-2.0, zero Python)
   '@huggingface/tokenizers': 0.2.0
   onnxruntime-node: 1.31.1
 
   # Shared runtime & toolchain
   electron: 44.7.0
+  lightningcss: 1.33.0
+  playwright-core: 1.63.0
   react: ~18.3.1
   react-dom: ~18.3.1
   '@types/react': ~18.3.1
   '@types/react-dom': ~18.3.0
   '@types/node': ^24.19.2
+  vite: 8.3.8
+  yaml: 2.9.1
   zod: 4.6.6
   tsdown: ^0.22.2
   tsx: ^4.23.13

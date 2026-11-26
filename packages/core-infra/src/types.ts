@@ -217,3 +217,27 @@ export interface CoreInfraEditableSettings {
   dailyBackgroundTokenBudget?: number
   dailyForegroundTokenBudget?: number
 }
+
+export type ApsisUiMode = 'apsis' | 'native'
+
+export interface ApsisUiModeStatus {
+  readonly ok: true
+  readonly mode: ApsisUiMode
+  readonly hotSwitchAvailable: boolean
+  readonly overriddenByCliPatch: boolean
+}
+
+export interface ApsisUiModeSwitchResult {
+  readonly mode: ApsisUiMode
+  readonly requestedMode: ApsisUiMode
+  readonly changed: boolean
+  readonly hotSwitched: boolean
+  readonly restartRequired: boolean
+  readonly overriddenByCliPatch: boolean
+  readonly warnings?: readonly string[]
+}
+
+export interface SetUiModeActionRequest {
+  readonly action: 'setUiMode'
+  readonly mode: ApsisUiMode
+}

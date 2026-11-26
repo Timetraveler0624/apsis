@@ -341,7 +341,7 @@ async function bootstrapDesktop(): Promise<void> {
     minWidth: 960,
     minHeight: 620,
     show: !flags.smoke,
-    backgroundColor: '#111318',
+    backgroundColor: '#2E3440',
     icon: iconImage,
     autoHideMenuBar: true,
     webPreferences: {

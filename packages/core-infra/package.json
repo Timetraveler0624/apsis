@@ -56,11 +56,14 @@
     "@deepseek-ai/dsh-settings": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "yaml": "catalog:"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-api-remotes": "catalog:",
     "@deepseek-ai/dsh-client-locale": "catalog:",
+    "@deepseek-ai/dsh-client-shortcuts": "catalog:",
+    "@deepseek-ai/dsh-client-ui-commands": "catalog:",
     "@deepseek-ai/dsh-client-ui-renderer": "catalog:",
     "@deepseek-ai/dsh-client-ui-settings": "catalog:",
     "@types/node": "catalog:",

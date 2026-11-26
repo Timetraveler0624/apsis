@@ -1,0 +1,447 @@
+/*
+ * Apsis 设计令牌
+ * 作者：澄澄（Clair）｜2026-11-25｜v1：第二步七项探针的取值
+ *
+ * 两层
+ *   第一层 --apsis-p-*：主题原始值（底色、玻璃色调、文字、暖点……）。换主题只改这一层。
+ *   第二层 --apsis-*  ：语义令牌，由第一层推出来。组件只引用这一层；不引用 --apsis-p-*，也不写这里没有的视觉数值。
+ *
+ * 规则
+ * - 默认主题 Nord 写在 :root 和每个 [data-apsis-theme] 上，是所有主题的默认值。其他主题用 [data-apsis-theme="…"]
+ *   覆盖自己不同的那几项，写在 Nord 之后；子树换主题时，没覆盖到的项回到 Nord，不会沿用父级主题的。
+ * - 第二层同时声明在 :root 和每个 [data-apsis-theme] 上。var() 在声明它的元素上求值，
+ *   子树换了主题，语义令牌要在那里重算一遍，不然会沿用父级算好的结果。
+ * - 标「待样张」的值探针没测过，第一次用到它的那一批出样张时确认，可能改。其余的值都出自探针，团子看过。
+ * - 取值来历见 collab/design/00_design_principles.md §8。要新令牌或想改值，找澄澄（22 §3）。
+ * - 团子的屏幕是 2560×1440、dpr 1：线最细 1px，不用 0.5px。12–13px 的灰字要在 1× 下检查。
+ * - 字体随应用打包，都是 OFL：Inter、Noto Sans SC、LXGW WenKai Screen（只给大字用，可以子集化）、JetBrains Mono。
+ *   @font-face 由实现方写在 ui-shell 里，family 名照下面的写法。
+ */
+
+/* 层叠顺序：Apsis 基础 < 社区插件 < Apsis 必须压住的覆盖。这一句要在任何 @layer 规则之前加载。
+ * 没进 layer 的样式比所有 layer 都优先，宿主自己的样式也是这样，见文末的 --dsw-* 映射说明。 */
+@layer apsis-base, plugins, apsis-overrides;
+
+@layer apsis-base {
+
+/* ═══════════ 第一层：主题原始值 · 默认主题 Nord ═══════════ */
+
+:root,
+[data-apsis-theme] {
+  color-scheme: dark;
+
+  --apsis-p-base:        #2e3440;   /* 底色（探针 02） */
+  --apsis-p-base-top:    #323947;   /* 远景渐变上端 */
+  --apsis-p-base-bottom: #282d38;   /* 远景渐变下端 */
+  --apsis-p-tint:        #3b4252;   /* 玻璃的色调 */
+  --apsis-p-tint-raised: #3e4656;   /* 弹出菜单的色调，比玻璃略亮 */
+  --apsis-p-light:       #ffffff;   /* 白雾、细线、高光都从它调透明度 */
+  --apsis-p-shade:       #000000;   /* 投影 */
+
+  --apsis-p-ink:         #ebe9e3;   /* 正文暖白 */
+  --apsis-p-ink-dim:     #d4d3ce;   /* 退一档：用户消息、没选中的行 */
+  --apsis-p-ink-muted:   #a3abba;   /* 名字、时间、分组名 */
+  --apsis-p-deep:        #272c36;   /* 金属发送键的底（探针 06） */
+  --apsis-p-on-warm:     #1a1612;   /* 香槟实底上的字和图标 */
+
+  --apsis-p-warm:        #d2c5ac;   /* 香槟：一屏一个暖点（探针 01） */
+
+  --apsis-p-far-cool:    rgba(136, 192, 208, .07);   /* 远景地平线的冷光，含透明度：各主题不一样 */
+  --apsis-p-far-haze:    rgba(136, 160, 200, .05);   /* 远景的两团薄雾，同上 */
+  --apsis-p-bokeh-1:     #d8e4f0;   /* 远景光斑：冷白 */
+  --apsis-p-bokeh-2:     #a8c4d8;   /* 冷蓝 */
+  --apsis-p-bokeh-3:     #f0d4a8;   /* 暖黄，数量最少 */
+
+  /* 待样张：下面四个探针没测，先用 Nord 自己的色 */
+  --apsis-p-link:        #88c0d0;
+  --apsis-p-success:     #a3be8c;
+  --apsis-p-warn:        #ebcb8b;
+  --apsis-p-danger:      #bf616a;
+}
+
+/* ── 其他主题（待样张：第 3 批“设置 · 外观”出样张，过一遍文字对比度和玻璃再上）──
+ * 色值出自探针 01（四种更深的）和探针 02（五种更亮更灰的）。两个探针已经删了，这里是唯一的记录。
+ * 团子的反应：02 的六种（含 Nord）都舒服，最喜欢 Nord；01 的四种都不是最爱，但保留。
+ * 探针里的玻璃还是旧配方（blur 28，底 .52–.55），tint 只取了它的 RGB，配方统一按晶面。
+ * tint-raised 和 deep 是照 Nord 的比例推的（tint × 1.05、底色 × .846），探针里没有。
+ * 注释里的中文名是工作名，界面上的主题名走 i18n，第 3 批定。 */
+
+[data-apsis-theme="neutral-gray"] {   /* 中性灰：团子在 Codex 里用的 #212121 */
+  --apsis-p-base: #212121;  --apsis-p-base-top: #252525;  --apsis-p-base-bottom: #1c1c1c;
+  --apsis-p-tint: #343434;  --apsis-p-tint-raised: #373737;  --apsis-p-deep: #1c1c1c;
+  --apsis-p-ink-muted: #a4a4a2;
+  --apsis-p-far-cool: rgba(200, 200, 200, .05);  --apsis-p-far-haze: rgba(200, 200, 200, .03);
+  --apsis-p-bokeh-1: #e8e8e6;  --apsis-p-bokeh-2: #c8c8c8;  --apsis-p-bokeh-3: #f0d4a8;
+}
+[data-apsis-theme="graphite"] {       /* 石墨：冷灰，彩度约为 Nord 的一半 */
+  --apsis-p-base: #252b31;  --apsis-p-base-top: #29303a;  --apsis-p-base-bottom: #1f242a;
+  --apsis-p-tint: #363e46;  --apsis-p-tint-raised: #39414a;  --apsis-p-deep: #1f2429;
+  --apsis-p-ink-muted: #a2acb5;
+  --apsis-p-far-cool: rgba(150, 175, 195, .07);  --apsis-p-far-haze: rgba(140, 165, 190, .04);
+  --apsis-p-bokeh-1: #dbe6ee;  --apsis-p-bokeh-2: #b0c4d2;  --apsis-p-bokeh-3: #f0d4a8;
+}
+[data-apsis-theme="warm-charcoal"] {  /* 暖炭：几乎中性，带一点暖，贴着香槟 */
+  --apsis-p-base: #2a2826;  --apsis-p-base-top: #2e2c2a;  --apsis-p-base-bottom: #232120;
+  --apsis-p-tint: #3e3b38;  --apsis-p-tint-raised: #413e3b;  --apsis-p-deep: #242220;
+  --apsis-p-ink-muted: #aba59d;
+  --apsis-p-far-cool: rgba(210, 197, 172, .06);  --apsis-p-far-haze: rgba(210, 197, 172, .03);
+  --apsis-p-bokeh-1: #ece4d8;  --apsis-p-bokeh-2: #cfc6ba;  --apsis-p-bokeh-3: #f2d6a6;
+}
+[data-apsis-theme="slate-teal"] {     /* 青灰：湿石板那样的灰青 */
+  --apsis-p-base: #2b3236;  --apsis-p-base-top: #2f373c;  --apsis-p-base-bottom: #242a2e;
+  --apsis-p-tint: #3d484d;  --apsis-p-tint-raised: #404c51;  --apsis-p-deep: #242a2e;
+  --apsis-p-ink-muted: #a1aeb0;
+  --apsis-p-far-cool: rgba(120, 175, 180, .07);  --apsis-p-far-haze: rgba(120, 170, 175, .04);
+  --apsis-p-bokeh-1: #cfeaea;  --apsis-p-bokeh-2: #b2ccd0;  --apsis-p-bokeh-3: #f0d0a0;
+}
+[data-apsis-theme="mist-violet"] {    /* 雾紫：比 Dracula 更灰的一点紫 */
+  --apsis-p-base: #2a2a33;  --apsis-p-base-top: #2e2e38;  --apsis-p-base-bottom: #23232b;
+  --apsis-p-tint: #3c3c4a;  --apsis-p-tint-raised: #3f3f4e;  --apsis-p-deep: #24242b;
+  --apsis-p-ink-muted: #a9a7b6;
+  --apsis-p-far-cool: rgba(175, 160, 200, .07);  --apsis-p-far-haze: rgba(170, 160, 200, .04);
+  --apsis-p-bokeh-1: #e4dcf2;  --apsis-p-bokeh-2: #c4c0dc;  --apsis-p-bokeh-3: #f2d2a2;
+}
+
+/* 下面四种比 Nord 深很多，正文的三档字色也各自微调过 */
+[data-apsis-theme="night"] {          /* 夜窗：深蓝灰 */
+  --apsis-p-base: #141e26;  --apsis-p-base-top: #18232c;  --apsis-p-base-bottom: #10181e;
+  --apsis-p-tint: #26323b;  --apsis-p-tint-raised: #28353e;  --apsis-p-deep: #111920;
+  --apsis-p-ink: #eae9e2;  --apsis-p-ink-dim: #d3d4cf;  --apsis-p-ink-muted: #a2aeb5;
+  --apsis-p-far-cool: rgba(130, 160, 180, .10);  --apsis-p-far-haze: rgba(120, 150, 170, .06);
+  --apsis-p-bokeh-1: #cfe0ea;  --apsis-p-bokeh-2: #9fc0d4;  --apsis-p-bokeh-3: #f0cf98;
+}
+[data-apsis-theme="blue-hour"] {      /* 蓝调：取自壁纸 Into the night 的蓝调时刻 */
+  --apsis-p-base: #11203a;  --apsis-p-base-top: #17264a;  --apsis-p-base-bottom: #0c1628;
+  --apsis-p-tint: #1c2c4a;  --apsis-p-tint-raised: #1d2e4e;  --apsis-p-deep: #0e1b31;
+  --apsis-p-ink: #ecebe6;  --apsis-p-ink-dim: #d2d6de;  --apsis-p-ink-muted: #9fb0c9;
+  --apsis-p-far-cool: rgba(176, 128, 170, .12);  --apsis-p-far-haze: rgba(110, 140, 220, .07);
+  --apsis-p-bokeh-1: #c4d4ff;  --apsis-p-bokeh-2: #f0c4e4;  --apsis-p-bokeh-3: #ffd9a0;
+}
+[data-apsis-theme="misty-rain"] {     /* 烟雨：取自两张雨窗壁纸，带一点紫的烟灰 */
+  --apsis-p-base: #1a1920;  --apsis-p-base-top: #211f27;  --apsis-p-base-bottom: #141318;
+  --apsis-p-tint: #2e2c36;  --apsis-p-tint-raised: #302e39;  --apsis-p-deep: #16151b;
+  --apsis-p-ink: #ece9e3;  --apsis-p-ink-dim: #d6d3d0;  --apsis-p-ink-muted: #aaa5b0;
+  --apsis-p-far-cool: rgba(170, 140, 165, .10);  --apsis-p-far-haze: rgba(160, 140, 170, .05);
+  --apsis-p-bokeh-1: #e2d4f0;  --apsis-p-bokeh-2: #c8c4e0;  --apsis-p-bokeh-3: #f4cd9a;
+}
+[data-apsis-theme="ink-teal"] {       /* 墨青：取自雨夜街道，湿路面的墨青 */
+  --apsis-p-base: #121c21;  --apsis-p-base-top: #16232a;  --apsis-p-base-bottom: #0e1619;
+  --apsis-p-tint: #1e2c30;  --apsis-p-tint-raised: #202e32;  --apsis-p-deep: #0f181c;
+  --apsis-p-ink: #e9eae4;  --apsis-p-ink-dim: #d0d6d3;  --apsis-p-ink-muted: #9db2b2;
+  --apsis-p-far-cool: rgba(70, 160, 165, .10);  --apsis-p-far-haze: rgba(80, 160, 165, .05);
+  --apsis-p-bokeh-1: #a8ecea;  --apsis-p-bokeh-2: #c4dce4;  --apsis-p-bokeh-3: #f2c48a;
+}
+
+
+/* ═══════════ 第二层：语义令牌 ═══════════ */
+
+:root,
+[data-apsis-theme] {
+
+  /* ── 远景 · 窗外（探针 01 / 02 / 07）──────────────────────────
+   * 叠放次序从下到上：far-bg → haze → horizon → 光斑 → scrim → 颗粒。整层 pointer-events: none。 */
+  --apsis-canvas:            var(--apsis-p-base);
+  --apsis-far-bg:            linear-gradient(180deg, var(--apsis-p-base-top) 0%, var(--apsis-p-base) 55%, var(--apsis-p-base-bottom) 100%);
+  --apsis-far-haze:          radial-gradient(45% 40% at 82% 22%, var(--apsis-p-far-haze), transparent 70%),
+                             radial-gradient(35% 30% at 12% 70%, var(--apsis-p-far-haze), transparent 70%);
+  --apsis-far-horizon:       radial-gradient(60% 50% at 55% 50%, var(--apsis-p-far-cool), transparent 75%);
+  --apsis-far-horizon-blur:  30px;   /* 地平线带：左右各出界 10%，top 46%，高 34% */
+  --apsis-far-bokeh-blur:    2px;    /* 光斑整层再糊 2px；单个光斑的大小、位置、透明度照 screens/00_shell.html 的 bokehHTML() */
+  --apsis-far-bokeh-1:       var(--apsis-p-bokeh-1);   /* 冷白 */
+  --apsis-far-bokeh-2:       var(--apsis-p-bokeh-2);   /* 冷蓝 */
+  --apsis-far-bokeh-3:       var(--apsis-p-bokeh-3);   /* 暖黄，数量最少 */
+  --apsis-far-scrim:         radial-gradient(50% 60% at 50% 45%, color-mix(in srgb, var(--apsis-p-base) 72%, transparent), transparent 100%);
+  --apsis-far-scrim-extra:   280px;  /* 阅读栏背后的压暗区：宽 = 栏宽 + 280，中心对齐阅读栏 */
+  --apsis-far-grain:         .05;    /* 颗粒层的不透明度，mix-blend-mode: overlay */
+
+  /* ── 中景 · 玻璃（探针 03 C 晶面）────────────────────────────
+   * 拼法（参考实现 screens/00_shell.html 的 .glass）：
+   *   元素：background: var(--apsis-glass-fill); backdrop-filter: var(--apsis-glass-filter);
+   *         box-shadow: var(--apsis-glass-elevation); isolation: isolate;
+   *   ::before：铺满，z-index: -1，background: var(--apsis-glass-sheen)
+   *   ::after ：铺满，padding: 1px，background: var(--apsis-glass-edge)（输入框换 -edge-input），
+   *             mask-composite: exclude 只留 1px 的边；两个伪元素都 pointer-events: none，圆角 inherit
+   *   玻璃上面的东西（消息卡片、记忆条目）不再加 backdrop-filter，再磨一层会糊。
+   * 降级档的候选（探针 03 的 B 薄玻璃，团子的次选，没做成令牌）：
+   *   底 tint .40，blur(22px) saturate(1.25)；顶边高光 .095 + 1px 内描边 .05；172° 光泽 .055 → 透明 38%；
+   *   投影 0 1px 2px /.18 + 0 10px 28px /.16；输入框下沿 inset 0 -1px 0 香槟 .16；弹出菜单底 tint-raised .52。 */
+  --apsis-glass-fill:        color-mix(in srgb, var(--apsis-p-tint) 30%, transparent);
+  --apsis-glass-filter:      blur(16px) saturate(1.4) brightness(1.04);
+  --apsis-glass-highlight:   inset 0 1px 0 color-mix(in srgb, var(--apsis-p-light) 14%, transparent);
+  --apsis-glass-sheen:       linear-gradient(172deg, color-mix(in srgb, var(--apsis-p-light) 9%, transparent),
+                                                     color-mix(in srgb, var(--apsis-p-light) 2%, transparent) 42%, transparent 60%);
+  --apsis-glass-edge:        linear-gradient(155deg, color-mix(in srgb, var(--apsis-p-light) 26%, transparent),
+                                                     color-mix(in srgb, var(--apsis-p-light) 5%, transparent) 35%,
+                                                     color-mix(in srgb, var(--apsis-p-light) 2%, transparent) 65%,
+                                                     color-mix(in srgb, var(--apsis-p-light) 9%, transparent));
+  --apsis-glass-edge-input:  linear-gradient(155deg, color-mix(in srgb, var(--apsis-p-light) 24%, transparent),
+                                                     color-mix(in srgb, var(--apsis-p-light) 5%, transparent) 35%,
+                                                     color-mix(in srgb, var(--apsis-p-warm) 10%, transparent) 70%,
+                                                     color-mix(in srgb, var(--apsis-p-warm) 38%, transparent));
+  --apsis-shadow-glass:      0 2px 4px color-mix(in srgb, var(--apsis-p-shade) 18%, transparent),
+                             0 18px 48px color-mix(in srgb, var(--apsis-p-shade) 26%, transparent);
+  --apsis-glass-elevation:   var(--apsis-glass-highlight), var(--apsis-shadow-glass);
+
+  /* 弹出菜单：同一套玻璃，底更实（探针 03） */
+  --apsis-popover-fill:      color-mix(in srgb, var(--apsis-p-tint-raised) 42%, transparent);
+
+  /* 实色面：玻璃在底色上的近似。给不支持 backdrop-filter 的地方、低性能档和 --dsw-* 映射用 */
+  --apsis-surface-1:         color-mix(in srgb, var(--apsis-p-tint) 30%, var(--apsis-p-base));
+  --apsis-surface-2:         color-mix(in srgb, var(--apsis-p-tint-raised) 42%, var(--apsis-p-base));
+  --apsis-surface-3:         var(--apsis-p-tint);   /* 待样张 */
+
+  /* ── 白雾：玻璃里的各级浅底 ─────────────────────────────── */
+  --apsis-fill-1:            color-mix(in srgb, var(--apsis-p-light) 3.5%, transparent);  /* 角色消息卡片、记忆条目 */
+  --apsis-fill-2:            color-mix(in srgb, var(--apsis-p-light) 5%, transparent);    /* 胶囊、+ 号按钮 */
+  --apsis-fill-3:            color-mix(in srgb, var(--apsis-p-light) 7%, transparent);    /* 选中的行、按下的图标按钮、头像、行内代码 */
+  --apsis-hover:             color-mix(in srgb, var(--apsis-p-light) 4.5%, transparent);  /* 待样张：悬停，介于静止和选中之间 */
+  --apsis-selected:          var(--apsis-fill-3);
+
+  /* ── 线 ─────────────────────────────────────────────────── */
+  --apsis-line-width:        1px;
+  --apsis-line-1:            color-mix(in srgb, var(--apsis-p-light) 5%, transparent);    /* 卡片内描边、侧栏底部分隔 */
+  --apsis-line-2:            color-mix(in srgb, var(--apsis-p-light) 9%, transparent);    /* 待样张：输入类控件的描边 */
+  --apsis-line-3:            color-mix(in srgb, var(--apsis-p-light) 16%, transparent);   /* 待样张：需要强调的描边 */
+
+  /* ── 文字（近景）────────────────────────────────────────── */
+  --apsis-text:              var(--apsis-p-ink);
+  --apsis-text-dim:          var(--apsis-p-ink-dim);
+  --apsis-text-muted:        var(--apsis-p-ink-muted);
+  --apsis-text-faint:        color-mix(in srgb, var(--apsis-p-ink-muted) 70%, transparent);  /* 时间、来源、分组名 */
+  --apsis-on-warm:           var(--apsis-p-on-warm);
+
+  /* ── 暖点（香槟）─────────────────────────────────────────
+   * 一屏只亮一个：输入框下沿那一池光、光标、“刚记下的”那道线、选中项的小圆点，都是同一个暖点的不同形态。 */
+  --apsis-warm:              var(--apsis-p-warm);
+  --apsis-warm-pool:         radial-gradient(50% 50% at 50% 50%, color-mix(in srgb, var(--apsis-p-warm) 34%, transparent), transparent 70%);
+  --apsis-warm-pool-w:       1200px;   /* 暖光池：中心对齐阅读栏，下沿伸出输入区 150，blur 12 */
+  --apsis-warm-pool-h:       440px;
+  --apsis-warm-pool-offset:  -150px;
+  --apsis-warm-pool-blur:    12px;
+  --apsis-warm-mark:         inset 2px 0 0 color-mix(in srgb, var(--apsis-p-warm) 70%, transparent);  /* 右栏“刚记下的”左边那道线 */
+  --apsis-warm-dot:          5px;      /* 弹出菜单选中项前的小圆点，色用 --apsis-warm */
+  --apsis-caret:             var(--apsis-p-warm);
+  --apsis-caret-w:           2px;
+  --apsis-selection:         color-mix(in srgb, var(--apsis-p-warm) 28%, transparent);  /* 待样张：选中文字的底 */
+
+  /* ── 液态金属发送键（探针 06）──────────────────────────────
+   * strength 和 preset 由 ui-shell 的适配层读出来传给 metal-fx，原包不改。
+   * 只在框里有字、能发送时流动；回复中变成停止键，金属退场；prefers-reduced-motion 时停在一帧上。
+   * 光晕只在“鼠标靠近 + 能发送”时淡入，其余时候不亮；适配层控制 .metal-fx-glow-svg 的不透明度。
+   * 2.0.10 共享上下文的 bug 要照 00 §8“实现注意”绕开。 */
+  --apsis-metal-strength:    1;
+  --apsis-metal-preset:      chromatic;
+  --apsis-metal-fill:        var(--apsis-p-deep);
+  --apsis-metal-ink:         var(--apsis-p-ink);
+  --apsis-metal-glow-fade:   var(--apsis-dur-fast);
+
+  /* ── 状态、链接、焦点（待样张）──────────────────────────── */
+  --apsis-success:           var(--apsis-p-success);
+  --apsis-warn:              var(--apsis-p-warn);
+  --apsis-danger:            var(--apsis-p-danger);
+  --apsis-success-fill:      color-mix(in srgb, var(--apsis-p-success) 14%, transparent);
+  --apsis-warn-fill:         color-mix(in srgb, var(--apsis-p-warn) 14%, transparent);
+  --apsis-danger-fill:       color-mix(in srgb, var(--apsis-p-danger) 14%, transparent);
+  --apsis-link:              var(--apsis-p-link);
+  --apsis-link-underline:    color-mix(in srgb, var(--apsis-p-link) 45%, transparent);
+  --apsis-focus-ring:        color-mix(in srgb, var(--apsis-p-ink) 55%, transparent);  /* 键盘焦点不用暖点色 */
+  --apsis-focus-ring-width:  2px;
+  --apsis-focus-ring-offset: 2px;
+  --apsis-disabled-opacity:  .4;
+
+  /* ── 代码 ───────────────────────────────────────────────── */
+  --apsis-code-fill:         var(--apsis-fill-3);   /* 行内代码 */
+  --apsis-code-pad:          1px 6px;
+  --apsis-code-scale:        .88em;
+  --apsis-code-block-fill:   color-mix(in srgb, var(--apsis-p-shade) 18%, transparent);   /* 待样张：比卡片沉一点 */
+  --apsis-diff-added:        color-mix(in srgb, var(--apsis-p-success) 14%, transparent); /* 待样张 */
+  --apsis-diff-deleted:      color-mix(in srgb, var(--apsis-p-danger) 14%, transparent);  /* 待样张 */
+
+  /* ── 滚动条（待样张）──────────────────────────────────────── */
+  --apsis-scrollbar:         color-mix(in srgb, var(--apsis-p-light) 10%, transparent);
+  --apsis-scrollbar-hover:   color-mix(in srgb, var(--apsis-p-light) 18%, transparent);
+  --apsis-scrollbar-w:       8px;
+
+  /* ── 字体（探针 04）────────────────────────────────────────
+   * 这三组是出厂默认。用户在设置里换字体（微软雅黑、霞鹜文楷……）时覆盖 --apsis-font-sans。 */
+  --apsis-font-sans:         "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --apsis-font-display:      "LXGW WenKai Screen", "LXGW WenKai", "Noto Sans SC", sans-serif;   /* 只给首屏问候这类少量大字 */
+  --apsis-font-mono:         "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Noto Sans SC", monospace;
+
+  --apsis-type-xs:           12px;     /* 时间、来源 */
+  --apsis-type-sm:           13px;     /* 名字行、胶囊、分组名 */
+  --apsis-type-md:           14px;     /* 会话行、右栏条目、菜单项 */
+  --apsis-type-lg:           15px;     /* 会话标题 */
+  --apsis-type-body:         16px;     /* 正文 */
+  --apsis-type-h3:           17px;     /* 待样张：消息里的 Markdown 标题 */
+  --apsis-type-h2:           19px;     /* 待样张 */
+  --apsis-type-h1:           22px;     /* 待样张 */
+  --apsis-type-wordmark:     17px;     /* 侧栏左上的 apsis. 字标 */
+  /* 首屏问候大字的字号第 6 批定 */
+
+  --apsis-leading-body:      1.75;     /* 正文 */
+  --apsis-leading-snug:      1.6;      /* 右栏条目 */
+  --apsis-leading-ui:        1.5;      /* 行、菜单、控件 */
+  --apsis-leading-tight:     1.3;      /* 待样张：标题 */
+
+  --apsis-weight-regular:    400;
+  --apsis-weight-medium:     500;      /* 字标 */
+  --apsis-weight-strong:     600;
+
+  --apsis-tracking-meta:     .03em;    /* 名字行 */
+  --apsis-tracking-label:    .04em;    /* 分组名、右栏小标题 */
+  --apsis-tracking-wordmark: .08em;
+
+  /* ── 间距 ─────────────────────────────────────────────────
+   * 通用刻度给新组件用；下面各区块的具体值出自探针，照着用。 */
+  --apsis-space-1:           4px;
+  --apsis-space-2:           8px;
+  --apsis-space-3:           12px;
+  --apsis-space-4:           16px;
+  --apsis-space-5:           20px;
+  --apsis-space-6:           24px;
+  --apsis-space-8:           32px;
+  --apsis-space-12:          48px;
+
+  /* ── 圆角 ───────────────────────────────────────────────── */
+  --apsis-radius-xs:         5px;      /* 行内代码 */
+  --apsis-radius-sm:         8px;      /* 胶囊、会话行、图标按钮、菜单项 */
+  --apsis-radius-md:         10px;     /* 右栏记忆条目 */
+  --apsis-radius-popover:    14px;     /* 弹出菜单 */
+  --apsis-radius-lg:         16px;     /* 侧栏、右栏、角色消息卡片 */
+  --apsis-radius-xl:         18px;     /* 输入框 */
+  --apsis-radius-full:       999px;    /* 圆形按钮、头像 */
+
+  /* ── 版面（探针 07，团子选 D）──────────────────────────────
+   * 三栏：侧栏 | 主区 | 右栏。侧栏和右栏是玻璃，离窗口边缘留 --apsis-frame-gap。
+   * 阅读栏（消息和输入框共用）在主区里居中，宽度固定，主区变宽时多出来的地方留给窗外。
+   * 应用宽度 ≥ 1600 时右栏常驻；不够宽时收起，变成会话标题栏右侧的记忆按钮。
+   * 媒体查询和容器查询读不了自定义属性，所以断点写成无单位的数，由 JS 读出来按应用宽度（不是屏幕宽度）判断。
+   * 桌面端默认窗口 1360×860（右栏收起），最小 960×620。 */
+  --apsis-frame-gap:         12px;
+  --apsis-side-w:            272px;    /* 含左侧 12 的外边距 */
+  --apsis-panel-w:           324px;    /* 含右侧 12 的外边距，可见宽 312 */
+  --apsis-panel-breakpoint:  1600;
+  --apsis-read-w:            704px;    /* 一行约 41 个汉字 */
+  --apsis-gutter-min:        32px;     /* 阅读栏两侧至少留这么多 */
+
+  /* 侧栏 */
+  --apsis-side-pad:          18px 10px 12px;
+  --apsis-group-gap:         14px;
+  --apsis-row-pad:           6px 10px;
+  --apsis-row-gap:           10px;
+
+  /* 会话标题栏 */
+  --apsis-head-h:            60px;
+  --apsis-head-pad-x:        28px;
+
+  /* 消息（探针 05 C 角色卡片） */
+  --apsis-msg-gap:           24px;     /* 消息之间 */
+  --apsis-msg-meta-gap:      4px;      /* 名字行到卡片 */
+  --apsis-para-gap:          10px;     /* 段落之间 */
+  --apsis-card-fill:         var(--apsis-fill-1);
+  --apsis-card-ring:         inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-card-pad:          14px 18px;
+  --apsis-user-max:          78%;      /* 用户消息不用气泡，右对齐，字色 --apsis-text-dim */
+
+  /* 输入区 */
+  --apsis-dock-pad:          8px 0 22px;
+  --apsis-input-pad:         14px 14px 10px 18px;
+  --apsis-pill-pad:          4px 10px; /* 胶囊（“推理 · 高”）和小文字按钮，13px 字，底 --apsis-fill-2，圆角 sm */
+
+  /* 弹出菜单 */
+  --apsis-popover-pad:       8px;
+  --apsis-popover-item-pad:  7px 10px;
+
+  /* 右栏“这段对话” */
+  --apsis-panel-pad:         18px 16px 14px;
+  --apsis-panel-section-gap: 20px;
+  --apsis-memo-fill:         var(--apsis-fill-1);
+  --apsis-memo-pad:          10px 12px;
+  --apsis-memo-gap:          8px;
+
+  /* 控件尺寸 */
+  --apsis-icon-btn:          30px;
+  --apsis-icon:              17px;
+  --apsis-plus:              30px;     /* + 号，圆形，底 --apsis-fill-2 */
+  --apsis-plus-icon:         15px;
+  --apsis-send:              34px;     /* 金属发送键 */
+  --apsis-send-icon:         16px;
+  --apsis-avatar:            30px;
+
+  /* ── 投影 ───────────────────────────────────────────────── */
+  --apsis-shadow-float:      0 4px 12px color-mix(in srgb, var(--apsis-p-shade) 22%, transparent),
+                             0 24px 64px color-mix(in srgb, var(--apsis-p-shade) 34%, transparent);  /* 待样张：对话框、收起时浮出的右栏 */
+
+  /* ── 动效（待样张：时长和曲线都还没调过手感）─────────────────
+   * 两种速度：操作反馈快，带惯性、阻尼收尾；环境慢，按秒甚至按分钟算，不能是一眼看穿的循环（00 §4）。 */
+  --apsis-dur-press:         90ms;     /* 按下 */
+  --apsis-dur-fast:          160ms;    /* 悬停、小控件淡入淡出、金属光晕 */
+  --apsis-dur-base:          240ms;    /* 弹出菜单、提示 */
+  --apsis-dur-slow:          420ms;    /* 右栏展开收起、版面变化 */
+  --apsis-dur-ambient:       2400ms;   /* 环境里最快的变化；天气和时间的交叉淡化更慢，做首屏时定 */
+  --apsis-ease-out:          cubic-bezier(.22, 1, .36, 1);   /* 操作反馈默认用它：起得快，慢慢停住 */
+  --apsis-ease-in-out:       cubic-bezier(.65, 0, .35, 1);   /* 环境动效、交叉淡化 */
+  --apsis-ease-exit:         cubic-bezier(.4, 0, 1, 1);      /* 退场 */
+
+  /* ── 层级 ───────────────────────────────────────────────── */
+  --apsis-z-far:             0;
+  --apsis-z-room:            1;
+  --apsis-z-sticky:          10;
+  --apsis-z-panel-float:     20;
+  --apsis-z-drawer:          80;       /* 侧栏抽屉与遮罩：压过 dockkit 浮窗（60/70），低于弹出层 */
+  --apsis-z-popover:         100;
+  --apsis-z-dialog:          200;
+  --apsis-z-toast:           300;
+  --apsis-z-tooltip:         400;
+}
+
+/* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。
+ * 金属、雨这类 JS 效果自己读 matchMedia('(prefers-reduced-motion: reduce)')。 */
+@media (prefers-reduced-motion: reduce) {
+  :root,
+  [data-apsis-theme] {
+    --apsis-dur-base:    0ms;
+    --apsis-dur-slow:    0ms;
+    --apsis-dur-ambient: 0ms;
+  }
+}
+
+} /* @layer apsis-base */
+
+
+/* ═══════════ 给实现方：--dsw-* 映射 ═══════════
+ *
+ * 宿主原生界面和社区插件读的是 --dsw-*。第 0 批要把官方变量表完整映射到这里的语义令牌（路线图 Phase 4 第三步）。
+ * refs/dsh 里能搜到约 480 个，--dsw-static-* 色板和 --dsw-font-*-font-size 这类拆开的子属性占了大半。
+ * 下面是主干的对应，其余照同样的思路补，对不上的先问澄澄：
+ *
+ *   --dsw-alias-bg-base、-bg-l1                         → --apsis-canvas
+ *   --dsw-alias-bg-layer-1 / -2 / -3                     → --apsis-surface-1 / -2 / -3
+ *   --dsw-alias-bg-overlay、--dsw-specific-menu、--dsw-menu-surface-fill、
+ *   --dsw-alias-hovercard-bg、-tooltip-bg、-toast-bg     → --apsis-popover-fill
+ *   --dsw-menu-backdrop-filter                           → --apsis-glass-filter
+ *   --dsw-specific-sidebar-fill、-sidebar-glass-fill     → --apsis-glass-fill
+ *   --dsw-specific-input-major                           → --apsis-surface-1
+ *   --dsw-specific-bubble                                → transparent（用户消息不用气泡）
+ *   --dsw-alias-border-l1 / -l2 / -l3、-separator-primary → --apsis-line-1 / -2 / -3、--apsis-line-1
+ *   --dsw-alias-label-primary / -secondary / -tertiary / -caption
+ *                                                        → --apsis-text / -text-dim / -text-muted / -text-faint
+ *   --dsw-alias-brand-primary、-button-primary-fill、-state-business-primary
+ *                                                        → --apsis-warm
+ *   --dsw-alias-brand-text                               → --apsis-on-warm
+ *   --dsw-alias-interactive-bg-hover / -bg-active        → --apsis-hover / --apsis-selected
+ *   --dsw-focus-ring-color / -width                      → --apsis-focus-ring / -width
+ *   --dsw-alias-link                                     → --apsis-link
+ *   --dsw-alias-markdown-inline-code / -code-block       → --apsis-code-fill / --apsis-code-block-fill
+ *   --dsw-alias-state-success / -warn / -error-primary   → --apsis-success / --apsis-warn / --apsis-danger
+ *   --dsw-alias-scrollbar-bg-l1 / -hover-l1              → --apsis-scrollbar / -hover
+ *   --dsw-shadow-lv1 / -lv2 / -lv3                       → --apsis-shadow-glass / -float / -float
+ *   --dsw-radius-xs / -sm / -md / -lg / -xl / -panel     → --apsis-radius-xs / -sm / -md / -lg / -xl / -lg
+ *   --dsw-font-family / --dsw-font-mono                  → --apsis-font-sans / --apsis-font-mono
+ *   --dsw-font-*-NN 的字号                               → 就近取 --apsis-type-*，行高 --apsis-leading-ui
+ *
+ * 层叠要先查清楚：没进 layer 的样式比所有 layer 都优先。宿主的 --dsw-* 如果是不进 layer 的 :root 声明，
+ * 写在 @layer apsis-base 里的映射会输给它。先在宿主里确认它们声明在哪、用什么选择器，
+ * 再决定映射写在哪一层、用什么选择器，并用截图或测试确认映射真的生效。
+ */

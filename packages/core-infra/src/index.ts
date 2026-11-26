@@ -27,12 +27,22 @@ import type {
   ApsisLastError,
   ApsisRuntime,
   ApsisRuntimeInfo,
+  ApsisUiMode,
+  ApsisUiModeStatus,
+  ApsisUiModeSwitchResult,
   AuxiliaryModelSlotId,
   ModelRouteConfig,
   ModelSlotView,
   ResolvedModelRoute,
   UsageRecordsPage,
 } from './types.js'
+import {
+  createUiModeController,
+  mountUiModeWebRoute,
+  type HmrServiceLike,
+  type LoaderServiceLike,
+  type ProfileContextLike,
+} from './ui-mode.js'
 import { BackgroundUsageLedger, type ModelPricingRatePerMillion } from './usage-ledger.js'
 
 export * from './errors.js'
@@ -43,6 +53,7 @@ export * from './path-guard.js'
 export * from './scheduler.js'
 export * from './sse-bridge.js'
 export * from './types.js'
+export * from './ui-mode.js'
 export * from './usage-ledger.js'
 
 declare module '@deepseek-ai/schemastery' {
@@ -98,6 +109,11 @@ export interface ApsisCoreInfraService {
 
   reportError(where: string, err: unknown): ApsisLastError
   clearLastError(): void
+
+  /** Inspect live UI shell mode (`'apsis'` vs `'native'`), HMR hot-switch availability, and CLI patch override status. */
+  getUiMode(): Promise<ApsisUiModeStatus>
+  /** Atomically switch between `ui-layout` (native) and `apsis-ui-shell` (Apsis) and persist in `cordis.patch.yml`. */
+  setUiMode(mode: ApsisUiMode): Promise<ApsisUiModeSwitchResult>
 
   getSnapshot(): ApsisCoreInfraSnapshot
   subscribe(listener: (snapshot: ApsisCoreInfraSnapshot) => void): () => void
@@ -398,7 +414,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     sseBridge?.publishTopic(topic)
   }
 
-  // Mount authenticated multiplexed SSE & JSON snapshot endpoints when `webServer` is active
+  const uiModeController = createUiModeController({
+    getProfileContext: () =>
+      (ctx as unknown as { get(k: 'profileContext'): ProfileContextLike | undefined }).get('profileContext'),
+    getHmr: () => (ctx as unknown as { get(k: 'hmr'): HmrServiceLike | undefined }).get('hmr'),
+    getLoader: () => (ctx as unknown as { get(k: 'loader'): LoaderServiceLike | undefined }).get('loader'),
+    onInternalError: err => reportError('core-infra:ui-mode', err),
+  })
+
+  // Mount authenticated multiplexed SSE, JSON snapshot, and atomic UI-mode endpoints when `webServer` is active
   ctx.inject(['webServer'], child => {
     child.effect(() => {
       const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
@@ -417,11 +441,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         rejectUnauthorized,
       })
 
+      const disposeUiModeRoute = mountUiModeWebRoute({
+        webServer: child.webServer,
+        controller: uiModeController,
+        rejectUnauthorized,
+        onInternalError: err => reportError('core-infra:ui-mode', err),
+      })
+
       for (const [topic, producer] of externalTopics.entries()) {
         bridgeDisposers.set(topic, sseBridge.registerTopic(topic, producer))
       }
 
       return () => {
+        disposeUiModeRoute()
         bridgeDisposers.clear()
         sseBridge?.dispose()
         sseBridge = undefined
@@ -497,6 +529,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     publishStreamTopic,
     reportError,
     clearLastError,
+    getUiMode: () => uiModeController.getStatus(),
+    setUiMode: mode => uiModeController.setUiMode(mode),
     getSnapshot: buildSnapshot,
     subscribe(listener) {
       listeners.add(listener)

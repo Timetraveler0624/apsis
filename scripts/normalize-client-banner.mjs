@@ -1,14 +1,23 @@
 #!/usr/bin/env node
 /**
  * Build & wrap a `dsh.client` browser bundle into `window.__ModuleLoader__.load({ id, factory })`.
+ * Supports lightningcss-compiled CSS Modules (`*.module.css`), global CSS (`*.css`),
+ * prepend-ordered stylesheets (`*.css?prepend`, e.g. `@layer` declarations), inline CSS
+ * text (`*.css?inline`), and lifecycle-managed DOM injection via `virtual:apsis-styles`
+ * (zero top-level DOM side effects for zero-residue hot disable on DSH 0.2.2-rc.3).
+ *
  * Usage: node scripts/normalize-client-banner.mjs [--pkg-dir <dir>] [--entry <relPath>] [--out <relPath>]
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
+import { transform as transformCss } from 'lightningcss'
 import { build } from 'tsdown'
 
-const PLATFORM_MODULES = [
+export const PLATFORM_MODULES = [
   'react',
   'react/jsx-runtime',
   'react-dom',
@@ -22,85 +31,285 @@ const PLATFORM_MODULES = [
   '@deepseek-ai/dsh-client-ui-dockkit',
 ]
 
-const { values } = parseArgs({
-  options: {
-    'pkg-dir': { type: 'string' },
-    entry: { type: 'string' },
-    out: { type: 'string', default: 'lib/client.browser.js' },
-  },
-  strict: true,
-})
+const VIRTUAL_STYLES_SPECIFIER = 'virtual:apsis-styles'
+const VIRTUAL_STYLES_ID = '\0apsis-styles-runtime.mjs'
+const CSS_MODULE_PREFIX = '\0apsis-css-module:'
+const CSS_GLOBAL_PREFIX = '\0apsis-css-global:'
+const CSS_PREPEND_PREFIX = '\0apsis-css-prepend:'
+const CSS_INLINE_PREFIX = '\0apsis-css-inline:'
+const CSS_VIRTUAL_SUFFIX = '.mjs'
 
-const pkgDir = resolve(values['pkg-dir'] ?? process.cwd())
-const manifestPath = join(pkgDir, 'package.json')
-const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+const APSIS_STYLES_RUNTIME_SOURCE = `
+export const apsisStyles = [];
+const byId = new Map();
 
-if (typeof manifest.name !== 'string' || manifest.name.length === 0) {
-  throw new Error(`[normalize-client-banner] Missing package name in ${manifestPath}`)
+export function registerStyle(id, css, options) {
+  const prepend = Boolean(options && options.prepend);
+  const existing = byId.get(id);
+  if (existing !== undefined) {
+    existing.css = css;
+    existing.prepend = prepend;
+    return;
+  }
+  const entry = { id, css, prepend };
+  byId.set(id, entry);
+  apsisStyles.push(entry);
 }
 
-const defaultEntryCandidates = ['src/client/index.tsx', 'src/client/index.ts']
-const entryRel =
-  values.entry ??
-  defaultEntryCandidates.find(candidate => existsSync(join(pkgDir, candidate)))
+export function mountApsisStyles(doc) {
+  const targetDoc = doc ?? (typeof document !== 'undefined' ? document : undefined);
+  if (!targetDoc || !targetDoc.head) {
+    return () => {};
+  }
+  const head = targetDoc.head;
+  const mounted = [];
+  const prependEntries = apsisStyles.filter(entry => entry.prepend);
+  const appendEntries = apsisStyles.filter(entry => !entry.prepend);
 
-if (!entryRel) {
-  throw new Error(
-    `[normalize-client-banner] No client entry found in ${pkgDir} (checked ${defaultEntryCandidates.join(', ')})`,
-  )
-}
-
-const extraExternals = Array.isArray(manifest.dsh?.client?.external) ? manifest.dsh.client.external : []
-const externals = [...new Set([...PLATFORM_MODULES, ...extraExternals])]
-
-const tempOutDir = join(pkgDir, 'lib', '.client-staging')
-rmSync(tempOutDir, { recursive: true, force: true })
-mkdirSync(tempOutDir, { recursive: true })
-
-try {
-  await build({
-    cwd: pkgDir,
-    entry: { 'client.raw': entryRel },
-    outDir: tempOutDir,
-    format: ['cjs'],
-    platform: 'browser',
-    target: 'es2022',
-    dts: false,
-    sourcemap: false,
-    clean: true,
-    outputOptions: {
-      exports: 'named',
-    },
-    deps: {
-      neverBundle: externals,
-    },
-  })
-
-  const stagedCjsCandidates = [
-    join(tempOutDir, 'client.raw.cjs'),
-    join(tempOutDir, 'client.raw.js'),
-  ]
-  const stagedFile = stagedCjsCandidates.find(file => existsSync(file))
-  if (!stagedFile) {
-    throw new Error(`[normalize-client-banner] tsdown did not emit expected CJS bundle in ${tempOutDir}`)
+  const prependAnchor = head.firstChild;
+  for (const entry of prependEntries) {
+    const el = targetDoc.createElement('style');
+    el.setAttribute('data-apsis-style', entry.id);
+    el.setAttribute('data-apsis-style-placement', 'prepend');
+    el.textContent = entry.css;
+    head.insertBefore(el, prependAnchor);
+    mounted.push(el);
   }
 
-  const rawBody = readFileSync(stagedFile, 'utf8')
-  const wrapped =
-    `window.__ModuleLoader__.load({\n` +
-    `  id: ${JSON.stringify(manifest.name)},\n` +
-    `  factory: (require) => {\n` +
-    `    var module = { exports: {} };\n` +
-    `    var exports = module.exports;\n` +
-    `${rawBody}\n` +
-    `    return module.exports;\n` +
-    `  }\n` +
-    `});\n`
+  for (const entry of appendEntries) {
+    const el = targetDoc.createElement('style');
+    el.setAttribute('data-apsis-style', entry.id);
+    el.textContent = entry.css;
+    head.appendChild(el);
+    mounted.push(el);
+  }
 
-  const finalOutPath = resolve(pkgDir, values.out)
-  mkdirSync(dirname(finalOutPath), { recursive: true })
-  writeFileSync(finalOutPath, wrapped, 'utf8')
-  process.stdout.write(`[normalize-client-banner] Built ${manifest.name} -> ${values.out} (${String(wrapped.length)} bytes)\n`)
-} finally {
-  rmSync(tempOutDir, { recursive: true, force: true })
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    for (const el of mounted) {
+      el.remove();
+    }
+    mounted.length = 0;
+  };
+}
+`
+
+function isBareSpecifier(specifier) {
+  return !specifier.startsWith('.') && !specifier.startsWith('\0') && !isAbsolute(specifier)
+}
+
+function resolveCssPath(pkgDir, source, importer) {
+  if (isBareSpecifier(source)) {
+    const req = createRequire(join(pkgDir, 'package.json'))
+    return req.resolve(source)
+  }
+  if (importer && !importer.startsWith('\0')) {
+    return resolve(dirname(importer), source)
+  }
+  return resolve(pkgDir, source)
+}
+
+function deterministicStyleId(pkgName, pkgDir, absFile) {
+  const rel = relative(pkgDir, absFile).split(sep).join('/')
+  if (!rel.startsWith('..') && !isAbsolute(rel)) {
+    return `${pkgName}/${rel}`
+  }
+  return `${pkgName}/${rel.replace(/^(\.\.\/)+/, '')}`
+}
+
+function createApsisCssPlugin(pkgName, pkgDir) {
+  return {
+    name: 'apsis-client-css',
+    resolveId: {
+      order: 'pre',
+      handler(source, importer) {
+        if (source === VIRTUAL_STYLES_SPECIFIER) {
+          return VIRTUAL_STYLES_ID
+        }
+        if (source.endsWith('.css?inline')) {
+          const abs = resolveCssPath(pkgDir, source.slice(0, -'?inline'.length), importer)
+          return `${CSS_INLINE_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+        }
+        if (source.endsWith('.css?prepend')) {
+          const abs = resolveCssPath(pkgDir, source.slice(0, -'?prepend'.length), importer)
+          return `${CSS_PREPEND_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+        }
+        if (source.endsWith('.module.css')) {
+          const abs = resolveCssPath(pkgDir, source, importer)
+          return `${CSS_MODULE_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+        }
+        if (source.endsWith('.css')) {
+          const abs = resolveCssPath(pkgDir, source, importer)
+          return `${CSS_GLOBAL_PREFIX}${abs}${CSS_VIRTUAL_SUFFIX}`
+        }
+        return null
+      },
+    },
+    load(id) {
+      if (id === VIRTUAL_STYLES_ID) {
+        return APSIS_STYLES_RUNTIME_SOURCE
+      }
+
+      if (id.startsWith(CSS_INLINE_PREFIX)) {
+        const fileId = id.slice(CSS_INLINE_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
+        const source = readFileSync(fileId)
+        const { code } = transformCss({
+          filename: styleId,
+          code: source,
+          minify: true,
+        })
+        return `export default ${JSON.stringify(code.toString())};`
+      }
+
+      if (id.startsWith(CSS_MODULE_PREFIX)) {
+        const fileId = id.slice(CSS_MODULE_PREFIX.length, -CSS_VIRTUAL_SUFFIX.length)
+        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
+        const source = readFileSync(fileId)
+        const { code, exports: cssExports } = transformCss({
+          filename: styleId,
+          code: source,
+          cssModules: { pattern: '[hash]_[local]' },
+          minify: true,
+        })
+        const classMap = {}
+        const entries = Object.entries(cssExports ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        for (const [local, exp] of entries) {
+          classMap[local] = exp.name
+        }
+        return {
+          code:
+            `import { registerStyle } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
+            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: false });\n` +
+            `export default ${JSON.stringify(classMap)};\n`,
+          moduleSideEffects: 'no-treeshake',
+        }
+      }
+
+      if (id.startsWith(CSS_PREPEND_PREFIX) || id.startsWith(CSS_GLOBAL_PREFIX)) {
+        const prepend = id.startsWith(CSS_PREPEND_PREFIX)
+        const prefix = prepend ? CSS_PREPEND_PREFIX : CSS_GLOBAL_PREFIX
+        const fileId = id.slice(prefix.length, -CSS_VIRTUAL_SUFFIX.length)
+        const styleId = deterministicStyleId(pkgName, pkgDir, fileId)
+        const source = readFileSync(fileId)
+        const { code } = transformCss({
+          filename: styleId,
+          code: source,
+          minify: true,
+        })
+        return {
+          code:
+            `import { registerStyle } from ${JSON.stringify(VIRTUAL_STYLES_SPECIFIER)};\n` +
+            `registerStyle(${JSON.stringify(styleId)}, ${JSON.stringify(code.toString())}, { prepend: ${String(prepend)} });\n` +
+            `export {};\n`,
+          moduleSideEffects: 'no-treeshake',
+        }
+      }
+
+      return null
+    },
+  }
+}
+
+export async function buildClientBundle(options = {}) {
+  const pkgDir = resolve(options.pkgDir ?? process.cwd())
+  const outRel = options.out ?? 'lib/client.browser.js'
+  const manifestPath = join(pkgDir, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+
+  if (typeof manifest.name !== 'string' || manifest.name.length === 0) {
+    throw new Error(`[normalize-client-banner] Missing package name in ${manifestPath}`)
+  }
+
+  const defaultEntryCandidates = ['src/client/index.tsx', 'src/client/index.ts']
+  const entryRel =
+    options.entry ??
+    defaultEntryCandidates.find(candidate => existsSync(join(pkgDir, candidate)))
+
+  if (!entryRel) {
+    throw new Error(
+      `[normalize-client-banner] No client entry found in ${pkgDir} (checked ${defaultEntryCandidates.join(', ')})`,
+    )
+  }
+
+  const extraExternals = Array.isArray(manifest.dsh?.client?.external) ? manifest.dsh.client.external : []
+  const externals = [...new Set([...PLATFORM_MODULES, ...extraExternals])]
+
+  const tempOutDir = mkdtempSync(join(tmpdir(), 'apsis-client-staging-'))
+
+  try {
+    await build({
+      cwd: pkgDir,
+      entry: { 'client.raw': entryRel },
+      outDir: tempOutDir,
+      format: ['cjs'],
+      platform: 'browser',
+      target: 'es2022',
+      dts: false,
+      sourcemap: false,
+      clean: true,
+      plugins: [createApsisCssPlugin(manifest.name, pkgDir)],
+      outputOptions: {
+        exports: 'named',
+      },
+      deps: {
+        neverBundle: externals,
+      },
+    })
+
+    const stagedCjsCandidates = [
+      join(tempOutDir, 'client.raw.cjs'),
+      join(tempOutDir, 'client.raw.js'),
+    ]
+    const stagedFile = stagedCjsCandidates.find(file => existsSync(file))
+    if (!stagedFile) {
+      throw new Error(`[normalize-client-banner] tsdown did not emit expected CJS bundle in ${tempOutDir}`)
+    }
+
+    const rawBody = readFileSync(stagedFile, 'utf8')
+    const wrapped =
+      `window.__ModuleLoader__.load({\n` +
+      `  id: ${JSON.stringify(manifest.name)},\n` +
+      `  factory: (require) => {\n` +
+      `    var module = { exports: {} };\n` +
+      `    var exports = module.exports;\n` +
+      `${rawBody}\n` +
+      `    return module.exports;\n` +
+      `  }\n` +
+      `});\n`
+
+    const finalOutPath = resolve(pkgDir, outRel)
+    mkdirSync(dirname(finalOutPath), { recursive: true })
+    writeFileSync(finalOutPath, wrapped, 'utf8')
+    return {
+      packageName: manifest.name,
+      outPath: finalOutPath,
+      outRel,
+      bytes: wrapped.length,
+    }
+  } finally {
+    rmSync(tempOutDir, { recursive: true, force: true })
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { values } = parseArgs({
+    options: {
+      'pkg-dir': { type: 'string' },
+      entry: { type: 'string' },
+      out: { type: 'string', default: 'lib/client.browser.js' },
+    },
+    strict: true,
+  })
+
+  const res = await buildClientBundle({
+    pkgDir: values['pkg-dir'],
+    entry: values.entry,
+    out: values.out,
+  })
+  process.stdout.write(
+    `[normalize-client-banner] Built ${res.packageName} -> ${res.outRel} (${String(res.bytes)} bytes)\n`,
+  )
 }

@@ -14,6 +14,15 @@ export const UI_MODE_SLASH_COMMAND_NAME = 'ui-mode'
 export const UI_MODE_SHORTCUT_ID = 'apsis.ui.toggle' as ShortcutCommandId
 
 /**
+ * Priority for the transient `'root'` transition bridge.
+ * Verified against `dsh-client-ui-slots@0.2.2-rc.3`: entries sort ascending by numeric
+ * priority (lowest renders), so `10_000` never shadows `ui-layout` or `apsis-ui-shell`
+ * (priority `0`) and only prevents `RootOutlet` from throwing `SlotAssemblyError` while
+ * `ClientEntries.reconcile()` disposes one `'root'` plugin before mounting its replacement.
+ */
+export const ROOT_TRANSITION_BRIDGE_PRIORITY = 10_000
+
+/**
  * Default binding for `apsis.ui.toggle`:
  * - Windows/Linux: `Ctrl+Alt+Shift+U`
  * - macOS: `⌘⌥⇧U` (`Meta+Alt+Shift+U`)
@@ -188,12 +197,146 @@ export interface RegisterUiModeClientEntriesOptions {
   readonly bridge: UiModeClientBridge
 }
 
+interface ClientModulesStateObservableLike {
+  getSnapshot(): { readonly syncing: boolean }
+  subscribe(listener: () => void): () => void
+}
+
+interface ClientModulesServiceLike {
+  readonly entries?: {
+    readonly state?: ClientModulesStateObservableLike
+  }
+}
+
+interface ClientSlotsServiceLike {
+  register(
+    options: { readonly name: 'root'; readonly priority: number },
+    component: () => null,
+  ): () => void
+  entries(slotName: string): readonly unknown[]
+  subscribe(slotName: string, listener: () => void): () => void
+}
+
+function EmptyRootTransitionBridge(): null {
+  return null
+}
+
 /**
- * Soft-inject both the native `/` slash command (`ctx.commandUi`) and the global keyboard shortcut
- * (`ctx.shortcuts`) so `@apsis-ai/core-infra` never blocks when optional UI plugins are disabled.
+ * Prevent `RootOutlet` (`dsh-client-ui-renderer`) from throwing `SlotAssemblyError`
+ * during live `ui-layout` <-> `apsis-ui-shell` hot switches.
+ *
+ * `ClientEntries.reconcile()` (`dsh-client-modules`) publishes `syncing: true`
+ * synchronously before tearing down removed plugins (Loop 1) and `syncing: false`
+ * after activating added plugins (Loop 2). Holding a zero-child `() => null` entry
+ * on `'root'` at `priority: 10_000` exclusively while `syncing === true` (and until
+ * a real `'root'` occupant is present) guarantees zero steady-state registrations,
+ * DOM nodes, styles, or listeners.
+ */
+export function registerRootTransitionBridge(ctx: Context): void {
+  ctx.inject(['modules', 'slots'] as never, (scope: Context) => {
+    const modules = (
+      scope as unknown as { get(k: 'modules'): ClientModulesServiceLike | undefined }
+    ).get('modules')
+    const slots = (
+      scope as unknown as { get(k: 'slots'): ClientSlotsServiceLike | undefined }
+    ).get('slots')
+
+    const stateObs = modules?.entries?.state
+    if (
+      !stateObs ||
+      typeof stateObs.getSnapshot !== 'function' ||
+      typeof stateObs.subscribe !== 'function' ||
+      !slots ||
+      typeof slots.register !== 'function' ||
+      typeof slots.entries !== 'function' ||
+      typeof slots.subscribe !== 'function'
+    ) {
+      return
+    }
+
+    scope.effect(() => {
+      let disposeBridge: (() => void) | null = null
+      let disposeRootWatch: (() => void) | null = null
+
+      const clearRootWatch = (): void => {
+        if (disposeRootWatch !== null) {
+          const fn = disposeRootWatch
+          disposeRootWatch = null
+          fn()
+        }
+      }
+
+      const releaseBridge = (): void => {
+        clearRootWatch()
+        if (disposeBridge !== null) {
+          const fn = disposeBridge
+          disposeBridge = null
+          fn()
+        }
+      }
+
+      const mountBridge = (): void => {
+        if (disposeBridge !== null) return
+        // Only bridge when a real 'root' occupant already exists (never mask boot-order bugs).
+        if (slots.entries('root').length === 0) return
+        try {
+          disposeBridge = slots.register(
+            { name: 'root', priority: ROOT_TRANSITION_BRIDGE_PRIORITY },
+            EmptyRootTransitionBridge,
+          )
+        } catch {
+          // Ignore if 'root' is undeclared or priority is already occupied.
+        }
+      }
+
+      const tryReleaseWhenSafe = (): void => {
+        if (disposeBridge === null) {
+          clearRootWatch()
+          return
+        }
+        // Keep the bridge only until at least one real 'root' occupant is also registered.
+        if (slots.entries('root').length > 1) {
+          releaseBridge()
+          return
+        }
+        if (disposeRootWatch === null) {
+          disposeRootWatch = slots.subscribe('root', () => {
+            if (!stateObs.getSnapshot().syncing && slots.entries('root').length > 1) {
+              releaseBridge()
+            }
+          })
+        }
+      }
+
+      const syncBridge = (): void => {
+        if (stateObs.getSnapshot().syncing) {
+          clearRootWatch()
+          mountBridge()
+        } else {
+          tryReleaseWhenSafe()
+        }
+      }
+
+      const unsubscribe = stateObs.subscribe(syncBridge)
+      syncBridge()
+
+      return () => {
+        unsubscribe()
+        releaseBridge()
+      }
+    }, 'apsis-core-infra: root transition bridge')
+  })
+}
+
+/**
+ * Soft-inject both the native `/` slash command (`ctx.commandUi`), the global keyboard shortcut
+ * (`ctx.shortcuts`), and the transient `'root'` transition bridge (`ctx.modules` + `ctx.slots`)
+ * so `@apsis-ai/core-infra` never blocks when optional UI plugins are disabled.
  */
 export function registerUiModeClientEntries(options: RegisterUiModeClientEntriesOptions): void {
   const { ctx, t, bridge } = options
+
+  registerRootTransitionBridge(ctx)
 
   ctx.inject(['commandUi'] as never, (scope: Context) => {
     const commandUi = (scope as unknown as { get(k: 'commandUi'): CommandUiContract | undefined }).get('commandUi')

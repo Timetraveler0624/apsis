@@ -18,10 +18,16 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   --dsw-elevation-soft: var(--dsw-elevation-stroke), var(--apsis-shadow-glass);
 }
 
-/* 2a. Native ConversationMainPanel root (`ConversationRoot.module.css:1-8`, `ConversationMainPanel.tsx:38`):
- *     make transparent so Apsis `.far` scenery shows behind the reading column. */
+/* 2a. Native ConversationMainPanel root & active sticky composer seat (`ConversationRoot.module.css:1-8, 514-550`,
+ *     `ConversationMainPanel.tsx:38`, `ConversationContent.tsx:185`):
+ *     make transparent so Apsis `.far` scenery shows behind the reading column and footer without an opaque strip. */
 [data-apsis-root-shell] [data-slot='main'] > [data-phase],
-[data-apsis-root-shell] [data-apsis-slot='main'] > [data-phase] {
+[data-apsis-root-shell] [data-apsis-slot='main'] > [data-phase],
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-slot='main.conversation'] > [data-phase] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat] {
   background: transparent;
 }
 

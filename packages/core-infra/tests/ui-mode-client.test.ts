@@ -18,7 +18,9 @@ import type { CommandContribution, CommandUiContract } from '@deepseek-ai/dsh-cl
 import { describe, expect, it, vi } from 'vitest'
 import {
   createUiModeClientBridge,
+  registerRootTransitionBridge,
   registerUiModeClientEntries,
+  ROOT_TRANSITION_BRIDGE_PRIORITY,
   UI_MODE_ENDPOINT,
   UI_MODE_SHORTCUT_DEFAULTS,
   UI_MODE_SHORTCUT_ID,
@@ -486,5 +488,135 @@ describe('UI Mode Client Bridge, Soft Injection & Dynamic Labels', () => {
     expect(warnings[0]).toContain('Forbidden')
     expect(bridge.getCurrentMode()).toBe('native')
     bridge.dispose()
+  })
+
+  it('holds a low-priority zero-child root bridge only during module sync and disposes with zero steady-state residue', async () => {
+    const ctx = new Context()
+    let syncing = false
+    const stateListeners = new Set<() => void>()
+    const rootListeners = new Set<() => void>()
+    const rootEntries: Array<{
+      readonly options: { readonly name: string; readonly priority: number; readonly children?: unknown }
+      readonly component: () => unknown
+    }> = []
+
+    const emitRoot = (): void => {
+      for (const fn of [...rootListeners]) fn()
+    }
+    const setSyncing = (next: boolean): void => {
+      syncing = next
+      for (const fn of [...stateListeners]) fn()
+    }
+
+    const slotsStub = {
+      register(
+        options: { readonly name: string; readonly priority?: number; readonly children?: unknown },
+        component: () => unknown,
+      ) {
+        const entry = {
+          options: { ...options, priority: options.priority ?? 0 },
+          component,
+        }
+        rootEntries.push(entry)
+        rootEntries.sort((a, b) => a.options.priority - b.options.priority)
+        emitRoot()
+        return () => {
+          const idx = rootEntries.indexOf(entry)
+          if (idx !== -1) {
+            rootEntries.splice(idx, 1)
+            emitRoot()
+          }
+        }
+      },
+      entries(slotName: string) {
+        return slotName === 'root' ? [...rootEntries] : []
+      },
+      subscribe(slotName: string, fn: () => void) {
+        if (slotName !== 'root') return () => {}
+        rootListeners.add(fn)
+        return () => {
+          rootListeners.delete(fn)
+        }
+      },
+    }
+
+    const modulesStub = {
+      entries: {
+        state: {
+          getSnapshot: () => ({ syncing }),
+          subscribe(fn: () => void) {
+            stateListeners.add(fn)
+            return () => {
+              stateListeners.delete(fn)
+            }
+          },
+        },
+      },
+    }
+
+    try {
+      // Simulate initial native ui-layout mounted at priority 0
+      const disposeNative = slotsStub.register({ name: 'root', priority: 0 }, () => 'native-root')
+      expect(rootEntries).toHaveLength(1)
+
+      const fork = ctx.plugin(child => {
+        registerRootTransitionBridge(child)
+      })
+
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('slots', slotsStub)
+      ;(ctx as unknown as { provide(k: string, v: unknown): void }).provide('modules', modulesStub)
+      await sleep(20)
+
+      // Steady state: ZERO extra root registrations
+      expect(rootEntries).toHaveLength(1)
+      expect(rootEntries[0]!.component()).toBe('native-root')
+
+      // Reconcile starts: syncing -> true mounts bridge at priority 10_000 (does NOT shadow priority 0)
+      setSyncing(true)
+      expect(rootEntries).toHaveLength(2)
+      expect(rootEntries[0]!.options.priority).toBe(0)
+      expect(rootEntries[1]!.options.priority).toBe(ROOT_TRANSITION_BRIDGE_PRIORITY)
+      expect(rootEntries[1]!.options.children).toBeUndefined()
+      expect(rootEntries[1]!.component()).toBeNull()
+
+      // Loop 1 disposes native ui-layout -> rootEntries never drops to 0!
+      disposeNative()
+      expect(rootEntries).toHaveLength(1)
+      expect(rootEntries[0]!.options.priority).toBe(ROOT_TRANSITION_BRIDGE_PRIORITY)
+      expect(rootEntries[0]!.component()).toBeNull()
+
+      // Even if syncing turns false before replacement root mounts, bridge waits for replacement
+      setSyncing(false)
+      expect(rootEntries).toHaveLength(1)
+
+      // Loop 2 / delayed activation mounts apsis-ui-shell at priority 0 -> bridge releases immediately!
+      const disposeApsis = slotsStub.register({ name: 'root', priority: 0 }, () => 'apsis-root')
+      expect(rootEntries).toHaveLength(1)
+      expect(rootEntries[0]!.component()).toBe('apsis-root')
+
+      // Normal sync where replacement arrives BEFORE syncing -> false also leaves 0 extra entries
+      setSyncing(true)
+      expect(rootEntries).toHaveLength(2)
+      disposeApsis()
+      expect(rootEntries).toHaveLength(1)
+      const disposeNative2 = slotsStub.register({ name: 'root', priority: 0 }, () => 'native-root-2')
+      expect(rootEntries).toHaveLength(2)
+      expect(rootEntries[0]!.component()).toBe('native-root-2')
+      setSyncing(false)
+      expect(rootEntries).toHaveLength(1)
+      expect(rootEntries[0]!.component()).toBe('native-root-2')
+
+      // Disposing core-infra during an active sync cleans up both subscription and bridge
+      setSyncing(true)
+      expect(rootEntries).toHaveLength(2)
+      fork.dispose()
+      await sleep(20)
+      expect(rootEntries).toHaveLength(1)
+      expect(stateListeners.size).toBe(0)
+      expect(rootListeners.size).toBe(0)
+      disposeNative2()
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })

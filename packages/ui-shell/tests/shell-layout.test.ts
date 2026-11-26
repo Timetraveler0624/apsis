@@ -449,6 +449,21 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     // Exactly 90 bokeh dot <span> elements
     const bokehSpans = html.match(/radial-gradient\(circle, var\(--apsis-far-bokeh-[123]\)/g) ?? []
     expect(bokehSpans).toHaveLength(90)
+
+    // Fullscreen rightbar marks main inert & aria-hidden while keeping expanded sidebar untouched
+    store.openRightbar(false, true)
+    const fsHtml = renderToStaticMarkup(
+      createElement(ApsisShellView, {
+        geometry: resolveShellGeometry(store.getState()),
+        drawerOpen: false,
+        sidebarContent: createElement('div', null, 'SIDE_CONTENT'),
+        mainContent: createElement('div', null, 'MAIN_CONTENT'),
+        rightbarContent: createElement('div', null, 'RIGHT_CONTENT'),
+        t: createShellTranslator('zh'),
+      }),
+    )
+    expect(fsHtml).toContain('data-apsis-rightbar-mode="fullscreen"')
+    expect(fsHtml).toMatch(/<main[^>]*data-apsis-slot="main"[^>]*aria-hidden="true"[^>]*inert=""/)
   })
 
   it('keeps ApsisShellFrame.module.css inside @layer apsis-base with zero non-token colors/px/durations', () => {
@@ -459,6 +474,13 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     expect(cssText.trimStart().startsWith('@layer apsis-base {')).toBe(true)
     expect(cssText).toContain('@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0)))')
     expect(cssText).toContain('background: var(--apsis-surface-1);')
+    // `-webkit-backdrop-filter` MUST precede `backdrop-filter` so lightningcss keeps standard `backdrop-filter`
+    const webkitBackdropIdx = cssText.indexOf('-webkit-backdrop-filter: var(--apsis-glass-filter);')
+    const stdBackdropIdx = cssText.indexOf('\n    backdrop-filter: var(--apsis-glass-filter);')
+    expect(webkitBackdropIdx).toBeGreaterThan(-1)
+    expect(stdBackdropIdx).toBeGreaterThan(webkitBackdropIdx)
+    // Fullscreen rightbar hides .main without unmounting React tree
+    expect(cssText).toContain(".app[data-apsis-rightbar-mode='fullscreen'] .main")
 
     // Strip the SVG data URI & comments before checking for stray hardcoded hex/rgb/px/ms
     const cleaned = cssText

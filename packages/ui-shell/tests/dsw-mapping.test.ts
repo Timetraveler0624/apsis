@@ -185,6 +185,9 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     // Verify host-overrides.css stays strictly scoped to `[data-apsis-root-shell]` and unlayered.
     expect(hostOverridesCss).not.toContain('@layer')
     expect(hostOverridesCss).toContain('[data-apsis-root-shell]')
+    // Verify nested `main.conversation` root & active sticky composer seat are made transparent.
+    expect(hostOverridesCss).toContain("[data-apsis-slot='main'] [data-slot='main.conversation'] > [data-phase]")
+    expect(hostOverridesCss).toContain("[data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]")
     // Verify floating/fullscreen rightbar overrides `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]`.
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='float'] [data-sidebar-right-panel]")
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel]")

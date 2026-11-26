@@ -1,0 +1,146 @@
+.stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Calm placeholder notes matching collab/design/screens/00_shell.html:64-68 */
+.slotBox {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rightbarInner {
+  position: relative;
+  z-index: calc(var(--apsis-z-panel-float) + 1);
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.note {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 0 var(--apsis-space-6);
+  text-align: center;
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
+  color: var(--apsis-text-faint);
+}
+
+.noteTitle {
+  display: block;
+  font-weight: var(--apsis-weight-medium);
+  color: var(--apsis-text-muted);
+  margin-bottom: var(--apsis-space-1);
+}
+
+.note code {
+  font-family: var(--apsis-font-mono);
+  font-size: var(--apsis-code-scale);
+  padding: var(--apsis-code-pad);
+  border-radius: var(--apsis-radius-xs);
+  background: var(--apsis-code-fill);
+  color: var(--apsis-text-dim);
+}
+
+.iconBtn {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  width: var(--apsis-icon-btn);
+  height: var(--apsis-icon-btn);
+  border-radius: var(--apsis-radius-sm);
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: var(--apsis-text-muted);
+  cursor: pointer;
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.iconBtn:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+.iconBtnOn {
+  background: var(--apsis-selected);
+  color: var(--apsis-text);
+}
+
+.iconBtn svg {
+  width: var(--apsis-icon);
+  height: var(--apsis-icon);
+}
+
+.cornerBtn {
+  position: absolute;
+  top: calc((var(--apsis-head-h) - var(--apsis-icon-btn)) / 2);
+  right: var(--apsis-head-pad-x);
+  z-index: var(--apsis-z-sticky);
+}
+
+/* Dev-only floating HUD (hidden with ?hud=0 or pressing H) */
+.hud {
+  position: fixed;
+  left: 50%;
+  bottom: var(--apsis-space-4);
+  transform: translateX(-50%);
+  z-index: var(--apsis-z-tooltip);
+  display: flex;
+  align-items: center;
+  gap: var(--apsis-space-1);
+  padding: var(--apsis-space-1);
+  border-radius: var(--apsis-radius-popover);
+  white-space: nowrap;
+  background: var(--apsis-popover-fill);
+  backdrop-filter: var(--apsis-glass-filter);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: var(--apsis-card-ring), var(--apsis-shadow-float);
+  font-size: var(--apsis-type-xs);
+  color: var(--apsis-text-dim);
+}
+
+.hudBtn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: var(--apsis-leading-ui);
+  padding: var(--apsis-pill-pad);
+  border-radius: var(--apsis-radius-sm);
+  cursor: pointer;
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.hudBtn:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+.hudBtnActive {
+  background: var(--apsis-selected);
+  color: var(--apsis-text);
+}
+
+.hudSep {
+  width: var(--apsis-line-width);
+  height: var(--apsis-space-4);
+  background: var(--apsis-line-2);
+  margin: 0 var(--apsis-space-1);
+}

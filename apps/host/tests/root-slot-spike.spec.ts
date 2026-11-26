@@ -14,13 +14,18 @@ interface ChromiumProbeResult {
   readonly hasOverlaySlot: boolean
   readonly hasSidebarSlot: boolean
   readonly hasMainSlot: boolean
+  readonly hasRightbarSlot: boolean
+  readonly hasBottomSlot: boolean
+  readonly hasLeadingSlotAfterCollapse: boolean
   readonly mainChildCount: number
   readonly sidebarChildCount: number
   readonly hasComposerInput: boolean
   readonly hasSpotlightStyle: boolean
   readonly spotlightDialogOpened: boolean
   readonly bodyDarkThemeAttr: boolean
+  readonly resolvedDswBgBase: string
   readonly consoleErrors: readonly string[]
+  readonly pageErrors: readonly string[]
 }
 
 async function removeDirWithRetry(targetDir: string): Promise<void> {
@@ -67,8 +72,18 @@ app.whenReady().then(async () => {
   try {
     await win.loadURL(process.env.APSIS_PROBE_URL);
 
-    // Poll up to 12 seconds for ApsisRootShell, native chat surface, and community plugins to mount
-    const deadline = Date.now() + 12000;
+    await win.webContents.executeJavaScript(\`(() => {
+      window.__apsisPageErrors = [];
+      window.addEventListener('error', (ev) => {
+        window.__apsisPageErrors.push(String(ev.message || ev.error || 'error'));
+      });
+      window.addEventListener('unhandledrejection', (ev) => {
+        window.__apsisPageErrors.push(String(ev.reason || 'unhandledrejection'));
+      });
+    })()\`);
+
+    // Poll up to 15 seconds for ApsisRootShell, native chat surface, and community plugins to mount
+    const deadline = Date.now() + 15000;
     let probe = null;
     while (Date.now() < deadline) {
       probe = await win.webContents.executeJavaScript(\`(() => {
@@ -77,37 +92,98 @@ app.whenReady().then(async () => {
         const sidebarSlot = document.querySelector('[data-apsis-slot="sidebar"]');
         const composerInput = document.querySelector('textarea, [contenteditable="true"]');
         const spotlightStyle = document.getElementById('dsh-spotlight-css');
-        if (rootEl && spotlightStyle && composerInput) {
-          window.dispatchEvent(new CustomEvent('dsh:spotlight:open'));
+
+        // Resolve computed color of --dsw-alias-bg-base via an offscreen probe element
+        let resolvedDswBgBase = '';
+        if (document.body) {
+          const el = document.createElement('div');
+          el.style.backgroundColor = 'var(--dsw-alias-bg-base)';
+          document.body.appendChild(el);
+          resolvedDswBgBase = getComputedStyle(el).backgroundColor;
+          el.remove();
         }
-        const spotlightDialog = document.querySelector('.dsh-spotlight-dialog, .dsh-spotlight-overlay');
+
         return {
           hasApsisRootShell: Boolean(rootEl),
           hasOverlaySlot: Boolean(document.querySelector('[data-apsis-slot="shell.overlay"]')),
           hasSidebarSlot: Boolean(sidebarSlot),
           hasMainSlot: Boolean(mainSlot),
+          hasRightbarSlot: Boolean(document.querySelector('[data-apsis-slot="rightbar"]')),
+          hasBottomSlot: Boolean(document.querySelector('[data-apsis-slot="shell.bottom"]')),
           mainChildCount: mainSlot ? mainSlot.children.length : 0,
           sidebarChildCount: sidebarSlot ? sidebarSlot.children.length : 0,
           hasComposerInput: Boolean(composerInput),
           hasSpotlightStyle: Boolean(spotlightStyle),
-          spotlightDialogOpened: Boolean(spotlightDialog),
           bodyDarkThemeAttr: document.body.hasAttribute('data-ds-dark-theme'),
+          resolvedDswBgBase,
         };
       })()\`);
 
       if (
         probe.hasApsisRootShell &&
+        probe.hasRightbarSlot &&
+        probe.hasBottomSlot &&
         probe.mainChildCount > 0 &&
         probe.hasComposerInput &&
         probe.hasSpotlightStyle &&
-        probe.spotlightDialogOpened
+        probe.resolvedDswBgBase === 'rgb(46, 52, 64)'
       ) {
         break;
       }
       await new Promise(r => setTimeout(r, 200));
     }
 
-    process.stdout.write('__APSIS_PROBE_RESULT__' + JSON.stringify({ ...probe, consoleErrors }) + '\\n');
+    // 1. Dismiss DSH first-run onboarding modals (preview disclaimer -> API key onboarding) if shown
+    // 2. Toggle left sidebar via Ctrl+B -> verify shell.leading mounts, then restore
+    // 3. Open dsh-spotlight dialog -> verify community plugin renders inside shell.overlay
+    const interactiveCheck = await win.webContents.executeJavaScript(\`(async () => {
+      const dismissRe = /^(?:继续|Continue|稍后配置|Configure later|跳过|Skip|关闭|Close)$/i;
+      const dismissDeadline = Date.now() + 5000;
+      while (Date.now() < dismissDeadline) {
+        const modal = document.querySelector('[role="dialog"][aria-modal="true"]');
+        if (!modal) break;
+        const buttons = [...modal.querySelectorAll('button')];
+        const dismissBtn = buttons.find(b => dismissRe.test((b.textContent || '').trim())) || buttons[0];
+        if (dismissBtn) dismissBtn.click();
+        await new Promise(r => setTimeout(r, 150));
+      }
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true, cancelable: true }));
+      let hasLeading = false;
+      const leadDeadline = Date.now() + 2000;
+      while (Date.now() < leadDeadline) {
+        if (document.querySelector('[data-apsis-slot="shell.leading"]')) {
+          hasLeading = true;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 50));
+      }
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 120));
+
+      window.dispatchEvent(new CustomEvent('dsh:spotlight:open'));
+      let spotlightDialogOpened = false;
+      const spotDeadline = Date.now() + 3000;
+      while (Date.now() < spotDeadline) {
+        if (document.querySelector('.dsh-spotlight-dialog, .dsh-spotlight-overlay')) {
+          spotlightDialogOpened = true;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+
+      return {
+        hasLeadingSlotAfterCollapse: hasLeading,
+        spotlightDialogOpened,
+        pageErrors: Array.isArray(window.__apsisPageErrors) ? window.__apsisPageErrors : [],
+      };
+    })()\`);
+
+    process.stdout.write(
+      '__APSIS_PROBE_RESULT__' +
+        JSON.stringify({ ...probe, ...interactiveCheck, consoleErrors }) +
+        '\\n',
+    );
     await win.close();
     app.exit(0);
   } catch (err) {
@@ -164,7 +240,7 @@ app.whenReady().then(async () => {
 
 describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)', () => {
   it(
-    'loads @apsis-ai/ui-shell via __ModuleLoader__, mounts native chat composer inside main slot, and renders dsh-spotlight dialog with zero console errors',
+    'loads @apsis-ai/ui-shell via __ModuleLoader__, mounts all shell slots & Nord --dsw-alias-bg-base, renders native composer and dsh-spotlight with zero errors',
     async () => {
       const patchDir = mkdtempSync(join(tmpdir(), 'apsis-spike-patch-'))
       const takeoverPatchPath = join(patchDir, 'enable-ui-shell.patch.yml')
@@ -194,14 +270,19 @@ describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)
         expect(result.hasApsisRootShell).toBe(true)
         expect(result.hasSidebarSlot).toBe(true)
         expect(result.hasMainSlot).toBe(true)
+        expect(result.hasRightbarSlot).toBe(true)
+        expect(result.hasBottomSlot).toBe(true)
+        expect(result.hasLeadingSlotAfterCollapse).toBe(true)
         expect(result.hasOverlaySlot).toBe(true)
         expect(result.mainChildCount).toBeGreaterThan(0)
         expect(result.sidebarChildCount).toBeGreaterThan(0)
         expect(result.hasComposerInput).toBe(true)
         expect(result.bodyDarkThemeAttr).toBe(true)
+        expect(result.resolvedDswBgBase).toBe('rgb(46, 52, 64)')
         expect(result.hasSpotlightStyle).toBe(true)
         expect(result.spotlightDialogOpened).toBe(true)
         expect(result.consoleErrors).toEqual([])
+        expect(result.pageErrors).toEqual([])
       } finally {
         await host.stop()
         await removeDirWithRetry(patchDir)

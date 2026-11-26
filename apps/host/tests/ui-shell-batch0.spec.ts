@@ -1,0 +1,896 @@
+/// <reference lib="dom" />
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { bootApsisHost } from '../src/index.js'
+
+function resolveChromiumExecutablePath(): string | undefined {
+  const envPath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  if (envPath && existsSync(envPath)) return envPath
+
+  try {
+    const defaultPath = chromium.executablePath()
+    if (defaultPath && existsSync(defaultPath)) return undefined
+  } catch {
+    // Fall back to scanning installed Playwright cache below
+  }
+
+  const cacheDir =
+    process.env.PLAYWRIGHT_BROWSERS_PATH ||
+    (process.platform === 'win32'
+      ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'ms-playwright')
+      : process.platform === 'darwin'
+        ? join(homedir(), 'Library', 'Caches', 'ms-playwright')
+        : join(homedir(), '.cache', 'ms-playwright'))
+
+  if (!existsSync(cacheDir)) return undefined
+
+  const dirs = readdirSync(cacheDir)
+    .filter(name => /^chromium(?:_headless_shell)?-\d+$/.test(name))
+    .sort((a, b) => {
+      // Prefer full `chromium-*` over `chromium_headless_shell-*`, newest revision first
+      const aFull = a.startsWith('chromium-') ? 1 : 0
+      const bFull = b.startsWith('chromium-') ? 1 : 0
+      if (aFull !== bFull) return bFull - aFull
+      const aRev = Number.parseInt(a.split('-').pop() ?? '0', 10)
+      const bRev = Number.parseInt(b.split('-').pop() ?? '0', 10)
+      return bRev - aRev
+    })
+
+  const relCandidates =
+    process.platform === 'win32'
+      ? [
+          join('chrome-win64', 'chrome.exe'),
+          join('chrome-win', 'chrome.exe'),
+          join('chrome-headless-shell-win64', 'chrome-headless-shell.exe'),
+        ]
+      : process.platform === 'darwin'
+        ? [
+            join('chrome-mac-arm64', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+            join('chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+            join('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+            join('chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+          ]
+        : [
+            join('chrome-linux64', 'chrome'),
+            join('chrome-linux', 'chrome'),
+            join('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+          ]
+
+  for (const dir of dirs) {
+    for (const rel of relCandidates) {
+      const candidate = join(cacheDir, dir, rel)
+      if (existsSync(candidate)) return candidate
+    }
+  }
+  return undefined
+}
+
+const CRASHING_PLUGIN_ENTRY = fileURLToPath(
+  new URL('./fixtures/crashing-slot-plugin/index.mjs', import.meta.url),
+)
+
+const COMPOSER_SELECTOR = 'textarea, [contenteditable="true"]'
+const APSIS_ROOT_SELECTOR = '[data-apsis-root-shell="active"]'
+
+interface DomResidueSnapshot {
+  readonly htmlAttrs: ReadonlyArray<readonly [string, string]>
+  readonly htmlStyleKeys: readonly string[]
+  readonly bodyAttrs: ReadonlyArray<readonly [string, string]>
+  readonly bodyStyleKeys: readonly string[]
+  readonly apsisStyleCount: number
+  readonly themeColorMetaCount: number
+  readonly hasApsisDomNodes: boolean
+  readonly leakedApsisCssVars: readonly string[]
+  readonly activeListenerCount: number
+  readonly leakedApsisListenerStacks: readonly string[]
+}
+
+interface UiModeApiResponse {
+  readonly ok: boolean
+  readonly mode?: 'apsis' | 'native'
+  readonly hotSwitchAvailable?: boolean
+  readonly overriddenByCliPatch?: boolean
+  readonly result?: {
+    readonly mode: 'apsis' | 'native'
+    readonly requestedMode: 'apsis' | 'native'
+    readonly changed: boolean
+    readonly hotSwitched: boolean
+    readonly restartRequired: boolean
+    readonly overriddenByCliPatch: boolean
+  }
+  readonly error?: string
+}
+
+async function removeDirWithRetry(targetDir: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      rmSync(targetDir, { recursive: true, force: true })
+      return
+    } catch {
+      await new Promise(r => setTimeout(r, 150))
+    }
+  }
+}
+
+function createTempPatchFile(yamlContent: string): { dir: string; path: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'apsis-batch0-patch-'))
+  const path = join(dir, 'override.patch.yml')
+  writeFileSync(path, yamlContent, 'utf8')
+  return { dir, path }
+}
+
+/**
+ * Init script injected before page scripts execute: tracks active window/document event listeners
+ * (respecting `capture` and `{ once: true }`) and records stacks so hot-disable tests can verify
+ * zero leaked global listeners from `@apsis-ai/ui-shell`.
+ */
+const GLOBAL_LISTENER_SPY_INIT_SCRIPT = `(() => {
+  const tracked = [];
+  const normCapture = (opts) => (typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture));
+  const isOnce = (opts) => Boolean(opts && typeof opts === 'object' && opts.once);
+
+  const patchTarget = (target, label) => {
+    const origAdd = target.addEventListener.bind(target);
+    const origRemove = target.removeEventListener.bind(target);
+
+    target.addEventListener = function(type, listener, options) {
+      if (listener) {
+        const capture = normCapture(options);
+        const dup = tracked.find(
+          (entry) =>
+            entry.target === label &&
+            entry.type === type &&
+            entry.listener === listener &&
+            entry.capture === capture,
+        );
+        if (!dup) {
+          const stack = String(new Error().stack || '');
+          const entry = {
+            target: label,
+            type: String(type),
+            listener,
+            capture,
+            stack,
+          };
+          tracked.push(entry);
+          if (isOnce(options)) {
+            const wrapped = function(...args) {
+              const idx = tracked.indexOf(entry);
+              if (idx !== -1) tracked.splice(idx, 1);
+              if (typeof listener === 'function') return listener.apply(this, args);
+              if (listener && typeof listener.handleEvent === 'function') return listener.handleEvent.apply(listener, args);
+            };
+            entry.wrapped = wrapped;
+            return origAdd(type, wrapped, options);
+          }
+        }
+      }
+      return origAdd(type, listener, options);
+    };
+
+    target.removeEventListener = function(type, listener, options) {
+      if (listener) {
+        const capture = normCapture(options);
+        const idx = tracked.findIndex(
+          (entry) =>
+            entry.target === label &&
+            entry.type === type &&
+            entry.listener === listener &&
+            entry.capture === capture,
+        );
+        if (idx !== -1) {
+          const [removed] = tracked.splice(idx, 1);
+          if (removed && removed.wrapped) {
+            return origRemove(type, removed.wrapped, options);
+          }
+        }
+      }
+      return origRemove(type, listener, options);
+    };
+  };
+
+  patchTarget(window, 'window');
+  patchTarget(document, 'document');
+
+  window.__apsisListenerSpy = {
+    count() {
+      return tracked.length;
+    },
+    apsisStacks() {
+      return tracked
+        .filter((e) => /ui-shell|apsis-ui-shell|ApsisShell|shouldHandleSidebarToggleKeydown|resolveRightbarEscapeAction/i.test(e.stack))
+        .map((e) => e.target + ':' + e.type + ' -> ' + e.stack.split('\\n').slice(1, 4).join(' | '));
+    },
+  };
+})();`
+
+async function openTrackedPage(
+  browser: Browser,
+  entryUrl: string,
+  options: {
+    readonly viewport?: { width: number; height: number }
+    readonly initScript?: string
+    readonly locale?: string
+  } = {},
+): Promise<{
+  context: BrowserContext
+  page: Page
+  consoleErrors: string[]
+  pageErrors: string[]
+}> {
+  const context = await browser.newContext({
+    viewport: options.viewport ?? { width: 1360, height: 828 },
+    deviceScaleFactor: 1,
+    locale: options.locale ?? 'zh-CN',
+  })
+  const page = await context.newPage()
+  await page.addInitScript(GLOBAL_LISTENER_SPY_INIT_SCRIPT)
+  if (options.initScript) {
+    await page.addInitScript(options.initScript)
+  }
+
+  const consoleErrors: string[] = []
+  const pageErrors: string[] = []
+  page.on('console', msg => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text())
+    }
+  })
+  page.on('pageerror', err => {
+    pageErrors.push(err instanceof Error ? err.message : String(err))
+  })
+
+  await page.goto(entryUrl, { waitUntil: 'domcontentloaded' })
+  return { context, page, consoleErrors, pageErrors }
+}
+
+async function dismissInitialPreviewModal(page: Page): Promise<void> {
+  // Fresh DSH profiles display sequential first-run onboarding modals (`预览版说明` -> `添加一个 API Key 开始使用`)
+  // that mark `#root` inert and block pointer clicks/shortcuts until dismissed.
+  const modalSelector = '[role="dialog"][aria-modal="true"]:not([data-shortcut-modal="settings"])'
+  const dismissLabel = /^(?:继续|Continue|稍后配置|Configure later|跳过|Skip|关闭|Close)$/i
+
+  for (let step = 0; step < 5; step += 1) {
+    const modal = page.locator(modalSelector).first()
+    try {
+      await modal.waitFor({ state: 'visible', timeout: step === 0 ? 2_000 : 600 })
+    } catch {
+      break
+    }
+    const dismissBtn = modal.locator('button', { hasText: dismissLabel }).first()
+    if (await dismissBtn.isVisible().catch(() => false)) {
+      await dismissBtn.click()
+    } else {
+      await page.keyboard.press('Escape')
+    }
+    await page.waitForTimeout(200)
+  }
+
+  await page.waitForFunction(
+    sel => document.querySelector(sel) === null,
+    modalSelector,
+    { timeout: 5_000 },
+  )
+}
+
+async function waitForNativeUiReady(page: Page, timeout = 25_000): Promise<void> {
+  await page.waitForFunction(
+    ({ composerSel, apsisSel }) =>
+      document.querySelector(apsisSel) === null &&
+      document.querySelector(composerSel) !== null &&
+      document.querySelector('meta[name="theme-color"]') !== null,
+    { composerSel: COMPOSER_SELECTOR, apsisSel: APSIS_ROOT_SELECTOR },
+    { timeout },
+  )
+  await dismissInitialPreviewModal(page)
+  // Allow layout/theme effects to settle for 2 animation frames
+  await page.evaluate(
+    () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  )
+}
+
+async function waitForApsisUiReady(page: Page, timeout = 25_000): Promise<void> {
+  await page.waitForFunction(
+    ({ composerSel, apsisSel }) =>
+      document.querySelector(apsisSel) !== null &&
+      document.querySelector('[data-apsis-slot="main"]') !== null &&
+      document.querySelector(composerSel) !== null &&
+      document.querySelectorAll('style[data-apsis-style]').length > 0,
+    { composerSel: COMPOSER_SELECTOR, apsisSel: APSIS_ROOT_SELECTOR },
+    { timeout },
+  )
+  await dismissInitialPreviewModal(page)
+  await page.evaluate(
+    () => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  )
+}
+
+async function getUiModeFromPage(page: Page): Promise<UiModeApiResponse> {
+  return page.evaluate(async () => {
+    const resp = await fetch('/api/apsis/ui-mode', {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+    return (await resp.json()) as UiModeApiResponse
+  })
+}
+
+async function setUiModeFromPage(page: Page, mode: 'apsis' | 'native'): Promise<UiModeApiResponse> {
+  return page.evaluate(async targetMode => {
+    const resp = await fetch('/api/apsis/ui-mode', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'setUiMode', mode: targetMode }),
+    })
+    return (await resp.json()) as UiModeApiResponse
+  }, mode)
+}
+
+async function captureDomResidueSnapshot(page: Page): Promise<DomResidueSnapshot> {
+  return page.evaluate(() => {
+    const sortedAttrs = (el: Element): Array<[string, string]> =>
+      [...el.attributes]
+        .filter(a => a.name !== 'style')
+        .map(a => [a.name, a.value] as [string, string])
+        .sort(([a], [b]) => a.localeCompare(b))
+
+    const sortedStyleKeys = (el: HTMLElement): string[] => {
+      const keys: string[] = []
+      for (let i = 0; i < el.style.length; i += 1) {
+        const prop = el.style.item(i)
+        if (prop) keys.push(prop)
+      }
+      return keys.sort()
+    }
+
+    const htmlStyleKeys = sortedStyleKeys(document.documentElement)
+    const bodyStyleKeys = sortedStyleKeys(document.body)
+    const leakedApsisCssVars = [...htmlStyleKeys, ...bodyStyleKeys].filter(
+      key => key.startsWith('--apsis-') || key === '--dsh-frame-leading-clearance',
+    )
+
+    const spy = (
+      window as unknown as {
+        __apsisListenerSpy?: { count(): number; apsisStacks(): string[] }
+      }
+    ).__apsisListenerSpy
+
+    return {
+      htmlAttrs: sortedAttrs(document.documentElement),
+      htmlStyleKeys,
+      bodyAttrs: sortedAttrs(document.body),
+      bodyStyleKeys,
+      apsisStyleCount: document.querySelectorAll('style[data-apsis-style]').length,
+      themeColorMetaCount: document.querySelectorAll('meta[name="theme-color"]').length,
+      hasApsisDomNodes: Boolean(
+        document.querySelector(
+          '[data-apsis-root-shell], [data-apsis-slot], [data-apsis-far], [data-apsis-theme], [data-apsis-rightbar-surface]',
+        ),
+      ),
+      leakedApsisCssVars,
+      activeListenerCount: spy?.count() ?? -1,
+      leakedApsisListenerStacks: spy?.apsisStacks() ?? [],
+    }
+  })
+}
+
+async function openSettingsModal(page: Page): Promise<void> {
+  // DSH web shortcut for `settings.open` is Primary+Alt+Comma (`Control+Alt+,` on Windows/Linux, `Meta+Alt+,` on macOS).
+  const shortcut = process.platform === 'darwin' ? 'Meta+Alt+Comma' : 'Control+Alt+Comma'
+  await page.keyboard.press(shortcut)
+  await page.locator('[data-shortcut-modal="settings"]').waitFor({ state: 'visible', timeout: 15_000 })
+}
+
+async function closeSettingsModal(page: Page): Promise<void> {
+  await page.keyboard.press('Escape')
+  await page.locator('[data-shortcut-modal="settings"]').waitFor({ state: 'hidden', timeout: 10_000 })
+}
+
+describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
+  let browser: Browser
+
+  beforeAll(async () => {
+    const executablePath = resolveChromiumExecutablePath()
+    browser = await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    })
+  }, 60_000)
+
+  afterAll(async () => {
+    await browser?.close()
+  }, 30_000)
+
+  it(
+    'Test 1 — Hot-disable zero residue: disabling ui-shell restores exact fresh native DOM, attributes, styles, meta, theme, and listeners (§6 L146)',
+    async () => {
+      // 1. Capture fresh native UI baseline in Host A (boot sequentially: bootApsisHost mutates process.env.DSH_HOME)
+      let baseline: DomResidueSnapshot
+      let baselineAppearanceLabels: string[]
+      const freshHost = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
+      try {
+        const fresh = await openTrackedPage(browser, freshHost.entryUrl)
+        try {
+          await waitForNativeUiReady(fresh.page)
+          baseline = await captureDomResidueSnapshot(fresh.page)
+
+          await openSettingsModal(fresh.page)
+          baselineAppearanceLabels = await fresh.page
+            .locator('[data-shortcut-modal="settings"] button[aria-pressed]')
+            .allTextContents()
+          await closeSettingsModal(fresh.page)
+
+          expect(baseline.apsisStyleCount).toBe(0)
+          expect(baseline.themeColorMetaCount).toBe(1)
+          expect(baseline.hasApsisDomNodes).toBe(false)
+          expect(baseline.leakedApsisCssVars).toEqual([])
+          expect(baselineAppearanceLabels).toHaveLength(3)
+          expect(fresh.consoleErrors).toEqual([])
+          expect(fresh.pageErrors).toEqual([])
+        } finally {
+          await fresh.context.close()
+        }
+      } finally {
+        await freshHost.stop()
+      }
+
+      // 2. Boot Host B native -> hot-switch to Apsis -> hot-switch back to native WITHOUT page reload
+      const toggleHost = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
+      try {
+        const toggled = await openTrackedPage(browser, toggleHost.entryUrl)
+        try {
+          await waitForNativeUiReady(toggled.page)
+          const beforeEnableSnapshot = await captureDomResidueSnapshot(toggled.page)
+          await toggled.page.evaluate(() => {
+            ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive'
+          })
+
+          // Hot-switch native -> Apsis
+          const toApsis = await setUiModeFromPage(toggled.page, 'apsis')
+          expect(toApsis.ok).toBe(true)
+          expect(toApsis.result?.mode).toBe('apsis')
+          expect(toApsis.result?.hotSwitched).toBe(true)
+          await waitForApsisUiReady(toggled.page)
+
+          const whileApsis = await captureDomResidueSnapshot(toggled.page)
+          expect(whileApsis.apsisStyleCount).toBeGreaterThan(0)
+          expect(whileApsis.hasApsisDomNodes).toBe(true)
+
+          // Hot-switch Apsis -> native (no page reload!)
+          const backToNative = await setUiModeFromPage(toggled.page, 'native')
+          expect(backToNative.ok).toBe(true)
+          expect(backToNative.result?.mode).toBe('native')
+          expect(backToNative.result?.hotSwitched).toBe(true)
+          await waitForNativeUiReady(toggled.page)
+
+          const sentinel = await toggled.page.evaluate(
+            () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
+          )
+          expect(sentinel).toBe('alive')
+
+          const postDisable = await captureDomResidueSnapshot(toggled.page)
+
+          // Zero DOM, style, meta, attribute, inline-style, and listener residue compared to fresh native boot.
+          // Normalize only DSH's transient `data-input-modality` value (`pointer` vs `keyboard` based on last click/key),
+          // while asserting identical attribute key sets and exact values for every other `<html>` attribute.
+          const normalizeTransientInputModality = (
+            attrs: ReadonlyArray<readonly [string, string]>,
+          ): ReadonlyArray<readonly [string, string]> =>
+            attrs.map(([k, v]) => (k === 'data-input-modality' ? [k, '<modality>'] : [k, v]))
+
+          expect(postDisable.hasApsisDomNodes).toBe(false)
+          expect(postDisable.apsisStyleCount).toBe(0)
+          expect(postDisable.leakedApsisCssVars).toEqual([])
+          expect(postDisable.themeColorMetaCount).toBe(baseline.themeColorMetaCount)
+          expect(normalizeTransientInputModality(postDisable.htmlAttrs)).toEqual(
+            normalizeTransientInputModality(baseline.htmlAttrs),
+          )
+          expect(postDisable.htmlStyleKeys).toEqual(baseline.htmlStyleKeys)
+          expect(postDisable.bodyAttrs).toEqual(baseline.bodyAttrs)
+          expect(postDisable.bodyStyleKeys).toEqual(baseline.bodyStyleKeys)
+          expect(postDisable.leakedApsisListenerStacks).toEqual([])
+          expect(postDisable.activeListenerCount).toBeLessThanOrEqual(beforeEnableSnapshot.activeListenerCount)
+
+          // Appearance settings shows exact same 3 native entries, zero Apsis theme trace
+          await openSettingsModal(toggled.page)
+          const postAppearanceLabels = await toggled.page
+            .locator('[data-shortcut-modal="settings"] button[aria-pressed]')
+            .allTextContents()
+          expect(postAppearanceLabels).toEqual(baselineAppearanceLabels)
+          expect(postAppearanceLabels.join(' ')).not.toMatch(/apsis/i)
+          await closeSettingsModal(toggled.page)
+
+          expect(toggled.consoleErrors).toEqual([])
+          expect(toggled.pageErrors).toEqual([])
+        } finally {
+          await toggled.context.close()
+        }
+      } finally {
+        await toggleHost.stop()
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'Test 2 — Bidirectional hot-switch without reload + durable restart persistence in both directions (§6 L147)',
+    async () => {
+      const customHome = mkdtempSync(join(tmpdir(), 'apsis-batch0-persist-'))
+
+      try {
+        // Boot #1: default native -> hot-switch to Apsis without reload
+        const host1 = await bootApsisHost({
+          mode: 'custom',
+          customHome,
+          shareExternalAgents: false,
+          port: 0,
+          openBrowser: false,
+        })
+        try {
+          const run1 = await openTrackedPage(browser, host1.entryUrl)
+          try {
+            await waitForNativeUiReady(run1.page)
+            expect((await getUiModeFromPage(run1.page)).mode).toBe('native')
+
+            await run1.page.evaluate(() => {
+              ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive-boot1'
+            })
+
+            const sw = await setUiModeFromPage(run1.page, 'apsis')
+            expect(sw.ok).toBe(true)
+            expect(sw.result?.mode).toBe('apsis')
+            expect(sw.result?.hotSwitched).toBe(true)
+            await waitForApsisUiReady(run1.page)
+
+            expect(
+              await run1.page.evaluate(
+                () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
+              ),
+            ).toBe('alive-boot1')
+            expect((await getUiModeFromPage(run1.page)).mode).toBe('apsis')
+            expect(run1.consoleErrors).toEqual([])
+            expect(run1.pageErrors).toEqual([])
+          } finally {
+            await run1.context.close()
+          }
+        } finally {
+          await host1.stop()
+        }
+
+        // Boot #2 on SAME homeDir: Apsis UI persisted -> hot-switch back to native without reload
+        const host2 = await bootApsisHost({
+          mode: 'custom',
+          customHome,
+          shareExternalAgents: false,
+          port: 0,
+          openBrowser: false,
+        })
+        try {
+          const run2 = await openTrackedPage(browser, host2.entryUrl)
+          try {
+            await waitForApsisUiReady(run2.page)
+            expect((await getUiModeFromPage(run2.page)).mode).toBe('apsis')
+
+            await run2.page.evaluate(() => {
+              ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive-boot2'
+            })
+
+            const swBack = await setUiModeFromPage(run2.page, 'native')
+            expect(swBack.ok).toBe(true)
+            expect(swBack.result?.mode).toBe('native')
+            expect(swBack.result?.hotSwitched).toBe(true)
+            await waitForNativeUiReady(run2.page)
+
+            expect(
+              await run2.page.evaluate(
+                () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
+              ),
+            ).toBe('alive-boot2')
+            expect((await getUiModeFromPage(run2.page)).mode).toBe('native')
+            expect(run2.consoleErrors).toEqual([])
+            expect(run2.pageErrors).toEqual([])
+          } finally {
+            await run2.context.close()
+          }
+        } finally {
+          await host2.stop()
+        }
+
+        // Boot #3 on SAME homeDir: native UI persisted cleanly across restart
+        const host3 = await bootApsisHost({
+          mode: 'custom',
+          customHome,
+          shareExternalAgents: false,
+          port: 0,
+          openBrowser: false,
+        })
+        try {
+          const run3 = await openTrackedPage(browser, host3.entryUrl)
+          try {
+            await waitForNativeUiReady(run3.page)
+            expect((await getUiModeFromPage(run3.page)).mode).toBe('native')
+            expect(run3.consoleErrors).toEqual([])
+            expect(run3.pageErrors).toEqual([])
+          } finally {
+            await run3.context.close()
+          }
+        } finally {
+          await host3.stop()
+        }
+      } finally {
+        await removeDirWithRetry(customHome)
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'Test 3 — Theme takeover: forces dark over native light preference, updates font-size live, and restores native light intact (§6 L150)',
+    async () => {
+      const host = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
+      try {
+        const { context, page, consoleErrors, pageErrors } = await openTrackedPage(browser, host.entryUrl)
+        try {
+          await waitForNativeUiReady(page)
+
+          // 1. In native UI, choose Light theme via real Appearance settings UI
+          await openSettingsModal(page)
+          const lightButton = page.locator('[data-shortcut-modal="settings"] button[aria-pressed]').first()
+          await lightButton.click()
+          await page.waitForFunction(
+            () => {
+              const firstBtn = document.querySelector('[data-shortcut-modal="settings"] button[aria-pressed]')
+              return firstBtn?.getAttribute('aria-pressed') === 'true'
+            },
+            undefined,
+            { timeout: 10_000 },
+          )
+          expect(await lightButton.getAttribute('aria-pressed')).toBe('true')
+          await closeSettingsModal(page)
+
+          await page.waitForFunction(
+            () =>
+              !document.body.hasAttribute('data-ds-dark-theme') &&
+              document.documentElement.style.colorScheme === 'light',
+            undefined,
+            { timeout: 10_000 },
+          )
+
+          // 2. Hot-switch to Apsis -> forces dark DOM projection despite native 'light' preference
+          const toApsis = await setUiModeFromPage(page, 'apsis')
+          expect(toApsis.ok).toBe(true)
+          await waitForApsisUiReady(page)
+
+          const apsisThemeState = await page.evaluate(() => ({
+            hasDarkAttr: document.body.hasAttribute('data-ds-dark-theme'),
+            colorScheme: document.documentElement.style.colorScheme,
+            themeSource: document.documentElement.getAttribute('data-ds-theme-source'),
+            contentFontSize: document.body.style.getPropertyValue('--dsh-content-font-size').trim(),
+          }))
+          expect(apsisThemeState.hasDarkAttr).toBe(true)
+          expect(apsisThemeState.colorScheme).toBe('dark')
+          expect(apsisThemeState.themeSource).toBe('dark')
+          expect(apsisThemeState.contentFontSize).toMatch(/^\d+px$/)
+          const initialFontPx = Number.parseInt(apsisThemeState.contentFontSize, 10)
+
+          // 3. Change text font size live inside Settings while Apsis is active
+          await openSettingsModal(page)
+          const increaseFontBtn = page
+            .locator(
+              '[data-shortcut-modal="settings"] button[aria-label="增大字号"], [data-shortcut-modal="settings"] button[aria-label="Increase font size"]',
+            )
+            .first()
+          await increaseFontBtn.waitFor({ state: 'visible', timeout: 10_000 })
+          await increaseFontBtn.click()
+
+          await page.waitForFunction(
+            expected => document.body.style.getPropertyValue('--dsh-content-font-size').trim() === expected,
+            `${String(initialFontPx + 1)}px`,
+            { timeout: 10_000 },
+          )
+
+          // Ensure changing font size did NOT revert Apsis dark mode!
+          expect(await page.evaluate(() => document.body.hasAttribute('data-ds-dark-theme'))).toBe(true)
+          expect(await page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark')
+          await closeSettingsModal(page)
+
+          // 4. Hot-switch back to native UI -> original 'light' preference restored intact with zero Apsis trace
+          const toNative = await setUiModeFromPage(page, 'native')
+          expect(toNative.ok).toBe(true)
+          await waitForNativeUiReady(page)
+
+          await page.waitForFunction(
+            () =>
+              !document.body.hasAttribute('data-ds-dark-theme') &&
+              document.documentElement.style.colorScheme === 'light',
+            undefined,
+            { timeout: 10_000 },
+          )
+
+          await openSettingsModal(page)
+          const appearanceButtons = page.locator('[data-shortcut-modal="settings"] button[aria-pressed]')
+          expect(await appearanceButtons.count()).toBe(3)
+          expect(await appearanceButtons.first().getAttribute('aria-pressed')).toBe('true')
+          expect((await appearanceButtons.allTextContents()).join(' ')).not.toMatch(/apsis/i)
+          await closeSettingsModal(page)
+
+          expect(consoleErrors).toEqual([])
+          expect(pageErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      } finally {
+        await host.stop()
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'Test 4 — App-width breakpoint at 1599 vs 1600: float -> docked promotion, downward collapse, and no auto-reopen (§6 L151)',
+    async () => {
+      const patch = createTempPatchFile(
+        ['- id: ui-layout', '  disabled: true', '- id: apsis-ui-shell', '  disabled: false', ''].join('\n'),
+      )
+      const host = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        patchFiles: [patch.path],
+      })
+
+      try {
+        const { context, page, consoleErrors, pageErrors } = await openTrackedPage(browser, host.entryUrl, {
+          viewport: { width: 1599, height: 828 },
+        })
+        try {
+          await waitForApsisUiReady(page)
+
+          const expandBtn = page.locator('[data-sidebar-right-expand]').first()
+          await expandBtn.waitFor({ state: 'visible', timeout: 15_000 })
+
+          // Measure main column width before opening floating rightbar at 1599px
+          const mainWidthBefore = await page
+            .locator('[data-apsis-slot="main"]')
+            .evaluate(el => el.getBoundingClientRect().width)
+
+          await expandBtn.click()
+          await page.locator('[data-apsis-rightbar-surface="float"]').waitFor({ state: 'attached', timeout: 10_000 })
+
+          const mainWidthFloat = await page
+            .locator('[data-apsis-slot="main"]')
+            .evaluate(el => el.getBoundingClientRect().width)
+          // Floating rightbar must NOT squeeze the main reading column
+          expect(Math.abs(mainWidthFloat - mainWidthBefore)).toBeLessThanOrEqual(1)
+
+          // Cross upward 1599 -> 1600: floating rightbar promotes to docked third column
+          await page.setViewportSize({ width: 1600, height: 828 })
+          await page.locator('[data-apsis-rightbar-surface="docked"]').waitFor({ state: 'attached', timeout: 10_000 })
+
+          const mainWidthDocked = await page
+            .locator('[data-apsis-slot="main"]')
+            .evaluate(el => el.getBoundingClientRect().width)
+          expect(mainWidthDocked).toBeLessThan(mainWidthBefore - 200)
+
+          // Cross downward 1600 -> 1599: docked rightbar collapses per §2.3
+          await page.setViewportSize({ width: 1599, height: 828 })
+          await page
+            .locator('[data-apsis-rightbar-surface="collapsed"]')
+            .waitFor({ state: 'attached', timeout: 10_000 })
+
+          // Cross upward 1599 -> 1600 again: collapsed rightbar must stay collapsed (never auto-reopen)
+          await page.setViewportSize({ width: 1600, height: 828 })
+          await page.evaluate(
+            () =>
+              new Promise<void>(resolve =>
+                requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 250))),
+              ),
+          )
+          const surfaceAfterReWiden = await page
+            .locator('[data-apsis-slot="rightbar"]')
+            .getAttribute('data-apsis-rightbar-surface')
+          expect(surfaceAfterReWiden).toBe('collapsed')
+
+          expect(consoleErrors).toEqual([])
+          expect(pageErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      } finally {
+        await host.stop()
+        await removeDirWithRetry(patch.dir)
+      }
+    },
+    120_000,
+  )
+
+  it(
+    'Test 5 — Per-slot ErrorBoundary isolates a crashing test plugin and single-slot Reload remounts it without page reload (§6 L149)',
+    async () => {
+      const patch = createTempPatchFile(
+        [
+          '- id: ui-layout',
+          '  disabled: true',
+          '- id: apsis-ui-shell',
+          '  disabled: false',
+          '- insert:',
+          '    - id: apsis-test-crashing-slot',
+          `      name: ${JSON.stringify(CRASHING_PLUGIN_ENTRY)}`,
+          '',
+        ].join('\n'),
+      )
+      const host = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        patchFiles: [patch.path],
+      })
+
+      try {
+        const { context, page, consoleErrors } = await openTrackedPage(browser, host.entryUrl, {
+          initScript: `window.__APSIS_TEST_SHOULD_CRASH__ = true; window.__APSIS_TEST_CRASH_COUNT__ = 0;`,
+        })
+        try {
+          await waitForApsisUiReady(page)
+
+          const bottomCrash = page.locator('[data-apsis-slot="shell.bottom"] [data-apsis-slot-crash="true"]')
+          await bottomCrash.waitFor({ state: 'visible', timeout: 15_000 })
+
+          // Only the crashing slot renders a fallback; every sibling slot stays healthy
+          expect(await page.locator('[data-apsis-slot-crash="true"]').count()).toBe(1)
+          const crashText = await bottomCrash.innerText()
+          expect(crashText).toMatch(/这里没加载出来|This area failed to load/)
+          expect(crashText).toContain('@apsis-test/crashing-slot-plugin')
+          expect(crashText).toMatch(/重新加载|Reload/)
+
+          // Console logged the crash along with the offending plugin id
+          expect(consoleErrors.some(msg => msg.includes('@apsis-test/crashing-slot-plugin'))).toBe(true)
+
+          // Main slot composer remains completely functional while shell.bottom is crashed
+          const composer = page.locator(`[data-apsis-slot="main"] ${COMPOSER_SELECTOR}`).first()
+          await composer.click()
+          await page.keyboard.type('main slot still alive')
+          const typedBeforeReload = await composer.evaluate(el =>
+            'value' in el ? String((el as HTMLTextAreaElement).value) : (el.textContent ?? ''),
+          )
+          expect(typedBeforeReload).toContain('main slot still alive')
+
+          // Flip crash flag off, set no-reload sentinel, and click ONLY the crashed slot's Reload button
+          await page.evaluate(() => {
+            ;(window as unknown as Record<string, unknown>).__APSIS_TEST_SHOULD_CRASH__ = false
+            ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive-after-slot-reload'
+          })
+
+          await bottomCrash.locator('button').click()
+
+          // Crashed slot recovers in-place with zero page reload and zero main-slot disturbance
+          await page
+            .locator('[data-apsis-slot="shell.bottom"] [data-apsis-test-recovered="true"]')
+            .waitFor({ state: 'visible', timeout: 15_000 })
+          expect(await page.locator('[data-apsis-slot-crash="true"]').count()).toBe(0)
+          expect(
+            await page.evaluate(
+              () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
+            ),
+          ).toBe('alive-after-slot-reload')
+
+          const typedAfterReload = await composer.evaluate(el =>
+            'value' in el ? String((el as HTMLTextAreaElement).value) : (el.textContent ?? ''),
+          )
+          expect(typedAfterReload).toContain('main slot still alive')
+        } finally {
+          await context.close()
+        }
+      } finally {
+        await host.stop()
+        await removeDirWithRetry(patch.dir)
+      }
+    },
+    120_000,
+  )
+})

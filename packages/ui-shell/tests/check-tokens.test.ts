@@ -450,4 +450,12 @@ describe('check-tokens.mjs — visual-value token-hygiene auditor (synthetic fix
     expect(parsed.ok).toBe(false);
     expect(parsed.violations).toHaveLength(2);
   });
+
+  it('passes with zero violations on the real @apsis-ai/ui-shell package', () => {
+    const pkgRoot = resolve(__filename, '..', '..');
+    const result = auditUiShellTokens(pkgRoot);
+    expect(result.scannedFiles.length).toBeGreaterThan(0);
+    expect(result.violations).toEqual([]);
+    expect(result.ok).toBe(true);
+  });
 });

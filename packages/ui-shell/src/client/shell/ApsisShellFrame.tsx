@@ -377,7 +377,8 @@ export function ApsisShellView({
           <main
             className={css.main}
             data-apsis-slot="main"
-            {...inertProp(isDrawer && drawerOpen)}
+            aria-hidden={rightbarMode === 'fullscreen' || undefined}
+            {...inertProp((isDrawer && drawerOpen) || rightbarMode === 'fullscreen')}
           >
             {leadingMounted && (
               <div

@@ -31,6 +31,7 @@
     "@types/node": "catalog:",
     "dsh-testkit": "catalog:",
     "electron": "catalog:",
+    "playwright-core": "catalog:",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

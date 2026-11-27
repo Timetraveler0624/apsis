@@ -211,7 +211,7 @@ async function captureShowcase(browser, captured) {
       console.log(`[capture-batch0]   PNG  ${shot.file} (${dims?.width}x${dims?.height}, ${(size / 1024).toFixed(1)} KB)`)
     }
 
-    // 3 motion recordings (.webm)
+    // 3 motion recordings (.webm): wait for settled first paint and trim pre-paint white frames (V10)
     const motions = [
       {
         file: 'motion-rightbar-docked-2560x1440.webm',
@@ -219,11 +219,11 @@ async function captureShowcase(browser, captured) {
         height: 1440,
         initialState: 'rightbar-collapsed',
         run: async (page) => {
-          await page.waitForTimeout(450)
+          await page.waitForTimeout(350)
           await page.evaluate(() => window.__showcaseControls?.setRightbarShown(true))
           await page.waitForTimeout(900)
           await page.evaluate(() => window.__showcaseControls?.setRightbarShown(false))
-          await page.waitForTimeout(750)
+          await page.waitForTimeout(900)
         },
       },
       {
@@ -232,7 +232,7 @@ async function captureShowcase(browser, captured) {
         height: 828,
         initialState: 'rightbar-collapsed',
         run: async (page) => {
-          await page.waitForTimeout(450)
+          await page.waitForTimeout(350)
           await page.evaluate(() => window.__showcaseControls?.setRightbarShown(true))
           await page.waitForTimeout(900)
           await page.evaluate(() => window.__showcaseControls?.setRightbarShown(false))
@@ -245,11 +245,11 @@ async function captureShowcase(browser, captured) {
         height: 828,
         initialState: 'rightbar-collapsed',
         run: async (page) => {
-          await page.waitForTimeout(450)
+          await page.waitForTimeout(350)
           await page.evaluate(() => window.__showcaseControls?.setSidebarCollapsed(true))
           await page.waitForTimeout(900)
           await page.evaluate(() => window.__showcaseControls?.setSidebarCollapsed(false))
-          await page.waitForTimeout(750)
+          await page.waitForTimeout(900)
         },
       },
     ]
@@ -267,16 +267,39 @@ async function captureShowcase(browser, captured) {
           size: { width: motion.width, height: motion.height },
         },
       })
+      const recordOriginMs = Date.now()
       const page = await context.newPage()
       const video = page.video()
       const url = `${baseUrl}?state=${motion.initialState}&theme=nord&hud=0&animate=1`
       await page.goto(url, { waitUntil: 'networkidle' })
-      await waitForSettle(page, 250)
+      // Wait for fonts + 2 rAFs + initial VP8 stabilization so frame 0 after trim is a clean dark paint.
+      await waitForSettle(page, 700)
+      const trimStartSec = Math.max(0, (Date.now() - recordOriginMs) / 1000)
       await motion.run(page)
       await context.close()
 
+      const rawPath = join(subDir, 'raw.webm')
       const outPath = join(OUTPUT_DIR, motion.file)
-      await video.saveAs(outPath)
+      await video.saveAs(rawPath)
+      execFileSync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          rawPath,
+          '-ss',
+          trimStartSec.toFixed(3),
+          '-c:v',
+          'libvpx',
+          '-crf',
+          '10',
+          '-b:v',
+          '4M',
+          '-an',
+          outPath,
+        ],
+        { stdio: 'pipe' },
+      )
       const size = statSync(outPath).size
       captured.push({
         file: motion.file,
@@ -285,7 +308,9 @@ async function captureShowcase(browser, captured) {
         dims: { width: motion.width, height: motion.height },
         target: 'showcase',
       })
-      console.log(`[capture-batch0]   WEBM ${motion.file} (${motion.width}x${motion.height}, ${(size / 1024).toFixed(1)} KB)`)
+      console.log(
+        `[capture-batch0]   WEBM ${motion.file} (${motion.width}x${motion.height}, trimmed ${trimStartSec.toFixed(2)}s, ${(size / 1024).toFixed(1)} KB)`,
+      )
     }
   } finally {
     await server.close()

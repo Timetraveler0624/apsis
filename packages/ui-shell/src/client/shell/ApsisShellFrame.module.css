@@ -153,7 +153,7 @@
     transition: grid-template-columns var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
-  /* ── Left sidebar (.side.glass) ── */
+  /* ── Left sidebar (.side.glass): keep .glass free of overflow:hidden so rounded corner speculars match 00_shell.html (V6) ── */
   .side {
     grid-column: 1;
     grid-row: 1;
@@ -161,22 +161,45 @@
     min-height: 0;
     margin: var(--apsis-frame-gap) 0 var(--apsis-frame-gap) var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
+    opacity: 1;
+    visibility: visible;
+  }
+
+  .sideViewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
     overflow: hidden;
+    border-radius: inherit;
+  }
+
+  .sideInner {
+    position: relative;
+    height: 100%;
+    min-height: 0;
   }
 
   .sideCollapsed {
-    margin: 0;
-    border-radius: 0;
+    margin: var(--apsis-frame-gap) 0;
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
-    box-shadow: none;
   }
 
   .app[data-apsis-animating]:not([data-apsis-dragging]) .side:not(.sideDrawer) {
     transition:
       margin var(--apsis-dur-slow) var(--apsis-ease-out),
-      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .side.sideCollapsed:not(.sideDrawer) {
+    transition:
+      margin var(--apsis-dur-slow) var(--apsis-ease-out),
+      opacity var(--apsis-dur-slow) var(--apsis-ease-out),
+      visibility 0s linear var(--apsis-dur-slow);
   }
 
   /* Drawer mode (<768px): floats over main & dockkit floats at --apsis-z-drawer (80) */
@@ -254,27 +277,53 @@
 
   /* ── Rightbar sibling glass backdrop (keeps rightbar slot free of backdrop-filter / transform!) ── */
   .panelBackdrop {
-    position: absolute;
-    top: var(--apsis-frame-gap);
-    right: var(--apsis-frame-gap);
-    bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
     pointer-events: none;
   }
 
   .panelBackdropDocked {
+    position: relative;
+    grid-column: 3;
+    grid-row: 1;
+    min-width: 0;
+    min-height: 0;
+    margin: var(--apsis-frame-gap) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
     z-index: var(--apsis-z-room);
     opacity: 1;
     visibility: visible;
   }
 
+  .panelBackdropDockedExiting {
+    position: relative;
+    grid-column: 3;
+    grid-row: 1;
+    min-width: 0;
+    min-height: 0;
+    margin: var(--apsis-frame-gap) 0;
+    z-index: var(--apsis-z-room);
+    opacity: 0;
+    visibility: hidden;
+  }
+
   .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDocked {
     transition:
-      width var(--apsis-dur-slow) var(--apsis-ease-out),
-      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+      margin var(--apsis-dur-slow) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDockedExiting {
+    transition:
+      margin var(--apsis-dur-slow) var(--apsis-ease-out),
+      opacity var(--apsis-dur-slow) var(--apsis-ease-out),
+      visibility 0s linear var(--apsis-dur-slow);
   }
 
   .panelBackdropFloat {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     opacity: 1;
@@ -283,6 +332,10 @@
   }
 
   .panelBackdropFullscreen {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     opacity: 1;
@@ -290,12 +343,22 @@
   }
 
   .panelBackdropCollapsed {
+    position: relative;
+    grid-column: 3;
+    grid-row: 1;
+    min-width: 0;
+    min-height: 0;
+    margin: var(--apsis-frame-gap) 0;
     z-index: var(--apsis-z-room);
     opacity: 0;
     visibility: hidden;
   }
 
   .panelBackdropExiting {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     visibility: visible;
@@ -308,12 +371,18 @@
     min-height: 0;
   }
 
+  .rightbarInner {
+    position: relative;
+    height: 100%;
+    min-height: 0;
+  }
+
   .rightbarCollapsed {
     grid-column: 3;
     grid-row: 1;
     position: relative;
     width: 0;
-    margin: 0;
+    margin: var(--apsis-frame-gap) 0;
     overflow: visible;
     pointer-events: none;
   }
@@ -332,6 +401,34 @@
     --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
   }
 
+  .rightbarDockedExiting {
+    grid-column: 3;
+    grid-row: 1;
+    position: relative;
+    margin: var(--apsis-frame-gap) 0;
+    border-radius: var(--apsis-radius-lg);
+    overflow: clip;
+    pointer-events: none;
+    --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
+  }
+
+  .rightbarDockedExiting :global([data-dockkit-float]) {
+    pointer-events: auto;
+  }
+
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDocked,
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting {
+    transition: margin var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-dockkit-host='dock']),
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-dockkit-empty]),
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-apsis-slot-crash]),
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-apsis-rightbar-content]) {
+    opacity: 0;
+    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
   .rightbarFloat {
     position: absolute;
     top: var(--apsis-frame-gap);
@@ -347,6 +444,28 @@
   .rightbarFloat :global([data-apsis-slot-crash]),
   .rightbarFloat :global([data-apsis-rightbar-content]) {
     animation: apsisFloatEnter var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
+  .rightbarFloatExiting {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
+    border-radius: var(--apsis-radius-lg);
+    overflow: visible;
+    pointer-events: none;
+    --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
+  }
+
+  .rightbarFloatExiting :global([data-dockkit-float]) {
+    pointer-events: auto;
+  }
+
+  .rightbarFloatExiting :global([data-dockkit-host='dock']),
+  .rightbarFloatExiting :global([data-dockkit-empty]),
+  .rightbarFloatExiting :global([data-apsis-slot-crash]),
+  .rightbarFloatExiting :global([data-apsis-rightbar-content]) {
+    animation: apsisFloatExit var(--apsis-dur-base) var(--apsis-ease-exit) forwards;
   }
 
   .rightbarFullscreen {
@@ -435,7 +554,7 @@
     margin: var(--apsis-space-1) 0 0;
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-text-dim);
     overflow-wrap: anywhere;
   }
 
@@ -522,7 +641,15 @@
     .app[data-apsis-animating] .room,
     .app[data-apsis-animating] .farScrim,
     .app[data-apsis-animating] .side,
+    .app[data-apsis-animating] .side.sideCollapsed,
     .app[data-apsis-animating] .panelBackdropDocked,
+    .app[data-apsis-animating] .panelBackdropDockedExiting,
+    .app[data-apsis-animating] .rightbarDocked,
+    .app[data-apsis-animating] .rightbarDockedExiting,
+    .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-host='dock']),
+    .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-empty]),
+    .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
+    .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .app[data-apsis-animating] .dragHandle {
       transition: none;
     }
@@ -553,7 +680,11 @@
       animation: apsisFadeOnlyIn var(--apsis-dur-fast) var(--apsis-ease-out);
     }
 
-    .panelBackdropExiting {
+    .panelBackdropExiting,
+    .rightbarFloatExiting :global([data-dockkit-host='dock']),
+    .rightbarFloatExiting :global([data-dockkit-empty]),
+    .rightbarFloatExiting :global([data-apsis-slot-crash]),
+    .rightbarFloatExiting :global([data-apsis-rightbar-content]) {
       animation: apsisFadeOnlyOut var(--apsis-dur-fast) var(--apsis-ease-exit) forwards;
     }
   }

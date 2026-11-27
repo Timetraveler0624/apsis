@@ -377,7 +377,7 @@ function ConnectedApsisShellBody({
   // Track discrete sidebar / rightbar-dock toggles for smooth transitions (never during resize or drag).
   const [dragging, setDragging] = useState(false)
   const [animating, setAnimating] = useState(0)
-  const toggleSignature = `${String(geometry.sidebarInFlow)}:${String(geometry.rightbarMode === 'docked')}`
+  const toggleSignature = `${String(geometry.sidebarInFlow)}:${geometry.rightbarMode}`
   const prevToggleRef = useRef(toggleSignature)
   const prevWidthRef = useRef(layoutState.appWidth)
   const animateLayout =

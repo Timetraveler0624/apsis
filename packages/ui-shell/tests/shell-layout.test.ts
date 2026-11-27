@@ -481,6 +481,17 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     expect(stdBackdropIdx).toBeGreaterThan(webkitBackdropIdx)
     // Fullscreen rightbar hides .main without unmounting React tree
     expect(cssText).toContain(".app[data-apsis-rightbar-mode='fullscreen'] .main")
+    // V3: crash subtitle uses --apsis-text-dim for AA contrast on glass and canvas
+    expect(cssText).toMatch(/\.crashSub\s*\{[^}]*color:\s*var\(--apsis-text-dim\);/u)
+    // V6: .side glass element does not clip its own rounded corner speculars with overflow: hidden
+    expect(cssText).not.toMatch(/\.side\s*\{[^}]*overflow:\s*hidden;/u)
+    expect(cssText).toContain('.sideViewport')
+    expect(cssText).toContain('.sideInner')
+    // V7/V8/V9: delayed visibility on collapse + unified docked/float rightbar exit classes
+    expect(cssText).toContain('visibility 0s linear var(--apsis-dur-slow)')
+    expect(cssText).toContain('.panelBackdropDockedExiting')
+    expect(cssText).toContain('.rightbarDockedExiting')
+    expect(cssText).toContain('.rightbarFloatExiting')
 
     // Strip the SVG data URI & comments before checking for stray hardcoded hex/rgb/px/ms
     const cleaned = cssText

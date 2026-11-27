@@ -233,34 +233,83 @@ export function ApsisShellView({
 }: ApsisShellViewProps): ReactNode {
   const { rightbarMode, isDrawer, sidebarCollapsed, leadingMounted } = geometry
 
-  // Track float -> collapsed transition so the sibling glass backdrop plays the §2.3 exit motion.
+  // Track docked/float -> collapsed transitions synchronously on frame 0 so glass and content
+  // exit together with zero instant pop-out or empty-glass pause (V7/V8/V9).
   const prevRightbarModeRef = useRef<RightbarMode>(rightbarMode)
-  const lastFloatWidthRef = useRef<number>(geometry.rightbarVisibleW)
-  const [exitingFloat, setExitingFloat] = useState(false)
+  const lastRightbarWidthRef = useRef<number>(geometry.rightbarVisibleW)
+  const retainedRightbarContentRef = useRef<ReactNode>(null)
+  const [exitState, setExitState] = useState<{
+    readonly kind: 'float' | 'docked'
+    readonly width: number
+    readonly content: ReactNode
+  } | null>(null)
 
-  if (rightbarMode === 'float') {
-    lastFloatWidthRef.current = geometry.rightbarVisibleW
+  if (rightbarMode === 'docked' || rightbarMode === 'float') {
+    lastRightbarWidthRef.current = geometry.rightbarVisibleW
   }
+  if (rightbarMode !== 'collapsed' && rightbarContent !== null && rightbarContent !== undefined) {
+    retainedRightbarContentRef.current = rightbarContent
+  }
+
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  const prevMode = prevRightbarModeRef.current
+  const enteringExitKind: 'float' | 'docked' | null =
+    rightbarMode === 'collapsed'
+      ? prevMode === 'float'
+        ? 'float'
+        : prevMode === 'docked' && animateLayout && !dragging && !prefersReducedMotion
+          ? 'docked'
+          : null
+      : null
+
+  const activeExit =
+    rightbarMode !== 'collapsed'
+      ? null
+      : enteringExitKind !== null
+        ? {
+            kind: enteringExitKind,
+            width: lastRightbarWidthRef.current,
+            content: retainedRightbarContentRef.current,
+          }
+        : exitState
+
+  const exitingFloat = activeExit?.kind === 'float'
+  const exitingDocked = activeExit?.kind === 'docked'
 
   useIsomorphicLayoutEffect(() => {
     const prev = prevRightbarModeRef.current
     prevRightbarModeRef.current = rightbarMode
-    if (prev === 'float' && rightbarMode === 'collapsed') {
-      setExitingFloat(true)
-    } else if (rightbarMode !== 'collapsed') {
-      setExitingFloat(false)
+    if (rightbarMode !== 'collapsed') {
+      setExitState(null)
+      return
     }
-  }, [rightbarMode])
+    if (prev === 'float') {
+      const snapshot = retainedRightbarContentRef.current
+      retainedRightbarContentRef.current = null
+      setExitState({ kind: 'float', width: lastRightbarWidthRef.current, content: snapshot })
+    } else if (prev === 'docked' && animateLayout && !dragging && !prefersReducedMotion) {
+      const snapshot = retainedRightbarContentRef.current
+      retainedRightbarContentRef.current = null
+      setExitState({ kind: 'docked', width: lastRightbarWidthRef.current, content: snapshot })
+    } else if (prev !== 'collapsed') {
+      retainedRightbarContentRef.current = null
+    }
+  }, [rightbarMode, animateLayout, dragging, prefersReducedMotion])
 
   useEffect(() => {
-    if (!exitingFloat) return
+    if (exitState === null) return
+    const fallbackMs = exitState.kind === 'float' ? 280 : 480
     const timer = setTimeout(() => {
-      setExitingFloat(false)
-    }, 320)
+      setExitState(null)
+    }, fallbackMs)
     return () => {
       clearTimeout(timer)
     }
-  }, [exitingFloat])
+  }, [exitState])
 
   const hasDesktopLeadingPair =
     typeof document !== 'undefined' && document.documentElement.hasAttribute('data-platform')
@@ -271,22 +320,43 @@ export function ApsisShellView({
     : 0
 
   const sidebarHidden = isDrawer ? !drawerOpen : sidebarCollapsed
+  const sideLockedW = isDrawer
+    ? geometry.drawerWidth
+    : Math.max(0, metrics.sideW - metrics.frameGap)
 
-  const rightbarBackdropStyle: CSSProperties =
+  const rightbarBackdropStyle: CSSProperties | undefined =
     rightbarMode === 'fullscreen'
       ? { left: `${geometry.fullscreenLeftPx}px` }
-      : rightbarMode === 'docked' || rightbarMode === 'float'
+      : rightbarMode === 'float'
         ? { width: `${geometry.rightbarVisibleW}px` }
         : exitingFloat
-          ? { width: `${lastFloatWidthRef.current}px` }
-          : { width: '0px' }
+          ? { width: `${activeExit.width}px` }
+          : undefined
 
   const rightbarHostStyle: CSSProperties | undefined =
     rightbarMode === 'fullscreen'
       ? { left: `${geometry.fullscreenLeftPx}px` }
       : rightbarMode === 'float'
         ? { width: `${geometry.rightbarVisibleW}px` }
-        : undefined
+        : exitingFloat
+          ? { width: `${activeExit.width}px` }
+          : undefined
+
+  const rightbarInnerStyle: CSSProperties | undefined =
+    rightbarMode === 'docked'
+      ? { width: `${geometry.rightbarVisibleW}px` }
+      : exitingDocked
+        ? { width: `${activeExit.width}px` }
+        : rightbarMode === 'float' || rightbarMode === 'fullscreen' || exitingFloat
+          ? { width: '100%' }
+          : undefined
+
+  const effectiveRightbarContent =
+    rightbarMode !== 'collapsed'
+      ? rightbarContent
+      : activeExit !== null
+        ? (rightbarContent ?? activeExit.content)
+        : rightbarContent
 
   const inertProp = (active: boolean): Record<string, string | undefined> =>
     active ? { inert: '' } : {}
@@ -371,7 +441,11 @@ export function ApsisShellView({
             aria-hidden={sidebarHidden || undefined}
             {...inertProp(sidebarHidden)}
           >
-            {sidebarContent}
+            <div className={css.sideViewport}>
+              <div className={css.sideInner} style={{ width: `${sideLockedW}px` }}>
+                {sidebarContent}
+              </div>
+            </div>
           </aside>
 
           <main
@@ -400,13 +474,29 @@ export function ApsisShellView({
               rightbarMode === 'docked' && css.panelBackdropDocked,
               rightbarMode === 'float' && css.panelBackdropFloat,
               rightbarMode === 'fullscreen' && css.panelBackdropFullscreen,
-              rightbarMode === 'collapsed' && !exitingFloat && css.panelBackdropCollapsed,
+              rightbarMode === 'collapsed' && !exitingFloat && !exitingDocked && css.panelBackdropCollapsed,
+              rightbarMode === 'collapsed' && exitingDocked && css.panelBackdropDockedExiting,
               rightbarMode === 'collapsed' && exitingFloat && css.panelBackdropExiting,
             )}
             data-apsis-rightbar-backdrop={rightbarMode}
             aria-hidden="true"
             style={rightbarBackdropStyle}
-            onAnimationEnd={exitingFloat ? () => setExitingFloat(false) : undefined}
+            onAnimationEnd={
+              exitingFloat
+                ? (event) => {
+                    if (event.target === event.currentTarget) setExitState(null)
+                  }
+                : undefined
+            }
+            onTransitionEnd={
+              exitingDocked
+                ? (event) => {
+                    if (event.target === event.currentTarget && event.propertyName === 'opacity') {
+                      setExitState(null)
+                    }
+                  }
+                : undefined
+            }
           />
 
           {/* Rightbar slot container: intentionally free of backdrop-filter / transform / z-index */}
@@ -417,14 +507,19 @@ export function ApsisShellView({
               rightbarMode === 'docked' && css.rightbarDocked,
               rightbarMode === 'float' && css.rightbarFloat,
               rightbarMode === 'fullscreen' && css.rightbarFullscreen,
-              rightbarMode === 'collapsed' && css.rightbarCollapsed,
+              rightbarMode === 'collapsed' && !exitingFloat && !exitingDocked && css.rightbarCollapsed,
+              rightbarMode === 'collapsed' && exitingDocked && css.rightbarDockedExiting,
+              rightbarMode === 'collapsed' && exitingFloat && css.rightbarFloatExiting,
             )}
             data-apsis-slot="rightbar"
             data-apsis-rightbar-surface={rightbarMode}
+            data-apsis-rightbar-exiting={activeExit?.kind}
             style={rightbarHostStyle}
             {...inertProp(isDrawer && drawerOpen)}
           >
-            {rightbarContent}
+            <div className={css.rightbarInner} style={rightbarInnerStyle}>
+              {effectiveRightbarContent}
+            </div>
           </aside>
 
           {(rightbarMode === 'docked' || rightbarMode === 'float') &&

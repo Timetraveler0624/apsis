@@ -188,6 +188,13 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     // Verify nested `main.conversation` root & active sticky composer seat are made transparent.
     expect(hostOverridesCss).toContain("[data-apsis-slot='main'] [data-slot='main.conversation'] > [data-phase]")
     expect(hostOverridesCss).toContain("[data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]")
+    // Verify active conversation scrollport applies a token-sized top mask fade strictly under `[data-apsis-root-shell]`.
+    expect(hostOverridesCss).toContain(
+      "[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay]))",
+    )
+    expect(hostOverridesCss).toContain(
+      'mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6))',
+    )
     // Verify floating/fullscreen rightbar overrides `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]`.
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='float'] [data-sidebar-right-panel]")
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel]")

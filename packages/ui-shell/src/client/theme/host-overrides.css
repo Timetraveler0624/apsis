@@ -31,6 +31,15 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   background: transparent;
 }
 
+/* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
+ *     `ConversationContent.tsx:197-205`):
+ *     softly fades scrolled messages below the transparent header instead of hard-clipping the top line;
+ *     excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers. */
+[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6));
+  mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6));
+}
+
 /* 2b. Native SidebarRoot root & `.scrollFade` (`SidebarRoot.module.css:9-26, 609-616`, `SidebarRoot.tsx:308, 414, 460`):
  *     let Apsis `.side.glass` own the translucent material without double-tinting or opaque fade bar. */
 [data-apsis-root-shell] [data-slot='sidebar'] > div:has(> [data-window-drag]),

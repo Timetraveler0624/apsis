@@ -82,6 +82,8 @@ interface DomResidueSnapshot {
   readonly bodyAttrs: ReadonlyArray<readonly [string, string]>
   readonly bodyStyleKeys: readonly string[]
   readonly apsisStyleCount: number
+  readonly hostOverridesStyleMounted: boolean
+  readonly conversationScrollMaskImage: string | null
   readonly themeColorMetaCount: number
   readonly hasApsisDomNodes: boolean
   readonly leakedApsisCssVars: readonly string[]
@@ -360,12 +362,22 @@ async function captureDomResidueSnapshot(page: Page): Promise<DomResidueSnapshot
       }
     ).__apsisListenerSpy
 
+    const hostOverridesStyle = document.querySelector(
+      'style[data-apsis-style="@apsis-ai/ui-shell/src/client/theme/host-overrides.css"]',
+    )
+    const convScrollEl = document.querySelector('[data-conversation-scroll]')
+    const convScrollStyle = convScrollEl ? getComputedStyle(convScrollEl) : null
+
     return {
       htmlAttrs: sortedAttrs(document.documentElement),
       htmlStyleKeys,
       bodyAttrs: sortedAttrs(document.body),
       bodyStyleKeys,
       apsisStyleCount: document.querySelectorAll('style[data-apsis-style]').length,
+      hostOverridesStyleMounted: hostOverridesStyle !== null,
+      conversationScrollMaskImage: convScrollStyle
+        ? convScrollStyle.maskImage || convScrollStyle.webkitMaskImage || 'none'
+        : null,
       themeColorMetaCount: document.querySelectorAll('meta[name="theme-color"]').length,
       hasApsisDomNodes: Boolean(
         document.querySelector(
@@ -426,6 +438,8 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           await closeSettingsModal(fresh.page)
 
           expect(baseline.apsisStyleCount).toBe(0)
+          expect(baseline.hostOverridesStyleMounted).toBe(false)
+          expect(baseline.conversationScrollMaskImage).toBe('none')
           expect(baseline.themeColorMetaCount).toBe(1)
           expect(baseline.hasApsisDomNodes).toBe(false)
           expect(baseline.leakedApsisCssVars).toEqual([])
@@ -459,7 +473,18 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
 
           const whileApsis = await captureDomResidueSnapshot(toggled.page)
           expect(whileApsis.apsisStyleCount).toBeGreaterThan(0)
+          expect(whileApsis.hostOverridesStyleMounted).toBe(true)
           expect(whileApsis.hasApsisDomNodes).toBe(true)
+          // Verify host-overrides.css carries the scoped conversation scroll top-fade mask rule while active.
+          const activeHostOverridesText = await toggled.page.evaluate(
+            () =>
+              document.querySelector(
+                'style[data-apsis-style="@apsis-ai/ui-shell/src/client/theme/host-overrides.css"]',
+              )?.textContent ?? '',
+          )
+          expect(activeHostOverridesText).toContain('[data-apsis-root-shell]')
+          expect(activeHostOverridesText).toContain('[data-conversation-scroll]')
+          expect(activeHostOverridesText).toContain('mask-image:')
 
           // Hot-switch Apsis -> native (no page reload!)
           const backToNative = await setUiModeFromPage(toggled.page, 'native')
@@ -485,6 +510,8 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
 
           expect(postDisable.hasApsisDomNodes).toBe(false)
           expect(postDisable.apsisStyleCount).toBe(0)
+          expect(postDisable.hostOverridesStyleMounted).toBe(false)
+          expect(postDisable.conversationScrollMaskImage).toBe(baseline.conversationScrollMaskImage)
           expect(postDisable.leakedApsisCssVars).toEqual([])
           expect(postDisable.themeColorMetaCount).toBe(baseline.themeColorMetaCount)
           expect(normalizeTransientInputModality(postDisable.htmlAttrs)).toEqual(

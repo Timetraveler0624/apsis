@@ -783,12 +783,15 @@ async function captureLiveHost(browser, captured) {
     await page.locator('[data-apsis-slot="main"] pre code').first().waitFor({ state: 'visible', timeout: 10_000 })
     await waitForSettle(page, 450)
 
-    // Verify live visual invariants: transparent conversation root + active glass backdrop-filter
+    // Verify live visual invariants: transparent conversation root, top scroll fade mask, and active glass backdrop-filter
     const liveVisualCheck = await page.evaluate(() => {
       const convRoot = document.querySelector('[data-apsis-slot="main"] [data-phase]')
+      const convScroll = document.querySelector('[data-apsis-slot="main"] [data-conversation-scroll]')
       const sideGlass = document.querySelector('[data-apsis-slot="sidebar"]')
+      const scrollStyle = convScroll ? getComputedStyle(convScroll) : null
       return {
         convRootBg: convRoot ? getComputedStyle(convRoot).backgroundColor : null,
+        convScrollMaskImage: scrollStyle ? (scrollStyle.maskImage || scrollStyle.webkitMaskImage || null) : null,
         sideBackdropFilter: sideGlass ? getComputedStyle(sideGlass).backdropFilter : null,
       }
     })

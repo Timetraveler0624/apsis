@@ -72,7 +72,8 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 }
 
 /* 4. Native SidebarRight docked `translateX` slide transition (`SidebarRight.module.css:52-80`):
- *    disable native transition so Apsis §2.3 docked/float animations do not fight upstream motion. */
+ *    disable native transition so Apsis §2.3 docked/float animations do not fight upstream motion,
+ *    and keep docked panes visible/unshifted while Apsis plays its docked/float exit motion. */
 [data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-host='dock'],
 [data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-empty],
 [data-apsis-root-shell] [data-sidebar-right-panel] [data-dockkit-divider],
@@ -82,11 +83,45 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   transition: none;
 }
 
+[data-apsis-root-shell] [data-apsis-rightbar-exiting] [data-sidebar-right-panel] [data-dockkit-host='dock'],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting] [data-sidebar-right-panel] [data-dockkit-empty],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting] [data-sidebar-right-panel] [data-dockkit-divider] {
+  transform: none;
+  visibility: visible;
+}
+
 /* 5. Native SidebarRight dock layer z-index (`SidebarRight.module.css:31-32, 82-84`):
- *    override `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]` in float/fullscreen
+ *    override `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]` in float/fullscreen/exiting-float
  *    modes so docked panes render at `calc(var(--apsis-z-panel-float) + 1)` (21) above `.panelBackdrop` (20)
  *    instead of being shadowed by upstream `.panel { --dsh-dockkit-dock-layer: 10 }`. */
 [data-apsis-root-shell] [data-apsis-rightbar-surface='float'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting='float'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel] {
   --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
+}
+
+/* 6. Native translucent glass menu shortcut hints (`ui-primitives/src/Menu.module.css:295-299`, `MenuSurface.tsx:43`):
+ *    rebind `--dsw-alias-label-caption` inside translucent menu items to `--apsis-text-dim` for AA contrast on glass
+ *    without altering input placeholders or sidebar timestamps. */
+[data-apsis-root-shell] [data-menu-material] [role='menuitem'],
+body:has([data-apsis-root-shell]) > :not(#root)[data-menu-material] [role='menuitem'],
+body:has([data-apsis-root-shell]) > :not(#root) [data-menu-material] [role='menuitem'] {
+  --dsw-alias-label-caption: var(--apsis-text-dim);
+}
+
+/* 7. Scoped text selection (`tokens.css:225`):
+ *    apply `--apsis-selection` inside `[data-apsis-root-shell]` and active body portals (dialogs/menus/settings)
+ *    so selected input text uses warm champagne tint instead of default browser blue. */
+[data-apsis-root-shell]::selection,
+[data-apsis-root-shell] ::selection,
+body:has([data-apsis-root-shell]) > :not(#root)::selection,
+body:has([data-apsis-root-shell]) > :not(#root) ::selection {
+  background: var(--apsis-selection);
+}
+
+/* 8. Native QuestionComposer recommended badge (`ui-user-questions/src/client/QuestionComposer.module.css:369-377`,
+ *    `QuestionComposer.tsx:596-600`): `.badge` pairs 7% white fill with `color: var(--dsw-alias-button-info-fill)`
+ *    (`#272c36`, ~1.5:1 contrast); rebind inside `[data-option-line]` to `--apsis-text` (~7.4–7.8:1 contrast). */
+[data-apsis-root-shell] [data-option-line] {
+  --dsw-alias-button-info-fill: var(--apsis-text);
 }

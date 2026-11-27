@@ -154,6 +154,23 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
       'var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono)',
     )
 
+    // V2 Batch 0 acceptance state-ladder non-collision rulings (brief §8 & board #23)
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-bg-module-platform']).toBe('var(--apsis-selected)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-bg-module-platform']).not.toBe(
+      DSW_TOKEN_MAPPINGS['--dsw-alias-bg-layer-2'],
+    )
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-border-selected']).toBe('var(--apsis-text-dim)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-border-selected']).not.toBe(
+      DSW_TOKEN_MAPPINGS['--dsw-alias-border-l4'],
+    )
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-ghost-active-fill']).toBe('var(--apsis-selected)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-ghost-active-hover']).toBe('var(--apsis-selected-hover)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-tool-bar-fill']).toBe('var(--apsis-fill-2)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-tool-bar-hover']).toBe('var(--apsis-fill-3)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-interactive-bg-hover-accent']).toBe('var(--apsis-fill-2)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-interactive-bg-hover-solid']).toBe('var(--apsis-surface-3-hover)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-alias-button-floating-hover']).toBe('var(--apsis-surface-3-hover)')
+
     // All darwin vibrancy tokens transparent
     for (const token of [
       '--dsw-specific-sidebar-glass-collapsed-fill',
@@ -195,10 +212,18 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     expect(hostOverridesCss).toContain(
       'mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6))',
     )
-    // Verify floating/fullscreen rightbar overrides `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]`.
+    // Verify floating/fullscreen/exiting rightbar overrides `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]`.
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='float'] [data-sidebar-right-panel]")
+    expect(hostOverridesCss).toContain("[data-apsis-rightbar-exiting='float'] [data-sidebar-right-panel]")
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel]")
     expect(hostOverridesCss).toContain('--dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1)')
+    // Verify V4 glass menu shortcut contrast, V5 scoped ::selection, and V2 #5 QuestionComposer badge contrast rules.
+    expect(hostOverridesCss).toContain("[data-menu-material] [role='menuitem']")
+    expect(hostOverridesCss).toContain('--dsw-alias-label-caption: var(--apsis-text-dim)')
+    expect(hostOverridesCss).toContain('::selection')
+    expect(hostOverridesCss).toContain('background: var(--apsis-selection)')
+    expect(hostOverridesCss).toContain('[data-apsis-root-shell] [data-option-line]')
+    expect(hostOverridesCss).toContain('--dsw-alias-button-info-fill: var(--apsis-text)')
     // Token hygiene: no hardcoded hex/rgb/px/ms/s literals in host-overrides.css.
     expect(hostOverridesCss).not.toMatch(/#[0-9a-f]{3,8}\b/iu)
     expect(hostOverridesCss).not.toMatch(/\brgba?\(/iu)

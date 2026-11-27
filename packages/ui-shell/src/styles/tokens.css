@@ -196,6 +196,8 @@
   --apsis-fill-3:            color-mix(in srgb, var(--apsis-p-light) 7%, transparent);    /* 选中的行、按下的图标按钮、头像、行内代码 */
   --apsis-hover:             color-mix(in srgb, var(--apsis-p-light) 4.5%, transparent);  /* 待样张：悬停，介于静止和选中之间 */
   --apsis-selected:          var(--apsis-fill-3);
+  --apsis-selected-hover:    color-mix(in srgb, var(--apsis-p-light) 10%, transparent);   /* 待样张：已选中 / 激活的项再悬停 */
+  --apsis-surface-3-hover:   color-mix(in srgb, var(--apsis-p-light) 6%, var(--apsis-surface-3));  /* 待样张：实色 surface-3 上的悬停 */
 
   /* ── 线 ─────────────────────────────────────────────────── */
   --apsis-line-width:        1px;
@@ -418,19 +420,24 @@
  *
  *   --dsw-alias-bg-base、-bg-l1                         → --apsis-canvas
  *   --dsw-alias-bg-layer-1 / -2 / -3                     → --apsis-surface-1 / -2 / -3
+ *   --dsw-alias-bg-module-platform                       → --apsis-selected
  *   --dsw-alias-bg-overlay、--dsw-specific-menu、--dsw-menu-surface-fill、
- *   --dsw-alias-hovercard-bg、-tooltip-bg、-toast-bg     → --apsis-popover-fill
+ *   --dsw-alias-hovercard-bg、-tooltip-bg、-toast-bg     → --apsis-popover-fill（无模糊浮层用 --apsis-surface-2）
  *   --dsw-menu-backdrop-filter                           → --apsis-glass-filter
  *   --dsw-specific-sidebar-fill、-sidebar-glass-fill     → --apsis-glass-fill
  *   --dsw-specific-input-major                           → --apsis-surface-1
  *   --dsw-specific-bubble                                → transparent（用户消息不用气泡）
  *   --dsw-alias-border-l1 / -l2 / -l3、-separator-primary → --apsis-line-1 / -2 / -3、--apsis-line-1
+ *   --dsw-alias-border-selected                          → --apsis-text-dim
  *   --dsw-alias-label-primary / -secondary / -tertiary / -caption
  *                                                        → --apsis-text / -text-dim / -text-muted / -text-faint
  *   --dsw-alias-brand-primary、-button-primary-fill、-state-business-primary
  *                                                        → --apsis-warm
  *   --dsw-alias-brand-text                               → --apsis-on-warm
  *   --dsw-alias-interactive-bg-hover / -bg-active        → --apsis-hover / --apsis-selected
+ *   --dsw-alias-button-ghost-active-hover                → --apsis-selected-hover
+ *   --dsw-alias-interactive-bg-hover-solid、-button-floating-hover
+ *                                                        → --apsis-surface-3-hover
  *   --dsw-focus-ring-color / -width                      → --apsis-focus-ring / -width
  *   --dsw-alias-link                                     → --apsis-link
  *   --dsw-alias-markdown-inline-code / -code-block       → --apsis-code-fill / --apsis-code-block-fill

@@ -226,16 +226,103 @@
   --apsis-caret-w:           2px;
   --apsis-selection:         color-mix(in srgb, var(--apsis-p-warm) 28%, transparent);  /* 待样张：选中文字的底 */
 
-  /* ── 液态金属发送键（探针 06）──────────────────────────────
+  /* ── 液态金属发送键（探针 06 & 10）──────────────────────────
    * strength 和 preset 由 ui-shell 的适配层读出来传给 metal-fx，原包不改。
    * 只在框里有字、能发送时流动；回复中变成停止键，金属退场；prefers-reduced-motion 时停在一帧上。
-   * 光晕只在“鼠标靠近 + 能发送”时淡入，其余时候不亮；适配层控制 .metal-fx-glow-svg 的不透明度。
+   * 光晕只在“鼠标靠近（120px）+ 能发送”时淡入，其余时候不亮；适配层控制 .metal-fx-glow-svg 的不透明度。
    * 2.0.10 共享上下文的 bug 要照 00 §8“实现注意”绕开。 */
-  --apsis-metal-strength:    1;
-  --apsis-metal-preset:      chromatic;
-  --apsis-metal-fill:        var(--apsis-p-deep);
-  --apsis-metal-ink:         var(--apsis-p-ink);
-  --apsis-metal-glow-fade:   var(--apsis-dur-fast);
+  --apsis-metal-strength:         1;
+  --apsis-metal-preset:           chromatic;
+  --apsis-metal-fill:             var(--apsis-p-deep);
+  --apsis-metal-ink:              var(--apsis-p-ink);
+  --apsis-metal-glow-fade:        var(--apsis-dur-fast);
+  --apsis-metal-proximity:        120;
+  --apsis-metal-glow-opacity:     .7;
+  --apsis-metal-idle-ink-opacity: .45;
+  --apsis-metal-stop-icon:        12px;
+  --apsis-metal-keeper-offset:    -420px;
+
+  /* ── 边缘流光 border-beam（探针 10 团子定案：雨夜漫射）────────
+   * 低饱和暖琥珀 + 积水青向四周柔漫扩散，不卡在 1px 线上；仅流式回复时点亮。 */
+  --apsis-beam-amber:             color-mix(in srgb, var(--apsis-p-warn) 56%, var(--apsis-p-warm));
+  --apsis-beam-amber-soft:        color-mix(in srgb, var(--apsis-p-warm) 78%, var(--apsis-p-warn));
+  --apsis-beam-teal:              color-mix(in srgb, var(--apsis-p-link) 76%, var(--apsis-p-ink-muted));
+  --apsis-beam-teal-deep:         color-mix(in srgb, var(--apsis-p-link) 52%, var(--apsis-p-base));
+  --apsis-beam-spread:            36px;
+  --apsis-beam-duration:          8.4s;
+  --apsis-beam-duration-slow:     11.2s;
+  --apsis-beam-opacity:           .37;
+  --apsis-beam-fade-in:           520ms;
+  --apsis-beam-fade-out:          440ms;
+  --apsis-beam-rim-width:         1.5px;
+  --apsis-beam-rim-blur:          1.4px;
+  --apsis-beam-pool-dim:          .36;
+
+  /* ── 思考小球 thinking-orbs（探针 10 团子定案）────────────────
+   * 默认 warm-white（不争香槟暖点），单聊步骤行统一 22px 紧凑尺寸。 */
+  --apsis-orb-size:               22px;
+  --apsis-orb-size-lg:            64px;
+  --apsis-orb-warm-white:         var(--apsis-p-ink);
+  --apsis-orb-champagne:          var(--apsis-p-warm);
+  --apsis-orb-slate:              color-mix(in srgb, var(--apsis-p-ink-muted) 88%, var(--apsis-p-light));
+  --apsis-orb-static-dot:         6px;
+
+  /* ── + 液态融合附件菜单 liquid-gooey（探针 10 团子定案）────────
+   * 轮廓层与文字内容层分离；采用实底 --apsis-surface-3 防止 SVG filter 透字。 */
+  --apsis-gooey-blur:             7;
+  --apsis-gooey-fill:             var(--apsis-surface-3);
+  --apsis-gooey-shadow:           inset 0 1px 0 color-mix(in srgb, var(--apsis-p-light) 18%, transparent),
+                                  inset 0 0 0 1px color-mix(in srgb, var(--apsis-p-light) 10%, transparent),
+                                  0 12px 28px color-mix(in srgb, var(--apsis-p-shade) 42%, transparent);
+  --apsis-gooey-stage-w:          156px;
+  --apsis-gooey-stage-h:          188px;
+  --apsis-gooey-stage-pad:        6px;
+  --apsis-gooey-pill-w:           126px;
+  --apsis-gooey-pill-h:           34px;
+  --apsis-gooey-pill-radius:      17px;
+  --apsis-gooey-popover-fill:     color-mix(in srgb, var(--apsis-surface-2) 95%, transparent);
+  --apsis-popover-offset:         10px;
+  --apsis-popover-min-w:          160px;
+
+  /* ── 单聊对话屏表面与过程时间线（第 1 批无外框排版定案）──────── */
+  --apsis-step-line-color:        var(--apsis-line-2);
+  --apsis-step-indent:            18px;
+  --apsis-step-gap:               6px;
+  --apsis-step-row-pad:           4px 0;
+  --apsis-step-dot:               6px;
+  --apsis-step-detail-bg:         var(--apsis-code-block-fill);
+  --apsis-step-detail-pad:        10px 12px;
+  --apsis-step-detail-radius:     var(--apsis-radius-md);
+  --apsis-step-detail-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-code-header-fill:       color-mix(in srgb, var(--apsis-p-light) 3%, transparent);
+  --apsis-code-block-pad:         12px 14px;
+  --apsis-code-block-radius:      var(--apsis-radius-md);
+  --apsis-code-block-ring:        inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-diff-added-text:        var(--apsis-p-success);
+  --apsis-diff-deleted-text:      var(--apsis-p-danger);
+  --apsis-summary-card-fill:      var(--apsis-fill-1);
+  --apsis-summary-card-ring:      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-summary-card-pad:       10px 14px;
+  --apsis-summary-card-radius:    var(--apsis-radius-md);
+  --apsis-mem-ghost-ink:          var(--apsis-text-faint);
+  --apsis-mem-ghost-hover-ink:    var(--apsis-text-dim);
+  --apsis-mem-readonly-fill:      var(--apsis-warn-fill);
+  --apsis-mem-readonly-ink:       var(--apsis-warn);
+  --apsis-mem-readonly-ring:      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 34%, transparent);
+  --apsis-mem-incognito-fill:     var(--apsis-fill-2);
+  --apsis-mem-incognito-ink:      var(--apsis-text-dim);
+  --apsis-mem-incognito-ring:     inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-success-ring:           inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-success) 36%, transparent);
+  --apsis-warn-ring:              inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 36%, transparent);
+  --apsis-danger-ring:            inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-danger) 36%, transparent);
+  --apsis-banner-pad:             10px 14px;
+  --apsis-banner-radius:          var(--apsis-radius-md);
+  --apsis-action-btn:             26px;
+  --apsis-action-icon:            14px;
+  --apsis-chip-pad:               3px 8px;
+  --apsis-chip-gap:               6px;
+  --apsis-jump-latest-size:       32px;
+  --apsis-composer-ring-pad:      10px;
 
   /* ── 状态、链接、焦点（待样张）──────────────────────────── */
   --apsis-success:           var(--apsis-p-success);
@@ -403,9 +490,11 @@
 @media (prefers-reduced-motion: reduce) {
   :root,
   [data-apsis-theme] {
-    --apsis-dur-base:    0ms;
-    --apsis-dur-slow:    0ms;
-    --apsis-dur-ambient: 0ms;
+    --apsis-dur-base:      0ms;
+    --apsis-dur-slow:      0ms;
+    --apsis-dur-ambient:   0ms;
+    --apsis-beam-fade-in:  0ms;
+    --apsis-beam-fade-out: 0ms;
   }
 }
 

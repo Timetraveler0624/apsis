@@ -1,0 +1,475 @@
+import { memo, type ReactNode, useMemo } from 'react'
+import { ApsisThinkingOrb, type ApsisOrbState } from '../fx/index.js'
+import {
+  createShellTranslator,
+  detectDocumentLocale,
+  type ApsisShellLocaleKey,
+  type ShellTranslate,
+} from '../i18n.js'
+import { buildProcessSummary, classifyProcessStep } from './process-model.js'
+import styles from './TurnProcessNode.module.css'
+
+// ---------------------------------------------------------------------------
+// Shared §5 live turn-phase detector (reused by ComposerFxBridge for exact mutex)
+// ---------------------------------------------------------------------------
+
+export interface LiveChatBlockLike {
+  readonly kind: string
+  readonly text?: string
+  readonly name?: string
+}
+
+export interface LiveRunningCallLike {
+  readonly phase?: string
+  readonly name?: string
+  readonly turn?: number
+}
+
+export interface LiveChatSnapshotLike {
+  readonly legacy?: {
+    readonly partial?: {
+      readonly turn: number
+      readonly step: number
+      readonly blocks: readonly LiveChatBlockLike[]
+    } | null
+    readonly runningCalls?: readonly LiveRunningCallLike[]
+  }
+}
+
+export type LiveTurnPhase = 'thinking' | 'tool' | 'search' | 'streaming' | null
+
+export interface DerivedLiveTurnPhase {
+  readonly phase: LiveTurnPhase
+  /** True ONLY when running AND active assistant turn has non-empty streaming text without active tool calls. */
+  readonly isStreamingProse: boolean
+  readonly orbState: ApsisOrbState | null
+  readonly stepLabelKey: ApsisShellLocaleKey | null
+}
+
+const IDLE_LIVE_PHASE: DerivedLiveTurnPhase = Object.freeze({
+  phase: null,
+  isStreamingProse: false,
+  orbState: null,
+  stepLabelKey: null,
+})
+
+const STREAMING_LIVE_PHASE: DerivedLiveTurnPhase = Object.freeze({
+  phase: 'streaming',
+  isStreamingProse: true,
+  orbState: null,
+  stepLabelKey: null,
+})
+
+const THINKING_LIVE_PHASE: DerivedLiveTurnPhase = Object.freeze({
+  phase: 'thinking',
+  isStreamingProse: false,
+  orbState: 'solving',
+  stepLabelKey: 'chat.process.step.thinkingRunning',
+})
+
+const LIVE_PHASE_CACHE = new Map<string, DerivedLiveTurnPhase>()
+
+function internStepLivePhase(
+  phase: 'thinking' | 'tool' | 'search',
+  orbState: ApsisOrbState,
+  stepLabelKey: ApsisShellLocaleKey,
+): DerivedLiveTurnPhase {
+  if (phase === 'thinking' && orbState === 'solving' && stepLabelKey === 'chat.process.step.thinkingRunning') {
+    return THINKING_LIVE_PHASE
+  }
+  const cacheKey = `${phase}|${orbState}|${stepLabelKey}`
+  const existing = LIVE_PHASE_CACHE.get(cacheKey)
+  if (existing) return existing
+  const created: DerivedLiveTurnPhase = Object.freeze({
+    phase,
+    isStreamingProse: false,
+    orbState,
+    stepLabelKey,
+  })
+  LIVE_PHASE_CACHE.set(cacheKey, created)
+  return created
+}
+
+/**
+ * Computes the single-protagonist §5 live phase from a DSH `ChatSnapshot`.
+ * Returns referentially stable frozen singletons so `useChat(selector)` never triggers
+ * redundant `useSyncExternalStore` re-renders across rAF chunk updates.
+ */
+export function deriveLiveTurnPhase(
+  snapshot: LiveChatSnapshotLike | null | undefined,
+  running: boolean,
+  turnFilter?: number,
+): DerivedLiveTurnPhase {
+  if (!running) {
+    return IDLE_LIVE_PHASE
+  }
+
+  const runningCalls = snapshot?.legacy?.runningCalls
+  if (Array.isArray(runningCalls) && runningCalls.length > 0) {
+    const matchingCalls = runningCalls.filter(call => {
+      const activePhase =
+        call.phase === undefined || call.phase === 'preparing' || call.phase === 'start'
+      if (!activePhase) return false
+      if (turnFilter !== undefined && call.turn !== undefined && call.turn !== turnFilter) {
+        return false
+      }
+      return true
+    })
+
+    if (matchingCalls.length > 0) {
+      const latestCall = matchingCalls[matchingCalls.length - 1]
+      const classified = classifyProcessStep('tool-call', latestCall?.name)
+      return internStepLivePhase(
+        classified.category === 'search' ? 'search' : 'tool',
+        classified.orbState,
+        classified.runningLabelKey,
+      )
+    }
+  }
+
+  const partial = snapshot?.legacy?.partial
+  const partialMatchesTurn =
+    partial !== null &&
+    partial !== undefined &&
+    (turnFilter === undefined || partial.turn === turnFilter)
+
+  if (partialMatchesTurn && Array.isArray(partial.blocks) && partial.blocks.length > 0) {
+    const lastBlock = partial.blocks[partial.blocks.length - 1]
+    if (lastBlock?.kind === 'tool-call') {
+      const classified = classifyProcessStep('tool-call', lastBlock.name)
+      return internStepLivePhase(
+        classified.category === 'search' ? 'search' : 'tool',
+        classified.orbState,
+        classified.runningLabelKey,
+      )
+    }
+
+    if (
+      lastBlock?.kind === 'text' &&
+      typeof lastBlock.text === 'string' &&
+      lastBlock.text.trim().length > 0
+    ) {
+      return STREAMING_LIVE_PHASE
+    }
+
+    if (lastBlock?.kind === 'reasoning') {
+      return THINKING_LIVE_PHASE
+    }
+  }
+
+  return THINKING_LIVE_PHASE
+}
+
+export function sameDerivedLiveTurnPhase(
+  a: DerivedLiveTurnPhase,
+  b: DerivedLiveTurnPhase,
+): boolean {
+  return (
+    a.phase === b.phase &&
+    a.isStreamingProse === b.isStreamingProse &&
+    a.orbState === b.orbState &&
+    a.stepLabelKey === b.stepLabelKey
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Pure Presentational Component: ApsisTurnProcessView (reusable by Showcase)
+// ---------------------------------------------------------------------------
+
+const CHEVRON_RIGHT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.chevron}
+    aria-hidden="true"
+  >
+    <path d="m6 4 4 4-4 4" />
+  </svg>
+)
+
+export interface ApsisTurnProcessViewProps {
+  /** `'running'` renders Stage 1 live orb (until `isStreamingProse`); `'settled'` renders Stage 2 muted summary. */
+  readonly status: 'running' | 'settled'
+  /** Enforces §5 mutex: hides live orb immediately once final prose starts streaming. */
+  readonly isStreamingProse?: boolean
+  /** Orb animation state during Stage 1. Default: `'solving'`. */
+  readonly orbState?: ApsisOrbState
+  /** Active step label shown beside the live orb (e.g. `思考中…`, `联网检索`, `调用工具`). */
+  readonly activeStepLabel?: string
+  /** Optional explicit settled summary string (overrides `buildProcessSummary`). */
+  readonly summaryLabel?: string
+  readonly stepCount?: number
+  readonly messageCount?: number
+  readonly toolCallCount?: number
+  readonly subagentCount?: number
+  readonly inlineReasoning?: boolean
+  readonly durationMs?: number | null
+  readonly outcome?: 'completed' | 'stopped' | 'failed'
+  readonly turn?: number
+  /** Whether the settled process steps are currently expanded. */
+  readonly open?: boolean
+  /** Whether clicking the settled summary toggles expansion. */
+  readonly canToggle?: boolean
+  readonly onToggle?: (nextOpen: boolean) => void
+  readonly reducedMotion?: boolean
+  readonly t?: ShellTranslate
+  readonly lang?: 'zh' | 'en'
+  readonly className?: string
+}
+
+export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
+  status,
+  isStreamingProse = false,
+  orbState = 'solving',
+  activeStepLabel,
+  summaryLabel,
+  stepCount,
+  messageCount = 0,
+  toolCallCount = 0,
+  subagentCount = 0,
+  inlineReasoning = false,
+  durationMs = null,
+  outcome = 'completed',
+  turn,
+  open = false,
+  canToggle = true,
+  onToggle,
+  reducedMotion,
+  t: providedT,
+  lang,
+  className,
+}: ApsisTurnProcessViewProps): ReactNode {
+  const effectiveLang = lang ?? detectDocumentLocale()
+  const fallbackT = useMemo(() => createShellTranslator(effectiveLang), [effectiveLang])
+  const t = providedT ?? fallbackT
+
+  if (status === 'running') {
+    // §5 single-hero mutex: yield to ApsisBorderBeam the instant final prose starts streaming.
+    if (isStreamingProse) {
+      return null
+    }
+    const liveLabel = activeStepLabel ?? t('chat.process.step.thinkingRunning')
+    return (
+      <div
+        className={className ? `${styles.liveRow} ${className}` : styles.liveRow}
+        data-apsis-turn-process="live"
+        data-apsis-live-orb="true"
+        data-turn-process={turn}
+        role="status"
+        aria-live="polite"
+      >
+        <ApsisThinkingOrb
+          active
+          state={orbState}
+          palette="warm-white"
+          size={22}
+          reducedMotion={reducedMotion}
+          aria-label={liveLabel}
+        />
+        <span className={styles.liveLabel}>{liveLabel}</span>
+      </div>
+    )
+  }
+
+  const totalToolSteps = Math.max(0, toolCallCount) + Math.max(0, subagentCount)
+  const effectiveSteps =
+    typeof stepCount === 'number' && Number.isFinite(stepCount)
+      ? Math.max(0, Math.floor(stepCount))
+      : totalToolSteps > 0
+        ? totalToolSteps + (inlineReasoning ? 1 : 0)
+        : 0
+
+  const computedSummary =
+    summaryLabel ??
+    buildProcessSummary({
+      steps:
+        effectiveSteps > 0
+          ? effectiveSteps
+          : totalToolSteps === 0 && (inlineReasoning || messageCount === 0)
+            ? [{ kind: 'reasoning' }]
+            : Math.max(1, messageCount),
+      durationMs,
+      t,
+      lang: effectiveLang,
+      outcome,
+    })
+
+  const displayLabel = computedSummary || t('chat.process.summary.thoughtOnly')
+  const toggleAriaLabel = canToggle
+    ? open
+      ? t('chat.process.toggle.collapse')
+      : t('chat.process.toggle.expand')
+    : displayLabel
+
+  return (
+    <>
+      <span className={styles.srOnly} role="status" aria-live="polite" aria-atomic="true">
+        {displayLabel}
+      </span>
+      <button
+        type="button"
+        className={className ? `${styles.summaryBtn} ${className}` : styles.summaryBtn}
+        data-apsis-turn-process="settled"
+        data-open={open ? '' : undefined}
+        data-outcome={outcome}
+        data-turn-process={turn}
+        data-turn-process-messages={messageCount}
+        data-turn-process-tool-calls={toolCallCount}
+        data-turn-process-subagents={subagentCount}
+        disabled={!canToggle}
+        aria-expanded={canToggle ? open : undefined}
+        aria-label={`${displayLabel} · ${toggleAriaLabel}`}
+        onClick={event => {
+          event.currentTarget.focus()
+          onToggle?.(!open)
+        }}
+      >
+        <span className={styles.summaryText}>{displayLabel}</span>
+        {canToggle ? CHEVRON_RIGHT_ICON : null}
+      </button>
+    </>
+  )
+})
+
+// ---------------------------------------------------------------------------
+// DSH Slot Adapter: conversation.chat.node[key='turn-process'] (priority: -10)
+// ---------------------------------------------------------------------------
+
+export interface DshTurnLocationLike {
+  readonly kind: string
+  readonly turn?: {
+    readonly turn: number
+    readonly status: 'open' | 'closed'
+    readonly start?: { readonly time: number }
+    readonly end?: {
+      readonly time: number
+      readonly data?: { readonly reason?: { readonly kind?: string } }
+    }
+  }
+}
+
+export interface DshTurnProcessNodeDataLike {
+  readonly turn: number
+  readonly messageCount?: number
+  readonly toolCallCount?: number
+  readonly subagentCount?: number
+  readonly inlineReasoning?: boolean
+}
+
+export interface DshTurnProcessOwnerStateLike {
+  readonly foldable: boolean
+  readonly hasContent: boolean
+  readonly open: boolean
+  readonly setOpen: (open: boolean) => void
+}
+
+export interface ApsisTurnProcessSlotProps {
+  readonly node: {
+    readonly kind: 'turn-process'
+    readonly key?: string
+    readonly location?: DshTurnLocationLike
+    readonly data: DshTurnProcessNodeDataLike
+  }
+  readonly turnProcess?: DshTurnProcessOwnerStateLike
+  readonly useSession?: <R>(selector: (snapshot: { readonly running?: boolean } | undefined) => R) => R
+  readonly useChat?: <R>(selector: (snapshot: LiveChatSnapshotLike) => R) => R
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export function createApsisTurnProcessSlot(
+  resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+): (props: ApsisTurnProcessSlotProps) => ReactNode {
+  const ApsisTurnProcessSlotInner = memo(function ApsisTurnProcessSlotInner({
+    node,
+    turnProcess,
+    useSession,
+    useChat,
+    t: slotT,
+  }: ApsisTurnProcessSlotProps): ReactNode {
+    const t = resolveT(slotT)
+    const location = node?.location
+    const turnInfo =
+      location && (location.kind === 'turn' || location.kind === 'step') ? location.turn : undefined
+    const isClosed = turnInfo?.status === 'closed'
+
+    const sessionRunning =
+      typeof useSession === 'function' ? Boolean(useSession(s => s?.running)) : false
+    const targetTurn = node?.data?.turn
+    const shouldInspectLive = !isClosed && sessionRunning
+
+    const livePhase =
+      typeof useChat === 'function'
+        ? useChat(snapshot => deriveLiveTurnPhase(snapshot, shouldInspectLive, targetTurn))
+        : deriveLiveTurnPhase(undefined, shouldInspectLive, targetTurn)
+
+    if (!isClosed) {
+      if (!sessionRunning) {
+        return null
+      }
+      return (
+        <ApsisTurnProcessView
+          status="running"
+          isStreamingProse={livePhase.isStreamingProse}
+          orbState={livePhase.orbState ?? 'solving'}
+          activeStepLabel={
+            livePhase.stepLabelKey
+              ? t(livePhase.stepLabelKey)
+              : t('chat.process.step.thinkingRunning')
+          }
+          turn={targetTurn}
+          t={t}
+        />
+      )
+    }
+
+    if (!turnProcess) {
+      return null
+    }
+
+    const reasonKind = turnInfo?.end?.data?.reason?.kind
+    const stopped = reasonKind === 'aborted' || reasonKind === 'interrupted'
+    const failed = reasonKind === 'error'
+    const alwaysOpen = stopped || failed
+    const open = !turnProcess.foldable || turnProcess.open
+    const canToggle = turnProcess.foldable && turnProcess.hasContent && !alwaysOpen
+
+    const elapsedMs =
+      turnInfo?.start !== undefined && turnInfo?.end !== undefined && !stopped && !failed
+        ? Math.max(1000, turnInfo.end.time - turnInfo.start.time)
+        : null
+
+    const outcome: 'completed' | 'stopped' | 'failed' = stopped
+      ? 'stopped'
+      : failed
+        ? 'failed'
+        : 'completed'
+
+    return (
+      <ApsisTurnProcessView
+        status="settled"
+        turn={targetTurn}
+        messageCount={node.data.messageCount ?? 0}
+        toolCallCount={node.data.toolCallCount ?? 0}
+        subagentCount={node.data.subagentCount ?? 0}
+        inlineReasoning={Boolean(node.data.inlineReasoning)}
+        durationMs={elapsedMs}
+        outcome={outcome}
+        open={open}
+        canToggle={canToggle}
+        onToggle={nextOpen => {
+          turnProcess.setOpen(nextOpen)
+        }}
+        t={t}
+      />
+    )
+  })
+
+  return function ApsisTurnProcessSlot(props: ApsisTurnProcessSlotProps): ReactNode {
+    const hookKey = `${Number(typeof props.useSession === 'function')}:${Number(typeof props.useChat === 'function')}`
+    return <ApsisTurnProcessSlotInner key={hookKey} {...props} />
+  }
+}

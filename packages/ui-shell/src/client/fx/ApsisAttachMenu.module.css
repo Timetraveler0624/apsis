@@ -1,0 +1,262 @@
+@layer apsis-base {
+  .wrap {
+    position: relative;
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+    flex: none;
+  }
+
+  .plusGlyph {
+    display: grid;
+    place-items: center;
+    transition: transform var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .plusGlyph[data-open='true'] {
+    transform: rotate(45deg);
+  }
+
+  .plusIcon {
+    width: var(--apsis-plus-icon);
+    height: var(--apsis-plus-icon);
+    display: block;
+  }
+
+  /* ── Mode A: liquid-gooey merged pill droplets ── */
+  .gooeyAnchor {
+    position: relative;
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+  }
+
+  .gooeyStage {
+    position: absolute !important;
+    left: calc(var(--apsis-gooey-stage-pad) * -1);
+    bottom: calc(var(--apsis-gooey-stage-pad) * -1);
+    width: var(--apsis-gooey-stage-w);
+    height: var(--apsis-gooey-stage-h);
+    pointer-events: none;
+    z-index: var(--apsis-z-popover);
+  }
+
+  .gooeyPillItem {
+    position: absolute;
+    left: var(--apsis-gooey-stage-pad);
+    bottom: var(--apsis-gooey-stage-pad);
+    width: var(--apsis-gooey-pill-w);
+    height: var(--apsis-gooey-pill-h);
+    transform-origin: center center;
+  }
+
+  .gooeyTriggerItem {
+    position: absolute;
+    left: var(--apsis-gooey-stage-pad);
+    bottom: var(--apsis-gooey-stage-pad);
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+  }
+
+  .gooeyPillBtn {
+    width: var(--apsis-gooey-pill-w);
+    height: var(--apsis-gooey-pill-h);
+    padding: 0 var(--apsis-space-3);
+    border: 0;
+    margin: 0;
+    border-radius: var(--apsis-gooey-pill-radius);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    background: transparent;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    white-space: nowrap;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .gooeyPillBtn[data-open='true'] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .gooeyPillBtn:hover:not(:disabled) {
+    color: var(--apsis-text);
+  }
+
+  .gooeyPillBtn:disabled {
+    cursor: default;
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .gooeyTriggerBtn {
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+    padding: 0;
+    border: 0;
+    margin: 0;
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    background: transparent;
+    color: var(--apsis-text-muted);
+    cursor: pointer;
+    pointer-events: auto;
+    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .gooeyTriggerBtn:hover:not(:disabled) {
+    color: var(--apsis-text);
+  }
+
+  .gooeyTriggerBtn:disabled,
+  .glassTriggerBtn:disabled {
+    cursor: default;
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .gooeyTriggerBtn:focus-visible,
+  .gooeyPillBtn:focus-visible,
+  .glassTriggerBtn:focus-visible,
+  .popoverItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  /* ── Mode B / reduced-motion fallback: crisp non-filter smoked popover ── */
+  .glassAnchor {
+    position: relative;
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+  }
+
+  .glassTriggerBtn {
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+    padding: 0;
+    border: 0;
+    margin: 0;
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-muted);
+    cursor: pointer;
+    transition:
+      background var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .glassTriggerBtn:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .glassTriggerBtn[data-open='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-text);
+  }
+
+  .popover {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + var(--apsis-popover-offset));
+    min-width: var(--apsis-popover-min-w);
+    z-index: var(--apsis-z-popover);
+    isolation: isolate;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: var(--apsis-popover-pad);
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-gooey-popover-fill);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    opacity: 0;
+    transform: translateY(var(--apsis-space-1)) scale(0.98);
+    transform-origin: bottom left;
+    pointer-events: none;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .popover::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+
+  .popover[data-open='true'] {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+  }
+
+  .popoverItem {
+    width: 100%;
+    border: 0;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .popoverItem:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .popoverItem:disabled {
+    cursor: default;
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .itemIcon {
+    display: grid;
+    place-items: center;
+    color: var(--apsis-text-muted);
+    flex: none;
+  }
+
+  .wrap[data-apsis-reduced-motion='true'] .plusGlyph,
+  .wrap[data-apsis-reduced-motion='true'] .popover {
+    transition-duration: 0ms;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .plusGlyph,
+    .popover {
+      transition-duration: 0ms;
+    }
+  }
+}

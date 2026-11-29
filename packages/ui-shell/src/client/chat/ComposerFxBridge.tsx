@@ -1,0 +1,745 @@
+import {
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
+import { createPortal } from 'react-dom'
+import {
+  APSIS_ATTACH_MENU_DEFAULTS,
+  ApsisAttachMenu,
+  ApsisBorderBeam,
+  ApsisMetalContextKeeper,
+  ApsisMetalSend,
+  resolveChatFxStage,
+  type ApsisAttachMenuItem,
+  type ApsisMetalSendMode,
+} from '../fx/index.js'
+import type { ShellTranslate } from '../i18n.js'
+import {
+  getSessionMemoryError,
+  hasPendingSessionMemorySwitch,
+  subscribeSessionMemorySync,
+  waitForSessionMemorySwitch,
+} from './apsis-stores.js'
+import { deriveLiveTurnPhase, type LiveChatSnapshotLike } from './TurnProcessNode.js'
+import styles from './ComposerFxBridge.module.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+const MODEL_TRIGGER_SELECTOR = '[data-slot="conversation.input.model"] button[aria-haspopup="menu"]'
+const NATIVE_COMMAND_BTN_SELECTOR = 'button[aria-haspopup="listbox"]'
+const NATIVE_FILE_INPUT_SELECTOR = 'input[type="file"]'
+const EXCLUDED_SEND_ANCESTORS =
+  '[data-slot="conversation.input.model"], [data-slot="conversation.input.right"], [data-slot="conversation.input.attachments"], [data-slot="conversation.input.left"], [data-slot="conversation.input.activity"], [data-apsis-send-proxy]'
+const NON_TRAILING_CONTAINER_MARKERS =
+  '[data-slot="conversation.input.attachments"], [data-slot="conversation.input.left"], input[type="file"], [contenteditable]'
+const OPEN_COMPOSER_OVERLAY_SELECTOR =
+  '[data-composer-overlay] [role="listbox"], [data-composer-overlay] [role="menu"], [data-composer-overlay] [role="option"], [data-composer-overlay] [aria-selected]'
+const IMAGE_ACCEPT_FOCUS_RESTORE_DELAY_MS = 300
+const EMPTY_ATTACHMENT_IDS: readonly string[] = Object.freeze([])
+
+function hasExpandedPopupControl(el: Element | null): boolean {
+  if (!el || typeof el.getAttribute !== 'function') return false
+  if (el.getAttribute('aria-expanded') === 'true') return true
+  const controls = el.getAttribute('aria-controls')
+  return typeof controls === 'string' && controls.trim().length > 0
+}
+
+// ---------------------------------------------------------------------------
+// Crisp icons for ApsisAttachMenu items (strictly currentColor)
+// ---------------------------------------------------------------------------
+
+const FILE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.menuIcon}
+    aria-hidden="true"
+  >
+    <path d="M9.5 2.25H4.75a1.5 1.5 0 0 0-1.5 1.5v8.5a1.5 1.5 0 0 0 1.5 1.5h6.5a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2.25Z" />
+    <path d="M9.25 2.5v3.25h3.25" />
+  </svg>
+)
+
+const IMAGE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.menuIcon}
+    aria-hidden="true"
+  >
+    <rect x="2.25" y="2.75" width="11.5" height="10.5" rx="1.75" />
+    <circle cx="5.75" cy="6.25" r="1.1" fill="currentColor" stroke="none" />
+    <path d="m13.5 10.75-3.1-3.1a.9.9 0 0 0-1.28 0L4 12.75" />
+  </svg>
+)
+
+const COMMAND_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.6"
+    strokeLinecap="round"
+    className={styles.menuIcon}
+    aria-hidden="true"
+  >
+    <path d="M10.25 3 5.75 13" />
+  </svg>
+)
+
+// ---------------------------------------------------------------------------
+// Runtime slot prop contracts (decoupled from DSH plugin packages)
+// ---------------------------------------------------------------------------
+
+export interface InputSlotSessionSnapshotLike {
+  readonly running?: boolean
+  readonly blank?: boolean
+}
+
+export interface InputSlotInputSnapshotLike {
+  readonly draft?: string
+  readonly attachmentIds?: readonly string[]
+  readonly phase?: string
+}
+
+export interface ComposerSlotRuntimeProps {
+  readonly sessionId?: string
+  readonly useSession?: <R>(selector: (snapshot: InputSlotSessionSnapshotLike | undefined) => R) => R
+  readonly useInput?: <R>(selector: (snapshot: InputSlotInputSnapshotLike | undefined) => R) => R
+  readonly useChat?: <R>(selector: (snapshot: LiveChatSnapshotLike) => R) => R
+  readonly useProjection?: <R = unknown>(key: string, selector?: (value: unknown) => R) => R
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+// ---------------------------------------------------------------------------
+// 1. ApsisInputAttachSlot (`conversation.input.left`, id: 'apsis-attach-menu')
+// ---------------------------------------------------------------------------
+
+interface ActiveAcceptOverride {
+  readonly input: HTMLInputElement
+  readonly originalAccept: string | null
+  readonly restore: () => void
+}
+
+function triggerNativeFilePicker(
+  cardEl: HTMLElement | null,
+  acceptImageOnly: boolean,
+  activeOverrideRef: { current: ActiveAcceptOverride | null },
+): void {
+  const fileInput = cardEl?.querySelector<HTMLInputElement>(NATIVE_FILE_INPUT_SELECTOR)
+  if (!fileInput || fileInput.disabled) return
+
+  if (!acceptImageOnly) {
+    // Restore any active image-only override so regular file uploads see the original accept filter.
+    activeOverrideRef.current?.restore()
+    fileInput.click()
+    return
+  }
+
+  // Capture originalAccept ONLY when no override is currently active for this input.
+  let originalAccept: string | null
+  if (activeOverrideRef.current && activeOverrideRef.current.input === fileInput) {
+    originalAccept = activeOverrideRef.current.originalAccept
+    activeOverrideRef.current.restore()
+  } else {
+    activeOverrideRef.current?.restore()
+    originalAccept = fileInput.getAttribute('accept')
+  }
+
+  fileInput.setAttribute('accept', 'image/*')
+
+  let restored = false
+  let focusTimer: ReturnType<typeof setTimeout> | null = null
+
+  const onDone = (): void => {
+    restore()
+  }
+
+  const onWindowFocus = (): void => {
+    if (restored || focusTimer !== null) return
+    focusTimer = setTimeout(() => {
+      focusTimer = null
+      restore()
+    }, IMAGE_ACCEPT_FOCUS_RESTORE_DELAY_MS)
+  }
+
+  const restore = (): void => {
+    if (restored) return
+    restored = true
+    if (focusTimer !== null) {
+      clearTimeout(focusTimer)
+      focusTimer = null
+    }
+    fileInput.removeEventListener('change', onDone)
+    fileInput.removeEventListener('cancel', onDone)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onWindowFocus)
+    }
+    if (originalAccept === null) {
+      fileInput.removeAttribute('accept')
+    } else {
+      fileInput.setAttribute('accept', originalAccept)
+    }
+    if (activeOverrideRef.current?.restore === restore) {
+      activeOverrideRef.current = null
+    }
+  }
+
+  activeOverrideRef.current = {
+    input: fileInput,
+    originalAccept,
+    restore,
+  }
+
+  fileInput.addEventListener('change', onDone)
+  fileInput.addEventListener('cancel', onDone)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onWindowFocus)
+  }
+
+  fileInput.click()
+}
+
+function triggerNativeCommandMenu(cardEl: HTMLElement | null): void {
+  const cmdBtn = cardEl?.querySelector<HTMLButtonElement>(NATIVE_COMMAND_BTN_SELECTOR)
+  if (!cmdBtn || cmdBtn.disabled) return
+  cmdBtn.click()
+}
+
+export function createApsisInputAttachSlot(
+  resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+): (props: ComposerSlotRuntimeProps) => ReactNode {
+  return function ApsisInputAttachSlot(props: ComposerSlotRuntimeProps): ReactNode {
+    const t = resolveT(props.t)
+    const anchorRef = useRef<HTMLSpanElement | null>(null)
+    const cardRef = useRef<HTMLElement | null>(null)
+    const activeAcceptOverrideRef = useRef<ActiveAcceptOverride | null>(null)
+    const [availability, setAvailability] = useState<{
+      readonly canUpload: boolean
+      readonly canCommand: boolean
+    }>({ canUpload: true, canCommand: true })
+
+    useEffect(() => {
+      return () => {
+        activeAcceptOverrideRef.current?.restore()
+      }
+    }, [])
+
+    const syncAvailability = useCallback((cardEl: HTMLElement | null) => {
+      if (!cardEl) return
+      const fileInput = cardEl.querySelector<HTMLInputElement>(NATIVE_FILE_INPUT_SELECTOR)
+      const cmdBtn = cardEl.querySelector<HTMLButtonElement>(NATIVE_COMMAND_BTN_SELECTOR)
+      const canUpload = Boolean(fileInput && !fileInput.disabled)
+      const canCommand = Boolean(cmdBtn && !cmdBtn.disabled)
+      setAvailability(prev =>
+        prev.canUpload === canUpload && prev.canCommand === canCommand
+          ? prev
+          : { canUpload, canCommand },
+      )
+    }, [])
+
+    useIsomorphicLayoutEffect(() => {
+      const cardEl = anchorRef.current?.closest<HTMLElement>('[data-composer-card]') ?? null
+      cardRef.current = cardEl
+      if (!cardEl) return
+
+      cardEl.setAttribute('data-apsis-attach-active', 'true')
+      syncAvailability(cardEl)
+
+      let observer: MutationObserver | null = null
+      if (typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          syncAvailability(cardEl)
+        })
+        observer.observe(cardEl, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['disabled'],
+        })
+      }
+
+      return () => {
+        observer?.disconnect()
+        activeAcceptOverrideRef.current?.restore()
+        cardEl.removeAttribute('data-apsis-attach-active')
+        if (cardRef.current === cardEl) {
+          cardRef.current = null
+        }
+      }
+    }, [syncAvailability])
+
+    const items = useMemo<readonly ApsisAttachMenuItem[]>(
+      () => [
+        {
+          id: 'upload-file',
+          label: t('chat.composer.attach.uploadFile'),
+          icon: FILE_ICON,
+          disabled: !availability.canUpload,
+          onSelect: () => triggerNativeFilePicker(cardRef.current, false, activeAcceptOverrideRef),
+        },
+        {
+          id: 'upload-image',
+          label: t('chat.composer.attach.uploadImage'),
+          icon: IMAGE_ICON,
+          disabled: !availability.canUpload,
+          onSelect: () => triggerNativeFilePicker(cardRef.current, true, activeAcceptOverrideRef),
+        },
+        {
+          id: 'command',
+          label: t('chat.composer.attach.command'),
+          icon: COMMAND_ICON,
+          disabled: !availability.canCommand,
+          onSelect: () => triggerNativeCommandMenu(cardRef.current),
+        },
+      ],
+      [t, availability.canUpload, availability.canCommand],
+    )
+
+    const allDisabled = !availability.canUpload && !availability.canCommand
+
+    return (
+      <>
+        <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
+        <ApsisAttachMenu
+          mode={APSIS_ATTACH_MENU_DEFAULTS.mode}
+          gooeyBlurPx={APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx}
+          items={items}
+          disabled={allDisabled}
+          triggerLabel={t('chat.composer.attach.trigger')}
+        />
+      </>
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ApsisComposerFxBridge (`conversation.input.right`, id: 'apsis-composer-fx')
+// ---------------------------------------------------------------------------
+
+interface NativeSendBtnState {
+  readonly disabled: boolean
+  readonly ariaBusy: boolean
+  readonly ariaLabel: string
+  readonly hasStopRect: boolean
+}
+
+const DEFAULT_NATIVE_BTN_STATE: NativeSendBtnState = {
+  disabled: true,
+  ariaBusy: false,
+  ariaLabel: '',
+  hasStopRect: false,
+}
+
+function readNativeSendBtnState(btn: HTMLButtonElement | null): NativeSendBtnState {
+  if (!btn) return DEFAULT_NATIVE_BTN_STATE
+  return {
+    disabled: btn.disabled,
+    ariaBusy: btn.getAttribute('aria-busy') === 'true' || btn.hasAttribute('data-sending'),
+    ariaLabel: btn.getAttribute('aria-label') ?? '',
+    hasStopRect: btn.querySelector('rect') !== null,
+  }
+}
+
+function sameNativeSendBtnState(a: NativeSendBtnState, b: NativeSendBtnState): boolean {
+  return (
+    a.disabled === b.disabled &&
+    a.ariaBusy === b.ariaBusy &&
+    a.ariaLabel === b.ariaLabel &&
+    a.hasStopRect === b.hasStopRect
+  )
+}
+
+/**
+ * Walks up from the `conversation.input.right` anchor strictly within the bottom toolbar's
+ * trailing container (never crossing into `[data-slot="conversation.input.attachments"]`,
+ * `[data-slot="conversation.input.left"]`, `input[type="file"]`, or `[contenteditable]`)
+ * and selects the LAST matching `button[aria-busy]` (DSH's primary Send/Stop button).
+ */
+export function findTrailingSendButton(
+  anchor: HTMLElement | null,
+  card: HTMLElement,
+): { readonly trailingRoot: HTMLElement | null; readonly sendBtn: HTMLButtonElement | null } {
+  let trailingRoot: HTMLElement | null = null
+  let cur: HTMLElement | null = anchor?.parentElement ?? null
+
+  while (cur && cur !== card) {
+    if (
+      typeof cur.querySelector === 'function' &&
+      cur.querySelector(NON_TRAILING_CONTAINER_MARKERS) !== null
+    ) {
+      break
+    }
+    trailingRoot = cur
+    cur = cur.parentElement
+  }
+
+  if (!trailingRoot || typeof trailingRoot.querySelectorAll !== 'function') {
+    return { trailingRoot, sendBtn: null }
+  }
+
+  const rawCandidates = Array.from(
+    trailingRoot.querySelectorAll<HTMLButtonElement>('button[aria-busy]'),
+  )
+  const filtered = rawCandidates.filter(
+    btn => typeof btn.closest !== 'function' || btn.closest(EXCLUDED_SEND_ANCESTORS) === null,
+  )
+  const sendBtn = filtered.length > 0 ? (filtered[filtered.length - 1] ?? null) : null
+  return { trailingRoot, sendBtn }
+}
+
+export function createApsisComposerFxBridge(
+  resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+): (props: ComposerSlotRuntimeProps) => ReactNode {
+  function ApsisComposerFxBridgeInner(props: ComposerSlotRuntimeProps): ReactNode {
+    const t = resolveT(props.t)
+    const sessionId = props.sessionId
+    const anchorRef = useRef<HTMLSpanElement | null>(null)
+    const mountedRef = useRef(true)
+    const activeSessionIdRef = useRef<string | undefined>(sessionId)
+    activeSessionIdRef.current = sessionId
+    const sendBtnRef = useRef<HTMLButtonElement | null>(null)
+    const waitingForMemoryRef = useRef(false)
+    const memoryWaitSeqRef = useRef(0)
+
+    const [cardEl, setCardEl] = useState<HTMLElement | null>(null)
+    const [sendBtn, setSendBtn] = useState<HTMLButtonElement | null>(null)
+    const [sendProxyHost, setSendProxyHost] = useState<HTMLSpanElement | null>(null)
+    const [modelTriggerBtn, setModelTriggerBtn] = useState<HTMLButtonElement | null>(null)
+    const [nativeBtnState, setNativeBtnState] = useState<NativeSendBtnState>(DEFAULT_NATIVE_BTN_STATE)
+    const [waitingForMemory, setWaitingForMemory] = useState(false)
+
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+      }
+    }, [])
+
+    useEffect(() => {
+      memoryWaitSeqRef.current += 1
+      waitingForMemoryRef.current = false
+      setWaitingForMemory(false)
+    }, [sessionId])
+
+    const memorySwitchPending = useSyncExternalStore(
+      subscribeSessionMemorySync,
+      () => hasPendingSessionMemorySwitch(sessionId),
+      () => false,
+    )
+
+    // Subscribe to DSH session, input, continuation, and live chat phase.
+    // Hook presence is invariant for this keyed inner instance (outer wrapper keys on hook signature).
+    const running =
+      typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.running)) : false
+    const draft =
+      typeof props.useInput === 'function' ? (props.useInput(s => s?.draft) ?? '') : ''
+    const attachmentIds =
+      typeof props.useInput === 'function'
+        ? (props.useInput(s => s?.attachmentIds) ?? EMPTY_ATTACHMENT_IDS)
+        : EMPTY_ATTACHMENT_IDS
+    const attachmentCount = attachmentIds.length
+    const inputPhase =
+      typeof props.useInput === 'function' ? (props.useInput(s => s?.phase) ?? 'plain') : 'plain'
+    const continuationSeq =
+      typeof props.useProjection === 'function'
+        ? props.useProjection<unknown>('conversationContinuation', v => v)
+        : undefined
+    const livePhase =
+      typeof props.useChat === 'function'
+        ? props.useChat(snapshot => deriveLiveTurnPhase(snapshot, running))
+        : deriveLiveTurnPhase(undefined, running)
+
+    const hasSendableText = draft.trim().length > 0 || attachmentCount > 0
+    const draftSignature = `${draft}\u0000${attachmentIds.join(',')}`
+    const draftSignatureRef = useRef(draftSignature)
+    draftSignatureRef.current = draftSignature
+
+    const isSending =
+      nativeBtnState.ariaBusy || inputPhase === 'sending' || inputPhase === 'submitting'
+    const isStopMode =
+      running && !isSending && (nativeBtnState.hasStopRect || !hasSendableText)
+    const isRetryMode =
+      !running &&
+      !isSending &&
+      !hasSendableText &&
+      continuationSeq !== null &&
+      continuationSeq !== undefined &&
+      !nativeBtnState.disabled
+
+    const buttonMode: ApsisMetalSendMode = isStopMode
+      ? 'stop'
+      : isRetryMode
+        ? 'retry'
+        : 'send'
+
+    const buttonModeRef = useRef<ApsisMetalSendMode>(buttonMode)
+    buttonModeRef.current = buttonMode
+    const nativeDisabledRef = useRef<boolean>(nativeBtnState.disabled)
+    nativeDisabledRef.current = nativeBtnState.disabled
+
+    const fxStage = useMemo(
+      () =>
+        resolveChatFxStage({
+          running,
+          hasSendableText,
+          phase: livePhase.phase,
+        }),
+      [running, hasSendableText, livePhase.phase],
+    )
+
+    // Discover [data-composer-card], native Send/Stop button, and model trigger pill;
+    // re-bind safely if InputBar re-renders and clean up all stamped attributes on teardown.
+    useIsomorphicLayoutEffect(() => {
+      const card = anchorRef.current?.closest<HTMLElement>('[data-composer-card]') ?? null
+      setCardEl(card)
+      if (!card) return
+
+      card.setAttribute('data-apsis-beam-host', 'true')
+
+      let boundSendBtn: HTMLButtonElement | null = null
+      let proxyHost: HTMLSpanElement | null = null
+
+      const detachSendProxy = (): void => {
+        if (boundSendBtn) {
+          boundSendBtn.removeAttribute('data-apsis-native-send-hidden')
+          boundSendBtn = null
+        }
+        if (proxyHost) {
+          proxyHost.remove()
+          proxyHost = null
+        }
+        sendBtnRef.current = null
+      }
+
+      const syncDomTargets = (): void => {
+        const { trailingRoot, sendBtn: nextSendBtn } = findTrailingSendButton(
+          anchorRef.current,
+          card,
+        )
+        const nextModelBtn =
+          trailingRoot?.querySelector<HTMLButtonElement>(MODEL_TRIGGER_SELECTOR) ??
+          card.querySelector<HTMLButtonElement>(MODEL_TRIGGER_SELECTOR)
+
+        if (nextSendBtn !== boundSendBtn) {
+          detachSendProxy()
+          if (nextSendBtn && nextSendBtn.parentElement) {
+            boundSendBtn = nextSendBtn
+            boundSendBtn.setAttribute('data-apsis-native-send-hidden', 'true')
+            proxyHost = document.createElement('span')
+            proxyHost.className = styles.sendProxyHost ?? ''
+            proxyHost.setAttribute('data-apsis-send-proxy', 'true')
+            boundSendBtn.insertAdjacentElement('afterend', proxyHost)
+          }
+          sendBtnRef.current = boundSendBtn
+          setSendBtn(boundSendBtn)
+          setSendProxyHost(proxyHost)
+        } else if (boundSendBtn && proxyHost && !proxyHost.isConnected && boundSendBtn.parentElement) {
+          boundSendBtn.insertAdjacentElement('afterend', proxyHost)
+        }
+
+        setModelTriggerBtn(prev => (prev === nextModelBtn ? prev : nextModelBtn))
+
+        const nextBtnState = readNativeSendBtnState(boundSendBtn)
+        setNativeBtnState(prev => (sameNativeSendBtnState(prev, nextBtnState) ? prev : nextBtnState))
+      }
+
+      syncDomTargets()
+
+      let observer: MutationObserver | null = null
+      if (typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          syncDomTargets()
+        })
+        observer.observe(card, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['disabled', 'aria-busy', 'aria-label', 'data-sending'],
+        })
+      }
+
+      return () => {
+        observer?.disconnect()
+        detachSendProxy()
+        card.removeAttribute('data-apsis-beam-host')
+        setSendBtn(null)
+        setSendProxyHost(null)
+        setModelTriggerBtn(null)
+        setCardEl(null)
+      }
+    }, [])
+
+    // Create a fresh RefObject whenever the model trigger element identity changes so
+    // ApsisMetalSend re-binds its chromatic reflection target cleanly.
+    const modelTriggerRef = useMemo<RefObject<HTMLElement | null>>(
+      () => ({ current: modelTriggerBtn }),
+      [modelTriggerBtn],
+    )
+
+    const handleKeepFocus = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
+      event.preventDefault()
+    }, [])
+
+    const dispatchSendWithMemoryGate = useCallback(() => {
+      const targetSessionId = activeSessionIdRef.current
+      if (!hasPendingSessionMemorySwitch(targetSessionId)) {
+        const currentSendBtn = sendBtnRef.current
+        if (currentSendBtn && !currentSendBtn.disabled) {
+          currentSendBtn.click()
+        }
+        return
+      }
+
+      if (buttonModeRef.current !== 'send' || nativeDisabledRef.current) return
+      if (waitingForMemoryRef.current) return
+
+      const expectedSessionId = targetSessionId
+      const expectedDraftSignature = draftSignatureRef.current
+      const expectedMode = 'send' as const
+
+      waitingForMemoryRef.current = true
+      const seq = ++memoryWaitSeqRef.current
+      setWaitingForMemory(true)
+
+      void waitForSessionMemorySwitch(expectedSessionId)
+        .then(() => {
+          if (!mountedRef.current || activeSessionIdRef.current !== expectedSessionId) return
+          if (memoryWaitSeqRef.current !== seq) return
+          // Do not silently dispatch under the wrong mode when switching (e.g. to incognito) failed.
+          if (getSessionMemoryError(expectedSessionId) !== null) return
+          // Abort if the user edited/replaced the draft or attachments while waiting.
+          if (draftSignatureRef.current !== expectedDraftSignature) return
+          // Abort if the primary button flipped away from 'send' (e.g. to 'stop') or became disabled.
+          if (buttonModeRef.current !== expectedMode || nativeDisabledRef.current) return
+          const currentSendBtn = sendBtnRef.current
+          if (!currentSendBtn || currentSendBtn.disabled) return
+          if (
+            typeof currentSendBtn.querySelector === 'function' &&
+            currentSendBtn.querySelector('rect') !== null
+          ) {
+            return
+          }
+          currentSendBtn.click()
+        })
+        .finally(() => {
+          if (memoryWaitSeqRef.current === seq) {
+            waitingForMemoryRef.current = false
+            if (mountedRef.current) {
+              setWaitingForMemory(false)
+            }
+          }
+        })
+    }, [])
+
+    // Gate Enter / Ctrl+Enter / Meta+Enter at capture phase while `set_session_mode` is in flight
+    // so the first prompt never races ahead of an incognito/readonly switch, while leaving slash
+    // command overlays and expanded popup menus untouched.
+    useEffect(() => {
+      if (!cardEl || typeof cardEl.addEventListener !== 'function') return
+      const onKeyDownCapture = (event: KeyboardEvent): void => {
+        if (event.key !== 'Enter') return
+        if (event.isComposing || event.keyCode === 229) return
+        if (event.shiftKey || event.altKey) return
+        const target = event.target as Element | null
+        if (
+          target &&
+          typeof target.closest === 'function' &&
+          target.closest('button, [role="menuitem"], [role="option"], [data-composer-overlay]')
+        ) {
+          return
+        }
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+        if (hasExpandedPopupControl(target) || hasExpandedPopupControl(activeEl)) {
+          return
+        }
+        if (
+          typeof cardEl.querySelector === 'function' &&
+          cardEl.querySelector(OPEN_COMPOSER_OVERLAY_SELECTOR) !== null
+        ) {
+          return
+        }
+        if (buttonModeRef.current !== 'send' || nativeDisabledRef.current) return
+        const sid = activeSessionIdRef.current
+        if (!hasPendingSessionMemorySwitch(sid) && !waitingForMemoryRef.current) return
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        dispatchSendWithMemoryGate()
+      }
+      cardEl.addEventListener('keydown', onKeyDownCapture, true)
+      return () => {
+        cardEl.removeEventListener('keydown', onKeyDownCapture, true)
+      }
+    }, [cardEl, dispatchSendWithMemoryGate])
+
+    const handleStopClick = useCallback(() => {
+      sendBtnRef.current?.click()
+    }, [])
+
+    const isMemoryGateBusy = buttonMode !== 'stop' && (memorySwitchPending || waitingForMemory)
+    const proxyDisabled =
+      nativeBtnState.disabled || (buttonMode !== 'stop' && waitingForMemory)
+
+    const canSend = isRetryMode
+      ? !proxyDisabled
+      : hasSendableText && !proxyDisabled && !isSending
+
+    const proxyTitle = nativeBtnState.ariaLabel || undefined
+
+    return (
+      <>
+        <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
+        <ApsisMetalContextKeeper />
+
+        {cardEl && typeof document !== 'undefined'
+          ? createPortal(
+              <ApsisBorderBeam overlayOnly active={fxStage.stage === 'streaming'} />,
+              cardEl,
+            )
+          : null}
+
+        {sendProxyHost && sendBtn && typeof document !== 'undefined'
+          ? createPortal(
+              <ApsisMetalSend
+                canSend={canSend}
+                running={running}
+                mode={buttonMode}
+                disabled={proxyDisabled}
+                ariaBusy={isSending || isMemoryGateBusy}
+                reflectTargetRef={modelTriggerRef}
+                onMouseDown={handleKeepFocus}
+                onSend={dispatchSendWithMemoryGate}
+                onStop={handleStopClick}
+                sendLabel={t('chat.composer.send')}
+                stopLabel={t('chat.composer.stop')}
+                retryLabel={t('chat.composer.retryFailed')}
+                {...(proxyTitle ? { title: proxyTitle } : {})}
+              />,
+              sendProxyHost,
+            )
+          : null}
+      </>
+    )
+  }
+
+  return function ApsisComposerFxBridge(props: ComposerSlotRuntimeProps): ReactNode {
+    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}:${Number(typeof props.useInput === 'function')}:${Number(typeof props.useProjection === 'function')}:${Number(typeof props.useChat === 'function')}`
+    return <ApsisComposerFxBridgeInner key={hookKey} {...props} />
+  }
+}

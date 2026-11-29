@@ -1,0 +1,243 @@
+@property --apsis-beam-angle {
+  syntax: '<angle>';
+  initial-value: 18deg;
+  inherits: true;
+}
+
+@property --apsis-beam-drift {
+  syntax: '<angle>';
+  initial-value: 205deg;
+  inherits: true;
+}
+
+@layer apsis-base {
+  .shell {
+    position: relative;
+    border-radius: var(--apsis-beam-radius, var(--apsis-radius-xl));
+    overflow: visible;
+  }
+
+  .overlayShell {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    z-index: 0;
+    overflow: visible;
+  }
+
+  .overlayShell .innerSpill,
+  .overlayShell .rimStatic,
+  .overlayShell .coreLib {
+    overflow: hidden;
+  }
+
+  .content {
+    position: relative;
+    z-index: 2;
+  }
+
+  .underlay {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: 0;
+    transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+  }
+
+  .shell[data-apsis-beam-active='true'] .underlay {
+    opacity: 1;
+    transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+  }
+
+  .haloFar {
+    position: absolute;
+    inset: calc(var(--apsis-beam-spread) * -0.92);
+    border-radius: calc(var(--apsis-beam-radius, var(--apsis-radius-xl)) + var(--apsis-beam-spread));
+    background: conic-gradient(
+      from var(--apsis-beam-angle) at 50% 50%,
+      color-mix(in srgb, var(--apsis-beam-teal) 14%, transparent) 0deg,
+      color-mix(in srgb, var(--apsis-beam-amber) 76%, transparent) 55deg,
+      color-mix(in srgb, var(--apsis-beam-amber-soft) 44%, transparent) 115deg,
+      color-mix(in srgb, var(--apsis-beam-teal-deep) 24%, transparent) 168deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 82%, transparent) 232deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 42%, transparent) 292deg,
+      color-mix(in srgb, var(--apsis-beam-amber) 22%, transparent) 336deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 14%, transparent) 360deg
+    );
+    filter: blur(calc(var(--apsis-beam-spread) * 0.88));
+    opacity: calc(var(--apsis-beam-opacity) * 0.92);
+    animation: apsisBeamOrbit var(--apsis-beam-duration) linear infinite;
+    will-change: opacity;
+  }
+
+  .haloMid {
+    position: absolute;
+    inset: calc(var(--apsis-beam-spread) * -0.34);
+    border-radius: calc(
+      var(--apsis-beam-radius, var(--apsis-radius-xl)) + var(--apsis-beam-spread) * 0.36
+    );
+    background: conic-gradient(
+      from var(--apsis-beam-drift) at 50% 50%,
+      transparent 0deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 72%, transparent) 48deg,
+      color-mix(in srgb, var(--apsis-beam-teal-deep) 22%, transparent) 118deg,
+      color-mix(in srgb, var(--apsis-beam-amber) 70%, transparent) 208deg,
+      color-mix(in srgb, var(--apsis-warm) 36%, transparent) 268deg,
+      transparent 330deg
+    );
+    filter: blur(calc(var(--apsis-beam-spread) * 0.42));
+    opacity: calc(var(--apsis-beam-opacity) * 0.78);
+    animation: apsisBeamCounter var(--apsis-beam-duration-slow) linear infinite;
+  }
+
+  .coreLib {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    mix-blend-mode: screen;
+  }
+
+  .mirror {
+    width: 100%;
+    height: 100%;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .rimOverlay {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+  }
+
+  .shell[data-apsis-beam-active='true'] .rimOverlay {
+    opacity: 1;
+    transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+  }
+
+  .rimSoft {
+    position: absolute;
+    inset: calc(var(--apsis-line-width) * -1);
+    border-radius: calc(var(--apsis-beam-radius, var(--apsis-radius-xl)) + var(--apsis-line-width));
+    padding: var(--apsis-beam-rim-width);
+    background: conic-gradient(
+      from var(--apsis-beam-angle) at 50% 50%,
+      transparent 0deg,
+      color-mix(in srgb, var(--apsis-beam-amber) 68%, transparent) 55deg,
+      transparent 130deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 68%, transparent) 228deg,
+      transparent 310deg
+    );
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+    filter: blur(var(--apsis-beam-rim-blur));
+    opacity: calc(var(--apsis-beam-opacity) * 0.56);
+    animation: apsisBeamOrbit var(--apsis-beam-duration) linear infinite;
+  }
+
+  .innerSpill {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background:
+      radial-gradient(
+        54% 68% at 16% 100%,
+        color-mix(in srgb, var(--apsis-beam-teal) 18%, transparent),
+        transparent 72%
+      ),
+      radial-gradient(
+        56% 68% at 84% 0%,
+        color-mix(in srgb, var(--apsis-beam-amber) 18%, transparent),
+        transparent 72%
+      );
+    opacity: calc(var(--apsis-beam-opacity) * 0.68);
+  }
+
+  /* Reduced motion: static hairline border with zero animation or diffuse flicker */
+  .rimStatic {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    border-radius: inherit;
+    padding: var(--apsis-line-width);
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--apsis-beam-teal) 54%, transparent),
+      color-mix(in srgb, var(--apsis-beam-amber) 54%, transparent)
+    );
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    opacity: 0;
+  }
+
+  .shell[data-apsis-beam-active='true'][data-apsis-reduced-motion='true'] .rimStatic {
+    opacity: 1;
+  }
+
+  .shell[data-apsis-reduced-motion='true'] .haloFar,
+  .shell[data-apsis-reduced-motion='true'] .haloMid,
+  .shell[data-apsis-reduced-motion='true'] .rimSoft {
+    animation: none;
+  }
+
+  .shell[data-apsis-reduced-motion='true'] .underlay,
+  .shell[data-apsis-reduced-motion='true'] .rimOverlay {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .haloFar,
+    .haloMid,
+    .rimSoft {
+      animation: none;
+    }
+
+    .underlay,
+    .rimOverlay {
+      display: none;
+    }
+
+    .shell[data-apsis-beam-active='true'] .rimStatic {
+      opacity: 1;
+    }
+  }
+}
+
+@keyframes apsisBeamOrbit {
+  from {
+    --apsis-beam-angle: 18deg;
+  }
+  to {
+    --apsis-beam-angle: 378deg;
+  }
+}
+
+@keyframes apsisBeamCounter {
+  from {
+    --apsis-beam-drift: 205deg;
+  }
+  to {
+    --apsis-beam-drift: -155deg;
+  }
+}

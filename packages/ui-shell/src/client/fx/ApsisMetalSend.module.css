@@ -1,0 +1,134 @@
+@layer apsis-base {
+  .slot {
+    position: relative;
+    width: var(--apsis-send);
+    height: var(--apsis-send);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+
+  /* Adapter owns .metal-fx-glow-svg opacity + transition:
+     !important in @layer apsis-base outranks metal-fx's unlayered non-!important rule. */
+  .slot :global(.metal-fx-glow-svg) {
+    opacity: 0 !important;
+    transition: opacity var(--apsis-metal-glow-fade) var(--apsis-ease-out);
+  }
+
+  .slot[data-apsis-metal-glow='true'] :global(.metal-fx-glow-svg) {
+    opacity: var(--apsis-metal-glow-opacity) !important;
+  }
+
+  .innerBtn {
+    width: var(--apsis-send);
+    height: var(--apsis-send);
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    color: var(--apsis-metal-ink);
+    background: transparent;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+    opacity: 1;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-press) var(--apsis-ease-out);
+  }
+
+  .innerBtn:disabled {
+    cursor: default;
+    opacity: var(--apsis-metal-idle-ink-opacity);
+  }
+
+  .innerBtn:not(:disabled):active {
+    transform: scale(0.95);
+  }
+
+  .innerBtn:focus-visible,
+  .stopBtn:focus-visible,
+  .fallbackBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .arrowIcon {
+    width: var(--apsis-send-icon);
+    height: var(--apsis-send-icon);
+    display: block;
+  }
+
+  .stopBtn {
+    width: var(--apsis-send);
+    height: var(--apsis-send);
+    border-radius: var(--apsis-radius-full);
+    border: 0;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    place-items: center;
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    cursor: pointer;
+    transition:
+      background var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-press) var(--apsis-ease-out);
+  }
+
+  .stopBtn:hover {
+    background: var(--apsis-selected-hover);
+  }
+
+  .stopBtn:active {
+    transform: scale(0.95);
+  }
+
+  .stopIcon {
+    width: var(--apsis-metal-stop-icon);
+    height: var(--apsis-metal-stop-icon);
+    display: block;
+  }
+
+  .fallbackBtn {
+    width: var(--apsis-send);
+    height: var(--apsis-send);
+    border-radius: var(--apsis-radius-full);
+    border: 0;
+    padding: 0;
+    margin: 0;
+    display: grid;
+    place-items: center;
+    background: var(--apsis-metal-fill);
+    color: var(--apsis-metal-ink);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    cursor: pointer;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .fallbackBtn:disabled {
+    cursor: default;
+    opacity: var(--apsis-metal-idle-ink-opacity);
+  }
+
+  /* Offscreen parked 1x1 paused keeper preventing metal-fx 2.0.10 shared WebGL loseContext() bug */
+  .keeper {
+    position: fixed;
+    left: var(--apsis-metal-keeper-offset);
+    top: var(--apsis-metal-keeper-offset);
+    width: 1px;
+    height: 1px;
+    pointer-events: none;
+    opacity: 0;
+    overflow: hidden;
+  }
+
+  .keeperBox {
+    display: block;
+    width: 1px;
+    height: 1px;
+  }
+}

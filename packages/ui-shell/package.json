@@ -27,7 +27,8 @@
     "test": "vitest run",
     "lint:tokens": "node ./scripts/check-tokens.mjs",
     "showcase": "node ./scripts/prepare-fonts.mjs && vite --config ./showcase/vite.config.ts",
-    "capture:batch0": "node ./scripts/capture-batch0.mjs"
+    "capture:batch0": "node ./scripts/capture-batch0.mjs",
+    "capture:batch1": "node ./scripts/capture-batch1.mjs"
   },
   "dsh": {
     "client": {
@@ -61,7 +62,11 @@
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
+    "border-beam": "catalog:",
+    "liquid-gooey": "catalog:",
+    "metal-fx": "catalog:",
     "playwright-core": "catalog:",
+    "thinking-orbs": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vite": "catalog:",

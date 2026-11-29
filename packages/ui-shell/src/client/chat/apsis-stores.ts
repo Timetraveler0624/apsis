@@ -1,0 +1,1117 @@
+import { useCallback, useRef, useSyncExternalStore } from 'react'
+import type { ApsisShellLocaleKey } from '../i18n.js'
+import type { HostObservable } from '../shell/layout-store.js'
+
+export type { HostObservable } from '../shell/layout-store.js'
+
+// ---------------------------------------------------------------------------
+// Session ID normalization (`^s_` strip defense across Apsis backend stores)
+// ---------------------------------------------------------------------------
+
+const SESSION_PREFIX_RE = /^s_/
+
+/**
+ * Strips the leading `s_` prefix emitted by some DSH client call sites so keys
+ * match the canonical IDs persisted by `@apsis-ai/memory` and `@apsis-ai/agent-profile`.
+ */
+export function normalizeApsisSessionId(sessionId: string | undefined | null): string {
+  if (typeof sessionId !== 'string') return ''
+  const trimmed = sessionId.trim()
+  if (!trimmed) return ''
+  return trimmed.replace(SESSION_PREFIX_RE, '')
+}
+
+/**
+ * Looks up a session-keyed record defending against the `s_` prefix mismatch:
+ * 1. Exact raw trimmed key
+ * 2. Prefix-stripped normalized key (`sessionId.replace(/^s_/, '')`)
+ * 3. Prefixed fallback (`s_${normalized}`) when the caller passed a bare ID
+ */
+export function lookupBySessionId<T>(
+  map: Readonly<Record<string, T>> | undefined | null,
+  sessionId: string | undefined | null,
+): T | undefined {
+  if (!map || typeof sessionId !== 'string') return undefined
+  const raw = sessionId.trim()
+  if (!raw) return undefined
+  if (Object.prototype.hasOwnProperty.call(map, raw)) {
+    return map[raw]
+  }
+  const normalized = normalizeApsisSessionId(raw)
+  if (normalized && normalized !== raw && Object.prototype.hasOwnProperty.call(map, normalized)) {
+    return map[normalized]
+  }
+  if (normalized && !raw.startsWith('s_')) {
+    const prefixed = `s_${normalized}`
+    if (Object.prototype.hasOwnProperty.call(map, prefixed)) {
+      return map[prefixed]
+    }
+  }
+  return undefined
+}
+
+/**
+ * Checks whether a session ID list (e.g. `pendingDeleteSessionIds`) contains `sessionId`,
+ * matching both raw and `^s_`-stripped forms.
+ */
+export function includesSessionId(
+  list: readonly string[] | undefined | null,
+  sessionId: string | undefined | null,
+): boolean {
+  if (!list || list.length === 0 || typeof sessionId !== 'string') return false
+  const raw = sessionId.trim()
+  if (!raw) return false
+  const normalized = normalizeApsisSessionId(raw)
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue
+    const trimmedEntry = entry.trim()
+    if (!trimmedEntry) continue
+    if (trimmedEntry === raw || normalizeApsisSessionId(trimmedEntry) === normalized) {
+      return true
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Defensive snapshot & client interfaces (zero runtime coupling to other plugins)
+// ---------------------------------------------------------------------------
+
+export interface ApsisLastErrorLike {
+  readonly at: number
+  readonly where: string
+  readonly message: string
+}
+
+// -- @apsis-ai/core-infra ---------------------------------------------------
+
+export interface ApsisBackgroundTaskSummaryLike {
+  readonly id: string
+  readonly kind: string
+  readonly label?: string
+  readonly scopeKey?: string
+  readonly priority?: 'high' | 'normal' | 'low'
+  readonly enqueuedAt?: number
+  readonly startedAt?: number
+}
+
+export interface ApsisSchedulerSnapshotLike {
+  readonly revision?: number
+  readonly foregroundBusy: boolean
+  readonly yieldCooldownActive: boolean
+  readonly runningTasks: readonly ApsisBackgroundTaskSummaryLike[]
+  readonly queuedTasks: readonly ApsisBackgroundTaskSummaryLike[]
+  readonly recentFinishedTasks?: readonly unknown[]
+}
+
+export interface ApsisCoreInfraSnapshotLike {
+  readonly revision?: number
+  readonly scheduler?: ApsisSchedulerSnapshotLike
+  readonly lastError?: ApsisLastErrorLike | null
+}
+
+export interface ApsisCoreInfraClientLike {
+  readonly store: HostObservable<ApsisCoreInfraSnapshotLike | null>
+  refresh?(topic?: string): Promise<void>
+}
+
+// -- @apsis-ai/memory -------------------------------------------------------
+
+export type ApsisSessionMemoryMode = 'write' | 'readonly' | 'incognito'
+
+export type ApsisSessionMemoryModeReason = 'user' | 'fork_readonly' | 'group'
+
+export type ApsisEffectiveMemoryModeReason = ApsisSessionMemoryModeReason | 'pending_delete'
+
+export interface ApsisDreamingProgressLike {
+  readonly done: number
+  readonly total: number
+  readonly phase: string
+}
+
+export interface ApsisDreamingStatusLike {
+  readonly state: 'idle' | 'queued' | 'running'
+  readonly progress?: ApsisDreamingProgressLike
+  readonly lastCompletedAt?: number
+  readonly processedSessions?: number
+}
+
+export interface ApsisAgentMemoryViewLike {
+  readonly agentId?: string
+  readonly dreaming?: ApsisDreamingStatusLike
+  readonly soloAwaySummary?: string | null
+  readonly pendingGrowthProposals?: readonly unknown[]
+}
+
+export interface ApsisMemorySnapshotLike {
+  readonly revision?: number
+  readonly defaultAgentId?: string
+  readonly sessionModes?: Readonly<Record<string, ApsisSessionMemoryMode>>
+  readonly sessionModeReasons?: Readonly<Record<string, ApsisSessionMemoryModeReason>>
+  readonly sessionAgents?: Readonly<Record<string, string>>
+  readonly pendingDeleteSessionIds?: readonly string[]
+  readonly agents?: Readonly<Record<string, ApsisAgentMemoryViewLike>>
+  readonly conflictFiles?: readonly string[]
+  readonly lastError?: ApsisLastErrorLike | null
+}
+
+export interface ApsisMemoryClientLike {
+  readonly store: HostObservable<ApsisMemorySnapshotLike | null>
+  refresh?(): Promise<void>
+  setSessionMode?(sessionId: string, mode: ApsisSessionMemoryMode): Promise<void>
+  bindSessionToAgent?(sessionId: string, agentId: string): Promise<void>
+}
+
+// -- @apsis-ai/agent-profile ------------------------------------------------
+
+export type ApsisSessionModeKind = 'chat' | 'task' | 'creator' | 'custom' | 'legacy'
+
+export interface ApsisAgentProfileSummaryLike {
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly defaultMode?: 'chat' | 'task'
+  readonly defaultWorkspace?: string
+}
+
+export interface ApsisSessionAgentModeViewLike {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly presetId: string | null
+  readonly modeKind: ApsisSessionModeKind
+  readonly locked: boolean
+  readonly planModeActive?: boolean
+  readonly planModePending?: boolean
+  readonly handoffFromSessionId?: string
+  readonly handoffSummary?: string
+  readonly handoffNote?: string
+  readonly handoffCreatedAt?: string
+}
+
+export interface ApsisModePresetViewLike {
+  readonly presetId: string
+  readonly modeKind: ApsisSessionModeKind
+  readonly name?: string
+  readonly description?: string
+  readonly isDefault?: boolean
+  readonly broken?: string
+}
+
+export interface ApsisAgentProfileSnapshotLike {
+  readonly revision?: number
+  readonly defaultAgentId?: string
+  readonly activeAgentId?: string
+  readonly profiles?: readonly ApsisAgentProfileSummaryLike[]
+  readonly availablePresets?: readonly ApsisModePresetViewLike[]
+  readonly sessions?: Readonly<Record<string, ApsisSessionAgentModeViewLike>>
+  readonly lastError?: ApsisLastErrorLike | null
+}
+
+export interface ApsisAgentProfileClientLike {
+  readonly store: HostObservable<ApsisAgentProfileSnapshotLike | null>
+  refresh?(): Promise<void>
+  bindSession?(sessionId: string, agentId: string, preservePreset?: boolean): Promise<unknown>
+  selectSessionMode?(sessionId: string, mode: string): Promise<unknown>
+  handoffToTask?(options: {
+    readonly fromSessionId: string
+    readonly summary?: string
+    readonly note?: string
+    readonly cwd?: string
+  }): Promise<unknown>
+  setActiveAgent?(agentId: string): Promise<unknown>
+}
+
+// -- @apsis-ai/web-providers ------------------------------------------------
+
+export type ApsisWebRouteResolutionKind =
+  | 'deepseek-native'
+  | 'model-grounding'
+  | 'third-party'
+  | 'explicit-provider'
+  | 'disabled'
+  | 'unconfigured'
+
+export interface ApsisWebRouteResolutionLike {
+  readonly requestedProvider?: string
+  readonly llmProvider?: string
+  readonly resolvedProviderId: string | null
+  readonly kind: ApsisWebRouteResolutionKind
+  readonly reason: string
+}
+
+export interface ApsisWebProviderStatusLike {
+  readonly id: string
+  readonly kind?: string
+  readonly title?: string
+  readonly enabled: boolean
+  readonly configured: boolean
+  readonly ready: boolean
+  readonly model?: string
+  readonly note?: string
+}
+
+export interface ApsisWebProvidersSnapshotLike {
+  readonly revision?: number
+  readonly enableWebSearch: boolean
+  readonly preferNativeModelSearch?: boolean
+  readonly activeWebSearchProvider?: string
+  readonly activeWebFetchProvider?: string
+  readonly fetchHealthy: boolean
+  readonly providers?: readonly ApsisWebProviderStatusLike[]
+  readonly currentRoute?: ApsisWebRouteResolutionLike
+  readonly lastError?: ApsisLastErrorLike | null
+}
+
+export interface ApsisWebProvidersClientLike {
+  readonly store: HostObservable<ApsisWebProvidersSnapshotLike | null>
+  refresh?(): Promise<void>
+  probeRoute?(llmProvider?: string): Promise<ApsisWebRouteResolutionLike>
+}
+
+// -- Client lookup bundle ---------------------------------------------------
+
+export interface ApsisServiceLookupLike {
+  get?(name: string): unknown
+}
+
+export interface ApsisClientsBundle {
+  readonly coreInfra?: ApsisCoreInfraClientLike
+  readonly memory?: ApsisMemoryClientLike
+  readonly agentProfile?: ApsisAgentProfileClientLike
+  readonly webProviders?: ApsisWebProvidersClientLike
+}
+
+// ---------------------------------------------------------------------------
+// Internal guards & helpers
+// ---------------------------------------------------------------------------
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isHostObservableLike<T>(value: unknown): value is HostObservable<T> {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  return typeof rec.getSnapshot === 'function' && typeof rec.subscribe === 'function'
+}
+
+function hasObservableStore<T>(value: unknown): value is { readonly store: HostObservable<T> } {
+  if (!value || typeof value !== 'object') return false
+  return isHostObservableLike((value as Record<string, unknown>).store)
+}
+
+function isValidMemoryMode(value: unknown): value is ApsisSessionMemoryMode {
+  return value === 'write' || value === 'readonly' || value === 'incognito'
+}
+
+function isValidMemoryModeReason(value: unknown): value is ApsisSessionMemoryModeReason {
+  return value === 'user' || value === 'fork_readonly' || value === 'group'
+}
+
+function isValidModeKind(value: unknown): value is ApsisSessionModeKind {
+  return (
+    value === 'chat' ||
+    value === 'task' ||
+    value === 'creator' ||
+    value === 'custom' ||
+    value === 'legacy'
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Pure resolvers (shared by Live Host & Showcase)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mirrors `classifyPresetModeKind` from `@apsis-ai/agent-profile` so cold-session
+ * fallbacks classify `useProjection('agentPreset')` identically.
+ */
+export function classifyApsisPresetModeKind(
+  presetId: string | null | undefined,
+): ApsisSessionModeKind {
+  const normalized = nonEmptyString(presetId)
+  if (!normalized) return 'task'
+  if (normalized === 'apsis-chat') return 'chat'
+  if (normalized === 'apsis-task') return 'task'
+  if (normalized === 'apsis-creator') return 'creator'
+  if (
+    normalized === 'apsis' ||
+    normalized === 'standard' ||
+    normalized === 'ptc' ||
+    normalized === 'minimal' ||
+    normalized === 'cordis'
+  ) {
+    return 'legacy'
+  }
+  return 'custom'
+}
+
+export interface ResolveSessionAgentInput {
+  readonly sessionId: string | undefined | null
+  readonly sessionBlank?: boolean
+  readonly presetProjection?: string | null
+  readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+}
+
+export interface ResolvedSessionAgentView {
+  readonly sessionId: string
+  readonly agentId: string | null
+  readonly displayName: string | null
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly bio: string
+  readonly presetId: string | null
+  readonly modeKind: ApsisSessionModeKind
+  readonly locked: boolean
+  readonly planModeActive: boolean
+  readonly planModePending: boolean
+  readonly handoffFromSessionId?: string
+  readonly handoffSummary?: string
+  readonly handoffNote?: string
+  readonly handoffCreatedAt?: string
+  readonly isColdFallback: boolean
+  readonly profileFound: boolean
+}
+
+/**
+ * Resolves the active agent identity, mode, lock state, and handoff provenance
+ * for a single-chat session, applying the 4-level cold-session fallback chain:
+ * `agents.sessions[sid]?.agentId ?? memory.sessionAgents[sid] ?? agents.activeAgentId ?? agents.defaultAgentId`
+ * (plus `memory.defaultAgentId` when `agent-profile` is disabled/loading).
+ */
+export function resolveSessionAgentView(
+  input: ResolveSessionAgentInput,
+): ResolvedSessionAgentView {
+  const normalizedSessionId = normalizeApsisSessionId(input.sessionId)
+  const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
+  const memoryAgentId = lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)
+
+  const agentId =
+    nonEmptyString(liveSession?.agentId) ??
+    nonEmptyString(memoryAgentId) ??
+    nonEmptyString(input.agentsSnapshot?.activeAgentId) ??
+    nonEmptyString(input.agentsSnapshot?.defaultAgentId) ??
+    nonEmptyString(input.memorySnapshot?.defaultAgentId) ??
+    null
+
+  const profile = agentId
+    ? input.agentsSnapshot?.profiles?.find(item => item.agentId === agentId)
+    : undefined
+
+  const presetId =
+    nonEmptyString(liveSession?.presetId) ?? nonEmptyString(input.presetProjection) ?? null
+
+  const modeKind: ApsisSessionModeKind = isValidModeKind(liveSession?.modeKind)
+    ? liveSession.modeKind
+    : presetId !== null
+      ? classifyApsisPresetModeKind(presetId)
+      : profile?.defaultMode === 'chat' || profile?.defaultMode === 'task'
+        ? profile.defaultMode
+        : 'task'
+
+  const locked =
+    typeof liveSession?.locked === 'boolean' ? liveSession.locked : !input.sessionBlank
+
+  const displayName = nonEmptyString(profile?.displayName) ?? agentId
+  const avatar = nonEmptyString(profile?.avatar)
+  const accentColor = nonEmptyString(profile?.accentColor)
+  const bio = typeof profile?.bio === 'string' ? profile.bio : ''
+
+  return {
+    sessionId: normalizedSessionId,
+    agentId,
+    displayName,
+    ...(avatar ? { avatar } : {}),
+    ...(accentColor ? { accentColor } : {}),
+    bio,
+    presetId,
+    modeKind,
+    locked,
+    planModeActive: Boolean(liveSession?.planModeActive),
+    planModePending: Boolean(liveSession?.planModePending),
+    ...(liveSession?.handoffFromSessionId
+      ? { handoffFromSessionId: liveSession.handoffFromSessionId }
+      : {}),
+    ...(liveSession?.handoffSummary ? { handoffSummary: liveSession.handoffSummary } : {}),
+    ...(liveSession?.handoffNote ? { handoffNote: liveSession.handoffNote } : {}),
+    ...(liveSession?.handoffCreatedAt
+      ? { handoffCreatedAt: liveSession.handoffCreatedAt }
+      : {}),
+    isColdFallback: liveSession === undefined,
+    profileFound: profile !== undefined,
+  }
+}
+
+export interface ResolveSessionMemoryInput {
+  readonly sessionId: string | undefined | null
+  readonly sessionBlank?: boolean
+  readonly agentLocked?: boolean
+  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+  readonly hasMemoryClient?: boolean
+}
+
+export type MemoryDisplayVariant = 'ghost' | 'pill'
+
+export type MemoryAvailability = 'ready' | 'loading' | 'unavailable'
+
+export interface ResolvedSessionMemoryView {
+  readonly sessionId: string
+  readonly availability: MemoryAvailability
+  readonly mode: ApsisSessionMemoryMode
+  readonly reason?: ApsisEffectiveMemoryModeReason
+  readonly isPendingDelete: boolean
+  readonly isForkReadonly: boolean
+  readonly locked: boolean
+  readonly canSwitch: boolean
+  readonly displayVariant: MemoryDisplayVariant
+}
+
+/**
+ * Resolves the effective session memory mode (`write` / `readonly` / `incognito`),
+ * availability (`ready` / `loading` / `unavailable`), lock state, reason, and visual
+ * display variant (`ghost` for default `write`, `pill` for `readonly`, `incognito`,
+ * fork-readonly, or pending-delete).
+ */
+export function resolveSessionMemoryView(
+  input: ResolveSessionMemoryInput,
+): ResolvedSessionMemoryView {
+  const normalizedSessionId = normalizeApsisSessionId(input.sessionId)
+
+  if (input.hasMemoryClient === false) {
+    return {
+      sessionId: normalizedSessionId,
+      availability: 'unavailable',
+      mode: 'write',
+      isPendingDelete: false,
+      isForkReadonly: false,
+      locked: true,
+      canSwitch: false,
+      displayVariant: 'ghost',
+    }
+  }
+
+  if (input.memorySnapshot === null || input.memorySnapshot === undefined) {
+    return {
+      sessionId: normalizedSessionId,
+      availability: 'loading',
+      mode: 'write',
+      isPendingDelete: false,
+      isForkReadonly: false,
+      locked: true,
+      canSwitch: false,
+      displayVariant: 'ghost',
+    }
+  }
+
+  const isPendingDelete = includesSessionId(
+    input.memorySnapshot.pendingDeleteSessionIds,
+    input.sessionId,
+  )
+
+  const rawMode = lookupBySessionId(input.memorySnapshot.sessionModes, input.sessionId)
+  const rawReason = lookupBySessionId(input.memorySnapshot.sessionModeReasons, input.sessionId)
+
+  const validMode = isValidMemoryMode(rawMode) ? rawMode : undefined
+  const validReason = isValidMemoryModeReason(rawReason) ? rawReason : undefined
+
+  const isForkReadonly = !isPendingDelete && validReason === 'fork_readonly'
+  const reason: ApsisEffectiveMemoryModeReason | undefined = isPendingDelete
+    ? 'pending_delete'
+    : validReason
+
+  // Mirrors `@apsis-ai/memory`: pending-delete downgrades `'write'` -> `'readonly'`
+  // while preserving `'incognito'` so incognito sessions never start reading memory.
+  const mode: ApsisSessionMemoryMode = isPendingDelete
+    ? validMode === 'incognito'
+      ? 'incognito'
+      : 'readonly'
+    : validMode ?? (isForkReadonly ? 'readonly' : 'write')
+
+  const locked =
+    !input.sessionBlank || Boolean(input.agentLocked) || isPendingDelete || isForkReadonly
+
+  const canSwitch = !locked && normalizedSessionId.length > 0
+
+  const displayVariant: MemoryDisplayVariant =
+    mode === 'write' && !isForkReadonly && !isPendingDelete ? 'ghost' : 'pill'
+
+  return {
+    sessionId: normalizedSessionId,
+    availability: 'ready',
+    mode,
+    ...(reason ? { reason } : {}),
+    isPendingDelete,
+    isForkReadonly,
+    locked,
+    canSwitch,
+    displayVariant,
+  }
+}
+
+export type WebReadinessStatus = 'ready' | 'degraded' | 'unconfigured' | 'disabled'
+
+export interface ResolvedWebStatusView {
+  readonly status: WebReadinessStatus
+  readonly enableWebSearch: boolean
+  readonly fetchHealthy: boolean
+  readonly routeKind: ApsisWebRouteResolutionKind | 'unknown'
+  readonly resolvedProviderId: string | null
+  readonly routeReason: string
+  readonly readyProviderIds: readonly string[]
+  readonly readyCount: number
+  readonly totalProviders: number
+  readonly hasSnapshot: boolean
+}
+
+/**
+ * Summarizes `@apsis-ai/web-providers` readiness for compact single-chat status indicators.
+ */
+export function resolveWebStatusView(
+  webSnapshot: ApsisWebProvidersSnapshotLike | null | undefined,
+): ResolvedWebStatusView {
+  if (!webSnapshot) {
+    return {
+      status: 'unconfigured',
+      enableWebSearch: false,
+      fetchHealthy: false,
+      routeKind: 'unknown',
+      resolvedProviderId: null,
+      routeReason: '',
+      readyProviderIds: [],
+      readyCount: 0,
+      totalProviders: 0,
+      hasSnapshot: false,
+    }
+  }
+
+  const providers = Array.isArray(webSnapshot.providers) ? webSnapshot.providers : []
+  const readyProviderIds = providers
+    .filter(provider => provider.enabled !== false && provider.ready)
+    .map(provider => provider.id)
+
+  const enableWebSearch = Boolean(webSnapshot.enableWebSearch)
+  const fetchHealthy = Boolean(webSnapshot.fetchHealthy)
+  const routeKind = webSnapshot.currentRoute?.kind ?? 'unknown'
+  const resolvedProviderId = nonEmptyString(webSnapshot.currentRoute?.resolvedProviderId) ?? null
+  const routeReason =
+    typeof webSnapshot.currentRoute?.reason === 'string' ? webSnapshot.currentRoute.reason : ''
+
+  let status: WebReadinessStatus
+  if (!enableWebSearch || routeKind === 'disabled') {
+    status = 'disabled'
+  } else if (
+    routeKind === 'unconfigured' ||
+    (resolvedProviderId === null && readyProviderIds.length === 0)
+  ) {
+    status = 'unconfigured'
+  } else if (!fetchHealthy || resolvedProviderId === null) {
+    status = 'degraded'
+  } else {
+    status = 'ready'
+  }
+
+  return {
+    status,
+    enableWebSearch,
+    fetchHealthy,
+    routeKind,
+    resolvedProviderId,
+    routeReason,
+    readyProviderIds,
+    readyCount: readyProviderIds.length,
+    totalProviders: providers.length,
+    hasSnapshot: true,
+  }
+}
+
+export type BackgroundActivityState = 'dreaming' | 'running' | 'queued' | 'yielding' | 'idle'
+
+export interface ResolvedBackgroundActivityView {
+  readonly state: BackgroundActivityState
+  readonly isActive: boolean
+  readonly runningCount: number
+  readonly queuedCount: number
+  readonly totalPendingCount: number
+  readonly foregroundBusy: boolean
+  readonly yieldCooldownActive: boolean
+  readonly dreamingState: 'idle' | 'queued' | 'running'
+  readonly dreamingProgress?: ApsisDreamingProgressLike
+  readonly runningTaskLabels: readonly string[]
+  readonly hasSnapshot: boolean
+}
+
+/**
+ * Extracts background scheduler & memory dreaming activity for lightweight header status pills.
+ */
+export function resolveBackgroundActivityView(
+  coreInfraSnapshot: ApsisCoreInfraSnapshotLike | null | undefined,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  agentId?: string | null,
+): ResolvedBackgroundActivityView {
+  const scheduler = coreInfraSnapshot?.scheduler
+  const runningTasks = Array.isArray(scheduler?.runningTasks) ? scheduler.runningTasks : []
+  const queuedTasks = Array.isArray(scheduler?.queuedTasks) ? scheduler.queuedTasks : []
+
+  const runningCount = runningTasks.length
+  const queuedCount = queuedTasks.length
+  const foregroundBusy = Boolean(scheduler?.foregroundBusy)
+  const yieldCooldownActive = Boolean(scheduler?.yieldCooldownActive)
+
+  const targetAgentId = nonEmptyString(agentId) ?? nonEmptyString(memorySnapshot?.defaultAgentId)
+  const agentView =
+    targetAgentId &&
+    memorySnapshot?.agents &&
+    Object.prototype.hasOwnProperty.call(memorySnapshot.agents, targetAgentId)
+      ? memorySnapshot.agents[targetAgentId]
+      : undefined
+
+  const rawDreamingState = agentView?.dreaming?.state
+  const dreamingState: 'idle' | 'queued' | 'running' =
+    rawDreamingState === 'running' || rawDreamingState === 'queued' ? rawDreamingState : 'idle'
+  const dreamingProgress = agentView?.dreaming?.progress
+
+  let state: BackgroundActivityState
+  if (dreamingState === 'running') {
+    state = 'dreaming'
+  } else if (runningCount > 0) {
+    state = 'running'
+  } else if ((queuedCount > 0 || dreamingState === 'queued') && (foregroundBusy || yieldCooldownActive)) {
+    state = 'yielding'
+  } else if (queuedCount > 0 || dreamingState === 'queued') {
+    state = 'queued'
+  } else {
+    state = 'idle'
+  }
+
+  const runningTaskLabels = runningTasks
+    .map(task => nonEmptyString(task.label) ?? nonEmptyString(task.kind) ?? '')
+    .filter(label => label.length > 0)
+
+  return {
+    state,
+    isActive: state !== 'idle',
+    runningCount,
+    queuedCount,
+    totalPendingCount: runningCount + queuedCount,
+    foregroundBusy,
+    yieldCooldownActive,
+    dreamingState,
+    ...(dreamingProgress ? { dreamingProgress } : {}),
+    runningTaskLabels,
+    hasSnapshot: Boolean(coreInfraSnapshot || memorySnapshot),
+  }
+}
+
+const MEMORY_SESSION_MODE_LOCKED_CODE = 'APSIS_MEMORY_SESSION_MODE_LOCKED'
+const HTTP_409_MESSAGE_RE = /\bHTTP\s*409\b/i
+
+function inspectMemoryLockedError(err: unknown, depth: number, seen: Set<unknown>): boolean {
+  if (err === null || err === undefined || depth > 3) return false
+  if (typeof err === 'string') {
+    return err.includes(MEMORY_SESSION_MODE_LOCKED_CODE) || HTTP_409_MESSAGE_RE.test(err)
+  }
+  if (typeof err !== 'object') return false
+  if (seen.has(err)) return false
+  seen.add(err)
+
+  const rec = err as Record<string, unknown>
+  const code = nonEmptyString(rec.code)
+  if (code === MEMORY_SESSION_MODE_LOCKED_CODE) {
+    return true
+  }
+  // An explicit non-lock error code (e.g. `APSIS_MEMORY_CONFLICT`) is a distinct conflict.
+  if (code !== undefined) {
+    return false
+  }
+
+  const status = typeof rec.status === 'number' ? rec.status : undefined
+  const statusCode = typeof rec.statusCode === 'number' ? rec.statusCode : undefined
+  if (status === 409 || statusCode === 409) {
+    return true
+  }
+
+  const message =
+    typeof rec.message === 'string'
+      ? rec.message
+      : typeof rec.error === 'string'
+        ? rec.error
+        : undefined
+  if (message) {
+    if (message.includes(MEMORY_SESSION_MODE_LOCKED_CODE) || HTTP_409_MESSAGE_RE.test(message)) {
+      return true
+    }
+  }
+
+  if ('response' in rec && inspectMemoryLockedError(rec.response, depth + 1, seen)) {
+    return true
+  }
+  if ('cause' in rec && inspectMemoryLockedError(rec.cause, depth + 1, seen)) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Detects HTTP 409 / `APSIS_MEMORY_SESSION_MODE_LOCKED` returned when switching
+ * memory mode races with the first turn starting.
+ */
+export function isMemorySessionModeLockedError(err: unknown): boolean {
+  return inspectMemoryLockedError(err, 0, new Set())
+}
+
+// ---------------------------------------------------------------------------
+// Safe runtime service extractor & React subscription helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Safely reads the 4 optional Apsis backend client services from a Cordis context
+ * via `ctx.get?.(...)`, degrading to `undefined` for any missing/disabled plugin.
+ */
+export function readApsisClients(ctx: ApsisServiceLookupLike | null | undefined): ApsisClientsBundle {
+  if (!ctx || typeof ctx.get !== 'function') {
+    return {}
+  }
+
+  const readService = <T extends { readonly store: HostObservable<unknown> }>(
+    serviceName: string,
+  ): T | undefined => {
+    try {
+      const candidate = ctx.get?.(serviceName)
+      return hasObservableStore(candidate) ? (candidate as T) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const coreInfra = readService<ApsisCoreInfraClientLike>('apsisCoreInfraClient')
+  const memory = readService<ApsisMemoryClientLike>('apsisMemoryClient')
+  const agentProfile = readService<ApsisAgentProfileClientLike>('apsisAgentProfileClient')
+  const webProviders = readService<ApsisWebProvidersClientLike>('apsisWebProvidersClient')
+
+  return {
+    ...(coreInfra ? { coreInfra } : {}),
+    ...(memory ? { memory } : {}),
+    ...(agentProfile ? { agentProfile } : {}),
+    ...(webProviders ? { webProviders } : {}),
+  }
+}
+
+/**
+ * Shallow equality helper suitable for `useApsisStoreSlice` when returning
+ * small derived view objects.
+ */
+export function shallowEqualRecord<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true
+  if (
+    typeof a !== 'object' ||
+    a === null ||
+    typeof b !== 'object' ||
+    b === null ||
+    Array.isArray(a) ||
+    Array.isArray(b)
+  ) {
+    return false
+  }
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  const recA = a as Record<string, unknown>
+  const recB = b as Record<string, unknown>
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false
+    if (!Object.is(recA[key], recB[key])) return false
+  }
+  return true
+}
+
+const NOOP_UNSUBSCRIBE = (): void => {}
+const NOOP_SUBSCRIBE = (_listener: () => void): (() => void) => NOOP_UNSUBSCRIBE
+
+/**
+ * Subscribes to an optional `HostObservable` store without breaking hook ordering
+ * when the backing plugin is disabled or not yet loaded.
+ */
+export function useApsisStore<T>(store: HostObservable<T> | null | undefined): T | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => (store ? store.subscribe(listener) : NOOP_SUBSCRIBE(listener)),
+    [store],
+  )
+  const getSnapshot = useCallback(
+    () => (store ? store.getSnapshot() : undefined),
+    [store],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+interface StoreSliceCache<T, R> {
+  hasValue: boolean
+  store: HostObservable<T> | null | undefined
+  raw: T | undefined
+  selector: (snapshot: T | undefined) => R
+  value: R
+}
+
+/**
+ * Subscribes to a derived slice of an optional `HostObservable` with referential
+ * memoization so React avoids redundant re-renders and tearing loops.
+ */
+export function useApsisStoreSlice<T, R>(
+  store: HostObservable<T> | null | undefined,
+  selector: (snapshot: T | undefined) => R,
+  isEqual: (a: R, b: R) => boolean = Object.is,
+): R {
+  const cacheRef = useRef<StoreSliceCache<T, R> | null>(null)
+
+  const subscribe = useCallback(
+    (listener: () => void) => (store ? store.subscribe(listener) : NOOP_SUBSCRIBE(listener)),
+    [store],
+  )
+
+  const getSelectedSnapshot = useCallback((): R => {
+    const raw = store ? store.getSnapshot() : undefined
+    const cached = cacheRef.current
+    if (
+      cached !== null &&
+      cached.hasValue &&
+      Object.is(cached.store, store) &&
+      Object.is(cached.raw, raw) &&
+      Object.is(cached.selector, selector)
+    ) {
+      return cached.value
+    }
+
+    const next = selector(raw)
+    if (cached !== null && cached.hasValue && isEqual(cached.value, next)) {
+      cached.store = store
+      cached.raw = raw
+      cached.selector = selector
+      return cached.value
+    }
+
+    cacheRef.current = {
+      hasValue: true,
+      store,
+      raw,
+      selector,
+      value: next,
+    }
+    return next
+  }, [store, selector, isEqual])
+
+  return useSyncExternalStore(subscribe, getSelectedSnapshot, getSelectedSnapshot)
+}
+
+export interface ApsisStoreHooks {
+  useCoreInfra<R = ApsisCoreInfraSnapshotLike | null>(
+    selector?: (snapshot: ApsisCoreInfraSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
+  useMemory<R = ApsisMemorySnapshotLike | null>(
+    selector?: (snapshot: ApsisMemorySnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
+  useAgents<R = ApsisAgentProfileSnapshotLike | null>(
+    selector?: (snapshot: ApsisAgentProfileSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
+  useWeb<R = ApsisWebProvidersSnapshotLike | null>(
+    selector?: (snapshot: ApsisWebProvidersSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
+}
+
+function createSliceHook<S>(getStore: () => HostObservable<S | null> | undefined) {
+  return function useBoundApsisSlice<R = S | null>(
+    selector?: (snapshot: S | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R {
+    const store = getStore()
+    const effectiveSelector = useCallback(
+      (raw: S | null | undefined): R => {
+        const normalized = raw ?? null
+        return selector ? selector(normalized) : (normalized as unknown as R)
+      },
+      [selector],
+    )
+    return useApsisStoreSlice(store, effectiveSelector, isEqual)
+  }
+}
+
+/**
+ * Creates a typed bundle of React selector hooks over `ApsisClientsBundle`
+ * (or a lazy client getter so plugins mounted after `ui-shell` are picked up automatically).
+ */
+export function createApsisStoreHooks(
+  clientsOrGetter: ApsisClientsBundle | (() => ApsisClientsBundle),
+): ApsisStoreHooks {
+  const resolveClients =
+    typeof clientsOrGetter === 'function' ? clientsOrGetter : () => clientsOrGetter
+
+  return {
+    useCoreInfra: createSliceHook(() => resolveClients().coreInfra?.store),
+    useMemory: createSliceHook(() => resolveClients().memory?.store),
+    useAgents: createSliceHook(() => resolveClients().agentProfile?.store),
+    useWeb: createSliceHook(() => resolveClients().webProviders?.store),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slot session memory mode switch & error synchronization
+// ---------------------------------------------------------------------------
+
+export interface SessionMemorySyncError {
+  readonly code?: string
+  readonly messageKey: ApsisShellLocaleKey
+  readonly timestamp: number
+}
+
+interface PendingMemorySwitchEntry {
+  readonly token: number
+  readonly settled: Promise<void>
+}
+
+const MAX_SESSION_MEMORY_ERROR_ENTRIES = 128
+
+let nextMemorySwitchToken = 0
+const pendingSessionMemorySwitches = new Map<string, PendingMemorySwitchEntry>()
+const sessionMemoryErrors = new Map<string, SessionMemorySyncError>()
+const sessionMemorySyncListeners = new Set<() => void>()
+
+function emitSessionMemorySync(): void {
+  for (const listener of [...sessionMemorySyncListeners]) {
+    listener()
+  }
+}
+
+/**
+ * Registers an in-flight `set_session_mode` request for `sessionId` so the composer
+ * can wait for mode persistence before dispatching the first user message.
+ */
+export function beginSessionMemorySwitch(
+  sessionId: string | undefined | null,
+  promise: Promise<unknown>,
+): void {
+  const key = normalizeApsisSessionId(sessionId)
+  if (!key) return
+
+  const token = ++nextMemorySwitchToken
+  const settled = Promise.resolve(promise).then(
+    () => undefined,
+    () => undefined,
+  )
+  pendingSessionMemorySwitches.set(key, { token, settled })
+  emitSessionMemorySync()
+
+  void settled.finally(() => {
+    const current = pendingSessionMemorySwitches.get(key)
+    if (current && current.token === token) {
+      pendingSessionMemorySwitches.delete(key)
+      emitSessionMemorySync()
+    }
+  })
+}
+
+/**
+ * Awaits the latest in-flight memory-mode switch for `sessionId` (re-checking if
+ * a newer switch supersedes the previous one while awaiting). Always resolves.
+ */
+export async function waitForSessionMemorySwitch(
+  sessionId: string | undefined | null,
+): Promise<void> {
+  const key = normalizeApsisSessionId(sessionId)
+  if (!key) return
+
+  while (true) {
+    const current = pendingSessionMemorySwitches.get(key)
+    if (!current) return
+    await current.settled
+    const after = pendingSessionMemorySwitches.get(key)
+    if (!after) return
+    if (after.token === current.token) {
+      pendingSessionMemorySwitches.delete(key)
+      emitSessionMemorySync()
+      return
+    }
+  }
+}
+
+/**
+ * Returns true while `sessionId` has an unsettled memory-mode switch request.
+ */
+export function hasPendingSessionMemorySwitch(sessionId: string | undefined | null): boolean {
+  const key = normalizeApsisSessionId(sessionId)
+  if (!key) return false
+  return pendingSessionMemorySwitches.has(key)
+}
+
+/**
+ * Returns the persisted session-level memory-mode error (e.g. HTTP 409 lock), if any.
+ */
+export function getSessionMemoryError(
+  sessionId: string | undefined | null,
+): SessionMemorySyncError | null {
+  const key = normalizeApsisSessionId(sessionId)
+  if (!key) return null
+  return sessionMemoryErrors.get(key) ?? null
+}
+
+/**
+ * Sets or clears a session-level memory-mode error so lock/switch errors survive
+ * Hero unmounting and remain visible in Header controls until dismissed.
+ */
+export function setSessionMemoryError(
+  sessionId: string | undefined | null,
+  error: { readonly code?: string; readonly messageKey: ApsisShellLocaleKey } | null,
+): void {
+  const key = normalizeApsisSessionId(sessionId)
+  if (!key) return
+
+  if (error === null) {
+    if (!sessionMemoryErrors.has(key)) return
+    sessionMemoryErrors.delete(key)
+    emitSessionMemorySync()
+    return
+  }
+
+  const record: SessionMemorySyncError = {
+    ...(error.code !== undefined ? { code: error.code } : {}),
+    messageKey: error.messageKey,
+    timestamp: Date.now(),
+  }
+  sessionMemoryErrors.delete(key)
+  sessionMemoryErrors.set(key, record)
+  if (sessionMemoryErrors.size > MAX_SESSION_MEMORY_ERROR_ENTRIES) {
+    const oldestKey = sessionMemoryErrors.keys().next().value
+    if (oldestKey !== undefined) {
+      sessionMemoryErrors.delete(oldestKey)
+    }
+  }
+  emitSessionMemorySync()
+}
+
+/**
+ * Subscribes to in-flight switch and error state transitions across chat slots.
+ */
+export function subscribeSessionMemorySync(listener: () => void): () => void {
+  sessionMemorySyncListeners.add(listener)
+  return () => {
+    sessionMemorySyncListeners.delete(listener)
+  }
+}
+
+/**
+ * Resets cross-slot session memory sync state between unit tests.
+ */
+export function resetSessionMemorySyncForTest(): void {
+  const hadState = pendingSessionMemorySwitches.size > 0 || sessionMemoryErrors.size > 0
+  pendingSessionMemorySwitches.clear()
+  sessionMemoryErrors.clear()
+  if (hadState) {
+    emitSessionMemorySync()
+  }
+}

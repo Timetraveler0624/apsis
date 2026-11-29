@@ -1,0 +1,16 @@
+@layer apsis-base {
+  .anchor {
+    display: none;
+  }
+
+  .sendProxyHost {
+    display: contents;
+  }
+
+  .menuIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    display: block;
+    flex: none;
+  }
+}

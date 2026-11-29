@@ -43,6 +43,8 @@ import {
 } from './shell/SlotErrorBoundary.js'
 import { buildApsisThemeOverrides } from './theme/dsw-mapping.js'
 import { ApsisThemePresenter, type ThemeSnapshotLike } from './theme/theme-presenter.js'
+import { ApsisMetalContextKeeper, cleanupMetalFxStyleResidue } from './fx/index.js'
+import { registerBatch1ChatSlots } from './chat/index.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
 export type { ApsisShellViewProps } from './shell/ApsisShellFrame.js'
@@ -71,6 +73,8 @@ export {
   APSIS_SHELL_ZH,
   createShellTranslator,
 } from './i18n.js'
+export * from './fx/index.js'
+export * from './chat/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -145,11 +149,16 @@ interface ClientContextLike {
     register(
       options: {
         name: string
+        id?: string
+        key?: string
+        order?: number
+        priority?: number
         locale?: string
         children?: Record<string, { kind: string; scope: string }>
       },
       component: (props: never) => ReactNode,
     ): () => void
+    inject?(slotName: string, callback: () => () => void): () => void
     entries(slotName: string): readonly StoredSlotEntryLike[]
     entriesOfSlot?(slotName: string): readonly StoredSlotEntryLike[]
     subscribe(slotName: string, listener: () => void): () => void
@@ -787,6 +796,7 @@ export function apply(ctx: ClientContextLike): void {
       const t = resolveT(props.t)
       return (
         <ShellErrorBoundary t={t}>
+          <ApsisMetalContextKeeper />
           <ConnectedApsisShellBody
             rootProps={props}
             layoutStore={layoutStore}
@@ -916,4 +926,32 @@ export function apply(ctx: ClientContextLike): void {
       void disposeLayoutService()
     }
   }, 'apsis-ui-shell: root shell takeover')
+
+  // 4. Register Phase 4 Batch 1 single-chat UI slots (leaf / additive slots only; zero child slots)
+  //    and guarantee zero DOM/style residue (`metal-fx-styles`) when switching back to native UI.
+  ctx.effect(() => {
+    const boundTranslate = ctx.locale.bind(APSIS_SHELL_LOCALE_NS)
+    const fallbackTranslate = createShellTranslator()
+    const resolveChatT = (
+      slotT?: (key: string, params?: Record<string, unknown>) => string,
+    ): ShellTranslate => {
+      if (slotT) {
+        return (key: ApsisShellLocaleKey, params) =>
+          slotT(key, params as Record<string, unknown> | undefined)
+      }
+      return (key, params) => {
+        try {
+          return boundTranslate(key, params)
+        } catch {
+          return fallbackTranslate(key, params)
+        }
+      }
+    }
+
+    const disposeChatSlots = registerBatch1ChatSlots(ctx, resolveChatT)
+    return () => {
+      disposeChatSlots()
+      cleanupMetalFxStyleResidue()
+    }
+  }, 'apsis-ui-shell: batch 1 single-chat slots')
 }

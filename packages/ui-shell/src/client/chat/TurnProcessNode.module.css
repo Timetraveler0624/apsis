@@ -1,0 +1,100 @@
+@layer apsis-base {
+  .liveRow {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-step-row-pad);
+    min-height: var(--apsis-orb-size);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    user-select: none;
+  }
+
+  .liveLabel {
+    color: var(--apsis-text-dim);
+    font-weight: var(--apsis-weight-regular);
+    letter-spacing: var(--apsis-tracking-meta);
+  }
+
+  /* Frameless muted single-line summary button (zero card / fill / border) */
+  .summaryBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    padding: var(--apsis-step-row-pad);
+    border-radius: var(--apsis-radius-sm);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .summaryBtn:hover:not(:disabled) {
+    color: var(--apsis-text-dim);
+    background: var(--apsis-hover);
+  }
+
+  .summaryBtn:disabled {
+    cursor: default;
+  }
+
+  .summaryBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .summaryBtn[data-outcome='failed'] {
+    color: var(--apsis-danger);
+  }
+
+  .summaryBtn[data-outcome='stopped'] {
+    color: var(--apsis-text-faint);
+  }
+
+  .summaryText {
+    white-space: nowrap;
+  }
+
+  .chevron {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    color: var(--apsis-text-faint);
+    flex: none;
+    display: block;
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .summaryBtn[data-open='true'] .chevron,
+  .summaryBtn[data-open=''] .chevron {
+    transform: rotate(90deg);
+  }
+
+  .srOnly {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chevron {
+      transition-duration: 0ms;
+    }
+  }
+}

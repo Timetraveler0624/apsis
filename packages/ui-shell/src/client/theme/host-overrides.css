@@ -1,8 +1,9 @@
 /*
- * Scoped unlayered host-surface overrides for Apsis Phase 4 Batch 0.
+ * Scoped unlayered host-surface overrides for Apsis Phase 4 (Batch 0 & Batch 1).
  *
- * Every rule is strictly gated on `[data-apsis-root-shell]` and bundled through
- * `virtual:apsis-styles` (removed automatically on plugin dispose -> zero residue).
+ * Every rule is strictly gated on `[data-apsis-root-shell]` (or `body:has([data-apsis-root-shell])`)
+ * and bundled through `virtual:apsis-styles` (removed automatically on plugin dispose -> zero residue).
+ * Zero CSS Module hash class names; zero `0.5px` lines; 100% `tokens.css` semantic variables.
  * Upstream targets and line numbers are tracked in `./HOST_OVERRIDES.md`.
  */
 
@@ -124,4 +125,515 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *    (`#272c36`, ~1.5:1 contrast); rebind inside `[data-option-line]` to `--apsis-text` (~7.4–7.8:1 contrast). */
 [data-apsis-root-shell] [data-option-line] {
   --dsw-alias-button-info-fill: var(--apsis-text);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Batch 1 — Frameless Single-Chat & Crystal-Glass Composer Host Overrides
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 9. Default 704px reading column & matching composer width without breaking `ConversationWidthControls` drag
+ *    (`ui-conversation/src/client/skeleton/ConversationRoot.module.css:458-475`, `ConversationWidthControls.tsx:137-144`,
+ *    `ConversationContent.tsx:194-197`): binds `--dsh-chat-content-width` (NO `!important`!) so user drag via
+ *    `--dsh-chat-user-width` inherited from `div[data-phase]` immediately overrides the `--apsis-read-w` default. */
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content] {
+  --dsh-chat-content-width: var(
+    --dsh-chat-user-width,
+    min(var(--apsis-read-w), calc(100% - 2 * var(--apsis-gutter-min)))
+  );
+  --dsh-composer-card-max-width: var(--dsh-chat-content-width);
+}
+
+/* 10. Frameless AI prose, transparent reading-column canvas (revealing `.farScrim`), comfortable turn rhythm
+ *     (`--apsis-msg-gap`), and 1px Markdown rules (`ui-chat/src/client/chat/ChatView.module.css:82-98, 140-144`,
+ *     `AssistantMarkdown.module.css:9-22`, `ui-primitives/src/markdown/MarkdownText.module.css:150-181, 257-275`). */
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content],
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-scroll],
+[data-apsis-root-shell] [data-chat-flow] {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='user'],
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process'],
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]) {
+  --dsh-chat-flow-gap: var(--apsis-msg-gap);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-chat-flow-kind='turn-process'], [data-turn-process-member], [data-step-process]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]) {
+  --dsh-chat-flow-gap: var(--apsis-space-3);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] > div {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--apsis-text);
+  font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  line-height: var(--apsis-leading-body);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] hr {
+  height: var(--apsis-line-width);
+  background: var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] blockquote {
+  border-left: calc(var(--apsis-line-width) * 2) solid var(--apsis-line-3);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :not(pre) > code {
+  background: var(--apsis-code-fill);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-xs);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table th {
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-2);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table td {
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+/* 11. Frameless right-aligned user & steering messages (L's locked decision) plus 1px attachment chips
+ *     (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`, `MessageItem.module.css:3-21, 355-375`,
+ *     `UserContent.tsx:22-58`, `ui-primitives/src/UserMessageBubble.module.css:1-11`, `ChatFlow.tsx:73-99`). */
+[data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-bubble]),
+[data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-attachments]),
+[data-apsis-root-shell] :is([data-submission-echo], [data-pending-steering]) > div:has(> [data-message-bubble]),
+[data-apsis-root-shell] :is([data-submission-echo], [data-pending-steering]) > div:has(> [data-message-attachments]) {
+  width: 100%;
+  max-width: 100%;
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='user'] [data-message-bubble],
+[data-apsis-root-shell] [data-chat-flow-kind='steering'] [data-message-bubble],
+[data-apsis-root-shell] [data-submission-echo] [data-message-bubble],
+[data-apsis-root-shell] [data-pending-steering] [data-message-bubble] {
+  max-width: var(--apsis-user-max);
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--apsis-text-dim);
+  font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  line-height: var(--apsis-leading-body);
+  text-align: right;
+}
+
+[data-apsis-root-shell] [data-message-attachments] {
+  max-width: var(--apsis-user-max);
+}
+
+[data-apsis-root-shell] [data-message-attachments] > span[title] {
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-md);
+}
+
+/* 12. Standalone content blocks: fenced code blocks & expanded tool/command details
+ *     (`ui-primitives/src/markdown/CodeBlock.tsx:244-266`, `CodeBlock.module.css:4-96`, `CodeToolbar.tsx:42`,
+ *     `TerminalBlock.tsx:235-272`, `TerminalBlock.module.css:21-66`, `DiffBlock.tsx:199`, `ReadBlock.tsx:129`,
+ *     `SearchBlock.tsx:244`, `WebBlock.tsx:156, 179`, `ui-tool/src/client/tool/components/ToolRow.module.css:185-204, 370-376`).
+ *     Keep `.md-code-block` free of `overflow: hidden` so sticky `[data-code-block-banner]` keeps pinning. */
+[data-apsis-root-shell] .md-code-block {
+  --dsl-code-block-background: var(--apsis-code-block-fill);
+  --dsl-code-block-banner-background-color: var(--apsis-code-header-fill);
+  --dsl-code-block-border-radius: var(--apsis-code-block-radius);
+  background: var(--apsis-code-block-fill);
+  border-radius: var(--apsis-code-block-radius);
+  box-shadow: var(--apsis-code-block-ring);
+}
+
+[data-apsis-root-shell] .md-code-block [data-code-block-banner] {
+  background: var(--apsis-code-header-fill);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  color: var(--apsis-text-muted);
+  font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
+  padding: var(--apsis-space-2) var(--apsis-space-3);
+}
+
+[data-apsis-root-shell] .md-code-block [data-code-block-banner] button {
+  padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+  border-radius: var(--apsis-radius-xs);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] .md-code-block [data-code-block-banner] button:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] .md-code-block [data-code-block-content] pre {
+  padding: var(--apsis-code-block-pad);
+  font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
+  line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff], [data-read], [data-search], [data-web]) {
+  --dsl-terminal-radius: var(--apsis-step-detail-radius);
+  --dsl-search-radius: var(--apsis-step-detail-radius);
+  background: var(--apsis-step-detail-bg);
+  border: none;
+  border-radius: var(--apsis-step-detail-radius);
+  box-shadow: var(--apsis-step-detail-ring);
+}
+
+[data-apsis-root-shell] [data-tool] [data-terminal][data-body] [data-terminal-banner] {
+  background: var(--apsis-code-header-fill);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > button {
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  background: var(--apsis-fill-2);
+  color: var(--apsis-text-muted);
+  font-size: var(--apsis-type-xs);
+  transition:
+    opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > button:hover {
+  background: var(--apsis-fill-3);
+  color: var(--apsis-text);
+}
+
+/* 13. Two-stage expanded process timeline with quiet left 1px hairline guide and compact frameless step rows
+ *     (`ui-chat/src/client/chat/ChatNodeSeat.tsx:153-165`, `ChatGroupSeat.tsx:191-206`, `ChatGroupSeat.module.css:102-155`,
+ *     `ReasoningRow.tsx:70-110`, `ui-tool/src/client/tool/components/ToolRow.tsx:460-478`,
+ *     `ui-primitives/src/DisclosureRow.tsx:87-122`, `DisclosureRow.module.css:30-50`,
+ *     `TurnProcessNodeView.module.css:1-18`, `MessageItem.tsx:383-394`, `MessageItem.module.css:41-45`). */
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]),
+[data-apsis-root-shell] [data-step-process-body]:not([hidden]) {
+  position: relative;
+  padding-left: var(--apsis-step-indent);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before {
+  content: '';
+  position: absolute;
+  left: var(--apsis-space-1);
+  top: 0;
+  bottom: calc(var(--apsis-space-1) * -1);
+  width: var(--apsis-line-width);
+  background: var(--apsis-step-line-color);
+  pointer-events: none;
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :not([data-turn-process-member]) + [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before,
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]):first-child::before {
+  top: var(--apsis-space-1);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]):not(:has(+ [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])))::before {
+  bottom: var(--apsis-space-1);
+}
+
+[data-apsis-root-shell] [data-step-process-body]:not([hidden])::before {
+  content: '';
+  position: absolute;
+  left: var(--apsis-space-1);
+  top: var(--apsis-space-1);
+  bottom: var(--apsis-space-1);
+  width: var(--apsis-line-width);
+  background: var(--apsis-step-line-color);
+  pointer-events: none;
+}
+
+[data-apsis-root-shell] [data-variant='think'],
+[data-apsis-root-shell] [data-tool] {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] {
+  padding: var(--apsis-step-row-pad);
+  padding-inline: var(--apsis-space-2);
+  margin-inline: calc(var(--apsis-space-2) * -1);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row][data-expandable]:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row]:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+[data-apsis-root-shell] [data-tool][data-state='error'] [data-disclosure-row] {
+  color: var(--apsis-danger);
+}
+
+[data-apsis-root-shell] button[data-turn-process] {
+  border-bottom: none;
+  padding: var(--apsis-step-row-pad);
+  color: var(--apsis-text-muted);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='inherited-history'] [role='separator'] > span[aria-hidden] {
+  border-top-width: var(--apsis-line-width);
+  border-top-color: var(--apsis-line-1);
+}
+
+/* 14. Live `ApsisThinkingOrb` vs native running whale mutual exclusion & restrained Nord fallback
+ *     (`ui-chat/src/client/chat/ChatFlow.tsx:96-97`, `RunningStatus.tsx:37-46`, `ChatView.module.css:218-264`). */
+[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running] {
+  display: none;
+}
+
+[data-apsis-root-shell] [data-chat-running] {
+  --dsw-alias-label-deep-diving: var(--apsis-text-muted);
+  --dsw-alias-label-deep-diving-shimmer: var(--apsis-text);
+  color: var(--apsis-text-muted);
+}
+
+[data-apsis-root-shell] [data-chat-running] > span[aria-hidden='true'] {
+  height: var(--apsis-line-width);
+  background: var(--apsis-line-1);
+}
+
+/* 15. Crystal-glass Composer Card (`[data-composer-card]`), warm champagne bottom-edge light pool (`--apsis-warm-pool`),
+ *     and `ApsisBorderBeam` host contract (`ui-conversation/src/client/skeleton/InputBar.tsx:458-503`,
+ *     `InputBar.module.css:54-244`, `ConversationRoot.module.css:447-475`).
+ *     STRICT INVARIANT: `[data-composer-card]` MUST remain `overflow: visible` so `[data-composer-overlay]` (`/`)
+ *     and upward `liquid-gooey` attach pills are never clipped. */
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay]))::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: var(--apsis-warm-pool-offset);
+  width: min(var(--apsis-warm-pool-w), 100%);
+  height: var(--apsis-warm-pool-h);
+  transform: translateX(-50%);
+  background: var(--apsis-warm-pool);
+  filter: blur(var(--apsis-warm-pool-blur));
+  pointer-events: none;
+  z-index: -1;
+  transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+}
+
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:has([data-apsis-beam-active='true'])::before {
+  opacity: var(--apsis-beam-pool-dim);
+  transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+}
+
+[data-apsis-root-shell] [data-composer-card] {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  border: 0;
+  border-radius: var(--apsis-radius-xl);
+  padding-top: var(--apsis-space-3);
+  background: var(--apsis-glass-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: var(--apsis-glass-elevation);
+}
+
+[data-apsis-root-shell] [data-composer-card][data-apsis-beam-host='true'] {
+  position: relative;
+  overflow: visible;
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-composer-card] {
+    background: var(--apsis-surface-1);
+  }
+}
+
+[data-apsis-root-shell] [data-composer-card]::before,
+[data-apsis-root-shell] [data-composer-card]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+[data-apsis-root-shell] [data-composer-card]::before {
+  z-index: -1;
+  background: var(--apsis-glass-sheen);
+}
+
+[data-apsis-root-shell] [data-composer-card]::after {
+  padding: var(--apsis-line-width);
+  background: var(--apsis-glass-edge-input);
+  -webkit-mask:
+    linear-gradient(var(--apsis-canvas) 0 0) content-box,
+    linear-gradient(var(--apsis-canvas) 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(var(--apsis-canvas) 0 0) content-box,
+    linear-gradient(var(--apsis-canvas) 0 0);
+  mask-composite: exclude;
+}
+
+[data-apsis-root-shell] [data-composer-card] [contenteditable]:not([data-composer-chip-selected]) {
+  color: var(--apsis-text);
+  caret-color: var(--apsis-caret);
+}
+
+[data-apsis-root-shell] [data-composer-card] [data-composer-placeholder] {
+  color: var(--apsis-text-faint);
+}
+
+/* 16. Native Send/Stop proxy, `ApsisAttachMenu` coordination, and Model/Reasoning glass pill
+ *     (`ui-conversation/src/client/skeleton/InputBar.tsx:504-594`, `InputBar.module.css:273-359, 398-472`,
+ *     `ui-model-selection/src/client/ModelSelect.tsx:489-519`, `ModelSelect.module.css:9-47`). */
+[data-apsis-root-shell] [data-apsis-native-send-hidden='true'] {
+  display: none;
+}
+
+[data-apsis-root-shell] [data-composer-card][data-apsis-attach-active='true'] button[aria-haspopup='listbox'] {
+  display: none;
+}
+
+[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true'],
+[data-apsis-root-shell] [data-slot='conversation.input.left'] > :has(> [data-apsis-attach-menu='true']) {
+  order: -1;
+}
+
+[data-apsis-root-shell] [data-composer-card] > div:has(> div > button[aria-haspopup='listbox']) {
+  padding: var(--apsis-space-1) var(--apsis-space-3) var(--apsis-space-3);
+}
+
+[data-apsis-root-shell] [data-composer-card] > div > div:has(> button[aria-haspopup='listbox']),
+[data-apsis-root-shell] [data-composer-card] > div > div:has([data-slot='conversation.input.model']),
+[data-apsis-root-shell] [data-composer-card] > div > div > div:has(> [data-slot='conversation.input.model']) {
+  gap: var(--apsis-space-2);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu'] {
+  position: relative;
+  height: auto;
+  min-height: var(--apsis-icon-btn);
+  padding: var(--apsis-pill-pad);
+  gap: var(--apsis-space-1);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-2);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  color: var(--apsis-text-muted);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out),
+    box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu']:hover:not(:disabled),
+[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu'][aria-expanded='true'] {
+  background: var(--apsis-fill-3);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu']:focus-visible:not([data-selection-focus]) {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+/* 17. Transparent refined Conversation Header aligned with `--apsis-head-h`
+ *     (`ui-conversation/src/client/skeleton/ConversationHeader.tsx:18-27`, `ConversationSession.tsx:147-255`,
+ *     `ConversationRoot.module.css:23-108, 212-298`): preserves `--dsh-frame-leading-clearance` (`padding-left: 20px`),
+ *     `.titleCluster`, and `[data-conversation-header-corner]`; keeps active tabs off champagne (§3 single warm point). */
+[data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag] {
+  background: transparent;
+  min-height: var(--apsis-head-h);
+  padding: var(--apsis-space-3) var(--apsis-head-pad-x) var(--apsis-space-3) var(--apsis-space-5);
+  align-items: center;
+  border-bottom: none;
+}
+
+[data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
+  padding: var(--apsis-space-3) var(--apsis-head-pad-x) 0 var(--apsis-space-5);
+  align-items: start;
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag] nav {
+  color: var(--apsis-text-dim);
+  font-size: var(--apsis-type-lg);
+  font-weight: var(--apsis-weight-regular);
+}
+
+[data-apsis-root-shell] [data-conversation-tabs] {
+  --dsw-alias-state-business-primary: var(--apsis-text);
+}
+
+/* 18. Quiet Turn-Tail hover actions & Composer Bottom Dock (`ContextMeter`, `UsagePill`, `ActivityPill`)
+ *     (`ui-chat/src/client/chat/TurnTailNodeView.tsx:58-62`, `MessageIconActions.module.css:5-107`,
+ *     `StatsPills.module.css:6-58`, `ui-conversation/src/client/skeleton/InputBar.tsx:596-601`,
+ *     `InputBar.module.css:13-33`, `ContextMeter.tsx:104-110`, `ContextMeter.module.css:9-50`). */
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-tail'] {
+  --dsh-chat-flow-gap: var(--apsis-space-1);
+}
+
+[data-apsis-root-shell] :is([data-turn-tail], [data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) :is([data-clock='start'], [data-clock='end']) {
+  color: var(--apsis-text-faint);
+}
+
+[data-apsis-root-shell] :is([data-turn-tail], [data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) :is([data-clock='start'], [data-clock='end']) button {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out),
+    opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] :is([data-turn-tail], [data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) :is([data-clock='start'], [data-clock='end']) button:hover:not([data-unavailable]) {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] :is([data-turn-tail], [data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) :is([data-clock='start'], [data-clock='end']) button[data-unavailable] {
+  opacity: var(--apsis-disabled-opacity);
+}
+
+[data-apsis-root-shell] :is([data-turn-tail], [data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) :is([data-clock='start'], [data-clock='end']) button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+[data-apsis-root-shell] [data-composer-dock]:not(:empty) {
+  gap: var(--apsis-space-3);
+  padding: var(--apsis-space-2) 0 var(--apsis-space-3);
+  color: var(--apsis-text-faint);
+  font-size: var(--apsis-type-xs);
+}
+
+[data-apsis-root-shell] [data-composer-dock] [data-composer-stat],
+[data-apsis-root-shell] [data-composer-dock] button[aria-haspopup='dialog'] {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-composer-dock] button[aria-haspopup='dialog']:hover,
+[data-apsis-root-shell] [data-composer-dock] button[aria-haspopup='dialog'][aria-expanded='true'] {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-composer-dock] button[aria-haspopup='dialog']:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
 }

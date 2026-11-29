@@ -5967,6 +5967,27 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       reasonsObj[k] = v
     }
 
+    const pendingDeleteSet = new Set<string>()
+    const lineageSnap = loadSessionLineageLedger(topology.sessionLineageFile)
+    for (const [sid, entry] of Object.entries(lineageSnap.sessions)) {
+      if (entry.mode && !Object.prototype.hasOwnProperty.call(modesObj, sid)) {
+        modesObj[sid] = entry.mode
+      }
+      if (entry.modeReason && !Object.prototype.hasOwnProperty.call(reasonsObj, sid)) {
+        reasonsObj[sid] = entry.modeReason
+      }
+      if (entry.isGroupSession && modesObj[sid] !== 'incognito') {
+        modesObj[sid] = 'readonly'
+        reasonsObj[sid] = 'group'
+      }
+      if (entry.pendingDelete) {
+        pendingDeleteSet.add(sid)
+        for (const cSid of entry.pendingDelete.cascadedSessionIds) {
+          pendingDeleteSet.add(cSid)
+        }
+      }
+    }
+
     for (const gSid of groupSessionIds) {
       if (modesObj[gSid] !== 'incognito') {
         modesObj[gSid] = 'readonly'
@@ -5977,17 +5998,6 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     const bindingsObj: Record<string, string> = {}
     for (const [k, v] of sessionAgentBindings.entries()) {
       bindingsObj[k] = v
-    }
-
-    const pendingDeleteSet = new Set<string>()
-    const lineageSnap = loadSessionLineageLedger(topology.sessionLineageFile)
-    for (const [sid, entry] of Object.entries(lineageSnap.sessions)) {
-      if (entry.pendingDelete) {
-        pendingDeleteSet.add(sid)
-        for (const cSid of entry.pendingDelete.cascadedSessionIds) {
-          pendingDeleteSet.add(cSid)
-        }
-      }
     }
 
     return {

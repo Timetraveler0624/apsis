@@ -149,3 +149,68 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
+
+---
+
+## 5. Libraries.dev Micro-Interaction Packages (`border-beam`, `thinking-orbs`, `metal-fx`, `liquid-gooey`)
+
+`@apsis-ai/ui-shell` consumes four npm packages from the Libraries.dev collection (`https://github.com/Jakubantalik/Libraries.dev`) via workspace catalog pins (`border-beam`, `thinking-orbs`, and `liquid-gooey` unmodified; `metal-fx@2.0.10` carries a targeted pnpm lifecycle bugfix patch described below):
+
+- **`border-beam@1.3.0`** — MIT License (`Copyright (c) 2026 Jakub Antalik`)
+- **`thinking-orbs@0.3.1`** — MIT License (`Copyright (c) 2026 Jakub Antalik`)
+- **`metal-fx@2.0.10`** — MIT License (`Copyright (c) 2026 Jakub Antalik`), embedding unmodified Apache-2.0 Paper Shaders (`@paper-design/shaders@0.0.80`)
+  - **Local runtime bugfix patch (`patches/metal-fx@2.0.10.patch`)**: strictly fixes two host-lifecycle/WebGL cleanup bugs in `dist/index.es.js` and `dist/index.cjs.js` without modifying any shader source or visual behavior:
+    1. Guards `webglcontextlost`/`webglcontextrestored` handlers against stale torn-down contexts (`x === state`) and removes both listeners on renderer teardown (`xr`/`Cr`) to prevent cross-context poisoning during React StrictMode double-mounts and hot-remounts.
+    2. Moves the module-top-level `document:visibilitychange` listener and `#metal-fx-styles` injection into the shared renderer lifecycle (`Kn`/`no` & `xr`/`Cr`) after host 2D/WebGL2 context acquisition succeeds (with full rollback on error paths and lazy preset application), so failed mounts or hot-disabling `@apsis-ai/ui-shell` leave zero leaked document listeners and subsequent valid mounts cleanly re-inject styles.
+- **`liquid-gooey@0.2.1`** — MIT License (`Copyright (c) 2026 Jakub`)
+
+```text
+MIT License
+
+Copyright (c) 2026 Jakub Antalik
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Embedded Paper Shaders Notice (`metal-fx@2.0.10` `NOTICE`, Apache License 2.0)
+
+```text
+metal-fx
+Copyright (c) Jakub Antalik
+
+This product includes software developed by Paper Design, Inc.
+
+  Paper Shaders (https://github.com/paper-design/shaders)
+  Copyright (c) Paper Design, Inc.
+  Licensed under the Apache License, Version 2.0
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Specifically:
+
+  * The `liquidMetal` fragment shader is consumed unmodified at build time
+    from the `@paper-design/shaders` npm package and inlined into the
+    distributed bundle. See src/engine/shaders.ts.
+
+  * The sizing vertex shader in src/engine/shaders.ts (`VERT_SHADER_SRC`) is
+    copied verbatim from `packages/shaders/src/vertex-shader.ts` @ 0.0.80.
+    It is vendored rather than imported because the package exposes it only
+    through `ShaderMount`, which owns its own canvas and animation loop.
+
+No changes were made to either shader's source.
+```

@@ -1,0 +1,459 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const pkgRoot = resolve(__dirname, '..')
+const hostOverridesCssPath = join(pkgRoot, 'src', 'client', 'theme', 'host-overrides.css')
+const hostOverridesDocPath = join(pkgRoot, 'src', 'client', 'theme', 'HOST_OVERRIDES.md')
+const apsisTokensPath = join(pkgRoot, 'src', 'styles', 'tokens.css')
+
+interface ParsedCssRule {
+  readonly atRule: string | null
+  readonly selectors: readonly string[]
+  readonly body: string
+}
+
+interface ParsedDeclaration {
+  readonly property: string
+  readonly value: string
+}
+
+interface InventoryRow {
+  readonly id: string
+  readonly summary: string
+  readonly selectors: string
+  readonly upstream: string
+  readonly rationale: string
+}
+
+function stripCssComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//gu, '')
+}
+
+function splitTopLevel(input: string, delimiter: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  let parenDepth = 0
+  let bracketDepth = 0
+  let quote: string | null = null
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]
+    if (quote !== null) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+    } else if (ch === '(') {
+      parenDepth += 1
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1)
+    } else if (ch === '[') {
+      bracketDepth += 1
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1)
+    } else if (ch === delimiter && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(input.slice(start, i).trim())
+      start = i + 1
+    }
+  }
+
+  const tail = input.slice(start).trim()
+  if (tail.length > 0) parts.push(tail)
+  return parts
+}
+
+function parseCssRules(css: string, parentAtRule: string | null = null): ParsedCssRule[] {
+  const clean = stripCssComments(css)
+  const rules: ParsedCssRule[] = []
+  let i = 0
+
+  while (i < clean.length) {
+    while (i < clean.length && /\s/u.test(clean[i] ?? '')) i += 1
+    if (i >= clean.length) break
+
+    const headerStart = i
+    let quote: string | null = null
+    while (i < clean.length) {
+      const ch = clean[i]
+      if (quote !== null) {
+        if (ch === '\\') {
+          i += 2
+          continue
+        }
+        if (ch === quote) quote = null
+        i += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        i += 1
+        continue
+      }
+      if (ch === '{' || ch === ';') break
+      i += 1
+    }
+
+    if (i >= clean.length) break
+    if (clean[i] === ';') {
+      i += 1
+      continue
+    }
+
+    const header = clean.slice(headerStart, i).trim()
+    i += 1 // consume '{'
+    const bodyStart = i
+    let depth = 1
+    quote = null
+    while (i < clean.length && depth > 0) {
+      const ch = clean[i]
+      if (quote !== null) {
+        if (ch === '\\') {
+          i += 2
+          continue
+        }
+        if (ch === quote) quote = null
+        i += 1
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+      } else if (ch === '{') {
+        depth += 1
+      } else if (ch === '}') {
+        depth -= 1
+      }
+      i += 1
+    }
+
+    const body = clean.slice(bodyStart, i - 1).trim()
+    if (header.startsWith('@')) {
+      rules.push(...parseCssRules(body, header))
+    } else if (header.length > 0) {
+      const selectors = splitTopLevel(header, ',').filter(Boolean)
+      rules.push({ atRule: parentAtRule, selectors, body })
+    }
+  }
+
+  return rules
+}
+
+function parseDeclarations(body: string): ParsedDeclaration[] {
+  const decls: ParsedDeclaration[] = []
+  for (const chunk of splitTopLevel(body, ';')) {
+    const colon = chunk.indexOf(':')
+    if (colon === -1) continue
+    const property = chunk.slice(0, colon).trim().toLowerCase()
+    const value = chunk.slice(colon + 1).trim()
+    if (property.length > 0) {
+      decls.push({ property, value })
+    }
+  }
+  return decls
+}
+
+function collectDeclaredCustomProps(css: string, prefix: string): Set<string> {
+  const clean = stripCssComments(css)
+  const props = new Set<string>()
+  const pattern = new RegExp(`(${prefix}[a-zA-Z0-9_-]+)\\s*:`, 'gu')
+  for (const match of clean.matchAll(pattern)) {
+    const name = match[1]
+    if (name !== undefined) props.add(name)
+  }
+  return props
+}
+
+function parseInventoryTable(markdown: string): InventoryRow[] {
+  const rows: InventoryRow[] = []
+  for (const rawLine of markdown.split(/\r?\n/u)) {
+    const line = rawLine.trim()
+    if (!line.startsWith('|')) continue
+    const cells = line
+      .slice(1, line.endsWith('|') ? -1 : undefined)
+      .split('|')
+      .map(cell => cell.trim())
+    if (cells.length < 5) continue
+    const [id, summary, selectors, upstream, rationale] = cells
+    if (id === undefined || id === '#' || /^:?-{2,}:?$/u.test(id)) continue
+    rows.push({
+      id,
+      summary: summary ?? '',
+      selectors: selectors ?? '',
+      upstream: upstream ?? '',
+      rationale: rationale ?? '',
+    })
+  }
+  return rows
+}
+
+function collectRuleCommentIds(rawCss: string): string[] {
+  const ids: string[] = []
+  for (const match of rawCss.matchAll(/\/\*\s*(\d+[a-z]?)\.\s+/gu)) {
+    const id = match[1]
+    if (id !== undefined) ids.push(id)
+  }
+  return ids
+}
+
+describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)', () => {
+  const rawCss = readFileSync(hostOverridesCssPath, 'utf8')
+  const strippedCss = stripCssComments(rawCss)
+  const rules = parseCssRules(rawCss)
+  const docMarkdown = readFileSync(hostOverridesDocPath, 'utf8')
+  const tokensCss = readFileSync(apsisTokensPath, 'utf8')
+  const definedApsisTokens = collectDeclaredCustomProps(tokensCss, '--apsis-')
+
+  it('scopes EVERY selector under [data-apsis-root-shell] or body:has([data-apsis-root-shell]) and stays unlayered', () => {
+    expect(strippedCss).not.toContain('@layer')
+    expect(rules.length).toBeGreaterThan(25)
+
+    const unscoped: string[] = []
+    for (const rule of rules) {
+      for (const selector of rule.selectors) {
+        const isRootScoped =
+          selector.startsWith('[data-apsis-root-shell]') ||
+          selector.startsWith('body:has([data-apsis-root-shell])')
+        if (!isRootScoped) {
+          unscoped.push(rule.atRule ? `${rule.atRule} -> ${selector}` : selector)
+        }
+      }
+    }
+    expect(unscoped).toEqual([])
+  })
+
+  it('contains ZERO CSS Module hash class names and only uses verified stable hooks', () => {
+    // Reject any hashed identifier like `_a1B2c3` or `.card_9f8a2b` in rules or selectors.
+    expect(strippedCss).not.toMatch(/_[A-Za-z0-9]{5,}/u)
+
+    // Any class selector `.foo` in host-overrides.css must be an explicitly verified global class.
+    const allowedGlobalClasses = new Set(['md-code-block'])
+    const unexpectedClasses: string[] = []
+    for (const rule of rules) {
+      for (const selector of rule.selectors) {
+        // Mask quoted attribute strings before scanning for `.className` tokens.
+        const unquoted = selector.replace(/'[^']*'|"[^"]*"/gu, '""')
+        for (const match of unquoted.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/gu)) {
+          const className = match[1]
+          if (className !== undefined && !allowedGlobalClasses.has(className)) {
+            unexpectedClasses.push(`.${className} in ${selector}`)
+          }
+        }
+      }
+    }
+    expect(unexpectedClasses).toEqual([])
+  })
+
+  it('NEVER applies overflow: hidden or clip to [data-composer-card] (protects / overlay & liquid-gooey menu)', () => {
+    const composerCardRules = rules.filter(rule =>
+      rule.selectors.some(sel => /\[data-composer-card\](?:\[[^\]]+\]|::?[a-z-]+)*$/iu.test(sel)),
+    )
+    expect(composerCardRules.length).toBeGreaterThan(0)
+
+    let sawExplicitVisible = false
+    let sawBeamHostVisible = false
+    let sawBackdropFallback = false
+
+    for (const rule of composerCardRules) {
+      const decls = parseDeclarations(rule.body)
+      for (const decl of decls) {
+        if (decl.property === 'overflow' || decl.property === 'overflow-x' || decl.property === 'overflow-y') {
+          expect(
+            /\b(hidden|clip)\b/iu.test(decl.value),
+            `Forbidden ${decl.property}: ${decl.value} on ${rule.selectors.join(', ')}`,
+          ).toBe(false)
+          if (decl.property === 'overflow' && decl.value === 'visible') {
+            if (rule.selectors.includes('[data-apsis-root-shell] [data-composer-card]')) {
+              sawExplicitVisible = true
+            }
+            if (rule.selectors.includes("[data-apsis-root-shell] [data-composer-card][data-apsis-beam-host='true']")) {
+              sawBeamHostVisible = true
+            }
+          }
+        }
+        if (
+          rule.atRule?.startsWith('@supports not') &&
+          decl.property === 'background' &&
+          decl.value === 'var(--apsis-surface-1)'
+        ) {
+          sawBackdropFallback = true
+        }
+      }
+    }
+
+    expect(sawExplicitVisible).toBe(true)
+    expect(sawBeamHostVisible).toBe(true)
+    expect(sawBackdropFallback).toBe(true)
+  })
+
+  it('binds default 704px reading column without !important on --dsh-chat-content-width (preserves width drag)', () => {
+    const widthDecls: ParsedDeclaration[] = []
+    for (const rule of rules) {
+      for (const decl of parseDeclarations(rule.body)) {
+        if (decl.property === '--dsh-chat-content-width' || decl.property === '--dsh-composer-card-max-width') {
+          widthDecls.push(decl)
+          expect(decl.value, `${decl.property} must not use !important`).not.toMatch(/!important/iu)
+        }
+      }
+    }
+
+    const contentWidthRule = rules.find(rule =>
+      rule.selectors.includes("[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content]"),
+    )
+    expect(contentWidthRule).toBeDefined()
+    const contentWidthDecl = parseDeclarations(contentWidthRule?.body ?? '').find(
+      decl => decl.property === '--dsh-chat-content-width',
+    )
+    expect(contentWidthDecl).toBeDefined()
+    expect(contentWidthDecl?.value).toContain('--dsh-chat-user-width')
+    expect(contentWidthDecl?.value).toContain('var(--apsis-read-w)')
+    expect(contentWidthDecl?.value).toContain('var(--apsis-gutter-min)')
+    expect(widthDecls.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('contains ZERO 0.5px hairlines, zero raw visual literals, and only valid semantic --apsis-* tokens', () => {
+    expect(strippedCss).not.toContain('0.5px')
+    expect(strippedCss).not.toMatch(/\b\d+(?:\.\d+)?px\b/iu)
+    expect(strippedCss).not.toMatch(/\b\d+(?:\.\d+)?m?s\b/iu)
+    expect(strippedCss).not.toMatch(/#[0-9a-f]{3,8}\b/iu)
+    expect(strippedCss).not.toMatch(/\brgba?\(/iu)
+
+    const unknownTokens: string[] = []
+    const primitiveTokens: string[] = []
+    for (const match of strippedCss.matchAll(/var\(\s*(--apsis-[a-zA-Z0-9_-]+)/gu)) {
+      const ref = match[1]
+      if (ref === undefined) continue
+      if (ref.startsWith('--apsis-p-')) primitiveTokens.push(ref)
+      if (!definedApsisTokens.has(ref)) unknownTokens.push(ref)
+    }
+
+    expect(primitiveTokens).toEqual([])
+    expect(unknownTokens).toEqual([])
+  })
+
+  it('implements all shared Batch 1 DOM contracts with chat-components and frameless single-chat rules', () => {
+    const findRule = (selector: string): ParsedCssRule | undefined =>
+      rules.find(rule => rule.selectors.includes(selector))
+
+    const getDeclMap = (selector: string): Record<string, string> => {
+      const rule = findRule(selector)
+      expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
+      return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
+    }
+
+    // Shared DOM contracts with chat-components
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]"),
+    ).toMatchObject({ display: 'none' })
+    expect(getDeclMap("[data-apsis-root-shell] [data-apsis-native-send-hidden='true']")).toMatchObject({
+      display: 'none',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-composer-card][data-apsis-attach-active='true'] button[aria-haspopup='listbox']",
+      ),
+    ).toMatchObject({ display: 'none' })
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true']"),
+    ).toMatchObject({ order: '-1' })
+
+    // Frameless right-aligned user & steering messages
+    for (const kind of ['user', 'steering'] as const) {
+      const userBubble = getDeclMap(`[data-apsis-root-shell] [data-chat-flow-kind='${kind}'] [data-message-bubble]`)
+      expect(userBubble).toMatchObject({
+        background: 'transparent',
+        border: 'none',
+        'box-shadow': 'none',
+        color: 'var(--apsis-text-dim)',
+        'max-width': 'var(--apsis-user-max)',
+        'text-align': 'right',
+        padding: '0',
+      })
+    }
+
+    // Frameless assistant prose
+    const assistantProse = getDeclMap(
+      "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] > div",
+    )
+    expect(assistantProse).toMatchObject({
+      background: 'transparent',
+      border: 'none',
+      'box-shadow': 'none',
+      color: 'var(--apsis-text)',
+      'line-height': 'var(--apsis-leading-body)',
+    })
+
+    // Standalone code blocks
+    expect(getDeclMap('[data-apsis-root-shell] .md-code-block')).toMatchObject({
+      background: 'var(--apsis-code-block-fill)',
+      'border-radius': 'var(--apsis-code-block-radius)',
+      'box-shadow': 'var(--apsis-code-block-ring)',
+    })
+
+    // Crystal-glass composer card & warm light pool + beam dimming
+    expect(getDeclMap('[data-apsis-root-shell] [data-composer-card]')).toMatchObject({
+      overflow: 'visible',
+      background: 'var(--apsis-glass-fill)',
+      'backdrop-filter': 'var(--apsis-glass-filter)',
+      'box-shadow': 'var(--apsis-glass-elevation)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay]))::before",
+      ),
+    ).toMatchObject({
+      background: 'var(--apsis-warm-pool)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:has([data-apsis-beam-active='true'])::before",
+      ),
+    ).toMatchObject({
+      opacity: 'var(--apsis-beam-pool-dim)',
+    })
+
+    // Model / reasoning pill & transparent header
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu']"),
+    ).toMatchObject({
+      background: 'var(--apsis-fill-2)',
+      'border-radius': 'var(--apsis-radius-sm)',
+    })
+    expect(getDeclMap("[data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]")).toMatchObject(
+      {
+        background: 'transparent',
+        'min-height': 'var(--apsis-head-h)',
+        'border-bottom': 'none',
+      },
+    )
+  })
+
+  it('keeps HOST_OVERRIDES.md inventory table 100% synchronized with every rule in host-overrides.css', () => {
+    const cssRuleIds = collectRuleCommentIds(rawCss)
+    const inventoryRows = parseInventoryTable(docMarkdown)
+    const docIds = inventoryRows.map(row => row.id)
+
+    expect(inventoryRows.length).toBe(21)
+    expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
+    expect(docIds.length).toBe(new Set(docIds).size)
+
+    for (const row of inventoryRows) {
+      expect(row.summary.length, `Inventory row ${row.id} missing summary`).toBeGreaterThan(4)
+      expect(row.selectors.length, `Inventory row ${row.id} missing selectors`).toBeGreaterThan(6)
+      expect(row.upstream.length, `Inventory row ${row.id} missing upstream reference`).toBeGreaterThan(6)
+      expect(row.rationale.length, `Inventory row ${row.id} missing rationale`).toBeGreaterThan(10)
+    }
+
+    expect(docMarkdown).toContain('## 升级对账检查项')
+    expect(docMarkdown).toContain('[data-composer-card]')
+    expect(docMarkdown).toContain('[data-turn-process-member]')
+    expect(docMarkdown).toContain('[data-message-bubble]')
+    expect(docMarkdown).toContain('header[data-window-drag]')
+  })
+})

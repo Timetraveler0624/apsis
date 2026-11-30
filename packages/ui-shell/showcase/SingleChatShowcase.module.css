@@ -101,7 +101,7 @@
     gap: var(--apsis-space-4);
   }
 
-  /* ── Frameless right-aligned user turn (no bubble, --apsis-text-dim, 78% max) ── */
+  /* ── Frameless right-seated user turn (right-aligned block, left-aligned text, --apsis-text-dim, 78% max) ── */
   .userTurn {
     display: flex;
     flex-direction: column;
@@ -112,9 +112,10 @@
   .userText {
     max-width: var(--apsis-user-max);
     margin: 0;
-    text-align: right;
+    text-align: left;
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-body);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-body);
   }
 
@@ -131,8 +132,14 @@
     flex-direction: column;
     gap: var(--apsis-para-gap);
     color: var(--apsis-text);
+    font-weight: var(--apsis-weight-regular);
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+
+  .prose :is(strong, b) {
+    font-weight: var(--apsis-weight-bold);
+    color: var(--apsis-text-strong);
   }
 
   .prose p {
@@ -472,22 +479,6 @@
     gap: var(--apsis-space-3);
     max-width: calc(var(--apsis-read-w) * 0.72);
     padding: var(--apsis-space-6) var(--apsis-space-4);
-  }
-
-  .heroTitle {
-    margin: 0;
-    font-family: var(--apsis-font-display);
-    font-size: var(--apsis-type-h1);
-    font-weight: var(--apsis-weight-medium);
-    line-height: var(--apsis-leading-tight);
-    color: var(--apsis-text);
-  }
-
-  .heroHint {
-    margin: 0;
-    font-size: var(--apsis-type-md);
-    line-height: var(--apsis-leading-snug);
-    color: var(--apsis-text-muted);
   }
 
   /* ── Error banner (chat-error state) ── */

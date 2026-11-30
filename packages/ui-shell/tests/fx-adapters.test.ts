@@ -24,6 +24,7 @@ import {
   METAL_FX_STYLE_ELEMENT_ID,
   resolveChatFxStage,
   resolveOrbPresetSize,
+  shouldMetalFlow,
   shouldShowMetalGlow,
   useMetalReflectTarget,
   usePrefersReducedMotion,
@@ -122,7 +123,7 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
     expect(res.orbsActive).toBe(false)
   })
 
-  it('resolves thinking / tool / search stages with thinking-orbs as sole hero and metal hidden', () => {
+  it('resolves thinking / tool / search stages with thinking-orbs as sole hero and metal stop ring parked', () => {
     const thinking = resolveChatFxStage({ running: true, hasSendableText: true, phase: 'thinking' })
     expect(thinking).toEqual({
       stage: 'thinking',
@@ -130,7 +131,7 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
       beamActive: false,
       orbsActive: true,
       orbState: 'working',
-      metalVisible: false,
+      metalVisible: true,
       metalFlowing: false,
       reducedMotion: false,
     })
@@ -141,7 +142,8 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
     expect(tool.orbsActive).toBe(true)
     expect(tool.orbState).toBe('solving')
     expect(tool.beamActive).toBe(false)
-    expect(tool.metalVisible).toBe(false)
+    expect(tool.metalVisible).toBe(true)
+    expect(tool.metalFlowing).toBe(false)
 
     const search = resolveChatFxStage({ running: true, hasSendableText: false, phase: 'search' })
     expect(search.stage).toBe('search')
@@ -149,7 +151,8 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
     expect(search.orbsActive).toBe(true)
     expect(search.orbState).toBe('searching')
     expect(search.beamActive).toBe(false)
-    expect(search.metalVisible).toBe(false)
+    expect(search.metalVisible).toBe(true)
+    expect(search.metalFlowing).toBe(false)
 
     // Omitting phase while running defaults conservatively to thinking
     const fallback = resolveChatFxStage({ running: true, hasSendableText: false })
@@ -158,7 +161,7 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
     expect(fallback.orbState).toBe('working')
   })
 
-  it('resolves streaming stage with border-beam as sole hero (orbs off, metal hidden)', () => {
+  it('resolves streaming stage with border-beam as sole hero (orbs off, metal stop ring parked)', () => {
     const res = resolveChatFxStage({ running: true, hasSendableText: true, phase: 'streaming' })
     expect(res).toEqual({
       stage: 'streaming',
@@ -166,7 +169,7 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
       beamActive: true,
       orbsActive: false,
       orbState: null,
-      metalVisible: false,
+      metalVisible: true,
       metalFlowing: false,
       reducedMotion: false,
     })
@@ -188,11 +191,33 @@ describe('resolveChatFxStage — strict §5 single-hero-effect mutual exclusion'
   })
 })
 
-describe('shouldShowMetalGlow — strict proximity glow gating', () => {
-  it('enables glow ONLY when canSend && !running && distance <= 120 && !reducedMotion', () => {
+describe('shouldMetalFlow & shouldShowMetalGlow — unified send/stop motion & proximity gating', () => {
+  it('enables send glow ONLY when canSend && distance <= 120 && !reducedMotion && !disabled', () => {
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 0 })).toBe(true)
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 80 })).toBe(true)
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 120 })).toBe(true)
+    expect(shouldMetalFlow({ canSend: true, running: false, distancePx: 300 })).toBe(true)
+    expect(shouldMetalFlow({ canSend: true, running: false, distancePx: 40 })).toBe(true)
+  })
+
+  it('keeps stop button calm/static away and wakes both flow and glow within 120px when running', () => {
+    // Far away: calm static metal ring, zero glow (§5 mutex)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 120.1 })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: 120.1 })).toBe(false)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: Number.POSITIVE_INFINITY })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: Number.POSITIVE_INFINITY })).toBe(false)
+
+    // Near (<= 120px): metal ring flows smoothly and glow fades in
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 120 })).toBe(true)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: 120 })).toBe(true)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 0 })).toBe(true)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: 0 })).toBe(true)
+
+    // Reduced motion or disabled suppresses both flow & glow even at distance 0
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 0, reducedMotion: true })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: 0, reducedMotion: true })).toBe(false)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 0, disabled: true })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, distancePx: 0, disabled: true })).toBe(false)
   })
 
   it('suppresses glow outside proximity radius or for non-finite / negative distances', () => {
@@ -203,15 +228,23 @@ describe('shouldShowMetalGlow — strict proximity glow gating', () => {
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: -1 })).toBe(false)
   })
 
-  it('suppresses glow when empty, running, or under reducedMotion even at distance 0', () => {
+  it('suppresses flow and glow when idle empty, disabled, or under reducedMotion even at distance 0', () => {
+    expect(shouldMetalFlow({ canSend: false, running: false, distancePx: 0 })).toBe(false)
     expect(shouldShowMetalGlow({ canSend: false, running: false, distancePx: 0 })).toBe(false)
-    expect(shouldShowMetalGlow({ canSend: true, running: true, distancePx: 0 })).toBe(false)
+    expect(shouldMetalFlow({ canSend: true, running: false, distancePx: 0, disabled: true })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 0, disabled: true })).toBe(false)
+    expect(shouldMetalFlow({ canSend: true, running: false, distancePx: 0, reducedMotion: true })).toBe(false)
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 0, reducedMotion: true })).toBe(false)
+    // Explicit non-stop mode while running with empty draft stays inert
+    expect(shouldMetalFlow({ canSend: false, running: true, isStopMode: false, distancePx: 0 })).toBe(false)
+    expect(shouldShowMetalGlow({ canSend: false, running: true, isStopMode: false, distancePx: 0 })).toBe(false)
   })
 
   it('respects custom proximityRadiusPx overrides', () => {
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 150, proximityRadiusPx: 160 })).toBe(true)
     expect(shouldShowMetalGlow({ canSend: true, running: false, distancePx: 150, proximityRadiusPx: 100 })).toBe(false)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 150, proximityRadiusPx: 160 })).toBe(true)
+    expect(shouldMetalFlow({ canSend: false, running: true, distancePx: 150, proximityRadiusPx: 100 })).toBe(false)
   })
 })
 
@@ -1025,6 +1058,205 @@ describe('MetalFxErrorBoundary isolation in ApsisMetalContextKeeper & ApsisMetal
       vi.doUnmock('metal-fx')
       vi.resetModules()
       consoleErrorSpy.mockRestore()
+      if (prevWindow === undefined) delete g.window
+      else g.window = prevWindow
+      if (prevDocument === undefined) delete g.document
+      else g.document = prevDocument
+      if (prevAct === undefined) delete g.IS_REACT_ACT_ENVIRONMENT
+      else g.IS_REACT_ACT_ENVIRONMENT = prevAct
+    }
+  })
+})
+
+describe('ApsisMetalSend unified liquid-metal stop mode proximity flow & glow', () => {
+  it('renders stop mode inside unified MetalFx shell, stays paused/no-glow when far, and wakes flow + glow + reflection within 120px', async () => {
+    const { doc, win, FakeElement } = createMinimalDom()
+    const g = globalThis as Record<string, unknown>
+    const prevWindow = g.window
+    const prevDocument = g.document
+    const prevAct = g.IS_REACT_ACT_ENVIRONMENT
+
+    // Capture window pointermove listeners so we can simulate live cursor approach/departure
+    const pointerMoveListeners = new Set<(event: { clientX: number; clientY: number }) => void>()
+    win.addEventListener = (type: string, fn: (event: { clientX: number; clientY: number }) => void) => {
+      if (type === 'pointermove') pointerMoveListeners.add(fn)
+    }
+    win.removeEventListener = (type: string, fn: (event: { clientX: number; clientY: number }) => void) => {
+      if (type === 'pointermove') pointerMoveListeners.delete(fn)
+    }
+
+    g.window = win
+    g.document = doc
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    const observedMetalProps: Array<{
+      paused?: boolean
+      reflectionTargets?: ReadonlyArray<unknown>
+      style?: Record<string, unknown>
+    }> = []
+
+    vi.resetModules()
+    vi.doMock('metal-fx', () => ({
+      isMetalFxSupported: () => true,
+      MetalFx: function MockMetalFx(props: {
+        readonly paused?: boolean
+        readonly reflectionTargets?: ReadonlyArray<unknown>
+        readonly style?: Record<string, unknown>
+        readonly disableGlow?: boolean
+        readonly children?: ReactNode
+      }) {
+        // Ignore the offscreen 1x1 keeper (`disableGlow: true`) so we record only the primary button shell
+        if (!props.disableGlow) {
+          observedMetalProps.push({
+            paused: props.paused,
+            reflectionTargets: props.reflectionTargets,
+            style: props.style,
+          })
+        }
+        return createElement('div', { 'data-mock-metal-shell': 'true' }, props.children)
+      },
+    }))
+
+    const container = doc.createElement('div')
+    doc.body.appendChild(container)
+    const root = createRoot(container as unknown as Element)
+    const onStopSpy = vi.fn()
+
+    try {
+      const mod = await import('../src/client/fx/ApsisMetalSend.js')
+
+      function Harness({
+        reducedMotion = false,
+        disabled = false,
+      }: {
+        readonly reducedMotion?: boolean
+        readonly disabled?: boolean
+      }) {
+        const reflectRef = mod.useMetalReflectTarget()
+        return createElement(
+          'div',
+          null,
+          createElement('button', { ref: reflectRef, type: 'button' }, '推理 · 高'),
+          createElement(mod.ApsisMetalSend, {
+            canSend: false,
+            running: true,
+            reducedMotion,
+            disabled,
+            onStop: onStopSpy,
+          }),
+        )
+      }
+
+      const renderHarness = (props?: { reducedMotion?: boolean; disabled?: boolean }) => {
+        act(() => {
+          root.render(
+            createElement(mod.ApsisMetalReflectScope, null, createElement(Harness, props)),
+          )
+        })
+      }
+
+      const findSlot = () => {
+        let found: InstanceType<typeof FakeElement> | null = null
+        const walk = (node: { childNodes?: unknown[] }) => {
+          if (node instanceof FakeElement && node.getAttribute('data-apsis-metal-send') === 'true') {
+            found = node
+            return
+          }
+          for (const child of node.childNodes ?? []) walk(child as { childNodes?: unknown[] })
+        }
+        walk(container)
+        return found as InstanceType<typeof FakeElement> | null
+      }
+
+      const findStopButton = (slot: InstanceType<typeof FakeElement>) => {
+        let found: (InstanceType<typeof FakeElement> & Record<string, unknown>) | null = null
+        const walk = (node: { childNodes?: unknown[] }) => {
+          if (node instanceof FakeElement && node.tagName === 'BUTTON') {
+            found = node as InstanceType<typeof FakeElement> & Record<string, unknown>
+            return
+          }
+          for (const child of node.childNodes ?? []) walk(child as { childNodes?: unknown[] })
+        }
+        walk(slot)
+        return found as (InstanceType<typeof FakeElement> & Record<string, unknown>) | null
+      }
+
+      const hasMetalShell = (slot: InstanceType<typeof FakeElement>) => {
+        let found = false
+        const walk = (node: { childNodes?: unknown[] }) => {
+          if (node instanceof FakeElement && node.getAttribute('data-mock-metal-shell') === 'true') {
+            found = true
+            return
+          }
+          for (const child of node.childNodes ?? []) walk(child as { childNodes?: unknown[] })
+        }
+        walk(slot)
+        return found
+      }
+
+      // 1) Initial mount in stop mode (pointer far): unified MetalFx shell with --apsis-metal-fill / --apsis-metal-ink, paused & no glow
+      renderHarness()
+      const slot = findSlot()
+      expect(slot).not.toBeNull()
+      expect(hasMetalShell(slot!)).toBe(true)
+      expect(slot!.getAttribute('data-apsis-metal-mode')).toBe('stop')
+      expect(slot!.getAttribute('data-apsis-metal-running')).toBe('true')
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('true')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('false')
+      const initialMetal = observedMetalProps.at(-1)
+      expect(initialMetal?.paused).toBe(true)
+      expect(initialMetal?.reflectionTargets).toEqual([])
+      expect(initialMetal?.style?.background).toBe('var(--apsis-metal-fill)')
+      expect(initialMetal?.style?.color).toBe('var(--apsis-metal-ink)')
+
+      // 2) Move pointer within 120px of button center (16, 16) -> flows, glows, reflects onto pill
+      act(() => {
+        for (const fn of pointerMoveListeners) fn({ clientX: 20, clientY: 20 })
+      })
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('false')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('true')
+      const nearMetal = observedMetalProps.at(-1)
+      expect(nearMetal?.paused).toBe(false)
+      expect(nearMetal?.reflectionTargets?.length).toBe(1)
+
+      // 3) While near, reducedMotion freezes flow, glow, and reflection
+      renderHarness({ reducedMotion: true })
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('true')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('false')
+      expect(observedMetalProps.at(-1)?.reflectionTargets).toEqual([])
+
+      // 4) While near, disabled freezes flow and glow
+      renderHarness({ reducedMotion: false, disabled: true })
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('true')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('false')
+
+      // 5) Re-enable while near -> resumes; move pointer far (400, 400) -> returns to calm static ring
+      renderHarness({ reducedMotion: false, disabled: false })
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('false')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('true')
+      act(() => {
+        for (const fn of pointerMoveListeners) fn({ clientX: 400, clientY: 400 })
+      })
+      expect(slot!.getAttribute('data-apsis-metal-paused')).toBe('true')
+      expect(slot!.getAttribute('data-apsis-metal-glow')).toBe('false')
+      expect(observedMetalProps.at(-1)?.reflectionTargets).toEqual([])
+
+      // 6) Clicking the unified stop button triggers onStop
+      const stopBtn = findStopButton(slot!)
+      expect(stopBtn).not.toBeNull()
+      const propsKey = Object.keys(stopBtn!).find((k) => k.startsWith('__reactProps$'))
+      const reactProps = propsKey ? (stopBtn![propsKey] as { onClick?: () => void }) : undefined
+      act(() => {
+        reactProps?.onClick?.()
+      })
+      expect(onStopSpy).toHaveBeenCalledTimes(1)
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      vi.doUnmock('metal-fx')
+      vi.resetModules()
       if (prevWindow === undefined) delete g.window
       else g.window = prevWindow
       if (prevDocument === undefined) delete g.document

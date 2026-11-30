@@ -143,7 +143,7 @@ describe('createApsisFontsResource & Host /apsis-fonts route', () => {
 })
 
 describe('Generated offline fonts bundle (lib/fonts/)', () => {
-  it('contains Inter, unicode-range sliced Noto Sans SC, and JetBrains Mono for weights 400/500/600 with zero CDN URLs', async () => {
+  it('contains Inter, unicode-range sliced Noto Sans SC, and JetBrains Mono for weights 400/500/600/700 with zero CDN URLs', async () => {
     const fontsCssPath = join(libFontsDir, 'fonts.css')
     expect(existsSync(fontsCssPath), 'run `pnpm --filter @apsis-ai/ui-shell run build` first').toBe(true)
 
@@ -152,7 +152,7 @@ describe('Generated offline fonts bundle (lib/fonts/)', () => {
     expect(css).not.toMatch(/\.woff['")]/i)
 
     for (const family of ['Inter', 'Noto Sans SC', 'JetBrains Mono']) {
-      for (const weight of ['400', '500', '600']) {
+      for (const weight of ['400', '500', '600', '700']) {
         const facePattern = new RegExp(
           `font-family:\\s*'${family}';[\\s\\S]*?font-display:\\s*swap;[\\s\\S]*?font-weight:\\s*${weight};`,
         )

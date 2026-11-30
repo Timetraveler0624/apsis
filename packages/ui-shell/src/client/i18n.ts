@@ -16,12 +16,12 @@ export const APSIS_SHELL_ZH = {
 
   // Batch 1: Header memory mode
   'chat.memory.label': '记忆',
-  'chat.memory.mode.write': '写入',
+  'chat.memory.mode.write': '开启',
   'chat.memory.mode.readonly': '只读',
-  'chat.memory.mode.incognito': '无痕',
-  'chat.memory.badge.write': '记忆 · 写入',
+  'chat.memory.mode.incognito': '关闭',
+  'chat.memory.badge.write': '记忆 · 开启',
   'chat.memory.badge.readonly': '记忆 · 只读',
-  'chat.memory.badge.incognito': '无痕',
+  'chat.memory.badge.incognito': '记忆 · 关闭',
   'chat.memory.desc.write': '读取已有记忆并整理本轮要点',
   'chat.memory.desc.readonly': '仅读取已有记忆作为上下文',
   'chat.memory.desc.incognito': '此会话不读取也不写入长期记忆',
@@ -160,12 +160,12 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
 
   // Batch 1: Header memory mode
   'chat.memory.label': 'Memory',
-  'chat.memory.mode.write': 'Write',
+  'chat.memory.mode.write': 'On',
   'chat.memory.mode.readonly': 'Read-only',
-  'chat.memory.mode.incognito': 'Incognito',
-  'chat.memory.badge.write': 'Memory · Write',
+  'chat.memory.mode.incognito': 'Off',
+  'chat.memory.badge.write': 'Memory · On',
   'chat.memory.badge.readonly': 'Memory · Read-only',
-  'chat.memory.badge.incognito': 'Incognito',
+  'chat.memory.badge.incognito': 'Memory · Off',
   'chat.memory.desc.write': 'Read memory and extract key points from this session',
   'chat.memory.desc.readonly': 'Read existing memory as context only',
   'chat.memory.desc.incognito': 'Does not read or write long-term memory',

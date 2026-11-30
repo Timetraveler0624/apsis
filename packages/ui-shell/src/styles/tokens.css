@@ -149,8 +149,8 @@
   --apsis-far-bokeh-blur:    2px;    /* 光斑整层再糊 2px；单个光斑的大小、位置、透明度照 screens/00_shell.html 的 bokehHTML() */
   --apsis-far-bokeh-1:       var(--apsis-p-bokeh-1);   /* 冷白 */
   --apsis-far-bokeh-2:       var(--apsis-p-bokeh-2);   /* 冷蓝 */
-  --apsis-far-bokeh-3:       var(--apsis-p-bokeh-3);   /* 暖黄，数量最少 */
-  --apsis-far-scrim:         radial-gradient(50% 60% at 50% 45%, color-mix(in srgb, var(--apsis-p-base) 72%, transparent), transparent 100%);
+  --apsis-far-bokeh-3:       color-mix(in srgb, var(--apsis-p-bokeh-3) 32%, var(--apsis-p-bokeh-2));   /* 降饱和收拢至冷蓝灰，避免偏橙光斑与香槟暖点竞争 */
+  --apsis-far-scrim:         linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--apsis-p-base) 78%, transparent) 16%, color-mix(in srgb, var(--apsis-p-base) 86%, transparent) 50%, color-mix(in srgb, var(--apsis-p-base) 78%, transparent) 84%, transparent 100%);
   --apsis-far-scrim-extra:   280px;  /* 阅读栏背后的压暗区：宽 = 栏宽 + 280，中心对齐阅读栏 */
   --apsis-far-grain:         .05;    /* 颗粒层的不透明度，mix-blend-mode: overlay */
 
@@ -207,6 +207,7 @@
 
   /* ── 文字（近景）────────────────────────────────────────── */
   --apsis-text:              var(--apsis-p-ink);
+  --apsis-text-strong:       color-mix(in srgb, var(--apsis-p-light) 40%, var(--apsis-p-ink));  /* 加粗与标题：柔和提亮一档暖白，1× 屏下拉开层次 */
   --apsis-text-dim:          var(--apsis-p-ink-dim);
   --apsis-text-muted:        var(--apsis-p-ink-muted);
   --apsis-text-faint:        color-mix(in srgb, var(--apsis-p-ink-muted) 70%, transparent);  /* 时间、来源、分组名 */
@@ -237,10 +238,12 @@
   --apsis-metal-ink:              var(--apsis-p-ink);
   --apsis-metal-glow-fade:        var(--apsis-dur-fast);
   --apsis-metal-proximity:        120;
-  --apsis-metal-glow-opacity:     .7;
-  --apsis-metal-idle-ink-opacity: .45;
-  --apsis-metal-stop-icon:        12px;
-  --apsis-metal-keeper-offset:    -420px;
+  --apsis-metal-glow-opacity:       .7;
+  --apsis-metal-idle-ink-opacity:   .45;
+  --apsis-metal-stop-ink-opacity:   .72;
+  --apsis-metal-stop-ink-hover-opacity: .9;
+  --apsis-metal-stop-icon:          12px;
+  --apsis-metal-keeper-offset:      -420px;
 
   /* ── 边缘流光 border-beam（探针 10 团子定案：雨夜漫射）────────
    * 低饱和暖琥珀 + 积水青向四周柔漫扩散，不卡在 1px 线上；仅流式回复时点亮。 */
@@ -376,6 +379,7 @@
   --apsis-weight-regular:    400;
   --apsis-weight-medium:     500;      /* 字标 */
   --apsis-weight-strong:     600;
+  --apsis-weight-bold:       700;      /* 正文 strong / Markdown 标题 */
 
   --apsis-tracking-meta:     .03em;    /* 名字行 */
   --apsis-tracking-label:    .04em;    /* 分组名、右栏小标题 */

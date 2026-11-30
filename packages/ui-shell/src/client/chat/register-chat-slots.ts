@@ -19,6 +19,8 @@ import {
 import {
   createApsisHeroBrandMarkSlot,
   createApsisHeroMemoryQuickRowSlot,
+  createApsisSidebarBrandMarkSlot,
+  createApsisSidebarBrandNameSlot,
 } from './HeroBrand.js'
 import { createApsisContextNodeSlot } from './MemoryRecallNode.js'
 import { createApsisTurnProcessSlot } from './TurnProcessNode.js'
@@ -239,7 +241,7 @@ export function installWidthHandleSeedBridge(
   }
 }
 
-/** The 7 distinct DSH single-chat slots touched by Phase 4 Batch 1 (zero child slots declared). */
+/** The 9 distinct DSH slots touched by Phase 4 Batch 1 (7 single-chat + 2 sidebar brand leaves; zero child slots declared). */
 export const BATCH1_CHAT_SLOT_NAMES = Object.freeze([
   'conversation.session.header.actions',
   'conversation.session.header.utilities',
@@ -248,14 +250,17 @@ export const BATCH1_CHAT_SLOT_NAMES = Object.freeze([
   'conversation.chat.node',
   'conversation.input.left',
   'conversation.input.right',
+  'sidebar.brand.mark',
+  'sidebar.brand.name',
 ] as const)
 
 /**
- * Registers all Phase 4 Batch 1 single-chat UI slots cleanly with ZERO declared child slots
- * (100% SlotCore safe — never touches `conversation.session.header.corner` or `conversation.composer`).
+ * Registers all Phase 4 Batch 1 UI slots (7 single-chat + 2 sidebar brand leaves) cleanly with
+ * ZERO declared child slots (100% SlotCore safe — never touches `conversation.session.header.corner`
+ * or `conversation.composer`).
  *
- * Uses `ctx.slots.inject` when available so registration gracefully waits for `ui-conversation`
- * and `ui-chat` to declare their child slots and re-binds cleanly on slot reloads.
+ * Uses `ctx.slots.inject` when available so registration gracefully waits for `ui-conversation`,
+ * `ui-chat`, and `ui-sidebar` to declare their child slots and re-binds cleanly on slot reloads.
  *
  * @returns A single idempotent `dispose()` function unregistering all entries in reverse order.
  */
@@ -272,6 +277,8 @@ export function registerBatch1ChatSlots(
   const ApsisHeaderUtilitiesSlot = createApsisHeaderUtilitiesSlot(headerDeps)
   const ApsisHeroBrandMarkSlot = createApsisHeroBrandMarkSlot(headerDeps)
   const ApsisHeroMemoryQuickRowSlot = createApsisHeroMemoryQuickRowSlot(headerDeps)
+  const ApsisSidebarBrandMarkSlot = createApsisSidebarBrandMarkSlot()
+  const ApsisSidebarBrandNameSlot = createApsisSidebarBrandNameSlot()
   const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT)
   const ApsisContextNodeSlot = createApsisContextNodeSlot(resolveT)
   const ApsisInputAttachSlot = createApsisInputAttachSlot(resolveT)
@@ -379,7 +386,25 @@ export function registerBatch1ChatSlots(
       },
       ApsisComposerFxBridge as (props: never) => ReactNode,
     ),
-    // 10. Zero-residue capture-phase width-handle seed bridge (prevents 704px -> DSH formula jump on first drag)
+    // 10. Sidebar brand mark (orbital apsis emblem, cleanly reverts to native whale on dispose)
+    registerLeaf(
+      {
+        name: 'sidebar.brand.mark',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisSidebarBrandMarkSlot as (props: never) => ReactNode,
+    ),
+    // 11. Sidebar brand name (`apsis.` wordmark, cleanly reverts to native brand on dispose)
+    registerLeaf(
+      {
+        name: 'sidebar.brand.name',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisSidebarBrandNameSlot as (props: never) => ReactNode,
+    ),
+    // 12. Zero-residue capture-phase width-handle seed bridge (prevents 704px -> DSH formula jump on first drag)
     installWidthHandleSeedBridge(),
   ]
 

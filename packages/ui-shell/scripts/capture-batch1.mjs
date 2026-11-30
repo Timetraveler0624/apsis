@@ -447,6 +447,10 @@ async function captureShowcase(browser, stageDir, captured, report) {
       )
 
       // 2c. §5 Single-protagonist mutex across chat-settled, chat-running, chat-streaming
+      // Keep pointer far (300px+ away) so running/streaming stop button stays calmly parked
+      await page.mouse.move(100, 100)
+      await page.waitForTimeout(150)
+
       const inspectHeroState = async (stateId) => {
         await page.evaluate(id => window.__showcaseControls?.setState(id), stateId)
         await waitForSettle(page, 350)
@@ -459,7 +463,10 @@ async function captureShowcase(browser, stageDir, captured, report) {
             heroAttr: root?.getAttribute('data-chat-fx-hero'),
             beamActive: beam?.getAttribute('data-apsis-beam-active'),
             metalMode: metal?.getAttribute('data-apsis-metal-mode'),
+            metalRunning: metal?.getAttribute('data-apsis-metal-running'),
             metalPaused: metal?.getAttribute('data-apsis-metal-paused'),
+            metalGlow: metal?.getAttribute('data-apsis-metal-glow'),
+            hasMetalFxRoot: Boolean(metal?.querySelector('.metal-fx-root')),
             liveOrbs,
           }
         })
@@ -473,65 +480,81 @@ async function captureShowcase(browser, stageDir, captured, report) {
         heroSettled.beamActive === 'false' &&
         heroSettled.liveOrbs === 0 &&
         heroSettled.metalMode === 'send' &&
+        heroSettled.metalRunning === 'false' &&
         heroSettled.metalPaused === 'false' &&
+        heroSettled.hasMetalFxRoot &&
         heroRunning.heroAttr === 'thinking-orbs' &&
         heroRunning.liveOrbs >= 1 &&
         heroRunning.beamActive === 'false' &&
         heroRunning.metalMode === 'stop' &&
+        heroRunning.metalRunning === 'true' &&
+        heroRunning.metalPaused === 'true' &&
+        heroRunning.metalGlow === 'false' &&
+        heroRunning.hasMetalFxRoot &&
         heroStreaming.heroAttr === 'border-beam' &&
         heroStreaming.beamActive === 'true' &&
         heroStreaming.liveOrbs === 0 &&
-        heroStreaming.metalMode === 'stop'
+        heroStreaming.metalMode === 'stop' &&
+        heroStreaming.metalRunning === 'true' &&
+        heroStreaming.metalPaused === 'true' &&
+        heroStreaming.metalGlow === 'false' &&
+        heroStreaming.hasMetalFxRoot
       recordCheck(report, 'showcase.singleProtagonistMutex', mutexOk, {
         settled: heroSettled,
         running: heroRunning,
         streaming: heroStreaming,
       })
 
-      // 2d. metal-fx 120px proximity glow gating
+      // 2d. metal-fx 120px proximity glow & flow gating (both send mode and unified stop mode)
+      const readMetalProbe = () =>
+        page.evaluate(() => {
+          const el = document.querySelector('[data-apsis-metal-send="true"]')
+          const svg = el?.querySelector('.metal-fx-glow-svg')
+          return {
+            modeAttr: el?.getAttribute('data-apsis-metal-mode'),
+            runningAttr: el?.getAttribute('data-apsis-metal-running'),
+            glowAttr: el?.getAttribute('data-apsis-metal-glow'),
+            pausedAttr: el?.getAttribute('data-apsis-metal-paused'),
+            hasMetalFxRoot: Boolean(el?.querySelector('.metal-fx-root')),
+            svgExists: Boolean(svg),
+            opacity: svg ? Number.parseFloat(getComputedStyle(svg).opacity) : null,
+          }
+        })
+
       await page.evaluate(() => window.__showcaseControls?.setState('chat-settled'))
       await waitForSettle(page, 400)
       const sendBox = await page.locator('[data-apsis-metal-send="true"]').boundingBox()
 
-      // Pointer far (300px+ away)
+      // Pointer far (300px+ away) in send mode
       await page.mouse.move(100, 100)
       await page.waitForTimeout(300)
-      const glowFar = await page.evaluate(() => {
-        const el = document.querySelector('[data-apsis-metal-send="true"]')
-        const svg = el?.querySelector('.metal-fx-glow-svg')
-        return {
-          glowAttr: el?.getAttribute('data-apsis-metal-glow'),
-          pausedAttr: el?.getAttribute('data-apsis-metal-paused'),
-          svgExists: Boolean(svg),
-          opacity: svg ? Number.parseFloat(getComputedStyle(svg).opacity) : null,
-        }
-      })
+      const glowFar = await readMetalProbe()
 
-      // Pointer within 40px + non-empty draft
+      // Pointer within 40px + non-empty draft in send mode
       await page.mouse.move(sendBox.x + sendBox.width / 2 - 28, sendBox.y + sendBox.height / 2 - 8)
       await page.waitForTimeout(350)
-      const glowNear = await page.evaluate(() => {
-        const el = document.querySelector('[data-apsis-metal-send="true"]')
-        const svg = el?.querySelector('.metal-fx-glow-svg')
-        return {
-          glowAttr: el?.getAttribute('data-apsis-metal-glow'),
-          pausedAttr: el?.getAttribute('data-apsis-metal-paused'),
-          opacity: svg ? Number.parseFloat(getComputedStyle(svg).opacity) : null,
-        }
-      })
+      const glowNear = await readMetalProbe()
 
-      // Empty draft while pointer stays within 40px
+      // Empty draft while pointer stays within 40px in send mode
       await page.evaluate(() => window.__showcaseControls?.setDraft(''))
       await page.waitForTimeout(320)
-      const glowEmpty = await page.evaluate(() => {
-        const el = document.querySelector('[data-apsis-metal-send="true"]')
-        const svg = el?.querySelector('.metal-fx-glow-svg')
-        return {
-          glowAttr: el?.getAttribute('data-apsis-metal-glow'),
-          pausedAttr: el?.getAttribute('data-apsis-metal-paused'),
-          opacity: svg ? Number.parseFloat(getComputedStyle(svg).opacity) : null,
-        }
-      })
+      const glowEmpty = await readMetalProbe()
+
+      // Unified Stop button (chat-streaming): far -> static/no-glow; near (<=40px) -> flowing/glow; far again -> static/no-glow
+      await page.evaluate(() => window.__showcaseControls?.setState('chat-streaming'))
+      await waitForSettle(page, 350)
+      await page.mouse.move(100, 100)
+      await page.waitForTimeout(350)
+      const stopFar = await readMetalProbe()
+
+      const stopBox = await page.locator('[data-apsis-metal-send="true"]').boundingBox()
+      await page.mouse.move(stopBox.x + stopBox.width / 2 - 24, stopBox.y + stopBox.height / 2 - 6)
+      await page.waitForTimeout(350)
+      const stopNear = await readMetalProbe()
+
+      await page.mouse.move(100, 100)
+      await page.waitForTimeout(350)
+      const stopFarAgain = await readMetalProbe()
 
       const proximityOk =
         glowFar.glowAttr === 'false' &&
@@ -543,11 +566,32 @@ async function captureShowcase(browser, stageDir, captured, report) {
         glowNear.opacity > 0.5 &&
         glowEmpty.glowAttr === 'false' &&
         glowEmpty.pausedAttr === 'true' &&
-        glowEmpty.opacity === 0
+        glowEmpty.opacity === 0 &&
+        stopFar.hasMetalFxRoot &&
+        stopFar.modeAttr === 'stop' &&
+        stopFar.runningAttr === 'true' &&
+        stopFar.pausedAttr === 'true' &&
+        stopFar.glowAttr === 'false' &&
+        stopFar.svgExists &&
+        stopFar.opacity === 0 &&
+        stopNear.hasMetalFxRoot &&
+        stopNear.modeAttr === 'stop' &&
+        stopNear.runningAttr === 'true' &&
+        stopNear.pausedAttr === 'false' &&
+        stopNear.glowAttr === 'true' &&
+        typeof stopNear.opacity === 'number' &&
+        stopNear.opacity > 0.5 &&
+        stopFarAgain.modeAttr === 'stop' &&
+        stopFarAgain.pausedAttr === 'true' &&
+        stopFarAgain.glowAttr === 'false' &&
+        stopFarAgain.opacity === 0
       recordCheck(report, 'showcase.metalProximityGlow120px', proximityOk, {
         glowFar,
         glowNear,
         glowEmpty,
+        stopFar,
+        stopNear,
+        stopFarAgain,
       })
 
       // 2e. metal-fx unmount/remount x2 regression test (>= 12 distinct animated frames over 1500ms)
@@ -1239,6 +1283,18 @@ async function captureLiveHost(browser, stageDir, captured, report) {
       const convContentWidthVar = convContent ? getComputedStyle(convContent).getPropertyValue('--dsh-chat-content-width').trim() : null
       const chatFlowRect = chatFlow?.getBoundingClientRect()
       const turnProcessNode = document.querySelector('[data-apsis-turn-process]')
+      const sidebarBrandMark = document.querySelector('[data-apsis-sidebar-brand-mark="true"]')
+      const sidebarBrandName = document.querySelector('[data-apsis-sidebar-brand-name="true"]')
+      const proseP = document.querySelector('[data-chat-flow-kind="assistant-step"] p')
+      const proseStrong = document.querySelector('[data-chat-flow-kind="assistant-step"] strong')
+      const userBubble = document.querySelector('[data-chat-flow-kind="user"] [data-message-bubble]')
+      const loaded700Families = Array.from(
+        new Set(
+          Array.from(document.fonts)
+            .filter(f => f.status === 'loaded' && String(f.weight) === '700')
+            .map(f => f.family.replace(/^['"]|['"]$/g, '')),
+        ),
+      )
 
       return {
         agentPillCount: agentPills.length,
@@ -1246,6 +1302,10 @@ async function captureLiveHost(browser, stageDir, captured, report) {
         duplicatePresetButtons: headerButtons.filter(b => !b.apsisAgent && !b.apsisMemory && /preset|预设|模式|agent|助手/i.test(b.text)).length,
         memoryControlCount: memoryControls.length,
         memoryControlVisible: memoryControls[0] ? memoryControls[0].getBoundingClientRect().width > 0 : false,
+        memoryControlText: memoryControls[0]?.textContent?.trim() ?? null,
+        sidebarBrandMarkMounted: Boolean(sidebarBrandMark),
+        sidebarBrandNameMounted: Boolean(sidebarBrandName),
+        sidebarBrandNameText: sidebarBrandName?.textContent?.trim() ?? null,
         metalSendMounted: Boolean(metalSend),
         nativeSendHidden: Boolean(nativeSendHidden),
         attachMenuMounted: Boolean(attachMenu),
@@ -1256,6 +1316,11 @@ async function captureLiveHost(browser, stageDir, captured, report) {
         convContentWidthVar,
         turnProcessMounted: Boolean(turnProcessNode),
         turnProcessState: turnProcessNode?.getAttribute('data-apsis-turn-process') ?? null,
+        prosePWeight: proseP ? getComputedStyle(proseP).fontWeight : null,
+        proseStrongWeight: proseStrong ? getComputedStyle(proseStrong).fontWeight : null,
+        userBubbleTextAlign: userBubble ? getComputedStyle(userBubble).textAlign : null,
+        userBubbleWeight: userBubble ? getComputedStyle(userBubble).fontWeight : null,
+        loaded700Families,
       }
     })
 
@@ -1264,12 +1329,31 @@ async function captureLiveHost(browser, stageDir, captured, report) {
       liveSlotCheck.duplicatePresetButtons === 0 &&
       liveSlotCheck.memoryControlCount === 1 &&
       liveSlotCheck.memoryControlVisible &&
+      typeof liveSlotCheck.memoryControlText === 'string' &&
+      /记忆 · 开启|Memory · On/.test(liveSlotCheck.memoryControlText) &&
+      liveSlotCheck.sidebarBrandMarkMounted &&
+      liveSlotCheck.sidebarBrandNameMounted &&
+      liveSlotCheck.sidebarBrandNameText === 'apsis.' &&
       liveSlotCheck.metalSendMounted &&
       liveSlotCheck.nativeSendHidden &&
       liveSlotCheck.attachMenuMounted &&
       liveSlotCheck.composerAttachActive === 'true' &&
       liveSlotCheck.composerOverflow === 'visible'
     recordCheck(report, 'liveHost.singleChatSlotsMounted', slotsOk, liveSlotCheck)
+
+    const typographyOk =
+      liveSlotCheck.prosePWeight === '400' &&
+      liveSlotCheck.proseStrongWeight === '700' &&
+      liveSlotCheck.userBubbleTextAlign === 'left' &&
+      liveSlotCheck.userBubbleWeight === '400' &&
+      liveSlotCheck.loaded700Families.includes('Noto Sans SC')
+    recordCheck(report, 'liveHost.typographyAndAlignment', typographyOk, {
+      prosePWeight: liveSlotCheck.prosePWeight,
+      proseStrongWeight: liveSlotCheck.proseStrongWeight,
+      userBubbleTextAlign: liveSlotCheck.userBubbleTextAlign,
+      userBubbleWeight: liveSlotCheck.userBubbleWeight,
+      loaded700Families: liveSlotCheck.loaded700Families,
+    })
 
     const measuredReadWidth = liveSlotCheck.composerWidth ?? liveSlotCheck.chatFlowWidth
     const readWidthOk = measuredReadWidth !== null && Math.abs(measuredReadWidth - 704) <= 2
@@ -1389,7 +1473,7 @@ async function captureLiveHost(browser, stageDir, captured, report) {
       apsisStylesCount: document.querySelectorAll('[data-apsis-style]').length,
       metalFxStylesEl: document.getElementById('metal-fx-styles') !== null,
       stampedAttrsCount: document.querySelectorAll(
-        '[data-apsis-native-send-hidden], [data-apsis-attach-active], [data-apsis-beam-host], [data-apsis-metal-keeper]',
+        '[data-apsis-native-send-hidden], [data-apsis-attach-active], [data-apsis-beam-host], [data-apsis-metal-keeper], [data-apsis-sidebar-brand-mark], [data-apsis-sidebar-brand-name]',
       ).length,
       apsisRootCount: document.querySelectorAll('[data-apsis-root-shell]').length,
       nativeComposerPresent: Boolean(document.querySelector('[data-composer-card]')),

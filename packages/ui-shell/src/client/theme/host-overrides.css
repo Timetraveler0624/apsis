@@ -168,7 +168,13 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   box-shadow: none;
   color: var(--apsis-text);
   font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :is(strong, b, h1, h2, h3, h4, th) {
+  font-weight: var(--apsis-weight-bold);
+  color: var(--apsis-text-strong);
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] hr {
@@ -195,9 +201,10 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
 }
 
-/* 11. Frameless right-aligned user & steering messages (L's locked decision) plus 1px attachment chips
- *     (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`, `MessageItem.module.css:3-21, 355-375`,
- *     `UserContent.tsx:22-58`, `ui-primitives/src/UserMessageBubble.module.css:1-11`, `ChatFlow.tsx:73-99`). */
+/* 11. Frameless right-seated user & steering messages (right-aligned block, left-aligned multiline text)
+ *     plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
+ *     `MessageItem.module.css:3-21, 355-375`, `UserContent.tsx:22-58`,
+ *     `ui-primitives/src/UserMessageBubble.module.css:1-11`, `ChatFlow.tsx:73-99`). */
 [data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-bubble]),
 [data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-attachments]),
 [data-apsis-root-shell] :is([data-submission-echo], [data-pending-steering]) > div:has(> [data-message-bubble]),
@@ -218,8 +225,9 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   box-shadow: none;
   color: var(--apsis-text-dim);
   font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
-  text-align: right;
+  text-align: left;
 }
 
 [data-apsis-root-shell] [data-message-attachments] {

@@ -47,7 +47,6 @@
   }
 
   .innerBtn:focus-visible,
-  .stopBtn:focus-visible,
   .fallbackBtn:focus-visible {
     outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
     outline-offset: var(--apsis-focus-ring-offset);
@@ -59,36 +58,20 @@
     display: block;
   }
 
-  .stopBtn {
-    width: var(--apsis-send);
-    height: var(--apsis-send);
-    border-radius: var(--apsis-radius-full);
-    border: 0;
-    padding: 0;
-    margin: 0;
-    display: grid;
-    place-items: center;
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
-    color: var(--apsis-text);
-    cursor: pointer;
-    transition:
-      background var(--apsis-dur-fast) var(--apsis-ease-out),
-      transform var(--apsis-dur-press) var(--apsis-ease-out);
-  }
-
-  .stopBtn:hover {
-    background: var(--apsis-selected-hover);
-  }
-
-  .stopBtn:active {
-    transform: scale(0.95);
-  }
-
   .stopIcon {
     width: var(--apsis-metal-stop-icon);
     height: var(--apsis-metal-stop-icon);
     display: block;
+    opacity: var(--apsis-metal-stop-ink-opacity);
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .slot[data-apsis-metal-glow='true'] .stopIcon,
+  .innerBtn:hover:not(:disabled) .stopIcon,
+  .innerBtn:focus-visible .stopIcon,
+  .fallbackBtn:hover:not(:disabled) .stopIcon,
+  .fallbackBtn:focus-visible .stopIcon {
+    opacity: var(--apsis-metal-stop-ink-hover-opacity);
   }
 
   .fallbackBtn {
@@ -106,12 +89,16 @@
     cursor: pointer;
     transition:
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
-      background var(--apsis-dur-fast) var(--apsis-ease-out);
+      transform var(--apsis-dur-press) var(--apsis-ease-out);
   }
 
   .fallbackBtn:disabled {
     cursor: default;
     opacity: var(--apsis-metal-idle-ink-opacity);
+  }
+
+  .fallbackBtn:not(:disabled):active {
+    transform: scale(0.95);
   }
 
   /* Offscreen parked 1x1 paused keeper preventing metal-fx 2.0.10 shared WebGL loseContext() bug */

@@ -4,6 +4,7 @@ export {
   APSIS_METAL_SEND_DEFAULTS,
   APSIS_THINKING_ORB_DEFAULTS,
   resolveChatFxStage,
+  shouldMetalFlow,
   shouldShowMetalGlow,
   type ApsisAttachMenuMode,
   type ApsisMetalPreset,
@@ -14,6 +15,7 @@ export {
   type ChatFxStageInput,
   type ChatFxStageResolution,
   type MetalGlowGateInput,
+  type MetalMotionGateInput,
 } from './stage.js'
 
 export { usePrefersReducedMotion } from './reduced-motion.js'

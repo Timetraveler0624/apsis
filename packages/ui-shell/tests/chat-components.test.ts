@@ -31,6 +31,8 @@ import {
   ApsisHeroBrandMark,
   ApsisHeroMemoryQuickRow,
   ApsisMemoryRecallCard,
+  ApsisSidebarBrandMark,
+  ApsisSidebarBrandName,
   ApsisTurnProcessView,
   BATCH1_CHAT_SLOT_NAMES,
   beginSessionMemorySwitch,
@@ -42,6 +44,8 @@ import {
   createApsisHeroBrandMarkSlot,
   createApsisHeroMemoryQuickRowSlot,
   createApsisInputAttachSlot,
+  createApsisSidebarBrandMarkSlot,
+  createApsisSidebarBrandNameSlot,
   createApsisStoreHooks,
   createApsisTurnProcessSlot,
   deriveLiveTurnPhase,
@@ -126,8 +130,11 @@ describe('ApsisBorderBeam overlayOnly & ApsisMetalSend Batch 1 enhancements', ()
       }),
     )
     expect(stopHtml).toContain('data-apsis-metal-mode="stop"')
+    expect(stopHtml).toContain('data-apsis-metal-running="true"')
     expect(stopHtml).toContain('aria-label="停止生成"')
     expect(stopHtml).toContain('data-apsis-metal-paused="true"')
+    expect(stopHtml).toContain('data-apsis-metal-glow="false"')
+    expect(stopHtml).not.toContain('stopBtn')
 
     const retryHtml = renderToStaticMarkup(
       createElement(ApsisMetalSend, {
@@ -232,7 +239,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
   })
 
   it('renders ApsisHeaderMemoryControl across ghost write, readonly pill, incognito pill, locked, fork_readonly & pending_delete', () => {
-    // 1. Default unlocked write -> frameless ghost text
+    // 1. Default unlocked write -> frameless ghost text using unified badge label (`记忆 · 开启` / `Memory · On`)
     const ghostWrite = resolveSessionMemoryView({
       sessionId: 's_ghost',
       sessionBlank: true,
@@ -249,8 +256,18 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(ghostHtml).toContain('data-memory-mode="write"')
     expect(ghostHtml).toContain('data-memory-variant="ghost"')
     expect(ghostHtml).toContain('data-memory-locked="false"')
-    expect(ghostHtml).toContain('>写入<')
+    expect(ghostHtml).toContain('>记忆 · 开启<')
     expect(ghostHtml).toContain('aria-haspopup="menu"')
+
+    const ghostHtmlEn = renderToStaticMarkup(
+      createElement(ApsisHeaderMemoryControl, {
+        memory: ghostWrite,
+        onSelectMode: () => {},
+        t: tEn,
+      }),
+    )
+    expect(ghostHtmlEn).toContain('data-memory-variant="ghost"')
+    expect(ghostHtmlEn).toContain('>Memory · On<')
 
     // 2. Readonly -> restrained pill
     const readonlyMem = resolveSessionMemoryView({
@@ -269,7 +286,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(readonlyHtml).toContain('data-memory-variant="pill"')
     expect(readonlyHtml).toContain('>记忆 · 只读<')
 
-    // 3. Incognito locked after first turn -> locked pill
+    // 3. Incognito locked after first turn -> locked pill (`记忆 · 关闭` / `Memory · Off`)
     const incognitoLocked = resolveSessionMemoryView({
       sessionId: 's_inc',
       sessionBlank: false,
@@ -285,9 +302,19 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(incHtml).toContain('data-memory-mode="incognito"')
     expect(incHtml).toContain('data-memory-variant="pill"')
     expect(incHtml).toContain('data-memory-locked="true"')
-    expect(incHtml).toContain('>无痕<')
+    expect(incHtml).toContain('>记忆 · 关闭<')
     expect(incHtml).toContain('aria-haspopup="dialog"')
     expect(incHtml).toContain(tZh('chat.memory.lockedHint'))
+
+    const incHtmlEn = renderToStaticMarkup(
+      createElement(ApsisHeaderMemoryControl, {
+        memory: incognitoLocked,
+        onSelectMode: () => {},
+        t: tEn,
+      }),
+    )
+    expect(incHtmlEn).toContain('data-memory-variant="pill"')
+    expect(incHtmlEn).toContain('>Memory · Off<')
 
     // 4. Fork readonly -> locked pill with fork explanation
     const forkReadonly = resolveSessionMemoryView({
@@ -387,7 +414,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(activeHtml).toContain('记忆整理中')
   })
 
-  it('renders ApsisHeroBrandMark orbital emblem and ApsisHeroMemoryQuickRow', () => {
+  it('renders ApsisHeroBrandMark, ApsisSidebarBrandMark/Name, and ApsisHeroMemoryQuickRow', () => {
     const brandHtml = renderToStaticMarkup(
       createElement(ApsisHeroBrandMark, {
         size: 34,
@@ -397,6 +424,27 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(brandHtml).toContain('data-apsis-hero-brand="true"')
     expect(brandHtml).toContain('--apsis-hero-mark-size:34px')
     expect(brandHtml).toContain('<ellipse')
+
+    // Sidebar brand mark (24px orbital emblem, separate data attr so hero selectors never false-match)
+    const SidebarMarkSlot = createApsisSidebarBrandMarkSlot()
+    const sidebarMarkHtml = renderToStaticMarkup(createElement(SidebarMarkSlot, {}))
+    expect(sidebarMarkHtml).toContain('data-apsis-sidebar-brand-mark="true"')
+    expect(sidebarMarkHtml).not.toContain('data-apsis-hero-brand')
+    expect(sidebarMarkHtml).toContain('--apsis-hero-mark-size:24px')
+    expect(sidebarMarkHtml).toContain('<ellipse')
+
+    const customSidebarMarkHtml = renderToStaticMarkup(
+      createElement(ApsisSidebarBrandMark, { size: 28 }),
+    )
+    expect(customSidebarMarkHtml).toContain('--apsis-hero-mark-size:28px')
+
+    // Sidebar brand wordmark (`apsis.`)
+    const SidebarNameSlot = createApsisSidebarBrandNameSlot()
+    const sidebarNameHtml = renderToStaticMarkup(createElement(SidebarNameSlot, {}))
+    expect(sidebarNameHtml).toContain('data-apsis-sidebar-brand-name="true"')
+    expect(sidebarNameHtml).toContain('apsis<span')
+    expect(sidebarNameHtml).toContain('>.</span>')
+    expect(renderToStaticMarkup(createElement(ApsisSidebarBrandName, {}))).toBe(sidebarNameHtml)
 
     const unlockedMem = resolveSessionMemoryView({
       sessionId: 's_hero',
@@ -412,9 +460,25 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     )
     expect(heroMemHtml).toContain('data-apsis-hero-memory="true"')
     expect(heroMemHtml).toContain('role="radiogroup"')
-    expect(heroMemHtml).toContain('写入')
-    expect(heroMemHtml).toContain('只读')
-    expect(heroMemHtml).toContain('无痕')
+    expect(heroMemHtml).toContain('>开启<')
+    expect(heroMemHtml).toContain('>只读<')
+    expect(heroMemHtml).toContain('>关闭<')
+    // Verify heroMemoryLabel (`记忆`) stays strictly outside the `role="radiogroup"` capsule
+    const labelIdx = heroMemHtml.indexOf('>记忆<')
+    const groupIdx = heroMemHtml.indexOf('role="radiogroup"')
+    expect(labelIdx).toBeGreaterThan(-1)
+    expect(groupIdx).toBeGreaterThan(labelIdx)
+
+    const heroMemHtmlEn = renderToStaticMarkup(
+      createElement(ApsisHeroMemoryQuickRow, {
+        memory: unlockedMem,
+        onSelectMode: () => {},
+        t: tEn,
+      }),
+    )
+    expect(heroMemHtmlEn).toContain('>On<')
+    expect(heroMemHtmlEn).toContain('>Read-only<')
+    expect(heroMemHtmlEn).toContain('>Off<')
 
     const normalLocked = resolveSessionMemoryView({
       sessionId: 's_hero',
@@ -425,7 +489,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
       renderToStaticMarkup(createElement(ApsisHeroMemoryQuickRow, { memory: normalLocked, t: tZh })),
     ).toBe('')
 
-    // Finding #3: availability === 'unavailable' renders null in both Header and Hero (never fake "写入")
+    // Finding #3: availability === 'unavailable' renders null in both Header and Hero (never fake "开启")
     const unavailableMem = resolveSessionMemoryView({
       sessionId: 's_unavail',
       sessionBlank: true,
@@ -444,7 +508,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
       ),
     ).toBe('')
 
-    // Finding #3: availability === 'loading' renders non-interactive loading cue, never "写入" or radiogroup
+    // Finding #3: availability === 'loading' renders non-interactive loading cue, never "开启" or radiogroup
     const loadingMem = resolveSessionMemoryView({
       sessionId: 's_loading',
       sessionBlank: true,
@@ -463,7 +527,8 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(headerLoadingHtml).toContain('aria-busy="true"')
     expect(headerLoadingHtml).toContain('disabled=""')
     expect(headerLoadingHtml).toContain(tZh('chat.memory.loading'))
-    expect(headerLoadingHtml).not.toContain('>写入<')
+    expect(headerLoadingHtml).not.toContain('>记忆 · 开启<')
+    expect(headerLoadingHtml).not.toContain('>开启<')
 
     const heroLoadingHtml = renderToStaticMarkup(
       createElement(ApsisHeroMemoryQuickRow, {
@@ -476,7 +541,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     expect(heroLoadingHtml).toContain('aria-busy="true"')
     expect(heroLoadingHtml).toContain(tZh('chat.memory.loading'))
     expect(heroLoadingHtml).not.toContain('role="radiogroup"')
-    expect(heroLoadingHtml).not.toContain('>写入<')
+    expect(heroLoadingHtml).not.toContain('>开启<')
   })
 })
 
@@ -964,7 +1029,7 @@ describe('MemoryRecallNode: apsis:memory-recall provenance & non-recall fallback
 })
 
 describe('registerBatch1ChatSlots: registration contract, reverse disposal & bundle boundary', () => {
-  it('registers all 9 entries across the 7 single-chat slots with zero children and disposes in reverse order', () => {
+  it('registers all 11 entries across the 9 Batch 1 slots (7 single-chat + 2 sidebar brand) with zero children and disposes in reverse order', () => {
     const registered: Batch1SlotRegisterOptions[] = []
     const disposedOrder: string[] = []
     const injectedSlots: string[] = []
@@ -991,9 +1056,10 @@ describe('registerBatch1ChatSlots: registration contract, reverse disposal & bun
       () => tZh,
     )
 
-    expect(registered).toHaveLength(9)
+    expect(registered).toHaveLength(11)
+    expect(BATCH1_CHAT_SLOT_NAMES).toHaveLength(9)
     expect(new Set(registered.map(r => r.name))).toEqual(new Set(BATCH1_CHAT_SLOT_NAMES))
-    expect(injectedSlots).toHaveLength(9)
+    expect(injectedSlots).toHaveLength(11)
 
     // Verify SlotCore safety: zero child slots declared, never touches header.corner or conversation.composer
     for (const entry of registered) {
@@ -1047,6 +1113,18 @@ describe('registerBatch1ChatSlots: registration contract, reverse disposal & bun
         order: 10,
       }),
     )
+    expect(registered).toContainEqual(
+      expect.objectContaining({
+        name: 'sidebar.brand.mark',
+        priority: -10,
+      }),
+    )
+    expect(registered).toContainEqual(
+      expect.objectContaining({
+        name: 'sidebar.brand.name',
+        priority: -10,
+      }),
+    )
 
     // Dispose runs in exact reverse registration order and is idempotent
     const expectedLabels = registered
@@ -1072,7 +1150,7 @@ describe('registerBatch1ChatSlots: registration contract, reverse disposal & bun
       },
       () => tZh,
     )
-    expect(registeredNames).toHaveLength(9)
+    expect(registeredNames).toHaveLength(11)
     expect(() => dispose()).not.toThrow()
   })
 
@@ -1208,11 +1286,13 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('apsis.slot.leading')
       expect(registeredNames).toContain('apsis.slot.overlay')
 
-      // Batch 1: all 7 distinct single-chat slots (9 registrations)
+      // Batch 1: all 9 distinct slots (7 single-chat + 2 sidebar brand; 11 registrations)
       for (const slotName of BATCH1_CHAT_SLOT_NAMES) {
         expect(registeredNames).toContain(slotName)
       }
-      expect(activeRegistrations.size).toBe(7 + 9)
+      expect(registeredNames).toContain('sidebar.brand.mark')
+      expect(registeredNames).toContain('sidebar.brand.name')
+      expect(activeRegistrations.size).toBe(7 + 11)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

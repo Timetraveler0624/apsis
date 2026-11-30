@@ -104,10 +104,16 @@ export {
 export {
   ApsisHeroBrandMark,
   ApsisHeroMemoryQuickRow,
+  ApsisSidebarBrandMark,
+  ApsisSidebarBrandName,
   createApsisHeroBrandMarkSlot,
   createApsisHeroMemoryQuickRowSlot,
+  createApsisSidebarBrandMarkSlot,
+  createApsisSidebarBrandNameSlot,
   type ApsisHeroBrandMarkProps,
   type ApsisHeroMemoryQuickRowProps,
+  type ApsisSidebarBrandMarkProps,
+  type ApsisSidebarBrandNameProps,
   type HeroBrandMarkSlotProps,
 } from './HeroBrand.js'
 

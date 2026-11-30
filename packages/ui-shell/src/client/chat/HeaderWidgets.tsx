@@ -741,9 +741,7 @@ export function ApsisHeaderMemoryControl({
   const isSwitchable = memory.canSwitch && Boolean(onSelectMode)
   const lockExplanation = resolveMemoryLockMessage(memory, t)
 
-  const buttonLabel = isGhost
-    ? t(MEMORY_MODE_LABEL_KEY[memory.mode])
-    : t(MEMORY_MODE_BADGE_KEY[memory.mode])
+  const buttonLabel = t(MEMORY_MODE_BADGE_KEY[memory.mode])
 
   const variantClass = isGhost
     ? `${styles.ghostBtn} ${styles.memoryGhost}`

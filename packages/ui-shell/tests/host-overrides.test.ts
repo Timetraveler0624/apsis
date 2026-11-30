@@ -363,7 +363,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true']"),
     ).toMatchObject({ order: '-1' })
 
-    // Frameless right-aligned user & steering messages
+    // Frameless right-positioned, left-aligned-text user & steering messages (Clair #2)
     for (const kind of ['user', 'steering'] as const) {
       const userBubble = getDeclMap(`[data-apsis-root-shell] [data-chat-flow-kind='${kind}'] [data-message-bubble]`)
       expect(userBubble).toMatchObject({
@@ -372,7 +372,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
         'box-shadow': 'none',
         color: 'var(--apsis-text-dim)',
         'max-width': 'var(--apsis-user-max)',
-        'text-align': 'right',
+        'text-align': 'left',
         padding: '0',
       })
     }

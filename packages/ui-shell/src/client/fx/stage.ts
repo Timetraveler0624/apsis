@@ -1,9 +1,9 @@
 /**
- * Pure single-chat micro-FX stage & hero-effect mutual exclusion resolver (00 §4 & §5).
+ * Pure single-chat micro-FX stage & hero-effect mutual exclusion resolver (00 §4, §5 & §8).
  *
  * Guarantees at most ONE protagonist effect is active on screen at any moment:
- *   - thinking / tool / search running -> hero = 'thinking-orbs' (beam off, metal hidden)
- *   - streaming final reply            -> hero = 'border-beam'   (orbs off, metal hidden)
+ *   - thinking / tool / search running -> hero = 'thinking-orbs' (beam off, metal stop ring calm/static unless hovered <= 120px)
+ *   - streaming final reply            -> hero = 'border-beam'   (orbs off, metal stop ring calm/static unless hovered <= 120px)
  *   - composing (sendable text, idle)  -> hero = 'metal-fx'      (beam off, orbs off)
  *   - idle (empty draft, not running)  -> hero = 'none'          (all animated FX parked)
  */
@@ -80,7 +80,7 @@ export function resolveChatFxStage(input: ChatFxStageInput): ChatFxStageResoluti
         beamActive: true,
         orbsActive: false,
         orbState: null,
-        metalVisible: false,
+        metalVisible: true,
         metalFlowing: false,
         reducedMotion,
       }
@@ -95,7 +95,7 @@ export function resolveChatFxStage(input: ChatFxStageInput): ChatFxStageResoluti
       beamActive: false,
       orbsActive: true,
       orbState,
-      metalVisible: false,
+      metalVisible: true,
       metalFlowing: false,
       reducedMotion,
     }
@@ -132,21 +132,47 @@ export interface MetalGlowGateInput {
   readonly distancePx: number
   readonly proximityRadiusPx?: number
   readonly reducedMotion?: boolean
+  /** Whether the button is in `'stop'` mode (defaults to `running` when omitted). */
+  readonly isStopMode?: boolean
+  /** Whether the button is explicitly disabled. */
+  readonly disabled?: boolean
+}
+
+export type MetalMotionGateInput = MetalGlowGateInput
+
+function isPointerNearMetal(distancePx: number, proximityRadiusPx?: number): boolean {
+  const radius = proximityRadiusPx ?? APSIS_METAL_SEND_DEFAULTS.proximityRadiusPx
+  return Number.isFinite(distancePx) && distancePx >= 0 && distancePx <= radius
+}
+
+/**
+ * Pure motion predicate controlling whether the liquid-metal ring actively flows (`!paused`).
+ * - `reducedMotion` or `disabled`: always `false` (calm static frame).
+ * - Running / stop mode: calm static frame when pointer is away (preserving §5 single-protagonist
+ *   separation with `thinking-orbs` / `border-beam`), waking to flow smoothly when pointer enters
+ *   `proximityRadiusPx` (default 120px) and the button is actionable.
+ * - Idle send / retry mode: flows continuously whenever `canSend` is true; static when empty.
+ */
+export function shouldMetalFlow(input: MetalMotionGateInput): boolean {
+  if (input.reducedMotion || input.disabled) return false
+  const isStop = input.isStopMode ?? input.running
+  const actionable = isStop ? true : input.canSend
+  if (!actionable) return false
+  if (input.running || isStop) {
+    return isPointerNearMetal(input.distancePx, input.proximityRadiusPx)
+  }
+  return true
 }
 
 /**
  * Pure proximity glow predicate for `.metal-fx-glow-svg`.
- * Glow lights up ONLY when draft is sendable, not running, motion is not reduced,
- * and pointer distance is within the configured proximity radius (default 120px).
+ * Glow lights up ONLY when motion is not reduced, button is not disabled, pointer distance is
+ * within `proximityRadiusPx` (default 120px), and the button is actionable (`stop` while running,
+ * or `canSend` in send/retry mode).
  */
 export function shouldShowMetalGlow(input: MetalGlowGateInput): boolean {
-  const radius = input.proximityRadiusPx ?? APSIS_METAL_SEND_DEFAULTS.proximityRadiusPx
-  return (
-    input.canSend &&
-    !input.running &&
-    !input.reducedMotion &&
-    Number.isFinite(input.distancePx) &&
-    input.distancePx >= 0 &&
-    input.distancePx <= radius
-  )
+  if (input.reducedMotion || input.disabled) return false
+  if (!isPointerNearMetal(input.distancePx, input.proximityRadiusPx)) return false
+  const isStop = input.isStopMode ?? input.running
+  return isStop ? true : input.canSend
 }

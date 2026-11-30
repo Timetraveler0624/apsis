@@ -31,15 +31,29 @@
     fill: var(--apsis-hero-accent, var(--apsis-warm));
   }
 
+  /* ── Sidebar Brand Wordmark (`apsis.`) ── */
+  .sidebarWordmark {
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-wordmark);
+    letter-spacing: var(--apsis-tracking-wordmark);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text);
+    line-height: var(--apsis-leading-tight);
+    user-select: none;
+  }
+
+  .sidebarWordmarkDot {
+    color: var(--apsis-text-muted);
+  }
+
   /* ── Pre-first-turn Hero Memory Quick Row ── */
   .heroMemoryRow {
     display: inline-flex;
     align-items: center;
-    gap: var(--apsis-space-1);
-    padding: 2px var(--apsis-space-1);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    gap: var(--apsis-space-2);
+    padding: 0;
+    background: transparent;
+    box-shadow: none;
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
@@ -48,7 +62,7 @@
   }
 
   .heroMemoryLabel {
-    padding: 0 var(--apsis-space-1);
+    padding: 0;
     color: var(--apsis-text-faint);
     user-select: none;
   }
@@ -57,6 +71,10 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    padding: 2px;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   }
 
   .heroMemoryOption {

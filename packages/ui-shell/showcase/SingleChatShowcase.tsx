@@ -521,9 +521,7 @@ export function SingleChatShowcase({
           <div className={isEmpty ? `${styles.column} ${styles.columnEmpty}` : styles.column}>
             {isEmpty ? (
               <div className={styles.heroBox}>
-                <ApsisHeroBrandMark size={38} accentColor={agentView.accentColor} />
-                <h2 className={styles.heroTitle}>{t('chat.empty.title')}</h2>
-                <p className={styles.heroHint}>{t('chat.empty.hint')}</p>
+                <ApsisHeroBrandMark size={40} accentColor={agentView.accentColor} />
                 <ApsisHeroMemoryQuickRow
                   memory={memoryView}
                   onSelectMode={onMemoryModeChange}
@@ -622,10 +620,10 @@ export function SingleChatShowcase({
 
                   <div className={styles.prose}>
                     <p>
-                      已将正文与用户消息都收为无外框排版：AI 回复直接铺在 Nord 远景与阅读栏 scrim 之上，用户消息右对齐并保持 78% 最大宽度；只有代码块、文件变更摘要和二层步骤详情保留独立深底与 1px 内描边。
+                      <strong>无外框自然排版：</strong>AI 回复直接铺在 Nord 远景与阅读栏 scrim 之上，用户消息整块靠右并保持 78% 最大宽度；只有代码块、文件变更摘要和二层步骤详情保留独立深底与 1px 内描边。
                     </p>
                     <p>
-                      过程时间线按两阶段收敛：运行期逐行展示紧凑步骤与 <code>22px</code> 暖白思考球，正文开始流式输出后立即退场并自动折叠为单行摘要。
+                      <strong>过程时间线按两阶段收敛：</strong>运行期逐行展示紧凑步骤与 <code>22px</code> 暖白思考球，正文开始流式输出后立即退场并自动折叠为单行摘要。
                     </p>
                   </div>
 

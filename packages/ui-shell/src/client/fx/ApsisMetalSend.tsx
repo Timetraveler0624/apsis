@@ -18,6 +18,7 @@ import { usePrefersReducedMotion } from './reduced-motion.js'
 import {
   APSIS_METAL_SEND_DEFAULTS,
   type ApsisMetalPreset,
+  shouldMetalFlow,
   shouldShowMetalGlow,
 } from './stage.js'
 
@@ -147,7 +148,7 @@ export type ApsisMetalSendMode = 'send' | 'stop' | 'retry'
 export interface ApsisMetalSendProps {
   /** True when the draft has sendable text or attachments. */
   readonly canSend: boolean
-  /** True while the assistant turn is active; renders quiet non-metal Stop button unless overridden by `mode`. */
+  /** True while the assistant turn is active; renders unified liquid-metal Stop button (static away, flows + glows within proximity) unless overridden by `mode`. */
   readonly running: boolean
   /** Explicit visual/action mode override (`'send' | 'stop' | 'retry'`). Defaults to `running ? 'stop' : 'send'`. */
   readonly mode?: ApsisMetalSendMode
@@ -199,7 +200,7 @@ const STOP_GLYPH = (
     className={styles.stopIcon}
     aria-hidden="true"
   >
-    <rect x="2.5" y="2.5" width="11" height="11" rx="2.5" />
+    <rect x="3" y="3" width="10" height="10" rx="2.2" />
   </svg>
 )
 
@@ -291,10 +292,21 @@ export function ApsisMetalSend({
   const effectiveMode: ApsisMetalSendMode = mode ?? (running ? 'stop' : 'send')
   const isStopMode = effectiveMode === 'stop'
   const effectiveCanSend = canSend && !disabled
-  const paused = !effectiveCanSend || running || isStopMode || reducedMotion
+  const flowing = shouldMetalFlow({
+    canSend: effectiveCanSend,
+    running,
+    isStopMode,
+    disabled,
+    distancePx: pointerDist,
+    proximityRadiusPx,
+    reducedMotion,
+  })
+  const paused = !flowing
   const glowActive = shouldShowMetalGlow({
     canSend: effectiveCanSend,
-    running: running || isStopMode,
+    running,
+    isStopMode,
+    disabled,
     distancePx: pointerDist,
     proximityRadiusPx,
     reducedMotion,
@@ -304,12 +316,29 @@ export function ApsisMetalSend({
   const reflectVersion = reflectCtx?.version ?? 0
 
   const reflectionTargets = useMemo<ReadonlyArray<MetalFxReflectionTarget>>(() => {
-    if (running || isStopMode || !effectiveReflectRef) return []
+    if (paused || reducedMotion || !effectiveReflectRef) return []
     return [{ ref: effectiveReflectRef, strength: 1 }]
-  }, [running, isStopMode, effectiveReflectRef, reflectVersion])
+  }, [paused, reducedMotion, effectiveReflectRef, reflectVersion])
 
-  const actionLabel = effectiveMode === 'retry' ? resolvedRetryLabel : resolvedSendLabel
-  const actionGlyph = effectiveMode === 'retry' ? RETRY_GLYPH : ARROW_GLYPH
+  const actionLabel = isStopMode
+    ? resolvedStopLabel
+    : effectiveMode === 'retry'
+      ? resolvedRetryLabel
+      : resolvedSendLabel
+  const actionGlyph = isStopMode
+    ? STOP_GLYPH
+    : effectiveMode === 'retry'
+      ? RETRY_GLYPH
+      : ARROW_GLYPH
+  const buttonDisabled = isStopMode ? disabled : !effectiveCanSend
+  const handleActionClick = () => {
+    if (isStopMode) {
+      if (!disabled) onStop?.()
+      return
+    }
+    if (effectiveCanSend) onSend?.()
+  }
+
   const fallbackButton = (
     <button
       type="button"
@@ -317,11 +346,9 @@ export function ApsisMetalSend({
       aria-label={actionLabel}
       title={title ?? actionLabel}
       aria-busy={ariaBusy || undefined}
-      disabled={!effectiveCanSend}
+      disabled={buttonDisabled}
       onMouseDown={onMouseDown}
-      onClick={() => {
-        if (effectiveCanSend) onSend?.()
-      }}
+      onClick={handleActionClick}
     >
       {actionGlyph}
     </button>
@@ -340,20 +367,7 @@ export function ApsisMetalSend({
     >
       {!hasExternalKeeper && !metalFailed && <ApsisMetalContextKeeper preset={preset} />}
 
-      {isStopMode ? (
-        <button
-          type="button"
-          className={styles.stopBtn}
-          aria-label={resolvedStopLabel}
-          title={title ?? resolvedStopLabel}
-          aria-busy={ariaBusy || undefined}
-          disabled={disabled}
-          onMouseDown={onMouseDown}
-          onClick={onStop}
-        >
-          {STOP_GLYPH}
-        </button>
-      ) : supported && !metalFailed ? (
+      {supported && !metalFailed ? (
         <MetalFxErrorBoundary fallback={fallbackButton} onError={handleMetalError}>
           <MetalFx
             variant="circle"
@@ -376,11 +390,9 @@ export function ApsisMetalSend({
               aria-label={actionLabel}
               title={title ?? actionLabel}
               aria-busy={ariaBusy || undefined}
-              disabled={!effectiveCanSend}
+              disabled={buttonDisabled}
               onMouseDown={onMouseDown}
-              onClick={() => {
-                if (effectiveCanSend) onSend?.()
-              }}
+              onClick={handleActionClick}
             >
               {actionGlyph}
             </button>

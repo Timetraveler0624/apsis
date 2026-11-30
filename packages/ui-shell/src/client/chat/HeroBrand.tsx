@@ -46,22 +46,43 @@ export interface ApsisHeroBrandMarkProps {
   readonly 'aria-label'?: string
 }
 
+const ORBITAL_APSIS_SVG = (
+  <svg viewBox="0 0 36 36" fill="none" className={styles.brandSvg} aria-hidden="true">
+    <ellipse
+      cx="18"
+      cy="18"
+      rx="14"
+      ry="7.5"
+      transform="rotate(-24 18 18)"
+      strokeWidth="1.5"
+      className={styles.orbitRing}
+    />
+    <circle cx="18" cy="18" r="2.6" className={styles.orbitCore} />
+    <circle cx="29.4" cy="12.9" r="2.7" className={styles.orbitAccent} />
+  </svg>
+)
+
+function buildBrandMarkVars(size?: number, accentColor?: string): HeroBrandCssVars | undefined {
+  const vars: HeroBrandCssVars = {}
+  if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
+    vars['--apsis-hero-mark-size'] = `${size}px`
+  }
+  if (accentColor) {
+    vars['--apsis-hero-accent'] = accentColor
+  }
+  return Object.keys(vars).length > 0 ? vars : undefined
+}
+
 export function ApsisHeroBrandMark({
   size,
   accentColor,
   className,
   'aria-label': ariaLabel,
 }: ApsisHeroBrandMarkProps): ReactNode {
-  const customStyle: HeroBrandCssVars | undefined = useMemo(() => {
-    const vars: HeroBrandCssVars = {}
-    if (typeof size === 'number' && Number.isFinite(size) && size > 0) {
-      vars['--apsis-hero-mark-size'] = `${size}px`
-    }
-    if (accentColor) {
-      vars['--apsis-hero-accent'] = accentColor
-    }
-    return Object.keys(vars).length > 0 ? vars : undefined
-  }, [size, accentColor])
+  const customStyle = useMemo(
+    () => buildBrandMarkVars(size, accentColor),
+    [size, accentColor],
+  )
 
   return (
     <span
@@ -72,21 +93,82 @@ export function ApsisHeroBrandMark({
       aria-label={ariaLabel}
       aria-hidden={ariaLabel ? undefined : true}
     >
-      <svg viewBox="0 0 36 36" fill="none" className={styles.brandSvg} aria-hidden="true">
-        <ellipse
-          cx="18"
-          cy="18"
-          rx="14"
-          ry="7.5"
-          transform="rotate(-24 18 18)"
-          strokeWidth="1.5"
-          className={styles.orbitRing}
-        />
-        <circle cx="18" cy="18" r="2.6" className={styles.orbitCore} />
-        <circle cx="29.4" cy="12.9" r="2.7" className={styles.orbitAccent} />
-      </svg>
+      {ORBITAL_APSIS_SVG}
     </span>
   )
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Sidebar brand mark & wordmark (`sidebar.brand.mark`, `sidebar.brand.name`)
+// ---------------------------------------------------------------------------
+
+export interface ApsisSidebarBrandMarkProps {
+  /** Rendered diameter in px (DSH SidebarRoot passes `24`). */
+  readonly size?: number
+  readonly accentColor?: string
+  readonly className?: string
+}
+
+export function ApsisSidebarBrandMark({
+  size = 24,
+  accentColor,
+  className,
+}: ApsisSidebarBrandMarkProps): ReactNode {
+  const customStyle = useMemo(
+    () => buildBrandMarkVars(size, accentColor),
+    [size, accentColor],
+  )
+
+  return (
+    <span
+      className={className ? `${styles.brandMark} ${className}` : styles.brandMark}
+      data-apsis-sidebar-brand-mark="true"
+      style={customStyle}
+      aria-hidden="true"
+    >
+      {ORBITAL_APSIS_SVG}
+    </span>
+  )
+}
+
+export function createApsisSidebarBrandMarkSlot(): (
+  props: { readonly size?: number; readonly className?: string },
+) => ReactNode {
+  return function ApsisSidebarBrandMarkSlot(props: {
+    readonly size?: number
+    readonly className?: string
+  }): ReactNode {
+    return (
+      <ApsisSidebarBrandMark
+        size={props.size ?? 24}
+        {...(props.className ? { className: props.className } : {})}
+      />
+    )
+  }
+}
+
+export interface ApsisSidebarBrandNameProps {
+  readonly className?: string
+}
+
+export function ApsisSidebarBrandName({ className }: ApsisSidebarBrandNameProps): ReactNode {
+  return (
+    <span
+      className={className ? `${styles.sidebarWordmark} ${className}` : styles.sidebarWordmark}
+      data-apsis-sidebar-brand-name="true"
+    >
+      apsis
+      <span className={styles.sidebarWordmarkDot}>.</span>
+    </span>
+  )
+}
+
+export function createApsisSidebarBrandNameSlot(): (
+  props: { readonly className?: string },
+) => ReactNode {
+  return function ApsisSidebarBrandNameSlot(props: { readonly className?: string }): ReactNode {
+    return <ApsisSidebarBrandName {...(props.className ? { className: props.className } : {})} />
+  }
 }
 
 export interface HeroBrandMarkSlotProps extends SessionSlotRuntimeProps {

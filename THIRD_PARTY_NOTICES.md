@@ -56,11 +56,12 @@ SOFTWARE.
 
 ## 4. Bundled Offline Fonts (SIL Open Font License 1.1)
 
-`@apsis-ai/ui-shell` bundles WOFF2 font slices (weights 400, 500, 600) offline for local rendering without CDN requests:
+`@apsis-ai/ui-shell` bundles WOFF2 font slices (weights 400, 500, 600, 700 for UI/body/code and weight 400 for display greetings) offline for local rendering without CDN requests:
 
 - **Inter** (`@fontsource/inter@5.3.0`): `Copyright 2016 The Inter Project Authors (https://github.com/rsms/inter)` — SIL Open Font License, Version 1.1
 - **Noto Sans SC** (`@fontsource/noto-sans-sc@5.3.1`): `Copyright Google Inc.` (unicode-range sliced WOFF2 distribution) — SIL Open Font License, Version 1.1
 - **JetBrains Mono** (`@fontsource/jetbrains-mono@5.3.0`): `Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)` — SIL Open Font License, Version 1.1
+- **LXGW WenKai Screen (`霞鹜文楷 Screen`)** (`cn-fontsource-lxgw-wen-kai-screen@1.0.6`, upstream `https://github.com/lxgw/LxgwWenKai-Screen`, derived from FONTWORKS `Klee One`): `Copyright (c) 2020 FONTWORKS Inc.; Copyright (c) 2021-2024 Lxgw` (unicode-range sliced WOFF2 distribution) — SIL Open Font License, Version 1.1
 
 ```text
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007

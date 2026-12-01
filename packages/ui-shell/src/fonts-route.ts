@@ -21,18 +21,27 @@ function isPathInsideRoot(realRoot: string, realTarget: string): boolean {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
+export interface ApsisFontsResourceOptions {
+  /** Optional `realpathSync` override for deterministic symlink tests on unprivileged Windows. */
+  readonly realpath?: (path: string) => string
+}
+
 /**
  * Create a Fetch-shaped `WebResource` serving immutable `.woff2` files strictly confined
- * inside `fontsRootDir`. Rejects path traversal, non-`.woff2` extensions, symlinks escaping
- * `fontsRootDir`, and methods other than `GET` / `HEAD`.
+ * inside `fontsRootDir`. Rejects path traversal, non-`.woff2` extensions (including symlink targets),
+ * symlinks escaping `fontsRootDir`, and methods other than `GET` / `HEAD`.
  */
-export function createApsisFontsResource(fontsRootDir: string): WebResource {
+export function createApsisFontsResource(
+  fontsRootDir: string,
+  options?: ApsisFontsResourceOptions,
+): WebResource {
+  const resolveRealPath = options?.realpath ?? realpathSync
   let cachedRealRoot: string | undefined
 
   const getRealRoot = (): string | undefined => {
     if (cachedRealRoot !== undefined && existsSync(cachedRealRoot)) return cachedRealRoot
     if (!existsSync(fontsRootDir)) return undefined
-    cachedRealRoot = realpathSync(fontsRootDir)
+    cachedRealRoot = resolveRealPath(fontsRootDir)
     return cachedRealRoot
   }
 
@@ -102,7 +111,7 @@ export function createApsisFontsResource(fontsRootDir: string): WebResource {
 
     let realFile: string
     try {
-      realFile = realpathSync(candidatePath)
+      realFile = resolveRealPath(candidatePath)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
         return new Response(null, { status: 404 })
@@ -110,7 +119,7 @@ export function createApsisFontsResource(fontsRootDir: string): WebResource {
       return new Response(null, { status: 403 })
     }
 
-    if (!isPathInsideRoot(realRoot, realFile)) {
+    if (!isPathInsideRoot(realRoot, realFile) || !realFile.endsWith('.woff2')) {
       return new Response(null, { status: 403 })
     }
 

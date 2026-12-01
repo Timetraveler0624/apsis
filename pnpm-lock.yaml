@@ -141,6 +141,9 @@ catalogs:
     border-beam:
       specifier: 1.3.0
       version: 1.3.0
+    cn-fontsource-lxgw-wen-kai-screen:
+      specifier: 1.0.6
+      version: 1.0.6
     dsh-spotlight:
       specifier: 1.0.2
       version: 1.0.2
@@ -789,6 +792,9 @@ importers:
       border-beam:
         specifier: 'catalog:'
         version: 1.3.0(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
+      cn-fontsource-lxgw-wen-kai-screen:
+        specifier: 'catalog:'
+        version: 1.0.6
       liquid-gooey:
         specifier: 'catalog:'
         version: 0.2.1(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
@@ -4906,6 +4912,9 @@ packages:
   clone@2.1.2:
     resolution: {integrity: sha512-3Pe/CF1Nn94hyhIYpjtiLhdCoEoz0DqQ+988E9gmeEdQZlojxnOb74wctFyuwWQHzqyf9X7C7MG8juUpqBJT8w==}
     engines: {node: '>=0.8'}
+
+  cn-fontsource-lxgw-wen-kai-screen@1.0.6:
+    resolution: {integrity: sha512-bAgU4SCHQghrf2OGwR71qbe4kMQ7tyDmyMHZhlqYe7FowUaxrQ9zApDnqPOpIA6gzUVzzCBrhQ6f4xBUT2/36Q==}
 
   commander@15.0.0:
     resolution: {integrity: sha512-z67u4ZhzCL/Tydu1lJARtEZYWbWaN7oYLHbsuzocr6y4N6WZAagG3RQ4FW61V1/0+jImpj293XfrcYnd1qxtPg==}
@@ -11023,6 +11032,8 @@ snapshots:
       readdirp: 5.1.1
 
   clone@2.1.2: {}
+
+  cn-fontsource-lxgw-wen-kai-screen@1.0.6: {}
 
   commander@15.0.0: {}
 

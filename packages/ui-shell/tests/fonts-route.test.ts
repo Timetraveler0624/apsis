@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -98,11 +98,32 @@ describe('createApsisFontsResource & Host /apsis-fonts route', () => {
     }
   })
 
-  it('rejects symlink escaping outside fontsRootDir when symlinks are permitted', async () => {
-    const linkPath = join(fontsDir, 'inter', 'escape.woff2')
+  it('deterministically rejects resolved targets escaping fontsRootDir or lacking .woff2 extension', async () => {
+    const realRoot = realpathSync(fontsDir)
+    const realReadme = realpathSync(join(fontsDir, 'inter', 'readme.txt'))
+    const realOutside = realpathSync(outsideSecret)
+    const resource = createApsisFontsResource(fontsDir, {
+      realpath(targetPath: string) {
+        if (targetPath === join(realRoot, 'inter', 'forged-readme.woff2')) return realReadme
+        if (targetPath === join(realRoot, 'inter', 'escaped-secret.woff2')) return realOutside
+        return realpathSync(targetPath)
+      },
+    })
+
+    const forgedRes = await resource(new Request('http://127.0.0.1:3180/apsis-fonts/inter/forged-readme.woff2'))
+    expect(forgedRes.status).toBe(403)
+
+    const escapeRes = await resource(new Request('http://127.0.0.1:3180/apsis-fonts/inter/escaped-secret.woff2'))
+    expect(escapeRes.status).toBe(403)
+  })
+
+  it('rejects symlinks escaping fontsRootDir or pointing to non-.woff2 targets when symlinks are permitted', async () => {
+    const escapeLink = join(fontsDir, 'inter', 'escape.woff2')
+    const forgedMimeLink = join(fontsDir, 'inter', 'forged-readme.woff2')
     let created = false
     try {
-      symlinkSync(outsideSecret, linkPath)
+      symlinkSync(outsideSecret, escapeLink)
+      symlinkSync(join(fontsDir, 'inter', 'readme.txt'), forgedMimeLink)
       created = true
     } catch {
       // Unprivileged Windows environments without Developer Mode may forbid file symlinks.
@@ -110,8 +131,11 @@ describe('createApsisFontsResource & Host /apsis-fonts route', () => {
     if (!created) return
 
     const resource = createApsisFontsResource(fontsDir)
-    const res = await resource(new Request('http://127.0.0.1:3180/apsis-fonts/inter/escape.woff2'))
-    expect(res.status).toBe(403)
+    const escapeRes = await resource(new Request('http://127.0.0.1:3180/apsis-fonts/inter/escape.woff2'))
+    expect(escapeRes.status).toBe(403)
+
+    const forgedRes = await resource(new Request('http://127.0.0.1:3180/apsis-fonts/inter/forged-readme.woff2'))
+    expect(forgedRes.status).toBe(403)
   })
 
   it('registers /apsis-fonts on webServer and unregisters cleanly on plugin dispose', async () => {
@@ -143,9 +167,11 @@ describe('createApsisFontsResource & Host /apsis-fonts route', () => {
 })
 
 describe('Generated offline fonts bundle (lib/fonts/)', () => {
-  it('contains Inter, unicode-range sliced Noto Sans SC, and JetBrains Mono for weights 400/500/600/700 with zero CDN URLs', async () => {
+  it('contains Inter, unicode-range sliced Noto Sans SC, JetBrains Mono (400/500/600/700), and LXGW WenKai Screen (400) with zero CDN URLs', async () => {
     const fontsCssPath = join(libFontsDir, 'fonts.css')
+    const manifestPath = join(libFontsDir, 'manifest.json')
     expect(existsSync(fontsCssPath), 'run `pnpm --filter @apsis-ai/ui-shell run build` first').toBe(true)
+    expect(existsSync(manifestPath), 'missing lib/fonts/manifest.json').toBe(true)
 
     const css = readFileSync(fontsCssPath, 'utf8')
     expect(css).not.toMatch(/https?:\/\//i)
@@ -160,19 +186,39 @@ describe('Generated offline fonts bundle (lib/fonts/)', () => {
       }
     }
 
+    // Verify LXGW WenKai Screen editorial serif/kaishu display font (weight 400, unicode-range sliced)
+    const lxgwWeightPattern =
+      /font-family:\s*'LXGW WenKai Screen';[\s\S]*?font-display:\s*swap;[\s\S]*?font-weight:\s*400;/
+    expect(css, 'missing LXGW WenKai Screen weight 400').toMatch(lxgwWeightPattern)
+    const lxgwFaces = css.match(/font-family:\s*'LXGW WenKai Screen';[\s\S]*?unicode-range:/g) ?? []
+    expect(lxgwFaces.length).toBeGreaterThan(100)
+
     // Verify Noto Sans SC is unicode-range sliced (many distinct slices per weight)
     const notoFaces = css.match(/font-family:\s*'Noto Sans SC';[\s\S]*?unicode-range:/g) ?? []
     expect(notoFaces.length).toBeGreaterThan(100)
 
-    // Verify every referenced woff2 exists on disk and can be served by createApsisFontsResource
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      families: Record<string, { fileCount: number; faceCount: number; bytes: number }>
+    }
+    expect(manifest.families['lxgw-wenkai-screen']).toBeDefined()
+    expect(manifest.families['lxgw-wenkai-screen']!.fileCount).toBe(lxgwFaces.length)
+    expect(manifest.families['lxgw-wenkai-screen']!.faceCount).toBe(lxgwFaces.length)
+    expect(manifest.families['lxgw-wenkai-screen']!.bytes).toBeGreaterThan(0)
+
+    // Verify referenced woff2 slices exist on disk and can be served by createApsisFontsResource
     const urlMatches = [...css.matchAll(/url\((apsis-fonts\/[^)]+\.woff2)\)/g)]
     expect(urlMatches.length).toBeGreaterThan(100)
+    const lxgwUrlMatches = [...css.matchAll(/url\((apsis-fonts\/lxgw-wenkai-screen\/[^)]+\.woff2)\)/g)]
+    expect(lxgwUrlMatches.length).toBe(lxgwFaces.length)
 
     const resource = createApsisFontsResource(libFontsDir)
     for (const sampleUrl of [
       urlMatches[0]![1]!,
       urlMatches[Math.floor(urlMatches.length / 2)]![1]!,
       urlMatches[urlMatches.length - 1]![1]!,
+      lxgwUrlMatches[0]![1]!,
+      lxgwUrlMatches[Math.floor(lxgwUrlMatches.length / 2)]![1]!,
+      lxgwUrlMatches[lxgwUrlMatches.length - 1]![1]!,
     ]) {
       const res = await resource(new Request(`http://127.0.0.1:3180/${sampleUrl}`))
       expect(res.status, `expected 200 for /${sampleUrl}`).toBe(200)

@@ -12,6 +12,12 @@ import {
 } from '../src/client/shell/layout-store.ts'
 import { ShellCrashScreen, SlotCrashFallback } from '../src/client/shell/SlotErrorBoundary.tsx'
 import { Batch2Showcase, type Batch2StateId } from './Batch2Showcase.tsx'
+import {
+  BATCH3_THEMES,
+  Batch3Showcase,
+  type Batch3StateId,
+  type Batch3ThemeId,
+} from './Batch3Showcase.tsx'
 import { SingleChatShowcase, type ChatScenarioMode } from './SingleChatShowcase.tsx'
 import styles from './ShowcaseApp.module.css'
 
@@ -410,45 +416,119 @@ const BATCH2_STATE_IDS = new Set<string>([
   'b2-atlas',
 ])
 
-function detectBatch2Initial(): {
-  readonly enabled: boolean
-  readonly stateId: Batch2StateId
-  readonly theme: ShowcaseThemeId
+const BATCH3_STATE_IDS = new Set<string>([
+  'b3-night-rain-city',
+  'b3-day-rain-city',
+  'b3-night-rain-harbor',
+  'b3-night-clear-city',
+  'b3-rain-off-city',
+  'b3-rain-off-procedural',
+  'b3-empty-away',
+  'b3-custom-mode',
+  'b3-presence-popover',
+  'b3-away-detail',
+  'b3-env-popover',
+  'b3-theme-warm-charcoal',
+  'b3-theme-misty-rain',
+  'b3-airy-density',
+  'b3-reduced-motion',
+  'b3-focus-unmount',
+])
+
+const BATCH3_THEME_SET = new Set<string>(BATCH3_THEMES)
+
+type ShowcaseBatchMode = 'batch1' | 'batch2' | 'batch3'
+
+function detectInitialView(): {
+  readonly batch: ShowcaseBatchMode
+  readonly b2State: Batch2StateId
+  readonly b3State: Batch3StateId
+  readonly b2Theme: ShowcaseThemeId
+  readonly b3Theme?: Batch3ThemeId
   readonly showHud: boolean
 } {
   if (typeof window === 'undefined') {
-    return { enabled: false, stateId: 'b2-chat', theme: 'nord', showHud: true }
+    return {
+      batch: 'batch1',
+      b2State: 'b2-chat',
+      b3State: 'b3-night-rain-city',
+      b2Theme: 'nord',
+      showHud: true,
+    }
   }
   const params = new URLSearchParams(window.location.search)
+  const rawView = (params.get('view') ?? params.get('mode') ?? '').toLowerCase()
   const rawState = params.get('state') ?? ''
-  const enabled = params.get('mode') === 'batch2' || BATCH2_STATE_IDS.has(rawState)
-  const stateId: Batch2StateId = BATCH2_STATE_IDS.has(rawState)
+  const rawTheme = params.get('theme') ?? ''
+
+  const isBatch3 = rawView === 'batch3' || BATCH3_STATE_IDS.has(rawState)
+  const isBatch2 = !isBatch3 && (rawView === 'batch2' || BATCH2_STATE_IDS.has(rawState))
+
+  const b2State: Batch2StateId = BATCH2_STATE_IDS.has(rawState)
     ? (rawState as Batch2StateId)
     : 'b2-chat'
-  const theme: ShowcaseThemeId = params.get('theme') === 'graphite' ? 'graphite' : 'nord'
+  const b3State: Batch3StateId = BATCH3_STATE_IDS.has(rawState)
+    ? (rawState as Batch3StateId)
+    : 'b3-night-rain-city'
+  const b2Theme: ShowcaseThemeId = rawTheme === 'graphite' ? 'graphite' : 'nord'
+  const b3Theme: Batch3ThemeId | undefined = BATCH3_THEME_SET.has(rawTheme)
+    ? (rawTheme as Batch3ThemeId)
+    : undefined
   const showHud = params.get('hud') !== '0'
-  return { enabled, stateId, theme, showHud }
+
+  return {
+    batch: isBatch3 ? 'batch3' : isBatch2 ? 'batch2' : 'batch1',
+    b2State,
+    b3State,
+    b2Theme,
+    b3Theme,
+    showHud,
+  }
 }
 
 export function ShowcaseApp(): ReactNode {
-  const b2Init = useMemo(() => detectBatch2Initial(), [])
-  const [batch2Active, setBatch2Active] = useState(b2Init.enabled)
+  const init = useMemo(() => detectInitialView(), [])
+  const [activeBatch, setActiveBatch] = useState<ShowcaseBatchMode>(init.batch)
 
-  if (batch2Active) {
+  if (activeBatch === 'batch3') {
     return (
-      <Batch2Showcase
-        initialState={b2Init.stateId}
-        initialTheme={b2Init.theme}
-        initialShowHud={b2Init.showHud}
-        onSwitchToBatch1={() => setBatch2Active(false)}
+      <Batch3Showcase
+        initialState={init.b3State}
+        initialTheme={init.b3Theme}
+        initialShowHud={init.showHud}
+        onSwitchToBatch1={() => setActiveBatch('batch1')}
+        onSwitchToBatch2={() => setActiveBatch('batch2')}
       />
     )
   }
 
-  return <Batch1ShowcaseApp onSwitchToBatch2={() => setBatch2Active(true)} />
+  if (activeBatch === 'batch2') {
+    return (
+      <Batch2Showcase
+        initialState={init.b2State}
+        initialTheme={init.b2Theme}
+        initialShowHud={init.showHud}
+        onSwitchToBatch1={() => setActiveBatch('batch1')}
+        onSwitchToBatch3={() => setActiveBatch('batch3')}
+      />
+    )
+  }
+
+  return (
+    <Batch1ShowcaseApp
+      onSwitchToBatch2={() => setActiveBatch('batch2')}
+      onSwitchToBatch3={() => setActiveBatch('batch3')}
+    />
+  )
 }
 
-function Batch1ShowcaseApp({ onSwitchToBatch2 }: { readonly onSwitchToBatch2: () => void }): ReactNode {
+function Batch1ShowcaseApp({
+  onSwitchToBatch2,
+  onSwitchToBatch3,
+}: {
+  readonly onSwitchToBatch2: () => void
+  readonly onSwitchToBatch3: () => void
+}): ReactNode {
   const initial = useMemo(() => parseInitialQuery(), [])
   const initialPreset = PRESET_MAP.get(initial.stateId)!
 
@@ -855,6 +935,13 @@ function Batch1ShowcaseApp({ onSwitchToBatch2 }: { readonly onSwitchToBatch2: ()
             onClick={onSwitchToBatch2}
           >
             v0.3 总览
+          </button>
+          <button
+            type="button"
+            className={styles.hudBtn}
+            onClick={onSwitchToBatch3}
+          >
+            Batch 3 · 雨窗
           </button>
         </div>
       )}

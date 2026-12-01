@@ -95,13 +95,27 @@ export interface ApsisBackgroundTaskSummaryLike {
   readonly startedAt?: number
 }
 
+export type ApsisCompletedTaskStatus = 'completed' | 'cancelled' | 'stale_aborted' | 'failed'
+
+export interface ApsisCompletedTaskRecordLike {
+  readonly id: string
+  readonly kind: string
+  readonly label?: string
+  readonly scopeKey?: string
+  readonly status: ApsisCompletedTaskStatus
+  readonly enqueuedAt?: number
+  readonly startedAt?: number
+  readonly finishedAt: number
+  readonly errorMessage?: string
+}
+
 export interface ApsisSchedulerSnapshotLike {
   readonly revision?: number
   readonly foregroundBusy: boolean
   readonly yieldCooldownActive: boolean
   readonly runningTasks: readonly ApsisBackgroundTaskSummaryLike[]
   readonly queuedTasks: readonly ApsisBackgroundTaskSummaryLike[]
-  readonly recentFinishedTasks?: readonly unknown[]
+  readonly recentFinishedTasks?: readonly ApsisCompletedTaskRecordLike[]
 }
 
 export interface ApsisCoreInfraSnapshotLike {
@@ -136,11 +150,21 @@ export interface ApsisDreamingStatusLike {
   readonly processedSessions?: number
 }
 
+export interface ApsisGrowthProposalSummaryLike {
+  readonly id?: string
+  readonly direction?: 'agent_to_user' | 'user_to_agent'
+  readonly status?: string
+  readonly createdAt?: string
+  readonly title?: string
+  readonly summary?: string
+  readonly evidenceSrc?: readonly string[]
+}
+
 export interface ApsisAgentMemoryViewLike {
   readonly agentId?: string
   readonly dreaming?: ApsisDreamingStatusLike
   readonly soloAwaySummary?: string | null
-  readonly pendingGrowthProposals?: readonly unknown[]
+  readonly pendingGrowthProposals?: readonly ApsisGrowthProposalSummaryLike[]
 }
 
 export interface ApsisMemorySnapshotLike {
@@ -354,6 +378,30 @@ export interface ApsisWebProvidersClientLike {
   probeRoute?(llmProvider?: string): Promise<ApsisWebRouteResolutionLike>
 }
 
+// -- @apsis-ai/group-chat (optional Lounge live relay status) ---------------
+
+export interface ApsisGroupRelayLiveStateLike {
+  readonly thinkingAgentId?: string | null
+  readonly queuedAgentIds?: readonly string[]
+}
+
+export interface ApsisGroupSessionViewLike {
+  readonly sessionId: string
+  readonly title?: string
+  readonly memberAgentIds?: readonly string[]
+  readonly relay?: ApsisGroupRelayLiveStateLike | null
+}
+
+export interface ApsisGroupChatSnapshotLike {
+  readonly revision?: number
+  readonly groups?: readonly ApsisGroupSessionViewLike[]
+}
+
+export interface ApsisGroupChatClientLike {
+  readonly store: HostObservable<ApsisGroupChatSnapshotLike | null>
+  refresh?(): Promise<void>
+}
+
 // -- Client lookup bundle ---------------------------------------------------
 
 export interface ApsisServiceLookupLike {
@@ -365,6 +413,7 @@ export interface ApsisClientsBundle {
   readonly memory?: ApsisMemoryClientLike
   readonly agentProfile?: ApsisAgentProfileClientLike
   readonly webProviders?: ApsisWebProvidersClientLike
+  readonly groupChat?: ApsisGroupChatClientLike
 }
 
 // ---------------------------------------------------------------------------
@@ -876,12 +925,14 @@ export function readApsisClients(ctx: ApsisServiceLookupLike | null | undefined)
   const memory = readService<ApsisMemoryClientLike>('apsisMemoryClient')
   const agentProfile = readService<ApsisAgentProfileClientLike>('apsisAgentProfileClient')
   const webProviders = readService<ApsisWebProvidersClientLike>('apsisWebProvidersClient')
+  const groupChat = readService<ApsisGroupChatClientLike>('apsisGroupChatClient')
 
   return {
     ...(coreInfra ? { coreInfra } : {}),
     ...(memory ? { memory } : {}),
     ...(agentProfile ? { agentProfile } : {}),
     ...(webProviders ? { webProviders } : {}),
+    ...(groupChat ? { groupChat } : {}),
   }
 }
 
@@ -1007,6 +1058,10 @@ export interface ApsisStoreHooks {
     selector?: (snapshot: ApsisWebProvidersSnapshotLike | null) => R,
     isEqual?: (a: R, b: R) => boolean,
   ): R
+  useGroupChat?<R = ApsisGroupChatSnapshotLike | null>(
+    selector?: (snapshot: ApsisGroupChatSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
 }
 
 function createSliceHook<S>(getStore: () => HostObservable<S | null> | undefined) {
@@ -1041,6 +1096,7 @@ export function createApsisStoreHooks(
     useMemory: createSliceHook(() => resolveClients().memory?.store),
     useAgents: createSliceHook(() => resolveClients().agentProfile?.store),
     useWeb: createSliceHook(() => resolveClients().webProviders?.store),
+    useGroupChat: createSliceHook(() => resolveClients().groupChat?.store),
   }
 }
 

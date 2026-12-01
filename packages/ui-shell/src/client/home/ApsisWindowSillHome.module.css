@@ -42,6 +42,10 @@
     min-width: 0;
   }
 
+  .stage[data-density='airy'] .content {
+    gap: var(--apsis-home-airy-gap);
+  }
+
   .greeting {
     margin: 0;
     font-family: var(--apsis-font-display);
@@ -50,10 +54,11 @@
     font-weight: var(--apsis-weight-regular);
     letter-spacing: var(--apsis-tracking-wordmark);
     color: var(--apsis-text-strong);
+    text-shadow: var(--apsis-home-greeting-shadow);
     text-align: center;
   }
 
-  /* ── "Who's Home" character micro-glow strip ── */
+  /* ── "Who's Home" character micro-glow strip + multi-session popover ── */
   .presenceSection {
     display: flex;
     flex-wrap: wrap;
@@ -63,18 +68,42 @@
     width: 100%;
   }
 
-  .presenceCard {
+  .presenceItem {
     position: relative;
     isolation: isolate;
-    appearance: none;
-    border: 0;
-    margin: 0;
-    padding: var(--apsis-space-2) var(--apsis-space-4) var(--apsis-space-2) var(--apsis-space-2);
+    display: inline-flex;
+    align-items: center;
     border-radius: var(--apsis-radius-full);
     background: var(--apsis-home-card-fill);
     -webkit-backdrop-filter: var(--apsis-glass-filter);
     backdrop-filter: var(--apsis-glass-filter);
     box-shadow: var(--apsis-home-card-ring), var(--apsis-shadow-glass);
+    transition:
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .presenceItem:hover {
+    transform: translateY(calc(var(--apsis-line-width) * -2));
+    background: var(--apsis-popover-fill);
+  }
+
+  .presenceItemSelected {
+    background: var(--apsis-popover-fill);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 52%, transparent),
+      var(--apsis-shadow-glass);
+  }
+
+  .presenceCard {
+    position: relative;
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-4) var(--apsis-space-2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: transparent;
     color: var(--apsis-text);
     font-family: inherit;
     text-align: left;
@@ -82,22 +111,10 @@
     align-items: center;
     gap: var(--apsis-space-3);
     cursor: pointer;
-    transition:
-      transform var(--apsis-dur-fast) var(--apsis-ease-out),
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .presenceCard:hover:not(:disabled) {
-    transform: translateY(calc(var(--apsis-line-width) * -2));
-    background: var(--apsis-popover-fill);
-  }
-
-  .presenceCardSelected {
-    background: var(--apsis-popover-fill);
-    box-shadow:
-      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 52%, transparent),
-      var(--apsis-shadow-glass);
+  .presenceCardWithBadge {
+    padding-right: var(--apsis-space-2);
   }
 
   .presenceCard:disabled {
@@ -110,9 +127,44 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  .presenceCountBtn {
+    appearance: none;
+    border: 0;
+    margin: 0 var(--apsis-space-2) 0 0;
+    padding: 0 var(--apsis-space-1);
+    min-width: var(--apsis-home-count-badge-min-w);
+    height: var(--apsis-home-count-badge-h);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .presenceCountBtn:hover,
+  .presenceCountBtn[aria-expanded='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .presenceCountBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
   @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
-    .presenceCard,
-    .awayCard {
+    .presenceItem,
+    .awayCard,
+    .segmentPill {
       background: var(--apsis-surface-1);
     }
   }
@@ -196,7 +248,154 @@
     color: var(--apsis-text-muted);
   }
 
-  /* ── "While You Were Away" lightweight glass strip ── */
+  .presencePopover {
+    width: var(--apsis-popover-w-presence);
+    max-width: calc(100vw - var(--apsis-space-4));
+    padding: var(--apsis-popover-pad);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    box-sizing: border-box;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text);
+  }
+
+  .presencePopHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .presencePopTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .presencePopCount {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    flex: none;
+  }
+
+  .presenceSessionList {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+  }
+
+  .presenceSessionItem {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .presenceSessionItem:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .presenceSessionItem:disabled {
+    cursor: default;
+  }
+
+  .presenceSessionItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .presenceSessionDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-line-3);
+    flex: none;
+  }
+
+  .presenceSessionDot[data-running='true'] {
+    background: var(--apsis-presence-busy);
+  }
+
+  .presenceSessionTitle {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .presenceSessionMeta {
+    flex: none;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .presenceEmptyHint {
+    margin: 0;
+    padding: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .presenceNewBtn {
+    appearance: none;
+    border: 0;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    margin: 0;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .presenceNewBtn:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .presenceNewBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .presenceNewBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  /* ── "While You Were Away" lightweight glass strip + detail popover ── */
   .awayCard {
     position: relative;
     isolation: isolate;
@@ -217,7 +416,7 @@
   .awayHeader {
     font-size: var(--apsis-type-xs);
     letter-spacing: var(--apsis-tracking-label);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-text-muted);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -261,6 +460,11 @@
     color: var(--apsis-text-strong);
   }
 
+  .awayItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
   .awayItem:disabled {
     cursor: default;
   }
@@ -281,34 +485,178 @@
     background: var(--apsis-warm);
   }
 
+  .awayDot[data-kind='task'] {
+    background: var(--apsis-success);
+  }
+
+  .awayDot[data-kind='task'][data-status='failed'] {
+    background: var(--apsis-danger);
+  }
+
   .awayText {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  /* ── Window-sill direct composer control strip ── */
+  .awayTime {
+    flex: none;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .awayDetailPopover {
+    width: var(--apsis-popover-w-away);
+    max-width: calc(100vw - var(--apsis-space-4));
+    padding: var(--apsis-space-3);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    box-sizing: border-box;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text);
+  }
+
+  .awayDetailHeader {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding-bottom: var(--apsis-space-2);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .awayDetailTitle {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+  }
+
+  .awayDetailText {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    overflow-wrap: anywhere;
+  }
+
+  .awayDetailSub {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .awayProposalList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+  }
+
+  .awayProposalItem {
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
+  .awayProposalTitle {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+  }
+
+  .awayProposalSummary {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .awayDetailActions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    padding-top: var(--apsis-space-2);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .awayActionBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .awayActionBtn:hover {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .awayActionBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .awayCloseBtn {
+    background: transparent;
+    box-shadow: none;
+    color: var(--apsis-text-muted);
+  }
+
+  /* ── Zero-Shift Window-Sill Primary Control Row (Mode + Memory ONLY) ── */
   .controlBar,
   .heroOptionsBundle {
+    --apsis-text-faint: var(--apsis-home-label-ink);
+    --apsis-fill-1: var(--apsis-home-pill-fill);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: center;
-    gap: var(--apsis-space-3);
+    gap: var(--apsis-space-4);
     max-width: 100%;
+  }
+
+  .heroOptionsBundle {
+    flex-wrap: nowrap;
+  }
+
+  .homeMemoryRow {
+    text-shadow: var(--apsis-home-label-shadow);
   }
 
   .controlGroup {
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-2);
+    flex: none;
   }
 
   .controlLabel {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-home-label-ink);
+    text-shadow: var(--apsis-home-label-shadow);
     user-select: none;
   }
 
@@ -318,8 +666,10 @@
     gap: calc(var(--apsis-space-1) / 2);
     padding: calc(var(--apsis-space-1) / 2);
     border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-1);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    background: var(--apsis-home-pill-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-home-pill-ring);
   }
 
   .segmentBtn {
@@ -333,6 +683,7 @@
     font-family: inherit;
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
+    white-space: nowrap;
     cursor: pointer;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -359,14 +710,145 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  /* Fixed width cap guarantees 0px horizontal shift across chat/task/creator/custom(any name) */
+  .customModeBtn {
+    width: var(--apsis-home-custom-mode-w);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: calc(var(--apsis-space-1) / 2);
+    box-sizing: border-box;
+  }
+
+  .customModeLabel {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .customModeCaret {
+    flex: none;
+    font-size: var(--apsis-env-chevron);
+    line-height: 1;
+    opacity: 0.78;
+  }
+
+  .customModePopover {
+    width: var(--apsis-popover-w-custom-mode);
+    max-width: calc(100vw - var(--apsis-space-4));
+    padding: var(--apsis-popover-pad);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    box-sizing: border-box;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text);
+  }
+
+  .customModeList {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+  }
+
+  .customModeOption {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .customModeOption:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .customModeOption[data-selected='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .customModeOption:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .customModeOptionHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+  }
+
+  .customModeOptionName {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .customModeOptionDesc {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .customModeEmpty {
+    margin: 0;
+    padding: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+  }
+
+  .warmDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  /* ── Subtle sub-tray below composer (Workspace chip / auxiliary controls — zero control-row shift!) ── */
+  .composerSubTray {
+    width: 100%;
+    max-width: var(--apsis-read-w);
+    min-height: var(--apsis-home-subtray-min-h);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-2);
+  }
+
   .workspaceChip {
     appearance: none;
     border: 0;
     margin: 0;
     padding: var(--apsis-pill-pad);
     border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    background: var(--apsis-home-pill-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-home-pill-ring);
     color: var(--apsis-text-dim);
     font-family: inherit;
     font-size: var(--apsis-type-xs);
@@ -415,7 +897,8 @@
     margin: 0;
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-faint);
+    color: var(--apsis-home-label-ink);
+    text-shadow: var(--apsis-home-label-shadow);
     text-align: center;
   }
 
@@ -456,14 +939,19 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .presenceCard,
+    .presenceItem,
+    .presenceCountBtn,
+    .presenceSessionItem,
+    .presenceNewBtn,
     .awayItem,
+    .awayActionBtn,
     .segmentBtn,
+    .customModeOption,
     .workspaceChip {
       transition: none;
     }
 
-    .presenceCard:hover:not(:disabled) {
+    .presenceItem:hover {
       transform: none;
     }
   }

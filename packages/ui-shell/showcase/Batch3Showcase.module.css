@@ -1,0 +1,217 @@
+.stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.homeWrap {
+  width: 100%;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: var(--apsis-space-6) var(--apsis-gutter-min);
+}
+
+.composerFrame {
+  position: relative;
+  width: 100%;
+  max-width: var(--apsis-read-w);
+  margin: 0 auto;
+}
+
+.warmPool {
+  position: absolute;
+  left: 50%;
+  bottom: var(--apsis-warm-pool-offset);
+  width: min(var(--apsis-warm-pool-w), 100%);
+  height: var(--apsis-warm-pool-h);
+  transform: translateX(-50%);
+  background: var(--apsis-warm-pool);
+  filter: blur(var(--apsis-warm-pool-blur));
+  pointer-events: none;
+  z-index: -1;
+}
+
+.composerCard {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+  border-radius: var(--apsis-radius-xl);
+  padding: var(--apsis-input-pad);
+  background: var(--apsis-glass-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: var(--apsis-glass-elevation);
+}
+
+.composerCard::before,
+.composerCard::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.composerCard::before {
+  z-index: -1;
+  background: var(--apsis-glass-sheen);
+}
+
+.composerCard::after {
+  padding: var(--apsis-line-width);
+  background: var(--apsis-glass-edge-input);
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+.composerInput {
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: transparent;
+  color: var(--apsis-text);
+  caret-color: var(--apsis-caret);
+  font-family: var(--apsis-font-sans);
+  font-size: var(--apsis-type-body);
+  line-height: var(--apsis-leading-body);
+}
+
+.composerInput::placeholder {
+  color: var(--apsis-text-faint);
+}
+
+.composerBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--apsis-space-2);
+  margin-top: var(--apsis-space-2);
+}
+
+.composerLeft,
+.composerRight {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--apsis-space-2);
+}
+
+/* Focus posture demo for §5 single-protagonist unmount check */
+.focusStage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  padding: var(--apsis-space-6) var(--apsis-gutter-min);
+}
+
+.focusCard {
+  width: 100%;
+  max-width: var(--apsis-read-w);
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--apsis-space-4);
+}
+
+.focusHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--apsis-space-3);
+}
+
+.focusTitle {
+  margin: 0;
+  font-size: var(--apsis-type-lg);
+  font-weight: var(--apsis-weight-medium);
+  color: var(--apsis-text);
+}
+
+.focusProse {
+  padding: var(--apsis-card-pad);
+  border-radius: var(--apsis-radius-lg);
+  background: var(--apsis-card-fill);
+  box-shadow: var(--apsis-card-ring);
+  color: var(--apsis-text);
+  font-size: var(--apsis-type-body);
+  line-height: var(--apsis-leading-body);
+}
+
+.focusBackBtn {
+  appearance: none;
+  border: 0;
+  padding: var(--apsis-pill-pad);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-2);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  color: var(--apsis-text-dim);
+  font-size: var(--apsis-type-sm);
+  cursor: pointer;
+}
+
+.focusBackBtn:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+/* Showcase HUD */
+.hud {
+  position: fixed;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: var(--apsis-z-toast);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--apsis-radius-full);
+  background: var(--apsis-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: inset 0 0 0 1px var(--apsis-line-2), var(--apsis-shadow-float);
+  max-width: calc(100vw - 32px);
+  overflow-x: auto;
+}
+
+.hudBtn {
+  appearance: none;
+  border: 0;
+  padding: 4px 10px;
+  border-radius: var(--apsis-radius-full);
+  background: transparent;
+  color: var(--apsis-text-muted);
+  font-size: var(--apsis-type-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hudBtn:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+.hudBtnActive {
+  background: var(--apsis-selected);
+  color: var(--apsis-warm);
+}
+
+.hudSep {
+  width: 1px;
+  height: 14px;
+  background: var(--apsis-line-2);
+}

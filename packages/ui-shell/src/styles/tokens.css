@@ -517,9 +517,31 @@
   --apsis-home-max-w:           760px;
   --apsis-home-greeting-size:   32px;
   --apsis-home-greeting-leading: 1.25;
+  --apsis-home-greeting-shadow: 0 2px 18px color-mix(in srgb, var(--apsis-p-shade) 34%, transparent);
   --apsis-home-sub-size:        14px;
   --apsis-home-card-fill:       color-mix(in srgb, var(--apsis-p-tint) 38%, transparent);
   --apsis-home-card-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-home-label-ink:       color-mix(in srgb, var(--apsis-p-ink) 78%, var(--apsis-p-ink-muted));
+  --apsis-home-label-shadow:    0 1px 6px color-mix(in srgb, var(--apsis-p-shade) 46%, transparent);
+  --apsis-home-pill-fill:       color-mix(in srgb, var(--apsis-p-tint) 44%, transparent);
+  --apsis-home-pill-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-home-custom-mode-w:   88px;
+  --apsis-home-airy-gap:        28px;
+  --apsis-home-subtray-min-h:   28px;
+  --apsis-home-count-badge-h:   18px;
+  --apsis-home-count-badge-min-w: 18px;
+  --apsis-home-env-trigger-h:   30px;
+  --apsis-home-env-trigger-pad: 4px 10px;
+  --apsis-env-switch-w:         34px;
+  --apsis-env-switch-h:         18px;
+  --apsis-env-switch-thumb:     12px;
+  --apsis-env-switch-offset:    3px;
+  --apsis-env-switch-travel:    16px;
+  --apsis-env-switch-active-fill: color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-fill-3));
+  --apsis-env-switch-active-ring: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 44%, var(--apsis-line-2));
+  --apsis-env-slider-fill:      color-mix(in srgb, var(--apsis-p-ink) 44%, var(--apsis-p-tint-raised));
+  --apsis-env-thumb-shadow:     0 1px 4px color-mix(in srgb, var(--apsis-p-shade) 42%, transparent);
+  --apsis-env-chevron:          12px;
   --apsis-presence-dot:         7px;
   --apsis-presence-busy:        var(--apsis-p-warm);
   --apsis-presence-awake:       var(--apsis-p-success);
@@ -590,6 +612,11 @@
   --apsis-popover-max-h:        360px;
   --apsis-popover-w-model:      300px;
   --apsis-popover-w-vial:       288px;
+  --apsis-popover-w-env:        316px;
+  --apsis-popover-w-presence:   272px;
+  --apsis-popover-w-away:       312px;
+  --apsis-popover-w-custom-mode: 248px;
+  --apsis-env-popover-max-h:    min(720px, calc(100vh - 88px));
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

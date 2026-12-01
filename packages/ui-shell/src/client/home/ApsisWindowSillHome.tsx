@@ -1,9 +1,12 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from 'react'
 import {
@@ -12,8 +15,13 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import {
+  normalizeApsisSessionId,
   resolveSessionAgentView,
+  type ApsisCompletedTaskStatus,
+  type ApsisCoreInfraSnapshotLike,
+  type ApsisGrowthProposalSummaryLike,
   type ApsisMemorySnapshotLike,
+  type ApsisModePresetViewLike,
   type ApsisServiceLookupLike,
   type ApsisSessionMemoryMode,
   type ApsisSessionModeKind,
@@ -26,12 +34,18 @@ import {
   type SessionSlotRuntimeProps,
 } from '../chat/HeaderWidgets.js'
 import { ApsisHeroBrandMark, ApsisHeroMemoryQuickRow } from '../chat/HeroBrand.js'
+import { AnchoredPrismPopover } from '../prism/prism-popover.js'
 import {
   buildCharacterNavItems,
   type CharacterPresenceState,
   type NavigationCharacterItem,
   type NavigationSessionItem,
 } from '../navigation/session-model.js'
+import {
+  useWindowEnvironment,
+  type ForegroundDensity,
+  type WindowEnvironmentStore,
+} from './rain/index.js'
 import css from './ApsisWindowSillHome.module.css'
 
 export type HomeGreetingKey =
@@ -40,16 +54,34 @@ export type HomeGreetingKey =
   | 'home.greeting.evening'
   | 'home.greeting.night'
 
-export type WindowSillMode = 'chat' | 'task' | 'creator'
+export type WindowSillMode = 'chat' | 'task' | 'creator' | 'custom'
 
 export interface AwaySummaryItem {
   readonly id: string
-  readonly kind: 'solo' | 'dreaming' | 'growth'
+  readonly kind: 'solo' | 'dreaming' | 'growth' | 'task'
   readonly agentId: string
   readonly agentName?: string
   readonly text: string
   readonly timestamp?: number
   readonly count?: number
+  readonly processedSessions?: number
+  readonly sessionId?: string
+  readonly taskStatus?: ApsisCompletedTaskStatus
+  readonly detail?: string
+  readonly proposals?: readonly ApsisGrowthProposalSummaryLike[]
+}
+
+export interface DeriveAwaySummaryOptions {
+  readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
+  readonly nowMs?: number
+  /** Only include finished background tasks (and completed dreaming when explicitly provided) at or after this epoch ms. Defaults to `nowMs - 24h` for finished tasks. */
+  readonly awaySince?: number
+  readonly maxItems?: number
+}
+
+export interface AwayMemoryPanelTarget {
+  readonly agentId: string
+  readonly kind: AwaySummaryItem['kind']
 }
 
 export interface ApsisWindowSillHomeProps {
@@ -57,9 +89,13 @@ export interface ApsisWindowSillHomeProps {
   readonly characters: readonly NavigationCharacterItem[]
   /** Currently selected speaking character ID. */
   readonly activeAgentId?: string | null
-  /** Currently selected mode (`chat` | `task` | `creator`). */
+  /** Currently selected mode (`chat` | `task` | `creator` | `custom`). */
   readonly modeKind?: WindowSillMode
-  /** Current workspace display label (shown automatically when `modeKind` is `task` or `creator`). */
+  /** Currently active custom preset ID when `modeKind === 'custom'`. */
+  readonly activePresetId?: string | null
+  /** Available custom mode presets for the `自定义 ▾` selector. */
+  readonly customPresets?: readonly ApsisModePresetViewLike[]
+  /** Current workspace display label (shown cleanly in the composer sub-tray for `task` / `creator`). */
   readonly workspaceLabel?: string | null
   /** Memory mode view for the `记忆 [ 开启 | 只读 | 关闭 ]` control. */
   readonly memory?: ResolvedSessionMemoryView | null
@@ -69,8 +105,18 @@ export interface ApsisWindowSillHomeProps {
   readonly onSelectMemoryMode?: (mode: ApsisSessionMemoryMode) => void | Promise<void>
   /** Optional memory snapshot used to derive "While You Were Away" items when `awayItems` is omitted. */
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+  /** Optional core-infra snapshot used to surface recent finished background tasks in "While You Were Away". */
+  readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
+  /** Optional away-boundary epoch ms for filtering completed background items. */
+  readonly awaySince?: number
   /** Optional pre-derived away summary items. */
   readonly awayItems?: readonly AwaySummaryItem[]
+  /** Hide the "While You Were Away" card completely when empty (defaults to `WindowEnvironmentStore` setting, `true`). */
+  readonly hideAwayWhenEmpty?: boolean
+  /** Visual density preset (`standard` | `airy`). Defaults to `WindowEnvironmentStore` setting. */
+  readonly foregroundDensity?: ForegroundDensity
+  /** Optional `WindowEnvironmentStore` override for reactive density & empty-away syncing. */
+  readonly environmentStore?: WindowEnvironmentStore
   /** Optional custom greeting provided by the active character's archive (never hardcoded). */
   readonly greetingOverride?: string | null
   /** Optional deterministic clock date or hour (0–23) for time-of-day greeting. */
@@ -78,22 +124,31 @@ export interface ApsisWindowSillHomeProps {
   /** Whether mode / character selection is locked (e.g. after first turn). */
   readonly locked?: boolean
   readonly onSelectAgent?: (agentId: string) => void | Promise<void>
+  /** Jump directly to an existing session from the multi-session hover popover or away detail card. */
+  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  /** Navigate to the Memory & Profiles panel if registered (returns `true` if handled). */
+  readonly onOpenMemoryPanel?: (target: AwayMemoryPanelTarget) => boolean | void
   readonly onSelectMode?: (mode: WindowSillMode) => void | Promise<void>
+  /** Invoked when picking a specific custom mode preset from `自定义 ▾`. */
+  readonly onSelectCustomPreset?: (presetId: string) => void | Promise<void>
   readonly onOpenWorkspacePicker?: () => void
-  readonly onSelectAwayItem?: (item: AwaySummaryItem) => void
-  /** Reserved Batch 3 full-bleed background mount (e.g. WebGL2 rain-on-glass canvas). */
+  /** Optional handler when clicking an away row. Returning `false` falls back to the built-in detail popover. */
+  readonly onSelectAwayItem?: (item: AwaySummaryItem) => boolean | void
+  /** Reserved full-bleed background mount (e.g. WebGL2 rain-on-glass canvas). */
   readonly backgroundSlot?: ReactNode
-  /** Optional embedded composer slot placed right below the control strip. */
+  /** Optional embedded composer slot placed right below the primary control strip. */
   readonly composerSlot?: ReactNode
+  /** Optional extra controls rendered in the subtle sub-tray below the composer. */
+  readonly composerSubTraySlot?: ReactNode
   /** Compact header-only layout used inside DSH `conversation.hero.frame` HOC above the native composer. */
   readonly variant?: 'standalone' | 'framed'
   readonly t?: ShellTranslate
   readonly className?: string
 }
 
-const SWITCHABLE_MODES: readonly WindowSillMode[] = ['chat', 'task', 'creator']
+const BUILTIN_MODES: readonly Exclude<WindowSillMode, 'custom'>[] = ['chat', 'task', 'creator']
 
-const MODE_LOCALE_KEYS: Readonly<Record<WindowSillMode, ApsisShellLocaleKey>> = {
+const MODE_LOCALE_KEYS: Readonly<Record<Exclude<WindowSillMode, 'custom'>, ApsisShellLocaleKey>> = {
   chat: 'chat.mode.chat',
   task: 'chat.mode.task',
   creator: 'chat.mode.creator',
@@ -104,6 +159,44 @@ const PRESENCE_LOCALE_KEYS: Readonly<Record<CharacterPresenceState, ApsisShellLo
   awake: 'home.whosHome.status.awake',
   solo: 'home.whosHome.status.solo',
   sleep: 'home.whosHome.status.sleep',
+}
+
+const AWAY_KIND_PRIORITY: Readonly<Record<AwaySummaryItem['kind'], number>> = {
+  solo: 0,
+  dreaming: 1,
+  growth: 2,
+  task: 3,
+}
+
+const DEFAULT_MAX_AWAY_ITEMS = 5
+export const DEFAULT_AWAY_LOOKBACK_MS = 24 * 60 * 60 * 1000
+export const AWAY_LAST_SEEN_STORAGE_KEY = 'apsis.home.awaySince'
+const LIVE_CLOCK_TICK_MS = 60_000
+const HOVER_OPEN_DELAY_MS = 180
+const HOVER_CLOSE_DELAY_MS = 220
+
+function readPersistedAwaySince(nowMs: number): number {
+  const fallback = nowMs - DEFAULT_AWAY_LOOKBACK_MS
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback
+    const raw = window.localStorage.getItem(AWAY_LAST_SEEN_STORAGE_KEY)
+    if (!raw) return fallback
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > nowMs) return fallback
+    return parsed
+  } catch {
+    return fallback
+  }
+}
+
+function writePersistedAwaySince(timestampMs: number): void {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(AWAY_LAST_SEEN_STORAGE_KEY, String(Math.floor(timestampMs)))
+  } catch {
+    // Ignore storage quota / privacy restrictions
+  }
 }
 
 function cx(...values: readonly (string | false | null | undefined)[]): string {
@@ -127,6 +220,63 @@ function avatarGlyph(displayName: string, avatar?: string): string {
   }
   const clean = displayName.trim()
   return clean.length > 0 ? Array.from(clean)[0] ?? '?' : '?'
+}
+
+function resolveNowMs(dateOrHour?: Date | number): number {
+  if (dateOrHour instanceof Date && !Number.isNaN(dateOrHour.getTime())) {
+    return dateOrHour.getTime()
+  }
+  return Date.now()
+}
+
+function parseTaskScopeKey(scopeKey: string | undefined): {
+  readonly agentId: string
+  readonly sessionId?: string
+} {
+  if (typeof scopeKey !== 'string') return { agentId: '' }
+  const trimmed = scopeKey.trim()
+  if (!trimmed) return { agentId: '' }
+  if (trimmed.startsWith('agent:')) {
+    const rest = trimmed.slice('agent:'.length)
+    const parts = rest.split(':')
+    const agentId = parts[0]?.trim() ?? ''
+    if (parts[1] === 'session' && parts[2]?.trim()) {
+      return { agentId, sessionId: parts[2].trim() }
+    }
+    return { agentId }
+  }
+  if (trimmed.startsWith('session:')) {
+    const sid = trimmed.slice('session:'.length).trim()
+    return { agentId: '', ...(sid ? { sessionId: sid } : {}) }
+  }
+  if (trimmed.startsWith('s_')) {
+    return { agentId: '', sessionId: trimmed }
+  }
+  return { agentId: '' }
+}
+
+/**
+ * Formats a concise neutral relative timestamp label for "While You Were Away" rows and popovers.
+ */
+export function formatRelativeAwayTime(
+  timestampMs: number | undefined,
+  t: ShellTranslate,
+  nowMs: number = Date.now(),
+): string | null {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return null
+  }
+  const diffMs = Math.max(0, nowMs - timestampMs)
+  if (diffMs < 60_000) {
+    return t('home.away.time.justNow')
+  }
+  if (diffMs < 3_600_000) {
+    return t('home.away.time.minutesAgo', { count: Math.floor(diffMs / 60_000) })
+  }
+  if (diffMs < 86_400_000) {
+    return t('home.away.time.hoursAgo', { count: Math.floor(diffMs / 3_600_000) })
+  }
+  return t('home.away.time.daysAgo', { count: Math.floor(diffMs / 86_400_000) })
 }
 
 /**
@@ -153,75 +303,187 @@ export function resolveGreetingKey(dateOrHour?: Date | number): HomeGreetingKey 
 }
 
 /**
- * Extracts lightweight "While you were away" summary items from `ApsisMemorySnapshotLike`
- * (`soloAwaySummary`, `dreaming`, and `pendingGrowthProposals`).
+ * Extracts real "While you were away" summary items from `ApsisMemorySnapshotLike`
+ * (`soloAwaySummary`, `dreaming` with `processedSessions`, and `pendingGrowthProposals`)
+ * and `ApsisCoreInfraSnapshotLike` (`scheduler.recentFinishedTasks`, deduplicated against
+ * dreaming items and capped cleanly to 5 rows by default).
  */
 export function deriveAwaySummaryItems(
   memorySnapshot: ApsisMemorySnapshotLike | null | undefined,
   t: ShellTranslate,
   agentNames?: ReadonlyMap<string, string>,
+  options?: DeriveAwaySummaryOptions,
 ): readonly AwaySummaryItem[] {
+  const maxItems =
+    typeof options?.maxItems === 'number' && options.maxItems > 0
+      ? Math.floor(options.maxItems)
+      : DEFAULT_MAX_AWAY_ITEMS
+  const effectiveNowMs =
+    typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now()
+  const hasExplicitAwaySince =
+    typeof options?.awaySince === 'number' && Number.isFinite(options.awaySince)
+  const taskAwaySince = hasExplicitAwaySince
+    ? options!.awaySince!
+    : effectiveNowMs - DEFAULT_AWAY_LOOKBACK_MS
+
+  const items: Array<{ readonly item: AwaySummaryItem; readonly order: number }> = []
+  const dreamingAgentIds = new Set<string>()
+  let seq = 0
+
   const agents = memorySnapshot?.agents
-  if (!agents) return []
+  if (agents) {
+    for (const [agentId, view] of Object.entries(agents)) {
+      if (!view) continue
+      const agentName = agentNames?.get(agentId)
 
-  const items: AwaySummaryItem[] = []
-  for (const [agentId, view] of Object.entries(agents)) {
-    if (!view) continue
-    const agentName = agentNames?.get(agentId)
+      if (typeof view.soloAwaySummary === 'string' && view.soloAwaySummary.trim().length > 0) {
+        const trimmed = view.soloAwaySummary.trim()
+        items.push({
+          order: seq++,
+          item: {
+            id: `solo:${agentId}`,
+            kind: 'solo',
+            agentId,
+            ...(agentName ? { agentName } : {}),
+            text: trimmed,
+            detail: trimmed,
+          },
+        })
+      }
 
-    if (typeof view.soloAwaySummary === 'string' && view.soloAwaySummary.trim().length > 0) {
-      items.push({
-        id: `solo:${agentId}`,
-        kind: 'solo',
-        agentId,
-        ...(agentName ? { agentName } : {}),
-        text: view.soloAwaySummary.trim(),
-      })
+      if (view.dreaming?.state === 'running') {
+        dreamingAgentIds.add(agentId)
+        items.push({
+          order: seq++,
+          item: {
+            id: `dreaming-live:${agentId}`,
+            kind: 'dreaming',
+            agentId,
+            ...(agentName ? { agentName } : {}),
+            text: t('chat.background.dreaming'),
+          },
+        })
+      } else if (
+        typeof view.dreaming?.lastCompletedAt === 'number' &&
+        Number.isFinite(view.dreaming.lastCompletedAt) &&
+        view.dreaming.lastCompletedAt > 0 &&
+        (!hasExplicitAwaySince || view.dreaming.lastCompletedAt >= options!.awaySince!)
+      ) {
+        dreamingAgentIds.add(agentId)
+        const processed =
+          typeof view.dreaming.processedSessions === 'number' &&
+          Number.isFinite(view.dreaming.processedSessions) &&
+          view.dreaming.processedSessions > 0
+            ? Math.floor(view.dreaming.processedSessions)
+            : undefined
+        items.push({
+          order: seq++,
+          item: {
+            id: `dreaming-done:${agentId}`,
+            kind: 'dreaming',
+            agentId,
+            ...(agentName ? { agentName } : {}),
+            text:
+              processed !== undefined
+                ? t('home.away.dreamingDoneWithCount', { count: processed })
+                : t('home.away.dreamingDone'),
+            timestamp: view.dreaming.lastCompletedAt,
+            ...(processed !== undefined ? { processedSessions: processed } : {}),
+          },
+        })
+      }
+
+      const proposals = Array.isArray(view.pendingGrowthProposals)
+        ? view.pendingGrowthProposals
+        : []
+      if (proposals.length > 0) {
+        items.push({
+          order: seq++,
+          item: {
+            id: `growth:${agentId}`,
+            kind: 'growth',
+            agentId,
+            ...(agentName ? { agentName } : {}),
+            text: t('home.away.pendingGrowth', { count: proposals.length }),
+            count: proposals.length,
+            proposals,
+          },
+        })
+      }
     }
+  }
 
-    if (view.dreaming?.state === 'running') {
-      items.push({
-        id: `dreaming-live:${agentId}`,
-        kind: 'dreaming',
-        agentId,
-        ...(agentName ? { agentName } : {}),
-        text: t('chat.background.dreaming'),
-      })
-    } else if (
-      typeof view.dreaming?.lastCompletedAt === 'number' &&
-      Number.isFinite(view.dreaming.lastCompletedAt) &&
-      view.dreaming.lastCompletedAt > 0
-    ) {
-      items.push({
-        id: `dreaming-done:${agentId}`,
-        kind: 'dreaming',
-        agentId,
-        ...(agentName ? { agentName } : {}),
-        text: t('home.away.dreamingDone'),
-        timestamp: view.dreaming.lastCompletedAt,
-      })
-    }
+  const finishedTasks = options?.coreInfraSnapshot?.scheduler?.recentFinishedTasks
+  if (Array.isArray(finishedTasks)) {
+    for (const task of finishedTasks) {
+      if (!task || typeof task !== 'object') continue
+      if (task.status !== 'completed' && task.status !== 'failed') continue
+      const finishedAt =
+        typeof task.finishedAt === 'number' && Number.isFinite(task.finishedAt) && task.finishedAt > 0
+          ? task.finishedAt
+          : undefined
+      if (finishedAt === undefined || finishedAt < taskAwaySince) {
+        continue
+      }
 
-    const growthCount = Array.isArray(view.pendingGrowthProposals)
-      ? view.pendingGrowthProposals.length
-      : 0
-    if (growthCount > 0) {
+      const parsedScope = parseTaskScopeKey(task.scopeKey)
+      // Only deduplicate succeeded dreaming tasks against `view.dreaming`; always preserve failed tasks!
+      const isCompletedDreamingTask =
+        task.status === 'completed' &&
+        typeof task.kind === 'string' &&
+        task.kind.toLowerCase().includes('dream')
+      if (
+        isCompletedDreamingTask &&
+        (dreamingAgentIds.has(parsedScope.agentId) ||
+          (!parsedScope.agentId && dreamingAgentIds.size > 0))
+      ) {
+        continue
+      }
+
+      const label =
+        typeof task.label === 'string' && task.label.trim().length > 0
+          ? task.label.trim()
+          : task.kind
+      const agentName = parsedScope.agentId ? agentNames?.get(parsedScope.agentId) : undefined
+
       items.push({
-        id: `growth:${agentId}`,
-        kind: 'growth',
-        agentId,
-        ...(agentName ? { agentName } : {}),
-        text: t('home.away.pendingGrowth', { count: growthCount }),
-        count: growthCount,
+        order: seq++,
+        item: {
+          id: `task:${task.id}`,
+          kind: 'task',
+          agentId: parsedScope.agentId,
+          ...(agentName ? { agentName } : {}),
+          text:
+            task.status === 'failed'
+              ? t('home.away.taskFailed', { label })
+              : t('home.away.taskDone', { label }),
+          timestamp: finishedAt,
+          ...(parsedScope.sessionId ? { sessionId: parsedScope.sessionId } : {}),
+          taskStatus: task.status,
+          ...(typeof task.errorMessage === 'string' && task.errorMessage.trim().length > 0
+            ? { detail: task.errorMessage.trim() }
+            : {}),
+        },
       })
     }
   }
 
   return items
+    .sort((a, b) => {
+      const rankDiff = AWAY_KIND_PRIORITY[a.item.kind] - AWAY_KIND_PRIORITY[b.item.kind]
+      if (rankDiff !== 0) return rankDiff
+      const tsDiff = (b.item.timestamp ?? 0) - (a.item.timestamp ?? 0)
+      if (tsDiff !== 0) return tsDiff
+      return a.order - b.order
+    })
+    .slice(0, maxItems)
+    .map(entry => entry.item)
 }
 
 function normalizeWindowSillMode(modeKind: ApsisSessionModeKind | undefined): WindowSillMode {
-  if (modeKind === 'task' || modeKind === 'creator' || modeKind === 'chat') {
+  if (modeKind === 'task' || modeKind === 'creator' || modeKind === 'chat' || modeKind === 'custom') {
     return modeKind
   }
   return 'chat'
@@ -233,17 +495,430 @@ const FOLDER_ICON = (
   </svg>
 )
 
+// ---------------------------------------------------------------------------
+// Shared zero-shift Mode selector (`对话 | 任务 | 创造 | 自定义 ▾`)
+// ---------------------------------------------------------------------------
+
+interface WindowSillModeControlProps {
+  readonly modeKind: WindowSillMode
+  readonly activePresetId?: string | null
+  readonly customPresets?: readonly ApsisModePresetViewLike[]
+  readonly disabled?: boolean
+  readonly onSelectMode?: (mode: WindowSillMode) => void | Promise<void>
+  readonly onSelectCustomPreset?: (presetId: string) => void | Promise<void>
+  readonly t: ShellTranslate
+}
+
+function WindowSillModeControl({
+  modeKind,
+  activePresetId = null,
+  customPresets,
+  disabled = false,
+  onSelectMode,
+  onSelectCustomPreset,
+  t,
+}: WindowSillModeControlProps): ReactNode {
+  const [customOpen, setCustomOpen] = useState(false)
+  const customBtnRef = useRef<HTMLButtonElement | null>(null)
+
+  const usableCustomPresets = useMemo(
+    () => (customPresets ?? []).filter(preset => preset.modeKind === 'custom' && !preset.broken),
+    [customPresets],
+  )
+
+  const activeCustomPreset = useMemo(() => {
+    if (modeKind !== 'custom') return undefined
+    if (activePresetId) {
+      return usableCustomPresets.find(preset => preset.presetId === activePresetId)
+    }
+    return undefined
+  }, [modeKind, activePresetId, usableCustomPresets])
+
+  const isCustomSelected = modeKind === 'custom'
+  const customButtonText =
+    isCustomSelected && activeCustomPreset?.name?.trim()
+      ? activeCustomPreset.name.trim()
+      : t('home.mode.customTrigger')
+
+  const handleCloseCustom = useCallback(() => {
+    setCustomOpen(false)
+  }, [])
+
+  const canSelectAnyMode = Boolean(onSelectMode || onSelectCustomPreset)
+
+  return (
+    <div
+      className={css.controlGroup}
+      data-apsis-home-mode-picker="true"
+      data-apsis-hero-mode-row="true"
+    >
+      <span className={css.controlLabel}>{t('home.composer.mode')}</span>
+      <div className={css.segmentPill} role="radiogroup" aria-label={t('home.composer.mode')}>
+        {BUILTIN_MODES.map(mode => {
+          const selected = modeKind === mode
+          return (
+            <button
+              key={mode}
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              data-mode={mode}
+              data-selected={selected ? 'true' : 'false'}
+              className={css.segmentBtn}
+              disabled={disabled || !onSelectMode}
+              onClick={() => {
+                setCustomOpen(false)
+                void onSelectMode?.(mode)
+              }}
+            >
+              {t(MODE_LOCALE_KEYS[mode])}
+            </button>
+          )
+        })}
+
+        <button
+          ref={customBtnRef}
+          type="button"
+          className={cx(css.segmentBtn, css.customModeBtn)}
+          data-mode="custom"
+          data-apsis-custom-mode-trigger="true"
+          data-selected={isCustomSelected ? 'true' : 'false'}
+          aria-haspopup="menu"
+          aria-expanded={customOpen}
+          title={customButtonText}
+          disabled={disabled || !canSelectAnyMode}
+          onClick={() => setCustomOpen(prev => !prev)}
+        >
+          <span className={css.customModeLabel}>{customButtonText}</span>
+          <span className={css.customModeCaret} aria-hidden="true">
+            ▾
+          </span>
+        </button>
+      </div>
+
+      <AnchoredPrismPopover
+        open={customOpen}
+        anchorRef={customBtnRef}
+        side="bottom"
+        align="end"
+        role="menu"
+        ariaLabel={t('home.mode.customMenuAria')}
+        className={css.customModePopover}
+        dataTestAttr="custom-mode"
+        onClose={handleCloseCustom}
+      >
+        {usableCustomPresets.length === 0 ? (
+          <p className={css.customModeEmpty} data-apsis-custom-mode-empty="true">
+            {t('home.mode.customEmpty')}
+          </p>
+        ) : (
+          <div className={css.customModeList}>
+            {usableCustomPresets.map(preset => {
+              const selected = isCustomSelected && activePresetId === preset.presetId
+              const displayName = preset.name?.trim() || preset.presetId
+              return (
+                <button
+                  key={preset.presetId}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  data-selected={selected ? 'true' : 'false'}
+                  data-apsis-custom-preset={preset.presetId}
+                  className={css.customModeOption}
+                  onClick={() => {
+                    setCustomOpen(false)
+                    if (onSelectCustomPreset) {
+                      void onSelectCustomPreset(preset.presetId)
+                    } else {
+                      void onSelectMode?.('custom')
+                    }
+                  }}
+                >
+                  <span className={css.customModeOptionHead}>
+                    <span className={css.customModeOptionName}>{displayName}</span>
+                    {selected && <span className={css.warmDot} aria-hidden="true" />}
+                  </span>
+                  {preset.description?.trim() && (
+                    <span className={css.customModeOptionDesc}>{preset.description.trim()}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        )}
+      </AnchoredPrismPopover>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// "Who's Home" 4-state pill + hover/click multi-session popover (§9.2)
+// ---------------------------------------------------------------------------
+
+interface PresenceCharacterPillProps {
+  readonly character: NavigationCharacterItem
+  readonly selected: boolean
+  readonly locked: boolean
+  readonly nowMs: number
+  readonly onSelectAgent?: (agentId: string) => void | Promise<void>
+  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  readonly t: ShellTranslate
+}
+
+function PresenceCharacterPill({
+  character,
+  selected,
+  locked,
+  nowMs,
+  onSelectAgent,
+  onOpenSession,
+  t,
+}: PresenceCharacterPillProps): ReactNode {
+  const [popoverOpen, setPopoverOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearTimers = useCallback(() => {
+    if (openTimerRef.current !== null) {
+      clearTimeout(openTimerRef.current)
+      openTimerRef.current = null
+    }
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clearTimers, [clearTimers])
+
+  const hasExplicitSessions = character.sessions !== undefined
+  const sessions = character.sessions ?? []
+  const sessionCount = hasExplicitSessions ? sessions.length : character.activeSessionCount
+  const hasPopoverSessions = hasExplicitSessions
+    ? sessions.length > 0
+    : Boolean(onOpenSession && character.latestSessionId)
+
+  const handleClosePopover = useCallback(() => {
+    clearTimers()
+    setPopoverOpen(false)
+  }, [clearTimers])
+
+  const scheduleHoverOpen = useCallback(() => {
+    if (!hasPopoverSessions) return
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+    if (popoverOpen || openTimerRef.current !== null) return
+    openTimerRef.current = setTimeout(() => {
+      openTimerRef.current = null
+      setPopoverOpen(true)
+    }, HOVER_OPEN_DELAY_MS)
+  }, [hasPopoverSessions, popoverOpen])
+
+  const scheduleHoverClose = useCallback(() => {
+    if (openTimerRef.current !== null) {
+      clearTimeout(openTimerRef.current)
+      openTimerRef.current = null
+    }
+    if (!popoverOpen || closeTimerRef.current !== null) return
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null
+      setPopoverOpen(false)
+    }, HOVER_CLOSE_DELAY_MS)
+  }, [popoverOpen])
+
+  const cancelHoverClose = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const handleCardKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+      if (event.key === 'ArrowDown' && hasPopoverSessions) {
+        event.preventDefault()
+        clearTimers()
+        setPopoverOpen(true)
+      }
+    },
+    [clearTimers, hasPopoverSessions],
+  )
+
+  const statusLabel = t(PRESENCE_LOCALE_KEYS[character.presence])
+  const avatarStyle: CSSProperties | undefined = character.accentColor
+    ? ({ '--apsis-char-accent': character.accentColor } as CSSProperties)
+    : undefined
+
+  return (
+    <div
+      ref={wrapRef}
+      className={cx(css.presenceItem, selected && css.presenceItemSelected)}
+      data-apsis-home-char-wrap={character.agentId}
+      onMouseEnter={scheduleHoverOpen}
+      onMouseLeave={scheduleHoverClose}
+    >
+      <button
+        type="button"
+        className={cx(css.presenceCard, hasPopoverSessions && css.presenceCardWithBadge)}
+        data-apsis-home-char={character.agentId}
+        data-presence={character.presence}
+        data-selected={selected ? 'true' : 'false'}
+        aria-pressed={selected}
+        disabled={locked && !selected}
+        onKeyDown={handleCardKeyDown}
+        onClick={() => {
+          handleClosePopover()
+          void onSelectAgent?.(character.agentId)
+        }}
+      >
+        <span
+          className={cx(css.charAvatar, character.accentColor && css.charAvatarTinted)}
+          style={avatarStyle}
+        >
+          {isImageAvatar(character.avatar) ? (
+            <img src={character.avatar} alt="" className={css.charAvatarImg} aria-hidden="true" />
+          ) : (
+            <span aria-hidden="true">{avatarGlyph(character.displayName, character.avatar)}</span>
+          )}
+          <span
+            className={css.presenceDot}
+            data-presence={character.presence}
+            aria-hidden="true"
+          />
+        </span>
+        <span className={css.presenceInfo}>
+          <span className={css.presenceName}>{character.displayName}</span>
+          <span className={css.presenceStatus}>{statusLabel}</span>
+        </span>
+      </button>
+
+      {hasPopoverSessions && (
+        <button
+          type="button"
+          className={css.presenceCountBtn}
+          data-apsis-home-char-sessions={character.agentId}
+          aria-label={t('home.whosHome.sessionsAria', { name: character.displayName })}
+          aria-expanded={popoverOpen}
+          aria-haspopup="dialog"
+          onClick={event => {
+            event.stopPropagation()
+            clearTimers()
+            setPopoverOpen(prev => !prev)
+          }}
+        >
+          {sessionCount > 1 ? String(sessionCount) : '▾'}
+        </button>
+      )}
+
+      <AnchoredPrismPopover
+        open={popoverOpen}
+        anchorRef={wrapRef}
+        side="bottom"
+        align="start"
+        role="dialog"
+        ariaLabel={t('home.whosHome.sessionsAria', { name: character.displayName })}
+        className={css.presencePopover}
+        dataTestAttr="presence-sessions"
+        onClose={handleClosePopover}
+      >
+        <div
+          onMouseEnter={cancelHoverClose}
+          onMouseLeave={scheduleHoverClose}
+        >
+          <div className={css.presencePopHeader}>
+            <span className={css.presencePopTitle}>{character.displayName}</span>
+            <span className={css.presencePopCount}>
+              {sessionCount > 0
+                ? t('home.whosHome.sessionsCount', { count: sessionCount })
+                : statusLabel}
+            </span>
+          </div>
+
+          {sessions.length > 0 ? (
+            <div className={css.presenceSessionList}>
+              {sessions.map(session => {
+                const relTime = formatRelativeAwayTime(session.updatedAt ?? session.createdAt, t, nowMs)
+                return (
+                  <button
+                    key={session.id}
+                    type="button"
+                    className={css.presenceSessionItem}
+                    data-apsis-presence-session={session.id}
+                    disabled={!onOpenSession}
+                    onClick={() => {
+                      handleClosePopover()
+                      void onOpenSession?.(session.id)
+                    }}
+                  >
+                    <span
+                      className={css.presenceSessionDot}
+                      data-running={session.running ? 'true' : 'false'}
+                      aria-hidden="true"
+                    />
+                    <span className={css.presenceSessionTitle}>
+                      {session.title?.trim() || t('drawer.untitled')}
+                    </span>
+                    {relTime && <span className={css.presenceSessionMeta}>{relTime}</span>}
+                  </button>
+                )
+              })}
+            </div>
+          ) : !hasExplicitSessions && character.latestSessionId && onOpenSession ? (
+            <div className={css.presenceSessionList}>
+              <button
+                type="button"
+                className={css.presenceSessionItem}
+                data-apsis-presence-session={character.latestSessionId}
+                onClick={() => {
+                  handleClosePopover()
+                  void onOpenSession(character.latestSessionId!)
+                }}
+              >
+                <span className={css.presenceSessionDot} data-running="false" aria-hidden="true" />
+                <span className={css.presenceSessionTitle}>{t('home.whosHome.openSession')}</span>
+              </button>
+            </div>
+          ) : (
+            <p className={css.presenceEmptyHint}>{t('home.whosHome.noSessions')}</p>
+          )}
+
+          {onSelectAgent && (
+            <button
+              type="button"
+              className={css.presenceNewBtn}
+              data-apsis-presence-new-chat={character.agentId}
+              disabled={locked && !selected}
+              onClick={() => {
+                handleClosePopover()
+                void onSelectAgent(character.agentId)
+              }}
+            >
+              {t('home.whosHome.startNew', { name: character.displayName })}
+            </button>
+          )}
+        </div>
+      </AnchoredPrismPopover>
+    </div>
+  )
+}
+
 /**
  * Unified Window Sill Home & Empty New-Session Stage (`home` posture & DSH blank `hero` phase).
- * Renders soft KaiTi time-of-day greeting, "Who's Home" 4-state character micro-glow row,
- * "While You Were Away" lightweight summary, direct composer controls (character, mode with
- * conditional workspace pill, and `记忆 [ 开启 | 只读 | 关闭 ]`), plus reserved `backgroundSlot`
- * for Batch 3's WebGL2 rain-on-glass engine.
+ * Renders soft KaiTi time-of-day greeting, "Who's Home" 4-state character micro-glow row with
+ * multi-session hover/click popover, "While You Were Away" real activity card (hidden cleanly
+ * when empty by default), and a strictly zero-shift primary control strip (`模式 [ 对话 | 任务 |
+ * 创造 | 自定义 ▾ ]` + `记忆 [ 开启 | 只读 | 关闭 ]`) with conditional workspace chip placed in
+ * a dedicated sub-tray below the composer.
  */
 export function ApsisWindowSillHome({
   characters,
   activeAgentId = null,
   modeKind = 'chat',
+  activePresetId = null,
+  customPresets,
   workspaceLabel = null,
   memory = null,
   memoryPending = false,
@@ -251,16 +926,25 @@ export function ApsisWindowSillHome({
   onDismissMemoryError,
   onSelectMemoryMode,
   memorySnapshot,
+  coreInfraSnapshot,
+  awaySince,
   awayItems: providedAwayItems,
+  hideAwayWhenEmpty,
+  foregroundDensity,
+  environmentStore,
   greetingOverride = null,
   now,
   locked = false,
   onSelectAgent,
+  onOpenSession,
+  onOpenMemoryPanel,
   onSelectMode,
+  onSelectCustomPreset,
   onOpenWorkspacePicker,
   onSelectAwayItem,
   backgroundSlot,
   composerSlot,
+  composerSubTraySlot,
   variant = 'standalone',
   t: providedT,
   className,
@@ -268,10 +952,35 @@ export function ApsisWindowSillHome({
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
 
+  const envState = useWindowEnvironment(environmentStore)
+  const effectiveDensity: ForegroundDensity =
+    foregroundDensity ?? envState.settings.foregroundDensity
+  const effectiveHideAwayWhenEmpty: boolean =
+    hideAwayWhenEmpty ?? envState.settings.hideAwayWhenEmpty
+
+  const hasExplicitNow = now !== undefined
+  const [liveTickMs, setLiveTickMs] = useState<number>(() => Date.now())
+
+  useEffect(() => {
+    if (hasExplicitNow) return
+    setLiveTickMs(Date.now())
+    const timer = setInterval(() => {
+      setLiveTickMs(Date.now())
+    }, LIVE_CLOCK_TICK_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [hasExplicitNow])
+
+  const nowMs = useMemo(
+    () => (hasExplicitNow ? resolveNowMs(now) : liveTickMs),
+    [hasExplicitNow, now, liveTickMs],
+  )
+
   const greetingText =
     greetingOverride && greetingOverride.trim().length > 0
       ? greetingOverride.trim()
-      : t(resolveGreetingKey(now))
+      : t(resolveGreetingKey(hasExplicitNow ? now : new Date(nowMs)))
 
   const agentNameMap = useMemo(() => {
     const map = new Map<string, string>()
@@ -281,13 +990,76 @@ export function ApsisWindowSillHome({
     return map
   }, [characters])
 
+  const characterById = useMemo(() => {
+    const map = new Map<string, NavigationCharacterItem>()
+    for (const ch of characters) {
+      map.set(ch.agentId, ch)
+    }
+    return map
+  }, [characters])
+
   const awayItems = useMemo(
-    () => providedAwayItems ?? deriveAwaySummaryItems(memorySnapshot, t, agentNameMap),
-    [providedAwayItems, memorySnapshot, t, agentNameMap],
+    () =>
+      providedAwayItems ??
+      deriveAwaySummaryItems(memorySnapshot, t, agentNameMap, {
+        coreInfraSnapshot,
+        nowMs,
+        ...(awaySince !== undefined ? { awaySince } : {}),
+      }),
+    [providedAwayItems, memorySnapshot, coreInfraSnapshot, awaySince, t, agentNameMap, nowMs],
+  )
+
+  const [activeAwayDetail, setActiveAwayDetail] = useState<AwaySummaryItem | null>(null)
+  const awayAnchorRef = useRef<HTMLButtonElement | null>(null)
+
+  const handleCloseAwayDetail = useCallback(() => {
+    setActiveAwayDetail(null)
+  }, [])
+
+  const handleAwayItemClick = useCallback(
+    (item: AwaySummaryItem, buttonEl: HTMLButtonElement | null) => {
+      if (onSelectAwayItem) {
+        const result = onSelectAwayItem(item)
+        if (result !== false) {
+          setActiveAwayDetail(null)
+          return
+        }
+      }
+
+      if (item.kind === 'task' && item.sessionId && onOpenSession) {
+        setActiveAwayDetail(null)
+        void onOpenSession(item.sessionId)
+        return
+      }
+
+      if (
+        (item.kind === 'solo' || item.kind === 'dreaming' || item.kind === 'growth') &&
+        onOpenMemoryPanel
+      ) {
+        const navigated = onOpenMemoryPanel({ agentId: item.agentId, kind: item.kind })
+        if (navigated === true) {
+          setActiveAwayDetail(null)
+          return
+        }
+      }
+
+      awayAnchorRef.current = buttonEl
+      setActiveAwayDetail(prev => (prev?.id === item.id ? null : item))
+    },
+    [onSelectAwayItem, onOpenSession, onOpenMemoryPanel],
   )
 
   const showWorkspacePill = modeKind === 'task' || modeKind === 'creator'
   const showControlBar = variant === 'standalone'
+  const showAwayCard = awayItems.length > 0 || !effectiveHideAwayWhenEmpty
+  const showSubTray =
+    showControlBar &&
+    (showWorkspacePill || (composerSubTraySlot !== undefined && composerSubTraySlot !== null))
+
+  const detailChar = activeAwayDetail ? characterById.get(activeAwayDetail.agentId) : undefined
+  const detailRelTime = activeAwayDetail
+    ? formatRelativeAwayTime(activeAwayDetail.timestamp, t, nowMs)
+    : null
 
   return (
     <section
@@ -299,9 +1071,10 @@ export function ApsisWindowSillHome({
       data-apsis-window-sill-home="true"
       data-variant={variant}
       data-mode={modeKind}
+      data-density={effectiveDensity}
       aria-label={t('rail.home')}
     >
-      {/* Reserved Batch 3 full-bleed background mount (e.g. WebGL2 rain glass canvas) */}
+      {/* Reserved full-bleed background mount (e.g. WebGL2 rain glass canvas) */}
       {backgroundSlot !== undefined && backgroundSlot !== null && (
         <div
           className={css.backgroundSlot}
@@ -317,7 +1090,7 @@ export function ApsisWindowSillHome({
           {greetingText}
         </h1>
 
-        {/* "Who's Home" character micro-glow row */}
+        {/* "Who's Home" 4-state character micro-glow row + multi-session hover/click popover */}
         {characters.length > 0 && (
           <div
             className={css.presenceSection}
@@ -325,150 +1098,180 @@ export function ApsisWindowSillHome({
             aria-label={t('home.whosHome.title')}
             data-apsis-whos-home="true"
           >
-            {characters.map(char => {
-              const selected = Boolean(activeAgentId && char.agentId === activeAgentId)
-              const statusLabel = t(PRESENCE_LOCALE_KEYS[char.presence])
-              const avatarStyle: CSSProperties | undefined = char.accentColor
-                ? ({ '--apsis-char-accent': char.accentColor } as CSSProperties)
-                : undefined
-
-              return (
-                <button
-                  key={char.agentId}
-                  type="button"
-                  className={cx(css.presenceCard, selected && css.presenceCardSelected)}
-                  data-apsis-home-char={char.agentId}
-                  data-presence={char.presence}
-                  data-selected={selected ? 'true' : 'false'}
-                  aria-pressed={selected}
-                  disabled={locked && !selected}
-                  onClick={() => {
-                    void onSelectAgent?.(char.agentId)
-                  }}
-                >
-                  <span
-                    className={cx(css.charAvatar, char.accentColor && css.charAvatarTinted)}
-                    style={avatarStyle}
-                  >
-                    {isImageAvatar(char.avatar) ? (
-                      <img src={char.avatar} alt="" className={css.charAvatarImg} aria-hidden="true" />
-                    ) : (
-                      <span aria-hidden="true">{avatarGlyph(char.displayName, char.avatar)}</span>
-                    )}
-                    <span
-                      className={css.presenceDot}
-                      data-presence={char.presence}
-                      aria-hidden="true"
-                    />
-                  </span>
-                  <span className={css.presenceInfo}>
-                    <span className={css.presenceName}>{char.displayName}</span>
-                    <span className={css.presenceStatus}>{statusLabel}</span>
-                  </span>
-                </button>
-              )
-            })}
+            {characters.map(char => (
+              <PresenceCharacterPill
+                key={char.agentId}
+                character={char}
+                selected={Boolean(activeAgentId && char.agentId === activeAgentId)}
+                locked={locked}
+                nowMs={nowMs}
+                onSelectAgent={onSelectAgent}
+                onOpenSession={onOpenSession}
+                t={t}
+              />
+            ))}
           </div>
         )}
 
-        {/* "While You Were Away" light activity summary */}
-        <div className={css.awayCard} data-apsis-away-strip="true">
-          <div className={css.awayHeader}>
-            <span>{t('home.away.title')}</span>
-          </div>
-          {awayItems.length === 0 ? (
-            <div className={css.awayEmpty} data-apsis-away-empty="true">
-              {t('home.away.empty')}
+        {/* "While You Were Away" real activity summary (hidden cleanly when empty by default) */}
+        {showAwayCard && (
+          <div className={css.awayCard} data-apsis-away-strip="true">
+            <div className={css.awayHeader}>
+              <span>{t('home.away.title')}</span>
             </div>
-          ) : (
-            <div className={css.awayList}>
-              {awayItems.map(item => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={css.awayItem}
-                  data-apsis-away-item={item.kind}
-                  disabled={!onSelectAwayItem}
-                  onClick={() => onSelectAwayItem?.(item)}
-                >
-                  <span className={css.awayDot} data-kind={item.kind} aria-hidden="true" />
-                  <span className={css.awayText}>
-                    {item.agentName ? `${item.agentName} · ${item.text}` : item.text}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Direct window-sill controls: character, mode (+ conditional workspace), memory 3-way */}
-        {showControlBar && (
-          <div className={css.controlBar} data-apsis-home-controls="true">
-            {characters.length > 0 && onSelectAgent && (
-              <div className={css.controlGroup} data-apsis-home-char-picker="true">
-                <span className={css.controlLabel}>{t('home.composer.character')}</span>
-                <div className={css.segmentPill} role="radiogroup" aria-label={t('home.composer.character')}>
-                  {characters.map(char => {
-                    const selected = char.agentId === activeAgentId
-                    return (
-                      <button
-                        key={char.agentId}
-                        type="button"
-                        role="radio"
-                        aria-checked={selected}
-                        data-selected={selected ? 'true' : 'false'}
-                        className={css.segmentBtn}
-                        disabled={locked}
-                        onClick={() => {
-                          void onSelectAgent(char.agentId)
-                        }}
-                      >
-                        {char.displayName}
-                      </button>
-                    )
-                  })}
-                </div>
+            {awayItems.length === 0 ? (
+              <div className={css.awayEmpty} data-apsis-away-empty="true">
+                {t('home.away.empty')}
               </div>
-            )}
-
-            <div className={css.controlGroup} data-apsis-home-mode-picker="true">
-              <span className={css.controlLabel}>{t('home.composer.mode')}</span>
-              <div className={css.segmentPill} role="radiogroup" aria-label={t('home.composer.mode')}>
-                {SWITCHABLE_MODES.map(mode => {
-                  const selected = modeKind === mode
+            ) : (
+              <div className={css.awayList}>
+                {awayItems.map(item => {
+                  const relTime = formatRelativeAwayTime(item.timestamp, t, nowMs)
                   return (
                     <button
-                      key={mode}
+                      key={item.id}
                       type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      data-mode={mode}
-                      data-selected={selected ? 'true' : 'false'}
-                      className={css.segmentBtn}
-                      disabled={locked || !onSelectMode}
-                      onClick={() => {
-                        void onSelectMode?.(mode)
-                      }}
+                      className={css.awayItem}
+                      data-apsis-away-item={item.kind}
+                      data-apsis-away-id={item.id}
+                      onClick={event => handleAwayItemClick(item, event.currentTarget)}
                     >
-                      {t(MODE_LOCALE_KEYS[mode])}
+                      <span
+                        className={css.awayDot}
+                        data-kind={item.kind}
+                        data-status={item.taskStatus}
+                        aria-hidden="true"
+                      />
+                      <span className={css.awayText}>
+                        {item.agentName ? `${item.agentName} · ${item.text}` : item.text}
+                      </span>
+                      {relTime && (
+                        <span className={css.awayTime} data-apsis-away-time="true">
+                          {relTime}
+                        </span>
+                      )}
                     </button>
                   )
                 })}
               </div>
-            </div>
-
-            {showWorkspacePill && (
-              <button
-                type="button"
-                className={css.workspaceChip}
-                data-apsis-home-workspace="true"
-                disabled={locked || !onOpenWorkspacePicker}
-                onClick={onOpenWorkspacePicker}
-              >
-                {FOLDER_ICON}
-                <span>{workspaceLabel?.trim() || t('home.composer.workspace')}</span>
-              </button>
             )}
+          </div>
+        )}
+
+        {/* Actionable "While You Were Away" inline detail popover */}
+        <AnchoredPrismPopover
+          open={activeAwayDetail !== null}
+          anchorRef={awayAnchorRef}
+          side="bottom"
+          align="start"
+          role="dialog"
+          ariaLabel={t('home.away.detail.title')}
+          className={css.awayDetailPopover}
+          dataTestAttr="away-detail"
+          onClose={handleCloseAwayDetail}
+        >
+          {activeAwayDetail && (
+            <>
+              <div className={css.awayDetailHeader}>
+                <h2 className={css.awayDetailTitle}>
+                  {activeAwayDetail.agentName || t('home.away.detail.title')}
+                </h2>
+                {detailRelTime && <span className={css.awayTime}>{detailRelTime}</span>}
+              </div>
+
+              <p className={css.awayDetailText}>{activeAwayDetail.text}</p>
+
+              {activeAwayDetail.detail && activeAwayDetail.detail !== activeAwayDetail.text && (
+                <p className={css.awayDetailSub}>{activeAwayDetail.detail}</p>
+              )}
+
+              {activeAwayDetail.proposals && activeAwayDetail.proposals.length > 0 && (
+                <div className={css.awayProposalList} data-apsis-away-proposals="true">
+                  {activeAwayDetail.proposals.map((proposal, index) => (
+                    <div
+                      key={proposal.id ?? `proposal-${index}`}
+                      className={css.awayProposalItem}
+                    >
+                      <span className={css.awayProposalTitle}>
+                        {proposal.title?.trim() || `#${index + 1}`}
+                      </span>
+                      {proposal.summary?.trim() && (
+                        <span className={css.awayProposalSummary}>{proposal.summary.trim()}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className={css.awayDetailActions}>
+                {activeAwayDetail.sessionId && onOpenSession ? (
+                  <button
+                    type="button"
+                    className={css.awayActionBtn}
+                    data-apsis-away-open-session={activeAwayDetail.sessionId}
+                    onClick={() => {
+                      const sid = activeAwayDetail.sessionId!
+                      handleCloseAwayDetail()
+                      void onOpenSession(sid)
+                    }}
+                  >
+                    {t('home.away.detail.openTaskSession')}
+                  </button>
+                ) : detailChar?.latestSessionId && onOpenSession ? (
+                  <button
+                    type="button"
+                    className={css.awayActionBtn}
+                    data-apsis-away-open-session={detailChar.latestSessionId}
+                    onClick={() => {
+                      const sid = detailChar.latestSessionId!
+                      handleCloseAwayDetail()
+                      void onOpenSession(sid)
+                    }}
+                  >
+                    {t('home.away.detail.openLatestSession')}
+                  </button>
+                ) : onSelectAgent && activeAwayDetail.agentId ? (
+                  <button
+                    type="button"
+                    className={css.awayActionBtn}
+                    data-apsis-away-select-agent={activeAwayDetail.agentId}
+                    onClick={() => {
+                      const aid = activeAwayDetail.agentId
+                      handleCloseAwayDetail()
+                      void onSelectAgent(aid)
+                    }}
+                  >
+                    {t('home.away.detail.startChat', {
+                      name: activeAwayDetail.agentName || activeAwayDetail.agentId,
+                    })}
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  className={cx(css.awayActionBtn, css.awayCloseBtn)}
+                  data-apsis-away-detail-close="true"
+                  onClick={handleCloseAwayDetail}
+                >
+                  {t('home.away.detail.close')}
+                </button>
+              </div>
+            </>
+          )}
+        </AnchoredPrismPopover>
+
+        {/* Zero-Shift Primary Control Row: ONLY Mode (`对话 | 任务 | 创造 | 自定义 ▾`) + Memory (`开启 | 只读 | 关闭`) */}
+        {showControlBar && (
+          <div className={css.controlBar} data-apsis-home-controls="true">
+            <WindowSillModeControl
+              modeKind={modeKind}
+              activePresetId={activePresetId}
+              customPresets={customPresets}
+              disabled={locked}
+              onSelectMode={onSelectMode}
+              onSelectCustomPreset={onSelectCustomPreset}
+              t={t}
+            />
 
             {memory && (
               <ApsisHeroMemoryQuickRow
@@ -478,6 +1281,7 @@ export function ApsisWindowSillHome({
                 onDismissError={onDismissMemoryError}
                 onSelectMode={onSelectMemoryMode}
                 t={t}
+                className={css.homeMemoryRow}
               />
             )}
           </div>
@@ -490,6 +1294,29 @@ export function ApsisWindowSillHome({
         ) : showControlBar ? (
           <p className={css.startHint}>{t('home.composer.startHint')}</p>
         ) : null}
+
+        {/* Dedicated subtle sub-tray BELOW composer so conditional Workspace chip never shifts Mode/Memory */}
+        {showControlBar && (
+          <div
+            className={css.composerSubTray}
+            data-apsis-home-subtray="true"
+            data-has-items={showSubTray ? 'true' : 'false'}
+          >
+            {showWorkspacePill && (
+              <button
+                type="button"
+                className={css.workspaceChip}
+                data-apsis-home-workspace="true"
+                disabled={locked || !onOpenWorkspacePicker}
+                onClick={onOpenWorkspacePicker}
+              >
+                {FOLDER_ICON}
+                <span>{workspaceLabel?.trim() || t('home.composer.workspace')}</span>
+              </button>
+            )}
+            {composerSubTraySlot}
+          </div>
+        )}
       </div>
     </section>
   )
@@ -503,6 +1330,7 @@ export function ApsisWindowSillHome({
 export interface HeroHostSessionEntryLike {
   readonly id: string
   readonly title?: string
+  readonly displayTitle?: string
   readonly blank?: boolean
   readonly running?: boolean
   readonly updatedAt?: number
@@ -526,14 +1354,29 @@ export interface HeroFrameSlotRuntimeProps {
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
 
+export interface HeroHostWorkspacesSnapshotLike {
+  readonly archivedSessionIds?: readonly string[]
+  readonly pinnedSessionIds?: readonly string[]
+}
+
 export interface HeroFrameSlotFactoryDeps extends HeaderSlotFactoryDeps {
   /** Optional provider for the currently active (mainView) session ID. */
   readonly getActiveSessionId?: () => string | undefined
-  /** Optional provider for active sessions list (used to compute live character presence). */
-  readonly getSessions?: () => readonly NavigationSessionItem[]
-  /** Optional Cordis lookup used as fallback to read host `sessions` service snapshot. */
+  /** Optional provider for active sessions list (used to compute live character presence & multi-session popover). */
+  readonly getSessions?: () => readonly NavigationSessionItem[] | undefined
+  /** Optional reactive store emitting merged spatial navigation sessions (auto-updates on archive/pin). */
+  readonly navigationSessionsStore?: HostObservable<readonly NavigationSessionItem[] | undefined>
+  /** Optional deterministic away-boundary epoch ms (defaults to persisted last-seen boundary). */
+  readonly awaySince?: number
+  /** Optional callback to open an existing session from Who's Home or Away detail card. */
+  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  /** Optional callback to navigate to a registered Memory & Profiles main panel (returns `true` if navigated). */
+  readonly onOpenMemoryPanel?: (target: AwayMemoryPanelTarget) => boolean | void
+  /** Optional `WindowEnvironmentStore` override. */
+  readonly environmentStore?: WindowEnvironmentStore
+  /** Optional Cordis lookup used as fallback to read host `sessions` / `workspaces` service snapshots. */
   readonly ctx?: ApsisServiceLookupLike
-  /** Optional Batch 3 rain-glass background element to render when `hero === true`. */
+  /** Optional rain-glass background element to render when `hero === true`. */
   readonly renderBackground?: () => ReactNode
 }
 
@@ -585,20 +1428,52 @@ function readHostSessionsSnapshotFromCtx(
   }
 }
 
+function getHostWorkspacesListObservable(
+  ctx: ApsisServiceLookupLike | undefined,
+): HostObservable<HeroHostWorkspacesSnapshotLike> | undefined {
+  if (!ctx || typeof ctx.get !== 'function') return undefined
+  try {
+    const wsSvc = ctx.get('workspaces') as
+      | { readonly list?: HostObservable<HeroHostWorkspacesSnapshotLike> }
+      | undefined
+    if (
+      wsSvc?.list &&
+      typeof wsSvc.list.getSnapshot === 'function' &&
+      typeof wsSvc.list.subscribe === 'function'
+    ) {
+      return wsSvc.list
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
 function toNavigationSessionsFromHost(
   snapshot: HeroHostSessionsSnapshotLike | undefined | null,
+  workspacesSnapshot?: HeroHostWorkspacesSnapshotLike | null,
 ): readonly NavigationSessionItem[] {
   const byId = snapshot?.byId
   if (!byId) return []
+  const archivedSet = new Set(
+    (workspacesSnapshot?.archivedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
+  )
+  const pinnedSet = new Set(
+    (workspacesSnapshot?.pinnedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
+  )
   const items: NavigationSessionItem[] = []
   for (const s of Object.values(byId)) {
     if (!s || s.origin === 'subagent') continue
+    const cleanId = normalizeApsisSessionId(s.id)
+    if (cleanId && archivedSet.has(cleanId)) continue
     items.push({
       id: s.id,
-      title: s.title,
+      title: s.displayTitle ?? s.title,
       cwd: s.cwd ?? null,
       updatedAt: s.updatedAt,
       running: Boolean(s.running),
+      pinned: cleanId ? pinnedSet.has(cleanId) : false,
+      archived: false,
       blank: Boolean(s.blank),
     })
   }
@@ -608,12 +1483,14 @@ function toNavigationSessionsFromHost(
 /**
  * DSH `conversation.hero.frame` (`kind: 'hoc'`) zero-breaking adapter factory.
  * Keeps `children` (scrollBody + InputBar) stably mounted across `hero: true <-> false`
- * transitions while mounting the unified Window-Sill welcome header & Batch 3 background slot
+ * transitions while mounting the unified Window-Sill welcome header & optional background slot
  * whenever `hero === true`.
  */
 export function createApsisHeroFrameSlot(
   deps: HeroFrameSlotFactoryDeps,
 ): (props: HeroFrameSlotRuntimeProps) => ReactNode {
+  const useGroupChatHook = deps.hooks.useGroupChat
+
   function ApsisHeroFrameWelcome({
     sessionId,
     useSessions,
@@ -627,6 +1504,7 @@ export function createApsisHeroFrameSlot(
     const agentsSnapshot = deps.hooks.useAgents()
     const memorySnapshot = deps.hooks.useMemory()
     const coreInfraSnapshot = deps.hooks.useCoreInfra()
+    const groupChatSnapshot = useGroupChatHook ? useGroupChatHook() : null
     const [bindingPending, setBindingPending] = useState(false)
 
     // Subscribe to DSH global `useSessions` (available on every root-scoped slot) or `ctx.sessions.list`
@@ -653,6 +1531,63 @@ export function createApsisHeroFrameSlot(
       getCtxSessionsSnapshot,
     )
     const hostSessionsSnapshot = hookSessionsSnapshot ?? ctxSessionsSnapshot
+
+    // Subscribe to reactive spatial sessions store AND/OR host `workspaces.list` so archiving
+    // or pinning sessions updates "Who's Home" immediately without stale memoization.
+    const navStore = deps.navigationSessionsStore
+    const subscribeNavStore = useCallback(
+      (listener: () => void) => (navStore ? navStore.subscribe(listener) : NOOP_SUBSCRIBE(listener)),
+      [navStore],
+    )
+    const getNavStoreSnapshot = useCallback(
+      () => (navStore ? navStore.getSnapshot() : undefined),
+      [navStore],
+    )
+    const reactiveNavSessions = useSyncExternalStore(
+      subscribeNavStore,
+      getNavStoreSnapshot,
+      getNavStoreSnapshot,
+    )
+
+    const ctxWorkspacesObs = useMemo(() => getHostWorkspacesListObservable(deps.ctx), [])
+    const subscribeCtxWorkspaces = useCallback(
+      (listener: () => void) =>
+        ctxWorkspacesObs ? ctxWorkspacesObs.subscribe(listener) : NOOP_SUBSCRIBE(listener),
+      [ctxWorkspacesObs],
+    )
+    const getCtxWorkspacesSnapshot = useCallback(
+      () => (ctxWorkspacesObs ? ctxWorkspacesObs.getSnapshot() : undefined),
+      [ctxWorkspacesObs],
+    )
+    const ctxWorkspacesSnapshot = useSyncExternalStore(
+      subscribeCtxWorkspaces,
+      getCtxWorkspacesSnapshot,
+      getCtxWorkspacesSnapshot,
+    )
+
+    // Track persisted away boundary (updated when window hides or user leaves Home).
+    const [liveAwaySince, setLiveAwaySince] = useState<number>(
+      () => deps.awaySince ?? readPersistedAwaySince(Date.now()),
+    )
+    useEffect(() => {
+      if (deps.awaySince !== undefined) return
+      const handleVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.hidden) {
+          const mark = Date.now()
+          writePersistedAwaySince(mark)
+          setLiveAwaySince(mark)
+        }
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange)
+      }
+      return () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange)
+        }
+        writePersistedAwaySince(Date.now())
+      }
+    }, [])
 
     const hostMainSessionId = useMemo(
       () => readMainSessionIdFromSnapshot(hostSessionsSnapshot),
@@ -683,16 +1618,29 @@ export function createApsisHeroFrameSlot(
 
     const characters = useMemo(() => {
       const profiles = agentsSnapshot?.profiles ?? []
-      const sessions = deps.getSessions
-        ? deps.getSessions()
-        : toNavigationSessionsFromHost(
-            hostSessionsSnapshot ?? readHostSessionsSnapshotFromCtx(deps.ctx),
-          )
+      const bridgedSessions = reactiveNavSessions ?? deps.getSessions?.()
+      const sessions =
+        bridgedSessions !== undefined
+          ? bridgedSessions
+          : toNavigationSessionsFromHost(
+              hostSessionsSnapshot ?? readHostSessionsSnapshotFromCtx(deps.ctx),
+              ctxWorkspacesSnapshot,
+            )
       return buildCharacterNavItems(profiles, sessions, memorySnapshot, coreInfraSnapshot, {
         activeSessionId: resolvedSessionId,
         agentsSnapshot,
+        groupChatSnapshot,
       })
-    }, [agentsSnapshot, hostSessionsSnapshot, memorySnapshot, coreInfraSnapshot, resolvedSessionId])
+    }, [
+      agentsSnapshot,
+      reactiveNavSessions,
+      hostSessionsSnapshot,
+      ctxWorkspacesSnapshot,
+      memorySnapshot,
+      coreInfraSnapshot,
+      groupChatSnapshot,
+      resolvedSessionId,
+    ])
 
     const handleSelectAgent = useCallback(
       async (agentId: string) => {
@@ -726,9 +1674,15 @@ export function createApsisHeroFrameSlot(
           characters={characters}
           activeAgentId={activeAgent.agentId}
           modeKind={normalizeWindowSillMode(activeAgent.modeKind)}
+          activePresetId={activeAgent.presetId}
           memorySnapshot={memorySnapshot}
+          coreInfraSnapshot={coreInfraSnapshot}
+          awaySince={deps.awaySince ?? liveAwaySince}
+          environmentStore={deps.environmentStore}
           locked={activeAgent.locked || bindingPending}
           onSelectAgent={handleSelectAgent}
+          onOpenSession={deps.onOpenSession}
+          onOpenMemoryPanel={deps.onOpenMemoryPanel}
           t={t}
         />
       </div>
@@ -819,8 +1773,9 @@ export function createApsisWindowSillBrandMarkSlot(
 }
 
 /**
- * DSH `conversation.hero.options` adapter factory combining mode switching (`chat / task / creator`)
- * with Batch 1's memory switching gate (`useSessionMemoryController` + `记忆 [ 开启 | 只读 | 关闭 ]`).
+ * DSH `conversation.hero.options` adapter factory combining zero-shift mode switching
+ * (`对话 | 任务 | 创造 | 自定义 ▾`) with Batch 1's memory switching gate
+ * (`useSessionMemoryController` + `记忆 [ 开启 | 只读 | 关闭 ]`).
  */
 export function createApsisWindowSillHeroOptionsSlot(
   deps: HeaderSlotFactoryDeps,
@@ -863,13 +1818,18 @@ export function createApsisWindowSillHeroOptionsSlot(
     const hasMemorySetter = Boolean(clients.memory?.setSessionMode)
     const hasModeSetter = Boolean(clients.agentProfile?.selectSessionMode)
 
-    const handleSelectMode = useCallback(
-      async (mode: WindowSillMode) => {
+    const customPresets = useMemo(
+      () => (agentsSnapshot?.availablePresets ?? []).filter(p => p.modeKind === 'custom' && !p.broken),
+      [agentsSnapshot],
+    )
+
+    const submitModeSelection = useCallback(
+      async (modeOrPresetId: string) => {
         const setter = deps.getClients().agentProfile?.selectSessionMode
         if (!sessionId || agentView.locked || modePending || typeof setter !== 'function') return
         setModePending(true)
         try {
-          await setter(sessionId, mode)
+          await setter(sessionId, modeOrPresetId)
         } catch {
           void deps.getClients().agentProfile?.refresh?.().catch(() => {})
         } finally {
@@ -888,31 +1848,15 @@ export function createApsisWindowSillHeroOptionsSlot(
         data-mode={currentMode}
       >
         {!agentView.locked && hasModeSetter && (
-          <div className={css.controlGroup} data-apsis-hero-mode-row="true">
-            <span className={css.controlLabel}>{t('home.composer.mode')}</span>
-            <div className={css.segmentPill} role="radiogroup" aria-label={t('home.composer.mode')}>
-              {SWITCHABLE_MODES.map(mode => {
-                const selected = currentMode === mode
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    data-mode={mode}
-                    data-selected={selected ? 'true' : 'false'}
-                    className={css.segmentBtn}
-                    disabled={modePending}
-                    onClick={() => {
-                      void handleSelectMode(mode)
-                    }}
-                  >
-                    {t(MODE_LOCALE_KEYS[mode])}
-                  </button>
-                )
-              })}
-            </div>
-          </div>
+          <WindowSillModeControl
+            modeKind={currentMode}
+            activePresetId={agentView.presetId}
+            customPresets={customPresets}
+            disabled={modePending}
+            onSelectMode={submitModeSelection}
+            onSelectCustomPreset={submitModeSelection}
+            t={t}
+          />
         )}
 
         <ApsisHeroMemoryQuickRow
@@ -922,6 +1866,7 @@ export function createApsisWindowSillHeroOptionsSlot(
           onDismissError={memoryController.clearError}
           onSelectMode={hasMemorySetter ? memoryController.selectMode : undefined}
           t={t}
+          className={css.homeMemoryRow}
         />
       </div>
     )

@@ -663,6 +663,28 @@
     overflow: hidden;
   }
 
+  .homeOverlayHost {
+    position: absolute;
+    top: calc((var(--apsis-head-h) - var(--apsis-home-env-trigger-h)) / 2);
+    right: var(--apsis-frame-gap);
+    z-index: var(--apsis-z-sticky);
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    transition: right var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  /* Clear DSH's native top-right `[data-sidebar-right-expand]` button inside header[data-window-drag] */
+  .main:has([data-sidebar-right-expand]:not(:disabled)) .homeOverlayHost,
+  .app[data-apsis-rightbar-mode='collapsed'][data-apsis-has-rightbar='true'] .homeOverlayHost {
+    right: calc(var(--apsis-head-pad-x) + var(--apsis-icon-btn) + var(--apsis-space-2));
+  }
+
+  .homeOverlayHost > * {
+    pointer-events: auto;
+  }
+
   .bottomAuraHost {
     position: absolute;
     left: 0;
@@ -908,7 +930,8 @@
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .app[data-apsis-animating] .dragHandle,
-    .rightbarCardWrap {
+    .rightbarCardWrap,
+    .homeOverlayHost {
       transition: none;
     }
 

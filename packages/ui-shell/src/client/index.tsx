@@ -51,8 +51,14 @@ import {
 } from './chat/index.js'
 import {
   ApsisAtlasPlaceholder,
+  ApsisRainGlassCanvas,
+  ApsisWindowEnvironmentPopover,
   createApsisHeroFrameSlot,
+  createWindowEnvironmentStore,
+  WindowEnvironmentProvider,
+  type WindowEnvironmentStore,
 } from './home/index.js'
+import type { NavigationSessionItem } from './navigation/index.js'
 import { createRightWingController } from './wing/index.js'
 import { registerBatch2PrismSlots } from './prism/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
@@ -307,6 +313,70 @@ function createPassthroughComponent(publicSlot: PublicSlotName): (props: Passthr
   }
 }
 
+interface HeroNavigationBridge {
+  readonly store: HostObservable<readonly NavigationSessionItem[] | undefined>
+  getNavigationSessions: () => readonly NavigationSessionItem[] | undefined
+  connect(upstream: HostObservable<readonly NavigationSessionItem[]>): () => void
+  dispose(): void
+}
+
+function createHeroNavigationBridge(): HeroNavigationBridge {
+  let upstream: HostObservable<readonly NavigationSessionItem[]> | null = null
+  let unsubUpstream: (() => void) | null = null
+  const listeners = new Set<() => void>()
+
+  const emit = (): void => {
+    for (const listener of [...listeners]) {
+      listener()
+    }
+  }
+
+  const detachUpstream = (): void => {
+    unsubUpstream?.()
+    unsubUpstream = null
+    upstream = null
+  }
+
+  return {
+    store: {
+      getSnapshot: () => upstream?.getSnapshot(),
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    },
+    getNavigationSessions: () => upstream?.getSnapshot(),
+    connect(nextUpstream) {
+      if (upstream === nextUpstream && unsubUpstream !== null) {
+        return () => {
+          if (upstream === nextUpstream) {
+            detachUpstream()
+            emit()
+          }
+        }
+      }
+      detachUpstream()
+      upstream = nextUpstream
+      unsubUpstream = nextUpstream.subscribe(() => {
+        emit()
+      })
+      emit()
+      return () => {
+        if (upstream === nextUpstream) {
+          detachUpstream()
+          emit()
+        }
+      }
+    },
+    dispose() {
+      detachUpstream()
+      listeners.clear()
+    },
+  }
+}
+
 interface ConnectedShellBodyProps {
   readonly ctx: ClientContextLike
   readonly rootProps: RootShellProps
@@ -314,6 +384,8 @@ interface ConnectedShellBodyProps {
   readonly layout: ApsisLayoutService
   readonly supervisor: SlotSupervisor
   readonly getSidebarRight: () => SidebarRightControllerLike | undefined
+  readonly navigationBridge?: HeroNavigationBridge
+  readonly environmentStore: WindowEnvironmentStore
   readonly t: ShellTranslate
 }
 
@@ -324,6 +396,8 @@ function ConnectedApsisShellBody({
   layout,
   supervisor,
   getSidebarRight,
+  navigationBridge,
+  environmentStore,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -643,6 +717,24 @@ function ConnectedApsisShellBody({
     t,
   })
 
+  useEffect(() => {
+    if (!navigationBridge) return
+    return navigationBridge.connect(spatialBridge.navigationSessionsStore)
+  }, [navigationBridge, spatialBridge.navigationSessionsStore])
+
+  const isHomePosture = layoutState.posture === 'home'
+  const homeBackgroundSlot = useMemo(
+    () => (isHomePosture ? <ApsisRainGlassCanvas environmentStore={environmentStore} /> : null),
+    [isHomePosture, environmentStore],
+  )
+  const homeOverlaySlot = useMemo(
+    () =>
+      isHomePosture ? (
+        <ApsisWindowEnvironmentPopover environmentStore={environmentStore} t={t} />
+      ) : null,
+    [isHomePosture, environmentStore, t],
+  )
+
   const effectiveMainContent =
     layoutState.posture === 'atlas' ? (
       <ApsisAtlasPlaceholder onReturnToWorkspace={handleBackFromAtlas} t={t} />
@@ -684,6 +776,8 @@ function ConnectedApsisShellBody({
         bottomContent={bottomContent}
         leadingContent={leadingContent}
         overlayContent={overlayContent}
+        homeBackgroundSlot={homeBackgroundSlot}
+        homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}
         t={t}
@@ -868,20 +962,27 @@ export function apply(ctx: ClientContextLike): void {
       return undefined
     }
 
+    const windowEnvironmentStore = createWindowEnvironmentStore()
+    const heroNavigationBridge = createHeroNavigationBridge()
+
     const ApsisRootShell = (props: RootShellProps): ReactNode => {
       const t = resolveT(props.t)
       return (
         <ShellErrorBoundary t={t}>
           <ApsisMetalContextKeeper />
-          <ConnectedApsisShellBody
-            ctx={ctx}
-            rootProps={props}
-            layoutStore={layoutStore}
-            layout={layout}
-            supervisor={supervisor}
-            getSidebarRight={getSidebarRight}
-            t={t}
-          />
+          <WindowEnvironmentProvider store={windowEnvironmentStore}>
+            <ConnectedApsisShellBody
+              ctx={ctx}
+              rootProps={props}
+              layoutStore={layoutStore}
+              layout={layout}
+              supervisor={supervisor}
+              getSidebarRight={getSidebarRight}
+              navigationBridge={heroNavigationBridge}
+              environmentStore={windowEnvironmentStore}
+              t={t}
+            />
+          </WindowEnvironmentProvider>
         </ShellErrorBoundary>
       )
     }
@@ -986,12 +1087,40 @@ export function apply(ctx: ClientContextLike): void {
       window.addEventListener('keydown', onFallbackKeyDown)
     }
 
-    // Batch 2 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
+    // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
     const getBatch2Clients = () => readApsisClients(ctx)
     const batch2Hooks = createApsisStoreHooks(getBatch2Clients)
+    const openHomeSession = (sessionId: string): void | Promise<void> => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) return
+      const uiWorkspace = ctx.get?.('uiWorkspace') as
+        | { readonly openSession?: (id: string) => void | Promise<void> }
+        | undefined
+      layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.selectPanel(null)
+      layoutStore.setPosture('focus')
+      return uiWorkspace?.openSession?.(trimmed)
+    }
+    const openHomeMemoryPanel = (): boolean => {
+      const memoryPanelKey = ctx.slots
+        .entries('main')
+        .map(entry => entry.options.key)
+        .find(
+          (key): key is string =>
+            key === 'apsis-memory' || key === 'memory' || key === 'memory-profiles',
+        )
+      if (!memoryPanelKey) return false
+      layout.selectPanel(memoryPanelKey)
+      return true
+    }
     const ApsisHeroFrameSlot = createApsisHeroFrameSlot({
       hooks: batch2Hooks,
       getClients: getBatch2Clients,
+      getSessions: () => heroNavigationBridge.getNavigationSessions(),
+      navigationSessionsStore: heroNavigationBridge.store,
+      environmentStore: windowEnvironmentStore,
+      onOpenSession: openHomeSession,
+      onOpenMemoryPanel: openHomeMemoryPanel,
       resolveT,
       ctx,
     })
@@ -1067,6 +1196,8 @@ export function apply(ctx: ClientContextLike): void {
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
+      heroNavigationBridge.dispose()
+      windowEnvironmentStore.dispose()
     }
   }, 'apsis-ui-shell: root shell takeover')
 

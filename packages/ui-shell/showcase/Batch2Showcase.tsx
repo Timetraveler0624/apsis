@@ -75,6 +75,7 @@ export interface Batch2ShowcaseProps {
   readonly initialTheme?: 'nord' | 'graphite'
   readonly initialShowHud?: boolean
   readonly onSwitchToBatch1?: () => void
+  readonly onSwitchToBatch3?: () => void
 }
 
 interface Batch2Preset {
@@ -373,6 +374,7 @@ export function Batch2Showcase({
   initialTheme = 'nord',
   initialShowHud = true,
   onSwitchToBatch1,
+  onSwitchToBatch3,
 }: Batch2ShowcaseProps): ReactNode {
   const t = useMemo(() => createShellTranslator('zh'), [])
   const stageRef = useRef<HTMLDivElement>(null)
@@ -1192,6 +1194,14 @@ export function Batch2Showcase({
           >
             减弱动效
           </button>
+          {onSwitchToBatch3 && (
+            <>
+              <span className={styles.hudSep} />
+              <button type="button" className={styles.hudBtn} onClick={onSwitchToBatch3}>
+                Batch 3 · 雨窗
+              </button>
+            </>
+          )}
           {onSwitchToBatch1 && (
             <>
               <span className={styles.hudSep} />

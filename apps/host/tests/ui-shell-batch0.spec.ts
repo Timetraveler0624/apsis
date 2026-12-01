@@ -460,6 +460,9 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         try {
           await waitForNativeUiReady(toggled.page)
           const beforeEnableSnapshot = await captureDomResidueSnapshot(toggled.page)
+          // Before @apsis-ai/ui-shell is enabled, its offline backdrop route must not be mounted.
+          const backdropBeforeEnable = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          expect(backdropBeforeEnable.status).toBe(404)
           await toggled.page.evaluate(() => {
             ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive'
           })
@@ -486,12 +489,71 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           expect(activeHostOverridesText).toContain('[data-conversation-scroll]')
           expect(activeHostOverridesText).toContain('mask-image:')
 
+          // Verify offline /apsis-backdrops WebP route (ETag + must-revalidate + 304), traversal/extension hardening, and offline LXGW WenKai Screen font slice
+          const backdropRes = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          expect(backdropRes.status).toBe(200)
+          expect(backdropRes.headers.get('content-type')).toBe('image/webp')
+          expect(backdropRes.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
+          expect(backdropRes.headers.get('x-content-type-options')).toBe('nosniff')
+          const backdropEtag = backdropRes.headers.get('etag')
+          expect(backdropEtag).toMatch(/^"[0-9a-f]{32}"$/)
+          const backdropBytes = Buffer.from(await backdropRes.arrayBuffer())
+          expect(backdropBytes.byteLength).toBeGreaterThan(16 * 1024)
+          expect(backdropBytes.subarray(0, 4).toString('ascii')).toBe('RIFF')
+          expect(backdropBytes.subarray(8, 12).toString('ascii')).toBe('WEBP')
+
+          const backdrop304Res = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url), {
+            headers: { 'if-none-match': backdropEtag! },
+          })
+          expect(backdrop304Res.status).toBe(304)
+          expect(backdrop304Res.headers.get('etag')).toBe(backdropEtag)
+          expect(backdrop304Res.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
+
+          const normalizedTraversalRes = await fetch(new URL('/apsis-backdrops/../package.json', toggleHost.url))
+          expect(normalizedTraversalRes.status).toBe(404)
+          const nonWebpBackdropRes = await fetch(new URL('/apsis-backdrops/not-webp.png', toggleHost.url))
+          expect(nonWebpBackdropRes.status).toBe(403)
+          const doubleEncodedTraversalRes = await fetch(
+            new URL('/apsis-backdrops/%252e%252e/package.json', toggleHost.url),
+          )
+          expect(doubleEncodedTraversalRes.status).toBe(403)
+
+          // fonts.css is bundled into an inline <style data-apsis-style> while /apsis-fonts serves .woff2 slices only.
+          const activeFontsCssText = await toggled.page.evaluate(
+            () =>
+              document.querySelector('style[data-apsis-style="@apsis-ai/ui-shell/lib/fonts/fonts.css"]')
+                ?.textContent ?? '',
+          )
+          expect(activeFontsCssText).toMatch(/font-family:\s*['"]?LXGW WenKai Screen['"]?/i)
+          const lxgwSliceMatch = activeFontsCssText.match(
+            /url\(['"]?(apsis-fonts\/lxgw-wenkai-screen\/[^)'"]+\.woff2)['"]?\)/i,
+          )
+          expect(lxgwSliceMatch, 'expected LXGW WenKai Screen woff2 slice URL in active fonts.css').not.toBeNull()
+          const firstLxgwSlicePath = `/${lxgwSliceMatch![1]!}`
+
+          const lxgwFontRes = await fetch(new URL(firstLxgwSlicePath, toggleHost.url))
+          expect(lxgwFontRes.status).toBe(200)
+          expect(lxgwFontRes.headers.get('content-type')).toBe('font/woff2')
+          expect(lxgwFontRes.headers.get('cache-control')).toContain('immutable')
+          expect(lxgwFontRes.headers.get('x-content-type-options')).toBe('nosniff')
+          expect((await lxgwFontRes.arrayBuffer()).byteLength).toBeGreaterThan(0)
+
+          // Non-.woff2 files under /apsis-fonts must remain rejected with 403.
+          const fontsCssHttpRes = await fetch(new URL('/apsis-fonts/fonts.css', toggleHost.url))
+          expect(fontsCssHttpRes.status).toBe(403)
+
           // Hot-switch Apsis -> native (no page reload!)
           const backToNative = await setUiModeFromPage(toggled.page, 'native')
           expect(backToNative.ok).toBe(true)
           expect(backToNative.result?.mode).toBe('native')
           expect(backToNative.result?.hotSwitched).toBe(true)
           await waitForNativeUiReady(toggled.page)
+
+          // Both /apsis-backdrops and /apsis-fonts must unregister cleanly after hot-disable (404).
+          const backdropAfterDisable = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          expect(backdropAfterDisable.status).toBe(404)
+          const lxgwFontAfterDisable = await fetch(new URL(firstLxgwSlicePath, toggleHost.url))
+          expect(lxgwFontAfterDisable.status).toBe(404)
 
           const sentinel = await toggled.page.evaluate(
             () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,

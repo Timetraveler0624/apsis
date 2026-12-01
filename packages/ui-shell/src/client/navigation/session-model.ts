@@ -4,6 +4,8 @@ import {
   type ApsisAgentProfileSnapshotLike,
   type ApsisAgentProfileSummaryLike,
   type ApsisCoreInfraSnapshotLike,
+  type ApsisGroupChatSnapshotLike,
+  type ApsisGroupSessionViewLike,
   type ApsisMemorySnapshotLike,
   type ApsisSessionModeKind,
 } from '../chat/apsis-stores.js'
@@ -43,6 +45,8 @@ export interface NavigationCharacterItem {
   readonly activeSessionCount: number
   readonly runningSessionCount: number
   readonly latestSessionId: string | null
+  /** Active (non-archived, non-blank) sessions owned by this character, sorted running -> pinned -> updatedAt desc. */
+  readonly sessions?: readonly NavigationSessionItem[]
 }
 
 export interface SessionGroup {
@@ -63,6 +67,8 @@ export interface PresenceResolutionOptions {
   readonly activeSessionId?: string | null
   /** Optional agent-profile snapshot used to map sessions without explicit `agentId`. */
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+  /** Optional Lounge group-chat snapshot used to elevate actively speaking members to `busy` (§9.2). */
+  readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
 }
 
 export interface FilterSessionsOptions {
@@ -225,9 +231,43 @@ function matchesAgentScopeKey(
   return false
 }
 
+function collectGroupSessionMap(
+  groupChatSnapshot: ApsisGroupChatSnapshotLike | null | undefined,
+): ReadonlyMap<string, ApsisGroupSessionViewLike> {
+  const map = new Map<string, ApsisGroupSessionViewLike>()
+  const groups = groupChatSnapshot?.groups
+  if (!Array.isArray(groups)) return map
+  for (const group of groups) {
+    const norm = normalizeApsisSessionId(group?.sessionId)
+    if (norm) map.set(norm, group)
+  }
+  return map
+}
+
+function isSharedGroupSession(
+  sessionId: string,
+  groupMap: ReadonlyMap<string, ApsisGroupSessionViewLike>,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+): boolean {
+  const norm = normalizeApsisSessionId(sessionId)
+  if (norm && groupMap.has(norm)) return true
+  return lookupBySessionId(memorySnapshot?.sessionModeReasons, sessionId) === 'group'
+}
+
+function sortCharacterSessions(
+  items: readonly NavigationSessionItem[],
+): readonly NavigationSessionItem[] {
+  return [...items].sort((a, b) => {
+    if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return sessionTimestamp(b) - sessionTimestamp(a)
+  })
+}
+
 /**
  * Resolves the 4-state character presence (`busy` | `awake` | `solo` | `sleep`) per §9.2:
- * 1. `busy`: at least one non-archived session for this character is currently running.
+ * 1. `busy`: at least one non-archived non-group session for this character is currently running,
+ *    OR the character is the active speaking member (`relay.thinkingAgentId`) in a Lounge group.
  * 2. `solo`: character is dreaming or executing a scoped background task in core-infra.
  * 3. `awake`: character has the active session or a non-archived recent session waiting.
  * 4. `sleep`: no active/recent session and no background activity.
@@ -245,6 +285,7 @@ export function resolveCharacterPresence(
   const nowMs = options?.nowMs ?? Date.now()
   const awakeWindowMs = options?.awakeWindowMs ?? DEFAULT_AWAKE_WINDOW_MS
   const activeSessionNorm = normalizeApsisSessionId(options?.activeSessionId)
+  const groupMap = collectGroupSessionMap(options?.groupChatSnapshot)
 
   const ownedSessions: NavigationSessionItem[] = []
   const ownedSessionIds = new Set<string>()
@@ -252,6 +293,8 @@ export function resolveCharacterPresence(
 
   for (const session of sessions) {
     if (session.archived) continue
+    // Exclude shared Lounge group sessions from falling back to the default single-chat character.
+    if (isSharedGroupSession(session.id, groupMap, memorySnapshot)) continue
     const owner = resolveSessionAgentId(session, memorySnapshot, options?.agentsSnapshot)
     if (owner !== targetId) continue
     ownedSessions.push(session)
@@ -264,6 +307,16 @@ export function resolveCharacterPresence(
 
   if (hasRunningSession) {
     return 'busy'
+  }
+
+  // §9.2: Attribute active Lounge group relay strictly to its live speaking member.
+  const groups = options?.groupChatSnapshot?.groups
+  if (Array.isArray(groups)) {
+    for (const group of groups) {
+      if (nonEmpty(group?.relay?.thinkingAgentId) === targetId) {
+        return 'busy'
+      }
+    }
   }
 
   const agentMemory =
@@ -310,26 +363,26 @@ export function findLatestSessionForAgent(
   agentId: string,
   memorySnapshot?: ApsisMemorySnapshotLike | null,
   agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
+  groupChatSnapshot?: ApsisGroupChatSnapshotLike | null,
 ): NavigationSessionItem | null {
   const targetId = nonEmpty(agentId)
   if (!targetId) return null
 
+  const groupMap = collectGroupSessionMap(groupChatSnapshot)
   const candidates = sessions.filter(session => {
-    if (session.archived) return false
+    if (session.archived || session.blank) return false
+    if (isSharedGroupSession(session.id, groupMap, memorySnapshot)) return false
     return resolveSessionAgentId(session, memorySnapshot, agentsSnapshot) === targetId
   })
 
   if (candidates.length === 0) return null
 
-  return [...candidates].sort((a, b) => {
-    if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1
-    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
-    return sessionTimestamp(b) - sessionTimestamp(a)
-  })[0] ?? null
+  return sortCharacterSessions(candidates)[0] ?? null
 }
 
 /**
- * Builds character navigation entries enriched with live presence and latest session ID.
+ * Builds character navigation entries enriched with live presence, active non-blank sessions
+ * (plus any active Lounge group chat where the character is speaking), and latest session ID.
  */
 export function buildCharacterNavItems(
   profiles: readonly ApsisAgentProfileSummaryLike[],
@@ -338,17 +391,54 @@ export function buildCharacterNavItems(
   coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null,
   options?: PresenceResolutionOptions,
 ): readonly NavigationCharacterItem[] {
+  const groupMap = collectGroupSessionMap(options?.groupChatSnapshot)
+  const sessionByNormId = new Map<string, NavigationSessionItem>()
+  for (const session of sessions) {
+    const norm = normalizeApsisSessionId(session.id)
+    if (norm) sessionByNormId.set(norm, session)
+  }
+
   return profiles.map(profile => {
-    const owned = sessions.filter(
-      s => !s.archived && resolveSessionAgentId(s, memorySnapshot, options?.agentsSnapshot) === profile.agentId,
-    )
-    const runningSessionCount = owned.filter(s => Boolean(s.running)).length
-    const latest = findLatestSessionForAgent(
-      owned,
-      profile.agentId,
-      memorySnapshot,
-      options?.agentsSnapshot,
-    )
+    const visibleSessions: NavigationSessionItem[] = []
+    const seenSessionIds = new Set<string>()
+
+    for (const s of sessions) {
+      if (s.archived || s.blank) continue
+      if (isSharedGroupSession(s.id, groupMap, memorySnapshot)) continue
+      if (resolveSessionAgentId(s, memorySnapshot, options?.agentsSnapshot) !== profile.agentId) {
+        continue
+      }
+      const norm = normalizeApsisSessionId(s.id)
+      if (norm && seenSessionIds.has(norm)) continue
+      if (norm) seenSessionIds.add(norm)
+      visibleSessions.push(s)
+    }
+
+    // Surface any active Lounge group chat where this character is the live speaking member.
+    const groups = options?.groupChatSnapshot?.groups
+    if (Array.isArray(groups)) {
+      for (const group of groups) {
+        if (nonEmpty(group?.relay?.thinkingAgentId) !== profile.agentId) continue
+        const norm = normalizeApsisSessionId(group.sessionId)
+        if (!norm || seenSessionIds.has(norm)) continue
+        const hostSession = sessionByNormId.get(norm)
+        if (hostSession?.archived) continue
+        seenSessionIds.add(norm)
+        visibleSessions.push({
+          ...(hostSession ?? {}),
+          id: hostSession?.id ?? group.sessionId,
+          title: nonEmpty(group.title) ?? hostSession?.title,
+          agentId: profile.agentId,
+          running: true,
+          blank: false,
+          archived: false,
+        })
+      }
+    }
+
+    const sortedSessions = sortCharacterSessions(visibleSessions)
+    const runningSessionCount = sortedSessions.filter(s => Boolean(s.running)).length
+    const latest = sortedSessions[0] ?? null
     const presence = resolveCharacterPresence(
       profile.agentId,
       sessions,
@@ -364,9 +454,10 @@ export function buildCharacterNavItems(
       ...(profile.accentColor ? { accentColor: profile.accentColor } : {}),
       ...(profile.bio ? { bio: profile.bio } : {}),
       presence,
-      activeSessionCount: owned.length,
+      activeSessionCount: sortedSessions.length,
       runningSessionCount,
       latestSessionId: latest?.id ?? null,
+      sessions: sortedSessions,
     }
   })
 }

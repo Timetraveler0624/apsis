@@ -422,6 +422,7 @@ export interface SpatialShellBridgeResult {
   readonly activeSessionId: string | null
   readonly activeSessionBlank: boolean
   readonly getNavigationSessions: () => readonly NavigationSessionItem[]
+  readonly navigationSessionsStore: HostObservable<readonly NavigationSessionItem[]>
 }
 
 /**
@@ -448,6 +449,7 @@ export function useSpatialShellBridge({
   const agentsSnapshot = apsisHooks.useAgents()
   const memorySnapshot = apsisHooks.useMemory()
   const coreInfraSnapshot = apsisHooks.useCoreInfra()
+  const groupChatSnapshot = apsisHooks.useGroupChat ? apsisHooks.useGroupChat() : null
   const effectiveMotionLevel = useEffectiveMotionLevel()
 
   const liveLayoutState = useOptionalObservable(layoutStore.state) ?? layoutStore.getState()
@@ -500,6 +502,12 @@ export function useSpatialShellBridge({
       }
     }
 
+    const groupSessionIds = new Set(
+      (groupChatSnapshot?.groups ?? [])
+        .map(g => normalizeApsisSessionId(g?.sessionId))
+        .filter(Boolean),
+    )
+
     const result: NavigationSessionItem[] = []
     for (const session of Object.values(byId)) {
       if (!session || session.origin === 'subagent') continue
@@ -507,24 +515,27 @@ export function useSpatialShellBridge({
       if (!cleanId || archivedSet.has(cleanId)) continue
 
       const wsInfo = wsBySessionId.get(cleanId)
-      const resolvedAgent = resolveSessionAgentView({
-        sessionId: session.id,
-        sessionBlank: session.blank,
-        presetProjection: session.projectionValues?.agentPreset ?? null,
-        agentsSnapshot,
-        memorySnapshot,
-      })
-
       const reason =
         memorySnapshot?.sessionModeReasons?.[session.id] ??
         memorySnapshot?.sessionModeReasons?.[cleanId]
+      const isGroupSession = groupSessionIds.has(cleanId) || reason === 'group'
+
+      const resolvedAgent = isGroupSession
+        ? null
+        : resolveSessionAgentView({
+            sessionId: session.id,
+            sessionBlank: session.blank,
+            presetProjection: session.projectionValues?.agentPreset ?? null,
+            agentsSnapshot,
+            memorySnapshot,
+          })
 
       result.push({
         id: session.id,
         title: session.displayTitle?.trim() || session.title?.trim() || t('drawer.untitled'),
-        agentId: resolvedAgent.agentId,
+        agentId: resolvedAgent?.agentId ?? null,
         modeKind:
-          resolvedAgent.modeKind ??
+          resolvedAgent?.modeKind ??
           classifyApsisPresetModeKind(session.projectionValues?.agentPreset),
         workspaceId: wsInfo?.id ?? null,
         workspaceTitle: wsInfo?.label ?? session.cwd ?? null,
@@ -539,11 +550,30 @@ export function useSpatialShellBridge({
     }
 
     return result
-  }, [sessionsState, workspacesState, agentsSnapshot, memorySnapshot, t])
+  }, [sessionsState, workspacesState, agentsSnapshot, memorySnapshot, groupChatSnapshot, t])
 
   const navigationSessionsRef = useRef(navigationSessions)
   navigationSessionsRef.current = navigationSessions
+  const navigationSessionsListenersRef = useRef(new Set<() => void>())
   const getNavigationSessions = useCallback(() => navigationSessionsRef.current, [])
+  const navigationSessionsStore = useMemo<HostObservable<readonly NavigationSessionItem[]>>(
+    () => ({
+      getSnapshot: () => navigationSessionsRef.current,
+      subscribe(listener: () => void) {
+        navigationSessionsListenersRef.current.add(listener)
+        return () => {
+          navigationSessionsListenersRef.current.delete(listener)
+        }
+      },
+    }),
+    [],
+  )
+
+  useEffect(() => {
+    for (const listener of [...navigationSessionsListenersRef.current]) {
+      listener()
+    }
+  }, [navigationSessions])
 
   const activeHostSession = useMemo(() => {
     const byId = sessionsState?.byId
@@ -577,9 +607,17 @@ export function useSpatialShellBridge({
       {
         activeSessionId,
         agentsSnapshot,
+        groupChatSnapshot,
       },
     )
-  }, [agentsSnapshot, navigationSessions, memorySnapshot, coreInfraSnapshot, activeSessionId])
+  }, [
+    agentsSnapshot,
+    navigationSessions,
+    memorySnapshot,
+    coreInfraSnapshot,
+    groupChatSnapshot,
+    activeSessionId,
+  ])
 
   // Real foreground active character (drives `activeRailId`; never changed by mouse hover)
   const activeCharacterId =
@@ -1218,5 +1256,6 @@ export function useSpatialShellBridge({
     activeSessionId,
     activeSessionBlank,
     getNavigationSessions,
+    navigationSessionsStore,
   }
 }

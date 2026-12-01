@@ -221,8 +221,10 @@ export interface ApsisShellViewProps {
   readonly bottomContent?: ReactNode
   readonly leadingContent?: ReactNode
   readonly overlayContent?: ReactNode
-  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` (Batch 3 rain canvas seam). */
+  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` ONLY in home posture (Batch 3 rain canvas seam). */
   readonly homeBackgroundSlot?: ReactNode
+  /** Optional discreet top-right home overlay (e.g. Window Environment Popover), mounted ONLY in home posture. */
+  readonly homeOverlaySlot?: ReactNode
   /** Optional bottom-edge ambient aura slot (non-toast tri-state feedback). */
   readonly bottomAuraContent?: ReactNode
   /** Optional reading-edge outline slot mounted inside the focus main stage. */
@@ -261,6 +263,7 @@ export function ApsisShellView({
   leadingContent,
   overlayContent,
   homeBackgroundSlot,
+  homeOverlaySlot,
   bottomAuraContent,
   edgeOutlineContent,
   t = createShellTranslator(),
@@ -443,6 +446,9 @@ export function ApsisShellView({
       data-apsis-sidebar-drawer={isDrawer ? 'true' : undefined}
       data-apsis-drawer-open={isDrawer && drawerOpen ? 'true' : undefined}
       data-apsis-rightbar-mode={rightbarMode}
+      data-apsis-has-rightbar={
+        rightbarContent !== undefined && rightbarContent !== null ? 'true' : undefined
+      }
       data-apsis-rightbar-card-mode={effectiveRightbarCardMode}
       data-apsis-dragging={dragging ? 'true' : undefined}
       data-apsis-animating={animateLayout ? 'true' : undefined}
@@ -484,12 +490,14 @@ export function ApsisShellView({
         <div className={css.farGrain} />
       </div>
 
-      {/* Optional Batch 3 full-bleed background slot (e.g. WebGL2 rain glass canvas on home posture) */}
-      {homeBackgroundSlot !== undefined && homeBackgroundSlot !== null && (
-        <div className={css.homeBgHost} data-apsis-slot="home-background" aria-hidden="true">
-          {homeBackgroundSlot}
-        </div>
-      )}
+      {/* Batch 3 full-bleed background slot (e.g. WebGL2 rain glass canvas — strictly mounted on home posture) */}
+      {effectivePosture === 'home' &&
+        homeBackgroundSlot !== undefined &&
+        homeBackgroundSlot !== null && (
+          <div className={css.homeBgHost} data-apsis-slot="home-background" aria-hidden="true">
+            {homeBackgroundSlot}
+          </div>
+        )}
 
       {/* Optional bottom-edge tri-state ambient aura mount */}
       {bottomAuraContent !== undefined && bottomAuraContent !== null && (
@@ -606,6 +614,14 @@ export function ApsisShellView({
                 {leadingContent}
               </div>
             )}
+
+            {effectivePosture === 'home' &&
+              homeOverlaySlot !== undefined &&
+              homeOverlaySlot !== null && (
+                <div className={css.homeOverlayHost} data-apsis-slot="home-overlay">
+                  {homeOverlaySlot}
+                </div>
+              )}
 
             {edgeOutlineContent !== undefined &&
               edgeOutlineContent !== null &&

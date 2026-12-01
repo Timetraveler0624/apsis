@@ -657,9 +657,28 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 /* 20. Hide native Hero workspace button while in calm `chat` mode (revealed automatically in `task` / `creator`)
- *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-135`). */
+ *     and lock hero options row geometry so toggling modes shifts Mode/Memory by 0px on both axes
+ *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-135`,
+ *     `ConversationRoot.module.css:608-628`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) {
+  min-height: var(--apsis-icon-btn);
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true']) {
+  margin-inline-start: auto;
+  flex: none;
+}
+
 [data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
-  display: none;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* 21. Spatial rail floating minimal header capsule (`[data-apsis-spatial-rail='true']`):

@@ -17,6 +17,31 @@ export type AtomicItemCategory =
 
 export type MemorySourceKind = 'session' | 'import' | 'manual' | 'solo'
 
+export type SessionMemoryItemSource = 'remember' | 'dreaming' | 'quick_note'
+
+export interface SessionMemoryItemSummary {
+  readonly itemId: string
+  readonly text: string
+  readonly category: AtomicItemCategory
+  readonly src: readonly string[]
+  readonly sinceDate?: string
+  readonly supersedes?: string
+  readonly invalidAt?: string | null
+  readonly updatedAt?: number
+  readonly source: SessionMemoryItemSource
+}
+
+export interface ListSessionItemsOptions {
+  readonly agentId?: string
+  readonly includeInvalidated?: boolean
+}
+
+export interface DeleteSessionCascadeOptions {
+  readonly agentId?: string
+  readonly forbidLive?: boolean
+  readonly activeSessionId?: string
+}
+
 export type EmbeddingProviderMode = 'local' | 'openai_compatible' | 'gemini' | 'disabled'
 
 export interface MemoryEmbeddingConfig {
@@ -298,6 +323,12 @@ export type MemoryClientActionRequest =
       readonly reason?: string
     }
   | {
+      readonly action: 'list_session_items'
+      readonly sessionId: string
+      readonly agentId?: string
+      readonly includeInvalidated?: boolean
+    }
+  | {
       readonly action: 'preview_delete_session'
       readonly sessionId: string
       readonly agentId?: string
@@ -306,6 +337,8 @@ export type MemoryClientActionRequest =
       readonly action: 'delete_session'
       readonly sessionId: string
       readonly agentId?: string
+      readonly forbidLive?: boolean
+      readonly activeSessionId?: string
     }
   | {
       readonly action: 'propose_growth_draft'

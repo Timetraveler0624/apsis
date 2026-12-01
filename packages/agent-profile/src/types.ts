@@ -137,6 +137,44 @@ export interface SessionAgentModeView {
   readonly handoffCreatedAt?: string
 }
 
+/** Durable superseded assistant reply snapshot stored in `plugin:apsis-agent-profile/turn-versions`. */
+export interface TurnVersionRecord {
+  readonly version: number
+  readonly replacedAt: string
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly assistantText: string
+  /** Primary DSH turn number of the superseded assistant reply. */
+  readonly turn?: number
+  /** All DSH turn numbers shadowed by this replacement, when multiple. */
+  readonly supersededTurns?: readonly number[]
+}
+
+/** Wire-safe projection & `list_turn_versions` payload for trailing turn regeneration UI. */
+export interface TurnVersionsProjectionValue {
+  readonly versions: readonly TurnVersionRecord[]
+  readonly supersededTurns: readonly number[]
+  readonly lastTurnHasTools: boolean
+}
+
+export type TurnVersionsListResult = TurnVersionsProjectionValue
+
+/** Result returned by `regenerateLastTurn`. */
+export interface RegenerateLastTurnResult {
+  readonly sessionId: string
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly versionIndex: number
+  readonly totalVersions: number
+  readonly supersededRange: {
+    readonly startSeq: number
+    readonly endSeq: number
+  }
+  readonly supersededTurns: readonly number[]
+  readonly lastTurnHasTools: boolean
+  readonly previousVersions: readonly TurnVersionRecord[]
+}
+
 /** Result returned by `handoffToTaskSession`. */
 export interface TaskHandoffResult {
   readonly fromSessionId: string
@@ -244,4 +282,12 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'rollback_custom_bundle'
       readonly backupId: string
+    }
+  | {
+      readonly action: 'regenerate_last_turn'
+      readonly sessionId: string
+    }
+  | {
+      readonly action: 'list_turn_versions'
+      readonly sessionId: string
     }

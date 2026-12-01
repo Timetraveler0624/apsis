@@ -178,6 +178,18 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       backupId: z.string().required(),
     }),
   },
+  regenerate_last_turn: {
+    schema: z.object({
+      action: z.const('regenerate_last_turn').required(),
+      sessionId: z.string().required(),
+    }),
+  },
+  list_turn_versions: {
+    schema: z.object({
+      action: z.const('list_turn_versions').required(),
+      sessionId: z.string().required(),
+    }),
+  },
 }
 
 export function mountAgentProfileWebRoutes(

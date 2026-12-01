@@ -29,11 +29,12 @@ import type {
   IndexedFilePayload,
   IndexWorkerRequest,
   IndexWorkerResponse,
+  SqliteSessionItemRow,
   SyncEmbeddingsResponseData,
   WorkerInitData,
 } from './worker-script.js'
 
-export type { HybridSearchDiagnostics }
+export type { HybridSearchDiagnostics, SqliteSessionItemRow }
 
 export interface SearchFtsOptions {
   readonly query: string
@@ -281,6 +282,23 @@ export class MemoryIndexWorkerClient {
 
   async getEmbeddingStatus(): Promise<MemoryEmbeddingRuntimeStatus> {
     return this.sendRpc<MemoryEmbeddingRuntimeStatus>({ type: 'get_embedding_status' })
+  }
+
+  async listSessionItems(options: {
+    readonly sessionId: string
+    readonly includeInvalidated?: boolean
+    readonly includeShared?: boolean
+    readonly timeoutMs?: number
+  }): Promise<readonly SqliteSessionItemRow[]> {
+    return this.sendRpc<SqliteSessionItemRow[]>(
+      {
+        type: 'list_session_items',
+        sessionId: options.sessionId,
+        includeInvalidated: Boolean(options.includeInvalidated),
+        includeShared: options.includeShared ?? true,
+      },
+      Math.max(200, options.timeoutMs ?? 2_000),
+    )
   }
 
   async syncFiles(

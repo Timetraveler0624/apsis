@@ -29,7 +29,7 @@ import type {
   RecalledItemSummary,
 } from '../types.js'
 
-const SCHEMA_USER_VERSION = 4
+const SCHEMA_USER_VERSION = 5
 const RRF_K = 60
 const BM25_MAX_QUERY_UNITS = 16
 const RECENCY_HALFLIFE_DAYS = 90.0
@@ -77,6 +77,18 @@ export interface HybridSearchResponseData {
   readonly hits: readonly RecalledItemSummary[]
   readonly apiUsage?: EmbeddingUsageMeta
   readonly diagnostics?: HybridSearchDiagnostics
+}
+
+export interface SqliteSessionItemRow {
+  readonly itemId: string
+  readonly text: string
+  readonly category: AtomicItemCategory
+  readonly src: readonly string[]
+  readonly sinceDate?: string
+  readonly supersedes?: string
+  readonly invalidAt?: string | null
+  readonly updatedAt: number
+  readonly origin?: string | null
 }
 
 export type IndexWorkerRequest =
@@ -138,6 +150,13 @@ export type IndexWorkerRequest =
       readonly allowDownloadWait?: boolean
       readonly nowMs?: number
       readonly simulateBlockMs?: number
+    }
+  | {
+      readonly id: number
+      readonly type: 'list_session_items'
+      readonly sessionId: string
+      readonly includeInvalidated: boolean
+      readonly includeShared: boolean
     }
   | {
       readonly id: number
@@ -245,7 +264,15 @@ function bootIndexWorker(init: WorkerInitData): void {
   `)
 
   const verRow = db.prepare(`PRAGMA user_version`).get() as { user_version?: number } | undefined
-  if ((verRow?.user_version ?? 0) !== SCHEMA_USER_VERSION) {
+  const currentVersion = Number(verRow?.user_version ?? 0)
+  if (currentVersion === 4) {
+    // M1: Non-destructive incremental migration v4 -> v5 preserving `memory_vectors` & `file_watermarks`!
+    const cols = db.prepare(`PRAGMA table_info(memory_items)`).all() as { name?: string }[]
+    if (!cols.some(c => c.name === 'origin')) {
+      db.exec(`ALTER TABLE memory_items ADD COLUMN origin TEXT;`)
+    }
+    db.exec(`PRAGMA user_version = ${String(SCHEMA_USER_VERSION)};`)
+  } else if (currentVersion !== SCHEMA_USER_VERSION) {
     db.exec(`
       DROP TABLE IF EXISTS memory_items_fts_vocab;
       DROP TABLE IF EXISTS memory_items_fts;
@@ -269,6 +296,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       since TEXT NOT NULL,
       supersedes TEXT,
       invalid_at TEXT,
+      origin TEXT,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (file_rel_path, id)
     );
@@ -326,11 +354,17 @@ function bootIndexWorker(init: WorkerInitData): void {
     )
   `)
 
+  const listExistingItemsByFileStmt = db.prepare(`
+    SELECT id, text, src_raw, supersedes, invalid_at, origin, updated_at
+    FROM memory_items
+    WHERE file_rel_path = ?
+  `)
+
   const upsertItemStmt = db.prepare(`
     INSERT INTO memory_items (
       file_rel_path, id, agent_id, scope, category, text, segmented_text,
-      src_raw, proof, since, supersedes, invalid_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      src_raw, proof, since, supersedes, invalid_at, origin, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(file_rel_path, id) DO UPDATE SET
       agent_id = excluded.agent_id,
       scope = excluded.scope,
@@ -342,6 +376,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       since = excluded.since,
       supersedes = excluded.supersedes,
       invalid_at = excluded.invalid_at,
+      origin = excluded.origin,
       updated_at = excluded.updated_at
   `)
 
@@ -413,6 +448,17 @@ function bootIndexWorker(init: WorkerInitData): void {
 
       let indexedItemTotal = 0
       for (const file of files) {
+        const previousRows = listExistingItemsByFileStmt.all(file.relPath) as {
+          id: string
+          text: string
+          src_raw: string
+          supersedes: string | null
+          invalid_at: string | null
+          origin: string | null
+          updated_at: number
+        }[]
+        const prevById = new Map(previousRows.map(r => [r.id, r]))
+
         // Keep matching unchanged vectors on incremental file edits by only deleting items/fts first,
         // then pruning orphan/changed vectors after upserting items!
         deleteFtsByFileStmt.run(file.relPath)
@@ -424,6 +470,21 @@ function bootIndexWorker(init: WorkerInitData): void {
           seenInFile.add(item.id)
 
           const segmented = tokenizeForFtsIndex(item.text)
+          const srcRaw = item.src.join(',')
+          const supersedesVal = item.supersedes ?? null
+          const invalidAtVal = item.invalidAt ?? null
+          const originVal = item.extraMeta?.origin ?? null
+          const prev = prevById.get(item.id)
+          const itemUpdatedAt =
+            prev &&
+            prev.text === item.text &&
+            prev.src_raw === srcRaw &&
+            prev.supersedes === supersedesVal &&
+            prev.invalid_at === invalidAtVal &&
+            prev.origin === originVal
+              ? prev.updated_at
+              : now
+
           upsertItemStmt.run(
             file.relPath,
             item.id,
@@ -432,12 +493,13 @@ function bootIndexWorker(init: WorkerInitData): void {
             file.category,
             item.text,
             segmented,
-            item.src.join(','),
+            srcRaw,
             item.proof ?? 1,
             item.since,
-            item.supersedes ?? null,
-            item.invalidAt ?? null,
-            now,
+            supersedesVal,
+            invalidAtVal,
+            originVal,
+            itemUpdatedAt,
           )
           if (!item.invalidAt && segmented.length > 0) {
             insertFtsStmt.run(file.relPath, item.id, segmented)
@@ -1314,6 +1376,65 @@ function bootIndexWorker(init: WorkerInitData): void {
           allowDownloadWait: msg.allowDownloadWait ?? false,
           nowMs: msg.nowMs ?? Date.now(),
         })
+      }
+      case 'list_session_items': {
+        const cleanSid = msg.sessionId.trim().replace(/^s_/, '')
+        if (!cleanSid) return []
+        const prefixed = `s_${cleanSid}`
+        const prefixedHash = `${prefixed}#`
+        const bareHash = `${cleanSid}#`
+        const rows = db
+          .prepare(
+            `
+            SELECT id, text, category, src_raw, since, supersedes, invalid_at, updated_at, origin
+            FROM memory_items
+            WHERE (? = 1 OR scope = 'agent')
+              AND (? = 1 OR invalid_at IS NULL)
+              AND instr(src_raw, ?) > 0
+            ORDER BY updated_at DESC, rowid DESC
+          `,
+          )
+          .all(msg.includeShared ? 1 : 0, msg.includeInvalidated ? 1 : 0, cleanSid) as {
+          id: string
+          text: string
+          category: AtomicItemCategory
+          src_raw: string
+          since: string
+          supersedes: string | null
+          invalid_at: string | null
+          updated_at: number
+          origin: string | null
+        }[]
+        const out: SqliteSessionItemRow[] = []
+        const seen = new Set<string>()
+        for (const row of rows) {
+          if (seen.has(row.id)) continue
+          const srcList = row.src_raw
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean)
+          const matches = srcList.some(
+            a =>
+              a === prefixed ||
+              a === cleanSid ||
+              a.startsWith(prefixedHash) ||
+              a.startsWith(bareHash),
+          )
+          if (!matches) continue
+          seen.add(row.id)
+          out.push({
+            itemId: row.id,
+            text: row.text,
+            category: row.category,
+            src: srcList,
+            ...(row.since ? { sinceDate: row.since } : {}),
+            ...(row.supersedes ? { supersedes: row.supersedes } : {}),
+            invalidAt: row.invalid_at ?? null,
+            updatedAt: Number(row.updated_at) || 0,
+            ...(row.origin ? { origin: row.origin } : {}),
+          })
+        }
+        return out
       }
       case 'close': {
         dbClosed = true

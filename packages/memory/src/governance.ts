@@ -602,9 +602,11 @@ export function extractReplacedTurnsFromLog(
   }
 
   let currentTurn = 0
+  let openTurn: number | null = null
   let sawExplicitTurnStart = false
   let pendingAssistantInInferredTurn = false
   const replacedTurns = new Set<number>()
+  const fallbackReplacedTurns = new Set<number>()
 
   for (const ev of events) {
     const seq = Number(ev.seq)
@@ -614,6 +616,16 @@ export function extractReplacedTurnsFromLog(
       sawExplicitTurnStart = true
       const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
       currentTurn = explicitTurn >= 1 ? explicitTurn : currentTurn + 1
+      openTurn = currentTurn
+    } else if (ev.type === 'turn/end') {
+      const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+      const endTurn = explicitTurn >= 1 ? explicitTurn : (openTurn ?? currentTurn)
+      const inReplacedRange = (seq >= startSeq && seq <= endSeq) || shadowedSet.has(seq)
+      if (inReplacedRange && endTurn >= 1) {
+        replacedTurns.add(endTurn)
+      }
+      openTurn = null
+      continue
     } else if (!sawExplicitTurnStart) {
       if (ev.type === 'user/message') {
         const kind = (ev.data as { source?: { kind?: string } } | undefined)?.source?.kind
@@ -630,13 +642,29 @@ export function extractReplacedTurnsFromLog(
     }
 
     const inReplacedRange = (seq >= startSeq && seq <= endSeq) || shadowedSet.has(seq)
-    if (inReplacedRange && currentTurn >= 1) {
-      replacedTurns.add(currentTurn)
+    if (inReplacedRange) {
+      if (ev.type === 'assistant/message') {
+        const explicitMsgTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        if (Number.isInteger(explicitMsgTurn) && explicitMsgTurn >= 1) {
+          replacedTurns.add(explicitMsgTurn)
+          continue
+        }
+      }
+      if (sawExplicitTurnStart) {
+        if (openTurn !== null && openTurn >= 1) {
+          replacedTurns.add(openTurn)
+        } else if (currentTurn >= 1) {
+          fallbackReplacedTurns.add(currentTurn)
+        }
+      } else if (currentTurn >= 1) {
+        replacedTurns.add(currentTurn)
+      }
     }
   }
 
+  const finalTurns = replacedTurns.size > 0 ? replacedTurns : fallbackReplacedTurns
   return {
-    replacedTurnNumbers: [...replacedTurns].sort((a, b) => a - b),
+    replacedTurnNumbers: [...finalTurns].sort((a, b) => a - b),
     startSeq,
   }
 }

@@ -7,14 +7,17 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {
   ApsisMemorySnapshot,
+  DeleteSessionCascadeOptions,
   DeleteSessionCascadePreview,
   DeleteSessionCascadeResult,
   ForgetItemResult,
   GrowthProposalSummary,
   HistoricalSessionsPreview,
+  ListSessionItemsOptions,
   MemoryClientActionRequest,
   MemoryEditableSettings,
   PersonaVersionBackupSummary,
+  SessionMemoryItemSummary,
   SessionMemoryMode,
 } from '../types.js'
 
@@ -53,8 +56,15 @@ export interface ApsisMemoryClientService {
     itemId: string,
     options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
   ): Promise<ForgetItemResult>
+  listSessionItems(
+    sessionId: string,
+    options?: ListSessionItemsOptions,
+  ): Promise<readonly SessionMemoryItemSummary[]>
   previewDeleteSession(sessionId: string, agentId?: string): Promise<DeleteSessionCascadePreview>
-  deleteSession(sessionId: string, agentId?: string): Promise<DeleteSessionCascadeResult>
+  deleteSession(
+    sessionId: string,
+    options?: string | DeleteSessionCascadeOptions,
+  ): Promise<DeleteSessionCascadeResult>
   proposeGrowthDraft(options: {
     readonly agentId?: string
     readonly sessionId?: string
@@ -157,7 +167,10 @@ export function apply(ctx: Context): () => void {
     void refreshSnapshot()
   }
 
-  const invokeAction = async <R = unknown>(request: MemoryClientActionRequest): Promise<R> => {
+  const invokeAction = async <R = unknown>(
+    request: MemoryClientActionRequest,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R> => {
     const resp = await fetch(ACTIONS_ENDPOINT, {
       method: 'POST',
       credentials: 'same-origin',
@@ -175,9 +188,12 @@ export function apply(ctx: Context): () => void {
       if (payload.code) {
         ;(err as Error & { code?: string }).code = payload.code
       }
+      ;(err as Error & { statusCode?: number }).statusCode = resp.status
       throw err
     }
-    await refreshSnapshot()
+    if (!options?.skipRefresh && request.action !== 'list_session_items') {
+      await refreshSnapshot()
+    }
     return payload.result as R
   }
 
@@ -197,18 +213,34 @@ export function apply(ctx: Context): () => void {
         ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
       }),
+    listSessionItems: (sessionId, opts) =>
+      invokeAction<readonly SessionMemoryItemSummary[]>(
+        {
+          action: 'list_session_items',
+          sessionId,
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: opts.includeInvalidated }),
+        },
+        { skipRefresh: true },
+      ),
     previewDeleteSession: (sessionId, agentId) =>
       invokeAction<DeleteSessionCascadePreview>({
         action: 'preview_delete_session',
         sessionId,
         ...(agentId ? { agentId } : {}),
       }),
-    deleteSession: (sessionId, agentId) =>
-      invokeAction<DeleteSessionCascadeResult>({
+    deleteSession: (sessionId, options) => {
+      const normalized = typeof options === 'string' ? { agentId: options } : options
+      return invokeAction<DeleteSessionCascadeResult>({
         action: 'delete_session',
         sessionId,
-        ...(agentId ? { agentId } : {}),
-      }),
+        ...(normalized?.agentId ? { agentId: normalized.agentId } : {}),
+        forbidLive: normalized?.forbidLive ?? true,
+        ...(normalized?.activeSessionId ? { activeSessionId: normalized.activeSessionId } : {}),
+      })
+    },
     proposeGrowthDraft: opts =>
       invokeAction<GrowthProposalSummary>({
         action: 'propose_growth_draft',

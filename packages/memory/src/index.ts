@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DailyBackgroundBudgetExceededError,
@@ -142,6 +142,8 @@ import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
   ArchiveExpiredItemsResult,
+  AtomicItemCategory,
+  DeleteSessionCascadeOptions,
   DeleteSessionCascadePreview,
   DeleteSessionCascadeResult,
   DreamingStatusView,
@@ -149,6 +151,7 @@ import type {
   GrowthProposalSummary,
   HistoricalSessionsPreview,
   LinearTurnReplacementResult,
+  ListSessionItemsOptions,
   MemoryClientActionRequest,
   MemoryEmbeddingConfig,
   MemoryEmbeddingRuntimeStatus,
@@ -159,6 +162,8 @@ import type {
   RememberItemOptions,
   RememberItemResult,
   SelfModelSelectionRef,
+  SessionMemoryItemSource,
+  SessionMemoryItemSummary,
   SessionMemoryMode,
   SessionMemoryModeReason,
 } from './types.js'
@@ -218,6 +223,18 @@ export class SessionMemoryPermissionError extends Error {
     super(`Session "${sessionId}" is in "${mode}" memory mode; memory ${action} operations are disabled.`)
     this.name = 'SessionMemoryPermissionError'
     this.mode = mode
+  }
+}
+
+export class ActiveSessionDeleteForbiddenError extends Error {
+  readonly code = 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN' as const
+  readonly statusCode = 409 as const
+  constructor(sessionId: string, reason?: string) {
+    super(
+      reason ??
+        `[apsis-memory] Session "${sessionId}" is currently active or live and cannot be deleted.`,
+    )
+    this.name = 'ActiveSessionDeleteForbiddenError'
   }
 }
 
@@ -319,6 +336,11 @@ export interface ApsisMemoryService {
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   /** Actively persist or supersede an atomic memory item on the spot with session provenance & governance guards. */
   rememberItem(options: RememberItemOptions): Promise<RememberItemResult>
+  /** Pure read-only query returning memory items attributed to a specific session (`remember` / `dreaming` / `quick_note`). */
+  listSessionItems(
+    sessionId: string,
+    options?: ListSessionItemsOptions,
+  ): Promise<readonly SessionMemoryItemSummary[]>
   syncSessionHandoff(agent: Agent): void
 
   // --- Step 2B-2 Governance, Deletion, Tombstones & Growth Cards ---
@@ -328,13 +350,21 @@ export interface ApsisMemoryService {
     readonly replacedTurnNumbers: readonly number[]
     readonly rewindDreamSeqTo?: number
   }): Promise<LinearTurnReplacementResult>
+  /**
+   * Awaitable per-replacement-event memory rollback (deduplicated with the `session/event` hook
+   * and still executed even when the session is currently in `readonly` mode if stored items cite the replaced turn).
+   */
+  reconcileReplacementEvent(
+    sessionOrId: Session | string,
+    replacementEvent: SessionEvent,
+  ): Promise<LinearTurnReplacementResult | null>
   previewDeleteSessionCascade(
     sessionId: string,
     options?: { readonly agentId?: string },
   ): Promise<DeleteSessionCascadePreview>
   deleteSessionCascade(
     sessionId: string,
-    options?: { readonly agentId?: string },
+    options?: DeleteSessionCascadeOptions,
   ): Promise<DeleteSessionCascadeResult>
   /** Register an explicit lifecycle disposer for custom-hosted live sessions outside `ReactLoopAgent`. */
   registerSessionDisposer(
@@ -675,6 +705,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionStartedCache = new Set<string>()
   const sessionRootUserMsgIds = new Map<string, string>()
   const purgedItemIds = new Set<string>()
+  const replacementRollbackPromises = new Map<
+    string,
+    Promise<LinearTurnReplacementResult | null>
+  >()
   const hydratedSessions = new WeakSet<object>()
   const hydratedDisabledSessions = new WeakSet<object>()
   let lastObservedEnabledState: boolean | undefined
@@ -2729,24 +2763,17 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      if (getSessionMode(session) !== 'write') return
-
-      // Spec §5.3: Linear trailing turn replacement (`ReplacementSurfaceEvent`) deterministically invalidates replaced `src` items!
+      // H4: Run `ReplacementSurfaceEvent` rollback BEFORE the `write`-mode early return so even if a session
+      // later switched to `readonly`, any stored items citing the replaced turn(s) are still rolled back!
+      // Deduplicated via `reconcileReplacementEvent` so `regenerate_last_turn` can await the exact same Promise.
       if (isUserConversationReplacementEvent(event)) {
-        const events = readSessionEventsSafe(session)
-        const parsedRep = extractReplacedTurnsFromLog(events, event)
-        if (parsedRep && parsedRep.replacedTurnNumbers.length > 0) {
-          const agentId = resolveAgentIdForSession(session)
-          frozenPromptCache.delete(sid)
-          void reconcileSessionTurnReplacement({
-            sessionId: sid,
-            agentId,
-            replacedTurnNumbers: parsedRep.replacedTurnNumbers,
-            rewindDreamSeqTo: Math.max(0, parsedRep.startSeq - 1),
-          }).catch(err => reportError('memory:replacement-reconcile', err))
-        }
+        void reconcileReplacementEvent(session, event).catch(err =>
+          reportError('memory:replacement-reconcile', err),
+        )
         return
       }
+
+      if (getSessionMode(session) !== 'write') return
 
       if (event.type !== 'compaction/summary') return
 
@@ -3751,19 +3778,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     rawAgentId?: string,
     sessionId?: string,
   ): Promise<{ readonly itemId: string }> => {
-    if (sessionId) {
-      const mode = getSessionMode(sessionId)
+    const cleanSid = sessionId ? sessionId.trim().replace(/^s_/, '') : undefined
+    if (cleanSid) {
+      const mode = getSessionMode(cleanSid)
       if (mode !== 'write') {
-        throw new SessionMemoryPermissionError(sessionId, mode, 'write')
+        throw new SessionMemoryPermissionError(cleanSid, mode, 'write')
       }
     }
 
     const clean = text.trim()
     if (!clean) throw badRequestError('Note text cannot be empty.')
-    const agentId = assertSafeAgentSlug(rawAgentId ?? (sessionId ? resolveAgentIdForSession(sessionId) : getDefaultAgentId()))
+    const agentId = assertSafeAgentSlug(rawAgentId ?? (cleanSid ? resolveAgentIdForSession(cleanSid) : getDefaultAgentId()))
     const paths = topology.ensureAgentScaffold(agentId)
     const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-    const srcTag = sessionId ? `s_${sessionId}` : 'manual'
+    const srcTag = cleanSid ? `s_${cleanSid}` : 'manual'
     const itemId = generateDeterministicItemId(`${srcTag}:${String(Date.now())}:${clean}`)
 
     const curNotes = cas.read(paths.quickNotesFile)
@@ -3780,6 +3808,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         text: clean,
         src: [srcTag],
         since: today,
+        extraMeta: { origin: 'quick_note' },
       },
     ])
     cas.write(
@@ -4094,7 +4123,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           proof: 1,
           since: today,
           ...(supersededId ? { supersedes: supersededId } : {}),
-          ...(carriedExtraMeta ? { extraMeta: carriedExtraMeta } : {}),
+          extraMeta: { ...(carriedExtraMeta ?? {}), origin: 'remember' },
         },
       ])
       destBucket.dirty = true
@@ -4183,6 +4212,245 @@ export function apply(ctx: Context, config: Config = {}): void {
     return publicRes
   }
 
+  const matchesSessionSrcAnchor = (anchor: string, cleanSid: string): boolean => {
+    const trimmed = anchor.trim()
+    if (!trimmed) return false
+    return (
+      trimmed === `s_${cleanSid}` ||
+      trimmed === cleanSid ||
+      trimmed.startsWith(`s_${cleanSid}#`) ||
+      trimmed.startsWith(`${cleanSid}#`)
+    )
+  }
+
+  const parseQuickNoteTextSet = (markdown: string): ReadonlySet<string> => {
+    const set = new Set<string>()
+    for (const rawLine of markdown.replace(/^\uFEFF/, '').split(/\r?\n/)) {
+      const trimmed = rawLine.trim()
+      if (!trimmed.startsWith('- ')) continue
+      const body = trimmed.slice(2).replace(/^\[[^\]]+\]\s*/u, '').trim()
+      if (body) set.add(body)
+    }
+    return set
+  }
+
+  const resolveSessionItemSource = (params: {
+    readonly origin?: string | null
+    readonly src: readonly string[]
+    readonly cleanSid: string
+    readonly category: AtomicItemCategory
+    readonly text: string
+    readonly quickNoteTexts: ReadonlySet<string>
+  }): SessionMemoryItemSource => {
+    if (params.origin === 'remember' || params.origin === 'dreaming' || params.origin === 'quick_note') {
+      return params.origin
+    }
+    if (params.quickNoteTexts.has(params.text.trim())) {
+      return 'quick_note'
+    }
+    const matchedAnchors = params.src.filter(a => matchesSessionSrcAnchor(a, params.cleanSid))
+    const allBareWithoutTurn =
+      matchedAnchors.length > 0 && matchedAnchors.every(a => !a.includes('#'))
+    if (allBareWithoutTurn && params.category === 'facts_and_prefs') {
+      return 'quick_note'
+    }
+    const hasTurnRange = matchedAnchors.some(a => /#t\d+-\d+$/u.test(a))
+    if (
+      hasTurnRange ||
+      params.src.length > 1 ||
+      params.category === 'shared_facts' ||
+      params.category === 'passersby'
+    ) {
+      return 'dreaming'
+    }
+    return 'remember'
+  }
+
+  const listSessionItems: ApsisMemoryService['listSessionItems'] = async (
+    rawSessionId,
+    options,
+  ) => {
+    const cleanSid = rawSessionId.trim().replace(/^s_/, '')
+    if (!cleanSid) {
+      throw badRequestError('[apsis-memory] Session ID cannot be empty.')
+    }
+
+    const agentId = assertSafeAgentSlug(options?.agentId ?? resolveAgentIdForSession(cleanSid))
+    const includeInvalidated = Boolean(options?.includeInvalidated)
+    const includeShared = readVolatile(config.sharePublicFacts, true)
+    const paths = topology.forAgent(agentId)
+
+    const quickNoteTexts = existsSync(paths.quickNotesFile)
+      ? parseQuickNoteTextSet(cas.read(paths.quickNotesFile).content)
+      : new Set<string>()
+
+    // 1. Collect plaintext disk items (strictly read-only; works without SQLite and detects unindexed edits)
+    const diskTargets: { readonly absPath: string; readonly category: AtomicItemCategory }[] = [
+      ...(includeShared
+        ? [{ absPath: topology.sharedFactsFile, category: 'shared_facts' as const }]
+        : []),
+      { absPath: paths.itemFiles.facts_and_prefs, category: 'facts_and_prefs' },
+      { absPath: paths.itemFiles.experiences, category: 'experiences' },
+      { absPath: paths.itemFiles.observations, category: 'observations' },
+      { absPath: paths.itemFiles.passersby, category: 'passersby' },
+    ]
+
+    interface DiskCandidate {
+      readonly itemId: string
+      readonly text: string
+      readonly category: AtomicItemCategory
+      readonly src: readonly string[]
+      readonly sinceDate?: string
+      readonly supersedes?: string
+      readonly invalidAt: string | null
+      readonly origin?: string
+      readonly updatedAt: number
+      readonly orderIdx: number
+    }
+
+    const diskById = new Map<string, DiskCandidate>()
+    let scannedAnyDiskFile = false
+    let orderIdx = 0
+    for (const target of diskTargets) {
+      if (!existsSync(target.absPath)) continue
+      scannedAnyDiskFile = true
+      let fileMtimeMs = 0
+      try {
+        fileMtimeMs = Math.trunc(statSync(target.absPath).mtimeMs)
+      } catch {
+        fileMtimeMs = 0
+      }
+      const readRes = cas.read(target.absPath)
+      if (!readRes.exists) continue
+      const parsed = parseAtomicDocument(readRes.content)
+      for (const item of extractAtomicItems(parsed, { includeInvalidated: true })) {
+        if (!item.src.some(a => matchesSessionSrcAnchor(a, cleanSid))) continue
+        orderIdx += 1
+        const parsedSinceMs = Date.parse(item.since)
+        const fallbackTs = fileMtimeMs > 0 ? fileMtimeMs : Number.isNaN(parsedSinceMs) ? 0 : parsedSinceMs
+        diskById.set(item.id, {
+          itemId: item.id,
+          text: item.text,
+          category: target.category,
+          src: item.src,
+          ...(item.since ? { sinceDate: item.since } : {}),
+          ...(item.supersedes ? { supersedes: item.supersedes } : {}),
+          invalidAt: item.invalidAt ?? null,
+          ...(item.extraMeta?.origin ? { origin: item.extraMeta.origin } : {}),
+          updatedAt: fallbackTs,
+          orderIdx,
+        })
+      }
+    }
+
+    // 2. M1: Only query an ALREADY-INITIALIZED live SQLite worker for this agent — NEVER spawn a fresh worker
+    // or open/migrate SQLite just to serve a pure read-only `list_session_items` request!
+    const existingWorker = workerClients.get(agentId)
+    let sqliteRows: Awaited<ReturnType<MemoryIndexWorkerClient['listSessionItems']>> | null = null
+    if (existingWorker && existsSync(paths.sqliteIndexFile) && !disposed) {
+      try {
+        sqliteRows = await existingWorker.listSessionItems({
+          sessionId: cleanSid,
+          includeInvalidated: true,
+          includeShared,
+          timeoutMs: 2_000,
+        })
+      } catch {
+        sqliteRows = null
+      }
+    }
+
+    interface RankedSummary {
+      readonly summary: SessionMemoryItemSummary
+      readonly updatedAt: number
+      readonly sortTie: number
+    }
+
+    const ranked: RankedSummary[] = []
+    const emittedIds = new Set<string>()
+    const sqliteCount = sqliteRows?.length ?? 0
+
+    if (sqliteRows && sqliteRows.length > 0) {
+      for (let i = 0; i < sqliteRows.length; i += 1) {
+        const row = sqliteRows[i]!
+        const disk = diskById.get(row.itemId)
+        // If disk files exist and this item was deleted from disk before reconcile, skip stale SQLite ghost
+        if (scannedAnyDiskFile && !disk) {
+          continue
+        }
+        const effectiveInvalidAt = disk ? disk.invalidAt : (row.invalidAt ?? null)
+        if (!includeInvalidated && effectiveInvalidAt) {
+          emittedIds.add(row.itemId)
+          continue
+        }
+        const effectiveText = disk ? disk.text : row.text
+        const effectiveCategory = disk ? disk.category : row.category
+        const effectiveSrc = disk ? disk.src : row.src
+        const effectiveSince = disk?.sinceDate ?? row.sinceDate
+        const effectiveSupersedes = disk?.supersedes ?? row.supersedes
+        const effectiveOrigin = disk?.origin ?? row.origin ?? null
+        const source = resolveSessionItemSource({
+          origin: effectiveOrigin,
+          src: effectiveSrc,
+          cleanSid,
+          category: effectiveCategory,
+          text: effectiveText,
+          quickNoteTexts,
+        })
+        const updatedAt = row.updatedAt || disk?.updatedAt || 0
+        emittedIds.add(row.itemId)
+        ranked.push({
+          summary: {
+            itemId: row.itemId,
+            text: effectiveText,
+            category: effectiveCategory,
+            src: effectiveSrc,
+            ...(effectiveSince ? { sinceDate: effectiveSince } : {}),
+            ...(effectiveSupersedes ? { supersedes: effectiveSupersedes } : {}),
+            invalidAt: effectiveInvalidAt,
+            updatedAt,
+            source,
+          },
+          updatedAt,
+          sortTie: sqliteCount - i,
+        })
+      }
+    }
+
+    // Include disk-only items (when SQLite is missing/unavailable OR when disk has newer unindexed writes)
+    for (const disk of diskById.values()) {
+      if (emittedIds.has(disk.itemId)) continue
+      if (!includeInvalidated && disk.invalidAt) continue
+      const source = resolveSessionItemSource({
+        origin: disk.origin ?? null,
+        src: disk.src,
+        cleanSid,
+        category: disk.category,
+        text: disk.text,
+        quickNoteTexts,
+      })
+      emittedIds.add(disk.itemId)
+      ranked.push({
+        summary: {
+          itemId: disk.itemId,
+          text: disk.text,
+          category: disk.category,
+          src: disk.src,
+          ...(disk.sinceDate ? { sinceDate: disk.sinceDate } : {}),
+          ...(disk.supersedes ? { supersedes: disk.supersedes } : {}),
+          invalidAt: disk.invalidAt,
+          updatedAt: disk.updatedAt,
+          source,
+        },
+        updatedAt: disk.updatedAt,
+        sortTie: sqliteCount + disk.orderIdx,
+      })
+    }
+
+    ranked.sort((a, b) => b.updatedAt - a.updatedAt || b.sortTie - a.sortTie)
+    return ranked.map(entry => entry.summary)
+  }
+
   // --- Step 2B-2 Governance, Cascade Deletion, Tombstones & Growth Card Implementations ---
 
   const reconcileSessionTurnReplacement: ApsisMemoryService['reconcileSessionTurnReplacement'] =
@@ -4237,6 +4505,69 @@ export function apply(ctx: Context, config: Config = {}): void {
       await reconcileAgentIndex(agentId, true, false)
       return res
     }
+
+  const reconcileReplacementEvent: ApsisMemoryService['reconcileReplacementEvent'] = (
+    sessionOrId,
+    replacementEvent,
+  ) => {
+    if (!isUserConversationReplacementEvent(replacementEvent)) {
+      return Promise.resolve(null)
+    }
+    const liveSession = lookupLiveSession(sessionOrId)
+    const cleanSid = (
+      typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id)
+    )
+      .trim()
+      .replace(/^s_/, '')
+    if (!cleanSid) return Promise.resolve(null)
+    if (isSubagentSession(liveSession) || isSharedGroupSession(liveSession ?? cleanSid)) {
+      return Promise.resolve(null)
+    }
+
+    const dedupeKey = `${cleanSid}:${String(replacementEvent.seq)}`
+    const existing = replacementRollbackPromises.get(dedupeKey)
+    if (existing) return existing
+
+    const events = liveSession ? readSessionEventsSafe(liveSession) : []
+    const parsedRep = extractReplacedTurnsFromLog(events, replacementEvent)
+    if (!parsedRep || parsedRep.replacedTurnNumbers.length === 0) {
+      return Promise.resolve(null)
+    }
+
+    const agentId = resolveAgentIdForSession(liveSession ?? cleanSid)
+    frozenPromptCache.delete(cleanSid)
+
+    const taskPromise = reconcileSessionTurnReplacement({
+      sessionId: cleanSid,
+      agentId,
+      replacedTurnNumbers: parsedRep.replacedTurnNumbers,
+      rewindDreamSeqTo: Math.max(0, parsedRep.startSeq - 1),
+    })
+
+    // Prevent unhandled rejection noise when triggered only via fire-and-forget `session/event`,
+    // while keeping `taskPromise` itself rejecting for any explicit `await` caller (`H4`)!
+    taskPromise.catch(() => {})
+
+    replacementRollbackPromises.set(dedupeKey, taskPromise)
+    if (replacementRollbackPromises.size > 64) {
+      const oldestKey = replacementRollbackPromises.keys().next().value
+      if (oldestKey !== undefined) replacementRollbackPromises.delete(oldestKey)
+    }
+
+    // Drop failed entries after a microtask so an explicit retry (`M2`) re-attempts the rollback cleanly!
+    void taskPromise.then(
+      () => {},
+      () => {
+        queueMicrotask(() => {
+          if (replacementRollbackPromises.get(dedupeKey) === taskPromise) {
+            replacementRollbackPromises.delete(dedupeKey)
+          }
+        })
+      },
+    )
+
+    return taskPromise
+  }
 
   const resolveCascadeScopeForSession = async (
     rawSessionId: string,
@@ -4434,11 +4765,32 @@ export function apply(ctx: Context, config: Config = {}): void {
       resolvedPrimaryAgentId,
       cascadedSessionIds,
       affectedAgentIds,
+      isLive,
       sessionsSvc,
       agentsSvc,
       persistenceSvc,
       sessionQuerySvc,
     } = scope
+
+    if (opts?.forbidLive === true && isLive) {
+      throw new ActiveSessionDeleteForbiddenError(
+        cleanSid,
+        `[apsis-memory] Refusing to delete session "${cleanSid}" while it or a cascaded child session is still live.`,
+      )
+    }
+
+    const normalizedActiveSid = opts?.activeSessionId?.trim().replace(/^s_/, '')
+    if (
+      normalizedActiveSid &&
+      (normalizedActiveSid === cleanSid ||
+        cascadedSessionIds.some(sid => sid.trim().replace(/^s_/, '') === normalizedActiveSid))
+    ) {
+      throw new ActiveSessionDeleteForbiddenError(
+        cleanSid,
+        `[apsis-memory] Refusing to delete session "${cleanSid}" because active session "${normalizedActiveSid}" is included in the deletion cascade.`,
+      )
+    }
+
     const coreInfra = getCoreInfra()
 
     // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
@@ -5199,10 +5551,20 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
                 ),
               }
             }
-            const delRes = await deleteSessionCascade(targetSid)
-            return {
-              kind: 'success',
-              text: `[Session Cascade · ${delRes.sessionId}] Deleted ${String(delRes.deletedItemIds.length)} item(s), pruned ${String(delRes.prunedMultiSourceItemIds.length)} multi-source item(s), stripped ${String(delRes.strippedJournalParagraphs)} journal paragraph(s).`,
+            try {
+              const delRes = await deleteSessionCascade(targetSid, {
+                forbidLive: true,
+                activeSessionId: sid,
+              })
+              return {
+                kind: 'success',
+                text: `[Session Cascade · ${delRes.sessionId}] Deleted ${String(delRes.deletedItemIds.length)} item(s), pruned ${String(delRes.prunedMultiSourceItemIds.length)} multi-source item(s), stripped ${String(delRes.strippedJournalParagraphs)} journal paragraph(s).`,
+              }
+            } catch (err) {
+              return {
+                kind: 'error',
+                text: err instanceof Error ? err.message : String(err),
+              }
             }
           }
 
@@ -5817,6 +6179,14 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           ...(req.reason ? { reason: req.reason } : {}),
         })
       }
+      case 'list_session_items': {
+        return listSessionItems(req.sessionId, {
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: req.includeInvalidated }),
+        })
+      }
       case 'preview_delete_session': {
         return previewDeleteSessionCascade(
           req.sessionId,
@@ -5824,10 +6194,13 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         )
       }
       case 'delete_session': {
-        return deleteSessionCascade(
-          req.sessionId,
-          req.agentId ? { agentId: req.agentId } : undefined,
-        )
+        return deleteSessionCascade(req.sessionId, {
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          // H1: Public `delete_session` entry unconditionally enforces server-side live/active session protection;
+          // callers cannot omit `forbidLive` or pass `forbidLive: false` to bypass live/running session guards.
+          forbidLive: true,
+          ...(req.activeSessionId ? { activeSessionId: req.activeSessionId } : {}),
+        })
       }
       case 'propose_growth_draft': {
         return proposeUserGrowthDraft({
@@ -6096,8 +6469,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     consolidateHistoricalSessions,
     addQuickNote,
     rememberItem,
+    listSessionItems,
     syncSessionHandoff,
     reconcileSessionTurnReplacement,
+    reconcileReplacementEvent,
     previewDeleteSessionCascade,
     deleteSessionCascade,
     registerSessionDisposer,
@@ -6167,6 +6542,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
     idleDreamTimers.clear()
     pendingDerivedPagesByAgent.clear()
+    replacementRollbackPromises.clear()
     registeredSessionDisposers.clear()
     capturedSessionDetachers.clear()
     watcher.dispose()

@@ -460,6 +460,86 @@ export function extractAuthenticIncrementalTurns(input: {
       }
     }
 
+    // H3: Pair a maintenance-time replacement `user/message` (outside an open turn) with the
+    // immediately following assistant-only regeneration turn so Q+A land in ONE effective `#tN`
+    // turn matching `memory_remember` & `extractReplacedTurnsFromLog`.
+    const regeneratedPromptTurnBySeq = new Map<number, number>()
+    let preOpenTurn: number | null = null
+    for (let i = 0; i < evs.length; i += 1) {
+      const ev = evs[i]!
+      const seq = Number(ev.seq)
+      if (seq > seqCeiling) break
+      if (ev.type === 'turn/start') {
+        const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        preOpenTurn = explicitTurn >= 1 ? explicitTurn : (seqTurnNumber.get(seq) ?? 1)
+        continue
+      }
+      if (ev.type === 'turn/end') {
+        preOpenTurn = null
+        continue
+      }
+      if (
+        preOpenTurn === null &&
+        !shadowedByUserReplacement.has(seq) &&
+        ev.type === 'user/message' &&
+        isUserConversationReplacementEvent(ev)
+      ) {
+        let nextTurnNum: number | undefined
+        let nextTurnStartIdx = -1
+        for (let j = i + 1; j < evs.length; j += 1) {
+          const nextEv = evs[j]!
+          const nextSeq = Number(nextEv.seq)
+          if (nextSeq > seqCeiling) break
+          if (nextEv.type === 'turn/start') {
+            const explicitTurn = Number((nextEv.data as { turn?: unknown } | undefined)?.turn ?? 0)
+            nextTurnNum = explicitTurn >= 1 ? explicitTurn : seqTurnNumber.get(nextSeq)
+            nextTurnStartIdx = j
+            break
+          }
+          if (!shadowedByUserReplacement.has(nextSeq) && nextEv.type === 'user/message') {
+            const nextKind = (nextEv.data as { source?: { kind?: string } } | undefined)?.source
+              ?.kind
+            if (nextKind === 'user') break
+          }
+        }
+        if (nextTurnNum !== undefined && nextTurnStartIdx !== -1) {
+          let nextTurnHasOwnUserPrompt = false
+          let nextTurnHasAssistant = false
+          for (let k = nextTurnStartIdx + 1; k < evs.length; k += 1) {
+            const innerEv = evs[k]!
+            const innerSeq = Number(innerEv.seq)
+            if (innerSeq > seqCeiling) break
+            if (innerEv.type === 'turn/start' || innerEv.type === 'turn/end') break
+            if (shadowedByUserReplacement.has(innerSeq)) continue
+            if (innerEv.type === 'user/message') {
+              const innerData = innerEv.data as {
+                source?: { kind?: string }
+                content?: readonly ContentBlock[]
+              }
+              const innerKind = innerData?.source?.kind
+              if (
+                innerKind === 'user' &&
+                Array.isArray(innerData.content) &&
+                innerData.content.some(
+                  b =>
+                    b.type !== 'text' || (typeof b.text === 'string' && b.text.trim().length > 0),
+                )
+              ) {
+                nextTurnHasOwnUserPrompt = true
+                break
+              }
+            } else if (innerEv.type === 'assistant/message') {
+              nextTurnHasAssistant = true
+            }
+          }
+          if (!nextTurnHasOwnUserPrompt && nextTurnHasAssistant) {
+            regeneratedPromptTurnBySeq.set(seq, nextTurnNum)
+            seqTurnNumber.set(seq, nextTurnNum)
+          }
+        }
+      }
+    }
+
     const turnBuckets = new Map<
       number,
       { userParts: string[]; assistantParts: string[]; endSeq: number }
@@ -565,12 +645,23 @@ export function extractAuthenticIncrementalTurns(input: {
         if (
           kind === 'apsis:memory-recall' ||
           kind === 'runtime-context' ||
-          kind === 'tool-registry'
+          kind === 'tool-registry' ||
+          kind === 'apsis:regenerate-sentinel'
+        ) {
+          continue
+        }
+        if (
+          kind === 'retry' &&
+          (!Array.isArray(msg.content) || msg.content.length === 0)
         ) {
           continue
         }
         const tNum =
-          openTurn ?? replacementTurnHintBySeq.get(seq) ?? seqTurnNumber.get(seq) ?? 1
+          openTurn ??
+          regeneratedPromptTurnBySeq.get(seq) ??
+          replacementTurnHintBySeq.get(seq) ??
+          seqTurnNumber.get(seq) ??
+          1
         const bucket = ensureBucket(tNum, seq)
         if (Array.isArray(msg.content)) {
           const clean = extractCleanPrimaryTextFromBlocks(msg.content, secondarySummaries)
@@ -1719,6 +1810,7 @@ export async function runIncrementalDreaming(
           if (op.topic) {
             extraMeta.topic = op.topic
           }
+          extraMeta.origin = 'dreaming'
 
           const newId = allocateUniqueId(`${srcAnchor}:${targetCat}:${cleanText}`)
           const bucket = docsByCategory.get(targetCat)!
@@ -1801,7 +1893,7 @@ export async function runIncrementalDreaming(
                   proof: 1,
                   since: batch.sessionDate,
                   supersedes: effectiveOldId,
-                  ...(located.item.extraMeta ? { extraMeta: located.item.extraMeta } : {}),
+                  extraMeta: { ...(located.item.extraMeta ?? {}), origin: 'dreaming' },
                 },
               ])
               destBucket.dirty = true

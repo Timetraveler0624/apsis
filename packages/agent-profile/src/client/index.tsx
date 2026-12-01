@@ -11,7 +11,9 @@ import type {
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
   PersonaReadResult,
+  RegenerateLastTurnResult,
   TaskHandoffResult,
+  TurnVersionsListResult,
   UpdateAgentProfileInput,
 } from '../types.js'
 
@@ -65,6 +67,8 @@ export interface ApsisAgentProfileClientService {
     readonly note?: string
     readonly cwd?: string
   }): Promise<TaskHandoffResult>
+  regenerateLastTurn(sessionId: string): Promise<RegenerateLastTurnResult>
+  listTurnVersions(sessionId: string): Promise<TurnVersionsListResult>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -148,6 +152,7 @@ export function apply(ctx: Context): () => void {
 
   const invokeAction = async <R = unknown>(
     request: AgentProfileClientActionRequest,
+    options?: { readonly skipRefresh?: boolean },
   ): Promise<R> => {
     const resp = await fetch(ACTIONS_ENDPOINT, {
       method: 'POST',
@@ -166,9 +171,12 @@ export function apply(ctx: Context): () => void {
       if (payload.code) {
         ;(err as Error & { code?: string }).code = payload.code
       }
+      ;(err as Error & { statusCode?: number }).statusCode = resp.status
       throw err
     }
-    await refreshSnapshot()
+    if (!options?.skipRefresh && request.action !== 'list_turn_versions') {
+      await refreshSnapshot()
+    }
     return payload.result as R
   }
 
@@ -213,6 +221,16 @@ export function apply(ctx: Context): () => void {
         ...(opts.note ? { note: opts.note } : {}),
         ...(opts.cwd ? { cwd: opts.cwd } : {}),
       }),
+    regenerateLastTurn: sessionId =>
+      invokeAction<RegenerateLastTurnResult>({
+        action: 'regenerate_last_turn',
+        sessionId,
+      }),
+    listTurnVersions: sessionId =>
+      invokeAction<TurnVersionsListResult>(
+        { action: 'list_turn_versions', sessionId },
+        { skipRefresh: true },
+      ),
   })
   ctx.slots.provideRoot({ hooks: { apsisAgents: store } })
 

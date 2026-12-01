@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, rmdirSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
@@ -12,17 +13,19 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import type { Message } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import {
   Session,
   appendPluginRecord,
   deriveEventMessage,
   foldSurface,
+  isReplacementSurfaceEvent,
   pluginRecordOf,
   type SessionEvent,
   type SessionId,
   type SessionLogOffset,
+  type SessionSeq,
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -49,6 +52,15 @@ import {
   validateDefaultWorkspacePath,
   validateExternalPersonaFilePath,
 } from './store.js'
+import {
+  REGENERATE_SENTINEL_SOURCE_KIND,
+  computeTurnVersionsSummaryFromEvents,
+  extractAssistantTextFromEvents,
+  isOrdinaryUserSurfaceEvent,
+  isRegenerateSentinelMessage,
+  isToolEventOrMessage,
+  turnVersionsProjectionDefinition,
+} from './turn-versions.js'
 import type {
   AgentProfileClientActionRequest,
   AgentProfileRecord,
@@ -58,10 +70,13 @@ import type {
   CustomBundleBackupSummary,
   ModePresetView,
   PersonaReadResult,
+  RegenerateLastTurnResult,
   SessionAgentModeView,
   SessionModeKind,
   TaskHandoffRecord,
   TaskHandoffResult,
+  TurnVersionRecord,
+  TurnVersionsListResult,
   UpdateAgentProfileInput,
 } from './types.js'
 
@@ -69,7 +84,20 @@ export { APSIS_CHAT_ALLOWED_TOOL_NAMES, parseSimpleSkillMarkdown } from './chat-
 export * from './handoff-task.js'
 export * from './sse-bridge.js'
 export * from './store.js'
+export * from './turn-versions.js'
 export * from './types.js'
+
+export interface ApsisRegenerateSentinelMessageSource {
+  readonly kind: 'apsis:regenerate-sentinel'
+  readonly sessionId: string
+  readonly token: string
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'apsis:regenerate-sentinel': ApsisRegenerateSentinelMessageSource
+  }
+}
 
 export interface FrozenPersonaRecord {
   readonly agentId: string
@@ -86,6 +114,7 @@ declare module '@deepseek-ai/dsh-session' {
     }
     'plugin:apsis-agent-profile/frozen-persona': FrozenPersonaRecord
     'plugin:apsis-agent-profile/task-handoff': TaskHandoffRecord
+    'plugin:apsis-agent-profile/turn-versions': TurnVersionRecord
   }
 }
 
@@ -153,6 +182,11 @@ export interface ApsisAgentProfileService {
   }): Promise<TaskHandoffResult>
 
   getTaskHandoffForSession(sessionOrId: Session | string): TaskHandoffRecord | undefined
+
+  /** Path-A in-place regeneration of the trailing completed turn with durable version snapshots. */
+  regenerateLastTurn(sessionOrId: Session | string): Promise<RegenerateLastTurnResult>
+  /** Pure read-only query of superseded assistant reply versions, superseded turns, and tool-turn state. */
+  listTurnVersions(sessionOrId: Session | string): Promise<TurnVersionsListResult>
 
   createCustomBundleBackup(bundleId: string, note?: string): CustomBundleBackupSummary
   listCustomBundleBackups(): readonly CustomBundleBackupSummary[]
@@ -254,6 +288,16 @@ interface LooseMemoryService {
   setSessionMode?(sessionOrId: Session | string, mode: LooseMemoryMode): void
   isMemoryEnabled?(): boolean
   resolveInheritedHandoffMemoryMode?(sessionOrId: Session | string): LooseMemoryMode
+  reconcileReplacementEvent?(
+    sessionOrId: Session | string,
+    replacementEvent: SessionEvent,
+  ): Promise<unknown>
+  reconcileSessionTurnReplacement?(options: {
+    readonly sessionId: string
+    readonly agentId?: string
+    readonly replacedTurnNumbers: readonly number[]
+    readonly rewindDreamSeqTo?: number
+  }): Promise<unknown>
 }
 
 interface HostConnectionGate {
@@ -338,6 +382,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   let lastError: ApsisLastError | null = null
   let webBridge: AgentProfileWebBridgeHandle | undefined
   let unregisterStreamTopic: (() => void) | undefined
+
+  interface SessionCreateContext {
+    readonly explicitPreset: boolean
+    readonly suppressAutoDefaultMode?: boolean
+  }
+  const createRequestContext = new AsyncLocalStorage<SessionCreateContext>()
+  const handoffTargetSessionIds = new Set<string>()
 
   let cachedPresets: ModePresetView[] = [
     {
@@ -1205,45 +1256,55 @@ export function apply(ctx: Context, config: Config = {}): void {
     const createdRootDir = mkdirSync(resolvedCwd, { recursive: true })
     let taskSessionId: string
     try {
-      if (canUseController) {
-        const created = await sessionController!.create({
-          cwd: resolvedCwd,
-          agentPreset: targetPresetId,
-        })
-        taskSessionId = String(created.sessionId).replace(/^s_/, '')
-      } else {
-        const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
-        const defaultModelSvc = (
-          ctx as unknown as {
-            get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
+      taskSessionId = await createRequestContext.run(
+        { explicitPreset: true, suppressAutoDefaultMode: true },
+        async () => {
+          if (canUseController) {
+            const created = await sessionController!.create({
+              cwd: resolvedCwd,
+              agentPreset: targetPresetId,
+            })
+            return String(created.sessionId).replace(/^s_/, '')
           }
-        ).get('agentDefaultModel')
-        const fallbackSel = profile.primaryModel ??
-          defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
-
-        await agentsSvc!.create({
-          sessionId: mintedId,
-          meta: {
-            cwd: resolvedCwd,
-            agentPreset: targetPresetId,
-          },
-          agentOptions: {
-            provider: fallbackSel.provider,
-            model: fallbackSel.model,
-          },
-          setup: async agentCtx => {
-            installModelSelection(agentCtx)
-            if (presetsSvc) {
-              try {
-                await presetsSvc.mount(agentCtx, targetPresetId)
-              } catch {
-                // Allow preset-free unit test harnesses
-              }
+          const mintedId = brandString<SessionId>(`session-${randomUUID()}`)
+          const cleanMintedId = String(mintedId).replace(/^s_/, '')
+          const defaultModelSvc = (
+            ctx as unknown as {
+              get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
             }
-          },
-        })
-        taskSessionId = String(mintedId)
-      }
+          ).get('agentDefaultModel')
+          const fallbackSel = profile.primaryModel ??
+            defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
+
+          handoffTargetSessionIds.add(cleanMintedId)
+          try {
+            await agentsSvc!.create({
+              sessionId: mintedId,
+              meta: {
+                cwd: resolvedCwd,
+                agentPreset: targetPresetId,
+              },
+              agentOptions: {
+                provider: fallbackSel.provider,
+                model: fallbackSel.model,
+              },
+              setup: async agentCtx => {
+                installModelSelection(agentCtx)
+                if (presetsSvc) {
+                  try {
+                    await presetsSvc.mount(agentCtx, targetPresetId)
+                  } catch {
+                    // Allow preset-free unit test harnesses
+                  }
+                }
+              },
+            })
+          } finally {
+            handoffTargetSessionIds.delete(cleanMintedId)
+          }
+          return cleanMintedId
+        },
+      )
 
       await bindSessionToAgent(taskSessionId, profile.agentId, { preservePreset: true })
 
@@ -1313,6 +1374,582 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
       throw err
+    }
+  }
+
+  const resolveActiveSurfaceNodes = (
+    session: Session | undefined,
+    events: readonly SessionEvent[],
+  ): readonly SessionSeq[] => {
+    const liveNodes = (
+      session as unknown as { surface?: { nodes?: readonly SessionSeq[] } } | undefined
+    )?.surface?.nodes
+    if (Array.isArray(liveNodes)) return liveNodes
+    try {
+      return foldSurface(events, getSessionsSvc()?.messageProjections).nodes
+    } catch {
+      return []
+    }
+  }
+
+  const extractTurnNumbersFromEventSlice = (
+    allEvents: readonly SessionEvent[],
+    sliceEvents: readonly SessionEvent[],
+    startSeq: number,
+    endSeq: number,
+  ): number[] => {
+    const sliceSeqSet = new Set<number>(sliceEvents.map(ev => Number(ev.seq)))
+    const turns = new Set<number>()
+    let currentTurn = 0
+    let openTurn: number | null = null
+    let sawExplicitTurnStart = false
+    let pendingAssistantInInferredTurn = false
+
+    for (const ev of allEvents) {
+      const seq = Number(ev.seq)
+      if (seq > endSeq && !sliceSeqSet.has(seq)) continue
+
+      if (ev.type === 'turn/start') {
+        sawExplicitTurnStart = true
+        const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        currentTurn = explicitTurn >= 1 ? explicitTurn : currentTurn + 1
+        openTurn = currentTurn
+        if (seq >= startSeq && seq <= endSeq) {
+          turns.add(currentTurn)
+        }
+        continue
+      }
+      if (ev.type === 'turn/end') {
+        openTurn = null
+        continue
+      }
+      if (!sawExplicitTurnStart) {
+        if (ev.type === 'user/message' && isOrdinaryUserSurfaceEvent(ev)) {
+          if (currentTurn === 0 || pendingAssistantInInferredTurn) {
+            currentTurn += 1
+            pendingAssistantInInferredTurn = false
+          }
+        } else if (ev.type === 'assistant/message') {
+          if (currentTurn === 0) currentTurn = 1
+          pendingAssistantInInferredTurn = true
+        }
+      }
+
+      if (ev.type === 'assistant/message' && (sliceSeqSet.has(seq) || (seq >= startSeq && seq <= endSeq))) {
+        const explicitMsgTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
+        if (Number.isInteger(explicitMsgTurn) && explicitMsgTurn >= 1) {
+          turns.add(explicitMsgTurn)
+        } else if (sawExplicitTurnStart) {
+          if (openTurn !== null && openTurn >= 1) turns.add(openTurn)
+          else if (currentTurn >= 1) turns.add(currentTurn)
+        } else if (currentTurn >= 1) {
+          turns.add(currentTurn)
+        }
+      }
+    }
+
+    return [...turns].sort((a, b) => a - b)
+  }
+
+  const EMPTY_TURN_VERSIONS_LIST: TurnVersionsListResult = {
+    versions: [],
+    supersededTurns: [],
+    lastTurnHasTools: false,
+  }
+
+  const listTurnVersions: ApsisAgentProfileService['listTurnVersions'] = async sessionOrId => {
+    const cleanSid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!cleanSid) {
+      throw new AgentProfileError(
+        'sessionId cannot be empty.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const liveSession = lookupLiveSession(sessionOrId)
+    if (liveSession) {
+      const events = readSessionEventsSafe(liveSession)
+      return computeTurnVersionsSummaryFromEvents(events)
+    }
+
+    const sessionQuerySvc = (
+      ctx as unknown as {
+        get(k: 'sessionQuery'):
+          | {
+              observeSession?(id: SessionId): Promise<{
+                header: Session['header']
+                events: readonly SessionEvent[]
+                [Symbol.dispose]?: () => void
+              }>
+            }
+          | undefined
+      }
+    ).get('sessionQuery')
+
+    if (sessionQuerySvc?.observeSession) {
+      try {
+        const obs = await sessionQuerySvc.observeSession(cleanSid as SessionId)
+        try {
+          return computeTurnVersionsSummaryFromEvents(obs.events)
+        } finally {
+          obs[Symbol.dispose]?.()
+        }
+      } catch {
+        return EMPTY_TURN_VERSIONS_LIST
+      }
+    }
+
+    return EMPTY_TURN_VERSIONS_LIST
+  }
+
+  const resolveOrResumeLiveAgent = async (
+    sessionOrId: Session | string,
+    cleanSid: string,
+  ): Promise<Agent> => {
+    const direct = lookupLiveAgent(sessionOrId)
+    if (direct) return direct
+
+    const sessionController = (
+      ctx as unknown as {
+        get(k: 'sessionController'):
+          | {
+              resolveAgent?(
+                sessionId: SessionId,
+              ): Promise<
+                | { readonly agent: Agent }
+                | { readonly error: { readonly code?: string; readonly message?: string } }
+              >
+            }
+          | undefined
+      }
+    ).get('sessionController')
+
+    if (sessionController && typeof sessionController.resolveAgent === 'function') {
+      const resolved = await sessionController.resolveAgent(cleanSid as SessionId)
+      if (resolved && 'agent' in resolved && resolved.agent) {
+        return resolved.agent
+      }
+      const errCode = resolved && 'error' in resolved ? resolved.error?.code : undefined
+      const errMsg =
+        (resolved && 'error' in resolved ? resolved.error?.message : undefined) ??
+        `Live agent for session "${cleanSid}" not found.`
+      if (errCode === 'session/writer-held') {
+        throw new AgentProfileError(errMsg, 'APSIS_AGENT_SESSION_BUSY', 409)
+      }
+      if (errCode === 'session/subagent-ownership') {
+        throw new AgentProfileError(errMsg, 'APSIS_AGENT_BAD_REQUEST', 400)
+      }
+      if (errCode === 'session/not-found') {
+        throw new AgentProfileError(errMsg, 'APSIS_AGENT_NOT_FOUND', 404)
+      }
+      throw new AgentProfileError(errMsg, 'APSIS_AGENT_CONFLICT', 409)
+    }
+
+    // Fallback for host deployments without `sessionController`: resume cold session directly via `agents.resume`.
+    const agentsSvc = getAgentsSvc()
+    if (agentsSvc && typeof agentsSvc.resume === 'function') {
+      const sessionQuerySvc = (
+        ctx as unknown as {
+          get(k: 'sessionQuery'):
+            | {
+                observeSession?(id: SessionId): Promise<{
+                  header: Session['header']
+                  events: readonly SessionEvent[]
+                  [Symbol.dispose]?: () => void
+                }>
+              }
+            | undefined
+        }
+      ).get('sessionQuery')
+
+      let observedPreset: string | undefined
+      let observedAgentId: string | undefined
+      if (sessionQuerySvc?.observeSession) {
+        let obs:
+          | {
+              header: Session['header']
+              events: readonly SessionEvent[]
+              [Symbol.dispose]?: () => void
+            }
+          | undefined
+        try {
+          obs = await sessionQuerySvc.observeSession(cleanSid as SessionId)
+        } catch {
+          throw new AgentProfileError(
+            `Live agent for session "${cleanSid}" not found.`,
+            'APSIS_AGENT_NOT_FOUND',
+            404,
+          )
+        }
+        try {
+          if (obs.header?.origin === 'subagent') {
+            throw new AgentProfileError(
+              `Session "${cleanSid}" does not support single-chat turn regeneration.`,
+              'APSIS_AGENT_BAD_REQUEST',
+              400,
+            )
+          }
+          const hdrPreset = (obs.header as { agentPreset?: string } | undefined)?.agentPreset?.trim()
+          observedPreset = hdrPreset || undefined
+          for (const ev of obs.events) {
+            if (
+              ev.type === 'agent-preset/selected' &&
+              typeof (ev.data as { agentPreset?: unknown } | undefined)?.agentPreset === 'string'
+            ) {
+              observedPreset = (ev.data as { agentPreset: string }).agentPreset
+            }
+            const rec = pluginRecordOf(ev)
+            if (
+              rec?.type === 'plugin:apsis-agent-profile/binding' &&
+              typeof (rec.data as { agentId?: unknown } | undefined)?.agentId === 'string'
+            ) {
+              observedAgentId = (rec.data as { agentId: string }).agentId
+            }
+          }
+        } finally {
+          obs[Symbol.dispose]?.()
+        }
+      }
+
+      const presetsSvc = getPresetsSvc()
+      const targetPreset = observedPreset ?? presetsSvc?.defaultId
+      const boundProfile = observedAgentId
+        ? store.getProfile(observedAgentId)
+        : store.getProfile(store.getActiveAgentId())
+      const defaultModelSvc = (
+        ctx as unknown as {
+          get(k: 'agentDefaultModel'): Context['agentDefaultModel'] | undefined
+        }
+      ).get('agentDefaultModel')
+      const fallbackSel = boundProfile?.primaryModel ??
+        defaultModelSvc?.currentSelection() ?? { provider: 'mock', model: 'mock-model' }
+
+      try {
+        const resumed = await agentsSvc.resume({
+          resumeSessionId: cleanSid as SessionId,
+          agentOptions: {
+            provider: fallbackSel.provider,
+            model: fallbackSel.model,
+          },
+          setup: async agentCtx => {
+            installModelSelection(agentCtx)
+            if (presetsSvc && targetPreset) {
+              try {
+                await presetsSvc.mount(agentCtx, targetPreset)
+              } catch {
+                // Allow minimal test harnesses without full preset registry
+              }
+            }
+          },
+        })
+        return resumed.agent
+      } catch (err) {
+        if (err instanceof AgentProfileError) throw err
+        const msg = err instanceof Error ? err.message : String(err)
+        if (/not found|ENOENT/i.test(msg)) {
+          throw new AgentProfileError(
+            `Live agent for session "${cleanSid}" not found.`,
+            'APSIS_AGENT_NOT_FOUND',
+            404,
+          )
+        }
+        throw err
+      }
+    }
+
+    throw new AgentProfileError(
+      `Live agent for session "${cleanSid}" not found.`,
+      'APSIS_AGENT_NOT_FOUND',
+      404,
+    )
+  }
+
+  const regenerateLastTurn: ApsisAgentProfileService['regenerateLastTurn'] = async sessionOrId => {
+    const cleanSid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!cleanSid) {
+      throw new AgentProfileError(
+        'sessionId cannot be empty.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    // M4: Resolve already-live agent or transparently resume cold persisted sessions.
+    const liveAgent = await resolveOrResumeLiveAgent(sessionOrId, cleanSid)
+
+    if (!isForegroundAgent(liveAgent) || isSharedGroupSession(liveAgent.session)) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" does not support single-chat turn regeneration.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const isAgentBusy =
+      liveAgent.status === 'running' ||
+      (liveAgent as unknown as { running?: unknown }).running === true
+    if (isAgentBusy) {
+      throw new AgentProfileError(
+        `Session "${cleanSid}" is currently running and cannot regenerate the last turn right now.`,
+        'APSIS_AGENT_SESSION_BUSY',
+        409,
+      )
+    }
+
+    if (
+      typeof liveAgent.runMaintenance !== 'function' ||
+      typeof liveAgent.followup !== 'function'
+    ) {
+      throw new AgentProfileError(
+        `Live agent for session "${cleanSid}" does not support maintenance regeneration.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    let maintenanceOut: {
+      readonly startSeq: number
+      readonly endSeq: number
+      readonly summary: TurnVersionsListResult
+    }
+
+    try {
+      maintenanceOut = await liveAgent.runMaintenance(async () => {
+        const events = readSessionEventsSafe(liveAgent.session)
+        const surfaceNodes = resolveActiveSurfaceNodes(liveAgent.session, events)
+        const eventBySeq = new Map<number, SessionEvent>()
+        for (const ev of events) {
+          eventBySeq.set(Number(ev.seq), ev)
+        }
+
+        // M3: Strictly locate the trailing human-authored ordinary `user/message` (never `retry` or empty control messages).
+        let lastUserIdx = -1
+        for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+          const seq = Number(surfaceNodes[i])
+          if (isOrdinaryUserSurfaceEvent(eventBySeq.get(seq))) {
+            lastUserIdx = i
+            break
+          }
+        }
+
+        if (lastUserIdx === -1) {
+          throw new AgentProfileError(
+            `Session "${cleanSid}" has no completed turn available to regenerate.`,
+            'APSIS_AGENT_NO_REGENERABLE_TURN',
+            400,
+          )
+        }
+
+        const shadowedSeqs = surfaceNodes.slice(lastUserIdx)
+        const tailUserSeq = shadowedSeqs[0]!
+        const endSeq = shadowedSeqs[shadowedSeqs.length - 1]!
+        const origUserEvent = eventBySeq.get(Number(tailUserSeq)) as SessionEvent<'user/message'>
+        const trailingEvents = shadowedSeqs
+          .slice(1)
+          .map(seq => eventBySeq.get(Number(seq)))
+          .filter((ev): ev is SessionEvent => ev !== undefined)
+
+        const hasAssistantReply = trailingEvents.some(ev => ev.type === 'assistant/message')
+        const hasToolsInTrailingTurn =
+          trailingEvents.some(isToolEventOrMessage) ||
+          events.some(ev => Number(ev.seq) > Number(tailUserSeq) && isToolEventOrMessage(ev))
+
+        let replacementEvent: SessionEvent
+        let effectiveStartSeq: number
+        let effectiveEndSeq: number
+        let replacedTurnNumbersForFallback: number[] = []
+
+        if (!hasAssistantReply) {
+          // M2: Recover a dangling replacement `user/message` at the surface tail (e.g. after crash or memory rollback failure).
+          if (!isReplacementSurfaceEvent(origUserEvent) || hasToolsInTrailingTurn) {
+            throw new AgentProfileError(
+              `Session "${cleanSid}" has no completed assistant reply to regenerate.`,
+              'APSIS_AGENT_NO_REGENERABLE_TURN',
+              400,
+            )
+          }
+
+          replacementEvent = origUserEvent
+          effectiveStartSeq = Number(origUserEvent.surfaceOp.startSeq)
+          effectiveEndSeq = Number(origUserEvent.surfaceOp.endSeq)
+
+          const priorCitedSeqs = new Set<number>(
+            Array.isArray(origUserEvent.sourceEventSeqs)
+              ? origUserEvent.sourceEventSeqs.map(s => Number(s))
+              : [],
+          )
+          const priorShadowedEvents = events.filter(ev => {
+            const s = Number(ev.seq)
+            return (
+              s < Number(origUserEvent.seq) &&
+              ((s >= effectiveStartSeq && s <= effectiveEndSeq) || priorCitedSeqs.has(s))
+            )
+          })
+          replacedTurnNumbersForFallback = extractTurnNumbersFromEventSlice(
+            events,
+            priorShadowedEvents,
+            effectiveStartSeq,
+            effectiveEndSeq,
+          )
+
+          const existingSummary = computeTurnVersionsSummaryFromEvents(events)
+          if (!existingSummary.versions.some(v => v.startSeq === effectiveStartSeq)) {
+            const assistantText = extractAssistantTextFromEvents(priorShadowedEvents)
+            const nextVersion =
+              existingSummary.versions.length > 0
+                ? existingSummary.versions[existingSummary.versions.length - 1]!.version + 1
+                : 1
+            const primaryTurn =
+              replacedTurnNumbersForFallback.length > 0
+                ? replacedTurnNumbersForFallback[replacedTurnNumbersForFallback.length - 1]
+                : undefined
+            const recoveredRecord: TurnVersionRecord = {
+              version: nextVersion,
+              replacedAt: new Date().toISOString(),
+              startSeq: effectiveStartSeq,
+              endSeq: effectiveEndSeq,
+              assistantText,
+              ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
+              ...(replacedTurnNumbersForFallback.length > 0
+                ? { supersededTurns: replacedTurnNumbersForFallback }
+                : {}),
+            }
+            appendPluginRecord(
+              liveAgent.session,
+              'plugin:apsis-agent-profile/turn-versions',
+              recoveredRecord,
+            )
+          }
+        } else {
+          // H7: Reject regeneration when the trailing turn executed tool calls or produced tool results.
+          if (hasToolsInTrailingTurn) {
+            throw new AgentProfileError(
+              `Session "${cleanSid}" cannot regenerate the last turn because it includes tool executions.`,
+              'APSIS_REGENERATE_TOOL_TURN_FORBIDDEN',
+              409,
+            )
+          }
+
+          effectiveStartSeq = Number(tailUserSeq)
+          effectiveEndSeq = Number(endSeq)
+
+          const priorSummary = computeTurnVersionsSummaryFromEvents(events)
+          const nextVersion =
+            priorSummary.versions.length > 0
+              ? priorSummary.versions[priorSummary.versions.length - 1]!.version + 1
+              : 1
+          const assistantText = extractAssistantTextFromEvents(trailingEvents)
+          replacedTurnNumbersForFallback = extractTurnNumbersFromEventSlice(
+            events,
+            trailingEvents,
+            effectiveStartSeq,
+            effectiveEndSeq,
+          )
+          const primaryTurn =
+            replacedTurnNumbersForFallback.length > 0
+              ? replacedTurnNumbersForFallback[replacedTurnNumbersForFallback.length - 1]
+              : undefined
+
+          const replacementMessage = createUserMessage({
+            content: structuredClone(origUserEvent.data.content),
+            source: { kind: 'user' },
+          })
+
+          // M2: Write `ReplacementSurfaceEvent` BEFORE `turn-versions` so a failed replacement leaves zero stale history!
+          replacementEvent = liveAgent.session.append('user/message', replacementMessage, {
+            surfaceOp: { op: 'replace', startSeq: tailUserSeq, endSeq },
+            sourceEventSeqs: [...shadowedSeqs],
+          })
+
+          const versionRecord: TurnVersionRecord = {
+            version: nextVersion,
+            replacedAt: new Date().toISOString(),
+            startSeq: effectiveStartSeq,
+            endSeq: effectiveEndSeq,
+            assistantText,
+            ...(primaryTurn !== undefined ? { turn: primaryTurn } : {}),
+            ...(replacedTurnNumbersForFallback.length > 0
+              ? { supersededTurns: replacedTurnNumbersForFallback }
+              : {}),
+          }
+          appendPluginRecord(
+            liveAgent.session,
+            'plugin:apsis-agent-profile/turn-versions',
+            versionRecord,
+          )
+        }
+
+        // H4: Strictly await memory rollback BEFORE exiting maintenance & waking the model!
+        // Any rollback failure aborts regeneration without invoking `liveAgent.followup(sentinel)`.
+        const memSvc = getMemorySvc()
+        if (memSvc) {
+          if (typeof memSvc.reconcileReplacementEvent === 'function') {
+            await memSvc.reconcileReplacementEvent(liveAgent.session, replacementEvent)
+          } else if (
+            typeof memSvc.reconcileSessionTurnReplacement === 'function' &&
+            replacedTurnNumbersForFallback.length > 0
+          ) {
+            await memSvc.reconcileSessionTurnReplacement({
+              sessionId: cleanSid,
+              agentId: resolveAgentIdForSession(liveAgent.session),
+              replacedTurnNumbers: replacedTurnNumbersForFallback,
+              rewindDreamSeqTo: Math.max(0, effectiveStartSeq - 1),
+            })
+          }
+        }
+
+        const finalSummary = computeTurnVersionsSummaryFromEvents(
+          readSessionEventsSafe(liveAgent.session),
+        )
+        return {
+          startSeq: effectiveStartSeq,
+          endSeq: effectiveEndSeq,
+          summary: finalSummary,
+        }
+      })
+    } catch (err) {
+      if (err instanceof AgentProfileError) throw err
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/already has active work/i.test(msg)) {
+        throw new AgentProfileError(
+          `Session "${cleanSid}" is currently busy and cannot regenerate right now.`,
+          'APSIS_AGENT_SESSION_BUSY',
+          409,
+        )
+      }
+      throw err
+    }
+
+    const sentinel = createUserMessage({
+      content: [],
+      source: {
+        kind: REGENERATE_SENTINEL_SOURCE_KIND,
+        sessionId: cleanSid,
+        token: randomUUID(),
+      },
+    })
+    liveAgent.followup(sentinel)
+    emitChange()
+
+    const totalVersions = maintenanceOut.summary.versions.length + 1
+    return {
+      sessionId: cleanSid,
+      startSeq: maintenanceOut.startSeq,
+      endSeq: maintenanceOut.endSeq,
+      versionIndex: totalVersions,
+      totalVersions,
+      supersededRange: {
+        startSeq: maintenanceOut.startSeq,
+        endSeq: maintenanceOut.endSeq,
+      },
+      supersededTurns: maintenanceOut.summary.supersededTurns,
+      lastTurnHasTools: maintenanceOut.summary.lastTurnHasTools,
+      previousVersions: maintenanceOut.summary.versions,
     }
   }
 
@@ -1476,6 +2113,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     selectSessionMode,
     handoffToTaskSession,
     getTaskHandoffForSession,
+    regenerateLastTurn,
+    listTurnVersions,
     createCustomBundleBackup(bundleId, note) {
       const snap = store.createCustomBundleBackup(bundleId, note)
       emitChange()
@@ -1514,8 +2153,94 @@ export function apply(ctx: Context, config: Config = {}): void {
       frozenBlockedSkillsBySession.clear()
       warnedOverlapSessions.clear()
       startedSessions.clear()
+      handoffTargetSessionIds.clear()
       ctx.apsisAgentProfile = undefined as unknown as ApsisAgentProfileService
     }
+  })
+
+  // H5/H7: Register DSH `SessionProjection` unit for `'plugin:apsis-agent-profile/turn-versions'` (`summary: false`)
+  // so frontend slots reactively observe `versions`, `supersededTurns`, and `lastTurnHasTools`.
+  ctx.inject(['sessionProjections' as never], child => {
+    const projSvc = (
+      child as unknown as {
+        sessionProjections?: {
+          register?: (def: unknown) => unknown
+        }
+      }
+    ).sessionProjections
+    if (!projSvc || typeof projSvc.register !== 'function') return
+    child.effect(() => {
+      const reg = projSvc.register!(turnVersionsProjectionDefinition)
+      if (reg && typeof (reg as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(reg).catch(err => {
+          reportError('agent-profile:turn-versions-projection', err)
+        })
+      }
+      return () => {
+        if (typeof reg === 'function') {
+          void (reg as () => unknown)()
+        }
+      }
+    })
+  })
+
+  // M5: Track whether `agentPreset` was explicitly supplied vs omitted on `sessionController.create` / `agents.create`
+  // using per-request `AsyncLocalStorage` so explicit `'apsis-task'` is never overwritten and concurrent creations stay isolated.
+  ctx.inject(['sessionController'], child => {
+    child.effect(() => {
+      const ctrl = child.sessionController as unknown as
+        | { create?: (...args: unknown[]) => unknown }
+        | undefined
+      if (!ctrl || typeof ctrl.create !== 'function') return () => {}
+      const hasOwnCreate = Object.prototype.hasOwnProperty.call(ctrl, 'create')
+      const origCreate = ctrl.create
+      ctrl.create = function wrappedSessionControllerCreate(
+        this: unknown,
+        ...args: unknown[]
+      ) {
+        if (createRequestContext.getStore() !== undefined) {
+          return origCreate.apply(this, args)
+        }
+        const request = args[0] as { readonly agentPreset?: unknown } | undefined
+        const explicitPreset =
+          typeof request?.agentPreset === 'string' && request.agentPreset.trim().length > 0
+        return createRequestContext.run({ explicitPreset }, () => origCreate.apply(this, args))
+      }
+      return () => {
+        if (hasOwnCreate) ctrl.create = origCreate
+        else delete (ctrl as Record<string, unknown>).create
+      }
+    })
+  })
+
+  ctx.inject(['agents'], child => {
+    child.effect(() => {
+      const agentsSvc = child.agents as unknown as
+        | { create?: (...args: unknown[]) => unknown }
+        | undefined
+      if (!agentsSvc || typeof agentsSvc.create !== 'function') return () => {}
+      const hasOwnCreate = Object.prototype.hasOwnProperty.call(agentsSvc, 'create')
+      const origCreate = agentsSvc.create
+      agentsSvc.create = function wrappedAgentsCreate(
+        this: unknown,
+        ...args: unknown[]
+      ) {
+        if (createRequestContext.getStore() !== undefined) {
+          return origCreate.apply(this, args)
+        }
+        const options = args[0] as
+          | { readonly meta?: { readonly agentPreset?: unknown } }
+          | undefined
+        const explicitPreset =
+          typeof options?.meta?.agentPreset === 'string' &&
+          options.meta.agentPreset.trim().length > 0
+        return createRequestContext.run({ explicitPreset }, () => origCreate.apply(this, args))
+      }
+      return () => {
+        if (hasOwnCreate) agentsSvc.create = origCreate
+        else delete (agentsSvc as Record<string, unknown>).create
+      }
+    })
   })
 
   // Register `agents` topic on `/api/apsis/stream` multiplexed SSE hub
@@ -1730,14 +2455,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  ctx.on('agent/created', ({ agent }) => {
+  ctx.on('agent/created', async ({ agent }): Promise<undefined> => {
     try {
-      if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return
+      if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return undefined
       hydrateSessionRecords(agent.session)
       const sid = String(agent.session.id).replace(/^s_/, '')
       if (hasSessionStarted(agent.session)) {
         ensureSessionIdentityAndPersonaFrozen(agent.session)
-        return
+        return undefined
       }
 
       if (
@@ -1763,12 +2488,55 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
             getMemorySvc()?.bindSessionToAgent?.(agent.session, activeId)
           }
+
+          // Inherit `activeProfile.defaultMode` on blank new sessions when `agentPreset` was omitted
+          // (never overriding explicitly specified presets including explicit `'apsis-task'`, or task-handoff creations).
+          const reqCtx = createRequestContext.getStore()
+          const isHandoffTarget =
+            handoffTargetSessionIds.has(sid) || reqCtx?.suppressAutoDefaultMode === true
+          const hasExplicitCreatePreset = reqCtx?.explicitPreset === true
+          if (!isHandoffTarget && !hasExplicitCreatePreset && !hasSessionStarted(agent.session)) {
+            const events = readSessionEventsSafe(agent.session)
+            const hasExplicitSelection = events.some(ev => ev.type === 'agent-preset/selected')
+            if (!hasExplicitSelection) {
+              const presetsSvc = getPresetsSvc()
+              const globalDefaultPreset =
+                presetsSvc?.defaultId ??
+                cachedPresets.find(p => p.isDefault)?.presetId ??
+                'apsis-task'
+              const headerPreset = (
+                agent.session.header as { agentPreset?: string } | undefined
+              )?.agentPreset?.trim()
+              const currentPreset = resolvePresetForSession(agent.session, agent)
+              const atGlobalDefault =
+                headerPreset !== undefined && headerPreset.length > 0
+                  ? headerPreset === globalDefaultPreset
+                  : currentPreset === null || currentPreset === globalDefaultPreset
+              const wantedPreset = normalizeModeToPresetId(activeProfile.defaultMode)
+              if (atGlobalDefault && wantedPreset !== currentPreset) {
+                if (presetsSvc) {
+                  try {
+                    await presetsSvc.select(agent, wantedPreset)
+                  } catch {
+                    // Keep current preset if wantedPreset is not registered in minimal setups
+                  }
+                } else if (typeof (agent.session as { append?: unknown }).append === 'function') {
+                  try {
+                    agent.session.append('agent-preset/selected', { agentPreset: wantedPreset })
+                  } catch {
+                    // Stub session or session/created still announcing
+                  }
+                }
+              }
+            }
+          }
         }
       }
       emitChange()
     } catch (err) {
       reportError('agent-profile:agent-created', err)
     }
+    return undefined
   })
 
   const cleanupSession = (sidRaw: string): void => {
@@ -1826,6 +2594,32 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       let messages = decision.messages
+
+      // Path-A regeneration sentinel interception:
+      // replace the private wakeup sentinel with a zero-content `runtime-context` marker so DSH enters
+      // the model step directly over the replacement `user/message` with zero extra user logs & zero empty LLM messages!
+      const hasRegenerateSentinel =
+        payload.messages.some(isRegenerateSentinelMessage) ||
+        messages.some(isRegenerateSentinelMessage)
+      if (hasRegenerateSentinel) {
+        const remaining = messages.filter(
+          m =>
+            !isRegenerateSentinelMessage(m) &&
+            (m.source as { kind?: string } | undefined)?.kind !== 'runtime-context',
+        )
+        return {
+          kind: 'enter',
+          messages:
+            remaining.length > 0
+              ? remaining
+              : [
+                  createUserMessage({
+                    content: [],
+                    source: { kind: 'runtime-context' } as never,
+                  }),
+                ],
+        }
+      }
 
       // Inject `<apsis-task-handoff>` context on Turn 1 Step 1 for task sessions spawned via `handoffToTaskSession`
       if (payload.turn === 1 && payload.step === 1) {
@@ -2231,6 +3025,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           return service.listCustomBundleBackups()
         case 'rollback_custom_bundle':
           return service.rollbackCustomBundleBackup(payload.backupId)
+        case 'regenerate_last_turn':
+          return regenerateLastTurn(payload.sessionId)
+        case 'list_turn_versions':
+          return listTurnVersions(payload.sessionId)
         default: {
           const unknownAction = String((payload as { action?: unknown }).action)
           throw new AgentProfileError(

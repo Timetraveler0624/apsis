@@ -34,6 +34,12 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     sessionId: z.string(),
     reason: z.string(),
   }),
+  list_session_items: z.object({
+    action: z.const('list_session_items').required(),
+    sessionId: z.string().required(),
+    agentId: z.string(),
+    includeInvalidated: z.boolean(),
+  }),
   preview_delete_session: z.object({
     action: z.const('preview_delete_session').required(),
     sessionId: z.string().required(),
@@ -43,6 +49,8 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     action: z.const('delete_session').required(),
     sessionId: z.string().required(),
     agentId: z.string(),
+    forbidLive: z.boolean(),
+    activeSessionId: z.string(),
   }),
   propose_growth_draft: z.object({
     action: z.const('propose_growth_draft').required(),
@@ -135,7 +143,9 @@ export function mountMemoryWebRoutes(
             : undefined
         const status =
           explicitStatus ??
-          (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' || code === 'APSIS_MEMORY_CONFLICT'
+          (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' ||
+          code === 'APSIS_MEMORY_CONFLICT' ||
+          code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN'
             ? 409
             : code === 'APSIS_MEMORY_PERMISSION_DENIED'
               ? 403

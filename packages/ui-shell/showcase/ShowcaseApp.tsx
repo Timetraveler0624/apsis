@@ -11,6 +11,7 @@ import {
   type ShellMetrics,
 } from '../src/client/shell/layout-store.ts'
 import { ShellCrashScreen, SlotCrashFallback } from '../src/client/shell/SlotErrorBoundary.tsx'
+import { Batch2Showcase, type Batch2StateId } from './Batch2Showcase.tsx'
 import { SingleChatShowcase, type ChatScenarioMode } from './SingleChatShowcase.tsx'
 import styles from './ShowcaseApp.module.css'
 
@@ -398,7 +399,56 @@ function PanelIcon(): ReactNode {
   )
 }
 
+const BATCH2_STATE_IDS = new Set<string>([
+  'b2-home',
+  'b2-chat',
+  'b2-task',
+  'b2-drawer',
+  'b2-prism-popovers',
+  'b2-streaming',
+  'b2-states',
+  'b2-atlas',
+])
+
+function detectBatch2Initial(): {
+  readonly enabled: boolean
+  readonly stateId: Batch2StateId
+  readonly theme: ShowcaseThemeId
+  readonly showHud: boolean
+} {
+  if (typeof window === 'undefined') {
+    return { enabled: false, stateId: 'b2-chat', theme: 'nord', showHud: true }
+  }
+  const params = new URLSearchParams(window.location.search)
+  const rawState = params.get('state') ?? ''
+  const enabled = params.get('mode') === 'batch2' || BATCH2_STATE_IDS.has(rawState)
+  const stateId: Batch2StateId = BATCH2_STATE_IDS.has(rawState)
+    ? (rawState as Batch2StateId)
+    : 'b2-chat'
+  const theme: ShowcaseThemeId = params.get('theme') === 'graphite' ? 'graphite' : 'nord'
+  const showHud = params.get('hud') !== '0'
+  return { enabled, stateId, theme, showHud }
+}
+
 export function ShowcaseApp(): ReactNode {
+  const b2Init = useMemo(() => detectBatch2Initial(), [])
+  const [batch2Active, setBatch2Active] = useState(b2Init.enabled)
+
+  if (batch2Active) {
+    return (
+      <Batch2Showcase
+        initialState={b2Init.stateId}
+        initialTheme={b2Init.theme}
+        initialShowHud={b2Init.showHud}
+        onSwitchToBatch1={() => setBatch2Active(false)}
+      />
+    )
+  }
+
+  return <Batch1ShowcaseApp onSwitchToBatch2={() => setBatch2Active(true)} />
+}
+
+function Batch1ShowcaseApp({ onSwitchToBatch2 }: { readonly onSwitchToBatch2: () => void }): ReactNode {
   const initial = useMemo(() => parseInitialQuery(), [])
   const initialPreset = PRESET_MAP.get(initial.stateId)!
 
@@ -797,6 +847,14 @@ export function ShowcaseApp(): ReactNode {
             onClick={() => setTheme(prev => (prev === 'nord' ? 'graphite' : 'nord'))}
           >
             {theme === 'nord' ? 'Nord' : 'Graphite'}
+          </button>
+          <span className={styles.hudSep} />
+          <button
+            type="button"
+            className={styles.hudBtn}
+            onClick={onSwitchToBatch2}
+          >
+            v0.3 总览
           </button>
         </div>
       )}

@@ -1,0 +1,1378 @@
+import {
+  createElement,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
+import {
+  APSIS_SHELL_LOCALE_NS,
+  createShellTranslator,
+  type ShellTranslate,
+} from '../i18n.js'
+import {
+  createApsisStoreHooks,
+  normalizeApsisSessionId,
+  readApsisClients,
+  resolveSessionAgentView,
+  useApsisStoreSlice,
+  type ApsisServiceLookupLike,
+  type ApsisSessionMemoryItemLike,
+} from '../chat/apsis-stores.js'
+import {
+  readPersistedRightbarWidth,
+  type ApsisLayoutStore,
+  type HostObservable,
+  type StorageLike,
+} from '../shell/layout-store.js'
+import { ApsisConversationWing } from './ApsisConversationWing.js'
+import {
+  buildChangesSummaryUrl,
+  buildWingConversationData,
+  computeMemoryRefreshKey,
+  extractWorkspaceChangesAnnouncements,
+  parseHostChangesSummary,
+  type WingCardMode,
+  type WingChangedFileInput,
+  type WingChangedFileItem,
+  type WingHostChangesSummaryLike,
+  type WingMediaAttachmentItem,
+  type WingSessionEventLike,
+  type WingSessionRecordLike,
+  type WingTimelineSnapshotLike,
+} from './wing-model.js'
+
+// ---------------------------------------------------------------------------
+// DSH `ui-sidebar-right` contract constants
+// ---------------------------------------------------------------------------
+
+/** Stage 1 tab definition ID & Stage 2 keyed slot key (`sidebar.right.pane.tab`). */
+export const APSIS_CONTEXT_TAB_ID = 'apsis-context-tab'
+
+/** Tab kind passed to `ctx.sidebarRight.openTab('apsis-context')`. */
+export const APSIS_CONTEXT_TAB_KIND = 'apsis-context'
+
+/** Native DSH guide kind opened by the `+` button (preserves terminal/browser/files/documentpreview). */
+export const DSH_SIDEBAR_GUIDE_KIND = 'guide'
+
+/** DSH `ui-sidebar-right` per-session layout persistence prefix. */
+export const DSH_SIDEBAR_RIGHT_STORAGE_PREFIX = 'dsh.sidebar-right.v1.'
+
+/** Default viewport width breakpoint (px) above which unpersisted sessions auto-open `apsis-context`. */
+export const DEFAULT_WING_AUTO_OPEN_BREAKPOINT = 1600
+
+/** DSH `ui-deliverables` changes-review resource prefix for diff opening. */
+const CHANGES_REVIEW_ADDRESS_PREFIX = 'dsh-resource://changes-review/session/'
+
+const MAX_AUTO_OPEN_RETRIES = 3
+
+// ---------------------------------------------------------------------------
+// Defensive DSH `ui-sidebar-right` & slot interfaces (zero hard coupling)
+// ---------------------------------------------------------------------------
+
+export interface SidebarRightGuideEntryLike {
+  readonly id: string
+  readonly order: number
+  readonly title: () => string
+  readonly description?: () => string
+}
+
+export interface SidebarRightTabDefinitionLike {
+  readonly id: string
+  readonly kind: string
+  readonly multiple?: boolean
+  readonly keepMounted?: boolean
+  readonly patterns?: readonly string[]
+  readonly priority?: 'extension' | 'builtin' | 'fallback'
+  readonly canOpen?: (address: string) => boolean
+  readonly title: (address: string) => string
+  readonly guide?: readonly SidebarRightGuideEntryLike[]
+}
+
+export interface SidebarRightTabsRegistryLike {
+  register(definition: SidebarRightTabDefinitionLike): () => void
+}
+
+export interface SidebarRightTabRecordLike {
+  readonly id: string
+  readonly kind: string
+  readonly contentId?: string
+  readonly title?: string
+}
+
+export interface SidebarRightOpenTabEntryLike {
+  readonly sessionId: string
+  readonly tabId: string
+  readonly kind: string
+  readonly contentId?: string
+}
+
+export interface SidebarRightServiceLike {
+  readonly mounted: HostObservable<string | undefined>
+  readonly openTabs?: HostObservable<readonly SidebarRightOpenTabEntryLike[]>
+  openTab(kind: string, options?: Record<string, unknown>): void
+  openResource?(address: string, options?: Record<string, unknown>): void
+  isExpanded?(): boolean
+  toggleExpanded?(): void
+  active?(): SidebarRightTabRecordLike | undefined
+  tabsIn?(sessionId: string): readonly SidebarRightTabRecordLike[]
+  close?(tabId: string): void
+  closeIn?(sessionId: string, tabId: string): void
+}
+
+export interface RightWingSlotRegisterOptions {
+  readonly name: string
+  readonly key?: string
+  readonly id?: string
+  readonly priority?: number
+  readonly locale?: string
+}
+
+export interface RightWingSlotRegistryLike {
+  register(
+    options: RightWingSlotRegisterOptions,
+    component: (props: never) => ReactNode,
+  ): () => void
+  inject?(slotName: string, callback: () => () => void): () => void
+}
+
+export interface RightWingContextLike extends ApsisServiceLookupLike {
+  readonly slots: RightWingSlotRegistryLike
+  readonly sidebarRightTabs?: SidebarRightTabsRegistryLike
+  readonly sidebarRight?: SidebarRightServiceLike
+}
+
+export interface SidebarRightTabActionsLike {
+  openResource?(address: string, options?: Record<string, unknown>): void
+  openTab?(kind: string, options?: Record<string, unknown>): void
+  close?(): void
+}
+
+export interface SidebarRightTabInfoLike {
+  readonly sidebar?: {
+    readonly expanded?: boolean
+    readonly fullscreen?: boolean
+  }
+  readonly panel?: {
+    readonly id?: string
+    readonly isFloating?: boolean
+  }
+  readonly tab?: {
+    readonly id?: string
+    readonly kind?: string
+    readonly contentId?: string
+    readonly title?: string
+    readonly visible?: boolean
+    readonly actions?: SidebarRightTabActionsLike
+  }
+}
+
+export interface ApsisContextTabSlotRuntimeProps {
+  readonly sessionId?: string
+  readonly useTabInfo?: () => SidebarRightTabInfoLike | undefined
+  readonly useChat?: <R>(selector: (snapshot: unknown) => R) => R
+  readonly useSession?: <R>(selector: (snapshot: unknown) => R) => R
+  readonly useSessions?: <R>(selector: (snapshot: unknown) => R) => R
+  readonly useProjection?: <R = unknown>(key: string, selector?: (value: unknown) => R) => R
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export type ResolveWingTranslate = (
+  slotT?: (key: string, params?: Record<string, unknown>) => string,
+) => ShellTranslate
+
+export interface RegisterRightWingOptions {
+  readonly resolveT?: ResolveWingTranslate
+  /** Notifies the outer shell when presentation should switch between floating card and full-height docked wing. */
+  readonly onCardModeChange?: (mode: WingCardMode) => void
+  /** Reads current application/viewport width in px (defaults to `window.innerWidth`). */
+  readonly getViewportWidth?: () => number
+  /** Viewport threshold for auto-opening `apsis-context` on unpersisted sessions (default `1600`). */
+  readonly autoOpenBreakpoint?: number
+  /** Storage inspected for `dsh.sidebar-right.v1.<sessionId>` (defaults to `localStorage`). */
+  readonly storage?: Pick<StorageLike, 'getItem'> | null
+  /** Optional shell layout store used to detect manual drag-resize width & fullscreen state. */
+  readonly layoutStore?: Pick<ApsisLayoutStore, 'state' | 'getState'>
+  /** Explicit predicate overriding manual-width detection. */
+  readonly hasManualWidth?: () => boolean
+  /** Optional observable that notifies when active rightbar tab changes (useful in tests/hosts). */
+  readonly activeTabObservable?: HostObservable<SidebarRightTabRecordLike | undefined>
+  /** Optional supplemental data providers when not available directly from slot hooks. */
+  readonly getSessionEvents?: (sessionId: string) => readonly WingSessionEventLike[] | undefined
+  readonly getChangedFiles?: (sessionId: string) => readonly WingChangedFileInput[] | undefined
+  readonly getSessions?: () => readonly WingSessionRecordLike[] | undefined
+  readonly getExtraMedia?: (sessionId: string) => readonly WingMediaAttachmentItem[] | undefined
+  readonly getSessionSkills?: (
+    sessionId: string,
+  ) => readonly (string | { readonly name: string; readonly description?: string })[] | undefined
+  /** Optional Host `api/changes.summary` fetcher override (defaults to `globalThis.fetch`). */
+  readonly fetchChangesSummary?: (
+    sessionId: string,
+    seq: number,
+    signal: AbortSignal,
+  ) => Promise<WingHostChangesSummaryLike | null>
+  /** Optional override callbacks for diff / subagent / handoff navigation. */
+  readonly onOpenFileDiff?: (file: WingChangedFileItem, sessionId: string) => void
+  readonly onSelectSession?: (targetSessionId: string) => void
+  /** Reserved Phase 5 `/btw` side-question extension mount point. */
+  readonly sideQuestionSlot?: ReactNode
+  readonly renderSideQuestionSlot?: (sessionId: string) => ReactNode
+}
+
+export interface RightWingControllerHandle {
+  /** Idempotent teardown unregistering tab definition, keyed slot, subscriptions, and timers. */
+  readonly dispose: () => void
+  /** Re-evaluates active rightbar tab + manual width state and notifies `onCardModeChange` if changed. */
+  readonly syncCardMode: () => WingCardMode
+  /** Sets or clears the user's explicit floating-card / docked-wing toggle override. */
+  readonly setManualModeOverride: (mode: WingCardMode | null) => WingCardMode
+  /** Returns the current resolved card mode. */
+  readonly getCardMode: () => WingCardMode
+}
+
+// ---------------------------------------------------------------------------
+// Pure decision helpers (100% unit-testable)
+// ---------------------------------------------------------------------------
+
+function resolveDefaultStorage(
+  provided?: Pick<StorageLike, 'getItem'> | null,
+): Pick<StorageLike, 'getItem'> | null {
+  if (provided !== undefined) return provided
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Checks whether DSH `ui-sidebar-right` has already persisted a layout for `sessionId`
+ * under `localStorage['dsh.sidebar-right.v1.<sessionId>']`.
+ */
+export function hasPersistedSidebarRightLayout(
+  sessionId: string | null | undefined,
+  storage?: Pick<StorageLike, 'getItem'> | null,
+): boolean {
+  if (typeof sessionId !== 'string') return false
+  const trimmed = sessionId.trim()
+  if (!trimmed) return false
+  const store = resolveDefaultStorage(storage)
+  if (!store) return false
+  try {
+    return store.getItem(`${DSH_SIDEBAR_RIGHT_STORAGE_PREFIX}${trimmed}`) !== null
+  } catch {
+    return false
+  }
+}
+
+export interface ShouldAutoOpenApsisContextInput {
+  readonly sessionId: string | null | undefined
+  readonly viewportWidth: number
+  readonly breakpoint?: number
+  readonly storage?: Pick<StorageLike, 'getItem'> | null
+  readonly openTabsForSession?: readonly { readonly kind: string }[]
+  readonly alreadyAutoOpened?: boolean
+}
+
+/**
+ * Determines whether mounting `sessionId` should auto-open the `apsis-context` tab:
+ * - Requires `viewportWidth >= breakpoint` (`1600` by default); `< 1600` stays collapsed.
+ * - Requires no persisted `dsh.sidebar-right.v1.<sessionId>` entry in `localStorage`.
+ * - Skips sessions already auto-opened or already holding open tabs in memory.
+ */
+export function shouldAutoOpenApsisContext(input: ShouldAutoOpenApsisContextInput): boolean {
+  if (typeof input.sessionId !== 'string' || input.sessionId.trim().length === 0) {
+    return false
+  }
+  const breakpoint = input.breakpoint ?? DEFAULT_WING_AUTO_OPEN_BREAKPOINT
+  if (!Number.isFinite(input.viewportWidth) || input.viewportWidth < breakpoint) {
+    return false
+  }
+  if (input.alreadyAutoOpened) {
+    return false
+  }
+  if (Array.isArray(input.openTabsForSession) && input.openTabsForSession.length > 0) {
+    return false
+  }
+  return !hasPersistedSidebarRightLayout(input.sessionId, input.storage)
+}
+
+export interface ResolveWingCardModeInput {
+  readonly activeTabKind: string | null | undefined
+  readonly openTabKinds?: readonly string[]
+  readonly hasManualWidth?: boolean
+  readonly manualModeOverride?: WingCardMode | null
+  readonly isFullscreen?: boolean
+}
+
+/**
+ * Resolves whether the outer shell should present the right wing as a content-fitted
+ * `'floating-card'` or a full-height `'docked-wing'`:
+ * - Heavy engineering tabs (`terminal`, `files`, `browser`, `changes-review`, `diff`,
+ *   `documentpreview`, `guide`, etc.) or fullscreen mode ALWAYS resolve to `'docked-wing'`.
+ * - When `apsis-context` is active: respects explicit user toggle (`manualModeOverride`),
+ *   otherwise expands to `'docked-wing'` when manually drag-widened, else `'floating-card'`.
+ */
+export function resolveWingCardMode(input: ResolveWingCardModeInput): WingCardMode {
+  if (input.isFullscreen) {
+    return 'docked-wing'
+  }
+
+  const activeKind = typeof input.activeTabKind === 'string' ? input.activeTabKind.trim() : ''
+  if (activeKind.length > 0 && activeKind !== APSIS_CONTEXT_TAB_KIND) {
+    return 'docked-wing'
+  }
+
+  if (activeKind === APSIS_CONTEXT_TAB_KIND) {
+    if (input.manualModeOverride === 'floating-card' || input.manualModeOverride === 'docked-wing') {
+      return input.manualModeOverride
+    }
+    return input.hasManualWidth ? 'docked-wing' : 'floating-card'
+  }
+
+  // Fallback when `active()` is unavailable: inspect open tabs for non-context engineering tabs.
+  if (Array.isArray(input.openTabKinds) && input.openTabKinds.length > 0) {
+    const hasHeavyEngineeringTab = input.openTabKinds.some(
+      kind => typeof kind === 'string' && kind.trim().length > 0 && kind.trim() !== APSIS_CONTEXT_TAB_KIND,
+    )
+    if (hasHeavyEngineeringTab) {
+      return 'docked-wing'
+    }
+  }
+
+  if (input.manualModeOverride === 'floating-card' || input.manualModeOverride === 'docked-wing') {
+    return input.manualModeOverride
+  }
+  return input.hasManualWidth ? 'docked-wing' : 'floating-card'
+}
+
+// ---------------------------------------------------------------------------
+// Defensive DSH snapshot extractors (referentially stable for useSyncExternalStore)
+// ---------------------------------------------------------------------------
+
+const EMPTY_EVENTS: readonly WingSessionEventLike[] = Object.freeze([])
+const EMPTY_SESSIONS: readonly WingSessionRecordLike[] = Object.freeze([])
+const EMPTY_SKILLS: readonly (string | { readonly name: string; readonly description?: string })[] =
+  Object.freeze([])
+const EMPTY_CHANGED_FILES: readonly WingChangedFileInput[] = Object.freeze([])
+const EMPTY_MEDIA: readonly WingMediaAttachmentItem[] = Object.freeze([])
+const EMPTY_SAVED_ITEMS: readonly ApsisSessionMemoryItemLike[] = Object.freeze([])
+const EMPTY_SUMMARIES_BY_SEQ: Readonly<Record<number, WingHostChangesSummaryLike>> =
+  Object.freeze({})
+
+const chatEventsCache = new WeakMap<object, readonly WingSessionEventLike[]>()
+const bindingEventsCache = new WeakMap<object, readonly WingSessionEventLike[]>()
+const sessionsListCache = new WeakMap<object, readonly WingSessionRecordLike[]>()
+const skillsProjectionCache = new WeakMap<
+  object,
+  readonly (string | { readonly name: string; readonly description?: string })[]
+>()
+
+function extractChatEventsFromSnapshot(snapshot: unknown): readonly WingSessionEventLike[] {
+  if (!snapshot || typeof snapshot !== 'object') return EMPTY_EVENTS
+  const cached = chatEventsCache.get(snapshot)
+  if (cached) return cached
+
+  const rec = snapshot as Record<string, unknown>
+  let resolved: readonly WingSessionEventLike[] = EMPTY_EVENTS
+
+  const legacy = rec.legacy as Record<string, unknown> | undefined
+  if (legacy && Array.isArray(legacy.nodes)) {
+    resolved = legacy.nodes as readonly WingSessionEventLike[]
+  } else {
+    const nodesStore = rec.nodes as { values?: () => readonly unknown[] } | undefined
+    if (nodesStore && typeof nodesStore.values === 'function') {
+      const values = nodesStore.values()
+      if (Array.isArray(values)) {
+        resolved = values as readonly WingSessionEventLike[]
+      }
+    } else if (Array.isArray(rec.events)) {
+      resolved = rec.events as readonly WingSessionEventLike[]
+    } else if (Array.isArray(rec.nodes)) {
+      resolved = rec.nodes as readonly WingSessionEventLike[]
+    }
+  }
+
+  chatEventsCache.set(snapshot, resolved)
+  return resolved
+}
+
+function extractChatTimelineFromSnapshot(snapshot: unknown): WingTimelineSnapshotLike | undefined {
+  if (!snapshot || typeof snapshot !== 'object') return undefined
+  const timeline = (snapshot as Record<string, unknown>).timeline
+  if (!timeline || typeof timeline !== 'object') return undefined
+  return timeline as WingTimelineSnapshotLike
+}
+
+function extractBindingEventsFromSnapshot(snapshot: unknown): readonly WingSessionEventLike[] {
+  if (!snapshot || typeof snapshot !== 'object') return EMPTY_EVENTS
+  const cached = bindingEventsCache.get(snapshot)
+  if (cached) return cached
+
+  const rec = snapshot as Record<string, unknown>
+  let resolved: readonly WingSessionEventLike[] = EMPTY_EVENTS
+  if (Array.isArray(rec.entries)) {
+    const out: WingSessionEventLike[] = []
+    for (const entry of rec.entries) {
+      if (!entry || typeof entry !== 'object') continue
+      const ev = (entry as { readonly event?: unknown }).event ?? entry
+      if (ev && typeof ev === 'object') {
+        out.push(ev as WingSessionEventLike)
+      }
+    }
+    resolved = out.length > 0 ? out : EMPTY_EVENTS
+  } else if (Array.isArray(rec.events)) {
+    resolved = rec.events as readonly WingSessionEventLike[]
+  }
+
+  bindingEventsCache.set(snapshot, resolved)
+  return resolved
+}
+
+function resolveSessionEventSource(
+  ctx: RightWingContextLike,
+  sessionId: string,
+): HostObservable<unknown> | undefined {
+  if (!sessionId || typeof ctx.get !== 'function') return undefined
+  try {
+    const sessionsSvc = ctx.get('sessions') as
+      | {
+          binding?(id: string): {
+            readonly eventSource?: HostObservable<unknown>
+          } | undefined
+        }
+      | undefined
+    const eventSource = sessionsSvc?.binding?.(sessionId)?.eventSource
+    if (
+      eventSource &&
+      typeof eventSource.getSnapshot === 'function' &&
+      typeof eventSource.subscribe === 'function'
+    ) {
+      return eventSource
+    }
+  } catch {
+    // Session binding may not exist yet for cold/unmounted sessions.
+  }
+  return undefined
+}
+
+async function defaultFetchHostChangesSummary(
+  sessionId: string,
+  seq: number,
+  signal: AbortSignal,
+): Promise<WingHostChangesSummaryLike | null> {
+  if (typeof fetch !== 'function') return null
+  const url = buildChangesSummaryUrl(sessionId, seq)
+  const response = await fetch(url, { signal })
+  if (!response.ok) return null
+  const json: unknown = await response.json()
+  return parseHostChangesSummary(json)
+}
+
+function extractSessionsListFromSnapshot(snapshot: unknown): readonly WingSessionRecordLike[] {
+  if (!snapshot || typeof snapshot !== 'object') return EMPTY_SESSIONS
+  const cached = sessionsListCache.get(snapshot)
+  if (cached) return cached
+
+  const rec = snapshot as Record<string, unknown>
+  let resolved: readonly WingSessionRecordLike[] = EMPTY_SESSIONS
+  if (Array.isArray(rec.sessions)) {
+    resolved = rec.sessions as readonly WingSessionRecordLike[]
+  } else if (Array.isArray(rec.items)) {
+    resolved = rec.items as readonly WingSessionRecordLike[]
+  } else if (rec.byId && typeof rec.byId === 'object') {
+    resolved = Object.values(rec.byId as Record<string, unknown>) as readonly WingSessionRecordLike[]
+  }
+
+  sessionsListCache.set(snapshot, resolved)
+  return resolved
+}
+
+function extractSkillsFromProjection(
+  value: unknown,
+): readonly (string | { readonly name: string; readonly description?: string })[] {
+  if (!Array.isArray(value) || value.length === 0) return EMPTY_SKILLS
+  const cached = skillsProjectionCache.get(value)
+  if (cached) return cached
+
+  const out: Array<string | { readonly name: string; readonly description?: string }> = []
+  for (const entry of value) {
+    if (typeof entry === 'string' && entry.trim().length > 0) {
+      out.push(entry.trim())
+    } else if (entry && typeof entry === 'object') {
+      const rec = entry as Record<string, unknown>
+      if (typeof rec.name === 'string' && rec.name.trim().length > 0) {
+        out.push({
+          name: rec.name.trim(),
+          ...(typeof rec.description === 'string' ? { description: rec.description } : {}),
+        })
+      }
+    }
+  }
+  const resolved = out.length > 0 ? out : EMPTY_SKILLS
+  skillsProjectionCache.set(value, resolved)
+  return resolved
+}
+
+function extractChangedFilesFromProjection(value: unknown): readonly WingChangedFileInput[] {
+  if (!Array.isArray(value) || value.length === 0) return EMPTY_CHANGED_FILES
+  return value as readonly WingChangedFileInput[]
+}
+
+function resolveSidebarRightTabs(ctx: RightWingContextLike): SidebarRightTabsRegistryLike | undefined {
+  if (typeof ctx.get === 'function') {
+    try {
+      const fetched = ctx.get('sidebarRightTabs') as Partial<SidebarRightTabsRegistryLike> | undefined
+      if (fetched && typeof fetched.register === 'function') {
+        return fetched as SidebarRightTabsRegistryLike
+      }
+    } catch {
+      // Fall through to direct property.
+    }
+  }
+  const direct = ctx.sidebarRightTabs
+  return direct && typeof direct.register === 'function' ? direct : undefined
+}
+
+function resolveSidebarRightService(ctx: RightWingContextLike): SidebarRightServiceLike | undefined {
+  if (typeof ctx.get === 'function') {
+    try {
+      const fetched = ctx.get('sidebarRight') as Partial<SidebarRightServiceLike> | undefined
+      if (fetched && fetched.mounted && typeof fetched.openTab === 'function') {
+        return fetched as SidebarRightServiceLike
+      }
+    } catch {
+      // Fall through to direct property.
+    }
+  }
+  const direct = ctx.sidebarRight
+  return direct && direct.mounted && typeof direct.openTab === 'function' ? direct : undefined
+}
+
+/**
+ * Navigates to another session (subagent or handoff origin), preferring the real DSH
+ * `uiWorkspace.openSession(targetSessionId)` service before falling back to optional
+ * `sessions.select` / `sessions.open` interfaces.
+ */
+export function selectHostSession(ctx: RightWingContextLike, targetSessionId: string): void {
+  const trimmed = targetSessionId.trim()
+  if (!trimmed) return
+
+  try {
+    const uiWorkspace = ctx.get?.('uiWorkspace') as
+      | { openSession?(target: string): void }
+      | undefined
+    if (typeof uiWorkspace?.openSession === 'function') {
+      uiWorkspace.openSession(trimmed)
+      return
+    }
+  } catch {
+    // Fall through to legacy/optional session selectors.
+  }
+
+  try {
+    const sessionsSvc = ctx.get?.('sessions') as
+      | { select?(id: string): void; open?(id: string): void }
+      | undefined
+    if (typeof sessionsSvc?.select === 'function') {
+      sessionsSvc.select(trimmed)
+    } else if (typeof sessionsSvc?.open === 'function') {
+      sessionsSvc.open(trimmed)
+    }
+  } catch {
+    // Host session service may be absent in standalone / test runs.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Connected DSH `sidebar.right.pane.tab` slot component factory
+// ---------------------------------------------------------------------------
+
+interface InternalCardModeStore {
+  readonly observable: HostObservable<WingCardMode>
+  get(): WingCardMode
+  set(mode: WingCardMode): void
+  toggleManual(): WingCardMode
+  sync(): WingCardMode
+}
+
+function createApsisContextTabSlot(deps: {
+  readonly ctx: RightWingContextLike
+  readonly resolveT: ResolveWingTranslate
+  readonly options: RegisterRightWingOptions
+  readonly cardModeStore: InternalCardModeStore
+}): (props: ApsisContextTabSlotRuntimeProps) => ReactNode {
+  const getClients = () => readApsisClients(deps.ctx)
+  const hooks = createApsisStoreHooks(getClients)
+
+  const ApsisContextTabSlotInner = memo(function ApsisContextTabSlotInner(
+    props: ApsisContextTabSlotRuntimeProps,
+  ): ReactNode {
+    const t = deps.resolveT(props.t)
+    const tRef = useRef<ShellTranslate>(t)
+    tRef.current = t
+    const untitledFallback = t('drawer.untitled')
+
+    const tabInfo = typeof props.useTabInfo === 'function' ? props.useTabInfo() : undefined
+    const sidebarRight = resolveSidebarRightService(deps.ctx)
+    const sessionId = props.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? ''
+
+    const memorySnapshot = hooks.useMemory()
+    const agentsSnapshot = hooks.useAgents()
+    const coreInfraSnapshot = hooks.useCoreInfra()
+
+    const chatEventsFromHook =
+      typeof props.useChat === 'function' ? props.useChat(extractChatEventsFromSnapshot) : undefined
+    const chatTimelineFromHook =
+      typeof props.useChat === 'function'
+        ? props.useChat(extractChatTimelineFromSnapshot)
+        : undefined
+    const sessionsFromHook =
+      typeof props.useSessions === 'function'
+        ? props.useSessions(extractSessionsListFromSnapshot)
+        : undefined
+    const skillsProjection =
+      typeof props.useProjection === 'function'
+        ? props.useProjection('skills', extractSkillsFromProjection)
+        : undefined
+    const changedFilesProjection =
+      typeof props.useProjection === 'function'
+        ? props.useProjection('changedFiles', extractChangedFilesFromProjection)
+        : undefined
+
+    // Subscribe directly to live DSH `sessions.binding(sessionId).eventSource` so real
+    // `workspace/changes`, `deliverables/presented`, `apsis:memory-recall` and `apsis:task-handoff`
+    // events flow into the right wing even when `useChat` is absent on `sidebar.right.pane.tab`.
+    const sessionEventSource = resolveSessionEventSource(deps.ctx, sessionId)
+    const bindingEvents = useApsisStoreSlice(sessionEventSource, extractBindingEventsFromSnapshot)
+
+    const presentationMode = useSyncExternalStore(
+      deps.cardModeStore.observable.subscribe,
+      deps.cardModeStore.observable.getSnapshot,
+      deps.cardModeStore.observable.getSnapshot,
+    )
+
+    // Keep card mode synced whenever tab visibility/focus or sidebar expansion changes in this pane.
+    const tabVisible = tabInfo?.tab?.visible
+    const tabKind = tabInfo?.tab?.kind
+    const sidebarExpanded = tabInfo?.sidebar?.expanded
+    const sidebarFullscreen = tabInfo?.sidebar?.fullscreen
+    useEffect(() => {
+      deps.cardModeStore.sync()
+    }, [tabVisible, tabKind, sidebarExpanded, sidebarFullscreen])
+
+    const resolvedAgent = useMemo(
+      () =>
+        resolveSessionAgentView({
+          sessionId,
+          agentsSnapshot,
+          memorySnapshot,
+        }),
+      [sessionId, agentsSnapshot, memorySnapshot],
+    )
+
+    // Refresh session-saved memories whenever sessionId, `memory.revision`, or `agents[agentId].revision` changes.
+    const refreshKey = useMemo(
+      () => computeMemoryRefreshKey(memorySnapshot, resolvedAgent.agentId, sessionId),
+      [memorySnapshot, resolvedAgent.agentId, sessionId],
+    )
+
+    const [savedItems, setSavedItems] =
+      useState<readonly ApsisSessionMemoryItemLike[]>(EMPTY_SAVED_ITEMS)
+    const [memoryLoading, setMemoryLoading] = useState(false)
+    const [memoryError, setMemoryError] = useState<string | null>(null)
+    const [retryNonce, setRetryNonce] = useState(0)
+    const requestSeqRef = useRef(0)
+
+    useEffect(() => {
+      const normalizedSid = normalizeApsisSessionId(sessionId)
+      const memoryClient = getClients().memory
+      if (!normalizedSid || !memoryClient || typeof memoryClient.listSessionItems !== 'function') {
+        setSavedItems(prev => (prev.length === 0 ? prev : EMPTY_SAVED_ITEMS))
+        setMemoryLoading(prev => (prev ? false : prev))
+        setMemoryError(prev => (prev === null ? prev : null))
+        return
+      }
+
+      const seq = ++requestSeqRef.current
+      let cancelled = false
+      setMemoryLoading(true)
+      setMemoryError(prev => (prev === null ? prev : null))
+
+      void memoryClient
+        .listSessionItems(sessionId, {
+          ...(resolvedAgent.agentId ? { agentId: resolvedAgent.agentId } : {}),
+        })
+        .then(
+          items => {
+            if (cancelled || requestSeqRef.current !== seq) return
+            const nextItems = Array.isArray(items) && items.length > 0 ? items : EMPTY_SAVED_ITEMS
+            setSavedItems(prev => (prev.length === 0 && nextItems.length === 0 ? prev : nextItems))
+            setMemoryLoading(false)
+          },
+          err => {
+            if (cancelled || requestSeqRef.current !== seq) return
+            const message =
+              err instanceof Error && err.message ? err.message : tRef.current('slotError.title')
+            setMemoryError(message)
+            setMemoryLoading(false)
+          },
+        )
+
+      return () => {
+        cancelled = true
+      }
+    }, [sessionId, refreshKey, retryNonce, resolvedAgent.agentId])
+
+    const handleRetryLoadMemory = useCallback(() => {
+      setRetryNonce(n => n + 1)
+    }, [])
+
+    const handleForgetMemory = useCallback(
+      async (itemId: string) => {
+        const memoryClient = getClients().memory
+        if (!memoryClient || typeof memoryClient.forgetItem !== 'function') {
+          throw new Error('apsisMemoryClient.forgetItem unavailable')
+        }
+        await memoryClient.forgetItem(itemId, {
+          ...(resolvedAgent.agentId ? { agentId: resolvedAgent.agentId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+        })
+        setSavedItems(prev => {
+          const next = prev.filter(item => item.itemId !== itemId)
+          return next.length === 0 ? EMPTY_SAVED_ITEMS : next
+        })
+      },
+      [resolvedAgent.agentId, sessionId],
+    )
+
+    const events = useMemo(() => {
+      const hasChat = Boolean(chatEventsFromHook && chatEventsFromHook.length > 0)
+      const hasBinding = bindingEvents.length > 0
+      if (hasChat && hasBinding) {
+        return [...chatEventsFromHook!, ...bindingEvents]
+      }
+      if (hasChat) return chatEventsFromHook!
+      if (hasBinding) return bindingEvents
+      return deps.options.getSessionEvents?.(sessionId) ?? EMPTY_EVENTS
+    }, [chatEventsFromHook, bindingEvents, sessionId])
+
+    // Fetch Host `api/changes.summary` once per announced `(sessionId, seq)` (mirrors `ui-deliverables`).
+    const changesAnnouncements = useMemo(
+      () =>
+        extractWorkspaceChangesAnnouncements({
+          timeline: chatTimelineFromHook,
+          events,
+        }),
+      [chatTimelineFromHook, events],
+    )
+    const announcementsKey = useMemo(
+      () => changesAnnouncements.map(item => `${String(item.turn)}:${String(item.seq)}`).join(','),
+      [changesAnnouncements],
+    )
+
+    const [changesSummariesBySeq, setChangesSummariesBySeq] =
+      useState<Readonly<Record<number, WingHostChangesSummaryLike>>>(EMPTY_SUMMARIES_BY_SEQ)
+    const fetchedSummaryKeysRef = useRef<Set<string>>(new Set())
+    const resolvedSummaryKeysRef = useRef<Set<string>>(new Set())
+    const summarySessionRef = useRef<string>(sessionId)
+
+    useEffect(() => {
+      if (summarySessionRef.current !== sessionId) {
+        summarySessionRef.current = sessionId
+        fetchedSummaryKeysRef.current.clear()
+        resolvedSummaryKeysRef.current.clear()
+        setChangesSummariesBySeq(prev =>
+          Object.keys(prev).length === 0 ? prev : EMPTY_SUMMARIES_BY_SEQ,
+        )
+      }
+
+      if (!sessionId || !announcementsKey) return
+
+      const seqsToFetch: number[] = []
+      for (const pair of announcementsKey.split(',')) {
+        const colonIdx = pair.indexOf(':')
+        if (colonIdx < 0) continue
+        const seq = Number(pair.slice(colonIdx + 1))
+        if (!Number.isSafeInteger(seq) || seq < 0) continue
+        const cacheKey = `${sessionId}:${String(seq)}`
+        if (fetchedSummaryKeysRef.current.has(cacheKey)) continue
+        fetchedSummaryKeysRef.current.add(cacheKey)
+        seqsToFetch.push(seq)
+      }
+
+      if (seqsToFetch.length === 0) return
+
+      const abortController = new AbortController()
+      const fetcher = deps.options.fetchChangesSummary ?? defaultFetchHostChangesSummary
+
+      for (const seq of seqsToFetch) {
+        const cacheKey = `${sessionId}:${String(seq)}`
+        void fetcher(sessionId, seq, abortController.signal).then(
+          summary => {
+            if (abortController.signal.aborted) return
+            resolvedSummaryKeysRef.current.add(cacheKey)
+            if (!summary) return
+            setChangesSummariesBySeq(prev =>
+              prev[seq] === summary ? prev : { ...prev, [seq]: summary },
+            )
+          },
+          () => {
+            if (abortController.signal.aborted) {
+              fetchedSummaryKeysRef.current.delete(cacheKey)
+            } else {
+              resolvedSummaryKeysRef.current.add(cacheKey)
+            }
+          },
+        )
+      }
+
+      return () => {
+        abortController.abort()
+        for (const seq of seqsToFetch) {
+          const cacheKey = `${sessionId}:${String(seq)}`
+          if (!resolvedSummaryKeysRef.current.has(cacheKey)) {
+            fetchedSummaryKeysRef.current.delete(cacheKey)
+          }
+        }
+      }
+    }, [sessionId, announcementsKey])
+
+    const sessions = useMemo(
+      () =>
+        sessionsFromHook && sessionsFromHook.length > 0
+          ? sessionsFromHook
+          : (deps.options.getSessions?.() ?? EMPTY_SESSIONS),
+      [sessionsFromHook],
+    )
+
+    const explicitChangedFiles = useMemo(() => {
+      const fromOption = deps.options.getChangedFiles?.(sessionId)
+      if (fromOption && fromOption.length > 0) return fromOption
+      return changedFilesProjection ?? EMPTY_CHANGED_FILES
+    }, [sessionId, changedFilesProjection])
+
+    const extraMedia = useMemo(
+      () => deps.options.getExtraMedia?.(sessionId) ?? EMPTY_MEDIA,
+      [sessionId],
+    )
+
+    const sessionSkills = useMemo(() => {
+      const fromOption = deps.options.getSessionSkills?.(sessionId) ?? EMPTY_SKILLS
+      if (!skillsProjection || skillsProjection.length === 0) return fromOption
+      return [...fromOption, ...skillsProjection]
+    }, [sessionId, skillsProjection])
+
+    const data = useMemo(
+      () =>
+        buildWingConversationData({
+          sessionId,
+          events,
+          timeline: chatTimelineFromHook,
+          changesSummariesBySeq,
+          savedMemories: savedItems,
+          changedFiles: explicitChangedFiles,
+          sessions,
+          coreInfraSnapshot,
+          memorySnapshot,
+          agentsSnapshot,
+          agentId: resolvedAgent.agentId,
+          modeKind: resolvedAgent.modeKind,
+          extraMedia,
+          sessionSkills,
+          untitledFallback,
+        }),
+      [
+        sessionId,
+        events,
+        chatTimelineFromHook,
+        changesSummariesBySeq,
+        savedItems,
+        explicitChangedFiles,
+        sessions,
+        coreInfraSnapshot,
+        memorySnapshot,
+        agentsSnapshot,
+        resolvedAgent.agentId,
+        resolvedAgent.modeKind,
+        extraMedia,
+        sessionSkills,
+        untitledFallback,
+      ],
+    )
+
+    const handleOpenTools = useCallback(() => {
+      const tabActions = tabInfo?.tab?.actions
+      if (typeof tabActions?.openTab === 'function') {
+        tabActions.openTab(DSH_SIDEBAR_GUIDE_KIND, { revealIfOpened: false })
+        return
+      }
+      resolveSidebarRightService(deps.ctx)?.openTab(DSH_SIDEBAR_GUIDE_KIND, {
+        revealIfOpened: false,
+      })
+    }, [tabInfo])
+
+    const handleTogglePresentationMode = useCallback(() => {
+      deps.cardModeStore.toggleManual()
+    }, [])
+
+    const handleClose = useCallback(() => {
+      const svc = resolveSidebarRightService(deps.ctx)
+      if (svc && typeof svc.toggleExpanded === 'function') {
+        if (svc.isExpanded === undefined || svc.isExpanded()) {
+          svc.toggleExpanded()
+          return
+        }
+      }
+      tabInfo?.tab?.actions?.close?.()
+    }, [tabInfo])
+
+    const handleOpenFileDiff = useCallback(
+      (file: WingChangedFileItem) => {
+        if (deps.options.onOpenFileDiff) {
+          deps.options.onOpenFileDiff(file, sessionId)
+          return
+        }
+        const tabActions = tabInfo?.tab?.actions
+        const svc = resolveSidebarRightService(deps.ctx)
+        const hasChangesReviewCoords =
+          file.sourceKind !== 'presented' &&
+          file.sourceKind !== 'produced' &&
+          file.seq !== undefined &&
+          file.turn !== undefined &&
+          Boolean(sessionId)
+        if (hasChangesReviewCoords) {
+          const address = `${CHANGES_REVIEW_ADDRESS_PREFIX}${encodeURIComponent(sessionId)}/${String(file.seq)}/${String(file.turn)}`
+          const params = file.fileIndex !== undefined ? { index: file.fileIndex } : undefined
+          if (typeof tabActions?.openResource === 'function') {
+            tabActions.openResource(address, params ? { params } : undefined)
+            return
+          }
+          if (typeof svc?.openResource === 'function') {
+            svc.openResource(address, params ? { params } : undefined)
+            return
+          }
+        }
+        if (typeof tabActions?.openTab === 'function') {
+          tabActions.openTab('files')
+        } else {
+          svc?.openTab('files')
+        }
+      },
+      [sessionId, tabInfo],
+    )
+
+    const handleSelectSession = useCallback((targetSessionId: string) => {
+      if (deps.options.onSelectSession) {
+        deps.options.onSelectSession(targetSessionId)
+        return
+      }
+      selectHostSession(deps.ctx, targetSessionId)
+    }, [])
+
+    const sideQuestionSlot = deps.options.renderSideQuestionSlot
+      ? deps.options.renderSideQuestionSlot(sessionId)
+      : deps.options.sideQuestionSlot
+
+    const memoryClient = getClients().memory
+    const canForget = Boolean(memoryClient && typeof memoryClient.forgetItem === 'function')
+
+    return createElement(ApsisConversationWing, {
+      data,
+      sessionId,
+      presentationMode,
+      onTogglePresentationMode: handleTogglePresentationMode,
+      onOpenTools: handleOpenTools,
+      onClose: handleClose,
+      ...(canForget ? { onForgetMemory: handleForgetMemory } : {}),
+      memoryLoading,
+      memoryError,
+      onRetryLoadMemory: handleRetryLoadMemory,
+      onOpenFileDiff: handleOpenFileDiff,
+      onOpenSubagent: handleSelectSession,
+      onJumpToHandoffSource: handleSelectSession,
+      sideQuestionSlot,
+      t,
+    })
+  })
+
+  return function ApsisContextTabSlot(props: ApsisContextTabSlotRuntimeProps): ReactNode {
+    const hookKey = [
+      Number(typeof props.useTabInfo === 'function'),
+      Number(typeof props.useChat === 'function'),
+      Number(typeof props.useSessions === 'function'),
+      Number(typeof props.useProjection === 'function'),
+    ].join(':')
+    return createElement(ApsisContextTabSlotInner, { ...props, key: hookKey })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Two-stage DSH `ui-sidebar-right` adapter registration
+// ---------------------------------------------------------------------------
+
+/**
+ * Registers the Apsis right wing (`apsis-context-tab` / `apsis-context`) through DSH
+ * `ui-sidebar-right`'s two-stage contract and returns a controller with an idempotent `dispose()`.
+ */
+export function createRightWingController(
+  ctx: RightWingContextLike,
+  options: RegisterRightWingOptions = {},
+): RightWingControllerHandle {
+  const fallbackT = createShellTranslator()
+  const resolveT: ResolveWingTranslate =
+    options.resolveT ??
+    (slotT =>
+      slotT
+        ? (key, params) => slotT(key, params as Record<string, unknown> | undefined)
+        : fallbackT)
+
+  const sidebarRightTabs = resolveSidebarRightTabs(ctx)
+  const sidebarRight = resolveSidebarRightService(ctx)
+  const storage = resolveDefaultStorage(options.storage)
+  const breakpoint = options.autoOpenBreakpoint ?? DEFAULT_WING_AUTO_OPEN_BREAKPOINT
+
+  const getViewportWidth = (): number => {
+    if (options.getViewportWidth) return options.getViewportWidth()
+    if (options.layoutStore) {
+      const appW = options.layoutStore.getState().appWidth
+      if (Number.isFinite(appW) && appW > 0) return appW
+    }
+    if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth)) {
+      return window.innerWidth
+    }
+    return 0
+  }
+
+  const getHasManualWidth = (): boolean => {
+    if (options.hasManualWidth) return options.hasManualWidth()
+    if (options.layoutStore) {
+      return options.layoutStore.getState().rightbarWidth !== null
+    }
+    if (options.storage !== undefined) {
+      return readPersistedRightbarWidth(
+        options.storage ? { getItem: k => options.storage!.getItem(k), setItem: () => {} } : null,
+      ) !== null
+    }
+    return false
+  }
+
+  const getIsFullscreen = (): boolean =>
+    Boolean(options.layoutStore?.getState().rightbarFullscreen)
+
+  let manualModeOverride: WingCardMode | null = null
+  let currentCardMode: WingCardMode = 'floating-card'
+  let hasReportedMode = false
+  let disposed = false
+  const modeListeners = new Set<() => void>()
+  const autoOpenedSessions = new Set<string>()
+  let pendingRetryTimer: ReturnType<typeof setTimeout> | null = null
+
+  const clearRetryTimer = (): void => {
+    if (pendingRetryTimer !== null) {
+      clearTimeout(pendingRetryTimer)
+      pendingRetryTimer = null
+    }
+  }
+
+  const emitModeChange = (nextMode: WingCardMode): void => {
+    const changed = !hasReportedMode || nextMode !== currentCardMode
+    currentCardMode = nextMode
+    hasReportedMode = true
+    if (!changed) return
+    options.onCardModeChange?.(nextMode)
+    for (const listener of [...modeListeners]) {
+      listener()
+    }
+  }
+
+  const readActiveTabKind = (): {
+    readonly activeTabKind: string | undefined
+    readonly openTabKinds: readonly string[]
+  } => {
+    const activeFromObs = options.activeTabObservable?.getSnapshot()
+    const activeFromSvc = sidebarRight?.active?.()
+    const activeTab = activeFromObs ?? activeFromSvc
+
+    const mountedSession = sidebarRight?.mounted.getSnapshot()
+    let openTabKinds: readonly string[] = []
+    if (mountedSession) {
+      if (typeof sidebarRight?.tabsIn === 'function') {
+        openTabKinds = sidebarRight.tabsIn(mountedSession).map(tab => tab.kind)
+      } else if (sidebarRight?.openTabs) {
+        openTabKinds = sidebarRight.openTabs
+          .getSnapshot()
+          .filter(entry => entry.sessionId === mountedSession)
+          .map(entry => entry.kind)
+      }
+    }
+
+    return {
+      activeTabKind: activeTab?.kind,
+      openTabKinds,
+    }
+  }
+
+  const syncCardMode = (): WingCardMode => {
+    if (disposed) return currentCardMode
+    const { activeTabKind, openTabKinds } = readActiveTabKind()
+
+    // Leaving `apsis-context` for a heavy tool clears any floating override so returning later behaves predictably.
+    if (activeTabKind && activeTabKind !== APSIS_CONTEXT_TAB_KIND && manualModeOverride === 'floating-card') {
+      manualModeOverride = null
+    }
+
+    const nextMode = resolveWingCardMode({
+      activeTabKind,
+      openTabKinds,
+      hasManualWidth: getHasManualWidth(),
+      manualModeOverride,
+      isFullscreen: getIsFullscreen(),
+    })
+    emitModeChange(nextMode)
+    return nextMode
+  }
+
+  const setManualModeOverride = (mode: WingCardMode | null): WingCardMode => {
+    manualModeOverride = mode
+    return syncCardMode()
+  }
+
+  const cardModeStore: InternalCardModeStore = {
+    observable: {
+      getSnapshot: () => currentCardMode,
+      subscribe: listener => {
+        modeListeners.add(listener)
+        return () => {
+          modeListeners.delete(listener)
+        }
+      },
+    },
+    get: () => currentCardMode,
+    set: mode => {
+      emitModeChange(mode)
+    },
+    toggleManual: () => {
+      const next: WingCardMode = currentCardMode === 'docked-wing' ? 'floating-card' : 'docked-wing'
+      return setManualModeOverride(next)
+    },
+    sync: syncCardMode,
+  }
+
+  const disposers: Array<() => void> = []
+
+  // Stage 1: Register `apsis-context` tab definition in `ctx.sidebarRightTabs`
+  if (sidebarRightTabs) {
+    disposers.push(
+      sidebarRightTabs.register({
+        id: APSIS_CONTEXT_TAB_ID,
+        kind: APSIS_CONTEXT_TAB_KIND,
+        priority: 'extension',
+        title: () => resolveT()('wing.title'),
+        guide: [
+          {
+            id: APSIS_CONTEXT_TAB_KIND,
+            order: -10,
+            title: () => resolveT()('wing.title'),
+            description: () => resolveT()('wing.emptyAll'),
+          },
+        ],
+      }),
+    )
+  }
+
+  // Stage 2: Register keyed slot `sidebar.right.pane.tab` with key STRICTLY equal to `definition.id`
+  const ApsisContextTabSlot = createApsisContextTabSlot({
+    ctx,
+    resolveT,
+    options,
+    cardModeStore,
+  })
+
+  const registerKeyedSlot = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab',
+        key: APSIS_CONTEXT_TAB_ID,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisContextTabSlot as (props: never) => ReactNode,
+    )
+
+  if (typeof ctx.slots.inject === 'function') {
+    disposers.push(ctx.slots.inject('sidebar.right.pane.tab', registerKeyedSlot))
+  } else {
+    disposers.push(registerKeyedSlot())
+  }
+
+  // Auto-open `apsis-context` on >=1600px viewports when switching to an unpersisted session
+  if (sidebarRight) {
+    const attemptAutoOpen = (sessionId: string, attempt: number): void => {
+      if (disposed) return
+      if (sidebarRight.mounted.getSnapshot() !== sessionId) return
+
+      const openTabsForSession =
+        typeof sidebarRight.tabsIn === 'function'
+          ? sidebarRight.tabsIn(sessionId)
+          : sidebarRight.openTabs
+              ?.getSnapshot()
+              .filter(entry => entry.sessionId === sessionId)
+
+      const shouldOpen = shouldAutoOpenApsisContext({
+        sessionId,
+        viewportWidth: getViewportWidth(),
+        breakpoint,
+        storage,
+        openTabsForSession,
+        alreadyAutoOpened: autoOpenedSessions.has(sessionId),
+      })
+      if (!shouldOpen) return
+
+      try {
+        sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
+        autoOpenedSessions.add(sessionId)
+        syncCardMode()
+      } catch {
+        // React seat may not have minted the session's right-sidebar store yet on this tick.
+        if (!disposed && attempt < MAX_AUTO_OPEN_RETRIES) {
+          clearRetryTimer()
+          pendingRetryTimer = setTimeout(() => {
+            pendingRetryTimer = null
+            attemptAutoOpen(sessionId, attempt + 1)
+          }, 0)
+        }
+      }
+    }
+
+    const handleMountedChange = (): void => {
+      if (disposed) return
+      clearRetryTimer()
+      const sessionId = sidebarRight.mounted.getSnapshot()
+      if (sessionId) {
+        attemptAutoOpen(sessionId, 0)
+      }
+      syncCardMode()
+    }
+
+    disposers.push(sidebarRight.mounted.subscribe(handleMountedChange))
+    if (sidebarRight.openTabs) {
+      disposers.push(sidebarRight.openTabs.subscribe(syncCardMode))
+    }
+
+    // Evaluate immediately for the currently mounted session (if any).
+    handleMountedChange()
+  }
+
+  if (options.layoutStore) {
+    disposers.push(options.layoutStore.state.subscribe(syncCardMode))
+  }
+
+  if (options.activeTabObservable) {
+    disposers.push(options.activeTabObservable.subscribe(syncCardMode))
+  }
+
+  // Ensure initial card mode is evaluated once even when `sidebarRight` was absent.
+  if (!hasReportedMode) {
+    syncCardMode()
+  }
+
+  const closeOpenApsisContextTabs = (): void => {
+    if (!sidebarRight) return
+    const mountedSession = sidebarRight.mounted.getSnapshot()
+    const closedKeys = new Set<string>()
+
+    const tryCloseTab = (tabSessionId: string | undefined, tabId: string): void => {
+      const dedupeKey = `${tabSessionId ?? ''}:${tabId}`
+      if (closedKeys.has(dedupeKey)) return
+      closedKeys.add(dedupeKey)
+      try {
+        if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
+          sidebarRight.closeIn(tabSessionId, tabId)
+          return
+        }
+        if (
+          typeof sidebarRight.close === 'function' &&
+          (!tabSessionId || tabSessionId === mountedSession)
+        ) {
+          sidebarRight.close(tabId)
+        }
+      } catch {
+        // Session surface may already be unmounted or non-adopted.
+      }
+    }
+
+    // 1. Cross-session inventory (`openTabs`)
+    const inventory = sidebarRight.openTabs?.getSnapshot() ?? []
+    for (const entry of inventory) {
+      if (entry.kind === APSIS_CONTEXT_TAB_KIND) {
+        tryCloseTab(entry.sessionId, entry.tabId)
+      }
+    }
+
+    // 2. Mounted session + any sessions we auto-opened (`tabsIn`)
+    if (typeof sidebarRight.tabsIn === 'function') {
+      const candidateSessions = new Set<string>(autoOpenedSessions)
+      if (mountedSession) candidateSessions.add(mountedSession)
+      for (const sid of candidateSessions) {
+        try {
+          for (const tab of sidebarRight.tabsIn(sid)) {
+            if (tab.kind === APSIS_CONTEXT_TAB_KIND) {
+              tryCloseTab(sid, tab.id)
+            }
+          }
+        } catch {
+          // Ignore un-adopted sessions.
+        }
+      }
+    }
+
+    // 3. Active tab fallback (when `openTabs` / `tabsIn` are not exposed by a host)
+    try {
+      const activeTab = sidebarRight.active?.()
+      if (activeTab && activeTab.kind === APSIS_CONTEXT_TAB_KIND) {
+        tryCloseTab(mountedSession, activeTab.id)
+      }
+    } catch {
+      // Ignore active tab lookup failure on teardown.
+    }
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    clearRetryTimer()
+    // Close any open `apsis-context` tab instances BEFORE unregistering the tab type & slot
+    // so hot-switching back to native UI never leaves an unavailable orphan tab.
+    closeOpenApsisContextTabs()
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      disposers[i]?.()
+    }
+    disposers.length = 0
+    modeListeners.clear()
+    autoOpenedSessions.clear()
+    manualModeOverride = null
+  }
+
+  return {
+    dispose,
+    syncCardMode,
+    setManualModeOverride,
+    getCardMode: () => currentCardMode,
+  }
+}
+
+/**
+ * Convenience entry returning a single idempotent `dispose()` function for `ctx.effect(...)`
+ * wiring inside `ui-shell`, unregistering all tab definitions, keyed slots, and listeners cleanly.
+ */
+export function registerRightWing(
+  ctx: RightWingContextLike,
+  options: RegisterRightWingOptions = {},
+): () => void {
+  const controller = createRightWingController(ctx, options)
+  return controller.dispose
+}

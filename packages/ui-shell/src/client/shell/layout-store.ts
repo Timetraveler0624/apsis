@@ -14,6 +14,12 @@ export interface StorageLike {
 
 export type RightbarMode = 'collapsed' | 'docked' | 'float' | 'fullscreen'
 
+/** Top-level v0.3 spatial postures (with `atlas` seam reserved for post-Phase 4). */
+export type ShellPosture = 'home' | 'focus' | 'page' | 'atlas'
+
+/** Wide-screen right wing presentation: fit-content floating card vs full-height docked wing. */
+export type RightbarCardMode = 'floating-card' | 'docked-wing'
+
 export interface ShellMetrics {
   /** `--apsis-side-w` (includes left `--apsis-frame-gap`, default 272). */
   readonly sideW: number
@@ -27,6 +33,10 @@ export interface ShellMetrics {
   readonly readW: number
   /** `--apsis-gutter-min` (default 32). */
   readonly gutterMin: number
+  /** `--apsis-rail-w` (default 52). */
+  readonly railW?: number
+  /** `--apsis-drawer-w` (default 276). */
+  readonly sessionDrawerW?: number
 }
 
 export const DEFAULT_SHELL_METRICS: ShellMetrics = Object.freeze({
@@ -36,6 +46,8 @@ export const DEFAULT_SHELL_METRICS: ShellMetrics = Object.freeze({
   panelBreakpoint: 1600,
   readW: 704,
   gutterMin: 32,
+  railW: 52,
+  sessionDrawerW: 276,
 })
 
 /** App width below which the left sidebar switches to an overlay drawer (§2.2). */
@@ -44,24 +56,38 @@ export const DRAWER_BREAKPOINT = 768
 export const RIGHTBAR_MIN_WIDTH = 300
 /** Maximum docked rightbar width as a fraction of app width (§2.3). */
 export const RIGHTBAR_MAX_RATIO = 0.7
+/** Gap in px between the 52px floating rail and the sliding/pinned session drawer (`--apsis-space-2`). */
+export const RAIL_DRAWER_GAP = 8
 /** localStorage key persisting the user's dragged rightbar visible width. */
 export const RIGHTBAR_WIDTH_STORAGE_KEY = 'apsis.ui-shell.rightbarWidth.v1'
+/** localStorage key persisting whether the v0.3 session drawer is pinned full-height in flow. */
+export const DRAWER_PINNED_STORAGE_KEY = 'apsis.ui-shell.drawerPinned.v1'
 /** Leading clearance published for native `ConversationRoot` title row when `shell.leading` is visible. */
 export const LEADING_CLEARANCE_SINGLE_PX = 56
 export const LEADING_CLEARANCE_DESKTOP_PX = 84
 
 export interface ApsisLayoutState {
   readonly panelInfo: PanelInfo
+  /** Top-level v0.3 spatial posture (`home` | `focus` | `page` | `atlas`). */
+  readonly posture: ShellPosture
   /** Measured width of the app root container in px (never `screen.width`). */
   readonly appWidth: number
   /** Desktop/wide sidebar collapse state (`appWidth >= 768`). */
   readonly sidebarCollapsed: boolean
   /** Overlay drawer open state (`appWidth < 768`). */
   readonly drawerOpen: boolean
+  /** Whether the v0.3 left 52px floating rail + sliding/pinnable drawer mode is active. */
+  readonly spatialRailEnabled: boolean
+  /** Persisted pin state for the v0.3 session drawer (false = fit-content floating, true = full-height in-flow). */
+  readonly drawerPinned: boolean
+  /** Ephemeral open state of the unpinned v0.3 floating session drawer. */
+  readonly floatingDrawerOpen: boolean
   /** Reported by `ui-sidebar-right` via `openRightbar` / `closeRightbar`. */
   readonly rightbarShown: boolean
   /** Reported by `ui-sidebar-right` via `openRightbar(track, fullscreen)`. */
   readonly rightbarFullscreen: boolean
+  /** Wide-screen rightbar presentation (`floating-card` default vs full-height `docked-wing`). */
+  readonly rightbarCardMode: RightbarCardMode
   /** Persisted visible glass width of the rightbar in px, or null for default (`panelW - frameGap`). */
   readonly rightbarWidth: number | null
   /**
@@ -73,18 +99,31 @@ export interface ApsisLayoutState {
 }
 
 export interface ResolvedShellGeometry {
+  readonly posture: ShellPosture
   readonly isDrawer: boolean
   /** Effective collapsed state passed as `sidebar` owner prop `collapsed`. */
   readonly sidebarCollapsed: boolean
   /** Whether the sidebar occupies column 1 in normal flow (`!isDrawer && !sidebarCollapsed`). */
   readonly sidebarInFlow: boolean
-  /** Grid column 1 width in px (`metrics.sideW` when in flow, else `0`). */
+  /** Whether v0.3 floating 52px rail + session drawer mode is active. */
+  readonly spatialRailEnabled: boolean
+  /** Whether the v0.3 session drawer is pinned full-height in normal flow. */
+  readonly drawerPinnedInFlow: boolean
+  /** Width of the 52px floating left rail in px. */
+  readonly railWidth: number
+  /** Width of the v0.3 session drawer in px (clamped on narrow viewports). */
+  readonly sessionDrawerWidth: number
+  /** Left grid track width reserved when v0.3 session drawer is pinned in flow (0 otherwise). */
+  readonly spatialLeftTrackW: number
+  /** Grid column 1 width in px (`metrics.sideW` when in flow, `spatialLeftTrackW` in spatial mode, else `0`). */
   readonly sideTrack: number
   /** Visible width passed as `sidebar` owner prop `width` (`sideW - frameGap` = 260, clamped in narrow drawers). */
   readonly sidebarContentWidth: number
   /** Glass container width for drawer mode (`min(sideW - frameGap, appWidth - 2 * frameGap)`). */
   readonly drawerWidth: number
   readonly rightbarMode: RightbarMode
+  /** Effective rightbar card mode (`floating-card` vs full-height `docked-wing`). */
+  readonly rightbarCardMode: RightbarCardMode
   /** Grid column 3 width in px (`dockedVisibleW + frameGap` when docked, else `0`). */
   readonly dockedTrackW: number
   /** Effective visible glass panel width in px for the active rightbar mode. */
@@ -128,6 +167,8 @@ export function readShellMetrics(element: Element | null | undefined): ShellMetr
     panelBreakpoint: readNum('--apsis-panel-breakpoint', DEFAULT_SHELL_METRICS.panelBreakpoint),
     readW: readNum('--apsis-read-w', DEFAULT_SHELL_METRICS.readW),
     gutterMin: readNum('--apsis-gutter-min', DEFAULT_SHELL_METRICS.gutterMin),
+    railW: readNum('--apsis-rail-w', DEFAULT_SHELL_METRICS.railW ?? 52),
+    sessionDrawerW: readNum('--apsis-drawer-w', DEFAULT_SHELL_METRICS.sessionDrawerW ?? 276),
   }
 }
 
@@ -155,18 +196,69 @@ export function writePersistedRightbarWidth(width: number, storage?: StorageLike
   }
 }
 
+export function readPersistedDrawerPinned(storage?: StorageLike | null): boolean {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
+  if (!target) return false
+  try {
+    const raw = target.getItem(DRAWER_PINNED_STORAGE_KEY)
+    return raw === 'true' || raw === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writePersistedDrawerPinned(pinned: boolean, storage?: StorageLike | null): void {
+  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : null)
+  if (!target) return
+  try {
+    target.setItem(DRAWER_PINNED_STORAGE_KEY, pinned ? 'true' : 'false')
+  } catch {
+    // Storage quota / private mode failures keep working in-memory.
+  }
+}
+
 export function resolveShellGeometry(
   state: ApsisLayoutState,
   metrics: ShellMetrics = DEFAULT_SHELL_METRICS,
 ): ResolvedShellGeometry {
   const appWidth = Math.max(0, state.appWidth)
   const isDrawer = appWidth < DRAWER_BREAKPOINT
-  const sidebarCollapsed = isDrawer ? !state.drawerOpen : state.sidebarCollapsed
-  const sidebarInFlow = !isDrawer && !state.sidebarCollapsed
-  const sideTrack = sidebarInFlow ? metrics.sideW : 0
+  const spatialRailEnabled = Boolean(state.spatialRailEnabled)
+  const railWidth = metrics.railW ?? DEFAULT_SHELL_METRICS.railW ?? 52
+  const nominalSessionDrawerW = metrics.sessionDrawerW ?? DEFAULT_SHELL_METRICS.sessionDrawerW ?? 276
+  const drawerPinnedInFlow = spatialRailEnabled && !isDrawer && Boolean(state.drawerPinned)
+
+  const sessionDrawerMaxW = Math.max(
+    0,
+    appWidth - (metrics.frameGap + railWidth + RAIL_DRAWER_GAP) - metrics.frameGap,
+  )
+  const sessionDrawerWidth = Math.max(0, Math.min(nominalSessionDrawerW, sessionDrawerMaxW))
+  const spatialLeftTrackW = drawerPinnedInFlow
+    ? metrics.frameGap + railWidth + RAIL_DRAWER_GAP + sessionDrawerWidth
+    : 0
+
+  const sidebarCollapsed = spatialRailEnabled
+    ? !drawerPinnedInFlow && !state.floatingDrawerOpen
+    : isDrawer
+      ? !state.drawerOpen
+      : state.sidebarCollapsed
+  const sidebarInFlow = spatialRailEnabled
+    ? drawerPinnedInFlow
+    : !isDrawer && !state.sidebarCollapsed
+  const sideTrack = spatialRailEnabled
+    ? spatialLeftTrackW
+    : sidebarInFlow
+      ? metrics.sideW
+      : 0
   const defaultSideVisible = Math.max(0, metrics.sideW - metrics.frameGap)
   const drawerWidth = Math.max(0, Math.min(defaultSideVisible, Math.max(0, appWidth - 2 * metrics.frameGap)))
-  const sidebarContentWidth = isDrawer ? drawerWidth : sidebarInFlow ? defaultSideVisible : 0
+  const sidebarContentWidth = spatialRailEnabled
+    ? sessionDrawerWidth
+    : isDrawer
+      ? drawerWidth
+      : sidebarInFlow
+        ? defaultSideVisible
+        : 0
 
   const isWideForDock = appWidth >= metrics.panelBreakpoint
   const rightbarMode: RightbarMode =
@@ -177,6 +269,11 @@ export function resolveShellGeometry(
         : isWideForDock
           ? 'docked'
           : 'float'
+
+  const rightbarCardMode: RightbarCardMode =
+    rightbarMode === 'fullscreen'
+      ? 'docked-wing'
+      : state.rightbarCardMode ?? 'floating-card'
 
   const defaultVisibleRightbarW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
   const preferredVisibleW = state.rightbarWidth ?? defaultVisibleRightbarW
@@ -198,7 +295,13 @@ export function resolveShellGeometry(
   const floatMaxW = Math.max(RIGHTBAR_MIN_WIDTH, Math.min(ratioMaxW, floatRoomMaxW))
   const floatVisibleW = clampNumber(preferredVisibleW, RIGHTBAR_MIN_WIDTH, floatMaxW)
 
-  const fullscreenLeftPx = sidebarInFlow ? metrics.sideW + metrics.frameGap : metrics.frameGap
+  const fullscreenLeftPx = spatialRailEnabled
+    ? drawerPinnedInFlow
+      ? spatialLeftTrackW + metrics.frameGap
+      : metrics.frameGap + railWidth + RAIL_DRAWER_GAP
+    : sidebarInFlow
+      ? metrics.sideW + metrics.frameGap
+      : metrics.frameGap
   const fullscreenVisibleW = Math.max(
     RIGHTBAR_MIN_WIDTH,
     appWidth - fullscreenLeftPx - metrics.frameGap,
@@ -214,17 +317,24 @@ export function resolveShellGeometry(
   const rightbarMaxW = rightbarMode === 'float' ? floatMaxW : dockedMaxW
   const readColW = Math.max(0, Math.min(metrics.readW, mainW - 2 * metrics.gutterMin))
   const readColCenterX = mainX + mainW / 2
-  const leadingMounted = isDrawer || state.sidebarCollapsed
+  const leadingMounted = spatialRailEnabled ? false : isDrawer || state.sidebarCollapsed
   const rightbarCanShow = !state.pendingCollapseRightbar
 
   return {
+    posture: state.posture ?? 'focus',
     isDrawer,
     sidebarCollapsed,
     sidebarInFlow,
+    spatialRailEnabled,
+    drawerPinnedInFlow,
+    railWidth,
+    sessionDrawerWidth,
+    spatialLeftTrackW,
     sideTrack,
     sidebarContentWidth,
     drawerWidth,
     rightbarMode,
+    rightbarCardMode,
     dockedTrackW,
     rightbarVisibleW,
     rightbarMaxW,
@@ -244,6 +354,12 @@ export interface ApsisLayoutStore {
   getState(): ApsisLayoutState
   selectPanel(panelId: string | null): void
   retainMainPanels(registeredPanelIds: readonly string[]): void
+  setPosture(posture: ShellPosture): void
+  setSpatialRailEnabled(enabled: boolean): void
+  setDrawerPinned(pinned: boolean): void
+  toggleDrawerPinned(): void
+  setFloatingDrawerOpen(open: boolean): void
+  setRightbarCardMode(mode: RightbarCardMode): void
   toggleSidebar(): void
   closeDrawer(): void
   setAppWidth(width: number, metrics?: ShellMetrics): void
@@ -255,6 +371,9 @@ export interface ApsisLayoutStore {
 
 export function createApsisLayoutStore(options?: {
   readonly initialWidth?: number
+  readonly initialPosture?: ShellPosture
+  readonly spatialRailEnabled?: boolean
+  readonly initialRightbarCardMode?: RightbarCardMode
   readonly storage?: StorageLike | null
 }): ApsisLayoutStore {
   const initialWidth =
@@ -263,11 +382,16 @@ export function createApsisLayoutStore(options?: {
 
   let current: ApsisLayoutState = {
     panelInfo: { activePanelId: null },
+    posture: options?.initialPosture ?? 'focus',
     appWidth: initialWidth,
     sidebarCollapsed: false,
     drawerOpen: false,
+    spatialRailEnabled: Boolean(options?.spatialRailEnabled),
+    drawerPinned: readPersistedDrawerPinned(storage),
+    floatingDrawerOpen: false,
     rightbarShown: false,
     rightbarFullscreen: false,
+    rightbarCardMode: options?.initialRightbarCardMode ?? 'floating-card',
     rightbarWidth: readPersistedRightbarWidth(storage),
     pendingCollapseRightbar: false,
   }
@@ -279,11 +403,16 @@ export function createApsisLayoutStore(options?: {
     const panelChanged = current.panelInfo.activePanelId !== next.panelInfo.activePanelId
     if (
       !panelChanged &&
+      current.posture === next.posture &&
       current.appWidth === next.appWidth &&
       current.sidebarCollapsed === next.sidebarCollapsed &&
       current.drawerOpen === next.drawerOpen &&
+      current.spatialRailEnabled === next.spatialRailEnabled &&
+      current.drawerPinned === next.drawerPinned &&
+      current.floatingDrawerOpen === next.floatingDrawerOpen &&
       current.rightbarShown === next.rightbarShown &&
       current.rightbarFullscreen === next.rightbarFullscreen &&
+      current.rightbarCardMode === next.rightbarCardMode &&
       current.rightbarWidth === next.rightbarWidth &&
       current.pendingCollapseRightbar === next.pendingCollapseRightbar
     ) {
@@ -324,10 +453,12 @@ export function createApsisLayoutStore(options?: {
     selectPanel(panelId: string | null) {
       const nextPanelInfo =
         current.panelInfo.activePanelId === panelId ? current.panelInfo : { activePanelId: panelId }
+      const pinnedInFlow = current.drawerPinned && current.appWidth >= DRAWER_BREAKPOINT
       commit({
         ...current,
         panelInfo: nextPanelInfo,
         drawerOpen: current.appWidth < DRAWER_BREAKPOINT ? false : current.drawerOpen,
+        floatingDrawerOpen: pinnedInFlow ? current.floatingDrawerOpen : false,
       })
     },
 
@@ -341,7 +472,67 @@ export function createApsisLayoutStore(options?: {
       }
     },
 
+    setPosture(posture: ShellPosture) {
+      commit({
+        ...current,
+        posture,
+        floatingDrawerOpen: posture === 'home' || posture === 'atlas' ? false : current.floatingDrawerOpen,
+      })
+    },
+
+    setSpatialRailEnabled(enabled: boolean) {
+      commit({
+        ...current,
+        spatialRailEnabled: Boolean(enabled),
+      })
+    },
+
+    setDrawerPinned(pinned: boolean) {
+      const nextPinned = Boolean(pinned)
+      writePersistedDrawerPinned(nextPinned, storage)
+      const pinnedInFlow = nextPinned && current.appWidth >= DRAWER_BREAKPOINT
+      commit({
+        ...current,
+        drawerPinned: nextPinned,
+        floatingDrawerOpen: pinnedInFlow ? false : current.floatingDrawerOpen,
+      })
+    },
+
+    toggleDrawerPinned() {
+      const nextPinned = !current.drawerPinned
+      writePersistedDrawerPinned(nextPinned, storage)
+      const pinnedInFlow = nextPinned && current.appWidth >= DRAWER_BREAKPOINT
+      commit({
+        ...current,
+        drawerPinned: nextPinned,
+        floatingDrawerOpen: pinnedInFlow ? false : current.floatingDrawerOpen,
+      })
+    },
+
+    setFloatingDrawerOpen(open: boolean) {
+      commit({
+        ...current,
+        floatingDrawerOpen: Boolean(open),
+      })
+    },
+
+    setRightbarCardMode(mode: RightbarCardMode) {
+      commit({
+        ...current,
+        rightbarCardMode: mode,
+      })
+    },
+
     toggleSidebar() {
+      if (current.spatialRailEnabled) {
+        if (current.drawerPinned && current.appWidth >= DRAWER_BREAKPOINT) {
+          writePersistedDrawerPinned(false, storage)
+          commit({ ...current, drawerPinned: false, floatingDrawerOpen: false })
+        } else {
+          commit({ ...current, floatingDrawerOpen: !current.floatingDrawerOpen })
+        }
+        return
+      }
       if (current.appWidth < DRAWER_BREAKPOINT) {
         commit({ ...current, drawerOpen: !current.drawerOpen })
       } else {
@@ -350,8 +541,8 @@ export function createApsisLayoutStore(options?: {
     },
 
     closeDrawer() {
-      if (!current.drawerOpen) return
-      commit({ ...current, drawerOpen: false })
+      if (!current.drawerOpen && !current.floatingDrawerOpen) return
+      commit({ ...current, drawerOpen: false, floatingDrawerOpen: false })
     },
 
     setAppWidth(width: number, metrics: ShellMetrics = DEFAULT_SHELL_METRICS) {
@@ -370,6 +561,7 @@ export function createApsisLayoutStore(options?: {
         ...current,
         appWidth: rounded,
         drawerOpen: crossedDrawer ? false : current.drawerOpen,
+        floatingDrawerOpen: crossedDrawer ? false : current.floatingDrawerOpen,
         pendingCollapseRightbar: shouldCollapseRightbar
           ? true
           : nextIsWide
@@ -401,9 +593,13 @@ export function createApsisLayoutStore(options?: {
       const geometry = resolveShellGeometry(current, metrics)
       const clamped = clampNumber(visiblePx, RIGHTBAR_MIN_WIDTH, geometry.rightbarMaxW)
       writePersistedRightbarWidth(clamped, storage)
+      const defaultVisibleW = Math.max(RIGHTBAR_MIN_WIDTH, metrics.panelW - metrics.frameGap)
+      const promotedCardMode: RightbarCardMode =
+        clamped > defaultVisibleW ? 'docked-wing' : current.rightbarCardMode
       commit({
         ...current,
         rightbarWidth: clamped,
+        rightbarCardMode: promotedCardMode,
       })
     },
 

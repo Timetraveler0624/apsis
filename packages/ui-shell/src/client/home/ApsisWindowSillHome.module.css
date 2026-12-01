@@ -1,0 +1,470 @@
+@layer apsis-base {
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-8) var(--apsis-gutter-min) var(--apsis-space-12);
+    box-sizing: border-box;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text);
+    overflow: hidden;
+  }
+
+  .stageFramed {
+    height: auto;
+    padding: var(--apsis-space-6) var(--apsis-gutter-min) var(--apsis-space-4);
+    overflow: visible;
+  }
+
+  .backgroundSlot {
+    position: absolute;
+    inset: 0;
+    z-index: var(--apsis-z-far);
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .content {
+    position: relative;
+    z-index: var(--apsis-z-room);
+    width: 100%;
+    max-width: var(--apsis-home-max-w);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--apsis-space-5);
+    min-width: 0;
+  }
+
+  .greeting {
+    margin: 0;
+    font-family: var(--apsis-font-display);
+    font-size: var(--apsis-home-greeting-size);
+    line-height: var(--apsis-home-greeting-leading);
+    font-weight: var(--apsis-weight-regular);
+    letter-spacing: var(--apsis-tracking-wordmark);
+    color: var(--apsis-text-strong);
+    text-align: center;
+  }
+
+  /* ── "Who's Home" character micro-glow strip ── */
+  .presenceSection {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-3);
+    width: 100%;
+  }
+
+  .presenceCard {
+    position: relative;
+    isolation: isolate;
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-4) var(--apsis-space-2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-home-card-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-home-card-ring), var(--apsis-shadow-glass);
+    color: var(--apsis-text);
+    font-family: inherit;
+    text-align: left;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    cursor: pointer;
+    transition:
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .presenceCard:hover:not(:disabled) {
+    transform: translateY(calc(var(--apsis-line-width) * -2));
+    background: var(--apsis-popover-fill);
+  }
+
+  .presenceCardSelected {
+    background: var(--apsis-popover-fill);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 52%, transparent),
+      var(--apsis-shadow-glass);
+  }
+
+  .presenceCard:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .presenceCard:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .presenceCard,
+    .awayCard {
+      background: var(--apsis-surface-1);
+    }
+  }
+
+  .charAvatar {
+    position: relative;
+    width: var(--apsis-avatar);
+    height: var(--apsis-avatar);
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    flex: none;
+  }
+
+  .charAvatarTinted {
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-warm)) 26%, var(--apsis-surface-3)),
+      var(--apsis-surface-2)
+    );
+  }
+
+  .charAvatarImg {
+    width: 100%;
+    height: 100%;
+    border-radius: var(--apsis-radius-full);
+    object-fit: cover;
+    display: block;
+  }
+
+  .presenceDot {
+    position: absolute;
+    right: calc(var(--apsis-line-width) * -1);
+    bottom: calc(var(--apsis-line-width) * -1);
+    width: var(--apsis-presence-dot);
+    height: var(--apsis-presence-dot);
+    border-radius: var(--apsis-radius-full);
+    border: var(--apsis-line-width) solid var(--apsis-canvas);
+    background: var(--apsis-presence-sleep);
+    box-sizing: border-box;
+  }
+
+  .presenceDot[data-presence='busy'] {
+    background: var(--apsis-presence-busy);
+    box-shadow: 0 0 var(--apsis-space-2) color-mix(in srgb, var(--apsis-presence-busy) 70%, transparent);
+  }
+
+  .presenceDot[data-presence='awake'] {
+    background: var(--apsis-presence-awake);
+  }
+
+  .presenceDot[data-presence='solo'] {
+    background: var(--apsis-presence-solo);
+  }
+
+  .presenceDot[data-presence='sleep'] {
+    background: var(--apsis-presence-sleep);
+  }
+
+  .presenceInfo {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .presenceName {
+    font-size: var(--apsis-home-sub-size);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .presenceStatus {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  /* ── "While You Were Away" lightweight glass strip ── */
+  .awayCard {
+    position: relative;
+    isolation: isolate;
+    width: 100%;
+    max-width: var(--apsis-read-w);
+    padding: var(--apsis-space-3) var(--apsis-space-4);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-home-card-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-home-card-ring), var(--apsis-shadow-glass);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    box-sizing: border-box;
+  }
+
+  .awayHeader {
+    font-size: var(--apsis-type-xs);
+    letter-spacing: var(--apsis-tracking-label);
+    color: var(--apsis-text-faint);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .awayEmpty {
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .awayList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .awayItem {
+    appearance: none;
+    border: 0;
+    margin: 0 calc(var(--apsis-space-2) * -1);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .awayItem:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .awayItem:disabled {
+    cursor: default;
+  }
+
+  .awayDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  .awayDot[data-kind='solo'] {
+    background: var(--apsis-link);
+  }
+
+  .awayDot[data-kind='growth'] {
+    background: var(--apsis-warm);
+  }
+
+  .awayText {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Window-sill direct composer control strip ── */
+  .controlBar,
+  .heroOptionsBundle {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-3);
+    max-width: 100%;
+  }
+
+  .controlGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+  }
+
+  .controlLabel {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    user-select: none;
+  }
+
+  .segmentPill {
+    display: inline-flex;
+    align-items: center;
+    gap: calc(var(--apsis-space-1) / 2);
+    padding: calc(var(--apsis-space-1) / 2);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .segmentBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .segmentBtn:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .segmentBtn[data-selected='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .segmentBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .segmentBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .workspaceChip {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-pill-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .workspaceChip:hover:not(:disabled) {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .workspaceChip:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .workspaceChip:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .workspaceIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+
+  .composerWrap {
+    width: 100%;
+    max-width: var(--apsis-read-w);
+  }
+
+  .startHint {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    text-align: center;
+  }
+
+  /* ── DSH conversation.hero.frame HOC wrapper (never remounts children) ── */
+  .heroFrameHoc {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+
+  .heroFrameHoc[data-hero='true'] {
+    justify-content: center;
+  }
+
+  .heroFrameTop {
+    position: relative;
+    z-index: var(--apsis-z-room);
+    flex: none;
+  }
+
+  .heroFrameBody {
+    position: relative;
+    z-index: var(--apsis-z-room);
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .heroFrameHoc[data-hero='true'] .heroFrameBody {
+    flex: 0 1 auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .presenceCard,
+    .awayItem,
+    .segmentBtn,
+    .workspaceChip {
+      transition: none;
+    }
+
+    .presenceCard:hover:not(:disabled) {
+      transform: none;
+    }
+  }
+}

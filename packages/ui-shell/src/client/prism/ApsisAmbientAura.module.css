@@ -1,0 +1,53 @@
+@layer apsis-base {
+  .auraRoot {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: var(--apsis-aura-h);
+    pointer-events: none;
+    z-index: var(--apsis-z-room);
+    overflow: hidden;
+  }
+
+  .glow {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    filter: blur(var(--apsis-aura-blur));
+    transition: opacity var(--apsis-aura-dur) var(--apsis-ease-in-out);
+  }
+
+  .auraRoot[data-aura-state='warn'] .glow {
+    opacity: 1;
+    background: var(--apsis-aura-warn);
+  }
+
+  .auraRoot[data-aura-state='danger'] .glow {
+    opacity: 1;
+    background: var(--apsis-aura-danger);
+  }
+
+  .auraRoot[data-aura-state='done'] .glow {
+    opacity: 1;
+    background: var(--apsis-aura-done);
+  }
+
+  .srOnly {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .glow {
+      transition: none;
+    }
+  }
+}

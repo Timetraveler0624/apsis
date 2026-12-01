@@ -275,6 +275,16 @@
     align-items: center;
   }
 
+  .leadingHidden,
+  .hiddenSidebarHost {
+    position: absolute;
+    width: 0;
+    height: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+
   /* ── Rightbar sibling glass backdrop (keeps rightbar slot free of backdrop-filter / transform!) ── */
   .panelBackdrop {
     border-radius: var(--apsis-radius-lg);
@@ -288,7 +298,7 @@
     min-width: 0;
     min-height: 0;
     margin: var(--apsis-frame-gap) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
-    z-index: var(--apsis-z-room);
+    z-index: var(--apsis-z-far);
     opacity: 1;
     visibility: visible;
   }
@@ -300,7 +310,7 @@
     min-width: 0;
     min-height: 0;
     margin: var(--apsis-frame-gap) 0;
-    z-index: var(--apsis-z-room);
+    z-index: var(--apsis-z-far);
     opacity: 0;
     visibility: hidden;
   }
@@ -349,7 +359,7 @@
     min-width: 0;
     min-height: 0;
     margin: var(--apsis-frame-gap) 0;
-    z-index: var(--apsis-z-room);
+    z-index: var(--apsis-z-far);
     opacity: 0;
     visibility: hidden;
   }
@@ -375,6 +385,16 @@
     position: relative;
     height: 100%;
     min-height: 0;
+  }
+
+  .rightbarHost :global([data-apsis-rightbar-content]) {
+    position: relative;
+    z-index: var(--apsis-z-room);
+  }
+
+  .rightbarFloat :global([data-apsis-rightbar-content]),
+  .rightbarFullscreen :global([data-apsis-rightbar-content]) {
+    z-index: calc(var(--apsis-z-panel-float) + 1);
   }
 
   .rightbarCollapsed {
@@ -614,6 +634,243 @@
     gap: var(--apsis-space-2);
   }
 
+  /* ── v0.3 Posture far-scrim & full-bleed background / ambient aura seams ── */
+  .app[data-apsis-posture='home'] .farScrim,
+  .app[data-apsis-posture='atlas'] .farScrim {
+    opacity: 0;
+  }
+
+  .app[data-apsis-posture='focus'] .farScrim {
+    opacity: 1;
+  }
+
+  .app[data-apsis-posture='page'] .farScrim {
+    opacity: 0;
+  }
+
+  .app[data-apsis-animating] .farScrim {
+    transition:
+      opacity var(--apsis-dur-slow) var(--apsis-ease-out),
+      left var(--apsis-dur-slow) var(--apsis-ease-out),
+      width var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
+  .homeBgHost {
+    position: absolute;
+    inset: 0;
+    z-index: var(--apsis-z-far);
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .bottomAuraHost {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--apsis-z-sticky);
+    pointer-events: none;
+  }
+
+  .bottomAuraHost > * {
+    pointer-events: none;
+  }
+
+  /* ── v0.3 Left 52px floating character rail + fit-content / pinnable session drawer ── */
+  .railHost {
+    position: absolute;
+    left: var(--apsis-frame-gap);
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: calc(var(--apsis-z-drawer) + 1);
+    display: flex;
+    align-items: center;
+    pointer-events: auto;
+  }
+
+  .floatingDrawerMask {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--apsis-z-drawer) - 1);
+    background: transparent;
+    pointer-events: auto;
+  }
+
+  .floatingDrawerMaskDimmed {
+    background: color-mix(in srgb, var(--apsis-canvas) 55%, transparent);
+  }
+
+  .sessionDrawer {
+    position: absolute;
+    left: calc(var(--apsis-frame-gap) + var(--apsis-rail-w) + var(--apsis-space-2));
+    width: min(
+      var(--apsis-drawer-w),
+      calc(100% - var(--apsis-frame-gap) * 2 - var(--apsis-rail-w) - var(--apsis-space-2))
+    );
+    z-index: var(--apsis-z-drawer);
+    border-radius: var(--apsis-radius-lg);
+    display: flex;
+    flex-direction: column;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform-origin: left center;
+    transition:
+      opacity var(--apsis-dur-base) var(--apsis-ease-out),
+      transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
+      top var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      bottom var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      max-height var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      visibility 0s linear var(--apsis-dur-base);
+  }
+
+  .sessionDrawerFloat {
+    top: 50%;
+    max-height: min(68vh, var(--apsis-drawer-max-h));
+    background: var(--apsis-gooey-popover-fill);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    transform: translate(calc(var(--apsis-space-3) * -1), -50%) scale(0.985);
+  }
+
+  .sessionDrawerFloat.sessionDrawerOpen {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate(0, -50%) scale(1);
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  .sessionDrawerPinned {
+    top: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
+    max-height: none;
+    transform: translate(0, 0) scale(1);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transition:
+      top var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      bottom var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      transform var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  .sessionDrawerViewport {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-height: inherit;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: inherit;
+  }
+
+  .mainWithFloatingRail {
+    padding-left: calc(var(--apsis-frame-gap) + var(--apsis-rail-w) + var(--apsis-space-2));
+  }
+
+  .edgeOutlineHost {
+    position: absolute;
+    left: var(--apsis-space-4);
+    top: var(--apsis-head-h);
+    bottom: var(--apsis-space-8);
+    z-index: var(--apsis-z-sticky);
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+  }
+
+  .edgeOutlineHost > * {
+    pointer-events: auto;
+  }
+
+  /* ── v0.3 Posture: page (centered wide crystal glass shell revealing window scenery around) ── */
+  .mainPagePosture {
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-6);
+  }
+
+  .pageShell {
+    width: min(
+      calc(100% - var(--apsis-space-4)),
+      calc(var(--apsis-read-w) + var(--apsis-panel-w) + var(--apsis-space-12))
+    );
+    height: min(calc(100% - var(--apsis-space-4)), 88vh);
+    max-height: 100%;
+    border-radius: var(--apsis-radius-lg);
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .pageShellViewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── v0.3 Wide-screen fit-content floating right card vs full-height docked wing ── */
+  .rightbarPassThrough {
+    display: contents;
+  }
+
+  .rightbarCardWrap {
+    grid-column: 3;
+    grid-row: 1;
+    align-self: start;
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    margin: var(--apsis-head-h) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
+    max-height: var(--apsis-wing-float-max-h);
+    display: grid;
+    transition:
+      margin var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
+      max-height var(--apsis-dur-spring-smooth) var(--apsis-ease-out);
+  }
+
+  .panelBackdropDockedCard {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    z-index: var(--apsis-z-far);
+    opacity: 1;
+    visibility: visible;
+  }
+
+  .rightbarDockedCard {
+    position: relative;
+    margin: 0;
+    border-radius: var(--apsis-radius-lg);
+    max-height: var(--apsis-wing-float-max-h);
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+    --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
+  }
+
+  .rightbarInnerCard {
+    height: auto;
+    max-height: var(--apsis-wing-float-max-h);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   @keyframes apsisFloatEnter {
     from {
       opacity: 0;
@@ -650,8 +907,26 @@
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-empty]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
-    .app[data-apsis-animating] .dragHandle {
+    .app[data-apsis-animating] .dragHandle,
+    .rightbarCardWrap {
       transition: none;
+    }
+
+    .sessionDrawer,
+    .sessionDrawerFloat,
+    .sessionDrawerFloat.sessionDrawerOpen,
+    .sessionDrawerPinned {
+      transition:
+        opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+        visibility 0s linear 0s;
+    }
+
+    .sessionDrawerFloat {
+      transform: translate(0, -50%);
+    }
+
+    .sessionDrawerFloat.sessionDrawerOpen {
+      transform: translate(0, -50%);
     }
 
     .sideDrawer,

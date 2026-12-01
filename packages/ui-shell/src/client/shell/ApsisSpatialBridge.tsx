@@ -1,0 +1,1222 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from 'react'
+import {
+  classifyApsisPresetModeKind,
+  createApsisStoreHooks,
+  normalizeApsisSessionId,
+  readApsisClients,
+  resolveSessionAgentView,
+  type ApsisServiceLookupLike,
+} from '../chat/apsis-stores.js'
+import type { ShellTranslate } from '../i18n.js'
+import { useEffectiveMotionLevel } from '../motion/index.js'
+import {
+  ApsisLeftRail,
+  ApsisSessionDrawer,
+  buildCharacterNavItems,
+  type LeftRailActiveId,
+  type NavigationSessionItem,
+  type SessionDrawerScope,
+} from '../navigation/index.js'
+import {
+  ApsisAmbientAura,
+  ApsisEdgeOutline,
+  attachLongCodeFoldManager,
+  createInkFadeController,
+  type AmbientAuraState,
+  type EdgeOutlineTurnItem,
+  type InkFadeController,
+} from '../prism/index.js'
+import {
+  resolveShellGeometry,
+  type ApsisLayoutStore,
+  type HostObservable,
+  type ShellPosture,
+} from './layout-store.js'
+
+// ---------------------------------------------------------------------------
+// Defensive DSH runtime host interfaces (zero hard coupling)
+// ---------------------------------------------------------------------------
+
+interface HostSessionSummaryLike {
+  readonly id: string
+  readonly title?: string
+  readonly displayTitle?: string
+  readonly cwd?: string
+  readonly parentId?: string
+  readonly origin?: string
+  readonly running?: boolean
+  readonly blank?: boolean
+  readonly updatedAt?: number
+  readonly meta?: { readonly isSeeded?: boolean }
+  readonly retainedBy?: Readonly<{ readonly mainView?: number }>
+  readonly projectionValues?: Readonly<{ readonly agentPreset?: string | null }>
+}
+
+interface HostSessionListStateLike {
+  readonly ids?: readonly string[]
+  readonly byId?: Readonly<Record<string, HostSessionSummaryLike | undefined>>
+}
+
+interface HostSessionsServiceLike {
+  readonly list?: HostObservable<HostSessionListStateLike>
+  using?<R>(
+    sessionId: string,
+    options: { readonly source: string },
+    fn: (ref: { readonly binding?: { readonly session?: { rename?(title: string): Promise<unknown> } } }) => Promise<R> | R,
+  ): Promise<R>
+  fork?(options: { readonly sessionId: string; readonly increaseTitle?: boolean }): Promise<
+    string | { readonly sessionId?: string } | undefined
+  >
+}
+
+interface HostUiSessionServiceLike {
+  readonly pendingInteractions?: HostObservable<ReadonlyMap<string, unknown>>
+}
+
+interface HostWorkspaceItemLike {
+  readonly workspaceId: string
+  readonly path?: string
+  readonly title?: string
+  readonly sessionIds?: readonly string[]
+}
+
+interface HostWorkspaceSnapshotLike {
+  readonly items?: readonly HostWorkspaceItemLike[]
+  readonly archivedSessionIds?: readonly string[]
+  readonly pinnedSessionIds?: readonly string[]
+}
+
+interface HostWorkspacesServiceLike {
+  readonly list?: HostObservable<HostWorkspaceSnapshotLike>
+}
+
+interface HostUiWorkspaceServiceLike {
+  openSession?(sessionId: string): void | Promise<void>
+  startSession?(
+    workspaceId?: string,
+    options?: { readonly agentPreset?: string },
+  ): void | Promise<unknown>
+  pinSession?(sessionId: string): void | Promise<void>
+  unpinSession?(sessionId: string): void | Promise<void>
+  forkSession?(sessionId: string): void | Promise<void>
+  archiveSession?(sessionId: string): void | Promise<void>
+}
+
+interface HostLayoutBridgeLike {
+  selectPanel(panelId: string | null): void
+}
+
+export interface SpatialShellContextLike extends ApsisServiceLookupLike {
+  readonly slots?: {
+    entries?(slotName: string): readonly { readonly options: { readonly key?: string } }[]
+  }
+}
+
+const NOOP_SUBSCRIBE = (_listener: () => void): (() => void) => () => {}
+
+const BLANK_SESSION_BIND_TIMEOUT_MS = 1800
+const ASSISTANT_PROSE_SELECTOR = '[data-chat-flow-kind="assistant-step"]:not([data-chat-group-part="reasoning"])'
+const INK_EXCLUDED_ANCESTOR_SELECTOR =
+  'pre, code, script, style, svg, [data-tool], [data-turn-tail], [data-composer-card], button'
+const PENDING_INTERACTION_DOM_SELECTOR =
+  '[data-conversation-composer-overlay], [data-pending-interaction]'
+
+function useOptionalObservable<T>(obs: HostObservable<T> | undefined): T | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => (obs ? obs.subscribe(listener) : NOOP_SUBSCRIBE(listener)),
+    [obs],
+  )
+  const getSnapshot = useCallback(() => (obs ? obs.getSnapshot() : undefined), [obs])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+function resolveHostService<T>(ctx: SpatialShellContextLike | undefined, name: string): T | undefined {
+  if (!ctx || typeof ctx.get !== 'function') return undefined
+  try {
+    return ctx.get(name) as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+function escapeCssAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value)
+  }
+  return value.replace(/["\\]/g, '\\$&')
+}
+
+function extractSessionIdFromStartResult(result: unknown): string | undefined {
+  if (typeof result === 'string') {
+    const trimmed = result.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (result && typeof result === 'object') {
+    const rec = result as Record<string, unknown>
+    for (const key of ['sessionId', 'id']) {
+      if (typeof rec[key] === 'string' && (rec[key] as string).trim().length > 0) {
+        return (rec[key] as string).trim()
+      }
+    }
+  }
+  return undefined
+}
+
+function findMainBlankSessionId(state: HostSessionListStateLike | undefined): string | undefined {
+  const byId = state?.byId
+  if (!byId) return undefined
+  const active = Object.values(byId).find(
+    session => session !== undefined && (session.retainedBy?.mainView ?? 0) > 0 && Boolean(session.blank),
+  )
+  return active?.id?.trim() || undefined
+}
+
+// ---------------------------------------------------------------------------
+// Exported pure / DOM helpers (M16 edge outline, Low 1 live ink-fade, Low 2 aura)
+// ---------------------------------------------------------------------------
+
+/**
+ * Scans rendered user turns from the live chat DOM, prioritizing DSH's real
+ * `data-chat-turn` and `data-chat-anchor-key` attributes with Showcase fallback
+ * (`data-turn` / `data-turn-anchor`).
+ */
+export function collectTurnOutlineFromDom(root: ParentNode | null): readonly EdgeOutlineTurnItem[] {
+  if (!root || typeof root.querySelectorAll !== 'function') return []
+  const userNodes = Array.from(
+    root.querySelectorAll<HTMLElement>('[data-chat-flow-kind="user"]'),
+  ).filter(node => node.getAttribute('data-apsis-superseded-turn') !== 'true')
+  if (userNodes.length === 0) return []
+  return userNodes.map((node, index) => {
+    const turnAttr = node.getAttribute('data-chat-turn') ?? node.getAttribute('data-turn')
+    const parsedTurn = turnAttr ? Number.parseInt(turnAttr, 10) : Number.NaN
+    const turn = Number.isFinite(parsedTurn) && parsedTurn > 0 ? parsedTurn : index + 1
+    const bubble = node.querySelector('[data-message-bubble]') ?? node
+    const rawText = (bubble.textContent ?? '').replace(/\s+/g, ' ').trim()
+    const rawAnchor =
+      node.getAttribute('data-chat-anchor-key') ??
+      node.getAttribute('data-turn-anchor') ??
+      (node.id || null)
+    const anchorKey = rawAnchor && rawAnchor.trim().length > 0 ? rawAnchor.trim() : undefined
+    return {
+      turn,
+      ...(anchorKey ? { anchorKey } : {}),
+      prompt: rawText,
+    }
+  })
+}
+
+/**
+ * Resolves the exact user-turn DOM element matching an outline item, aligning strictly
+ * with DSH's `data-chat-anchor-key` / `data-chat-turn` (plus Showcase `data-turn-anchor` /
+ * `data-turn` fallbacks) and NEVER falling back to assistant answer tails (`[data-turn-tail]`).
+ */
+export function resolveTurnElementFromDom(
+  root: ParentNode | null | undefined,
+  item: EdgeOutlineTurnItem,
+): HTMLElement | null {
+  if (!root || typeof root.querySelector !== 'function') return null
+
+  const isEligible = (el: HTMLElement | null): el is HTMLElement =>
+    el !== null &&
+    !el.hasAttribute('data-turn-tail') &&
+    el.getAttribute('data-chat-flow-kind') !== 'turn-tail' &&
+    el.getAttribute('data-apsis-superseded-turn') !== 'true'
+
+  const findFirst = (selector: string): HTMLElement | null => {
+    if (typeof root.querySelectorAll === 'function') {
+      const matches = root.querySelectorAll<HTMLElement>(selector)
+      for (let i = 0; i < matches.length; i += 1) {
+        const candidate = matches[i] ?? null
+        if (isEligible(candidate)) return candidate
+      }
+      return null
+    }
+    const match = root.querySelector<HTMLElement>(selector)
+    return isEligible(match) ? match : null
+  }
+
+  if (item.anchorKey) {
+    const escaped = escapeCssAttrValue(item.anchorKey)
+    const byKey =
+      findFirst(`[data-chat-flow-kind="user"][data-chat-anchor-key="${escaped}"]`) ??
+      findFirst(`[data-chat-anchor-key="${escaped}"]`) ??
+      findFirst(`[data-chat-flow-kind="user"][data-turn-anchor="${escaped}"]`) ??
+      findFirst(`[data-turn-anchor="${escaped}"]`) ??
+      findFirst(`[data-anchor-key="${escaped}"]`)
+    if (byKey) return byKey
+  }
+
+  return (
+    findFirst(`[data-chat-flow-kind="user"][data-chat-turn="${item.turn}"]`) ??
+    findFirst(`[data-chat-flow-kind="user"][data-turn="${item.turn}"]`) ??
+    findFirst(`[data-chat-turn="${item.turn}"]`) ??
+    findFirst(`[data-turn="${item.turn}"]`)
+  )
+}
+
+function isAssistantProseTextNode(node: Node): node is Text {
+  if (node.nodeType !== 3) return false
+  const parentEl = node.parentElement
+  if (!parentEl || typeof parentEl.closest !== 'function') return false
+  if (parentEl.closest(ASSISTANT_PROSE_SELECTOR) === null) return false
+  if (parentEl.closest(INK_EXCLUDED_ANCESTOR_SELECTOR) !== null) return false
+  return true
+}
+
+function collectTextNodes(root: Node, out: Text[]): void {
+  if (root.nodeType === 3) {
+    out.push(root as Text)
+    return
+  }
+  const children = root.childNodes
+  if (!children) return
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    if (child) collectTextNodes(child, out)
+  }
+}
+
+/**
+ * Attaches a live streaming ink-fade observer scoped strictly to newly streamed assistant
+ * prose text nodes (ignoring pre-existing history, user messages, code blocks, tools, and
+ * composer inputs). Disposing cancels all highlights and timers for 0fps idle / zero residue.
+ */
+export function attachLiveInkFadeBridge(
+  root: Element,
+  options?: {
+    readonly controller?: InkFadeController
+    readonly reducedMotion?: boolean
+  },
+): () => void {
+  const ownsController = options?.controller === undefined
+  const controller =
+    options?.controller ?? createInkFadeController({ reducedMotion: options?.reducedMotion })
+
+  if (!controller.isEnabled() || typeof MutationObserver === 'undefined') {
+    return () => {
+      controller.endStream()
+      if (ownsController) controller.dispose()
+    }
+  }
+
+  const seenLengths = new WeakMap<Text, number>()
+  const existingTexts: Text[] = []
+  collectTextNodes(root, existingTexts)
+  for (const textNode of existingTexts) {
+    const len = typeof textNode.data === 'string' ? textNode.data.length : 0
+    seenLengths.set(textNode, len)
+  }
+
+  const processTextNode = (textNode: Text): void => {
+    if (!isAssistantProseTextNode(textNode)) return
+    const currentLen = typeof textNode.data === 'string' ? textNode.data.length : 0
+    const prevLen = seenLengths.get(textNode) ?? 0
+    seenLengths.set(textNode, currentLen)
+    if (currentLen > prevLen) {
+      controller.registerSpan(textNode, prevLen, currentLen)
+    }
+  }
+
+  const observer = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === 'characterData' && record.target.nodeType === 3) {
+        processTextNode(record.target as Text)
+      } else if (record.type === 'childList') {
+        for (const added of Array.from(record.addedNodes)) {
+          if (added.nodeType === 3) {
+            processTextNode(added as Text)
+          } else if (added.nodeType === 1) {
+            const texts: Text[] = []
+            collectTextNodes(added, texts)
+            for (const textNode of texts) {
+              processTextNode(textNode)
+            }
+          }
+        }
+      }
+    }
+  })
+
+  observer.observe(root, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+  })
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    observer.disconnect()
+    controller.endStream()
+    if (ownsController) {
+      controller.dispose()
+    }
+  }
+}
+
+/**
+ * Checks whether the active session currently has an unanswered host pending interaction
+ * (defending against `^s_` session ID prefix variance).
+ */
+export function hasSessionPendingInteraction(
+  pendingMap: ReadonlyMap<string, unknown> | undefined | null,
+  sessionId: string | undefined | null,
+): boolean {
+  if (!pendingMap || pendingMap.size === 0) return false
+  const raw = sessionId?.trim()
+  if (!raw) return false
+  if (pendingMap.has(raw)) return true
+  const norm = normalizeApsisSessionId(raw)
+  if (!norm) return false
+  if (pendingMap.has(norm)) return true
+  for (const key of pendingMap.keys()) {
+    if (normalizeApsisSessionId(key) === norm) return true
+  }
+  return false
+}
+
+/**
+ * Resolves bottom tri-state ambient aura priority (`danger > warn > done > idle`).
+ */
+export function resolveAmbientAuraState(input: {
+  readonly hasError: boolean
+  readonly hasPendingInteraction: boolean
+  readonly doneFlashActive: boolean
+}): AmbientAuraState {
+  if (input.hasError) return 'danger'
+  if (input.hasPendingInteraction) return 'warn'
+  if (input.doneFlashActive) return 'done'
+  return 'idle'
+}
+
+export interface UseSpatialShellBridgeOptions {
+  readonly ctx: SpatialShellContextLike | undefined
+  readonly layoutStore: ApsisLayoutStore
+  readonly layout: HostLayoutBridgeLike
+  readonly activePanelId: string | null
+  readonly posture: ShellPosture
+  readonly drawerPinned: boolean
+  /** Optional explicit effective in-flow pin flag (auto-derived from `layoutStore` when omitted). */
+  readonly drawerPinnedInFlow?: boolean
+  readonly floatingDrawerOpen: boolean
+  readonly shellRef: RefObject<HTMLDivElement | null>
+  readonly hasSlotError: boolean
+  readonly t: ShellTranslate
+}
+
+export interface SpatialShellBridgeResult {
+  readonly railContent: ReactNode
+  readonly sessionDrawerContent: ReactNode
+  readonly bottomAuraContent: ReactNode
+  readonly edgeOutlineContent: ReactNode
+  readonly activeSessionId: string | null
+  readonly activeSessionBlank: boolean
+  readonly getNavigationSessions: () => readonly NavigationSessionItem[]
+}
+
+/**
+ * Connects live DSH host services (`sessions`, `uiSession`, `workspaces`, `uiWorkspace`) and optional
+ * Apsis clients (`agentProfile`, `memory`, `coreInfra`) to v0.3 spatial rail, fit-content/pinnable
+ * session drawer, long code block folding, streaming ink fade, edge outline, and bottom ambient aura.
+ */
+export function useSpatialShellBridge({
+  ctx,
+  layoutStore,
+  layout,
+  activePanelId,
+  posture,
+  drawerPinned,
+  drawerPinnedInFlow: providedDrawerPinnedInFlow,
+  floatingDrawerOpen,
+  shellRef,
+  hasSlotError,
+  t,
+}: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
+  const getClients = useCallback(() => readApsisClients(ctx), [ctx])
+  const apsisHooks = useMemo(() => createApsisStoreHooks(getClients), [getClients])
+
+  const agentsSnapshot = apsisHooks.useAgents()
+  const memorySnapshot = apsisHooks.useMemory()
+  const coreInfraSnapshot = apsisHooks.useCoreInfra()
+  const effectiveMotionLevel = useEffectiveMotionLevel()
+
+  const liveLayoutState = useOptionalObservable(layoutStore.state) ?? layoutStore.getState()
+  const liveGeometry = useMemo(() => resolveShellGeometry(liveLayoutState), [liveLayoutState])
+  // Effective in-flow pin state: false whenever viewport shrinks below DRAWER_BREAKPOINT (<768px)
+  const effectiveDrawerPinnedInFlow =
+    providedDrawerPinnedInFlow ?? (drawerPinned && !liveGeometry.isDrawer)
+
+  const sessionsService = resolveHostService<HostSessionsServiceLike>(ctx, 'sessions')
+  const uiSessionService = resolveHostService<HostUiSessionServiceLike>(ctx, 'uiSession')
+  const workspacesService = resolveHostService<HostWorkspacesServiceLike>(ctx, 'workspaces')
+  const uiWorkspaceService = resolveHostService<HostUiWorkspaceServiceLike>(ctx, 'uiWorkspace')
+
+  const sessionsState = useOptionalObservable(sessionsService?.list)
+  const pendingInteractionsMap = useOptionalObservable(uiSessionService?.pendingInteractions)
+  const workspacesState = useOptionalObservable(workspacesService?.list)
+
+  const [drawerScope, setDrawerScope] = useState<SessionDrawerScope>('character')
+  // Decoupled from `activeRailId`: hovering character B previews B in the drawer ONLY,
+  // never mutating `activeRailId` so clicking B reliably switches to B's latest session.
+  const [drawerCharacterId, setDrawerCharacterId] = useState<string | null>(null)
+
+  const newSessionSeqRef = useRef(0)
+  const pendingBlankCleanupRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    return () => {
+      newSessionSeqRef.current += 1
+      pendingBlankCleanupRef.current?.()
+      pendingBlankCleanupRef.current = null
+    }
+  }, [])
+
+  const navigationSessions = useMemo<readonly NavigationSessionItem[]>(() => {
+    const byId = sessionsState?.byId
+    if (!byId) return []
+
+    const archivedSet = new Set(
+      (workspacesState?.archivedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
+    )
+    const pinnedSet = new Set(
+      (workspacesState?.pinnedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
+    )
+
+    const wsBySessionId = new Map<string, { readonly id: string; readonly label: string }>()
+    for (const ws of workspacesState?.items ?? []) {
+      const label = ws.title?.trim() || ws.path?.trim() || ws.workspaceId
+      for (const sid of ws.sessionIds ?? []) {
+        wsBySessionId.set(normalizeApsisSessionId(sid), { id: ws.workspaceId, label })
+      }
+    }
+
+    const result: NavigationSessionItem[] = []
+    for (const session of Object.values(byId)) {
+      if (!session || session.origin === 'subagent') continue
+      const cleanId = normalizeApsisSessionId(session.id)
+      if (!cleanId || archivedSet.has(cleanId)) continue
+
+      const wsInfo = wsBySessionId.get(cleanId)
+      const resolvedAgent = resolveSessionAgentView({
+        sessionId: session.id,
+        sessionBlank: session.blank,
+        presetProjection: session.projectionValues?.agentPreset ?? null,
+        agentsSnapshot,
+        memorySnapshot,
+      })
+
+      const reason =
+        memorySnapshot?.sessionModeReasons?.[session.id] ??
+        memorySnapshot?.sessionModeReasons?.[cleanId]
+
+      result.push({
+        id: session.id,
+        title: session.displayTitle?.trim() || session.title?.trim() || t('drawer.untitled'),
+        agentId: resolvedAgent.agentId,
+        modeKind:
+          resolvedAgent.modeKind ??
+          classifyApsisPresetModeKind(session.projectionValues?.agentPreset),
+        workspaceId: wsInfo?.id ?? null,
+        workspaceTitle: wsInfo?.label ?? session.cwd ?? null,
+        cwd: session.cwd ?? null,
+        updatedAt: typeof session.updatedAt === 'number' ? session.updatedAt : Date.now(),
+        running: Boolean(session.running),
+        pinned: pinnedSet.has(cleanId),
+        archived: false,
+        blank: Boolean(session.blank),
+        isFork: Boolean(session.meta?.isSeeded || reason === 'fork_readonly'),
+      })
+    }
+
+    return result
+  }, [sessionsState, workspacesState, agentsSnapshot, memorySnapshot, t])
+
+  const navigationSessionsRef = useRef(navigationSessions)
+  navigationSessionsRef.current = navigationSessions
+  const getNavigationSessions = useCallback(() => navigationSessionsRef.current, [])
+
+  const activeHostSession = useMemo(() => {
+    const byId = sessionsState?.byId
+    if (!byId) return undefined
+    return Object.values(byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)
+  }, [sessionsState])
+
+  const activeSessionId = activeHostSession?.id ?? null
+  const activeSessionBlank = Boolean(activeHostSession?.blank)
+  const activeSessionRunning = Boolean(activeHostSession?.running)
+
+  const activeSessionAgent = useMemo(
+    () =>
+      resolveSessionAgentView({
+        sessionId: activeSessionId,
+        sessionBlank: activeSessionBlank,
+        presetProjection: activeHostSession?.projectionValues?.agentPreset ?? null,
+        agentsSnapshot,
+        memorySnapshot,
+      }),
+    [activeSessionId, activeSessionBlank, activeHostSession, agentsSnapshot, memorySnapshot],
+  )
+
+  const characters = useMemo(() => {
+    const profiles = agentsSnapshot?.profiles ?? []
+    return buildCharacterNavItems(
+      profiles,
+      navigationSessions,
+      memorySnapshot,
+      coreInfraSnapshot,
+      {
+        activeSessionId,
+        agentsSnapshot,
+      },
+    )
+  }, [agentsSnapshot, navigationSessions, memorySnapshot, coreInfraSnapshot, activeSessionId])
+
+  // Real foreground active character (drives `activeRailId`; never changed by mouse hover)
+  const activeCharacterId =
+    activeSessionAgent.agentId ??
+    agentsSnapshot?.activeAgentId ??
+    characters[0]?.agentId ??
+    null
+
+  // Drawer preview character (driven by hover/click; falls back to foreground character)
+  const drawerEffectiveCharacterId = drawerCharacterId ?? activeCharacterId
+
+  const drawerEffectiveCharacterName = useMemo(() => {
+    const found = characters.find(item => item.agentId === drawerEffectiveCharacterId)
+    return found?.displayName ?? activeSessionAgent.displayName ?? t('chat.agent.fallbackName')
+  }, [characters, drawerEffectiveCharacterId, activeSessionAgent.displayName, t])
+
+  // Sync top-level posture cleanly with host main panel / blank session phase (unless explicitly in atlas)
+  useEffect(() => {
+    const current = layoutStore.getState().posture
+    if (current === 'atlas') return
+    if (activePanelId !== null) {
+      if (current !== 'page') layoutStore.setPosture('page')
+      return
+    }
+    if (activeSessionBlank) {
+      if (current !== 'home') layoutStore.setPosture('home')
+      return
+    }
+    if (activeSessionId && current !== 'focus') {
+      layoutStore.setPosture('focus')
+    }
+  }, [activePanelId, activeSessionBlank, activeSessionId, layoutStore])
+
+  const startBlankSessionForAgent = useCallback(
+    async (targetAgentId?: string | null): Promise<void> => {
+      const seq = ++newSessionSeqRef.current
+      pendingBlankCleanupRef.current?.()
+      pendingBlankCleanupRef.current = null
+
+      const agentClient = getClients().agentProfile
+      const cleanAgentId = targetAgentId?.trim() || undefined
+
+      // Step 1: Await setActiveAgent BEFORE startSession so any newly created session
+      // inherits the intended character synchronously on creation.
+      if (cleanAgentId && typeof agentClient?.setActiveAgent === 'function') {
+        try {
+          await agentClient.setActiveAgent(cleanAgentId)
+        } catch {
+          // Continue opening blank session even if global active-agent update fails.
+        }
+      }
+      if (newSessionSeqRef.current !== seq) return
+
+      // Step 2: Launch or reuse blank session.
+      let startResult: unknown
+      if (typeof uiWorkspaceService?.startSession === 'function') {
+        try {
+          startResult = await uiWorkspaceService.startSession()
+        } catch {
+          return
+        }
+      }
+      if (newSessionSeqRef.current !== seq || !cleanAgentId) return
+      if (typeof agentClient?.bindSession !== 'function') return
+
+      const bindIfFresh = async (sessionId: string): Promise<void> => {
+        if (newSessionSeqRef.current !== seq) return
+        try {
+          await agentClient.bindSession?.(sessionId, cleanAgentId)
+        } catch {
+          void agentClient.refresh?.().catch(() => {})
+        }
+      }
+
+      // Step 3: Explicitly bind the created or reused blank session so reusing an
+      // already-open blank session never retains the previous character binding.
+      const directId = extractSessionIdFromStartResult(startResult)
+      if (directId) {
+        await bindIfFresh(directId)
+        return
+      }
+
+      const listObs = sessionsService?.list
+      let lastBoundNorm = ''
+      const immediateBlankId = findMainBlankSessionId(listObs?.getSnapshot())
+      if (immediateBlankId) {
+        lastBoundNorm = normalizeApsisSessionId(immediateBlankId)
+        await bindIfFresh(immediateBlankId)
+      }
+
+      if (!listObs || newSessionSeqRef.current !== seq) return
+
+      let settled = false
+      let timerId: ReturnType<typeof setTimeout> | null = null
+      let unsubscribe: (() => void) | null = null
+
+      const cleanup = (): void => {
+        if (settled) return
+        settled = true
+        if (timerId !== null) {
+          clearTimeout(timerId)
+          timerId = null
+        }
+        unsubscribe?.()
+        unsubscribe = null
+        if (pendingBlankCleanupRef.current === cleanup) {
+          pendingBlankCleanupRef.current = null
+        }
+      }
+
+      pendingBlankCleanupRef.current = cleanup
+      unsubscribe = listObs.subscribe(() => {
+        if (settled || newSessionSeqRef.current !== seq) {
+          cleanup()
+          return
+        }
+        const blankId = findMainBlankSessionId(listObs.getSnapshot())
+        if (!blankId) return
+        const blankNorm = normalizeApsisSessionId(blankId)
+        if (blankNorm && blankNorm !== lastBoundNorm) {
+          lastBoundNorm = blankNorm
+          cleanup()
+          void bindIfFresh(blankId)
+        }
+      })
+
+      timerId = setTimeout(cleanup, BLANK_SESSION_BIND_TIMEOUT_MS)
+    },
+    [getClients, uiWorkspaceService, sessionsService],
+  )
+
+  const trySelectRegisteredPanel = useCallback(
+    (candidates: readonly string[]): boolean => {
+      const entries = ctx?.slots?.entries?.('main') ?? []
+      const keys = new Set(entries.map(entry => entry.options.key).filter(Boolean))
+      for (const candidate of candidates) {
+        if (keys.has(candidate)) {
+          layoutStore.setPosture('page')
+          layoutStore.setFloatingDrawerOpen(false)
+          layout.selectPanel(candidate)
+          return true
+        }
+      }
+      return false
+    },
+    [ctx, layout, layoutStore],
+  )
+
+  const handleSelectHome = useCallback(() => {
+    layout.selectPanel(null)
+    layoutStore.setFloatingDrawerOpen(false)
+    layoutStore.setPosture('home')
+    if (!activeSessionBlank) {
+      void uiWorkspaceService?.startSession?.()
+    }
+  }, [activeSessionBlank, layout, layoutStore, uiWorkspaceService])
+
+  const handleSelectAtlas = useCallback(() => {
+    layout.selectPanel(null)
+    layoutStore.setFloatingDrawerOpen(false)
+    layoutStore.setPosture('atlas')
+  }, [layout, layoutStore])
+
+  const handleSelectCharacter = useCallback(
+    (agentId: string, latestSessionId: string | null) => {
+      const isAlreadyFocused =
+        posture === 'focus' &&
+        activePanelId === null &&
+        activeSessionAgent.agentId === agentId &&
+        latestSessionId !== null &&
+        normalizeApsisSessionId(latestSessionId) === normalizeApsisSessionId(activeSessionId)
+
+      setDrawerCharacterId(agentId)
+      setDrawerScope('character')
+      layout.selectPanel(null)
+
+      if (isAlreadyFocused) {
+        if (!effectiveDrawerPinnedInFlow) {
+          layoutStore.setFloatingDrawerOpen(!floatingDrawerOpen)
+        }
+        return
+      }
+
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      if (latestSessionId && typeof uiWorkspaceService?.openSession === 'function') {
+        layoutStore.setPosture('focus')
+        void uiWorkspaceService.openSession(latestSessionId)
+        return
+      }
+
+      // No existing session for this character yet -> open unified window-sill home with character bound.
+      layoutStore.setPosture('home')
+      void startBlankSessionForAgent(agentId)
+    },
+    [
+      posture,
+      activePanelId,
+      activeSessionAgent.agentId,
+      activeSessionId,
+      effectiveDrawerPinnedInFlow,
+      floatingDrawerOpen,
+      layout,
+      layoutStore,
+      uiWorkspaceService,
+      startBlankSessionForAgent,
+    ],
+  )
+
+  // Hovering a character previews their sessions in the drawer WITHOUT changing `activeRailId`.
+  const handleHoverCharacter = useCallback(
+    (agentId: string) => {
+      setDrawerCharacterId(agentId)
+      setDrawerScope('character')
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(true)
+      }
+    },
+    [effectiveDrawerPinnedInFlow, layoutStore],
+  )
+
+  // Clicking the already-active character on the rail re-opens (or reveals) their drawer,
+  // including when shrunk below 768px while `drawerPinned` was true on wide screens.
+  const handleRequestOpenDrawer = useCallback(
+    (agentId: string) => {
+      setDrawerCharacterId(agentId)
+      setDrawerScope('character')
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(true)
+      }
+    },
+    [effectiveDrawerPinnedInFlow, layoutStore],
+  )
+
+  const handleSelectLounge = useCallback(() => {
+    if (!trySelectRegisteredPanel(['apsis-lounge', 'lounge', 'group-chat'])) {
+      layout.selectPanel(null)
+      layoutStore.setPosture('home')
+    }
+  }, [trySelectRegisteredPanel, layout, layoutStore])
+
+  const handleSelectMemory = useCallback(() => {
+    if (!trySelectRegisteredPanel(['apsis-memory', 'memory', 'settings'])) {
+      layoutStore.setPosture('page')
+    }
+  }, [trySelectRegisteredPanel, layoutStore])
+
+  const handleSelectSettings = useCallback(() => {
+    if (!trySelectRegisteredPanel(['settings', 'apsis-settings'])) {
+      layoutStore.setPosture('page')
+    }
+  }, [trySelectRegisteredPanel, layoutStore])
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      layout.selectPanel(null)
+      layoutStore.setPosture('focus')
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      void uiWorkspaceService?.openSession?.(sessionId)
+    },
+    [effectiveDrawerPinnedInFlow, layout, layoutStore, uiWorkspaceService],
+  )
+
+  const handleNewSession = useCallback(
+    (agentId?: string | null) => {
+      layout.selectPanel(null)
+      layoutStore.setPosture('home')
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      void startBlankSessionForAgent(agentId)
+    },
+    [effectiveDrawerPinnedInFlow, layout, layoutStore, startBlankSessionForAgent],
+  )
+
+  const handleRenameSession = useCallback(
+    async (sessionId: string, nextTitle: string) => {
+      if (typeof sessionsService?.using !== 'function') return
+      await sessionsService.using(sessionId, { source: 'workspaceOperation' }, ref =>
+        ref.binding?.session?.rename?.(nextTitle),
+      )
+    },
+    [sessionsService],
+  )
+
+  const handleTogglePinSession = useCallback(
+    async (sessionId: string, pinned: boolean) => {
+      if (pinned) {
+        await uiWorkspaceService?.pinSession?.(sessionId)
+      } else {
+        await uiWorkspaceService?.unpinSession?.(sessionId)
+      }
+    },
+    [uiWorkspaceService],
+  )
+
+  const handleForkSession = useCallback(
+    async (sessionId: string) => {
+      if (typeof uiWorkspaceService?.forkSession === 'function') {
+        await uiWorkspaceService.forkSession(sessionId)
+        return
+      }
+      const forked = await sessionsService?.fork?.({ sessionId, increaseTitle: true })
+      const childId = typeof forked === 'string' ? forked : forked?.sessionId
+      if (childId) {
+        await uiWorkspaceService?.openSession?.(childId)
+      }
+    },
+    [uiWorkspaceService, sessionsService],
+  )
+
+  const handleHandoffToTask = useCallback(
+    async (sessionId: string) => {
+      const agentClient = getClients().agentProfile
+      if (!agentClient || typeof agentClient.handoffToTask !== 'function') return
+      const res = (await agentClient.handoffToTask({ fromSessionId: sessionId })) as
+        | { readonly taskSessionId?: string }
+        | undefined
+      if (res?.taskSessionId) {
+        handleSelectSession(res.taskSessionId)
+      }
+    },
+    [getClients, handleSelectSession],
+  )
+
+  const handleArchiveSession = useCallback(
+    async (sessionId: string) => {
+      await uiWorkspaceService?.archiveSession?.(sessionId)
+    },
+    [uiWorkspaceService],
+  )
+
+  const handlePreviewDeleteSession = useCallback(
+    async (sessionId: string, agentId?: string) => {
+      const memClient = getClients().memory
+      if (!memClient || typeof memClient.previewDeleteSession !== 'function') {
+        return {
+          sessionId,
+          agentId: agentId ?? 'default',
+          cascadedSessionIds: [sessionId],
+          affectedAgentIds: [agentId ?? 'default'],
+          isLive: normalizeApsisSessionId(sessionId) === normalizeApsisSessionId(activeSessionId),
+        }
+      }
+      return memClient.previewDeleteSession(sessionId, agentId)
+    },
+    [getClients, activeSessionId],
+  )
+
+  const handleDeleteSession = useCallback(
+    async (
+      sessionId: string,
+      options?: {
+        readonly agentId?: string
+        readonly forbidLive?: boolean
+        readonly activeSessionId?: string
+      },
+    ) => {
+      const memClient = getClients().memory
+      if (!memClient || typeof memClient.deleteSession !== 'function') return
+      return memClient.deleteSession(sessionId, {
+        ...(options?.agentId ? { agentId: options.agentId } : {}),
+        forbidLive: true,
+        ...(activeSessionId ? { activeSessionId } : {}),
+      })
+    },
+    [getClients, activeSessionId],
+  )
+
+  const activeRailId = useMemo<LeftRailActiveId>(() => {
+    if (posture === 'atlas') return 'atlas'
+    if (activePanelId === 'settings' || activePanelId === 'apsis-settings') return 'settings'
+    if (activePanelId === 'apsis-memory' || activePanelId === 'memory') return 'memory'
+    if (activePanelId === 'apsis-lounge' || activePanelId === 'lounge' || activePanelId === 'group-chat') {
+      return 'lounge'
+    }
+    if (posture === 'home' || activeSessionBlank) return 'home'
+    if (activeCharacterId) return `character:${activeCharacterId}`
+    return 'home'
+  }, [posture, activePanelId, activeSessionBlank, activeCharacterId])
+
+  // Long code block sticky manual folding manager (zero residue on unmount)
+  useEffect(() => {
+    const shellEl = shellRef.current
+    if (!shellEl) return
+    const controller = attachLongCodeFoldManager(shellEl, { t })
+    return () => {
+      controller.dispose()
+    }
+  }, [shellRef, t])
+
+  // Low 1: Live streaming ink character fade-in (0fps when idle/off, 100% cleared on stop/unmount)
+  useEffect(() => {
+    const shellEl = shellRef.current
+    if (
+      !shellEl ||
+      posture !== 'focus' ||
+      !activeSessionRunning ||
+      effectiveMotionLevel === 'off'
+    ) {
+      return
+    }
+    const mainEl = shellEl.querySelector<HTMLElement>('[data-apsis-slot="main"]')
+    if (!mainEl) return
+    return attachLiveInkFadeBridge(mainEl, { reducedMotion: false })
+  }, [shellRef, posture, activeSessionRunning, activeSessionId, effectiveMotionLevel])
+
+  // Live Edge Outline scanner + DOM pending-interaction detector inside `[data-apsis-slot='main']`
+  const [outlineItems, setOutlineItems] = useState<readonly EdgeOutlineTurnItem[]>([])
+  const [scrollContainerEl, setScrollContainerEl] = useState<HTMLElement | null>(null)
+  const [hasDomPendingInteraction, setHasDomPendingInteraction] = useState(false)
+
+  useEffect(() => {
+    const shellEl = shellRef.current
+    if (!shellEl) {
+      setOutlineItems([])
+      setScrollContainerEl(null)
+      setHasDomPendingInteraction(false)
+      return
+    }
+    const mainEl = shellEl.querySelector<HTMLElement>('[data-apsis-slot="main"]')
+    if (!mainEl) return
+
+    const syncMainDom = (): void => {
+      const pendingOverlayPresent = Boolean(mainEl.querySelector(PENDING_INTERACTION_DOM_SELECTOR))
+      setHasDomPendingInteraction(prev => (prev === pendingOverlayPresent ? prev : pendingOverlayPresent))
+
+      if (posture !== 'focus') {
+        setOutlineItems(prev => (prev.length === 0 ? prev : []))
+        setScrollContainerEl(prev => (prev === null ? prev : null))
+        return
+      }
+
+      const scrollEl = mainEl.querySelector<HTMLElement>('[data-conversation-scroll]')
+      setScrollContainerEl(prev => (prev === scrollEl ? prev : scrollEl))
+      const next = collectTurnOutlineFromDom(mainEl)
+      setOutlineItems(prev => {
+        if (
+          prev.length === next.length &&
+          prev.every(
+            (item, idx) =>
+              item.turn === next[idx]?.turn &&
+              item.anchorKey === next[idx]?.anchorKey &&
+              item.prompt === next[idx]?.prompt,
+          )
+        ) {
+          return prev
+        }
+        return next
+      })
+    }
+
+    syncMainDom()
+    if (typeof MutationObserver === 'undefined') return
+    let rafId: number | null = null
+    const observer = new MutationObserver(() => {
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        syncMainDom()
+      })
+    })
+    observer.observe(mainEl, { childList: true, subtree: true, attributes: true })
+
+    return () => {
+      observer.disconnect()
+      if (rafId !== null) cancelAnimationFrame(rafId)
+    }
+  }, [shellRef, posture, activeSessionId])
+
+  const resolveOutlineTurnElement = useCallback(
+    (item: EdgeOutlineTurnItem): HTMLElement | null => {
+      const scopeRoot =
+        scrollContainerEl ??
+        shellRef.current?.querySelector<HTMLElement>('[data-apsis-slot="main"]') ??
+        null
+      return resolveTurnElementFromDom(scopeRoot, item)
+    },
+    [scrollContainerEl, shellRef],
+  )
+
+  // Bottom tri-state ambient aura (non-intrusive danger > warn > done > idle)
+  const prevRunningTasksRef = useRef(0)
+  const [doneFlashActive, setDoneFlashActive] = useState(false)
+  const runningTasksCount = coreInfraSnapshot?.scheduler?.runningTasks?.length ?? 0
+
+  useEffect(() => {
+    const prev = prevRunningTasksRef.current
+    prevRunningTasksRef.current = runningTasksCount
+    if (prev > 0 && runningTasksCount === 0) {
+      setDoneFlashActive(true)
+    }
+  }, [runningTasksCount])
+
+  const hasPendingInteraction = useMemo(
+    () =>
+      hasDomPendingInteraction ||
+      hasSessionPendingInteraction(pendingInteractionsMap, activeSessionId),
+    [hasDomPendingInteraction, pendingInteractionsMap, activeSessionId],
+  )
+
+  const auraState: AmbientAuraState = useMemo(
+    () =>
+      resolveAmbientAuraState({
+        hasError: Boolean(hasSlotError || memorySnapshot?.lastError || agentsSnapshot?.lastError),
+        hasPendingInteraction,
+        doneFlashActive,
+      }),
+    [
+      hasSlotError,
+      memorySnapshot?.lastError,
+      agentsSnapshot?.lastError,
+      hasPendingInteraction,
+      doneFlashActive,
+    ],
+  )
+
+  const handleDoneAutoFade = useCallback(() => {
+    setDoneFlashActive(false)
+  }, [])
+
+  const railContent = useMemo(
+    () => (
+      <ApsisLeftRail
+        activeId={activeRailId}
+        characters={characters}
+        drawerOpen={effectiveDrawerPinnedInFlow || floatingDrawerOpen}
+        onSelectHome={handleSelectHome}
+        onSelectAtlas={handleSelectAtlas}
+        onSelectCharacter={handleSelectCharacter}
+        onHoverCharacter={handleHoverCharacter}
+        onRequestOpenDrawer={handleRequestOpenDrawer}
+        onSelectLounge={handleSelectLounge}
+        onSelectMemory={handleSelectMemory}
+        onSelectSettings={handleSelectSettings}
+        t={t}
+      />
+    ),
+    [
+      activeRailId,
+      characters,
+      effectiveDrawerPinnedInFlow,
+      floatingDrawerOpen,
+      handleSelectHome,
+      handleSelectAtlas,
+      handleSelectCharacter,
+      handleHoverCharacter,
+      handleRequestOpenDrawer,
+      handleSelectLounge,
+      handleSelectMemory,
+      handleSelectSettings,
+      t,
+    ],
+  )
+
+  const sessionDrawerContent = useMemo(
+    () => (
+      <ApsisSessionDrawer
+        sessions={navigationSessions}
+        activeSessionId={activeSessionId}
+        activeCharacterId={drawerEffectiveCharacterId}
+        activeCharacterName={drawerEffectiveCharacterName}
+        scope={drawerScope}
+        onScopeChange={setDrawerScope}
+        pinned={effectiveDrawerPinnedInFlow}
+        onTogglePin={next => layoutStore.setDrawerPinned(next)}
+        onNewSession={handleNewSession}
+        onSelectSession={handleSelectSession}
+        onRenameSession={handleRenameSession}
+        onTogglePinSession={handleTogglePinSession}
+        onForkSession={handleForkSession}
+        onHandoffToTask={handleHandoffToTask}
+        onArchiveSession={handleArchiveSession}
+        previewDeleteSession={handlePreviewDeleteSession}
+        deleteSession={handleDeleteSession}
+        memorySnapshot={memorySnapshot}
+        agentsSnapshot={agentsSnapshot}
+        t={t}
+      />
+    ),
+    [
+      navigationSessions,
+      activeSessionId,
+      drawerEffectiveCharacterId,
+      drawerEffectiveCharacterName,
+      drawerScope,
+      effectiveDrawerPinnedInFlow,
+      layoutStore,
+      handleNewSession,
+      handleSelectSession,
+      handleRenameSession,
+      handleTogglePinSession,
+      handleForkSession,
+      handleHandoffToTask,
+      handleArchiveSession,
+      handlePreviewDeleteSession,
+      handleDeleteSession,
+      memorySnapshot,
+      agentsSnapshot,
+      t,
+    ],
+  )
+
+  const bottomAuraContent = useMemo(
+    () => (
+      <ApsisAmbientAura
+        state={auraState}
+        onDoneAutoFade={handleDoneAutoFade}
+        t={t}
+      />
+    ),
+    [auraState, handleDoneAutoFade, t],
+  )
+
+  const edgeOutlineContent = useMemo(
+    () =>
+      posture === 'focus' ? (
+        <ApsisEdgeOutline
+          items={outlineItems}
+          scrollContainer={scrollContainerEl}
+          resolveTurnElement={resolveOutlineTurnElement}
+          t={t}
+        />
+      ) : null,
+    [posture, outlineItems, scrollContainerEl, resolveOutlineTurnElement, t],
+  )
+
+  return {
+    railContent,
+    sessionDrawerContent,
+    bottomAuraContent,
+    edgeOutlineContent,
+    activeSessionId,
+    activeSessionBlank,
+    getNavigationSessions,
+  }
+}

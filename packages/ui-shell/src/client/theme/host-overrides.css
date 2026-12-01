@@ -645,3 +645,50 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
   outline-offset: var(--apsis-focus-ring-offset);
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Batch 2 — Unified Window-Sill Home, Spatial Rail Capsule & Context Vial
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 19. Hide native EmptyHero hardcoded headline & logo ("探索未至之境 预览版") when unified Window-Sill Home owns the hero
+ *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:132-166`, `ConversationContent.tsx:165-172`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-slot='conversation.hero.brand.mark']):not(:has([data-composer-card])) {
+  display: none;
+}
+
+/* 20. Hide native Hero workspace button while in calm `chat` mode (revealed automatically in `task` / `creator`)
+ *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-135`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+  display: none;
+}
+
+/* 21. Spatial rail floating minimal header capsule (`[data-apsis-spatial-rail='true']`):
+ *     softens the active session title cluster into a light frosted capsule while ignoring empty blank-hero headers
+ *     (`ui-conversation/src/client/skeleton/ConversationHeader.tsx:18-27`, `ConversationSession.tsx:147-255`). */
+[data-apsis-root-shell][data-apsis-spatial-rail='true'] [data-slot='main.conversation'] header[data-window-drag]:not(:has([data-conversation-tabs])) [data-conversation-header-leading] + div:not(:empty):has(nav, button, [data-slot]) {
+  padding: var(--apsis-header-capsule-pad);
+  border-radius: var(--apsis-radius-full);
+  background: var(--apsis-header-capsule-fill);
+  box-shadow: var(--apsis-header-capsule-ring);
+}
+
+/* 22. Hide redundant native ContextMeter ring when ApsisContextVial is mounted in `[data-composer-dock]`
+ *     while strictly preserving native `[data-composer-stat]` Usage/Activity pills
+ *     (`InputBar.tsx:596-601`, `ContextMeter.tsx:101-120`, `StatsPills.tsx:208-218`). */
+[data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > :not([data-composer-stat]):not([data-apsis-context-vial='true']) button[aria-haspopup='dialog']:has(svg[viewBox='0 0 14 14']),
+[data-apsis-root-shell] [data-composer-dock]:has([data-apsis-context-vial='true']) > button[aria-haspopup='dialog']:not([data-apsis-context-vial='true']):has(svg[viewBox='0 0 14 14']) {
+  display: none;
+}
+
+/* 23. Hide duplicate native `conversation.hero.agentPreset` chip (`<Menu>` renders a `<span>` wrapping its trigger)
+ *     ONLY while Apsis Window-Sill mode row (`[data-apsis-hero-mode-row='true']`) is mounted — preserving cold-start
+ *     preset selection when no session exists yet (`ConversationContent.tsx:110-135`, `Menu.tsx:191`, `AgentPresetSeat.tsx:180-204`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-apsis-hero-mode-row='true']):not(:has([data-composer-card])) :is([data-slot='conversation.hero.agentPreset'], span:has(button[aria-haspopup='menu']):not(:has([data-apsis-hero-options='true']))) {
+  display: none;
+}
+
+/* 24. Hide superseded assistant turns replaced by Path-A regeneration so only the latest version renders in-flow
+ *     while previous versions stay accessible inside the turn-tail `< 1 / N >` version pager. */
+[data-apsis-root-shell] [data-apsis-superseded-turn='true'] {
+  display: none;
+}

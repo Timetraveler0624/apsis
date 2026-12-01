@@ -1,0 +1,101 @@
+/* Native CSS Custom Highlight API tiers for streaming ink character fade-in (zero DOM wrapping) */
+:global(::highlight(apsis-ink-1)) {
+  color: var(--apsis-ink-fade-1);
+}
+
+:global(::highlight(apsis-ink-2)) {
+  color: var(--apsis-ink-fade-2);
+}
+
+:global(::highlight(apsis-ink-3)) {
+  color: var(--apsis-ink-fade-3);
+}
+
+@layer apsis-base {
+  /* ≥48-line long code block manual sticky folding (keeps .md-code-block overflow intact for native sticky banner) */
+  .codeContentFolded {
+    position: relative;
+    max-height: var(--apsis-code-fold-max-h);
+    overflow: hidden;
+  }
+
+  .codeFadeMask {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: var(--apsis-code-fold-fade-h);
+    background: var(--apsis-code-fold-fade);
+    pointer-events: none;
+    z-index: var(--apsis-z-room);
+  }
+
+  .codeFoldBar {
+    position: sticky;
+    bottom: 0;
+    z-index: var(--apsis-z-sticky);
+    min-height: var(--apsis-code-fold-bar-h);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-1) var(--apsis-space-3);
+    background: var(--apsis-surface-2);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    border-radius: 0 0 var(--apsis-code-block-radius) var(--apsis-code-block-radius);
+  }
+
+  .codeFoldBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .codeFoldBtn:hover {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .codeFoldBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  /* Sonar pulse highlight applied transiently on turn jump (720ms --apsis-sonar-dur) */
+  .sonarPulse {
+    border-radius: var(--apsis-radius-sm);
+    animation: apsisTurnSonarPulse var(--apsis-sonar-dur) var(--apsis-ease-out) 1 both;
+  }
+
+  @keyframes apsisTurnSonarPulse {
+    0% {
+      background-color: var(--apsis-sonar-glow);
+      box-shadow: var(--apsis-sonar-ring);
+    }
+    100% {
+      background-color: transparent;
+      box-shadow: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sonarPulse {
+      animation: none;
+      box-shadow: var(--apsis-sonar-ring);
+    }
+  }
+}

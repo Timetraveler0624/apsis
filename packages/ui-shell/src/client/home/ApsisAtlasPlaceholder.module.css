@@ -1,0 +1,145 @@
+@layer apsis-base {
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    padding: var(--apsis-space-6);
+    box-sizing: border-box;
+    font-family: var(--apsis-font-sans);
+    color: var(--apsis-text);
+  }
+
+  .card {
+    position: relative;
+    isolation: isolate;
+    width: 100%;
+    max-width: var(--apsis-dialog-max-w);
+    padding: var(--apsis-space-8) var(--apsis-space-6);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-glass-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-glass-elevation);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: var(--apsis-space-3);
+    box-sizing: border-box;
+  }
+
+  .card::before,
+  .card::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .card::before {
+    z-index: -1;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .card::after {
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+    .card {
+      background: var(--apsis-surface-1);
+    }
+  }
+
+  .glyphWrap {
+    width: var(--apsis-orb-size-lg);
+    height: var(--apsis-orb-size-lg);
+    display: grid;
+    place-items: center;
+    color: var(--apsis-text-muted);
+  }
+
+  .glyphSvg {
+    width: 100%;
+    height: 100%;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.4;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .starMuted {
+    fill: var(--apsis-text-dim);
+    stroke: none;
+  }
+
+  .starWarm {
+    fill: var(--apsis-warm);
+    stroke: none;
+  }
+
+  .title {
+    margin: 0;
+    font-size: var(--apsis-type-h2);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .desc {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+    text-wrap: balance;
+  }
+
+  .backBtn {
+    appearance: none;
+    border: 0;
+    margin: var(--apsis-space-2) 0 0;
+    padding: var(--apsis-space-2) var(--apsis-space-4);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .backBtn:hover {
+    background: var(--apsis-selected-hover);
+    color: var(--apsis-warm);
+  }
+
+  .backBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .backBtn {
+      transition: none;
+    }
+  }
+}

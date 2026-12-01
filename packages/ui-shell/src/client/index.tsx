@@ -44,7 +44,18 @@ import {
 import { buildApsisThemeOverrides } from './theme/dsw-mapping.js'
 import { ApsisThemePresenter, type ThemeSnapshotLike } from './theme/theme-presenter.js'
 import { ApsisMetalContextKeeper, cleanupMetalFxStyleResidue } from './fx/index.js'
-import { registerBatch1ChatSlots } from './chat/index.js'
+import {
+  createApsisStoreHooks,
+  readApsisClients,
+  registerBatch1ChatSlots,
+} from './chat/index.js'
+import {
+  ApsisAtlasPlaceholder,
+  createApsisHeroFrameSlot,
+} from './home/index.js'
+import { createRightWingController } from './wing/index.js'
+import { registerBatch2PrismSlots } from './prism/index.js'
+import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
 export type { ApsisShellViewProps } from './shell/ApsisShellFrame.js'
@@ -59,13 +70,17 @@ export {
   createApsisLayoutStore,
   DEFAULT_SHELL_METRICS,
   DRAWER_BREAKPOINT,
+  DRAWER_PINNED_STORAGE_KEY,
+  readPersistedDrawerPinned,
   readShellMetrics,
   resolveRightbarEscapeAction,
   resolveShellGeometry,
   RIGHTBAR_MAX_RATIO,
   RIGHTBAR_MIN_WIDTH,
   shouldHandleSidebarToggleKeydown,
+  writePersistedDrawerPinned,
 } from './shell/layout-store.js'
+export type { RightbarCardMode, ShellPosture } from './shell/layout-store.js'
 export {
   APSIS_SHELL_EN,
   APSIS_SHELL_LOCALE_NS,
@@ -75,6 +90,11 @@ export {
 } from './i18n.js'
 export * from './fx/index.js'
 export * from './chat/index.js'
+export * from './motion/index.js'
+export * from './navigation/index.js'
+export * from './home/index.js'
+export * from './wing/index.js'
+export * from './prism/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -201,6 +221,10 @@ interface ClientContextLike {
     provide(name: string, value: unknown): () => Promise<void> | void
   }
   get?(name: string): unknown
+  inject?(
+    deps: readonly string[],
+    callback: (child: ClientContextLike) => void,
+  ): (() => void) | { dispose(): void } | void
   effect(fn: () => () => void, label?: string): void
   on(event: string, listener: (snapshot: ThemeSnapshotLike) => void): () => void
 }
@@ -284,16 +308,20 @@ function createPassthroughComponent(publicSlot: PublicSlotName): (props: Passthr
 }
 
 interface ConnectedShellBodyProps {
+  readonly ctx: ClientContextLike
   readonly rootProps: RootShellProps
   readonly layoutStore: ApsisLayoutStore
+  readonly layout: ApsisLayoutService
   readonly supervisor: SlotSupervisor
   readonly getSidebarRight: () => SidebarRightControllerLike | undefined
   readonly t: ShellTranslate
 }
 
 function ConnectedApsisShellBody({
+  ctx,
   rootProps,
   layoutStore,
+  layout,
   supervisor,
   getSidebarRight,
   t,
@@ -594,6 +622,34 @@ function ConnectedApsisShellBody({
     layoutStore.closeDrawer()
   }, [layoutStore])
 
+  const handleCloseFloatingDrawer = useCallback(() => {
+    layoutStore.setFloatingDrawerOpen(false)
+  }, [layoutStore])
+
+  const handleBackFromAtlas = useCallback(() => {
+    layoutStore.setPosture('focus')
+  }, [layoutStore])
+
+  const spatialBridge = useSpatialShellBridge({
+    ctx,
+    layoutStore,
+    layout,
+    activePanelId,
+    posture: layoutState.posture,
+    drawerPinned: layoutState.drawerPinned,
+    floatingDrawerOpen: layoutState.floatingDrawerOpen,
+    shellRef,
+    hasSlotError: Object.keys(slotCrashes).length > 0,
+    t,
+  })
+
+  const effectiveMainContent =
+    layoutState.posture === 'atlas' ? (
+      <ApsisAtlasPlaceholder onReturnToWorkspace={handleBackFromAtlas} t={t} />
+    ) : (
+      mainContent
+    )
+
   return (
     <>
       <DocumentTitle
@@ -604,6 +660,7 @@ function ConnectedApsisShellBody({
       <ApsisShellView
         geometry={geometry}
         metrics={metrics}
+        posture={layoutState.posture}
         drawerOpen={layoutState.drawerOpen}
         dragging={dragging}
         animateLayout={animateLayout}
@@ -614,11 +671,21 @@ function ConnectedApsisShellBody({
         onRightbarResizeDelta={handleRightbarResizeDelta}
         onRightbarResizeEnd={handleRightbarResizeEnd}
         sidebarContent={sidebarContent}
-        mainContent={mainContent}
+        railContent={layoutState.spatialRailEnabled ? spatialBridge.railContent : undefined}
+        sessionDrawerContent={
+          layoutState.spatialRailEnabled ? spatialBridge.sessionDrawerContent : undefined
+        }
+        drawerPinned={layoutState.drawerPinned}
+        floatingDrawerOpen={layoutState.floatingDrawerOpen}
+        onCloseFloatingDrawer={handleCloseFloatingDrawer}
+        rightbarCardMode={layoutState.rightbarCardMode}
+        mainContent={effectiveMainContent}
         rightbarContent={rightbarContent}
         bottomContent={bottomContent}
         leadingContent={leadingContent}
         overlayContent={overlayContent}
+        bottomAuraContent={spatialBridge.bottomAuraContent}
+        edgeOutlineContent={spatialBridge.edgeOutlineContent}
         t={t}
       />
     </>
@@ -673,7 +740,7 @@ export function apply(ctx: ClientContextLike): void {
 
   // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.
   ctx.effect(() => {
-    const layoutStore = createApsisLayoutStore()
+    const layoutStore = createApsisLayoutStore({ spatialRailEnabled: true })
     const crashStore = createCrashStore()
     let navAbort = new AbortController()
     let reloadingSlot: PublicSlotName | null = null
@@ -681,17 +748,26 @@ export function apply(ctx: ClientContextLike): void {
 
     const boundTranslate = ctx.locale.bind(APSIS_SHELL_LOCALE_NS)
     const fallbackTranslate = createShellTranslator()
+    const defaultTranslate: ShellTranslate = (key, params) => {
+      try {
+        return boundTranslate(key, params)
+      } catch {
+        return fallbackTranslate(key, params)
+      }
+    }
+    const slotTranslateCache = new WeakMap<
+      (key: string, params?: Record<string, unknown>) => string,
+      ShellTranslate
+    >()
     const resolveT = (slotT?: (key: string, params?: Record<string, unknown>) => string): ShellTranslate => {
-      if (slotT) {
-        return (key: ApsisShellLocaleKey, params) => slotT(key, params as Record<string, unknown> | undefined)
+      if (!slotT) return defaultTranslate
+      let cached = slotTranslateCache.get(slotT)
+      if (!cached) {
+        cached = (key: ApsisShellLocaleKey, params) =>
+          slotT(key, params as Record<string, unknown> | undefined)
+        slotTranslateCache.set(slotT, cached)
       }
-      return (key, params) => {
-        try {
-          return boundTranslate(key, params)
-        } catch {
-          return fallbackTranslate(key, params)
-        }
-      }
+      return cached
     }
 
     const retainMainPanels = (): void => {
@@ -798,8 +874,10 @@ export function apply(ctx: ClientContextLike): void {
         <ShellErrorBoundary t={t}>
           <ApsisMetalContextKeeper />
           <ConnectedApsisShellBody
+            ctx={ctx}
             rootProps={props}
             layoutStore={layoutStore}
+            layout={layout}
             supervisor={supervisor}
             getSidebarRight={getSidebarRight}
             t={t}
@@ -908,7 +986,72 @@ export function apply(ctx: ClientContextLike): void {
       window.addEventListener('keydown', onFallbackKeyDown)
     }
 
+    // Batch 2 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
+    const getBatch2Clients = () => readApsisClients(ctx)
+    const batch2Hooks = createApsisStoreHooks(getBatch2Clients)
+    const ApsisHeroFrameSlot = createApsisHeroFrameSlot({
+      hooks: batch2Hooks,
+      getClients: getBatch2Clients,
+      resolveT,
+      ctx,
+    })
+    const registerHeroFrame = (): (() => void) =>
+      ctx.slots.register(
+        {
+          name: 'conversation.hero.frame',
+          id: 'pixel-whale',
+          priority: -10,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ApsisHeroFrameSlot as (props: never) => ReactNode,
+      )
+    const disposeHeroFrame =
+      typeof ctx.slots.inject === 'function'
+        ? ctx.slots.inject('conversation.hero.frame', registerHeroFrame)
+        : registerHeroFrame()
+
+    let disposeRightWing: () => void
+    if (typeof ctx.inject === 'function') {
+      const scope = ctx.inject(['sidebarRightTabs', 'sidebarRight'], child => {
+        child.effect(() => {
+          const ctrl = createRightWingController(child, {
+            resolveT,
+            layoutStore,
+            getViewportWidth: () => layoutStore.getState().appWidth,
+            onCardModeChange: mode => {
+              layoutStore.setRightbarCardMode(mode)
+            },
+          })
+          return () => ctrl.dispose()
+        }, 'apsis-ui-shell: right wing apsis-context tab')
+      })
+      disposeRightWing = () => {
+        if (typeof scope === 'function') {
+          scope()
+        } else if (scope && typeof scope.dispose === 'function') {
+          scope.dispose()
+        }
+      }
+    } else {
+      const rightWingController = createRightWingController(ctx, {
+        resolveT,
+        layoutStore,
+        getViewportWidth: () => layoutStore.getState().appWidth,
+        onCardModeChange: mode => {
+          layoutStore.setRightbarCardMode(mode)
+        },
+      })
+      disposeRightWing = () => rightWingController.dispose()
+    }
+
+    const disposePrismSlots = registerBatch2PrismSlots(ctx, {
+      resolveT,
+    })
+
     return () => {
+      disposePrismSlots()
+      disposeRightWing()
+      disposeHeroFrame()
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onFallbackKeyDown)
       }

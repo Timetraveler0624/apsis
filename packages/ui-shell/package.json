@@ -28,7 +28,8 @@
     "lint:tokens": "node ./scripts/check-tokens.mjs",
     "showcase": "node ./scripts/prepare-fonts.mjs && vite --config ./showcase/vite.config.ts",
     "capture:batch0": "node ./scripts/capture-batch0.mjs",
-    "capture:batch1": "node ./scripts/capture-batch1.mjs"
+    "capture:batch1": "node ./scripts/capture-batch1.mjs",
+    "capture:batch2": "node ./scripts/capture-batch2.mjs"
   },
   "dsh": {
     "client": {

@@ -17,11 +17,13 @@ import {
   type HeaderSlotFactoryDeps,
 } from './HeaderWidgets.js'
 import {
-  createApsisHeroBrandMarkSlot,
-  createApsisHeroMemoryQuickRowSlot,
   createApsisSidebarBrandMarkSlot,
   createApsisSidebarBrandNameSlot,
 } from './HeroBrand.js'
+import {
+  createApsisWindowSillBrandMarkSlot,
+  createApsisWindowSillHeroOptionsSlot,
+} from '../home/index.js'
 import { createApsisContextNodeSlot } from './MemoryRecallNode.js'
 import { createApsisTurnProcessSlot } from './TurnProcessNode.js'
 
@@ -275,8 +277,8 @@ export function registerBatch1ChatSlots(
   const ApsisHeaderAgentSlot = createApsisHeaderAgentSlot(headerDeps)
   const ApsisHeaderMemorySlot = createApsisHeaderMemorySlot(headerDeps)
   const ApsisHeaderUtilitiesSlot = createApsisHeaderUtilitiesSlot(headerDeps)
-  const ApsisHeroBrandMarkSlot = createApsisHeroBrandMarkSlot(headerDeps)
-  const ApsisHeroMemoryQuickRowSlot = createApsisHeroMemoryQuickRowSlot(headerDeps)
+  const ApsisHeroBrandMarkSlot = createApsisWindowSillBrandMarkSlot(headerDeps)
+  const ApsisHeroMemoryQuickRowSlot = createApsisWindowSillHeroOptionsSlot(headerDeps)
   const ApsisSidebarBrandMarkSlot = createApsisSidebarBrandMarkSlot()
   const ApsisSidebarBrandNameSlot = createApsisSidebarBrandNameSlot()
   const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT)

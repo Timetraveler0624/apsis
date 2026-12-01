@@ -1,0 +1,78 @@
+@layer apsis-base {
+  .popover {
+    position: fixed;
+    z-index: var(--apsis-z-popover);
+    min-width: var(--apsis-popover-min-w);
+    max-width: min(var(--apsis-panel-w), calc(100vw - var(--apsis-space-4)));
+    padding: var(--apsis-popover-pad);
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-surface-2);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    isolation: isolate;
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    display: flex;
+    flex-direction: column;
+    animation: apsisPrismPopoverIn var(--apsis-dur-base) var(--apsis-ease-out) both;
+  }
+
+  .popover[data-side='top'] {
+    transform-origin: bottom center;
+  }
+
+  .popover[data-side='bottom'] {
+    transform-origin: top center;
+  }
+
+  @supports (backdrop-filter: blur(1px)) {
+    .popover {
+      background: var(--apsis-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-glass-filter);
+      backdrop-filter: var(--apsis-glass-filter);
+    }
+  }
+
+  .popover::before,
+  .popover::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .popover::before {
+    z-index: -1;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .popover::after {
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  @keyframes apsisPrismPopoverIn {
+    0% {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .popover {
+      animation: none;
+    }
+  }
+}

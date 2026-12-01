@@ -1,0 +1,392 @@
+@layer apsis-base {
+  .trigger {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    cursor: pointer;
+    flex: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .trigger:hover,
+  .trigger[aria-expanded='true'] {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .trigger:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .trigger[data-level='warn'] {
+    color: var(--apsis-warn);
+  }
+
+  .trigger[data-level='danger'] {
+    color: var(--apsis-danger);
+  }
+
+  /* 12x20px rounded crystal-glass micro-vial */
+  .tube {
+    position: relative;
+    width: var(--apsis-vial-w);
+    height: var(--apsis-vial-h);
+    border-radius: var(--apsis-vial-radius);
+    background: var(--apsis-vial-glass-fill);
+    box-shadow: var(--apsis-vial-glass-ring);
+    overflow: hidden;
+    flex: none;
+    display: block;
+  }
+
+  .liquid {
+    position: absolute;
+    left: var(--apsis-line-width);
+    right: var(--apsis-line-width);
+    bottom: var(--apsis-line-width);
+    max-height: calc(100% - var(--apsis-line-width) * 2);
+    border-radius: 0 0 calc(var(--apsis-vial-radius) - var(--apsis-line-width))
+      calc(var(--apsis-vial-radius) - var(--apsis-line-width));
+    background: var(--apsis-vial-fill-normal);
+    transition: height var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
+  .trigger[data-level='warn'] .liquid {
+    background: var(--apsis-vial-fill-warn);
+  }
+
+  .trigger[data-level='danger'] .liquid {
+    background: var(--apsis-vial-fill-danger);
+  }
+
+  .meniscus {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: var(--apsis-line-width);
+    background: var(--apsis-vial-meniscus);
+    pointer-events: none;
+  }
+
+  /* Rising micro-bubbles: mounted ONLY while streaming && !reducedMotion (idle = 0fps) */
+  .bubbles {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .bubble {
+    position: absolute;
+    bottom: 2px;
+    width: var(--apsis-vial-bubble-size);
+    height: var(--apsis-vial-bubble-size);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-vial-bubble);
+    animation: apsisVialBubble var(--apsis-vial-dur-bubble) var(--apsis-ease-in-out) infinite;
+  }
+
+  .bubbleLeft {
+    left: calc(var(--apsis-vial-w) * 0.22);
+    animation-delay: 0ms;
+  }
+
+  .bubbleRight {
+    left: calc(var(--apsis-vial-w) * 0.56);
+    animation-delay: calc(var(--apsis-vial-dur-bubble) * 0.42);
+  }
+
+  @keyframes apsisVialBubble {
+    0% {
+      transform: translateY(0) scale(0.75);
+      opacity: 0;
+    }
+    25% {
+      opacity: 0.9;
+    }
+    100% {
+      transform: translateY(calc(var(--apsis-vial-h) * -0.68)) scale(1.05);
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .liquid {
+      transition: none;
+    }
+    .bubble {
+      animation: none;
+      opacity: 0;
+    }
+  }
+
+  .percentLabel {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* ── Crystal-glass breakdown popover ── */
+  .vialPopover {
+    width: var(--apsis-popover-w-vial);
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-3);
+  }
+
+  .popoverHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+  }
+
+  .popoverTitleGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .popoverTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text);
+  }
+
+  .statusBadge {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    padding: 1px var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-muted);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .statusBadge[data-level='warn'] {
+    background: var(--apsis-warn-fill);
+    color: var(--apsis-warn);
+    box-shadow: var(--apsis-warn-ring);
+  }
+
+  .statusBadge[data-level='danger'] {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+    box-shadow: var(--apsis-danger-ring);
+  }
+
+  .tokenTotals {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Proportional [H20] splice bar */
+  .spliceBar {
+    height: var(--apsis-vial-bar-h);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    overflow: hidden;
+    display: flex;
+    gap: 1px;
+  }
+
+  .spliceSegment {
+    height: 100%;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      filter var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .spliceSegment[data-slice='system'] {
+    background: var(--apsis-vial-seg-system);
+  }
+
+  .spliceSegment[data-slice='tools'] {
+    background: var(--apsis-vial-seg-tools);
+  }
+
+  .spliceSegment[data-slice='messages'] {
+    background: var(--apsis-vial-seg-messages);
+  }
+
+  .spliceSegment[data-slice='total'] {
+    background: var(--apsis-vial-seg-messages);
+  }
+
+  .spliceSegment[data-dimmed='true'] {
+    opacity: 0.26;
+  }
+
+  .spliceSegment[data-highlighted='true'] {
+    opacity: 1;
+    filter: brightness(1.18);
+  }
+
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+  }
+
+  .sliceRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    cursor: default;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .sliceRow[data-interactive='true']:hover,
+  .sliceRow[data-highlighted='true'] {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .sliceRow[data-dimmed='true'] {
+    opacity: 0.55;
+  }
+
+  .sliceRow:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  }
+
+  .sliceLeft {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .swatch {
+    width: var(--apsis-step-dot);
+    height: var(--apsis-step-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: none;
+    background: var(--apsis-text-faint);
+  }
+
+  .swatch[data-slice='system'] {
+    background: var(--apsis-vial-seg-system);
+  }
+
+  .swatch[data-slice='tools'] {
+    background: var(--apsis-vial-seg-tools);
+  }
+
+  .swatch[data-slice='messages'] {
+    background: var(--apsis-vial-seg-messages);
+  }
+
+  .sliceValues {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-text-muted);
+    flex: none;
+  }
+
+  .sliceShare {
+    color: var(--apsis-text-faint);
+    min-width: var(--apsis-space-6);
+    text-align: right;
+  }
+
+  .windowRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    margin-top: 2px;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hoverHint {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-faint);
+    padding: 0 var(--apsis-space-2);
+  }
+
+  .compactBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .compactBtn:hover:not(:disabled) {
+    background: var(--apsis-selected-hover);
+    color: var(--apsis-warm);
+  }
+
+  .compactBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .compactBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .errorNotice {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-danger);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-danger-fill);
+  }
+}

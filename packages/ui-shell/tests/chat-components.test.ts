@@ -1292,7 +1292,15 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       }
       expect(registeredNames).toContain('sidebar.brand.mark')
       expect(registeredNames).toContain('sidebar.brand.name')
-      expect(activeRegistrations.size).toBe(7 + 11)
+
+      // Batch 2: unified hero frame, right-wing pane tab, & 4 Prism composer/reading slots (6 registrations)
+      expect(registeredNames).toContain('conversation.hero.frame')
+      expect(registeredNames).toContain('sidebar.right.pane.tab')
+      expect(registeredNames).toContain('conversation.input.model')
+      expect(registeredNames).toContain('conversation.input.permission')
+      expect(registeredNames).toContain('conversation.composer.dock')
+      expect(registeredNames).toContain('conversation.chat.assistant-actions')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

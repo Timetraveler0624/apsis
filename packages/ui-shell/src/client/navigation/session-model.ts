@@ -1,0 +1,549 @@
+import {
+  lookupBySessionId,
+  normalizeApsisSessionId,
+  type ApsisAgentProfileSnapshotLike,
+  type ApsisAgentProfileSummaryLike,
+  type ApsisCoreInfraSnapshotLike,
+  type ApsisMemorySnapshotLike,
+  type ApsisSessionModeKind,
+} from '../chat/apsis-stores.js'
+
+export type CharacterPresenceState = 'busy' | 'awake' | 'solo' | 'sleep'
+
+export type SessionGroupMode = 'time' | 'workspace'
+
+export type SessionTimeBucket = 'today' | 'yesterday' | 'earlier'
+
+export interface NavigationSessionItem {
+  readonly id: string
+  readonly title?: string | null
+  readonly agentId?: string | null
+  readonly modeKind?: ApsisSessionModeKind
+  readonly workspaceId?: string | null
+  readonly workspaceTitle?: string | null
+  readonly cwd?: string | null
+  readonly updatedAt?: number
+  readonly createdAt?: number
+  readonly running?: boolean
+  readonly pinned?: boolean
+  readonly archived?: boolean
+  readonly isFork?: boolean
+  readonly parentSessionId?: string | null
+  readonly handoffFromSessionId?: string | null
+  readonly blank?: boolean
+}
+
+export interface NavigationCharacterItem {
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly presence: CharacterPresenceState
+  readonly activeSessionCount: number
+  readonly runningSessionCount: number
+  readonly latestSessionId: string | null
+}
+
+export interface SessionGroup {
+  readonly id: string
+  readonly kind: SessionGroupMode
+  readonly timeBucket?: SessionTimeBucket
+  readonly workspaceId?: string | null
+  readonly label?: string
+  readonly sessions: readonly NavigationSessionItem[]
+}
+
+export interface PresenceResolutionOptions {
+  /** Current epoch time in ms (defaults to `Date.now()`). */
+  readonly nowMs?: number
+  /** Recency window in ms during which an idle session keeps the character `awake` (default 24h). */
+  readonly awakeWindowMs?: number
+  /** Currently active foreground session ID (always keeps its owning character at least `awake`). */
+  readonly activeSessionId?: string | null
+  /** Optional agent-profile snapshot used to map sessions without explicit `agentId`. */
+  readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+}
+
+export interface FilterSessionsOptions {
+  /** `'all'` for cross-character overview, or a specific `agentId`. */
+  readonly scope: 'all' | string
+  /** Optional free-text `[H24]` fuzzy query matched against title, workspace, cwd, and id. */
+  readonly query?: string
+  /** Include archived sessions (default `false`). */
+  readonly includeArchived?: boolean
+  /** Exclude blank sessions with no messages (default `false`). */
+  readonly excludeBlank?: boolean
+  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+  readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+}
+
+const DEFAULT_AWAKE_WINDOW_MS = 24 * 60 * 60 * 1000
+const FUZZY_SEPARATOR_RE = /[\s\-_./\\:]+/g
+const PATH_SPLIT_RE = /[\\/]+/
+
+function nonEmpty(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function stripFuzzySeparators(text: string): string {
+  return text.toLowerCase().replace(FUZZY_SEPARATOR_RE, '')
+}
+
+function matchSubsequenceScore(needle: string, haystack: string): number {
+  if (needle.length === 0) return 100
+  if (haystack.length === 0 || needle.length > haystack.length) return -1
+
+  const directIndex = haystack.indexOf(needle)
+  if (directIndex !== -1) {
+    const startBonus = directIndex === 0 ? 40 : 16
+    return 80 + startBonus - Math.min(30, directIndex)
+  }
+
+  let needleIdx = 0
+  let score = 0
+  let consecutive = 0
+  let firstMatch = -1
+
+  for (let i = 0; i < haystack.length && needleIdx < needle.length; i += 1) {
+    if (haystack.charCodeAt(i) === needle.charCodeAt(needleIdx)) {
+      if (firstMatch === -1) firstMatch = i
+      consecutive += 1
+      score += 10 + Math.min(18, consecutive * 4)
+      needleIdx += 1
+    } else {
+      consecutive = 0
+    }
+  }
+
+  if (needleIdx < needle.length) return -1
+  const penalty = firstMatch > 0 ? Math.min(20, firstMatch) : 0
+  return Math.max(1, score - penalty)
+}
+
+/**
+ * Computes a `[H24]` tolerant fuzzy match score (`-1` when unmatched, `>= 0` when matched).
+ * Tolerates case differences, spaces, hyphens, underscores, slashes, dots, multi-token
+ * queries, and ordered character subsequences.
+ */
+export function scoreFuzzyMatch(query: string, target: string): number {
+  const trimmedQuery = query.trim()
+  if (trimmedQuery.length === 0) return 100
+  if (!target || target.trim().length === 0) return -1
+
+  const compactTarget = stripFuzzySeparators(target)
+  const compactQuery = stripFuzzySeparators(trimmedQuery)
+  if (compactQuery.length === 0) return 100
+
+  // 1. Direct or subsequence match on the full separator-normalized string
+  const wholeScore = matchSubsequenceScore(compactQuery, compactTarget)
+  if (wholeScore >= 0) {
+    return wholeScore
+  }
+
+  // 2. Multi-token tolerant match (every whitespace-delimited token must match target)
+  const tokens = trimmedQuery
+    .toLowerCase()
+    .split(/\s+/)
+    .map(tok => stripFuzzySeparators(tok))
+    .filter(tok => tok.length > 0)
+
+  if (tokens.length <= 1) return -1
+
+  let tokenSum = 0
+  for (const token of tokens) {
+    const tokScore = matchSubsequenceScore(token, compactTarget)
+    if (tokScore < 0) return -1
+    tokenSum += tokScore
+  }
+  return Math.max(1, Math.round(tokenSum / tokens.length))
+}
+
+/**
+ * Tolerant `[H24]` fuzzy matcher for session titles, workspaces, and character filters.
+ */
+export function fuzzyMatchSession(query: string, target: string): boolean {
+  return scoreFuzzyMatch(query, target) >= 0
+}
+
+/**
+ * Resolves the owning `agentId` for a session, defending against `^s_` prefix variance.
+ */
+export function resolveSessionAgentId(
+  session: Pick<NavigationSessionItem, 'id' | 'agentId'>,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
+): string | null {
+  const direct = nonEmpty(session.agentId)
+  if (direct) return direct
+
+  const fromAgents = lookupBySessionId(agentsSnapshot?.sessions, session.id)
+  const agentFromAgents = nonEmpty(fromAgents?.agentId)
+  if (agentFromAgents) return agentFromAgents
+
+  const fromMemory = lookupBySessionId(memorySnapshot?.sessionAgents, session.id)
+  const agentFromMemory = nonEmpty(fromMemory)
+  if (agentFromMemory) return agentFromMemory
+
+  return (
+    nonEmpty(agentsSnapshot?.defaultAgentId) ??
+    nonEmpty(memorySnapshot?.defaultAgentId) ??
+    null
+  )
+}
+
+function sessionTimestamp(session: NavigationSessionItem): number {
+  if (typeof session.updatedAt === 'number' && Number.isFinite(session.updatedAt)) {
+    return session.updatedAt
+  }
+  if (typeof session.createdAt === 'number' && Number.isFinite(session.createdAt)) {
+    return session.createdAt
+  }
+  return 0
+}
+
+function matchesAgentScopeKey(
+  scopeKey: string | undefined,
+  agentId: string,
+  ownedSessionIds: ReadonlySet<string>,
+): boolean {
+  const raw = nonEmpty(scopeKey)
+  if (!raw) return false
+  if (raw === agentId || raw === `agent:${agentId}` || raw.startsWith(`agent:${agentId}:`)) {
+    return true
+  }
+  const normalized = normalizeApsisSessionId(raw)
+  if (ownedSessionIds.has(normalized)) {
+    return true
+  }
+  if (raw.startsWith('session:')) {
+    const sid = normalizeApsisSessionId(raw.slice('session:'.length))
+    if (ownedSessionIds.has(sid)) return true
+  }
+  return false
+}
+
+/**
+ * Resolves the 4-state character presence (`busy` | `awake` | `solo` | `sleep`) per §9.2:
+ * 1. `busy`: at least one non-archived session for this character is currently running.
+ * 2. `solo`: character is dreaming or executing a scoped background task in core-infra.
+ * 3. `awake`: character has the active session or a non-archived recent session waiting.
+ * 4. `sleep`: no active/recent session and no background activity.
+ */
+export function resolveCharacterPresence(
+  agentId: string,
+  sessions: readonly NavigationSessionItem[],
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null,
+  options?: PresenceResolutionOptions,
+): CharacterPresenceState {
+  const targetId = nonEmpty(agentId)
+  if (!targetId) return 'sleep'
+
+  const nowMs = options?.nowMs ?? Date.now()
+  const awakeWindowMs = options?.awakeWindowMs ?? DEFAULT_AWAKE_WINDOW_MS
+  const activeSessionNorm = normalizeApsisSessionId(options?.activeSessionId)
+
+  const ownedSessions: NavigationSessionItem[] = []
+  const ownedSessionIds = new Set<string>()
+  let hasRunningSession = false
+
+  for (const session of sessions) {
+    if (session.archived) continue
+    const owner = resolveSessionAgentId(session, memorySnapshot, options?.agentsSnapshot)
+    if (owner !== targetId) continue
+    ownedSessions.push(session)
+    const normId = normalizeApsisSessionId(session.id)
+    if (normId) ownedSessionIds.add(normId)
+    if (session.running) {
+      hasRunningSession = true
+    }
+  }
+
+  if (hasRunningSession) {
+    return 'busy'
+  }
+
+  const agentMemory =
+    memorySnapshot?.agents &&
+    Object.prototype.hasOwnProperty.call(memorySnapshot.agents, targetId)
+      ? memorySnapshot.agents[targetId]
+      : undefined
+
+  if (agentMemory?.dreaming?.state === 'running') {
+    return 'solo'
+  }
+
+  const runningTasks = coreInfraSnapshot?.scheduler?.runningTasks ?? []
+  for (const task of runningTasks) {
+    if (matchesAgentScopeKey(task.scopeKey, targetId, ownedSessionIds)) {
+      return 'solo'
+    }
+  }
+
+  for (const session of ownedSessions) {
+    const normId = normalizeApsisSessionId(session.id)
+    if (activeSessionNorm && normId === activeSessionNorm) {
+      return 'awake'
+    }
+    if (session.blank) continue
+    const ts = sessionTimestamp(session)
+    if (ts === 0) {
+      // Sessions without timestamps are treated as active open sessions.
+      return 'awake'
+    }
+    if (nowMs - ts <= awakeWindowMs) {
+      return 'awake'
+    }
+  }
+
+  return 'sleep'
+}
+
+/**
+ * Finds the most relevant recent session for a character (running first, then pinned, then latest updated).
+ */
+export function findLatestSessionForAgent(
+  sessions: readonly NavigationSessionItem[],
+  agentId: string,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
+): NavigationSessionItem | null {
+  const targetId = nonEmpty(agentId)
+  if (!targetId) return null
+
+  const candidates = sessions.filter(session => {
+    if (session.archived) return false
+    return resolveSessionAgentId(session, memorySnapshot, agentsSnapshot) === targetId
+  })
+
+  if (candidates.length === 0) return null
+
+  return [...candidates].sort((a, b) => {
+    if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return sessionTimestamp(b) - sessionTimestamp(a)
+  })[0] ?? null
+}
+
+/**
+ * Builds character navigation entries enriched with live presence and latest session ID.
+ */
+export function buildCharacterNavItems(
+  profiles: readonly ApsisAgentProfileSummaryLike[],
+  sessions: readonly NavigationSessionItem[],
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null,
+  options?: PresenceResolutionOptions,
+): readonly NavigationCharacterItem[] {
+  return profiles.map(profile => {
+    const owned = sessions.filter(
+      s => !s.archived && resolveSessionAgentId(s, memorySnapshot, options?.agentsSnapshot) === profile.agentId,
+    )
+    const runningSessionCount = owned.filter(s => Boolean(s.running)).length
+    const latest = findLatestSessionForAgent(
+      owned,
+      profile.agentId,
+      memorySnapshot,
+      options?.agentsSnapshot,
+    )
+    const presence = resolveCharacterPresence(
+      profile.agentId,
+      sessions,
+      memorySnapshot,
+      coreInfraSnapshot,
+      options,
+    )
+
+    return {
+      agentId: profile.agentId,
+      displayName: profile.displayName,
+      ...(profile.avatar ? { avatar: profile.avatar } : {}),
+      ...(profile.accentColor ? { accentColor: profile.accentColor } : {}),
+      ...(profile.bio ? { bio: profile.bio } : {}),
+      presence,
+      activeSessionCount: owned.length,
+      runningSessionCount,
+      latestSessionId: latest?.id ?? null,
+    }
+  })
+}
+
+/**
+ * Extracts a concise basename label for a workspace directory or fallback label.
+ */
+export function extractWorkspaceLabel(
+  cwd: string | null | undefined,
+  workspaceTitle: string | null | undefined,
+  unassignedLabel: string,
+): string {
+  const explicit = nonEmpty(workspaceTitle)
+  if (explicit) return explicit
+  const rawCwd = nonEmpty(cwd)
+  if (!rawCwd) return unassignedLabel
+  const parts = rawCwd.split(PATH_SPLIT_RE).filter(part => part.length > 0)
+  return parts[parts.length - 1] ?? rawCwd
+}
+
+/**
+ * Filters sessions by character scope (`'all'` or `agentId`) and `[H24]` fuzzy search query,
+ * sorting pinned sessions first and then by recency descending.
+ */
+export function filterSessions(
+  sessions: readonly NavigationSessionItem[],
+  options: FilterSessionsOptions,
+): readonly NavigationSessionItem[] {
+  const scope = options.scope
+  const query = options.query?.trim() ?? ''
+  const includeArchived = Boolean(options.includeArchived)
+  const excludeBlank = Boolean(options.excludeBlank)
+
+  const filtered = sessions.filter(session => {
+    if (!includeArchived && session.archived) return false
+    if (excludeBlank && session.blank) return false
+    if (scope !== 'all') {
+      const owner = resolveSessionAgentId(session, options.memorySnapshot, options.agentsSnapshot)
+      if (owner !== scope) return false
+    }
+    if (query.length > 0) {
+      const haystack = [
+        session.title ?? '',
+        session.workspaceTitle ?? '',
+        session.cwd ?? '',
+        session.id,
+      ].join(' ')
+      if (!fuzzyMatchSession(query, haystack)) return false
+    }
+    return true
+  })
+
+  return [...filtered].sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return sessionTimestamp(b) - sessionTimestamp(a)
+  })
+}
+
+/**
+ * Classifies a timestamp into local calendar buckets: `'today' | 'yesterday' | 'earlier'`.
+ */
+export function resolveTimeBucket(
+  timestampMs: number | undefined,
+  nowMs: number = Date.now(),
+): SessionTimeBucket {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return 'earlier'
+  }
+  const nowDate = new Date(nowMs)
+  const startOfToday = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime()
+  const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000
+
+  if (timestampMs >= startOfToday) return 'today'
+  if (timestampMs >= startOfYesterday) return 'yesterday'
+  return 'earlier'
+}
+
+/**
+ * Groups sessions into non-empty `'today' | 'yesterday' | 'earlier'` buckets.
+ */
+export function groupSessionsByTime(
+  sessions: readonly NavigationSessionItem[],
+  options?: { readonly nowMs?: number },
+): readonly SessionGroup[] {
+  const nowMs = options?.nowMs ?? Date.now()
+  const buckets: Record<SessionTimeBucket, NavigationSessionItem[]> = {
+    today: [],
+    yesterday: [],
+    earlier: [],
+  }
+
+  for (const session of sessions) {
+    const bucket = resolveTimeBucket(sessionTimestamp(session), nowMs)
+    buckets[bucket].push(session)
+  }
+
+  const order: readonly SessionTimeBucket[] = ['today', 'yesterday', 'earlier']
+  const groups: SessionGroup[] = []
+  for (const bucket of order) {
+    if (buckets[bucket].length === 0) continue
+    groups.push({
+      id: `time:${bucket}`,
+      kind: 'time',
+      timeBucket: bucket,
+      sessions: buckets[bucket],
+    })
+  }
+  return groups
+}
+
+/**
+ * Groups sessions by workspace (with unassigned sessions grouped last).
+ */
+export function groupSessionsByWorkspace(
+  sessions: readonly NavigationSessionItem[],
+  options?: { readonly unassignedLabel?: string },
+): readonly SessionGroup[] {
+  const unassignedLabel = options?.unassignedLabel ?? ''
+  const map = new Map<
+    string,
+    {
+      readonly workspaceId: string | null
+      readonly label: string
+      readonly sessions: NavigationSessionItem[]
+      latestTs: number
+      readonly isUnassigned: boolean
+    }
+  >()
+
+  for (const session of sessions) {
+    const wsId = nonEmpty(session.workspaceId) ?? nonEmpty(session.cwd) ?? null
+    const key = wsId ?? '__unassigned__'
+    const label = extractWorkspaceLabel(session.cwd, session.workspaceTitle, unassignedLabel)
+    const ts = sessionTimestamp(session)
+
+    let entry = map.get(key)
+    if (!entry) {
+      entry = {
+        workspaceId: wsId,
+        label,
+        sessions: [],
+        latestTs: ts,
+        isUnassigned: wsId === null,
+      }
+      map.set(key, entry)
+    }
+    entry.sessions.push(session)
+    if (ts > entry.latestTs) entry.latestTs = ts
+  }
+
+  return [...map.entries()]
+    .sort(([, a], [, b]) => {
+      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1
+      return b.latestTs - a.latestTs
+    })
+    .map(([key, entry]) => ({
+      id: `workspace:${key}`,
+      kind: 'workspace' as const,
+      workspaceId: entry.workspaceId,
+      label: entry.label,
+      sessions: entry.sessions,
+    }))
+}
+
+/**
+ * Unified session grouping helper supporting both `'time'` and `'workspace'` views.
+ */
+export function groupSessions(
+  sessions: readonly NavigationSessionItem[],
+  mode: SessionGroupMode,
+  options?: { readonly nowMs?: number; readonly unassignedLabel?: string },
+): readonly SessionGroup[] {
+  return mode === 'workspace'
+    ? groupSessionsByWorkspace(sessions, options)
+    : groupSessionsByTime(sessions, options)
+}

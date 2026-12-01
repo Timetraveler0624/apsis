@@ -1,0 +1,1134 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import {
+  createShellTranslator,
+  type ApsisShellLocaleKey,
+  type ShellTranslate,
+} from '../i18n.js'
+import type {
+  ParsedMemoryCategory,
+  ParsedMemorySourceKind,
+} from '../chat/process-model.js'
+import {
+  buildVisibleWingSections,
+  formatByteSize,
+  getSessionWingExpandedSections,
+  saveSessionWingExpandedSections,
+  toggleWingSectionExpanded,
+  type WingCardMode,
+  type WingChangedFileItem,
+  type WingConversationData,
+  type WingExpandedSectionsMap,
+  type WingMediaAttachmentItem,
+  type WingRecalledMemoryItem,
+  type WingSavedMemoryItem,
+  type WingSavedMemorySource,
+  type WingSectionId,
+  type WingSubagentSectionItem,
+  type WingVisibleSection,
+} from './wing-model.js'
+import styles from './ApsisConversationWing.module.css'
+
+const LONG_MEMORY_CHAR_THRESHOLD = 96
+
+const RECALL_SOURCE_KEYS: Readonly<Record<ParsedMemorySourceKind, ApsisShellLocaleKey>> = {
+  session: 'chat.recall.source.session',
+  import: 'chat.recall.source.import',
+  manual: 'chat.recall.source.manual',
+  solo: 'chat.recall.source.solo',
+}
+
+const RECALL_CATEGORY_KEYS: Readonly<Record<ParsedMemoryCategory, ApsisShellLocaleKey>> = {
+  shared_facts: 'chat.recall.category.shared_facts',
+  facts_and_prefs: 'chat.recall.category.facts_and_prefs',
+  experiences: 'chat.recall.category.experiences',
+  observations: 'chat.recall.category.observations',
+  passersby: 'chat.recall.category.passersby',
+}
+
+const SAVED_SOURCE_KEYS: Readonly<Record<WingSavedMemorySource, ApsisShellLocaleKey>> = {
+  remember: 'wing.section.memorySourceRemember',
+  dreaming: 'wing.section.memorySourceDreaming',
+  quick_note: 'wing.section.memorySourceQuickNote',
+}
+
+// ---------------------------------------------------------------------------
+// Crisp vector icons (strictly currentColor, zero hardcoded visual values)
+// ---------------------------------------------------------------------------
+
+const CHEVRON_RIGHT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.chevron}
+    aria-hidden="true"
+  >
+    <path d="m6 4 4 4-4 4" />
+  </svg>
+)
+
+const PLUS_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="M8 3.25v9.5M3.25 8h9.5" />
+  </svg>
+)
+
+const EXPAND_DOCK_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="M9.5 2.75h3.75V6.5M6.5 13.25H2.75V9.5M13.25 2.75 9 7M2.75 13.25 7 9" />
+  </svg>
+)
+
+const COLLAPSE_FLOAT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="M6.25 2.75V6.25H2.75M9.75 13.25V9.75H13.25M6.25 6.25 2.75 2.75M9.75 9.75l3.5 3.5" />
+  </svg>
+)
+
+const CLOSE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="m4 4 8 8M12 4l-8 8" />
+  </svg>
+)
+
+const IMAGE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <rect x="2.25" y="3" width="11.5" height="10" rx="1.5" />
+    <circle cx="5.75" cy="6.25" r="1" fill="currentColor" stroke="none" />
+    <path d="m3.5 11.25 3.25-3 2.25 2 1.75-1.5 2 2.5" />
+  </svg>
+)
+
+const CODE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="m5.5 4.75-3 3.25 3 3.25M10.5 4.75l3 3.25-3 3.25M8.75 3.75l-1.5 8.5" />
+  </svg>
+)
+
+const FILE_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="M4 2.5h5.25L12.5 5.75v7.75H4V2.5Z" />
+    <path d="M9.25 2.5v3.25h3.25" />
+  </svg>
+)
+
+const SKILL_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={`${styles.icon} ${styles.skillGlyph}`}
+    aria-hidden="true"
+  >
+    <path d="M8 2.25 9.4 6.1l3.85 1.4-3.85 1.4L8 12.75 6.6 8.9 2.75 7.5 6.6 6.1 8 2.25Z" />
+  </svg>
+)
+
+const ARROW_UP_LEFT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.icon}
+    aria-hidden="true"
+  >
+    <path d="M11.5 11.5 4.75 4.75M4.75 9.75v-5h5" />
+  </svg>
+)
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function isLongMemoryText(text: string): boolean {
+  if (text.length > LONG_MEMORY_CHAR_THRESHOLD) return true
+  let lineBreaks = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      lineBreaks += 1
+      if (lineBreaks >= 2) return true
+    }
+  }
+  return false
+}
+
+function resolveCategoryLabel(category: string, t: ShellTranslate): string | null {
+  if (Object.prototype.hasOwnProperty.call(RECALL_CATEGORY_KEYS, category)) {
+    return t(RECALL_CATEGORY_KEYS[category as ParsedMemoryCategory])
+  }
+  return null
+}
+
+function formatQueuedLabel(t: ShellTranslate): string {
+  return t('chat.background.queuedCount', { count: '' }).trim()
+}
+
+// ---------------------------------------------------------------------------
+// Component Props
+// ---------------------------------------------------------------------------
+
+export interface ApsisConversationWingProps {
+  readonly data: WingConversationData
+  readonly sessionId?: string
+  readonly presentationMode?: WingCardMode
+  readonly onTogglePresentationMode?: () => void
+  readonly onOpenTools?: () => void
+  readonly onClose?: () => void
+  readonly onForgetMemory?: (itemId: string) => Promise<unknown> | void
+  readonly forgettingIds?: ReadonlySet<string>
+  readonly forgetErrors?: Readonly<Record<string, string>>
+  readonly memoryLoading?: boolean
+  readonly memoryError?: string | null
+  readonly onRetryLoadMemory?: () => void
+  readonly onOpenFileDiff?: (file: WingChangedFileItem) => void
+  readonly onOpenSubagent?: (sessionId: string) => void
+  readonly onOpenMedia?: (item: WingMediaAttachmentItem) => void
+  readonly onJumpToHandoffSource?: (fromSessionId: string) => void
+  readonly expandedSections?: Partial<Readonly<Record<WingSectionId, boolean>>>
+  readonly onToggleSection?: (sectionId: WingSectionId, expanded: boolean) => void
+  /** Reserved Phase 5 `/btw` side-question extension mount point. */
+  readonly sideQuestionSlot?: ReactNode
+  readonly t?: ShellTranslate
+  readonly className?: string
+}
+
+// ---------------------------------------------------------------------------
+// Sub-renderers
+// ---------------------------------------------------------------------------
+
+interface MemoryTextProps {
+  readonly text: string
+  readonly expanded: boolean
+  readonly onToggle: () => void
+}
+
+function ExpandableMemoryText({ text, expanded, onToggle }: MemoryTextProps): ReactNode {
+  const longText = isLongMemoryText(text)
+  if (!longText) {
+    return <p className={styles.memoText}>{text}</p>
+  }
+  return (
+    <button
+      type="button"
+      className={styles.memoExpandBtn}
+      aria-expanded={expanded}
+      onClick={onToggle}
+      data-wing-memory-expand="true"
+    >
+      <p className={expanded ? styles.memoText : `${styles.memoText} ${styles.memoTextClamped}`}>
+        {text}
+      </p>
+    </button>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Main Component: ApsisConversationWing
+// ---------------------------------------------------------------------------
+
+export const ApsisConversationWing = memo(function ApsisConversationWing({
+  data,
+  sessionId,
+  presentationMode = 'floating-card',
+  onTogglePresentationMode,
+  onOpenTools,
+  onClose,
+  onForgetMemory,
+  forgettingIds,
+  forgetErrors,
+  memoryLoading = false,
+  memoryError = null,
+  onRetryLoadMemory,
+  onOpenFileDiff,
+  onOpenSubagent,
+  onOpenMedia,
+  onJumpToHandoffSource,
+  expandedSections,
+  onToggleSection,
+  sideQuestionSlot,
+  t: providedT,
+  className,
+}: ApsisConversationWingProps): ReactNode {
+  const fallbackT = useMemo(() => createShellTranslator(), [])
+  const t = providedT ?? fallbackT
+  const idPrefix = useId()
+
+  const [localExpanded, setLocalExpanded] = useState<WingExpandedSectionsMap>(() =>
+    getSessionWingExpandedSections(sessionId, expandedSections),
+  )
+  const prevSessionRef = useRef<string | undefined>(sessionId)
+
+  useEffect(() => {
+    if (prevSessionRef.current === sessionId) return
+    prevSessionRef.current = sessionId
+    setLocalExpanded(getSessionWingExpandedSections(sessionId, expandedSections))
+  }, [sessionId, expandedSections])
+
+  const [expandedTextIds, setExpandedTextIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [localForgettingIds, setLocalForgettingIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  )
+  const [localForgetErrors, setLocalForgetErrors] = useState<Readonly<Record<string, string>>>({})
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // Reset transient item text / forget state when switching sessions.
+  useEffect(() => {
+    setExpandedTextIds(new Set())
+    setLocalForgettingIds(new Set())
+    setLocalForgetErrors({})
+  }, [sessionId])
+
+  const visibleSections = useMemo(() => buildVisibleWingSections(data), [data])
+  const hasMemorySection = visibleSections.some(section => section.id === 'memory')
+
+  const isSectionExpanded = useCallback(
+    (sectionId: WingSectionId): boolean => {
+      if (
+        onToggleSection &&
+        expandedSections &&
+        typeof expandedSections[sectionId] === 'boolean'
+      ) {
+        return expandedSections[sectionId]!
+      }
+      return localExpanded[sectionId]
+    },
+    [expandedSections, localExpanded, onToggleSection],
+  )
+
+  const handleToggleSection = useCallback(
+    (sectionId: WingSectionId) => {
+      const current = isSectionExpanded(sectionId)
+      const nextExpanded = !current
+      if (!onToggleSection || expandedSections?.[sectionId] === undefined) {
+        setLocalExpanded(prev => {
+          const updated = toggleWingSectionExpanded(prev, sectionId)
+          saveSessionWingExpandedSections(sessionId, updated)
+          return updated
+        })
+      }
+      onToggleSection?.(sectionId, nextExpanded)
+    },
+    [expandedSections, isSectionExpanded, onToggleSection, sessionId],
+  )
+
+  const handleToggleMemoryText = useCallback((key: string) => {
+    setExpandedTextIds(prev => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
+
+  const handleForgetSavedItem = useCallback(
+    async (itemId: string) => {
+      if (!onForgetMemory) return
+      if (localForgettingIds.has(itemId) || forgettingIds?.has(itemId)) return
+
+      setLocalForgettingIds(prev => {
+        const next = new Set(prev)
+        next.add(itemId)
+        return next
+      })
+      setLocalForgetErrors(prev => {
+        if (!(itemId in prev)) return prev
+        const next = { ...prev }
+        delete next[itemId]
+        return next
+      })
+
+      try {
+        await onForgetMemory(itemId)
+      } catch {
+        if (mountedRef.current) {
+          setLocalForgetErrors(prev => ({
+            ...prev,
+            [itemId]: t('wing.section.memoryForgetFailed'),
+          }))
+        }
+      } finally {
+        if (mountedRef.current) {
+          setLocalForgettingIds(prev => {
+            if (!prev.has(itemId)) return prev
+            const next = new Set(prev)
+            next.delete(itemId)
+            return next
+          })
+        }
+      }
+    },
+    [forgettingIds, localForgettingIds, onForgetMemory, t],
+  )
+
+  const renderMemorySection = (): ReactNode => {
+    const { recalled, saved } = data.memory
+    const showSavedGroup = saved.length > 0 || memoryLoading || Boolean(memoryError)
+
+    return (
+      <>
+        {recalled.length > 0 && (
+          <div className={styles.memoryGroup} data-wing-memory-group="recalled">
+            <h4 className={styles.subgroupLabel}>{t('wing.section.memoryRecalled')}</h4>
+            <ul className={styles.itemList}>
+              {recalled.map((item: WingRecalledMemoryItem) => {
+                const textKey = `recalled:${item.itemId}`
+                const sourceLabel = t(RECALL_SOURCE_KEYS[item.sourceKind])
+                const categoryLabel = resolveCategoryLabel(item.category, t)
+                return (
+                  <li
+                    key={item.itemId}
+                    className={styles.memoCard}
+                    data-wing-recalled-id={item.itemId}
+                  >
+                    <ExpandableMemoryText
+                      text={item.text}
+                      expanded={expandedTextIds.has(textKey)}
+                      onToggle={() => handleToggleMemoryText(textKey)}
+                    />
+                    <div className={styles.memoMeta}>
+                      <span>{sourceLabel}</span>
+                      {categoryLabel ? (
+                        <>
+                          <span className={styles.metaSep} aria-hidden="true">
+                            ·
+                          </span>
+                          <span>{categoryLabel}</span>
+                        </>
+                      ) : null}
+                      {item.sinceDate ? (
+                        <>
+                          <span className={styles.metaSep} aria-hidden="true">
+                            ·
+                          </span>
+                          <span>{item.sinceDate}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
+
+        {showSavedGroup && (
+          <div className={styles.memoryGroup} data-wing-memory-group="saved">
+            <h4 className={styles.subgroupLabel}>{t('wing.section.memorySaved')}</h4>
+
+            {memoryLoading && (
+              <div className={styles.inlineNotice} role="status" data-wing-memory-loading="true">
+                <span className={styles.inlineNoticeText}>{t('wing.section.memoryLoading')}</span>
+              </div>
+            )}
+
+            {memoryError && (
+              <div
+                className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+                role="alert"
+                data-wing-memory-error="true"
+              >
+                <span className={styles.inlineNoticeText} title={memoryError}>
+                  {memoryError}
+                </span>
+                {onRetryLoadMemory && (
+                  <button
+                    type="button"
+                    className={styles.inlineActionBtn}
+                    onClick={onRetryLoadMemory}
+                  >
+                    {t('chat.error.retry')}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {saved.length > 0 && (
+              <ul className={styles.itemList}>
+                {saved.map((item: WingSavedMemoryItem) => {
+                  const textKey = `saved:${item.itemId}`
+                  const isForgetting =
+                    localForgettingIds.has(item.itemId) || Boolean(forgettingIds?.has(item.itemId))
+                  const forgetError = forgetErrors?.[item.itemId] ?? localForgetErrors[item.itemId]
+                  const sourceLabel = t(SAVED_SOURCE_KEYS[item.source])
+                  const categoryLabel = resolveCategoryLabel(item.category, t)
+
+                  return (
+                    <li
+                      key={item.itemId}
+                      className={`${styles.memoCard} ${styles.memoCardSaved}`}
+                      data-wing-saved-id={item.itemId}
+                      data-wing-saved-source={item.source}
+                    >
+                      <ExpandableMemoryText
+                        text={item.text}
+                        expanded={expandedTextIds.has(textKey)}
+                        onToggle={() => handleToggleMemoryText(textKey)}
+                      />
+                      <div className={styles.memoFooter}>
+                        <div className={styles.memoMeta}>
+                          <span>{sourceLabel}</span>
+                          {categoryLabel ? (
+                            <>
+                              <span className={styles.metaSep} aria-hidden="true">
+                                ·
+                              </span>
+                              <span>{categoryLabel}</span>
+                            </>
+                          ) : null}
+                          {item.sinceDate ? (
+                            <>
+                              <span className={styles.metaSep} aria-hidden="true">
+                                ·
+                              </span>
+                              <span>{item.sinceDate}</span>
+                            </>
+                          ) : null}
+                        </div>
+                        {onForgetMemory && (
+                          <button
+                            type="button"
+                            className={styles.forgetBtn}
+                            disabled={isForgetting}
+                            aria-busy={isForgetting ? 'true' : undefined}
+                            data-visible={isForgetting || Boolean(forgetError) ? 'true' : undefined}
+                            data-wing-forget-btn={item.itemId}
+                            onClick={() => {
+                              void handleForgetSavedItem(item.itemId)
+                            }}
+                          >
+                            {isForgetting
+                              ? t('wing.section.memoryForgetting')
+                              : t('wing.section.memoryForget')}
+                          </button>
+                        )}
+                      </div>
+                      {forgetError && (
+                        <p
+                          className={styles.forgetError}
+                          role="alert"
+                          data-wing-forget-error={item.itemId}
+                        >
+                          {forgetError}
+                        </p>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </div>
+        )}
+      </>
+    )
+  }
+
+  const renderFilesSection = (): ReactNode => (
+    <ul className={styles.itemList} data-wing-files-list="true">
+      {data.files.map((file: WingChangedFileItem) => {
+        const statusGlyph =
+          file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'
+        const statusClass =
+          file.status === 'added'
+            ? `${styles.fileStatusGlyph} ${styles.fileStatusAdded}`
+            : file.status === 'deleted'
+              ? `${styles.fileStatusGlyph} ${styles.fileStatusDeleted}`
+              : styles.fileStatusGlyph
+
+        const rowInner = (
+          <>
+            <span className={styles.rowLead}>
+              <span className={statusClass} aria-hidden="true">
+                {statusGlyph}
+              </span>
+              <span className={styles.rowTextCol}>
+                <span className={styles.rowPrimary} title={file.path}>
+                  {file.basename}
+                </span>
+                {file.directory ? (
+                  <span className={styles.rowSecondary} title={file.path}>
+                    {file.directory}
+                  </span>
+                ) : null}
+              </span>
+            </span>
+            <span className={styles.diffStats}>
+              {file.added > 0 || file.deleted === 0 ? (
+                <span className={styles.diffAdded}>+{file.added}</span>
+              ) : null}
+              {file.deleted > 0 ? (
+                <span className={styles.diffDeleted}>-{file.deleted}</span>
+              ) : null}
+            </span>
+          </>
+        )
+
+        return (
+          <li key={file.path} className={styles.rowItem} data-wing-file-path={file.path}>
+            {onOpenFileDiff ? (
+              <button
+                type="button"
+                className={styles.rowBtn}
+                title={`${file.path} · ${t('wing.section.filesOpenDiff')}`}
+                aria-label={`${file.basename} · ${t('wing.section.filesOpenDiff')}`}
+                onClick={() => onOpenFileDiff(file)}
+              >
+                {rowInner}
+              </button>
+            ) : (
+              <div className={styles.rowStatic} title={file.path}>
+                {rowInner}
+              </div>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+
+  const renderSubagentsSection = (): ReactNode => {
+    const queuedLabel = formatQueuedLabel(t)
+
+    return (
+      <ul className={styles.itemList} data-wing-subagents-list="true">
+        {data.subagents.map((item: WingSubagentSectionItem) => {
+          if (item.kind === 'subagent') {
+            const dotClass =
+              item.status === 'running'
+                ? `${styles.statusDot} ${styles.statusDotRunning}`
+                : item.status === 'error'
+                  ? `${styles.statusDot} ${styles.statusDotError}`
+                  : `${styles.statusDot} ${styles.statusDotDone}`
+            const statusText =
+              item.status === 'running'
+                ? t('chat.process.status.running')
+                : item.status === 'error'
+                  ? t('chat.process.status.error')
+                  : t('chat.process.status.done')
+
+            const inner = (
+              <>
+                <span className={styles.rowLead}>
+                  <span className={dotClass} aria-hidden="true" />
+                  <span className={styles.rowTextCol}>
+                    <span className={styles.rowPrimary} title={item.title}>
+                      {item.title}
+                    </span>
+                  </span>
+                </span>
+                <span
+                  className={
+                    item.status === 'error'
+                      ? `${styles.statusMeta} ${styles.statusMetaError}`
+                      : styles.statusMeta
+                  }
+                >
+                  {statusText}
+                </span>
+              </>
+            )
+
+            return (
+              <li
+                key={item.id}
+                className={styles.rowItem}
+                data-wing-subagent-id={item.sessionId}
+                data-wing-subagent-status={item.status}
+              >
+                {onOpenSubagent ? (
+                  <button
+                    type="button"
+                    className={styles.rowBtn}
+                    title={`${item.title} · ${t('wing.section.subagentOpen')}`}
+                    aria-label={`${item.title} · ${t('wing.section.subagentOpen')}`}
+                    onClick={() => onOpenSubagent(item.sessionId)}
+                  >
+                    {inner}
+                  </button>
+                ) : (
+                  <div className={styles.rowStatic} title={item.title}>
+                    {inner}
+                  </div>
+                )}
+              </li>
+            )
+          }
+
+          if (item.kind === 'dreaming') {
+            const dotClass =
+              item.status === 'running'
+                ? `${styles.statusDot} ${styles.statusDotRunning}`
+                : styles.statusDot
+            const progressText =
+              typeof item.done === 'number' && typeof item.total === 'number' && item.total > 0
+                ? `${item.done}/${item.total}`
+                : item.status === 'running'
+                  ? t('chat.process.status.running')
+                  : queuedLabel
+
+            return (
+              <li
+                key={item.id}
+                className={styles.rowItem}
+                data-wing-dreaming-status={item.status}
+              >
+                <div className={styles.rowStatic}>
+                  <span className={styles.rowLead}>
+                    <span className={dotClass} aria-hidden="true" />
+                    <span className={styles.rowTextCol}>
+                      <span className={styles.rowPrimary}>{t('chat.background.dreaming')}</span>
+                      {item.phase ? (
+                        <span className={styles.rowSecondary} title={item.phase}>
+                          {item.phase}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+                  <span className={styles.statusMeta}>{progressText}</span>
+                </div>
+              </li>
+            )
+          }
+
+          const taskDotClass =
+            item.status === 'running'
+              ? `${styles.statusDot} ${styles.statusDotTaskRunning}`
+              : styles.statusDot
+          const taskStatusText =
+            item.status === 'running' ? t('chat.process.status.running') : queuedLabel
+
+          return (
+            <li
+              key={item.id}
+              className={styles.rowItem}
+              data-wing-bg-task-id={item.id}
+              data-wing-bg-task-status={item.status}
+            >
+              <div className={styles.rowStatic}>
+                <span className={styles.rowLead}>
+                  <span className={taskDotClass} aria-hidden="true" />
+                  <span className={styles.rowTextCol}>
+                    <span className={styles.rowPrimary} title={item.label}>
+                      {item.label}
+                    </span>
+                    {item.taskKind !== item.label ? (
+                      <span className={styles.rowSecondary} title={item.taskKind}>
+                        {item.taskKind}
+                      </span>
+                    ) : null}
+                  </span>
+                </span>
+                <span className={styles.statusMeta}>{taskStatusText}</span>
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+    )
+  }
+
+  const renderMediaSection = (): ReactNode => (
+    <ul className={styles.itemList} data-wing-media-list="true">
+      {data.media.map((item: WingMediaAttachmentItem) => {
+        const sizeLabel = formatByteSize(item.sizeBytes)
+        const secondaryLabel = item.language ?? item.mimeType
+        const leadVisual =
+          item.mediaKind === 'image' && item.thumbnailUrl ? (
+            <img
+              src={item.thumbnailUrl}
+              alt=""
+              className={styles.mediaThumb}
+              loading="lazy"
+            />
+          ) : (
+            <span className={styles.mediaIconChip} aria-hidden="true">
+              {item.mediaKind === 'image'
+                ? IMAGE_ICON
+                : item.mediaKind === 'code'
+                  ? CODE_ICON
+                  : FILE_ICON}
+            </span>
+          )
+
+        const inner = (
+          <>
+            <span className={styles.rowLead}>
+              {leadVisual}
+              <span className={styles.rowTextCol}>
+                <span className={styles.rowPrimary} title={item.path ?? item.name}>
+                  {item.name}
+                </span>
+                {secondaryLabel ? (
+                  <span className={styles.rowSecondary}>{secondaryLabel}</span>
+                ) : null}
+              </span>
+            </span>
+            {sizeLabel ? <span className={styles.statusMeta}>{sizeLabel}</span> : null}
+          </>
+        )
+
+        return (
+          <li
+            key={item.id}
+            className={styles.rowItem}
+            data-wing-media-id={item.id}
+            data-wing-media-kind={item.mediaKind}
+          >
+            {onOpenMedia ? (
+              <button
+                type="button"
+                className={styles.rowBtn}
+                title={item.path ?? item.name}
+                onClick={() => onOpenMedia(item)}
+              >
+                {inner}
+              </button>
+            ) : (
+              <div className={styles.rowStatic} title={item.path ?? item.name}>
+                {inner}
+              </div>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+
+  const renderSkillsSection = (): ReactNode => {
+    const { handoff, skills } = data.skills
+    return (
+      <>
+        {handoff && (
+          <div
+            className={styles.handoffCard}
+            data-wing-handoff-from={handoff.fromSessionId}
+            data-wing-handoff-source={handoff.source}
+          >
+            <div className={styles.handoffHeader}>
+              <span className={styles.handoffLabel}>{t('wing.section.handoffSource')}</span>
+            </div>
+            {(handoff.note || handoff.summary) && (
+              <p className={styles.handoffSummary} title={handoff.note ?? handoff.summary}>
+                {handoff.note ?? handoff.summary}
+              </p>
+            )}
+            {onJumpToHandoffSource && (
+              <button
+                type="button"
+                className={styles.handoffJumpBtn}
+                data-wing-handoff-jump="true"
+                onClick={() => onJumpToHandoffSource(handoff.fromSessionId)}
+              >
+                {ARROW_UP_LEFT_ICON}
+                <span>{t('wing.section.handoffJump')}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {skills.length > 0 && (
+          <ul className={styles.itemList} data-wing-skills-list="true">
+            {skills.map(skill => (
+              <li
+                key={skill.id}
+                className={styles.rowItem}
+                data-wing-skill-name={skill.name}
+                data-wing-skill-source={skill.source}
+              >
+                <div className={styles.rowStatic}>
+                  <span className={styles.rowLead}>
+                    {SKILL_ICON}
+                    <span className={styles.rowTextCol}>
+                      <span
+                        className={`${styles.rowPrimary} ${styles.rowMono}`}
+                        title={skill.name}
+                      >
+                        {skill.name}
+                      </span>
+                      {skill.description ? (
+                        <span className={styles.rowSecondary} title={skill.description}>
+                          {skill.description}
+                        </span>
+                      ) : null}
+                    </span>
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </>
+    )
+  }
+
+  const renderSectionBody = (sectionId: WingSectionId): ReactNode => {
+    switch (sectionId) {
+      case 'memory':
+        return renderMemorySection()
+      case 'files':
+        return renderFilesSection()
+      case 'subagents':
+        return renderSubagentsSection()
+      case 'media':
+        return renderMediaSection()
+      case 'skills':
+        return renderSkillsSection()
+    }
+  }
+
+  const modeButtonLabel =
+    presentationMode === 'docked-wing' ? t('wing.collapseFloat') : t('wing.expandDock')
+
+  const hasSideQuestion =
+    sideQuestionSlot !== undefined && sideQuestionSlot !== null && sideQuestionSlot !== false
+
+  return (
+    <aside
+      className={className ? `${styles.root} ${className}` : styles.root}
+      aria-label={t('wing.title')}
+      data-apsis-conversation-wing="true"
+      data-presentation-mode={presentationMode}
+      data-visible-section-count={visibleSections.length}
+    >
+      <header className={styles.header}>
+        <h3 className={styles.title}>{t('wing.title')}</h3>
+        <div className={styles.headerActions}>
+          {onOpenTools && (
+            <button
+              type="button"
+              className={styles.headerBtn}
+              title={t('wing.openTools')}
+              aria-label={t('wing.openTools')}
+              data-wing-action="open-tools"
+              onClick={onOpenTools}
+            >
+              {PLUS_ICON}
+            </button>
+          )}
+          {onTogglePresentationMode && (
+            <button
+              type="button"
+              className={styles.headerBtn}
+              title={modeButtonLabel}
+              aria-label={modeButtonLabel}
+              aria-pressed={presentationMode === 'docked-wing'}
+              data-wing-action="toggle-mode"
+              onClick={onTogglePresentationMode}
+            >
+              {presentationMode === 'docked-wing' ? COLLAPSE_FLOAT_ICON : EXPAND_DOCK_ICON}
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              className={styles.headerBtn}
+              title={t('wing.close')}
+              aria-label={t('wing.close')}
+              data-wing-action="close"
+              onClick={onClose}
+            >
+              {CLOSE_ICON}
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className={styles.body}>
+        {visibleSections.length === 0 ? (
+          memoryLoading ? (
+            <div className={styles.inlineNotice} role="status" data-wing-memory-loading="true">
+              <span className={styles.inlineNoticeText}>{t('wing.section.memoryLoading')}</span>
+            </div>
+          ) : memoryError ? (
+            <div
+              className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+              role="alert"
+              data-wing-memory-error="true"
+            >
+              <span className={styles.inlineNoticeText} title={memoryError}>
+                {memoryError}
+              </span>
+              {onRetryLoadMemory && (
+                <button
+                  type="button"
+                  className={styles.inlineActionBtn}
+                  onClick={onRetryLoadMemory}
+                >
+                  {t('chat.error.retry')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <p className={styles.emptyState} data-apsis-wing-empty="true">
+              {t('wing.emptyAll')}
+            </p>
+          )
+        ) : (
+          <>
+            {memoryError && !hasMemorySection && (
+              <div
+                className={`${styles.inlineNotice} ${styles.inlineNoticeError}`}
+                role="alert"
+                data-wing-memory-error="true"
+              >
+                <span className={styles.inlineNoticeText} title={memoryError}>
+                  {memoryError}
+                </span>
+                {onRetryLoadMemory && (
+                  <button
+                    type="button"
+                    className={styles.inlineActionBtn}
+                    onClick={onRetryLoadMemory}
+                  >
+                    {t('chat.error.retry')}
+                  </button>
+                )}
+              </div>
+            )}
+            {visibleSections.map((section: WingVisibleSection) => {
+              const expanded = isSectionExpanded(section.id)
+              const headerId = `${idPrefix}-wing-hdr-${section.id}`
+              const panelId = `${idPrefix}-wing-panel-${section.id}`
+              const titleText = t(section.titleKey)
+
+              return (
+                <section
+                  key={section.id}
+                  className={styles.section}
+                  data-wing-section={section.id}
+                  data-expanded={expanded ? 'true' : 'false'}
+                >
+                  <button
+                    type="button"
+                    id={headerId}
+                    className={styles.sectionHeader}
+                    aria-expanded={expanded}
+                    aria-controls={panelId}
+                    onClick={() => handleToggleSection(section.id)}
+                  >
+                    <span className={styles.sectionHeaderLead}>
+                      {CHEVRON_RIGHT_ICON}
+                      <span className={styles.sectionTitle}>{titleText}</span>
+                    </span>
+                    <span
+                      className={styles.countBadge}
+                      data-wing-badge-count={section.count}
+                      aria-hidden="true"
+                    >
+                      {section.count}
+                    </span>
+                  </button>
+
+                  {expanded && (
+                    <div
+                      id={panelId}
+                      role="region"
+                      aria-labelledby={headerId}
+                      className={styles.sectionPanel}
+                      data-wing-panel={section.id}
+                    >
+                      {renderSectionBody(section.id)}
+                    </div>
+                  )}
+                </section>
+              )
+            })}
+          </>
+        )}
+
+        {hasSideQuestion && (
+          <div className={styles.sideQuestionSlot} data-apsis-wing-btw-slot="true">
+            {sideQuestionSlot}
+          </div>
+        )}
+      </div>
+    </aside>
+  )
+})

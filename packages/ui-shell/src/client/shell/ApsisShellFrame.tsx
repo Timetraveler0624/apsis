@@ -15,10 +15,13 @@ import {
   DEFAULT_SHELL_METRICS,
   LEADING_CLEARANCE_DESKTOP_PX,
   LEADING_CLEARANCE_SINGLE_PX,
+  RAIL_DRAWER_GAP,
   type PanelInfo,
   type ResolvedShellGeometry,
+  type RightbarCardMode,
   type RightbarMode,
   type ShellMetrics,
+  type ShellPosture,
 } from './layout-store.js'
 import css from './ApsisShellFrame.module.css'
 
@@ -188,6 +191,8 @@ export interface ApsisShellViewProps {
   readonly metrics?: ShellMetrics
   /** Optional explicit `data-apsis-theme` override (e.g. Showcase forced theme). Omitted in live app so `:root` / `html[data-apsis-theme]` cascades naturally. */
   readonly theme?: string
+  /** Top-level v0.3 spatial posture (`home` | `focus` | `page` | `atlas`). Defaults to `geometry.posture`. */
+  readonly posture?: ShellPosture
   readonly drawerOpen: boolean
   readonly dragging?: boolean
   readonly animateLayout?: boolean
@@ -197,12 +202,31 @@ export interface ApsisShellViewProps {
   readonly onRightbarResizeStart?: () => void
   readonly onRightbarResizeDelta?: (dx: number) => void
   readonly onRightbarResizeEnd?: () => void
+  /** Legacy Batch 0/1 sidebar slot content (rendered when `railContent`/`sessionDrawerContent` are omitted). */
   readonly sidebarContent?: ReactNode
+  /** v0.3 left 52px floating character & space rail. Passing this enables the spatial rail + drawer layout. */
+  readonly railContent?: ReactNode
+  /** v0.3 fit-content sliding / pinnable session drawer adjacent to the left rail. */
+  readonly sessionDrawerContent?: ReactNode
+  /** Whether the v0.3 session drawer is pinned full-height in normal flow. */
+  readonly drawerPinned?: boolean
+  /** Whether the unpinned v0.3 floating session drawer is currently open. */
+  readonly floatingDrawerOpen?: boolean
+  /** Called when clicking the backdrop outside an open unpinned v0.3 floating drawer. */
+  readonly onCloseFloatingDrawer?: () => void
+  /** Wide-screen rightbar card presentation (`floating-card` default vs full-height `docked-wing`). */
+  readonly rightbarCardMode?: RightbarCardMode
   readonly mainContent?: ReactNode
   readonly rightbarContent?: ReactNode
   readonly bottomContent?: ReactNode
   readonly leadingContent?: ReactNode
   readonly overlayContent?: ReactNode
+  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` (Batch 3 rain canvas seam). */
+  readonly homeBackgroundSlot?: ReactNode
+  /** Optional bottom-edge ambient aura slot (non-toast tri-state feedback). */
+  readonly bottomAuraContent?: ReactNode
+  /** Optional reading-edge outline slot mounted inside the focus main stage. */
+  readonly edgeOutlineContent?: ReactNode
   readonly t?: ShellTranslate
 }
 
@@ -214,6 +238,7 @@ export function ApsisShellView({
   geometry,
   metrics = DEFAULT_SHELL_METRICS,
   theme,
+  posture,
   drawerOpen,
   dragging = false,
   animateLayout = false,
@@ -224,14 +249,54 @@ export function ApsisShellView({
   onRightbarResizeDelta,
   onRightbarResizeEnd,
   sidebarContent,
+  railContent,
+  sessionDrawerContent,
+  drawerPinned,
+  floatingDrawerOpen = false,
+  onCloseFloatingDrawer,
+  rightbarCardMode,
   mainContent,
   rightbarContent,
   bottomContent,
   leadingContent,
   overlayContent,
+  homeBackgroundSlot,
+  bottomAuraContent,
+  edgeOutlineContent,
   t = createShellTranslator(),
 }: ApsisShellViewProps): ReactNode {
   const { rightbarMode, isDrawer, sidebarCollapsed, leadingMounted } = geometry
+
+  const effectivePosture: ShellPosture = posture ?? geometry.posture ?? 'focus'
+  const isSpatialRail = railContent !== undefined || sessionDrawerContent !== undefined
+  const effectiveDrawerPinned = isSpatialRail ? Boolean(drawerPinned ?? geometry.drawerPinnedInFlow) : false
+  const effectiveDrawerPinnedInFlow = effectiveDrawerPinned && !isDrawer
+  const effectiveFloatingDrawerOpen =
+    isSpatialRail && !effectiveDrawerPinnedInFlow && Boolean(floatingDrawerOpen)
+  const effectiveRightbarCardMode: RightbarCardMode =
+    rightbarMode === 'fullscreen' || rightbarMode === 'float'
+      ? 'docked-wing'
+      : rightbarCardMode ?? geometry.rightbarCardMode ?? 'floating-card'
+  const isDockedFloatingCard =
+    rightbarMode === 'docked' && effectiveRightbarCardMode === 'floating-card'
+
+  const railW = metrics.railW ?? DEFAULT_SHELL_METRICS.railW ?? 52
+  const nominalSessionDrawerW =
+    geometry.sessionDrawerWidth > 0
+      ? geometry.sessionDrawerWidth
+      : metrics.sessionDrawerW ?? DEFAULT_SHELL_METRICS.sessionDrawerW ?? 276
+  const effectiveLeftTrack = isSpatialRail
+    ? effectiveDrawerPinnedInFlow
+      ? geometry.spatialRailEnabled
+        ? geometry.spatialLeftTrackW
+        : metrics.frameGap + railW + RAIL_DRAWER_GAP + nominalSessionDrawerW
+      : 0
+    : geometry.sideTrack
+
+  const scrimCenterX =
+    isSpatialRail && !geometry.spatialRailEnabled
+      ? effectiveLeftTrack + Math.max(0, geometry.mainW + geometry.sideTrack - effectiveLeftTrack) / 2
+      : geometry.readColCenterX
 
   // Track docked/float -> collapsed transitions synchronously on frame 0 so glass and content
   // exit together with zero instant pop-out or empty-glass pause (V7/V8/V9).
@@ -361,16 +426,24 @@ export function ApsisShellView({
   const inertProp = (active: boolean): Record<string, string | undefined> =>
     active ? { inert: '' } : {}
 
+  const sessionDrawerVisible = effectiveDrawerPinnedInFlow || effectiveFloatingDrawerOpen
+  const sessionDrawerHidden = isSpatialRail && !sessionDrawerVisible
+
   return (
     <div
       ref={shellRef}
       className={css.app}
       data-apsis-root-shell="active"
       data-apsis-theme={theme}
+      data-apsis-posture={effectivePosture}
+      data-apsis-spatial-rail={isSpatialRail ? 'true' : undefined}
+      data-apsis-drawer-pinned={effectiveDrawerPinnedInFlow ? 'true' : undefined}
+      data-apsis-floating-drawer-open={effectiveFloatingDrawerOpen ? 'true' : undefined}
       data-apsis-sidebar-collapsed={sidebarCollapsed ? 'true' : undefined}
       data-apsis-sidebar-drawer={isDrawer ? 'true' : undefined}
       data-apsis-drawer-open={isDrawer && drawerOpen ? 'true' : undefined}
       data-apsis-rightbar-mode={rightbarMode}
+      data-apsis-rightbar-card-mode={effectiveRightbarCardMode}
       data-apsis-dragging={dragging ? 'true' : undefined}
       data-apsis-animating={animateLayout ? 'true' : undefined}
       style={
@@ -404,12 +477,26 @@ export function ApsisShellView({
           className={css.farScrim}
           data-apsis-far-scrim="true"
           style={{
-            left: `${geometry.readColCenterX}px`,
+            left: `${scrimCenterX}px`,
             width: `calc(${geometry.readColW}px + var(--apsis-far-scrim-extra))`,
           }}
         />
         <div className={css.farGrain} />
       </div>
+
+      {/* Optional Batch 3 full-bleed background slot (e.g. WebGL2 rain glass canvas on home posture) */}
+      {homeBackgroundSlot !== undefined && homeBackgroundSlot !== null && (
+        <div className={css.homeBgHost} data-apsis-slot="home-background" aria-hidden="true">
+          {homeBackgroundSlot}
+        </div>
+      )}
+
+      {/* Optional bottom-edge tri-state ambient aura mount */}
+      {bottomAuraContent !== undefined && bottomAuraContent !== null && (
+        <div className={css.bottomAuraHost} data-apsis-slot="bottom-aura">
+          {bottomAuraContent}
+        </div>
+      )}
 
       {/* 2. Two-row shell grid: row 1 = .room (3 columns), row 2 = shell.bottom */}
       <div className={css.shellGrid}>
@@ -417,10 +504,10 @@ export function ApsisShellView({
           className={css.room}
           data-apsis-room="true"
           style={{
-            gridTemplateColumns: `${geometry.sideTrack}px minmax(0, 1fr) ${geometry.dockedTrackW}px`,
+            gridTemplateColumns: `${effectiveLeftTrack}px minmax(0, 1fr) ${geometry.dockedTrackW}px`,
           }}
         >
-          {isDrawer && (
+          {!isSpatialRail && isDrawer && (
             <div
               className={css.drawerMask}
               data-apsis-drawer-mask="true"
@@ -429,98 +516,189 @@ export function ApsisShellView({
             />
           )}
 
-          <aside
-            className={cx(
-              css.side,
-              css.glass,
-              isDrawer && css.sideDrawer,
-              !isDrawer && sidebarCollapsed && css.sideCollapsed,
-            )}
-            data-apsis-slot="sidebar"
-            style={isDrawer ? { width: `${geometry.drawerWidth}px` } : undefined}
-            aria-hidden={sidebarHidden || undefined}
-            {...inertProp(sidebarHidden)}
-          >
-            <div className={css.sideViewport}>
-              <div className={css.sideInner} style={{ width: `${sideLockedW}px` }}>
-                {sidebarContent}
+          {isSpatialRail ? (
+            <>
+              {railContent !== undefined && railContent !== null && (
+                <div className={css.railHost} data-apsis-slot="rail">
+                  {railContent}
+                </div>
+              )}
+
+              {effectiveFloatingDrawerOpen && onCloseFloatingDrawer && (
+                <div
+                  className={cx(
+                    css.floatingDrawerMask,
+                    isDrawer && css.floatingDrawerMaskDimmed,
+                  )}
+                  data-apsis-floating-drawer-mask="true"
+                  aria-hidden="true"
+                  onClick={onCloseFloatingDrawer}
+                />
+              )}
+
+              {sessionDrawerContent !== undefined && sessionDrawerContent !== null && (
+                <aside
+                  className={cx(
+                    css.sessionDrawer,
+                    css.glass,
+                    effectiveDrawerPinnedInFlow ? css.sessionDrawerPinned : css.sessionDrawerFloat,
+                    sessionDrawerVisible && css.sessionDrawerOpen,
+                  )}
+                  data-apsis-slot="session-drawer"
+                  data-pinned={effectiveDrawerPinnedInFlow ? 'true' : 'false'}
+                  data-open={sessionDrawerVisible ? 'true' : 'false'}
+                  aria-hidden={sessionDrawerHidden || undefined}
+                  {...inertProp(sessionDrawerHidden)}
+                >
+                  <div className={css.sessionDrawerViewport}>{sessionDrawerContent}</div>
+                </aside>
+              )}
+
+              {sidebarContent !== undefined && sidebarContent !== null && (
+                <div
+                  className={css.hiddenSidebarHost}
+                  data-apsis-slot="sidebar"
+                  aria-hidden="true"
+                  {...inertProp(true)}
+                >
+                  {sidebarContent}
+                </div>
+              )}
+            </>
+          ) : (
+            <aside
+              className={cx(
+                css.side,
+                css.glass,
+                isDrawer && css.sideDrawer,
+                !isDrawer && sidebarCollapsed && css.sideCollapsed,
+              )}
+              data-apsis-slot="sidebar"
+              style={isDrawer ? { width: `${geometry.drawerWidth}px` } : undefined}
+              aria-hidden={sidebarHidden || undefined}
+              {...inertProp(sidebarHidden)}
+            >
+              <div className={css.sideViewport}>
+                <div className={css.sideInner} style={{ width: `${sideLockedW}px` }}>
+                  {sidebarContent}
+                </div>
               </div>
-            </div>
-          </aside>
+            </aside>
+          )}
 
           <main
-            className={css.main}
+            className={cx(
+              css.main,
+              isSpatialRail && !effectiveDrawerPinnedInFlow && css.mainWithFloatingRail,
+              effectivePosture === 'page' && css.mainPagePosture,
+            )}
             data-apsis-slot="main"
             aria-hidden={rightbarMode === 'fullscreen' || undefined}
-            {...inertProp((isDrawer && drawerOpen) || rightbarMode === 'fullscreen')}
+            {...inertProp((!isSpatialRail && isDrawer && drawerOpen) || rightbarMode === 'fullscreen')}
           >
-            {leadingMounted && (
+            {(leadingMounted || (isSpatialRail && sidebarCollapsed)) && (
               <div
-                className={css.leading}
+                className={cx(css.leading, isSpatialRail && css.leadingHidden)}
                 data-apsis-slot="shell.leading"
-                {...inertProp(isDrawer && drawerOpen)}
+                aria-hidden={isSpatialRail || undefined}
+                {...inertProp(isSpatialRail || (isDrawer && drawerOpen))}
               >
                 {leadingContent}
               </div>
             )}
-            {mainContent}
+
+            {edgeOutlineContent !== undefined &&
+              edgeOutlineContent !== null &&
+              effectivePosture === 'focus' && (
+                <div className={css.edgeOutlineHost} data-apsis-slot="edge-outline">
+                  {edgeOutlineContent}
+                </div>
+              )}
+
+            {effectivePosture === 'page' ? (
+              <div className={cx(css.pageShell, css.glass)} data-apsis-page-shell="true">
+                <div className={css.pageShellViewport}>{mainContent}</div>
+              </div>
+            ) : (
+              mainContent
+            )}
           </main>
 
-          {/* Sibling crystal glass backdrop for rightbar (never wraps ui-dockkit fixed floats!) */}
           <div
-            className={cx(
-              css.panelBackdrop,
-              css.glass,
-              rightbarMode === 'docked' && css.panelBackdropDocked,
-              rightbarMode === 'float' && css.panelBackdropFloat,
-              rightbarMode === 'fullscreen' && css.panelBackdropFullscreen,
-              rightbarMode === 'collapsed' && !exitingFloat && !exitingDocked && css.panelBackdropCollapsed,
-              rightbarMode === 'collapsed' && exitingDocked && css.panelBackdropDockedExiting,
-              rightbarMode === 'collapsed' && exitingFloat && css.panelBackdropExiting,
-            )}
-            data-apsis-rightbar-backdrop={rightbarMode}
-            aria-hidden="true"
-            style={rightbarBackdropStyle}
-            onAnimationEnd={
-              exitingFloat
-                ? (event) => {
-                    if (event.target === event.currentTarget) setExitState(null)
-                  }
-                : undefined
-            }
-            onTransitionEnd={
-              exitingDocked
-                ? (event) => {
-                    if (event.target === event.currentTarget && event.propertyName === 'opacity') {
-                      setExitState(null)
-                    }
-                  }
-                : undefined
-            }
-          />
-
-          {/* Rightbar slot container: intentionally free of backdrop-filter / transform / z-index */}
-          <aside
-            ref={rightbarRef}
-            className={cx(
-              css.rightbarHost,
-              rightbarMode === 'docked' && css.rightbarDocked,
-              rightbarMode === 'float' && css.rightbarFloat,
-              rightbarMode === 'fullscreen' && css.rightbarFullscreen,
-              rightbarMode === 'collapsed' && !exitingFloat && !exitingDocked && css.rightbarCollapsed,
-              rightbarMode === 'collapsed' && exitingDocked && css.rightbarDockedExiting,
-              rightbarMode === 'collapsed' && exitingFloat && css.rightbarFloatExiting,
-            )}
-            data-apsis-slot="rightbar"
-            data-apsis-rightbar-surface={rightbarMode}
-            data-apsis-rightbar-exiting={activeExit?.kind}
-            style={rightbarHostStyle}
-            {...inertProp(isDrawer && drawerOpen)}
+            className={isDockedFloatingCard ? css.rightbarCardWrap : css.rightbarPassThrough}
+            data-apsis-rightbar-card-wrap={isDockedFloatingCard ? 'floating-card' : undefined}
           >
-            <div className={css.rightbarInner} style={rightbarInnerStyle}>
-              {effectiveRightbarContent}
-            </div>
-          </aside>
+            {/* Sibling crystal glass backdrop for rightbar (never wraps ui-dockkit fixed floats!) */}
+            <div
+              className={cx(
+                css.panelBackdrop,
+                css.glass,
+                rightbarMode === 'docked' &&
+                  (isDockedFloatingCard ? css.panelBackdropDockedCard : css.panelBackdropDocked),
+                rightbarMode === 'float' && css.panelBackdropFloat,
+                rightbarMode === 'fullscreen' && css.panelBackdropFullscreen,
+                rightbarMode === 'collapsed' &&
+                  !exitingFloat &&
+                  !exitingDocked &&
+                  css.panelBackdropCollapsed,
+                rightbarMode === 'collapsed' && exitingDocked && css.panelBackdropDockedExiting,
+                rightbarMode === 'collapsed' && exitingFloat && css.panelBackdropExiting,
+              )}
+              data-apsis-rightbar-backdrop={rightbarMode}
+              aria-hidden="true"
+              style={rightbarBackdropStyle}
+              onAnimationEnd={
+                exitingFloat
+                  ? (event) => {
+                      if (event.target === event.currentTarget) setExitState(null)
+                    }
+                  : undefined
+              }
+              onTransitionEnd={
+                exitingDocked
+                  ? (event) => {
+                      if (event.target === event.currentTarget && event.propertyName === 'opacity') {
+                        setExitState(null)
+                      }
+                    }
+                  : undefined
+              }
+            />
+
+            {/* Rightbar slot container: intentionally free of backdrop-filter / transform / z-index */}
+            <aside
+              ref={rightbarRef}
+              className={cx(
+                css.rightbarHost,
+                rightbarMode === 'docked' &&
+                  (isDockedFloatingCard ? css.rightbarDockedCard : css.rightbarDocked),
+                rightbarMode === 'float' && css.rightbarFloat,
+                rightbarMode === 'fullscreen' && css.rightbarFullscreen,
+                rightbarMode === 'collapsed' &&
+                  !exitingFloat &&
+                  !exitingDocked &&
+                  css.rightbarCollapsed,
+                rightbarMode === 'collapsed' && exitingDocked && css.rightbarDockedExiting,
+                rightbarMode === 'collapsed' && exitingFloat && css.rightbarFloatExiting,
+              )}
+              data-apsis-slot="rightbar"
+              data-apsis-rightbar-surface={rightbarMode}
+              data-apsis-rightbar-card={effectiveRightbarCardMode}
+              data-apsis-rightbar-exiting={activeExit?.kind}
+              style={rightbarHostStyle}
+              {...inertProp(!isSpatialRail && isDrawer && drawerOpen)}
+            >
+              <div
+                className={cx(
+                  css.rightbarInner,
+                  isDockedFloatingCard && css.rightbarInnerCard,
+                )}
+                style={rightbarInnerStyle}
+              >
+                {effectiveRightbarContent}
+              </div>
+            </aside>
+          </div>
 
           {(rightbarMode === 'docked' || rightbarMode === 'float') &&
             onRightbarResizeStart &&
@@ -539,7 +717,7 @@ export function ApsisShellView({
         <div
           className={css.bottomRow}
           data-apsis-slot="shell.bottom"
-          {...inertProp(isDrawer && drawerOpen)}
+          {...inertProp(!isSpatialRail && isDrawer && drawerOpen)}
         >
           {bottomContent}
         </div>

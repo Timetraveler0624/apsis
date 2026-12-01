@@ -1,0 +1,204 @@
+@layer apsis-base {
+  .zone {
+    position: relative;
+    z-index: var(--apsis-z-sticky);
+    display: inline-flex;
+    align-items: flex-start;
+    font-family: var(--apsis-font-sans);
+  }
+
+  .ticksRail {
+    width: var(--apsis-outline-w);
+    padding: var(--apsis-space-2) var(--apsis-space-1);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--apsis-outline-gap);
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+  }
+
+  .tickBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-1) 0;
+    background: transparent;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+  }
+
+  .tickBtn:focus-visible,
+  .outlineItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+    border-radius: var(--apsis-radius-xs);
+  }
+
+  .tickBar {
+    display: block;
+    width: var(--apsis-outline-tick-w);
+    height: var(--apsis-outline-tick-h);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-line-3);
+    transition:
+      width var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .tickBtn:hover .tickBar {
+    background: var(--apsis-text-muted);
+  }
+
+  .tickBtn[data-active='true'] .tickBar {
+    width: var(--apsis-outline-tick-active-w);
+    background: var(--apsis-warm);
+  }
+
+  /* Crystal-glass hover/focus turn directory */
+  .directory {
+    position: absolute;
+    left: calc(var(--apsis-outline-w) + var(--apsis-space-1));
+    top: 0;
+    width: var(--apsis-outline-popover-w);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+    padding: var(--apsis-popover-pad);
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-surface-2);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    isolation: isolate;
+    z-index: var(--apsis-z-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(calc(var(--apsis-space-1) * -1));
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out);
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .zone[data-open='true'] .directory,
+  .zone:hover .directory,
+  .zone:focus-within .directory {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(0);
+  }
+
+  @supports (backdrop-filter: blur(1px)) {
+    .directory {
+      background: var(--apsis-popover-fill);
+      -webkit-backdrop-filter: var(--apsis-glass-filter);
+      backdrop-filter: var(--apsis-glass-filter);
+    }
+  }
+
+  .directory::before,
+  .directory::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .directory::before {
+    z-index: -1;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .directory::after {
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  .directoryHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-faint);
+    letter-spacing: var(--apsis-tracking-label);
+  }
+
+  .shortcutHint {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+  }
+
+  .outlineItem {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    text-align: left;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .outlineItem:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .outlineItem[data-active='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-warm);
+  }
+
+  .itemIndex {
+    color: var(--apsis-text-faint);
+    font-variant-numeric: tabular-nums;
+    flex: none;
+  }
+
+  .outlineItem[data-active='true'] .itemIndex {
+    color: var(--apsis-warm);
+  }
+
+  .itemPrompt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tickBar,
+    .directory {
+      transition: none;
+    }
+  }
+}

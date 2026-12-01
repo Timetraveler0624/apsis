@@ -155,16 +155,76 @@ export interface ApsisMemorySnapshotLike {
   readonly lastError?: ApsisLastErrorLike | null
 }
 
+export interface ApsisSessionMemoryItemLike {
+  readonly itemId: string
+  readonly text: string
+  readonly category: string
+  readonly src: readonly string[]
+  readonly sinceDate?: string
+  readonly supersedes?: string
+  readonly invalidAt?: string | null
+  readonly updatedAt?: number
+  readonly source: 'remember' | 'dreaming' | 'quick_note'
+}
+
+export interface ApsisDeleteSessionPreviewLike {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly cascadedSessionIds: readonly string[]
+  readonly affectedAgentIds: readonly string[]
+  readonly isLive: boolean
+}
+
+export interface ApsisDeleteSessionResultLike {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly cascadedSessionIds: readonly string[]
+  readonly deletedItemIds: readonly string[]
+}
+
 export interface ApsisMemoryClientLike {
   readonly store: HostObservable<ApsisMemorySnapshotLike | null>
   refresh?(): Promise<void>
   setSessionMode?(sessionId: string, mode: ApsisSessionMemoryMode): Promise<void>
   bindSessionToAgent?(sessionId: string, agentId: string): Promise<void>
+  listSessionItems?(
+    sessionId: string,
+    options?: { readonly agentId?: string; readonly includeInvalidated?: boolean },
+  ): Promise<readonly ApsisSessionMemoryItemLike[]>
+  forgetItem?(
+    itemId: string,
+    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
+  ): Promise<unknown>
+  previewDeleteSession?(
+    sessionId: string,
+    agentId?: string,
+  ): Promise<ApsisDeleteSessionPreviewLike>
+  deleteSession?(
+    sessionId: string,
+    options?:
+      | string
+      | {
+          readonly agentId?: string
+          readonly forbidLive?: boolean
+          readonly activeSessionId?: string
+        },
+  ): Promise<ApsisDeleteSessionResultLike>
 }
 
 // -- @apsis-ai/agent-profile ------------------------------------------------
 
 export type ApsisSessionModeKind = 'chat' | 'task' | 'creator' | 'custom' | 'legacy'
+
+export interface ApsisPersonaSourceLike {
+  readonly kind: 'managed' | 'external'
+  readonly relPath?: string
+  readonly filePath?: string
+}
+
+export interface ApsisSkillFilterLike {
+  readonly chatAllowedSkills?: readonly string[]
+  readonly blockedSkills?: readonly string[]
+}
 
 export interface ApsisAgentProfileSummaryLike {
   readonly agentId: string
@@ -174,6 +234,28 @@ export interface ApsisAgentProfileSummaryLike {
   readonly bio?: string
   readonly defaultMode?: 'chat' | 'task'
   readonly defaultWorkspace?: string
+  readonly personaSource?: ApsisPersonaSourceLike
+  readonly personaStatus?: string
+  readonly primaryModel?: { readonly provider: string; readonly model: string } | null
+  readonly skillFilter?: ApsisSkillFilterLike | null
+}
+
+export interface ApsisTurnVersionEntryLike {
+  readonly version: number
+  readonly replacedAt: string
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly assistantText: string
+}
+
+export interface ApsisRegenerateLastTurnResultLike {
+  readonly sessionId: string
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly versionIndex: number
+  readonly totalVersions: number
+  readonly supersededRange: { readonly startSeq: number; readonly endSeq: number }
+  readonly previousVersions: readonly ApsisTurnVersionEntryLike[]
 }
 
 export interface ApsisSessionAgentModeViewLike {
@@ -221,6 +303,8 @@ export interface ApsisAgentProfileClientLike {
     readonly cwd?: string
   }): Promise<unknown>
   setActiveAgent?(agentId: string): Promise<unknown>
+  regenerateLastTurn?(sessionId: string): Promise<ApsisRegenerateLastTurnResultLike>
+  listTurnVersions?(sessionId: string): Promise<readonly ApsisTurnVersionEntryLike[]>
 }
 
 // -- @apsis-ai/web-providers ------------------------------------------------

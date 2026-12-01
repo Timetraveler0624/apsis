@@ -357,7 +357,7 @@
   /* ── 字体（探针 04）────────────────────────────────────────
    * 这三组是出厂默认。用户在设置里换字体（微软雅黑、霞鹜文楷……）时覆盖 --apsis-font-sans。 */
   --apsis-font-sans:         "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
-  --apsis-font-display:      "LXGW WenKai Screen", "LXGW WenKai", "Noto Sans SC", sans-serif;   /* 只给首屏问候这类少量大字 */
+  --apsis-font-display:      "LXGW WenKai Screen", "LXGW WenKai", "KaiTi", "STKaiti", "Noto Sans SC", serif;   /* 只给首屏问候这类少量大字 */
   --apsis-font-mono:         "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Noto Sans SC", monospace;
 
   --apsis-type-xs:           12px;     /* 时间、来源 */
@@ -487,6 +487,109 @@
   --apsis-z-dialog:          200;
   --apsis-z-toast:           300;
   --apsis-z-tooltip:         400;
+
+  /* ── 第 2 批 v0.3 悬浮空间骨架（52px 左角色轨、滑出/可钉抽屉、浮顶轻胶囊、右翼悬浮手风琴、统一窗前首屏）── */
+  --apsis-rail-w:            52px;
+  --apsis-rail-pad:          8px 6px;
+  --apsis-rail-gap:          6px;
+  --apsis-rail-btn:          38px;
+  --apsis-rail-avatar:       28px;
+  --apsis-rail-indicator-w:  3px;
+  --apsis-rail-indicator-h:  20px;
+  --apsis-rail-divider-w:    22px;
+  --apsis-drawer-w:          276px;
+  --apsis-drawer-max-h:      620px;
+  --apsis-drawer-pad:        14px 12px 12px;
+  --apsis-drawer-search-h:   32px;
+
+  --apsis-header-capsule-pad:  5px 12px;
+  --apsis-header-capsule-fill: color-mix(in srgb, var(--apsis-p-tint) 24%, transparent);
+  --apsis-header-capsule-ring: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+
+  --apsis-wing-float-max-h:  60vh;
+  --apsis-wing-header-h:     42px;
+  --apsis-wing-section-gap:  10px;
+  --apsis-wing-item-pad:     9px 11px;
+  --apsis-wing-badge-min-w:  20px;
+  --apsis-wing-badge-h:      18px;
+  --apsis-wing-tab-h:        28px;
+
+  --apsis-home-max-w:           760px;
+  --apsis-home-greeting-size:   32px;
+  --apsis-home-greeting-leading: 1.25;
+  --apsis-home-sub-size:        14px;
+  --apsis-home-card-fill:       color-mix(in srgb, var(--apsis-p-tint) 38%, transparent);
+  --apsis-home-card-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-presence-dot:         7px;
+  --apsis-presence-busy:        var(--apsis-p-warm);
+  --apsis-presence-awake:       var(--apsis-p-success);
+  --apsis-presence-solo:        var(--apsis-p-link);
+  --apsis-presence-sleep:       color-mix(in srgb, var(--apsis-p-ink-muted) 45%, transparent);
+
+  /* ── 第 2 批 Prism 工艺微交互（解析解弹簧、上下文试管、磁吸迟滞推理滑块、水墨淡入、长代码折叠、边缘大纲、三态余晖）── */
+  --apsis-dur-spring-snappy:    320ms;
+  --apsis-dur-spring-smooth:    440ms;
+  --apsis-dur-spring-gentle:    560ms;
+
+  --apsis-vial-w:               12px;
+  --apsis-vial-h:               20px;
+  --apsis-vial-radius:          6px;
+  --apsis-vial-glass-fill:      color-mix(in srgb, var(--apsis-p-light) 6%, transparent);
+  --apsis-vial-glass-ring:      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-light) 22%, transparent);
+  --apsis-vial-fill-normal:     linear-gradient(180deg, color-mix(in srgb, var(--apsis-p-ink) 64%, transparent), color-mix(in srgb, var(--apsis-p-link) 56%, var(--apsis-p-tint)));
+  --apsis-vial-fill-warn:       linear-gradient(180deg, color-mix(in srgb, var(--apsis-p-warn) 82%, transparent), color-mix(in srgb, var(--apsis-p-warm) 74%, transparent));
+  --apsis-vial-fill-danger:     linear-gradient(180deg, color-mix(in srgb, var(--apsis-p-danger) 88%, transparent), color-mix(in srgb, var(--apsis-p-danger) 62%, var(--apsis-p-base)));
+  --apsis-vial-meniscus:        color-mix(in srgb, var(--apsis-p-light) 72%, transparent);
+  --apsis-vial-bubble:          color-mix(in srgb, var(--apsis-p-light) 58%, transparent);
+  --apsis-vial-bubble-size:     2px;
+  --apsis-vial-dur-bubble:      1800ms;
+  --apsis-vial-bar-h:           6px;
+  --apsis-vial-seg-system:      color-mix(in srgb, var(--apsis-p-link) 62%, var(--apsis-p-ink-muted));
+  --apsis-vial-seg-tools:       color-mix(in srgb, var(--apsis-p-ink-muted) 72%, var(--apsis-p-light));
+  --apsis-vial-seg-messages:    color-mix(in srgb, var(--apsis-p-warm) 78%, var(--apsis-p-ink));
+
+  --apsis-slider-track-h:       4px;
+  --apsis-slider-thumb:         14px;
+  --apsis-slider-track-fill:    color-mix(in srgb, var(--apsis-p-light) 11%, transparent);
+  --apsis-slider-fill-gradient: linear-gradient(90deg, color-mix(in srgb, var(--apsis-p-ink-muted) 70%, var(--apsis-p-light)), var(--apsis-p-warm));
+  --apsis-slider-thumb-fill:    var(--apsis-p-ink);
+  --apsis-slider-thumb-glow:    0 0 10px color-mix(in srgb, var(--apsis-p-warm) 42%, transparent);
+  --apsis-slider-tick:          4px;
+
+  --apsis-ink-fade-1:           color-mix(in srgb, var(--apsis-p-ink) 32%, transparent);
+  --apsis-ink-fade-2:           color-mix(in srgb, var(--apsis-p-ink) 66%, transparent);
+  --apsis-ink-fade-3:           color-mix(in srgb, var(--apsis-p-ink) 88%, transparent);
+
+  --apsis-code-fold-max-h:      360px;
+  --apsis-code-fold-fade:       linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--apsis-p-base) 92%, transparent) 100%);
+  --apsis-code-fold-fade-h:     56px;
+  --apsis-code-fold-bar-h:      32px;
+
+  --apsis-outline-w:            22px;
+  --apsis-outline-popover-w:    248px;
+  --apsis-outline-tick-w:       10px;
+  --apsis-outline-tick-active-w: 16px;
+  --apsis-outline-tick-h:       2px;
+  --apsis-outline-gap:          7px;
+  --apsis-sonar-glow:           color-mix(in srgb, var(--apsis-p-warm) 18%, transparent);
+  --apsis-sonar-ring:           inset 2px 0 0 color-mix(in srgb, var(--apsis-p-warm) 72%, transparent);
+  --apsis-sonar-dur:            720ms;
+
+  --apsis-aura-h:               120px;
+  --apsis-aura-blur:            24px;
+  --apsis-aura-warn:            radial-gradient(56% 70% at 50% 100%, color-mix(in srgb, var(--apsis-p-warn) 28%, transparent), transparent 72%);
+  --apsis-aura-danger:          radial-gradient(56% 70% at 50% 100%, color-mix(in srgb, var(--apsis-p-danger) 28%, transparent), transparent 72%);
+  --apsis-aura-done:            radial-gradient(56% 70% at 50% 100%, color-mix(in srgb, var(--apsis-p-warm) 26%, transparent), transparent 72%);
+  --apsis-aura-dur:             900ms;
+
+  --apsis-shield-warn-fill:     color-mix(in srgb, var(--apsis-p-warn) 12%, transparent);
+  --apsis-shield-warn-ring:     inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 34%, transparent);
+
+  --apsis-dialog-max-w:         440px;
+  --apsis-dialog-backdrop:      color-mix(in srgb, var(--apsis-p-base-bottom) 64%, transparent);
+  --apsis-popover-max-h:        360px;
+  --apsis-popover-w-model:      300px;
+  --apsis-popover-w-vial:       288px;
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。
@@ -494,11 +597,17 @@
 @media (prefers-reduced-motion: reduce) {
   :root,
   [data-apsis-theme] {
-    --apsis-dur-base:      0ms;
-    --apsis-dur-slow:      0ms;
-    --apsis-dur-ambient:   0ms;
-    --apsis-beam-fade-in:  0ms;
-    --apsis-beam-fade-out: 0ms;
+    --apsis-dur-base:           0ms;
+    --apsis-dur-slow:           0ms;
+    --apsis-dur-ambient:        0ms;
+    --apsis-dur-spring-snappy:  0ms;
+    --apsis-dur-spring-smooth:  0ms;
+    --apsis-dur-spring-gentle:  0ms;
+    --apsis-vial-dur-bubble:    0ms;
+    --apsis-sonar-dur:          0ms;
+    --apsis-aura-dur:           0ms;
+    --apsis-beam-fade-in:       0ms;
+    --apsis-beam-fade-out:      0ms;
   }
 }
 

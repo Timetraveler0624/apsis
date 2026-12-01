@@ -1,0 +1,1300 @@
+/*
+ * Imperative lifecycle controller binding WeatherEngine, RainSimulation, RainRenderer,
+ * and UnifiedBackdropProvider to a dynamically created <canvas> element.
+ *
+ * Guarantees:
+ * - Zero pause on window blur (dual-monitor rain window rule)
+ * - Clean pause on document.hidden (rAF, video, and optional shuffle-clock callback)
+ * - Auto-downgrade to 'static' on software WebGL, prefers-reduced-motion, motionLevel === 'off',
+ *   or low battery (!charging && level <= 0.20)
+ * - 2s auto-benchmark downgrade (high -> low -> static) when quality is 'auto'
+ * - StrictMode-safe destroy(): detaches listeners BEFORE calling renderer.destroy() + loseContext()
+ */
+import type { MotionLevel } from '../../motion/springEngine.js'
+import { DEFAULT_BACKDROP_BASE_URL } from './backdrop.js'
+import { generateStartupSeed } from './noise.js'
+import { RainRenderer } from './renderer.js'
+import {
+  FIXED_CONSTANTS,
+  MAX_ERASE_QUEUE,
+  MAX_MICRO_QUEUE,
+  MAX_TRAIL_QUEUE,
+  RainSimulation,
+} from './simulation.js'
+import { findThemeRoot, readThemeBackdropTokens } from './tokens.js'
+import type {
+  BackdropEnvironmentState,
+  BackdropPresetId,
+  BackdropSourceKind,
+  MutableRainSimParams,
+  QualityPreference,
+  RainCleanZoneRect,
+  RainPerfSnapshot,
+  RainQualityTier,
+  RainRenderToggles,
+  RainTimeOfDay,
+  RainWeatherKind,
+} from './types.js'
+import { WeatherEngine } from './weather.js'
+
+interface BatteryManagerLike extends EventTarget {
+  readonly charging: boolean
+  readonly level: number
+}
+
+interface NavigatorWithBattery extends Navigator {
+  getBattery?: () => Promise<BatteryManagerLike>
+}
+
+export interface RainEngineControllerConfig {
+  readonly hostEl?: HTMLElement | null
+  readonly timeOfDay?: RainTimeOfDay
+  readonly weatherKind?: RainWeatherKind
+  readonly rainEnabled?: boolean
+  readonly backdropSource?: BackdropSourceKind
+  readonly backdropPresetId?: BackdropPresetId
+  readonly backdropBaseUrl?: string
+  readonly customImageUrl?: string | null
+  readonly customVideoUrl?: string | null
+  readonly qualityPreference?: QualityPreference
+  readonly themeTintStrength?: number
+  readonly dayLuminanceCeiling?: number
+  readonly prefersReducedMotion?: boolean
+  readonly motionLevel?: MotionLevel
+  readonly parallaxEnabled?: boolean
+  readonly streaksEnabled?: boolean
+  readonly dispersionEnabled?: boolean
+  readonly boostBg?: boolean
+  readonly seed?: number
+  readonly cleanZoneSelector?: string
+  readonly onPerfSample?: (perf: RainPerfSnapshot) => void
+  readonly onStatusChange?: (status: RainControllerStatus) => void
+  readonly onVisibilityChange?: (hidden: boolean) => void
+  readonly onContextLost?: () => void
+  readonly onContextRestored?: () => void
+}
+
+export interface RainControllerStatus {
+  readonly quality: RainQualityTier
+  readonly qualityReason: string
+  readonly backdropSource: BackdropSourceKind
+  readonly resolvedBackdrop: BackdropSourceKind
+  readonly rainEnabled: boolean
+  readonly contextLost: boolean
+}
+
+const WEATHER_DYNAMIC_KEYS = [
+  'rainRate',
+  'topFeedRate',
+  'maxR',
+  'dropCharacter',
+  'microDensity',
+  'streakDensity',
+  'fogRecoverySpeed',
+  'gustLevel',
+] as const
+
+const DEFAULT_CLEAN_ZONE_SELECTOR = '[data-apsis-home-greeting="true"]'
+const LOW_BATTERY_THRESHOLD = 0.2
+const THEME_CROSSFADE_SEC = 1.8
+const ENV_CROSSFADE_SEC = 2.4
+
+export class RainEngineController {
+  private readonly canvas: HTMLCanvasElement
+  private readonly hostEl: HTMLElement | null
+  private readonly renderer: RainRenderer
+  private readonly weatherEngine: WeatherEngine
+  private readonly sim: RainSimulation
+  private readonly cleanZoneSelector: string
+
+  private readonly onPerfSample?: (perf: RainPerfSnapshot) => void
+  private readonly onStatusChange?: (status: RainControllerStatus) => void
+  private readonly onVisibilityChange?: (hidden: boolean) => void
+  private readonly onContextLost?: () => void
+  private readonly onContextRestored?: () => void
+
+  private seed: number
+  private timeOfDay: RainTimeOfDay
+  private weatherKind: RainWeatherKind
+  private rainEnabled: boolean
+  private backdropSource: BackdropSourceKind
+  private backdropPresetId: BackdropPresetId
+  private backdropBaseUrl: string
+  private customImageUrl: string | null
+  private customVideoUrl: string | null
+  private qualityPreference: QualityPreference
+  private themeTintStrength: number
+  private dayLuminanceCeiling: number
+  private prefersReducedMotion: boolean
+  private motionLevel: MotionLevel
+  private isLowBattery = false
+
+  private quality: RainQualityTier = 'high'
+  private qualityReason = 'auto-high'
+  private benchDowngradedTier: RainQualityTier | null = null
+  private contextLost = false
+
+  private toggles: RainRenderToggles
+  private readonly params: MutableRainSimParams
+  private readonly effectiveParams: MutableRainSimParams
+
+  private dayMix: number
+  private clearMix: number
+  private cloudTime = 18.0
+  private clearClearedWater = false
+  private pendingMicroFlush = false
+
+  private readonly mouseTarget = { x: 0, y: 0 }
+  private readonly mouseSmooth = { x: 0, y: 0 }
+
+  private rafId = 0
+  private lastTs = 0
+  private lastRenderedTs = 0
+  private frameAccum = 0
+  private perfReportLastTs = 0
+  private resizeTimer: ReturnType<typeof setTimeout> | null = null
+  private destroyed = false
+  private listenersAttached = false
+
+  private lastAppliedCssW = 0
+  private lastAppliedCssH = 0
+  private lastAppliedDpr = 0
+  private lastAppliedQuality: RainQualityTier | null = null
+
+  private readonly frameTimes = new Float32Array(90)
+  private readonly simTimes = new Float32Array(90)
+  private readonly submitTimes = new Float32Array(90)
+  private readonly gpuTimes = new Float32Array(90)
+  private statIdx = 0
+  private statFilled = 0
+  private gpuStatIdx = 0
+  private gpuStatFilled = 0
+
+  private readonly autoBench = {
+    active: false,
+    startTs: 0,
+    warmupFrames: 0,
+    frames: 0,
+    sumInterval: 0,
+    sumSubmit: 0,
+    sumGpu: 0,
+    gpuSamples: 0,
+  }
+
+  private resizeObserver: ResizeObserver | null = null
+  private themeObserver: MutationObserver | null = null
+  private batteryRef: BatteryManagerLike | null = null
+  private batteryListener: (() => void) | null = null
+
+  private readonly handleVisibilityChange: () => void
+  private readonly handleMouseMove: (ev: MouseEvent) => void
+  private readonly handleWindowResize: () => void
+  private readonly handleContextLost: (ev: Event) => void
+  private readonly handleContextRestored: () => void
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    config: RainEngineControllerConfig = {},
+  ) {
+    this.canvas = canvas
+    this.hostEl = config.hostEl ?? canvas.parentElement
+    this.cleanZoneSelector =
+      config.cleanZoneSelector ?? DEFAULT_CLEAN_ZONE_SELECTOR
+    this.onPerfSample = config.onPerfSample
+    this.onStatusChange = config.onStatusChange
+    this.onVisibilityChange = config.onVisibilityChange
+    this.onContextLost = config.onContextLost
+    this.onContextRestored = config.onContextRestored
+
+    this.seed = config.seed ?? generateStartupSeed()
+    this.timeOfDay = config.timeOfDay ?? 'night'
+    this.weatherKind = config.weatherKind ?? 'rain'
+    this.rainEnabled = config.rainEnabled ?? true
+    this.backdropSource = config.backdropSource ?? 'image'
+    this.backdropPresetId = config.backdropPresetId ?? 'city'
+    this.backdropBaseUrl = config.backdropBaseUrl ?? DEFAULT_BACKDROP_BASE_URL
+    this.customImageUrl = config.customImageUrl ?? null
+    this.customVideoUrl = config.customVideoUrl ?? null
+    this.qualityPreference = config.qualityPreference ?? 'auto'
+    this.themeTintStrength = config.themeTintStrength ?? 0.58
+    this.dayLuminanceCeiling = config.dayLuminanceCeiling ?? 0.62
+    this.prefersReducedMotion = Boolean(config.prefersReducedMotion)
+    this.motionLevel = config.motionLevel ?? 'standard'
+
+    this.toggles = {
+      weather: true,
+      parallax: config.parallaxEnabled ?? true,
+      streaks: config.streaksEnabled ?? true,
+      dispersion: config.dispersionEnabled ?? true,
+      boostBg: config.boostBg ?? true,
+      rainEnabled: this.rainEnabled,
+    }
+
+    this.dayMix = this.timeOfDay === 'day' ? 1.0 : 0.0
+    this.clearMix = this.weatherKind === 'clear' || !this.rainEnabled ? 1.0 : 0.0
+
+    const initTokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+
+    this.weatherEngine = new WeatherEngine(this.seed, 'shower')
+    if (this.weatherKind === 'clear') {
+      this.weatherEngine.setWeatherKind('clear', true)
+    }
+    const initSnap = this.weatherEngine.getSnapshot()
+
+    this.params = {
+      ...FIXED_CONSTANTS,
+      ...initSnap.params,
+    }
+    this.effectiveParams = { ...this.params }
+
+    const simSeed = ((this.seed ^ 0x9e3779b9) >>> 0) || 20261128
+    const { cssW, cssH } = this.measureViewport()
+    this.sim = new RainSimulation(cssW, cssH, simSeed)
+
+    // Bind DOM event handlers
+    this.handleVisibilityChange = () => {
+      if (this.destroyed) return
+      const hidden = typeof document !== 'undefined' && document.hidden
+      this.renderer.backdrop.setHidden(hidden)
+      this.onVisibilityChange?.(hidden)
+      if (hidden) {
+        this.stopLoop()
+      } else {
+        this.lastTs = 0
+        this.lastRenderedTs = 0
+        if (this.isStaticMode()) {
+          this.renderOnceIfStatic()
+        } else {
+          this.startLoop()
+        }
+      }
+    }
+
+    this.handleMouseMove = (ev: MouseEvent) => {
+      if (this.destroyed || !this.toggles.parallax || this.isStaticMode()) return
+      const rect = (this.hostEl ?? this.canvas).getBoundingClientRect()
+      const w = Math.max(1, rect.width || window.innerWidth)
+      const h = Math.max(1, rect.height || window.innerHeight)
+      const relX = (ev.clientX - rect.left) / w
+      const relY = (ev.clientY - rect.top) / h
+      this.mouseTarget.x = Math.max(-1, Math.min(1, relX * 2.0 - 1.0))
+      this.mouseTarget.y = Math.max(-1, Math.min(1, 1.0 - relY * 2.0))
+    }
+
+    this.handleWindowResize = () => {
+      this.scheduleResize()
+    }
+
+    this.handleContextLost = (ev: Event) => {
+      ev.preventDefault()
+      if (this.destroyed) return
+      this.contextLost = true
+      this.stopLoop()
+      this.renderer.backdrop.onContextLost()
+      this.emitStatus()
+      this.onContextLost?.()
+    }
+
+    this.handleContextRestored = () => {
+      if (this.destroyed) return
+      // All prior GL programs, VAOs, VBOs, and external textures are invalid after context loss.
+      // Signal the host to perform a clean remount with fresh GL resources rather than resuming dead handles.
+      this.contextLost = false
+      this.stopLoop()
+      this.emitStatus()
+      this.onContextRestored?.()
+    }
+
+    let createdRenderer: RainRenderer | null = null
+    try {
+      createdRenderer = new RainRenderer(canvas, {
+        tokens: initTokens,
+        onAsyncBackdropReady: () => {
+          if (this.destroyed || this.contextLost) return
+          this.renderer.backdrop.beginCrossFade(
+            this.isStaticMode() ? 0 : 0.9,
+            this.buildBackdropScene(),
+          )
+          this.renderOnceIfStatic()
+          this.emitStatus()
+        },
+      })
+      this.renderer = createdRenderer
+
+      // Initial quality resolution, backdrop configuration, and warmup render BEFORE registering global listeners
+      this.resolveAndApplyQuality(false)
+      this.renderer.backdrop.setExpectedDayMix(this.dayMix)
+      this.syncBackdropSpec()
+      this.rebuildForViewportAndQuality(true)
+
+      // Only attach global window/document/observer/battery listeners once WebGL init succeeds
+      this.attachListeners()
+      this.initBatteryMonitor()
+      this.emitStatus()
+
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.renderer.backdrop.setHidden(true)
+      } else if (!this.isStaticMode()) {
+        this.resetAutoBench(this.qualityPreference === 'auto')
+        this.startLoop()
+      }
+    } catch (err) {
+      this.destroyed = true
+      this.stopLoop()
+      if (this.resizeTimer !== null) {
+        clearTimeout(this.resizeTimer)
+        this.resizeTimer = null
+      }
+      this.detachAllListeners()
+      if (createdRenderer) {
+        createdRenderer.destroy()
+        createdRenderer.releaseContext()
+      }
+      throw err
+    }
+  }
+
+  private attachListeners(): void {
+    if (this.listenersAttached) return
+    this.listenersAttached = true
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLost)
+    this.canvas.addEventListener(
+      'webglcontextrestored',
+      this.handleContextRestored,
+    )
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('mousemove', this.handleMouseMove, {
+        passive: true,
+      })
+      window.addEventListener('resize', this.handleWindowResize)
+    }
+
+    if (typeof ResizeObserver !== 'undefined' && this.hostEl) {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.scheduleResize()
+      })
+      this.resizeObserver.observe(this.hostEl)
+    }
+
+    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+      const themeRoot = findThemeRoot(this.hostEl ?? this.canvas)
+      this.themeObserver = new MutationObserver(() => {
+        this.handleThemeMutation()
+      })
+      const observeOpts: MutationObserverInit = {
+        attributes: true,
+        attributeFilter: ['data-apsis-theme'],
+      }
+      if (document.documentElement) {
+        this.themeObserver.observe(document.documentElement, observeOpts)
+      }
+      if (document.body) {
+        this.themeObserver.observe(document.body, observeOpts)
+      }
+      if (
+        themeRoot &&
+        themeRoot !== document.documentElement &&
+        themeRoot !== document.body
+      ) {
+        this.themeObserver.observe(themeRoot, observeOpts)
+      }
+    }
+  }
+
+  private initBatteryMonitor(): void {
+    if (typeof navigator === 'undefined') return
+    const nav = navigator as NavigatorWithBattery
+    if (typeof nav.getBattery !== 'function') return
+    nav
+      .getBattery()
+      .then((battery) => {
+        if (this.destroyed) return
+        this.batteryRef = battery
+        const evaluate = (): void => {
+          if (this.destroyed) return
+          const low =
+            !battery.charging &&
+            Number.isFinite(battery.level) &&
+            battery.level <= LOW_BATTERY_THRESHOLD
+          if (low !== this.isLowBattery) {
+            this.isLowBattery = low
+            this.resolveAndApplyQuality(true)
+          }
+        }
+        this.batteryListener = evaluate
+        battery.addEventListener('chargingchange', evaluate)
+        battery.addEventListener('levelchange', evaluate)
+        evaluate()
+      })
+      .catch(() => {
+        // Battery API unavailable or blocked by browser privacy policy.
+      })
+  }
+
+  private handleThemeMutation(): void {
+    if (this.destroyed || this.contextLost) return
+    const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.renderer.setTokens(tokens, this.toggles.boostBg)
+    this.sim.setLayoutMetrics(
+      tokens.readColW,
+      this.densityScaleForTier(),
+      this.measureCleanZone(),
+    )
+    this.renderer.backdrop.beginCrossFade(
+      this.isStaticMode() ? 0 : THEME_CROSSFADE_SEC,
+      this.buildBackdropScene(),
+    )
+    this.renderOnceIfStatic()
+  }
+
+  private scheduleResize(): void {
+    if (this.destroyed) return
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer)
+    }
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = null
+      if (this.destroyed || this.contextLost) return
+      try {
+        this.rebuildForViewportAndQuality(false)
+        this.emitStatus()
+      } catch {
+        // Keep previous valid FBOs intact if an extreme resize fails FBO validation.
+      }
+    }, 90)
+  }
+
+  private measureViewport(): { cssW: number; cssH: number } {
+    const el = this.hostEl ?? this.canvas
+    const rect = el.getBoundingClientRect()
+    const fallbackW = typeof window !== 'undefined' ? window.innerWidth : 1360
+    const fallbackH = typeof window !== 'undefined' ? window.innerHeight : 860
+    return {
+      cssW: Math.max(2, Math.round(rect.width > 2 ? rect.width : fallbackW)),
+      cssH: Math.max(2, Math.round(rect.height > 2 ? rect.height : fallbackH)),
+    }
+  }
+
+  private measureCleanZone(): RainCleanZoneRect | null {
+    if (typeof document === 'undefined') return null
+    const greetingEl = document.querySelector(this.cleanZoneSelector)
+    if (!greetingEl) return null
+    const gRect = greetingEl.getBoundingClientRect()
+    if (gRect.width <= 40 || gRect.height <= 16) return null
+    const cRect = (this.hostEl ?? this.canvas).getBoundingClientRect()
+    return {
+      left: gRect.left - cRect.left,
+      top: gRect.top - cRect.top,
+      width: gRect.width,
+      height: gRect.height,
+    }
+  }
+
+  private isStaticMode(): boolean {
+    return (
+      this.quality === 'static' ||
+      this.prefersReducedMotion ||
+      this.motionLevel === 'off'
+    )
+  }
+
+  private targetFrameMs(): number {
+    return this.quality === 'low' ? 1000 / 30.0 : 1000 / 60.0
+  }
+
+  private densityScaleForTier(): number {
+    return this.quality === 'low' ? 0.55 : 1.0
+  }
+
+  private computeTargetQuality(): {
+    tier: RainQualityTier
+    reason: string
+  } {
+    if (this.renderer.isSoftware) {
+      return { tier: 'static', reason: 'software-webgl' }
+    }
+    if (this.prefersReducedMotion) {
+      return { tier: 'static', reason: 'prefers-reduced-motion' }
+    }
+    if (this.motionLevel === 'off') {
+      return { tier: 'static', reason: 'motion-level-off' }
+    }
+    if (this.isLowBattery) {
+      return { tier: 'static', reason: 'low-battery' }
+    }
+    if (this.qualityPreference !== 'auto') {
+      return {
+        tier: this.qualityPreference,
+        reason: `manual-${this.qualityPreference}`,
+      }
+    }
+    if (this.benchDowngradedTier !== null) {
+      return {
+        tier: this.benchDowngradedTier,
+        reason: `auto-bench-${this.benchDowngradedTier}`,
+      }
+    }
+    if (this.renderer.isIntegrated) {
+      return { tier: 'low', reason: 'integrated-gpu' }
+    }
+    if (this.motionLevel === 'subtle') {
+      return { tier: 'low', reason: 'motion-level-subtle' }
+    }
+    return { tier: 'high', reason: 'discrete-gpu' }
+  }
+
+  private resolveAndApplyQuality(rebuildIfChanged: boolean): void {
+    const next = this.computeTargetQuality()
+    const changed = next.tier !== this.quality
+    this.quality = next.tier
+    this.qualityReason = next.reason
+
+    if (!changed || !rebuildIfChanged) return
+
+    this.stopLoop()
+    this.rebuildForViewportAndQuality()
+    this.emitStatus()
+    if (
+      !this.isStaticMode() &&
+      !(typeof document !== 'undefined' && document.hidden)
+    ) {
+      this.resetAutoBench(
+        this.qualityPreference === 'auto' && this.benchDowngradedTier === null,
+      )
+      this.startLoop()
+    }
+  }
+
+  private resetAutoBench(enable: boolean): void {
+    this.autoBench.active =
+      enable &&
+      this.qualityPreference === 'auto' &&
+      !this.isStaticMode() &&
+      !this.contextLost
+    this.autoBench.startTs = 0
+    this.autoBench.warmupFrames = 0
+    this.autoBench.frames = 0
+    this.autoBench.sumInterval = 0
+    this.autoBench.sumSubmit = 0
+    this.autoBench.sumGpu = 0
+    this.autoBench.gpuSamples = 0
+  }
+
+  private resetPerfStats(): void {
+    this.statIdx = 0
+    this.statFilled = 0
+    this.gpuStatIdx = 0
+    this.gpuStatFilled = 0
+  }
+
+  private syncBackdropSpec(): void {
+    this.renderer.backdrop.setSourceSpec({
+      kind: this.backdropSource,
+      presetId: this.backdropPresetId,
+      backdropBaseUrl: this.backdropBaseUrl,
+      customImageUrl: this.customImageUrl,
+      customVideoUrl: this.customVideoUrl,
+    })
+  }
+
+  private buildBackdropScene(): BackdropEnvironmentState {
+    return {
+      dayMix: this.dayMix,
+      clearMix: this.clearMix,
+      rainEnabled: this.rainEnabled,
+      cloudTime: this.cloudTime,
+      themeTintStrength: this.themeTintStrength,
+      dayLuminanceCeiling: this.dayLuminanceCeiling,
+      boostBg: this.toggles.boostBg,
+      bgBlur: this.params.bgBlur,
+      bokehBrightness: this.params.bokehBrightness,
+      refractContrast: this.params.refractContrast,
+      reducedMotion: this.prefersReducedMotion || this.motionLevel === 'off',
+      qualityTier: this.quality,
+    }
+  }
+
+  private computeEffectiveParams(): MutableRainSimParams {
+    Object.assign(this.effectiveParams, this.params)
+    if (!this.rainEnabled) {
+      this.effectiveParams.rainRate = 0
+      this.effectiveParams.topFeedRate = 0
+      this.effectiveParams.microDensity = 0
+      this.effectiveParams.streakDensity = 0
+      return this.effectiveParams
+    }
+    if (this.clearMix > 0.001) {
+      const wetSupply = Math.pow(Math.max(0, 1.0 - this.clearMix), 1.9)
+      this.effectiveParams.rainRate = this.params.rainRate * wetSupply
+      this.effectiveParams.topFeedRate = this.params.topFeedRate * wetSupply
+      this.effectiveParams.microDensity = this.params.microDensity * wetSupply
+      this.effectiveParams.streakDensity = this.params.streakDensity * wetSupply
+    }
+    return this.effectiveParams
+  }
+
+  private applyWeatherTick(dtSec: number, immediate: boolean): void {
+    if (!this.toggles.weather) return
+    const snap =
+      dtSec > 0 && !immediate
+        ? this.weatherEngine.step(dtSec)
+        : this.weatherEngine.getSnapshot()
+    const alpha = immediate ? 1.0 : 1.0 - Math.exp(-dtSec / 0.55)
+    for (let i = 0; i < WEATHER_DYNAMIC_KEYS.length; i++) {
+      const key = WEATHER_DYNAMIC_KEYS[i]!
+      const target = snap.params[key]
+      const cur = this.params[key]
+      this.params[key] = cur + (target - cur) * alpha
+    }
+  }
+
+  private warmupAndRenderOnce(): void {
+    if (this.destroyed || this.contextLost) return
+    this.applyWeatherTick(0, true)
+    const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.sim.setLayoutMetrics(
+      tokens.readColW,
+      this.densityScaleForTier(),
+      this.measureCleanZone(),
+    )
+    this.sim.reset(this.sim.seed)
+    this.renderer.clearPersistentLayers()
+
+    const scene = this.buildBackdropScene()
+    this.renderer.backdrop.bake(scene)
+
+    if (!this.rainEnabled || this.clearMix >= 0.99) {
+      this.clearClearedWater = true
+      this.renderer.renderFrame(
+        this.sim,
+        this.computeEffectiveParams(),
+        this.toggles,
+        0,
+        this.mouseSmooth,
+        false,
+        scene,
+      )
+      return
+    }
+
+    this.clearClearedWater = false
+    const isSlowGpu = this.renderer.isSoftware || this.quality === 'static'
+    const microMul = Math.max(0.32, Math.min(1.55, this.params.microDensity))
+    const totalMicro = Math.max(
+      800,
+      Math.round(6600 * this.sim.areaFactor() * microMul),
+    )
+    let remaining = totalMicro
+    while (remaining > 0) {
+      const batch = Math.min(MAX_MICRO_QUEUE, remaining)
+      this.sim.clearQueues()
+      this.sim.generateInitialMicroField(this.params, batch)
+      this.renderer.updatePersistentLayers(
+        this.sim,
+        this.params,
+        0,
+        scene,
+        this.toggles.rainEnabled,
+      )
+      remaining -= batch
+    }
+    this.sim.clearQueues()
+
+    const stepDt = 0.032
+    const totalSteps = this.quality === 'low' ? 280 : 400
+    // Keep all 400 CPU physics steps for steady-state drop/trail realism while
+    // skipping redundant Pass 3/4 composites during warmup (only ~16 lightweight
+    // persistent FBO flushes on SwiftShader / static, plus 1 final composite).
+    const flushInterval = isSlowGpu ? 25 : 8
+    const microFlushThreshold = MAX_MICRO_QUEUE - 160
+    const eraseFlushThreshold = MAX_ERASE_QUEUE - 320
+    const trailFlushThreshold = MAX_TRAIL_QUEUE - 320
+    let stepsSinceFlush = 0
+    for (let step = 0; step < totalSteps; step++) {
+      this.sim.step(stepDt, this.params, true, true)
+      stepsSinceFlush++
+      const queueNearFull =
+        this.sim.microQueueCount >= microFlushThreshold ||
+        this.sim.eraseQueueCount >= eraseFlushThreshold ||
+        this.sim.trailQueueCount >= trailFlushThreshold
+      if (
+        stepsSinceFlush >= flushInterval ||
+        queueNearFull ||
+        step === totalSteps - 1
+      ) {
+        this.renderer.updatePersistentLayers(
+          this.sim,
+          this.params,
+          stepDt * stepsSinceFlush,
+          scene,
+          this.toggles.rainEnabled,
+        )
+        this.sim.clearQueues()
+        stepsSinceFlush = 0
+      }
+    }
+    this.renderer.renderFrame(
+      this.sim,
+      this.computeEffectiveParams(),
+      this.toggles,
+      0,
+      this.mouseSmooth,
+      false,
+      scene,
+    )
+  }
+
+  private rebuildForViewportAndQuality(force = false): void {
+    if (this.destroyed || this.contextLost) return
+    const { cssW, cssH } = this.measureViewport()
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+    if (
+      !force &&
+      cssW === this.lastAppliedCssW &&
+      cssH === this.lastAppliedCssH &&
+      dpr === this.lastAppliedDpr &&
+      this.quality === this.lastAppliedQuality
+    ) {
+      return
+    }
+    const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.renderer.setTokens(tokens, this.toggles.boostBg)
+    this.sim.setLayoutMetrics(
+      tokens.readColW,
+      this.densityScaleForTier(),
+      this.measureCleanZone(),
+    )
+    this.sim.resize(cssW, cssH)
+    this.renderer.resize(cssW, cssH, dpr, this.quality)
+    this.lastAppliedCssW = cssW
+    this.lastAppliedCssH = cssH
+    this.lastAppliedDpr = dpr
+    this.lastAppliedQuality = this.quality
+    this.resetPerfStats()
+    this.warmupAndRenderOnce()
+  }
+
+  private renderOnceIfStatic(): void {
+    if (this.destroyed || this.contextLost) return
+    if (this.isStaticMode()) {
+      this.renderer.renderFrame(
+        this.sim,
+        this.computeEffectiveParams(),
+        this.toggles,
+        0,
+        this.mouseSmooth,
+        false,
+        this.buildBackdropScene(),
+      )
+    }
+  }
+
+  updateConfig(patch: Partial<RainEngineControllerConfig>): void {
+    if (this.destroyed) return
+
+    let backdropChanged = false
+    let gradingChanged = false
+    let timeChanged = false
+    let weatherChanged = false
+    let rainToggleChanged = false
+    let qualityInputsChanged = false
+
+    if (patch.timeOfDay !== undefined && patch.timeOfDay !== this.timeOfDay) {
+      this.timeOfDay = patch.timeOfDay
+      timeChanged = true
+    }
+    if (
+      patch.weatherKind !== undefined &&
+      patch.weatherKind !== this.weatherKind
+    ) {
+      this.weatherKind = patch.weatherKind
+      weatherChanged = true
+    }
+    if (
+      patch.rainEnabled !== undefined &&
+      patch.rainEnabled !== this.rainEnabled
+    ) {
+      this.rainEnabled = patch.rainEnabled
+      this.toggles = { ...this.toggles, rainEnabled: this.rainEnabled }
+      rainToggleChanged = true
+    }
+    if (
+      patch.backdropSource !== undefined &&
+      patch.backdropSource !== this.backdropSource
+    ) {
+      this.backdropSource = patch.backdropSource
+      backdropChanged = true
+    }
+    if (
+      patch.backdropPresetId !== undefined &&
+      patch.backdropPresetId !== this.backdropPresetId
+    ) {
+      this.backdropPresetId = patch.backdropPresetId
+      backdropChanged = true
+    }
+    if (
+      patch.backdropBaseUrl !== undefined &&
+      patch.backdropBaseUrl !== this.backdropBaseUrl
+    ) {
+      this.backdropBaseUrl = patch.backdropBaseUrl
+      backdropChanged = true
+    }
+    if (
+      patch.customImageUrl !== undefined &&
+      patch.customImageUrl !== this.customImageUrl
+    ) {
+      this.customImageUrl = patch.customImageUrl
+      backdropChanged = true
+    }
+    if (
+      patch.customVideoUrl !== undefined &&
+      patch.customVideoUrl !== this.customVideoUrl
+    ) {
+      this.customVideoUrl = patch.customVideoUrl
+      backdropChanged = true
+    }
+    if (
+      patch.themeTintStrength !== undefined &&
+      patch.themeTintStrength !== this.themeTintStrength
+    ) {
+      this.themeTintStrength = patch.themeTintStrength
+      gradingChanged = true
+    }
+    if (
+      patch.dayLuminanceCeiling !== undefined &&
+      patch.dayLuminanceCeiling !== this.dayLuminanceCeiling
+    ) {
+      this.dayLuminanceCeiling = patch.dayLuminanceCeiling
+      gradingChanged = true
+    }
+    if (
+      patch.qualityPreference !== undefined &&
+      patch.qualityPreference !== this.qualityPreference
+    ) {
+      this.qualityPreference = patch.qualityPreference
+      if (this.qualityPreference !== 'auto') {
+        this.benchDowngradedTier = null
+      }
+      qualityInputsChanged = true
+    }
+    if (
+      patch.prefersReducedMotion !== undefined &&
+      patch.prefersReducedMotion !== this.prefersReducedMotion
+    ) {
+      this.prefersReducedMotion = patch.prefersReducedMotion
+      qualityInputsChanged = true
+    }
+    if (
+      patch.motionLevel !== undefined &&
+      patch.motionLevel !== this.motionLevel
+    ) {
+      this.motionLevel = patch.motionLevel
+      qualityInputsChanged = true
+    }
+    if (
+      patch.parallaxEnabled !== undefined ||
+      patch.streaksEnabled !== undefined ||
+      patch.dispersionEnabled !== undefined ||
+      patch.boostBg !== undefined
+    ) {
+      const prevBoost = this.toggles.boostBg
+      this.toggles = {
+        ...this.toggles,
+        parallax: patch.parallaxEnabled ?? this.toggles.parallax,
+        streaks: patch.streaksEnabled ?? this.toggles.streaks,
+        dispersion: patch.dispersionEnabled ?? this.toggles.dispersion,
+        boostBg: patch.boostBg ?? this.toggles.boostBg,
+      }
+      if (prevBoost !== this.toggles.boostBg) {
+        gradingChanged = true
+      }
+    }
+
+    if (timeChanged) {
+      this.dayMix = this.timeOfDay === 'day' ? 1.0 : 0.0
+      this.renderer.backdrop.setExpectedDayMix(this.dayMix)
+    }
+
+    if (qualityInputsChanged) {
+      this.resolveAndApplyQuality(true)
+    }
+
+    if (backdropChanged) {
+      this.syncBackdropSpec()
+    }
+
+    if (weatherChanged) {
+      const immediate = this.isStaticMode()
+      this.weatherEngine.setWeatherKind(this.weatherKind, immediate)
+      if (immediate) {
+        this.clearMix =
+          this.weatherKind === 'clear' || !this.rainEnabled ? 1.0 : 0.0
+        this.warmupAndRenderOnce()
+      } else if (
+        this.weatherKind === 'rain' &&
+        this.rainEnabled &&
+        this.clearClearedWater
+      ) {
+        this.clearClearedWater = false
+        this.sim.clearQueues()
+        this.sim.generateInitialMicroField(
+          this.params,
+          Math.round(1400 * this.sim.areaFactor()),
+        )
+        this.pendingMicroFlush = true
+      }
+    }
+
+    if (rainToggleChanged) {
+      if (!this.rainEnabled) {
+        this.clearMix = 1.0
+        this.pendingMicroFlush = false
+        this.sim.reset(this.sim.seed)
+        this.renderer.clearPersistentLayers()
+        this.clearClearedWater = true
+        this.renderer.backdrop.beginCrossFade(
+          this.isStaticMode() ? 0 : 0.85,
+          this.buildBackdropScene(),
+        )
+      } else {
+        this.clearMix = this.weatherKind === 'clear' ? 1.0 : 0.0
+        this.clearClearedWater = this.weatherKind === 'clear'
+        if (this.weatherKind === 'rain') {
+          this.weatherEngine.setWeatherKind('rain', this.isStaticMode())
+          this.warmupAndRenderOnce()
+        } else {
+          this.renderer.backdrop.beginCrossFade(
+            this.isStaticMode() ? 0 : 0.85,
+            this.buildBackdropScene(),
+          )
+        }
+      }
+    }
+
+    if (timeChanged || backdropChanged) {
+      this.renderer.backdrop.beginCrossFade(
+        this.isStaticMode() ? 0 : ENV_CROSSFADE_SEC,
+        this.buildBackdropScene(),
+      )
+    } else if (gradingChanged) {
+      this.renderer.backdrop.bake(this.buildBackdropScene())
+    }
+
+    this.renderOnceIfStatic()
+    this.emitStatus()
+  }
+
+  private stopLoop(): void {
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId)
+      this.rafId = 0
+    }
+    this.lastTs = 0
+    this.lastRenderedTs = 0
+  }
+
+  private startLoop(): void {
+    if (
+      this.destroyed ||
+      this.contextLost ||
+      this.rafId !== 0 ||
+      this.isStaticMode() ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      return
+    }
+    this.lastTs = 0
+    this.lastRenderedTs = 0
+    this.frameAccum = 0
+    this.rafId = requestAnimationFrame(this.tick)
+  }
+
+  private readonly tick = (now: number): void => {
+    this.rafId = 0
+    if (
+      this.destroyed ||
+      this.contextLost ||
+      this.isStaticMode() ||
+      (typeof document !== 'undefined' && document.hidden)
+    ) {
+      return
+    }
+
+    if (!this.lastTs) {
+      this.lastTs = now
+      this.lastRenderedTs = now
+      this.rafId = requestAnimationFrame(this.tick)
+      return
+    }
+
+    const rawDeltaMs = now - this.lastTs
+    this.lastTs = now
+    this.frameAccum += Math.min(rawDeltaMs, 100)
+
+    const targetMs = this.targetFrameMs()
+    if (this.frameAccum < targetMs - 1.2) {
+      this.rafId = requestAnimationFrame(this.tick)
+      return
+    }
+    this.frameAccum = Math.min(this.frameAccum - targetMs, targetMs)
+    if (this.frameAccum < 0) this.frameAccum = 0
+
+    const actualFrameMs = this.lastRenderedTs
+      ? now - this.lastRenderedTs
+      : targetMs
+    this.lastRenderedTs = now
+    const dtSec = Math.min(Math.max(actualFrameMs / 1000, 0.001), 0.06)
+
+    const t0 = performance.now()
+
+    // Smooth Clear drying progression when rain layer is active
+    const targetClear =
+      !this.rainEnabled || this.weatherKind === 'clear' ? 1.0 : 0.0
+    if (Math.abs(targetClear - this.clearMix) > 0.001) {
+      const tauClear = targetClear > this.clearMix ? 0.72 : 0.52
+      const aClear = 1.0 - Math.exp(-dtSec / tauClear)
+      this.clearMix += (targetClear - this.clearMix) * aClear
+      if (Math.abs(targetClear - this.clearMix) <= 0.002) {
+        this.clearMix = targetClear
+      }
+    }
+
+    if (this.clearMix >= 0.992 && !this.clearClearedWater) {
+      this.sim.reset(this.sim.seed)
+      this.renderer.clearPersistentLayers()
+      this.clearClearedWater = true
+    } else if (this.clearMix < 0.95 && this.clearClearedWater) {
+      this.clearClearedWater = false
+    }
+
+    this.cloudTime += dtSec
+    const scene = this.buildBackdropScene()
+    this.renderer.backdrop.update(now, dtSec, scene)
+
+    if (this.rainEnabled) {
+      this.applyWeatherTick(dtSec, false)
+    }
+
+    if (this.toggles.parallax) {
+      const alpha = 1.0 - Math.exp(-dtSec / 0.42)
+      this.mouseSmooth.x += (this.mouseTarget.x - this.mouseSmooth.x) * alpha
+      this.mouseSmooth.y += (this.mouseTarget.y - this.mouseSmooth.y) * alpha
+    } else {
+      this.mouseSmooth.x = 0
+      this.mouseSmooth.y = 0
+    }
+
+    const effParams = this.computeEffectiveParams()
+    if (this.rainEnabled && this.clearMix < 0.992) {
+      this.sim.step(
+        dtSec,
+        effParams,
+        this.pendingMicroFlush,
+        this.toggles.weather,
+      )
+      this.pendingMicroFlush = false
+    } else {
+      this.sim.time += dtSec
+    }
+
+    const tSimEnd = performance.now()
+    this.renderer.renderFrame(
+      this.sim,
+      effParams,
+      this.toggles,
+      dtSec,
+      this.mouseSmooth,
+      true,
+      scene,
+    )
+    const tEnd = performance.now()
+
+    const submitMs = tEnd - t0
+    this.frameTimes[this.statIdx] = Math.min(actualFrameMs, 100.0)
+    this.simTimes[this.statIdx] = tSimEnd - t0
+    this.submitTimes[this.statIdx] = submitMs
+    this.statIdx = (this.statIdx + 1) % this.frameTimes.length
+    if (this.statFilled < this.frameTimes.length) this.statFilled++
+
+    const resolvedGpuMs = this.renderer.consumeLatestGpuMs()
+    if (resolvedGpuMs !== null && resolvedGpuMs > 0) {
+      this.gpuTimes[this.gpuStatIdx] = resolvedGpuMs
+      this.gpuStatIdx = (this.gpuStatIdx + 1) % this.gpuTimes.length
+      if (this.gpuStatFilled < this.gpuTimes.length) this.gpuStatFilled++
+    }
+
+    // 2s Auto-Benchmark downgrade when quality is 'auto'
+    if (this.autoBench.active) {
+      if (this.autoBench.warmupFrames < 4) {
+        this.autoBench.warmupFrames++
+      } else {
+        if (!this.autoBench.startTs) this.autoBench.startTs = now
+        this.autoBench.frames++
+        this.autoBench.sumInterval += actualFrameMs
+        this.autoBench.sumSubmit += submitMs
+        if (resolvedGpuMs !== null && resolvedGpuMs > 0) {
+          this.autoBench.sumGpu += resolvedGpuMs
+          this.autoBench.gpuSamples++
+        }
+        if (
+          now - this.autoBench.startTs >= 2000 &&
+          this.autoBench.frames >= 16
+        ) {
+          const avgInt = this.autoBench.sumInterval / this.autoBench.frames
+          const avgSub = this.autoBench.sumSubmit / this.autoBench.frames
+          const avgGpu =
+            this.autoBench.gpuSamples > 0
+              ? this.autoBench.sumGpu / this.autoBench.gpuSamples
+              : 0
+          this.autoBench.active = false
+          if (
+            this.quality === 'high' &&
+            (avgInt > 24.5 || avgGpu > 12.0 || avgSub > 10.0)
+          ) {
+            this.benchDowngradedTier = 'low'
+            this.resolveAndApplyQuality(true)
+            this.resetAutoBench(true)
+            return
+          }
+          if (
+            this.quality === 'low' &&
+            (avgInt > 46.0 || avgGpu > 26.0 || avgSub > 18.0)
+          ) {
+            this.benchDowngradedTier = 'static'
+            this.resolveAndApplyQuality(true)
+            return
+          }
+        }
+      }
+    }
+
+    if (this.onPerfSample && now - this.perfReportLastTs >= 500) {
+      this.perfReportLastTs = now
+      this.onPerfSample(this.getPerfSnapshot())
+    }
+
+    this.rafId = requestAnimationFrame(this.tick)
+  }
+
+  getPerfSnapshot(): RainPerfSnapshot {
+    const n = Math.max(1, this.statFilled)
+    let sumFrame = 0
+    let sumSim = 0
+    let sumSubmit = 0
+    for (let i = 0; i < n; i++) {
+      sumFrame += this.frameTimes[i]!
+      sumSim += this.simTimes[i]!
+      sumSubmit += this.submitTimes[i]!
+    }
+    let avgGpuMs: number | null = null
+    if (this.gpuStatFilled > 0) {
+      let sumGpu = 0
+      for (let i = 0; i < this.gpuStatFilled; i++) {
+        sumGpu += this.gpuTimes[i]!
+      }
+      avgGpuMs = sumGpu / this.gpuStatFilled
+    }
+    const avgFrameMs = sumFrame / n
+    return {
+      samples: this.statFilled,
+      fps: avgFrameMs > 0 ? 1000 / avgFrameMs : 0,
+      avgFrameIntervalMs: avgFrameMs,
+      avgCpuSimMs: sumSim / n,
+      avgScriptRenderMs: sumSubmit / n,
+      avgGpuMs,
+      activeDrops: this.sim.activeCount,
+      largeDrops: this.sim.largeDropCount,
+      quality: this.quality,
+      qualityReason: this.qualityReason,
+      backdropSource: this.backdropSource,
+      resolvedBackdrop: this.renderer.backdrop.resolvedKind,
+      rainEnabled: this.rainEnabled,
+      rendererName: this.renderer.rendererName,
+      width: this.renderer.width,
+      height: this.renderer.height,
+      waterWidth: this.renderer.waterWidth,
+      waterHeight: this.renderer.waterHeight,
+    }
+  }
+
+  getStatus(): RainControllerStatus {
+    return {
+      quality: this.quality,
+      qualityReason: this.qualityReason,
+      backdropSource: this.backdropSource,
+      resolvedBackdrop: this.renderer.backdrop.resolvedKind,
+      rainEnabled: this.rainEnabled,
+      contextLost: this.contextLost,
+    }
+  }
+
+  private emitStatus(): void {
+    this.onStatusChange?.(this.getStatus())
+  }
+
+  private detachAllListeners(): void {
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect()
+      this.resizeObserver = null
+    }
+    if (this.themeObserver) {
+      this.themeObserver.disconnect()
+      this.themeObserver = null
+    }
+    if (this.batteryRef && this.batteryListener) {
+      this.batteryRef.removeEventListener('chargingchange', this.batteryListener)
+      this.batteryRef.removeEventListener('levelchange', this.batteryListener)
+      this.batteryRef = null
+      this.batteryListener = null
+    }
+
+    if (!this.listenersAttached) return
+    this.listenersAttached = false
+
+    if (typeof document !== 'undefined') {
+      document.removeEventListener(
+        'visibilitychange',
+        this.handleVisibilityChange,
+      )
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('mousemove', this.handleMouseMove)
+      window.removeEventListener('resize', this.handleWindowResize)
+    }
+
+    // Detach context listeners BEFORE calling loseContext() so unmount never triggers false onContextLost
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost)
+    this.canvas.removeEventListener(
+      'webglcontextrestored',
+      this.handleContextRestored,
+    )
+  }
+
+  /**
+   * StrictMode-safe zero-leak teardown:
+   * 1. Cancels rAF, debounce timer, and observers
+   * 2. Removes all listeners (including webglcontextlost) BEFORE calling loseContext()
+   * 3. Destroys WebGL resources & releases context
+   */
+  destroy(): void {
+    if (this.destroyed) return
+    this.destroyed = true
+
+    this.stopLoop()
+    if (this.resizeTimer !== null) {
+      clearTimeout(this.resizeTimer)
+      this.resizeTimer = null
+    }
+
+    this.detachAllListeners()
+
+    this.renderer.destroy()
+    if (!this.contextLost) {
+      this.renderer.releaseContext()
+    }
+  }
+}

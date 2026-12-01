@@ -1,0 +1,266 @@
+/*
+ * Thin React 18 shell for the WebGL2 rain-on-glass & unified A/B/C backdrop engine.
+ *
+ * Uses the StrictMode-safe imperative <canvas> lifecycle pattern:
+ * - React renders only a stable `<div ref={hostRef} />` container
+ * - `useEffect` imperatively creates `<canvas>`, constructs `RainEngineController`,
+ *   and on cleanup calls `controller.destroy()` (detaching listeners BEFORE `loseContext()`)
+ *   followed by `canvas.remove()`.
+ * - Falls back cleanly to hiding the host so the underlying CSS `.far` layer remains visible
+ *   whenever WebGL2 is unavailable, initialization fails, or context loss is unrecovered.
+ */
+import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { usePrefersReducedMotion } from '../../fx/reduced-motion.js'
+import { useEffectiveMotionLevel } from '../../motion/springEngine.js'
+import { DEFAULT_BACKDROP_BASE_URL } from './backdrop.js'
+import {
+  RainEngineController,
+  type RainControllerStatus,
+} from './controller.js'
+import {
+  useWindowEnvironment,
+  useWindowEnvironmentStore,
+} from './environment-store.js'
+import type {
+  BackdropPresetId,
+  BackdropSourceKind,
+  QualityPreference,
+  RainPerfSnapshot,
+  RainTimeOfDay,
+  RainWeatherKind,
+  WindowEnvironmentStore,
+} from './types.js'
+import css from './ApsisRainGlassCanvas.module.css'
+
+export interface ApsisRainGlassCanvasProps {
+  /** Scoped window environment store (falls back to `WindowEnvironmentProvider` or singleton). */
+  readonly store?: WindowEnvironmentStore
+  /** Alias for `store` (retained for backward compatibility). */
+  readonly environmentStore?: WindowEnvironmentStore
+  /** Base URL serving built-in curated `.webp` backdrops (defaults to `/apsis-backdrops`). */
+  readonly backdropBaseUrl?: string
+  /** Optional explicit overrides (primarily for Showcase / deterministic testing). */
+  readonly timeOfDay?: RainTimeOfDay
+  readonly weatherKind?: RainWeatherKind
+  readonly rainEnabled?: boolean
+  readonly backdropSource?: BackdropSourceKind
+  readonly backdropPresetId?: BackdropPresetId
+  readonly customImageUrl?: string | null
+  readonly customVideoUrl?: string | null
+  readonly qualityTier?: QualityPreference
+  readonly themeTintStrength?: number
+  readonly dayLuminanceCeiling?: number
+  readonly parallaxEnabled?: boolean
+  readonly streaksEnabled?: boolean
+  readonly dispersionEnabled?: boolean
+  readonly boostBg?: boolean
+  readonly seed?: number
+  /** Selector for the greeting clean-zone element (defaults to `[data-apsis-home-greeting="true"]`). */
+  readonly cleanZoneSelector?: string
+  readonly onPerfSample?: (perf: RainPerfSnapshot) => void
+  readonly onStatusChange?: (status: RainControllerStatus) => void
+  readonly className?: string
+}
+
+const CLOCK_SYNC_INTERVAL_MS = 30_000
+
+function cx(...values: readonly (string | false | null | undefined)[]): string {
+  return values.filter((v): v is string => Boolean(v)).join(' ')
+}
+
+export function ApsisRainGlassCanvas({
+  store: storeProp,
+  environmentStore,
+  backdropBaseUrl = DEFAULT_BACKDROP_BASE_URL,
+  timeOfDay: timeOverride,
+  weatherKind: weatherOverride,
+  rainEnabled: rainEnabledOverride,
+  backdropSource: sourceOverride,
+  backdropPresetId: presetOverride,
+  customImageUrl: customImageOverride,
+  customVideoUrl: customVideoOverride,
+  qualityTier: qualityOverride,
+  themeTintStrength: tintOverride,
+  dayLuminanceCeiling: ceilingOverride,
+  parallaxEnabled = true,
+  streaksEnabled = true,
+  dispersionEnabled = true,
+  boostBg = true,
+  seed,
+  cleanZoneSelector,
+  onPerfSample,
+  onStatusChange,
+  className,
+}: ApsisRainGlassCanvasProps): ReactNode {
+  const store = useWindowEnvironmentStore(storeProp ?? environmentStore)
+  const envState = useWindowEnvironment(store)
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const motionLevel = useEffectiveMotionLevel()
+
+  const hostRef = useRef<HTMLDivElement | null>(null)
+  const controllerRef = useRef<RainEngineController | null>(null)
+  const onPerfSampleRef = useRef(onPerfSample)
+  const onStatusChangeRef = useRef(onStatusChange)
+  onPerfSampleRef.current = onPerfSample
+  onStatusChangeRef.current = onStatusChange
+
+  const [webglReady, setWebglReady] = useState(true)
+  const [remountKey, setRemountKey] = useState(0)
+  const [status, setStatus] = useState<RainControllerStatus | null>(null)
+
+  const resolvedTime = timeOverride ?? envState.resolvedTime
+  const resolvedWeather = weatherOverride ?? envState.resolvedWeather
+  const resolvedRainEnabled =
+    rainEnabledOverride ?? envState.settings.rainEnabled
+  const resolvedSource = sourceOverride ?? envState.settings.backdropSource
+  const resolvedPreset = presetOverride ?? envState.settings.backdropPresetId
+  const resolvedCustomImageUrl =
+    customImageOverride !== undefined
+      ? customImageOverride
+      : envState.media.customImageUrl
+  const resolvedCustomVideoUrl =
+    customVideoOverride !== undefined
+      ? customVideoOverride
+      : envState.media.customVideoUrl
+  const resolvedQuality = qualityOverride ?? envState.settings.qualityTier
+  const resolvedTint = tintOverride ?? envState.settings.themeTintStrength
+  const resolvedCeiling =
+    ceilingOverride ?? envState.settings.dayLuminanceCeiling
+
+  // Keep store clock & shuffle dwell timers synchronized while mounted
+  // (visibilitychange pause/resume is owned directly by WindowEnvironmentStore)
+  useEffect(() => {
+    const timer = setInterval(() => {
+      store.syncClock()
+    }, CLOCK_SYNC_INTERVAL_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [store])
+
+  // StrictMode-safe imperative <canvas> mount & zero-leak teardown
+  useEffect(() => {
+    const hostEl = hostRef.current
+    if (!hostEl || typeof document === 'undefined') return
+
+    const canvas = document.createElement('canvas')
+    canvas.className = css.canvas ?? ''
+    canvas.setAttribute('aria-hidden', 'true')
+    hostEl.appendChild(canvas)
+
+    let controller: RainEngineController | null = null
+    try {
+      controller = new RainEngineController(canvas, {
+        hostEl,
+        timeOfDay: resolvedTime,
+        weatherKind: resolvedWeather,
+        rainEnabled: resolvedRainEnabled,
+        backdropSource: resolvedSource,
+        backdropPresetId: resolvedPreset,
+        backdropBaseUrl,
+        customImageUrl: resolvedCustomImageUrl,
+        customVideoUrl: resolvedCustomVideoUrl,
+        qualityPreference: resolvedQuality,
+        themeTintStrength: resolvedTint,
+        dayLuminanceCeiling: resolvedCeiling,
+        prefersReducedMotion,
+        motionLevel,
+        parallaxEnabled,
+        streaksEnabled,
+        dispersionEnabled,
+        boostBg,
+        seed,
+        cleanZoneSelector,
+        onPerfSample: (perf) => {
+          onPerfSampleRef.current?.(perf)
+        },
+        onStatusChange: (nextStatus) => {
+          setStatus(nextStatus)
+          onStatusChangeRef.current?.(nextStatus)
+        },
+        onContextLost: () => {
+          setWebglReady(false)
+        },
+        onContextRestored: () => {
+          setStatus(null)
+          setWebglReady(true)
+          setRemountKey((k) => k + 1)
+        },
+      })
+      controllerRef.current = controller
+      setWebglReady(true)
+    } catch {
+      canvas.remove()
+      controllerRef.current = null
+      setWebglReady(false)
+      return
+    }
+
+    return () => {
+      controllerRef.current = null
+      controller?.destroy()
+      canvas.remove()
+    }
+    // Mount once per host lifecycle (or remount cleanly after webglcontextrestored);
+    // all runtime settings update smoothly via updateConfig below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [store, seed, cleanZoneSelector, remountKey])
+
+  // Synchronize live settings & accessibility state without tearing down WebGL2 context
+  useEffect(() => {
+    controllerRef.current?.updateConfig({
+      timeOfDay: resolvedTime,
+      weatherKind: resolvedWeather,
+      rainEnabled: resolvedRainEnabled,
+      backdropSource: resolvedSource,
+      backdropPresetId: resolvedPreset,
+      backdropBaseUrl,
+      customImageUrl: resolvedCustomImageUrl,
+      customVideoUrl: resolvedCustomVideoUrl,
+      qualityPreference: resolvedQuality,
+      themeTintStrength: resolvedTint,
+      dayLuminanceCeiling: resolvedCeiling,
+      prefersReducedMotion,
+      motionLevel,
+      parallaxEnabled,
+      streaksEnabled,
+      dispersionEnabled,
+      boostBg,
+    })
+  }, [
+    resolvedTime,
+    resolvedWeather,
+    resolvedRainEnabled,
+    resolvedSource,
+    resolvedPreset,
+    backdropBaseUrl,
+    resolvedCustomImageUrl,
+    resolvedCustomVideoUrl,
+    resolvedQuality,
+    resolvedTint,
+    resolvedCeiling,
+    prefersReducedMotion,
+    motionLevel,
+    parallaxEnabled,
+    streaksEnabled,
+    dispersionEnabled,
+    boostBg,
+  ])
+
+  const hideCanvas = !webglReady || Boolean(status?.contextLost)
+
+  return (
+    <div
+      ref={hostRef}
+      className={cx(css.host, hideCanvas && css.hostHidden, className)}
+      data-apsis-rain-canvas="true"
+      data-webgl-available={hideCanvas ? 'false' : 'true'}
+      data-rain-enabled={resolvedRainEnabled ? 'true' : 'false'}
+      data-backdrop-source={status?.resolvedBackdrop ?? resolvedSource}
+      data-time-of-day={resolvedTime}
+      data-weather-kind={resolvedWeather}
+      data-quality-tier={status?.quality ?? resolvedQuality}
+      aria-hidden="true"
+    />
+  )
+}

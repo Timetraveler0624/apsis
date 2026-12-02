@@ -1,0 +1,1459 @@
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createShellTranslator } from '../src/client/i18n.js'
+import {
+  APSIS_THEME_CATALOG,
+  createMockSettingsAdapter,
+  SETTINGS_SECTION_IDS,
+  type ApsisSettingsAdapter,
+  type MockSettingsScenario,
+} from '../src/client/settings/index.js'
+import { ApsisSettingsPage } from '../src/client/settings/components/ApsisSettingsPage.js'
+import { AppearanceSection } from '../src/client/settings/components/AppearanceSection.js'
+import { BudgetLedgerSection } from '../src/client/settings/components/BudgetLedgerSection.js'
+import {
+  formatEventToElectronAccelerator,
+  HotkeysDesktopSection,
+  isSupportedDshShortcutCode,
+} from '../src/client/settings/components/HotkeysDesktopSection.js'
+import { MemoryDefaultsSection } from '../src/client/settings/components/MemoryDefaultsSection.js'
+import { PluginsAdvancedSection } from '../src/client/settings/components/PluginsAdvancedSection.js'
+import { WebSearchSection } from '../src/client/settings/components/WebSearchSection.js'
+
+const tZh = createShellTranslator('zh')
+const tEn = createShellTranslator('en')
+
+// ---------------------------------------------------------------------------
+// Pure-Node interactive DOM harness (no jsdom dependency, supports React 19)
+// ---------------------------------------------------------------------------
+
+interface FakeEventInit {
+  readonly bubbles?: boolean
+  readonly cancelable?: boolean
+  readonly key?: string
+  readonly code?: string
+  readonly ctrlKey?: boolean
+  readonly altKey?: boolean
+  readonly shiftKey?: boolean
+  readonly metaKey?: boolean
+  readonly relatedTarget?: unknown
+}
+
+interface FakeEvent {
+  readonly type: string
+  readonly bubbles: boolean
+  readonly cancelable: boolean
+  defaultPrevented: boolean
+  propagationStopped: boolean
+  target: unknown
+  currentTarget: unknown
+  relatedTarget: unknown
+  key: string
+  code: string
+  ctrlKey: boolean
+  altKey: boolean
+  shiftKey: boolean
+  metaKey: boolean
+  preventDefault(): void
+  stopPropagation(): void
+}
+
+function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
+  const evt: FakeEvent = {
+    type,
+    bubbles: init?.bubbles ?? false,
+    cancelable: init?.cancelable ?? false,
+    defaultPrevented: false,
+    propagationStopped: false,
+    target: null,
+    currentTarget: null,
+    relatedTarget: init?.relatedTarget ?? null,
+    key: init?.key ?? '',
+    code: init?.code ?? '',
+    ctrlKey: Boolean(init?.ctrlKey),
+    altKey: Boolean(init?.altKey),
+    shiftKey: Boolean(init?.shiftKey),
+    metaKey: Boolean(init?.metaKey),
+    preventDefault() {
+      if (evt.cancelable) evt.defaultPrevented = true
+    },
+    stopPropagation() {
+      evt.propagationStopped = true
+    },
+  }
+  return evt
+}
+
+function createInteractiveDom() {
+  function matchSingleSelector(el: FakeElement, sel: string): boolean {
+    const s = sel.trim()
+    if (!s) return false
+    let rest = s
+    const tagMatch = /^([a-z0-9-]+)/i.exec(rest)
+    if (tagMatch) {
+      if (el.tagName.toLowerCase() !== tagMatch[1]!.toLowerCase()) return false
+      rest = rest.slice(tagMatch[0].length)
+    }
+    while (rest.length > 0) {
+      if (rest.startsWith('[')) {
+        const closeIdx = rest.indexOf(']')
+        if (closeIdx === -1) return false
+        const body = rest.slice(1, closeIdx)
+        const eqIdx = body.indexOf('=')
+        if (eqIdx === -1) {
+          if (!el.hasAttribute(body.trim())) return false
+        } else {
+          const name = body.slice(0, eqIdx).trim()
+          let expected = body.slice(eqIdx + 1).trim()
+          if (
+            (expected.startsWith('"') && expected.endsWith('"')) ||
+            (expected.startsWith("'") && expected.endsWith("'"))
+          ) {
+            expected = expected.slice(1, -1)
+          }
+          if (el.getAttribute(name) !== expected) return false
+        }
+        rest = rest.slice(closeIdx + 1)
+        continue
+      }
+      if (rest.startsWith('.')) {
+        const clsMatch = /^\.([a-zA-Z0-9_-]+)/.exec(rest)
+        if (!clsMatch) return false
+        if (!el.className.split(/\s+/).includes(clsMatch[1]!)) return false
+        rest = rest.slice(clsMatch[0].length)
+        continue
+      }
+      return false
+    }
+    return true
+  }
+
+  function matchesSelector(el: FakeElement, selector: string): boolean {
+    return selector.split(',').some(part => {
+      const tokens = part.trim().split(/\s+/).filter(Boolean)
+      if (tokens.length === 1) return matchSingleSelector(el, tokens[0]!)
+      if (!matchSingleSelector(el, tokens[tokens.length - 1]!)) return false
+      let cur = el.parentElement
+      let idx = tokens.length - 2
+      while (cur && idx >= 0) {
+        if (matchSingleSelector(cur, tokens[idx]!)) idx -= 1
+        cur = cur.parentElement
+      }
+      return idx < 0
+    })
+  }
+
+  class FakeNode {
+    readonly nodeType: number
+    parentNode: FakeNode | null = null
+    childNodes: FakeNode[] = []
+    ownerDocument: FakeDocument | null
+    private listeners = new Map<string, Set<(e: FakeEvent) => void>>()
+
+    constructor(nodeType: number, ownerDocument: FakeDocument | null) {
+      this.nodeType = nodeType
+      this.ownerDocument = ownerDocument
+    }
+
+    get parentElement(): FakeElement | null {
+      return this.parentNode instanceof FakeElement ? this.parentNode : null
+    }
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null
+    }
+    get nextSibling(): FakeNode | null {
+      if (!this.parentNode) return null
+      const idx = this.parentNode.childNodes.indexOf(this)
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+    }
+    appendChild<T extends FakeNode>(child: T): T {
+      if (child.parentNode) child.parentNode.removeChild(child)
+      child.parentNode = this
+      this.childNodes.push(child)
+      return child
+    }
+    insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+      if (child.parentNode) child.parentNode.removeChild(child)
+      child.parentNode = this
+      if (!ref) {
+        this.childNodes.push(child)
+        return child
+      }
+      const idx = this.childNodes.indexOf(ref)
+      if (idx === -1) this.childNodes.push(child)
+      else this.childNodes.splice(idx, 0, child)
+      return child
+    }
+    removeChild<T extends FakeNode>(child: T): T {
+      const idx = this.childNodes.indexOf(child)
+      if (idx !== -1) this.childNodes.splice(idx, 1)
+      child.parentNode = null
+      return child
+    }
+    contains(other: unknown): boolean {
+      let cur = other as FakeNode | null
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentNode
+      }
+      return false
+    }
+    addEventListener(type: string, fn: (e: FakeEvent) => void): void {
+      let set = this.listeners.get(type)
+      if (!set) {
+        set = new Set()
+        this.listeners.set(type, set)
+      }
+      set.add(fn)
+    }
+    removeEventListener(type: string, fn: (e: FakeEvent) => void): void {
+      this.listeners.get(type)?.delete(fn)
+    }
+    dispatchEvent(event: FakeEvent): boolean {
+      if (event.target === null) event.target = this
+      let cur: FakeNode | null = this
+      while (cur) {
+        event.currentTarget = cur
+        const set = cur.listeners.get(event.type)
+        if (set) {
+          for (const fn of [...set]) fn(event)
+        }
+        if (!event.bubbles || event.propagationStopped) break
+        cur = cur.parentNode
+      }
+      return !event.defaultPrevented
+    }
+  }
+
+  class FakeText extends FakeNode {
+    nodeValue: string
+    constructor(text: string, ownerDocument: FakeDocument) {
+      super(3, ownerDocument)
+      this.nodeValue = text
+    }
+    get data(): string {
+      return this.nodeValue
+    }
+    set data(v: string) {
+      this.nodeValue = String(v)
+    }
+    get textContent(): string {
+      return this.nodeValue
+    }
+    set textContent(v: string) {
+      this.nodeValue = String(v)
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    readonly tagName: string
+    readonly nodeName: string
+    readonly namespaceURI: string
+    readonly attributes = new Map<string, string>()
+    readonly style: Record<string, unknown> & {
+      setProperty(k: string, v: string): void
+      removeProperty(k: string): void
+      getPropertyValue(k: string): string
+    }
+    private _value = ''
+    private _checked = false
+    private readonly ieListeners = new Map<string, Set<(e: FakeEvent & { propertyName?: string }) => void>>()
+    selected = false
+    scrollTop = 0
+    files: unknown[] | null = null
+    oninput: unknown = null
+    onchange: unknown = null
+
+    constructor(tagName: string, ownerDocument: FakeDocument, ns = 'http://www.w3.org/1999/xhtml') {
+      super(1, ownerDocument)
+      this.tagName = tagName.toUpperCase()
+      this.nodeName = this.tagName
+      this.namespaceURI = ns
+      const styleMap = new Map<string, string>()
+      this.style = new Proxy(
+        {
+          setProperty(k: string, v: string) {
+            styleMap.set(k, v)
+          },
+          removeProperty(k: string) {
+            styleMap.delete(k)
+          },
+          getPropertyValue(k: string) {
+            return styleMap.get(k) ?? ''
+          },
+        } as Record<string, unknown> & {
+          setProperty(k: string, v: string): void
+          removeProperty(k: string): void
+          getPropertyValue(k: string): string
+        },
+        {
+          set(target, prop, val) {
+            if (typeof prop === 'string') {
+              styleMap.set(prop, String(val))
+              target[prop] = val
+            }
+            return true
+          },
+        },
+      )
+    }
+
+    get id(): string {
+      return this.attributes.get('id') ?? ''
+    }
+    set id(v: string) {
+      this.attributes.set('id', String(v))
+    }
+    get className(): string {
+      return this.attributes.get('class') ?? ''
+    }
+    set className(v: string) {
+      this.attributes.set('class', String(v))
+    }
+    get value(): string {
+      return this._value
+    }
+    set value(v: string) {
+      this._value = String(v)
+      this.attributes.set('value', this._value)
+    }
+    get defaultValue(): string {
+      return this._value
+    }
+    set defaultValue(v: string) {
+      this._value = String(v)
+    }
+    get checked(): boolean {
+      return this._checked
+    }
+    set checked(v: boolean) {
+      this._checked = Boolean(v)
+    }
+    get options(): FakeElement[] {
+      return this.querySelectorAll('option')
+    }
+    get selectedIndex(): number {
+      return this.options.findIndex(opt => opt.value === this._value)
+    }
+    set selectedIndex(idx: number) {
+      const opt = this.options[idx]
+      if (opt) this.value = opt.value
+    }
+    get disabled(): boolean {
+      return this.attributes.has('disabled')
+    }
+    set disabled(v: boolean) {
+      if (v) this.attributes.set('disabled', '')
+      else this.attributes.delete('disabled')
+    }
+    get type(): string {
+      const explicit = this.attributes.get('type')
+      if (explicit) return explicit
+      if (this.tagName === 'INPUT') return 'text'
+      return ''
+    }
+    set type(v: string) {
+      this.attributes.set('type', String(v))
+    }
+    getAttributeNames(): string[] {
+      return [...this.attributes.keys()]
+    }
+    get textContent(): string {
+      return this.childNodes
+        .map(n => (n instanceof FakeText ? n.nodeValue : n instanceof FakeElement ? n.textContent : ''))
+        .join('')
+    }
+    set textContent(v: string) {
+      this.childNodes = []
+      if (v) this.appendChild(new FakeText(String(v), this.ownerDocument!))
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, String(value))
+      if (name === 'value') this._value = String(value)
+    }
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null
+    }
+    hasAttribute(name: string): boolean {
+      return this.attributes.has(name)
+    }
+    removeAttribute(name: string): void {
+      this.attributes.delete(name)
+    }
+    closest(selector: string): FakeElement | null {
+      let cur: FakeElement | null = this
+      while (cur) {
+        if (matchesSelector(cur, selector)) return cur
+        cur = cur.parentElement
+      }
+      return null
+    }
+    querySelectorAll(selector: string): FakeElement[] {
+      const result: FakeElement[] = []
+      const walk = (node: FakeNode) => {
+        for (const child of node.childNodes) {
+          if (child instanceof FakeElement) {
+            if (matchesSelector(child, selector)) result.push(child)
+            walk(child)
+          }
+        }
+      }
+      walk(this)
+      return result
+    }
+    querySelector(selector: string): FakeElement | null {
+      return this.querySelectorAll(selector)[0] ?? null
+    }
+    focus(): void {
+      if (this.ownerDocument) this.ownerDocument.activeElement = this
+      this.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      this.dispatchEvent(createFakeEvent('focus', { bubbles: false }))
+    }
+    blur(): void {
+      if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = null
+      this.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      this.dispatchEvent(createFakeEvent('blur', { bubbles: false }))
+    }
+    get children(): FakeElement[] {
+      return this.childNodes.filter((n): n is FakeElement => n instanceof FakeElement)
+    }
+    attachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      let set = this.ieListeners.get(name)
+      if (!set) {
+        set = new Set()
+        this.ieListeners.set(name, set)
+      }
+      set.add(fn)
+    }
+    detachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      this.ieListeners.get(name)?.delete(fn)
+    }
+    emitPropertyChange(propertyName: string): void {
+      const set = this.ieListeners.get('onpropertychange')
+      if (!set) return
+      const evt = Object.assign(createFakeEvent('propertychange', { bubbles: true }), {
+        propertyName,
+        target: this,
+      })
+      for (const fn of [...set]) fn(evt)
+    }
+    click(): void {
+      if (this.disabled) return
+      this.dispatchEvent(createFakeEvent('click', { bubbles: true, cancelable: true }))
+    }
+    getBoundingClientRect() {
+      return { left: 100, top: 80, width: 200, height: 32, right: 300, bottom: 112 }
+    }
+  }
+
+  class FakeDocument extends FakeNode {
+    readonly documentElement: FakeElement
+    readonly head: FakeElement
+    readonly body: FakeElement
+    activeElement: FakeElement | null = null
+    hidden = false
+    readonly windowListeners = new Map<string, Set<(e: FakeEvent) => void>>()
+    readonly defaultView: Record<string, unknown>
+
+    constructor() {
+      super(9, null)
+      this.ownerDocument = this
+      this.documentElement = new FakeElement('html', this)
+      this.head = new FakeElement('head', this)
+      this.body = new FakeElement('body', this)
+      this.documentElement.appendChild(this.head)
+      this.documentElement.appendChild(this.body)
+      this.appendChild(this.documentElement)
+
+      const winListeners = this.windowListeners
+      this.defaultView = {
+        document: this,
+        innerWidth: 1360,
+        innerHeight: 860,
+        Node: FakeNode,
+        Element: FakeElement,
+        HTMLElement: FakeElement,
+        SVGElement: FakeElement,
+        HTMLInputElement: FakeElement,
+        HTMLSelectElement: FakeElement,
+        HTMLIFrameElement: class HTMLIFrameElement {},
+        addEventListener(type: string, fn: (e: FakeEvent) => void) {
+          let set = winListeners.get(type)
+          if (!set) {
+            set = new Set()
+            winListeners.set(type, set)
+          }
+          set.add(fn)
+        },
+        removeEventListener(type: string, fn: (e: FakeEvent) => void) {
+          winListeners.get(type)?.delete(fn)
+        },
+        dispatchEvent(evt: FakeEvent) {
+          const set = winListeners.get(evt.type)
+          if (set) {
+            for (const fn of [...set]) fn(evt)
+          }
+          return !evt.defaultPrevented
+        },
+        matchMedia: () => ({
+          matches: false,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }),
+      }
+    }
+
+    createElement(tag: string): FakeElement {
+      return new FakeElement(tag, this)
+    }
+    createElementNS(ns: string, tag: string): FakeElement {
+      return new FakeElement(tag, this, ns)
+    }
+    createTextNode(text: string): FakeText {
+      return new FakeText(text, this)
+    }
+    querySelector(selector: string): FakeElement | null {
+      return this.documentElement.querySelector(selector)
+    }
+    querySelectorAll(selector: string): FakeElement[] {
+      return this.documentElement.querySelectorAll(selector)
+    }
+  }
+
+  const doc = new FakeDocument()
+  const win = doc.defaultView
+
+  const valueSetter = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')!.set!
+
+  function changeInputValue(el: FakeElement, nextValue: string): void {
+    el.focus()
+    const tracker = (el as unknown as { _valueTracker?: { setValue(v: string): void } })._valueTracker
+    const prev = el.value
+    valueSetter.call(el, nextValue)
+    if (tracker) tracker.setValue(prev)
+    el.emitPropertyChange('value')
+    el.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+    el.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+  }
+
+  function changeSelectValue(el: FakeElement, nextValue: string): void {
+    const tracker = (el as unknown as { _valueTracker?: { setValue(v: string): void } })._valueTracker
+    const prev = el.value
+    valueSetter.call(el, nextValue)
+    for (const opt of el.options) {
+      opt.selected = opt.value === nextValue
+    }
+    if (tracker) tracker.setValue(prev)
+    el.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+  }
+
+  return {
+    doc,
+    win,
+    FakeElement,
+    changeInputValue,
+    changeSelectValue,
+    dispatchWindowKeyDown(init: FakeEventInit) {
+      const evt = createFakeEvent('keydown', { bubbles: true, cancelable: true, ...init })
+      ;(win.dispatchEvent as (e: FakeEvent) => boolean)(evt)
+      return evt
+    },
+  }
+}
+
+async function withMountedDom<T>(
+  run: (env: ReturnType<typeof createInteractiveDom> & {
+    readonly container: ReturnType<typeof createInteractiveDom>['doc']['body']
+    readonly root: Root
+  }) => Promise<T> | T,
+): Promise<T> {
+  const env = createInteractiveDom()
+  const g = globalThis as Record<string, unknown>
+  const prevWindow = g.window
+  const prevDocument = g.document
+  const prevAct = g.IS_REACT_ACT_ENVIRONMENT
+  const prevHTMLElement = g.HTMLElement
+  const prevElement = g.Element
+  const prevHTMLInputElement = g.HTMLInputElement
+  const prevHTMLSelectElement = g.HTMLSelectElement
+
+  g.window = env.win
+  g.document = env.doc
+  g.IS_REACT_ACT_ENVIRONMENT = true
+  g.HTMLElement = env.FakeElement
+  g.Element = env.FakeElement
+  g.HTMLInputElement = env.FakeElement
+  g.HTMLSelectElement = env.FakeElement
+
+  const container = env.doc.createElement('div')
+  env.doc.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+
+  try {
+    return await run({ ...env, container, root })
+  } finally {
+    act(() => {
+      root.unmount()
+    })
+    g.window = prevWindow
+    g.document = prevDocument
+    g.IS_REACT_ACT_ENVIRONMENT = prevAct
+    g.HTMLElement = prevHTMLElement
+    g.Element = prevElement
+    g.HTMLInputElement = prevHTMLInputElement
+    g.HTMLSelectElement = prevHTMLSelectElement
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+const activeAdapters: ApsisSettingsAdapter[] = []
+function makeAdapter(scenario: MockSettingsScenario = 'default'): ApsisSettingsAdapter {
+  const adapter = createMockSettingsAdapter(scenario)
+  activeAdapters.push(adapter)
+  return adapter
+}
+
+afterEach(() => {
+  while (activeAdapters.length > 0) {
+    activeAdapters.pop()?.dispose()
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 0. Root ApsisSettingsPage — All 7 Sections & All 6 Mock Scenarios
+// ---------------------------------------------------------------------------
+
+describe('ApsisSettingsPage — 7-section navigation & 6 scenarios', () => {
+  it('renders all 7 sections cleanly across all 6 mock scenarios without throwing', async () => {
+    const scenarios: readonly MockSettingsScenario[] = [
+      'default',
+      'loading',
+      'error',
+      'desktop',
+      'browser',
+      'downloading',
+    ]
+
+    for (const scenario of scenarios) {
+      await withMountedDom(async ({ container, root }) => {
+        const adapter = makeAdapter(scenario)
+        const onClose = vi.fn()
+        const onSectionChange = vi.fn()
+
+        act(() => {
+          root.render(
+            createElement(ApsisSettingsPage, {
+              adapter,
+              onClose,
+              onSectionChange,
+              t: tZh,
+            }),
+          )
+        })
+
+        expect(container.querySelector('[data-apsis-settings-page]')).not.toBeNull()
+
+        for (const sectionId of SETTINGS_SECTION_IDS) {
+          const navBtn = container.querySelector(`[data-testid="settings-nav-${sectionId}"]`)
+          expect(navBtn).not.toBeNull()
+          act(() => {
+            navBtn!.click()
+          })
+          expect(
+            container
+              .querySelector('[data-apsis-settings-page]')
+              ?.getAttribute('data-apsis-settings-active'),
+          ).toBe(sectionId)
+          expect(
+            container.querySelector(`[data-apsis-settings-section="${sectionId}"]`),
+          ).not.toBeNull()
+        }
+
+        // Back / close button triggers onClose
+        act(() => {
+          container.querySelector('[data-testid="settings-close-btn"]')!.click()
+        })
+        expect(onClose).toHaveBeenCalledTimes(1)
+      })
+    }
+  })
+
+  it('exercises Section 2 (Models inline editor, discover & auxiliary slot save) and Section 3 (Web Search probe & test) inside ApsisSettingsPage', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(
+          createElement(ApsisSettingsPage, {
+            adapter,
+            defaultSection: 'models',
+            t: tEn,
+          }),
+        )
+      })
+
+      // Expand OpenAI inline editor (no modal-in-modal)
+      const expandOpenAi = container.querySelector('[data-testid="provider-expand-openai"]')!
+      expect(expandOpenAi).not.toBeNull()
+      act(() => {
+        expandOpenAi.click()
+      })
+      expect(container.querySelector('[data-testid="provider-editor-openai"]')).not.toBeNull()
+
+      // Discover models updates provider's models list
+      const discoverBtn = container.querySelector('[data-testid="provider-discover-openai"]')!
+      await act(async () => {
+        discoverBtn.click()
+        await flushMicrotasks()
+      })
+      const openAiRow = adapter.models.state
+        .getSnapshot()
+        .providers.find(p => p.provider === 'openai')
+      expect(openAiRow?.models.some(m => m.id === 'openai-default')).toBe(true)
+
+      // Auxiliary model slot save (judge -> openai::gpt-4.1-mini)
+      const judgeSelect = container.querySelector('[data-testid="aux-slot-judge"]')!
+      await act(async () => {
+        changeSelectValue(judgeSelect, 'openai::gpt-4.1-mini')
+        await flushMicrotasks()
+      })
+      expect(adapter.models.state.getSnapshot().auxiliarySlots.judge.configured).toEqual({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+      })
+
+      // Navigate to Section 3 (Web Search) and run Probe Route + Test Search
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-web"]')!.click()
+      })
+      expect(container.querySelector('[data-apsis-settings-section="web"]')).not.toBeNull()
+
+      await act(async () => {
+        container.querySelector('[data-testid="web-probe-route-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="web-probe-result"]')?.textContent).toContain(
+        'gemini-grounding',
+      )
+
+      await act(async () => {
+        container.querySelector('[data-testid="web-test-search-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="web-test-result"]')?.textContent).toContain(
+        'gemini-grounding',
+      )
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 1. Section 1 — Appearance: 10 Themes, Reference City UX & Local Fonts
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 1 — AppearanceSection', () => {
+  it('mounts data-apsis-theme on all 10 theme swatches, reveals Reference City only for real weather, and loads local fonts', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tZh }))
+      })
+
+      // 1. All 10 theme swatches mount data-apsis-theme={theme.id}
+      const swatches = container.querySelectorAll('[data-apsis-theme]')
+      expect(swatches).toHaveLength(10)
+      const ids = swatches.map(el => el.getAttribute('data-apsis-theme'))
+      for (const theme of APSIS_THEME_CATALOG) {
+        expect(ids).toContain(theme.id)
+      }
+
+      // Clicking a theme option updates appearanceStore
+      act(() => {
+        container.querySelector('[data-apsis-theme-option="warm-charcoal"]')!.click()
+      })
+      expect(adapter.appearance.appearanceStore.getState().themeId).toBe('warm-charcoal')
+
+      // 2. Reference City console is hidden by default when weatherMode !== 'real'
+      expect(container.querySelector('[data-testid="reference-city-console"]')).toBeNull()
+
+      // Selecting 'real' weather reveals Reference City console + autocomplete
+      const realWeatherBtn = container
+        .querySelectorAll('button[role="radio"]')
+        .find(btn => btn.textContent === tZh('home.env.weather.real'))
+      expect(realWeatherBtn).toBeDefined()
+      act(() => {
+        realWeatherBtn!.click()
+      })
+
+      const cityConsole = container.querySelector('[data-testid="reference-city-console"]')
+      expect(cityConsole).not.toBeNull()
+
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      expect(cityInput).not.toBeNull()
+      act(() => {
+        cityInput.focus()
+        changeInputValue(cityInput, 'Tokyo')
+      })
+      const options = cityConsole!.querySelectorAll('button[role="option"]')
+      expect(options.length).toBeGreaterThan(0)
+      expect(options.some(o => o.textContent.includes('Tokyo'))).toBe(true)
+
+      // 3. Load local system fonts button populates local families in dropdown
+      const loadFontsBtn = container.querySelector('[data-testid="load-local-fonts-btn"]')!
+      expect(loadFontsBtn).not.toBeNull()
+      await act(async () => {
+        loadFontsBtn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.appearance.appearanceStore.getState().localFontsStatus).toBe('loaded')
+      expect(adapter.appearance.appearanceStore.getState().localFontFamilies.length).toBeGreaterThan(0)
+
+      // Open Sans combobox and confirm local fonts group renders
+      const sansTrigger = container
+        .querySelector('[data-testid="sans-font-combobox"]')!
+        .querySelector('button')!
+      act(() => {
+        sansTrigger.click()
+      })
+      const fontOptions = container
+        .querySelector('[data-testid="sans-font-combobox"]')!
+        .querySelectorAll('button[role="option"]')
+      expect(fontOptions.some(o => o.textContent.includes('Sarasa Gothic SC'))).toBe(true)
+    })
+  })
+
+  it('[P1-3] editing reference city or switching weather provider does not re-enable disabled weather sync', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      await adapter.appearance.weatherClient.configure({
+        enabled: false,
+        city: '杭州',
+        provider: 'met-norway',
+      })
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+
+      const configureSpy = vi.spyOn(adapter.appearance.weatherClient, 'configure')
+
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tEn }))
+      })
+
+      // Expand reference city console manually without enabling sync
+      act(() => {
+        container.querySelector('[data-testid="expand-reference-city-btn"]')!.click()
+      })
+      const cityInput = container.querySelector('[data-testid="reference-city-input"]')!
+      act(() => {
+        changeInputValue(cityInput, 'Tokyo')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="apply-reference-city-btn"]')!.click()
+        await flushMicrotasks()
+      })
+
+      const applyCall = configureSpy.mock.calls.at(-1)?.[0]
+      expect(applyCall).toBeDefined()
+      expect(applyCall?.city).toBe('Tokyo')
+      expect(applyCall?.enabled).not.toBe(true)
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+
+      // Switching weather provider while sync is off must also preserve enabled === false
+      const openMeteoBtn = container
+        .querySelector('[data-testid="reference-city-console"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tEn('settings.appearance.weather.provider.openMeteo'))!
+      expect(openMeteoBtn).toBeDefined()
+      await act(async () => {
+        openMeteoBtn.click()
+        await flushMicrotasks()
+      })
+
+      const providerCall = configureSpy.mock.calls.at(-1)?.[0]
+      expect(providerCall?.provider).toBe('open-meteo')
+      expect(providerCall?.enabled).not.toBe(true)
+      expect(adapter.appearance.weatherClient.getState().serverState?.enabled).toBe(false)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 1b. Section 3 — Web Search Regression (P2-14a)
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 3 — WebSearchSection regressions', () => {
+  it('[P2-14a] keeps web search API key input populated when setCredential rejects', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      vi.spyOn(adapter.web, 'setCredential').mockRejectedValueOnce(new Error('Credential store locked'))
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tEn }))
+      })
+
+      const tavilyRow = container.querySelector('[data-apsis-web-engine="tavily"]')!
+      expect(tavilyRow).not.toBeNull()
+      const keyInput = tavilyRow.querySelector('input[type="password"]')!
+      const saveBtn = tavilyRow
+        .querySelectorAll('button')
+        .find(btn => btn.textContent === tEn('settings.models.providers.saveKey'))!
+
+      act(() => {
+        changeInputValue(keyInput, 'tvly-keep-me-on-error')
+      })
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+
+      // Draft MUST remain populated when setCredential rejects, and error banner appears
+      expect(tavilyRow.querySelector('input[type="password"]')?.value).toBe('tvly-keep-me-on-error')
+      expect(container.textContent).toContain('Credential store locked')
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 2. Section 4 — Memory & Defaults
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 4 — MemoryDefaultsSection', () => {
+  it('renders live ONNX download progress bar in downloading scenario and error banner in error scenario', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const dlAdapter = makeAdapter('downloading')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: dlAdapter, t: tZh }))
+      })
+
+      const progressWrap = container.querySelector('[data-testid="settings-embedding-download-progress"]')
+      expect(progressWrap).not.toBeNull()
+      const bar = progressWrap!.querySelector('[role="progressbar"]')
+      expect(bar).not.toBeNull()
+      expect(bar!.getAttribute('aria-valuenow')).toBe('57')
+      expect(progressWrap!.textContent).toContain('MB')
+
+      // Read-only monospace paths
+      expect(container.querySelector('[data-testid="settings-memory-root-dir"]')?.textContent).toBe(
+        '~/.apsis/memory',
+      )
+      expect(container.querySelector('[data-testid="settings-memory-index-dir"]')?.textContent).toBe(
+        '~/.apsis/index',
+      )
+
+      // Error scenario shows failure notice
+      const errAdapter = makeAdapter('error')
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter: errAdapter, t: tEn }))
+      })
+      const alerts = container.querySelectorAll('[role="alert"]')
+      expect(alerts.length).toBeGreaterThan(0)
+      expect(alerts.some(a => a.textContent.includes('ONNX'))).toBe(true)
+    })
+  })
+
+  it('omits empty apiKey when saving remote embedding fields so redacted secrets are never wiped', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.memory, 'updateEmbeddingConfig')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+      })
+
+      // Switch embedding mode to openai_compatible
+      const modeSelect = container.querySelector('[data-testid="settings-embedding-mode"]')!
+      await act(async () => {
+        changeSelectValue(modeSelect, 'openai_compatible')
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith({ mode: 'openai_compatible' })
+
+      // Save with empty apiKey -> patch MUST NOT include apiKey
+      const saveBtn = container.querySelector('[data-testid="settings-embedding-remote-save"]')!
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+      const lastPatch = updateSpy.mock.calls.at(-1)?.[0]
+      expect(lastPatch).toBeDefined()
+      expect(Object.prototype.hasOwnProperty.call(lastPatch, 'apiKey')).toBe(false)
+
+      // Save with non-empty apiKey -> patch includes apiKey and clears draft input afterward
+      const keyInput = container.querySelector('[data-testid="settings-embedding-apikey"]')!
+      act(() => {
+        changeInputValue(keyInput, 'sk-new-secret-key')
+      })
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy.mock.calls.at(-1)?.[0]).toMatchObject({ apiKey: 'sk-new-secret-key' })
+      expect(container.querySelector('[data-testid="settings-embedding-apikey"]')?.value).toBe('')
+    })
+  })
+
+  it('toggles memory defaults, switches self-cognition model slot, and updates agent/lounge defaults', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+      })
+
+      // Switch default session mode to readonly
+      const readonlyBtn = container
+        .querySelector('[data-testid="settings-memory-core"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tZh('chat.memory.mode.readonly'))!
+      await act(async () => {
+        readonlyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().formValues.defaultSessionMemoryMode).toBe('readonly')
+
+      // Switch self-cognition model to custom and pick from catalog
+      const customModeBtn = container
+        .querySelector('[data-testid="settings-memory-self-model"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tZh('settings.memory.selfModel.custom'))!
+      await act(async () => {
+        customModeBtn.click()
+        await flushMicrotasks()
+      })
+
+      const modelSelect = container.querySelector('[data-testid="settings-memory-self-model-select"]')!
+      expect(modelSelect).not.toBeNull()
+      await act(async () => {
+        changeSelectValue(modelSelect, 'openai::gpt-4.1-mini')
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().formValues.selfCognitionModel).toEqual({
+        mode: 'custom',
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+      })
+
+      // Subtle Memory page note renders
+      expect(container.textContent).toContain(tZh('settings.memory.pageLinkNote'))
+    })
+  })
+
+  it('[P2-14b] does not report Copied when navigator.clipboard.writeText is absent or rejects, and confirms only on success', async () => {
+    const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const setNavigatorClipboard = (clipboard: unknown) => {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: clipboard === undefined ? {} : { clipboard },
+      })
+    }
+
+    try {
+      await withMountedDom(async ({ container, root }) => {
+        const adapter = makeAdapter('default')
+
+        act(() => {
+          root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+        })
+
+        const copyRootBtn = container.querySelector('[data-testid="settings-memory-copy-root"]')!
+        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+
+        // 1. Missing clipboard API -> stays "Copy", NEVER switches to "Copied"
+        setNavigatorClipboard(undefined)
+        await act(async () => {
+          copyRootBtn.click()
+          await flushMicrotasks()
+        })
+        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+
+        // 2. Rejected writeText -> stays "Copy", NEVER switches to "Copied"
+        const writeReject = vi.fn().mockRejectedValueOnce(new Error('Clipboard permission denied'))
+        setNavigatorClipboard({ writeText: writeReject })
+        await act(async () => {
+          copyRootBtn.click()
+          await flushMicrotasks()
+        })
+        expect(writeReject).toHaveBeenCalledWith('~/.apsis/memory')
+        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copy'))
+
+        // 3. Resolved writeText -> switches to "Copied"
+        const writeResolve = vi.fn().mockResolvedValueOnce(undefined)
+        setNavigatorClipboard({ writeText: writeResolve })
+        await act(async () => {
+          copyRootBtn.click()
+          await flushMicrotasks()
+        })
+        expect(writeResolve).toHaveBeenCalledWith('~/.apsis/memory')
+        expect(copyRootBtn.textContent).toBe(tEn('chat.message.copied'))
+      })
+    } finally {
+      if (navDesc) {
+        Object.defineProperty(globalThis, 'navigator', navDesc)
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator
+      }
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 3. Section 5 — Budget & Background Queue
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 5 — BudgetLedgerSection', () => {
+  it('renders budget progress bars, supports Unlimited (0) shortcut, switches breakdown tabs, and paginates usage records', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(BudgetLedgerSection, { adapter, t: tEn }))
+      })
+
+      // Daily budget progress bar & total cost
+      const bgBlock = container.querySelector('[data-testid="settings-budget-bg-block"]')!
+      expect(bgBlock.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('32')
+      expect(container.querySelector('[data-testid="settings-budget-total-cost"]')?.textContent).toBe(
+        '$0.0486',
+      )
+
+      // Inline numeric editor updates dailyBackgroundTokenBudget to 180_000 (90% -> warn state)
+      const bgInput = container.querySelector('[data-testid="settings-budget-bg-input"]')!
+      act(() => {
+        changeInputValue(bgInput, '180000')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-budget-bg-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(180000)
+      expect(
+        container
+          .querySelector('[data-testid="settings-budget-bg-block"]')!
+          .querySelector('[role="progressbar"]')
+          ?.getAttribute('aria-valuenow'),
+      ).toBe('90')
+
+      // Foreground budget row retains matching Unlimited (0) shortcut (disabled while already 0)
+      const fgUnlimitedBtn = container.querySelector('[data-testid="settings-budget-fg-unlimited"]')!
+      expect(fgUnlimitedBtn).not.toBeNull()
+      expect(fgUnlimitedBtn.disabled).toBe(true)
+
+      // Click Unlimited (0) shortcut for background budget
+      const unlimitedBtn = container.querySelector('[data-testid="settings-budget-bg-unlimited"]')!
+      await act(async () => {
+        unlimitedBtn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(0)
+
+      // Breakdown table defaults to By Category (derived cleanly from records when byCategory absent)
+      const breakdownTable = container.querySelector('[data-testid="settings-budget-breakdown-table"]')!
+      expect(breakdownTable.textContent).toContain('memory:dreaming')
+
+      // Switch breakdown pill to By Model
+      const byModelBtn = container
+        .querySelector('[data-testid="settings-budget-breakdown"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tEn('settings.budget.breakdown.byModel'))!
+      act(() => {
+        byModelBtn.click()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-budget-breakdown-table"]')?.textContent,
+      ).toContain('deepseek-official/deepseek-chat')
+
+      // Paginated usage records: Next page loads offset=10
+      const recordsTable = container.querySelector('[data-testid="settings-budget-records-table"]')!
+      expect(recordsTable.querySelectorAll('tbody tr')).toHaveLength(10)
+
+      const nextBtn = container.querySelector('[data-testid="settings-budget-records-next"]')!
+      await act(async () => {
+        nextBtn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.budget.state.getSnapshot().recordsPage.offset).toBe(10)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4. Section 6 — Hotkeys & Desktop
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 6 — HotkeysDesktopSection', () => {
+  it('formats KeyboardEvents into canonical Electron accelerators cleanly', () => {
+    const noopEvent = { preventDefault() {}, stopPropagation() {} }
+    expect(
+      formatEventToElectronAccelerator(
+        { ...noopEvent, key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true },
+        'win32',
+      ),
+    ).toEqual({ accelerator: 'CommandOrControl+Shift+K' })
+
+    expect(
+      formatEventToElectronAccelerator(
+        { ...noopEvent, key: 's', code: 'KeyS', altKey: true, shiftKey: true },
+        'win32',
+      ),
+    ).toEqual({ accelerator: 'Alt+Shift+S' })
+
+    expect(
+      formatEventToElectronAccelerator(
+        { ...noopEvent, key: 'a', code: 'KeyA' },
+        'win32',
+      ),
+    ).toEqual({ error: 'need-modifier' })
+
+    expect(
+      formatEventToElectronAccelerator(
+        { ...noopEvent, key: 'Control', code: 'ControlLeft', ctrlKey: true },
+        'win32',
+      ),
+    ).toEqual({ error: 'modifier-only' })
+  })
+
+  it('supports desktop global hotkey recording/disable/reset and degrades gracefully in browser scenario', async () => {
+    await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
+      // Desktop scenario
+      const desktopAdapter = makeAdapter('desktop')
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: desktopAdapter, t: tEn }))
+      })
+
+      const activeStage = container.querySelector('[data-testid="settings-desktop-hotkey-active"]')!
+      expect(activeStage).not.toBeNull()
+      expect(activeStage.querySelectorAll('kbd').map(k => k.textContent)).toEqual(['Alt', 'Shift', 'S'])
+
+      // Record a new desktop hotkey via real keydown
+      act(() => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="settings-desktop-hotkey-recorder"]')).not.toBeNull()
+
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'k', code: 'KeyK', ctrlKey: true, shiftKey: true })
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe(
+        'CommandOrControl+Shift+K',
+      )
+
+      // Disable global hotkey
+      await act(async () => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-disable-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBeNull()
+
+      // Reset to default
+      await act(async () => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('Alt+Shift+S')
+
+      // Conflict feedback preserves existing hotkey cleanly
+      const failSpy = vi.spyOn(desktopAdapter.hotkeys, 'setGlobalHotkey').mockResolvedValueOnce({
+        ok: false,
+        hotkey: 'Alt+Shift+S',
+        registered: true,
+        defaultHotkey: 'Alt+Shift+S',
+        overriddenByFlag: false,
+        platform: 'win32',
+        error: 'Hotkey already registered by another app',
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'j', code: 'KeyJ', ctrlKey: true, altKey: true })
+        await flushMicrotasks()
+      })
+      expect(failSpy).toHaveBeenCalledWith('CommandOrControl+Alt+J')
+      expect(container.textContent).toContain('Hotkey already registered by another app')
+      expect(desktopAdapter.hotkeys.state.getSnapshot().desktopHotkey?.hotkey).toBe('Alt+Shift+S')
+
+      // In-app shortcut interactive recorder + reset
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'l', code: 'KeyL', ctrlKey: true, altKey: true })
+        await flushMicrotasks()
+      })
+      const updatedRow = desktopAdapter.hotkeys.state
+        .getSnapshot()
+        .catalog.find(r => r.id === 'sidebar.left.toggle')
+      expect(updatedRow?.modified).toBe(true)
+      expect(updatedRow?.binding).toEqual({ code: 'KeyL', modifiers: ['primary', 'alt'] })
+
+      // Fixed shortcuts card renders read-only bindings
+      expect(container.querySelector('[data-testid="settings-fixed-shortcuts-card"]')).not.toBeNull()
+
+      // Browser scenario: streamlined calm read-only row with zero broken buttons
+      const browserAdapter = makeAdapter('browser')
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: browserAdapter, t: tEn }))
+      })
+      const browserFallback = container.querySelector(
+        '[data-testid="settings-desktop-hotkey-browser-fallback"]',
+      )
+      expect(browserFallback).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')).toBeNull()
+      expect(browserFallback?.textContent).toContain('Alt')
+      expect(browserFallback?.textContent).toContain(
+        tEn('settings.hotkeys.desktop.browserOnlyHint', { hotkey: 'Alt+Shift+S' }),
+      )
+    })
+  })
+
+  it('[P2-10b] excludes self-conflict when re-recording own binding, guards unsupported DSH key codes, and surfaces rejected edit Promises inline', async () => {
+    expect(isSupportedDshShortcutCode('KeyB')).toBe(true)
+    expect(isSupportedDshShortcutCode('Comma')).toBe(true)
+    expect(isSupportedDshShortcutCode('F12')).toBe(true)
+    expect(isSupportedDshShortcutCode('Home')).toBe(false)
+    expect(isSupportedDshShortcutCode('Numpad1')).toBe(false)
+
+    await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter('desktop')
+      const setSpy = vi.spyOn(adapter.hotkeys, 'setShortcutBinding')
+      vi.spyOn(adapter.hotkeys, 'describeBinding').mockImplementation(binding => {
+        if (!binding) return { keys: [], issue: null, conflicts: [] }
+        if (binding.code === 'KeyB' && binding.modifiers.includes('primary')) {
+          // Simulates DSH Shortcuts returning the command's OWN ID in conflicts
+          return { keys: ['Ctrl', 'B'], issue: null, conflicts: ['sidebar.left.toggle'] }
+        }
+        if (binding.code === 'Comma' && binding.modifiers.includes('primary')) {
+          return { keys: ['Ctrl', ','], issue: null, conflicts: ['settings.open'] }
+        }
+        return { keys: ['Ctrl', 'Alt', 'M'], issue: null, conflicts: [] }
+      })
+
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter, t: tEn }))
+      })
+
+      // 1. Re-recording the command's own binding (Ctrl+B) succeeds without self-conflict
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'b', code: 'KeyB', ctrlKey: true })
+        await flushMicrotasks()
+      })
+      expect(setSpy).toHaveBeenCalledWith('sidebar.left.toggle', {
+        code: 'KeyB',
+        modifiers: ['primary'],
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).not.toContain('Conflicts with')
+
+      // 2. Pressing an unsupported DSH key code (Home) shows inline error without throwing
+      act(() => {
+        container.querySelector('[data-testid="settings-shortcut-edit-sidebar.left.toggle"]')!.click()
+      })
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'Home', code: 'Home', ctrlKey: true })
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).toContain(tEn('settings.hotkeys.inApp.issue.unsupportedKey'))
+
+      // 3. Pressing another command's binding (Ctrl+,) still flags external conflict
+      await act(async () => {
+        dispatchWindowKeyDown({ key: ',', code: 'Comma', ctrlKey: true })
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).toContain('settings.open')
+
+      // 4. Rejected setShortcutBinding Promise surfaces error inline without unhandled rejection
+      setSpy.mockRejectedValueOnce(new Error('Shortcuts IPC write failed'))
+      await act(async () => {
+        dispatchWindowKeyDown({ key: 'm', code: 'KeyM', ctrlKey: true, altKey: true })
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-apsis-shortcut-row="sidebar.left.toggle"]')?.textContent,
+      ).toContain('Shortcuts IPC write failed')
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 5. Section 7 — Plugins & Advanced
+// ---------------------------------------------------------------------------
+
+describe('Settings Section 7 — PluginsAdvancedSection', () => {
+  it('filters plugins, toggles non-protected plugins, keeps protected UI shell locked, and fires escape-hatch callbacks', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const openManagerSpy = vi.spyOn(adapter.plugins, 'openPluginManager')
+      const openDocSpy = vi.spyOn(adapter.plugins, 'openSettingsDocument')
+      const openClassicSpy = vi.spyOn(adapter.plugins, 'openClassicSettings')
+
+      act(() => {
+        root.render(createElement(PluginsAdvancedSection, { adapter, t: tEn }))
+      })
+
+      // Protected apsis-ui-shell toggle is disabled
+      const shellToggle = container.querySelector(
+        '[data-testid="settings-plugin-toggle-apsis-ui-shell"]',
+      )!
+      expect(shellToggle.disabled).toBe(true)
+
+      // Non-protected plugin toggle works
+      const termToggle = container.querySelector(
+        '[data-testid="settings-plugin-toggle-ui-sidebar-terminal"]',
+      )!
+      expect(termToggle.disabled).toBe(false)
+      await act(async () => {
+        termToggle.click()
+        await flushMicrotasks()
+      })
+      expect(
+        adapter.plugins.state.getSnapshot().plugins.find(p => p.id === 'ui-sidebar-terminal')
+          ?.enabled,
+      ).toBe(true)
+
+      // Search filters plugin list
+      const searchInput = container.querySelector('[data-testid="settings-plugins-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'Lounge')
+      })
+      expect(container.querySelectorAll('[data-apsis-plugin-row]')).toHaveLength(1)
+
+      // Host prefs update
+      const devToggle = container.querySelector('[data-testid="settings-devtools-toggle"]')!
+      await act(async () => {
+        devToggle.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.plugins.state.getSnapshot().generalPrefs.developerTools).toBe(true)
+
+      // Plugin Manager, Raw Config, and Classic Settings callbacks fire
+      act(() => {
+        container.querySelector('[data-testid="settings-open-plugin-manager"]')!.click()
+        container.querySelector('[data-testid="settings-open-classic"]')!.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-open-raw-config"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(openManagerSpy).toHaveBeenCalledTimes(1)
+      expect(openDocSpy).toHaveBeenCalledTimes(1)
+      expect(openClassicSpy).toHaveBeenCalledTimes(1)
+    })
+  })
+})

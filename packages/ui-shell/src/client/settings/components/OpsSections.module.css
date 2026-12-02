@@ -1,0 +1,441 @@
+@layer apsis-base {
+  .inlineGroup {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .inlineInputRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .compactInput {
+    width: var(--apsis-settings-label-w);
+    max-width: 100%;
+  }
+
+  .compactNumberInput {
+    width: calc(var(--apsis-settings-label-w) * 0.7);
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .flexInput {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* ── Status strips & subtle notes ── */
+  .statusStrip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .metaMuted {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .subtleNote {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  /* ── Read-only monospace paths (Section 4) ── */
+  .pathRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .pathValue {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: var(--apsis-settings-control-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-code-block-fill);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  /* ── Budget metrics grid & tabular breakdown/records tables (Section 5) ── */
+  .metricGrid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--apsis-space-2);
+  }
+
+  @media (max-width: 768px) {
+    .metricGrid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .metricCell {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .metricLabel {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .metricValue {
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .budgetBlock {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .budgetBlock + .budgetBlock {
+    padding-top: var(--apsis-settings-row-gap);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .tableWrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-code-block-fill);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  .table th {
+    text-align: left;
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-muted);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    white-space: nowrap;
+  }
+
+  .table td {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    color: var(--apsis-text-dim);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    vertical-align: middle;
+  }
+
+  .table tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .table tbody tr:hover td {
+    background: var(--apsis-hover);
+  }
+
+  .numCol {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .table th.numCol {
+    text-align: right;
+  }
+
+  .monoCell {
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text);
+    white-space: nowrap;
+  }
+
+  .paginationBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+  }
+
+  /* ── Scheduler task list (Section 5) ── */
+  .taskGroup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .taskList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .taskItem {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .taskMeta {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .taskTitle {
+    font-size: var(--apsis-type-sm);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .taskSub {
+    font-size: var(--apsis-type-xs);
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* ── Hotkeys recorder & shortcuts list (Section 6) ── */
+  .hotkeyStage {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    transition:
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .hotkeyStageRecording {
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .hotkeyStageDisabled {
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .hotkeyValueGroup {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .recorderPill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    padding: var(--apsis-pill-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-env-switch-active-fill);
+    box-shadow: var(--apsis-env-switch-active-ring);
+    color: var(--apsis-warm);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    outline: none;
+  }
+
+  .recorderPill:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .shortcutList {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .shortcutRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) 0;
+    min-height: var(--apsis-settings-table-row-h);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .shortcutRow:first-child {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .shortcutInfo {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .shortcutTitleLine {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .shortcutName {
+    font-size: var(--apsis-type-sm);
+    color: var(--apsis-text);
+  }
+
+  .shortcutId {
+    font-size: var(--apsis-type-xs);
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-faint);
+  }
+
+  .shortcutError {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-danger);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  .shortcutActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+    flex-wrap: wrap;
+  }
+
+  .groupHeading {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    letter-spacing: var(--apsis-tracking-label);
+    color: var(--apsis-text-muted);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  /* ── Plugins inventory & escape hatches (Section 7) ── */
+  .pluginList {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pluginRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-3) 0;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    min-width: 0;
+  }
+
+  .pluginRow:first-child {
+    border-top: 0;
+    padding-top: 0;
+  }
+
+  .pluginInfo {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .pluginTitleLine {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .pluginTitle {
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+  }
+
+  .pluginModule {
+    font-size: var(--apsis-type-xs);
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-faint);
+    overflow-wrap: anywhere;
+  }
+
+  .pluginDesc {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .pluginDiagnostic {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+  }
+
+  .pluginControls {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .escapeActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+}

@@ -31,7 +31,8 @@
     "capture:batch0": "node ./scripts/capture-batch0.mjs",
     "capture:batch1": "node ./scripts/capture-batch1.mjs",
     "capture:batch2": "node ./scripts/capture-batch2.mjs",
-    "capture:batch3": "node ./scripts/capture-batch3.mjs"
+    "capture:batch3": "node ./scripts/capture-batch3.mjs",
+    "capture:batch4": "node ./scripts/capture-batch4.mjs"
   },
   "dsh": {
     "client": {

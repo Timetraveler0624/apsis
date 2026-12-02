@@ -821,10 +821,13 @@
 
   .pageShell {
     width: min(
-      calc(100% - var(--apsis-space-4)),
-      calc(var(--apsis-read-w) + var(--apsis-panel-w) + var(--apsis-space-12))
+      calc(100% - var(--apsis-space-6)),
+      var(--apsis-settings-page-max-w)
     );
-    height: min(calc(100% - var(--apsis-space-4)), 88vh);
+    height: min(
+      calc(100% - var(--apsis-space-6)),
+      var(--apsis-settings-page-max-h)
+    );
     max-height: 100%;
     border-radius: var(--apsis-radius-lg);
     display: flex;

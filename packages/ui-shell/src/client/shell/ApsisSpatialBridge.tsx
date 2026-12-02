@@ -41,6 +41,10 @@ import {
   type HostObservable,
   type ShellPosture,
 } from './layout-store.js'
+import {
+  shouldRedirectStartupToHome,
+  type ApsisAppearanceStore,
+} from '../settings/index.js'
 
 // ---------------------------------------------------------------------------
 // Defensive DSH runtime host interfaces (zero hard coupling)
@@ -411,6 +415,7 @@ export interface UseSpatialShellBridgeOptions {
   readonly floatingDrawerOpen: boolean
   readonly shellRef: RefObject<HTMLDivElement | null>
   readonly hasSlotError: boolean
+  readonly appearanceStore?: ApsisAppearanceStore
   readonly t: ShellTranslate
 }
 
@@ -441,6 +446,7 @@ export function useSpatialShellBridge({
   floatingDrawerOpen,
   shellRef,
   hasSlotError,
+  appearanceStore,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -650,6 +656,40 @@ export function useSpatialShellBridge({
       layoutStore.setPosture('focus')
     }
   }, [activePanelId, activeSessionBlank, activeSessionId, layoutStore])
+
+  // One-shot per-tab startup landing check: when set to `'home'` and DSH restored a non-blank
+  // previous session on fresh boot, open a blank Rain Window Home session once without hijacking HMR.
+  const startupLandingCheckedRef = useRef(false)
+  useEffect(() => {
+    if (startupLandingCheckedRef.current) return
+    if (
+      !appearanceStore ||
+      !uiWorkspaceService ||
+      typeof uiWorkspaceService.startSession !== 'function'
+    ) {
+      return
+    }
+    if (!activeHostSession) return
+    startupLandingCheckedRef.current = true
+
+    const landing = appearanceStore.getState().startupLanding
+    const shouldGoHome = shouldRedirectStartupToHome(landing)
+    if (!shouldGoHome) return
+    if (!activeSessionBlank && activePanelId === null) {
+      layout.selectPanel(null)
+      layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture('home')
+      void uiWorkspaceService.startSession()
+    }
+  }, [
+    appearanceStore,
+    uiWorkspaceService,
+    activeHostSession,
+    activeSessionBlank,
+    activePanelId,
+    layout,
+    layoutStore,
+  ])
 
   const startBlankSessionForAgent = useCallback(
     async (targetAgentId?: string | null): Promise<void> => {

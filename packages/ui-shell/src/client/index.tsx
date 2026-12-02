@@ -61,6 +61,16 @@ import {
 import type { NavigationSessionItem } from './navigation/index.js'
 import { createRightWingController } from './wing/index.js'
 import { registerBatch2PrismSlots } from './prism/index.js'
+import {
+  AppearanceProvider,
+  ApsisSettingsPage,
+  createAppearanceStore,
+  createLiveSettingsAdapter,
+  createWeatherClient,
+  type ApsisAppearanceStore,
+  type ApsisThemeMirrorLike,
+  type LiveSettingsContextLike,
+} from './settings/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
@@ -101,6 +111,7 @@ export * from './navigation/index.js'
 export * from './home/index.js'
 export * from './wing/index.js'
 export * from './prism/index.js'
+export * from './settings/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -386,6 +397,7 @@ interface ConnectedShellBodyProps {
   readonly getSidebarRight: () => SidebarRightControllerLike | undefined
   readonly navigationBridge?: HeroNavigationBridge
   readonly environmentStore: WindowEnvironmentStore
+  readonly appearanceStore: ApsisAppearanceStore
   readonly t: ShellTranslate
 }
 
@@ -398,6 +410,7 @@ function ConnectedApsisShellBody({
   getSidebarRight,
   navigationBridge,
   environmentStore,
+  appearanceStore,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -714,6 +727,7 @@ function ConnectedApsisShellBody({
     floatingDrawerOpen: layoutState.floatingDrawerOpen,
     shellRef,
     hasSlotError: Object.keys(slotCrashes).length > 0,
+    appearanceStore,
     t,
   })
 
@@ -798,6 +812,8 @@ export function apply(ctx: ClientContextLike): void {
 
   // 2. Mount lifecycle-managed CSS (<style data-apsis-style>) & Apsis theme takeover.
   // Retracts in exact reverse order on dispose: presenter -> theme overrides -> styles.
+  let refreshThemeOverrides: (() => void) | null = null
+
   ctx.effect(() => {
     const disposeStyles = mountApsisStyles()
     let disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
@@ -813,6 +829,7 @@ export function apply(ctx: ClientContextLike): void {
         refreshingOverrides = false
       }
     }
+    refreshThemeOverrides = refreshOverrides
 
     const presenter = new ApsisThemePresenter({
       onApsisThemeChange: refreshOverrides,
@@ -825,6 +842,7 @@ export function apply(ctx: ClientContextLike): void {
     })
 
     return () => {
+      refreshThemeOverrides = null
       offTheme()
       presenter.dispose()
       disposeOverrides()
@@ -963,6 +981,73 @@ export function apply(ctx: ClientContextLike): void {
     }
 
     const windowEnvironmentStore = createWindowEnvironmentStore()
+    const appearanceStore = createAppearanceStore({
+      themeMirror: ctx.theme as ApsisThemeMirrorLike,
+      onThemeApplied: () => {
+        refreshThemeOverrides?.()
+      },
+    })
+    const weatherClient = createWeatherClient({
+      windowEnvironmentStore,
+      getCoreInfraClient: () => readApsisClients(ctx).coreInfra,
+    })
+    const openClassicSettings = (): void => {
+      if (typeof document === 'undefined') return
+      const trigger =
+        document.querySelector<HTMLButtonElement>(
+          '[data-apsis-slot="sidebar"] button[aria-haspopup="dialog"][aria-keyshortcuts]',
+        ) ??
+        document.querySelector<HTMLButtonElement>(
+          '[data-apsis-slot="sidebar"] button[aria-haspopup="dialog"]',
+        )
+      trigger?.click()
+    }
+    const safeGetService = <T,>(serviceName: string): T | undefined => {
+      try {
+        return ctx.get?.(serviceName) as T | undefined
+      } catch {
+        return undefined
+      }
+    }
+    const safeRemote = new Proxy<Record<string, unknown>>(
+      {},
+      {
+        get(_target, prop) {
+          if (typeof prop !== 'string') return undefined
+          const dotted = safeGetService(`remote.${prop}`)
+          if (dotted !== undefined) return dotted
+          const rawRemote = safeGetService<Record<string, unknown>>('remote')
+          if (!rawRemote) return undefined
+          try {
+            return rawRemote[prop]
+          } catch {
+            return undefined
+          }
+        },
+      },
+    ) as unknown as LiveSettingsContextLike['remote']
+    const settingsCtx: LiveSettingsContextLike = {
+      get: (serviceName: string) =>
+        serviceName === 'remote' ? safeRemote : safeGetService(serviceName),
+      on: (event: string, listener: (...args: unknown[]) => void) =>
+        ctx.on(event as never, listener as never),
+      locale: ctx.locale as unknown as LiveSettingsContextLike['locale'],
+      theme: ctx.theme as unknown as LiveSettingsContextLike['theme'],
+      shortcuts: ctx.shortcuts as unknown as LiveSettingsContextLike['shortcuts'],
+      get configForms() {
+        return safeGetService<LiveSettingsContextLike['configForms']>('configForms')
+      },
+      get remote() {
+        return safeRemote
+      },
+    }
+    const settingsAdapter = createLiveSettingsAdapter({
+      ctx: settingsCtx,
+      appearanceStore,
+      windowEnvironmentStore,
+      weatherClient,
+      openClassicSettings,
+    })
     const heroNavigationBridge = createHeroNavigationBridge()
 
     const ApsisRootShell = (props: RootShellProps): ReactNode => {
@@ -970,19 +1055,22 @@ export function apply(ctx: ClientContextLike): void {
       return (
         <ShellErrorBoundary t={t}>
           <ApsisMetalContextKeeper />
-          <WindowEnvironmentProvider store={windowEnvironmentStore}>
-            <ConnectedApsisShellBody
-              ctx={ctx}
-              rootProps={props}
-              layoutStore={layoutStore}
-              layout={layout}
-              supervisor={supervisor}
-              getSidebarRight={getSidebarRight}
-              navigationBridge={heroNavigationBridge}
-              environmentStore={windowEnvironmentStore}
-              t={t}
-            />
-          </WindowEnvironmentProvider>
+          <AppearanceProvider store={appearanceStore}>
+            <WindowEnvironmentProvider store={windowEnvironmentStore}>
+              <ConnectedApsisShellBody
+                ctx={ctx}
+                rootProps={props}
+                layoutStore={layoutStore}
+                layout={layout}
+                supervisor={supervisor}
+                getSidebarRight={getSidebarRight}
+                navigationBridge={heroNavigationBridge}
+                environmentStore={windowEnvironmentStore}
+                appearanceStore={appearanceStore}
+                t={t}
+              />
+            </WindowEnvironmentProvider>
+          </AppearanceProvider>
         </ShellErrorBoundary>
       )
     }
@@ -1040,6 +1128,32 @@ export function apply(ctx: ClientContextLike): void {
         })
       }) ?? (() => {})
 
+    // Register full-viewport `'apsis-settings'` panel inside DSH `'main'` slot
+    const closeSettingsPanel = (): void => {
+      layoutStore.setFloatingDrawerOpen(false)
+      layout.selectPanel(null)
+    }
+    const ApsisSettingsMainPanel = (props: {
+      readonly t?: (key: string, params?: Record<string, unknown>) => string
+    }): ReactNode => (
+      <SlotErrorBoundary
+        slotName="main"
+        pluginId="apsis-ui-shell"
+        onReload={() => supervisor.reloadSlot('main')}
+        t={resolveT(props?.t)}
+      >
+        <ApsisSettingsPage adapter={settingsAdapter} onClose={closeSettingsPanel} />
+      </SlotErrorBoundary>
+    )
+    const disposeSettingsPanel = ctx.slots.register(
+      {
+        name: 'main',
+        key: 'apsis-settings',
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisSettingsMainPanel as (props: never) => ReactNode,
+    )
+
     const disposeMainSub = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
 
@@ -1082,6 +1196,37 @@ export function apply(ctx: ClientContextLike): void {
       event.preventDefault()
       layout.toggleSidebar()
     }
+
+    const disposeSettingsShortcut = ctx.shortcuts.register({
+      id: 'apsis.settings.open',
+      label: () => boundTranslate('settings.title'),
+      aliases: ['settings', 'preferences', 'apsis settings'],
+      defaults: {
+        'desktop:macos': { code: 'Comma', modifiers: ['primary', 'shift'] },
+        'desktop:windows': { code: 'Comma', modifiers: ['primary', 'shift'] },
+        'desktop:linux': { code: 'Comma', modifiers: ['primary', 'shift'] },
+        'web:macos': { code: 'Comma', modifiers: ['primary'] },
+        'web:windows': { code: 'Comma', modifiers: ['primary'] },
+      },
+      regions: ['page', 'editable'],
+      modals: [],
+      resolve: ({ modal }) =>
+        modal !== null
+          ? { status: 'pass' }
+          : {
+              status: 'handled',
+              run: () => {
+                const currentPanel = layoutStore.getState().panelInfo.activePanelId
+                if (currentPanel === 'apsis-settings') {
+                  closeSettingsPanel()
+                } else {
+                  layoutStore.setFloatingDrawerOpen(false)
+                  layoutStore.setPosture('page')
+                  layout.selectPanel('apsis-settings')
+                }
+              },
+            },
+    })
 
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', onFallbackKeyDown)
@@ -1184,9 +1329,11 @@ export function apply(ctx: ClientContextLike): void {
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onFallbackKeyDown)
       }
+      disposeSettingsShortcut()
       disposeShortcut()
       navAbort.abort()
       disposeMainSub()
+      disposeSettingsPanel()
       disposeEntryError()
       crashStore.clearAll()
       for (const disposeHost of [...hostDisposers.values()].reverse()) {
@@ -1196,6 +1343,9 @@ export function apply(ctx: ClientContextLike): void {
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
+      settingsAdapter.dispose()
+      weatherClient.dispose()
+      appearanceStore.dispose()
       heroNavigationBridge.dispose()
       windowEnvironmentStore.dispose()
     }

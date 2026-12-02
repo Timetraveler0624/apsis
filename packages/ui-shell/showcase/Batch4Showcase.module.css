@@ -1,0 +1,79 @@
+.stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.devBar {
+  position: fixed;
+  top: var(--apsis-space-2);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--apsis-z-toast);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--apsis-space-2);
+  padding: var(--apsis-space-1) var(--apsis-space-3);
+  border-radius: var(--apsis-radius-full);
+  background: var(--apsis-popover-fill);
+  box-shadow: var(--apsis-card-ring), var(--apsis-shadow-float);
+  color: var(--apsis-text-dim);
+  font-family: var(--apsis-font-sans);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
+}
+
+.devGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--apsis-space-1);
+}
+
+.devLabel {
+  color: var(--apsis-text-muted);
+  user-select: none;
+}
+
+.devSelect {
+  height: 24px;
+  padding: 0 var(--apsis-space-2);
+  border-radius: var(--apsis-radius-sm);
+  border: 0;
+  background: var(--apsis-fill-2);
+  color: var(--apsis-text);
+  font-family: inherit;
+  font-size: var(--apsis-type-xs);
+  cursor: pointer;
+}
+
+.devSelect:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: 1px;
+}
+
+.devBtn {
+  appearance: none;
+  border: 0;
+  height: 24px;
+  padding: 0 var(--apsis-space-2);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-2);
+  color: var(--apsis-text-dim);
+  font-family: inherit;
+  font-size: var(--apsis-type-xs);
+  cursor: pointer;
+}
+
+.devBtn:hover {
+  background: var(--apsis-fill-3);
+  color: var(--apsis-text);
+}
+
+.devBtnActive {
+  background: var(--apsis-selected);
+  color: var(--apsis-text);
+  box-shadow: var(--apsis-card-ring);
+}

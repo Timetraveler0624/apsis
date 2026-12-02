@@ -1,0 +1,389 @@
+@layer apsis-base {
+  /* ── 10-Theme Swatch Grid (6 soft + 4 deep) ── */
+  .themeGroups {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-4);
+  }
+
+  .themeGroup {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .themeGroupLabel {
+    font-size: var(--apsis-type-xs);
+    letter-spacing: var(--apsis-tracking-label);
+    color: var(--apsis-text-muted);
+    user-select: none;
+  }
+
+  .themeGridSoft {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: var(--apsis-space-2);
+  }
+
+  .themeGridDeep {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--apsis-space-2);
+  }
+
+  @media (max-width: 768px) {
+    .themeGridSoft {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .themeGridDeep {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  .themeCard {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: var(--apsis-settings-card-ring);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .themeCard:hover {
+    background: var(--apsis-hover);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .themeCardActive {
+    background: var(--apsis-selected);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .themeCardActive:hover {
+    background: var(--apsis-selected-hover);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .themeCard:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  /* Swatch preview mounts data-apsis-theme={id} so real tokens.css values render */
+  .themeSwatch {
+    position: relative;
+    height: var(--apsis-swatch-h);
+    border-radius: var(--apsis-swatch-radius);
+    background: var(--apsis-far-bg);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    overflow: hidden;
+    padding: var(--apsis-space-2);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    box-sizing: border-box;
+  }
+
+  .swatchGlassStrip {
+    height: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-surface-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 var(--apsis-space-2);
+  }
+
+  .swatchBarPrimary {
+    width: 58%;
+    height: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-text);
+    opacity: 0.85;
+  }
+
+  .swatchWarmDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  .swatchFooterBars {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+  }
+
+  .swatchBarMuted {
+    width: 42%;
+    height: calc(var(--apsis-space-1) - var(--apsis-line-width));
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-text-muted);
+    opacity: 0.65;
+  }
+
+  .swatchBarDim {
+    width: 24%;
+    height: calc(var(--apsis-space-1) - var(--apsis-line-width));
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-text-dim);
+    opacity: 0.45;
+  }
+
+  .themeMetaRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .themeName {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .themeActiveDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  /* ── Searchable Font Combobox & Live Preview ── */
+  .comboboxWrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .comboboxTriggerRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+  }
+
+  .comboboxTrigger {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: var(--apsis-settings-control-h);
+    padding: var(--apsis-settings-control-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .comboboxTrigger:hover {
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .comboboxTrigger:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .comboboxTriggerLabel {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .comboboxMenu {
+    position: absolute;
+    top: calc(100% + var(--apsis-space-1));
+    left: 0;
+    right: 0;
+    z-index: var(--apsis-z-popover);
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-surface-2);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float), inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .comboboxList {
+    max-height: var(--apsis-settings-dropdown-max-h);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
+  .comboboxGroupTitle {
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    letter-spacing: var(--apsis-tracking-label);
+  }
+
+  .comboboxOption {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .comboboxOption:hover {
+    background: var(--apsis-hover);
+  }
+
+  .comboboxOptionActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .comboboxOptionMeta {
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    flex: none;
+  }
+
+  .comboboxEmpty {
+    padding: var(--apsis-space-3) var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    text-align: center;
+  }
+
+  .fontToolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .fontHint {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .fontPreviewBox {
+    padding: var(--apsis-font-preview-pad);
+    min-height: var(--apsis-font-preview-min-h);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .fontPreviewLabel {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    letter-spacing: var(--apsis-tracking-label);
+  }
+
+  .fontPreviewProse {
+    margin: 0;
+    color: var(--apsis-text);
+    line-height: var(--apsis-leading-body);
+  }
+
+  .fontPreviewCode {
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-code-block-fill);
+    box-shadow: var(--apsis-code-block-ring);
+    color: var(--apsis-text-dim);
+    line-height: var(--apsis-leading-snug);
+    overflow-x: auto;
+  }
+
+  /* ── Window Environment & Reference City Weather ── */
+  .mediaControls {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .hiddenFileInput {
+    display: none;
+  }
+
+  .weatherBox {
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+  }
+
+  .cityInputRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+  }
+
+  .weatherStatusRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .weatherAttribution {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+  }
+}

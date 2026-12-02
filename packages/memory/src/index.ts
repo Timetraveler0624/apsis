@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http'
-import { existsSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { isAbsolute, join, resolve } from 'node:path'
 import {
   DailyBackgroundBudgetExceededError,
   PreemptedByForegroundError,
@@ -29,7 +29,13 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
-import { CasFileStore, MemoryFileWatcher } from './cas-fs.js'
+import {
+  CasConflictError,
+  CasFileStore,
+  MemoryFileWatcher,
+  normalizeLf,
+  readFileWithShaReadOnly,
+} from './cas-fs.js'
 import {
   buildDeterministicSessionHandoff,
   buildFrozenMemoryPromptSection,
@@ -44,11 +50,14 @@ import {
   assertSafeAgentSlug,
   computeJournalDate,
   createMemoryTopology,
+  isSyncConflictFilename,
+  resolveAllowedMemoryPath,
   toPosixRelPath,
   type MemoryStorageTopology,
 } from './layout.js'
 import {
   appendAtomicItems,
+  classifyMemorySourceKind,
   extractAtomicItems,
   generateDeterministicItemId,
   parseAtomicDocument,
@@ -117,11 +126,13 @@ import {
   saveSuppressedDerivedKeysSync,
   teardownLiveHostSessionsAsync,
   upsertSessionLineageEntry,
+  type DerivedPageScope,
   type PersistedMemoryGovernanceMeta,
   type PersistedSessionLineageEntry,
 } from './governance.js'
 import {
   applyAgentEvaluationToProposal,
+  computeGrowthProposalSnapshotHash,
   createUserGrowthDraft,
   listPersonaVersionBackups,
   parseAgentGrowthEvaluationJson,
@@ -136,36 +147,60 @@ import {
 } from './growth-cards.js'
 import { sanitizeSecrets } from './sanitizer.js'
 import { mountMemoryWebRoutes, type MemoryWebBridgeHandle } from './sse-bridge.js'
-import { isBlockedByTombstone, readAgentTombstones } from './tombstone.js'
+import { prepareFtsSearchQuery, tokenizeForFtsIndex } from './tokenizer.js'
+import {
+  isBlockedByTombstone,
+  readAgentTombstones,
+  readAgentTombstonesReadOnly,
+} from './tombstone.js'
 import { MemoryTraceLogger, type MemoryTraceEntry, type MemoryTraceEventKind } from './trace-logger.js'
 import type {
   AgentMemoryView,
   ApsisMemorySnapshot,
   ArchiveExpiredItemsResult,
   AtomicItemCategory,
+  AtomicMemoryItem,
   DeleteSessionCascadeOptions,
   DeleteSessionCascadePreview,
   DeleteSessionCascadeResult,
   DreamingStatusView,
   ForgetItemResult,
   GrowthProposalSummary,
+  HistoricalSessionPreviewItem,
   HistoricalSessionsPreview,
   LinearTurnReplacementResult,
+  ListMemoryFilesResult,
+  ListMemoryItemsOptions,
+  ListMemoryItemsResult,
   ListSessionItemsOptions,
+  ListTombstonesOptions,
+  ListTombstonesResult,
+  MemoryBrowserItem,
   MemoryClientActionRequest,
   MemoryEmbeddingConfig,
   MemoryEmbeddingRuntimeStatus,
+  MemoryFileEntry,
+  MemoryFileKind,
+  MemoryFileReadResult,
   MemoryIndexStats,
   MemoryOriginExcerpt,
+  MemorySearchHit,
+  MemorySearchResult,
+  MemoryTombstoneEntry,
   PersonaVersionBackupSummary,
+  PreviewHistoricalSessionsOptions,
+  RememberActionOptions,
   RememberableCategory,
   RememberItemOptions,
   RememberItemResult,
+  SearchMemoryItemsOptions,
   SelfModelSelectionRef,
   SessionMemoryItemSource,
   SessionMemoryItemSummary,
   SessionMemoryMode,
   SessionMemoryModeReason,
+  UpdateMemoryItemOptions,
+  UpdateMemoryItemResult,
 } from './types.js'
 
 export * from './cas-fs.js'
@@ -252,6 +287,75 @@ function conflictError(message: string): Error {
   })
 }
 
+function forbiddenError(message: string): Error {
+  return Object.assign(new Error(message), {
+    statusCode: 403,
+    code: 'APSIS_MEMORY_PERMISSION_DENIED',
+  })
+}
+
+function notFoundError(message: string): Error {
+  return Object.assign(new Error(message), {
+    statusCode: 404,
+    code: 'APSIS_MEMORY_NOT_FOUND',
+  })
+}
+
+const MAX_READ_MEMORY_FILE_BYTES = 128 * 1024
+const WINDOWS_DRIVE_PREFIX_RE = /^[a-zA-Z]:/
+const SAFE_MD_BASENAME_RE = /^[^./\\][^/\\]*\.md$/iu
+
+function readFileBoundedUtf8(
+  absPath: string,
+  sizeBytes: number,
+  maxBytes = MAX_READ_MEMORY_FILE_BYTES,
+): { readonly content: string; readonly truncated: boolean } {
+  const truncated = sizeBytes > maxBytes
+  const bytesToRead = Math.max(0, Math.min(sizeBytes, maxBytes))
+  if (bytesToRead === 0) {
+    return { content: '', truncated: false }
+  }
+  const buf = Buffer.allocUnsafe(bytesToRead)
+  const fd = openSync(absPath, 'r')
+  let totalRead = 0
+  try {
+    while (totalRead < bytesToRead) {
+      const n = readSync(fd, buf, totalRead, bytesToRead - totalRead, totalRead)
+      if (n <= 0) break
+      totalRead += n
+    }
+  } finally {
+    closeSync(fd)
+  }
+  let validLen = totalRead
+  if (truncated && validLen > 0) {
+    let idx = validLen - 1
+    while (idx >= 0 && validLen - idx <= 4 && (buf[idx]! & 0xc0) === 0x80) {
+      idx -= 1
+    }
+    if (idx >= 0) {
+      const lead = buf[idx]!
+      const expectedLen =
+        (lead & 0x80) === 0
+          ? 1
+          : (lead & 0xe0) === 0xc0
+            ? 2
+            : (lead & 0xf0) === 0xe0
+              ? 3
+              : (lead & 0xf8) === 0xf0
+                ? 4
+                : 1
+      if (validLen - idx < expectedLen) {
+        validLen = idx
+      }
+    }
+  }
+  return {
+    content: normalizeLf(buf.subarray(0, validLen).toString('utf8')),
+    truncated,
+  }
+}
+
 function uiMeta(meta: ApsisFieldUiMeta): ApsisFieldUiMeta {
   return meta
 }
@@ -325,8 +429,10 @@ export interface ApsisMemoryService {
     readonly agentPrimaryModel?: ModelRouteConfig | null
     readonly agentPersonaPrompt?: string
   }): Promise<RunDreamingResult>
-  /** Inspect unmanaged pre-memory historical sessions and estimate token cost without calling LLM (`R2-P1-03`). */
-  previewHistoricalSessions(agentId?: string): Promise<HistoricalSessionsPreview>
+  /** Inspect unmanaged pre-memory historical sessions and estimate token cost without calling LLM (`R2-P1-03`, `R3-P3-03`). */
+  previewHistoricalSessions(
+    options?: string | PreviewHistoricalSessionsOptions,
+  ): Promise<HistoricalSessionsPreview>
   /** Explicitly opt in to consolidating unmanaged pre-memory historical sessions (`R2-P1-03`). */
   consolidateHistoricalSessions(options?: {
     readonly agentId?: string
@@ -336,6 +442,20 @@ export interface ApsisMemoryService {
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   /** Actively persist or supersede an atomic memory item on the spot with session provenance & governance guards. */
   rememberItem(options: RememberItemOptions): Promise<RememberItemResult>
+  /** Persist a memory item across agent categories or `shared_facts` (used by Batch 5 Memory Page). */
+  rememberActionItem(options: RememberActionOptions): Promise<RememberItemResult>
+  /** Browse paginated atomic memory items from plaintext ledgers. */
+  listMemoryItems(options?: ListMemoryItemsOptions): ListMemoryItemsResult
+  /** Interactive memory search with enriched browser metadata and optional greeting bypass / invalidated search. */
+  searchMemoryItems(options: SearchMemoryItemsOptions): Promise<MemorySearchResult>
+  /** In-place CAS edit of an atomic memory item (`items/*.md` or `shared/facts.md`). */
+  updateMemoryItem(options: UpdateMemoryItemOptions): Promise<UpdateMemoryItemResult>
+  /** List allowlisted readable plain-text memory files for an agent (no arbitrary host paths). */
+  listMemoryFiles(agentId?: string): ListMemoryFilesResult
+  /** Safely read an allowlisted plain-text memory file (up to 128 KiB UTF-8). */
+  readMemoryFile(relPath: string, agentId?: string): MemoryFileReadResult
+  /** List recent forgotten tombstone entries (newest first). */
+  listTombstones(options?: ListTombstonesOptions): ListTombstonesResult
   /** Pure read-only query returning memory items attributed to a specific session (`remember` / `dreaming` / `quick_note`). */
   listSessionItems(
     sessionId: string,
@@ -373,7 +493,12 @@ export interface ApsisMemoryService {
   ): () => void
   forgetItem(
     itemId: string,
-    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
+    options?: {
+      readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
+      readonly sessionId?: string
+      readonly reason?: string
+    },
   ): Promise<ForgetItemResult>
   archiveExpiredItems(options?: {
     readonly agentId?: string
@@ -751,6 +876,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   const frozenPromptCache = new Map<string, string>()
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const pendingDerivedPagesByAgent = new Map<string, Set<string>>()
+  const backgroundReconcileInFlight = new Set<string>()
+  const pendingDerivedRepairTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const pendingDerivedRepairState = new Map<
+    string,
+    { pages: Set<DerivedPageScope>; needsIndexReconcile: boolean }
+  >()
   const listeners = new Set<(snapshot: ApsisMemorySnapshot) => void>()
 
   const MAX_HOT_SESSION_CACHE = 64
@@ -1069,13 +1200,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   ): Promise<MemoryIndexStats> => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     const worker = getWorkerForAgent(agentId)
-    const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const todayDate = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
     const reconcileRes = await worker.reconcileFromPlaintext({
       topology,
       cas,
       todayDate,
       forceFull,
       persistNormalizedManualTags,
+      syncEmbeddingsIfCached: isMemoryEnabled(),
     })
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
@@ -1088,6 +1223,99 @@ export function apply(ctx: Context, config: Config = {}): void {
     conflictFiles = topology.scanConflictFiles()
     emitChange()
     return stats
+  }
+
+  const scheduleBackgroundIndexReconcile = (agentId: string): void => {
+    if (disposed || backgroundReconcileInFlight.has(agentId)) return
+    backgroundReconcileInFlight.add(agentId)
+    void Promise.resolve()
+      .then(() => {
+        if (disposed) return
+        return reconcileAgentIndex(agentId, false, false)
+      })
+      .catch(err => {
+        if (!disposed) {
+          reportError(`memory:background-index-reconcile:${agentId}`, err)
+        }
+      })
+      .finally(() => {
+        backgroundReconcileInFlight.delete(agentId)
+      })
+  }
+
+  const scheduleIdempotentDerivedRepair = (
+    agentId: string,
+    pagesToRepair: readonly DerivedPageScope[],
+    needsIndexReconcile: boolean,
+  ): void => {
+    if (disposed) return
+    let state = pendingDerivedRepairState.get(agentId)
+    if (!state) {
+      state = { pages: new Set<DerivedPageScope>(), needsIndexReconcile: false }
+      pendingDerivedRepairState.set(agentId, state)
+    }
+    for (const p of pagesToRepair) {
+      state.pages.add(p)
+    }
+    if (needsIndexReconcile) {
+      state.needsIndexReconcile = true
+    }
+
+    if (pendingDerivedRepairTimers.has(agentId)) return
+    const timer = setTimeout(() => {
+      pendingDerivedRepairTimers.delete(agentId)
+      if (disposed) return
+      const curState = pendingDerivedRepairState.get(agentId)
+      if (!curState) return
+      pendingDerivedRepairState.delete(agentId)
+
+      const runRepair = async (): Promise<void> => {
+        if (disposed) return
+        const pagesArr = [...curState.pages]
+        if (pagesArr.length > 0) {
+          const scaffolded = topology.ensureAgentScaffold(agentId)
+          const today = computeJournalDate(
+            Date.now(),
+            readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+          )
+          const repairDerivedSync = (): void => {
+            regenerateAgentDerivedPagesSync({
+              paths: scaffolded,
+              cas,
+              todayDate: today,
+              pages: pagesArr,
+            })
+            frozenPromptCache.clear()
+          }
+          const coreInfra = getCoreInfra()
+          if (coreInfra) {
+            await coreInfra.enqueueTask({
+              kind: 'memory:derived-repair',
+              label: `Repair derived pages for ${agentId}`,
+              scopeKey: `agent:${agentId}`,
+              priority: 'low',
+              preemptible: true,
+              async run(taskCtx) {
+                taskCtx.commit(repairDerivedSync)
+              },
+            }).result
+          } else {
+            repairDerivedSync()
+          }
+        }
+        if (curState.needsIndexReconcile && !disposed) {
+          await reconcileAgentIndex(agentId, false, false)
+        }
+      }
+
+      void runRepair().catch(err => {
+        if (!disposed) {
+          reportError(`memory:derived-repair:${agentId}`, err)
+        }
+      })
+    }, 1_500)
+    timer.unref?.()
+    pendingDerivedRepairTimers.set(agentId, timer)
   }
 
   const attachTaskErrorReporter = (where: string, resultPromise: Promise<unknown>): void => {
@@ -3617,29 +3845,140 @@ export function apply(ctx: Context, config: Config = {}): void {
   const runDreaming: ApsisMemoryService['runDreaming'] = opts => runDreamingInternal(opts)
 
   /**
-   * Explicit Opt-In Pre-Memory History Scanner & Consolidator (`R2-P1-03`, `R3-P1-01` & `R3-P2-01`):
+   * Explicit Opt-In Pre-Memory History Scanner & Consolidator (`R2-P1-03`, `R3-P1-01`, `R3-P2-01` & `R3-P3-03`):
    * - Reconstructs `.session-lineage.json` first if it was quarantined (`R3-P2-01`);
    * - Excludes sessions created at/after `firstEnabledAt`, sessions bound to another Agent, and turns inside `disabled-window` / disabled time intervals (`R3-P1-01` & `R3-P2-01`);
-   * - `previewHistoricalSessions` makes 0 LLM calls; `consolidateHistoricalSessions` runs ONLY on explicit user confirmation!
+   * - `previewHistoricalSessions` makes 0 LLM calls and NEVER retains full `events` arrays across sessions in memory (`R3-P3-03`);
+   * - `consolidateHistoricalSessions` runs ONLY on explicit user confirmation!
    */
+  interface UnmanagedHistoricalSessionSummary {
+    readonly sessionId: string
+    readonly boundAgentId?: string
+    readonly title?: string
+    readonly updatedAt?: number
+    readonly currentSeq: number
+    readonly turnCount: number
+    readonly estimatedTokens: number
+    readonly disabledSeqRanges: readonly (readonly [number, number])[]
+    /** Retained ONLY when `includeEvents: true` (consolidation); omitted during preview (`R3-P3-03`). */
+    readonly events?: readonly SessionEvent[]
+  }
+
+  const extractHistoricalSessionTitle = (
+    snap: { readonly header?: Session['header']; readonly title?: unknown },
+    events: readonly SessionEvent[],
+    firstUserText?: string,
+  ): string | undefined => {
+    if (typeof snap.title === 'string' && snap.title.trim()) {
+      return sanitizeSecrets(snap.title.trim()).sanitizedText.slice(0, 80)
+    }
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev || !ev.data || typeof ev.data !== 'object') continue
+      const evType = String(ev.type)
+      if (evType === 'session/title' || evType === 'session/rename') {
+        const rawTitle = (ev.data as { title?: unknown }).title
+        if (typeof rawTitle === 'string' && rawTitle.trim()) {
+          return sanitizeSecrets(rawTitle.trim()).sanitizedText.slice(0, 80)
+        }
+      }
+    }
+    if (firstUserText) {
+      const compact = firstUserText.replace(/\s+/gu, ' ').trim()
+      if (compact) {
+        return compact.length > 60 ? `${compact.slice(0, 60)}…` : compact
+      }
+    }
+    return undefined
+  }
+
+  const extractHistoricalSessionUpdatedAt = (
+    snap: { readonly header?: Session['header']; readonly updatedAt?: unknown },
+    obsHeader: Session['header'] | undefined,
+    events: readonly SessionEvent[],
+  ): number | undefined => {
+    if (typeof snap.updatedAt === 'number' && Number.isFinite(snap.updatedAt) && snap.updatedAt > 0) {
+      return Math.trunc(snap.updatedAt)
+    }
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const t = Number((events[i] as { time?: unknown } | undefined)?.time ?? 0)
+      if (Number.isFinite(t) && t > 0) return Math.trunc(t)
+    }
+    const created = obsHeader?.createdAt ?? snap.header?.createdAt
+    return typeof created === 'number' && Number.isFinite(created) && created > 0
+      ? Math.trunc(created)
+      : undefined
+  }
+
+  const compareHistoricalSummary = (
+    a: { readonly updatedAt?: number; readonly sessionId: string },
+    b: { readonly updatedAt?: number; readonly sessionId: string },
+  ): number => {
+    const ua = a.updatedAt ?? 0
+    const ub = b.updatedAt ?? 0
+    if (ub !== ua) return ub - ua
+    if (a.sessionId < b.sessionId) return -1
+    if (a.sessionId > b.sessionId) return 1
+    return 0
+  }
+
+  const encodeHistoricalCursor = (updatedAt: number, sessionId: string): string => {
+    return Buffer.from(
+      JSON.stringify({ v: 1, updatedAt: Math.max(0, Math.trunc(updatedAt)), sessionId }),
+      'utf8',
+    ).toString('base64url')
+  }
+
+  const decodeHistoricalCursor = (
+    rawCursor: string,
+  ): { readonly updatedAt: number; readonly sessionId: string } => {
+    const trimmed = rawCursor.trim()
+    if (!trimmed || !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+      throw badRequestError(`Invalid historical sessions cursor "${rawCursor}".`)
+    }
+    try {
+      const decoded = Buffer.from(trimmed, 'base64url').toString('utf8')
+      const parsed = JSON.parse(decoded) as {
+        readonly v?: unknown
+        readonly updatedAt?: unknown
+        readonly sessionId?: unknown
+      }
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        parsed.v !== 1 ||
+        typeof parsed.updatedAt !== 'number' ||
+        !Number.isFinite(parsed.updatedAt) ||
+        parsed.updatedAt < 0 ||
+        typeof parsed.sessionId !== 'string' ||
+        parsed.sessionId.trim().length === 0
+      ) {
+        throw new Error('Malformed cursor payload')
+      }
+      return {
+        updatedAt: Math.trunc(parsed.updatedAt),
+        sessionId: parsed.sessionId,
+      }
+    } catch {
+      throw badRequestError(`Invalid historical sessions cursor "${rawCursor}".`)
+    }
+  }
+
   const listUnmanagedHistoricalSessionsAsync = async (
     targetAgentId: string,
-    targetIdsFilter?: ReadonlySet<string>,
-  ): Promise<
-    {
-      readonly sessionId: string
-      readonly boundAgentId?: string
-      readonly currentSeq: number
-      readonly turnCount: number
-      readonly estimatedTokens: number
-      readonly events: readonly SessionEvent[]
-      readonly disabledSeqRanges: readonly (readonly [number, number])[]
-    }[]
-  > => {
+    options?: {
+      readonly targetIdsFilter?: ReadonlySet<string>
+      readonly includeEvents?: boolean
+    },
+  ): Promise<UnmanagedHistoricalSessionSummary[]> => {
+    const targetIdsFilter = options?.targetIdsFilter
+    const includeEvents = Boolean(options?.includeEvents)
+
     const persistenceSvc = (
       ctx as unknown as {
         get(k: 'sessionPersistence'):
-          | { list(): Promise<readonly { header: Session['header'] }[]> }
+          | { list(): Promise<readonly { header: Session['header']; title?: unknown; updatedAt?: unknown }[]> }
           | undefined
       }
     ).get('sessionPersistence')
@@ -3660,15 +3999,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const govMeta = syncEnabledGovernanceMeta()
     const lineage = loadSessionLineageLedger(topology.sessionLineageFile)
     const persisted = await persistenceSvc.list()
-    const out: {
-      readonly sessionId: string
-      readonly boundAgentId?: string
-      readonly currentSeq: number
-      readonly turnCount: number
-      readonly estimatedTokens: number
-      readonly events: readonly SessionEvent[]
-      readonly disabledSeqRanges: readonly (readonly [number, number])[]
-    }[] = []
+    const out: UnmanagedHistoricalSessionSummary[] = []
 
     for (const snap of persisted) {
       const sid = String(snap.header?.id ?? '')
@@ -3730,17 +4061,27 @@ export function apply(ctx: Context, config: Config = {}): void {
           })
           if (extracted.primaryTurns.length === 0) continue
 
-          const joinedText = extracted.primaryTurns
-            .map(t => `${t.userText}\n${t.assistantText}`)
-            .join('\n\n')
+          let estimatedTurnTokens = 0
+          for (const turn of extracted.primaryTurns) {
+            estimatedTurnTokens += estimatePromptTokens(`${turn.userText}\n${turn.assistantText}`)
+          }
+          const title = extractHistoricalSessionTitle(
+            snap,
+            obs.events,
+            extracted.primaryTurns[0]?.userText,
+          )
+          const updatedAt = extractHistoricalSessionUpdatedAt(snap, obs.header, obs.events)
+
           out.push({
             sessionId: sid,
             ...(logMeta.agentId ? { boundAgentId: logMeta.agentId } : {}),
+            ...(title ? { title } : {}),
+            ...(updatedAt !== undefined ? { updatedAt } : {}),
             currentSeq: maxSeq,
             turnCount: extracted.primaryTurns.length,
-            estimatedTokens: estimatePromptTokens(joinedText) + 900,
-            events: obs.events,
+            estimatedTokens: estimatedTurnTokens + 900,
             disabledSeqRanges,
+            ...(includeEvents ? { events: obs.events } : {}),
           })
         } finally {
           obs[Symbol.dispose]?.()
@@ -3749,18 +4090,51 @@ export function apply(ctx: Context, config: Config = {}): void {
         // Ignore unreadable historical session
       }
     }
+
+    out.sort(compareHistoricalSummary)
     return out
   }
 
-  const previewHistoricalSessions: ApsisMemoryService['previewHistoricalSessions'] = async rawAgentId => {
-    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
-    const found = await listUnmanagedHistoricalSessionsAsync(agentId)
+  const previewHistoricalSessions: ApsisMemoryService['previewHistoricalSessions'] = async rawOpts => {
+    const opts: PreviewHistoricalSessionsOptions =
+      typeof rawOpts === 'string' ? { agentId: rawOpts } : (rawOpts ?? {})
+    const agentId = assertSafeAgentSlug(opts.agentId ?? getDefaultAgentId())
+
+    const cursorKey =
+      opts.cursor !== undefined && opts.cursor.trim() !== ''
+        ? decodeHistoricalCursor(opts.cursor)
+        : null
+    const clampedLimit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 30)))
+
+    const found = await listUnmanagedHistoricalSessionsAsync(agentId, { includeEvents: false })
+    const afterCursor = cursorKey
+      ? found.filter(item => compareHistoricalSummary(item, cursorKey) > 0)
+      : found
+    const pageSlice = afterCursor.slice(0, clampedLimit)
+    const hasMore = afterCursor.length > pageSlice.length
+    const lastInPage = pageSlice.at(-1)
+    const nextCursor =
+      hasMore && lastInPage
+        ? encodeHistoricalCursor(lastInPage.updatedAt ?? 0, lastInPage.sessionId)
+        : null
+
+    const items: HistoricalSessionPreviewItem[] = pageSlice.map(x => ({
+      sessionId: x.sessionId,
+      ...(x.title ? { title: x.title } : {}),
+      ...(x.updatedAt !== undefined ? { updatedAt: x.updatedAt } : {}),
+      turnCount: x.turnCount,
+      estimatedInputTokens: x.estimatedTokens,
+    }))
+
     return {
       agentId,
       sessionIds: found.map(x => x.sessionId),
       sessionCount: found.length,
       totalTurns: found.reduce((acc, x) => acc + x.turnCount, 0),
       estimatedInputTokens: found.reduce((acc, x) => acc + x.estimatedTokens, 0),
+      items,
+      nextCursor,
+      hasMore,
     }
   }
 
@@ -3788,37 +4162,148 @@ export function apply(ctx: Context, config: Config = {}): void {
       opts?.sessionIds && opts.sessionIds.length > 0
         ? new Set(opts.sessionIds.map(s => s.trim().replace(/^s_/, '')).filter(Boolean))
         : undefined
-    const found = await listUnmanagedHistoricalSessionsAsync(agentId, filterSet)
-    if (found.length === 0) {
+    // Always enforce the 1..50 session cap BEFORE opening/loading any session events for consolidation!
+    const effectiveMax = Math.max(1, Math.min(50, Math.floor(opts?.maxSessions ?? 50)))
+
+    // Phase 1: Lightweight metadata scan (`includeEvents: false`) & deterministic `(updatedAt desc, sessionId asc)` selection
+    const candidates = await listUnmanagedHistoricalSessionsAsync(agentId, {
+      ...(filterSet ? { targetIdsFilter: filterSet } : {}),
+      includeEvents: false,
+    })
+    if (candidates.length === 0) {
       return makeEmptyDreamResult()
     }
-    const maxBatch = Math.max(1, Math.min(50, opts?.maxSessions ?? found.length))
-    const selected = found.slice(0, maxBatch)
+    const selectedMeta = candidates.slice(0, effectiveMax)
 
-    for (const item of selected) {
-      upsertSessionLineageEntry(topology.sessionLineageFile, item.sessionId, {
-        origin: 'foreground',
-        agentId: item.boundAgentId ?? agentId,
-        mode: 'write',
-        modeReason: 'user',
-        lastKnownSeq: item.currentSeq,
-        ...(item.disabledSeqRanges.length > 0
-          ? { disabledSeqRanges: item.disabledSeqRanges }
-          : {}),
-      })
+    const sessionQuerySvc = (
+      ctx as unknown as {
+        get(k: 'sessionQuery'):
+          | {
+              observeSession?(
+                id: SessionId,
+              ): Promise<{ header: Session['header']; events: readonly SessionEvent[]; [Symbol.dispose]?: () => void }>
+            }
+          | undefined
+      }
+    ).get('sessionQuery')
+    if (!sessionQuerySvc?.observeSession) {
+      return makeEmptyDreamResult()
     }
 
-    return runDreamingInternal({
-      agentId,
-      enforceDailyBudget: true,
-      maxSessionsPerRun: selected.length,
-      sessions: selected.map(s => ({
-        sessionId: s.sessionId,
-        currentSeq: s.currentSeq,
-        events: s.events,
-        ...(s.disabledSeqRanges.length > 0 ? { disabledSeqRanges: s.disabledSeqRanges } : {}),
-      })),
-    })
+    // Phase 2: Open, consolidate, and release events strictly ONE session at a time for the bounded `<= 50` set!
+    let processedSessions = 0
+    let addedCount = 0
+    let supersededCount = 0
+    let proofIncrementedCount = 0
+    let promotedCount = 0
+    let archivedExpiredCount = 0
+    let journalAppendedCount = 0
+    let growthProposalsCount = 0
+    let blockedByTombstoneCount = 0
+    let skippedSecondaryOnlySessions = 0
+    let stoppedByTokenBudget = false
+    let consumedTokens = 0
+    let droppedInvalidOpCount = 0
+    let failedParseCount = 0
+    let remainingTokens = config.maxDreamTokensPerRun ?? 24_000
+    let examinedCount = 0
+
+    for (let i = 0; i < selectedMeta.length; i += 1) {
+      if (!isMemoryEnabled()) break
+      if (getCoreInfra()?.isDailyBudgetExceeded()) {
+        stoppedByTokenBudget = true
+        break
+      }
+      if (i > 0 && remainingTokens <= 0) {
+        stoppedByTokenBudget = true
+        break
+      }
+
+      const meta = selectedMeta[i]!
+      let obs: {
+        header: Session['header']
+        events: readonly SessionEvent[]
+        [Symbol.dispose]?: () => void
+      }
+      try {
+        obs = await sessionQuerySvc.observeSession(meta.sessionId as SessionId)
+      } catch {
+        examinedCount += 1
+        continue
+      }
+
+      let stepRes: RunDreamingResult
+      try {
+        upsertSessionLineageEntry(topology.sessionLineageFile, meta.sessionId, {
+          origin: 'foreground',
+          agentId: meta.boundAgentId ?? agentId,
+          mode: 'write',
+          modeReason: 'user',
+          lastKnownSeq: meta.currentSeq,
+          ...(meta.disabledSeqRanges.length > 0
+            ? { disabledSeqRanges: meta.disabledSeqRanges }
+            : {}),
+        })
+
+        stepRes = await runDreamingInternal({
+          agentId,
+          enforceDailyBudget: true,
+          maxSessionsPerRun: 1,
+          maxTokensPerRun: Math.max(1, remainingTokens),
+          sessions: [
+            {
+              sessionId: meta.sessionId,
+              currentSeq: meta.currentSeq,
+              events: obs.events,
+              ...(meta.disabledSeqRanges.length > 0
+                ? { disabledSeqRanges: meta.disabledSeqRanges }
+                : {}),
+            },
+          ],
+        })
+      } finally {
+        obs[Symbol.dispose]?.()
+      }
+
+      examinedCount += 1
+      processedSessions += stepRes.processedSessions
+      addedCount += stepRes.addedCount
+      supersededCount += stepRes.supersededCount
+      proofIncrementedCount += stepRes.proofIncrementedCount
+      promotedCount += stepRes.promotedCount
+      archivedExpiredCount += stepRes.archivedExpiredCount ?? 0
+      journalAppendedCount += stepRes.journalAppendedCount
+      growthProposalsCount += stepRes.growthProposalsCount
+      blockedByTombstoneCount += stepRes.blockedByTombstoneCount
+      skippedSecondaryOnlySessions += stepRes.skippedSecondaryOnlySessions
+      consumedTokens += stepRes.consumedTokens
+      droppedInvalidOpCount += stepRes.droppedInvalidOpCount ?? 0
+      failedParseCount += stepRes.failedParseCount ?? 0
+      remainingTokens = Math.max(0, remainingTokens - stepRes.consumedTokens)
+
+      if (stepRes.stoppedByTokenBudget) {
+        stoppedByTokenBudget = true
+        break
+      }
+    }
+
+    return {
+      processedSessions,
+      addedCount,
+      supersededCount,
+      proofIncrementedCount,
+      promotedCount,
+      archivedExpiredCount,
+      journalAppendedCount,
+      growthProposalsCount,
+      blockedByTombstoneCount,
+      skippedSecondaryOnlySessions,
+      stoppedByTokenBudget,
+      consumedTokens,
+      droppedInvalidOpCount,
+      failedParseCount,
+      remainingBacklogSessions: Math.max(0, candidates.length - examinedCount),
+    }
   }
 
   // Kick off one low-priority boot sweep ONLY for managed cold sessions left undreamed before last exit (`CR-P1-2` & `R2-P1-02`)
@@ -3899,6 +4384,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     rawAgentId?: string,
     sessionId?: string,
   ): Promise<{ readonly itemId: string }> => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before adding quick notes.')
+    }
     const cleanSid = sessionId ? sessionId.trim().replace(/^s_/, '') : undefined
     if (cleanSid) {
       const mode = getSessionMode(cleanSid)
@@ -3910,36 +4398,60 @@ export function apply(ctx: Context, config: Config = {}): void {
     const clean = text.trim()
     if (!clean) throw badRequestError('Note text cannot be empty.')
     const agentId = assertSafeAgentSlug(rawAgentId ?? (cleanSid ? resolveAgentIdForSession(cleanSid) : getDefaultAgentId()))
-    const paths = topology.ensureAgentScaffold(agentId)
-    const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const today = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
     const srcTag = cleanSid ? `s_${cleanSid}` : 'manual'
     const itemId = generateDeterministicItemId(`${srcTag}:${String(Date.now())}:${clean}`)
 
-    const curNotes = cas.read(paths.quickNotesFile)
-    cas.write(
-      paths.quickNotesFile,
-      `${curNotes.content.trimEnd()}\n- [${today}] ${clean}\n`,
-      curNotes.exists ? curNotes.sha256 : null,
-    )
+    const runSync = (): { readonly itemId: string } => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before adding quick notes.')
+      }
+      const paths = topology.ensureAgentScaffold(agentId)
 
-    const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
-    const nextFacts = appendAtomicItems(parseAtomicDocument(curFacts.content), [
-      {
-        id: itemId,
-        text: clean,
-        src: [srcTag],
-        since: today,
-        extraMeta: { origin: 'quick_note' },
-      },
-    ])
-    cas.write(
-      paths.itemFiles.facts_and_prefs,
-      serializeAtomicDocument(nextFacts),
-      curFacts.exists ? curFacts.sha256 : null,
-    )
+      const curNotes = cas.read(paths.quickNotesFile)
+      cas.write(
+        paths.quickNotesFile,
+        `${curNotes.content.trimEnd()}\n- [${today}] ${clean}\n`,
+        curNotes.exists ? curNotes.sha256 : null,
+      )
+
+      const curFacts = cas.read(paths.itemFiles.facts_and_prefs)
+      const nextFacts = appendAtomicItems(parseAtomicDocument(curFacts.content), [
+        {
+          id: itemId,
+          text: clean,
+          src: [srcTag],
+          since: today,
+          extraMeta: { origin: 'quick_note' },
+        },
+      ])
+      cas.write(
+        paths.itemFiles.facts_and_prefs,
+        serializeAtomicDocument(nextFacts),
+        curFacts.exists ? curFacts.sha256 : null,
+      )
+      return { itemId }
+    }
+
+    const coreInfra = getCoreInfra()
+    const committed = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:quick-note',
+          label: `Persist quick note for ${agentId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runSync)
+          },
+        }).result
+      : runSync()
 
     await reconcileAgentIndex(agentId, false, false)
-    return { itemId }
+    return committed
   }
 
   const inferCurrentSessionTurnNumber = (session: Session): number | undefined => {
@@ -3967,8 +4479,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       .toLowerCase()
       .replace(/[\s\p{P}\p{S}]+/gu, '')
 
-  const rememberItem: ApsisMemoryService['rememberItem'] = async opts => {
+  const rememberItemInternal = async (
+    opts: RememberItemOptions,
+    throwOnDisabled = false,
+  ): Promise<RememberItemResult> => {
     if (!isMemoryEnabled()) {
+      if (throwOnDisabled) {
+        throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+      }
       return { saved: false, blockedByMode: 'disabled' }
     }
 
@@ -4034,14 +4552,26 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? `s_${cleanSid}#t${String(resolvedTurn)}`
         : `s_${cleanSid}`
       : 'manual'
-    const today = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+    const today = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
+    const sharePublicFacts = readVolatile(
+      liveCfg().sharePublicFacts ?? config.sharePublicFacts,
+      true,
+    )
 
     const coreInfra = getCoreInfra()
     // Preempt stale in-flight background Dreaming on this agent before committing foreground active write
     coreInfra?.bumpGeneration(`agent:${agentId}`)
 
     const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
+      if (!isMemoryEnabled()) {
+        if (throwOnDisabled) {
+          throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+        }
+        return { saved: false, blockedByMode: 'disabled', didMutateDisk: false }
+      }
       const paths = topology.ensureAgentScaffold(agentId)
       if (cleanSid) {
         upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
@@ -4236,6 +4766,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       const destBucket = buckets.get(targetCategory)!
+      const nextExtraMeta: Record<string, string> = {
+        ...(carriedExtraMeta ?? {}),
+        origin: 'remember',
+      }
+      if (opts.pinned === true) {
+        nextExtraMeta.pinned = 'true'
+      } else if (opts.pinned === false) {
+        delete nextExtraMeta.pinned
+      }
       destBucket.doc = appendAtomicItems(destBucket.doc, [
         {
           id: newId,
@@ -4244,7 +4783,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           proof: 1,
           since: today,
           ...(supersededId ? { supersedes: supersededId } : {}),
-          extraMeta: { ...(carriedExtraMeta ?? {}), origin: 'remember' },
+          extraMeta: nextExtraMeta,
         },
       ])
       destBucket.dirty = true
@@ -4333,6 +4872,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     return publicRes
   }
 
+  const rememberItem: ApsisMemoryService['rememberItem'] = opts =>
+    rememberItemInternal(opts, false)
+
   const matchesSessionSrcAnchor = (anchor: string, cleanSid: string): boolean => {
     const trimmed = anchor.trim()
     if (!trimmed) return false
@@ -4402,7 +4944,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const paths = topology.forAgent(agentId)
 
     const quickNoteTexts = existsSync(paths.quickNotesFile)
-      ? parseQuickNoteTextSet(cas.read(paths.quickNotesFile).content)
+      ? parseQuickNoteTextSet(readFileWithShaReadOnly(paths.quickNotesFile).content)
       : new Set<string>()
 
     // 1. Collect plaintext disk items (strictly read-only; works without SQLite and detects unindexed edits)
@@ -4435,14 +4977,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     for (const target of diskTargets) {
       if (!existsSync(target.absPath)) continue
       scannedAnyDiskFile = true
-      let fileMtimeMs = 0
-      try {
-        fileMtimeMs = Math.trunc(statSync(target.absPath).mtimeMs)
-      } catch {
-        fileMtimeMs = 0
-      }
-      const readRes = cas.read(target.absPath)
+      const readRes = readFileWithShaReadOnly(target.absPath)
       if (!readRes.exists) continue
+      const fileMtimeMs = readRes.mtimeMs
       const parsed = parseAtomicDocument(readRes.content)
       for (const item of extractAtomicItems(parsed, { includeInvalidated: true })) {
         if (!item.src.some(a => matchesSessionSrcAnchor(a, cleanSid))) continue
@@ -5072,12 +5609,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agentId = assertSafeAgentSlug(
       opts?.agentId ?? (opts?.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
     )
-    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+    const sharePublicFacts = readVolatile(
+      liveCfg().sharePublicFacts ?? config.sharePublicFacts,
+      true,
+    )
     const coreInfra = getCoreInfra()
     // Fence any concurrent Dreaming run across primary & shared Agents so stale extractions cannot commit (`C-P1-03`)
     if (coreInfra) {
       coreInfra.bumpGeneration(`agent:${agentId}`)
-      if (sharePublicFacts) {
+      if (sharePublicFacts || opts?.scope === 'shared') {
         for (const otherId of getAllKnownAgentIds()) {
           if (otherId !== agentId) {
             coreInfra.bumpGeneration(`agent:${otherId}`)
@@ -5086,12 +5626,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+    const todayDate = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
 
     const runForgetCommit = (): ForgetItemResult =>
       executeExplicitForgetItemSync({
         agentId,
         itemId,
+        ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
         topology,
         cas,
@@ -5190,11 +5734,14 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const listGrowthProposals: ApsisMemoryService['listGrowthProposals'] = rawAgentId => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
-    const paths = topology.ensureAgentScaffold(agentId)
-    return parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+    const paths = topology.forAgent(agentId)
+    return parseGrowthProposalRecords(readFileWithShaReadOnly(paths.growthProposalsFile).content)
   }
 
   const proposeUserGrowthDraft: ApsisMemoryService['proposeUserGrowthDraft'] = opts => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
+    }
     if (opts.sessionId) {
       const mode = getSessionMode(opts.sessionId)
       if (mode !== 'write') {
@@ -5223,6 +5770,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
       lockedTargetFilePath = validated.absPath
     }
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
+    }
     const created = createUserGrowthDraft({
       paths,
       cas,
@@ -5241,22 +5791,32 @@ export function apply(ctx: Context, config: Config = {}): void {
     proposalId,
     opts,
   ) => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before evaluating growth proposals.')
+    }
     const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
     const paths = topology.ensureAgentScaffold(agentId)
 
+    const initialProps = parseGrowthProposalRecords(
+      readFileWithShaReadOnly(paths.growthProposalsFile).content,
+    )
+    const target = initialProps.find(p => p.id === proposalId)
+    if (!target) {
+      throw notFoundError(`[apsis-memory] Growth proposal "${proposalId}" not found.`)
+    }
+    if (target.status !== 'pending') {
+      throw conflictError(
+        `[apsis-memory] Growth proposal "${proposalId}" is already ${target.status}.`,
+      )
+    }
+
+    const expectedSnapshotHash = computeGrowthProposalSnapshotHash(target)
+    const expectedTargetRelPath = target.targetRelPath ?? ''
+
     let evaluation = opts?.explicitEvaluation
     if (!evaluation) {
-      const allProps = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
-      const target = allProps.find(p => p.id === proposalId)
-      if (!target) {
-        throw Object.assign(new Error(`[apsis-memory] Growth proposal "${proposalId}" not found.`), {
-          statusCode: 404,
-          code: 'APSIS_MEMORY_NOT_FOUND',
-        })
-      }
-
-      const selfMarkdown = cas.read(paths.selfCognitionFile).content.slice(0, 2000)
-      const coreMarkdown = cas.read(paths.coreFile).content.slice(0, 2000)
+      const selfMarkdown = readFileWithShaReadOnly(paths.selfCognitionFile).content.slice(0, 2000)
+      const coreMarkdown = readFileWithShaReadOnly(paths.coreFile).content.slice(0, 2000)
       const effectivePersonaPrompt =
         opts?.agentPersonaPrompt?.trim() || readStrictAgentPersonaPrompt(agentId)
       const personaHeader = effectivePersonaPrompt
@@ -5317,12 +5877,38 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       }
     }
 
-    const updated = applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId,
-      evaluation,
-    })
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; refusing to persist growth proposal evaluation.')
+    }
+
+    const coreInfra = getCoreInfra()
+    const runApplyEvaluation = (): GrowthProposalRecord => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; refusing to persist growth proposal evaluation.')
+      }
+      return applyAgentEvaluationToProposal({
+        paths,
+        cas,
+        proposalId,
+        evaluation: evaluation!,
+        expectedSnapshotHash,
+        expectedTargetRelPath,
+      })
+    }
+
+    const updated = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:evaluate-growth-proposal',
+          label: `Apply agent evaluation to growth proposal ${proposalId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runApplyEvaluation)
+          },
+        }).result
+      : runApplyEvaluation()
+
     bumpAgentRevision(agentId)
     emitChange()
     return updated
@@ -5332,6 +5918,9 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     proposalId,
     opts,
   ) => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before reviewing growth proposals.')
+    }
     if (opts.sessionId) {
       const mode = getSessionMode(opts.sessionId)
       if (mode !== 'write') {
@@ -5345,6 +5934,9 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     const coreInfra = getCoreInfra()
 
     const runReview = (): ReviewGrowthProposalResult => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before reviewing growth proposals.')
+      }
       let resolvedExplicitPersonaFile = opts.explicitPersonaFilePath
       if (!resolvedExplicitPersonaFile) {
         const existingProps = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
@@ -5407,13 +5999,37 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     versionId,
     rawAgentId,
   ) => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before rolling back persona versions.')
+    }
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     const paths = topology.ensureAgentScaffold(agentId)
-    const restored = rollbackPersonaToVersion({
-      paths,
-      cas,
-      versionId,
-    })
+    const coreInfra = getCoreInfra()
+
+    const runRollback = (): PersonaVersionBackupSummary => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before rolling back persona versions.')
+      }
+      return rollbackPersonaToVersion({
+        paths,
+        cas,
+        versionId,
+      })
+    }
+
+    const restored = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:rollback-persona-version',
+          label: `Rollback persona version ${versionId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runRollback)
+          },
+        }).result
+      : runRollback()
+
     frozenPromptCache.clear()
     getAgentProfileSvc()?.notifyPersonaMutated?.(agentId)
     await reconcileAgentIndex(agentId, false, false)
@@ -5568,9 +6184,10 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
             const q = trimmed.slice(7).trim()
             const res = await getWorkerForAgent(agentId).searchHybrid({
               query: q,
-              includeShared: readVolatile(config.sharePublicFacts, true),
+              includeShared: readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true),
               limit: 5,
               knownVocatives: getKnownVocativeList(),
+              disableVectorSearch: !isMemoryEnabled(),
             })
             if (res.hits.length === 0) {
               return {
@@ -6172,7 +6789,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
 
             for (const f of candidateFiles) {
               if (!existsSync(f)) continue
-              const doc = parseAtomicDocument(cas.read(f).content)
+              const doc = parseAtomicDocument(readFileWithShaReadOnly(f).content)
               for (const node of doc.nodes) {
                 if (node.kind === 'atomic' && node.item.id === args.itemId) {
                   const excerpts = await readOriginTurnExcerpts(node.item.src, agentId)
@@ -6280,6 +6897,1335 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     )
   })
 
+  // --- Batch 5: Full-Page Memory Browser, Search, CAS Edit, Safe File Reader & Tombstones ---
+
+  const readFileMtimeMs = (absPath: string): number => {
+    try {
+      return Math.trunc(statSync(absPath).mtimeMs)
+    } catch {
+      return 0
+    }
+  }
+
+  const isAtomicItemPinned = (item: AtomicMemoryItem): boolean =>
+    item.extraMeta?.pinned === 'true' || item.extraMeta?.pinned === '1'
+
+  interface ScannedBrowserItem {
+    readonly item: MemoryBrowserItem
+    readonly orderIdx: number
+  }
+
+  const scanDiskMemoryItems = (options: {
+    readonly agentId: string
+    readonly includeAgent: boolean
+    readonly includeShared: boolean
+    readonly category?: AtomicItemCategory
+    readonly includeArchived?: boolean
+  }): ScannedBrowserItem[] => {
+    const paths = topology.forAgent(options.agentId)
+    const targets: {
+      readonly absPath: string
+      readonly scope: 'agent' | 'shared'
+      readonly category: AtomicItemCategory
+      readonly archived: boolean
+    }[] = []
+
+    const agentCategories: readonly Exclude<AtomicItemCategory, 'shared_facts'>[] = [
+      'facts_and_prefs',
+      'experiences',
+      'observations',
+      'passersby',
+    ]
+
+    if (options.includeAgent) {
+      for (const cat of agentCategories) {
+        if (options.category && options.category !== cat) continue
+        targets.push({
+          absPath: paths.itemFiles[cat],
+          scope: 'agent',
+          category: cat,
+          archived: false,
+        })
+        if (options.includeArchived) {
+          targets.push({
+            absPath: join(paths.archiveDir, `${cat}.md`),
+            scope: 'agent',
+            category: cat,
+            archived: true,
+          })
+        }
+      }
+    }
+
+    if (options.includeShared && (!options.category || options.category === 'shared_facts')) {
+      targets.push({
+        absPath: topology.sharedFactsFile,
+        scope: 'shared',
+        category: 'shared_facts',
+        archived: false,
+      })
+    }
+
+    const rawEntries: {
+      readonly atomic: AtomicMemoryItem
+      readonly scope: 'agent' | 'shared'
+      readonly category: AtomicItemCategory
+      readonly archived: boolean
+      readonly fileRelPath: string
+      readonly fileMtimeMs: number
+      readonly fileSha256: string | null
+      readonly orderIdx: number
+    }[] = []
+    const supersededIds = new Set<string>()
+    let orderIdx = 0
+
+    for (const target of targets) {
+      const subrootDir = target.scope === 'shared' ? topology.sharedDir : paths.agentDir
+      const checked = resolveAllowedMemoryPath(topology.memoryRootDir, subrootDir, target.absPath)
+      if (!checked.exists) continue
+      if (!checked.lstat?.isFile()) {
+        throw forbiddenError(
+          `Refusing non-regular memory ledger file "${toPosixRelPath(topology.memoryRootDir, target.absPath)}".`,
+        )
+      }
+      const readRes = readFileWithShaReadOnly(checked.realPath)
+      if (!readRes.exists) continue
+      const fileMtimeMs = readRes.mtimeMs
+      const fileRelPath = toPosixRelPath(topology.memoryRootDir, target.absPath)
+      const parsed = parseAtomicDocument(readRes.content)
+      for (const atomic of extractAtomicItems(parsed, { includeInvalidated: true })) {
+        orderIdx += 1
+        if (atomic.supersedes) {
+          supersededIds.add(atomic.supersedes)
+        }
+        rawEntries.push({
+          atomic,
+          scope: target.scope,
+          category: target.category,
+          archived: target.archived,
+          fileRelPath,
+          fileMtimeMs,
+          fileSha256: readRes.sha256,
+          orderIdx,
+        })
+      }
+    }
+
+    return rawEntries.map(entry => {
+      const { atomic } = entry
+      const rawUpdated = atomic.extraMeta?.updated_at ? Number(atomic.extraMeta.updated_at) : NaN
+      const updatedAt =
+        Number.isFinite(rawUpdated) && rawUpdated > 0
+          ? Math.trunc(rawUpdated)
+          : entry.fileMtimeMs > 0
+            ? entry.fileMtimeMs
+            : undefined
+      const invalidReason =
+        atomic.extraMeta?.invalid_reason ||
+        (atomic.invalidAt && supersededIds.has(atomic.id) ? 'superseded' : undefined)
+
+      return {
+        orderIdx: entry.orderIdx,
+        item: {
+          itemId: atomic.id,
+          text: atomic.text,
+          category: entry.category,
+          scope: entry.scope,
+          agentId: options.agentId,
+          fileRelPath: entry.fileRelPath,
+          since: atomic.since,
+          ...(updatedAt !== undefined ? { updatedAt } : {}),
+          ...(atomic.invalidAt ? { invalidAt: atomic.invalidAt } : {}),
+          ...(invalidReason ? { invalidReason } : {}),
+          ...(atomic.supersedes ? { supersedes: atomic.supersedes } : {}),
+          archived: entry.archived,
+          pinned: isAtomicItemPinned(atomic),
+          src: atomic.src,
+          proofCount: atomic.proof ?? 1,
+          sourceKind: classifyMemorySourceKind(atomic.src),
+          fileMtimeMs: entry.fileMtimeMs,
+          ...(entry.fileSha256 ? { fileSha256: entry.fileSha256 } : {}),
+        },
+      }
+    })
+  }
+
+  const listMemoryItems: ApsisMemoryService['listMemoryItems'] = opts => {
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    const scope: 'agent' | 'shared' =
+      opts?.scope ?? (opts?.category === 'shared_facts' ? 'shared' : 'agent')
+    const includeInvalidated = Boolean(opts?.includeInvalidated)
+    const includeArchived = Boolean(opts?.includeArchived)
+    const offset = Math.max(0, Math.floor(opts?.offset ?? 0))
+    const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)))
+
+    const scanned = scanDiskMemoryItems({
+      agentId,
+      includeAgent: scope === 'agent',
+      includeShared: scope === 'shared',
+      ...(opts?.category ? { category: opts.category } : {}),
+      includeArchived: scope === 'agent' && includeArchived,
+    })
+
+    const filtered = scanned.filter(entry => {
+      if (entry.item.archived) return includeArchived
+      if (!includeInvalidated && entry.item.invalidAt) return false
+      return true
+    })
+
+    filtered.sort(
+      (a, b) =>
+        Number(Boolean(a.item.invalidAt)) - Number(Boolean(b.item.invalidAt)) ||
+        Number(a.item.archived) - Number(b.item.archived) ||
+        Number(b.item.pinned) - Number(a.item.pinned) ||
+        b.item.since.localeCompare(a.item.since) ||
+        b.orderIdx - a.orderIdx,
+    )
+
+    const page = filtered.slice(offset, offset + limit).map(e => e.item)
+    return {
+      agentId,
+      scope,
+      items: page,
+      total: filtered.length,
+      hasMore: offset + page.length < filtered.length,
+    }
+  }
+
+  const matchesInteractiveFallbackQuery = (
+    item: MemoryBrowserItem,
+    qLower: string,
+    whitespaceTerms: readonly string[],
+    conceptTokens: readonly string[],
+  ): { readonly matched: boolean; readonly exactId: boolean; readonly directSubstring: boolean } => {
+    const idLower = item.itemId.toLowerCase()
+    if (idLower === qLower) {
+      return { matched: true, exactId: true, directSubstring: true }
+    }
+    const textLower = item.text.toLowerCase()
+    if (textLower.includes(qLower) || idLower.includes(qLower)) {
+      return { matched: true, exactId: false, directSubstring: true }
+    }
+    if (whitespaceTerms.length > 1 && whitespaceTerms.every(t => textLower.includes(t))) {
+      return { matched: true, exactId: false, directSubstring: true }
+    }
+    if (conceptTokens.length > 0) {
+      const docTokens = new Set(tokenizeForFtsIndex(item.text).split(' ').filter(Boolean))
+      const matchedCount = conceptTokens.filter(t => docTokens.has(t)).length
+      if (matchedCount > 0 && matchedCount / conceptTokens.length >= 0.5) {
+        return { matched: true, exactId: false, directSubstring: false }
+      }
+    }
+    return { matched: false, exactId: false, directSubstring: false }
+  }
+
+  const searchMemoryItems: ApsisMemoryService['searchMemoryItems'] = async opts => {
+    const start = performance.now()
+    const agentId = assertSafeAgentSlug(opts.agentId ?? getDefaultAgentId())
+    const query = opts.query.trim()
+    const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 30)))
+    const includeShared =
+      opts.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
+    const includeInvalidated = Boolean(opts.includeInvalidated)
+    const bypassGreetingShortCircuit = Boolean(opts.bypassGreetingShortCircuit)
+
+    if (!query) {
+      return {
+        agentId,
+        query: '',
+        hits: [],
+        total: 0,
+        timedOut: false,
+        shortCircuitedGreeting: false,
+        elapsedMs: 0,
+      }
+    }
+
+    const diskScanned = scanDiskMemoryItems({
+      agentId,
+      includeAgent: true,
+      includeShared,
+      includeArchived: false,
+    })
+    const diskById = new Map<string, MemoryBrowserItem>()
+    for (const entry of diskScanned) {
+      diskById.set(entry.item.itemId, entry.item)
+    }
+
+    const paths = topology.forAgent(agentId)
+    const memoryEnabled = isMemoryEnabled()
+    const canUseWorker =
+      workerClients.has(agentId) || existsSync(paths.sqliteIndexFile) || memoryEnabled
+
+    let outcome: SearchFtsOutcome = {
+      hits: [],
+      timedOut: false,
+      shortCircuitedGreeting: false,
+      elapsedMs: 0,
+    }
+    if (canUseWorker) {
+      if (
+        memoryEnabled &&
+        !workerClients.has(agentId) &&
+        !existsSync(paths.sqliteIndexFile) &&
+        diskScanned.length > 0
+      ) {
+        await reconcileAgentIndex(agentId, false, false)
+      }
+      outcome = await memoryService.searchMemory({
+        query,
+        agentId,
+        includeShared,
+        limit,
+        maxTokens: Math.max(4000, limit * 120),
+        disableVectorSearch: !memoryEnabled,
+        timeoutMs: Math.max(
+          1500,
+          readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+        ),
+        ...(bypassGreetingShortCircuit
+          ? {
+              minCoverage: 0.15,
+              minVectorSimilarity: 0.5,
+              bypassGreetingShortCircuit: true,
+            }
+          : {}),
+      })
+    }
+
+    const qLower = query.toLowerCase()
+    const whitespaceTerms = qLower.split(/\s+/u).filter(Boolean)
+    const preparedFallback = prepareFtsSearchQuery(query, undefined, {
+      bypassGreetingShortCircuit: true,
+    })
+    const conceptTokens = preparedFallback.informativeTerms
+
+    const enrichedHits: MemorySearchHit[] = []
+    const seenIds = new Set<string>()
+    let detectedStaleIndex = false
+
+    for (const hit of outcome.hits) {
+      if (seenIds.has(hit.itemId)) continue
+      const disk = diskById.get(hit.itemId)
+      // NEVER let stale SQLite index hits survive when live plaintext lacks the item (even when plaintext has 0 items)!
+      if (!disk) {
+        detectedStaleIndex = true
+        continue
+      }
+      if (!includeInvalidated && disk.invalidAt) {
+        detectedStaleIndex = true
+        continue
+      }
+      if (disk.text !== hit.textPreview) {
+        detectedStaleIndex = true
+        const liveMatch = matchesInteractiveFallbackQuery(
+          disk,
+          qLower,
+          whitespaceTerms,
+          conceptTokens,
+        )
+        const hasAnyConceptOverlap =
+          !liveMatch.matched &&
+          conceptTokens.length > 0 &&
+          (() => {
+            const docTokens = new Set(tokenizeForFtsIndex(disk.text).split(' ').filter(Boolean))
+            return conceptTokens.some(t => docTokens.has(t))
+          })()
+        if (!liveMatch.matched && !hasAnyConceptOverlap) {
+          continue
+        }
+      }
+      seenIds.add(hit.itemId)
+      enrichedHits.push({
+        ...disk,
+        textPreview: disk.text,
+        score: hit.score,
+        channel: hit.channel ?? 'fts',
+      })
+    }
+
+    if (detectedStaleIndex) {
+      scheduleBackgroundIndexReconcile(agentId)
+    }
+
+    // Interactive fallback (strictly outside normal chat recall path!):
+    // - When `bypassGreetingShortCircuit: true`, ensures single terms, greetings, exact IDs, and unindexed edits match;
+    // - When `includeInvalidated: true`, surfaces invalidated items cleanly without polluting SQLite active index!
+    if (
+      (!outcome.shortCircuitedGreeting || bypassGreetingShortCircuit) &&
+      (bypassGreetingShortCircuit || includeInvalidated || !canUseWorker)
+    ) {
+      const fallbackHits: MemorySearchHit[] = []
+      const exactIdHits: MemorySearchHit[] = []
+
+      for (const { item } of diskScanned) {
+        if (seenIds.has(item.itemId)) continue
+        const isInvalid = Boolean(item.invalidAt)
+        if (isInvalid && !includeInvalidated) continue
+        if (!isInvalid && !bypassGreetingShortCircuit && canUseWorker) continue
+
+        const match = matchesInteractiveFallbackQuery(item, qLower, whitespaceTerms, conceptTokens)
+        if (!match.matched) continue
+
+        seenIds.add(item.itemId)
+        const score = match.exactId
+          ? 0.98
+          : isInvalid
+            ? match.directSubstring
+              ? 0.28
+              : 0.22
+            : match.directSubstring
+              ? 0.48
+              : 0.42
+        const searchHit: MemorySearchHit = {
+          ...item,
+          textPreview: item.text,
+          score,
+          channel: 'substring',
+        }
+        if (match.exactId) {
+          exactIdHits.push(searchHit)
+        } else {
+          fallbackHits.push(searchHit)
+        }
+      }
+
+      fallbackHits.sort(
+        (a, b) =>
+          b.score - a.score ||
+          Number(b.pinned) - Number(a.pinned) ||
+          b.since.localeCompare(a.since),
+      )
+
+      const combined = [...exactIdHits, ...enrichedHits, ...fallbackHits]
+      const finalHits = combined.slice(0, limit)
+      return {
+        agentId,
+        query,
+        hits: finalHits,
+        total: combined.length,
+        timedOut: outcome.timedOut,
+        shortCircuitedGreeting: outcome.shortCircuitedGreeting,
+        elapsedMs: Number((performance.now() - start).toFixed(2)),
+      }
+    }
+
+    const finalHits = enrichedHits.slice(0, limit)
+    return {
+      agentId,
+      query,
+      hits: finalHits,
+      total: enrichedHits.length,
+      timedOut: outcome.timedOut,
+      shortCircuitedGreeting: outcome.shortCircuitedGreeting,
+      elapsedMs: Number((performance.now() - start).toFixed(2)),
+    }
+  }
+
+  const rememberSharedFactItem = async (opts: RememberActionOptions): Promise<RememberItemResult> => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+    }
+
+    const collapsed = opts.text.replace(/\s+/gu, ' ').trim().slice(0, 500)
+    if (!collapsed) {
+      return { saved: false, rejectedReason: 'empty' }
+    }
+
+    const { sanitizedText, redactionCount } = sanitizeSecrets(collapsed)
+    const cleanText = sanitizedText.trim()
+    const nonPlaceholderText = cleanText
+      .replace(/\[REDACTED_[A-Z0-9_]+\]/gu, '')
+      .replace(/[\s:='".,;!?()[\]{}<>/\\|-]+/gu, '')
+      .trim()
+    if (!cleanText || nonPlaceholderText.length === 0) {
+      return {
+        saved: false,
+        rejectedReason: 'secret_only',
+        ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+      }
+    }
+
+    const agentId = assertSafeAgentSlug(opts.agentId ?? getDefaultAgentId())
+    const today = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
+    const coreInfra = getCoreInfra()
+    if (coreInfra) {
+      for (const id of getAllKnownAgentIds()) {
+        coreInfra.bumpGeneration(`agent:${id}`)
+      }
+    }
+
+    const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+      }
+      const paths = topology.ensureAgentScaffold(agentId)
+      const sharedTombstones = readAgentTombstones(cas, topology.sharedForgottenFile)
+      if (isBlockedByTombstone(cleanText, ['manual'], sharedTombstones)) {
+        return { saved: false, rejectedReason: 'blocked_by_tombstone', didMutateDisk: false }
+      }
+
+      const curRead = cas.read(topology.sharedFactsFile)
+      let doc = parseAtomicDocument(curRead.content)
+      const existingIds = new Set<string>()
+      for (const f of [topology.sharedFactsFile, ...Object.values(paths.itemFiles)]) {
+        if (!existsSync(f)) continue
+        const parsed = parseAtomicDocument(cas.read(f).content)
+        for (const node of parsed.nodes) {
+          if (node.kind === 'atomic') existingIds.add(node.item.id)
+        }
+      }
+
+      const normNew = normalizeRememberDedupKey(cleanText)
+      let supersededId: string | undefined
+      let carriedExtraMeta: Readonly<Record<string, string>> | undefined
+      let dirty = false
+
+      const resolveActiveSharedSupersedeTarget = (rawId: string): AtomicMemoryItem | null => {
+        let curId = rawId.trim()
+        const seen = new Set<string>()
+        for (let hop = 0; hop < 8 && curId && !seen.has(curId); hop += 1) {
+          seen.add(curId)
+          const node = doc.nodes.find(n => n.kind === 'atomic' && n.item.id === curId)
+          if (!node || node.kind !== 'atomic') return null
+          if (!node.item.invalidAt) return node.item
+          const nextNode = doc.nodes.find(
+            n => n.kind === 'atomic' && n.item.supersedes === curId && !n.item.invalidAt,
+          )
+          if (!nextNode || nextNode.kind !== 'atomic') return null
+          curId = nextNode.item.id
+        }
+        return null
+      }
+
+      if (opts.supersedesItemId?.trim()) {
+        const located = resolveActiveSharedSupersedeTarget(opts.supersedesItemId)
+        if (!located) {
+          return {
+            saved: false,
+            rejectedReason: 'supersede_target_not_found',
+            hint: `Target shared memory item "${opts.supersedesItemId.trim()}" was not found in shared/facts.md.`,
+            didMutateDisk: false,
+          }
+        }
+        if (normalizeRememberDedupKey(located.text) === normNew) {
+          return {
+            saved: true,
+            deduplicated: true,
+            itemId: located.id,
+            category: 'shared_facts',
+            src: located.src[0] ?? 'manual',
+            fileRelPath: toPosixRelPath(topology.memoryRootDir, topology.sharedFactsFile),
+            ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+            didMutateDisk: false,
+          }
+        }
+        doc = {
+          ...doc,
+          nodes: doc.nodes.map((node): AtomicDocNode => {
+            if (node.kind === 'atomic' && node.item.id === located.id) {
+              return {
+                kind: 'atomic',
+                item: {
+                  ...node.item,
+                  invalidAt: today,
+                },
+                explicitProof: node.explicitProof,
+              }
+            }
+            return node
+          }),
+        }
+        dirty = true
+        supersededId = located.id
+        carriedExtraMeta = located.extraMeta
+      }
+
+      // Idempotent exact-duplicate check across active shared facts
+      for (const node of doc.nodes) {
+        if (
+          node.kind === 'atomic' &&
+          !node.item.invalidAt &&
+          normalizeRememberDedupKey(node.item.text) === normNew
+        ) {
+          if (dirty) {
+            cas.write(
+              topology.sharedFactsFile,
+              serializeAtomicDocument(doc),
+              curRead.exists ? curRead.sha256 : null,
+            )
+          }
+          return {
+            saved: true,
+            deduplicated: true,
+            itemId: node.item.id,
+            category: 'shared_facts',
+            src: node.item.src[0] ?? 'manual',
+            fileRelPath: toPosixRelPath(topology.memoryRootDir, topology.sharedFactsFile),
+            ...(supersededId ? { supersededItemId: supersededId } : {}),
+            ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+            didMutateDisk: dirty,
+          }
+        }
+      }
+
+      let newId = generateDeterministicItemId(`manual:shared_facts:${cleanText}`)
+      let salt = 1
+      while (existingIds.has(newId)) {
+        newId = generateDeterministicItemId(`manual:shared_facts:${cleanText}#${String(salt)}`)
+        salt += 1
+      }
+
+      const nextExtraMeta: Record<string, string> = {
+        ...(carriedExtraMeta ?? {}),
+        origin: 'remember',
+      }
+      if (opts.pinned === true) {
+        nextExtraMeta.pinned = 'true'
+      } else if (opts.pinned === false) {
+        delete nextExtraMeta.pinned
+      }
+
+      doc = appendAtomicItems(doc, [
+        {
+          id: newId,
+          text: cleanText,
+          src: ['manual'],
+          proof: 1,
+          since: today,
+          ...(supersededId ? { supersedes: supersededId } : {}),
+          extraMeta: nextExtraMeta,
+        },
+      ])
+
+      cas.write(
+        topology.sharedFactsFile,
+        serializeAtomicDocument(doc),
+        curRead.exists ? curRead.sha256 : null,
+      )
+
+      return {
+        saved: true,
+        itemId: newId,
+        category: 'shared_facts',
+        src: 'manual',
+        fileRelPath: toPosixRelPath(topology.memoryRootDir, topology.sharedFactsFile),
+        ...(supersededId ? { supersededItemId: supersededId } : {}),
+        ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+        didMutateDisk: true,
+      }
+    }
+
+    const rawRes = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:remember-shared',
+          label: 'Persist shared memory fact',
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runSync)
+          },
+        }).result
+      : runSync()
+
+    const { didMutateDisk, ...publicRes } = rawRes
+    if (didMutateDisk) {
+      frozenPromptCache.clear()
+      for (const id of getAllKnownAgentIds()) {
+        await reconcileAgentIndex(id, false, false)
+      }
+    }
+
+    traceLogger.record({
+      kind: 'governance',
+      agentId,
+      action: 'memory_remember',
+      outcome: publicRes.saved
+        ? publicRes.deduplicated
+          ? 'deduplicated'
+          : 'saved'
+        : (publicRes.blockedByMode ?? publicRes.rejectedReason ?? 'rejected'),
+      ...(publicRes.saved ? { queryPreview: cleanText } : {}),
+      details: {
+        category: 'shared_facts',
+        ...(publicRes.itemId ? { itemId: publicRes.itemId } : {}),
+        ...(publicRes.supersededItemId ? { supersededItemId: publicRes.supersededItemId } : {}),
+        ...(publicRes.redactedSecrets ? { redactedSecrets: publicRes.redactedSecrets } : {}),
+      },
+    })
+
+    return publicRes
+  }
+
+  const rememberActionItem: ApsisMemoryService['rememberActionItem'] = async opts => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
+    }
+    if (opts.category === 'shared_facts') {
+      return rememberSharedFactItem(opts)
+    }
+    return rememberItemInternal(
+      {
+        text: opts.text,
+        ...(opts.category ? { category: opts.category } : {}),
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.supersedesItemId ? { supersedesItemId: opts.supersedesItemId } : {}),
+        ...(opts.pinned === undefined ? {} : { pinned: opts.pinned }),
+      },
+      true,
+    )
+  }
+
+  const updateMemoryItem: ApsisMemoryService['updateMemoryItem'] = async opts => {
+    if (!isMemoryEnabled()) {
+      throw conflictError('Memory system is currently disabled; enable memory before editing memory items.')
+    }
+
+    const targetItemId = opts.itemId.trim()
+    if (!targetItemId) {
+      throw badRequestError('itemId cannot be empty.')
+    }
+
+    const collapsed = opts.text
+      .replace(/\s+/gu, ' ')
+      .trim()
+      .replace(/^\[已失效\]\s*/u, '')
+      .trim()
+    if (!collapsed) {
+      throw badRequestError('Memory item text cannot be empty.')
+    }
+    if (collapsed.length > 500) {
+      throw badRequestError('Memory item text exceeds maximum length of 500 characters.')
+    }
+
+    const { sanitizedText, redactionCount } = sanitizeSecrets(collapsed)
+    const cleanText = sanitizedText.trim()
+    const nonPlaceholderText = cleanText
+      .replace(/\[REDACTED_[A-Z0-9_]+\]/gu, '')
+      .replace(/[\s:='".,;!?()[\]{}<>/\\|-]+/gu, '')
+      .trim()
+    if (!cleanText || nonPlaceholderText.length === 0) {
+      throw badRequestError('Memory item text contains only sensitive credentials/secrets and cannot be saved.')
+    }
+
+    const agentId = assertSafeAgentSlug(opts.agentId ?? getDefaultAgentId())
+    const paths = topology.forAgent(agentId)
+    const todayDate = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
+    const sharePublicFacts = readVolatile(
+      liveCfg().sharePublicFacts ?? config.sharePublicFacts,
+      true,
+    )
+
+    const candidateFiles: {
+      readonly absPath: string
+      readonly scope: 'agent' | 'shared'
+      readonly category: AtomicItemCategory
+    }[] = []
+    if (opts.scope !== 'shared') {
+      candidateFiles.push(
+        { absPath: paths.itemFiles.facts_and_prefs, scope: 'agent', category: 'facts_and_prefs' },
+        { absPath: paths.itemFiles.experiences, scope: 'agent', category: 'experiences' },
+        { absPath: paths.itemFiles.observations, scope: 'agent', category: 'observations' },
+        { absPath: paths.itemFiles.passersby, scope: 'agent', category: 'passersby' },
+      )
+    }
+    if (opts.scope !== 'agent') {
+      candidateFiles.push({
+        absPath: topology.sharedFactsFile,
+        scope: 'shared',
+        category: 'shared_facts',
+      })
+    }
+
+    const locateTarget = (): (typeof candidateFiles)[number] | null => {
+      for (const cand of candidateFiles) {
+        const subrootDir = cand.scope === 'shared' ? topology.sharedDir : paths.agentDir
+        const checked = resolveAllowedMemoryPath(topology.memoryRootDir, subrootDir, cand.absPath)
+        if (!checked.exists) continue
+        if (!checked.lstat?.isFile()) {
+          throw forbiddenError(
+            `Refusing non-regular memory file "${toPosixRelPath(topology.memoryRootDir, cand.absPath)}".`,
+          )
+        }
+        const doc = parseAtomicDocument(readFileWithShaReadOnly(checked.realPath).content)
+        if (doc.nodes.some(n => n.kind === 'atomic' && n.item.id === targetItemId)) {
+          return cand
+        }
+      }
+      return null
+    }
+
+    const initialTarget = locateTarget()
+    if (!initialTarget) {
+      if (opts.scope !== 'shared') {
+        const checkedArchiveDir = resolveAllowedMemoryPath(
+          topology.memoryRootDir,
+          paths.agentDir,
+          paths.archiveDir,
+        )
+        if (checkedArchiveDir.exists && checkedArchiveDir.lstat?.isDirectory()) {
+          for (const entry of readdirSync(checkedArchiveDir.realPath, { withFileTypes: true })) {
+            if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.md')) continue
+            const archiveAbs = join(paths.archiveDir, entry.name)
+            const checkedArchFile = resolveAllowedMemoryPath(
+              topology.memoryRootDir,
+              paths.agentDir,
+              archiveAbs,
+            )
+            if (!checkedArchFile.exists || !checkedArchFile.lstat?.isFile()) continue
+            const doc = parseAtomicDocument(readFileWithShaReadOnly(checkedArchFile.realPath).content)
+            if (doc.nodes.some(n => n.kind === 'atomic' && n.item.id === targetItemId)) {
+              throw conflictError(`Memory item "${targetItemId}" is archived and cannot be edited in place.`)
+            }
+          }
+        }
+      }
+      throw notFoundError(`Memory item "${targetItemId}" was not found.`)
+    }
+
+    const targetSubrootDir = initialTarget.scope === 'shared' ? topology.sharedDir : paths.agentDir
+
+    const coreInfra = getCoreInfra()
+    if (coreInfra) {
+      if (initialTarget.scope === 'shared') {
+        for (const id of getAllKnownAgentIds()) {
+          coreInfra.bumpGeneration(`agent:${id}`)
+        }
+      } else {
+        coreInfra.bumpGeneration(`agent:${agentId}`)
+      }
+    }
+
+    interface CommittedUpdateState {
+      readonly result: UpdateMemoryItemResult
+      readonly affectedPages: readonly DerivedPageScope[]
+      readonly derivedRefreshDegraded: boolean
+      readonly degradedErrors: readonly { readonly where: string; readonly err: unknown }[]
+    }
+
+    const runSync = (): CommittedUpdateState => {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before editing memory items.')
+      }
+      const checkedTarget = resolveAllowedMemoryPath(
+        topology.memoryRootDir,
+        targetSubrootDir,
+        initialTarget.absPath,
+      )
+      if (!checkedTarget.exists) {
+        throw notFoundError(`Memory file for item "${targetItemId}" no longer exists.`)
+      }
+      if (!checkedTarget.lstat?.isFile()) {
+        throw forbiddenError(
+          `Refusing non-regular memory file "${toPosixRelPath(topology.memoryRootDir, initialTarget.absPath)}".`,
+        )
+      }
+
+      const curRead = readFileWithShaReadOnly(checkedTarget.realPath)
+      if (!curRead.exists) {
+        throw notFoundError(`Memory file for item "${targetItemId}" no longer exists.`)
+      }
+
+      const expectedShaTrimmed =
+        opts.expectedFileSha256 !== undefined ? opts.expectedFileSha256.trim() : undefined
+      if (expectedShaTrimmed !== undefined) {
+        if (!expectedShaTrimmed || curRead.sha256 !== expectedShaTrimmed) {
+          throw new CasConflictError(
+            initialTarget.absPath,
+            expectedShaTrimmed || '<empty>',
+            curRead.sha256,
+          )
+        }
+      }
+
+      if (
+        opts.expectedFileMtimeMs !== undefined &&
+        Math.trunc(opts.expectedFileMtimeMs) !== curRead.mtimeMs
+      ) {
+        throw new CasConflictError(
+          initialTarget.absPath,
+          `mtime:${String(Math.trunc(opts.expectedFileMtimeMs))}`,
+          `mtime:${String(curRead.mtimeMs)}`,
+        )
+      }
+
+      const doc = parseAtomicDocument(curRead.content)
+      const hitNode = doc.nodes.find(n => n.kind === 'atomic' && n.item.id === targetItemId)
+      if (!hitNode || hitNode.kind !== 'atomic') {
+        throw notFoundError(`Memory item "${targetItemId}" was not found.`)
+      }
+
+      const existingItem = hitNode.item
+
+      // Always verify tombstones on BOTH text edits AND pin-only toggles against itemId, actual src anchors, and text fingerprint!
+      const readTombstonesSafe = (subroot: string, filePath: string) => {
+        const checkedTomb = resolveAllowedMemoryPath(topology.memoryRootDir, subroot, filePath)
+        if (!checkedTomb.exists || !checkedTomb.lstat?.isFile()) return []
+        return readAgentTombstonesReadOnly(checkedTomb.realPath)
+      }
+      const tombstones =
+        initialTarget.scope === 'shared'
+          ? readTombstonesSafe(topology.sharedDir, topology.sharedForgottenFile)
+          : [
+              ...readTombstonesSafe(paths.agentDir, paths.forgottenFile),
+              ...(sharePublicFacts
+                ? readTombstonesSafe(topology.sharedDir, topology.sharedForgottenFile)
+                : []),
+            ]
+      if (
+        isBlockedByTombstone(cleanText, existingItem.src, tombstones, existingItem.id) ||
+        (cleanText !== existingItem.text &&
+          isBlockedByTombstone(existingItem.text, existingItem.src, tombstones, existingItem.id))
+      ) {
+        throw conflictError(
+          'Memory item or edited text matches a previously forgotten tombstone and cannot be saved.',
+        )
+      }
+
+      const nextExtraMeta: Record<string, string> = { ...(existingItem.extraMeta ?? {}) }
+      if (opts.pinned === true) {
+        nextExtraMeta.pinned = 'true'
+      } else if (opts.pinned === false) {
+        delete nextExtraMeta.pinned
+      }
+      const { extraMeta: _prevExtra, ...baseItem } = existingItem
+      const hasExtra = Object.keys(nextExtraMeta).length > 0
+      const updatedAtomic: AtomicMemoryItem = {
+        ...baseItem,
+        text: cleanText,
+        ...(hasExtra ? { extraMeta: nextExtraMeta } : {}),
+      }
+
+      const nextNodes: AtomicDocNode[] = doc.nodes.map(node => {
+        if (node.kind === 'atomic' && node.item.id === targetItemId) {
+          return {
+            kind: 'atomic',
+            item: updatedAtomic,
+            explicitProof: node.explicitProof,
+          }
+        }
+        return node
+      })
+
+      const casExpectedSha = expectedShaTrimmed ?? curRead.sha256
+      const committedSha256 = cas.write(
+        initialTarget.absPath,
+        serializeAtomicDocument({ nodes: nextNodes, trailingNewline: true }),
+        casExpectedSha,
+      )
+
+      // Immediately clear stale prompt cache right after the primary ledger commits!
+      frozenPromptCache.clear()
+
+      // Rebuild ONLY the affected derived pages (`CORE.md` + baseline; plus `worldview`/`relations` if tagged) — NEVER clobber `cognition/self.md`!
+      const affectedPages: DerivedPageScope[] = []
+      if (
+        initialTarget.scope === 'agent' &&
+        (initialTarget.category === 'facts_and_prefs' || initialTarget.category === 'experiences')
+      ) {
+        affectedPages.push('core')
+        if (
+          existingItem.extraMeta?.topic === 'worldview' ||
+          updatedAtomic.extraMeta?.topic === 'worldview'
+        ) {
+          affectedPages.push('worldview')
+        }
+        if (existingItem.extraMeta?.person || updatedAtomic.extraMeta?.person) {
+          affectedPages.push('relations')
+        }
+      }
+
+      let derivedRefreshDegraded = false
+      const degradedErrors: { readonly where: string; readonly err: unknown }[] = []
+      if (affectedPages.length > 0) {
+        try {
+          const scaffolded = topology.ensureAgentScaffold(agentId)
+          regenerateAgentDerivedPagesSync({
+            paths: scaffolded,
+            cas,
+            todayDate,
+            pages: affectedPages,
+          })
+        } catch (err) {
+          derivedRefreshDegraded = true
+          degradedErrors.push({ where: `memory:update-derived-refresh:${agentId}`, err })
+        }
+      }
+
+      const nextMtimeMs = readFileMtimeMs(initialTarget.absPath)
+      const fileRelPath = toPosixRelPath(topology.memoryRootDir, initialTarget.absPath)
+      return {
+        result: {
+          item: {
+            itemId: updatedAtomic.id,
+            text: updatedAtomic.text,
+            category: initialTarget.category,
+            scope: initialTarget.scope,
+            agentId,
+            fileRelPath,
+            since: updatedAtomic.since,
+            ...(nextMtimeMs > 0 ? { updatedAt: nextMtimeMs } : {}),
+            ...(updatedAtomic.invalidAt ? { invalidAt: updatedAtomic.invalidAt } : {}),
+            ...(updatedAtomic.supersedes ? { supersedes: updatedAtomic.supersedes } : {}),
+            archived: false,
+            pinned: isAtomicItemPinned(updatedAtomic),
+            src: updatedAtomic.src,
+            proofCount: updatedAtomic.proof ?? 1,
+            sourceKind: classifyMemorySourceKind(updatedAtomic.src),
+            fileMtimeMs: nextMtimeMs,
+            fileSha256: committedSha256,
+          },
+          ...(redactionCount > 0 ? { redactedSecrets: redactionCount } : {}),
+          ...(derivedRefreshDegraded ? { derivedRefreshDegraded: true } : {}),
+        },
+        affectedPages,
+        derivedRefreshDegraded,
+        degradedErrors,
+      }
+    }
+
+    const committed = coreInfra
+      ? await coreInfra.enqueueTask({
+          kind: 'memory:update-item',
+          label: `Update memory item ${targetItemId}`,
+          scopeKey: `agent:${agentId}`,
+          priority: 'high',
+          preemptible: false,
+          async run(taskCtx) {
+            return taskCtx.commit(runSync)
+          },
+        }).result
+      : runSync()
+
+    frozenPromptCache.clear()
+    let derivedRefreshDegraded = committed.derivedRefreshDegraded
+    const degradedErrors: { readonly where: string; readonly err: unknown }[] = [
+      ...committed.degradedErrors,
+    ]
+    const failedIndexAgents = new Set<string>()
+    const reconcileTargets =
+      initialTarget.scope === 'shared' ? getAllKnownAgentIds() : [agentId]
+
+    for (const id of reconcileTargets) {
+      try {
+        await reconcileAgentIndex(id, false, false)
+      } catch (err) {
+        derivedRefreshDegraded = true
+        failedIndexAgents.add(id)
+        degradedErrors.push({ where: `memory:update-index-reconcile:${id}`, err })
+      }
+    }
+
+    if (derivedRefreshDegraded) {
+      for (const deg of degradedErrors) {
+        reportError(deg.where, deg.err)
+      }
+      if (committed.derivedRefreshDegraded && committed.affectedPages.length > 0) {
+        scheduleIdempotentDerivedRepair(
+          agentId,
+          committed.affectedPages,
+          failedIndexAgents.has(agentId),
+        )
+      }
+      for (const failedId of failedIndexAgents) {
+        if (failedId === agentId && committed.derivedRefreshDegraded && committed.affectedPages.length > 0) {
+          continue
+        }
+        scheduleIdempotentDerivedRepair(failedId, [], true)
+      }
+      bumpAgentRevision(agentId)
+      emitChange()
+    }
+
+    const finalResult: UpdateMemoryItemResult = {
+      ...committed.result,
+      ...(derivedRefreshDegraded ? { derivedRefreshDegraded: true } : {}),
+    }
+
+    traceLogger.record({
+      kind: 'governance',
+      agentId,
+      action: 'update_memory_item',
+      outcome: derivedRefreshDegraded ? 'updated_degraded' : 'updated',
+      details: {
+        itemId: finalResult.item.itemId,
+        scope: finalResult.item.scope,
+        fileRelPath: finalResult.item.fileRelPath,
+        pinned: finalResult.item.pinned,
+        ...(derivedRefreshDegraded ? { derivedRefreshDegraded: true } : {}),
+        ...(finalResult.redactedSecrets ? { redactedSecrets: finalResult.redactedSecrets } : {}),
+      },
+    })
+
+    return finalResult
+  }
+
+  const statMemoryFileEntry = (
+    absPath: string,
+    allowedSubrootDir: string,
+    kind: MemoryFileKind,
+  ): MemoryFileEntry => {
+    const relPath = toPosixRelPath(topology.memoryRootDir, absPath)
+    const checked = resolveAllowedMemoryPath(topology.memoryRootDir, allowedSubrootDir, absPath)
+    if (!checked.exists || !checked.lstat || !checked.lstat.isFile()) {
+      return { relPath, kind, exists: false, sizeBytes: 0, mtimeMs: 0 }
+    }
+    return {
+      relPath,
+      kind,
+      exists: true,
+      sizeBytes: checked.lstat.size,
+      mtimeMs: Math.trunc(checked.lstat.mtimeMs),
+    }
+  }
+
+  const listMemoryFiles: ApsisMemoryService['listMemoryFiles'] = rawAgentId => {
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const paths = topology.forAgent(agentId)
+    // Verify allowed subroots before enumerating any files or directories
+    resolveAllowedMemoryPath(topology.memoryRootDir, paths.agentDir, paths.agentDir)
+    resolveAllowedMemoryPath(topology.memoryRootDir, topology.sharedDir, topology.sharedDir)
+
+    const files: MemoryFileEntry[] = []
+    const seen = new Set<string>()
+
+    const pushEntry = (
+      absPath: string,
+      allowedSubrootDir: string,
+      kind: MemoryFileKind,
+      includeIfMissing = false,
+    ): void => {
+      const entry = statMemoryFileEntry(absPath, allowedSubrootDir, kind)
+      if (!entry.exists && !includeIfMissing) return
+      if (seen.has(entry.relPath)) return
+      seen.add(entry.relPath)
+      files.push(entry)
+    }
+
+    const scanMdDir = (
+      dirPath: string,
+      allowedSubrootDir: string,
+      kind: MemoryFileKind,
+      reverseSort = false,
+    ): void => {
+      const checkedDir = resolveAllowedMemoryPath(topology.memoryRootDir, allowedSubrootDir, dirPath)
+      if (!checkedDir.exists || !checkedDir.lstat?.isDirectory()) return
+      let names: string[] = []
+      try {
+        for (const dirent of readdirSync(checkedDir.realPath, { withFileTypes: true })) {
+          if (dirent.isSymbolicLink() || !dirent.isFile()) continue
+          if (!SAFE_MD_BASENAME_RE.test(dirent.name)) continue
+          if (isSyncConflictFilename(dirent.name)) continue
+          names.push(dirent.name)
+        }
+      } catch {
+        return
+      }
+      names = names.sort((a, b) => (reverseSort ? b.localeCompare(a) : a.localeCompare(b)))
+      for (const name of names) {
+        pushEntry(join(dirPath, name), allowedSubrootDir, kind, false)
+      }
+    }
+
+    pushEntry(paths.coreFile, paths.agentDir, 'core', true)
+    pushEntry(paths.handoffFile, paths.agentDir, 'handoff', true)
+
+    // Cognition pages (canonical + dynamic + relations)
+    pushEntry(paths.selfCognitionFile, paths.agentDir, 'cognition', false)
+    pushEntry(paths.worldviewFile, paths.agentDir, 'cognition', false)
+    scanMdDir(paths.cognitionDir, paths.agentDir, 'cognition', false)
+    scanMdDir(paths.relationsDir, paths.agentDir, 'cognition', false)
+
+    // Journal (newest-first)
+    scanMdDir(paths.journalDir, paths.agentDir, 'journal', true)
+
+    // Atomic item ledgers & archives
+    scanMdDir(paths.itemsDir, paths.agentDir, 'items', false)
+    scanMdDir(paths.archiveDir, paths.agentDir, 'archive', false)
+
+    // Inbox files
+    pushEntry(paths.growthProposalsFile, paths.agentDir, 'inbox', false)
+    pushEntry(paths.quickNotesFile, paths.agentDir, 'inbox', false)
+
+    // Agent tombstone ledger
+    pushEntry(paths.forgottenFile, paths.agentDir, 'tombstone', true)
+
+    // Shared files
+    pushEntry(topology.sharedFactsFile, topology.sharedDir, 'shared', true)
+    pushEntry(topology.sharedForgottenFile, topology.sharedDir, 'tombstone', true)
+
+    // Isolated cloud-drive conflict files scoped to shared + this agent
+    for (const conflictRel of topology.scanConflictFiles(agentId)) {
+      const subrootDir = conflictRel.startsWith('shared/') ? topology.sharedDir : paths.agentDir
+      pushEntry(resolve(topology.memoryRootDir, conflictRel), subrootDir, 'conflict', false)
+    }
+
+    return {
+      agentId,
+      files,
+    }
+  }
+
+  const isAllowlistedMemoryFileRelPath = (
+    relFromRoot: string,
+    target: ReturnType<MemoryStorageTopology['resolveFileTarget']>,
+    conflictSet: ReadonlySet<string>,
+  ): boolean => {
+    if (!relFromRoot || relFromRoot.startsWith('..') || relFromRoot.includes('/.snapshots/') || relFromRoot.startsWith('.snapshots/')) {
+      return false
+    }
+    if (conflictSet.has(relFromRoot)) {
+      return true
+    }
+    if (target.kind === 'shared') {
+      return relFromRoot === 'shared/facts.md' || relFromRoot === 'shared/.forgotten.jsonl'
+    }
+    if (target.kind === 'agent') {
+      const rel = target.agentRelPath
+      if (
+        rel === 'CORE.md' ||
+        rel === 'HANDOFF.md' ||
+        rel === '.forgotten.jsonl' ||
+        rel === 'inbox/growth_proposals.md' ||
+        rel === 'inbox/quick_notes.md'
+      ) {
+        return true
+      }
+      const parts = rel.split('/')
+      if (parts.length === 2) {
+        const [dir, file] = parts
+        if (
+          (dir === 'cognition' || dir === 'journal' || dir === 'items') &&
+          file &&
+          SAFE_MD_BASENAME_RE.test(file)
+        ) {
+          return true
+        }
+      } else if (parts.length === 3) {
+        const [dir1, dir2, file] = parts
+        if (
+          ((dir1 === 'cognition' && dir2 === 'relations') ||
+            (dir1 === 'items' && dir2 === 'archive')) &&
+          file &&
+          SAFE_MD_BASENAME_RE.test(file)
+        ) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  const readMemoryFile: ApsisMemoryService['readMemoryFile'] = (rawRelPath, rawAgentId) => {
+    const trimmed = rawRelPath.trim()
+    if (!trimmed) {
+      throw badRequestError('relPath cannot be empty.')
+    }
+    if (
+      trimmed.includes('\0') ||
+      trimmed.includes('\\') ||
+      trimmed.startsWith('/') ||
+      WINDOWS_DRIVE_PREFIX_RE.test(trimmed) ||
+      trimmed.includes(':') ||
+      isAbsolute(trimmed)
+    ) {
+      throw forbiddenError(`Refusing unsafe memory file path "${rawRelPath}".`)
+    }
+    const rawSegments = trimmed.split('/')
+    if (rawSegments.some(seg => seg === '' || seg === '.' || seg === '..')) {
+      throw forbiddenError(`Refusing non-normalized or traversal memory file path "${rawRelPath}".`)
+    }
+
+    const explicitAgentId = rawAgentId !== undefined ? assertSafeAgentSlug(rawAgentId) : undefined
+    let normalizedRelPath: string
+    if (trimmed.startsWith('shared/') || trimmed.startsWith('agents/')) {
+      normalizedRelPath = trimmed
+    } else {
+      const targetAgentId = explicitAgentId ?? getDefaultAgentId()
+      normalizedRelPath = `agents/${targetAgentId}/${trimmed}`
+    }
+
+    const absPath = resolve(topology.memoryRootDir, normalizedRelPath)
+    const target = topology.resolveFileTarget(absPath)
+    const relFromRoot = toPosixRelPath(topology.memoryRootDir, absPath)
+
+    if (target.kind === 'other' || relFromRoot.startsWith('..')) {
+      throw forbiddenError(`Path "${rawRelPath}" resolves outside memoryRootDir.`)
+    }
+    if (target.kind === 'agent' && explicitAgentId && target.agentId !== explicitAgentId) {
+      throw forbiddenError(
+        `Path "${rawRelPath}" belongs to agent "${target.agentId}", not "${explicitAgentId}".`,
+      )
+    }
+
+    const conflictSet = new Set(
+      topology.scanConflictFiles(target.kind === 'agent' ? target.agentId : undefined),
+    )
+    if (!isAllowlistedMemoryFileRelPath(relFromRoot, target, conflictSet)) {
+      throw forbiddenError(`Path "${rawRelPath}" is not in the readable memory file allowlist.`)
+    }
+
+    const allowedSubrootDir =
+      target.kind === 'shared' ? topology.sharedDir : topology.forAgent(target.agentId).agentDir
+    const checked = resolveAllowedMemoryPath(topology.memoryRootDir, allowedSubrootDir, absPath)
+    if (!checked.exists || !checked.lstat) {
+      throw notFoundError(`Memory file "${relFromRoot}" does not exist.`)
+    }
+    if (!checked.lstat.isFile()) {
+      throw forbiddenError(`Refusing non-regular memory file "${relFromRoot}".`)
+    }
+
+    const { content, truncated } = readFileBoundedUtf8(
+      checked.realPath,
+      checked.lstat.size,
+      MAX_READ_MEMORY_FILE_BYTES,
+    )
+    return {
+      relPath: relFromRoot,
+      content,
+      sizeBytes: checked.lstat.size,
+      mtimeMs: Math.trunc(checked.lstat.mtimeMs),
+      truncated,
+    }
+  }
+
+  const listTombstones: ApsisMemoryService['listTombstones'] = opts => {
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    const scope: 'agent' | 'shared' = opts?.scope ?? 'agent'
+    const limit = Math.max(1, Math.min(500, Math.floor(opts?.limit ?? 100)))
+    const subrootDir = scope === 'shared' ? topology.sharedDir : topology.forAgent(agentId).agentDir
+    const filePath =
+      scope === 'shared' ? topology.sharedForgottenFile : topology.forAgent(agentId).forgottenFile
+    const checked = resolveAllowedMemoryPath(topology.memoryRootDir, subrootDir, filePath)
+    if (checked.exists && !checked.lstat?.isFile()) {
+      throw forbiddenError(
+        `Refusing non-regular tombstone file "${toPosixRelPath(topology.memoryRootDir, filePath)}".`,
+      )
+    }
+    const raw = checked.exists ? readAgentTombstonesReadOnly(checked.realPath) : []
+
+    const ranked = raw.map((entry, idx) => ({
+      entry: { ...entry, scope } satisfies MemoryTombstoneEntry,
+      ts: Number.isFinite(Date.parse(entry.createdAt)) ? Date.parse(entry.createdAt) : 0,
+      idx,
+    }))
+    ranked.sort((a, b) => b.ts - a.ts || b.idx - a.idx)
+
+    return {
+      agentId,
+      scope,
+      entries: ranked.slice(0, limit).map(r => r.entry),
+      total: ranked.length,
+    }
+  }
+
   const dispatchMemoryClientAction = async (req: MemoryClientActionRequest): Promise<unknown> => {
     switch (req.action) {
       case 'set_session_mode': {
@@ -6296,6 +8242,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       case 'forget_item': {
         return forgetItem(req.itemId, {
           ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
           ...(req.sessionId ? { sessionId: req.sessionId } : {}),
           ...(req.reason ? { reason: req.reason } : {}),
         })
@@ -6324,14 +8271,35 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         })
       }
       case 'propose_growth_draft': {
-        return proposeUserGrowthDraft({
+        if (!isMemoryEnabled()) {
+          throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
+        }
+        const draftInput = {
           title: req.title,
           proposedContent: req.proposedContent,
           ...(req.summary ? { summary: req.summary } : {}),
           ...(req.targetRelPath ? { targetRelPath: req.targetRelPath } : {}),
           ...(req.agentId ? { agentId: req.agentId } : {}),
           ...(req.sessionId ? { sessionId: req.sessionId } : {}),
-        })
+        }
+        const targetAgent = assertSafeAgentSlug(
+          req.agentId ??
+            (req.sessionId ? resolveAgentIdForSession(req.sessionId) : getDefaultAgentId()),
+        )
+        const coreInfra = getCoreInfra()
+        if (coreInfra) {
+          return coreInfra.enqueueTask({
+            kind: 'memory:propose-growth-draft',
+            label: `Create growth draft for ${targetAgent}`,
+            scopeKey: `agent:${targetAgent}`,
+            priority: 'high',
+            preemptible: false,
+            async run(taskCtx) {
+              return taskCtx.commit(() => proposeUserGrowthDraft(draftInput))
+            },
+          }).result
+        }
+        return proposeUserGrowthDraft(draftInput)
       }
       case 'review_growth_proposal': {
         return reviewGrowthProposal(req.proposalId, {
@@ -6353,7 +8321,11 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         return runDreaming(req.agentId ? { agentId: req.agentId } : undefined)
       }
       case 'preview_historical_sessions': {
-        return previewHistoricalSessions(req.agentId)
+        return previewHistoricalSessions({
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.cursor !== undefined ? { cursor: req.cursor } : {}),
+          ...(req.limit !== undefined ? { limit: req.limit } : {}),
+        })
       }
       case 'consolidate_historical_sessions': {
         return consolidateHistoricalSessions({
@@ -6361,6 +8333,98 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           ...(req.sessionIds ? { sessionIds: req.sessionIds } : {}),
           ...(req.maxSessions === undefined ? {} : { maxSessions: req.maxSessions }),
         })
+      }
+      case 'list_memory_items': {
+        return listMemoryItems({
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
+          ...(req.category ? { category: req.category } : {}),
+          ...(req.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: req.includeInvalidated }),
+          ...(req.includeArchived === undefined ? {} : { includeArchived: req.includeArchived }),
+          ...(req.offset === undefined ? {} : { offset: req.offset }),
+          ...(req.limit === undefined ? {} : { limit: req.limit }),
+        })
+      }
+      case 'search_memory': {
+        return searchMemoryItems({
+          query: req.query,
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.limit === undefined ? {} : { limit: req.limit }),
+          ...(req.includeShared === undefined ? {} : { includeShared: req.includeShared }),
+          ...(req.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: req.includeInvalidated }),
+          ...(req.bypassGreetingShortCircuit === undefined
+            ? {}
+            : { bypassGreetingShortCircuit: req.bypassGreetingShortCircuit }),
+        })
+      }
+      case 'remember_item': {
+        return rememberActionItem({
+          text: req.text,
+          ...(req.category ? { category: req.category } : {}),
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.supersedesItemId ? { supersedesItemId: req.supersedesItemId } : {}),
+          ...(req.pinned === undefined ? {} : { pinned: req.pinned }),
+        })
+      }
+      case 'update_memory_item': {
+        return updateMemoryItem({
+          itemId: req.itemId,
+          text: req.text,
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
+          ...(req.expectedFileMtimeMs === undefined
+            ? {}
+            : { expectedFileMtimeMs: req.expectedFileMtimeMs }),
+          ...(req.expectedFileSha256 === undefined
+            ? {}
+            : { expectedFileSha256: req.expectedFileSha256 }),
+          ...(req.pinned === undefined ? {} : { pinned: req.pinned }),
+        })
+      }
+      case 'list_memory_files': {
+        return listMemoryFiles(req.agentId)
+      }
+      case 'read_memory_file': {
+        return readMemoryFile(req.relPath, req.agentId)
+      }
+      case 'list_tombstones': {
+        return listTombstones({
+          ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
+          ...(req.limit === undefined ? {} : { limit: req.limit }),
+        })
+      }
+      case 'list_growth_proposals': {
+        const all = listGrowthProposals(req.agentId)
+        if (!req.status || req.status === 'all') return all
+        return all.filter(p => p.status === req.status)
+      }
+      case 'evaluate_growth_proposal': {
+        return evaluateGrowthProposalByAgent(
+          req.proposalId,
+          req.agentId ? { agentId: req.agentId } : undefined,
+        )
+      }
+      case 'list_persona_versions': {
+        return listPersonaVersions(req.agentId)
+      }
+      case 'read_diagnostic_traces': {
+        const clampedLimit = Math.max(1, Math.min(200, Math.floor(req.limit ?? 60)))
+        const safeAgent = req.agentId ? assertSafeAgentSlug(req.agentId) : undefined
+        return traceLogger.readRecent({
+          limit: clampedLimit,
+          ...(safeAgent ? { agentId: safeAgent } : {}),
+          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
+          ...(req.kind ? { kind: req.kind } : {}),
+        })
+      }
+      case 'clear_last_error': {
+        clearLastError()
+        return { cleared: true }
       }
       default: {
         throw badRequestError(`Unsupported memory action "${String((req as { action?: unknown }).action)}".`)
@@ -6463,6 +8527,11 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       reasonsObj[k] = v
     }
 
+    const bindingsObj: Record<string, string> = {}
+    for (const [k, v] of sessionAgentBindings.entries()) {
+      bindingsObj[k] = v
+    }
+
     const pendingDeleteSet = new Set<string>()
     const lineageSnap = loadSessionLineageLedger(topology.sessionLineageFile)
     for (const [sid, entry] of Object.entries(lineageSnap.sessions)) {
@@ -6471,6 +8540,13 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       }
       if (entry.modeReason && !Object.prototype.hasOwnProperty.call(reasonsObj, sid)) {
         reasonsObj[sid] = entry.modeReason
+      }
+      if (
+        typeof entry.agentId === 'string' &&
+        entry.agentId.trim() &&
+        !Object.prototype.hasOwnProperty.call(bindingsObj, sid)
+      ) {
+        bindingsObj[sid] = entry.agentId.trim()
       }
       if (entry.isGroupSession && modesObj[sid] !== 'incognito') {
         modesObj[sid] = 'readonly'
@@ -6491,13 +8567,16 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       }
     }
 
-    const bindingsObj: Record<string, string> = {}
-    for (const [k, v] of sessionAgentBindings.entries()) {
-      bindingsObj[k] = v
-    }
+    const firstEnabledAt =
+      cachedGovernanceMeta?.firstEnabledAt ??
+      loadGovernanceMeta(topology.memoryRootDir).firstEnabledAt ??
+      null
 
     return {
       revision: globalRevision,
+      enabled: isMemoryEnabled(),
+      autoDreamOnIdle: readVolatile(liveCfg().autoDreamOnIdle ?? config.autoDreamOnIdle, true),
+      firstEnabledAt,
       defaultAgentId,
       defaultSessionMemoryMode: getDefaultSessionMemoryMode(),
       memoryRootDir: topology.memoryRootDir,
@@ -6543,13 +8622,18 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       }
       const targetAgent = opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : undefined)
       const worker = getWorkerForAgent(targetAgent)
+      const disableVectorSearch = Boolean(opts.disableVectorSearch) || !isMemoryEnabled()
       return worker.searchHybrid({
         query: opts.query,
-        includeShared: opts.includeShared ?? readVolatile(config.sharePublicFacts, true),
-        limit: opts.limit ?? readVolatile(config.maxRecalledItems, 3),
+        includeShared:
+          opts.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true),
+        limit: opts.limit ?? readVolatile(liveCfg().maxRecalledItems ?? config.maxRecalledItems, 3),
         maxTokens: opts.maxTokens ?? 600,
         knownVocatives: opts.knownVocatives ?? getKnownVocativeList(),
-        timeoutMs: opts.timeoutMs ?? readVolatile(config.recallTimeoutMs, 800),
+        timeoutMs: opts.timeoutMs ?? readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+        ...(opts.bypassGreetingShortCircuit === undefined
+          ? {}
+          : { bypassGreetingShortCircuit: opts.bypassGreetingShortCircuit }),
         ...(opts.minCoverage === undefined ? {} : { minCoverage: opts.minCoverage }),
         ...(opts.minVectorSimilarity === undefined
           ? {}
@@ -6557,6 +8641,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
         ...(opts.allowDownloadWait === undefined
           ? {}
           : { allowDownloadWait: opts.allowDownloadWait }),
+        ...(disableVectorSearch ? { disableVectorSearch: true } : {}),
         ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
         ...(opts.simulateBlockMs === undefined ? {} : { simulateBlockMs: opts.simulateBlockMs }),
       })
@@ -6568,11 +8653,15 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       }
       const safeAgentId = assertSafeAgentSlug(agentId)
       const paths = topology.ensureAgentScaffold(safeAgentId)
-      const includeShared = opts?.includeShared ?? readVolatile(config.sharePublicFacts, true)
+      const includeShared =
+        opts?.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
       const sharedMarkdown = includeShared ? cas.read(topology.sharedFactsFile).content : ''
       const coreMarkdown = cas.read(paths.coreFile).content
       const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
-      const soloAwaySummary = readVolatile(config.enableAwaySoloSummary, true)
+      const soloAwaySummary = readVolatile(
+        liveCfg().enableAwaySoloSummary ?? config.enableAwaySoloSummary,
+        true,
+      )
         ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
         : null
       const mode: 'write' | 'readonly' = opts?.sessionMode ?? 'readonly'
@@ -6593,6 +8682,13 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     consolidateHistoricalSessions,
     addQuickNote,
     rememberItem,
+    rememberActionItem,
+    listMemoryItems,
+    searchMemoryItems,
+    updateMemoryItem,
+    listMemoryFiles,
+    readMemoryFile,
+    listTombstones,
     listSessionItems,
     syncSessionHandoff,
     reconcileSessionTurnReplacement,
@@ -6727,6 +8823,12 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       clearTimeout(timer)
     }
     idleDreamTimers.clear()
+    for (const timer of pendingDerivedRepairTimers.values()) {
+      clearTimeout(timer)
+    }
+    pendingDerivedRepairTimers.clear()
+    pendingDerivedRepairState.clear()
+    backgroundReconcileInFlight.clear()
     pendingDerivedPagesByAgent.clear()
     replacementRollbackPromises.clear()
     registeredSessionDisposers.clear()

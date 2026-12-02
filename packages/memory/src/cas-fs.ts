@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   rmSync,
+  statSync,
   watch,
   writeFileSync,
   type FSWatcher,
@@ -50,8 +51,43 @@ export interface CasReadResult {
   readonly sha256: string | null
 }
 
+export interface ReadOnlyFileSnapshot extends CasReadResult {
+  readonly mtimeMs: number
+}
+
 function isEnoent(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'ENOENT')
+}
+
+/**
+ * Pure read-only file snapshot (normalized LF content, SHA-256, and `mtimeMs`) that NEVER mutates
+ * `CasFileStore.knownHashes`, preventing UI browsing/searching from masking external edits from `MemoryFileWatcher`.
+ */
+export function readFileWithShaReadOnly(
+  filePath: string,
+  retryOptions: RetryFsOptions = {},
+): ReadOnlyFileSnapshot {
+  const abs = resolve(filePath)
+  if (!existsSync(abs)) {
+    return { exists: false, content: '', sha256: null, mtimeMs: 0 }
+  }
+  try {
+    const raw = readUtf8SyncWithRetry(abs, retryOptions)
+    let mtimeMs = 0
+    try {
+      mtimeMs = Math.trunc(statSync(abs).mtimeMs)
+    } catch {
+      mtimeMs = 0
+    }
+    const content = normalizeLf(raw)
+    const sha256 = sha256Utf8(content)
+    return { exists: true, content, sha256, mtimeMs }
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { exists: false, content: '', sha256: null, mtimeMs: 0 }
+    }
+    throw err
+  }
 }
 
 /**

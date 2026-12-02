@@ -1,23 +1,15 @@
 import { existsSync } from 'node:fs'
-import type { CasFileStore } from './cas-fs.js'
+import { readFileWithShaReadOnly, type CasFileStore } from './cas-fs.js'
 import { prepareFtsSearchQuery, tokenizeForFtsIndex } from './tokenizer.js'
+import type { ForgottenTombstoneEntry } from './types.js'
+
+export type { ForgottenTombstoneEntry }
 
 /**
  * Plain-text `.forgotten.jsonl` tombstone ledger (`Spec §3.1 & §5.4.3`).
  * Travels inside exported `.md` memory bundles so rebuilding `index.sqlite` from scratch
  * or running offline `Dreaming` NEVER resurrects explicitly forgotten memories.
  */
-
-export interface ForgottenTombstoneEntry {
-  readonly tombstoneId: string
-  readonly itemId?: string
-  /** Source turn anchors permanently blocked from re-extraction (`e.g. s_42#t8-12`). */
-  readonly srcAnchors: readonly string[]
-  /** Desensitized normalized token fingerprint (never stores raw sensitive secrets). */
-  readonly tokenFingerprint: readonly string[]
-  readonly createdAt: string
-  readonly reason?: string
-}
 
 export function buildDesensitizedFingerprint(text: string): string[] {
   const prepared = prepareFtsSearchQuery(text)
@@ -86,6 +78,12 @@ export function readAgentTombstones(cas: CasFileStore, forgottenFilePath: string
   return parseForgottenJsonl(cas.read(forgottenFilePath).content)
 }
 
+export function readAgentTombstonesReadOnly(forgottenFilePath: string): ForgottenTombstoneEntry[] {
+  const snap = readFileWithShaReadOnly(forgottenFilePath)
+  if (!snap.exists) return []
+  return parseForgottenJsonl(snap.content)
+}
+
 function parseSessionTurnSpan(anchor: string): { sessionId: string; start: number; end: number } | null {
   const m = /^s_([^#]+)#t(\d+)(?:-(\d+))?$/u.exec(anchor.trim())
   if (!m?.[1] || !m[2]) return null
@@ -111,8 +109,18 @@ export function isBlockedByTombstone(
   candidateText: string,
   candidateSrc: readonly string[],
   tombstones: readonly ForgottenTombstoneEntry[],
+  candidateItemId?: string,
 ): boolean {
   if (tombstones.length === 0) return false
+
+  const trimmedItemId = candidateItemId?.trim()
+  if (trimmedItemId) {
+    for (const tomb of tombstones) {
+      if (tomb.itemId && tomb.itemId === trimmedItemId) {
+        return true
+      }
+    }
+  }
 
   for (const tomb of tombstones) {
     for (const cSrc of candidateSrc) {

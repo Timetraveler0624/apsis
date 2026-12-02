@@ -19,6 +19,7 @@ import {
 import { parseHandoffDocument, serializeHandoffDocument } from './handoff.js'
 import {
   assertSafeAgentSlug,
+  resolveAllowedMemoryPath,
   toPosixRelPath,
   type AgentMemoryPaths,
   type MemoryStorageTopology,
@@ -146,10 +147,18 @@ export function renderCoreDerivedMarkdown(
 ): string {
   const nextBlocks = preserveTopAndPinnedBlocks(existingCoreMarkdown, '# Core Memory Snapshot')
 
+  const isPinnedAtomic = (item: AtomicMemoryItem): boolean =>
+    item.extraMeta?.pinned === 'true' || item.extraMeta?.pinned === '1'
+
   // Filter suppressed keys BEFORE slicing so suppressed items never consume top-30 / top-8 slots (`CR-P2-14`)!
   const topFacts = [...activeFacts]
     .filter(item => item.extraMeta?.tier !== '1' && !suppressedKeys.has(item.id))
-    .sort((a, b) => (b.proof ?? 1) - (a.proof ?? 1) || b.since.localeCompare(a.since))
+    .sort(
+      (a, b) =>
+        Number(isPinnedAtomic(b)) - Number(isPinnedAtomic(a)) ||
+        (b.proof ?? 1) - (a.proof ?? 1) ||
+        b.since.localeCompare(a.since),
+    )
     .slice(0, 30)
 
   if (topFacts.length > 0) {
@@ -169,7 +178,11 @@ export function renderCoreDerivedMarkdown(
 
   const topExp = [...activeExperiences]
     .filter(item => !suppressedKeys.has(item.id))
-    .sort((a, b) => b.since.localeCompare(a.since))
+    .sort(
+      (a, b) =>
+        Number(isPinnedAtomic(b)) - Number(isPinnedAtomic(a)) ||
+        b.since.localeCompare(a.since),
+    )
     .slice(0, 8)
 
   if (topExp.length > 0) {
@@ -325,6 +338,8 @@ export function renderRelationCardDerivedMarkdown(
  * `cognition/worldview.md`, and `cognition/relations/*.md`) from remaining active atomic items,
  * ALWAYS synchronously updating `.snapshots/baseline/<relPath>` in the exact same step (`Clair 2B Convention #1`)!
  */
+export type DerivedPageScope = 'core' | 'self' | 'worldview' | 'relations'
+
 export function regenerateAgentDerivedPagesSync(options: {
   readonly paths: AgentMemoryPaths
   readonly cas: CasFileStore
@@ -332,8 +347,15 @@ export function regenerateAgentDerivedPagesSync(options: {
   readonly activeFacts?: readonly AtomicMemoryItem[]
   readonly activeExperiences?: readonly AtomicMemoryItem[]
   readonly synthesizedSelfNarrative?: string | null
+  readonly pages?: readonly DerivedPageScope[]
 }): string[] {
   const { paths, cas, todayDate } = options
+  const targetPages = new Set<DerivedPageScope>(
+    options.pages ?? ['core', 'self', 'worldview', 'relations'],
+  )
+  if (targetPages.size === 0) {
+    return []
+  }
   const suppressedKeys = loadSuppressedDerivedKeySet(paths.suppressedDerivedFile)
 
   const activeFacts =
@@ -416,95 +438,103 @@ export function regenerateAgentDerivedPagesSync(options: {
   }
 
   // 1. `CORE.md`
-  writeDerivedPageWithBaseline(paths.coreFile, cur =>
-    renderCoreDerivedMarkdown(cur, activeFacts, activeExp, suppressedKeys),
-  )
+  if (targetPages.has('core')) {
+    writeDerivedPageWithBaseline(paths.coreFile, cur =>
+      renderCoreDerivedMarkdown(cur, activeFacts, activeExp, suppressedKeys),
+    )
+  }
 
   // 2. `cognition/self.md`
-  const selfItems = activeFacts.filter(i => /^我/u.test(i.text.trim()) || i.extraMeta?.topic === 'self')
-  writeDerivedPageWithBaseline(paths.selfCognitionFile, cur =>
-    renderSelfCognitionDerivedMarkdown(
-      cur,
-      selfItems,
-      options.synthesizedSelfNarrative ?? null,
-      suppressedKeys,
-    ),
-  )
+  if (targetPages.has('self')) {
+    const selfItems = activeFacts.filter(i => /^我/u.test(i.text.trim()) || i.extraMeta?.topic === 'self')
+    writeDerivedPageWithBaseline(paths.selfCognitionFile, cur =>
+      renderSelfCognitionDerivedMarkdown(
+        cur,
+        selfItems,
+        options.synthesizedSelfNarrative ?? null,
+        suppressedKeys,
+      ),
+    )
+  }
 
   // 3. `cognition/worldview.md`
-  const worldviewItems = [...activeFacts, ...activeExp].filter(
-    i => i.extraMeta?.topic === 'worldview',
-  )
-  if (worldviewItems.length > 0 || existsSync(paths.worldviewFile)) {
-    writeDerivedPageWithBaseline(paths.worldviewFile, cur =>
-      renderWorldviewDerivedMarkdown(cur, worldviewItems, suppressedKeys),
+  if (targetPages.has('worldview')) {
+    const worldviewItems = [...activeFacts, ...activeExp].filter(
+      i => i.extraMeta?.topic === 'worldview',
     )
+    if (worldviewItems.length > 0 || existsSync(paths.worldviewFile)) {
+      writeDerivedPageWithBaseline(paths.worldviewFile, cur =>
+        renderWorldviewDerivedMarkdown(cur, worldviewItems, suppressedKeys),
+      )
+    }
   }
 
   // 4. `cognition/relations/<personSlug>.md` (Tier 1 & Tier 0 impression cards)
-  const itemsByPerson = new Map<string, { displayName: string; items: AtomicMemoryItem[] }>()
-  for (const item of [...activeFacts, ...activeExp]) {
-    const rawPerson = item.extraMeta?.person
-    if (!rawPerson) continue
-    const slug = sanitizePersonSlug(rawPerson)
-    if (!slug) continue
-    const display = item.extraMeta?.person_name
-      ? decodeURIComponent(item.extraMeta.person_name)
-      : rawPerson
-    let group = itemsByPerson.get(slug)
-    if (!group) {
-      group = { displayName: display, items: [] }
-      itemsByPerson.set(slug, group)
-    }
-    group.items.push(item)
-  }
-
-  const existingRelationSlugs = new Set<string>()
-  if (existsSync(paths.relationsDir)) {
-    for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.md')) {
-        existingRelationSlugs.add(entry.name.slice(0, -3))
+  if (targetPages.has('relations')) {
+    const itemsByPerson = new Map<string, { displayName: string; items: AtomicMemoryItem[] }>()
+    for (const item of [...activeFacts, ...activeExp]) {
+      const rawPerson = item.extraMeta?.person
+      if (!rawPerson) continue
+      const slug = sanitizePersonSlug(rawPerson)
+      if (!slug) continue
+      const display = item.extraMeta?.person_name
+        ? decodeURIComponent(item.extraMeta.person_name)
+        : rawPerson
+      let group = itemsByPerson.get(slug)
+      if (!group) {
+        group = { displayName: display, items: [] }
+        itemsByPerson.set(slug, group)
       }
+      group.items.push(item)
     }
-  }
 
-  const allSlugs = new Set<string>([...itemsByPerson.keys(), ...existingRelationSlugs])
-  for (const slug of allSlugs) {
-    const cardPath = join(paths.relationsDir, `${slug}.md`)
-    const rel = toPosixRelPath(paths.agentDir, cardPath)
-    const baselinePath = join(paths.baselineDir, rel)
-    const group = itemsByPerson.get(slug)
-
-    if (!group || group.items.length === 0) {
-      if (!existsSync(cardPath)) continue
-      // Protect concurrent unflushed manual edits BEFORE deciding whether the card is empty (`C-P1-12`)!
-      const { baseContent, expectedSha, curPage, curBaseline } =
-        protectConcurrentManualEdits(cardPath)
-      const rendered = renderRelationCardDerivedMarkdown(baseContent, slug, [], suppressedKeys)
-      if (!rendered.hasNonHeadingContent) {
-        // All supporting atomic items were deleted and no user `pinned` blocks exist -> remove empty card & baseline!
-        rmSync(cardPath, { force: true })
-        cas.forgetHash(cardPath)
-        rmSync(baselinePath, { force: true })
-        cas.forgetHash(baselinePath)
-        refreshedRelPaths.push(rel)
-      } else {
-        const nextContent = rendered.markdown
-        if (!curPage.exists || nextContent !== baseContent) {
-          cas.write(cardPath, nextContent, expectedSha)
-          cas.write(baselinePath, nextContent)
-          refreshedRelPaths.push(rel)
-        } else if (!curBaseline.exists || curBaseline.content !== nextContent) {
-          cas.write(baselinePath, nextContent)
+    const existingRelationSlugs = new Set<string>()
+    if (existsSync(paths.relationsDir)) {
+      for (const entry of readdirSync(paths.relationsDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith('.md')) {
+          existingRelationSlugs.add(entry.name.slice(0, -3))
         }
       }
-      continue
     }
 
-    writeDerivedPageWithBaseline(cardPath, cur =>
-      renderRelationCardDerivedMarkdown(cur, group.displayName, group.items, suppressedKeys)
-        .markdown,
-    )
+    const allSlugs = new Set<string>([...itemsByPerson.keys(), ...existingRelationSlugs])
+    for (const slug of allSlugs) {
+      const cardPath = join(paths.relationsDir, `${slug}.md`)
+      const rel = toPosixRelPath(paths.agentDir, cardPath)
+      const baselinePath = join(paths.baselineDir, rel)
+      const group = itemsByPerson.get(slug)
+
+      if (!group || group.items.length === 0) {
+        if (!existsSync(cardPath)) continue
+        // Protect concurrent unflushed manual edits BEFORE deciding whether the card is empty (`C-P1-12`)!
+        const { baseContent, expectedSha, curPage, curBaseline } =
+          protectConcurrentManualEdits(cardPath)
+        const rendered = renderRelationCardDerivedMarkdown(baseContent, slug, [], suppressedKeys)
+        if (!rendered.hasNonHeadingContent) {
+          // All supporting atomic items were deleted and no user `pinned` blocks exist -> remove empty card & baseline!
+          rmSync(cardPath, { force: true })
+          cas.forgetHash(cardPath)
+          rmSync(baselinePath, { force: true })
+          cas.forgetHash(baselinePath)
+          refreshedRelPaths.push(rel)
+        } else {
+          const nextContent = rendered.markdown
+          if (!curPage.exists || nextContent !== baseContent) {
+            cas.write(cardPath, nextContent, expectedSha)
+            cas.write(baselinePath, nextContent)
+            refreshedRelPaths.push(rel)
+          } else if (!curBaseline.exists || curBaseline.content !== nextContent) {
+            cas.write(baselinePath, nextContent)
+          }
+        }
+        continue
+      }
+
+      writeDerivedPageWithBaseline(cardPath, cur =>
+        renderRelationCardDerivedMarkdown(cur, group.displayName, group.items, suppressedKeys)
+          .markdown,
+      )
+    }
   }
 
   return refreshedRelPaths
@@ -1894,6 +1924,7 @@ export function executeSessionMemoryCascadeSync(options: {
 export function executeExplicitForgetItemSync(options: {
   readonly agentId: string
   readonly itemId: string
+  readonly scope?: 'agent' | 'shared'
   readonly reason?: string
   readonly topology: MemoryStorageTopology
   readonly cas: CasFileStore
@@ -1913,22 +1944,42 @@ export function executeExplicitForgetItemSync(options: {
   }
 
   const archiveFiles: string[] = []
-  if (existsSync(paths.archiveDir)) {
-    for (const entry of readdirSync(paths.archiveDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.md')) {
-        archiveFiles.push(join(paths.archiveDir, entry.name))
+  if (options.scope !== 'shared') {
+    const checkedArchiveDir = resolveAllowedMemoryPath(
+      options.topology.memoryRootDir,
+      paths.agentDir,
+      paths.archiveDir,
+    )
+    if (checkedArchiveDir.exists && checkedArchiveDir.lstat?.isDirectory()) {
+      for (const entry of readdirSync(checkedArchiveDir.realPath, { withFileTypes: true })) {
+        if (!entry.isSymbolicLink() && entry.isFile() && entry.name.endsWith('.md')) {
+          archiveFiles.push(join(paths.archiveDir, entry.name))
+        }
       }
     }
   }
 
-  const candidateFiles = [
-    ...(options.sharePublicFacts ? [options.topology.sharedFactsFile] : []),
-    paths.itemFiles.facts_and_prefs,
-    paths.itemFiles.experiences,
-    paths.itemFiles.observations,
-    paths.itemFiles.passersby,
-    ...archiveFiles,
-  ]
+  const candidateFiles: readonly { readonly filePath: string; readonly subrootDir: string }[] =
+    options.scope === 'shared'
+      ? [{ filePath: options.topology.sharedFactsFile, subrootDir: options.topology.sharedDir }]
+      : options.scope === 'agent'
+        ? [
+            { filePath: paths.itemFiles.facts_and_prefs, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.experiences, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.observations, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.passersby, subrootDir: paths.agentDir },
+            ...archiveFiles.map(filePath => ({ filePath, subrootDir: paths.agentDir })),
+          ]
+        : [
+            ...(options.sharePublicFacts
+              ? [{ filePath: options.topology.sharedFactsFile, subrootDir: options.topology.sharedDir }]
+              : []),
+            { filePath: paths.itemFiles.facts_and_prefs, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.experiences, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.observations, subrootDir: paths.agentDir },
+            { filePath: paths.itemFiles.passersby, subrootDir: paths.agentDir },
+            ...archiveFiles.map(filePath => ({ filePath, subrootDir: paths.agentDir })),
+          ]
 
   let foundItem: AtomicMemoryItem | null = null
   let hitFilePath: string | null = null
@@ -1936,8 +1987,9 @@ export function executeExplicitForgetItemSync(options: {
   let hitRemainingNodes: AtomicDocNode[] | null = null
   let removedFromRelPath: string | undefined
 
-  for (const filePath of candidateFiles) {
-    if (!existsSync(filePath)) continue
+  for (const { filePath, subrootDir } of candidateFiles) {
+    const checked = resolveAllowedMemoryPath(options.topology.memoryRootDir, subrootDir, filePath)
+    if (!checked.exists || !checked.lstat?.isFile()) continue
     const curRead = options.cas.read(filePath)
     const doc = parseAtomicDocument(curRead.content)
     const hitNode = doc.nodes.find(n => n.kind === 'atomic' && n.item.id === targetId)
@@ -1964,6 +2016,11 @@ export function executeExplicitForgetItemSync(options: {
   const targetForgottenFile = isSharedFact
     ? options.topology.sharedForgottenFile
     : paths.forgottenFile
+  resolveAllowedMemoryPath(
+    options.topology.memoryRootDir,
+    isSharedFact ? options.topology.sharedDir : paths.agentDir,
+    targetForgottenFile,
+  )
 
   const nowIso = options.nowIso ?? new Date().toISOString()
   // Scrub any secrets BEFORE extracting desensitized token fingerprint (`Spec §5.4.3`: never store raw secrets in tombstone!)
@@ -2005,11 +2062,13 @@ export function executeExplicitForgetItemSync(options: {
     hitReadSha,
   )
 
-  const refreshedDerivedPages = regenerateAgentDerivedPagesSync({
-    paths,
-    cas: options.cas,
-    todayDate: options.todayDate,
-  })
+  const refreshedDerivedPages = isSharedFact
+    ? []
+    : regenerateAgentDerivedPagesSync({
+        paths,
+        cas: options.cas,
+        todayDate: options.todayDate,
+      })
 
   return {
     found: true,

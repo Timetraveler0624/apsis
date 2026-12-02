@@ -115,10 +115,9 @@ function canonicalTargetFileKey(filePath: string): string {
 }
 
 /**
- * Compute 12-hex unkeyed SHA-256 content integrity guard over canonicalized proposal fields (`CR-P2-06`, `R2-P1-04`, `A-P2-09`).
- * Protects against accidental plain-text drift, unreviewed wording edits, or retargeting the underlying persona file.
+ * Compute full 64-hex canonical SHA-256 hash over normalized proposal fields (used for in-flight TOCTOU guards).
  */
-export function computeGrowthProposalContentSig(input: {
+export function computeGrowthProposalSnapshotHash(input: {
   readonly title?: string
   readonly proposedContent?: string
   readonly summary: string
@@ -134,7 +133,20 @@ export function computeGrowthProposalContentSig(input: {
       `${norm.targetRelPath ?? ''}\n---\n${norm.title}\n---\n${norm.summary}\n---\n${norm.proposedContent ?? ''}${fileSuffix}`,
     )
     .digest('hex')
-    .slice(0, 12)
+}
+
+/**
+ * Compute 12-hex unkeyed SHA-256 content integrity guard over canonicalized proposal fields (`CR-P2-06`, `R2-P1-04`, `A-P2-09`).
+ * Protects against accidental plain-text drift, unreviewed wording edits, or retargeting the underlying persona file.
+ */
+export function computeGrowthProposalContentSig(input: {
+  readonly title?: string
+  readonly proposedContent?: string
+  readonly summary: string
+  readonly targetRelPath?: string
+  readonly resolvedTargetFilePath?: string
+}): string {
+  return computeGrowthProposalSnapshotHash(input).slice(0, 12)
 }
 
 function buildOuterBacktickFence(content: string): string {
@@ -554,6 +566,8 @@ export function applyAgentEvaluationToProposal(options: {
   readonly cas: CasFileStore
   readonly proposalId: string
   readonly evaluation: AgentGrowthEvaluationOutput
+  readonly expectedSnapshotHash?: string
+  readonly expectedTargetRelPath?: string
   readonly nowIso?: string
 }): GrowthProposalRecord {
   const curRead = options.cas.read(options.paths.growthProposalsFile)
@@ -571,6 +585,27 @@ export function applyAgentEvaluationToProposal(options: {
   if (prev.status !== 'pending') {
     throw makeClientError(
       `[apsis-memory] Growth proposal "${options.proposalId}" is already ${prev.status}.`,
+      409,
+      'APSIS_MEMORY_CONFLICT',
+    )
+  }
+
+  if (options.expectedSnapshotHash !== undefined) {
+    const currentHash = computeGrowthProposalSnapshotHash(prev)
+    if (currentHash !== options.expectedSnapshotHash) {
+      throw makeClientError(
+        `[apsis-memory] Growth proposal "${options.proposalId}" was modified while evaluation was in progress; refusing to apply stale agent evaluation.`,
+        409,
+        'APSIS_MEMORY_CONFLICT',
+      )
+    }
+  }
+  if (
+    options.expectedTargetRelPath !== undefined &&
+    (prev.targetRelPath ?? '') !== options.expectedTargetRelPath
+  ) {
+    throw makeClientError(
+      `[apsis-memory] Growth proposal "${options.proposalId}" target changed while evaluation was in progress; refusing to apply stale agent evaluation.`,
       409,
       'APSIS_MEMORY_CONFLICT',
     )

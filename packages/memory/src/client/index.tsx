@@ -13,12 +13,28 @@ import type {
   ForgetItemResult,
   GrowthProposalSummary,
   HistoricalSessionsPreview,
+  ListGrowthProposalsOptions,
+  ListMemoryFilesResult,
+  ListMemoryItemsOptions,
+  ListMemoryItemsResult,
   ListSessionItemsOptions,
+  ListTombstonesOptions,
+  ListTombstonesResult,
   MemoryClientActionRequest,
   MemoryEditableSettings,
+  MemoryFileReadResult,
+  MemorySearchResult,
+  MemoryTraceEntry,
   PersonaVersionBackupSummary,
+  PreviewHistoricalSessionsOptions,
+  ReadDiagnosticTracesOptions,
+  RememberActionOptions,
+  RememberItemResult,
+  SearchMemoryItemsOptions,
   SessionMemoryItemSummary,
   SessionMemoryMode,
+  UpdateMemoryItemOptions,
+  UpdateMemoryItemResult,
 } from '../types.js'
 
 import {
@@ -54,7 +70,12 @@ export interface ApsisMemoryClientService {
   bindSessionToAgent(sessionId: string, agentId: string): Promise<void>
   forgetItem(
     itemId: string,
-    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
+    options?: {
+      readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
+      readonly sessionId?: string
+      readonly reason?: string
+    },
   ): Promise<ForgetItemResult>
   listSessionItems(
     sessionId: string,
@@ -86,12 +107,28 @@ export interface ApsisMemoryClientService {
   rollbackPersonaVersion(versionId: string, agentId?: string): Promise<PersonaVersionBackupSummary>
   addQuickNote(text: string, agentId?: string, sessionId?: string): Promise<{ readonly itemId: string }>
   runDreaming(agentId?: string): Promise<unknown>
-  previewHistoricalSessions(agentId?: string): Promise<HistoricalSessionsPreview>
+  previewHistoricalSessions(
+    options?: string | PreviewHistoricalSessionsOptions,
+  ): Promise<HistoricalSessionsPreview>
   consolidateHistoricalSessions(options?: {
     readonly agentId?: string
     readonly sessionIds?: readonly string[]
     readonly maxSessions?: number
   }): Promise<unknown>
+  listMemoryItems(options?: ListMemoryItemsOptions): Promise<ListMemoryItemsResult>
+  searchMemory(options: SearchMemoryItemsOptions): Promise<MemorySearchResult>
+  rememberItem(options: RememberActionOptions): Promise<RememberItemResult>
+  updateMemoryItem(options: UpdateMemoryItemOptions): Promise<UpdateMemoryItemResult>
+  listMemoryFiles(agentId?: string): Promise<ListMemoryFilesResult>
+  readMemoryFile(relPath: string, agentId?: string): Promise<MemoryFileReadResult>
+  listTombstones(options?: ListTombstonesOptions): Promise<ListTombstonesResult>
+  listGrowthProposals(
+    options?: string | ListGrowthProposalsOptions,
+  ): Promise<readonly GrowthProposalSummary[]>
+  evaluateGrowthProposal(proposalId: string, agentId?: string): Promise<GrowthProposalSummary>
+  listPersonaVersions(agentId?: string): Promise<readonly PersonaVersionBackupSummary[]>
+  readDiagnosticTraces(options?: ReadDiagnosticTracesOptions): Promise<readonly MemoryTraceEntry[]>
+  clearLastError(): Promise<{ readonly cleared: boolean }>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -167,6 +204,20 @@ export function apply(ctx: Context): () => void {
     void refreshSnapshot()
   }
 
+  const READ_ONLY_ACTIONS = new Set<MemoryClientActionRequest['action']>([
+    'list_session_items',
+    'preview_delete_session',
+    'preview_historical_sessions',
+    'list_memory_items',
+    'search_memory',
+    'list_memory_files',
+    'read_memory_file',
+    'list_tombstones',
+    'list_growth_proposals',
+    'list_persona_versions',
+    'read_diagnostic_traces',
+  ])
+
   const invokeAction = async <R = unknown>(
     request: MemoryClientActionRequest,
     options?: { readonly skipRefresh?: boolean },
@@ -191,7 +242,7 @@ export function apply(ctx: Context): () => void {
       ;(err as Error & { statusCode?: number }).statusCode = resp.status
       throw err
     }
-    if (!options?.skipRefresh && request.action !== 'list_session_items') {
+    if (!options?.skipRefresh && !READ_ONLY_ACTIONS.has(request.action)) {
       await refreshSnapshot()
     }
     return payload.result as R
@@ -210,6 +261,7 @@ export function apply(ctx: Context): () => void {
         action: 'forget_item',
         itemId,
         ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
       }),
@@ -279,17 +331,150 @@ export function apply(ctx: Context): () => void {
         action: 'run_dreaming',
         ...(agentId ? { agentId } : {}),
       }),
-    previewHistoricalSessions: agentId =>
-      invokeAction<HistoricalSessionsPreview>({
-        action: 'preview_historical_sessions',
-        ...(agentId ? { agentId } : {}),
-      }),
+    previewHistoricalSessions: options => {
+      const normalized: PreviewHistoricalSessionsOptions =
+        typeof options === 'string' ? { agentId: options } : (options ?? {})
+      return invokeAction<HistoricalSessionsPreview>(
+        {
+          action: 'preview_historical_sessions',
+          ...(normalized.agentId ? { agentId: normalized.agentId } : {}),
+          ...(normalized.cursor !== undefined ? { cursor: normalized.cursor } : {}),
+          ...(normalized.limit !== undefined ? { limit: normalized.limit } : {}),
+        },
+        { skipRefresh: true },
+      )
+    },
     consolidateHistoricalSessions: opts =>
       invokeAction({
         action: 'consolidate_historical_sessions',
         ...(opts?.agentId ? { agentId: opts.agentId } : {}),
         ...(opts?.sessionIds ? { sessionIds: opts.sessionIds } : {}),
         ...(opts?.maxSessions === undefined ? {} : { maxSessions: opts.maxSessions }),
+      }),
+    listMemoryItems: opts =>
+      invokeAction<ListMemoryItemsResult>(
+        {
+          action: 'list_memory_items',
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.scope ? { scope: opts.scope } : {}),
+          ...(opts?.category ? { category: opts.category } : {}),
+          ...(opts?.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: opts.includeInvalidated }),
+          ...(opts?.includeArchived === undefined ? {} : { includeArchived: opts.includeArchived }),
+          ...(opts?.offset === undefined ? {} : { offset: opts.offset }),
+          ...(opts?.limit === undefined ? {} : { limit: opts.limit }),
+        },
+        { skipRefresh: true },
+      ),
+    searchMemory: opts =>
+      invokeAction<MemorySearchResult>(
+        {
+          action: 'search_memory',
+          query: opts.query,
+          ...(opts.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts.limit === undefined ? {} : { limit: opts.limit }),
+          ...(opts.includeShared === undefined ? {} : { includeShared: opts.includeShared }),
+          ...(opts.includeInvalidated === undefined
+            ? {}
+            : { includeInvalidated: opts.includeInvalidated }),
+          ...(opts.bypassGreetingShortCircuit === undefined
+            ? {}
+            : { bypassGreetingShortCircuit: opts.bypassGreetingShortCircuit }),
+        },
+        { skipRefresh: true },
+      ),
+    rememberItem: opts =>
+      invokeAction<RememberItemResult>({
+        action: 'remember_item',
+        text: opts.text,
+        ...(opts.category ? { category: opts.category } : {}),
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.supersedesItemId ? { supersedesItemId: opts.supersedesItemId } : {}),
+        ...(opts.pinned === undefined ? {} : { pinned: opts.pinned }),
+      }),
+    updateMemoryItem: opts =>
+      invokeAction<UpdateMemoryItemResult>({
+        action: 'update_memory_item',
+        itemId: opts.itemId,
+        text: opts.text,
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.scope ? { scope: opts.scope } : {}),
+        ...(opts.expectedFileMtimeMs === undefined
+          ? {}
+          : { expectedFileMtimeMs: opts.expectedFileMtimeMs }),
+        ...(opts.expectedFileSha256 === undefined
+          ? {}
+          : { expectedFileSha256: opts.expectedFileSha256 }),
+        ...(opts.pinned === undefined ? {} : { pinned: opts.pinned }),
+      }),
+    listMemoryFiles: agentId =>
+      invokeAction<ListMemoryFilesResult>(
+        {
+          action: 'list_memory_files',
+          ...(agentId ? { agentId } : {}),
+        },
+        { skipRefresh: true },
+      ),
+    readMemoryFile: (relPath, agentId) =>
+      invokeAction<MemoryFileReadResult>(
+        {
+          action: 'read_memory_file',
+          relPath,
+          ...(agentId ? { agentId } : {}),
+        },
+        { skipRefresh: true },
+      ),
+    listTombstones: opts =>
+      invokeAction<ListTombstonesResult>(
+        {
+          action: 'list_tombstones',
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.scope ? { scope: opts.scope } : {}),
+          ...(opts?.limit === undefined ? {} : { limit: opts.limit }),
+        },
+        { skipRefresh: true },
+      ),
+    listGrowthProposals: options => {
+      const normalized: ListGrowthProposalsOptions =
+        typeof options === 'string' ? { agentId: options } : (options ?? {})
+      return invokeAction<readonly GrowthProposalSummary[]>(
+        {
+          action: 'list_growth_proposals',
+          ...(normalized.agentId ? { agentId: normalized.agentId } : {}),
+          ...(normalized.status ? { status: normalized.status } : {}),
+        },
+        { skipRefresh: true },
+      )
+    },
+    evaluateGrowthProposal: (proposalId, agentId) =>
+      invokeAction<GrowthProposalSummary>({
+        action: 'evaluate_growth_proposal',
+        proposalId,
+        ...(agentId ? { agentId } : {}),
+      }),
+    listPersonaVersions: agentId =>
+      invokeAction<readonly PersonaVersionBackupSummary[]>(
+        {
+          action: 'list_persona_versions',
+          ...(agentId ? { agentId } : {}),
+        },
+        { skipRefresh: true },
+      ),
+    readDiagnosticTraces: opts =>
+      invokeAction<readonly MemoryTraceEntry[]>(
+        {
+          action: 'read_diagnostic_traces',
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+          ...(opts?.kind ? { kind: opts.kind } : {}),
+          ...(opts?.limit === undefined ? {} : { limit: opts.limit }),
+        },
+        { skipRefresh: true },
+      ),
+    clearLastError: () =>
+      invokeAction<{ readonly cleared: boolean }>({
+        action: 'clear_last_error',
       }),
   })
   ctx.slots.provideRoot({ hooks: { apsisMemory: store } })

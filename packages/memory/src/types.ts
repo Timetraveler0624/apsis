@@ -114,6 +114,7 @@ export interface GrowthProposalSummary {
   readonly direction: 'agent_to_user' | 'user_to_agent'
   readonly status: 'pending' | 'accepted' | 'rejected'
   readonly createdAt: string
+  readonly updatedAt?: string
   readonly title: string
   readonly summary: string
   readonly evidenceSrc: readonly string[]
@@ -143,12 +144,29 @@ export interface DeleteSessionCascadePreview {
   readonly isLive: boolean
 }
 
+export interface HistoricalSessionPreviewItem {
+  readonly sessionId: string
+  readonly title?: string
+  readonly updatedAt?: number
+  readonly turnCount: number
+  readonly estimatedInputTokens: number
+}
+
+export interface PreviewHistoricalSessionsOptions {
+  readonly agentId?: string
+  readonly cursor?: string
+  readonly limit?: number
+}
+
 export interface HistoricalSessionsPreview {
   readonly agentId: string
   readonly sessionIds: readonly string[]
   readonly sessionCount: number
   readonly totalTurns: number
   readonly estimatedInputTokens: number
+  readonly items: readonly HistoricalSessionPreviewItem[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
 }
 
 export interface DeleteSessionCascadeResult {
@@ -208,6 +226,8 @@ export interface ForgetItemResult {
 
 export type RememberableCategory = 'facts_and_prefs' | 'experiences' | 'observations'
 
+export type RememberActionCategory = RememberableCategory | 'shared_facts'
+
 export interface RememberItemOptions {
   readonly text: string
   readonly category?: RememberableCategory
@@ -215,12 +235,21 @@ export interface RememberItemOptions {
   readonly agentId?: string
   readonly sessionId?: string
   readonly turnNumber?: number
+  readonly pinned?: boolean
+}
+
+export interface RememberActionOptions {
+  readonly text: string
+  readonly category?: RememberActionCategory
+  readonly agentId?: string
+  readonly supersedesItemId?: string
+  readonly pinned?: boolean
 }
 
 export interface RememberItemResult {
   readonly saved: boolean
   readonly itemId?: string
-  readonly category?: RememberableCategory
+  readonly category?: RememberActionCategory
   readonly src?: string
   readonly fileRelPath?: string
   readonly supersededItemId?: string
@@ -233,6 +262,174 @@ export interface RememberItemResult {
     | 'blocked_by_tombstone'
     | 'supersede_target_not_found'
   readonly hint?: string
+}
+
+export interface MemoryBrowserItem {
+  readonly itemId: string
+  readonly text: string
+  readonly category: AtomicItemCategory
+  readonly scope: 'agent' | 'shared'
+  readonly agentId: string
+  /** POSIX relative path under `memoryRootDir` (e.g. `agents/main/items/facts_and_prefs.md` or `shared/facts.md`). */
+  readonly fileRelPath: string
+  readonly since: string
+  readonly updatedAt?: number
+  readonly invalidAt?: string
+  readonly invalidReason?: string
+  readonly supersedes?: string
+  readonly archived: boolean
+  readonly pinned: boolean
+  readonly src: readonly string[]
+  readonly proofCount: number
+  readonly sourceKind: MemorySourceKind
+  readonly fileMtimeMs: number
+  readonly fileSha256?: string
+}
+
+export interface ListMemoryItemsOptions {
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly category?: AtomicItemCategory
+  readonly includeInvalidated?: boolean
+  readonly includeArchived?: boolean
+  readonly offset?: number
+  readonly limit?: number
+}
+
+export interface ListMemoryItemsResult {
+  readonly agentId: string
+  readonly scope: 'agent' | 'shared'
+  readonly items: readonly MemoryBrowserItem[]
+  readonly total: number
+  readonly hasMore: boolean
+}
+
+export interface SearchMemoryItemsOptions {
+  readonly query: string
+  readonly agentId?: string
+  readonly limit?: number
+  readonly includeShared?: boolean
+  readonly includeInvalidated?: boolean
+  readonly bypassGreetingShortCircuit?: boolean
+}
+
+export interface MemorySearchHit extends MemoryBrowserItem {
+  readonly textPreview: string
+  readonly score: number
+  readonly channel: RecallMatchChannel | 'substring'
+}
+
+export interface MemorySearchResult {
+  readonly agentId: string
+  readonly query: string
+  readonly hits: readonly MemorySearchHit[]
+  readonly total: number
+  readonly timedOut: boolean
+  readonly shortCircuitedGreeting: boolean
+  readonly elapsedMs: number
+}
+
+export interface UpdateMemoryItemOptions {
+  readonly itemId: string
+  readonly text: string
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly expectedFileMtimeMs?: number
+  readonly expectedFileSha256?: string
+  readonly pinned?: boolean
+}
+
+export interface UpdateMemoryItemResult {
+  readonly item: MemoryBrowserItem
+  readonly redactedSecrets?: number
+  readonly derivedRefreshDegraded?: boolean
+}
+
+export type MemoryFileKind =
+  | 'core'
+  | 'handoff'
+  | 'cognition'
+  | 'journal'
+  | 'items'
+  | 'archive'
+  | 'inbox'
+  | 'tombstone'
+  | 'shared'
+  | 'conflict'
+
+export interface MemoryFileEntry {
+  readonly relPath: string
+  readonly kind: MemoryFileKind
+  readonly exists: boolean
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+}
+
+export interface ListMemoryFilesResult {
+  readonly agentId: string
+  readonly files: readonly MemoryFileEntry[]
+}
+
+export interface MemoryFileReadResult {
+  readonly relPath: string
+  readonly content: string
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+  readonly truncated: boolean
+}
+
+export interface ForgottenTombstoneEntry {
+  readonly tombstoneId: string
+  readonly itemId?: string
+  /** Source turn anchors permanently blocked from re-extraction (`e.g. s_42#t8-12`). */
+  readonly srcAnchors: readonly string[]
+  /** Desensitized normalized token fingerprint (never stores raw sensitive secrets). */
+  readonly tokenFingerprint: readonly string[]
+  readonly createdAt: string
+  readonly reason?: string
+}
+
+export interface MemoryTombstoneEntry extends ForgottenTombstoneEntry {
+  readonly scope: 'agent' | 'shared'
+}
+
+export interface ListTombstonesOptions {
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly limit?: number
+}
+
+export interface ListTombstonesResult {
+  readonly agentId: string
+  readonly scope: 'agent' | 'shared'
+  readonly entries: readonly MemoryTombstoneEntry[]
+  readonly total: number
+}
+
+export interface ListGrowthProposalsOptions {
+  readonly agentId?: string
+  readonly status?: 'all' | 'pending' | 'accepted' | 'rejected'
+}
+
+export type MemoryTraceEventKind = 'recall' | 'dreaming' | 'governance' | 'error'
+
+export interface MemoryTraceEntry {
+  readonly ts: string
+  readonly kind: MemoryTraceEventKind
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly action?: string
+  readonly outcome?: string
+  readonly queryPreview?: string
+  readonly elapsedMs?: number
+  readonly details?: Readonly<Record<string, unknown>>
+}
+
+export interface ReadDiagnosticTracesOptions {
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly kind?: MemoryTraceEventKind
+  readonly limit?: number
 }
 
 export interface ArchiveExpiredItemsResult {
@@ -282,6 +479,9 @@ export interface AgentMemoryView {
 
 export interface ApsisMemorySnapshot {
   readonly revision: number
+  readonly enabled: boolean
+  readonly autoDreamOnIdle: boolean
+  readonly firstEnabledAt?: number | null
   readonly defaultAgentId: string
   readonly defaultSessionMemoryMode?: SessionMemoryMode
   readonly memoryRootDir: string
@@ -320,6 +520,7 @@ export type MemoryClientActionRequest =
       readonly action: 'forget_item'
       readonly itemId: string
       readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
       readonly sessionId?: string
       readonly reason?: string
     }
@@ -377,12 +578,90 @@ export type MemoryClientActionRequest =
   | {
       readonly action: 'preview_historical_sessions'
       readonly agentId?: string
+      readonly cursor?: string
+      readonly limit?: number
     }
   | {
       readonly action: 'consolidate_historical_sessions'
       readonly agentId?: string
       readonly sessionIds?: readonly string[]
       readonly maxSessions?: number
+    }
+  | {
+      readonly action: 'list_memory_items'
+      readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
+      readonly category?: AtomicItemCategory
+      readonly includeInvalidated?: boolean
+      readonly includeArchived?: boolean
+      readonly offset?: number
+      readonly limit?: number
+    }
+  | {
+      readonly action: 'search_memory'
+      readonly query: string
+      readonly agentId?: string
+      readonly limit?: number
+      readonly includeShared?: boolean
+      readonly includeInvalidated?: boolean
+      readonly bypassGreetingShortCircuit?: boolean
+    }
+  | {
+      readonly action: 'remember_item'
+      readonly text: string
+      readonly category?: RememberActionCategory
+      readonly agentId?: string
+      readonly supersedesItemId?: string
+      readonly pinned?: boolean
+    }
+  | {
+      readonly action: 'update_memory_item'
+      readonly itemId: string
+      readonly text: string
+      readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
+      readonly expectedFileMtimeMs?: number
+      readonly expectedFileSha256?: string
+      readonly pinned?: boolean
+    }
+  | {
+      readonly action: 'list_memory_files'
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'read_memory_file'
+      readonly relPath: string
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'list_tombstones'
+      readonly agentId?: string
+      readonly scope?: 'agent' | 'shared'
+      readonly limit?: number
+    }
+  | {
+      readonly action: 'list_growth_proposals'
+      readonly agentId?: string
+      readonly status?: 'all' | 'pending' | 'accepted' | 'rejected'
+    }
+  | {
+      readonly action: 'evaluate_growth_proposal'
+      readonly proposalId: string
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'list_persona_versions'
+      readonly agentId?: string
+    }
+  | {
+      readonly action: 'read_diagnostic_traces'
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly kind?: MemoryTraceEventKind
+      readonly limit?: number
+    }
+  | {
+      readonly action: 'clear_last_error'
     }
 
 /** UI contract for `source: { kind: 'apsis:memory-recall', form: 'recall', ... }` validated against `ContextBody.tsx`. */

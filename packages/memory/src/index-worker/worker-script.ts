@@ -147,7 +147,9 @@ export type IndexWorkerRequest =
       readonly minFtsCoverage?: number
       readonly minVectorSimilarity?: number
       readonly knownVocatives?: readonly string[]
+      readonly bypassGreetingShortCircuit?: boolean
       readonly allowDownloadWait?: boolean
+      readonly disableVectorSearch?: boolean
       readonly nowMs?: number
       readonly simulateBlockMs?: number
     }
@@ -716,8 +718,11 @@ function bootIndexWorker(init: WorkerInitData): void {
     candidateCap: number,
     minCoverage = 0.34,
     knownVocatives?: readonly string[],
+    bypassGreetingShortCircuit = false,
   ): FtsScoredCandidate[] => {
-    const prepared = prepareFtsSearchQuery(rawQuery, knownVocatives)
+    const prepared = prepareFtsSearchQuery(rawQuery, knownVocatives, {
+      bypassGreetingShortCircuit,
+    })
     if (!prepared.ftsMatchExpr || prepared.conceptUnits.length === 0) {
       return []
     }
@@ -845,8 +850,8 @@ function bootIndexWorker(init: WorkerInitData): void {
         }
       }
 
-      if (matchedUnitsCount === 0 || !hasNonHighDfTokenHit) continue
-      if (matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
+      if (matchedUnitsCount === 0 || (!bypassGreetingShortCircuit && !hasNonHighDfTokenHit)) continue
+      if (!bypassGreetingShortCircuit && matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
 
       const coverage = totalQueryWeight > 0 ? matchedWeight / totalQueryWeight : 0
       const multiUnitPass =
@@ -1064,7 +1069,9 @@ function bootIndexWorker(init: WorkerInitData): void {
     readonly minFtsCoverage: number
     readonly minVectorSimilarity: number
     readonly knownVocatives?: readonly string[]
+    readonly bypassGreetingShortCircuit?: boolean
     readonly allowDownloadWait: boolean
+    readonly disableVectorSearch?: boolean
     readonly nowMs: number
   }): Promise<HybridSearchResponseData> => {
     const candidateCap = Math.max(opts.limit * 6, 24)
@@ -1074,14 +1081,21 @@ function bootIndexWorker(init: WorkerInitData): void {
       candidateCap,
       opts.minFtsCoverage,
       opts.knownVocatives,
+      Boolean(opts.bypassGreetingShortCircuit),
     )
-    const vecOutcome = await runGatedVectorArm(
-      opts.query,
-      opts.includeShared,
-      candidateCap,
-      opts.minVectorSimilarity,
-      opts.allowDownloadWait,
-    )
+    const vecOutcome = opts.disableVectorSearch
+      ? {
+          candidates: [] as VectorScoredCandidate[],
+          docVectorsByKey: new Map<string, Float32Array>() as ReadonlyMap<string, Float32Array>,
+          queryVec: null as Float32Array | null,
+        }
+      : await runGatedVectorArm(
+          opts.query,
+          opts.includeShared,
+          candidateCap,
+          opts.minVectorSimilarity,
+          opts.allowDownloadWait,
+        )
     const vecCandidates = vecOutcome.candidates
 
     // Cross-verify weak partial FTS hits (`nonHighDfMatchedUnits === 1` out of `>= 2` content query units)
@@ -1373,7 +1387,11 @@ function bootIndexWorker(init: WorkerInitData): void {
           minFtsCoverage: msg.minFtsCoverage ?? 0.34,
           minVectorSimilarity: msg.minVectorSimilarity ?? 0.58,
           ...(msg.knownVocatives ? { knownVocatives: msg.knownVocatives } : {}),
+          ...(msg.bypassGreetingShortCircuit
+            ? { bypassGreetingShortCircuit: msg.bypassGreetingShortCircuit }
+            : {}),
           allowDownloadWait: msg.allowDownloadWait ?? false,
+          ...(msg.disableVectorSearch ? { disableVectorSearch: true } : {}),
           nowMs: msg.nowMs ?? Date.now(),
         })
       }

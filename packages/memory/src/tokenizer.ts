@@ -493,8 +493,9 @@ export function extractCjkBigrams(chars: readonly string[]): string[] {
 export function prepareFtsSearchQuery(
   rawQuery: string,
   knownVocatives?: Iterable<string>,
+  options?: { readonly bypassGreetingShortCircuit?: boolean },
 ): PreparedFtsQuery {
-  if (isTrivialGreetingOrAck(rawQuery, knownVocatives)) {
+  if (!options?.bypassGreetingShortCircuit && isTrivialGreetingOrAck(rawQuery, knownVocatives)) {
     return { conceptUnits: [], informativeTerms: [], ftsMatchExpr: '' }
   }
 

@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readdirSync } from 'node:fs'
-import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, type Stats } from 'node:fs'
+import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { isWindowsReservedDeviceName } from '@apsis-ai/core-infra'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { AtomicItemCategory } from './types.js'
@@ -38,6 +38,191 @@ export function isSyncConflictFilename(fileName: string): boolean {
 export function toPosixRelPath(rootDir: string, targetPath: string): string {
   const rel = relative(rootDir, targetPath)
   return sep === '/' ? rel : rel.split(sep).join(posix.sep)
+}
+
+function stripNativeExtendedPathPrefix(nativePath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(nativePath)) {
+    return `\\\\${nativePath.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-zA-Z]:\\/.test(nativePath)) {
+    return nativePath.slice(4)
+  }
+  return nativePath
+}
+
+function nativeRealpath(targetPath: string): string {
+  const raw =
+    typeof realpathSync.native === 'function'
+      ? realpathSync.native(targetPath)
+      : realpathSync(targetPath)
+  return stripNativeExtendedPathPrefix(raw)
+}
+
+function isStrictSubpathOrSamePath(parentPath: string, candidatePath: string): boolean {
+  const isWin = process.platform === 'win32'
+  const p = isWin ? resolve(parentPath).toLowerCase() : resolve(parentPath)
+  const c = isWin ? resolve(candidatePath).toLowerCase() : resolve(candidatePath)
+  if (p === c) return true
+  const rel = relative(p, c)
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function sameCanonicalPath(a: string, b: string): boolean {
+  const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin'
+  const na = resolve(a)
+  const nb = resolve(b)
+  return caseInsensitive ? na.toLowerCase() === nb.toLowerCase() : na === nb
+}
+
+function memoryPathPermissionError(message: string): Error {
+  return Object.assign(new Error(message), {
+    statusCode: 403,
+    code: 'APSIS_MEMORY_PERMISSION_DENIED',
+  })
+}
+
+export interface AllowedMemoryPathResult {
+  readonly absPath: string
+  readonly realPath: string
+  readonly exists: boolean
+  readonly lstat: Stats | null
+}
+
+/**
+ * Strictly validate that `targetPath` lies within `allowedSubrootDir` (which itself lies within `rootDir`),
+ * resolving `realpath` of the trusted `rootDir` AND inspecting EVERY existing path component below `rootDir`
+ * via `lstatSync` + `realpathSync.native` so symlinks, Windows directory junctions, or reparse points anywhere
+ * in the ancestor chain or leaf target are unconditionally refused with `403 APSIS_MEMORY_PERMISSION_DENIED`.
+ */
+export function resolveAllowedMemoryPath(
+  rootDir: string,
+  allowedSubrootDir: string,
+  targetPath: string,
+): AllowedMemoryPathResult {
+  if (!rootDir || !allowedSubrootDir || !targetPath || targetPath.includes('\0')) {
+    throw memoryPathPermissionError('[apsis-memory] Refusing empty or NUL-containing memory path.')
+  }
+
+  const lexRoot = resolve(rootDir)
+  const lexSubroot = resolve(allowedSubrootDir)
+  const lexTarget = resolve(targetPath)
+
+  if (!isStrictSubpathOrSamePath(lexRoot, lexSubroot)) {
+    throw memoryPathPermissionError(
+      `[apsis-memory] Allowed subroot "${allowedSubrootDir}" escapes memory root "${rootDir}".`,
+    )
+  }
+  if (!isStrictSubpathOrSamePath(lexSubroot, lexTarget)) {
+    throw memoryPathPermissionError(
+      `[apsis-memory] Target path "${targetPath}" escapes allowed memory subtree "${allowedSubrootDir}".`,
+    )
+  }
+
+  let realRoot: string
+  try {
+    realRoot = nativeRealpath(lexRoot)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return {
+        absPath: lexTarget,
+        realPath: lexTarget,
+        exists: false,
+        lstat: null,
+      }
+    }
+    throw err
+  }
+
+  const relSubroot = relative(lexRoot, lexSubroot)
+  const subrootSegments = relSubroot ? relSubroot.split(/[\\/]+/).filter(Boolean) : []
+  const expectedRealSubroot =
+    subrootSegments.length > 0 ? join(realRoot, ...subrootSegments) : realRoot
+
+  const relTarget = relative(lexRoot, lexTarget)
+  const targetSegments = relTarget ? relTarget.split(/[\\/]+/).filter(Boolean) : []
+
+  if (targetSegments.length === 0) {
+    const rootLst = lstatSync(realRoot)
+    return {
+      absPath: lexTarget,
+      realPath: realRoot,
+      exists: true,
+      lstat: rootLst,
+    }
+  }
+
+  let cur = realRoot
+  let finalLstat: Stats | null = null
+  let finalRealPath = join(realRoot, ...targetSegments)
+
+  for (let i = 0; i < targetSegments.length; i += 1) {
+    const seg = targetSegments[i]!
+    cur = join(cur, seg)
+    let lst: Stats
+    try {
+      lst = lstatSync(cur)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return {
+          absPath: lexTarget,
+          realPath: join(realRoot, ...targetSegments),
+          exists: false,
+          lstat: null,
+        }
+      }
+      throw err
+    }
+
+    if (lst.isSymbolicLink()) {
+      throw memoryPathPermissionError(
+        `[apsis-memory] Refusing symlink or junction at "${toPosixRelPath(realRoot, cur)}" inside memory root.`,
+      )
+    }
+
+    let realCur: string
+    try {
+      realCur = nativeRealpath(cur)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT') {
+        return {
+          absPath: lexTarget,
+          realPath: join(realRoot, ...targetSegments),
+          exists: false,
+          lstat: null,
+        }
+      }
+      throw err
+    }
+
+    if (!isStrictSubpathOrSamePath(realRoot, realCur)) {
+      throw memoryPathPermissionError(
+        `[apsis-memory] Canonical path "${realCur}" escapes trusted memory root.`,
+      )
+    }
+    if (i + 1 >= subrootSegments.length && !isStrictSubpathOrSamePath(expectedRealSubroot, realCur)) {
+      throw memoryPathPermissionError(
+        `[apsis-memory] Canonical path "${realCur}" escapes allowed memory subtree.`,
+      )
+    }
+    if (!sameCanonicalPath(realCur, cur)) {
+      throw memoryPathPermissionError(
+        `[apsis-memory] Refusing redirected or reparse-point memory path "${toPosixRelPath(realRoot, cur)}".`,
+      )
+    }
+
+    finalLstat = lst
+    finalRealPath = realCur
+  }
+
+  return {
+    absPath: lexTarget,
+    realPath: finalRealPath,
+    exists: true,
+    lstat: finalLstat,
+  }
 }
 
 export interface AgentMemoryPaths {
@@ -287,23 +472,43 @@ export function createMemoryTopology(
 
   function scanConflictFiles(agentId?: string): string[] {
     const conflicts: string[] = []
-    const walk = (dir: string): void => {
-      if (!existsSync(dir)) return
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name === '.snapshots') continue
+    const walk = (dir: string, allowedSubroot: string): void => {
+      let checked: AllowedMemoryPathResult
+      try {
+        checked = resolveAllowedMemoryPath(memoryRootDir, allowedSubroot, dir)
+      } catch {
+        return
+      }
+      if (!checked.exists || !checked.lstat?.isDirectory()) return
+      let entries
+      try {
+        entries = readdirSync(checked.realPath, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.name === '.snapshots' || entry.isSymbolicLink()) continue
         const full = join(dir, entry.name)
         if (entry.isDirectory()) {
-          walk(full)
+          walk(full, allowedSubroot)
         } else if (entry.isFile() && isSyncConflictFilename(entry.name)) {
-          conflicts.push(toPosixRelPath(memoryRootDir, full))
+          try {
+            const fileChecked = resolveAllowedMemoryPath(memoryRootDir, allowedSubroot, full)
+            if (fileChecked.exists && fileChecked.lstat?.isFile()) {
+              conflicts.push(toPosixRelPath(memoryRootDir, full))
+            }
+          } catch {
+            // Skip symlinked/escaped conflict file candidates
+          }
         }
       }
     }
-    walk(sharedDir)
+    walk(sharedDir, sharedDir)
     if (agentId) {
-      walk(forAgent(agentId).agentDir)
+      const targetAgentDir = forAgent(agentId).agentDir
+      walk(targetAgentDir, targetAgentDir)
     } else {
-      walk(agentsRootDir)
+      walk(agentsRootDir, agentsRootDir)
     }
     return conflicts.sort()
   }

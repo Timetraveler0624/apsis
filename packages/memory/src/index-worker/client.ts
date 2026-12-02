@@ -44,8 +44,12 @@ export interface SearchFtsOptions {
   readonly minCoverage?: number
   readonly minVectorSimilarity?: number
   readonly knownVocatives?: readonly string[]
+  /** Skip trivial greeting/ack short-circuit (for interactive Memory Page search ONLY, never auto-recall). */
+  readonly bypassGreetingShortCircuit?: boolean
   /** Whether to wait for local ONNX download if not yet cached (`false` on foreground `800ms` hot path). */
   readonly allowDownloadWait?: boolean
+  /** Force pure local FTS5 search with ZERO vector/embedding provider calls or missing-vector backfill (used when memory is disabled). */
+  readonly disableVectorSearch?: boolean
   readonly nowMs?: number
   /** Hard circuit-breaker deadline on main thread (`800ms` default per spec §4.1). */
   readonly timeoutMs?: number
@@ -530,7 +534,10 @@ export class MemoryIndexWorkerClient {
    */
   async searchHybrid(options: SearchFtsOptions): Promise<SearchFtsOutcome> {
     const start = performance.now()
-    if (isTrivialGreetingOrAck(options.query, options.knownVocatives)) {
+    if (
+      !options.bypassGreetingShortCircuit &&
+      isTrivialGreetingOrAck(options.query, options.knownVocatives)
+    ) {
       return {
         hits: [],
         timedOut: false,
@@ -555,9 +562,15 @@ export class MemoryIndexWorkerClient {
           ...(options.knownVocatives === undefined
             ? {}
             : { knownVocatives: options.knownVocatives }),
+          ...(options.bypassGreetingShortCircuit === undefined
+            ? {}
+            : { bypassGreetingShortCircuit: options.bypassGreetingShortCircuit }),
           ...(options.allowDownloadWait === undefined
             ? {}
             : { allowDownloadWait: options.allowDownloadWait }),
+          ...(options.disableVectorSearch === undefined
+            ? {}
+            : { disableVectorSearch: options.disableVectorSearch }),
           ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
           ...(options.simulateBlockMs === undefined
             ? {}

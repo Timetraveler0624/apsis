@@ -1,22 +1,11 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { sanitizeSecrets } from './sanitizer.js'
+import type { MemoryTraceEntry, MemoryTraceEventKind } from './types.js'
+
+export type { MemoryTraceEntry, MemoryTraceEventKind }
 
 const DEFAULT_MAX_TRACE_BYTES = 2 * 1024 * 1024 // 2 MB per segment (max 4 MB with `.prev.jsonl`)
-
-export type MemoryTraceEventKind = 'recall' | 'dreaming' | 'governance' | 'error'
-
-export interface MemoryTraceEntry {
-  readonly ts: string
-  readonly kind: MemoryTraceEventKind
-  readonly agentId?: string
-  readonly sessionId?: string
-  readonly action?: string
-  readonly outcome?: string
-  readonly queryPreview?: string
-  readonly elapsedMs?: number
-  readonly details?: Readonly<Record<string, unknown>>
-}
 
 function scrubStringField(raw: string | undefined, maxLen = 240): string | undefined {
   if (!raw) return undefined

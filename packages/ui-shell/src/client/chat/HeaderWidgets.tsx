@@ -20,6 +20,7 @@ import {
 import {
   beginSessionMemorySwitch,
   getSessionMemoryError,
+  hasExplicitSessionMemoryMode,
   hasPendingSessionMemorySwitch,
   isMemorySessionModeLockedError,
   resolveBackgroundActivityView,
@@ -341,10 +342,17 @@ export function useSessionMemoryController(options: {
     shallowEqualRecord,
   )
 
+  const hasExplicitMode = hooks.useMemory(
+    useCallback(
+      snapshot => hasExplicitSessionMemoryMode(sessionId, snapshot),
+      [sessionId],
+    ),
+  )
+
   const selectMode = useCallback(
     async (nextMode: ApsisSessionMemoryMode) => {
       if (!sessionId || memory.availability !== 'ready' || !memory.canSwitch || pending) return
-      if (nextMode === memory.mode) {
+      if (nextMode === memory.mode && hasExplicitMode) {
         setSessionMemoryError(sessionId, null)
         return
       }
@@ -380,7 +388,15 @@ export function useSessionMemoryController(options: {
       beginSessionMemorySwitch(sessionId, run)
       await run
     },
-    [sessionId, memory.availability, memory.canSwitch, memory.mode, pending, getClients],
+    [
+      sessionId,
+      memory.availability,
+      memory.canSwitch,
+      memory.mode,
+      hasExplicitMode,
+      pending,
+      getClients,
+    ],
   )
 
   const clearError = useCallback(() => {

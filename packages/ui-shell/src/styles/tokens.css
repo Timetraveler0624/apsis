@@ -27,7 +27,8 @@
 /* ═══════════ 第一层：主题原始值 · 默认主题 Nord ═══════════ */
 
 :root,
-[data-apsis-theme] {
+[data-apsis-theme],
+[data-apsis-theme="nord"] {
   color-scheme: dark;
 
   --apsis-p-base:        #2e3440;   /* 底色（探针 02） */
@@ -320,6 +321,7 @@
   --apsis-danger-ring:            inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-danger) 36%, transparent);
   --apsis-banner-pad:             10px 14px;
   --apsis-banner-radius:          var(--apsis-radius-md);
+  --apsis-banner-danger-text:     color-mix(in srgb, var(--apsis-p-danger) 42%, var(--apsis-text));
   --apsis-action-btn:             26px;
   --apsis-action-icon:            14px;
   --apsis-chip-pad:               3px 8px;
@@ -354,17 +356,23 @@
   --apsis-scrollbar-hover:   color-mix(in srgb, var(--apsis-p-light) 18%, transparent);
   --apsis-scrollbar-w:       8px;
 
-  /* ── 字体（探针 04）────────────────────────────────────────
-   * 这三组是出厂默认。用户在设置里换字体（微软雅黑、霞鹜文楷……）时覆盖 --apsis-font-sans。 */
-  --apsis-font-sans:         "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  /* ── 字体（探针 04 & 第 4 批设置动态覆写钩子）─────────────────
+   * 出厂默认与动态覆写分离：设置面板通过 --apsis-font-sans-override / --apsis-font-mono-override /
+   * --apsis-body-font-size-override / --apsis-code-font-size-override 生效，卸载插件时清除覆写即恢复默认。 */
+  --apsis-font-sans-default: "Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --apsis-font-mono-default: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Noto Sans SC", monospace;
+  --apsis-font-sans:         var(--apsis-font-sans-override, var(--apsis-font-sans-default));
   --apsis-font-display:      "LXGW WenKai Screen", "LXGW WenKai", "KaiTi", "STKaiti", "Noto Sans SC", serif;   /* 只给首屏问候这类少量大字 */
-  --apsis-font-mono:         "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Noto Sans SC", monospace;
+  --apsis-font-mono:         var(--apsis-font-mono-override, var(--apsis-font-mono-default));
 
   --apsis-type-xs:           12px;     /* 时间、来源 */
   --apsis-type-sm:           13px;     /* 名字行、胶囊、分组名 */
   --apsis-type-md:           14px;     /* 会话行、右栏条目、菜单项 */
   --apsis-type-lg:           15px;     /* 会话标题 */
-  --apsis-type-body:         16px;     /* 正文 */
+  --apsis-type-body-default: 16px;
+  --apsis-type-code-default: 13px;
+  --apsis-type-body:         var(--apsis-body-font-size-override, var(--apsis-type-body-default));     /* 正文 */
+  --apsis-type-code:         var(--apsis-code-font-size-override, var(--apsis-type-code-default));     /* 代码 */
   --apsis-type-h3:           17px;     /* 待样张：消息里的 Markdown 标题 */
   --apsis-type-h2:           19px;     /* 待样张 */
   --apsis-type-h1:           22px;     /* 待样张 */
@@ -617,6 +625,57 @@
   --apsis-popover-w-away:       312px;
   --apsis-popover-w-custom-mode: 248px;
   --apsis-env-popover-max-h:    min(720px, calc(100vh - 88px));
+
+  /* ── 第 4 批 全视口设置页（双栏导航、主题色卡、字体预览、进度条、快捷键帽）── */
+  --apsis-settings-page-max-w:       min(1280px, calc(100vw - 116px));
+  --apsis-settings-page-max-h:       calc(100vh - 48px);
+  --apsis-settings-nav-w:            216px;
+  --apsis-settings-nav-pad:          16px 12px;
+  --apsis-settings-nav-item-h:       34px;
+  --apsis-settings-nav-item-pad:     7px 10px;
+  --apsis-settings-nav-active-fill:  var(--apsis-selected);
+  --apsis-settings-nav-active-mark:  inset 2px 0 0 var(--apsis-warm);
+  --apsis-settings-header-h:         56px;
+  --apsis-settings-content-max-w:    840px;
+  --apsis-settings-content-pad:      24px 28px 36px;
+  --apsis-settings-section-gap:      24px;
+  --apsis-settings-row-gap:          14px;
+  --apsis-settings-card-pad:         16px 18px;
+  --apsis-settings-card-radius:      var(--apsis-radius-md);
+  --apsis-settings-card-fill:        var(--apsis-fill-1);
+  --apsis-settings-card-ring:        inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-settings-card-ring-active: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 46%, var(--apsis-line-2));
+  --apsis-settings-control-h:        32px;
+  --apsis-settings-control-pad:      6px 10px;
+  --apsis-settings-input-fill:       color-mix(in srgb, var(--apsis-p-shade) 18%, transparent);
+  --apsis-settings-input-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-settings-input-ring-focus: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+  --apsis-settings-btn-h:            30px;
+  --apsis-settings-btn-pad:          5px 12px;
+  --apsis-settings-label-w:          200px;
+  --apsis-settings-field-min-w:      220px;
+  --apsis-settings-dropdown-max-h:   240px;
+  --apsis-settings-table-row-h:      36px;
+  --apsis-swatch-h:                  56px;
+  --apsis-swatch-min-w:              112px;
+  --apsis-swatch-radius:             var(--apsis-radius-sm);
+  --apsis-swatch-chip-size:          10px;
+  --apsis-font-preview-pad:          12px 14px;
+  --apsis-font-preview-min-h:        72px;
+  --apsis-progress-h:                6px;
+  --apsis-progress-radius:           var(--apsis-radius-full);
+  --apsis-progress-track:            color-mix(in srgb, var(--apsis-p-light) 10%, transparent);
+  --apsis-progress-fill:             linear-gradient(90deg, color-mix(in srgb, var(--apsis-p-link) 76%, var(--apsis-p-ink)), var(--apsis-p-warm));
+  --apsis-progress-fill-warn:        var(--apsis-warn);
+  --apsis-progress-fill-danger:      var(--apsis-danger);
+  --apsis-kbd-min-w:                 22px;
+  --apsis-kbd-h:                     22px;
+  --apsis-kbd-pad:                   2px 6px;
+  --apsis-kbd-radius:                var(--apsis-radius-xs);
+  --apsis-kbd-fill:                  var(--apsis-fill-2);
+  --apsis-kbd-ring:                  inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-status-dot:                7px;
+  --apsis-badge-pad:                 2px 8px;
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

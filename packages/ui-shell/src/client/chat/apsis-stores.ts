@@ -109,23 +109,120 @@ export interface ApsisCompletedTaskRecordLike {
   readonly errorMessage?: string
 }
 
+export interface ApsisSchedulerStatsLike {
+  readonly completedCount: number
+  readonly preemptedCount: number
+  readonly staleAbortedCount: number
+  readonly cancelledCount: number
+  readonly failedCount: number
+}
+
 export interface ApsisSchedulerSnapshotLike {
   readonly revision?: number
   readonly foregroundBusy: boolean
   readonly yieldCooldownActive: boolean
+  readonly maxConcurrent?: number
+  readonly yieldCooldownMs?: number
   readonly runningTasks: readonly ApsisBackgroundTaskSummaryLike[]
   readonly queuedTasks: readonly ApsisBackgroundTaskSummaryLike[]
   readonly recentFinishedTasks?: readonly ApsisCompletedTaskRecordLike[]
+  readonly stats?: ApsisSchedulerStatsLike
+}
+
+export interface ApsisRuntimeInfoLike {
+  readonly version?: string
+  readonly profileName?: string
+  readonly startedAt?: number
+}
+
+export interface ApsisModelRouteConfigLike {
+  readonly provider: string
+  readonly model: string
+}
+
+export interface ApsisResolvedModelRouteLike {
+  readonly provider: string
+  readonly model: string
+  readonly source: 'configured' | 'explicit' | 'default_fallback'
+}
+
+export interface ApsisModelSlotViewLike {
+  readonly slotId: 'organizer' | 'judge'
+  readonly configured: ApsisModelRouteConfigLike | null
+  readonly effective: ApsisResolvedModelRouteLike | null
+}
+
+export interface ApsisModelSlotsSnapshotLike {
+  readonly revision?: number
+  readonly organizer: ApsisModelSlotViewLike
+  readonly judge: ApsisModelSlotViewLike
+}
+
+export interface ApsisUsageBucketLike {
+  readonly uncachedInputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly totalInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningTokens: number
+  readonly callCount: number
+  readonly errorCount: number
+  readonly abortedCount: number
+  readonly estimatedCostUsd: number
+  readonly unpricedCallCount: number
+}
+
+export interface ApsisUsageRecordLike {
+  readonly id: string
+  readonly timestamp: number
+  readonly category: string
+  readonly budgetClass?: 'background' | 'foreground'
+  readonly slot: 'organizer' | 'judge' | 'custom'
+  readonly provider: string
+  readonly model: string
+  readonly scopeKey?: string
+  readonly durationMs: number
+  readonly status: 'ok' | 'aborted' | 'error'
+  readonly uncachedInputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly totalInputTokens: number
+  readonly outputTokens: number
+  readonly reasoningTokens: number
+  readonly estimatedCostUsd: number | null
+}
+
+export interface ApsisUsageLedgerSnapshotLike {
+  readonly revision?: number
+  readonly totals: ApsisUsageBucketLike
+  readonly byBudgetClass?: Readonly<{
+    readonly background: ApsisUsageBucketLike
+    readonly foreground: ApsisUsageBucketLike
+  }>
+  readonly byCategory?: Readonly<Record<string, ApsisUsageBucketLike>>
+  readonly byModel?: Readonly<Record<string, ApsisUsageBucketLike>>
+  readonly recordCount?: number
+  readonly todayDate?: string
+  readonly todayTokens?: number
+  readonly todayBackgroundTokens?: number
+  readonly todayForegroundTokens?: number
+  readonly dailyTokenBudget?: number
+  readonly dailyForegroundTokenBudget?: number
+  readonly updatedAt?: number
 }
 
 export interface ApsisCoreInfraSnapshotLike {
   readonly revision?: number
+  readonly runtime?: ApsisRuntimeInfoLike
   readonly scheduler?: ApsisSchedulerSnapshotLike
+  readonly modelSlots?: ApsisModelSlotsSnapshotLike
+  readonly usage?: ApsisUsageLedgerSnapshotLike
   readonly lastError?: ApsisLastErrorLike | null
 }
 
 export interface ApsisCoreInfraClientLike {
   readonly store: HostObservable<ApsisCoreInfraSnapshotLike | null>
+  topicStore?<T>(topic: string, fallbackSnapshotUrl?: string): HostObservable<T | null>
   refresh?(topic?: string): Promise<void>
 }
 
@@ -160,8 +257,34 @@ export interface ApsisGrowthProposalSummaryLike {
   readonly evidenceSrc?: readonly string[]
 }
 
+export interface ApsisMemoryEmbeddingRuntimeStatusLike {
+  readonly mode: 'local' | 'openai_compatible' | 'gemini' | 'disabled'
+  readonly modelKey: string
+  readonly state: 'disabled' | 'idle' | 'downloading' | 'ready' | 'failed'
+  readonly downloadedBytes?: number
+  readonly totalBytes?: number
+  readonly errorMessage?: string
+  readonly retryAfterMs?: number
+  readonly vectorizedCount: number
+  readonly activeCount: number
+  readonly coverageRatio: number
+}
+
+export interface ApsisMemoryIndexStatsLike {
+  readonly agentId?: string
+  readonly activeItemCount: number
+  readonly invalidatedItemCount?: number
+  readonly sharedFactCount?: number
+  readonly indexedFileCount?: number
+  readonly vectorizedItemCount?: number
+  readonly embeddingModelKey?: string
+  readonly lastIndexedAt?: number | null
+}
+
 export interface ApsisAgentMemoryViewLike {
   readonly agentId?: string
+  readonly indexStats?: ApsisMemoryIndexStatsLike
+  readonly embeddingStatus?: ApsisMemoryEmbeddingRuntimeStatusLike
   readonly dreaming?: ApsisDreamingStatusLike
   readonly soloAwaySummary?: string | null
   readonly pendingGrowthProposals?: readonly ApsisGrowthProposalSummaryLike[]
@@ -170,6 +293,12 @@ export interface ApsisAgentMemoryViewLike {
 export interface ApsisMemorySnapshotLike {
   readonly revision?: number
   readonly defaultAgentId?: string
+  readonly defaultSessionMemoryMode?: ApsisSessionMemoryMode
+  readonly memoryRootDir?: string
+  readonly externalIndexDir?: string
+  readonly sharePublicFacts?: boolean
+  readonly journalRolloverHour?: number
+  readonly watcherActive?: boolean
   readonly sessionModes?: Readonly<Record<string, ApsisSessionMemoryMode>>
   readonly sessionModeReasons?: Readonly<Record<string, ApsisSessionMemoryModeReason>>
   readonly sessionAgents?: Readonly<Record<string, string>>
@@ -349,6 +478,28 @@ export interface ApsisWebRouteResolutionLike {
   readonly reason: string
 }
 
+export interface ApsisRecentWebSearchEventLike {
+  readonly timestamp: number
+  readonly queryPreview: string
+  readonly llmProvider?: string
+  readonly resolvedProviderId: string
+  readonly kind: ApsisWebRouteResolutionKind
+  readonly sourceCount: number
+  readonly hasSynthesizedContent: boolean
+  readonly durationMs: number
+  readonly status: 'ok' | 'aborted' | 'error'
+  readonly errorMessage?: string
+}
+
+export interface ApsisWebSearchTestResultLike {
+  readonly providerId: string
+  readonly resolvedProviderId: string | null
+  readonly sourceCount: number
+  readonly hasContent: boolean
+  readonly durationMs: number
+  readonly sampleUrls: readonly string[]
+}
+
 export interface ApsisWebProviderStatusLike {
   readonly id: string
   readonly kind?: string
@@ -356,6 +507,8 @@ export interface ApsisWebProviderStatusLike {
   readonly enabled: boolean
   readonly configured: boolean
   readonly ready: boolean
+  readonly credentialRef?: string
+  readonly endpoint?: string
   readonly model?: string
   readonly note?: string
 }
@@ -364,18 +517,28 @@ export interface ApsisWebProvidersSnapshotLike {
   readonly revision?: number
   readonly enableWebSearch: boolean
   readonly preferNativeModelSearch?: boolean
+  readonly fallbackThirdPartyProvider?: 'auto' | 'bocha' | 'tavily' | 'brave' | 'searxng'
   readonly activeWebSearchProvider?: string
   readonly activeWebFetchProvider?: string
   readonly fetchHealthy: boolean
   readonly providers?: readonly ApsisWebProviderStatusLike[]
   readonly currentRoute?: ApsisWebRouteResolutionLike
+  readonly lastSearch?: ApsisRecentWebSearchEventLike | null
+  readonly recentSearches?: readonly ApsisRecentWebSearchEventLike[]
   readonly lastError?: ApsisLastErrorLike | null
 }
 
 export interface ApsisWebProvidersClientLike {
   readonly store: HostObservable<ApsisWebProvidersSnapshotLike | null>
   refresh?(): Promise<void>
+  setCredential?(ref: string, value: string): Promise<void>
+  unsetCredential?(ref: string): Promise<void>
   probeRoute?(llmProvider?: string): Promise<ApsisWebRouteResolutionLike>
+  testSearch?(options?: {
+    readonly providerId?: string
+    readonly query?: string
+    readonly llmProvider?: string
+  }): Promise<ApsisWebSearchTestResultLike>
 }
 
 // -- @apsis-ai/group-chat (optional Lounge live relay status) ---------------
@@ -605,6 +768,19 @@ export interface ResolvedSessionMemoryView {
 }
 
 /**
+ * Returns whether the host memory snapshot already holds an explicit `sessionModes[sessionId]`
+ * entry (as opposed to a brand-new session inheriting host `defaultSessionMemoryMode`).
+ */
+export function hasExplicitSessionMemoryMode(
+  sessionId: string | undefined | null,
+  memorySnapshot: ApsisMemorySnapshotLike | null | undefined,
+): boolean {
+  if (!memorySnapshot) return false
+  const rawMode = lookupBySessionId(memorySnapshot.sessionModes, sessionId)
+  return isValidMemoryMode(rawMode)
+}
+
+/**
  * Resolves the effective session memory mode (`write` / `readonly` / `incognito`),
  * availability (`ready` / `loading` / `unavailable`), lock state, reason, and visual
  * display variant (`ghost` for default `write`, `pill` for `readonly`, `incognito`,
@@ -651,19 +827,26 @@ export function resolveSessionMemoryView(
 
   const validMode = isValidMemoryMode(rawMode) ? rawMode : undefined
   const validReason = isValidMemoryModeReason(rawReason) ? rawReason : undefined
+  const hostDefaultMode: ApsisSessionMemoryMode = isValidMemoryMode(
+    input.memorySnapshot.defaultSessionMemoryMode,
+  )
+    ? input.memorySnapshot.defaultSessionMemoryMode
+    : 'write'
 
   const isForkReadonly = !isPendingDelete && validReason === 'fork_readonly'
+  const isGroupReadonly = !isPendingDelete && validReason === 'group'
   const reason: ApsisEffectiveMemoryModeReason | undefined = isPendingDelete
     ? 'pending_delete'
     : validReason
 
   // Mirrors `@apsis-ai/memory`: pending-delete downgrades `'write'` -> `'readonly'`
   // while preserving `'incognito'` so incognito sessions never start reading memory.
+  // Brand-new solo sessions with no explicit entry inherit host `defaultSessionMemoryMode`.
   const mode: ApsisSessionMemoryMode = isPendingDelete
     ? validMode === 'incognito'
       ? 'incognito'
       : 'readonly'
-    : validMode ?? (isForkReadonly ? 'readonly' : 'write')
+    : validMode ?? (isForkReadonly || isGroupReadonly ? 'readonly' : hostDefaultMode)
 
   const locked =
     !input.sessionBlank || Boolean(input.agentLocked) || isPendingDelete || isForkReadonly

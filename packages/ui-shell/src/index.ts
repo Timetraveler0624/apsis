@@ -1,23 +1,83 @@
+import type { IncomingMessage } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 import { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
+import {
+  APSIS_WEATHER_ROUTE_PATH,
+  APSIS_WEATHER_STREAM_TOPIC,
+  createRealWeatherController,
+  mountWeatherWebRoute,
+  type RealWeatherConfigPatch,
+  type RealWeatherConfigSnapshot,
+  type RealWeatherProvider,
+} from './weather-route.js'
 
 export { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 export { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
+export * from './shared/weather-cities.js'
+export * from './weather-route.js'
 
-export interface Config {}
+export const Config = z.object({
+  realWeatherEnabled: z.boolean().default(false).volatile(),
+  realWeatherCity: z.string().default('').volatile(),
+  realWeatherProvider: z
+    .union([z.const('met-norway'), z.const('open-meteo')])
+    .default('met-norway')
+    .volatile(),
+})
 
-export const Config: z<Config> = z.object({})
+export interface Config {
+  realWeatherEnabled?: Volatile<boolean> | boolean
+  realWeatherCity?: Volatile<string> | string
+  realWeatherProvider?: Volatile<RealWeatherProvider> | RealWeatherProvider
+}
 
 export const name = 'apsis-ui-shell'
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_FONTS_DIR = join(MODULE_DIR, 'fonts')
 const DEFAULT_BACKDROPS_DIR = join(MODULE_DIR, 'backdrops')
+
+interface HostConnectionGate {
+  requestRejection?(req: IncomingMessage): number | undefined
+}
+
+interface HostSettingsServiceLike {
+  configure?(options: { auto?: boolean }, fiber?: unknown): (() => void) | void
+  update?(entryId: string, patch: Record<string, unknown>): Promise<unknown>
+}
+
+interface HostCoreInfraLike {
+  registerStreamTopic<T>(topic: string, getSnapshot: () => T): () => void
+  publishStreamTopic(topic: string): void
+}
+
+interface HostProfileContextLike {
+  readonly dir?: string
+}
+
+function readVolatile<T>(field: Volatile<T> | T | undefined, fallback: T): T {
+  if (field !== null && typeof field === 'object' && 'get' in field && typeof field.get === 'function') {
+    const val = (field as { get(): unknown }).get()
+    return val === undefined ? fallback : (val as T)
+  }
+  return field === undefined ? fallback : (field as T)
+}
+
+function readWeatherConfigSnapshot(config: Config): RealWeatherConfigSnapshot {
+  const rawProvider = readVolatile(config.realWeatherProvider, 'met-norway')
+  const provider: RealWeatherProvider = rawProvider === 'open-meteo' ? 'open-meteo' : 'met-norway'
+  const rawCity = readVolatile(config.realWeatherCity, '')
+  return {
+    enabled: Boolean(readVolatile(config.realWeatherEnabled, false)),
+    city: typeof rawCity === 'string' ? rawCity.trim() : '',
+    provider,
+  }
+}
 
 /**
  * Host-plane entry for `@apsis-ai/ui-shell`:
@@ -26,10 +86,93 @@ const DEFAULT_BACKDROPS_DIR = join(MODULE_DIR, 'backdrops')
  *   WOFF2 fonts (`Inter`, `Noto Sans SC`, `JetBrains Mono`, `LXGW WenKai Screen`).
  * - Registers `/apsis-backdrops` prefix route on `webServer` to serve curated offline
  *   WebP rain-window backdrop plates.
- *   Both unregister automatically on plugin disposal for zero-residue hot disable.
+ * - Registers `/api/apsis/ui-shell/weather` (fail-closed §9.1 no-key weather service,
+ *   strictly opt-in OFF by default with zero outbound requests until enabled + city set).
+ *   All routes, timers, in-flight fetches, and SSE topics dispose cleanly on hot disable.
  */
-export function apply(ctx: Context): void {
-  ctx.inject(['webServer'], child => {
+export function apply(ctx: Context, config: Config = {}): void {
+  const ctxAny = ctx as unknown as {
+    get(key: string): unknown
+    inject(deps: readonly string[], callback: (child: Context) => void): void
+    on(event: string, listener: (...args: unknown[]) => void): () => void
+    fiber?: { entry?: { options?: { id?: string } } }
+  }
+
+  // Opt out of raw DSH auto-form generation because Batch 4 renders a dedicated Settings page
+  ctxAny.inject(['settings'], (child) => {
+    const settingsSvc = (child as unknown as { get(k: string): HostSettingsServiceLike | undefined }).get('settings')
+    if (settingsSvc && typeof settingsSvc.configure === 'function') {
+      child.effect(() => {
+        const teardown = settingsSvc.configure?.({ auto: false }, ctx.fiber)
+        return () => {
+          if (typeof teardown === 'function') teardown()
+        }
+      }, 'apsis-ui-shell: settings opt-out')
+    }
+  })
+
+  let lastSeenVolatile = readWeatherConfigSnapshot(config)
+  let ssePublisher: (() => void) | undefined
+
+  const profileCtx = ctxAny.get('profileContext') as HostProfileContextLike | undefined
+  const entryId = ctxAny.fiber?.entry?.options?.id
+
+  const weatherController = createRealWeatherController({
+    initialConfig: lastSeenVolatile,
+    ...(profileCtx?.dir ? { profileDir: profileCtx.dir } : {}),
+    persistConfig: async (patch: RealWeatherConfigPatch) => {
+      const settingsSvc = ctxAny.get('settings') as HostSettingsServiceLike | undefined
+      if (!settingsSvc || typeof settingsSvc.update !== 'function' || !entryId) {
+        throw new Error('Host settings service is unavailable for weather persistence')
+      }
+      const persistedPatch: Record<string, unknown> = {}
+      if (patch.enabled !== undefined) persistedPatch.realWeatherEnabled = patch.enabled
+      if (patch.city !== undefined) persistedPatch.realWeatherCity = patch.city
+      if (patch.provider !== undefined) persistedPatch.realWeatherProvider = patch.provider
+      if (Object.keys(persistedPatch).length === 0) return
+      await settingsSvc.update(entryId, persistedPatch)
+      lastSeenVolatile = {
+        enabled: patch.enabled ?? lastSeenVolatile.enabled,
+        city: patch.city ?? lastSeenVolatile.city,
+        provider: patch.provider ?? lastSeenVolatile.provider,
+      }
+    },
+    onStateChange: () => {
+      ssePublisher?.()
+    },
+  })
+
+  // Sync volatile config changes written externally via `configForms`
+  ctxAny.on('loader/volatile-update', () => {
+    const next = readWeatherConfigSnapshot(config)
+    if (
+      next.enabled === lastSeenVolatile.enabled &&
+      next.city === lastSeenVolatile.city &&
+      next.provider === lastSeenVolatile.provider
+    ) {
+      return
+    }
+    lastSeenVolatile = next
+    void weatherController.syncExternalConfig(next)
+  })
+
+  // Soft-register SSE topic `'ui-weather'` onto `apsisCoreInfra` when present (no hard dependency)
+  ctxAny.inject(['apsisCoreInfra'], (child) => {
+    const coreInfra = (child as unknown as { get(k: string): HostCoreInfraLike | undefined }).get('apsisCoreInfra')
+    if (!coreInfra || typeof coreInfra.registerStreamTopic !== 'function') return
+    child.effect(() => {
+      const unregister = coreInfra.registerStreamTopic(APSIS_WEATHER_STREAM_TOPIC, () =>
+        weatherController.getState(),
+      )
+      ssePublisher = () => coreInfra.publishStreamTopic(APSIS_WEATHER_STREAM_TOPIC)
+      return () => {
+        ssePublisher = undefined
+        unregister()
+      }
+    }, 'apsis-ui-shell: weather sse topic')
+  })
+
+  ctx.inject(['webServer'], (child) => {
     child.effect(() => {
       return child.webServer.register({
         kind: 'prefix',
@@ -45,7 +188,35 @@ export function apply(ctx: Context): void {
         resource: createApsisBackdropsResource(DEFAULT_BACKDROPS_DIR),
       })
     }, 'apsis-ui-shell: backdrops route')
+
+    child.effect(() => {
+      const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
+        const conn = ctxAny.get('connection') as HostConnectionGate | undefined
+        if (!conn || typeof conn.requestRejection !== 'function') {
+          return 503
+        }
+        return conn.requestRejection(req)
+      }
+
+      const unregisterWeather = mountWeatherWebRoute({
+        webServer: child.webServer,
+        controller: weatherController,
+        rejectUnauthorized,
+      })
+
+      return () => {
+        // Only unregister HTTP routes on `webServer` child teardown; parent scope owns `weatherController.dispose()` (`P2-4`).
+        unregisterWeather()
+      }
+    }, `apsis-ui-shell: weather route (${APSIS_WEATHER_ROUTE_PATH})`)
   })
+
+  ctx.effect(() => {
+    weatherController.start()
+    return () => {
+      weatherController.dispose()
+    }
+  }, 'apsis-ui-shell: weather lifecycle cleanup')
 }
 
 export default {

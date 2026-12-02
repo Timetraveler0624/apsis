@@ -215,3 +215,14 @@ Specifically:
 
 No changes were made to either shader's source.
 ```
+
+---
+
+## 6. Optional Weather Data Services (Opt-In Only, Disabled by Default)
+
+`@apsis-ai/ui-shell` makes **zero outbound network requests** by default. Only when a user explicitly enables "Follow real weather" and configures a reference city in Settings does the backend weather route query one of the following public services:
+
+- **MET Norway Locationforecast 2.0** (`https://api.met.no/weatherapi/locationforecast/2.0/compact`, default): Data licensed under **CC BY 4.0** by the Norwegian Meteorological Institute (permitted for personal and commercial use with attribution; no implied endorsement).
+- **OpenStreetMap Nominatim** (`https://nominatim.openstreetmap.org/search`, one-shot cached geocoding fallback only for cities outside the bundled offline coordinate table): Data © OpenStreetMap contributors, licensed under **ODbL 1.0**.
+- **Open-Meteo** (`https://api.open-meteo.com`, optional user-selectable provider): Data licensed under **CC BY 4.0**; the public hosted free tier is limited to non-commercial use under Open-Meteo's terms of service.
+

@@ -1,0 +1,3660 @@
+import {
+  readApsisClients,
+  type ApsisCoreInfraSnapshotLike,
+  type ApsisMemorySnapshotLike,
+  type ApsisModelRouteConfigLike,
+  type ApsisModelSlotViewLike,
+  type ApsisUsageRecordLike,
+  type ApsisWebProvidersSnapshotLike,
+  type ApsisWebRouteResolutionLike,
+  type ApsisWebSearchTestResultLike,
+  type HostObservable,
+} from '../chat/apsis-stores.js'
+import { createWindowEnvironmentStore } from '../home/rain/environment-store.js'
+import type { WindowEnvironmentStore } from '../home/rain/types.js'
+import {
+  getEffectiveMotionLevel,
+  getMotionLevel,
+  readSystemPrefersReducedMotion,
+  setMotionLevel as setGlobalMotionLevel,
+  subscribeMotionLevel,
+  type MotionLevel,
+} from '../motion/springEngine.js'
+import { createAppearanceStore } from './appearance-store.js'
+import {
+  createWeatherClient,
+  findCuratedWeatherCity,
+  searchCuratedWeatherCities,
+} from './weather-client.js'
+import type {
+  ApsisAppearanceStore,
+  ApsisDesktopBridgeLike,
+  ApsisDesktopHotkeyInfo,
+  ApsisDesktopHotkeyMutationResult,
+  ApsisSettingsAdapter,
+  ApsisThemeMirrorLike,
+  ApsisWeatherClient,
+  MockSettingsScenario,
+  RealWeatherServerState,
+  SettingsAgentDefaultsFormValues,
+  SettingsBudgetFormValues,
+  SettingsBudgetState,
+  SettingsBusyEnterBehavior,
+  SettingsDiscoveredModel,
+  SettingsGeneralHostPrefs,
+  SettingsGroupChatDefaultsFormValues,
+  SettingsHotkeysState,
+  SettingsLinkOpeningMode,
+  SettingsLocaleState,
+  SettingsMemoryEmbeddingConfig,
+  SettingsMemoryFormValues,
+  SettingsMemoryState,
+  SettingsModelCatalogGroup,
+  SettingsModelDiscoveryRequest,
+  SettingsModelsState,
+  SettingsMotionState,
+  SettingsPerformanceUsageMode,
+  SettingsPluginPhase,
+  SettingsPluginRow,
+  SettingsPluginsState,
+  SettingsProviderConfigPatch,
+  SettingsProviderModelEntry,
+  SettingsProviderRow,
+  SettingsShortcutBinding,
+  SettingsShortcutCatalogRow,
+  SettingsShortcutEditResult,
+  SettingsTranscriptViewMode,
+  SettingsUiModeState,
+  SettingsUsageRecordsPage,
+  SettingsWebFormValues,
+  SettingsWebState,
+  WeatherClientState,
+  WeatherConfigureInput,
+} from './types.js'
+
+// ---------------------------------------------------------------------------
+// Constants & lightweight defensive helpers
+// ---------------------------------------------------------------------------
+
+export const APSIS_UI_MODE_ENDPOINT = '/api/apsis/ui-mode'
+export const APSIS_USAGE_RECORDS_ENDPOINT = '/api/apsis/core-infra/usage-records'
+export const APSIS_WEB_ACTIONS_ENDPOINT = '/api/apsis/web/actions'
+
+const DEFAULT_PROTOCOL_CHOICES: readonly string[] = Object.freeze([
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+])
+
+const PROTECTED_UI_SHELL_PLUGIN_IDS = new Set(['apsis-ui-shell', 'ui-layout'])
+
+const DEFAULT_MEMORY_EMBEDDING: SettingsMemoryEmbeddingConfig = Object.freeze({
+  mode: 'local',
+  localModel: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+  hfEndpoint: 'https://huggingface.co',
+  apiBaseUrl: 'https://api.openai.com/v1',
+  apiKey: '',
+  apiModel: 'text-embedding-3-small',
+})
+
+const DEFAULT_MEMORY_FORM: SettingsMemoryFormValues = Object.freeze({
+  enabled: true,
+  defaultSessionMemoryMode: 'write',
+  sharePublicFacts: true,
+  enableAwaySoloSummary: true,
+  autoDreamOnIdle: true,
+  selfCognitionModel: Object.freeze({
+    mode: 'follow_agent_primary',
+    provider: '',
+    model: '',
+  }),
+  embedding: DEFAULT_MEMORY_EMBEDDING,
+  journalRolloverHour: 4,
+  recallTimeoutMs: 800,
+  maxRecalledItems: 3,
+  archiveInvalidatedAfterDays: 30,
+})
+
+const DEFAULT_AGENT_DEFAULTS: SettingsAgentDefaultsFormValues = Object.freeze({
+  autoApplyActiveAgentOnNewSession: true,
+  allowUncExternalPersona: false,
+})
+
+const DEFAULT_GROUP_DEFAULTS: SettingsGroupChatDefaultsFormValues = Object.freeze({
+  defaultRoutingMode: 'mention_and_judge',
+  defaultMaxRelayHops: 3,
+  humanDisplayName: 'User',
+  interruptActiveStreamOnUserMessage: true,
+  enablePerTurnMemoryRecall: true,
+  sharePublicFactsInGroup: true,
+})
+
+const DEFAULT_BUDGET_FORM: SettingsBudgetFormValues = Object.freeze({
+  dailyBackgroundTokenBudget: 500_000,
+  dailyForegroundTokenBudget: 0,
+  yieldCooldownMs: 1500,
+  maxConcurrentTasks: 1,
+})
+
+const EMPTY_USAGE_PAGE: SettingsUsageRecordsPage = Object.freeze({
+  offset: 0,
+  limit: 20,
+  total: 0,
+  records: Object.freeze([]),
+})
+
+interface ObservableBox<T> {
+  readonly observable: HostObservable<T>
+  get(): T
+  set(next: T): void
+  update(updater: (prev: T) => T): void
+  clear(): void
+}
+
+function createBox<T>(initial: T): ObservableBox<T> {
+  let value = initial
+  const listeners = new Set<() => void>()
+  return {
+    observable: {
+      getSnapshot: () => value,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    },
+    get: () => value,
+    set(next) {
+      if (Object.is(value, next)) return
+      value = next
+      for (const listener of [...listeners]) {
+        listener()
+      }
+    },
+    update(updater) {
+      const next = updater(value)
+      if (Object.is(value, next)) return
+      value = next
+      for (const listener of [...listeners]) {
+        listener()
+      }
+    },
+    clear() {
+      listeners.clear()
+    },
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError')
+}
+
+export function deriveProviderKeyRef(provider: string): string {
+  return `${provider.toUpperCase().replace(/[^A-Z0-9]+/gu, '_')}_API_KEY`
+}
+
+function getPath(root: unknown, path: readonly string[]): unknown {
+  let current: unknown = root
+  for (const segment of path) {
+    if (!isRecord(current)) return undefined
+    current = current[segment]
+  }
+  return current
+}
+
+function hasPath(root: unknown, path: readonly string[]): boolean {
+  if (path.length === 0) return root !== undefined
+  let current: unknown = root
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const segment = path[i]!
+    if (!isRecord(current) || !Object.prototype.hasOwnProperty.call(current, segment)) return false
+    current = current[segment]
+  }
+  const leaf = path[path.length - 1]!
+  return isRecord(current) && Object.prototype.hasOwnProperty.call(current, leaf)
+}
+
+function moduleShortName(moduleName: string): string {
+  const unscoped = moduleName.startsWith('@')
+    ? moduleName.slice(moduleName.indexOf('/') + 1)
+    : moduleName
+  return unscoped
+    .replace(/^cordis:/u, '')
+    .replace(/^cordis-plugin-/u, '')
+    .replace(/^dsh-(?:host-|client-)?/u, '')
+}
+
+function emptySlot(slotId: 'organizer' | 'judge'): ApsisModelSlotViewLike {
+  return Object.freeze({
+    slotId,
+    configured: null,
+    effective: null,
+  })
+}
+
+function mergeMemoryForm(
+  raw: Record<string, unknown> | undefined,
+  snapshot: ApsisMemorySnapshotLike | null,
+): SettingsMemoryFormValues {
+  const rawSelf = isRecord(raw?.selfCognitionModel) ? raw.selfCognitionModel : {}
+  const rawEmb = isRecord(raw?.embedding) ? raw.embedding : {}
+  const defaultSessionMode =
+    raw?.defaultSessionMemoryMode === 'readonly' ||
+    raw?.defaultSessionMemoryMode === 'incognito' ||
+    raw?.defaultSessionMemoryMode === 'write'
+      ? raw.defaultSessionMemoryMode
+      : DEFAULT_MEMORY_FORM.defaultSessionMemoryMode
+  const embMode =
+    rawEmb.mode === 'local' ||
+    rawEmb.mode === 'openai_compatible' ||
+    rawEmb.mode === 'gemini' ||
+    rawEmb.mode === 'disabled'
+      ? rawEmb.mode
+      : DEFAULT_MEMORY_EMBEDDING.mode
+
+  return {
+    enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_MEMORY_FORM.enabled,
+    defaultSessionMemoryMode: defaultSessionMode,
+    sharePublicFacts:
+      typeof raw?.sharePublicFacts === 'boolean'
+        ? raw.sharePublicFacts
+        : (snapshot?.sharePublicFacts ?? DEFAULT_MEMORY_FORM.sharePublicFacts),
+    enableAwaySoloSummary:
+      typeof raw?.enableAwaySoloSummary === 'boolean'
+        ? raw.enableAwaySoloSummary
+        : DEFAULT_MEMORY_FORM.enableAwaySoloSummary,
+    autoDreamOnIdle:
+      typeof raw?.autoDreamOnIdle === 'boolean'
+        ? raw.autoDreamOnIdle
+        : DEFAULT_MEMORY_FORM.autoDreamOnIdle,
+    selfCognitionModel: {
+      mode: rawSelf.mode === 'custom' ? 'custom' : 'follow_agent_primary',
+      provider: typeof rawSelf.provider === 'string' ? rawSelf.provider : '',
+      model: typeof rawSelf.model === 'string' ? rawSelf.model : '',
+    },
+    embedding: {
+      mode: embMode,
+      localModel:
+        typeof rawEmb.localModel === 'string'
+          ? rawEmb.localModel
+          : DEFAULT_MEMORY_EMBEDDING.localModel,
+      hfEndpoint:
+        typeof rawEmb.hfEndpoint === 'string'
+          ? rawEmb.hfEndpoint
+          : DEFAULT_MEMORY_EMBEDDING.hfEndpoint,
+      apiBaseUrl:
+        typeof rawEmb.apiBaseUrl === 'string'
+          ? rawEmb.apiBaseUrl
+          : DEFAULT_MEMORY_EMBEDDING.apiBaseUrl,
+      apiKey: typeof rawEmb.apiKey === 'string' ? rawEmb.apiKey : '',
+      apiModel:
+        typeof rawEmb.apiModel === 'string' ? rawEmb.apiModel : DEFAULT_MEMORY_EMBEDDING.apiModel,
+    },
+    journalRolloverHour:
+      typeof raw?.journalRolloverHour === 'number' && Number.isFinite(raw.journalRolloverHour)
+        ? raw.journalRolloverHour
+        : (snapshot?.journalRolloverHour ?? DEFAULT_MEMORY_FORM.journalRolloverHour),
+    recallTimeoutMs:
+      typeof raw?.recallTimeoutMs === 'number' && Number.isFinite(raw.recallTimeoutMs)
+        ? raw.recallTimeoutMs
+        : DEFAULT_MEMORY_FORM.recallTimeoutMs,
+    maxRecalledItems:
+      typeof raw?.maxRecalledItems === 'number' && Number.isFinite(raw.maxRecalledItems)
+        ? raw.maxRecalledItems
+        : DEFAULT_MEMORY_FORM.maxRecalledItems,
+    archiveInvalidatedAfterDays:
+      typeof raw?.archiveInvalidatedAfterDays === 'number' &&
+      Number.isFinite(raw.archiveInvalidatedAfterDays)
+        ? raw.archiveInvalidatedAfterDays
+        : DEFAULT_MEMORY_FORM.archiveInvalidatedAfterDays,
+  }
+}
+
+function mergeAgentDefaults(
+  raw: Record<string, unknown> | undefined,
+): SettingsAgentDefaultsFormValues {
+  return {
+    autoApplyActiveAgentOnNewSession:
+      typeof raw?.autoApplyActiveAgentOnNewSession === 'boolean'
+        ? raw.autoApplyActiveAgentOnNewSession
+        : DEFAULT_AGENT_DEFAULTS.autoApplyActiveAgentOnNewSession,
+    allowUncExternalPersona:
+      typeof raw?.allowUncExternalPersona === 'boolean'
+        ? raw.allowUncExternalPersona
+        : DEFAULT_AGENT_DEFAULTS.allowUncExternalPersona,
+  }
+}
+
+function mergeGroupDefaults(
+  raw: Record<string, unknown> | undefined,
+): SettingsGroupChatDefaultsFormValues {
+  const routingMode =
+    raw?.defaultRoutingMode === 'mention_only' ||
+    raw?.defaultRoutingMode === 'round_robin' ||
+    raw?.defaultRoutingMode === 'mention_and_judge'
+      ? raw.defaultRoutingMode
+      : DEFAULT_GROUP_DEFAULTS.defaultRoutingMode
+  return {
+    defaultRoutingMode: routingMode,
+    defaultMaxRelayHops:
+      typeof raw?.defaultMaxRelayHops === 'number' && Number.isFinite(raw.defaultMaxRelayHops)
+        ? raw.defaultMaxRelayHops
+        : DEFAULT_GROUP_DEFAULTS.defaultMaxRelayHops,
+    humanDisplayName:
+      typeof raw?.humanDisplayName === 'string'
+        ? raw.humanDisplayName
+        : DEFAULT_GROUP_DEFAULTS.humanDisplayName,
+    interruptActiveStreamOnUserMessage:
+      typeof raw?.interruptActiveStreamOnUserMessage === 'boolean'
+        ? raw.interruptActiveStreamOnUserMessage
+        : DEFAULT_GROUP_DEFAULTS.interruptActiveStreamOnUserMessage,
+    enablePerTurnMemoryRecall:
+      typeof raw?.enablePerTurnMemoryRecall === 'boolean'
+        ? raw.enablePerTurnMemoryRecall
+        : DEFAULT_GROUP_DEFAULTS.enablePerTurnMemoryRecall,
+    sharePublicFactsInGroup:
+      typeof raw?.sharePublicFactsInGroup === 'boolean'
+        ? raw.sharePublicFactsInGroup
+        : DEFAULT_GROUP_DEFAULTS.sharePublicFactsInGroup,
+  }
+}
+
+function mergeBudgetForm(
+  raw: Record<string, unknown> | undefined,
+  snapshot: ApsisCoreInfraSnapshotLike | null,
+): SettingsBudgetFormValues {
+  return {
+    dailyBackgroundTokenBudget:
+      typeof raw?.dailyBackgroundTokenBudget === 'number' &&
+      Number.isFinite(raw.dailyBackgroundTokenBudget)
+        ? raw.dailyBackgroundTokenBudget
+        : (snapshot?.usage?.dailyTokenBudget ?? DEFAULT_BUDGET_FORM.dailyBackgroundTokenBudget),
+    dailyForegroundTokenBudget:
+      typeof raw?.dailyForegroundTokenBudget === 'number' &&
+      Number.isFinite(raw.dailyForegroundTokenBudget)
+        ? raw.dailyForegroundTokenBudget
+        : (snapshot?.usage?.dailyForegroundTokenBudget ??
+          DEFAULT_BUDGET_FORM.dailyForegroundTokenBudget),
+    yieldCooldownMs:
+      typeof raw?.yieldCooldownMs === 'number' && Number.isFinite(raw.yieldCooldownMs)
+        ? raw.yieldCooldownMs
+        : (snapshot?.scheduler?.yieldCooldownMs ?? DEFAULT_BUDGET_FORM.yieldCooldownMs),
+    maxConcurrentTasks:
+      typeof raw?.maxConcurrentTasks === 'number' && Number.isFinite(raw.maxConcurrentTasks)
+        ? raw.maxConcurrentTasks
+        : (snapshot?.scheduler?.maxConcurrent ?? DEFAULT_BUDGET_FORM.maxConcurrentTasks),
+  }
+}
+
+function extractEmbeddingStatus(snapshot: ApsisMemorySnapshotLike | null) {
+  if (!snapshot?.agents) return null
+  const preferredId = snapshot.defaultAgentId
+  if (preferredId && Object.prototype.hasOwnProperty.call(snapshot.agents, preferredId)) {
+    const view = snapshot.agents[preferredId]
+    if (view?.embeddingStatus) return view.embeddingStatus
+  }
+  for (const view of Object.values(snapshot.agents)) {
+    if (view?.embeddingStatus) return view.embeddingStatus
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Defensive structural types for DSH Host / Client Context
+// ---------------------------------------------------------------------------
+
+type RemoteResultLike<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: { readonly code?: string; readonly message: string } }
+
+interface ConfigFormSnapshotLike<T = Record<string, unknown>> {
+  readonly status: 'loading' | 'ready' | 'unavailable'
+  readonly value: T | undefined
+  readonly base?: unknown
+  readonly user?: unknown
+  readonly revision?: number
+  readonly writable: boolean
+}
+
+interface ConfigFormLike<T = Record<string, unknown>> {
+  getSnapshot(): ConfigFormSnapshotLike<T>
+  subscribe(listener: () => void): () => void
+  set(field: string, value: unknown): Promise<boolean>
+  unset?(field: string): Promise<boolean>
+  mutate?(
+    ops: readonly { readonly op: 'set' | 'unset'; readonly path: readonly string[]; readonly value?: unknown }[],
+    expectedRevision?: number,
+  ): Promise<boolean>
+}
+
+interface ConfigFormsLike {
+  get<T = Record<string, unknown>>(entryId: string): ConfigFormLike<T>
+  describe?(): {
+    getSnapshot(): {
+      readonly view?: {
+        readonly writable: boolean
+        readonly hasDocument?: boolean
+        readonly namespaces: readonly SettingsNamespaceViewLike[]
+      }
+      readonly error: string | null
+    }
+    ensure(): Promise<void>
+    subscribe(listener: () => void): () => void
+  }
+  readonly developerTools?: {
+    readonly enabled: HostObservable<boolean>
+    setEnabled(enabled: boolean): Promise<void>
+  }
+}
+
+interface SettingsNamespaceViewLike {
+  readonly ns: string
+  readonly value: unknown
+  readonly base?: unknown
+  readonly user?: unknown
+  readonly revision?: number
+  readonly schema?: unknown
+}
+
+interface RemoteLike {
+  $on?(event: string, listener: (...args: unknown[]) => void): () => void
+  readonly $host?: { readonly isLoopback?: boolean }
+  readonly llm?: {
+    listProviders(): Promise<RemoteResultLike<readonly { readonly id: string; readonly name: string }[]>>
+    listConfigurableProviders(): Promise<
+      RemoteResultLike<
+        readonly {
+          readonly provider: string
+          readonly displayName: string
+          readonly settingsNs: string
+          readonly settingsPath: readonly string[]
+          readonly declared?: boolean
+          readonly defaultBaseURL?: string
+          readonly nativeAuth?: { readonly env?: readonly string[] }
+          readonly error?: string
+        }[]
+      >
+    >
+    discoverModels(
+      settingsNs: string,
+      request: SettingsModelDiscoveryRequest,
+    ): Promise<RemoteResultLike<readonly SettingsDiscoveredModel[]>>
+  }
+  readonly session?: {
+    modelCatalog(): Promise<
+      RemoteResultLike<{ readonly groups: readonly SettingsModelCatalogGroup[] }>
+    >
+  }
+  readonly credentials?: {
+    describe(
+      refs: readonly string[],
+    ): Promise<
+      RemoteResultLike<
+        Readonly<
+          Record<
+            string,
+            { readonly configured: boolean; readonly writable: boolean; readonly masked?: string }
+          >
+        >
+      >
+    >
+    set(ref: string, value: string): Promise<RemoteResultLike<unknown>>
+    unset(ref: string): Promise<RemoteResultLike<unknown>>
+  }
+  readonly settings?: {
+    describe(): Promise<
+      RemoteResultLike<{
+        readonly writable: boolean
+        readonly hasDocument?: boolean
+        readonly namespaces: readonly SettingsNamespaceViewLike[]
+      }>
+    >
+    mutate(
+      ns: string,
+      ops: readonly { readonly op: 'set' | 'unset'; readonly path: readonly string[]; readonly value?: unknown }[],
+      expectedRevision?: number,
+    ): Promise<RemoteResultLike<SettingsNamespaceViewLike>>
+    openSettingsDocument?(): Promise<RemoteResultLike<unknown>>
+  }
+  readonly pluginInventory?: {
+    list(): Promise<
+      RemoteResultLike<{
+        readonly managementAvailable?: boolean
+        readonly entries: readonly {
+          readonly entryId?: string | null
+          readonly moduleName: string
+          readonly enabled?: boolean
+          readonly fiberPhase?: SettingsPluginPhase
+          readonly diagnostic?: string
+          readonly meta?: { readonly title?: unknown; readonly description?: unknown }
+        }[]
+      }>
+    >
+  }
+  readonly pluginManager?: {
+    listPlugins(): Promise<
+      RemoteResultLike<
+        readonly {
+          readonly entryId?: string | null
+          readonly patchId?: string
+          readonly moduleName: string
+          readonly enabled?: boolean
+          readonly fiberPhase?: SettingsPluginPhase
+          readonly readOnlyReason?: string
+          readonly diagnostic?: string
+          readonly meta?: { readonly title?: unknown; readonly description?: unknown }
+        }[]
+      >
+    >
+    setPluginEnabled(entryId: string, enabled: boolean): Promise<RemoteResultLike<unknown>>
+  }
+}
+
+interface LocaleServiceLike {
+  getLocale?(): {
+    readonly active: string
+    readonly locales: readonly { readonly id: string; readonly label: string }[]
+  }
+  getSnapshot?(): {
+    readonly active: string
+    readonly locales: readonly { readonly id: string; readonly label: string }[]
+  }
+  setLocale?(id: string): void
+  subscribe?(listener: () => void): () => void
+  resolveText?(text: unknown): string
+}
+
+interface ShortcutsServiceLike {
+  readonly runtime?: 'desktop' | 'web'
+  readonly platform?: string
+  readonly catalog?: HostObservable<readonly SettingsShortcutCatalogRow[]>
+  readonly fixedCatalog?: HostObservable<
+    readonly {
+      readonly id: string
+      readonly label: string
+      readonly keys: readonly string[]
+      readonly group: 'application' | 'input' | 'menus' | 'approval'
+    }[]
+  >
+  readonly config?: HostObservable<{
+    readonly revision: string
+    readonly status: 'loading' | 'ready' | 'unreadable'
+  }>
+  describeBinding?(binding: SettingsShortcutBinding | null): {
+    readonly keys: readonly string[]
+    readonly issue: string | null
+    readonly conflicts: readonly string[]
+  }
+  edit?(
+    edit:
+      | { readonly type: 'set'; readonly id: string; readonly binding: SettingsShortcutBinding | null }
+      | { readonly type: 'reset'; readonly id: string }
+      | { readonly type: 'reset-all' },
+    revision: string,
+  ): Promise<SettingsShortcutEditResult>
+  recording?(active: boolean): Promise<void>
+}
+
+export interface LiveSettingsContextLike {
+  get?(name: string): unknown
+  on?(event: string, listener: (...args: unknown[]) => void): () => void
+  readonly locale?: LocaleServiceLike
+  readonly theme?: ApsisThemeMirrorLike
+  readonly shortcuts?: ShortcutsServiceLike
+  readonly configForms?: ConfigFormsLike
+  readonly remote?: RemoteLike
+}
+
+export interface LiveSettingsAdapterOptions {
+  readonly ctx: LiveSettingsContextLike
+  readonly appearanceStore?: ApsisAppearanceStore
+  readonly windowEnvironmentStore?: WindowEnvironmentStore
+  readonly weatherClient?: ApsisWeatherClient
+  readonly fetchImpl?: typeof fetch
+  readonly desktopBridge?: ApsisDesktopBridgeLike | null
+  readonly openClassicSettings?: () => void
+}
+
+function softService<T>(
+  ctx: LiveSettingsContextLike,
+  name: string,
+  directKey?: keyof LiveSettingsContextLike,
+): T | undefined {
+  try {
+    const val = ctx.get?.(name)
+    if (val !== undefined && val !== null) return val as T
+  } catch {
+    // Ignore missing optional services.
+  }
+  if (directKey) {
+    try {
+      const val = ctx[directKey]
+      if (val !== undefined && val !== null) return val as T
+    } catch {
+      // Cordis 4 throws when accessing uninjected properties on ctx directly.
+    }
+  }
+  return undefined
+}
+
+function createSafeRemoteFacade(
+  ctx: LiveSettingsContextLike,
+  rawRemote: RemoteLike | undefined,
+): RemoteLike | undefined {
+  if (!rawRemote && typeof ctx.get !== 'function') return undefined
+
+  const readSub = <K extends keyof RemoteLike>(key: K): RemoteLike[K] => {
+    try {
+      const viaCtx = ctx.get?.(`remote.${String(key)}`)
+      if (viaCtx !== undefined && viaCtx !== null) return viaCtx as RemoteLike[K]
+    } catch {
+      // Ignore missing Cordis remote subservice.
+    }
+    if (rawRemote) {
+      try {
+        return rawRemote[key]
+      } catch {
+        // Cordis 4 throws on uninjected remote.<subservice> proxy access.
+      }
+    }
+    return undefined
+  }
+
+  return {
+    get $on() {
+      const fn = readSub('$on')
+      return typeof fn === 'function' ? fn.bind(rawRemote) : undefined
+    },
+    get $host() {
+      return readSub('$host')
+    },
+    get llm() {
+      return readSub('llm')
+    },
+    get session() {
+      return readSub('session')
+    },
+    get credentials() {
+      return readSub('credentials')
+    },
+    get settings() {
+      return readSub('settings')
+    },
+    get pluginInventory() {
+      return readSub('pluginInventory')
+    },
+    get pluginManager() {
+      return readSub('pluginManager')
+    },
+  }
+}
+
+function resolveWindowDesktopBridge(): ApsisDesktopBridgeLike | null {
+  try {
+    if (typeof window === 'undefined') return null
+    const candidate = (window as unknown as { apsisDesktop?: unknown }).apsisDesktop
+    if (
+      isRecord(candidate) &&
+      typeof candidate.getGlobalHotkey === 'function' &&
+      typeof candidate.setGlobalHotkey === 'function' &&
+      typeof candidate.resetGlobalHotkey === 'function'
+    ) {
+      return candidate as unknown as ApsisDesktopBridgeLike
+    }
+  } catch {
+    // Ignore restricted window access.
+  }
+  return null
+}
+
+function resolveLocalizedMetaText(
+  value: unknown,
+  localeService: LocaleServiceLike | undefined,
+): string | undefined {
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object') {
+    if (typeof localeService?.resolveText === 'function') {
+      try {
+        return localeService.resolveText(value)
+      } catch {
+        // Fall through to object lookup.
+      }
+    }
+    const rec = value as Record<string, unknown>
+    const active = localeService?.getLocale?.()?.active ?? 'zh'
+    if (typeof rec[active] === 'string') return rec[active] as string
+    if (typeof rec.en === 'string') return rec.en
+    if (typeof rec.zh === 'string') return rec.zh
+  }
+  return undefined
+}
+
+function parseProviderModels(raw: unknown): readonly SettingsProviderModelEntry[] {
+  if (!Array.isArray(raw)) return []
+  const out: SettingsProviderModelEntry[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue
+    out.push({
+      id: item.id.trim(),
+      ...(typeof item.name === 'string' ? { name: item.name } : {}),
+      ...(typeof item.reasoning === 'boolean' ? { reasoning: item.reasoning } : {}),
+      ...(Array.isArray(item.input)
+        ? { input: item.input.filter((v): v is string => typeof v === 'string') }
+        : {}),
+      ...(typeof item.contextWindow === 'number' ? { contextWindow: item.contextWindow } : {}),
+      ...(typeof item.maxTokens === 'number' ? { maxTokens: item.maxTokens } : {}),
+      raw: { ...item },
+    })
+  }
+  return out
+}
+
+function serializeProviderModel(entry: SettingsProviderModelEntry): Record<string, unknown> {
+  const base: Record<string, unknown> = isRecord(entry.raw) ? { ...entry.raw } : {}
+  base.id = entry.id.trim()
+  if (entry.name !== undefined) base.name = entry.name
+  if (entry.reasoning !== undefined) base.reasoning = entry.reasoning
+  if (entry.input !== undefined) base.input = [...entry.input]
+  if (entry.contextWindow !== undefined) base.contextWindow = entry.contextWindow
+  if (entry.maxTokens !== undefined) base.maxTokens = entry.maxTokens
+  return base
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live Settings Adapter (resilient soft-access to all DSH & Apsis services)
+// ---------------------------------------------------------------------------
+
+export function createLiveSettingsAdapter(
+  options: LiveSettingsAdapterOptions,
+): ApsisSettingsAdapter {
+  const { ctx } = options
+  const cleanups: (() => void)[] = []
+  const pendingControllers = new Set<AbortController>()
+  let disposed = false
+
+  const resolveFetch = (): typeof fetch | undefined =>
+    options.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
+
+  const trackedFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const fetchFn = resolveFetch()
+    if (!fetchFn) {
+      throw new Error('Fetch API is unavailable')
+    }
+    const controller = new AbortController()
+    pendingControllers.add(controller)
+    try {
+      return await fetchFn(url, {
+        credentials: 'same-origin',
+        ...init,
+        signal: controller.signal,
+      })
+    } finally {
+      pendingControllers.delete(controller)
+    }
+  }
+
+  const localeService = softService<LocaleServiceLike>(ctx, 'locale', 'locale')
+  const themeService = softService<ApsisThemeMirrorLike>(ctx, 'theme', 'theme')
+  const shortcutsService = softService<ShortcutsServiceLike>(ctx, 'shortcuts', 'shortcuts')
+  const configForms = softService<ConfigFormsLike>(ctx, 'configForms', 'configForms')
+  const remote = createSafeRemoteFacade(ctx, softService<RemoteLike>(ctx, 'remote', 'remote'))
+  const getApsisClients = () => readApsisClients(ctx)
+
+  const getForm = <T = Record<string, unknown>>(entryId: string): ConfigFormLike<T> | undefined => {
+    try {
+      return configForms?.get<T>(entryId)
+    } catch {
+      return undefined
+    }
+  }
+
+  // -- Section 1: Appearance & Environment ----------------------------------
+
+  const ownsAppearanceStore = options.appearanceStore === undefined
+  const appearanceStore =
+    options.appearanceStore ??
+    createAppearanceStore({
+      themeMirror: themeService ?? null,
+    })
+  if (ownsAppearanceStore) {
+    cleanups.push(() => appearanceStore.dispose())
+  }
+
+  const ownsWindowEnvStore = options.windowEnvironmentStore === undefined
+  const windowEnvironmentStore = options.windowEnvironmentStore ?? createWindowEnvironmentStore()
+  if (ownsWindowEnvStore) {
+    cleanups.push(() => windowEnvironmentStore.dispose())
+  }
+
+  const ownsWeatherClient = options.weatherClient === undefined
+  const weatherClient =
+    options.weatherClient ??
+    createWeatherClient({
+      windowEnvironmentStore,
+      getCoreInfraClient: () => getApsisClients().coreInfra,
+      fetchImpl: options.fetchImpl,
+    })
+  if (ownsWeatherClient) {
+    cleanups.push(() => weatherClient.dispose())
+  }
+
+  const readLocaleState = (): SettingsLocaleState => {
+    const snap = localeService?.getLocale?.() ?? localeService?.getSnapshot?.()
+    if (snap && Array.isArray(snap.locales) && snap.locales.length > 0) {
+      return Object.freeze({
+        active: snap.active,
+        locales: Object.freeze(snap.locales.map(item => Object.freeze({ ...item }))),
+      })
+    }
+    return Object.freeze({
+      active: 'zh',
+      locales: Object.freeze([
+        Object.freeze({ id: 'zh', label: '中文' }),
+        Object.freeze({ id: 'en', label: 'English' }),
+      ]),
+    })
+  }
+  const localeBox = createBox<SettingsLocaleState>(readLocaleState())
+  if (typeof localeService?.subscribe === 'function') {
+    cleanups.push(
+      localeService.subscribe(() => {
+        if (!disposed) localeBox.set(readLocaleState())
+      }),
+    )
+  }
+
+  const readMotionState = (): SettingsMotionState =>
+    Object.freeze({
+      preferred: getMotionLevel(),
+      effective: getEffectiveMotionLevel(),
+      systemReducedMotion: readSystemPrefersReducedMotion(),
+    })
+  const motionBox = createBox<SettingsMotionState>(readMotionState())
+  cleanups.push(
+    subscribeMotionLevel(() => {
+      if (!disposed) motionBox.set(readMotionState())
+    }),
+  )
+
+  const uiModeBox = createBox<SettingsUiModeState>(
+    Object.freeze({
+      status: 'idle',
+      mode: 'apsis',
+      hotSwitchAvailable: true,
+      overriddenByCliPatch: false,
+      error: null,
+    }),
+  )
+
+  const refreshUiMode = async (): Promise<void> => {
+    if (disposed || !resolveFetch()) return
+    uiModeBox.update(prev => ({ ...prev, status: 'loading', error: null }))
+    try {
+      const resp = await trackedFetch(APSIS_UI_MODE_ENDPOINT, { method: 'GET' })
+      if (disposed) return
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+      if (!resp.ok || !body) {
+        throw new Error(
+          typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
+        )
+      }
+      uiModeBox.set(
+        Object.freeze({
+          status: 'ready',
+          mode: body.mode === 'native' ? 'native' : 'apsis',
+          hotSwitchAvailable: body.hotSwitchAvailable !== false,
+          overriddenByCliPatch: Boolean(body.overriddenByCliPatch),
+          error: null,
+        }),
+      )
+    } catch (err) {
+      if (disposed || isAbortError(err)) return
+      uiModeBox.update(prev => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      }))
+    }
+  }
+
+  const switchToNativeUi = async (): Promise<void> => {
+    if (disposed) return
+    uiModeBox.update(prev => ({ ...prev, status: 'switching', error: null }))
+    try {
+      const resp = await trackedFetch(APSIS_UI_MODE_ENDPOINT, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'setUiMode', mode: 'native' }),
+      })
+      if (disposed) return
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+      if (!resp.ok || body?.ok === false) {
+        throw new Error(
+          typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
+        )
+      }
+      uiModeBox.update(prev => ({
+        ...prev,
+        status: 'ready',
+        mode: 'native',
+        error: null,
+      }))
+    } catch (err) {
+      if (disposed || isAbortError(err)) return
+      const msg = err instanceof Error ? err.message : String(err)
+      uiModeBox.update(prev => ({ ...prev, status: 'error', error: msg }))
+      throw err
+    }
+  }
+
+  // -- Shared core-infra form (used by Section 2 & Section 5) ---------------
+
+  const coreInfraForm = getForm<Record<string, unknown>>('apsis-core-infra')
+
+  const buildAuxiliarySlots = (): SettingsModelsState['auxiliarySlots'] => {
+    const snap = getApsisClients().coreInfra?.store.getSnapshot() ?? null
+    const formSnap = coreInfraForm?.getSnapshot()
+    const rawVal = isRecord(formSnap?.value) ? formSnap.value : undefined
+    const parseRoute = (raw: unknown): ApsisModelRouteConfigLike | null => {
+      if (!isRecord(raw)) return null
+      const provider = nonEmptyString(raw.provider)
+      const model = nonEmptyString(raw.model)
+      return provider && model ? { provider, model } : null
+    }
+    const orgConfigured =
+      parseRoute(rawVal?.organizerModel) ?? snap?.modelSlots?.organizer.configured ?? null
+    const judgeConfigured =
+      parseRoute(rawVal?.judgeModel) ?? snap?.modelSlots?.judge.configured ?? null
+    return {
+      writable: Boolean(formSnap?.writable),
+      organizer: {
+        slotId: 'organizer',
+        configured: orgConfigured,
+        effective: snap?.modelSlots?.organizer.effective ?? null,
+      },
+      judge: {
+        slotId: 'judge',
+        configured: judgeConfigured,
+        effective: snap?.modelSlots?.judge.effective ?? null,
+      },
+    }
+  }
+
+  // -- Section 2: Models & Providers ----------------------------------------
+
+  const modelsBox = createBox<SettingsModelsState>({
+    status: 'idle',
+    writable: false,
+    error: null,
+    credentialError: null,
+    providers: [],
+    catalogGroups: [],
+    auxiliarySlots: buildAuxiliarySlots(),
+    protocolChoices: DEFAULT_PROTOCOL_CHOICES,
+  })
+
+  let modelsLoadGeneration = 0
+  let latestNamespaces = new Map<string, SettingsNamespaceViewLike>()
+
+  const loadModels = async (): Promise<void> => {
+    if (disposed) return
+    const generation = ++modelsLoadGeneration
+    modelsBox.update(prev => ({
+      ...prev,
+      status: 'loading',
+      error: null,
+      auxiliarySlots: buildAuxiliarySlots(),
+    }))
+
+    if (!remote?.llm || !remote?.settings) {
+      modelsBox.update(prev => ({
+        ...prev,
+        status: 'ready',
+        auxiliarySlots: buildAuxiliarySlots(),
+      }))
+      return
+    }
+
+    try {
+      const [registeredRes, configurableRes, settingsRes, catalogRes] = await Promise.all([
+        remote.llm.listProviders(),
+        remote.llm.listConfigurableProviders(),
+        remote.settings.describe(),
+        remote.session?.modelCatalog
+          ? remote.session.modelCatalog().catch(() => null)
+          : Promise.resolve(null),
+      ])
+      if (disposed || generation !== modelsLoadGeneration) return
+
+      if (!registeredRes.ok) throw new Error(registeredRes.error.message)
+      if (!configurableRes.ok) throw new Error(configurableRes.error.message)
+      if (!settingsRes.ok) throw new Error(settingsRes.error.message)
+
+      const nsMap = new Map<string, SettingsNamespaceViewLike>()
+      for (const view of settingsRes.value.namespaces) {
+        nsMap.set(view.ns, view)
+      }
+      latestNamespaces = nsMap
+
+      const activeIds = new Set(registeredRes.value.map(p => p.id))
+      const declaredIds = new Set(configurableRes.value.map(p => p.provider))
+      const joined = [
+        ...configurableRes.value.map(entry => ({
+          provider: entry.provider,
+          displayName: entry.displayName,
+          settingsNs: entry.settingsNs,
+          settingsPath: [...entry.settingsPath],
+          active: activeIds.has(entry.provider),
+          declared: entry.declared,
+          defaultBaseURL: entry.defaultBaseURL,
+          nativeAuthEnv: entry.nativeAuth?.env ?? [],
+          error: entry.error,
+        })),
+        ...registeredRes.value
+          .filter(p => !declaredIds.has(p.id))
+          .map(p => ({
+            provider: p.id,
+            displayName: p.name,
+            settingsNs: '',
+            settingsPath: [] as string[],
+            active: true,
+            declared: undefined,
+            defaultBaseURL: undefined,
+            nativeAuthEnv: [] as readonly string[],
+            error: undefined,
+          })),
+      ]
+
+      const refsToDescribe = new Set<string>()
+      const interimRows = joined.map(entry => {
+        const ns = nsMap.get(entry.settingsNs)
+        const profile = ns ? getPath(ns.value, entry.settingsPath) : undefined
+        const profileRec = isRecord(profile) ? profile : undefined
+        const configured =
+          ns !== undefined && (entry.settingsPath.length === 0 || profile !== undefined)
+        const removable =
+          ns !== undefined &&
+          entry.settingsPath.length > 0 &&
+          hasPath(ns.user, entry.settingsPath) &&
+          !hasPath(ns.base, entry.settingsPath)
+        const apiKeyEnv = nonEmptyString(profileRec?.apiKeyEnv)
+        const derivedKeyRef = deriveProviderKeyRef(entry.provider)
+        if (entry.provider !== 'deepseek-account') {
+          if (apiKeyEnv) {
+            refsToDescribe.add(apiKeyEnv)
+          } else {
+            refsToDescribe.add(derivedKeyRef)
+            for (const envRef of entry.nativeAuthEnv) {
+              if (envRef) refsToDescribe.add(envRef)
+            }
+          }
+        }
+        return {
+          entry,
+          ns,
+          profileRec,
+          configured,
+          removable,
+          apiKeyEnv,
+          derivedKeyRef,
+        }
+      })
+
+      const credMap: Record<
+        string,
+        { readonly configured: boolean; readonly writable: boolean; readonly masked?: string }
+      > = {}
+      let credentialError: string | null = null
+      if (remote.credentials && refsToDescribe.size > 0) {
+        const allRefs = [...refsToDescribe]
+        for (let i = 0; i < allRefs.length; i += 64) {
+          const res = await remote.credentials.describe(allRefs.slice(i, i + 64))
+          if (disposed || generation !== modelsLoadGeneration) return
+          if (res.ok) {
+            Object.assign(credMap, res.value)
+          } else {
+            credentialError = res.error.message
+            break
+          }
+        }
+      }
+
+      const providers: SettingsProviderRow[] = interimRows.map(item => {
+        const editable = Boolean(
+          item.entry.settingsNs &&
+            (item.entry.settingsNs === 'llm-deepseek' || item.entry.settingsPath.length > 0),
+        )
+        // Runtime only reads explicitly bound `apiKeyEnv`, or declared `nativeAuth.env`.
+        // Never mark an unbound `derivedKeyRef` as configured if the runtime cannot read it.
+        const activeCandidateRefs = item.apiKeyEnv
+          ? [item.apiKeyEnv]
+          : [...item.entry.nativeAuthEnv]
+        const configuredRef = activeCandidateRefs.find(ref => credMap[ref]?.configured)
+        const primaryRef =
+          item.apiKeyEnv ?? configuredRef ?? item.entry.nativeAuthEnv[0] ?? item.derivedKeyRef
+        const cred = credMap[primaryRef]
+        const keyConfigured = Boolean(configuredRef)
+        return {
+          provider: item.entry.provider,
+          displayName: item.entry.displayName,
+          settingsNs: item.entry.settingsNs,
+          settingsPath: item.entry.settingsPath,
+          active: item.entry.active,
+          configured: item.configured,
+          removable: editable && item.removable,
+          editable,
+          ...(item.entry.declared !== undefined ? { declared: item.entry.declared } : {}),
+          ...(item.entry.defaultBaseURL !== undefined
+            ? { defaultBaseURL: item.entry.defaultBaseURL }
+            : {}),
+          ...(typeof item.profileRec?.baseURL === 'string'
+            ? { baseURL: item.profileRec.baseURL }
+            : {}),
+          ...(typeof item.profileRec?.api === 'string' ? { api: item.profileRec.api } : {}),
+          ...(item.apiKeyEnv ? { apiKeyEnv: item.apiKeyEnv } : {}),
+          ...(item.entry.nativeAuthEnv.length > 0
+            ? { nativeAuthEnv: [...item.entry.nativeAuthEnv] }
+            : {}),
+          derivedKeyRef: primaryRef,
+          keyConfigured,
+          ...(keyConfigured && cred?.masked ? { keyMasked: cred.masked } : {}),
+          keyWritable: editable && (cred ? Boolean(cred.writable) : true),
+          models: parseProviderModels(item.profileRec?.models),
+          ...(item.entry.error ? { error: item.entry.error } : {}),
+          ...(item.ns?.revision !== undefined ? { revision: item.ns.revision } : {}),
+        }
+      })
+
+      const catalogGroups =
+        catalogRes && catalogRes.ok && Array.isArray(catalogRes.value.groups)
+          ? catalogRes.value.groups
+          : modelsBox.get().catalogGroups
+
+      modelsBox.set({
+        status: 'ready',
+        writable: Boolean(settingsRes.value.writable),
+        error: null,
+        credentialError,
+        providers,
+        catalogGroups,
+        auxiliarySlots: buildAuxiliarySlots(),
+        protocolChoices: DEFAULT_PROTOCOL_CHOICES,
+      })
+    } catch (err) {
+      if (disposed || generation !== modelsLoadGeneration) return
+      modelsBox.update(prev => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        auxiliarySlots: buildAuxiliarySlots(),
+      }))
+    }
+  }
+
+  const saveProviderConfig = async (
+    providerId: string,
+    patch: SettingsProviderConfigPatch,
+  ): Promise<void> => {
+    if (!remote?.settings) throw new Error('Settings remote is unavailable')
+    const trimmedId = providerId.trim()
+    if (!trimmedId) throw new Error('Provider ID is required')
+    const row = modelsBox.get().providers.find(p => p.provider === trimmedId)
+    if (row && row.editable === false) {
+      throw new Error(`Provider "${trimmedId}" is runtime-only and cannot be edited`)
+    }
+    const ns = row?.settingsNs || (trimmedId === 'deepseek-official' ? 'llm-deepseek' : 'llm-pi-ai')
+    const basePath =
+      row?.settingsPath ?? (ns === 'llm-deepseek' ? [] : ['providers', trimmedId])
+    if (ns !== 'llm-deepseek' && basePath.length === 0) {
+      throw new Error(`Provider "${trimmedId}" has no editable settings path`)
+    }
+    const ops: { readonly op: 'set' | 'unset'; readonly path: readonly string[]; readonly value?: unknown }[] = []
+
+    const pushField = (key: string, value: unknown): void => {
+      if (value === undefined) return
+      if (typeof value === 'string' && value.trim() === '') {
+        ops.push({ op: 'unset', path: [...basePath, key] })
+      } else {
+        ops.push({ op: 'set', path: [...basePath, key], value })
+      }
+    }
+    pushField('baseURL', patch.baseURL)
+    pushField('api', patch.api)
+    pushField('apiKeyEnv', patch.apiKeyEnv)
+    if (patch.models !== undefined) {
+      ops.push({
+        op: 'set',
+        path: [...basePath, 'models'],
+        value: patch.models.map(serializeProviderModel),
+      })
+    }
+    if (patch.headers !== undefined) {
+      ops.push({ op: 'set', path: [...basePath, 'headers'], value: patch.headers })
+    }
+    if (ops.length === 0) return
+
+    const revision = patch.expectedRevision ?? row?.revision ?? latestNamespaces.get(ns)?.revision
+    const res = await remote.settings.mutate(ns, ops, revision)
+    if (!res.ok) throw new Error(res.error.message)
+    await loadModels()
+  }
+
+  const addCustomProvider = async (
+    providerId: string,
+    config: SettingsProviderConfigPatch & { readonly displayName?: string },
+  ): Promise<void> => {
+    if (!remote?.settings) throw new Error('Settings remote is unavailable')
+    const id = providerId.trim()
+    if (!id) throw new Error('Provider ID is required')
+    const idLower = id.toLowerCase()
+    const ns = 'llm-pi-ai'
+
+    // Re-read current settings namespaces right before mutating to prevent duplicate overwrites and stale revisions.
+    const freshDescribe = await remote.settings.describe()
+    if (!freshDescribe.ok) throw new Error(freshDescribe.error.message)
+    const freshNs = freshDescribe.value.namespaces.find(item => item.ns === ns)
+    const existingIds = new Set<string>(
+      modelsBox.get().providers.map(p => p.provider.trim().toLowerCase()),
+    )
+    if (freshNs && isRecord(freshNs.value) && isRecord(freshNs.value.providers)) {
+      for (const key of Object.keys(freshNs.value.providers)) {
+        existingIds.add(key.trim().toLowerCase())
+      }
+    }
+    if (remote.llm) {
+      const [confRes, regRes] = await Promise.all([
+        remote.llm.listConfigurableProviders().catch(() => null),
+        remote.llm.listProviders().catch(() => null),
+      ])
+      if (confRes?.ok) {
+        for (const item of confRes.value) existingIds.add(item.provider.trim().toLowerCase())
+      }
+      if (regRes?.ok) {
+        for (const item of regRes.value) existingIds.add(item.id.trim().toLowerCase())
+      }
+    }
+    if (existingIds.has(idLower)) {
+      throw new Error(`Provider "${id}" already exists`)
+    }
+
+    const explicitKeyEnv = config.apiKeyEnv?.trim()
+    const payload: Record<string, unknown> = {
+      api: config.api || 'openai-completions',
+      ...(config.baseURL?.trim() ? { baseURL: config.baseURL.trim() } : {}),
+      // Omit `apiKeyEnv` when empty so keyless local providers (Ollama / vLLM / LM Studio) stay keyless.
+      ...(explicitKeyEnv ? { apiKeyEnv: explicitKeyEnv } : {}),
+      models: config.models ? config.models.map(serializeProviderModel) : [],
+      ...(config.headers ? { headers: config.headers } : {}),
+    }
+    const expectedRevision = freshNs?.revision ?? latestNamespaces.get(ns)?.revision
+    const res = await remote.settings.mutate(
+      ns,
+      [{ op: 'set', path: ['providers', id], value: payload }],
+      expectedRevision,
+    )
+    if (!res.ok) throw new Error(res.error.message)
+    await loadModels()
+  }
+
+  const removeProviderConfig = async (providerId: string): Promise<void> => {
+    if (!remote?.settings) throw new Error('Settings remote is unavailable')
+    const row = modelsBox.get().providers.find(p => p.provider === providerId)
+    if (row && (row.editable === false || !row.removable)) {
+      throw new Error(`Provider "${providerId}" cannot be removed`)
+    }
+    const ns = row?.settingsNs || 'llm-pi-ai'
+    const path = row?.settingsPath.length ? row.settingsPath : ['providers', providerId]
+    const revision = row?.revision ?? latestNamespaces.get(ns)?.revision
+    const res = await remote.settings.mutate(ns, [{ op: 'unset', path }], revision)
+    if (!res.ok) throw new Error(res.error.message)
+    await loadModels()
+  }
+
+  const setApiKey = async (ref: string, value: string, providerId?: string): Promise<void> => {
+    if (!remote?.credentials) throw new Error('Credentials remote is unavailable')
+    const providers = modelsBox.get().providers
+    const row = providerId
+      ? providers.find(p => p.provider === providerId)
+      : providers.find(p => p.apiKeyEnv === ref || p.derivedKeyRef === ref)
+    if (row && row.editable === false) {
+      throw new Error(`Provider "${row.provider}" is runtime-only and cannot bind an API key`)
+    }
+
+    const wasAlreadyConfigured = Boolean(
+      row?.keyConfigured && (row.apiKeyEnv === ref || row.nativeAuthEnv?.includes(ref)),
+    )
+    const needsBindApiKeyEnv = Boolean(
+      row &&
+        row.settingsNs === 'llm-pi-ai' &&
+        row.settingsPath.length > 0 &&
+        !row.apiKeyEnv &&
+        !row.nativeAuthEnv?.includes(ref),
+    )
+
+    const credRes = await remote.credentials.set(ref, value)
+    if (!credRes.ok) throw new Error(credRes.error.message)
+
+    if (needsBindApiKeyEnv && row) {
+      if (!remote.settings) {
+        if (!wasAlreadyConfigured) {
+          await remote.credentials.unset(ref).catch(() => {})
+        }
+        throw new Error(
+          `Cannot bind apiKeyEnv "${ref}" on provider "${row.provider}": settings remote is unavailable`,
+        )
+      }
+      const revision = row.revision ?? latestNamespaces.get(row.settingsNs)?.revision
+      let bindErrorMessage: string | null = null
+      try {
+        const bindRes = await remote.settings.mutate(
+          row.settingsNs,
+          [{ op: 'set', path: [...row.settingsPath, 'apiKeyEnv'], value: ref }],
+          revision,
+        )
+        if (!bindRes.ok) {
+          bindErrorMessage = bindRes.error.message
+        }
+      } catch (err) {
+        bindErrorMessage = err instanceof Error ? err.message : String(err)
+      }
+
+      if (bindErrorMessage !== null) {
+        if (!wasAlreadyConfigured) {
+          const rollback = await remote.credentials.unset(ref).catch(() => null)
+          if (rollback?.ok) {
+            throw new Error(
+              `Failed to bind apiKeyEnv "${ref}" (credential rolled back): ${bindErrorMessage}`,
+            )
+          }
+        }
+        throw new Error(
+          `Saved credential "${ref}" but failed to bind apiKeyEnv on provider "${row.provider}": ${bindErrorMessage}`,
+        )
+      }
+    }
+
+    await loadModels()
+  }
+
+  const unsetApiKey = async (ref: string): Promise<void> => {
+    if (!remote?.credentials) throw new Error('Credentials remote is unavailable')
+    const res = await remote.credentials.unset(ref)
+    if (!res.ok) throw new Error(res.error.message)
+    await loadModels()
+  }
+
+  const discoverModels = async (
+    settingsNs: string,
+    request: SettingsModelDiscoveryRequest,
+  ): Promise<readonly SettingsDiscoveredModel[]> => {
+    if (!remote?.llm) throw new Error('LLM remote is unavailable')
+    const res = await remote.llm.discoverModels(settingsNs || 'llm-pi-ai', request)
+    if (!res.ok) throw new Error(res.error.message)
+    return res.value
+  }
+
+  const setAuxiliarySlot = async (
+    slot: 'organizer' | 'judge',
+    route: ApsisModelRouteConfigLike,
+  ): Promise<void> => {
+    if (!coreInfraForm) throw new Error('Core infra settings form is unavailable')
+    const field = slot === 'organizer' ? 'organizerModel' : 'judgeModel'
+    const accepted = await coreInfraForm.set(field, {
+      provider: route.provider.trim(),
+      model: route.model.trim(),
+    })
+    if (!accepted) throw new Error(`Failed to update ${field}`)
+    await getApsisClients().coreInfra?.refresh?.('core-infra')
+    if (!disposed) {
+      modelsBox.update(prev => ({ ...prev, auxiliarySlots: buildAuxiliarySlots() }))
+    }
+  }
+
+  if (typeof remote?.$on === 'function') {
+    for (const eventName of [
+      'llm/adapters-updated',
+      'settings/document-updated',
+      'credentials/record-updated',
+      'credentials/reference-updated',
+    ]) {
+      cleanups.push(
+        remote.$on(eventName, () => {
+          if (!disposed && modelsBox.get().status !== 'idle') {
+            void loadModels()
+          }
+        }),
+      )
+    }
+  }
+
+  // -- Section 3: Web Search ------------------------------------------------
+
+  const webForm = getForm<Partial<SettingsWebFormValues>>('apsis-web-providers')
+
+  const buildWebState = (prevError: string | null = null): SettingsWebState => {
+    const webClient = getApsisClients().webProviders
+    const snap = webClient?.store.getSnapshot() ?? null
+    const formSnap = webForm?.getSnapshot()
+    const available = Boolean(webClient || (formSnap && formSnap.status !== 'unavailable'))
+    return {
+      available,
+      status: available ? (snap || formSnap?.status === 'ready' ? 'ready' : 'loading') : 'ready',
+      writable: Boolean(formSnap?.writable),
+      error: prevError ?? snap?.lastError?.message ?? null,
+      snapshot: snap,
+      formValues: isRecord(formSnap?.value) ? (formSnap.value as Partial<SettingsWebFormValues>) : {},
+    }
+  }
+
+  const webBox = createBox<SettingsWebState>(buildWebState())
+  const syncWeb = (): void => {
+    if (!disposed) webBox.set(buildWebState())
+  }
+  if (webForm) {
+    cleanups.push(webForm.subscribe(syncWeb))
+  }
+
+  const postWebAction = async <R>(payload: Record<string, unknown>): Promise<R> => {
+    const resp = await trackedFetch(APSIS_WEB_ACTIONS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const body = (await resp.json().catch(() => null)) as
+      | { readonly ok?: boolean; readonly result?: R; readonly error?: string }
+      | null
+    if (!resp.ok || body?.ok === false) {
+      throw new Error(body?.error ?? `HTTP ${String(resp.status)}`)
+    }
+    await getApsisClients().webProviders?.refresh?.()
+    return body?.result as R
+  }
+
+  // -- Section 4: Memory, Agent & Lounge Defaults ---------------------------
+
+  const memoryForm = getForm<Record<string, unknown>>('apsis-memory')
+  const agentProfileForm = getForm<Record<string, unknown>>('apsis-agent-profile')
+  const groupChatForm = getForm<Record<string, unknown>>('apsis-group-chat')
+
+  const buildMemoryState = (prevError: string | null = null): SettingsMemoryState => {
+    const memClient = getApsisClients().memory
+    const snap = memClient?.store.getSnapshot() ?? null
+    const memFormSnap = memoryForm?.getSnapshot()
+    const agentFormSnap = agentProfileForm?.getSnapshot()
+    const groupFormSnap = groupChatForm?.getSnapshot()
+    const available = Boolean(memClient || (memFormSnap && memFormSnap.status !== 'unavailable'))
+    const rawMem = isRecord(memFormSnap?.value) ? memFormSnap.value : undefined
+    const rawAgent = isRecord(agentFormSnap?.value) ? agentFormSnap.value : undefined
+    const rawGroup = isRecord(groupFormSnap?.value) ? groupFormSnap.value : undefined
+
+    return {
+      available,
+      status: available ? (snap || memFormSnap?.status === 'ready' ? 'ready' : 'loading') : 'ready',
+      writable: Boolean(memFormSnap?.writable),
+      error: prevError ?? snap?.lastError?.message ?? null,
+      snapshot: snap,
+      formValues: mergeMemoryForm(rawMem, snap),
+      embeddingStatus: extractEmbeddingStatus(snap),
+      memoryRootDir: snap?.memoryRootDir ?? '',
+      externalIndexDir: snap?.externalIndexDir ?? '',
+      agentDefaultsAvailable: Boolean(agentFormSnap && agentFormSnap.status !== 'unavailable'),
+      agentDefaultsWritable: Boolean(agentFormSnap?.writable),
+      agentDefaults: mergeAgentDefaults(rawAgent),
+      groupDefaultsAvailable: Boolean(groupFormSnap && groupFormSnap.status !== 'unavailable'),
+      groupDefaultsWritable: Boolean(groupFormSnap?.writable),
+      groupDefaults: mergeGroupDefaults(rawGroup),
+    }
+  }
+
+  const memoryBox = createBox<SettingsMemoryState>(buildMemoryState())
+  const syncMemory = (): void => {
+    if (!disposed) memoryBox.set(buildMemoryState())
+  }
+  if (memoryForm) cleanups.push(memoryForm.subscribe(syncMemory))
+  if (agentProfileForm) cleanups.push(agentProfileForm.subscribe(syncMemory))
+  if (groupChatForm) cleanups.push(groupChatForm.subscribe(syncMemory))
+
+  // -- Section 5: Budget & Background Queue ---------------------------------
+
+  const buildBudgetState = (
+    prevRecords?: SettingsUsageRecordsPage,
+    recordsLoading = false,
+    recordsError: string | null = null,
+  ): SettingsBudgetState => {
+    const coreClient = getApsisClients().coreInfra
+    const snap = coreClient?.store.getSnapshot() ?? null
+    const formSnap = coreInfraForm?.getSnapshot()
+    const raw = isRecord(formSnap?.value) ? formSnap.value : undefined
+    const available = Boolean(coreClient || (formSnap && formSnap.status !== 'unavailable'))
+    return {
+      available,
+      status: available ? (snap || formSnap?.status === 'ready' ? 'ready' : 'loading') : 'ready',
+      writable: Boolean(formSnap?.writable),
+      error: snap?.lastError?.message ?? null,
+      snapshot: snap,
+      formValues: mergeBudgetForm(raw, snap),
+      recordsPage: prevRecords ?? EMPTY_USAGE_PAGE,
+      recordsLoading,
+      recordsError,
+    }
+  }
+
+  const budgetBox = createBox<SettingsBudgetState>(buildBudgetState())
+  const syncCoreInfra = (): void => {
+    if (disposed) return
+    const prev = budgetBox.get()
+    budgetBox.set(buildBudgetState(prev.recordsPage, prev.recordsLoading, prev.recordsError))
+    modelsBox.update(m => ({ ...m, auxiliarySlots: buildAuxiliarySlots() }))
+  }
+  if (coreInfraForm) {
+    cleanups.push(coreInfraForm.subscribe(syncCoreInfra))
+  }
+
+  // Dynamic Cordis service rebinding so hot-reloading backend Apsis plugins rebinds live snapshots cleanly.
+  type DynamicSubEntry = { readonly client: unknown; readonly unsub: () => void }
+  const dynamicClientSubs: Partial<Record<'webProviders' | 'memory' | 'coreInfra', DynamicSubEntry>> = {}
+
+  const bindClientStore = (
+    key: 'webProviders' | 'memory' | 'coreInfra',
+    nextClient: { readonly store: { subscribe(listener: () => void): () => void } } | undefined,
+    syncFn: () => void,
+  ): void => {
+    const prev = dynamicClientSubs[key]
+    if (prev?.client === nextClient) return
+    prev?.unsub()
+    delete dynamicClientSubs[key]
+    if (nextClient && !disposed) {
+      const unsub = nextClient.store.subscribe(syncFn)
+      dynamicClientSubs[key] = { client: nextClient, unsub }
+    }
+    syncFn()
+  }
+
+  const rebindApsisClients = (): void => {
+    if (disposed) return
+    const clients = getApsisClients()
+    bindClientStore('webProviders', clients.webProviders, syncWeb)
+    bindClientStore('memory', clients.memory, syncMemory)
+    bindClientStore('coreInfra', clients.coreInfra, syncCoreInfra)
+  }
+
+  rebindApsisClients()
+  cleanups.push(() => {
+    for (const key of Object.keys(dynamicClientSubs) as (keyof typeof dynamicClientSubs)[]) {
+      dynamicClientSubs[key]?.unsub()
+      delete dynamicClientSubs[key]
+    }
+  })
+
+  try {
+    const onFn = ctx.on
+    if (typeof onFn === 'function') {
+      const disposeServiceEvent = onFn.call(ctx, 'internal/service', () => {
+        rebindApsisClients()
+      })
+      if (typeof disposeServiceEvent === 'function') {
+        cleanups.push(disposeServiceEvent)
+      }
+    }
+  } catch {
+    // Ignore runtimes where `ctx.on('internal/service')` is unavailable or uninjected.
+  }
+
+  const loadUsageRecords = async (
+    offset: number,
+    limit = 20,
+  ): Promise<SettingsUsageRecordsPage> => {
+    const safeOffset = Math.max(0, Math.floor(offset))
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
+    budgetBox.update(prev => ({ ...prev, recordsLoading: true, recordsError: null }))
+    try {
+      const url = `${APSIS_USAGE_RECORDS_ENDPOINT}?offset=${String(safeOffset)}&limit=${String(safeLimit)}`
+      const resp = await trackedFetch(url, { method: 'GET' })
+      if (disposed) return budgetBox.get().recordsPage
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+      if (!resp.ok || !body) {
+        throw new Error(
+          typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
+        )
+      }
+      const page: SettingsUsageRecordsPage = {
+        offset: typeof body.offset === 'number' ? body.offset : safeOffset,
+        limit: typeof body.limit === 'number' ? body.limit : safeLimit,
+        total: typeof body.total === 'number' ? body.total : 0,
+        records: Array.isArray(body.records) ? (body.records as ApsisUsageRecordLike[]) : [],
+      }
+      budgetBox.update(prev => ({
+        ...prev,
+        recordsPage: page,
+        recordsLoading: false,
+        recordsError: null,
+      }))
+      return page
+    } catch (err) {
+      if (disposed || isAbortError(err)) return budgetBox.get().recordsPage
+      const msg = err instanceof Error ? err.message : String(err)
+      budgetBox.update(prev => ({ ...prev, recordsLoading: false, recordsError: msg }))
+      throw err
+    }
+  }
+
+  // -- Section 6: Hotkeys (Electron Desktop Bridge + In-App Shortcuts) ------
+
+  const desktopBridge =
+    options.desktopBridge !== undefined ? options.desktopBridge : resolveWindowDesktopBridge()
+
+  const buildHotkeysState = (
+    desktopStatus: SettingsHotkeysState['desktopStatus'],
+    desktopHotkey: ApsisDesktopHotkeyInfo | null,
+    desktopError: string | null,
+  ): SettingsHotkeysState => {
+    const shortcutsAvailable = Boolean(shortcutsService)
+    const configSnap = shortcutsService?.config?.getSnapshot()
+    const catalog = shortcutsService?.catalog?.getSnapshot() ?? []
+    const fixedCatalog = shortcutsService?.fixedCatalog?.getSnapshot() ?? []
+    return {
+      runtime: desktopBridge ? 'desktop' : (shortcutsService?.runtime ?? 'web'),
+      platform: desktopBridge?.platform ?? shortcutsService?.platform ?? 'windows',
+      desktopBridgeAvailable: desktopBridge !== null,
+      desktopStatus,
+      desktopHotkey,
+      desktopError,
+      shortcutsAvailable,
+      shortcutsStatus: shortcutsAvailable ? (configSnap?.status ?? 'ready') : 'unavailable',
+      catalog,
+      fixedCatalog,
+    }
+  }
+
+  const hotkeysBox = createBox<SettingsHotkeysState>(
+    buildHotkeysState(desktopBridge ? 'idle' : 'ready', null, null),
+  )
+
+  const syncShortcuts = (): void => {
+    if (disposed) return
+    const prev = hotkeysBox.get()
+    hotkeysBox.set(buildHotkeysState(prev.desktopStatus, prev.desktopHotkey, prev.desktopError))
+  }
+  if (shortcutsService?.catalog) cleanups.push(shortcutsService.catalog.subscribe(syncShortcuts))
+  if (shortcutsService?.fixedCatalog) {
+    cleanups.push(shortcutsService.fixedCatalog.subscribe(syncShortcuts))
+  }
+  if (shortcutsService?.config) cleanups.push(shortcutsService.config.subscribe(syncShortcuts))
+
+  const refreshDesktopHotkey = async (): Promise<void> => {
+    if (disposed || !desktopBridge) return
+    hotkeysBox.update(prev => ({ ...prev, desktopStatus: 'loading', desktopError: null }))
+    try {
+      const info = await desktopBridge.getGlobalHotkey()
+      if (disposed) return
+      hotkeysBox.update(prev => ({
+        ...prev,
+        desktopStatus: 'ready',
+        desktopHotkey: info,
+        desktopError: null,
+      }))
+    } catch (err) {
+      if (disposed) return
+      hotkeysBox.update(prev => ({
+        ...prev,
+        desktopStatus: 'error',
+        desktopError: err instanceof Error ? err.message : String(err),
+      }))
+    }
+  }
+
+  // -- Section 7: Plugins, General Host Prefs & Escape Hatches --------------
+
+  const conversationForm = getForm<Record<string, unknown>>('ui-conversation')
+  const chatForm = getForm<Record<string, unknown>>('ui-chat')
+
+  const readGeneralHostPrefs = (): SettingsGeneralHostPrefs => {
+    const convSnap = conversationForm?.getSnapshot()
+    const chatSnap = chatForm?.getSnapshot()
+    const convVal = isRecord(convSnap?.value) ? convSnap.value : undefined
+    const chatVal = isRecord(chatSnap?.value) ? chatSnap.value : undefined
+    const devTools = configForms?.developerTools
+
+    const busyEnter: SettingsBusyEnterBehavior | undefined =
+      convVal?.busyEnter === 'steer' || convVal?.busyEnter === 'queue'
+        ? convVal.busyEnter
+        : undefined
+    const linkOpening: SettingsLinkOpeningMode | undefined =
+      chatVal?.linkOpening === 'new-tab' || chatVal?.linkOpening === 'sidebar'
+        ? chatVal.linkOpening
+        : undefined
+    const transcriptView: SettingsTranscriptViewMode | undefined =
+      chatVal?.transcriptView === 'compact' ||
+      chatVal?.transcriptView === 'standard' ||
+      chatVal?.transcriptView === 'detailed' ||
+      chatVal?.transcriptView === 'verbose'
+        ? chatVal.transcriptView
+        : undefined
+    const performanceUsage: SettingsPerformanceUsageMode | undefined =
+      chatVal?.performanceUsage === 'compact' || chatVal?.performanceUsage === 'detailed'
+        ? chatVal.performanceUsage
+        : undefined
+
+    return {
+      ...(busyEnter ? { busyEnter } : {}),
+      busyEnterWritable: Boolean(convSnap?.writable),
+      ...(linkOpening ? { linkOpening } : {}),
+      ...(transcriptView ? { transcriptView } : {}),
+      ...(performanceUsage ? { performanceUsage } : {}),
+      chatPrefsWritable: Boolean(chatSnap?.writable),
+      ...(devTools ? { developerTools: Boolean(devTools.enabled.getSnapshot()) } : {}),
+      developerToolsWritable: Boolean(devTools),
+    }
+  }
+
+  const pluginNavigation = softService<{ openList?: () => void }>(ctx, 'pluginNavigation')
+
+  const pluginsBox = createBox<SettingsPluginsState>({
+    status: 'idle',
+    managementAvailable: Boolean(remote?.pluginManager),
+    error: null,
+    plugins: [],
+    togglingIds: [],
+    canOpenPluginManager: typeof pluginNavigation?.openList === 'function',
+    canOpenSettingsDocument:
+      Boolean(remote?.settings?.openSettingsDocument) && remote?.$host?.isLoopback !== false,
+    canOpenClassicSettings: typeof options.openClassicSettings === 'function',
+    generalPrefs: readGeneralHostPrefs(),
+  })
+
+  const syncGeneralPrefs = (): void => {
+    if (!disposed) {
+      pluginsBox.update(prev => ({ ...prev, generalPrefs: readGeneralHostPrefs() }))
+    }
+  }
+  if (conversationForm) cleanups.push(conversationForm.subscribe(syncGeneralPrefs))
+  if (chatForm) cleanups.push(chatForm.subscribe(syncGeneralPrefs))
+  if (configForms?.developerTools) {
+    cleanups.push(configForms.developerTools.enabled.subscribe(syncGeneralPrefs))
+  }
+
+  const loadPlugins = async (): Promise<void> => {
+    if (disposed) return
+    pluginsBox.update(prev => ({ ...prev, status: 'loading', error: null }))
+    try {
+      if (remote?.pluginManager) {
+        const res = await remote.pluginManager.listPlugins()
+        if (disposed) return
+        if (!res.ok) throw new Error(res.error.message)
+        const rows: SettingsPluginRow[] = res.value.map((item, idx) => {
+          const entryId = nonEmptyString(item.entryId)
+          const patchId = nonEmptyString(item.patchId)
+          const title =
+            resolveLocalizedMetaText(item.meta?.title, localeService) ??
+            moduleShortName(item.moduleName)
+          const description = resolveLocalizedMetaText(item.meta?.description, localeService)
+          const isProtected =
+            (entryId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(entryId)) ||
+            (patchId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(patchId))
+          return {
+            id: entryId ?? patchId ?? `${item.moduleName}#${String(idx)}`,
+            ...(entryId ? { entryId } : {}),
+            ...(patchId ? { patchId } : {}),
+            moduleName: item.moduleName,
+            title,
+            ...(description ? { description } : {}),
+            enabled: item.enabled !== false,
+            phase: item.fiberPhase ?? null,
+            ...(item.readOnlyReason ? { readOnlyReason: item.readOnlyReason } : {}),
+            ...(item.diagnostic ? { diagnostic: item.diagnostic } : {}),
+            ...(isProtected ? { isProtected: true } : {}),
+          }
+        })
+        pluginsBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          managementAvailable: true,
+          error: null,
+          plugins: rows,
+          generalPrefs: readGeneralHostPrefs(),
+        }))
+        return
+      }
+
+      if (remote?.pluginInventory) {
+        const res = await remote.pluginInventory.list()
+        if (disposed) return
+        if (!res.ok) throw new Error(res.error.message)
+        const rows: SettingsPluginRow[] = res.value.entries.map((item, idx) => {
+          const entryId = nonEmptyString(item.entryId)
+          const title =
+            resolveLocalizedMetaText(item.meta?.title, localeService) ??
+            moduleShortName(item.moduleName)
+          const description = resolveLocalizedMetaText(item.meta?.description, localeService)
+          const isProtected =
+            entryId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(entryId)
+          return {
+            id: entryId ?? `${item.moduleName}#${String(idx)}`,
+            ...(entryId ? { entryId } : {}),
+            moduleName: item.moduleName,
+            title,
+            ...(description ? { description } : {}),
+            enabled: item.enabled !== false,
+            phase: item.fiberPhase ?? null,
+            ...(item.diagnostic ? { diagnostic: item.diagnostic } : {}),
+            ...(isProtected ? { isProtected: true } : {}),
+          }
+        })
+        pluginsBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          managementAvailable: Boolean(res.value.managementAvailable),
+          error: null,
+          plugins: rows,
+          generalPrefs: readGeneralHostPrefs(),
+        }))
+        return
+      }
+
+      pluginsBox.update(prev => ({
+        ...prev,
+        status: 'ready',
+        managementAvailable: false,
+        error: null,
+        plugins: [],
+      }))
+    } catch (err) {
+      if (disposed) return
+      pluginsBox.update(prev => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+      }))
+    }
+  }
+
+  if (typeof remote?.$on === 'function') {
+    cleanups.push(
+      remote.$on('plugin-manager/changed', () => {
+        if (!disposed && pluginsBox.get().status !== 'idle') {
+          void loadPlugins()
+        }
+      }),
+    )
+  }
+
+  // Trigger lightweight desktop hotkey read immediately when bridge exists.
+  if (desktopBridge) {
+    void refreshDesktopHotkey()
+  }
+
+  return {
+    appearance: {
+      appearanceStore,
+      windowEnvironmentStore,
+      weatherClient,
+      searchCities: searchCuratedWeatherCities,
+      findCity: findCuratedWeatherCity,
+      locale: localeBox.observable,
+      setLocale(id) {
+        localeService?.setLocale?.(id)
+        if (!localeService?.subscribe) {
+          localeBox.update(prev => ({ ...prev, active: id }))
+        }
+      },
+      motionLevel: motionBox.observable,
+      setMotionLevel(level) {
+        setGlobalMotionLevel(level)
+      },
+      uiMode: uiModeBox.observable,
+      refreshUiMode,
+      switchToNativeUi,
+    },
+
+    models: {
+      state: modelsBox.observable,
+      load: loadModels,
+      saveProviderConfig,
+      addCustomProvider,
+      removeProviderConfig,
+      setApiKey,
+      unsetApiKey,
+      discoverModels,
+      setAuxiliarySlot,
+    },
+
+    web: {
+      state: webBox.observable,
+      async refresh() {
+        rebindApsisClients()
+        await getApsisClients().webProviders?.refresh?.()
+        syncWeb()
+      },
+      async updateField(field, value) {
+        if (!webForm) throw new Error('Web providers settings form is unavailable')
+        const accepted = await webForm.set(field, value)
+        if (!accepted) throw new Error(`Failed to update web field "${String(field)}"`)
+        await getApsisClients().webProviders?.refresh?.()
+      },
+      async setCredential(ref, value) {
+        const client = getApsisClients().webProviders
+        if (typeof client?.setCredential === 'function') {
+          await client.setCredential(ref, value)
+          return
+        }
+        await postWebAction({ action: 'set_credential', ref, value })
+      },
+      async unsetCredential(ref) {
+        const client = getApsisClients().webProviders
+        if (typeof client?.unsetCredential === 'function') {
+          await client.unsetCredential(ref)
+          return
+        }
+        await postWebAction({ action: 'unset_credential', ref })
+      },
+      async probeRoute(llmProvider) {
+        const client = getApsisClients().webProviders
+        if (typeof client?.probeRoute === 'function') {
+          return client.probeRoute(llmProvider)
+        }
+        return postWebAction<ApsisWebRouteResolutionLike>({
+          action: 'probe_route',
+          ...(llmProvider ? { llmProvider } : {}),
+        })
+      },
+      async testSearch(opts) {
+        const client = getApsisClients().webProviders
+        if (typeof client?.testSearch === 'function') {
+          return client.testSearch(opts)
+        }
+        return postWebAction<ApsisWebSearchTestResultLike>({
+          action: 'test_search',
+          ...(opts?.providerId ? { providerId: opts.providerId } : {}),
+          ...(opts?.query ? { query: opts.query } : {}),
+          ...(opts?.llmProvider ? { llmProvider: opts.llmProvider } : {}),
+        })
+      },
+    },
+
+    memory: {
+      state: memoryBox.observable,
+      async refresh() {
+        rebindApsisClients()
+        await getApsisClients().memory?.refresh?.()
+        syncMemory()
+      },
+      async updateMemoryField(field, value) {
+        if (!memoryForm) throw new Error('Memory settings form is unavailable')
+        const accepted = await memoryForm.set(field, value)
+        if (!accepted) throw new Error(`Failed to update memory field "${String(field)}"`)
+        await getApsisClients().memory?.refresh?.()
+      },
+      async updateEmbeddingConfig(patch) {
+        const entries = Object.entries(patch).filter(([, val]) => val !== undefined)
+        if (entries.length === 0) return
+        const ops = entries.map(([key, val]) => ({
+          op: 'set' as const,
+          path: ['embedding', key] as const,
+          value: val,
+        }))
+        if (typeof memoryForm?.mutate === 'function') {
+          // Mutate individual embedding sub-paths so editing mode/endpoint never clobbers a redacted apiKey.
+          const accepted = await memoryForm.mutate(ops)
+          if (!accepted) throw new Error('Failed to update embedding configuration')
+        } else if (remote?.settings) {
+          const revision = memoryForm?.getSnapshot?.().revision
+          const res = await remote.settings.mutate('apsis-memory', ops, revision)
+          if (!res.ok) throw new Error(res.error.message)
+        } else {
+          throw new Error(
+            'Path-level mutation is unavailable for embedding settings; refusing to overwrite whole embedding object',
+          )
+        }
+        await getApsisClients().memory?.refresh?.()
+      },
+      async updateAgentDefaultField(field, value) {
+        if (!agentProfileForm) throw new Error('Agent profile settings form is unavailable')
+        const accepted = await agentProfileForm.set(field, value)
+        if (!accepted) throw new Error(`Failed to update agent field "${String(field)}"`)
+        await getApsisClients().agentProfile?.refresh?.()
+      },
+      async updateGroupDefaultField(field, value) {
+        if (!groupChatForm) throw new Error('Group chat settings form is unavailable')
+        const accepted = await groupChatForm.set(field, value)
+        if (!accepted) throw new Error(`Failed to update group field "${String(field)}"`)
+        await getApsisClients().groupChat?.refresh?.()
+      },
+    },
+
+    budget: {
+      state: budgetBox.observable,
+      async refresh() {
+        rebindApsisClients()
+        await getApsisClients().coreInfra?.refresh?.('core-infra')
+        syncCoreInfra()
+      },
+      loadUsageRecords,
+      async updateBudgetField(field, value) {
+        if (!coreInfraForm) throw new Error('Core infra settings form is unavailable')
+        const accepted = await coreInfraForm.set(field, value)
+        if (!accepted) throw new Error(`Failed to update budget field "${String(field)}"`)
+        await getApsisClients().coreInfra?.refresh?.('core-infra')
+      },
+    },
+
+    hotkeys: {
+      state: hotkeysBox.observable,
+      refreshDesktopHotkey,
+      async setGlobalHotkey(next) {
+        if (!desktopBridge) {
+          return {
+            ok: false,
+            hotkey: null,
+            registered: false,
+            defaultHotkey: 'Alt+Shift+S',
+            overriddenByFlag: false,
+            platform: hotkeysBox.get().platform,
+            error: 'Desktop bridge unavailable',
+          }
+        }
+        const res = await desktopBridge.setGlobalHotkey(next)
+        if (!disposed) {
+          hotkeysBox.update(prev => ({
+            ...prev,
+            desktopStatus: 'ready',
+            desktopHotkey: res,
+            desktopError: res.ok ? null : (res.error ?? 'Failed to set global hotkey'),
+          }))
+        }
+        return res
+      },
+      async resetGlobalHotkey() {
+        if (!desktopBridge) {
+          return {
+            ok: false,
+            hotkey: null,
+            registered: false,
+            defaultHotkey: 'Alt+Shift+S',
+            overriddenByFlag: false,
+            platform: hotkeysBox.get().platform,
+            error: 'Desktop bridge unavailable',
+          }
+        }
+        const res = await desktopBridge.resetGlobalHotkey()
+        if (!disposed) {
+          hotkeysBox.update(prev => ({
+            ...prev,
+            desktopStatus: 'ready',
+            desktopHotkey: res,
+            desktopError: res.ok ? null : (res.error ?? 'Failed to reset global hotkey'),
+          }))
+        }
+        return res
+      },
+      describeBinding(binding) {
+        if (typeof shortcutsService?.describeBinding === 'function') {
+          const res = shortcutsService.describeBinding(binding)
+          return { keys: res.keys, issue: res.issue, conflicts: res.conflicts }
+        }
+        return { keys: [], issue: null, conflicts: [] }
+      },
+      async setShortcutBinding(commandId, binding) {
+        if (typeof shortcutsService?.edit !== 'function' || !shortcutsService.config) {
+          return { status: 'unavailable' }
+        }
+        const revision = shortcutsService.config.getSnapshot().revision
+        return shortcutsService.edit({ type: 'set', id: commandId, binding }, revision)
+      },
+      async resetShortcutBinding(commandId) {
+        if (typeof shortcutsService?.edit !== 'function' || !shortcutsService.config) {
+          return { status: 'unavailable' }
+        }
+        const revision = shortcutsService.config.getSnapshot().revision
+        return shortcutsService.edit({ type: 'reset', id: commandId }, revision)
+      },
+      async resetAllShortcuts() {
+        if (typeof shortcutsService?.edit !== 'function' || !shortcutsService.config) {
+          return { status: 'unavailable' }
+        }
+        const revision = shortcutsService.config.getSnapshot().revision
+        return shortcutsService.edit({ type: 'reset-all' }, revision)
+      },
+      async setRecording(active) {
+        if (typeof shortcutsService?.recording === 'function') {
+          await shortcutsService.recording(active)
+        }
+      },
+    },
+
+    plugins: {
+      state: pluginsBox.observable,
+      load: loadPlugins,
+      async setPluginEnabled(entryId, enabled) {
+        if (!remote?.pluginManager) throw new Error('Plugin manager remote is unavailable')
+        pluginsBox.update(prev => ({
+          ...prev,
+          togglingIds: prev.togglingIds.includes(entryId)
+            ? prev.togglingIds
+            : [...prev.togglingIds, entryId],
+        }))
+        try {
+          const res = await remote.pluginManager.setPluginEnabled(entryId, enabled)
+          if (!res.ok) throw new Error(res.error.message)
+          await loadPlugins()
+        } finally {
+          if (!disposed) {
+            pluginsBox.update(prev => ({
+              ...prev,
+              togglingIds: prev.togglingIds.filter(id => id !== entryId),
+            }))
+          }
+        }
+      },
+      openPluginManager() {
+        const nav = softService<{ openList?: () => void }>(ctx, 'pluginNavigation')
+        nav?.openList?.()
+      },
+      async setBusyEnter(value) {
+        if (!conversationForm) throw new Error('Conversation settings form is unavailable')
+        const accepted = await conversationForm.set('busyEnter', value)
+        if (!accepted) throw new Error('Failed to update Enter behavior')
+      },
+      async setLinkOpening(value) {
+        if (!chatForm) throw new Error('Chat settings form is unavailable')
+        const accepted = await chatForm.set('linkOpening', value)
+        if (!accepted) throw new Error('Failed to update link opening preference')
+      },
+      async setTranscriptView(value) {
+        if (!chatForm) throw new Error('Chat settings form is unavailable')
+        const accepted = await chatForm.set('transcriptView', value)
+        if (!accepted) throw new Error('Failed to update transcript density')
+      },
+      async setPerformanceUsage(value) {
+        if (!chatForm) throw new Error('Chat settings form is unavailable')
+        const accepted = await chatForm.set('performanceUsage', value)
+        if (!accepted) throw new Error('Failed to update performance usage detail')
+      },
+      async setDeveloperTools(enabled) {
+        if (!configForms?.developerTools) throw new Error('Developer tools toggle is unavailable')
+        await configForms.developerTools.setEnabled(enabled)
+      },
+      async openSettingsDocument() {
+        if (!remote?.settings?.openSettingsDocument) {
+          throw new Error('Opening settings document is unavailable')
+        }
+        const res = await remote.settings.openSettingsDocument()
+        if (!res.ok) throw new Error(res.error.message)
+      },
+      openClassicSettings() {
+        options.openClassicSettings?.()
+      },
+    },
+
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const controller of [...pendingControllers]) {
+        try {
+          controller.abort()
+        } catch {
+          // Ignore abort errors.
+        }
+      }
+      pendingControllers.clear()
+      for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+        try {
+          cleanups[i]!()
+        } catch {
+          // Ignore cleanup errors during teardown.
+        }
+      }
+      cleanups.length = 0
+      localeBox.clear()
+      motionBox.clear()
+      uiModeBox.clear()
+      modelsBox.clear()
+      webBox.clear()
+      memoryBox.clear()
+      budgetBox.clear()
+      hotkeysBox.clear()
+      pluginsBox.clear()
+    },
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Interactive Mock Settings Adapter (for Batch 4 Showcase & visual tests)
+// ---------------------------------------------------------------------------
+
+export interface MockSettingsAdapterOptions {
+  readonly appearanceStore?: ApsisAppearanceStore
+  readonly windowEnvironmentStore?: WindowEnvironmentStore
+  readonly initialLocale?: 'zh' | 'en'
+  readonly nowMs?: number
+}
+
+function buildMockUsageRecords(baseNowMs: number): readonly ApsisUsageRecordLike[] {
+  const templates: readonly {
+    readonly category: string
+    readonly budgetClass: 'background' | 'foreground'
+    readonly slot: 'organizer' | 'judge' | 'custom'
+    readonly provider: string
+    readonly model: string
+    readonly input: number
+    readonly cacheRead: number
+    readonly output: number
+    readonly cost: number | null
+    readonly status: 'ok' | 'aborted' | 'error'
+  }[] = [
+    {
+      category: 'memory:dreaming',
+      budgetClass: 'background',
+      slot: 'organizer',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      input: 4200,
+      cacheRead: 2800,
+      output: 680,
+      cost: 0.0024,
+      status: 'ok',
+    },
+    {
+      category: 'web:grounding',
+      budgetClass: 'foreground',
+      slot: 'custom',
+      provider: 'google',
+      model: 'gemini-2.5-flash',
+      input: 1850,
+      cacheRead: 0,
+      output: 520,
+      cost: 0.0012,
+      status: 'ok',
+    },
+    {
+      category: 'group:router',
+      budgetClass: 'foreground',
+      slot: 'judge',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      input: 940,
+      cacheRead: 600,
+      output: 95,
+      cost: 0.0004,
+      status: 'ok',
+    },
+    {
+      category: 'memory:solo-summary',
+      budgetClass: 'background',
+      slot: 'organizer',
+      provider: 'openai',
+      model: 'gpt-4.1-mini',
+      input: 3100,
+      cacheRead: 1200,
+      output: 410,
+      cost: 0.0019,
+      status: 'ok',
+    },
+    {
+      category: 'agent:handoff',
+      budgetClass: 'foreground',
+      slot: 'organizer',
+      provider: 'deepseek-official',
+      model: 'deepseek-chat',
+      input: 5600,
+      cacheRead: 3100,
+      output: 890,
+      cost: 0.0031,
+      status: 'ok',
+    },
+  ]
+
+  const records: ApsisUsageRecordLike[] = []
+  for (let i = 0; i < 25; i += 1) {
+    const tpl = templates[i % templates.length]!
+    const uncachedInput = Math.max(0, tpl.input - tpl.cacheRead)
+    records.push({
+      id: `rec_${String(i + 1).padStart(3, '0')}`,
+      timestamp: baseNowMs - (i + 1) * 18 * 60 * 1000,
+      category: tpl.category,
+      budgetClass: tpl.budgetClass,
+      slot: tpl.slot,
+      provider: tpl.provider,
+      model: tpl.model,
+      durationMs: 620 + (i % 5) * 210,
+      status: i === 11 ? 'error' : tpl.status,
+      uncachedInputTokens: uncachedInput,
+      cacheReadTokens: tpl.cacheRead,
+      cacheWriteTokens: 0,
+      totalInputTokens: tpl.input,
+      outputTokens: tpl.output,
+      reasoningTokens: i % 3 === 0 ? 180 : 0,
+      estimatedCostUsd: tpl.cost,
+    })
+  }
+  return records
+}
+
+function formatMockBindingKeys(binding: SettingsShortcutBinding | null, platform: string): string[] {
+  if (!binding) return []
+  const isMac = platform === 'macos' || platform === 'darwin'
+  const modLabels: Record<string, string> = {
+    primary: isMac ? '⌘' : 'Ctrl',
+    control: isMac ? '⌃' : 'Ctrl',
+    alt: isMac ? '⌥' : 'Alt',
+    shift: isMac ? '⇧' : 'Shift',
+    meta: isMac ? '⌘' : 'Meta',
+  }
+  const keyLabel = binding.code
+    .replace(/^Key/u, '')
+    .replace(/^Digit/u, '')
+    .replace('Comma', ',')
+    .replace('Period', '.')
+    .replace('Slash', '/')
+  return [...binding.modifiers.map(m => modLabels[m] ?? m), keyLabel]
+}
+
+export function createMockSettingsAdapter(
+  scenario: MockSettingsScenario = 'default',
+  options: MockSettingsAdapterOptions = {},
+): ApsisSettingsAdapter {
+  const nowMs = options.nowMs ?? Date.now()
+  const isLoading = scenario === 'loading'
+  const isError = scenario === 'error'
+  const isBrowser = scenario === 'browser'
+  const isDownloading = scenario === 'downloading'
+  let disposed = false
+
+  // -- Section 1: Appearance & Environment ----------------------------------
+
+  const ownsAppearanceStore = options.appearanceStore === undefined
+  const appearanceStore =
+    options.appearanceStore ??
+    createAppearanceStore({
+      storage: null,
+      doc: null,
+      queryLocalFonts: async () => [
+        { family: 'Microsoft YaHei UI' },
+        { family: 'PingFang SC' },
+        { family: 'LXGW WenKai Screen' },
+        { family: 'JetBrains Mono' },
+        { family: 'Cascadia Code' },
+        { family: 'Sarasa Gothic SC' },
+        { family: '思源黑体' },
+      ],
+    })
+
+  const ownsWindowEnvStore = options.windowEnvironmentStore === undefined
+  const windowEnvironmentStore =
+    options.windowEnvironmentStore ?? createWindowEnvironmentStore({ storage: null, seed: 42 })
+
+  const initialWeatherServer: RealWeatherServerState = isError
+    ? {
+        enabled: true,
+        city: '杭州',
+        resolvedCityName: '杭州',
+        provider: 'met-norway',
+        feed: {
+          city: '杭州',
+          status: 'error',
+          weatherKind: null,
+          updatedAtMs: null,
+          errorMessage: 'Upstream weather endpoint timed out',
+        },
+        lastFetchError: 'Upstream weather endpoint timed out',
+        nextRefreshAtMs: nowMs + 15 * 60 * 1000,
+        sourceAttribution: 'MET Norway (CC BY 4.0)',
+      }
+    : {
+        enabled: true,
+        city: '杭州',
+        resolvedCityName: '杭州',
+        provider: 'met-norway',
+        feed: {
+          city: '杭州',
+          status: 'ok',
+          weatherKind: 'rain',
+          updatedAtMs: nowMs - 8 * 60 * 1000,
+          errorMessage: null,
+        },
+        lastFetchError: null,
+        nextRefreshAtMs: nowMs + 22 * 60 * 1000,
+        sourceAttribution: 'MET Norway (CC BY 4.0)',
+      }
+
+  const weatherBox = createBox<WeatherClientState>({
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    saving: false,
+    refreshing: false,
+    error: isError ? 'Upstream weather endpoint timed out' : null,
+    serverState: isLoading ? null : initialWeatherServer,
+  })
+  if (!isLoading) {
+    windowEnvironmentStore.setRealWeatherFeed(initialWeatherServer.feed, nowMs)
+  }
+
+  const weatherClient: ApsisWeatherClient = {
+    state: weatherBox.observable,
+    getState: () => weatherBox.get(),
+    async load() {
+      const state = weatherBox.get().serverState ?? initialWeatherServer
+      weatherBox.set({
+        status: 'ready',
+        saving: false,
+        refreshing: false,
+        error: null,
+        serverState: state,
+      })
+      windowEnvironmentStore.setRealWeatherFeed(state.enabled ? state.feed : null)
+      return state
+    },
+    async refresh() {
+      const cur = weatherBox.get().serverState ?? initialWeatherServer
+      const next: RealWeatherServerState = {
+        ...cur,
+        feed: {
+          ...cur.feed,
+          city: cur.enabled ? cur.resolvedCityName ?? cur.city : null,
+          status: 'ok',
+          weatherKind: cur.feed.weatherKind === 'rain' ? 'clear' : 'rain',
+          updatedAtMs: Date.now(),
+          errorMessage: null,
+        },
+        lastFetchError: null,
+        nextRefreshAtMs: Date.now() + 30 * 60 * 1000,
+      }
+      weatherBox.set({
+        status: 'ready',
+        saving: false,
+        refreshing: false,
+        error: null,
+        serverState: next,
+      })
+      windowEnvironmentStore.setRealWeatherFeed(next.enabled ? next.feed : null)
+      return next
+    },
+    async configure(input: WeatherConfigureInput) {
+      const cur = weatherBox.get().serverState ?? initialWeatherServer
+      const enabled = input.enabled !== undefined ? input.enabled : cur.enabled
+      const city = input.city !== undefined ? input.city.trim() : cur.city
+      const provider = input.provider ?? cur.provider
+      const matched = city ? findCuratedWeatherCity(city) : null
+      const resolvedCityName = matched ? matched.zh : city || null
+      const attribution =
+        provider === 'open-meteo'
+          ? 'Open-Meteo (CC BY 4.0, non-commercial free tier)'
+          : 'MET Norway (CC BY 4.0)'
+      const next: RealWeatherServerState = {
+        enabled,
+        city,
+        resolvedCityName,
+        provider,
+        feed: {
+          city: enabled && resolvedCityName ? resolvedCityName : null,
+          status: 'ok',
+          weatherKind: enabled && resolvedCityName ? 'rain' : null,
+          updatedAtMs: enabled && resolvedCityName ? Date.now() : null,
+          errorMessage: null,
+        },
+        lastFetchError: null,
+        nextRefreshAtMs: enabled && resolvedCityName ? Date.now() + 30 * 60 * 1000 : null,
+        sourceAttribution: attribution,
+      }
+      weatherBox.set({
+        status: 'ready',
+        saving: false,
+        refreshing: false,
+        error: null,
+        serverState: next,
+      })
+      windowEnvironmentStore.setRealWeatherFeed(next.enabled ? next.feed : null)
+      return next
+    },
+    dispose() {
+      weatherBox.clear()
+    },
+  }
+
+  const localeBox = createBox<SettingsLocaleState>({
+    active: options.initialLocale ?? 'zh',
+    locales: [
+      { id: 'zh', label: '中文' },
+      { id: 'en', label: 'English' },
+    ],
+  })
+
+  const motionBox = createBox<SettingsMotionState>({
+    preferred: 'standard',
+    effective: 'standard',
+    systemReducedMotion: false,
+  })
+
+  const uiModeBox = createBox<SettingsUiModeState>({
+    status: isLoading ? 'loading' : 'ready',
+    mode: 'apsis',
+    hotSwitchAvailable: true,
+    overriddenByCliPatch: false,
+    error: isError ? 'Failed to inspect UI mode' : null,
+  })
+
+  // -- Section 2: Models & Providers ----------------------------------------
+
+  const mockCatalogGroups: readonly SettingsModelCatalogGroup[] = [
+    {
+      id: 'deepseek-official',
+      name: 'DeepSeek',
+      models: [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+      ],
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      models: [
+        { id: 'gpt-4.1', name: 'GPT-4.1' },
+        { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini' },
+      ],
+    },
+    {
+      id: 'anthropic',
+      name: 'Anthropic',
+      models: [
+        { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5' },
+        { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5' },
+      ],
+    },
+    {
+      id: 'google',
+      name: 'Google Gemini',
+      models: [
+        { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+        { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+      ],
+    },
+  ]
+
+  const mockProviders: SettingsProviderRow[] = [
+    {
+      provider: 'deepseek-official',
+      displayName: 'DeepSeek Official',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [],
+      active: true,
+      configured: true,
+      removable: false,
+      defaultBaseURL: 'https://api.deepseek.com',
+      baseURL: 'https://api.deepseek.com',
+      apiKeyEnv: 'DEEPSEEK_API_KEY',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keyMasked: 'sk-••••8f2a',
+      keyWritable: true,
+      models: [
+        { id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 128000 },
+        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', reasoning: true, contextWindow: 128000 },
+      ],
+    },
+    {
+      provider: 'openai',
+      displayName: 'OpenAI',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'openai'],
+      active: true,
+      configured: true,
+      removable: false,
+      defaultBaseURL: 'https://api.openai.com/v1',
+      baseURL: 'https://api.openai.com/v1',
+      api: 'openai-responses',
+      apiKeyEnv: 'OPENAI_API_KEY',
+      derivedKeyRef: 'OPENAI_API_KEY',
+      keyConfigured: true,
+      keyMasked: 'sk-proj-••••91c0',
+      keyWritable: true,
+      models: [
+        { id: 'gpt-4.1', name: 'GPT-4.1', contextWindow: 1000000 },
+        { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', contextWindow: 1000000 },
+      ],
+    },
+    {
+      provider: 'anthropic',
+      displayName: 'Anthropic',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'anthropic'],
+      active: false,
+      configured: false,
+      removable: false,
+      defaultBaseURL: 'https://api.anthropic.com',
+      api: 'anthropic-messages',
+      derivedKeyRef: 'ANTHROPIC_API_KEY',
+      keyConfigured: false,
+      keyWritable: true,
+      models: [],
+    },
+    {
+      provider: 'google',
+      displayName: 'Google Gemini',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'google'],
+      active: true,
+      configured: true,
+      removable: false,
+      defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
+      api: 'google-generative-ai',
+      apiKeyEnv: 'GEMINI_API_KEY',
+      derivedKeyRef: 'GEMINI_API_KEY',
+      keyConfigured: true,
+      keyMasked: 'AIza••••7d3e',
+      keyWritable: true,
+      models: [
+        { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', reasoning: true },
+        { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+      ],
+    },
+  ]
+
+  const modelsBox = createBox<SettingsModelsState>({
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    writable: true,
+    error: isError ? 'Failed to fetch provider directory from host' : null,
+    credentialError: null,
+    providers: isLoading ? [] : mockProviders,
+    catalogGroups: isLoading ? [] : mockCatalogGroups,
+    auxiliarySlots: {
+      writable: true,
+      organizer: {
+        slotId: 'organizer',
+        configured: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        effective: {
+          provider: 'deepseek-official',
+          model: 'deepseek-chat',
+          source: 'configured',
+        },
+      },
+      judge: {
+        slotId: 'judge',
+        configured: null,
+        effective: {
+          provider: 'deepseek-official',
+          model: 'deepseek-chat',
+          source: 'default_fallback',
+        },
+      },
+    },
+    protocolChoices: DEFAULT_PROTOCOL_CHOICES,
+  })
+
+  // -- Section 3: Web Search ------------------------------------------------
+
+  const mockWebSnapshot: ApsisWebProvidersSnapshotLike = {
+    revision: 4,
+    enableWebSearch: true,
+    preferNativeModelSearch: true,
+    fallbackThirdPartyProvider: 'auto',
+    activeWebSearchProvider: 'apsis-auto',
+    activeWebFetchProvider: 'http',
+    fetchHealthy: !isError,
+    currentRoute: {
+      requestedProvider: 'apsis-auto',
+      llmProvider: 'google',
+      resolvedProviderId: isError ? null : 'gemini-grounding',
+      kind: isError ? 'unconfigured' : 'model-grounding',
+      reason: isError
+        ? 'No ready search provider configured'
+        : 'Matched native Gemini Grounding for active google provider',
+    },
+    providers: [
+      {
+        id: 'gemini-grounding',
+        kind: 'model-grounding',
+        title: 'Gemini Grounding',
+        enabled: true,
+        configured: true,
+        ready: !isError,
+        credentialRef: 'GEMINI_API_KEY',
+        model: 'gemini-2.5-flash',
+      },
+      {
+        id: 'openai-web-search',
+        kind: 'model-grounding',
+        title: 'OpenAI Web Search',
+        enabled: true,
+        configured: true,
+        ready: true,
+        credentialRef: 'OPENAI_API_KEY',
+        model: 'gpt-4.1-mini',
+      },
+      {
+        id: 'claude-web-search',
+        kind: 'model-grounding',
+        title: 'Claude Web Search',
+        enabled: true,
+        configured: false,
+        ready: false,
+        credentialRef: 'ANTHROPIC_API_KEY',
+        model: 'claude-haiku-4-5',
+      },
+      {
+        id: 'bocha',
+        kind: 'third-party',
+        title: 'Bocha / 博查',
+        enabled: true,
+        configured: true,
+        ready: true,
+        credentialRef: 'BOCHA_API_KEY',
+      },
+      {
+        id: 'tavily',
+        kind: 'third-party',
+        title: 'Tavily',
+        enabled: true,
+        configured: false,
+        ready: false,
+        credentialRef: 'TAVILY_API_KEY',
+      },
+      {
+        id: 'brave',
+        kind: 'third-party',
+        title: 'Brave Search',
+        enabled: true,
+        configured: false,
+        ready: false,
+        credentialRef: 'BRAVE_API_KEY',
+      },
+      {
+        id: 'searxng',
+        kind: 'third-party',
+        title: 'SearXNG',
+        enabled: true,
+        configured: false,
+        ready: false,
+      },
+    ],
+    recentSearches: [
+      {
+        timestamp: nowMs - 14 * 60 * 1000,
+        queryPreview: 'MET Norway Locationforecast 2.0 compact API',
+        llmProvider: 'google',
+        resolvedProviderId: 'gemini-grounding',
+        kind: 'model-grounding',
+        sourceCount: 5,
+        hasSynthesizedContent: true,
+        durationMs: 920,
+        status: 'ok',
+      },
+    ],
+    lastError: isError ? { at: nowMs, where: 'web-providers', message: 'Network timeout probing search backend' } : null,
+  }
+
+  const webBox = createBox<SettingsWebState>({
+    available: true,
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    writable: true,
+    error: isError ? 'Network timeout probing search backend' : null,
+    snapshot: isLoading ? null : mockWebSnapshot,
+    formValues: {
+      enableWebSearch: true,
+      preferNativeModelSearch: true,
+      fallbackThirdPartyProvider: 'auto',
+      requestTimeoutMs: 45000,
+      geminiGroundingEnabled: true,
+      geminiModel: 'gemini-2.5-flash',
+      openaiWebSearchEnabled: true,
+      openaiModel: 'gpt-4.1-mini',
+      openaiSearchContextSize: 'medium',
+      claudeWebSearchEnabled: true,
+      claudeModel: 'claude-haiku-4-5',
+      claudeMaxUses: 3,
+      openrouterOnlineEnabled: true,
+      openrouterModel: 'openai/gpt-4o-mini',
+      bochaApiKeyEnv: 'BOCHA_API_KEY',
+      tavilyApiKeyEnv: 'TAVILY_API_KEY',
+      braveApiKeyEnv: 'BRAVE_API_KEY',
+      searxngBaseURL: '',
+    },
+  })
+
+  // -- Section 4: Memory, Embedding, Agent & Lounge Defaults ----------------
+
+  const mockEmbeddingStatus = isDownloading
+    ? {
+        mode: 'local' as const,
+        modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+        state: 'downloading' as const,
+        downloadedBytes: 68_400_000,
+        totalBytes: 120_000_000,
+        vectorizedCount: 42,
+        activeCount: 100,
+        coverageRatio: 0.42,
+      }
+    : isError
+      ? {
+          mode: 'local' as const,
+          modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+          state: 'failed' as const,
+          errorMessage: 'Failed to download ONNX weights from endpoint',
+          vectorizedCount: 0,
+          activeCount: 118,
+          coverageRatio: 0,
+        }
+      : {
+          mode: 'local' as const,
+          modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+          state: 'ready' as const,
+          vectorizedCount: 114,
+          activeCount: 124,
+          coverageRatio: 114 / 124,
+        }
+
+  const mockMemorySnapshot: ApsisMemorySnapshotLike = {
+    revision: 9,
+    defaultAgentId: 'default',
+    memoryRootDir: '~/.apsis/memory',
+    externalIndexDir: '~/.apsis/index',
+    sharePublicFacts: true,
+    journalRolloverHour: 4,
+    watcherActive: true,
+    agents: {
+      default: {
+        agentId: 'default',
+        indexStats: {
+          agentId: 'default',
+          activeItemCount: mockEmbeddingStatus.activeCount,
+          vectorizedItemCount: mockEmbeddingStatus.vectorizedCount,
+          lastIndexedAt: nowMs - 5 * 60 * 1000,
+        },
+        embeddingStatus: mockEmbeddingStatus,
+        dreaming: {
+          state: 'idle',
+          lastCompletedAt: nowMs - 45 * 60 * 1000,
+          processedSessions: 3,
+        },
+      },
+    },
+    lastError: isError
+      ? { at: nowMs, where: 'memory', message: 'Embedding worker failed to fetch weights' }
+      : null,
+  }
+
+  const memoryBox = createBox<SettingsMemoryState>({
+    available: true,
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    writable: true,
+    error: isError ? 'Embedding worker failed to fetch weights' : null,
+    snapshot: isLoading ? null : mockMemorySnapshot,
+    formValues: { ...DEFAULT_MEMORY_FORM },
+    embeddingStatus: isLoading ? null : mockEmbeddingStatus,
+    memoryRootDir: '~/.apsis/memory',
+    externalIndexDir: '~/.apsis/index',
+    agentDefaultsAvailable: true,
+    agentDefaultsWritable: true,
+    agentDefaults: { ...DEFAULT_AGENT_DEFAULTS },
+    groupDefaultsAvailable: true,
+    groupDefaultsWritable: true,
+    groupDefaults: { ...DEFAULT_GROUP_DEFAULTS },
+  })
+
+  // -- Section 5: Budget & Background Queue ---------------------------------
+
+  const mockAllUsageRecords = buildMockUsageRecords(nowMs)
+  const mockCoreInfraSnapshot: ApsisCoreInfraSnapshotLike = {
+    revision: 7,
+    runtime: {
+      version: '0.1.0',
+      profileName: 'apsis',
+      startedAt: nowMs - 3 * 60 * 60 * 1000,
+    },
+    modelSlots: {
+      revision: 2,
+      organizer: modelsBox.get().auxiliarySlots.organizer,
+      judge: modelsBox.get().auxiliarySlots.judge,
+    },
+    scheduler: {
+      revision: 5,
+      foregroundBusy: false,
+      yieldCooldownActive: false,
+      maxConcurrent: 1,
+      yieldCooldownMs: 1500,
+      runningTasks: isDownloading
+        ? [
+            {
+              id: 'task_emb_1',
+              kind: 'memory:embedding-sync',
+              label: 'Vectorizing local memory index',
+              priority: 'low',
+              enqueuedAt: nowMs - 20_000,
+              startedAt: nowMs - 15_000,
+            },
+          ]
+        : [],
+      queuedTasks: [],
+      recentFinishedTasks: [
+        {
+          id: 'task_dream_1',
+          kind: 'memory:dreaming',
+          label: 'Consolidated 3 recent sessions',
+          status: 'completed',
+          enqueuedAt: nowMs - 50 * 60 * 1000,
+          startedAt: nowMs - 49 * 60 * 1000,
+          finishedAt: nowMs - 48 * 60 * 1000,
+        },
+      ],
+      stats: {
+        completedCount: 14,
+        preemptedCount: 2,
+        staleAbortedCount: 0,
+        cancelledCount: 0,
+        failedCount: isError ? 1 : 0,
+      },
+    },
+    usage: {
+      revision: 6,
+      totals: {
+        uncachedInputTokens: 64_200,
+        cacheReadTokens: 38_500,
+        cacheWriteTokens: 0,
+        totalInputTokens: 102_700,
+        outputTokens: 14_820,
+        reasoningTokens: 2_340,
+        callCount: 25,
+        errorCount: 1,
+        abortedCount: 0,
+        estimatedCostUsd: 0.0486,
+        unpricedCallCount: 0,
+      },
+      recordCount: mockAllUsageRecords.length,
+      todayDate: new Date(nowMs).toISOString().slice(0, 10),
+      todayTokens: 117_520,
+      todayBackgroundTokens: 162_400,
+      todayForegroundTokens: 42_180,
+      dailyTokenBudget: 500_000,
+      dailyForegroundTokenBudget: 0,
+      updatedAt: nowMs - 2 * 60 * 1000,
+    },
+    lastError: isError ? { at: nowMs, where: 'scheduler', message: 'Daily token budget check timed out' } : null,
+  }
+
+  const budgetBox = createBox<SettingsBudgetState>({
+    available: true,
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    writable: true,
+    error: isError ? 'Daily token budget check timed out' : null,
+    snapshot: isLoading ? null : mockCoreInfraSnapshot,
+    formValues: { ...DEFAULT_BUDGET_FORM },
+    recordsPage: isLoading
+      ? EMPTY_USAGE_PAGE
+      : {
+          offset: 0,
+          limit: 10,
+          total: mockAllUsageRecords.length,
+          records: mockAllUsageRecords.slice(0, 10),
+        },
+    recordsLoading: isLoading,
+    recordsError: isError ? 'Failed to load usage records' : null,
+  })
+
+  // -- Section 6: Hotkeys ---------------------------------------------------
+
+  const mockDesktopAvailable = !isBrowser
+  const mockPlatform = 'win32'
+  const isMockZh = (lang: string): boolean => lang.toLowerCase().startsWith('zh')
+
+  const buildInitialShortcutsCatalog = (lang: string): SettingsShortcutCatalogRow[] => {
+    const zh = isMockZh(lang)
+    return [
+      {
+        id: 'sidebar.left.toggle',
+        label: zh ? '切换左侧会话抽屉' : 'Toggle left sidebar',
+        aliases: ['sidebar', '左侧栏', '抽屉'],
+        keys: ['Ctrl', 'B'],
+        binding: { code: 'KeyB', modifiers: ['primary'] },
+        modified: false,
+        conflicts: [],
+        issue: null,
+      },
+      {
+        id: 'apsis.ui.toggle',
+        label: zh ? '切换 Apsis / 原生界面' : 'Switch Apsis / Native UI',
+        aliases: ['ui mode', '界面模式'],
+        keys: ['Ctrl', 'Alt', 'Shift', 'U'],
+        binding: { code: 'KeyU', modifiers: ['primary', 'alt', 'shift'] },
+        modified: false,
+        conflicts: [],
+        issue: null,
+      },
+      {
+        id: 'settings.open',
+        label: zh ? '打开设置' : 'Open settings',
+        aliases: ['preferences', '设置'],
+        keys: ['Ctrl', ','],
+        binding: { code: 'Comma', modifiers: ['primary'] },
+        modified: false,
+        conflicts: [],
+        issue: null,
+      },
+    ]
+  }
+
+  const buildMockFixedCatalog = (lang: string) => {
+    const zh = isMockZh(lang)
+    return [
+      {
+        id: 'conversation.stop',
+        label: zh ? '停止当前生成' : 'Stop generation',
+        keys: ['Esc'],
+        group: 'input' as const,
+      },
+      {
+        id: 'outline.jump',
+        label: zh ? '跳转至上一轮 / 下一轮对话' : 'Jump to previous / next turn',
+        keys: ['Alt', '↑ / ↓'],
+        group: 'application' as const,
+      },
+    ]
+  }
+
+  const initialLang = options.initialLocale ?? 'zh'
+  const hotkeysBox = createBox<SettingsHotkeysState>({
+    runtime: mockDesktopAvailable ? 'desktop' : 'web',
+    platform: mockPlatform,
+    desktopBridgeAvailable: mockDesktopAvailable,
+    desktopStatus: isLoading ? 'loading' : 'ready',
+    desktopHotkey: mockDesktopAvailable
+      ? {
+          hotkey: 'Alt+Shift+S',
+          registered: !isError,
+          defaultHotkey: 'Alt+Shift+S',
+          overriddenByFlag: false,
+          platform: mockPlatform,
+        }
+      : null,
+    desktopError: isError && mockDesktopAvailable ? 'OS rejected shortcut registration' : null,
+    shortcutsAvailable: true,
+    shortcutsStatus: isLoading ? 'loading' : 'ready',
+    catalog: buildInitialShortcutsCatalog(initialLang),
+    fixedCatalog: buildMockFixedCatalog(initialLang),
+  })
+
+  // -- Section 7: Plugins & Advanced ----------------------------------------
+
+  const mockPlugins: SettingsPluginRow[] = [
+    {
+      id: 'apsis-ui-shell',
+      entryId: 'apsis-ui-shell',
+      moduleName: '@apsis-ai/ui-shell',
+      title: 'Apsis UI Shell',
+      description: 'Spatial glass workspace and rain-window home surface',
+      enabled: true,
+      phase: 'active',
+      isProtected: true,
+    },
+    {
+      id: 'apsis-memory',
+      entryId: 'apsis-memory',
+      moduleName: '@apsis-ai/memory',
+      title: 'Apsis Memory',
+      description: 'Markdown long-term memory, hybrid retrieval, and Dreaming',
+      enabled: true,
+      phase: 'active',
+    },
+    {
+      id: 'apsis-web-providers',
+      entryId: 'apsis-web-providers',
+      moduleName: '@apsis-ai/web-providers',
+      title: 'Apsis Web Providers',
+      description: 'Model-native grounding and third-party search fallback router',
+      enabled: true,
+      phase: 'active',
+    },
+    {
+      id: 'apsis-agent-profile',
+      entryId: 'apsis-agent-profile',
+      moduleName: '@apsis-ai/agent-profile',
+      title: 'Apsis Profiles',
+      description: 'Character personas, session modes, and task handoff',
+      enabled: true,
+      phase: 'active',
+    },
+    {
+      id: 'apsis-group-chat',
+      entryId: 'apsis-group-chat',
+      moduleName: '@apsis-ai/group-chat',
+      title: 'Apsis Lounge',
+      description: 'Multi-agent room routing and relay orchestration',
+      enabled: true,
+      phase: 'active',
+    },
+    {
+      id: 'ui-sidebar-terminal',
+      entryId: 'ui-sidebar-terminal',
+      moduleName: '@deepseek-ai/dsh-client-ui-sidebar-terminal',
+      title: 'Sidebar Terminal',
+      description: 'Integrated dockable terminal pane',
+      enabled: false,
+      phase: null,
+    },
+  ]
+
+  const pluginsBox = createBox<SettingsPluginsState>({
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    managementAvailable: true,
+    error: isError ? 'Failed to query plugin inventory' : null,
+    plugins: isLoading ? [] : mockPlugins,
+    togglingIds: [],
+    canOpenPluginManager: true,
+    canOpenSettingsDocument: true,
+    canOpenClassicSettings: true,
+    generalPrefs: {
+      busyEnter: 'queue',
+      busyEnterWritable: true,
+      linkOpening: 'sidebar',
+      transcriptView: 'detailed',
+      performanceUsage: 'detailed',
+      chatPrefsWritable: true,
+      developerTools: false,
+      developerToolsWritable: true,
+    },
+  })
+
+  return {
+    appearance: {
+      appearanceStore,
+      windowEnvironmentStore,
+      weatherClient,
+      searchCities: searchCuratedWeatherCities,
+      findCity: findCuratedWeatherCity,
+      locale: localeBox.observable,
+      setLocale(id) {
+        localeBox.update(prev => ({ ...prev, active: id }))
+        const localizedCatalog = new Map(
+          buildInitialShortcutsCatalog(id).map(item => [item.id, item]),
+        )
+        hotkeysBox.update(prev => ({
+          ...prev,
+          catalog: prev.catalog.map(row => {
+            const fresh = localizedCatalog.get(row.id)
+            return fresh ? { ...row, label: fresh.label, aliases: fresh.aliases } : row
+          }),
+          fixedCatalog: buildMockFixedCatalog(id),
+        }))
+      },
+      motionLevel: motionBox.observable,
+      setMotionLevel(level) {
+        motionBox.set({ preferred: level, effective: level, systemReducedMotion: false })
+      },
+      uiMode: uiModeBox.observable,
+      async refreshUiMode() {
+        uiModeBox.update(prev => ({ ...prev, status: 'ready', error: null }))
+      },
+      async switchToNativeUi() {
+        uiModeBox.update(prev => ({ ...prev, status: 'ready', mode: 'native', error: null }))
+      },
+    },
+
+    models: {
+      state: modelsBox.observable,
+      async load() {
+        modelsBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          error: null,
+          providers: prev.providers.length > 0 ? prev.providers : mockProviders,
+          catalogGroups: prev.catalogGroups.length > 0 ? prev.catalogGroups : mockCatalogGroups,
+        }))
+      },
+      async saveProviderConfig(providerId, patch) {
+        const existing = modelsBox.get().providers.find(p => p.provider === providerId)
+        if (existing && existing.editable === false) {
+          throw new Error(`Provider "${providerId}" is runtime-only and cannot be edited`)
+        }
+        modelsBox.update(prev => ({
+          ...prev,
+          providers: prev.providers.map(p =>
+            p.provider === providerId
+              ? {
+                  ...p,
+                  configured: true,
+                  ...(patch.baseURL !== undefined ? { baseURL: patch.baseURL } : {}),
+                  ...(patch.api !== undefined ? { api: patch.api } : {}),
+                  ...(patch.apiKeyEnv !== undefined ? { apiKeyEnv: patch.apiKeyEnv } : {}),
+                  ...(patch.models !== undefined ? { models: patch.models } : {}),
+                }
+              : p,
+          ),
+        }))
+      },
+      async addCustomProvider(providerId, config) {
+        const id = providerId.trim()
+        if (!id) throw new Error('Provider ID is required')
+        const duplicate = modelsBox
+          .get()
+          .providers.some(p => p.provider.trim().toLowerCase() === id.toLowerCase())
+        if (duplicate) {
+          throw new Error(`Provider "${id}" already exists`)
+        }
+        const explicitKeyEnv = config.apiKeyEnv?.trim()
+        const row: SettingsProviderRow = {
+          provider: id,
+          displayName: config.displayName?.trim() || id,
+          settingsNs: 'llm-pi-ai',
+          settingsPath: ['providers', id],
+          active: true,
+          configured: true,
+          removable: true,
+          editable: true,
+          baseURL: config.baseURL,
+          api: config.api || 'openai-completions',
+          ...(explicitKeyEnv ? { apiKeyEnv: explicitKeyEnv } : {}),
+          derivedKeyRef: explicitKeyEnv || deriveProviderKeyRef(id),
+          keyConfigured: false,
+          keyWritable: true,
+          models: config.models ?? [],
+        }
+        modelsBox.update(prev => ({
+          ...prev,
+          providers: [...prev.providers, row],
+        }))
+      },
+      async removeProviderConfig(providerId) {
+        modelsBox.update(prev => ({
+          ...prev,
+          providers: prev.providers.filter(p => p.provider !== providerId),
+        }))
+      },
+      async setApiKey(ref, value, providerId) {
+        const masked = value.length > 4 ? `••••${value.slice(-4)}` : '••••'
+        modelsBox.update(prev => ({
+          ...prev,
+          providers: prev.providers.map(p => {
+            const matched = providerId
+              ? p.provider === providerId
+              : (p.apiKeyEnv ?? p.derivedKeyRef) === ref
+            return matched
+              ? {
+                  ...p,
+                  apiKeyEnv: p.apiKeyEnv ?? ref,
+                  derivedKeyRef: ref,
+                  keyConfigured: true,
+                  keyMasked: masked,
+                  active: true,
+                  configured: true,
+                }
+              : p
+          }),
+        }))
+      },
+      async unsetApiKey(ref) {
+        modelsBox.update(prev => ({
+          ...prev,
+          providers: prev.providers.map(p =>
+            (p.apiKeyEnv ?? p.derivedKeyRef) === ref
+              ? { ...p, keyConfigured: false, keyMasked: undefined }
+              : p,
+          ),
+        }))
+      },
+      async discoverModels(_ns, req) {
+        return [
+          { id: `${req.provider}-default`, name: `${req.provider} Default`, contextWindow: 128000 },
+          { id: `${req.provider}-fast`, name: `${req.provider} Fast`, contextWindow: 128000 },
+        ]
+      },
+      async setAuxiliarySlot(slot, route) {
+        const hasRoute = Boolean(route.provider.trim() && route.model.trim())
+        const nextView: ApsisModelSlotViewLike = {
+          slotId: slot,
+          configured: hasRoute ? { provider: route.provider.trim(), model: route.model.trim() } : null,
+          effective: hasRoute
+            ? { provider: route.provider.trim(), model: route.model.trim(), source: 'configured' }
+            : { provider: 'deepseek-official', model: 'deepseek-chat', source: 'default_fallback' },
+        }
+        modelsBox.update(prev => ({
+          ...prev,
+          auxiliarySlots: {
+            ...prev.auxiliarySlots,
+            [slot]: nextView,
+          },
+        }))
+      },
+    },
+
+    web: {
+      state: webBox.observable,
+      async refresh() {
+        webBox.update(prev => ({ ...prev, status: 'ready', error: null }))
+      },
+      async updateField(field, value) {
+        webBox.update(prev => ({
+          ...prev,
+          formValues: { ...prev.formValues, [field]: value },
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                ...(field === 'enableWebSearch' ? { enableWebSearch: Boolean(value) } : {}),
+                ...(field === 'preferNativeModelSearch'
+                  ? { preferNativeModelSearch: Boolean(value) }
+                  : {}),
+                ...(field === 'fallbackThirdPartyProvider'
+                  ? {
+                      fallbackThirdPartyProvider:
+                        value as SettingsWebFormValues['fallbackThirdPartyProvider'],
+                    }
+                  : {}),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async setCredential(ref) {
+        webBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                providers: prev.snapshot.providers?.map(p =>
+                  p.credentialRef === ref ? { ...p, configured: true, ready: p.enabled } : p,
+                ),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async unsetCredential(ref) {
+        webBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                providers: prev.snapshot.providers?.map(p =>
+                  p.credentialRef === ref ? { ...p, configured: false, ready: false } : p,
+                ),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async probeRoute(llmProvider) {
+        return {
+          requestedProvider: 'apsis-auto',
+          llmProvider: llmProvider ?? 'google',
+          resolvedProviderId: 'gemini-grounding',
+          kind: 'model-grounding',
+          reason: 'Mock route probe succeeded',
+        }
+      },
+      async testSearch(opts) {
+        return {
+          providerId: opts?.providerId ?? 'apsis-auto',
+          resolvedProviderId: opts?.providerId ?? 'gemini-grounding',
+          sourceCount: 4,
+          hasContent: true,
+          durationMs: 410,
+          sampleUrls: ['https://example.org/apsis-docs'],
+        }
+      },
+    },
+
+    memory: {
+      state: memoryBox.observable,
+      async refresh() {
+        memoryBox.update(prev => ({ ...prev, status: 'ready', error: null }))
+      },
+      async updateMemoryField(field, value) {
+        memoryBox.update(prev => ({
+          ...prev,
+          formValues: { ...prev.formValues, [field]: value },
+        }))
+      },
+      async updateEmbeddingConfig(patch) {
+        memoryBox.update(prev => ({
+          ...prev,
+          formValues: {
+            ...prev.formValues,
+            embedding: { ...prev.formValues.embedding, ...patch },
+          },
+          embeddingStatus: prev.embeddingStatus
+            ? {
+                ...prev.embeddingStatus,
+                mode: patch.mode ?? prev.embeddingStatus.mode,
+                state: patch.mode === 'disabled' ? 'disabled' : prev.embeddingStatus.state,
+              }
+            : prev.embeddingStatus,
+        }))
+      },
+      async updateAgentDefaultField(field, value) {
+        memoryBox.update(prev => ({
+          ...prev,
+          agentDefaults: { ...prev.agentDefaults, [field]: value },
+        }))
+      },
+      async updateGroupDefaultField(field, value) {
+        memoryBox.update(prev => ({
+          ...prev,
+          groupDefaults: { ...prev.groupDefaults, [field]: value },
+        }))
+      },
+    },
+
+    budget: {
+      state: budgetBox.observable,
+      async refresh() {
+        budgetBox.update(prev => ({ ...prev, status: 'ready', error: null }))
+      },
+      async loadUsageRecords(offset, limit = 10) {
+        const safeOffset = Math.max(0, Math.floor(offset))
+        const safeLimit = Math.max(1, Math.floor(limit))
+        const page: SettingsUsageRecordsPage = {
+          offset: safeOffset,
+          limit: safeLimit,
+          total: mockAllUsageRecords.length,
+          records: mockAllUsageRecords.slice(safeOffset, safeOffset + safeLimit),
+        }
+        budgetBox.update(prev => ({
+          ...prev,
+          recordsPage: page,
+          recordsLoading: false,
+          recordsError: null,
+        }))
+        return page
+      },
+      async updateBudgetField(field, value) {
+        budgetBox.update(prev => ({
+          ...prev,
+          formValues: { ...prev.formValues, [field]: value },
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                usage: prev.snapshot.usage
+                  ? {
+                      ...prev.snapshot.usage,
+                      ...(field === 'dailyBackgroundTokenBudget'
+                        ? { dailyTokenBudget: value }
+                        : {}),
+                      ...(field === 'dailyForegroundTokenBudget'
+                        ? { dailyForegroundTokenBudget: value }
+                        : {}),
+                    }
+                  : prev.snapshot.usage,
+              }
+            : prev.snapshot,
+        }))
+      },
+    },
+
+    hotkeys: {
+      state: hotkeysBox.observable,
+      async refreshDesktopHotkey() {
+        hotkeysBox.update(prev => ({ ...prev, desktopStatus: 'ready', desktopError: null }))
+      },
+      async setGlobalHotkey(next): Promise<ApsisDesktopHotkeyMutationResult> {
+        const prev = hotkeysBox.get()
+        if (!prev.desktopBridgeAvailable) {
+          return {
+            ok: false,
+            hotkey: null,
+            registered: false,
+            defaultHotkey: 'Alt+Shift+S',
+            overriddenByFlag: false,
+            platform: prev.platform,
+            error: 'Desktop app only',
+          }
+        }
+        const info: ApsisDesktopHotkeyMutationResult = {
+          ok: true,
+          hotkey: next,
+          registered: next !== null,
+          defaultHotkey: 'Alt+Shift+S',
+          overriddenByFlag: false,
+          platform: prev.platform,
+        }
+        hotkeysBox.update(state => ({
+          ...state,
+          desktopHotkey: info,
+          desktopError: null,
+        }))
+        return info
+      },
+      async resetGlobalHotkey(): Promise<ApsisDesktopHotkeyMutationResult> {
+        const prev = hotkeysBox.get()
+        const info: ApsisDesktopHotkeyMutationResult = {
+          ok: prev.desktopBridgeAvailable,
+          hotkey: prev.desktopBridgeAvailable ? 'Alt+Shift+S' : null,
+          registered: prev.desktopBridgeAvailable,
+          defaultHotkey: 'Alt+Shift+S',
+          overriddenByFlag: false,
+          platform: prev.platform,
+          ...(prev.desktopBridgeAvailable ? {} : { error: 'Desktop app only' }),
+        }
+        if (prev.desktopBridgeAvailable) {
+          hotkeysBox.update(state => ({ ...state, desktopHotkey: info, desktopError: null }))
+        }
+        return info
+      },
+      describeBinding(binding) {
+        return {
+          keys: formatMockBindingKeys(binding, hotkeysBox.get().platform),
+          issue: null,
+          conflicts: [],
+        }
+      },
+      async setShortcutBinding(commandId, binding): Promise<SettingsShortcutEditResult> {
+        hotkeysBox.update(prev => ({
+          ...prev,
+          catalog: prev.catalog.map(row =>
+            row.id === commandId
+              ? {
+                  ...row,
+                  binding,
+                  keys: formatMockBindingKeys(binding, prev.platform),
+                  modified: true,
+                }
+              : row,
+          ),
+        }))
+        return { status: 'saved' }
+      },
+      async resetShortcutBinding(commandId): Promise<SettingsShortcutEditResult> {
+        const baseline = buildInitialShortcutsCatalog(localeBox.get().active).find(
+          row => row.id === commandId,
+        )
+        if (!baseline) return { status: 'not-ready' }
+        hotkeysBox.update(prev => ({
+          ...prev,
+          catalog: prev.catalog.map(row => (row.id === commandId ? baseline : row)),
+        }))
+        return { status: 'saved' }
+      },
+      async resetAllShortcuts(): Promise<SettingsShortcutEditResult> {
+        hotkeysBox.update(prev => ({
+          ...prev,
+          catalog: buildInitialShortcutsCatalog(localeBox.get().active),
+        }))
+        return { status: 'saved' }
+      },
+      async setRecording() {
+        // No-op in mock adapter.
+      },
+    },
+
+    plugins: {
+      state: pluginsBox.observable,
+      async load() {
+        pluginsBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          error: null,
+          plugins: prev.plugins.length > 0 ? prev.plugins : mockPlugins,
+        }))
+      },
+      async setPluginEnabled(entryId, enabled) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          plugins: prev.plugins.map(row =>
+            row.entryId === entryId || row.id === entryId
+              ? { ...row, enabled, phase: enabled ? 'active' : null }
+              : row,
+          ),
+        }))
+      },
+      openPluginManager() {
+        // No-op in mock adapter.
+      },
+      async setBusyEnter(value) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, busyEnter: value },
+        }))
+      },
+      async setLinkOpening(value) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, linkOpening: value },
+        }))
+      },
+      async setTranscriptView(value) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, transcriptView: value },
+        }))
+      },
+      async setPerformanceUsage(value) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, performanceUsage: value },
+        }))
+      },
+      async setDeveloperTools(enabled) {
+        pluginsBox.update(prev => ({
+          ...prev,
+          generalPrefs: { ...prev.generalPrefs, developerTools: enabled },
+        }))
+      },
+      async openSettingsDocument() {
+        // No-op in mock adapter.
+      },
+      openClassicSettings() {
+        // No-op in mock adapter.
+      },
+    },
+
+    dispose() {
+      if (disposed) return
+      disposed = true
+      if (ownsAppearanceStore) appearanceStore.dispose()
+      if (ownsWindowEnvStore) windowEnvironmentStore.dispose()
+      weatherClient.dispose()
+      localeBox.clear()
+      motionBox.clear()
+      uiModeBox.clear()
+      modelsBox.clear()
+      webBox.clear()
+      memoryBox.clear()
+      budgetBox.clear()
+      hotkeysBox.clear()
+      pluginsBox.clear()
+    },
+  }
+}

@@ -3,17 +3,20 @@ import {
   closeSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs'
 import { open as fsOpen } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import {
   canonicalizePathWithNativeRealpath,
   isSubpathOrSameCanonical,
@@ -31,19 +34,44 @@ import type {
   AgentDefaultMode,
   AgentProfileRecord,
   AgentProfileSummary,
+  AllowedAvatarMimeType,
   CreateAgentProfileInput,
   CustomBundleBackupSummary,
+  ManagedPersonaVersionDetail,
+  ManagedPersonaVersionReason,
+  ManagedPersonaVersionSummary,
   PersistedAgentProfilesFile,
   PersonaReadResult,
   PersonaSourceConfig,
   PersonaStatusView,
+  RollbackManagedPersonaVersionResult,
   SkillFilterConfig,
   UpdateAgentProfileInput,
+  UploadAgentAvatarInput,
+  UploadAgentAvatarResult,
 } from './types.js'
 
 const SAFE_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const SAFE_BUNDLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+
+/** Public HTTP path prefix for local avatar uploads (`POST`) and static serving (`GET /:agentId/:filename`). */
+export const AGENT_PROFILE_AVATARS_PATH = '/api/apsis/agents/avatars'
+
+/** Strict local avatar filename regex (`avatar-<timestamp>-<rand4..8>.<png|jpg|webp>`). */
+export const SAFE_AVATAR_FILENAME_RE = /^avatar-\d+-[a-z0-9]{4,8}\.(png|jpg|webp)$/
+
+/** Strict managed `SOUL.md` snapshot version identifier regex. */
+export const SAFE_PERSONA_VERSION_ID_RE = /^v-\d+-[a-z0-9]{4,12}$/
+
+/** Maximum allowed length of `homeGreeting` after whitespace/newline normalization. */
+export const MAX_HOME_GREETING_LENGTH = 160
+
+/** Maximum decoded binary size for an uploaded local avatar (300 KiB). */
+export const MAX_AVATAR_DECODED_BYTES = 300 * 1024
+
+/** Maximum number of managed `SOUL.md` snapshots retained per agent. */
+export const MAX_MANAGED_PERSONA_VERSIONS = 20
 
 /** Maximum persona content size loaded into prompt/cache (matches upstream `agent-instructions` 64 KiB cap). */
 export const MAX_PERSONA_BYTES = 64 * 1024
@@ -54,6 +82,18 @@ export const DEFAULT_EXTERNAL_PERSONA_TIMEOUT_MS = 4_000
 const PRIVATE_FILE_MODE = 0o600
 const EXTERNAL_CACHE_REFRESH_COOLDOWN_MS = 2_000
 
+const AVATAR_MIME_TO_EXT: Readonly<Record<AllowedAvatarMimeType, 'png' | 'jpg' | 'webp'>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+}
+
+const AVATAR_EXT_TO_MIME: Readonly<Record<string, AllowedAvatarMimeType>> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+}
+
 const KNOWN_TOP_LEVEL_KEYS = new Set(['schemaVersion', 'activeAgentId', 'profiles'])
 const KNOWN_PROFILE_KEYS = new Set([
   'agentId',
@@ -61,6 +101,7 @@ const KNOWN_PROFILE_KEYS = new Set([
   'avatar',
   'accentColor',
   'bio',
+  'homeGreeting',
   'personaSource',
   'primaryModel',
   'defaultWorkspace',
@@ -92,21 +133,28 @@ export type AgentProfileErrorCode =
   | 'APSIS_REGENERATE_TOOL_TURN_FORBIDDEN'
   | 'APSIS_AGENT_FORBIDDEN_PATH'
   | 'APSIS_AGENT_READONLY_STORAGE'
+  | 'APSIS_AGENT_PAYLOAD_TOO_LARGE'
 
 export class AgentProfileError extends Error {
   readonly code: AgentProfileErrorCode
-  readonly statusCode: 400 | 403 | 404 | 409
+  readonly statusCode: 400 | 403 | 404 | 409 | 413
 
   constructor(
     message: string,
     code: AgentProfileErrorCode,
-    statusCode: 400 | 403 | 404 | 409 = 400,
+    statusCode: 400 | 403 | 404 | 409 | 413 = 400,
   ) {
     super(message)
     this.name = 'AgentProfileError'
     this.code = code
     this.statusCode = statusCode
   }
+}
+
+export interface ReadLocalAvatarResult {
+  readonly bytes: Buffer
+  readonly mimeType: AllowedAvatarMimeType
+  readonly filename: string
 }
 
 export class AgentSessionLockedError extends AgentProfileError {
@@ -383,6 +431,148 @@ function normalizeDefaultMode(raw: unknown, fallback: AgentDefaultMode = 'task')
   return raw === 'chat' || raw === 'task' ? raw : fallback
 }
 
+function normalizeHomeGreetingInput(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'string') {
+    throw new AgentProfileError('homeGreeting must be a string.', 'APSIS_AGENT_BAD_REQUEST', 400)
+  }
+  const normalized = raw.replace(/\s*[\r\n]+\s*/g, ' ').trim()
+  if (!normalized) return undefined
+  if (normalized.length > MAX_HOME_GREETING_LENGTH) {
+    throw new AgentProfileError(
+      `homeGreeting must be at most ${String(MAX_HOME_GREETING_LENGTH)} characters (got ${String(normalized.length)}).`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  return normalized
+}
+
+function normalizeHomeGreetingFromDisk(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const normalized = raw.replace(/\s*[\r\n]+\s*/g, ' ').trim().slice(0, MAX_HOME_GREETING_LENGTH)
+  return normalized || undefined
+}
+
+function assertAllowedAvatarMimeType(raw: unknown): AllowedAvatarMimeType {
+  if (raw === 'image/png' || raw === 'image/jpeg' || raw === 'image/webp') {
+    return raw
+  }
+  throw new AgentProfileError(
+    `Unsupported avatar mimeType "${String(raw)}": only image/png, image/jpeg, and image/webp are allowed.`,
+    'APSIS_AGENT_BAD_REQUEST',
+    400,
+  )
+}
+
+function decodeStrictBase64Avatar(rawBase64: unknown): Buffer {
+  if (typeof rawBase64 !== 'string') {
+    throw new AgentProfileError(
+      'Avatar dataBase64 must be a non-empty base64 string.',
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  const compact = rawBase64.replace(/[\r\n\t ]+/g, '')
+  if (!compact) {
+    throw new AgentProfileError(
+      'Avatar dataBase64 cannot be empty.',
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new AgentProfileError(
+      'Avatar dataBase64 is not valid base64.',
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0
+  const estimatedBytes = (compact.length / 4) * 3 - padding
+  if (estimatedBytes <= 0) {
+    throw new AgentProfileError('Avatar image payload is empty.', 'APSIS_AGENT_BAD_REQUEST', 400)
+  }
+  if (estimatedBytes > MAX_AVATAR_DECODED_BYTES) {
+    throw new AgentProfileError(
+      `Avatar image exceeds the maximum allowed size of ${String(MAX_AVATAR_DECODED_BYTES)} bytes (300 KiB).`,
+      'APSIS_AGENT_PAYLOAD_TOO_LARGE',
+      413,
+    )
+  }
+  const buf = Buffer.from(compact, 'base64')
+  if (buf.byteLength === 0) {
+    throw new AgentProfileError('Avatar image payload is empty.', 'APSIS_AGENT_BAD_REQUEST', 400)
+  }
+  if (buf.byteLength > MAX_AVATAR_DECODED_BYTES) {
+    throw new AgentProfileError(
+      `Avatar image exceeds the maximum allowed size of ${String(MAX_AVATAR_DECODED_BYTES)} bytes (300 KiB).`,
+      'APSIS_AGENT_PAYLOAD_TOO_LARGE',
+      413,
+    )
+  }
+  return buf
+}
+
+function matchesAvatarMagicBytes(buf: Buffer, mimeType: AllowedAvatarMimeType): boolean {
+  if (mimeType === 'image/png') {
+    return (
+      buf.byteLength >= 8 &&
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47 &&
+      buf[4] === 0x0d &&
+      buf[5] === 0x0a &&
+      buf[6] === 0x1a &&
+      buf[7] === 0x0a
+    )
+  }
+  if (mimeType === 'image/jpeg') {
+    return buf.byteLength >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+  }
+  // image/webp: RIFF....WEBP
+  return (
+    buf.byteLength >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  )
+}
+
+function writeBufferAtomicSync(filePath: string, data: Buffer, mode = PRIVATE_FILE_MODE): void {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const nonce = randomBytes(4).toString('hex')
+  const tmpPath = `${filePath}.${process.pid}.${nonce}.tmp`
+  try {
+    writeFileSync(tmpPath, data, { mode })
+    renameSyncWithRetry(tmpPath, filePath)
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true })
+    } catch {
+      // Never allow temporary file cleanup lock errors to shadow the primary failure
+    }
+    throw err
+  }
+}
+
+export function assertSafePersonaVersionId(rawVersionId: string): string {
+  if (typeof rawVersionId !== 'string' || !SAFE_PERSONA_VERSION_ID_RE.test(rawVersionId)) {
+    throw new AgentProfileError(
+      `Invalid persona versionId "${String(rawVersionId)}".`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  return rawVersionId
+}
+
 function extractUnknownFields(
   obj: Record<string, unknown>,
   knownKeys: ReadonlySet<string>,
@@ -411,6 +601,339 @@ export function isSameCanonicalPath(pathA: string, pathB: string): boolean {
   const b = canonicalizePathWithNativeRealpath(pathB).canonicalPath
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
+
+function stripNativeExtendedPathPrefix(nativePath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(nativePath)) {
+    return `\\\\${nativePath.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-zA-Z]:\\/.test(nativePath)) {
+    return nativePath.slice(4)
+  }
+  return nativePath
+}
+
+function resolveNativeRealpath(targetPath: string): string {
+  const raw =
+    typeof realpathSync.native === 'function'
+      ? realpathSync.native(targetPath)
+      : realpathSync(targetPath)
+  return stripNativeExtendedPathPrefix(raw)
+}
+
+function isStrictCanonicalSubpath(
+  canonicalRoot: string,
+  canonicalTarget: string,
+  allowSame = false,
+): boolean {
+  const isWin = process.platform === 'win32'
+  const rootNorm = isWin ? resolve(canonicalRoot).toLowerCase() : resolve(canonicalRoot)
+  const targetNorm = isWin ? resolve(canonicalTarget).toLowerCase() : resolve(canonicalTarget)
+  if (rootNorm === targetNorm) return allowSame
+  const rel = relative(rootNorm, targetNorm)
+  return (
+    rel.length > 0 &&
+    rel !== '..' &&
+    !rel.startsWith(`..${sep}`) &&
+    !rel.startsWith('../') &&
+    !isAbsolute(rel)
+  )
+}
+
+function isSameNormalizedFilesystemPath(pathA: string, pathB: string): boolean {
+  const a = resolve(pathA)
+  const b = resolve(pathB)
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return a.toLowerCase() === b.toLowerCase()
+  }
+  return a === b
+}
+
+function assertSafeAgentSubpathSegment(segment: string): string {
+  if (
+    typeof segment !== 'string' ||
+    segment.length === 0 ||
+    segment === '.' ||
+    segment === '..' ||
+    segment.includes('/') ||
+    segment.includes('\\') ||
+    segment.includes('\0') ||
+    segment.includes(':') ||
+    /[.\s]$/.test(segment)
+  ) {
+    throw new AgentProfileError(
+      `Invalid agent subpath segment "${String(segment)}".`,
+      'APSIS_AGENT_FORBIDDEN_PATH',
+      403,
+    )
+  }
+  return segment
+}
+
+export interface ContainedAgentSubpathResult {
+  readonly exists: boolean
+  readonly canonicalRoot: string
+  readonly canonicalPath: string
+  readonly stat: ReturnType<typeof lstatSync> | null
+}
+
+export interface AssertContainedAgentSubpathOptions {
+  readonly expectLeafKind?: 'file' | 'dir' | 'any'
+}
+
+/**
+ * Strictly validate an agent storage subpath (`<agentsRootDir>/<agentId>/<...segments>`)
+ * without trusting lexical `join` or leaf-only `lstat`:
+ * 1. Resolves `realpath` of `agentsRootDir` (when present);
+ * 2. Walks EVERY existing component (`<agentId>`, `.soul-history`, leaf files) via `lstat`
+ *    (rejecting any symlink/junction or unexpected entry type);
+ * 3. Verifies `realpath` of EVERY existing component remains strictly contained inside
+ *    `agentsRootDir` and matches the expected canonical path (defeating both outside escapes
+ *    and cross-agent internal redirections).
+ */
+export function assertContainedAgentSubpath(
+  agentsRootDir: string,
+  rawAgentId: string,
+  segments: readonly string[] = [],
+  options: AssertContainedAgentSubpathOptions = {},
+): ContainedAgentSubpathResult {
+  const safeAgentId = assertSafeAgentSlug(rawAgentId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  const allSegments = [safeAgentId, ...safeSegments]
+  const expectLeafKind = options.expectLeafKind ?? 'any'
+
+  let rootStat: ReturnType<typeof statSync>
+  try {
+    rootStat = statSync(agentsRootDir)
+  } catch (err) {
+    if ((err as { code?: string } | undefined)?.code === 'ENOENT') {
+      const lexicalRoot = resolve(agentsRootDir)
+      return {
+        exists: false,
+        canonicalRoot: lexicalRoot,
+        canonicalPath: join(lexicalRoot, ...allSegments),
+        stat: null,
+      }
+    }
+    throw err
+  }
+  if (!rootStat.isDirectory()) {
+    throw new AgentProfileError(
+      `Agents storage root "${agentsRootDir}" is not a directory.`,
+      'APSIS_AGENT_FORBIDDEN_PATH',
+      403,
+    )
+  }
+
+  const canonicalRoot = resolveNativeRealpath(agentsRootDir)
+  let currentExpectedPath = canonicalRoot
+
+  for (let i = 0; i < allSegments.length; i += 1) {
+    const seg = allSegments[i]!
+    const isLast = i === allSegments.length - 1
+    currentExpectedPath = join(currentExpectedPath, seg)
+
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(currentExpectedPath)
+    } catch (err) {
+      const code = (err as { code?: string } | undefined)?.code
+      if (code === 'ENOENT') {
+        return {
+          exists: false,
+          canonicalRoot,
+          canonicalPath: join(canonicalRoot, ...allSegments),
+          stat: null,
+        }
+      }
+      if (code === 'ENOTDIR') {
+        throw new AgentProfileError(
+          `Expected directory along agent path "${allSegments.slice(0, i + 1).join('/')}".`,
+          'APSIS_AGENT_FORBIDDEN_PATH',
+          403,
+        )
+      }
+      throw err
+    }
+
+    if (st.isSymbolicLink()) {
+      throw new AgentProfileError(
+        `Refusing symlinked or redirected agent path component "${allSegments.slice(0, i + 1).join('/')}".`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    if (!isLast) {
+      if (!st.isDirectory()) {
+        throw new AgentProfileError(
+          `Expected directory at agent path component "${allSegments.slice(0, i + 1).join('/')}".`,
+          'APSIS_AGENT_FORBIDDEN_PATH',
+          403,
+        )
+      }
+    } else if (expectLeafKind === 'dir') {
+      if (!st.isDirectory()) {
+        throw new AgentProfileError(
+          `Expected directory at agent path "${allSegments.join('/')}".`,
+          'APSIS_AGENT_FORBIDDEN_PATH',
+          403,
+        )
+      }
+    } else if (expectLeafKind === 'file') {
+      if (!st.isFile()) {
+        throw new AgentProfileError(
+          `Expected regular file at agent path "${allSegments.join('/')}".`,
+          'APSIS_AGENT_FORBIDDEN_PATH',
+          403,
+        )
+      }
+    } else if (!st.isFile() && !st.isDirectory()) {
+      throw new AgentProfileError(
+        `Refusing non-regular agent path "${allSegments.join('/')}".`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    let realCurrent: string
+    try {
+      realCurrent = resolveNativeRealpath(currentExpectedPath)
+    } catch (err) {
+      throw new AgentProfileError(
+        `Failed to resolve canonical path for "${allSegments.slice(0, i + 1).join('/')}": ${err instanceof Error ? err.message : String(err)}`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    if (
+      !isStrictCanonicalSubpath(canonicalRoot, realCurrent, false) ||
+      !isSameNormalizedFilesystemPath(realCurrent, currentExpectedPath)
+    ) {
+      throw new AgentProfileError(
+        `Agent path "${allSegments.slice(0, i + 1).join('/')}" escapes agents storage root.`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    if (isLast) {
+      return {
+        exists: true,
+        canonicalRoot,
+        canonicalPath: realCurrent,
+        stat: st,
+      }
+    }
+  }
+
+  return {
+    exists: false,
+    canonicalRoot,
+    canonicalPath: join(canonicalRoot, ...allSegments),
+    stat: null,
+  }
+}
+
+function ensureContainedAgentSubdir(
+  agentsRootDir: string,
+  rawAgentId: string,
+  segments: readonly string[] = [],
+): string {
+  const safeAgentId = assertSafeAgentSlug(rawAgentId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  const allSegments = [safeAgentId, ...safeSegments]
+
+  mkdirSync(agentsRootDir, { recursive: true })
+  const rootStat = statSync(agentsRootDir)
+  if (!rootStat.isDirectory()) {
+    throw new AgentProfileError(
+      `Agents storage root "${agentsRootDir}" is not a directory.`,
+      'APSIS_AGENT_FORBIDDEN_PATH',
+      403,
+    )
+  }
+
+  const canonicalRoot = resolveNativeRealpath(agentsRootDir)
+  let currentPath = canonicalRoot
+
+  for (let i = 0; i < allSegments.length; i += 1) {
+    currentPath = join(currentPath, allSegments[i]!)
+    let st: ReturnType<typeof lstatSync>
+    try {
+      st = lstatSync(currentPath)
+    } catch (err) {
+      if ((err as { code?: string } | undefined)?.code !== 'ENOENT') throw err
+      try {
+        mkdirSync(currentPath)
+      } catch (mkdirErr) {
+        if ((mkdirErr as { code?: string } | undefined)?.code !== 'EEXIST') throw mkdirErr
+      }
+      st = lstatSync(currentPath)
+    }
+
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new AgentProfileError(
+        `Refusing symlinked or non-directory agent path component "${allSegments.slice(0, i + 1).join('/')}".`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    let realCurrent: string
+    try {
+      realCurrent = resolveNativeRealpath(currentPath)
+    } catch (err) {
+      throw new AgentProfileError(
+        `Failed to resolve canonical path for "${allSegments.slice(0, i + 1).join('/')}": ${err instanceof Error ? err.message : String(err)}`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+
+    if (
+      !isStrictCanonicalSubpath(canonicalRoot, realCurrent, false) ||
+      !isSameNormalizedFilesystemPath(realCurrent, currentPath)
+    ) {
+      throw new AgentProfileError(
+        `Agent directory "${allSegments.slice(0, i + 1).join('/')}" escapes agents storage root.`,
+        'APSIS_AGENT_FORBIDDEN_PATH',
+        403,
+      )
+    }
+    currentPath = realCurrent
+  }
+
+  return currentPath
+}
+
+function directoryContainsSymlink(dirPath: string, maxDepth = 4): boolean {
+  if (maxDepth < 0) return true
+  for (const entry of readdirSync(dirPath)) {
+    const childPath = join(dirPath, entry)
+    const st = lstatSync(childPath)
+    if (st.isSymbolicLink()) return true
+    if (st.isDirectory() && directoryContainsSymlink(childPath, maxDepth - 1)) return true
+  }
+  return false
+}
+
+interface StagedManagedPersonaVersion {
+  readonly agentId: string
+  readonly versionFilePath: string
+  readonly summary: ManagedPersonaVersionSummary
+  readonly existingEntries: readonly ManagedPersonaVersionSummary[]
+}
+
+interface PendingStaleAvatarEntry {
+  readonly agentId: string
+  readonly filename: string
+  timerAttempts: number
+}
+
+const MAX_PENDING_STALE_AVATARS = 256
+const MAX_STALE_AVATAR_TIMER_ATTEMPTS = 3
+const STALE_AVATAR_RETRY_DELAY_MS = 250
 
 interface ExternalPersonaCacheMeta {
   readonly sourceFilePath: string
@@ -474,6 +997,10 @@ export class AgentProfileStore {
   >()
   private readonly personaLinkGeneration = new Map<string, number>()
 
+  // Pending stale local avatar files (e.g. transiently locked on Windows) retried on timer & subsequent mutations (`P2-11`)
+  private readonly pendingStaleAvatars = new Map<string, PendingStaleAvatarEntry>()
+  private staleAvatarCleanupTimer: ReturnType<typeof setTimeout> | null = null
+
   constructor(options: AgentProfileStoreOptions) {
     this.dshHomeDir = resolve(options.dshHomeDir)
     this.userHomeDir = resolve(options.userHomeDir ?? homedir())
@@ -529,14 +1056,6 @@ export class AgentProfileStore {
     return join(this.agentDirFor(rawAgentId), 'SOUL.md')
   }
 
-  private externalCacheContentPathFor(agentId: string): string {
-    return join(this.agentDirFor(agentId), '.external-persona.cache.md')
-  }
-
-  private externalCacheMetaPathFor(agentId: string): string {
-    return join(this.agentDirFor(agentId), '.external-persona.meta.json')
-  }
-
   private bumpPersonaGeneration(agentId: string): number {
     const next = (this.personaLinkGeneration.get(agentId) ?? 0) + 1
     this.personaLinkGeneration.set(agentId, next)
@@ -554,17 +1073,47 @@ export class AgentProfileStore {
     }
   }
 
+  dispose(): void {
+    if (this.staleAvatarCleanupTimer !== null) {
+      clearTimeout(this.staleAvatarCleanupTimer)
+      this.staleAvatarCleanupTimer = null
+    }
+  }
+
+  private assertContainedAgentSubpath(
+    rawAgentId: string,
+    segments: readonly string[] = [],
+    options: AssertContainedAgentSubpathOptions = {},
+  ): ContainedAgentSubpathResult {
+    return assertContainedAgentSubpath(this.agentsRootDir, rawAgentId, segments, options)
+  }
+
+  private ensureContainedAgentSubdir(
+    rawAgentId: string,
+    segments: readonly string[] = [],
+  ): string {
+    return ensureContainedAgentSubdir(this.agentsRootDir, rawAgentId, segments)
+  }
+
+  private unlinkFileSync(filePath: string): void {
+    rmSync(filePath, { force: true })
+  }
+
+  private writeManagedSoulFileSync(filePath: string, content: string): void {
+    writeUtf8AtomicSync(filePath, content, { mode: PRIVATE_FILE_MODE })
+  }
+
   private clearExternalCacheFilesAndMemory(agentId: string): void {
     this.bumpPersonaGeneration(agentId)
     this.externalMemoryCache.delete(agentId)
-    for (const p of [
-      this.externalCacheContentPathFor(agentId),
-      this.externalCacheMetaPathFor(agentId),
-    ]) {
+    for (const filename of ['.external-persona.cache.md', '.external-persona.meta.json']) {
       try {
-        if (existsSync(p)) rmSync(p, { force: true })
+        const info = this.assertContainedAgentSubpath(agentId, [filename], {
+          expectLeafKind: 'file',
+        })
+        if (info.exists) this.unlinkFileSync(info.canonicalPath)
       } catch {
-        // Best-effort cleanup
+        // Best-effort cleanup (never follows symlinks/junctions or deletes outside agentsRootDir)
       }
     }
   }
@@ -746,6 +1295,7 @@ export class AgentProfileStore {
         }
       }
 
+      const homeGreeting = normalizeHomeGreetingFromDisk(entry.homeGreeting)
       const now = new Date().toISOString()
       profiles.push({
         agentId: slug,
@@ -761,6 +1311,7 @@ export class AgentProfileStore {
           idx,
         ),
         bio: typeof entry.bio === 'string' ? entry.bio.trim().slice(0, 500) : '',
+        ...(homeGreeting ? { homeGreeting } : {}),
         personaSource,
         ...(primaryModel ? { primaryModel } : {}),
         ...(defaultWorkspace ? { defaultWorkspace } : {}),
@@ -967,13 +1518,14 @@ export class AgentProfileStore {
   }
 
   private ensureManagedFileExists(agentId: string, initialContent = ''): string {
-    const dir = this.agentDirFor(agentId)
-    mkdirSync(dir, { recursive: true })
-    const soulPath = join(dir, 'SOUL.md')
-    if (!existsSync(soulPath)) {
-      writeUtf8AtomicSync(soulPath, initialContent, { mode: PRIVATE_FILE_MODE })
+    this.ensureContainedAgentSubdir(agentId)
+    const soulInfo = this.assertContainedAgentSubpath(agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    })
+    if (!soulInfo.exists) {
+      this.writeManagedSoulFileSync(soulInfo.canonicalPath, initialContent)
     }
-    return soulPath
+    return soulInfo.canonicalPath
   }
 
   getActiveAgentId(): string {
@@ -1090,6 +1642,10 @@ export class AgentProfileStore {
         : undefined
 
     const skillFilter = normalizeSkillFilter(input.skillFilter)
+    const homeGreeting =
+      input.homeGreeting !== undefined && input.homeGreeting !== null
+        ? normalizeHomeGreetingInput(input.homeGreeting)
+        : undefined
     const now = new Date().toISOString()
 
     const created: AgentProfileRecord = {
@@ -1098,6 +1654,7 @@ export class AgentProfileStore {
       ...(input.avatar?.trim() ? { avatar: input.avatar.trim().slice(0, 512) } : {}),
       accentColor: normalizeAccentColor(input.accentColor, state.profiles.length),
       bio: (input.bio ?? '').trim().slice(0, 500),
+      ...(homeGreeting ? { homeGreeting } : {}),
       personaSource,
       ...(primaryModel ? { primaryModel } : {}),
       ...(defaultWorkspace ? { defaultWorkspace } : {}),
@@ -1107,12 +1664,24 @@ export class AgentProfileStore {
       updatedAt: now,
     }
 
-    // `A-P2-03`: Always overwrite SOUL.md and clear stale external cache when creating (including re-creating a previously deleted id)
+    // Validate containment of agent directory / .soul-history / SOUL.md BEFORE any cleanup or writes (`P1-02`)
+    this.assertContainedAgentSubpath(agentId, [], { expectLeafKind: 'dir' })
+    this.assertContainedAgentSubpath(agentId, ['.soul-history'], { expectLeafKind: 'dir' })
+    this.assertContainedAgentSubpath(agentId, ['SOUL.md'], { expectLeafKind: 'file' })
+
+    // `A-P2-03`: Always overwrite SOUL.md and clear stale external cache / history / avatars when creating (including re-creating a previously deleted id)
     this.clearExternalCacheFilesAndMemory(agentId)
-    const soulDir = this.agentDirFor(agentId)
-    mkdirSync(soulDir, { recursive: true })
+    this.clearSoulHistoryDirBestEffort(agentId)
+    this.cleanupLocalAvatarFilesBestEffort(
+      agentId,
+      this.parseLocalAvatarFilename(agentId, created.avatar),
+    )
+    this.ensureContainedAgentSubdir(agentId)
+    const soulTarget = this.assertContainedAgentSubpath(agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    }).canonicalPath
     const initialPersona = (input.initialPersonaContent ?? '').replace(/\r\n/g, '\n')
-    writeUtf8AtomicSync(join(soulDir, 'SOUL.md'), initialPersona, { mode: PRIVATE_FILE_MODE })
+    this.writeManagedSoulFileSync(soulTarget, initialPersona)
 
     this.cachedProfileExtras.delete(agentId)
     this.persistState({
@@ -1183,6 +1752,13 @@ export class AgentProfileStore {
 
     const nextBio = patch.bio !== undefined ? patch.bio.trim().slice(0, 500) : current.bio
 
+    const nextHomeGreeting =
+      patch.homeGreeting === null
+        ? undefined
+        : patch.homeGreeting !== undefined
+          ? normalizeHomeGreetingInput(patch.homeGreeting)
+          : current.homeGreeting
+
     const allowUncPaths = this.isUncExternalPersonaAllowed()
     let nextPersonaSource = current.personaSource
     let switchedToExternalPath: string | null = null
@@ -1249,6 +1825,7 @@ export class AgentProfileStore {
       ...(nextAvatar ? { avatar: nextAvatar } : {}),
       accentColor: nextAccent,
       bio: nextBio,
+      ...(nextHomeGreeting ? { homeGreeting: nextHomeGreeting } : {}),
       personaSource: nextPersonaSource,
       ...(nextPrimaryModel ? { primaryModel: nextPrimaryModel } : {}),
       ...(nextDefaultWorkspace ? { defaultWorkspace: nextDefaultWorkspace } : {}),
@@ -1265,7 +1842,15 @@ export class AgentProfileStore {
       profiles: nextProfiles,
     })
 
-    // Apply filesystem / external-cache side effects ONLY after registry commit succeeds (`P3R4-P1-02`).
+    // Apply filesystem / external-cache / local-avatar side effects ONLY after registry commit succeeds (`P3R4-P1-02`).
+    if (patch.avatar !== undefined && current.avatar !== updated.avatar) {
+      this.cleanupLocalAvatarFilesBestEffort(
+        agentId,
+        this.parseLocalAvatarFilename(agentId, updated.avatar),
+      )
+    } else if (this.pendingStaleAvatars.size > 0) {
+      this.retryPendingStaleAvatarCleanup()
+    }
     if (ensureManagedAfterCommit) {
       this.ensureManagedFileExists(agentId)
     }
@@ -1315,6 +1900,7 @@ export class AgentProfileStore {
       profiles: nextProfiles,
     })
     this.clearExternalCacheFilesAndMemory(agentId)
+    this.cleanupLocalAvatarFilesBestEffort(agentId, null)
     this.cachedProfileExtras.delete(agentId)
     return { deletedAgentId: agentId, activeAgentId: nextActive }
   }
@@ -1323,25 +1909,47 @@ export class AgentProfileStore {
     this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
     const normalized = content.replace(/\r\n/g, '\n')
-    const soulPath = this.managedSoulPathFor(profile.agentId)
-    const hadPrevSoul = existsSync(soulPath)
-    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulPath) : null
+    const soulInfo = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    })
+    const hadPrevSoul = soulInfo.exists
+    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulInfo.canonicalPath) : null
+    const shouldSnapshotPrev =
+      prevSoulContent !== null &&
+      prevSoulContent.trim().length > 0 &&
+      prevSoulContent.replace(/\r\n/g, '\n') !== normalized
 
-    if (profile.personaSource.kind !== 'managed') {
-      const targetPath = this.ensureManagedFileExists(profile.agentId, normalized)
-      writeUtf8AtomicSync(targetPath, normalized, { mode: PRIVATE_FILE_MODE })
-      try {
+    // Phase 1 (`P1-11`): Stage new snapshot file ONLY (do NOT mutate index.json or prune prior versions yet)
+    const staged = shouldSnapshotPrev
+      ? this.stageManagedPersonaVersion(profile.agentId, prevSoulContent, 'manual_edit')
+      : null
+
+    // Phase 2: Write SOUL.md and commit profiles.json (if switching from external -> managed)
+    this.ensureContainedAgentSubdir(profile.agentId)
+    const targetPath = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    }).canonicalPath
+    let wroteSoul = false
+    try {
+      this.writeManagedSoulFileSync(targetPath, normalized)
+      wroteSoul = true
+      if (profile.personaSource.kind !== 'managed') {
         this.updateProfile(profile.agentId, {
           personaSource: { kind: 'managed', relPath: 'SOUL.md' },
         })
-      } catch (err) {
-        this.restoreManagedSoulFileBestEffort(targetPath, hadPrevSoul, prevSoulContent)
-        throw err
       }
+    } catch (err) {
+      if (wroteSoul) {
+        this.restoreManagedSoulFileBestEffort(targetPath, hadPrevSoul, prevSoulContent)
+      }
+      this.abortStagedManagedPersonaVersionBestEffort(staged)
+      throw err
+    }
+
+    // Phase 3: ONLY AFTER both SOUL.md and profiles.json succeed, commit index.json and prune >20 snapshots
+    this.commitStagedManagedPersonaVersion(staged)
+    if (profile.personaSource.kind !== 'managed') {
       this.clearExternalCacheFilesAndMemory(profile.agentId)
-    } else {
-      const targetPath = this.ensureManagedFileExists(profile.agentId, normalized)
-      writeUtf8AtomicSync(targetPath, normalized, { mode: PRIVATE_FILE_MODE })
     }
     return this.readPersonaPrompt(profile.agentId)
   }
@@ -1364,34 +1972,578 @@ export class AgentProfileStore {
   unlinkExternalPersona(rawAgentId: string, copyCachedToManaged = true): PersonaReadResult {
     this.assertWritable()
     const profile = this.requireProfile(rawAgentId)
-    const soulPath = this.managedSoulPathFor(profile.agentId)
-    const hadPrevSoul = existsSync(soulPath)
-    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulPath) : null
-    let wroteManagedSoul = false
+    const soulInfo = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    })
+    const hadPrevSoul = soulInfo.exists
+    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulInfo.canonicalPath) : null
 
+    let contentToCopy: string | null = null
+    let staged: StagedManagedPersonaVersion | null = null
     if (copyCachedToManaged && profile.personaSource.kind === 'external') {
       const currentRead = this.readPersonaForProfile(profile, { preferCache: true })
       if (currentRead.content.trim().length > 0) {
-        const targetPath = this.ensureManagedFileExists(profile.agentId)
-        writeUtf8AtomicSync(targetPath, currentRead.content, { mode: PRIVATE_FILE_MODE })
-        wroteManagedSoul = true
+        contentToCopy = currentRead.content
+        if (
+          prevSoulContent !== null &&
+          prevSoulContent.trim().length > 0 &&
+          prevSoulContent.replace(/\r\n/g, '\n') !== contentToCopy.replace(/\r\n/g, '\n')
+        ) {
+          staged = this.stageManagedPersonaVersion(profile.agentId, prevSoulContent, 'unlink_copy')
+        }
       }
     }
 
+    let wroteManagedSoul = false
+    let targetPath = soulInfo.canonicalPath
     try {
+      if (contentToCopy !== null) {
+        this.ensureContainedAgentSubdir(profile.agentId)
+        targetPath = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+          expectLeafKind: 'file',
+        }).canonicalPath
+        this.writeManagedSoulFileSync(targetPath, contentToCopy)
+        wroteManagedSoul = true
+      }
       this.updateProfile(profile.agentId, {
         personaSource: { kind: 'managed', relPath: 'SOUL.md' },
       })
     } catch (err) {
       if (wroteManagedSoul) {
-        this.restoreManagedSoulFileBestEffort(soulPath, hadPrevSoul, prevSoulContent)
+        this.restoreManagedSoulFileBestEffort(targetPath, hadPrevSoul, prevSoulContent)
       }
+      this.abortStagedManagedPersonaVersionBestEffort(staged)
       throw err
     }
 
-    // Remove stale external cache snapshot and meta ONLY after registry commit succeeds (`P3R3-P1-03`)
+    // Commit staged history & remove stale external cache ONLY after SOUL.md + registry commit succeed (`P1-11`, `P3R3-P1-03`)
+    this.commitStagedManagedPersonaVersion(staged)
     this.clearExternalCacheFilesAndMemory(profile.agentId)
     return this.readPersonaPrompt(profile.agentId)
+  }
+
+  // --- Local Avatar Upload, Static Read & Best-Effort Cleanup (Batch 5) ---
+
+  private parseLocalAvatarFilename(agentId: string, avatarUrl: string | undefined): string | null {
+    if (!avatarUrl) return null
+    const prefix = `${AGENT_PROFILE_AVATARS_PATH}/${agentId}/`
+    if (!avatarUrl.startsWith(prefix)) return null
+    const candidate = avatarUrl.slice(prefix.length)
+    return SAFE_AVATAR_FILENAME_RE.test(candidate) ? candidate : null
+  }
+
+  /**
+   * Returns true iff `rawAgentId` exists in the current registry AND its active `avatar` field
+   * points to `/api/apsis/agents/avatars/<agentId>/<filename>` (`P2-11`).
+   */
+  isActiveLocalAvatar(rawAgentId: string, rawFilename: string): boolean {
+    if (
+      typeof rawAgentId !== 'string' ||
+      !SAFE_AGENT_SLUG_RE.test(rawAgentId) ||
+      isWindowsReservedDeviceName(rawAgentId) ||
+      typeof rawFilename !== 'string' ||
+      !SAFE_AVATAR_FILENAME_RE.test(rawFilename)
+    ) {
+      return false
+    }
+    const profile = this.getProfile(rawAgentId)
+    if (!profile) return false
+    const expectedUrl = `${AGENT_PROFILE_AVATARS_PATH}/${profile.agentId}/${rawFilename}`
+    return profile.avatar === expectedUrl
+  }
+
+  getPendingStaleAvatarCount(): number {
+    return this.pendingStaleAvatars.size
+  }
+
+  private tryUnlinkStaleAvatarFile(
+    agentId: string,
+    filename: string,
+    options: { readonly fromTimer?: boolean } = {},
+  ): boolean {
+    const key = `${agentId}/${filename}`
+    if (this.isActiveLocalAvatar(agentId, filename)) {
+      this.pendingStaleAvatars.delete(key)
+      return true
+    }
+
+    let fileInfo: ContainedAgentSubpathResult
+    try {
+      fileInfo = this.assertContainedAgentSubpath(agentId, [filename], {
+        expectLeafKind: 'file',
+      })
+    } catch {
+      // Never unlink symlinked, junctioned, non-regular, or escaped paths
+      this.pendingStaleAvatars.delete(key)
+      return false
+    }
+
+    if (!fileInfo.exists) {
+      this.pendingStaleAvatars.delete(key)
+      return true
+    }
+
+    try {
+      this.unlinkFileSync(fileInfo.canonicalPath)
+      this.pendingStaleAvatars.delete(key)
+      return true
+    } catch {
+      const existing = this.pendingStaleAvatars.get(key)
+      if (existing) {
+        existing.timerAttempts = options.fromTimer ? existing.timerAttempts + 1 : 0
+      } else {
+        if (this.pendingStaleAvatars.size >= MAX_PENDING_STALE_AVATARS) {
+          const oldestKey = this.pendingStaleAvatars.keys().next().value
+          if (oldestKey !== undefined) this.pendingStaleAvatars.delete(oldestKey)
+        }
+        this.pendingStaleAvatars.set(key, {
+          agentId,
+          filename,
+          timerAttempts: options.fromTimer ? 1 : 0,
+        })
+      }
+      this.schedulePendingStaleAvatarRetry()
+      return false
+    }
+  }
+
+  private schedulePendingStaleAvatarRetry(): void {
+    if (this.staleAvatarCleanupTimer !== null) return
+    let hasTimerEligible = false
+    for (const entry of this.pendingStaleAvatars.values()) {
+      if (entry.timerAttempts < MAX_STALE_AVATAR_TIMER_ATTEMPTS) {
+        hasTimerEligible = true
+        break
+      }
+    }
+    if (!hasTimerEligible) return
+    this.staleAvatarCleanupTimer = setTimeout(() => {
+      this.staleAvatarCleanupTimer = null
+      this.retryPendingStaleAvatarCleanup(true)
+    }, STALE_AVATAR_RETRY_DELAY_MS)
+    this.staleAvatarCleanupTimer.unref?.()
+  }
+
+  retryPendingStaleAvatarCleanup(fromTimer = false): void {
+    if (this.pendingStaleAvatars.size === 0) return
+    const snapshot = [...this.pendingStaleAvatars.values()]
+    for (const entry of snapshot) {
+      if (fromTimer && entry.timerAttempts >= MAX_STALE_AVATAR_TIMER_ATTEMPTS) continue
+      this.tryUnlinkStaleAvatarFile(entry.agentId, entry.filename, { fromTimer })
+    }
+  }
+
+  private cleanupLocalAvatarFilesBestEffort(agentId: string, keepFilename: string | null): void {
+    this.retryPendingStaleAvatarCleanup(false)
+    try {
+      const dirInfo = this.assertContainedAgentSubpath(agentId, [], { expectLeafKind: 'dir' })
+      if (!dirInfo.exists) return
+      for (const entry of readdirSync(dirInfo.canonicalPath)) {
+        if (!SAFE_AVATAR_FILENAME_RE.test(entry)) continue
+        if (keepFilename && entry === keepFilename) continue
+        this.tryUnlinkStaleAvatarFile(agentId, entry)
+      }
+    } catch {
+      // Best-effort cleanup (never follows symlinks/junctions or deletes outside agentsRootDir)
+    }
+  }
+
+  uploadAvatar(input: UploadAgentAvatarInput): UploadAgentAvatarResult {
+    const agentId = assertSafeAgentSlug(input.agentId)
+    this.assertWritable()
+    this.requireProfile(agentId)
+
+    const mimeType = assertAllowedAvatarMimeType(input.mimeType)
+    const bytes = decodeStrictBase64Avatar(input.dataBase64)
+    if (!matchesAvatarMagicBytes(bytes, mimeType)) {
+      throw new AgentProfileError(
+        `Avatar payload magic bytes do not match declared mimeType "${mimeType}".`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const agentDir = this.ensureContainedAgentSubdir(agentId)
+
+    const ext = AVATAR_MIME_TO_EXT[mimeType]
+    const ts = Date.now()
+    let filename = `avatar-${String(ts)}-${randomBytes(2).toString('hex')}.${ext}`
+    let targetPath = join(agentDir, filename)
+    while (existsSync(targetPath)) {
+      filename = `avatar-${String(ts)}-${randomBytes(2).toString('hex')}.${ext}`
+      targetPath = join(agentDir, filename)
+    }
+    const targetInfo = this.assertContainedAgentSubpath(agentId, [filename], {
+      expectLeafKind: 'file',
+    })
+
+    writeBufferAtomicSync(targetInfo.canonicalPath, bytes, PRIVATE_FILE_MODE)
+    const avatarUrl = `${AGENT_PROFILE_AVATARS_PATH}/${agentId}/${filename}`
+
+    try {
+      const profile = this.updateProfile(agentId, { avatar: avatarUrl })
+      return { avatar: avatarUrl, profile }
+    } catch (err) {
+      this.tryUnlinkStaleAvatarFile(agentId, filename)
+      throw err
+    }
+  }
+
+  readLocalAvatar(rawAgentId: string, rawFilename: string): ReadLocalAvatarResult | null {
+    if (
+      typeof rawAgentId !== 'string' ||
+      !SAFE_AGENT_SLUG_RE.test(rawAgentId) ||
+      isWindowsReservedDeviceName(rawAgentId)
+    ) {
+      throw new AgentProfileError(
+        `Invalid agentId "${String(rawAgentId)}" in avatar path.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    if (typeof rawFilename !== 'string' || !SAFE_AVATAR_FILENAME_RE.test(rawFilename)) {
+      throw new AgentProfileError(
+        `Invalid avatar filename "${String(rawFilename)}".`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    // Strict multi-level realpath & lstat containment check (`P1-02`) before any read or cleanup
+    const fileInfo = this.assertContainedAgentSubpath(rawAgentId, [rawFilename], {
+      expectLeafKind: 'file',
+    })
+
+    // Verify active profile reference (`P2-11`): if profile was deleted or avatar was replaced/cleared,
+    // immediately return 404 (null) and attempt/schedule best-effort stale file cleanup.
+    if (!this.isActiveLocalAvatar(rawAgentId, rawFilename)) {
+      if (fileInfo.exists) {
+        this.tryUnlinkStaleAvatarFile(rawAgentId, rawFilename)
+      }
+      return null
+    }
+
+    if (!fileInfo.exists || !fileInfo.stat) return null
+    if (fileInfo.stat.size <= 0 || fileInfo.stat.size > MAX_AVATAR_DECODED_BYTES) {
+      return null
+    }
+
+    const ext = rawFilename.slice(rawFilename.lastIndexOf('.') + 1)
+    const mimeType = AVATAR_EXT_TO_MIME[ext]
+    if (!mimeType) return null
+
+    const bytes = readFileSync(fileInfo.canonicalPath)
+    return { bytes, mimeType, filename: rawFilename }
+  }
+
+  // --- Managed `SOUL.md` Version Snapshots & Rollback (Batch 5) ---
+
+  soulHistoryDirFor(rawAgentId: string): string {
+    return join(this.agentDirFor(rawAgentId), '.soul-history')
+  }
+
+  private clearSoulHistoryDirBestEffort(agentId: string): void {
+    try {
+      const dirInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history'], {
+        expectLeafKind: 'dir',
+      })
+      if (!dirInfo.exists) return
+      if (directoryContainsSymlink(dirInfo.canonicalPath)) {
+        return
+      }
+      rmSync(dirInfo.canonicalPath, { recursive: true, force: true })
+    } catch {
+      // Best-effort cleanup (never follows symlinks/junctions or deletes outside agentsRootDir)
+    }
+  }
+
+  private readManagedPersonaVersionIndex(agentId: string): ManagedPersonaVersionSummary[] {
+    const indexInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history', 'index.json'], {
+      expectLeafKind: 'file',
+    })
+    if (!indexInfo.exists) return []
+
+    let rawText: string
+    try {
+      rawText = readUtf8SyncWithRetry(indexInfo.canonicalPath)
+    } catch (err) {
+      if ((err as { code?: string } | undefined)?.code === 'ENOENT') return []
+      throw new AgentProfileError(
+        `Failed to read persona history index for "${agentId}": ${err instanceof Error ? err.message : String(err)}; preserving existing history.`,
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText) as unknown
+    } catch (err) {
+      throw new AgentProfileError(
+        `Persona history index for "${agentId}" is corrupt (invalid JSON: ${err instanceof Error ? err.message : String(err)}); preserving file without overwriting.`,
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+
+    if (!Array.isArray(parsed)) {
+      throw new AgentProfileError(
+        `Persona history index for "${agentId}" is corrupt (expected JSON array); preserving file without overwriting.`,
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+
+    const out: ManagedPersonaVersionSummary[] = []
+    const seenIds = new Set<string>()
+    for (let idx = 0; idx < parsed.length; idx += 1) {
+      const raw = parsed[idx]
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new AgentProfileError(
+          `Persona history index for "${agentId}" is corrupt (entry ${String(idx)} is not an object); preserving file without overwriting.`,
+          'APSIS_AGENT_READONLY_STORAGE',
+          409,
+        )
+      }
+      const rec = raw as Record<string, unknown>
+      if (
+        typeof rec.versionId !== 'string' ||
+        !SAFE_PERSONA_VERSION_ID_RE.test(rec.versionId) ||
+        (rec.agentId !== undefined && (typeof rec.agentId !== 'string' || rec.agentId !== agentId)) ||
+        typeof rec.createdAt !== 'number' ||
+        !Number.isFinite(rec.createdAt) ||
+        (rec.reason !== 'manual_edit' &&
+          rec.reason !== 'unlink_copy' &&
+          rec.reason !== 'rollback_before') ||
+        typeof rec.charCount !== 'number' ||
+        !Number.isFinite(rec.charCount) ||
+        rec.charCount < 0 ||
+        typeof rec.preview !== 'string'
+      ) {
+        throw new AgentProfileError(
+          `Persona history index for "${agentId}" is corrupt (entry ${String(idx)} has invalid schema); preserving file without overwriting.`,
+          'APSIS_AGENT_READONLY_STORAGE',
+          409,
+        )
+      }
+      if (seenIds.has(rec.versionId)) {
+        throw new AgentProfileError(
+          `Persona history index for "${agentId}" is corrupt (duplicate versionId "${rec.versionId}"); preserving file without overwriting.`,
+          'APSIS_AGENT_READONLY_STORAGE',
+          409,
+        )
+      }
+      seenIds.add(rec.versionId)
+      out.push({
+        versionId: rec.versionId,
+        agentId,
+        createdAt: rec.createdAt,
+        reason: rec.reason,
+        charCount: rec.charCount,
+        preview: rec.preview,
+      })
+    }
+    return out
+  }
+
+  private stageManagedPersonaVersion(
+    agentId: string,
+    content: string,
+    reason: ManagedPersonaVersionReason,
+  ): StagedManagedPersonaVersion {
+    // Validate existing index & directory containment BEFORE staging anything (`P1-02`, `P1-11`)
+    const existingEntries = this.readManagedPersonaVersionIndex(agentId)
+    const historyDir = this.ensureContainedAgentSubdir(agentId, ['.soul-history'])
+
+    const existingIdSet = new Set(existingEntries.map(e => e.versionId))
+    const createdAt = Date.now()
+    let versionId = `v-${String(createdAt)}-${randomBytes(3).toString('hex')}`
+    let versionFilePath = join(historyDir, `${versionId}.md`)
+    while (existingIdSet.has(versionId) || existsSync(versionFilePath)) {
+      versionId = `v-${String(createdAt)}-${randomBytes(3).toString('hex')}`
+      versionFilePath = join(historyDir, `${versionId}.md`)
+    }
+
+    const fileInfo = this.assertContainedAgentSubpath(agentId, ['.soul-history', `${versionId}.md`], {
+      expectLeafKind: 'file',
+    })
+
+    const trimmed = content.trim()
+    const collapsed = trimmed.replace(/\s+/g, ' ')
+    const preview = collapsed.length > 120 ? `${collapsed.slice(0, 120)}…` : collapsed
+    const summary: ManagedPersonaVersionSummary = {
+      versionId,
+      agentId,
+      createdAt,
+      reason,
+      charCount: trimmed.length,
+      preview,
+    }
+
+    writeUtf8AtomicSync(fileInfo.canonicalPath, content, { mode: PRIVATE_FILE_MODE })
+
+    return {
+      agentId,
+      versionFilePath: fileInfo.canonicalPath,
+      summary,
+      existingEntries,
+    }
+  }
+
+  private abortStagedManagedPersonaVersionBestEffort(
+    staged: StagedManagedPersonaVersion | null,
+  ): void {
+    if (!staged) return
+    try {
+      const info = this.assertContainedAgentSubpath(
+        staged.agentId,
+        ['.soul-history', `${staged.summary.versionId}.md`],
+        { expectLeafKind: 'file' },
+      )
+      if (info.exists) {
+        this.unlinkFileSync(info.canonicalPath)
+      }
+    } catch {
+      // Best-effort cleanup of ONLY the staged new snapshot file; never shadows primary error
+    }
+  }
+
+  private commitStagedManagedPersonaVersion(
+    staged: StagedManagedPersonaVersion | null,
+  ): ManagedPersonaVersionSummary | null {
+    if (!staged) return null
+
+    const indexInfo = this.assertContainedAgentSubpath(
+      staged.agentId,
+      ['.soul-history', 'index.json'],
+      { expectLeafKind: 'file' },
+    )
+    const nextAll = [staged.summary, ...staged.existingEntries]
+    const kept = nextAll.slice(0, MAX_MANAGED_PERSONA_VERSIONS)
+    const pruned = nextAll.slice(MAX_MANAGED_PERSONA_VERSIONS)
+
+    try {
+      writeJsonAtomicSync(indexInfo.canonicalPath, kept, { mode: PRIVATE_FILE_MODE })
+    } catch (err) {
+      this.abortStagedManagedPersonaVersionBestEffort(staged)
+      throw err
+    }
+
+    const keptIds = new Set(kept.map(e => e.versionId))
+    for (const old of pruned) {
+      if (!SAFE_PERSONA_VERSION_ID_RE.test(old.versionId)) continue
+      if (keptIds.has(old.versionId)) continue
+      try {
+        const oldInfo = this.assertContainedAgentSubpath(
+          staged.agentId,
+          ['.soul-history', `${old.versionId}.md`],
+          { expectLeafKind: 'file' },
+        )
+        if (oldInfo.exists) {
+          this.unlinkFileSync(oldInfo.canonicalPath)
+        }
+      } catch {
+        // Best-effort pruning (never follows symlinks/junctions or deletes outside agentsRootDir)
+      }
+    }
+
+    return staged.summary
+  }
+
+  listManagedPersonaVersions(rawAgentId: string): readonly ManagedPersonaVersionSummary[] {
+    const profile = this.requireProfile(rawAgentId)
+    return this.readManagedPersonaVersionIndex(profile.agentId)
+  }
+
+  getManagedPersonaVersion(rawAgentId: string, rawVersionId: string): ManagedPersonaVersionDetail {
+    const profile = this.requireProfile(rawAgentId)
+    const versionId = assertSafePersonaVersionId(rawVersionId)
+    const entries = this.readManagedPersonaVersionIndex(profile.agentId)
+    const version = entries.find(e => e.versionId === versionId)
+    if (!version) {
+      throw new AgentProfileError(
+        `Persona version "${versionId}" not found for agent "${profile.agentId}".`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+
+    const fileInfo = this.assertContainedAgentSubpath(
+      profile.agentId,
+      ['.soul-history', `${versionId}.md`],
+      { expectLeafKind: 'file' },
+    )
+    if (!fileInfo.exists) {
+      throw new AgentProfileError(
+        `Persona snapshot file for version "${versionId}" is missing on disk.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+
+    const content = readUtf8SyncWithRetry(fileInfo.canonicalPath)
+    return { version, content }
+  }
+
+  rollbackManagedPersonaVersion(
+    rawAgentId: string,
+    rawVersionId: string,
+  ): RollbackManagedPersonaVersionResult {
+    this.assertWritable()
+    const profile = this.requireProfile(rawAgentId)
+    // Read target version summary & content BEFORE staging `rollback_before` snapshot (`P1-02`, `P1-11`)
+    const { version, content: targetContent } = this.getManagedPersonaVersion(
+      profile.agentId,
+      rawVersionId,
+    )
+
+    const soulInfo = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    })
+    const hadPrevSoul = soulInfo.exists
+    const prevSoulContent = hadPrevSoul ? readUtf8SyncWithRetry(soulInfo.canonicalPath) : null
+    const shouldSnapshotPrev =
+      prevSoulContent !== null &&
+      prevSoulContent.trim().length > 0 &&
+      prevSoulContent.replace(/\r\n/g, '\n') !== targetContent.replace(/\r\n/g, '\n')
+
+    // Phase 1 (`P1-11`): Stage undo snapshot WITHOUT touching index.json or pruning prior versions
+    const staged = shouldSnapshotPrev
+      ? this.stageManagedPersonaVersion(profile.agentId, prevSoulContent, 'rollback_before')
+      : null
+
+    // Phase 2: Write SOUL.md and commit profiles.json (if external -> managed)
+    this.ensureContainedAgentSubdir(profile.agentId)
+    const targetPath = this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    }).canonicalPath
+    let wroteSoul = false
+    try {
+      this.writeManagedSoulFileSync(targetPath, targetContent)
+      wroteSoul = true
+      if (profile.personaSource.kind !== 'managed') {
+        this.updateProfile(profile.agentId, {
+          personaSource: { kind: 'managed', relPath: 'SOUL.md' },
+        })
+      }
+    } catch (err) {
+      if (wroteSoul) {
+        this.restoreManagedSoulFileBestEffort(targetPath, hadPrevSoul, prevSoulContent)
+      }
+      this.abortStagedManagedPersonaVersionBestEffort(staged)
+      throw err
+    }
+
+    // Phase 3: ONLY AFTER both SOUL.md and profiles.json succeed, commit index.json and prune >20 snapshots
+    this.commitStagedManagedPersonaVersion(staged)
+    if (profile.personaSource.kind !== 'managed') {
+      this.clearExternalCacheFilesAndMemory(profile.agentId)
+    }
+
+    return {
+      version,
+      persona: this.readPersonaPrompt(profile.agentId),
+    }
   }
 
   private restoreManagedSoulFileBestEffort(
@@ -1403,7 +2555,7 @@ export class AgentProfileStore {
       if (hadPrevSoul && prevSoulContent !== null) {
         writeUtf8AtomicSync(soulPath, prevSoulContent, { mode: PRIVATE_FILE_MODE })
       } else if (!hadPrevSoul && existsSync(soulPath)) {
-        rmSync(soulPath, { force: true })
+        this.unlinkFileSync(soulPath)
       }
     } catch {
       // Best-effort rollback on storage commit failure
@@ -1424,7 +2576,9 @@ export class AgentProfileStore {
         { allowUncPaths: this.isUncExternalPersonaAllowed() },
       )
     }
-    return this.managedSoulPathFor(profile.agentId)
+    return this.assertContainedAgentSubpath(profile.agentId, ['SOUL.md'], {
+      expectLeafKind: 'file',
+    }).canonicalPath
   }
 
   /**
@@ -1457,14 +2611,22 @@ export class AgentProfileStore {
     truncated: boolean,
   ): string {
     const sha256 = createHash('sha256').update(content).digest('hex')
-    const cacheMetaPath = this.externalCacheMetaPathFor(agentId)
-    const cacheContentPath = this.externalCacheContentPathFor(agentId)
-    mkdirSync(this.agentDirFor(agentId), { recursive: true })
+    this.ensureContainedAgentSubdir(agentId)
+    const cacheMetaInfo = this.assertContainedAgentSubpath(agentId, ['.external-persona.meta.json'], {
+      expectLeafKind: 'file',
+    })
+    const cacheContentInfo = this.assertContainedAgentSubpath(
+      agentId,
+      ['.external-persona.cache.md'],
+      { expectLeafKind: 'file' },
+    )
 
     let prevMeta: ExternalPersonaCacheMeta | null = null
-    if (existsSync(cacheMetaPath)) {
+    if (cacheMetaInfo.exists) {
       try {
-        prevMeta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as ExternalPersonaCacheMeta
+        prevMeta = JSON.parse(
+          readUtf8SyncWithRetry(cacheMetaInfo.canonicalPath),
+        ) as ExternalPersonaCacheMeta
       } catch {
         prevMeta = null
       }
@@ -1475,9 +2637,9 @@ export class AgentProfileStore {
       !prevMeta ||
       prevMeta.sha256 !== sha256 ||
       prevMeta.sourceFilePath !== externalPath ||
-      !existsSync(cacheContentPath)
+      !cacheContentInfo.exists
     ) {
-      writeUtf8AtomicSync(cacheContentPath, content, { mode: PRIVATE_FILE_MODE })
+      writeUtf8AtomicSync(cacheContentInfo.canonicalPath, content, { mode: PRIVATE_FILE_MODE })
       const nextMeta: ExternalPersonaCacheMeta = {
         sourceFilePath: externalPath,
         sha256,
@@ -1486,17 +2648,23 @@ export class AgentProfileStore {
         ...(truncated ? { truncated: true } : {}),
         syncedAt: nowIso,
       }
-      writeJsonAtomicSync(cacheMetaPath, nextMeta, { mode: PRIVATE_FILE_MODE })
+      writeJsonAtomicSync(cacheMetaInfo.canonicalPath, nextMeta, { mode: PRIVATE_FILE_MODE })
       return nowIso
     }
     return prevMeta.syncedAt
   }
 
   private readMatchingExternalCacheMeta(agentId: string, expectedSourcePath: string): ExternalPersonaCacheMeta | null {
-    const cacheMetaPath = this.externalCacheMetaPathFor(agentId)
-    if (!existsSync(cacheMetaPath)) return null
     try {
-      const meta = JSON.parse(readUtf8SyncWithRetry(cacheMetaPath)) as Partial<ExternalPersonaCacheMeta>
+      const cacheMetaInfo = this.assertContainedAgentSubpath(
+        agentId,
+        ['.external-persona.meta.json'],
+        { expectLeafKind: 'file' },
+      )
+      if (!cacheMetaInfo.exists) return null
+      const meta = JSON.parse(
+        readUtf8SyncWithRetry(cacheMetaInfo.canonicalPath),
+      ) as Partial<ExternalPersonaCacheMeta>
       if (
         !meta ||
         typeof meta !== 'object' ||
@@ -1517,12 +2685,23 @@ export class AgentProfileStore {
     errorMessage: string,
     overlapWarning?: string,
   ): PersonaReadResult {
-    const cacheContentPath = this.externalCacheContentPathFor(profile.agentId)
     const matchingMeta = this.readMatchingExternalCacheMeta(profile.agentId, extPath)
-    if (matchingMeta && existsSync(cacheContentPath)) {
+    let cacheContentInfo: ContainedAgentSubpathResult | null = null
+    if (matchingMeta) {
+      try {
+        cacheContentInfo = this.assertContainedAgentSubpath(
+          profile.agentId,
+          ['.external-persona.cache.md'],
+          { expectLeafKind: 'file' },
+        )
+      } catch {
+        cacheContentInfo = null
+      }
+    }
+    if (matchingMeta && cacheContentInfo?.exists) {
       try {
         const { content: cached, truncated } = readBoundedUtf8Sync(
-          cacheContentPath,
+          cacheContentInfo.canonicalPath,
           MAX_PERSONA_BYTES,
         )
         const lastSyncedAt = matchingMeta.syncedAt
@@ -1863,11 +3042,23 @@ export class AgentProfileStore {
       // If a disk cache already exists AND matches the current target file path (`P3R2-P1-06`),
       // serve it immediately and refresh asynchronously in background.
       const matchingMeta = this.readMatchingExternalCacheMeta(profile.agentId, extPath)
-      if (matchingMeta && existsSync(this.externalCacheContentPathFor(profile.agentId))) {
+      let cacheContentInfo: ContainedAgentSubpathResult | null = null
+      if (matchingMeta) {
+        try {
+          cacheContentInfo = this.assertContainedAgentSubpath(
+            profile.agentId,
+            ['.external-persona.cache.md'],
+            { expectLeafKind: 'file' },
+          )
+        } catch {
+          cacheContentInfo = null
+        }
+      }
+      if (matchingMeta && cacheContentInfo?.exists) {
         void this.refreshExternalPersonaAsync(profile.agentId)
         try {
           const { content: diskCached, truncated } = readBoundedUtf8Sync(
-            this.externalCacheContentPathFor(profile.agentId),
+            cacheContentInfo.canonicalPath,
             MAX_PERSONA_BYTES,
           )
           const lastSyncedAt = matchingMeta.syncedAt

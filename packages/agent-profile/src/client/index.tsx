@@ -10,11 +10,18 @@ import type {
   AgentProfileRecord,
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
+  CustomBundleBackupSummary,
+  GetAgentProfileResult,
+  ManagedPersonaVersionDetail,
+  ManagedPersonaVersionSummary,
   PersonaReadResult,
   RegenerateLastTurnResult,
+  RollbackManagedPersonaVersionResult,
   TaskHandoffResult,
   TurnVersionsListResult,
   UpdateAgentProfileInput,
+  UploadAgentAvatarInput,
+  UploadAgentAvatarResult,
 } from '../types.js'
 
 import {
@@ -40,7 +47,17 @@ interface AgentProfileEditableSettings {
 
 const SNAPSHOT_ENDPOINT = '/api/apsis/agents/snapshot'
 const ACTIONS_ENDPOINT = '/api/apsis/agents/actions'
+const AVATARS_ENDPOINT = '/api/apsis/agents/avatars'
 const SETTINGS_FORM_ID = 'apsis-agent-profile'
+
+const READ_ONLY_ACTIONS = new Set<AgentProfileClientActionRequest['action']>([
+  'list_profiles',
+  'get_profile',
+  'list_turn_versions',
+  'list_persona_versions',
+  'get_persona_version',
+  'list_custom_bundle_backups',
+])
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -51,14 +68,29 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export interface ApsisAgentProfileClientService {
   readonly store: SnapshotStore<ApsisAgentProfileSnapshot | null>
   refresh(): Promise<void>
-  invokeAction<R = unknown>(request: AgentProfileClientActionRequest): Promise<R>
+  invokeAction<R = unknown>(
+    request: AgentProfileClientActionRequest,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R>
+  getProfile(
+    agentId: string,
+    options?: { readonly includePersonaContent?: boolean },
+  ): Promise<GetAgentProfileResult>
   createProfile(input: CreateAgentProfileInput): Promise<AgentProfileRecord>
   updateProfile(agentId: string, patch: UpdateAgentProfileInput): Promise<AgentProfileRecord>
   deleteProfile(agentId: string): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
+  uploadAvatar(input: UploadAgentAvatarInput): Promise<UploadAgentAvatarResult>
   writeManagedPersona(agentId: string, content: string): Promise<PersonaReadResult>
   linkExternalPersona(agentId: string, filePath: string): Promise<PersonaReadResult>
   unlinkExternalPersona(agentId: string, copyCachedToManaged?: boolean): Promise<PersonaReadResult>
+  refreshExternalPersona(agentId: string): Promise<PersonaReadResult>
+  listPersonaVersions(agentId: string): Promise<readonly ManagedPersonaVersionSummary[]>
+  getPersonaVersion(agentId: string, versionId: string): Promise<ManagedPersonaVersionDetail>
+  rollbackPersonaVersion(
+    agentId: string,
+    versionId: string,
+  ): Promise<RollbackManagedPersonaVersionResult>
   bindSession(sessionId: string, agentId: string, preservePreset?: boolean): Promise<unknown>
   selectSessionMode(sessionId: string, mode: string): Promise<unknown>
   handoffToTask(options: {
@@ -69,6 +101,9 @@ export interface ApsisAgentProfileClientService {
   }): Promise<TaskHandoffResult>
   regenerateLastTurn(sessionId: string): Promise<RegenerateLastTurnResult>
   listTurnVersions(sessionId: string): Promise<TurnVersionsListResult>
+  listCustomBundleBackups(): Promise<readonly CustomBundleBackupSummary[]>
+  backupCustomBundle(bundleId: string, note?: string): Promise<CustomBundleBackupSummary>
+  rollbackCustomBundle(backupId: string): Promise<CustomBundleBackupSummary>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -174,16 +209,53 @@ export function apply(ctx: Context): () => void {
       ;(err as Error & { statusCode?: number }).statusCode = resp.status
       throw err
     }
-    if (!options?.skipRefresh && request.action !== 'list_turn_versions') {
+    const shouldSkipRefresh = options?.skipRefresh ?? READ_ONLY_ACTIONS.has(request.action)
+    if (!shouldSkipRefresh) {
       await refreshSnapshot()
     }
     return payload.result as R
+  }
+
+  const uploadAvatar = async (input: UploadAgentAvatarInput): Promise<UploadAgentAvatarResult> => {
+    const resp = await fetch(AVATARS_ENDPOINT, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    })
+    const payload = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean
+      result?: UploadAgentAvatarResult
+      error?: string
+      code?: string
+    }
+    if (!resp.ok || payload.ok === false || !payload.result) {
+      const err = new Error(payload.error || `HTTP ${String(resp.status)} uploading avatar`)
+      if (payload.code) {
+        ;(err as Error & { code?: string }).code = payload.code
+      }
+      ;(err as Error & { statusCode?: number }).statusCode = resp.status
+      throw err
+    }
+    await refreshSnapshot()
+    return payload.result
   }
 
   ctx.provide('apsisAgentProfileClient', {
     store,
     refresh: refreshSnapshot,
     invokeAction,
+    getProfile: (agentId, options) =>
+      invokeAction<GetAgentProfileResult>(
+        {
+          action: 'get_profile',
+          agentId,
+          ...(options?.includePersonaContent === undefined
+            ? {}
+            : { includePersonaContent: options.includePersonaContent }),
+        },
+        { skipRefresh: true },
+      ),
     createProfile: input => invokeAction<AgentProfileRecord>({ action: 'create_profile', input }),
     updateProfile: (agentId, patch) =>
       invokeAction<AgentProfileRecord>({ action: 'update_profile', agentId, patch }),
@@ -194,6 +266,7 @@ export function apply(ctx: Context): () => void {
       }),
     setActiveAgent: agentId =>
       invokeAction<{ readonly activeAgentId: string }>({ action: 'set_active_agent', agentId }),
+    uploadAvatar,
     writeManagedPersona: (agentId, content) =>
       invokeAction<PersonaReadResult>({ action: 'write_managed_persona', agentId, content }),
     linkExternalPersona: (agentId, filePath) =>
@@ -203,6 +276,24 @@ export function apply(ctx: Context): () => void {
         action: 'unlink_external_persona',
         agentId,
         ...(copyCachedToManaged === undefined ? {} : { copyCachedToManaged }),
+      }),
+    refreshExternalPersona: agentId =>
+      invokeAction<PersonaReadResult>({ action: 'refresh_external_persona', agentId }),
+    listPersonaVersions: agentId =>
+      invokeAction<readonly ManagedPersonaVersionSummary[]>(
+        { action: 'list_persona_versions', agentId },
+        { skipRefresh: true },
+      ),
+    getPersonaVersion: (agentId, versionId) =>
+      invokeAction<ManagedPersonaVersionDetail>(
+        { action: 'get_persona_version', agentId, versionId },
+        { skipRefresh: true },
+      ),
+    rollbackPersonaVersion: (agentId, versionId) =>
+      invokeAction<RollbackManagedPersonaVersionResult>({
+        action: 'rollback_persona_version',
+        agentId,
+        versionId,
       }),
     bindSession: (sessionId, agentId, preservePreset) =>
       invokeAction({
@@ -231,6 +322,22 @@ export function apply(ctx: Context): () => void {
         { action: 'list_turn_versions', sessionId },
         { skipRefresh: true },
       ),
+    listCustomBundleBackups: () =>
+      invokeAction<readonly CustomBundleBackupSummary[]>(
+        { action: 'list_custom_bundle_backups' },
+        { skipRefresh: true },
+      ),
+    backupCustomBundle: (bundleId, note) =>
+      invokeAction<CustomBundleBackupSummary>({
+        action: 'backup_custom_bundle',
+        bundleId,
+        ...(note === undefined ? {} : { note }),
+      }),
+    rollbackCustomBundle: backupId =>
+      invokeAction<CustomBundleBackupSummary>({
+        action: 'rollback_custom_bundle',
+        backupId,
+      }),
   })
   ctx.slots.provideRoot({ hooks: { apsisAgents: store } })
 

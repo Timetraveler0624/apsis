@@ -28,6 +28,53 @@ export interface SkillFilterConfig {
   readonly blockedSkills?: readonly string[]
 }
 
+/** Allowed local avatar upload MIME types (strictly raster; SVG/HTML/GIF rejected). */
+export type AllowedAvatarMimeType = 'image/png' | 'image/jpeg' | 'image/webp'
+
+/** Input payload for `POST /api/apsis/agents/avatars`. */
+export interface UploadAgentAvatarInput {
+  readonly agentId: string
+  readonly mimeType: AllowedAvatarMimeType
+  readonly dataBase64: string
+}
+
+/** Result returned by `POST /api/apsis/agents/avatars` and `uploadAvatar()`. */
+export interface UploadAgentAvatarResult {
+  readonly avatar: string
+  readonly profile: AgentProfileRecord
+}
+
+/** Reason recorded for a managed `SOUL.md` snapshot under `$DSH_HOME/agents/<agentId>/.soul-history/`. */
+export type ManagedPersonaVersionReason = 'manual_edit' | 'unlink_copy' | 'rollback_before'
+
+/** Metadata summary for a managed `SOUL.md` snapshot version. */
+export interface ManagedPersonaVersionSummary {
+  readonly versionId: string
+  readonly agentId: string
+  readonly createdAt: number
+  readonly reason: ManagedPersonaVersionReason
+  readonly charCount: number
+  readonly preview: string
+}
+
+/** Full managed `SOUL.md` version snapshot payload returned by `get_persona_version`. */
+export interface ManagedPersonaVersionDetail {
+  readonly version: ManagedPersonaVersionSummary
+  readonly content: string
+}
+
+/** Result returned by `rollback_persona_version`. */
+export interface RollbackManagedPersonaVersionResult {
+  readonly version: ManagedPersonaVersionSummary
+  readonly persona: PersonaReadResult
+}
+
+/** Result returned by `get_profile`. */
+export interface GetAgentProfileResult {
+  readonly profile: AgentProfileSummary
+  readonly personaContent?: string
+}
+
 /** Durable Agent Profile entry stored in `$DSH_HOME/agents/profiles.json`. */
 export interface AgentProfileRecord {
   /** Immutable kebab/snake safe slug (`1:1` with `@apsis-ai/memory` partition directory). */
@@ -36,6 +83,8 @@ export interface AgentProfileRecord {
   readonly avatar?: string
   readonly accentColor: string
   readonly bio: string
+  /** Optional single-line home screen greeting line (max 160 chars). */
+  readonly homeGreeting?: string
   readonly personaSource: PersonaSourceConfig
   readonly primaryModel?: ModelRouteConfig
   /** Optional initial `cwd` suggestion for new sessions; never restricts read access outside it. */
@@ -82,6 +131,7 @@ export interface CreateAgentProfileInput {
   readonly avatar?: string
   readonly accentColor?: string
   readonly bio?: string
+  readonly homeGreeting?: string | null
   readonly personaSource?: PersonaSourceConfig
   readonly initialPersonaContent?: string
   readonly primaryModel?: ModelRouteConfig | null
@@ -96,6 +146,7 @@ export interface UpdateAgentProfileInput {
   readonly avatar?: string | null
   readonly accentColor?: string
   readonly bio?: string
+  readonly homeGreeting?: string | null
   readonly personaSource?: PersonaSourceConfig
   readonly primaryModel?: ModelRouteConfig | null
   readonly defaultWorkspace?: string | null
@@ -252,6 +303,20 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'refresh_external_persona'
       readonly agentId: string
+    }
+  | {
+      readonly action: 'list_persona_versions'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'get_persona_version'
+      readonly agentId: string
+      readonly versionId: string
+    }
+  | {
+      readonly action: 'rollback_persona_version'
+      readonly agentId: string
+      readonly versionId: string
     }
   | {
       readonly action: 'bind_session'

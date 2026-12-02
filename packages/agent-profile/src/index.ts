@@ -39,6 +39,7 @@ import {
 } from './handoff-task.js'
 import {
   AGENT_PROFILE_ACTIONS_PATH,
+  AGENT_PROFILE_AVATARS_PATH,
   AGENT_PROFILE_SNAPSHOT_PATH,
   mountAgentProfileWebRoutes,
   type AgentProfileWebBridgeHandle,
@@ -68,9 +69,12 @@ import type {
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
   CustomBundleBackupSummary,
+  ManagedPersonaVersionDetail,
+  ManagedPersonaVersionSummary,
   ModePresetView,
   PersonaReadResult,
   RegenerateLastTurnResult,
+  RollbackManagedPersonaVersionResult,
   SessionAgentModeView,
   SessionModeKind,
   TaskHandoffRecord,
@@ -78,6 +82,8 @@ import type {
   TurnVersionRecord,
   TurnVersionsListResult,
   UpdateAgentProfileInput,
+  UploadAgentAvatarInput,
+  UploadAgentAvatarResult,
 } from './types.js'
 
 export { APSIS_CHAT_ALLOWED_TOOL_NAMES, parseSimpleSkillMarkdown } from './chat-skills.js'
@@ -132,6 +138,7 @@ export interface ApsisAgentProfileService {
   createProfile(input: CreateAgentProfileInput): AgentProfileRecord
   updateProfile(agentId: string, patch: UpdateAgentProfileInput): AgentProfileRecord
   deleteProfile(agentId: string): { readonly deletedAgentId: string; readonly activeAgentId: string }
+  uploadAvatar(input: UploadAgentAvatarInput): UploadAgentAvatarResult
 
   writeManagedPersona(agentId: string, content: string): PersonaReadResult
   linkExternalPersona(agentId: string, filePath: string): PersonaReadResult
@@ -140,6 +147,9 @@ export interface ApsisAgentProfileService {
     agentId: string,
     options?: { readonly timeoutMs?: number },
   ): Promise<PersonaReadResult>
+  listPersonaVersions(agentId: string): readonly ManagedPersonaVersionSummary[]
+  getPersonaVersion(agentId: string, versionId: string): ManagedPersonaVersionDetail
+  rollbackPersonaVersion(agentId: string, versionId: string): RollbackManagedPersonaVersionResult
   readPersonaPrompt(agentId?: string): PersonaReadResult
   readPersonaPromptExact(agentId: string): PersonaReadResult | undefined
   readPersonaPromptForSession(agentId?: string): PersonaReadResult
@@ -2080,6 +2090,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       emitChange()
       return res
     },
+    uploadAvatar(input) {
+      const res = store.uploadAvatar(input)
+      emitChange()
+      return res
+    },
     writeManagedPersona(agentId, content) {
       const res = store.writeManagedPersona(agentId, content)
       notifyPersonaMutated(res.agentId)
@@ -2099,6 +2114,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       const refreshed = await store.refreshExternalPersonaAsync(agentId, options)
       emitChange()
       return refreshed
+    },
+    listPersonaVersions: agentId => store.listManagedPersonaVersions(agentId),
+    getPersonaVersion: (agentId, versionId) => store.getManagedPersonaVersion(agentId, versionId),
+    rollbackPersonaVersion(agentId, versionId) {
+      const res = store.rollbackManagedPersonaVersion(agentId, versionId)
+      notifyPersonaMutated(res.persona.agentId)
+      return res
     },
     readPersonaPrompt: agentId => store.readPersonaPrompt(agentId),
     readPersonaPromptExact: agentId => store.readPersonaPromptExact(agentId),
@@ -2140,6 +2162,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     ctx.apsisAgentProfile = service
     return () => {
       disposed = true
+      store.dispose()
       unregisterStreamTopic?.()
       unregisterStreamTopic = undefined
       webBridge?.dispose()
@@ -3004,6 +3027,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           )
         case 'refresh_external_persona':
           return service.refreshExternalPersona(payload.agentId)
+        case 'list_persona_versions':
+          return service.listPersonaVersions(payload.agentId)
+        case 'get_persona_version':
+          return service.getPersonaVersion(payload.agentId, payload.versionId)
+        case 'rollback_persona_version':
+          return service.rollbackPersonaVersion(payload.agentId, payload.versionId)
         case 'bind_session':
           return bindSessionToAgent(payload.sessionId, payload.agentId, {
             ...(payload.preservePreset === undefined
@@ -3052,6 +3081,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           return conn.requestRejection(req)
         },
         dispatchClientAction,
+        {
+          uploadAvatar: input => service.uploadAvatar(input),
+          readAvatar: (agentId, filename) => store.readLocalAvatar(agentId, filename),
+          isActiveAvatar: (agentId, filename) => store.isActiveLocalAvatar(agentId, filename),
+        },
       )
       return () => {
         webBridge?.dispose()
@@ -3068,6 +3102,7 @@ export default {
 }
 export {
   AGENT_PROFILE_ACTIONS_PATH,
+  AGENT_PROFILE_AVATARS_PATH,
   AGENT_PROFILE_SNAPSHOT_PATH,
   validateDefaultWorkspacePath,
   validateExternalPersonaFilePath,

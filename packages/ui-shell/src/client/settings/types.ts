@@ -728,6 +728,11 @@ export interface SettingsPluginsSectionAdapter {
 // Root unified Settings adapter
 // ---------------------------------------------------------------------------
 
+export interface SettingsMemoryPageJumpTarget {
+  readonly agentId?: string
+  readonly tab?: 'memories' | 'growth' | 'dreaming' | 'profile'
+}
+
 export interface ApsisSettingsAdapter {
   readonly appearance: SettingsAppearanceSectionAdapter
   readonly models: SettingsModelsSectionAdapter
@@ -736,5 +741,7 @@ export interface ApsisSettingsAdapter {
   readonly budget: SettingsBudgetSectionAdapter
   readonly hotkeys: SettingsHotkeysSectionAdapter
   readonly plugins: SettingsPluginsSectionAdapter
+  /** Optional jump handler to open the full-viewport Memory & Agent Profiles page. */
+  readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
   dispose(): void
 }

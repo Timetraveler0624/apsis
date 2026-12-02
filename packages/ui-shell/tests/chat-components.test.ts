@@ -1301,8 +1301,9 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('conversation.composer.dock')
       expect(registeredNames).toContain('conversation.chat.assistant-actions')
       // Batch 4: full-viewport `'apsis-settings'` main panel (1 registration)
+      // Batch 5: full-viewport `'apsis-memory'` main panel (1 registration)
       expect(registeredNames).toContain('main')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1)
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

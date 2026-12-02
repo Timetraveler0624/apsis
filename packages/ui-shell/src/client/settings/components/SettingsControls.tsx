@@ -399,6 +399,7 @@ export interface SettingsBannerProps {
   readonly children: ReactNode
   readonly action?: ReactNode
   readonly className?: string
+  readonly 'data-testid'?: string
 }
 
 export function SettingsBanner({
@@ -406,10 +407,12 @@ export function SettingsBanner({
   children,
   action,
   className,
+  'data-testid': testId,
 }: SettingsBannerProps): ReactNode {
   return (
     <div
       role={tone === 'danger' || tone === 'warn' ? 'alert' : 'status'}
+      data-testid={testId}
       className={cx(
         css.banner,
         tone === 'warn' && css.bannerWarn,

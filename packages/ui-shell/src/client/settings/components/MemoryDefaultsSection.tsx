@@ -1077,7 +1077,19 @@ export function MemoryDefaultsSection({
         </SettingsCard>
       )}
 
-      <p className={opsCss.subtleNote}>{t('settings.memory.pageLinkNote')}</p>
+      <div className={opsCss.statusStrip}>
+        <p className={opsCss.subtleNote}>{t('settings.memory.pageLinkNote')}</p>
+        {adapter.openMemoryPage && (
+          <SettingsButton
+            size="sm"
+            variant="default"
+            data-testid="apsis-settings-open-memory-page"
+            onClick={() => adapter.openMemoryPage?.()}
+          >
+            {t('settings.memory.openMemoryPage')}
+          </SettingsButton>
+        )}
+      </div>
     </div>
   )
 }

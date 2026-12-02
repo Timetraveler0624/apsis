@@ -669,7 +669,7 @@ export function ApsisModelEffortPicker({
           <input
             ref={searchInputRef}
             type="search"
-            className={styles.searchInput}
+            className={styles.queryInput}
             data-apsis-model-search="true"
             value={query}
             placeholder={t('model.searchPlaceholder')}

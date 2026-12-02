@@ -234,6 +234,23 @@ export type ApsisSessionMemoryModeReason = 'user' | 'fork_readonly' | 'group'
 
 export type ApsisEffectiveMemoryModeReason = ApsisSessionMemoryModeReason | 'pending_delete'
 
+export type ApsisAtomicItemCategory =
+  | 'shared_facts'
+  | 'facts_and_prefs'
+  | 'experiences'
+  | 'observations'
+  | 'passersby'
+
+export type ApsisRememberActionCategory =
+  | 'facts_and_prefs'
+  | 'experiences'
+  | 'observations'
+  | 'shared_facts'
+
+export type ApsisMemorySourceKind = 'session' | 'import' | 'manual' | 'solo'
+
+export type ApsisRecallMatchChannel = 'fts' | 'vector' | 'hybrid'
+
 export interface ApsisDreamingProgressLike {
   readonly done: number
   readonly total: number
@@ -250,11 +267,27 @@ export interface ApsisDreamingStatusLike {
 export interface ApsisGrowthProposalSummaryLike {
   readonly id?: string
   readonly direction?: 'agent_to_user' | 'user_to_agent'
-  readonly status?: string
+  readonly status?: 'pending' | 'accepted' | 'rejected' | string
   readonly createdAt?: string
+  readonly updatedAt?: string
   readonly title?: string
   readonly summary?: string
   readonly evidenceSrc?: readonly string[]
+  readonly userApproved?: boolean
+  readonly agentApproved?: boolean
+  readonly agentFeedback?: string
+  readonly proposedContent?: string
+  readonly targetRelPath?: string
+  readonly resolvedTargetFilePath?: string
+  readonly backupVersionId?: string
+}
+
+export interface ApsisPersonaVersionBackupSummaryLike {
+  readonly versionId: string
+  readonly proposalId: string
+  readonly targetRelPath: string
+  readonly createdAt: string
+  readonly backupFilePath: string
 }
 
 export interface ApsisMemoryEmbeddingRuntimeStatusLike {
@@ -282,16 +315,23 @@ export interface ApsisMemoryIndexStatsLike {
 }
 
 export interface ApsisAgentMemoryViewLike {
+  readonly revision?: number
   readonly agentId?: string
   readonly indexStats?: ApsisMemoryIndexStatsLike
   readonly embeddingStatus?: ApsisMemoryEmbeddingRuntimeStatusLike
+  readonly handoffEntryCount?: number
+  readonly lastHandoffSyncedAt?: number | null
   readonly dreaming?: ApsisDreamingStatusLike
   readonly soloAwaySummary?: string | null
   readonly pendingGrowthProposals?: readonly ApsisGrowthProposalSummaryLike[]
+  readonly duplicateItemIds?: readonly string[]
 }
 
 export interface ApsisMemorySnapshotLike {
   readonly revision?: number
+  readonly enabled?: boolean
+  readonly autoDreamOnIdle?: boolean
+  readonly firstEnabledAt?: number | null
   readonly defaultAgentId?: string
   readonly defaultSessionMemoryMode?: ApsisSessionMemoryMode
   readonly memoryRootDir?: string
@@ -335,9 +375,244 @@ export interface ApsisDeleteSessionResultLike {
   readonly deletedItemIds: readonly string[]
 }
 
+export interface ApsisForgetItemInputLike {
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly reason?: string
+  readonly scope?: 'agent' | 'shared'
+}
+
+export interface ApsisForgetItemResultLike {
+  readonly found: boolean
+  readonly itemId: string
+  readonly agentId: string
+  readonly tombstoneId?: string
+  readonly removedFromRelPath?: string
+  readonly refreshedDerivedPages: readonly string[]
+}
+
+export interface ApsisMemoryBrowserItemLike {
+  readonly itemId: string
+  readonly text: string
+  readonly category: ApsisAtomicItemCategory
+  readonly scope: 'agent' | 'shared'
+  readonly agentId: string
+  readonly fileRelPath: string
+  readonly since: string
+  readonly updatedAt?: number
+  readonly invalidAt?: string
+  readonly invalidReason?: string
+  readonly supersedes?: string
+  readonly archived: boolean
+  readonly pinned: boolean
+  readonly src: readonly string[]
+  readonly proofCount: number
+  readonly sourceKind: ApsisMemorySourceKind
+  readonly fileMtimeMs: number
+  readonly fileSha256?: string
+}
+
+export interface ApsisListMemoryItemsOptionsLike {
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly category?: ApsisAtomicItemCategory
+  readonly includeInvalidated?: boolean
+  readonly includeArchived?: boolean
+  readonly offset?: number
+  readonly limit?: number
+}
+
+export interface ApsisListMemoryItemsResultLike {
+  readonly agentId: string
+  readonly scope: 'agent' | 'shared'
+  readonly items: readonly ApsisMemoryBrowserItemLike[]
+  readonly total: number
+  readonly hasMore: boolean
+}
+
+export interface ApsisSearchMemoryItemsOptionsLike {
+  readonly query: string
+  readonly agentId?: string
+  readonly limit?: number
+  readonly includeShared?: boolean
+  readonly includeInvalidated?: boolean
+  readonly bypassGreetingShortCircuit?: boolean
+}
+
+export interface ApsisMemorySearchHitLike extends ApsisMemoryBrowserItemLike {
+  readonly textPreview: string
+  readonly score: number
+  readonly channel: ApsisRecallMatchChannel | 'substring'
+}
+
+export interface ApsisMemorySearchResultLike {
+  readonly agentId: string
+  readonly query: string
+  readonly hits: readonly ApsisMemorySearchHitLike[]
+  readonly total: number
+  readonly timedOut: boolean
+  readonly shortCircuitedGreeting: boolean
+  readonly elapsedMs: number
+}
+
+export interface ApsisRememberActionOptionsLike {
+  readonly text: string
+  readonly category?: ApsisRememberActionCategory
+  readonly agentId?: string
+  readonly supersedesItemId?: string
+  readonly pinned?: boolean
+}
+
+export interface ApsisRememberItemResultLike {
+  readonly saved: boolean
+  readonly itemId?: string
+  readonly category?: ApsisRememberActionCategory
+  readonly src?: string
+  readonly fileRelPath?: string
+  readonly supersededItemId?: string
+  readonly deduplicated?: boolean
+  readonly redactedSecrets?: number
+  readonly blockedByMode?: string
+  readonly rejectedReason?:
+    | 'empty'
+    | 'secret_only'
+    | 'blocked_by_tombstone'
+    | 'supersede_target_not_found'
+  readonly hint?: string
+}
+
+export interface ApsisUpdateMemoryItemOptionsLike {
+  readonly itemId: string
+  readonly text: string
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly expectedFileMtimeMs?: number
+  readonly expectedFileSha256?: string
+  readonly pinned?: boolean
+}
+
+export type ApsisUpdateMemoryItemInputLike = ApsisUpdateMemoryItemOptionsLike
+
+export interface ApsisUpdateMemoryItemResultLike {
+  readonly item: ApsisMemoryBrowserItemLike
+  readonly redactedSecrets?: number
+  readonly derivedRefreshDegraded?: boolean
+}
+
+export type ApsisMemoryFileKind =
+  | 'core'
+  | 'handoff'
+  | 'cognition'
+  | 'journal'
+  | 'items'
+  | 'archive'
+  | 'inbox'
+  | 'tombstone'
+  | 'shared'
+  | 'conflict'
+
+export interface ApsisMemoryFileEntryLike {
+  readonly relPath: string
+  readonly kind: ApsisMemoryFileKind
+  readonly exists: boolean
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+}
+
+export interface ApsisListMemoryFilesResultLike {
+  readonly agentId: string
+  readonly files: readonly ApsisMemoryFileEntryLike[]
+}
+
+export interface ApsisMemoryFileReadResultLike {
+  readonly relPath: string
+  readonly content: string
+  readonly sizeBytes: number
+  readonly mtimeMs: number
+  readonly truncated: boolean
+}
+
+export interface ApsisMemoryTombstoneEntryLike {
+  readonly tombstoneId: string
+  readonly itemId?: string
+  readonly srcAnchors: readonly string[]
+  readonly tokenFingerprint: readonly string[]
+  readonly createdAt: string
+  readonly reason?: string
+  readonly scope: 'agent' | 'shared'
+}
+
+export interface ApsisListTombstonesOptionsLike {
+  readonly agentId?: string
+  readonly scope?: 'agent' | 'shared'
+  readonly limit?: number
+}
+
+export interface ApsisListTombstonesResultLike {
+  readonly agentId: string
+  readonly scope: 'agent' | 'shared'
+  readonly entries: readonly ApsisMemoryTombstoneEntryLike[]
+  readonly total: number
+}
+
+export interface ApsisListGrowthProposalsOptionsLike {
+  readonly agentId?: string
+  readonly status?: 'all' | 'pending' | 'accepted' | 'rejected'
+}
+
+export interface ApsisHistoricalSessionPreviewItemLike {
+  readonly sessionId: string
+  readonly title?: string
+  readonly updatedAt?: number
+  readonly turnCount: number
+  readonly estimatedInputTokens: number
+}
+
+export interface ApsisPreviewHistoricalSessionsOptionsLike {
+  readonly agentId?: string
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+export interface ApsisHistoricalSessionsPreviewLike {
+  readonly agentId: string
+  readonly sessionIds: readonly string[]
+  readonly sessionCount: number
+  readonly totalTurns: number
+  readonly estimatedInputTokens: number
+  readonly items: readonly ApsisHistoricalSessionPreviewItemLike[]
+  readonly nextCursor: string | null
+  readonly hasMore: boolean
+}
+
+export type ApsisMemoryTraceEventKind = 'recall' | 'dreaming' | 'governance' | 'error'
+
+export interface ApsisMemoryTraceEntryLike {
+  readonly ts: string
+  readonly kind: ApsisMemoryTraceEventKind
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly action?: string
+  readonly outcome?: string
+  readonly queryPreview?: string
+  readonly elapsedMs?: number
+  readonly details?: Readonly<Record<string, unknown>>
+}
+
+export interface ApsisReadDiagnosticTracesOptionsLike {
+  readonly agentId?: string
+  readonly sessionId?: string
+  readonly kind?: ApsisMemoryTraceEventKind
+  readonly limit?: number
+}
+
 export interface ApsisMemoryClientLike {
   readonly store: HostObservable<ApsisMemorySnapshotLike | null>
   refresh?(): Promise<void>
+  invokeAction?<R = unknown>(
+    request: Readonly<Record<string, unknown>>,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R>
   setSessionMode?(sessionId: string, mode: ApsisSessionMemoryMode): Promise<void>
   bindSessionToAgent?(sessionId: string, agentId: string): Promise<void>
   listSessionItems?(
@@ -346,8 +621,8 @@ export interface ApsisMemoryClientLike {
   ): Promise<readonly ApsisSessionMemoryItemLike[]>
   forgetItem?(
     itemId: string,
-    options?: { readonly agentId?: string; readonly sessionId?: string; readonly reason?: string },
-  ): Promise<unknown>
+    options?: ApsisForgetItemInputLike,
+  ): Promise<ApsisForgetItemResultLike | unknown>
   previewDeleteSession?(
     sessionId: string,
     agentId?: string,
@@ -362,11 +637,75 @@ export interface ApsisMemoryClientLike {
           readonly activeSessionId?: string
         },
   ): Promise<ApsisDeleteSessionResultLike>
+  listMemoryItems?(options?: ApsisListMemoryItemsOptionsLike): Promise<ApsisListMemoryItemsResultLike>
+  searchMemory?(options: ApsisSearchMemoryItemsOptionsLike): Promise<ApsisMemorySearchResultLike>
+  rememberItem?(options: ApsisRememberActionOptionsLike): Promise<ApsisRememberItemResultLike>
+  updateMemoryItem?(
+    options: ApsisUpdateMemoryItemOptionsLike,
+  ): Promise<ApsisUpdateMemoryItemResultLike>
+  listMemoryFiles?(agentId?: string): Promise<ApsisListMemoryFilesResultLike>
+  readMemoryFile?(relPath: string, agentId?: string): Promise<ApsisMemoryFileReadResultLike>
+  listTombstones?(options?: ApsisListTombstonesOptionsLike): Promise<ApsisListTombstonesResultLike>
+  listGrowthProposals?(
+    options?: string | ApsisListGrowthProposalsOptionsLike,
+  ): Promise<readonly ApsisGrowthProposalSummaryLike[]>
+  proposeGrowthDraft?(options: {
+    readonly agentId?: string
+    readonly sessionId?: string
+    readonly title: string
+    readonly summary?: string
+    readonly proposedContent: string
+    readonly targetRelPath?: string
+  }): Promise<ApsisGrowthProposalSummaryLike>
+  reviewGrowthProposal?(
+    proposalId: string,
+    options: {
+      readonly agentId?: string
+      readonly sessionId?: string
+      readonly decision: 'accept' | 'reject'
+      readonly feedback?: string
+      readonly targetRelPath?: string
+    },
+  ): Promise<{ readonly proposal: ApsisGrowthProposalSummaryLike; readonly applied: boolean }>
+  evaluateGrowthProposal?(
+    proposalId: string,
+    agentId?: string,
+  ): Promise<ApsisGrowthProposalSummaryLike>
+  listPersonaVersions?(agentId?: string): Promise<readonly ApsisPersonaVersionBackupSummaryLike[]>
+  rollbackPersonaVersion?(
+    versionId: string,
+    agentId?: string,
+  ): Promise<ApsisPersonaVersionBackupSummaryLike>
+  runDreaming?(agentId?: string): Promise<unknown>
+  previewHistoricalSessions?(
+    options?: string | ApsisPreviewHistoricalSessionsOptionsLike,
+  ): Promise<ApsisHistoricalSessionsPreviewLike>
+  consolidateHistoricalSessions?(options?: {
+    readonly agentId?: string
+    readonly sessionIds?: readonly string[]
+    readonly maxSessions?: number
+  }): Promise<unknown>
+  readDiagnosticTraces?(
+    options?: ApsisReadDiagnosticTracesOptionsLike,
+  ): Promise<readonly ApsisMemoryTraceEntryLike[]>
+  clearLastError?(): Promise<{ readonly cleared: boolean }>
 }
 
 // -- @apsis-ai/agent-profile ------------------------------------------------
 
 export type ApsisSessionModeKind = 'chat' | 'task' | 'creator' | 'custom' | 'legacy'
+
+export type ApsisAgentDefaultMode = 'chat' | 'task'
+
+export type ApsisPersonaStatusState = 'ready' | 'empty' | 'cached_fallback' | 'missing_empty'
+
+export interface ApsisPersonaStatusLike {
+  readonly state: ApsisPersonaStatusState
+  readonly targetFilePath: string
+  readonly charCount: number
+  readonly warning?: string
+  readonly lastSyncedAt?: string
+}
 
 export interface ApsisPersonaSourceLike {
   readonly kind: 'managed' | 'external'
@@ -374,9 +713,21 @@ export interface ApsisPersonaSourceLike {
   readonly filePath?: string
 }
 
+export type ApsisPersonaSourceConfigLike =
+  | { readonly kind: 'managed'; readonly relPath: string }
+  | { readonly kind: 'external'; readonly filePath: string }
+
 export interface ApsisSkillFilterLike {
   readonly chatAllowedSkills?: readonly string[]
   readonly blockedSkills?: readonly string[]
+}
+
+export type ApsisAllowedAvatarMimeType = 'image/png' | 'image/jpeg' | 'image/webp'
+
+export interface ApsisUploadAgentAvatarInputLike {
+  readonly agentId: string
+  readonly mimeType: ApsisAllowedAvatarMimeType
+  readonly dataBase64: string
 }
 
 export interface ApsisAgentProfileSummaryLike {
@@ -385,12 +736,90 @@ export interface ApsisAgentProfileSummaryLike {
   readonly avatar?: string
   readonly accentColor?: string
   readonly bio?: string
-  readonly defaultMode?: 'chat' | 'task'
+  readonly homeGreeting?: string
+  readonly defaultMode?: ApsisAgentDefaultMode
   readonly defaultWorkspace?: string
   readonly personaSource?: ApsisPersonaSourceLike
-  readonly personaStatus?: string
+  readonly personaStatus?: ApsisPersonaStatusLike | string
   readonly primaryModel?: { readonly provider: string; readonly model: string } | null
   readonly skillFilter?: ApsisSkillFilterLike | null
+  readonly createdAt?: string
+  readonly updatedAt?: string
+}
+
+export interface ApsisUploadAgentAvatarResultLike {
+  readonly avatar: string
+  readonly profile: ApsisAgentProfileSummaryLike
+}
+
+export interface ApsisPersonaReadResultLike {
+  readonly agentId: string
+  readonly content: string
+  readonly source: ApsisPersonaSourceLike
+  readonly status: ApsisPersonaStatusLike
+}
+
+export interface ApsisGetAgentProfileResultLike {
+  readonly profile: ApsisAgentProfileSummaryLike
+  readonly personaContent?: string
+}
+
+export interface ApsisCreateAgentProfileInputLike {
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly homeGreeting?: string | null
+  readonly personaSource?: ApsisPersonaSourceConfigLike
+  readonly initialPersonaContent?: string
+  readonly primaryModel?: ApsisModelRouteConfigLike | null
+  readonly defaultWorkspace?: string | null
+  readonly defaultMode?: ApsisAgentDefaultMode
+  readonly skillFilter?: ApsisSkillFilterLike
+}
+
+export interface ApsisUpdateAgentProfileInputLike {
+  readonly displayName?: string
+  readonly avatar?: string | null
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly homeGreeting?: string | null
+  readonly personaSource?: ApsisPersonaSourceConfigLike
+  readonly primaryModel?: ApsisModelRouteConfigLike | null
+  readonly defaultWorkspace?: string | null
+  readonly defaultMode?: ApsisAgentDefaultMode
+  readonly skillFilter?: ApsisSkillFilterLike | null
+}
+
+export type ApsisManagedPersonaVersionReason = 'manual_edit' | 'unlink_copy' | 'rollback_before'
+
+export interface ApsisManagedPersonaVersionSummaryLike {
+  readonly versionId: string
+  readonly agentId: string
+  readonly createdAt: number
+  readonly reason: ApsisManagedPersonaVersionReason
+  readonly charCount: number
+  readonly preview: string
+}
+
+export interface ApsisManagedPersonaVersionDetailLike {
+  readonly version: ApsisManagedPersonaVersionSummaryLike
+  readonly content: string
+}
+
+export interface ApsisRollbackManagedPersonaVersionResultLike {
+  readonly version: ApsisManagedPersonaVersionSummaryLike
+  readonly persona: ApsisPersonaReadResultLike
+}
+
+export interface ApsisCustomBundleBackupSummaryLike {
+  readonly backupId: string
+  readonly bundleId: string
+  readonly bundleDir: string
+  readonly existedBefore: boolean
+  readonly createdAt: string
+  readonly note?: string
 }
 
 export interface ApsisTurnVersionEntryLike {
@@ -399,6 +828,12 @@ export interface ApsisTurnVersionEntryLike {
   readonly startSeq: number
   readonly endSeq: number
   readonly assistantText: string
+}
+
+export interface ApsisTurnVersionsListResultLike {
+  readonly versions: readonly ApsisTurnVersionEntryLike[]
+  readonly supersededTurns?: readonly number[]
+  readonly lastTurnHasTools?: boolean
 }
 
 export interface ApsisRegenerateLastTurnResultLike {
@@ -441,12 +876,48 @@ export interface ApsisAgentProfileSnapshotLike {
   readonly profiles?: readonly ApsisAgentProfileSummaryLike[]
   readonly availablePresets?: readonly ApsisModePresetViewLike[]
   readonly sessions?: Readonly<Record<string, ApsisSessionAgentModeViewLike>>
+  readonly customBundleBackups?: readonly ApsisCustomBundleBackupSummaryLike[]
   readonly lastError?: ApsisLastErrorLike | null
 }
 
 export interface ApsisAgentProfileClientLike {
   readonly store: HostObservable<ApsisAgentProfileSnapshotLike | null>
   refresh?(): Promise<void>
+  invokeAction?<R = unknown>(
+    request: Readonly<Record<string, unknown>>,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R>
+  listProfiles?(): Promise<readonly ApsisAgentProfileSummaryLike[]>
+  getProfile?(
+    agentId: string,
+    options?: { readonly includePersonaContent?: boolean },
+  ): Promise<ApsisGetAgentProfileResultLike>
+  createProfile?(input: ApsisCreateAgentProfileInputLike): Promise<ApsisAgentProfileSummaryLike>
+  updateProfile?(
+    agentId: string,
+    patch: ApsisUpdateAgentProfileInputLike,
+  ): Promise<ApsisAgentProfileSummaryLike>
+  deleteProfile?(
+    agentId: string,
+  ): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
+  setActiveAgent?(agentId: string): Promise<unknown>
+  uploadAvatar?(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
+  writeManagedPersona?(agentId: string, content: string): Promise<ApsisPersonaReadResultLike>
+  linkExternalPersona?(agentId: string, filePath: string): Promise<ApsisPersonaReadResultLike>
+  unlinkExternalPersona?(
+    agentId: string,
+    copyCachedToManaged?: boolean,
+  ): Promise<ApsisPersonaReadResultLike>
+  refreshExternalPersona?(agentId: string): Promise<ApsisPersonaReadResultLike>
+  listPersonaVersions?(agentId: string): Promise<readonly ApsisManagedPersonaVersionSummaryLike[]>
+  getPersonaVersion?(
+    agentId: string,
+    versionId: string,
+  ): Promise<ApsisManagedPersonaVersionDetailLike>
+  rollbackPersonaVersion?(
+    agentId: string,
+    versionId: string,
+  ): Promise<ApsisRollbackManagedPersonaVersionResultLike>
   bindSession?(sessionId: string, agentId: string, preservePreset?: boolean): Promise<unknown>
   selectSessionMode?(sessionId: string, mode: string): Promise<unknown>
   handoffToTask?(options: {
@@ -455,9 +926,16 @@ export interface ApsisAgentProfileClientLike {
     readonly note?: string
     readonly cwd?: string
   }): Promise<unknown>
-  setActiveAgent?(agentId: string): Promise<unknown>
   regenerateLastTurn?(sessionId: string): Promise<ApsisRegenerateLastTurnResultLike>
-  listTurnVersions?(sessionId: string): Promise<readonly ApsisTurnVersionEntryLike[]>
+  listTurnVersions?(
+    sessionId: string,
+  ): Promise<readonly ApsisTurnVersionEntryLike[] | ApsisTurnVersionsListResultLike>
+  listCustomBundleBackups?(): Promise<readonly ApsisCustomBundleBackupSummaryLike[]>
+  backupCustomBundle?(
+    bundleId: string,
+    note?: string,
+  ): Promise<ApsisCustomBundleBackupSummaryLike>
+  rollbackCustomBundle?(backupId: string): Promise<ApsisCustomBundleBackupSummaryLike>
 }
 
 // -- @apsis-ai/web-providers ------------------------------------------------

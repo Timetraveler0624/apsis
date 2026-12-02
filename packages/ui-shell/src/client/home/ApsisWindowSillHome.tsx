@@ -1616,6 +1616,17 @@ export function createApsisHeroFrameSlot(
       [resolvedSessionId, agentsSnapshot, memorySnapshot],
     )
 
+    const activeHomeGreeting = useMemo<string | undefined>(() => {
+      const profiles = agentsSnapshot?.profiles ?? []
+      const targetId =
+        activeAgent.agentId ?? agentsSnapshot?.activeAgentId ?? agentsSnapshot?.defaultAgentId
+      const matched = targetId
+        ? profiles.find(profile => profile.agentId === targetId)
+        : undefined
+      const raw = matched?.homeGreeting?.trim()
+      return raw ? raw : undefined
+    }, [agentsSnapshot, activeAgent.agentId])
+
     const characters = useMemo(() => {
       const profiles = agentsSnapshot?.profiles ?? []
       const bridgedSessions = reactiveNavSessions ?? deps.getSessions?.()
@@ -1679,6 +1690,7 @@ export function createApsisHeroFrameSlot(
           coreInfraSnapshot={coreInfraSnapshot}
           awaySince={deps.awaySince ?? liveAwaySince}
           environmentStore={deps.environmentStore}
+          greetingOverride={activeHomeGreeting}
           locked={activeAgent.locked || bindingPending}
           onSelectAgent={handleSelectAgent}
           onOpenSession={deps.onOpenSession}

@@ -56,6 +56,7 @@ import {
   createApsisHeroFrameSlot,
   createWindowEnvironmentStore,
   WindowEnvironmentProvider,
+  type AwayMemoryPanelTarget,
   type WindowEnvironmentStore,
 } from './home/index.js'
 import type { NavigationSessionItem } from './navigation/index.js'
@@ -71,6 +72,12 @@ import {
   type ApsisThemeMirrorLike,
   type LiveSettingsContextLike,
 } from './settings/index.js'
+import {
+  ApsisMemoryPage,
+  createLiveMemoryPageAdapter,
+  type MemoryPageDeepLinkEnvelope,
+  type MemoryPageDeepLinkTarget,
+} from './memory-page/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
@@ -112,6 +119,7 @@ export * from './home/index.js'
 export * from './wing/index.js'
 export * from './prism/index.js'
 export * from './settings/index.js'
+export * from './memory-page/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -890,6 +898,46 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.retainMainPanels(keys)
     }
 
+    let memoryDeepLinkCurrent: MemoryPageDeepLinkEnvelope | null = null
+    let memoryDeepLinkSeq = 0
+    let selectingMemoryViaDeepLink = false
+    const memoryDeepLinkListeners = new Set<() => void>()
+    const notifyMemoryDeepLink = (): void => {
+      for (const listener of [...memoryDeepLinkListeners]) {
+        listener()
+      }
+    }
+    const memoryDeepLink = {
+      observable: {
+        getSnapshot: () => memoryDeepLinkCurrent,
+        subscribe(listener: () => void) {
+          memoryDeepLinkListeners.add(listener)
+          return () => {
+            memoryDeepLinkListeners.delete(listener)
+          }
+        },
+      } satisfies HostObservable<MemoryPageDeepLinkEnvelope | null>,
+      push(target: MemoryPageDeepLinkTarget): void {
+        memoryDeepLinkSeq += 1
+        memoryDeepLinkCurrent = { target, seq: memoryDeepLinkSeq }
+        notifyMemoryDeepLink()
+      },
+      consume(seq: number): void {
+        if (memoryDeepLinkCurrent?.seq !== seq) return
+        memoryDeepLinkCurrent = null
+        notifyMemoryDeepLink()
+      },
+      clearPending(): void {
+        if (memoryDeepLinkCurrent === null) return
+        memoryDeepLinkCurrent = null
+        notifyMemoryDeepLink()
+      },
+      clear(): void {
+        memoryDeepLinkCurrent = null
+        memoryDeepLinkListeners.clear()
+      },
+    }
+
     const layout: ApsisLayoutService = {
       panelInfo: layoutStore.panelInfo,
       selectPanel(panelId: string | null) {
@@ -898,6 +946,12 @@ export function apply(ctx: ClientContextLike): void {
           if (!exists) {
             throw new Error(`apsis-ui-shell: main panel "${panelId}" is not registered`)
           }
+        }
+        if (
+          !selectingMemoryViaDeepLink &&
+          (panelId === 'apsis-memory' || panelId === 'memory' || panelId === 'memory-profiles')
+        ) {
+          memoryDeepLink.clearPending()
         }
         navAbort.abort()
         layoutStore.selectPanel(panelId)
@@ -1002,6 +1056,30 @@ export function apply(ctx: ClientContextLike): void {
         )
       trigger?.click()
     }
+    const openMemoryPagePanel = (target?: MemoryPageDeepLinkTarget): boolean => {
+      const memoryPanelKey = ctx.slots
+        .entries('main')
+        .map(entry => entry.options.key)
+        .find(
+          (key): key is string =>
+            key === 'apsis-memory' || key === 'memory' || key === 'memory-profiles',
+        )
+      if (!memoryPanelKey) return false
+      if (target) {
+        memoryDeepLink.push(target)
+        selectingMemoryViaDeepLink = true
+      } else {
+        memoryDeepLink.clearPending()
+      }
+      try {
+        layoutStore.setFloatingDrawerOpen(false)
+        layoutStore.setPosture('page')
+        layout.selectPanel(memoryPanelKey)
+      } finally {
+        selectingMemoryViaDeepLink = false
+      }
+      return true
+    }
     const safeGetService = <T,>(serviceName: string): T | undefined => {
       try {
         return ctx.get?.(serviceName) as T | undefined
@@ -1047,6 +1125,12 @@ export function apply(ctx: ClientContextLike): void {
       windowEnvironmentStore,
       weatherClient,
       openClassicSettings,
+      openMemoryPage: target => {
+        openMemoryPagePanel(target)
+      },
+    })
+    const liveMemoryPageAdapter = createLiveMemoryPageAdapter(settingsCtx, {
+      localeObservable: settingsAdapter.appearance.locale,
     })
     const heroNavigationBridge = createHeroNavigationBridge()
 
@@ -1154,6 +1238,38 @@ export function apply(ctx: ClientContextLike): void {
       ApsisSettingsMainPanel as (props: never) => ReactNode,
     )
 
+    // Register full-viewport `'apsis-memory'` panel inside DSH `'main'` slot
+    const closeMemoryPanel = (): void => {
+      memoryDeepLink.clearPending()
+      layoutStore.setFloatingDrawerOpen(false)
+      layout.selectPanel(null)
+    }
+    const ApsisMemoryMainPanel = (props: {
+      readonly t?: (key: string, params?: Record<string, unknown>) => string
+    }): ReactNode => (
+      <SlotErrorBoundary
+        slotName="main"
+        pluginId="apsis-ui-shell"
+        onReload={() => supervisor.reloadSlot('main')}
+        t={resolveT(props?.t)}
+      >
+        <ApsisMemoryPage
+          adapter={liveMemoryPageAdapter}
+          deepLink={memoryDeepLink.observable}
+          onConsumeDeepLink={memoryDeepLink.consume}
+          onClose={closeMemoryPanel}
+        />
+      </SlotErrorBoundary>
+    )
+    const disposeMemoryPanel = ctx.slots.register(
+      {
+        name: 'main',
+        key: 'apsis-memory',
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisMemoryMainPanel as (props: never) => ReactNode,
+    )
+
     const disposeMainSub = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
 
@@ -1246,18 +1362,8 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.setPosture('focus')
       return uiWorkspace?.openSession?.(trimmed)
     }
-    const openHomeMemoryPanel = (): boolean => {
-      const memoryPanelKey = ctx.slots
-        .entries('main')
-        .map(entry => entry.options.key)
-        .find(
-          (key): key is string =>
-            key === 'apsis-memory' || key === 'memory' || key === 'memory-profiles',
-        )
-      if (!memoryPanelKey) return false
-      layout.selectPanel(memoryPanelKey)
-      return true
-    }
+    const openHomeMemoryPanel = (target?: AwayMemoryPanelTarget): boolean =>
+      openMemoryPagePanel(target)
     const ApsisHeroFrameSlot = createApsisHeroFrameSlot({
       hooks: batch2Hooks,
       getClients: getBatch2Clients,
@@ -1333,6 +1439,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeShortcut()
       navAbort.abort()
       disposeMainSub()
+      disposeMemoryPanel()
       disposeSettingsPanel()
       disposeEntryError()
       crashStore.clearAll()
@@ -1343,6 +1450,8 @@ export function apply(ctx: ClientContextLike): void {
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
+      liveMemoryPageAdapter.dispose()
+      memoryDeepLink.clear()
       settingsAdapter.dispose()
       weatherClient.dispose()
       appearanceStore.dispose()

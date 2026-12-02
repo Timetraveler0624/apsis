@@ -93,7 +93,7 @@
     pointer-events: none;
   }
 
-  .searchInput {
+  .queryInput {
     width: 100%;
     height: var(--apsis-drawer-search-h);
     padding: 0 var(--apsis-space-6) 0 calc(var(--apsis-space-2) + var(--apsis-action-icon) + var(--apsis-space-2));
@@ -110,11 +110,11 @@
     transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .searchInput::placeholder {
+  .queryInput::placeholder {
     color: var(--apsis-text-faint);
   }
 
-  .searchInput:focus {
+  .queryInput:focus {
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
   }
 

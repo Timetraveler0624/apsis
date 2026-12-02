@@ -676,6 +676,27 @@
   --apsis-kbd-ring:                  inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   --apsis-status-dot:                7px;
   --apsis-badge-pad:                 2px 8px;
+
+  /* ── 第 5 批 记忆与角色专页（左侧角色轨、头像尺寸、标签栏、人设编辑器、文件抽屉、8 组角色强调色）── */
+  --apsis-memory-nav-w:              228px;
+  --apsis-memory-avatar-sm:          24px;
+  --apsis-memory-avatar-md:          40px;
+  --apsis-memory-avatar-lg:          64px;
+  --apsis-memory-tab-h:              34px;
+  --apsis-memory-editor-min-h:       260px;
+  --apsis-memory-drawer-w:           520px;
+  --apsis-memory-file-drawer-w:      680px;
+  --apsis-memory-item-pin-ring:      inset 2px 0 0 var(--apsis-warm);
+  --apsis-memory-invalid-opacity:    0.62;
+  --apsis-memory-swatch-size:        24px;
+  --apsis-agent-accent-1:            #d2c5ac; /* champagne */
+  --apsis-agent-accent-2:            #88c0d0; /* nord ice */
+  --apsis-agent-accent-3:            #97b38b; /* sage */
+  --apsis-agent-accent-4:            #d4a96a; /* amber */
+  --apsis-agent-accent-5:            #c98899; /* rose dusk */
+  --apsis-agent-accent-6:            #a393cc; /* violet mist */
+  --apsis-agent-accent-7:            #6fa8a6; /* teal mist */
+  --apsis-agent-accent-8:            #99a9bc; /* slate silver */
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

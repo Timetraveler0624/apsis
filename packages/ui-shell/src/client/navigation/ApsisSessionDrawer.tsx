@@ -633,7 +633,7 @@ export function ApsisSessionDrawer({
           {SEARCH_ICON}
           <input
             type="search"
-            className={css.searchInput}
+            className={css.queryInput}
             data-apsis-drawer-search="true"
             value={query}
             placeholder={t('drawer.search.placeholder')}

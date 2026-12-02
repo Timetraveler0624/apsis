@@ -1,0 +1,597 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type ReactNode,
+} from 'react'
+import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
+import {
+  SettingsBadge,
+  SettingsBanner,
+  SettingsButton,
+  SettingsToggle,
+} from '../../settings/components/SettingsControls.js'
+import { normalizeHexColor } from '../avatar-utils.js'
+import {
+  MEMORY_PAGE_TABS,
+  resolveMemoryPageDeepLink,
+  type ApsisMemoryPageAdapter,
+  type HostObservable,
+  type MemoryPageDeepLinkTarget,
+  type MemoryPageNavSelection,
+  type MemoryPageTab,
+} from '../types.js'
+import { AgentCreateView } from './AgentCreateView.js'
+import { AgentProfileTab } from './AgentProfileTab.js'
+import { DreamingImportTab } from './DreamingImportTab.js'
+import { GrowthProposalsTab } from './GrowthProposalsTab.js'
+import { MemoryBrowserTab } from './MemoryBrowserTab.js'
+import {
+  AgentAvatarBadge,
+  formatErrorMessage,
+  useMemoryPageState,
+  useMemoryPageTranslator,
+} from './MemoryPageShared.js'
+import { SharedMaintenanceView } from './SharedMaintenanceView.js'
+import css from './ApsisMemoryPage.module.css'
+
+export interface MemoryPageDeepLinkEnvelope {
+  readonly target: MemoryPageDeepLinkTarget
+  readonly seq: number
+}
+
+export interface ApsisMemoryPageProps {
+  readonly adapter: ApsisMemoryPageAdapter
+  readonly initialSelection?: MemoryPageNavSelection
+  readonly deepLink?: HostObservable<MemoryPageDeepLinkEnvelope | null>
+  /** One-shot callback invoked after a deep-link envelope `seq` has been consumed. */
+  readonly onConsumeDeepLink?: (seq: number) => void
+  readonly onClose?: () => void
+  readonly t?: ShellTranslate
+  readonly className?: string
+}
+
+const NOOP_UNSUB = (): void => {}
+const NOOP_SUB = (): (() => void) => NOOP_UNSUB
+const NULL_SNAP = (): MemoryPageDeepLinkEnvelope | null => null
+
+const TAB_LABEL_KEYS: Readonly<Record<MemoryPageTab, ApsisShellLocaleKey>> = {
+  memories: 'memoryPage.tab.memories',
+  growth: 'memoryPage.tab.growth',
+  dreaming: 'memoryPage.tab.dreaming',
+  profile: 'memoryPage.tab.profile',
+}
+
+const SAFE_APSIS_VAR_RE = /^var\(--apsis-[a-z0-9-]+\)$/i
+
+function sanitizeDotColor(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const hex = normalizeHexColor(trimmed)
+  if (hex) return hex
+  if (SAFE_APSIS_VAR_RE.test(trimmed)) return trimmed
+  return undefined
+}
+
+function cx(...parts: readonly (string | false | null | undefined)[]): string {
+  return parts.filter(Boolean).join(' ')
+}
+
+export function ApsisMemoryPage({
+  adapter,
+  initialSelection,
+  deepLink,
+  onConsumeDeepLink,
+  onClose,
+  t: explicitT,
+  className,
+}: ApsisMemoryPageProps): ReactNode {
+  const state = useMemoryPageState(adapter)
+  const t = useMemoryPageTranslator(adapter, explicitT)
+
+  const subscribeDeepLink = useCallback(
+    (listener: () => void) => (deepLink ? deepLink.subscribe(listener) : NOOP_SUB()),
+    [deepLink],
+  )
+  const getDeepLinkSnap = useCallback(
+    () => (deepLink ? deepLink.getSnapshot() : NULL_SNAP()),
+    [deepLink],
+  )
+  const deepLinkSnap = useSyncExternalStore(subscribeDeepLink, getDeepLinkSnap, getDeepLinkSnap)
+
+  const [selection, setSelection] = useState<MemoryPageNavSelection>(() => {
+    if (initialSelection) return initialSelection
+    if (deepLinkSnap) {
+      return resolveMemoryPageDeepLink(deepLinkSnap.target, state.profiles, state.activeAgentId)
+    }
+    return resolveMemoryPageDeepLink(undefined, state.profiles, state.activeAgentId)
+  })
+
+  const lastDeepLinkSeqRef = useRef<number>(
+    !initialSelection && deepLinkSnap ? deepLinkSnap.seq : -1,
+  )
+  const lastConsumedDeepLinkSeqRef = useRef<number>(-1)
+
+  useEffect(() => {
+    if (!deepLinkSnap) return
+    if (deepLinkSnap.seq !== lastDeepLinkSeqRef.current) {
+      lastDeepLinkSeqRef.current = deepLinkSnap.seq
+      setSelection(resolveMemoryPageDeepLink(deepLinkSnap.target, state.profiles, state.activeAgentId))
+    }
+    if (deepLinkSnap.seq !== lastConsumedDeepLinkSeqRef.current) {
+      lastConsumedDeepLinkSeqRef.current = deepLinkSnap.seq
+      onConsumeDeepLink?.(deepLinkSnap.seq)
+    }
+  }, [deepLinkSnap, state.profiles, state.activeAgentId, onConsumeDeepLink])
+
+  const [pendingAvatarWarning, setPendingAvatarWarning] = useState<{
+    readonly agentId: string
+    readonly message: string
+  } | null>(null)
+
+  useEffect(() => {
+    if (!pendingAvatarWarning) return
+    if (selection.kind !== 'agent' || selection.agentId !== pendingAvatarWarning.agentId) {
+      setPendingAvatarWarning(null)
+    }
+  }, [selection, pendingAvatarWarning])
+
+  // Keep selected agent valid if the roster changes (e.g. deleted from another window or refresh)
+  useEffect(() => {
+    if (selection.kind !== 'agent') return
+    if (state.profiles.length === 0) return
+    const exists = state.profiles.some(profile => profile.agentId === selection.agentId)
+    if (exists) return
+    const fallbackId =
+      state.profiles.find(p => p.agentId === state.activeAgentId)?.agentId ??
+      state.profiles[0]?.agentId ??
+      state.defaultAgentId
+    setSelection({ kind: 'agent', agentId: fallbackId, tab: selection.tab })
+  }, [selection, state.profiles, state.activeAgentId, state.defaultAgentId])
+
+  const [toggleBusy, setToggleBusy] = useState(false)
+  const [toggleError, setToggleError] = useState<string | null>(null)
+  const isMountedRef = useRef(true)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  const handleToggleMemoryEnabled = useCallback(
+    async (nextEnabled: boolean): Promise<void> => {
+      if (toggleBusy || !state.memoryEnabledWritable) return
+      setToggleBusy(true)
+      setToggleError(null)
+      try {
+        await adapter.setMemoryEnabled(nextEnabled)
+      } catch (err) {
+        if (isMountedRef.current) {
+          setToggleError(formatErrorMessage(err))
+        }
+      } finally {
+        if (isMountedRef.current) {
+          setToggleBusy(false)
+        }
+      }
+    },
+    [adapter, state.memoryEnabledWritable, toggleBusy],
+  )
+
+  const fallbackAgentId = useMemo(
+    () =>
+      state.profiles.find(p => p.agentId === state.activeAgentId)?.agentId ??
+      state.profiles[0]?.agentId ??
+      state.defaultAgentId ??
+      'default',
+    [state.profiles, state.activeAgentId, state.defaultAgentId],
+  )
+
+  const selectedProfile = useMemo(() => {
+    if (selection.kind !== 'agent') return undefined
+    return state.profiles.find(profile => profile.agentId === selection.agentId)
+  }, [selection, state.profiles])
+
+  const selectedAgentMemoryView =
+    selection.kind === 'agent' ? state.memorySnapshot?.agents?.[selection.agentId] : undefined
+  const selectedPendingGrowthCount = selectedAgentMemoryView?.pendingGrowthProposals?.length ?? 0
+  const selectedDreamingRunning = selectedAgentMemoryView?.dreaming?.state === 'running'
+  const conflictCount = state.memorySnapshot?.conflictFiles?.length ?? 0
+
+  const handleSelectAgent = useCallback((agentId: string) => {
+    setSelection(prev => ({
+      kind: 'agent',
+      agentId,
+      tab: prev.kind === 'agent' ? prev.tab : 'memories',
+    }))
+  }, [])
+
+  const handleSelectTab = useCallback((tab: MemoryPageTab) => {
+    setSelection(prev =>
+      prev.kind === 'agent'
+        ? { kind: 'agent', agentId: prev.agentId, tab }
+        : { kind: 'agent', agentId: fallbackAgentId, tab },
+    )
+  }, [fallbackAgentId])
+
+  const handleAgentDeleted = useCallback(
+    (nextFallbackId: string) => {
+      const targetId = nextFallbackId.trim() || fallbackAgentId
+      setSelection({ kind: 'agent', agentId: targetId, tab: 'memories' })
+    },
+    [fallbackAgentId],
+  )
+
+  const handleAgentCreated = useCallback(
+    (newAgentId: string, meta?: { readonly avatarError?: string }) => {
+      const avatarError = meta?.avatarError?.trim()
+      if (avatarError) {
+        setPendingAvatarWarning({ agentId: newAgentId, message: avatarError })
+      } else {
+        setPendingAvatarWarning(null)
+      }
+      setSelection({ kind: 'agent', agentId: newAgentId, tab: 'profile' })
+    },
+    [],
+  )
+
+  const handleCancelCreate = useCallback(() => {
+    setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'memories' })
+  }, [fallbackAgentId])
+
+  return (
+    <div
+      className={cx(css.pageShell, className)}
+      data-apsis-memory-page="true"
+      data-apsis-memory-enabled={state.memoryEnabled ? 'true' : 'false'}
+      data-selection-kind={selection.kind}
+    >
+      {/* Left Navigation Column */}
+      <aside className={css.navColumn} aria-label={t('memoryPage.nav.aria')}>
+        <div className={css.navHeader}>
+          <h1 className={css.navTitle}>{t('memoryPage.title')}</h1>
+
+          <div
+            className={css.masterSwitchRow}
+            title={state.memoryEnabledWritable ? undefined : t('memoryPage.masterSwitch.readOnly')}
+          >
+            <div className={css.masterSwitchMeta}>
+              <span className={css.masterSwitchLabel}>{t('memoryPage.masterSwitch.label')}</span>
+              <span className={css.masterSwitchState}>
+                {toggleBusy
+                  ? t('memoryPage.masterSwitch.toggling')
+                  : state.memoryEnabled
+                    ? t('memoryPage.masterSwitch.on')
+                    : t('memoryPage.masterSwitch.off')}
+              </span>
+            </div>
+            <SettingsToggle
+              checked={state.memoryEnabled}
+              disabled={!state.memoryEnabledWritable || toggleBusy}
+              ariaLabel={t('memoryPage.masterSwitch.label')}
+              data-testid="memory-page-master-switch"
+              onChange={next => void handleToggleMemoryEnabled(next)}
+            />
+          </div>
+        </div>
+
+        <nav className={css.navScroll} aria-label={t('memoryPage.nav.agentsGroup')}>
+          <span className={css.navGroupLabel}>{t('memoryPage.nav.agentsGroup')}</span>
+
+          <div className={css.agentList}>
+            {state.profiles.map(profile => {
+              const active =
+                selection.kind === 'agent' && selection.agentId === profile.agentId
+              const pendingCount =
+                state.memorySnapshot?.agents?.[profile.agentId]?.pendingGrowthProposals?.length ?? 0
+              const safeDot = sanitizeDotColor(profile.accentColor)
+              const dotStyle: CSSProperties | undefined = safeDot
+                ? ({ '--apsis-agent-dot': safeDot } as CSSProperties)
+                : undefined
+
+              return (
+                <button
+                  key={profile.agentId}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  data-testid={`memory-nav-agent-${profile.agentId}`}
+                  data-active={active ? 'true' : 'false'}
+                  className={cx(css.navItem, active && css.navItemActive)}
+                  onClick={() => handleSelectAgent(profile.agentId)}
+                >
+                  <AgentAvatarBadge
+                    displayName={profile.displayName}
+                    avatar={profile.avatar}
+                    accentColor={profile.accentColor}
+                    size="sm"
+                  />
+                  <span className={css.agentName}>{profile.displayName}</span>
+                  <span className={css.agentDot} style={dotStyle} aria-hidden="true" />
+                  {pendingCount > 0 && (
+                    <span
+                      className={css.navCountPill}
+                      title={t('memoryPage.nav.pendingProposalsBadge', { count: pendingCount })}
+                      data-testid={`memory-nav-pending-${profile.agentId}`}
+                    >
+                      {pendingCount}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+
+          <button
+            type="button"
+            aria-current={selection.kind === 'create-agent' ? 'page' : undefined}
+            data-testid="memory-nav-create-agent"
+            data-active={selection.kind === 'create-agent' ? 'true' : 'false'}
+            className={cx(
+              css.navItem,
+              css.createNavBtn,
+              selection.kind === 'create-agent' && css.navItemActive,
+            )}
+            onClick={() => setSelection({ kind: 'create-agent' })}
+          >
+            <svg
+              className={css.navIcon}
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M8 3.5v9M3.5 8h9" />
+            </svg>
+            <span className={css.agentName}>{t('memoryPage.nav.createAgent')}</span>
+          </button>
+        </nav>
+
+        <div className={css.navFooter}>
+          <button
+            type="button"
+            aria-current={selection.kind === 'shared' ? 'page' : undefined}
+            data-testid="memory-nav-shared"
+            data-active={selection.kind === 'shared' ? 'true' : 'false'}
+            className={cx(css.navItem, selection.kind === 'shared' && css.navItemActive)}
+            onClick={() => setSelection({ kind: 'shared' })}
+          >
+            <svg
+              className={css.navIcon}
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="5.5" cy="8" r="2.75" />
+              <circle cx="10.5" cy="8" r="2.75" />
+            </svg>
+            <span className={css.agentName}>{t('memoryPage.nav.shared')}</span>
+            {conflictCount > 0 && (
+              <span className={css.navConflictPill} data-testid="memory-nav-conflicts-count">
+                {conflictCount}
+              </span>
+            )}
+          </button>
+
+          {onClose && (
+            <button
+              type="button"
+              className={css.backBtn}
+              aria-label={t('memoryPage.close')}
+              data-testid="memory-page-close"
+              onClick={onClose}
+            >
+              <svg
+                className={css.navIcon}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M9.5 3.5 5 8l4.5 4.5" />
+              </svg>
+              <span>{t('memoryPage.backToChat')}</span>
+            </button>
+          )}
+        </div>
+      </aside>
+
+      {/* Right Detail Pane */}
+      <main className={css.detailPane}>
+        <div className={css.detailInner}>
+          {toggleError && (
+            <SettingsBanner tone="danger" data-testid="memory-page-toggle-error">
+              {toggleError}
+            </SettingsBanner>
+          )}
+
+          {!state.memoryEnabled && (
+            <SettingsBanner
+              tone="warn"
+              data-testid="memory-page-disabled-banner"
+              action={
+                state.memoryEnabledWritable ? (
+                  <SettingsButton
+                    size="sm"
+                    variant="primary"
+                    disabled={toggleBusy}
+                    data-testid="memory-page-reenable-btn"
+                    onClick={() => void handleToggleMemoryEnabled(true)}
+                  >
+                    {t('memoryPage.disabledBanner.enableAction')}
+                  </SettingsButton>
+                ) : undefined
+              }
+            >
+              <div className={css.disabledBannerBody}>
+                <span className={css.disabledBannerTitle}>
+                  {t('memoryPage.disabledBanner.title')}
+                </span>
+                <span>{t('memoryPage.disabledBanner.desc')}</span>
+              </div>
+            </SettingsBanner>
+          )}
+
+          {selection.kind === 'agent' && (
+            <>
+              <header className={css.agentHeaderWrap}>
+                <div className={css.agentHeader}>
+                  <AgentAvatarBadge
+                    displayName={selectedProfile?.displayName ?? selection.agentId}
+                    avatar={selectedProfile?.avatar}
+                    accentColor={selectedProfile?.accentColor}
+                    size="md"
+                  />
+                  <div className={css.agentHeaderMeta}>
+                    <div className={css.agentHeaderTitleRow}>
+                      <h2 className={css.agentDisplayName} data-testid="memory-page-agent-title">
+                        {selectedProfile?.displayName ?? selection.agentId}
+                      </h2>
+                      <code className={css.agentSlug}>{selection.agentId}</code>
+                      {selection.agentId === state.activeAgentId && (
+                        <SettingsBadge tone="neutral">
+                          {t('memoryPage.common.activeBadge')}
+                        </SettingsBadge>
+                      )}
+                    </div>
+                    {selectedProfile?.bio?.trim() && (
+                      <p className={css.agentBioPreview}>{selectedProfile.bio.trim()}</p>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  className={css.tabBar}
+                  role="tablist"
+                  aria-label={t('memoryPage.tab.aria')}
+                >
+                  {MEMORY_PAGE_TABS.map(tab => {
+                    const active = selection.tab === tab
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`memory-tab-${tab}`}
+                        data-active={active ? 'true' : 'false'}
+                        className={cx(css.tabBtn, active && css.tabBtnActive)}
+                        onClick={() => handleSelectTab(tab)}
+                      >
+                        <span>{t(TAB_LABEL_KEYS[tab])}</span>
+                        {tab === 'growth' && selectedPendingGrowthCount > 0 && (
+                          <span className={css.tabCount} data-testid="memory-tab-growth-badge">
+                            {selectedPendingGrowthCount}
+                          </span>
+                        )}
+                        {tab === 'dreaming' && selectedDreamingRunning && (
+                          <span
+                            className={css.tabRunningDot}
+                            title={t('memoryPage.nav.dreamingActive')}
+                            data-testid="memory-tab-dreaming-dot"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              </header>
+
+              <div className={css.tabContent} role="tabpanel" data-tab={selection.tab}>
+                {selection.tab === 'memories' && (
+                  <MemoryBrowserTab
+                    key={selection.agentId}
+                    adapter={adapter}
+                    agentId={selection.agentId}
+                    t={t}
+                  />
+                )}
+                {selection.tab === 'growth' && (
+                  <GrowthProposalsTab
+                    key={selection.agentId}
+                    adapter={adapter}
+                    agentId={selection.agentId}
+                    t={t}
+                  />
+                )}
+                {selection.tab === 'dreaming' && (
+                  <DreamingImportTab
+                    key={selection.agentId}
+                    adapter={adapter}
+                    agentId={selection.agentId}
+                    t={t}
+                  />
+                )}
+                {selection.tab === 'profile' && (
+                  <>
+                    {pendingAvatarWarning &&
+                      pendingAvatarWarning.agentId === selection.agentId && (
+                        <SettingsBanner
+                          tone="warn"
+                          data-testid="memory-page-avatar-warning"
+                          action={
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              data-testid="memory-page-avatar-warning-dismiss"
+                              onClick={() => setPendingAvatarWarning(null)}
+                            >
+                              {t('memoryPage.memories.dismissNotice')}
+                            </SettingsButton>
+                          }
+                        >
+                          <div className={css.disabledBannerBody}>
+                            <span className={css.disabledBannerTitle}>
+                              {t('agentProfile.avatar.uploadDeferredError')}
+                            </span>
+                            {pendingAvatarWarning.message !==
+                              t('agentProfile.avatar.uploadDeferredError') && (
+                              <span>{pendingAvatarWarning.message}</span>
+                            )}
+                          </div>
+                        </SettingsBanner>
+                      )}
+                    <AgentProfileTab
+                      key={selection.agentId}
+                      adapter={adapter}
+                      agentId={selection.agentId}
+                      t={t}
+                      onAgentDeleted={handleAgentDeleted}
+                    />
+                  </>
+                )}
+              </div>
+            </>
+          )}
+
+          {selection.kind === 'create-agent' && (
+            <AgentCreateView
+              adapter={adapter}
+              t={t}
+              onCreated={handleAgentCreated}
+              onCancel={handleCancelCreate}
+            />
+          )}
+
+          {selection.kind === 'shared' && <SharedMaintenanceView adapter={adapter} t={t} />}
+        </div>
+      </main>
+    </div>
+  )
+}

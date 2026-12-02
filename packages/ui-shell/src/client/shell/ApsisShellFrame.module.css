@@ -816,7 +816,14 @@
   .mainPagePosture {
     align-items: center;
     justify-content: center;
-    padding: var(--apsis-space-6);
+    padding-top: var(--apsis-space-6);
+    padding-right: var(--apsis-space-6);
+    padding-bottom: var(--apsis-space-6);
+    padding-left: var(--apsis-space-6);
+  }
+
+  .mainWithFloatingRail.mainPagePosture {
+    padding-left: calc(var(--apsis-frame-gap) + var(--apsis-rail-w) + var(--apsis-space-4));
   }
 
   .pageShell {

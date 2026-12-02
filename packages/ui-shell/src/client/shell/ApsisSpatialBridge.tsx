@@ -901,13 +901,13 @@ export function useSpatialShellBridge({
   }, [trySelectRegisteredPanel, layout, layoutStore])
 
   const handleSelectMemory = useCallback(() => {
-    if (!trySelectRegisteredPanel(['apsis-memory', 'memory', 'settings'])) {
+    if (!trySelectRegisteredPanel(['apsis-memory', 'memory', 'memory-profiles'])) {
       layoutStore.setPosture('page')
     }
   }, [trySelectRegisteredPanel, layoutStore])
 
   const handleSelectSettings = useCallback(() => {
-    if (!trySelectRegisteredPanel(['settings', 'apsis-settings'])) {
+    if (!trySelectRegisteredPanel(['apsis-settings', 'settings'])) {
       layoutStore.setPosture('page')
     }
   }, [trySelectRegisteredPanel, layoutStore])
@@ -1033,7 +1033,13 @@ export function useSpatialShellBridge({
   const activeRailId = useMemo<LeftRailActiveId>(() => {
     if (posture === 'atlas') return 'atlas'
     if (activePanelId === 'settings' || activePanelId === 'apsis-settings') return 'settings'
-    if (activePanelId === 'apsis-memory' || activePanelId === 'memory') return 'memory'
+    if (
+      activePanelId === 'apsis-memory' ||
+      activePanelId === 'memory' ||
+      activePanelId === 'memory-profiles'
+    ) {
+      return 'memory'
+    }
     if (activePanelId === 'apsis-lounge' || activePanelId === 'lounge' || activePanelId === 'group-chat') {
       return 'lounge'
     }

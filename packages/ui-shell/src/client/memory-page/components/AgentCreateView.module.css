@@ -1,0 +1,302 @@
+@layer apsis-base {
+  .root {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-settings-section-gap);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-settings-section-gap);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .hiddenFileInput {
+    display: none;
+  }
+
+  /* ── Avatar picker strip ── */
+  .avatarRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-4);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .avatarPreview {
+    position: relative;
+    width: var(--apsis-memory-avatar-lg);
+    height: var(--apsis-memory-avatar-lg);
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    flex: none;
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-h2);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    user-select: none;
+  }
+
+  .avatarPreviewTinted {
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-1)) 28%, var(--apsis-surface-3)),
+      var(--apsis-surface-2)
+    );
+    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-1)) 42%, var(--apsis-line-2));
+  }
+
+  .avatarImg {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .avatarGlyph {
+    line-height: 1;
+    letter-spacing: var(--apsis-tracking-meta);
+  }
+
+  .avatarMeta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    flex: 1 1 var(--apsis-settings-field-min-w);
+    min-width: 0;
+  }
+
+  .avatarActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .fieldHint {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .fieldError {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+  }
+
+  .fieldStack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .counterLine {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-text-faint);
+  }
+
+  /* ── Textarea & starter SOUL.md editor ── */
+  .textarea {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    min-width: 0;
+    padding: var(--apsis-settings-control-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    resize: vertical;
+    box-sizing: border-box;
+    transition:
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .textarea::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .textarea:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .textarea:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .personaEditor {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    min-width: 0;
+    min-height: var(--apsis-memory-editor-min-h);
+    padding: var(--apsis-code-block-pad);
+    border-radius: var(--apsis-code-block-radius);
+    background: var(--apsis-settings-input-fill);
+    box-shadow: var(--apsis-settings-input-ring);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-code);
+    line-height: var(--apsis-leading-snug);
+    resize: vertical;
+    box-sizing: border-box;
+    transition:
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .personaEditor::placeholder {
+    color: var(--apsis-text-faint);
+    font-family: var(--apsis-font-sans);
+  }
+
+  .personaEditor:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+    box-shadow: var(--apsis-settings-input-ring-focus);
+  }
+
+  .personaEditor:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  /* ── Accent color picker (8 calm swatches + custom #RRGGBB) ── */
+  .accentControl {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .swatchRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .swatchGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .swatchBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-memory-swatch-size);
+    height: var(--apsis-memory-swatch-size);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-swatch-color, var(--apsis-agent-accent-1));
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    cursor: pointer;
+    flex: none;
+    transition:
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .swatchBtn:hover:not(:disabled) {
+    transform: scale(1.08);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3),
+      0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .swatchBtnActive {
+    box-shadow:
+      0 0 0 var(--apsis-focus-ring-offset) var(--apsis-canvas),
+      0 0 0 calc(var(--apsis-focus-ring-offset) + var(--apsis-focus-ring-width)) var(--apsis-text-strong);
+  }
+
+  .swatchBtnActive:hover:not(:disabled) {
+    transform: none;
+    box-shadow:
+      0 0 0 var(--apsis-focus-ring-offset) var(--apsis-canvas),
+      0 0 0 calc(var(--apsis-focus-ring-offset) + var(--apsis-focus-ring-width)) var(--apsis-text-strong);
+  }
+
+  .swatchBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .swatchBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .customHexWrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .customHexDot {
+    width: var(--apsis-swatch-chip-size);
+    height: var(--apsis-swatch-chip-size);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-swatch-color, var(--apsis-fill-3));
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    flex: none;
+  }
+
+  .customHexInput {
+    width: calc(var(--apsis-settings-label-w) * 0.65);
+    max-width: 100%;
+  }
+
+  /* ── Form footer actions ── */
+  .footerBar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    padding-top: var(--apsis-space-3);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .swatchBtn,
+    .textarea,
+    .personaEditor {
+      transition: none;
+    }
+  }
+}

@@ -48,6 +48,7 @@ import type {
   SettingsLocaleState,
   SettingsMemoryEmbeddingConfig,
   SettingsMemoryFormValues,
+  SettingsMemoryPageJumpTarget,
   SettingsMemoryState,
   SettingsModelCatalogGroup,
   SettingsModelDiscoveryRequest,
@@ -625,6 +626,7 @@ export interface LiveSettingsAdapterOptions {
   readonly fetchImpl?: typeof fetch
   readonly desktopBridge?: ApsisDesktopBridgeLike | null
   readonly openClassicSettings?: () => void
+  readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
 }
 
 function softService<T>(
@@ -2197,6 +2199,8 @@ export function createLiveSettingsAdapter(
       },
     },
 
+    ...(options.openMemoryPage ? { openMemoryPage: options.openMemoryPage } : {}),
+
     dispose() {
       if (disposed) return
       disposed = true
@@ -2238,6 +2242,7 @@ export interface MockSettingsAdapterOptions {
   readonly windowEnvironmentStore?: WindowEnvironmentStore
   readonly initialLocale?: 'zh' | 'en'
   readonly nowMs?: number
+  readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
 }
 
 function buildMockUsageRecords(baseNowMs: number): readonly ApsisUsageRecordLike[] {
@@ -3639,6 +3644,8 @@ export function createMockSettingsAdapter(
         // No-op in mock adapter.
       },
     },
+
+    openMemoryPage: options.openMemoryPage ?? (() => {}),
 
     dispose() {
       if (disposed) return

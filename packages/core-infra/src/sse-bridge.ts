@@ -39,6 +39,8 @@ export interface MountCoreInfraWebRoutesOptions {
   readonly rejectUnauthorized: (req: IncomingMessage) => number | undefined
   /** Stream push coalesce window in milliseconds. @default 150 */
   readonly throttleMs?: number
+  /** Optional shared high-water revision map so revisions stay monotonic across topic or bridge re-registrations. */
+  readonly topicRevisions?: Map<string, number>
 }
 
 /**
@@ -52,6 +54,7 @@ export function mountCoreInfraWebRoutes(
   const throttleMs = Math.max(20, options.throttleMs ?? 150)
 
   const topics = new Map<string, RegisteredTopic>()
+  const topicRevisionHighWater = options.topicRevisions ?? new Map<string, number>()
   const dirtyTopics = new Set<string>()
   const subscribers = new Set<ServerResponse>()
   let throttleTimer: ReturnType<typeof setTimeout> | undefined
@@ -133,7 +136,9 @@ export function mountCoreInfraWebRoutes(
   }
 
   const registerTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
-    topics.set(topic, { revision: 1, getSnapshot })
+    const nextRevision = (topicRevisionHighWater.get(topic) ?? 0) + 1
+    topicRevisionHighWater.set(topic, nextRevision)
+    topics.set(topic, { revision: nextRevision, getSnapshot })
     if (!disposed && subscribers.size > 0) {
       dirtyTopics.add(topic)
       scheduleFlush()
@@ -147,7 +152,9 @@ export function mountCoreInfraWebRoutes(
   const publishTopic = (topic: string): void => {
     const entry = topics.get(topic)
     if (!entry || disposed) return
-    entry.revision += 1
+    const nextRevision = Math.max(entry.revision, topicRevisionHighWater.get(topic) ?? 0) + 1
+    entry.revision = nextRevision
+    topicRevisionHighWater.set(topic, nextRevision)
     if (subscribers.size === 0) return
     dirtyTopics.add(topic)
     scheduleFlush()

@@ -2,5 +2,11 @@
   "meta": {
     "title": "Long-Term Memory",
     "description": "Plain Markdown source of truth, atomic item governance, isolated worker FTS5 index, and multi-session handoff."
+  },
+  "fields": {
+    "defaultSessionMemoryMode": {
+      "label": "Default Session Memory Mode",
+      "description": "Default memory mode for brand-new non-group sessions before the first turn (write, readonly, or incognito); group sessions always default to readonly."
+    }
   }
 }

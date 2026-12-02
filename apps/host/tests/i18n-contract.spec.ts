@@ -25,7 +25,7 @@ const PACKAGES: readonly ApsisPackageContract[] = [
     dirName: 'memory',
     pkgName: '@apsis-ai/memory',
     expectedNs: 'apsis.memory',
-    minFieldCount: 10,
+    minFieldCount: 11,
   },
   {
     dirName: 'agent-profile',
@@ -372,6 +372,6 @@ describe('Cross-Package Bilingual i18n Contract (C-P2-01)', () => {
       totalUiFieldsVerified += uiFields.length
     }
 
-    expect(totalUiFieldsVerified).toBe(59)
+    expect(totalUiFieldsVerified).toBe(60)
   })
 })

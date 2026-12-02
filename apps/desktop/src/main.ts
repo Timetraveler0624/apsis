@@ -3,15 +3,43 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  session,
+  shell,
+  Tray,
+} from 'electron'
+import {
+  createDesktopHotkeyManager,
+  createLocalFontsPermissionHandlers,
+  DEFAULT_DESKTOP_HOTKEY,
+  DESKTOP_HOTKEY_GET_CHANNEL,
+  DESKTOP_HOTKEY_RESET_CHANNEL,
+  DESKTOP_HOTKEY_SET_CHANNEL,
+  isTrustedOrigin,
+} from './desktop-bridge.js'
 import { createApsisOrbitIconPng } from './icon.js'
+
+export {
+  DEFAULT_DESKTOP_HOTKEY,
+  DESKTOP_HOTKEY_GET_CHANNEL,
+  DESKTOP_HOTKEY_RESET_CHANNEL,
+  DESKTOP_HOTKEY_SET_CHANNEL,
+} from './desktop-bridge.js'
 
 interface DesktopFlags {
   readonly mode: 'dev' | 'clean' | 'custom'
   readonly home?: string
   readonly port?: number
   readonly userDataDir?: string
-  readonly hotkey: string
+  readonly hotkeyFlag?: string
   readonly disableHotkey: boolean
   readonly quitOnClose: boolean
   readonly smoke: boolean
@@ -28,7 +56,6 @@ interface HostReadyPayload {
   readonly entryUrl: string
 }
 
-export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
 export const DEFAULT_DESKTOP_DEV_PORT = 3180
 export const DESKTOP_NATIVE_THEME_CHANNEL = 'apsis:desktop:native-theme-set'
 
@@ -48,7 +75,7 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
   let home: string | undefined
   let port: number | undefined
   let userDataDir: string | undefined
-  let hotkey = DEFAULT_DESKTOP_HOTKEY
+  let hotkeyFlag: string | undefined
   let disableHotkey = false
   let quitOnClose = false
   let smoke = false
@@ -72,7 +99,7 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
     } else if (arg === '--user-data-dir' && argv[i + 1]) {
       userDataDir = resolve(argv[++i]!)
     } else if (arg === '--hotkey' && argv[i + 1]) {
-      hotkey = argv[++i]!
+      hotkeyFlag = argv[++i]!
     } else if (arg === '--no-hotkey') {
       disableHotkey = true
     } else if (arg === '--quit-on-close') {
@@ -82,7 +109,7 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
     }
   }
 
-  return { mode, home, port, userDataDir, hotkey, disableHotkey, quitOnClose, smoke }
+  return { mode, home, port, userDataDir, hotkeyFlag, disableHotkey, quitOnClose, smoke }
 }
 
 const flags = parseDesktopFlags(process.argv.slice(2))
@@ -371,16 +398,18 @@ async function bootstrapDesktop(): Promise<void> {
     console.error('[apsis-desktop] Preload error:', detail)
   })
 
-  const handleNativeThemeSet = (event: Electron.IpcMainEvent, rawSource: unknown): void => {
-    if (!mainWindow || mainWindow.isDestroyed()) return
-    if (event.sender !== mainWindow.webContents) return
-    if (event.senderFrame !== mainWindow.webContents.mainFrame) return
+  const isTrustedMainFrameSender = (
+    event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
+  ): boolean => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    if (event.sender !== mainWindow.webContents) return false
+    if (event.senderFrame !== mainWindow.webContents.mainFrame) return false
     const senderUrl = event.senderFrame?.url ?? event.sender.getURL()
-    try {
-      if (new URL(senderUrl).origin !== hostOrigin) return
-    } catch {
-      return
-    }
+    return isTrustedOrigin(senderUrl, hostOrigin)
+  }
+
+  const handleNativeThemeSet = (event: Electron.IpcMainEvent, rawSource: unknown): void => {
+    if (!isTrustedMainFrameSender(event)) return
     if (
       typeof rawSource !== 'string' ||
       !VALID_NATIVE_THEME_SOURCES.has(rawSource as typeof nativeTheme.themeSource)
@@ -390,6 +419,52 @@ async function bootstrapDesktop(): Promise<void> {
     nativeTheme.themeSource = rawSource as typeof nativeTheme.themeSource
   }
   ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
+
+  // Grant ONLY `local-fonts` from our exact trusted local `hostOrigin` so Chromium `window.queryLocalFonts()` works in Settings
+  const permissionHandlers = createLocalFontsPermissionHandlers({
+    getHostOrigin: () => hostOrigin,
+    getMainWebContents: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null),
+  })
+  session.defaultSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) =>
+      permissionHandlers.permissionCheckHandler(webContents, permission, requestingOrigin, details),
+  )
+  session.defaultSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      permissionHandlers.permissionRequestHandler(webContents, permission, callback, details)
+    },
+  )
+
+  const hotkeyManager = createDesktopHotkeyManager({
+    userDataDir: app.getPath('userData'),
+    ...(flags.hotkeyFlag !== undefined ? { hotkeyFlag: flags.hotkeyFlag } : {}),
+    disableHotkey: flags.disableHotkey,
+    defaultHotkey: DEFAULT_DESKTOP_HOTKEY,
+    shortcutRegistrar: globalShortcut,
+    onTrigger: () => toggleWindowVisibility(),
+    warn: (message) => console.warn(message),
+  })
+
+  ipcMain.handle(DESKTOP_HOTKEY_GET_CHANNEL, (event) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return hotkeyManager.getState()
+  })
+
+  ipcMain.handle(DESKTOP_HOTKEY_SET_CHANNEL, (event, next: unknown) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return hotkeyManager.setHotkey(next)
+  })
+
+  ipcMain.handle(DESKTOP_HOTKEY_RESET_CHANNEL, (event) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return hotkeyManager.resetHotkey()
+  })
 
   // External popup windows open in system default browser instead of hijacking the app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -443,18 +518,8 @@ async function bootstrapDesktop(): Promise<void> {
   tray.on('click', () => showAndFocusWindow())
 
   let registeredHotkey = false
-  if (!flags.disableHotkey && !flags.smoke) {
-    try {
-      registeredHotkey = globalShortcut.register(flags.hotkey, () => {
-        toggleWindowVisibility()
-      })
-      if (!registeredHotkey) {
-        console.warn(`[apsis-desktop] Global shortcut "${flags.hotkey}" could not be registered (already in use).`)
-      }
-    } catch (hotkeyErr) {
-      registeredHotkey = false
-      console.warn(`[apsis-desktop] Global shortcut "${flags.hotkey}" registration failed:`, hotkeyErr)
-    }
+  if (!flags.smoke) {
+    registeredHotkey = hotkeyManager.registerInitial()
   }
 
   let cleanedUp = false
@@ -463,6 +528,11 @@ async function bootstrapDesktop(): Promise<void> {
     cleanedUp = true
     isQuitting = true
     ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
+    ipcMain.removeHandler(DESKTOP_HOTKEY_GET_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
+    session.defaultSession.setPermissionCheckHandler(null)
+    session.defaultSession.setPermissionRequestHandler(null)
     globalShortcut.unregisterAll()
     tray?.destroy()
     tray = null
@@ -520,6 +590,25 @@ async function bootstrapDesktop(): Promise<void> {
     )
     const nativeThemeMirroredSystem = await waitForThemeSource('system')
 
+    // Exercise `window.apsisDesktop` preload bridge (platform + IPC getGlobalHotkey + invalid accelerator rejection)
+    const apsisDesktopProbe = (await mainWindow.webContents.executeJavaScript(`(async () => {
+      const api = window.apsisDesktop;
+      if (!api || typeof api.getGlobalHotkey !== 'function') return { exposed: false };
+      const initial = await api.getGlobalHotkey();
+      const invalidRes = await api.setGlobalHotkey('');
+      return {
+        exposed: true,
+        platform: api.platform,
+        initial,
+        invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
+      };
+    })()`)) as {
+      exposed: boolean
+      platform?: string
+      initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
+      invalidRejected?: boolean
+    }
+
     process.stdout.write(
       '__APSIS_DESKTOP_SMOKE__' +
         JSON.stringify({
@@ -536,6 +625,7 @@ async function bootstrapDesktop(): Promise<void> {
           nativeThemeMirroredLight,
           nativeThemeRejectedInvalid,
           nativeThemeMirroredSystem,
+          apsisDesktopProbe,
         }) +
         '\n',
     )

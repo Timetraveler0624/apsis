@@ -96,6 +96,7 @@ export class MemoryIndexWorkerClient {
   private readonly pending = new Map<number, PendingRpc>()
   private activeWriteCount = 0
   private disposed = false
+  private embeddingConfigGeneration = 0
   private embeddingConfig: MemoryEmbeddingConfig
   private readonly modelsCacheDir: string
   private readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
@@ -212,6 +213,7 @@ export class MemoryIndexWorkerClient {
 
   async configureEmbedding(config: Partial<MemoryEmbeddingConfig>): Promise<{ modelKey: string }> {
     this.embeddingConfig = normalizeEmbeddingConfig(config)
+    this.embeddingConfigGeneration += 1
     if (!this.worker) {
       return { modelKey: '' }
     }
@@ -229,7 +231,7 @@ export class MemoryIndexWorkerClient {
     readonly allowDownloadWait?: boolean
     readonly timeoutMs?: number
   }): Promise<SyncEmbeddingsResponseData> {
-    if (this.embeddingConfig.mode === 'disabled') {
+    if (this.disposed || this.embeddingConfig.mode === 'disabled') {
       return { embeddedCount: 0, totalActiveCount: 0, modelKey: '' }
     }
     this.activeWriteCount += 1
@@ -257,11 +259,21 @@ export class MemoryIndexWorkerClient {
   async syncAllEmbeddings(options?: {
     readonly batchSize?: number
     readonly allowDownloadWait?: boolean
+    readonly shouldContinue?: () => boolean
   }): Promise<number> {
-    if (this.embeddingConfig.mode === 'disabled') return 0
+    if (this.disposed || this.embeddingConfig.mode === 'disabled') return 0
+    if (options?.shouldContinue && !options.shouldContinue()) return 0
+    const startGen = this.embeddingConfigGeneration
     const batchSize = Math.max(4, Math.min(128, options?.batchSize ?? 32))
     let totalEmbedded = 0
     for (let round = 0; round < 200; round += 1) {
+      if (
+        this.disposed ||
+        this.embeddingConfigGeneration !== startGen ||
+        (options?.shouldContinue && !options.shouldContinue())
+      ) {
+        break
+      }
       const step = await this.syncEmbeddings({
         batchSize,
         allowDownloadWait: options?.allowDownloadWait ?? true,

@@ -2,5 +2,11 @@
   "meta": {
     "title": "长期记忆系统",
     "description": "纯明文 Markdown 事实源、行级原子条目治理、独立线程中文检索索引与跨会话交接。"
+  },
+  "fields": {
+    "defaultSessionMemoryMode": {
+      "label": "新建单聊默认记忆模式",
+      "description": "全新非群聊会话在首轮对话前的默认记忆模式（write 读写 / readonly 只读 / incognito 无痕）；群聊会话仍默认保持只读。"
+    }
   }
 }

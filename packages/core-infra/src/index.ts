@@ -249,6 +249,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const listeners = new Set<(snapshot: ApsisCoreInfraSnapshot) => void>()
   const externalTopics = new Map<string, () => unknown>()
   const bridgeDisposers = new Map<string, () => void>()
+  const topicRevisionHighWater = new Map<string, number>()
 
   let sseBridge: CoreInfraWebBridgeHandle | undefined
   let inboxBurstBusy = false
@@ -396,6 +397,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  ctx.on('loader/volatile-update' as never, () => {
+    try {
+      scheduler.notifyConfigUpdated()
+      emitChange()
+    } catch (err) {
+      reportError('core-infra:volatile-update', err)
+    }
+  })
+
   const registerStreamTopic = <T>(topic: string, getSnapshot: () => T): (() => void) => {
     externalTopics.set(topic, getSnapshot)
     if (sseBridge) {
@@ -439,6 +449,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         getCoreSnapshot: buildSnapshot,
         getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
         rejectUnauthorized,
+        topicRevisions: topicRevisionHighWater,
       })
 
       const disposeUiModeRoute = mountUiModeWebRoute({

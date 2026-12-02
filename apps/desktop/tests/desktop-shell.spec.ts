@@ -58,6 +58,12 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           nativeThemeMirroredLight: boolean
           nativeThemeRejectedInvalid: boolean
           nativeThemeMirroredSystem: boolean
+          apsisDesktopProbe?: {
+            exposed: boolean
+            platform?: string
+            initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
+            invalidRejected?: boolean
+          }
         }>((resolve, reject) => {
           const child = spawn(
             electronBinary,
@@ -109,6 +115,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.nativeThemeMirroredLight).toBe(true)
         expect(result.nativeThemeRejectedInvalid).toBe(true)
         expect(result.nativeThemeMirroredSystem).toBe(true)
+        expect(result.apsisDesktopProbe?.exposed).toBe(true)
+        expect(result.apsisDesktopProbe?.platform).toBe(process.platform)
+        expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+S')
+        expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
+        expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)
 
         // Allow brief OS handle teardown and assert zero zombie Host process remains
         await new Promise(r => setTimeout(r, 250))

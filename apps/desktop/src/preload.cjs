@@ -1,9 +1,22 @@
 'use strict'
 
-const { ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer } = require('electron')
 
 const CHANNEL = 'apsis:desktop:native-theme-set'
+const HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
+const HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
+const HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 const VALID_SOURCES = new Set(['light', 'dark', 'system'])
+
+contextBridge.exposeInMainWorld(
+  'apsisDesktop',
+  Object.freeze({
+    platform: process.platform,
+    getGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_GET_CHANNEL),
+    setGlobalHotkey: (next) => ipcRenderer.invoke(HOTKEY_SET_CHANNEL, next),
+    resetGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_RESET_CHANNEL),
+  }),
+)
 
 let started = false
 let lastSent = null

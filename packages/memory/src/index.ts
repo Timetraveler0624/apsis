@@ -458,7 +458,7 @@ const EmbeddingConfigSchema = z.object({
   localModel: z.string().default(DEFAULT_LOCAL_EMBEDDING_MODEL),
   hfEndpoint: z.string().default('https://huggingface.co'),
   apiBaseUrl: z.string().default('https://api.openai.com/v1'),
-  apiKey: z.string().default(''),
+  apiKey: z.string().role('secret').default(''),
   apiModel: z.string().default('text-embedding-3-small'),
 })
 
@@ -508,6 +508,18 @@ export const Config = z.object({
         group: 'general',
         order: 15,
         i18nKey: 'apsis.memory.fields.defaultAgentId',
+      }),
+    ),
+  defaultSessionMemoryMode: z
+    .union([z.const('write'), z.const('readonly'), z.const('incognito')])
+    .default('write')
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'general',
+        order: 18,
+        i18nKey: 'apsis.memory.fields.defaultSessionMemoryMode',
       }),
     ),
   sharePublicFacts: z
@@ -627,6 +639,7 @@ export interface Config {
   maxDreamTokensPerRun?: number
   archiveInvalidatedAfterDays?: Volatile<number> | number
   defaultAgentId?: Volatile<string> | string
+  defaultSessionMemoryMode?: Volatile<SessionMemoryMode> | SessionMemoryMode
   sharePublicFacts?: Volatile<boolean> | boolean
   journalRolloverHour?: Volatile<number> | number
   recallTimeoutMs?: Volatile<number> | number
@@ -685,12 +698,20 @@ export function apply(ctx: Context, config: Config = {}): void {
   const traceLogger = new MemoryTraceLogger(topology.externalTraceLogFile)
 
   const getDefaultAgentId = (): string => {
-    const raw = readVolatile(config.defaultAgentId, 'default').trim() || 'default'
+    const raw = readVolatile(liveCfg().defaultAgentId ?? config.defaultAgentId, 'default').trim() || 'default'
     try {
       return assertSafeAgentSlug(raw)
     } catch {
       return 'default'
     }
+  }
+
+  const getDefaultSessionMemoryMode = (): SessionMemoryMode => {
+    const raw = readVolatile(
+      liveCfg().defaultSessionMemoryMode ?? config.defaultSessionMemoryMode,
+      'write',
+    )
+    return raw === 'readonly' || raw === 'incognito' ? raw : 'write'
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
@@ -851,11 +872,49 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerEmbeddingSignatures = new Map<string, string>()
+  const workerEmbeddingGenerations = new Map<string, number>()
+  const pendingEmbeddingBackfillAgents = new Set<string>()
+  const persistedSessionModeLogKeys = new Map<string, string>()
+  let wasMemoryEnabledForEmbedding = isMemoryEnabled()
+
+  const nextWorkerEmbeddingGeneration = (agentId: string): number => {
+    const next = (workerEmbeddingGenerations.get(agentId) ?? 0) + 1
+    workerEmbeddingGenerations.set(agentId, next)
+    return next
+  }
 
   const getEffectiveEmbeddingConfig = (): MemoryEmbeddingConfig =>
     normalizeEmbeddingConfig(
       readVolatile(liveCfg().embedding ?? config.embedding, DEFAULT_MEMORY_EMBEDDING_CONFIG),
     )
+
+  const runGatedEmbeddingBackfill = (
+    agentId: string,
+    client: MemoryIndexWorkerClient,
+    expectedGen: number,
+  ): Promise<number | undefined> => {
+    const embedCfg = getEffectiveEmbeddingConfig()
+    if (embedCfg.mode === 'disabled') {
+      pendingEmbeddingBackfillAgents.delete(agentId)
+      return Promise.resolve(undefined)
+    }
+    if (disposed || !isMemoryEnabled()) {
+      pendingEmbeddingBackfillAgents.add(agentId)
+      return Promise.resolve(undefined)
+    }
+    if (workerEmbeddingGenerations.get(agentId) !== expectedGen) {
+      return Promise.resolve(undefined)
+    }
+    pendingEmbeddingBackfillAgents.delete(agentId)
+    return client.syncAllEmbeddings({
+      allowDownloadWait: false,
+      shouldContinue: () =>
+        !disposed &&
+        isMemoryEnabled() &&
+        workerEmbeddingGenerations.get(agentId) === expectedGen &&
+        getEffectiveEmbeddingConfig().mode !== 'disabled',
+    })
+  }
 
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
@@ -896,9 +955,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       workerEmbeddingSignatures.set(agentId, embedSig)
     } else if (workerEmbeddingSignatures.get(agentId) !== embedSig) {
       workerEmbeddingSignatures.set(agentId, embedSig)
+      const gen = nextWorkerEmbeddingGeneration(agentId)
       void client
         .configureEmbedding(embedCfg)
-        .then(() => client!.syncAllEmbeddings({ allowDownloadWait: false }))
+        .then(() => runGatedEmbeddingBackfill(agentId, client!, gen))
         .catch(() => {})
     }
     return client
@@ -2089,7 +2149,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // Sessions awaiting interrupted delete retry are forced `'readonly'` (`R2-P2-04`)!
     if (pendingDel) return 'readonly'
-    return 'write'
+    return getDefaultSessionMemoryMode()
   }
 
   const getSessionModeReason = (
@@ -2168,8 +2228,57 @@ export function apply(ctx: Context, config: Config = {}): void {
       modeReason: effectiveReason,
       ...(isGroup ? { isGroupSession: true } : {}),
     })
+    persistedSessionModeLogKeys.set(sid, `${mode}:${effectiveReason}`)
     tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', { mode, reason: effectiveReason })
     emitChange()
+  }
+
+  const ensureSoloSessionModePersisted = (
+    session: Session,
+  ): { readonly mode: SessionMemoryMode; readonly reason?: SessionMemoryModeReason } | undefined => {
+    if (isSubagentSession(session) || isSharedGroupSession(session)) {
+      return undefined
+    }
+    hydrateSessionFromLog(session)
+    const sid = String(session.id).replace(/^s_/, '')
+    const ledgerEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    const events = readSessionEventsSafe(session)
+    const logMeta = extractSessionLogGovernanceMeta(events)
+    const resolvedMode: SessionMemoryMode =
+      logMeta.mode ?? ledgerEntry?.mode ?? sessionModes.get(sid) ?? getDefaultSessionMemoryMode()
+    const resolvedReason: SessionMemoryModeReason | undefined =
+      logMeta.modeReason ??
+      ledgerEntry?.modeReason ??
+      sessionModeReasons.get(sid) ??
+      (resolvedMode === 'write' ? undefined : 'user')
+
+    setHotSessionMapEntry(sessionModes, sid, resolvedMode)
+    if (resolvedReason) {
+      setHotSessionMapEntry(sessionModeReasons, sid, resolvedReason)
+    }
+
+    if (
+      ledgerEntry?.mode !== resolvedMode ||
+      (resolvedReason !== undefined && ledgerEntry?.modeReason !== resolvedReason)
+    ) {
+      upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+        mode: resolvedMode,
+        ...(resolvedReason ? { modeReason: resolvedReason } : {}),
+      })
+    }
+
+    const logKey = `${resolvedMode}:${resolvedReason ?? ''}`
+    if (logMeta.mode !== resolvedMode && persistedSessionModeLogKeys.get(sid) !== logKey) {
+      persistedSessionModeLogKeys.set(sid, logKey)
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+        mode: resolvedMode,
+        ...(resolvedReason ? { reason: resolvedReason } : {}),
+      })
+    } else if (logMeta.mode === resolvedMode) {
+      persistedSessionModeLogKeys.set(sid, logKey)
+    }
+
+    return resolvedReason ? { mode: resolvedMode, reason: resolvedReason } : { mode: resolvedMode }
   }
 
   const lockSessionReadonlyOnFork = (
@@ -2200,6 +2309,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       modeReason: 'fork_readonly',
       isSeededFork: true,
     })
+    persistedSessionModeLogKeys.set(sid, 'readonly:fork_readonly')
     tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
       mode: 'readonly',
       reason: 'fork_readonly',
@@ -2265,6 +2375,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
+    persistedSessionModeLogKeys.delete(sid)
+    persistedSessionModeLogKeys.delete(cleanSid)
   }
 
   ctx.on('session/disposed', session => {
@@ -2472,8 +2584,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       const sid = String(payload.agent.session.id)
-      // Once the first step enters, this session's memory mode is permanently locked!
+      // Once the first step enters, this session's memory mode is permanently locked and persisted (`P0-1`)!
       sessionStartedCache.add(sid)
+      ensureSoloSessionModePersisted(payload.agent.session)
 
       if (!isMemoryEnabled()) {
         return decision
@@ -2623,21 +2736,22 @@ export function apply(ctx: Context, config: Config = {}): void {
       const memoryEnabled = isMemoryEnabled()
       syncEnabledGovernanceMeta()
 
-      if (
-        !memoryEnabled &&
-        event.type === 'user/message' &&
-        event.data &&
-        typeof event.data === 'object'
-      ) {
+      if (event.type === 'user/message' && event.data && typeof event.data === 'object') {
         const srcKind = (event.data as { source?: { kind?: string } }).source?.kind
-        if ((srcKind === 'user' || srcKind === 'retry') && !openDisabledTurnStartSeqs.has(sid)) {
-          openDisabledTurnStartSeqs.set(sid, Math.max(1, Number(event.seq ?? 1)))
+        if (srcKind === 'user' || srcKind === 'retry') {
+          ensureSoloSessionModePersisted(session)
         }
-        return
+        if (!memoryEnabled) {
+          if ((srcKind === 'user' || srcKind === 'retry') && !openDisabledTurnStartSeqs.has(sid)) {
+            openDisabledTurnStartSeqs.set(sid, Math.max(1, Number(event.seq ?? 1)))
+          }
+          return
+        }
       }
 
       if (event.type === 'turn/start') {
         sessionStartedCache.add(sid)
+        ensureSoloSessionModePersisted(session)
         if (!memoryEnabled) {
           const evSeq = Math.max(1, Number(event.seq ?? 1))
           const prevOpen = openDisabledTurnStartSeqs.get(sid)
@@ -2719,11 +2833,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       ) {
         const msgId = (event.data as { id: string }).id
         sessionRootUserMsgIds.set(sid, msgId)
+        const persisted = ensureSoloSessionModePersisted(session)
         const thisEvents = readSessionEventsSafe(session)
         const thisSeeded = isSeededForkSession(session, thisEvents)
         const ledger = upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
           origin: 'foreground',
           rootUserMessageId: msgId,
+          ...(persisted
+            ? {
+                mode: persisted.mode,
+                ...(persisted.reason ? { modeReason: persisted.reason } : {}),
+              }
+            : {}),
           ...(thisSeeded ? { isSeededFork: true } : {}),
         })
         for (const [knownSid, entry] of Object.entries(ledger.sessions)) {
@@ -6298,7 +6419,9 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
 
     const readCachedSolo = (): string | null => {
-      if (!readVolatile(config.enableAwaySoloSummary, true)) return null
+      if (!readVolatile(liveCfg().enableAwaySoloSummary ?? config.enableAwaySoloSummary, true)) {
+        return null
+      }
       const known = cas.getKnownHash(paths.itemFiles.experiences)
       if (known !== undefined && st.soloCache?.sha256 === known) {
         return st.soloCache.summary
@@ -6376,10 +6499,11 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     return {
       revision: globalRevision,
       defaultAgentId,
+      defaultSessionMemoryMode: getDefaultSessionMemoryMode(),
       memoryRootDir: topology.memoryRootDir,
       externalIndexDir: topology.externalIndexRootDir,
-      sharePublicFacts: readVolatile(config.sharePublicFacts, true),
-      journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
+      sharePublicFacts: readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true),
+      journalRolloverHour: readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
       watcherActive: watcher.isActive,
       sessionModes: modesObj,
       sessionModeReasons: reasonsObj,
@@ -6529,10 +6653,72 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     },
   }
 
+  ctx.on('loader/volatile-update' as never, () => {
+    try {
+      if (disposed) return
+      const enabledNow = isMemoryEnabled()
+      const flippedBackOn = !wasMemoryEnabledForEmbedding && enabledNow
+      wasMemoryEnabledForEmbedding = enabledNow
+      syncEnabledGovernanceMeta()
+      if (
+        !enabledNow ||
+        !readVolatile(liveCfg().autoDreamOnIdle ?? config.autoDreamOnIdle, true)
+      ) {
+        cancelAllIdleDreamTimers()
+      }
+      const embedCfg = getEffectiveEmbeddingConfig()
+      const embedSig = JSON.stringify(embedCfg)
+      for (const [agentId, client] of workerClients.entries()) {
+        const sigChanged = workerEmbeddingSignatures.get(agentId) !== embedSig
+        if (!enabledNow) {
+          // Immediately invalidate any in-progress batch backfill loop so disabled memory never makes outbound calls (`P1-2`).
+          nextWorkerEmbeddingGeneration(agentId)
+          if (embedCfg.mode !== 'disabled') {
+            pendingEmbeddingBackfillAgents.add(agentId)
+          } else {
+            pendingEmbeddingBackfillAgents.delete(agentId)
+          }
+          if (sigChanged) {
+            workerEmbeddingSignatures.set(agentId, embedSig)
+            void client.configureEmbedding(embedCfg).catch(err => {
+              reportError(`memory:embedding-reconfigure:${agentId}`, err)
+            })
+          }
+          continue
+        }
+
+        if (sigChanged) {
+          workerEmbeddingSignatures.set(agentId, embedSig)
+          const gen = nextWorkerEmbeddingGeneration(agentId)
+          void client
+            .configureEmbedding(embedCfg)
+            .then(() => runGatedEmbeddingBackfill(agentId, client, gen))
+            .catch(err => {
+              reportError(`memory:embedding-reconfigure:${agentId}`, err)
+            })
+        } else if (
+          embedCfg.mode !== 'disabled' &&
+          (flippedBackOn || pendingEmbeddingBackfillAgents.has(agentId))
+        ) {
+          const gen = nextWorkerEmbeddingGeneration(agentId)
+          void runGatedEmbeddingBackfill(agentId, client, gen).catch(err => {
+            reportError(`memory:embedding-backfill:${agentId}`, err)
+          })
+        }
+      }
+      emitChange()
+    } catch (err) {
+      reportError('memory:volatile-update', err)
+    }
+  })
+
   ctx.provide('apsisMemory', memoryService)
 
   ctx.effect(() => async () => {
     disposed = true
+    pendingEmbeddingBackfillAgents.clear()
+    workerEmbeddingGenerations.clear()
+    persistedSessionModeLogKeys.clear()
     for (const timer of quietTagTimers.values()) {
       clearTimeout(timer)
     }

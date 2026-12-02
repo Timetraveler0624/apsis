@@ -126,6 +126,7 @@ export class BackgroundTaskScheduler {
 
   private manualForegroundBusy = false
   private cooldownTimer: ReturnType<typeof setTimeout> | undefined
+  private cooldownStartedAtMs: number | undefined
   private disposed = false
   private nextSeq = 1
   private revision = 1
@@ -213,6 +214,28 @@ export class BackgroundTaskScheduler {
     this.armCooldownTimer()
     this.notifyChanged()
     // Non-preemptible urgent tasks can still run even during cooldown
+    this.pump()
+  }
+
+  /**
+   * Re-evaluate volatile concurrency/cooldown settings and pump queued tasks if capacity opened up.
+   */
+  notifyConfigUpdated(): void {
+    if (this.disposed) return
+    if (this.cooldownTimer !== undefined) {
+      const newCooldownMs = this.effectiveCooldownMs()
+      const elapsed =
+        this.cooldownStartedAtMs !== undefined
+          ? Math.max(0, Date.now() - this.cooldownStartedAtMs)
+          : 0
+      const remaining = newCooldownMs - elapsed
+      if (remaining <= 0) {
+        this.clearCooldownTimer()
+      } else {
+        this.armCooldownTimer(remaining, true)
+      }
+    }
+    this.revision += 1
     this.pump()
   }
 
@@ -468,15 +491,18 @@ export class BackgroundTaskScheduler {
     return Math.max(0, Math.min(60_000, Math.floor(raw)))
   }
 
-  private armCooldownTimer(): void {
+  private armCooldownTimer(delayOverride?: number, preserveStartTime = false): void {
+    const prevStart = preserveStartTime ? this.cooldownStartedAtMs : undefined
     this.clearCooldownTimer()
-    const delay = this.effectiveCooldownMs()
+    const delay = delayOverride ?? this.effectiveCooldownMs()
     if (delay <= 0) {
       this.pump()
       return
     }
+    this.cooldownStartedAtMs = prevStart ?? Date.now()
     this.cooldownTimer = setTimeout(() => {
       this.cooldownTimer = undefined
+      this.cooldownStartedAtMs = undefined
       this.notifyChanged()
       this.pump()
     }, delay)
@@ -488,6 +514,7 @@ export class BackgroundTaskScheduler {
       clearTimeout(this.cooldownTimer)
       this.cooldownTimer = undefined
     }
+    this.cooldownStartedAtMs = undefined
   }
 
   private preemptRunningTasks(): void {

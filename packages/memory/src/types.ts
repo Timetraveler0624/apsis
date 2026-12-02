@@ -283,6 +283,7 @@ export interface AgentMemoryView {
 export interface ApsisMemorySnapshot {
   readonly revision: number
   readonly defaultAgentId: string
+  readonly defaultSessionMemoryMode?: SessionMemoryMode
   readonly memoryRootDir: string
   readonly externalIndexDir: string
   readonly sharePublicFacts: boolean
@@ -415,6 +416,7 @@ export interface MemoryEditableSettings {
   enabled: boolean
   memoryRootDir: string
   defaultAgentId: string
+  defaultSessionMemoryMode?: SessionMemoryMode
   sharePublicFacts: boolean
   journalRolloverHour: number
   recallTimeoutMs: number

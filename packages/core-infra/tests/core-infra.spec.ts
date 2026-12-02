@@ -898,4 +898,230 @@ describe('Phase 3 Review Batch 1: Budget Isolation (§5-②), Reasoning Token Ac
     expect(exploded.body.error).toBe('Internal server error')
     expect(String(exploded.body.error)).not.toContain('Cannot read properties')
   })
+
+  it('recomputes model slots, scheduler, and usage budgets and publishes SSE topic on loader/volatile-update', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'apsis-core-infra-volatile-'))
+    const ctx = new Context()
+    let organizer = { provider: '', model: '' }
+    let judge = { provider: '', model: '' }
+    let yieldCooldownMs = 1500
+    let maxConcurrentTasks = 1
+    let dailyBackgroundTokenBudget = 500_000
+    let dailyForegroundTokenBudget = 0
+
+    // Mount a minimal mock webServer + connection gate so SSE publishing is exercised end-to-end
+    const sseHandlers = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    ctx.provide('connection' as never, {
+      requestRejection: () => undefined,
+    } as never)
+    ctx.provide('webServer' as never, {
+      register: (route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+        sseHandlers.set(route.path, route.handler)
+        return () => sseHandlers.delete(route.path)
+      },
+    } as never)
+
+    try {
+      ctx.plugin(childCtx => {
+        CoreInfraPlugin.apply(childCtx, {
+          storageDir: tempDir,
+          organizerModel: { get: () => organizer } as never,
+          judgeModel: { get: () => judge } as never,
+          yieldCooldownMs: { get: () => yieldCooldownMs } as never,
+          maxConcurrentTasks: { get: () => maxConcurrentTasks } as never,
+          dailyBackgroundTokenBudget: { get: () => dailyBackgroundTokenBudget } as never,
+          dailyForegroundTokenBudget: { get: () => dailyForegroundTokenBudget } as never,
+        })
+      })
+
+      await sleep(30)
+      const core = ctx.apsisCoreInfra
+      const initial = core.getSnapshot()
+      expect(initial.modelSlots.organizer.configured).toBeNull()
+      expect(initial.scheduler.maxConcurrent).toBe(1)
+      expect(initial.scheduler.yieldCooldownMs).toBe(1500)
+      expect(initial.usage.dailyTokenBudget).toBe(500_000)
+      expect(initial.usage.dailyForegroundTokenBudget).toBe(0)
+
+      // Open a mock SSE subscriber to verify `'core-infra'` push frame
+      const sseChunks: string[] = []
+      const sseReq = Readable.from([]) as unknown as IncomingMessage
+      sseReq.method = 'GET'
+      sseReq.url = APSIS_MULTIPLEX_STREAM_PATH
+      sseReq.headers = {}
+      const sseRes = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead: () => sseRes,
+        flushHeaders: () => {},
+        write: (chunk: string) => {
+          sseChunks.push(chunk)
+          return true
+        },
+        once: () => {},
+        end: () => {
+          sseRes.writableEnded = true
+        },
+      } as unknown as ServerResponse
+      sseHandlers.get(APSIS_MULTIPLEX_STREAM_PATH)?.(sseReq, sseRes)
+      expect(sseChunks.length).toBe(1) // welcome frame
+
+      const observed: Array<ReturnType<typeof core.getSnapshot>> = []
+      const unsub = core.subscribe(snap => observed.push(snap))
+
+      // Mutate all 6 volatile fields and emit `loader/volatile-update`
+      organizer = { provider: 'openai', model: 'gpt-4.1-mini' }
+      judge = { provider: 'deepseek', model: 'deepseek-chat' }
+      yieldCooldownMs = 400
+      maxConcurrentTasks = 3
+      dailyBackgroundTokenBudget = 1_200_000
+      dailyForegroundTokenBudget = 250_000
+      ;(ctx as unknown as { emit(name: string): void }).emit('loader/volatile-update')
+
+      expect(observed).toHaveLength(1)
+      const updated = observed[0]!
+      expect(updated.revision).toBeGreaterThan(initial.revision)
+      expect(updated.modelSlots.revision).toBeGreaterThan(initial.modelSlots.revision)
+      expect(updated.modelSlots.organizer.configured).toEqual({ provider: 'openai', model: 'gpt-4.1-mini' })
+      expect(updated.modelSlots.judge.configured).toEqual({ provider: 'deepseek', model: 'deepseek-chat' })
+      expect(updated.scheduler.maxConcurrent).toBe(3)
+      expect(updated.scheduler.yieldCooldownMs).toBe(400)
+      expect(updated.usage.dailyTokenBudget).toBe(1_200_000)
+      expect(updated.usage.dailyForegroundTokenBudget).toBe(250_000)
+
+      // Wait for throttled SSE flush (150ms default) and verify pushed `'core-infra'` topic frame
+      await sleep(220)
+      const topicFrameRaw = sseChunks.find(c => c.includes('"type":"topic"') && c.includes('"topic":"core-infra"'))
+      expect(topicFrameRaw).toBeDefined()
+      const frame = JSON.parse(topicFrameRaw!.replace(/^data:\s*/, '').trim()) as {
+        data: {
+          modelSlots: { organizer: { configured: { model: string } } }
+          scheduler: { maxConcurrent: number }
+          usage: { dailyTokenBudget: number; dailyForegroundTokenBudget: number }
+        }
+      }
+      expect(frame.data.modelSlots.organizer.configured.model).toBe('gpt-4.1-mini')
+      expect(frame.data.scheduler.maxConcurrent).toBe(3)
+      expect(frame.data.usage.dailyTokenBudget).toBe(1_200_000)
+      expect(frame.data.usage.dailyForegroundTokenBudget).toBe(250_000)
+
+      unsub()
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[P2-13] reschedules or immediately releases active scheduler cooldown when yieldCooldownMs shrinks to a smaller non-zero value', async () => {
+    let cooldownMs = 2000
+    const scheduler = new BackgroundTaskScheduler({
+      getYieldCooldownMs: () => cooldownMs,
+      getMaxConcurrent: () => 1,
+    })
+
+    try {
+      // Trigger foreground busy -> idle so a 2000ms cooldown timer is armed
+      scheduler.notifyForegroundActivity(true)
+      scheduler.notifyForegroundActivity(false)
+      expect(scheduler.getSnapshot().yieldCooldownActive).toBe(true)
+
+      let ranAt: number | null = null
+      const t0 = Date.now()
+      const handle = scheduler.enqueue({
+        kind: 'test:cooldown-shrink',
+        label: 'Cooldown shrink test',
+        preemptible: true,
+        run: async () => {
+          ranAt = Date.now()
+          return 'ok'
+        },
+      })
+
+      await sleep(15)
+      expect(ranAt).toBeNull()
+
+      // Shrink cooldown from 2000ms -> 5ms (still non-zero!) and notifyConfigUpdated()
+      cooldownMs = 5
+      scheduler.notifyConfigUpdated()
+
+      const res = await handle.result
+      expect(res).toBe('ok')
+      expect(ranAt).not.toBeNull()
+      // Must release promptly instead of waiting out the original 2000ms timer
+      expect((ranAt ?? 0) - t0).toBeLessThan(350)
+      expect(scheduler.getSnapshot().yieldCooldownActive).toBe(false)
+    } finally {
+      await scheduler.dispose()
+    }
+  })
+
+  it('[P2-5a] preserves monotonic SSE topic revision across unregistration and re-registration (e.g. ui-weather hot-reload)', async () => {
+    const handlers = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()
+    const webServer = {
+      register: (route: { path: string; handler: (req: IncomingMessage, res: ServerResponse) => void }) => {
+        handlers.set(route.path, route.handler)
+        return () => handlers.delete(route.path)
+      },
+    } as never
+
+    const bridge = mountCoreInfraWebRoutes({
+      webServer,
+      getCoreSnapshot: () => ({ ok: true }) as never,
+      getUsageRecordsPage: () => ({ offset: 0, limit: 20, total: 0, records: [] }),
+      rejectUnauthorized: () => undefined,
+      throttleMs: 20,
+    })
+
+    try {
+      const sseChunks: string[] = []
+      const sseReq = Readable.from([]) as unknown as IncomingMessage
+      sseReq.method = 'GET'
+      sseReq.url = APSIS_MULTIPLEX_STREAM_PATH
+      sseReq.headers = {}
+      const sseRes = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead: () => sseRes,
+        flushHeaders: () => {},
+        write: (chunk: string) => {
+          sseChunks.push(chunk)
+          return true
+        },
+        once: () => {},
+        end: () => {
+          sseRes.writableEnded = true
+        },
+      } as unknown as ServerResponse
+      handlers.get(APSIS_MULTIPLEX_STREAM_PATH)?.(sseReq, sseRes)
+
+      let state = { seq: 'v1' }
+      const unreg1 = bridge.registerTopic('ui-weather', () => state)
+      state = { seq: 'v2' }
+      bridge.publishTopic('ui-weather')
+      state = { seq: 'v3' }
+      bridge.publishTopic('ui-weather')
+      await sleep(50)
+
+      // Unregister topic (hot-disable ui-shell) and re-register (hot-re-enable ui-shell)
+      unreg1()
+      state = { seq: 'v4-re-enabled' }
+      const unreg2 = bridge.registerTopic('ui-weather', () => state)
+      await sleep(50)
+
+      const weatherFrames = sseChunks
+        .filter(c => c.includes('"topic":"ui-weather"'))
+        .map(c => JSON.parse(c.replace(/^data:\s*/, '').trim()) as { revision: number; data: { seq: string } })
+
+      expect(weatherFrames.length).toBeGreaterThanOrEqual(2)
+      const firstBatchRev = weatherFrames[0]!.revision
+      const reRegisteredFrame = weatherFrames.at(-1)!
+      expect(reRegisteredFrame.data.seq).toBe('v4-re-enabled')
+      expect(reRegisteredFrame.revision).toBeGreaterThan(firstBatchRev)
+      expect(reRegisteredFrame.revision).toBe(4)
+
+      unreg2()
+    } finally {
+      bridge.dispose()
+    }
+  })
 })

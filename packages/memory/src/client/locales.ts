@@ -27,6 +27,8 @@ export type MemoryLocaleKey =
   | 'fields.memoryRootDir.hint'
   | 'fields.defaultAgentId'
   | 'fields.defaultAgentId.hint'
+  | 'fields.defaultSessionMemoryMode'
+  | 'fields.defaultSessionMemoryMode.hint'
   | 'fields.sharePublicFacts'
   | 'fields.sharePublicFacts.hint'
   | 'fields.journalRolloverHour'
@@ -69,6 +71,8 @@ export const zh: Record<MemoryLocaleKey, string> = {
   'fields.memoryRootDir.hint': '存放纯 Markdown 记忆文件的根目录（留空使用默认 $DSH_HOME/memory）；修改后需重启生效。',
   'fields.defaultAgentId': '默认记忆角色 ID',
   'fields.defaultAgentId.hint': '未显式绑定角色的单聊会话所使用的默认记忆分桶 ID（默认 default）。',
+  'fields.defaultSessionMemoryMode': '新建单聊默认记忆模式',
+  'fields.defaultSessionMemoryMode.hint': '全新非群聊会话的默认记忆模式（读写 / 只读 / 无痕），群聊仍默认保持只读。',
   'fields.sharePublicFacts': '共享公共客观事实',
   'fields.sharePublicFacts.hint': '允许各角色共同读取 shared/facts.md 中的公共客观环境与设备事实。',
   'fields.journalRolloverHour': '手记日切时刻（小时）',
@@ -112,6 +116,8 @@ export const en: Record<MemoryLocaleKey, string> = {
   'fields.memoryRootDir.hint': 'Root directory storing plain Markdown memory files (leave empty for $DSH_HOME/memory); requires restart to take effect.',
   'fields.defaultAgentId': 'Default Memory Agent ID',
   'fields.defaultAgentId.hint': 'Default memory bucket ID for sessions without an explicit agent binding (default: default).',
+  'fields.defaultSessionMemoryMode': 'Default Session Memory Mode',
+  'fields.defaultSessionMemoryMode.hint': 'Default memory mode for new non-group sessions (write, readonly, or incognito); group sessions remain readonly by default.',
   'fields.sharePublicFacts': 'Share Public Objective Facts',
   'fields.sharePublicFacts.hint': 'Allow all agents to read objective shared environment facts from shared/facts.md.',
   'fields.journalRolloverHour': 'Journal Daily Rollover Hour',

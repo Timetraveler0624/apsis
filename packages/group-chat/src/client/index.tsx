@@ -5,12 +5,20 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type { CompactGroupSessionResult } from '../compaction.js'
 import type {
   ApsisGroupChatSnapshot,
+  DeleteGroupSessionResult,
+  EnqueuedGroupTurnResult,
   GroupChatClientActionRequest,
   GroupChatEditableSettings,
+  GroupMemoryMode,
+  GroupMessagesPageResult,
+  GroupRoomStreamEvent,
   GroupRoutingMode,
+  GroupSendAttachmentInput,
   GroupSessionView,
+  GroupSpeakerAttributionView,
 } from '../types.js'
 
 import {
@@ -30,7 +38,9 @@ interface OptionalCoreInfraStreamClient {
 
 const SNAPSHOT_ENDPOINT = '/api/apsis/groups/snapshot'
 const ACTIONS_ENDPOINT = '/api/apsis/groups/actions'
+const STREAM_ENDPOINT = '/api/apsis/groups/stream'
 const SETTINGS_FORM_ID = 'apsis-group-chat'
+const READ_ONLY_ACTIONS = new Set<string>(['get_messages', 'get_speakers'])
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
@@ -38,18 +48,88 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
+export interface GroupClientUpdateRosterPatch {
+  readonly title?: string
+  readonly topic?: string
+  readonly memberAgentIds?: readonly string[]
+  readonly maxRelayHops?: number
+  readonly routingMode?: GroupRoutingMode
+  readonly hideHumanIdentity?: boolean
+  readonly humanBio?: string
+  readonly userPersonaId?: string
+}
+
+export interface GroupClientSendMessageInput {
+  readonly sessionId: string
+  readonly text?: string
+  readonly attachments?: readonly GroupSendAttachmentInput[]
+}
+
 export interface ApsisGroupChatClientService {
   readonly store: SnapshotStore<ApsisGroupChatSnapshot | null>
   refresh(): Promise<void>
-  invokeAction<R = unknown>(request: GroupChatClientActionRequest): Promise<R>
+  invokeAction<R = unknown>(
+    request: GroupChatClientActionRequest,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R>
   createGroup(input: {
     readonly title?: string
+    readonly topic?: string
     readonly memberAgentIds: readonly string[]
     readonly maxRelayHops?: number
     readonly routingMode?: GroupRoutingMode
+    readonly memoryMode?: GroupMemoryMode
+    readonly hideHumanIdentity?: boolean
+    readonly humanBio?: string
+    readonly userPersonaId?: string
+    readonly cwd?: string
   }): Promise<GroupSessionView>
-  stopRelay(sessionId: string, abortActiveStream?: boolean): Promise<void>
-  compactGroup(sessionId: string): Promise<void>
+  openGroup(sessionId: string): Promise<GroupSessionView>
+  getMessages(
+    sessionId: string,
+    options?: { readonly beforeSeq?: number; readonly limit?: number },
+  ): Promise<GroupMessagesPageResult>
+  updateRoster(
+    input: { readonly sessionId: string } & GroupClientUpdateRosterPatch,
+  ): Promise<GroupSessionView>
+  updateRoster(
+    sessionId: string,
+    patch: GroupClientUpdateRosterPatch,
+  ): Promise<GroupSessionView>
+  sendMessage(input: GroupClientSendMessageInput): Promise<EnqueuedGroupTurnResult>
+  sendMessage(
+    sessionId: string,
+    input:
+      | string
+      | {
+          readonly text?: string
+          readonly attachments?: readonly GroupSendAttachmentInput[]
+        },
+  ): Promise<EnqueuedGroupTurnResult>
+  stopRelay(
+    sessionId: string,
+    abortActiveStream?: boolean,
+  ): Promise<{ readonly stopped: boolean }>
+  compactGroup(
+    sessionId: string,
+    options?: number | { readonly keepRecentMessages?: number },
+  ): Promise<CompactGroupSessionResult>
+  deleteGroup(sessionId: string): Promise<DeleteGroupSessionResult>
+  getSpeakers(
+    sessionId: string,
+    options?: {
+      readonly messageIds?: readonly string[]
+      readonly sinceTurn?: number
+    },
+  ): Promise<{
+    readonly sessionId: string
+    readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
+  }>
+  subscribeRoomStream(
+    sessionId: string,
+    onEvent: (event: GroupRoomStreamEvent) => void,
+    options?: { readonly onError?: (err: unknown) => void },
+  ): () => void
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -67,9 +147,10 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 export const name = 'apsis-group-chat-client'
 export const inject = ['locale', 'slots', 'configForms']
 
-export function apply(ctx: Context): () => void {
+export function apply(ctx: Context): void {
   let disposed = false
   const store = createSnapshotStore<ApsisGroupChatSnapshot | null>(null)
+  const activeRoomStreams = new Set<EventSource>()
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
 
@@ -131,7 +212,10 @@ export function apply(ctx: Context): () => void {
     void refreshSnapshot()
   }
 
-  const invokeAction = async <R = unknown>(request: GroupChatClientActionRequest): Promise<R> => {
+  const invokeAction = async <R = unknown>(
+    request: GroupChatClientActionRequest,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R> => {
     const resp = await fetch(ACTIONS_ENDPOINT, {
       method: 'POST',
       credentials: 'same-origin',
@@ -146,13 +230,100 @@ export function apply(ctx: Context): () => void {
     }
     if (!resp.ok || payload.ok === false) {
       const err = new Error(payload.error || `HTTP ${String(resp.status)} calling ${request.action}`)
+      ;(err as Error & { status?: number }).status = resp.status
       if (payload.code) {
         ;(err as Error & { code?: string }).code = payload.code
       }
       throw err
     }
-    await refreshSnapshot()
+    const shouldRefresh =
+      options?.skipRefresh !== true && !READ_ONLY_ACTIONS.has(request.action)
+    if (shouldRefresh) {
+      await refreshSnapshot()
+    }
     return payload.result as R
+  }
+
+  const updateRoster: ApsisGroupChatClientService['updateRoster'] = (
+    sessionOrInput: string | ({ readonly sessionId: string } & GroupClientUpdateRosterPatch),
+    maybePatch?: GroupClientUpdateRosterPatch,
+  ): Promise<GroupSessionView> => {
+    const payload =
+      typeof sessionOrInput === 'string'
+        ? { sessionId: sessionOrInput, ...(maybePatch ?? {}) }
+        : sessionOrInput
+    return invokeAction<GroupSessionView>({
+      action: 'update_roster',
+      ...payload,
+    })
+  }
+
+  const sendMessage: ApsisGroupChatClientService['sendMessage'] = (
+    sessionOrInput: string | GroupClientSendMessageInput,
+    maybePayload?:
+      | string
+      | {
+          readonly text?: string
+          readonly attachments?: readonly GroupSendAttachmentInput[]
+        },
+  ): Promise<EnqueuedGroupTurnResult> => {
+    const normalized: GroupClientSendMessageInput =
+      typeof sessionOrInput === 'string'
+        ? typeof maybePayload === 'string'
+          ? { sessionId: sessionOrInput, text: maybePayload }
+          : {
+              sessionId: sessionOrInput,
+              ...(maybePayload?.text === undefined ? {} : { text: maybePayload.text }),
+              ...(maybePayload?.attachments === undefined
+                ? {}
+                : { attachments: maybePayload.attachments }),
+            }
+        : sessionOrInput
+    return invokeAction<EnqueuedGroupTurnResult>({
+      action: 'send_message',
+      sessionId: normalized.sessionId,
+      ...(normalized.text === undefined ? {} : { text: normalized.text }),
+      ...(normalized.attachments === undefined ? {} : { attachments: normalized.attachments }),
+    })
+  }
+
+  const subscribeRoomStream: ApsisGroupChatClientService['subscribeRoomStream'] = (
+    sessionId,
+    onEvent,
+    options,
+  ) => {
+    if (disposed || typeof EventSource === 'undefined') {
+      return () => {}
+    }
+    const url = `${STREAM_ENDPOINT}?sessionId=${encodeURIComponent(sessionId)}`
+    const es = new EventSource(url, { withCredentials: true })
+    activeRoomStreams.add(es)
+    let closed = false
+
+    es.onmessage = ev => {
+      if (closed || disposed) return
+      try {
+        const parsed = JSON.parse(String(ev.data)) as GroupRoomStreamEvent
+        onEvent(parsed)
+      } catch {
+        // Ignore malformed frames
+      }
+    }
+    es.onerror = err => {
+      if (closed || disposed) return
+      options?.onError?.(err)
+    }
+
+    return () => {
+      if (closed) return
+      closed = true
+      activeRoomStreams.delete(es)
+      try {
+        es.close()
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
 
   ctx.provide('apsisGroupChatClient', {
@@ -164,19 +335,57 @@ export function apply(ctx: Context): () => void {
         action: 'create_group',
         ...input,
       }),
-    stopRelay: async (sessionId, abortActiveStream) => {
-      await invokeAction({
+    openGroup: sessionId =>
+      invokeAction<GroupSessionView>({
+        action: 'open_group',
+        sessionId,
+      }),
+    getMessages: (sessionId, options) =>
+      invokeAction<GroupMessagesPageResult>(
+        {
+          action: 'get_messages',
+          sessionId,
+          ...(options?.beforeSeq === undefined ? {} : { beforeSeq: options.beforeSeq }),
+          ...(options?.limit === undefined ? {} : { limit: options.limit }),
+        },
+        { skipRefresh: true },
+      ),
+    updateRoster,
+    sendMessage,
+    stopRelay: (sessionId, abortActiveStream) =>
+      invokeAction<{ readonly stopped: boolean }>({
         action: 'stop_relay',
         sessionId,
         ...(abortActiveStream === undefined ? {} : { abortActiveStream }),
-      })
-    },
-    compactGroup: async sessionId => {
-      await invokeAction({
+      }),
+    compactGroup: (sessionId, options) => {
+      const keepRecentMessages =
+        typeof options === 'number' ? options : options?.keepRecentMessages
+      return invokeAction<CompactGroupSessionResult>({
         action: 'compact_group',
         sessionId,
+        ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
       })
     },
+    deleteGroup: sessionId =>
+      invokeAction<DeleteGroupSessionResult>({
+        action: 'delete_group',
+        sessionId,
+      }),
+    getSpeakers: (sessionId, options) =>
+      invokeAction<{
+        readonly sessionId: string
+        readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
+      }>(
+        {
+          action: 'get_speakers',
+          sessionId,
+          ...(options?.messageIds === undefined ? {} : { messageIds: options.messageIds }),
+          ...(options?.sinceTurn === undefined ? {} : { sinceTurn: options.sinceTurn }),
+        },
+        { skipRefresh: true },
+      ),
+    subscribeRoomStream,
   })
 
   ctx.slots.provideRoot({ hooks: { apsisGroups: store } })
@@ -430,11 +639,19 @@ export function apply(ctx: Context): () => void {
     ),
   )
 
-  return () => {
+  ctx.effect(() => () => {
     disposed = true
+    for (const es of [...activeRoomStreams]) {
+      try {
+        es.close()
+      } catch {
+        // Ignore close errors
+      }
+    }
+    activeRoomStreams.clear()
     detachImmediate?.()
     detachImmediate = undefined
-  }
+  }, 'apsis-group-chat: client teardown')
 }
 
 export default {

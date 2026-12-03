@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import { Context } from '@deepseek-ai/cordis'
+import { appendPluginRecord, SessionStore, type SessionId } from '@deepseek-ai/dsh-session'
 import { upsertSessionLineageEntry } from '../src/governance.js'
 import ApsisMemory, { createMemoryTopology } from '../src/index.js'
 
@@ -103,8 +104,15 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
       expect(snap.sessionModeReasons?.['cold-fork']).toBe('fork_readonly')
 
       expect(snap.sessionModes['cold-group-incog']).toBe('incognito')
+      expect(snap.sessionModeReasons?.['cold-group-incog']).toBe('user')
       expect(snap.sessionModes['cold-group-default']).toBe('readonly')
       expect(snap.sessionModeReasons?.['cold-group-default']).toBe('group')
+
+      // P2-08: Durable groupSessionIds exposes BOTH incognito and readonly groups while excluding solo/fork sessions
+      expect(snap.groupSessionIds).toEqual(['cold-group-default', 'cold-group-incog'])
+      expect(snap.groupSessionIds).not.toContain('cold-incog')
+      expect(snap.groupSessionIds).not.toContain('cold-del-incog')
+      expect(snap.groupSessionIds).not.toContain('cold-fork')
 
       // Verify exact parity with getSessionMode()
       expect(mem.getSessionMode('cold-incog')).toBe('incognito')
@@ -149,6 +157,68 @@ describe('buildSnapshot cold lineage session-mode backfill (#3/#4)', () => {
       expect(mem.getSessionMode('evicted-del-incog')).toBe('incognito')
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('P2-08: exposes durable groupSessionIds for live and cold-restarted incognito group sessions even when group-chat plugin is absent', async () => {
+    const root = makeSandbox('incog-group-durable')
+    const groupSid = 'grp-incog-durable-1'
+    const soloSid = 'solo-incog-1'
+
+    // Boot 1: live group session tagged with `plugin:apsis-group-chat/session` + switched to incognito (`reason: 'user'`)
+    {
+      const ctx = new Context()
+      await ctx.plugin(SessionStore)
+      ctx.plugin(ApsisCoreInfra, {
+        storageDir: join(root, 'infra'),
+        yieldCooldownMs: 0,
+      })
+      ctx.plugin(ApsisMemory, {
+        memoryRootDir: join(root, 'memory'),
+        externalIndexRootDir: join(root, 'cache', 'memory-index'),
+        externalModelsCacheDir: join(root, 'cache', 'models'),
+        externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
+        defaultAgentId: 'main',
+        embedding: { mode: 'disabled' },
+        autoDreamOnIdle: false,
+      } as any)
+      await new Promise<void>(resolve => setTimeout(resolve, 40))
+
+      try {
+        const groupSession = ctx.sessions.create(groupSid as SessionId, { meta: { cwd: root } })
+        appendPluginRecord(groupSession, 'plugin:apsis-group-chat/session' as any, {
+          groupId: 'grp_incog_1',
+          title: 'Secret Salon',
+          memberAgentIds: ['clair', 'liora'],
+          maxRelayHops: 2,
+          routingMode: 'mention_only',
+          memoryMode: 'incognito',
+        } as any)
+        ctx.apsisMemory.setSessionMode(groupSession, 'incognito')
+
+        const soloSession = ctx.sessions.create(soloSid as SessionId, { meta: { cwd: root } })
+        ctx.apsisMemory.setSessionMode(soloSession, 'incognito')
+
+        const liveSnap = ctx.apsisMemory.getSnapshot()
+        expect(liveSnap.sessionModes[groupSid]).toBe('incognito')
+        expect(liveSnap.sessionModeReasons?.[groupSid]).toBe('user')
+        expect(liveSnap.groupSessionIds).toContain(groupSid)
+        expect(liveSnap.groupSessionIds).not.toContain(soloSid)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    }
+
+    // Boot 2: fresh cold boot with ONLY `@apsis-ai/memory` (no `@apsis-ai/group-chat` snapshot available!)
+    const { ctx: ctx2, mem: mem2 } = await bootMemoryOnly(root)
+    try {
+      const coldSnap = mem2.getSnapshot()
+      expect(coldSnap.sessionModes[groupSid]).toBe('incognito')
+      expect(coldSnap.sessionModeReasons?.[groupSid]).toBe('user')
+      expect(coldSnap.groupSessionIds).toContain(groupSid)
+      expect(coldSnap.groupSessionIds).not.toContain(soloSid)
+    } finally {
+      await ctx2.fiber.dispose()
     }
   })
 })

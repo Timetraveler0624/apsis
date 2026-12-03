@@ -433,16 +433,12 @@ export class GroupSessionAgent implements Agent {
     return computeNextTurnNumber(this.session) + this.inboxImpl.nextTurn.length
   }
 
-  /** Enqueue a text message asynchronously (used by `enqueueGroupMessage` / HTTP `send_message`). */
-  enqueueText(
-    text: string,
+  /** Enqueue a prebuilt user message (text and/or attachments) asynchronously. */
+  enqueueUserMessage(
+    msg: UserMessage,
     options?: { readonly customJudgeInvoker?: JudgeRouterInvoker },
   ): { readonly turn: number; readonly promise: Promise<RunGroupTurnResult> } {
     const predictedTurn = this.predictNextTurnNumber()
-    const msg = createUserMessage({
-      content: [{ type: 'text', text }],
-      source: { kind: 'user' },
-    })
     const promise = new Promise<RunGroupTurnResult>((resolve, reject) => {
       this.pendingCallbacks.set(String(msg.id), {
         resolve,
@@ -455,15 +451,23 @@ export class GroupSessionAgent implements Agent {
     return { turn: predictedTurn, promise }
   }
 
-  /** Enqueue a text message and await its full `RunGroupTurnResult`, propagating errors (used by `sendGroupMessage`). */
-  sendText(
+  /** Enqueue a text message asynchronously (used by `enqueueGroupMessage` / HTTP `send_message`). */
+  enqueueText(
     text: string,
     options?: { readonly customJudgeInvoker?: JudgeRouterInvoker },
-  ): Promise<RunGroupTurnResult> {
+  ): { readonly turn: number; readonly promise: Promise<RunGroupTurnResult> } {
     const msg = createUserMessage({
       content: [{ type: 'text', text }],
       source: { kind: 'user' },
     })
+    return this.enqueueUserMessage(msg, options)
+  }
+
+  /** Enqueue a prebuilt user message and await its full `RunGroupTurnResult`, propagating errors. */
+  sendUserMessage(
+    msg: UserMessage,
+    options?: { readonly customJudgeInvoker?: JudgeRouterInvoker },
+  ): Promise<RunGroupTurnResult> {
     const promise = new Promise<RunGroupTurnResult>((resolve, reject) => {
       this.pendingCallbacks.set(String(msg.id), {
         resolve,
@@ -474,6 +478,18 @@ export class GroupSessionAgent implements Agent {
     })
     this.admitMessage(msg, 'next-turn', true)
     return promise
+  }
+
+  /** Enqueue a text message and await its full `RunGroupTurnResult`, propagating errors (used by `sendGroupMessage`). */
+  sendText(
+    text: string,
+    options?: { readonly customJudgeInvoker?: JudgeRouterInvoker },
+  ): Promise<RunGroupTurnResult> {
+    const msg = createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'user' },
+    })
+    return this.sendUserMessage(msg, options)
   }
 
   private admitMessage(message: UserMessage, target: InboxTarget, wakeup: boolean): void {

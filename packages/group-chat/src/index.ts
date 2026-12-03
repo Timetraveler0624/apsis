@@ -1,10 +1,10 @@
-import { randomUUID } from 'node:crypto'
-import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, existsSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
-import { resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 import type { ApsisAgentProfileService } from '@apsis-ai/agent-profile'
 import type { ApsisCoreInfraService, ApsisFieldUiMeta, ApsisLastError } from '@apsis-ai/core-infra'
-import type { Context, Volatile } from '@deepseek-ai/cordis'
+import { symbols as cordisSymbols, type Context, type Volatile } from '@deepseek-ai/cordis'
 import {
   emitAgentEvent,
   type Agent,
@@ -20,18 +20,29 @@ import {
   fileHandleText,
   type ContentBlock,
   type FileBlock,
+  type ImageBlock,
   type LlmRuntime,
+  type Message,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm'
 import {
+  SessionLogOffset,
   appendPluginRecord,
+  interruptedTurnClosers,
   pluginRecordOf,
   type Session,
   type SessionEvent,
   type SessionId,
+  type SessionSeedEventState,
   type SessionStore,
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-settings'
 import z from '@deepseek-ai/schemastery'
+import {
+  MAX_FILE_ATTACHMENT_BYTES,
+  detectAllowedImageMagicBytes,
+  validateGroupSendAttachments,
+} from './attachments.js'
 import {
   compactGroupSession,
   rewriteCompactionStreamOptionsForGroup,
@@ -41,33 +52,49 @@ import { GroupSessionAgent } from './group-agent.js'
 import {
   GroupOrchestrator,
   computeNextTurnNumber,
+  type CommittedSpeakerMessageMeta,
   type OptionalGroupMemoryProvider,
   type RunGroupTurnResult,
 } from './orchestrator.js'
-import type { HistoricalSpeakerAttribution, ProjectedSpeakerRequest } from './projection.js'
+import {
+  deterministicShuffleBySeed,
+  type HistoricalSpeakerAttribution,
+  type ProjectedSpeakerRequest,
+} from './projection.js'
 import type { JudgeRouterInvoker } from './router.js'
 import {
   GROUP_CHAT_ACTIONS_PATH,
+  GROUP_CHAT_ATTACHMENTS_PATH,
   GROUP_CHAT_SNAPSHOT_PATH,
+  GROUP_CHAT_STREAM_PATH,
   mountGroupChatWebRoutes,
   type GroupChatWebBridgeHandle,
+  type RoomAttachmentReadResult,
 } from './sse-bridge.js'
 import {
   GroupChatError,
   type ApsisGroupChatSnapshot,
+  type DeleteGroupSessionResult,
   type EnqueuedGroupTurnResult,
   type GroupChatClientActionRequest,
   type GroupMemberInfo,
+  type GroupMemoryMode,
+  type GroupMessagesPageResult,
   type GroupRelayLiveState,
+  type GroupRoomStreamEvent,
   type GroupRosterUpdatedEnvelope,
   type GroupRoutingMode,
+  type GroupSendAttachmentInput,
   type GroupSessionEnvelope,
   type GroupSessionLoadState,
   type GroupSessionView,
   type GroupSpeakerAttributionView,
+  type GroupTimelineAttachmentView,
+  type GroupTimelineMessageView,
   type GroupTurnSpeakerEnvelope,
 } from './types.js'
 
+export * from './attachments.js'
 export * from './compaction.js'
 export * from './orchestrator.js'
 export * from './projection.js'
@@ -85,22 +112,36 @@ declare module '@deepseek-ai/dsh-session' {
 
 export interface CreateGroupSessionInput {
   readonly title?: string
+  readonly topic?: string
   readonly memberAgentIds: readonly string[]
   readonly maxRelayHops?: number
   readonly routingMode?: GroupRoutingMode
+  readonly memoryMode?: GroupMemoryMode
+  readonly hideHumanIdentity?: boolean
+  readonly humanBio?: string
+  readonly userPersonaId?: string
   readonly cwd?: string
 }
 
 export interface UpdateGroupRosterInput {
   readonly title?: string
+  readonly topic?: string
   readonly memberAgentIds?: readonly string[]
   readonly maxRelayHops?: number
   readonly routingMode?: GroupRoutingMode
+  readonly hideHumanIdentity?: boolean
+  readonly humanBio?: string
+  readonly userPersonaId?: string
 }
 
 export interface GetGroupSpeakersOptions {
   readonly messageIds?: readonly string[]
   readonly sinceTurn?: number
+}
+
+export interface GetGroupMessagesOptions {
+  readonly beforeSeq?: number
+  readonly limit?: number
 }
 
 export interface ApsisGroupChatService {
@@ -113,19 +154,27 @@ export interface ApsisGroupChatService {
     sessionOrId: Session | string,
     options?: GetGroupSpeakersOptions,
   ): Readonly<Record<string, GroupSpeakerAttributionView>>
+  getGroupMessages(
+    sessionOrId: Session | string,
+    options?: GetGroupMessagesOptions,
+  ): Promise<GroupMessagesPageResult>
   getRelayState(sessionOrId: Session | string): GroupRelayLiveState
 
   /** Re-scan persisted sessions to refresh the lightweight indexed group list (`G-P1-04`). */
   refreshPersistedGroups(): Promise<void>
 
   createGroupSession(input: CreateGroupSessionInput): GroupSessionView
+  /** Activate/load a cold `indexed` room into live memory (idempotent if already `loaded`). */
+  openGroupSession(sessionOrId: Session | string): Promise<GroupSessionView>
   updateGroupRoster(sessionOrId: Session | string, patch: UpdateGroupRosterInput): GroupSessionView
+  deleteGroupSession(sessionOrId: Session | string): Promise<DeleteGroupSessionResult>
 
   sendGroupMessage(
     sessionOrId: Session | string,
     text: string,
     options?: {
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly attachments?: readonly GroupSendAttachmentInput[]
     },
   ): Promise<RunGroupTurnResult>
 
@@ -137,6 +186,16 @@ export interface ApsisGroupChatService {
       readonly customJudgeInvoker?: JudgeRouterInvoker
     },
   ): EnqueuedGroupTurnResult
+
+  /** Async enqueue supporting optional validated image/text attachments via `ctx.attachments`. */
+  enqueueGroupMessageAsync(
+    sessionOrId: Session | string,
+    input: {
+      readonly text?: string
+      readonly attachments?: readonly GroupSendAttachmentInput[]
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    },
+  ): Promise<EnqueuedGroupTurnResult>
 
   stopGroupRelay(
     sessionOrId: Session | string,
@@ -302,7 +361,14 @@ interface HostConnectionGate {
 interface OptionalSessionHandle {
   readonly id: SessionId
   readonly header: Session['header']
-  read(offset?: number, length?: number): Promise<{ readonly events: readonly SessionEvent[] }>
+  readonly inheritedEventCount?: Session['inheritedEventCount']
+  read(
+    offset?: number,
+    length?: number,
+  ): Promise<{
+    readonly events: readonly SessionEvent[]
+    readonly eventState?: SessionSeedEventState
+  }>
   append(events: readonly SessionEvent[]): Promise<void>
   flush(): Promise<void>
   close(): Promise<void>
@@ -315,6 +381,10 @@ interface OptionalSessionPersistence {
     options?: { readonly inheritedEventCount?: number },
   ): Promise<OptionalSessionHandle>
   open(id: SessionId, access: 'read' | 'write'): Promise<OptionalSessionHandle>
+  stat?(
+    id: SessionId,
+  ): Promise<{ readonly location?: { readonly kind: string; readonly path: string } } | undefined>
+  delete?(id: SessionId): Promise<void>
 }
 
 interface OptionalSessionQuery {
@@ -324,9 +394,25 @@ interface OptionalSessionQuery {
     readonly events: readonly SessionEvent[]
     [Symbol.dispose]?: () => void
   }>
+  searchSessions?(req: { readonly query: string; readonly limit: number }): Promise<unknown>
 }
 
 interface OptionalAttachmentStore {
+  saveImage?(input: {
+    readonly data: Uint8Array
+    readonly mediaType: 'image/png' | 'image/jpeg' | 'image/webp'
+    readonly name?: string
+  }): Promise<ImageBlock['attachment']>
+  readImage?(ref: ImageBlock['attachment']): Promise<{
+    readonly ref: ImageBlock['attachment']
+    readonly data: Uint8Array
+  }>
+  imageHostPath?(ref: ImageBlock['attachment']): string | undefined
+  saveFile?(input: {
+    readonly data: Uint8Array
+    readonly name?: string
+  }): Promise<FileBlock['attachment']>
+  readFileStream?(ref: FileBlock['attachment']): AsyncIterable<Uint8Array>
   fileHostPath?(ref: FileBlock['attachment']): string | undefined
 }
 
@@ -340,13 +426,189 @@ interface InternalGroupRecord {
   state: GroupSessionLoadState
   persisted: boolean
   title: string
+  topic: string
   memberAgentIds: string[]
   maxRelayHops: number
   routingMode: GroupRoutingMode
+  memoryMode: GroupMemoryMode
+  hasTurnStarted: boolean
+  hideHumanIdentity: boolean
+  humanBio?: string
+  userPersonaId?: string
   readonly createdAt: string
   updatedAt: string
   readonly speakerAttributions: Map<string, GroupSpeakerAttributionView>
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+}
+
+const MAX_TOPIC_LENGTH = 200
+const DEFAULT_MESSAGES_LIMIT = 50
+const MAX_MESSAGES_LIMIT = 200
+const VALID_MEMORY_MODES = new Set<GroupMemoryMode>(['readonly', 'incognito'])
+
+function assertValidTopic(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new GroupChatError(
+      'Invalid "topic": expected a string.',
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length > MAX_TOPIC_LENGTH) {
+    throw new GroupChatError(
+      `Invalid "topic": must be at most ${String(MAX_TOPIC_LENGTH)} characters.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return trimmed
+}
+
+function assertOptionalBoolean(raw: unknown, fieldName: string): boolean | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'boolean') {
+    throw new GroupChatError(
+      `Invalid "${fieldName}": expected a boolean.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function assertOptionalMemoryMode(raw: unknown): GroupMemoryMode | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'string' || !VALID_MEMORY_MODES.has(raw as GroupMemoryMode)) {
+    throw new GroupChatError(
+      `Invalid "memoryMode" "${String(raw)}": expected "readonly" or "incognito".`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw as GroupMemoryMode
+}
+
+function assertOptionalBeforeSeq(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    throw new GroupChatError(
+      'Invalid "beforeSeq": expected a finite integer.',
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function assertMessagesLimit(raw: unknown): number {
+  if (raw === undefined) return DEFAULT_MESSAGES_LIMIT
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    throw new GroupChatError(
+      'Invalid "limit": expected a finite number.',
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return Math.max(1, Math.min(MAX_MESSAGES_LIMIT, Math.floor(raw)))
+}
+
+function matchesDedicatedSessionDirName(dirName: string, sessionId: string): boolean {
+  const clean = sessionId.replace(/^s_/, '')
+  return dirName === sessionId || dirName === clean || dirName === `s_${clean}`
+}
+
+function appendSessionTitleSafe(session: Session, rawTitle: string): void {
+  const title = rawTitle.trim()
+  if (!title) return
+  try {
+    ;(
+      session as unknown as {
+        append(type: string, data: unknown): SessionEvent
+      }
+    ).append('session/title', {
+      title,
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+  } catch {
+    // Best-effort sync with DSH `session/title` event stream
+  }
+}
+
+/**
+ * Shared allowlist predicate for public human-authored group timeline messages (`P2-09`):
+ * admits ONLY genuine human `user` messages (`source?.kind === 'user'` or legacy source-less user messages)
+ * and excludes all plugin/system-injected user sources (`agent-instructions`, `session-reference`,
+ * `runtime-context`, `tool-registry`, `skill-catalog`, `apsis:memory-recall`, `compact-checkpoint`, etc.).
+ */
+export function isPublicGroupUserMessage(
+  msg: Pick<Message, 'role'> & { readonly source?: unknown },
+): boolean {
+  if (msg.role !== 'user') return false
+  const source = msg.source
+  if (source === undefined || source === null) return true
+  if (typeof source !== 'object') return false
+  const kind = (source as { kind?: unknown }).kind
+  return kind === 'user'
+}
+
+function isCompactCheckpointSource(source: unknown): boolean {
+  return (
+    typeof source === 'object' &&
+    source !== null &&
+    (source as { kind?: unknown }).kind === 'compact-checkpoint'
+  )
+}
+
+function isSessionNotFoundError(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : ''
+  const code = (err as { code?: unknown } | undefined)?.code
+  return (
+    name === 'SessionPersistenceNotFoundError' ||
+    code === 'ENOENT' ||
+    /not[-_ ]?found/i.test(err instanceof Error ? err.message : String(err))
+  )
+}
+
+function isSessionAlreadyOwnedError(err: unknown): boolean {
+  const name = err instanceof Error ? err.name : ''
+  const code = (err as { code?: unknown } | undefined)?.code
+  return (
+    name === 'SessionAlreadyOwnedError' ||
+    code === 'EBUSY' ||
+    /already[-_ ]?owned/i.test(err instanceof Error ? err.message : String(err))
+  )
+}
+
+function isAttachmentNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | undefined)?.code
+  return code === 'ATTACHMENT_NOT_FOUND' || code === 'ENOENT'
+}
+
+function verifyHostPathAttachmentIntegrity(
+  attachmentId: string,
+  bytes: Buffer,
+  expectedBytes?: number,
+): boolean {
+  if (typeof expectedBytes === 'number' && Number.isFinite(expectedBytes) && bytes.byteLength !== expectedBytes) {
+    return false
+  }
+  const match = /^sha256:([a-f0-9]{64})$/i.exec(attachmentId)
+  if (!match?.[1]) return true
+  const actual = createHash('sha256').update(bytes).digest('hex')
+  return actual === match[1].toLowerCase()
+}
+
+const INACTIVE_FIBER_STATES = new Set([3, 4, 5])
+
+function isContextFiberActive(targetCtx: Context | undefined): boolean {
+  if (!targetCtx) return false
+  const state = (targetCtx.fiber as unknown as { state?: unknown } | undefined)?.state
+  if (typeof state === 'number' && INACTIVE_FIBER_STATES.has(state)) {
+    return false
+  }
+  return true
 }
 
 function assertValidMaxRelayHops(raw: unknown): number {
@@ -497,6 +759,158 @@ export function apply(ctx: Context, config: Config = {}): void {
   const pendingWakeOnIdle = new Set<string>()
   const groupPreStepWakeCandidates = new Set<string>()
   const resumingInboxSessions = new Set<string>()
+  /** In-flight cold room activations (`open_group`) deduplicated by session ID. */
+  const pendingRoomOpens = new Map<string, Promise<GroupSessionView>>()
+  /** Per-room composite Cordis lifecycle disposers for clean single-room teardown on `delete_group`. */
+  const roomLifecycleDisposers = new Map<string, () => Promise<void> | void>()
+  /** Captured teardown disposers for natively created/resumed external agents (e.g., DSH `ReactLoopAgent`, `P1-01`). */
+  const capturedExternalAgentDisposers = new Map<string, () => Promise<void> | void>()
+  /** Captured `agents.enter` detachers for externally entered agents (`P1-01`). */
+  const capturedExternalAgentDetachers = new Map<string, () => void>()
+  /** Captured `sessions.enter` detachers for externally entered sessions (`P1-01`). */
+  const capturedExternalSessionDetachers = new Map<string, () => void>()
+  /** Optional `@apsis-ai/memory` session disposer registrations for owned rooms. */
+  const memorySessionDisposers = new Map<string, () => void>()
+  /** Rooms currently undergoing `delete_group` so `session/disposed` & index scans never leave stale `indexed` ghosts. */
+  const deletingSessionIds = new Set<string>()
+  /** Monotonic per-session deletion generation guard so outstanding async cold reads/sends never resurrect or target deleted rooms (`P1-03`). */
+  const sessionDeleteGeneration = new Map<string, number>()
+  /** Rooms currently running manual `compact_group` (mutual exclusion with concurrent compactions & turns). */
+  const activeCompactions = new Set<string>()
+  /** Last observed `provider\0model` per agent profile to trigger vision re-probing on profile edits. */
+  const profileModelSigByAgentId = new Map<string, string>()
+
+  const getDeleteGeneration = (sid: string): number => sessionDeleteGeneration.get(sid) ?? 0
+  const bumpDeleteGeneration = (sid: string): number => {
+    const next = getDeleteGeneration(sid) + 1
+    sessionDeleteGeneration.set(sid, next)
+    return next
+  }
+  const isDeletedOrDeleting = (sid: string, expectedGen: number): boolean =>
+    disposed || deletingSessionIds.has(sid) || getDeleteGeneration(sid) !== expectedGen
+
+  // Capture real `AgentHandle.dispose()` & `sessions.enter()` teardown closures for natively resumed/created
+  // rooms so `delete_group` can cleanly release `agent.scope`, close JSONL write handles, and vacate BOTH
+  // `agents` and `sessions` registries even when `@apsis-ai/memory` is disabled (`P1-01`).
+  ctx.inject(['agents'], child => {
+    child.effect(() => {
+      const svc = child.agents as unknown as Record<PropertyKey, unknown>
+      const raw = (svc[cordisSymbols.original] ?? svc) as {
+        create?: (
+          ...args: unknown[]
+        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
+        resume?: (
+          ...args: unknown[]
+        ) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
+        register?: (agent: { id?: unknown }) => () => Promise<void> | void
+        enter?: (agent: { id?: unknown }) => () => void
+      }
+      const origCreate = raw.create
+      const origResume = raw.resume
+      const origRegister = raw.register
+      const origEnter = raw.enter
+      let hookActive = true
+
+      const wrappedCreate =
+        typeof origCreate === 'function'
+          ? async function (this: unknown, ...args: unknown[]) {
+              const handle = await Reflect.apply(origCreate, this, args)
+              if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
+                const sid = String(handle.agent.id).trim().replace(/^s_/, '')
+                if (sid) {
+                  capturedExternalAgentDisposers.set(sid, () => handle.dispose!())
+                }
+              }
+              return handle
+            }
+          : undefined
+      if (wrappedCreate) raw.create = wrappedCreate
+
+      const wrappedResume =
+        typeof origResume === 'function'
+          ? async function (this: unknown, ...args: unknown[]) {
+              const handle = await Reflect.apply(origResume, this, args)
+              if (hookActive && handle?.agent?.id && typeof handle.dispose === 'function') {
+                const sid = String(handle.agent.id).trim().replace(/^s_/, '')
+                if (sid) {
+                  capturedExternalAgentDisposers.set(sid, () => handle.dispose!())
+                }
+              }
+              return handle
+            }
+          : undefined
+      if (wrappedResume) raw.resume = wrappedResume
+
+      const wrappedRegister =
+        typeof origRegister === 'function'
+          ? function (this: unknown, agent: { id?: unknown }) {
+              const disposer = Reflect.apply(origRegister, this, [agent]) as
+                | (() => Promise<void> | void)
+                | undefined
+              if (hookActive && agent?.id && typeof disposer === 'function') {
+                const sid = String(agent.id).trim().replace(/^s_/, '')
+                if (sid && !capturedExternalAgentDisposers.has(sid)) {
+                  capturedExternalAgentDisposers.set(sid, disposer)
+                }
+              }
+              return disposer!
+            }
+          : undefined
+      if (wrappedRegister) raw.register = wrappedRegister
+
+      const wrappedEnter =
+        typeof origEnter === 'function'
+          ? function (this: unknown, agent: { id?: unknown }) {
+              const detach = Reflect.apply(origEnter, this, [agent]) as () => void
+              if (hookActive && agent?.id && typeof detach === 'function') {
+                const sid = String(agent.id).trim().replace(/^s_/, '')
+                if (sid) {
+                  capturedExternalAgentDetachers.set(sid, detach)
+                }
+              }
+              return detach
+            }
+          : undefined
+      if (wrappedEnter) raw.enter = wrappedEnter
+
+      return () => {
+        hookActive = false
+        if (wrappedCreate && raw.create === wrappedCreate) raw.create = origCreate
+        if (wrappedResume && raw.resume === wrappedResume) raw.resume = origResume
+        if (wrappedRegister && raw.register === wrappedRegister) raw.register = origRegister
+        if (wrappedEnter && raw.enter === wrappedEnter) raw.enter = origEnter
+      }
+    })
+  })
+
+  ctx.inject(['sessions'], child => {
+    child.effect(() => {
+      const svc = child.sessions as unknown as Record<PropertyKey, unknown>
+      const raw = (svc[cordisSymbols.original] ?? svc) as {
+        enter?: (session: { id?: unknown }) => () => void
+      }
+      const origEnter = raw.enter
+      let hookActive = true
+      const wrappedEnter =
+        typeof origEnter === 'function'
+          ? function (this: unknown, session: { id?: unknown }) {
+              const detach = Reflect.apply(origEnter, this, [session]) as () => void
+              if (hookActive && session?.id && typeof detach === 'function') {
+                const sid = String(session.id).trim().replace(/^s_/, '')
+                if (sid) {
+                  capturedExternalSessionDetachers.set(sid, detach)
+                }
+              }
+              return detach
+            }
+          : undefined
+      if (wrappedEnter) raw.enter = wrappedEnter
+      return () => {
+        hookActive = false
+        if (wrappedEnter && raw.enter === wrappedEnter) raw.enter = origEnter
+      }
+    })
+  })
 
   const listeners = new Set<(snapshot: ApsisGroupChatSnapshot) => void>()
   const requestObservers = new Set<
@@ -512,8 +926,14 @@ export function apply(ctx: Context, config: Config = {}): void {
   let lastError: ApsisLastError | null = null
   let webBridge: GroupChatWebBridgeHandle | undefined
   let unregisterStreamTopic: (() => void) | undefined
+  let unsubscribeProfiles: (() => void) | undefined
   let activeIndexScan: Promise<void> | null = null
   let rescanPersistedRequested = false
+
+  const emitRoomEvent = (sid: string, event: GroupRoomStreamEvent): void => {
+    if (disposed) return
+    webBridge?.emitRoomEvent(sid, event)
+  }
 
   const getSessionsSvc = (): SessionStore =>
     (ctx as unknown as { get(k: 'sessions'): SessionStore }).get('sessions')
@@ -837,19 +1257,37 @@ export function apply(ctx: Context, config: Config = {}): void {
     return members
   }
 
-  const toAttributionView = (sp: GroupTurnSpeakerEnvelope): GroupSpeakerAttributionView => ({
-    messageId: sp.messageId,
-    turn: sp.turn,
-    agentId: sp.agentId,
-    displayName: sp.displayName || sp.agentId,
-    relayHop: sp.relayHop,
-    ...(sp.provider ? { provider: sp.provider } : {}),
-    ...(sp.model ? { model: sp.model } : {}),
-    ...(sp.recallSummary && sp.recallSummary.length > 0
-      ? { recallSummary: sp.recallSummary }
-      : {}),
-    ...(sp.error ? { error: sp.error } : {}),
-  })
+  const enrichSpeakerAttribution = (
+    attr: GroupSpeakerAttributionView,
+  ): GroupSpeakerAttributionView & { readonly accentColor?: string; readonly avatar?: string } => {
+    const profile = getProfileSvc().getProfile(attr.agentId)
+    const accentColor = profile?.accentColor ?? attr.accentColor
+    const avatar = profile?.avatar ?? attr.avatar
+    return {
+      ...attr,
+      ...(accentColor ? { accentColor } : {}),
+      ...(avatar ? { avatar } : {}),
+    }
+  }
+
+  const toAttributionView = (sp: GroupTurnSpeakerEnvelope): GroupSpeakerAttributionView => {
+    const profile = getProfileSvc().getProfile(sp.agentId)
+    return {
+      messageId: sp.messageId,
+      turn: sp.turn,
+      agentId: sp.agentId,
+      displayName: sp.displayName || profile?.displayName || sp.agentId,
+      relayHop: sp.relayHop,
+      ...(sp.provider ? { provider: sp.provider } : {}),
+      ...(sp.model ? { model: sp.model } : {}),
+      ...(profile?.accentColor ? { accentColor: profile.accentColor } : {}),
+      ...(profile?.avatar ? { avatar: profile.avatar } : {}),
+      ...(sp.recallSummary && sp.recallSummary.length > 0
+        ? { recallSummary: sp.recallSummary }
+        : {}),
+      ...(sp.error ? { error: sp.error } : {}),
+    }
+  }
 
   const buildGroupRecordFromEvents = (
     sid: string,
@@ -860,14 +1298,31 @@ export function apply(ctx: Context, config: Config = {}): void {
   ): InternalGroupRecord | undefined => {
     let base: GroupSessionEnvelope | undefined
     let latestRoster: GroupRosterUpdatedEnvelope | undefined
+    let latestRosterSeq = -1
+    let latestSessionTitle: string | undefined
+    let latestSessionTitleSeq = -1
+    let recordedMemoryMode: GroupMemoryMode | undefined
+    let hasTurnStarted = false
     const attributions = new Map<string, GroupSpeakerAttributionView>()
     const speakerMap = new Map<string, HistoricalSpeakerAttribution>()
     let lastEventTs: number | undefined
 
     for (const ev of events) {
-      const evTime = (ev as { time?: number; timestamp?: number }).time ?? (ev as { timestamp?: number }).timestamp
+      const evTime =
+        (ev as { time?: number; timestamp?: number }).time ??
+        (ev as { timestamp?: number }).timestamp
       if (typeof evTime === 'number' && Number.isFinite(evTime)) {
         lastEventTs = evTime
+      }
+      if (ev.type === 'turn/start') {
+        hasTurnStarted = true
+      }
+      if ((ev.type as string) === 'session/title') {
+        const rawT = (ev.data as { title?: unknown } | undefined)?.title
+        if (typeof rawT === 'string' && rawT.trim().length > 0) {
+          latestSessionTitle = rawT.trim()
+          latestSessionTitleSeq = Number(ev.seq)
+        }
       }
       const rec = pluginRecordOf(ev)
       if (!rec) continue
@@ -875,6 +1330,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         base = rec.data as GroupSessionEnvelope
       } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
         latestRoster = rec.data as GroupRosterUpdatedEnvelope
+        latestRosterSeq = Number(ev.seq)
       } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
         const sp = rec.data as GroupTurnSpeakerEnvelope
         if (sp.messageId && sp.agentId) {
@@ -885,20 +1341,42 @@ export function apply(ctx: Context, config: Config = {}): void {
             ...(sp.error ? { failed: true } : {}),
           })
         }
+      } else if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data) {
+        const mode = (rec.data as { mode?: unknown }).mode
+        if (mode === 'incognito' || mode === 'readonly') {
+          recordedMemoryMode = mode
+        }
       }
     }
 
     if (!base) return undefined
 
     const activeMembers = latestRoster?.memberAgentIds ?? base.memberAgentIds
-    const activeTitle =
-      latestRoster?.title ?? base.title ?? `Group (${activeMembers.join(', ')})`
+    let activeTitle =
+      latestRoster?.title !== undefined
+        ? latestRoster.title
+        : (base.title ?? `Group (${activeMembers.join(', ')})`)
+    if (latestSessionTitle !== undefined && latestSessionTitleSeq > latestRosterSeq) {
+      activeTitle = latestSessionTitle
+    }
+    const activeTopic =
+      latestRoster?.topic !== undefined ? latestRoster.topic : (base.topic ?? '')
     const rawHops = latestRoster?.maxRelayHops ?? base.maxRelayHops ?? getDefaultMaxRelayHops()
     const safeHops =
       typeof rawHops === 'number' && Number.isFinite(rawHops)
         ? Math.max(1, Math.min(10, Math.floor(rawHops)))
         : getDefaultMaxRelayHops()
     const activeMode = latestRoster?.routingMode ?? base.routingMode ?? getDefaultRoutingMode()
+    const activeMemoryMode: GroupMemoryMode =
+      recordedMemoryMode ?? (base.memoryMode === 'incognito' ? 'incognito' : 'readonly')
+    const activeHideHumanIdentity =
+      latestRoster?.hideHumanIdentity !== undefined
+        ? Boolean(latestRoster.hideHumanIdentity)
+        : Boolean(base.hideHumanIdentity)
+    const activeHumanBio =
+      latestRoster?.humanBio !== undefined ? latestRoster.humanBio : base.humanBio
+    const activeUserPersonaId =
+      latestRoster?.userPersonaId !== undefined ? latestRoster.userPersonaId : base.userPersonaId
     const createdAt = base.createdAt ?? new Date(headerCreatedAt || Date.now()).toISOString()
     const updatedAt =
       latestRoster?.updatedAt ??
@@ -910,9 +1388,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       state,
       persisted,
       title: activeTitle,
+      topic: activeTopic,
       memberAgentIds: [...activeMembers],
       maxRelayHops: safeHops,
       routingMode: VALID_ROUTING_MODES.has(activeMode) ? activeMode : 'mention_and_judge',
+      memoryMode: activeMemoryMode,
+      hasTurnStarted: hasTurnStarted || attributions.size > 0,
+      hideHumanIdentity: activeHideHumanIdentity,
+      ...(activeHumanBio !== undefined ? { humanBio: activeHumanBio } : {}),
+      ...(activeUserPersonaId !== undefined ? { userPersonaId: activeUserPersonaId } : {}),
       createdAt,
       updatedAt,
       speakerAttributions: attributions,
@@ -997,7 +1481,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           for (const snap of snaps) {
             if (disposed) return
             const sid = String(snap.header.id).trim().replace(/^s_/, '')
-            if (!sid) continue
+            if (!sid || deletingSessionIds.has(sid)) continue
             seenPersistedIds.add(sid)
             if (snap.header.origin === 'subagent') continue
 
@@ -1013,14 +1497,21 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
 
+            const genBefore = getDeleteGeneration(sid)
             let events: readonly SessionEvent[] = []
             let readOk = false
+            let isSubagent = false
             try {
               const handle = await persistence.open(snap.header.id, 'read')
               try {
-                const res = await handle.read(0)
-                events = res.events
-                readOk = true
+                if (handle.header.origin === 'subagent') {
+                  isSubagent = true
+                  nonGroupSessionIds.add(sid)
+                } else {
+                  const res = await handle.read(0)
+                  events = res.events
+                  readOk = true
+                }
               } finally {
                 await handle.close().catch(() => {})
               }
@@ -1030,8 +1521,13 @@ export function apply(ctx: Context, config: Config = {}): void {
                 try {
                   const obs = await sessionQuery.observeSession(snap.header.id)
                   try {
-                    events = obs.events
-                    readOk = true
+                    if (obs.header.origin === 'subagent') {
+                      isSubagent = true
+                      nonGroupSessionIds.add(sid)
+                    } else {
+                      events = obs.events
+                      readOk = true
+                    }
                   } finally {
                     obs[Symbol.dispose]?.()
                   }
@@ -1041,7 +1537,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               }
             }
 
-            if (!readOk) continue
+            if (isSubagent || !readOk || isDeletedOrDeleting(sid, genBefore)) continue
             if (revKey) persistedScannedRevisions.set(sid, revKey)
 
             const built = buildGroupRecordFromEvents(
@@ -1063,14 +1559,20 @@ export function apply(ctx: Context, config: Config = {}): void {
           for (const item of listed) {
             if (disposed) return
             const sid = String(item.id).trim().replace(/^s_/, '')
-            if (!sid) continue
+            if (!sid || deletingSessionIds.has(sid)) continue
             seenPersistedIds.add(sid)
             if (item.header.origin === 'subagent') continue
             const existing = groupsBySessionId.get(sid)
             if (existing?.state === 'loaded') continue
+            const genBefore = getDeleteGeneration(sid)
             try {
               const obs = await sessionQuery.observeSession(item.id)
               try {
+                if (obs.header.origin === 'subagent') {
+                  nonGroupSessionIds.add(sid)
+                  continue
+                }
+                if (isDeletedOrDeleting(sid, genBefore)) continue
                 const live = getSessionsSvc().get(item.id)
                 const built = buildGroupRecordFromEvents(
                   sid,
@@ -1254,6 +1756,535 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const buildCompactionParticipants = (
+    memberAgentIds: readonly string[],
+    hideHumanIdentity: boolean,
+    groupId: string,
+  ): {
+    readonly participantLabels: readonly string[]
+    readonly memberDisplayNames: readonly string[]
+    readonly roster: readonly GroupMemberInfo[]
+  } => {
+    const members = resolveRosterMembers(memberAgentIds)
+    const memberDisplayNames = members.map(m => m.displayName.trim()).filter(Boolean)
+    if (hideHumanIdentity) {
+      const names = deterministicShuffleBySeed(
+        [getHumanDisplayName(), ...members.map(m => m.displayName)],
+        groupId,
+      )
+      return { participantLabels: names, memberDisplayNames, roster: members }
+    }
+    return {
+      participantLabels: [
+        getHumanDisplayName(),
+        ...members.map(m => `${m.displayName} (@${m.agentId})`),
+      ],
+      memberDisplayNames,
+      roster: members,
+    }
+  }
+
+  const buildTimelineAttachments = (
+    sid: string,
+    blocks: readonly ContentBlock[],
+  ): GroupTimelineAttachmentView[] => {
+    const out: GroupTimelineAttachmentView[] = []
+    for (const block of blocks) {
+      if (block.type === 'image') {
+        const att = block.attachment
+        const attId = String(att.attachmentId)
+        out.push({
+          id: attId,
+          attachmentId: attId,
+          kind: 'image',
+          name: att.name ?? 'image',
+          mimeType: att.mediaType,
+          bytes: att.bytes,
+          sizeBytes: att.bytes,
+          width: att.width,
+          height: att.height,
+          previewUrl: `${GROUP_CHAT_ATTACHMENTS_PATH}/${encodeURIComponent(sid)}/${encodeURIComponent(attId)}`,
+        })
+      } else if (block.type === 'file') {
+        const att = block.attachment
+        const attId = String(att.attachmentId)
+        out.push({
+          id: attId,
+          attachmentId: attId,
+          kind: 'file',
+          name: att.name,
+          mimeType: 'text/plain',
+          bytes: att.bytes,
+          sizeBytes: att.bytes,
+        })
+      }
+    }
+    return out
+  }
+
+  const buildTimelineMessageFromMessage = (input: {
+    readonly sid: string
+    readonly seq: number
+    readonly createdAt: number
+    readonly message: Message
+    readonly interrupted?: boolean
+    readonly speaker?: GroupSpeakerAttributionView
+  }): GroupTimelineMessageView | null => {
+    const { sid, seq, createdAt, message, interrupted, speaker } = input
+    if (message.role === 'user') {
+      const isCompaction = isCompactCheckpointSource(message.source)
+      if (!isCompaction && !isPublicGroupUserMessage(message)) {
+        return null
+      }
+      const role = isCompaction ? 'compaction' : 'user'
+      const text = message.content
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('\n')
+      const attachments = buildTimelineAttachments(sid, message.content)
+      return {
+        id: String(message.id),
+        seq,
+        role,
+        text,
+        ...(attachments.length > 0 ? { attachments } : {}),
+        createdAt,
+      }
+    }
+    if (message.role === 'assistant') {
+      const text = message.content
+        .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+        .map(b => b.text)
+        .join('\n')
+      const reasoning = message.content
+        .filter((b): b is Extract<ContentBlock, { type: 'reasoning' }> => b.type === 'reasoning')
+        .map(b => b.text)
+        .join('\n')
+      const attachments = buildTimelineAttachments(sid, message.content)
+      return {
+        id: String(message.id),
+        seq,
+        role: 'assistant',
+        text,
+        ...(reasoning.length > 0 ? { reasoning } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
+        createdAt,
+        ...(interrupted ? { interrupted: true } : {}),
+        ...(speaker ? { speaker: enrichSpeakerAttribution(speaker) } : {}),
+      }
+    }
+    return null
+  }
+
+  const extractTimelineMessagesFromEvents = (
+    sid: string,
+    events: readonly SessionEvent[],
+    extraSpeakers?: ReadonlyMap<string, GroupSpeakerAttributionView>,
+  ): GroupTimelineMessageView[] => {
+    const speakerByMsgId = new Map<string, GroupSpeakerAttributionView>()
+    if (extraSpeakers) {
+      for (const [mid, attr] of extraSpeakers) {
+        speakerByMsgId.set(mid, attr)
+      }
+    }
+    for (const ev of events) {
+      const rec = pluginRecordOf(ev)
+      if (rec && rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
+        const sp = rec.data as GroupTurnSpeakerEnvelope
+        if (sp.messageId && sp.agentId) {
+          speakerByMsgId.set(sp.messageId, toAttributionView(sp))
+        }
+      }
+    }
+
+    const out: GroupTimelineMessageView[] = []
+    for (const ev of events) {
+      if (ev.type === 'user/message') {
+        const view = buildTimelineMessageFromMessage({
+          sid,
+          seq: Number(ev.seq),
+          createdAt: ev.time,
+          message: ev.data,
+        })
+        if (view) out.push(view)
+      } else if (ev.type === 'assistant/message') {
+        const speaker = speakerByMsgId.get(String(ev.data.message.id))
+        const view = buildTimelineMessageFromMessage({
+          sid,
+          seq: Number(ev.seq),
+          createdAt: ev.time,
+          message: ev.data.message,
+          ...(ev.data.interrupted ? { interrupted: true } : {}),
+          ...(speaker ? { speaker } : {}),
+        })
+        if (view) out.push(view)
+      }
+    }
+    out.sort((a, b) => a.seq - b.seq)
+    return out
+  }
+
+  const readGroupSessionEvents = async (
+    sid: string,
+    options?: { readonly cacheIndexed?: boolean },
+  ): Promise<{ readonly events: readonly SessionEvent[]; readonly rec: InternalGroupRecord } | null> => {
+    if (disposed || deletingSessionIds.has(sid)) return null
+    const live = lookupLiveSession(sid)
+    if (live) {
+      if (live.header.origin === 'subagent') {
+        nonGroupSessionIds.add(sid)
+        return null
+      }
+      const rec = ensureGroupRecord(live)
+      if (!rec) return null
+      return { events: readSessionEventsSafe(live), rec }
+    }
+
+    const genBefore = getDeleteGeneration(sid)
+    const shouldCache = options?.cacheIndexed !== false
+
+    const persistence = getSessionPersistenceSvc()
+    if (persistence) {
+      try {
+        const handle = await persistence.open(sid as SessionId, 'read')
+        try {
+          // P1-04: Reject DSH subagent child logs from header BEFORE reading or caching
+          if (handle.header.origin === 'subagent') {
+            nonGroupSessionIds.add(sid)
+            return null
+          }
+          const readRes = await handle.read(0)
+          // P1-03: Re-check deletion/lifecycle state AFTER await before caching or returning
+          if (isDeletedOrDeleting(sid, genBefore)) return null
+          const built = buildGroupRecordFromEvents(
+            sid,
+            handle.header.createdAt,
+            readRes.events,
+            'indexed',
+            true,
+          )
+          if (!built) return null
+          if (shouldCache && !groupsBySessionId.has(sid) && !isDeletedOrDeleting(sid, genBefore)) {
+            groupsBySessionId.set(sid, built)
+          }
+          return { events: readRes.events, rec: groupsBySessionId.get(sid) ?? built }
+        } finally {
+          await handle.close().catch(() => {})
+        }
+      } catch (err) {
+        if (!isSessionNotFoundError(err)) {
+          // Fall through to sessionQuery fallback if present
+        } else {
+          return null
+        }
+      }
+    }
+
+    const sessionQuery = getSessionQuerySvc()
+    if (sessionQuery?.observeSession) {
+      try {
+        const obs = await sessionQuery.observeSession(sid as SessionId)
+        try {
+          if (obs.header.origin === 'subagent') {
+            nonGroupSessionIds.add(sid)
+            return null
+          }
+          if (isDeletedOrDeleting(sid, genBefore)) return null
+          const built = buildGroupRecordFromEvents(
+            sid,
+            obs.header.createdAt,
+            obs.events,
+            'indexed',
+            true,
+          )
+          if (!built) return null
+          if (shouldCache && !groupsBySessionId.has(sid) && !isDeletedOrDeleting(sid, genBefore)) {
+            groupsBySessionId.set(sid, built)
+          }
+          return { events: obs.events, rec: groupsBySessionId.get(sid) ?? built }
+        } finally {
+          obs[Symbol.dispose]?.()
+        }
+      } catch {
+        return null
+      }
+    }
+
+    return null
+  }
+
+  const getGroupMessages = async (
+    sessionOrId: Session | string,
+    options?: GetGroupMessagesOptions,
+  ): Promise<GroupMessagesPageResult> => {
+    const sid = normalizeSessionId(sessionOrId)
+    const beforeSeq = assertOptionalBeforeSeq(options?.beforeSeq)
+    const limit = assertMessagesLimit(options?.limit)
+
+    const loaded = await readGroupSessionEvents(sid)
+    if (!loaded) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+
+    const allMessages = extractTimelineMessagesFromEvents(
+      sid,
+      loaded.events,
+      loaded.rec.speakerAttributions,
+    )
+    const eligible =
+      beforeSeq !== undefined ? allMessages.filter(m => m.seq < beforeSeq) : allMessages
+    const hasMore = eligible.length > limit
+    const page = hasMore ? eligible.slice(eligible.length - limit) : eligible
+    const nextBeforeSeq = hasMore && page.length > 0 ? page[0]!.seq : null
+
+    return {
+      sessionId: sid,
+      messages: page,
+      hasMore,
+      nextBeforeSeq,
+    }
+  }
+
+  const readRoomAttachment = async (
+    rawSessionId: string,
+    attachmentId: string,
+  ): Promise<RoomAttachmentReadResult | null> => {
+    if (disposed) return null
+    const sid = normalizeSessionId(rawSessionId)
+    if (!sid || deletingSessionIds.has(sid)) return null
+
+    const genBefore = getDeleteGeneration(sid)
+    const loaded = await readGroupSessionEvents(sid)
+    if (!loaded || isDeletedOrDeleting(sid, genBefore)) return null
+
+    let matchedImage: ImageBlock['attachment'] | undefined
+    let matchedFile: FileBlock['attachment'] | undefined
+
+    for (const ev of loaded.events) {
+      const blocks =
+        ev.type === 'user/message'
+          ? isPublicGroupUserMessage(ev.data)
+            ? ev.data.content
+            : null
+          : ev.type === 'assistant/message'
+            ? ev.data.message.content
+            : null
+      if (!blocks) continue
+      for (const block of blocks) {
+        if (block.type === 'image' && String(block.attachment.attachmentId) === attachmentId) {
+          matchedImage = block.attachment
+          break
+        }
+        if (block.type === 'file' && String(block.attachment.attachmentId) === attachmentId) {
+          matchedFile = block.attachment
+          break
+        }
+      }
+      if (matchedImage || matchedFile) break
+    }
+
+    if (!matchedImage && !matchedFile) {
+      return null
+    }
+
+    const attachmentsSvc = getAttachmentsSvc()
+    if (!attachmentsSvc) return null
+
+    if (matchedImage) {
+      let rawBytes: Buffer | null = null
+      // P1-08: When the attachment store exposes verified `readImage`, NEVER catch & fall back to
+      // unverified raw host-path reading on integrity/digest verification failure.
+      if (typeof attachmentsSvc.readImage === 'function') {
+        try {
+          const res = await attachmentsSvc.readImage(matchedImage)
+          rawBytes = Buffer.from(res.data)
+        } catch (err) {
+          if (isAttachmentNotFoundError(err)) {
+            return null
+          }
+          throw new GroupChatError(
+            'Attachment failed integrity verification.',
+            'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+            500,
+          )
+        }
+      } else if (typeof attachmentsSvc.imageHostPath === 'function') {
+        try {
+          const hostPath = attachmentsSvc.imageHostPath(matchedImage)
+          if (hostPath && existsSync(hostPath)) {
+            const candidate = readFileSync(hostPath)
+            if (
+              !verifyHostPathAttachmentIntegrity(
+                String(matchedImage.attachmentId),
+                candidate,
+                matchedImage.bytes,
+              )
+            ) {
+              throw new GroupChatError(
+                'Attachment failed integrity verification.',
+                'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+                500,
+              )
+            }
+            rawBytes = candidate
+          }
+        } catch (err) {
+          if (err instanceof GroupChatError) throw err
+          rawBytes = null
+        }
+      }
+      if (isDeletedOrDeleting(sid, genBefore)) return null
+      if (!rawBytes || rawBytes.byteLength === 0) return null
+      const verifiedMime = detectAllowedImageMagicBytes(rawBytes)
+      if (!verifiedMime) return null
+      return {
+        kind: 'image',
+        name: matchedImage.name ?? 'image',
+        mimeType: verifiedMime,
+        bytes: rawBytes,
+      }
+    }
+
+    if (matchedFile) {
+      let rawBytes: Buffer | null = null
+      // P1-08: When the attachment store exposes verified `readFileStream`, NEVER fall back to
+      // unverified raw host-path reading on integrity/digest failure.
+      if (typeof attachmentsSvc.readFileStream === 'function') {
+        try {
+          const chunks: Buffer[] = []
+          let total = 0
+          for await (const chunk of attachmentsSvc.readFileStream(matchedFile)) {
+            const buf = Buffer.from(chunk)
+            total += buf.byteLength
+            if (total > MAX_FILE_ATTACHMENT_BYTES) return null
+            chunks.push(buf)
+          }
+          rawBytes = Buffer.concat(chunks)
+        } catch (err) {
+          if (isAttachmentNotFoundError(err)) {
+            return null
+          }
+          throw new GroupChatError(
+            'Attachment failed integrity verification.',
+            'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+            500,
+          )
+        }
+      } else if (typeof attachmentsSvc.fileHostPath === 'function') {
+        try {
+          const hostPath = attachmentsSvc.fileHostPath(matchedFile)
+          if (hostPath && existsSync(hostPath)) {
+            const st = statSync(hostPath)
+            if (st.isFile() && st.size <= MAX_FILE_ATTACHMENT_BYTES) {
+              const candidate = readFileSync(hostPath)
+              if (
+                !verifyHostPathAttachmentIntegrity(
+                  String(matchedFile.attachmentId),
+                  candidate,
+                  matchedFile.bytes,
+                )
+              ) {
+                throw new GroupChatError(
+                  'Attachment failed integrity verification.',
+                  'APSIS_GROUP_ATTACHMENT_INTEGRITY_ERROR',
+                  500,
+                )
+              }
+              rawBytes = candidate
+            }
+          }
+        } catch (err) {
+          if (err instanceof GroupChatError) throw err
+          rawBytes = null
+        }
+      }
+      if (isDeletedOrDeleting(sid, genBefore)) return null
+      if (!rawBytes) return null
+      return {
+        kind: 'file',
+        name: matchedFile.name,
+        mimeType: 'text/plain; charset=utf-8',
+        bytes: rawBytes,
+      }
+    }
+
+    return null
+  }
+
+  const buildUserMessageWithAttachments = async (input: {
+    readonly text?: string
+    readonly attachments?: readonly GroupSendAttachmentInput[]
+  }): Promise<{ readonly userMessage: UserMessage; readonly triggerText: string }> => {
+    const rawText = input.text === undefined ? '' : assertOptionalString(input.text, 'text') ?? ''
+    const cleanText = rawText.trim()
+    const validatedAttachments = validateGroupSendAttachments(input.attachments)
+
+    if (cleanText.length === 0 && validatedAttachments.length === 0) {
+      throw new GroupChatError(
+        'Message must include non-empty "text" or at least one attachment.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const blocks: ContentBlock[] = []
+    if (cleanText.length > 0) {
+      blocks.push({ type: 'text', text: cleanText })
+    }
+
+    if (validatedAttachments.length > 0) {
+      const attachmentsSvc = getAttachmentsSvc()
+      if (!attachmentsSvc) {
+        throw new GroupChatError(
+          'Attachment storage service is unavailable.',
+          'APSIS_GROUP_ATTACHMENTS_UNAVAILABLE',
+          503,
+        )
+      }
+      for (const att of validatedAttachments) {
+        if (att.kind === 'image') {
+          if (typeof attachmentsSvc.saveImage !== 'function') {
+            throw new GroupChatError(
+              'Image attachment storage is unavailable.',
+              'APSIS_GROUP_ATTACHMENTS_UNAVAILABLE',
+              503,
+            )
+          }
+          const ref = await attachmentsSvc.saveImage({
+            data: new Uint8Array(att.bytes),
+            mediaType: att.mimeType,
+            name: att.name,
+          })
+          blocks.push({ type: 'image', attachment: ref })
+        } else {
+          if (typeof attachmentsSvc.saveFile !== 'function') {
+            throw new GroupChatError(
+              'File attachment storage is unavailable.',
+              'APSIS_GROUP_ATTACHMENTS_UNAVAILABLE',
+              503,
+            )
+          }
+          const ref = await attachmentsSvc.saveFile({
+            data: new Uint8Array(att.bytes),
+            name: att.name,
+          })
+          blocks.push({ type: 'file', attachment: ref })
+        }
+      }
+    }
+
+    const userMessage = createUserMessage({
+      content: blocks,
+      source: { kind: 'user' },
+    })
+    const triggerText = cleanText || '[attachment]'
+    return { userMessage, triggerText }
+  }
+
   const orchestrator = new GroupOrchestrator({
     getLlm: getLlmSvc,
     getRosterMembers: resolveRosterMembers,
@@ -1304,24 +2335,53 @@ export function apply(ctx: Context, config: Config = {}): void {
         logger.warn(`Failed to emit agent/assistant-stream frame: ${String(err)}`)
       }
     },
-    autoCompactSession: async ({ runCtx, keepRecentMessages, signal }) => {
-      const members = resolveRosterMembers(runCtx.memberAgentIds)
-      const participantLabels = [
-        getHumanDisplayName(),
-        ...members.map(m => `${m.displayName} (@${m.agentId})`),
-      ]
+    autoCompactSession: async ({ runCtx, turn, keepRecentMessages, signal }) => {
+      const sid = normalizeSessionId(runCtx.session)
+      const liveIds = runCtx.getLiveMemberAgentIds?.() ?? runCtx.memberAgentIds
+      const liveHideHuman = Boolean(
+        runCtx.getLiveHideHumanIdentity
+          ? runCtx.getLiveHideHumanIdentity()
+          : runCtx.hideHumanIdentity,
+      )
+      const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
+        liveIds,
+        liveHideHuman,
+        runCtx.groupId,
+      )
       const modelSummarizer = createCompactionModelSummarizer(true)
+      const emitCompactedIfNeeded = (res: CompactGroupSessionResult): void => {
+        if (!res.compacted) return
+        if (res.checkpointMessageId && res.checkpointSeq !== undefined) {
+          emitRoomEvent(sid, {
+            type: 'compacted',
+            sessionId: sid,
+            summaryText: res.summaryText,
+            message: {
+              id: res.checkpointMessageId,
+              seq: res.checkpointSeq,
+              role: 'compaction',
+              text: `Neutral third-party summary of earlier group conversation:\n\n${res.summaryText}`,
+              createdAt: res.checkpointCreatedAt ?? Date.now(),
+            },
+          })
+        }
+        emitChange()
+      }
       try {
         const res = await compactGroupSession({
           session: runCtx.session,
           speakerByMessageId: runCtx.speakerByMessageId,
           participantLabels,
+          memberDisplayNames,
+          roster,
           humanDisplayName: getHumanDisplayName(),
+          turn,
+          ...(liveHideHuman ? { hideHumanIdentity: true } : {}),
           ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
           ...(modelSummarizer ? { summarizeWithModel: modelSummarizer } : {}),
           signal,
         })
-        if (res.compacted) emitChange()
+        emitCompactedIfNeeded(res)
         return { compacted: res.compacted }
       } catch (err) {
         if (signal.aborted) throw err
@@ -1330,27 +2390,54 @@ export function apply(ctx: Context, config: Config = {}): void {
           session: runCtx.session,
           speakerByMessageId: runCtx.speakerByMessageId,
           participantLabels,
+          memberDisplayNames,
+          roster,
           humanDisplayName: getHumanDisplayName(),
+          turn,
+          ...(liveHideHuman ? { hideHumanIdentity: true } : {}),
           ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
           signal,
         })
-        if (res.compacted) emitChange()
+        emitCompactedIfNeeded(res)
         return { compacted: res.compacted }
       }
     },
     onRelayStateChange: () => {
       emitChange()
     },
-    onSpeakerMessageCommitted: (sid, rec) => {
+    onRoomStreamEvent: (sid, event) => {
+      emitRoomEvent(sid, event)
+    },
+    onSpeakerMessageCommitted: (sid, rec, meta?: CommittedSpeakerMessageMeta) => {
+      const attrView = toAttributionView(rec)
       const group = groupsBySessionId.get(sid)
       if (group) {
-        group.speakerAttributions.set(rec.messageId, toAttributionView(rec))
+        group.speakerAttributions.set(rec.messageId, attrView)
         group.speakerByMessageId.set(rec.messageId, {
           agentId: rec.agentId,
           displayName: rec.displayName,
           ...(rec.error ? { failed: true } : {}),
         })
+        group.hasTurnStarted = true
         group.updatedAt = new Date().toISOString()
+      }
+      if (meta) {
+        const timelineMsg = buildTimelineMessageFromMessage({
+          sid,
+          seq: meta.seq,
+          createdAt: meta.createdAt,
+          message: meta.message,
+          ...(meta.interrupted ? { interrupted: true } : {}),
+          speaker: attrView,
+        })
+        if (timelineMsg) {
+          emitRoomEvent(sid, {
+            type: 'message_committed',
+            sessionId: sid,
+            message: timelineMsg,
+            relay: orchestrator.getRelayState(sid),
+          })
+        }
       }
       emitChange()
     },
@@ -1368,6 +2455,19 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   })
 
+  const resolveEffectiveMemoryMode = (rec: InternalGroupRecord): GroupMemoryMode => {
+    const memorySvc = getMemorySvc()
+    if (memorySvc && !memorySvc.isDisposed && typeof memorySvc.getSessionMode === 'function') {
+      try {
+        const mode = memorySvc.getSessionMode(lookupLiveSession(rec.sessionId) ?? rec.sessionId)
+        if (mode === 'incognito') return 'incognito'
+      } catch {
+        // Fallback to locally recorded mode
+      }
+    }
+    return rec.memoryMode === 'incognito' ? 'incognito' : 'readonly'
+  }
+
   const toGroupView = (
     rec: InternalGroupRecord,
     options?: { readonly includeAllSpeakers?: boolean },
@@ -1384,18 +2484,30 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const speakerRecord: Record<string, GroupSpeakerAttributionView> = {}
     for (const [mid, attr] of selectedEntries) {
-      speakerRecord[mid] = attr
+      speakerRecord[mid] = enrichSpeakerAttribution(attr)
     }
+    const memoryMode = resolveEffectiveMemoryMode(rec)
+    const liveSession = lookupLiveSession(rec.sessionId)
+    const memoryModeLocked =
+      rec.hasTurnStarted ||
+      rec.speakerAttributions.size > 0 ||
+      (liveSession ? readSessionEventsSafe(liveSession).some(e => e.type === 'turn/start') : false)
     return {
       sessionId: rec.sessionId,
       groupId: rec.groupId,
       title: rec.title,
+      ...(rec.topic ? { topic: rec.topic } : {}),
       state: rec.state,
       memberAgentIds: [...rec.memberAgentIds],
       members,
       maxRelayHops: rec.maxRelayHops,
       routingMode: rec.routingMode,
       presetId: 'apsis-chat',
+      memoryMode,
+      memoryModeLocked,
+      hideHumanIdentity: rec.hideHumanIdentity,
+      ...(rec.humanBio !== undefined ? { humanBio: rec.humanBio } : {}),
+      ...(rec.userPersonaId !== undefined ? { userPersonaId: rec.userPersonaId } : {}),
       relay: orchestrator.getRelayState(rec.sessionId),
       speakerByMessageId: speakerRecord,
       speakerAttributionCount: totalCount,
@@ -1461,7 +2573,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     for (const [mid, attr] of rec.speakerAttributions) {
       if (messageIdSet && !messageIdSet.has(mid)) continue
       if (sinceTurn !== null && attr.turn < sinceTurn) continue
-      out[mid] = attr
+      out[mid] = enrichSpeakerAttribution(attr)
     }
     return out
   }
@@ -1694,8 +2806,19 @@ export function apply(ctx: Context, config: Config = {}): void {
             session,
             groupId: currentRec.groupId,
             memberAgentIds: currentRec.memberAgentIds,
+            getLiveMemberAgentIds: () => (groupsBySessionId.get(sid) ?? currentRec).memberAgentIds,
             maxRelayHops: currentRec.maxRelayHops,
             routingMode: currentRec.routingMode,
+            memoryMode: resolveEffectiveMemoryMode(currentRec),
+            hideHumanIdentity: currentRec.hideHumanIdentity,
+            getLiveHideHumanIdentity: () =>
+              (groupsBySessionId.get(sid) ?? currentRec).hideHumanIdentity,
+            ...(currentRec.humanBio !== undefined ? { humanBio: currentRec.humanBio } : {}),
+            getLiveHumanBio: () => (groupsBySessionId.get(sid) ?? currentRec).humanBio,
+            ...(currentRec.userPersonaId !== undefined
+              ? { userPersonaId: currentRec.userPersonaId }
+              : {}),
+            getLiveUserPersonaId: () => (groupsBySessionId.get(sid) ?? currentRec).userPersonaId,
             speakerByMessageId: currentRec.speakerByMessageId,
           },
           {
@@ -1746,6 +2869,117 @@ export function apply(ctx: Context, config: Config = {}): void {
     return groupAgent
   }
 
+  const registerOwnedRoomCompositeLifecycle = (
+    sid: string,
+    getDetachSession: () => (() => void) | undefined,
+    clearDetachSession: () => void,
+    getFallbackOwnedAgent: () => GroupSessionAgent | undefined,
+  ): (() => Promise<void>) => {
+    const ownerCtx = persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? ctx
+    // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`):
+    // 1. Abort active turn & wait for `turn/end (aborted)` to emit while session & writer stay live
+    // 2. Dispose & detach GroupSessionAgent
+    // 3. Flush & close owned JSONL write handle
+    // 4. Detach session from SessionStore last
+    const disposeEffect = ownerCtx.effect(function* () {
+      yield () => {
+        const unregMem = memorySessionDisposers.get(sid)
+        if (unregMem) {
+          memorySessionDisposers.delete(sid)
+          try {
+            unregMem()
+          } catch {
+            // Ignore memory disposer unlink errors
+          }
+        }
+        roomLifecycleDisposers.delete(sid)
+        const detach = getDetachSession()
+        clearDetachSession()
+        detach?.()
+      }
+      yield async () => {
+        const pendingInit = pendingPersistenceInit.get(sid)
+        if (pendingInit) {
+          await pendingInit.catch(() => {})
+        }
+        const handle = ownedPersistenceHandles.get(sid)
+        if (handle) {
+          ownedPersistenceHandles.delete(sid)
+          try {
+            await handle.flush()
+          } catch {
+            // Ignore flush errors on teardown; close() also drains buffered events
+          } finally {
+            await handle.close().catch(() => {})
+          }
+        }
+      }
+      yield () => {
+        const ownedEntry = ownedGroupAgents.get(sid)
+        if (ownedEntry) {
+          ownedGroupAgents.delete(sid)
+          ownedEntry.agent.dispose()
+          ownedEntry.detach()
+        } else {
+          getFallbackOwnedAgent()?.dispose()
+        }
+      }
+      yield async () => {
+        const ownedEntry = ownedGroupAgents.get(sid)
+        const activeAgent = ownedEntry?.agent ?? getFallbackOwnedAgent()
+        activeAgent?.prepareShutdown()
+        orchestrator.interruptRelay(sid, {
+          abortActiveStream: true,
+          cancelPendingQueue: true,
+        })
+        let timer: ReturnType<typeof setTimeout> | undefined
+        let timedOut = false
+        const drain = Promise.allSettled([
+          activeAgent ? activeAgent.whenIdle() : Promise.resolve(),
+          orchestrator.waitSessionIdle(sid),
+        ]).then(() => undefined)
+        const timeout = new Promise<void>(resolveTimeout => {
+          timer = setTimeout(() => {
+            timedOut = true
+            resolveTimeout()
+          }, 4000)
+          if (typeof timer === 'object' && typeof timer.unref === 'function') {
+            timer.unref()
+          }
+        })
+        try {
+          await Promise.race([drain, timeout])
+          if (timedOut) {
+            // Bounded 4s shutdown cap (`P3R4-P2-04`): leave open turn recovery to DSH startup replay
+            // rather than blocking host exit indefinitely or forging a concurrent `turn/end`.
+            logger.warn(
+              `Group chat room "${sid}" exceeded 4000ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
+            )
+          }
+        } finally {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+          }
+        }
+      }
+    }, `apsisGroupChat.room(${sid})`)
+
+    const disposeRoom = async (): Promise<void> => {
+      await disposeEffect()
+    }
+    roomLifecycleDisposers.set(sid, disposeRoom)
+    const memorySvc = getMemorySvc()
+    if (memorySvc && !memorySvc.isDisposed && typeof memorySvc.registerSessionDisposer === 'function') {
+      try {
+        const unreg = memorySvc.registerSessionDisposer(sid, () => disposeRoom())
+        memorySessionDisposers.set(sid, unreg)
+      } catch {
+        // Optional memory disposer registration
+      }
+    }
+    return disposeRoom
+  }
+
   const createGroupSession = (input: CreateGroupSessionInput): GroupSessionView => {
     if (!input || typeof input !== 'object') {
       throw new GroupChatError(
@@ -1768,6 +3002,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? getDefaultMaxRelayHops()
         : assertValidMaxRelayHops(input.maxRelayHops)
     const rawTitle = assertOptionalString(input.title, 'title')
+    const topic = input.topic === undefined ? '' : assertValidTopic(input.topic)
+    const memoryMode = assertOptionalMemoryMode(input.memoryMode) ?? 'readonly'
+    const hideHumanIdentity =
+      assertOptionalBoolean(input.hideHumanIdentity, 'hideHumanIdentity') ?? false
+    const humanBio = assertOptionalString(input.humanBio, 'humanBio')?.trim()
+    const userPersonaId = assertOptionalString(input.userPersonaId, 'userPersonaId')?.trim()
     const rawCwd = assertOptionalString(input.cwd, 'cwd')
     // P3R2-P1-01: Always populate an absolute `cwd` in `session.header` so native
     // `sessionController.resumeObserved` and persistence backends never reject default rooms.
@@ -1803,83 +3043,14 @@ export function apply(ctx: Context, config: Config = {}): void {
           cwd: resolvedCwd,
         },
       })
-      const ownerCtx = persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? ctx
-      // Single ordered LIFO teardown (`dsh-session` composite lifecycle contract / `P3R3-P1-02`):
-      // 1. Abort active turn & wait for `turn/end (aborted)` to emit while session & writer stay live
-      // 2. Dispose & detach GroupSessionAgent
-      // 3. Flush & close owned JSONL write handle
-      // 4. Detach session from SessionStore last
-      ownerCtx.effect(function* () {
-        yield () => {
-          detachSession?.()
+      registerOwnedRoomCompositeLifecycle(
+        sid,
+        () => detachSession,
+        () => {
           detachSession = undefined
-        }
-        yield async () => {
-          const pendingInit = pendingPersistenceInit.get(sid)
-          if (pendingInit) {
-            await pendingInit.catch(() => {})
-          }
-          const handle = ownedPersistenceHandles.get(sid)
-          if (handle) {
-            ownedPersistenceHandles.delete(sid)
-            try {
-              await handle.flush()
-            } catch {
-              // Ignore flush errors on teardown; close() also drains buffered events
-            } finally {
-              await handle.close().catch(() => {})
-            }
-          }
-        }
-        yield () => {
-          const ownedEntry = ownedGroupAgents.get(sid)
-          if (ownedEntry) {
-            ownedGroupAgents.delete(sid)
-            ownedEntry.agent.dispose()
-            ownedEntry.detach()
-          } else {
-            ownedAgent?.dispose()
-          }
-        }
-        yield async () => {
-          const ownedEntry = ownedGroupAgents.get(sid)
-          const activeAgent = ownedEntry?.agent ?? ownedAgent
-          activeAgent?.prepareShutdown()
-          orchestrator.interruptRelay(sid, {
-            abortActiveStream: true,
-            cancelPendingQueue: true,
-          })
-          let timer: ReturnType<typeof setTimeout> | undefined
-          let timedOut = false
-          const drain = Promise.allSettled([
-            activeAgent ? activeAgent.whenIdle() : Promise.resolve(),
-            orchestrator.waitSessionIdle(sid),
-          ]).then(() => undefined)
-          const timeout = new Promise<void>(resolveTimeout => {
-            timer = setTimeout(() => {
-              timedOut = true
-              resolveTimeout()
-            }, 4000)
-            if (typeof timer === 'object' && typeof timer.unref === 'function') {
-              timer.unref()
-            }
-          })
-          try {
-            await Promise.race([drain, timeout])
-            if (timedOut) {
-              // Bounded 4s shutdown cap (`P3R4-P2-04`): leave open turn recovery to DSH startup replay
-              // rather than blocking host exit indefinitely or forging a concurrent `turn/end`.
-              logger.warn(
-                `Group chat room "${sid}" exceeded 4000ms shutdown drain budget; open turn will be finalized by DSH recovery on next open.`,
-              )
-            }
-          } finally {
-            if (timer !== undefined) {
-              clearTimeout(timer)
-            }
-          }
-        }
-      }, `apsisGroupChat.room(${sid})`)
+        },
+        () => ownedAgent,
+      )
 
       detachSession = sessionsStore.enter!(session)
       sessionsStore.announce!(session)
@@ -1895,12 +3066,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     const envelope: GroupSessionEnvelope = {
       groupId,
       title,
+      ...(topic ? { topic } : {}),
       memberAgentIds: members,
       maxRelayHops,
       routingMode,
+      memoryMode,
+      ...(hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+      ...(humanBio ? { humanBio } : {}),
+      ...(userPersonaId ? { userPersonaId } : {}),
       createdAt,
     }
     appendPluginRecord(session, 'plugin:apsis-group-chat/session', envelope)
+    appendSessionTitleSafe(session, title)
+
+    const memorySvc = getMemorySvc()
+    if (memorySvc && !memorySvc.isDisposed && typeof memorySvc.setSessionMode === 'function') {
+      try {
+        memorySvc.setSessionMode(session, memoryMode)
+      } catch (err) {
+        reportError('group-chat:set-memory-mode', err)
+      }
+    }
 
     const rec: InternalGroupRecord = {
       sessionId: sid,
@@ -1908,9 +3094,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       state: 'loaded',
       persisted: false,
       title,
+      topic,
       memberAgentIds: [...members],
       maxRelayHops,
       routingMode,
+      memoryMode,
+      hasTurnStarted: false,
+      hideHumanIdentity,
+      ...(humanBio ? { humanBio } : {}),
+      ...(userPersonaId ? { userPersonaId } : {}),
       createdAt,
       updatedAt: createdAt,
       speakerAttributions: new Map(),
@@ -1924,6 +3116,339 @@ export function apply(ctx: Context, config: Config = {}): void {
     probeGroupVisionModels(rec, ownedAgent)
     emitChange()
     return toGroupView(rec, { includeAllSpeakers: true })
+  }
+
+  const openGroupSession = async (sessionOrId: Session | string): Promise<GroupSessionView> => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid) {
+      throw new GroupChatError(
+        'Invalid "sessionId": expected a non-empty string.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
+    if (deletingSessionIds.has(sid)) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+
+    const existingPending = pendingRoomOpens.get(sid)
+    if (existingPending) {
+      return await existingPending
+    }
+
+    const activationPromise = (async (): Promise<GroupSessionView> => {
+      // 1. Idempotent fast-path when already loaded in memory
+      const liveExisting = lookupLiveSession(sid)
+      if (liveExisting) {
+        const rec = ensureGroupRecord(liveExisting)
+        if (!rec) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+        rec.state = 'loaded'
+        if (!ownedGroupAgents.has(sid) && !lookupLiveAgent(sid)) {
+          registerOwnedGroupAgent(liveExisting, rec)
+        }
+        await probeGroupVisionModels(
+          rec,
+          ownedGroupAgents.get(sid)?.agent ?? lookupLiveAgent(sid),
+        ).catch(() => {})
+        return toGroupView(rec, { includeAllSpeakers: true })
+      }
+
+      // 2. Cold room hydration from durable `sessionPersistence`
+      //    P2-01: Never promote a query-only room without durable write capability.
+      const persistence = getSessionPersistenceSvc()
+      const sessionQuery = getSessionQuerySvc()
+      const sessionsStore = getSessionsSvc() as SessionStore & {
+        prepare?: SessionStore['prepare']
+        enter?: SessionStore['enter']
+        announce?: SessionStore['announce']
+      }
+      const supportsCompositeLifecycle =
+        typeof sessionsStore.prepare === 'function' &&
+        typeof sessionsStore.enter === 'function' &&
+        typeof sessionsStore.announce === 'function'
+
+      const genBefore = getDeleteGeneration(sid)
+      const assertOpenStillValid = (): void => {
+        if (disposed || !isContextFiberActive(ctx)) {
+          throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+        }
+        if (deletingSessionIds.has(sid) || getDeleteGeneration(sid) !== genBefore) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+      }
+
+      let session: Session | undefined
+      let detachSession: (() => void) | undefined
+      let ownedAgent: GroupSessionAgent | undefined
+      let disposeLifecycle: (() => Promise<void>) | undefined
+      let openedHandle: OptionalSessionHandle | undefined
+
+      try {
+        if (persistence) {
+          try {
+            openedHandle = await persistence.open(sid as SessionId, 'write')
+          } catch (err) {
+            if (isSessionNotFoundError(err)) {
+              groupsBySessionId.delete(sid)
+              throw new GroupChatError(
+                `Group chat session "${sid}" was not found.`,
+                'APSIS_GROUP_NOT_FOUND',
+                404,
+              )
+            }
+            throw err
+          }
+
+          assertOpenStillValid()
+
+          // P1-04: Reject DSH subagent child logs from header BEFORE reading or appending recovery events
+          if (openedHandle.header.origin === 'subagent') {
+            nonGroupSessionIds.add(sid)
+            await openedHandle.close().catch(() => {})
+            openedHandle = undefined
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+
+          const coldRead = await openedHandle.read(0)
+          assertOpenStillValid()
+          const verifiedGroup = buildGroupRecordFromEvents(
+            sid,
+            openedHandle.header.createdAt,
+            coldRead.events,
+            'loaded',
+            true,
+          )
+          if (!verifiedGroup) {
+            await openedHandle.close().catch(() => {})
+            openedHandle = undefined
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+
+          const closers = interruptedTurnClosers(coldRead.events)
+          if (closers.length > 0) {
+            await openedHandle.append(closers)
+            assertOpenStillValid()
+          }
+          const seedEvents = [...coldRead.events, ...closers]
+          const inheritedCount = openedHandle.inheritedEventCount ?? SessionLogOffset(0)
+
+          if (supportsCompositeLifecycle) {
+            const ownerCtx = persistenceAndAgentsScopeCtx ?? persistenceScopeCtx ?? ctx
+            if (!isContextFiberActive(ownerCtx)) {
+              throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+            }
+            session = sessionsStore.prepare!(
+              openedHandle.header.id,
+              coldRead.eventState !== undefined
+                ? {
+                    seed: seedEvents,
+                    meta: structuredClone(openedHandle.header),
+                    inheritedEventCount: inheritedCount,
+                    eventState: coldRead.eventState,
+                  }
+                : {
+                    seed: seedEvents,
+                    meta: {
+                      ...(openedHandle.header.cwd ? { cwd: openedHandle.header.cwd } : {}),
+                      ...(openedHandle.header.agentPreset
+                        ? { agentPreset: openedHandle.header.agentPreset }
+                        : { agentPreset: 'apsis-chat' }),
+                      createdAt: openedHandle.header.createdAt,
+                      isSeeded: openedHandle.header.isSeeded,
+                      ...(openedHandle.header.parentSession
+                        ? { parentSession: openedHandle.header.parentSession }
+                        : {}),
+                    },
+                    inheritedEventCount: inheritedCount,
+                  },
+            )
+            // Persist any constructor-added suffix (e.g. `session/end-seed`) before live routing starts
+            const unstoredSuffix = session.snapshotEvents(SessionLogOffset(seedEvents.length))
+            if (unstoredSuffix.length > 0) {
+              await openedHandle.append(unstoredSuffix)
+              assertOpenStillValid()
+            }
+            await openedHandle.flush().catch(() => {})
+            assertOpenStillValid()
+
+            if (!isContextFiberActive(ownerCtx)) {
+              throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+            }
+
+            // P1-05: Register lifecycle + enter/announce session BEFORE transferring writer ownership
+            // to `ownedPersistenceHandles`, so any inactive-context or registration failure closes
+            // `openedHandle` immediately in `catch`.
+            disposeLifecycle = registerOwnedRoomCompositeLifecycle(
+              sid,
+              () => detachSession,
+              () => {
+                detachSession = undefined
+              },
+              () => ownedAgent,
+            )
+            if (disposed || !roomLifecycleDisposers.has(sid) || !isContextFiberActive(ownerCtx)) {
+              throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+            }
+            detachSession = sessionsStore.enter!(session)
+            sessionsStore.announce!(session)
+            assertOpenStillValid()
+            if (!isContextFiberActive(ownerCtx)) {
+              throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+            }
+
+            ownedPersistenceHandles.set(sid, openedHandle)
+            ownedPersistenceSessions.add(sid)
+            openedHandle = undefined // Ownership transferred ONLY after lifecycle & session registration succeeded
+          } else {
+            assertOpenStillValid()
+            session = sessionsStore.create(openedHandle.header.id, {
+              seed: seedEvents,
+              inheritedEventCount: inheritedCount,
+              meta: {
+                ...(openedHandle.header.cwd ? { cwd: openedHandle.header.cwd } : {}),
+                ...(openedHandle.header.agentPreset
+                  ? { agentPreset: openedHandle.header.agentPreset }
+                  : { agentPreset: 'apsis-chat' }),
+                createdAt: openedHandle.header.createdAt,
+                isSeeded: openedHandle.header.isSeeded,
+              },
+            })
+            const unstoredSuffix = session.snapshotEvents(SessionLogOffset(seedEvents.length))
+            if (unstoredSuffix.length > 0) {
+              await openedHandle.append(unstoredSuffix)
+              assertOpenStillValid()
+            }
+            ownedPersistenceHandles.set(sid, openedHandle)
+            ownedPersistenceSessions.add(sid)
+            openedHandle = undefined
+          }
+        } else if (sessionQuery?.observeSession || groupsBySessionId.has(sid)) {
+          // P2-01: Query-only fallback cannot persist writes — verify whether the room actually exists
+          // (so unknown/subagent IDs still return 404), then fail closed with 503!
+          let existsAsGroup = groupsBySessionId.has(sid)
+          if (!existsAsGroup && sessionQuery?.observeSession) {
+            try {
+              const obs = await sessionQuery.observeSession(sid as SessionId)
+              try {
+                if (obs.header.origin === 'subagent') {
+                  nonGroupSessionIds.add(sid)
+                  existsAsGroup = false
+                } else {
+                  existsAsGroup =
+                    buildGroupRecordFromEvents(
+                      sid,
+                      obs.header.createdAt,
+                      obs.events,
+                      'indexed',
+                      true,
+                    ) !== undefined
+                }
+              } finally {
+                obs[Symbol.dispose]?.()
+              }
+            } catch {
+              existsAsGroup = false
+            }
+          }
+          assertOpenStillValid()
+          if (!existsAsGroup) {
+            throw new GroupChatError(
+              `Group chat session "${sid}" was not found.`,
+              'APSIS_GROUP_NOT_FOUND',
+              404,
+            )
+          }
+          throw new GroupChatError(
+            `Cannot open persisted group chat session "${sid}": durable session persistence write service is unavailable.`,
+            'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+            503,
+          )
+        } else {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+
+        if (!session) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" could not be loaded.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+
+        const hydrated = hydrateGroupFromSession(session)
+        if (!hydrated) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" was not found.`,
+            'APSIS_GROUP_NOT_FOUND',
+            404,
+          )
+        }
+        hydrated.persisted = true
+        hydrated.state = 'loaded'
+        ownedAgent = registerOwnedGroupAgent(session, hydrated)
+        await probeGroupVisionModels(hydrated, ownedAgent).catch(() => {})
+        assertOpenStillValid()
+        emitChange()
+        return toGroupView(hydrated, { includeAllSpeakers: true })
+      } catch (err) {
+        if (openedHandle) {
+          const toClose = openedHandle
+          openedHandle = undefined
+          await toClose.close().catch(() => {})
+        }
+        if (disposeLifecycle) {
+          await disposeLifecycle().catch(() => {})
+        } else {
+          const transferred = ownedPersistenceHandles.get(sid)
+          if (transferred) {
+            ownedPersistenceHandles.delete(sid)
+            ownedPersistenceSessions.delete(sid)
+            await transferred.close().catch(() => {})
+          }
+          if (detachSession) {
+            detachSession()
+            detachSession = undefined
+          }
+        }
+        throw err
+      }
+    })().finally(() => {
+      if (pendingRoomOpens.get(sid) === activationPromise) {
+        pendingRoomOpens.delete(sid)
+      }
+    })
+
+    pendingRoomOpens.set(sid, activationPromise)
+    return await activationPromise
   }
 
   const updateGroupRoster = (
@@ -1971,7 +3496,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? assertValidMaxRelayHops(patch.maxRelayHops)
         : rec.maxRelayHops
     const rawTitle = assertOptionalString(patch.title, 'title')
-    const nextTitle = rawTitle !== undefined ? rawTitle.trim() || rec.title : rec.title
+    // Allow clearing `title` with empty string `""`
+    const nextTitle = rawTitle !== undefined ? rawTitle.trim() : rec.title
+    const nextTopic = patch.topic !== undefined ? assertValidTopic(patch.topic) : rec.topic
+    const nextHideHumanIdentity =
+      patch.hideHumanIdentity !== undefined
+        ? (assertOptionalBoolean(patch.hideHumanIdentity, 'hideHumanIdentity') ?? false)
+        : rec.hideHumanIdentity
+    const rawHumanBio = assertOptionalString(patch.humanBio, 'humanBio')
+    const nextHumanBio = rawHumanBio !== undefined ? rawHumanBio.trim() : rec.humanBio
+    const rawUserPersonaId = assertOptionalString(patch.userPersonaId, 'userPersonaId')
+    const nextUserPersonaId =
+      rawUserPersonaId !== undefined ? rawUserPersonaId.trim() : rec.userPersonaId
+    const titleChanged = nextTitle !== rec.title
     const updatedAt = new Date().toISOString()
 
     // G-P2-01: Strictly persist durable event BEFORE mutating in-memory state so a failed write
@@ -1979,9 +3516,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     appendPluginRecord(session, 'plugin:apsis-group-chat/roster-updated', {
       groupId: rec.groupId,
       title: nextTitle,
+      topic: nextTopic,
       memberAgentIds: nextMembers,
       maxRelayHops: nextMaxHops,
       routingMode: nextMode,
+      hideHumanIdentity: nextHideHumanIdentity,
+      ...(nextHumanBio !== undefined ? { humanBio: nextHumanBio } : {}),
+      ...(nextUserPersonaId !== undefined ? { userPersonaId: nextUserPersonaId } : {}),
       updatedAt,
     })
 
@@ -1989,11 +3530,425 @@ export function apply(ctx: Context, config: Config = {}): void {
     rec.routingMode = nextMode
     rec.maxRelayHops = nextMaxHops
     rec.title = nextTitle
+    rec.topic = nextTopic
+    rec.hideHumanIdentity = nextHideHumanIdentity
+    if (nextHumanBio !== undefined) {
+      if (nextHumanBio.length > 0) rec.humanBio = nextHumanBio
+      else delete rec.humanBio
+    }
+    if (nextUserPersonaId !== undefined) {
+      if (nextUserPersonaId.length > 0) rec.userPersonaId = nextUserPersonaId
+      else delete rec.userPersonaId
+    }
     rec.updatedAt = updatedAt
 
+    if (titleChanged && nextTitle.length > 0) {
+      appendSessionTitleSafe(session, nextTitle)
+    }
+
+    // Immediately prune any removed agents from active queued relay hops
+    orchestrator.pruneQueuedSpeakers(rec.sessionId, rec.memberAgentIds)
     probeGroupVisionModels(rec, lookupLiveAgent(rec.sessionId))
+
+    const view = toGroupView(rec, { includeAllSpeakers: true })
+    emitRoomEvent(rec.sessionId, {
+      type: 'roster_updated',
+      sessionId: rec.sessionId,
+      group: view,
+    })
     emitChange()
-    return toGroupView(rec, { includeAllSpeakers: true })
+    return view
+  }
+
+  const ensureNoActivePersistenceWriter = async (
+    persistence: OptionalSessionPersistence,
+    sid: string,
+  ): Promise<void> => {
+    if (typeof persistence.open !== 'function') return
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        const probe = await persistence.open(sid as SessionId, 'write')
+        await probe.close().catch(() => {})
+        return
+      } catch (err) {
+        if (isSessionNotFoundError(err)) {
+          return
+        }
+        if (isSessionAlreadyOwnedError(err)) {
+          if (attempt < 5) {
+            await new Promise<void>(resolveDelay => setTimeout(resolveDelay, 25))
+            continue
+          }
+          throw new GroupChatError(
+            `Cannot delete group chat session "${sid}": an active persistence writer still owns this session.`,
+            'APSIS_GROUP_BUSY',
+            409,
+          )
+        }
+        // Other open errors (e.g., corrupted JSONL) should not block physical deletion
+        return
+      }
+    }
+  }
+
+  const deleteGroupSession = async (
+    sessionOrId: Session | string,
+  ): Promise<DeleteGroupSessionResult> => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    const sid = normalizeSessionId(sessionOrId)
+    if (!sid) {
+      throw new GroupChatError(
+        'Invalid "sessionId": expected a non-empty string.',
+        'APSIS_GROUP_BAD_REQUEST',
+        400,
+      )
+    }
+
+    // P1-04: Reject live subagent child immediately as non-group (404)
+    const liveBeforeDelete = lookupLiveSession(sid)
+    if (liveBeforeDelete && liveBeforeDelete.header.origin === 'subagent') {
+      nonGroupSessionIds.add(sid)
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+
+    let rec = ensureGroupRecord(sid)
+    if (!rec) {
+      await refreshPersistedGroupIndex()
+      rec = ensureGroupRecord(sid)
+    }
+    if (!rec) {
+      // Last-chance direct check against persistence (rejects subagents via header check first)
+      const probed = await readGroupSessionEvents(sid, { cacheIndexed: false })
+      rec = probed?.rec
+    }
+    if (!rec) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+
+    // P2-01: Fail closed when durable delete capability is unavailable for a persisted/query-only room
+    const persistence = getSessionPersistenceSvc()
+    const canDeleteDurably = Boolean(
+      persistence &&
+        (typeof persistence.delete === 'function' || typeof persistence.stat === 'function'),
+    )
+    const needsDurableDelete = rec.persisted || rec.state === 'indexed'
+    if (needsDurableDelete && !canDeleteDurably) {
+      throw new GroupChatError(
+        `Cannot delete persisted group chat session "${sid}": durable session persistence delete capability is unavailable.`,
+        'APSIS_GROUP_PERSISTENCE_UNAVAILABLE',
+        503,
+      )
+    }
+
+    // P1-03: Bump deletion generation immediately so any in-flight cold read / send fails closed
+    bumpDeleteGeneration(sid)
+    deletingSessionIds.add(sid)
+    try {
+      // Wait for any concurrent open_group activation on the same room to finish or fail
+      const pendingOpen = pendingRoomOpens.get(sid)
+      if (pendingOpen) {
+        await pendingOpen.catch(() => {})
+      }
+
+      // 1. Stop active relay immediately
+      stopGroupRelay(sid, { abortActiveStream: true })
+
+      // 2. Tear down live GroupSessionAgent, native ReactLoopAgent (+ agent.scope & owned writer),
+      //    owned persistence handle, and live Session BEFORE deleting durable files.
+      const unregMem = memorySessionDisposers.get(sid)
+      if (unregMem) {
+        memorySessionDisposers.delete(sid)
+        try {
+          unregMem()
+        } catch {
+          // Ignore
+        }
+      }
+
+      const disposeRoom = roomLifecycleDisposers.get(sid)
+      if (disposeRoom) {
+        roomLifecycleDisposers.delete(sid)
+        await Promise.resolve(disposeRoom()).catch(() => {})
+      } else {
+        const ownedEntry = ownedGroupAgents.get(sid)
+        if (ownedEntry) {
+          ownedGroupAgents.delete(sid)
+          ownedEntry.agent.prepareShutdown()
+          await ownedEntry.agent.whenIdle().catch(() => {})
+          ownedEntry.agent.dispose()
+          ownedEntry.detach()
+        } else {
+          // P1-01: First run captured native `AgentHandle.dispose()` (cancels agent, awaits idle,
+          // disposes `agent.scope`, closes JSONL write handle, and detaches both agent & session).
+          const capturedAgentDispose = capturedExternalAgentDisposers.get(sid)
+          if (capturedAgentDispose) {
+            capturedExternalAgentDisposers.delete(sid)
+            await Promise.resolve(capturedAgentDispose()).catch(() => {})
+          }
+          const extAgent = lookupLiveAgent(sid)
+          if (extAgent) {
+            try {
+              extAgent.cancel({ kind: 'disposed' })
+            } catch {
+              // Ignore
+            }
+            await extAgent.whenIdle().catch(() => {})
+            const maybeDispose = extAgent as unknown as {
+              dispose?: () => Promise<void> | void
+              scope?: { dispose?: () => Promise<void> | void }
+            }
+            if (typeof maybeDispose.dispose === 'function') {
+              await Promise.resolve(maybeDispose.dispose()).catch(() => {})
+            }
+            if (typeof maybeDispose.scope?.dispose === 'function') {
+              await Promise.resolve(maybeDispose.scope.dispose()).catch(() => {})
+            }
+            const extAgentDetach = capturedExternalAgentDetachers.get(sid)
+            if (extAgentDetach) {
+              capturedExternalAgentDetachers.delete(sid)
+              try {
+                extAgentDetach()
+              } catch {
+                // Ignore
+              }
+            }
+          }
+        }
+        await orchestrator.waitSessionIdle(sid).catch(() => {})
+
+        const pendingInit = pendingPersistenceInit.get(sid)
+        if (pendingInit) {
+          await pendingInit.catch(() => {})
+        }
+        const ownedHandle = ownedPersistenceHandles.get(sid)
+        if (ownedHandle) {
+          ownedPersistenceHandles.delete(sid)
+          try {
+            await ownedHandle.flush()
+          } catch {
+            // Ignore
+          } finally {
+            await ownedHandle.close().catch(() => {})
+          }
+        }
+
+        const extSessionDetach = capturedExternalSessionDetachers.get(sid)
+        if (extSessionDetach) {
+          capturedExternalSessionDetachers.delete(sid)
+          try {
+            extSessionDetach()
+          } catch {
+            // Ignore
+          }
+        }
+
+        const sessionsSvc = getSessionsSvc() as SessionStore & {
+          detach?(id: SessionId): boolean
+        }
+        if (typeof sessionsSvc.detach === 'function') {
+          try {
+            sessionsSvc.detach(sid as SessionId)
+          } catch {
+            // Ignore
+          }
+        }
+      }
+
+      // P1-01: Verify BOTH `agents` and `sessions` registries are empty of the room BEFORE any file deletion.
+      if (
+        lookupLiveAgent(sid) !== undefined ||
+        getSessionsSvc().get(sid as SessionId) !== undefined
+      ) {
+        throw new GroupChatError(
+          `Cannot delete group chat session "${sid}": live agent or session remains registered after teardown.`,
+          'APSIS_GROUP_BUSY',
+          409,
+        )
+      }
+
+      // P1-01: Never unlink JSONL from a bare `stat` while an active persistence writer still owns it.
+      if (persistence && typeof persistence.delete !== 'function') {
+        await ensureNoActivePersistenceWriter(persistence, sid)
+      }
+
+      // 3. Remove durable session via `apsisMemory.deleteSessionCascade` if connected.
+      //    P1-02: NEVER swallow non-NotFound errors from `deleteSessionCascade` — propagate them so
+      //    memory's `pendingDelete` contract remains intact and the session log stays retryable!
+      const memorySvc = getMemorySvc()
+      if (
+        memorySvc &&
+        !memorySvc.isDisposed &&
+        typeof memorySvc.deleteSessionCascade === 'function'
+      ) {
+        await memorySvc.deleteSessionCascade(sid, { forbidLive: false })
+      }
+
+      // 4. Ensure persisted session artifact is physically purged even when `@apsis-ai/memory` is disabled
+      if (persistence) {
+        if (typeof persistence.delete === 'function') {
+          try {
+            await persistence.delete(sid as SessionId)
+          } catch (err) {
+            if (!isSessionNotFoundError(err)) {
+              throw err
+            }
+          }
+        } else if (typeof persistence.stat === 'function') {
+          await ensureNoActivePersistenceWriter(persistence, sid)
+          let snap:
+            | { readonly location?: { readonly kind: string; readonly path: string } }
+            | undefined
+          try {
+            snap = await persistence.stat(sid as SessionId)
+          } catch (err) {
+            if (!isSessionNotFoundError(err)) {
+              throw err
+            }
+          }
+          const locPath = snap?.location?.path
+          if (locPath && existsSync(locPath)) {
+            const absLoc = resolve(locPath)
+            const parentDir = dirname(absLoc)
+            const parentName = basename(parentDir)
+            const targetToRemove = matchesDedicatedSessionDirName(parentName, sid)
+              ? parentDir
+              : absLoc
+            rmSync(targetToRemove, {
+              recursive: targetToRemove === parentDir,
+              force: true,
+              maxRetries: 3,
+              retryDelay: 60,
+            })
+          }
+        }
+      }
+
+      const sessionQuery = getSessionQuerySvc()
+      if (sessionQuery?.searchSessions) {
+        try {
+          await sessionQuery.searchSessions({
+            query: 'apsis_group_delete_reconcile_probe',
+            limit: 1,
+          })
+        } catch {
+          // Ignore optional search index reconciliation errors
+        }
+      }
+
+      // 5. Immediately purge ALL in-memory tracking maps (ZERO stale `indexed` ghosts)
+      bumpDeleteGeneration(sid)
+      orchestrator.cleanupSession(sid)
+      groupsBySessionId.delete(sid)
+      persistedScannedRevisions.delete(sid)
+      nonGroupSessionIds.delete(sid)
+      ownedPersistenceSessions.delete(sid)
+      ownedPersistenceHandles.delete(sid)
+      pendingPersistenceInit.delete(sid)
+      unreportedPersistenceError.delete(sid)
+      failedInitGroupErrors.delete(sid)
+      pendingVisionProbes.delete(sid)
+      visionProbeRevision.delete(sid)
+      pendingWakeOnIdle.delete(sid)
+      groupPreStepWakeCandidates.delete(sid)
+      activeCompactions.delete(sid)
+      capturedExternalAgentDisposers.delete(sid)
+      capturedExternalAgentDetachers.delete(sid)
+      capturedExternalSessionDetachers.delete(sid)
+
+      // 6. Broadcast `room_deleted` to room SSE subscribers, close their streams, and update global `groups` SSE
+      emitRoomEvent(sid, { type: 'room_deleted', sessionId: sid })
+      webBridge?.closeRoomSubscribers(sid)
+      emitChange()
+
+      return { deleted: true, sessionId: sid }
+    } catch (err) {
+      // P1-02: Preserve retryability if deletion aborted/failed while durable storage still exists
+      if (!disposed) {
+        const stillLive = lookupLiveSession(sid)
+        if (stillLive) {
+          rec.state = 'loaded'
+          groupsBySessionId.set(sid, rec)
+        } else if (rec.persisted || persistence !== undefined) {
+          rec.state = 'indexed'
+          groupsBySessionId.set(sid, rec)
+        }
+        emitChange()
+      }
+      throw err
+    } finally {
+      deletingSessionIds.delete(sid)
+    }
+  }
+
+  const buildRunContextForRecord = (
+    session: Session,
+    rec: InternalGroupRecord,
+  ): {
+    readonly session: Session
+    readonly groupId: string
+    readonly memberAgentIds: readonly string[]
+    readonly getLiveMemberAgentIds: () => readonly string[]
+    readonly maxRelayHops: number
+    readonly routingMode: GroupRoutingMode
+    readonly memoryMode: GroupMemoryMode
+    readonly hideHumanIdentity: boolean
+    readonly getLiveHideHumanIdentity: () => boolean
+    readonly humanBio?: string
+    readonly getLiveHumanBio: () => string | undefined
+    readonly userPersonaId?: string
+    readonly getLiveUserPersonaId: () => string | undefined
+    readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+  } => ({
+    session,
+    groupId: rec.groupId,
+    memberAgentIds: rec.memberAgentIds,
+    getLiveMemberAgentIds: () => (groupsBySessionId.get(rec.sessionId) ?? rec).memberAgentIds,
+    maxRelayHops: rec.maxRelayHops,
+    routingMode: rec.routingMode,
+    memoryMode: resolveEffectiveMemoryMode(rec),
+    hideHumanIdentity: rec.hideHumanIdentity,
+    getLiveHideHumanIdentity: () => (groupsBySessionId.get(rec.sessionId) ?? rec).hideHumanIdentity,
+    ...(rec.humanBio !== undefined ? { humanBio: rec.humanBio } : {}),
+    getLiveHumanBio: () => (groupsBySessionId.get(rec.sessionId) ?? rec).humanBio,
+    ...(rec.userPersonaId !== undefined ? { userPersonaId: rec.userPersonaId } : {}),
+    getLiveUserPersonaId: () => (groupsBySessionId.get(rec.sessionId) ?? rec).userPersonaId,
+    speakerByMessageId: rec.speakerByMessageId,
+  })
+
+  const assertRoomAliveForSend = (
+    sid: string,
+    expectedSession: Session,
+    expectedGen: number,
+  ): InternalGroupRecord => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    const currentRec = groupsBySessionId.get(sid)
+    const currentSession = lookupLiveSession(sid)
+    if (
+      deletingSessionIds.has(sid) ||
+      getDeleteGeneration(sid) !== expectedGen ||
+      !currentRec ||
+      !currentSession ||
+      currentSession !== expectedSession
+    ) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    return currentRec
   }
 
   const sendGroupMessage = async (
@@ -2001,11 +3956,14 @@ export function apply(ctx: Context, config: Config = {}): void {
     text: string,
     options?: {
       readonly customJudgeInvoker?: JudgeRouterInvoker
+      readonly attachments?: readonly GroupSendAttachmentInput[]
     },
   ): Promise<RunGroupTurnResult> => {
-    const cleanText = assertNonEmptyString(text, 'text')
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
     const rec = ensureGroupRecord(sessionOrId)
-    if (!rec) {
+    if (!rec || deletingSessionIds.has(rec.sessionId)) {
       throw new GroupChatError(
         `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
         'APSIS_GROUP_NOT_FOUND',
@@ -2024,22 +3982,40 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw failedInitGroupErrors.get(rec.sessionId)
     }
 
-    const owned = ownedGroupAgents.get(rec.sessionId)
+    const genBefore = getDeleteGeneration(rec.sessionId)
+    const hasAttachments = options?.attachments !== undefined && options.attachments.length > 0
+    const prepared = hasAttachments
+      ? await buildUserMessageWithAttachments({ text, attachments: options.attachments })
+      : (() => {
+          const cleanText = assertNonEmptyString(text, 'text')
+          return {
+            userMessage: createUserMessage({
+              content: [{ type: 'text', text: cleanText }],
+              source: { kind: 'user' },
+            }),
+            triggerText: cleanText,
+          }
+        })()
+
+    // P1-03: Re-verify the room is still alive and un-deleted/un-replaced after awaiting attachment storage
+    const liveRec = assertRoomAliveForSend(rec.sessionId, session, genBefore)
+    if (failedInitGroupErrors.has(liveRec.sessionId)) {
+      throw failedInitGroupErrors.get(liveRec.sessionId)
+    }
+
+    const owned = ownedGroupAgents.get(liveRec.sessionId)
     let result: RunGroupTurnResult
     if (owned) {
-      result = await owned.agent.sendText(cleanText, options)
+      result = await owned.agent.sendUserMessage(prepared.userMessage, options)
     } else {
-      const liveAgent = lookupLiveAgent(rec.sessionId)
+      const liveAgent = lookupLiveAgent(liveRec.sessionId)
       if (liveAgent) {
         // P3R3-P0-01: Never bypass a live `ReactLoopAgent` by writing `turn/start` directly;
         // route through `liveAgent.followup()` so turn ownership stays strictly singular.
-        const msg = createUserMessage({
-          content: [{ type: 'text', text: cleanText }],
-          source: { kind: 'user' },
-        })
+        const msg = prepared.userMessage
         const turnResultPromise = new Promise<RunGroupTurnResult>((resolveResult, rejectResult) => {
           pendingExternalTurnResults.set(String(msg.id), {
-            sessionId: rec.sessionId,
+            sessionId: liveRec.sessionId,
             resolve: resolveResult,
             reject: rejectResult,
             ...(options?.customJudgeInvoker
@@ -2054,18 +4030,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         await liveAgent.whenIdle()
       } else {
         result = await orchestrator.runHumanTurn(
-          {
-            session,
-            groupId: rec.groupId,
-            memberAgentIds: rec.memberAgentIds,
-            maxRelayHops: rec.maxRelayHops,
-            routingMode: rec.routingMode,
-            speakerByMessageId: rec.speakerByMessageId,
-          },
-          cleanText,
+          buildRunContextForRecord(session, liveRec),
+          prepared.triggerText,
           {
             appendHumanMessage: true,
-            beforeStart: () => ensurePersistenceReady(rec.sessionId),
+            prebuiltUserMessage: prepared.userMessage,
+            beforeStart: () => ensurePersistenceReady(liveRec.sessionId),
             ...(options?.customJudgeInvoker
               ? { customJudgeInvoker: options.customJudgeInvoker }
               : {}),
@@ -2075,6 +4045,73 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     await flushSessionSafe(session)
     return result
+  }
+
+  const enqueuePreparedUserMessage = (
+    rec: InternalGroupRecord,
+    session: Session,
+    userMessage: UserMessage,
+    triggerText: string,
+    options?: {
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    },
+  ): EnqueuedGroupTurnResult => {
+    if (failedInitGroupErrors.has(rec.sessionId)) {
+      throw failedInitGroupErrors.get(rec.sessionId)
+    }
+
+    const owned = ownedGroupAgents.get(rec.sessionId)
+    if (owned) {
+      const started = owned.agent.enqueueUserMessage(userMessage, options)
+      return {
+        accepted: true,
+        sessionId: rec.sessionId,
+        turn: started.turn,
+        mode: 'agent',
+      }
+    }
+
+    const liveAgent = lookupLiveAgent(rec.sessionId)
+    if (liveAgent) {
+      const predictedTurn = computeNextTurnNumber(session) + liveAgent.inbox.nextTurn.length
+      if (options?.customJudgeInvoker) {
+        pendingExternalTurnResults.set(String(userMessage.id), {
+          sessionId: rec.sessionId,
+          resolve: () => {},
+          reject: err => {
+            reportError('group-chat:send-message-async', err)
+          },
+          customJudgeInvoker: options.customJudgeInvoker,
+        })
+      }
+      liveAgent.followup(userMessage)
+      return {
+        accepted: true,
+        sessionId: rec.sessionId,
+        turn: predictedTurn,
+        mode: 'agent',
+      }
+    }
+
+    const started = orchestrator.startHumanTurnAsync(
+      buildRunContextForRecord(session, rec),
+      triggerText,
+      {
+        appendHumanMessage: true,
+        prebuiltUserMessage: userMessage,
+        beforeStart: () => ensurePersistenceReady(rec.sessionId),
+        ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
+        onSettled: () => {
+          void flushSessionSafe(session)
+        },
+      },
+    )
+    return {
+      accepted: true,
+      sessionId: rec.sessionId,
+      turn: started.turn,
+      mode: 'direct',
+    }
   }
 
   const enqueueGroupMessage = (
@@ -2101,72 +4138,57 @@ export function apply(ctx: Context, config: Config = {}): void {
         409,
       )
     }
+    const userMessage = createUserMessage({
+      content: [{ type: 'text', text: cleanText }],
+      source: { kind: 'user' },
+    })
+    return enqueuePreparedUserMessage(rec, session, userMessage, cleanText, options)
+  }
+
+  const enqueueGroupMessageAsync = async (
+    sessionOrId: Session | string,
+    input: {
+      readonly text?: string
+      readonly attachments?: readonly GroupSendAttachmentInput[]
+      readonly customJudgeInvoker?: JudgeRouterInvoker
+    },
+  ): Promise<EnqueuedGroupTurnResult> => {
+    if (disposed) {
+      throw new GroupChatError('Group chat service is disposed.', 'APSIS_GROUP_DISPOSED', 503)
+    }
+    const rec = ensureGroupRecord(sessionOrId)
+    if (!rec || deletingSessionIds.has(rec.sessionId)) {
+      throw new GroupChatError(
+        `Group chat session "${normalizeSessionId(sessionOrId)}" was not found.`,
+        'APSIS_GROUP_NOT_FOUND',
+        404,
+      )
+    }
+    const session = lookupLiveSession(sessionOrId)
+    if (!session) {
+      throw new GroupChatError(
+        `Group chat session "${rec.sessionId}" is indexed on disk but not loaded in memory; open/resume it first.`,
+        'APSIS_GROUP_NOT_LOADED',
+        409,
+      )
+    }
     if (failedInitGroupErrors.has(rec.sessionId)) {
       throw failedInitGroupErrors.get(rec.sessionId)
     }
-
-    const owned = ownedGroupAgents.get(rec.sessionId)
-    if (owned) {
-      const started = owned.agent.enqueueText(cleanText, options)
-      return {
-        accepted: true,
-        sessionId: rec.sessionId,
-        turn: started.turn,
-        mode: 'agent',
-      }
-    }
-
-    const liveAgent = lookupLiveAgent(rec.sessionId)
-    if (liveAgent) {
-      const predictedTurn = computeNextTurnNumber(session) + liveAgent.inbox.nextTurn.length
-      const msg = createUserMessage({
-        content: [{ type: 'text', text: cleanText }],
-        source: { kind: 'user' },
-      })
-      if (options?.customJudgeInvoker) {
-        pendingExternalTurnResults.set(String(msg.id), {
-          sessionId: rec.sessionId,
-          resolve: () => {},
-          reject: err => {
-            reportError('group-chat:send-message-async', err)
-          },
-          customJudgeInvoker: options.customJudgeInvoker,
-        })
-      }
-      liveAgent.followup(msg)
-      return {
-        accepted: true,
-        sessionId: rec.sessionId,
-        turn: predictedTurn,
-        mode: 'agent',
-      }
-    }
-
-    const started = orchestrator.startHumanTurnAsync(
-      {
-        session,
-        groupId: rec.groupId,
-        memberAgentIds: rec.memberAgentIds,
-        maxRelayHops: rec.maxRelayHops,
-        routingMode: rec.routingMode,
-        speakerByMessageId: rec.speakerByMessageId,
-      },
-      cleanText,
-      {
-        appendHumanMessage: true,
-        beforeStart: () => ensurePersistenceReady(rec.sessionId),
-        ...(options?.customJudgeInvoker ? { customJudgeInvoker: options.customJudgeInvoker } : {}),
-        onSettled: () => {
-          void flushSessionSafe(session)
-        },
-      },
+    const genBefore = getDeleteGeneration(rec.sessionId)
+    const prepared = await buildUserMessageWithAttachments({
+      ...(input.text === undefined ? {} : { text: input.text }),
+      ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+    })
+    // P1-03: Re-verify room liveness & deletion generation after awaiting attachment storage
+    const liveRec = assertRoomAliveForSend(rec.sessionId, session, genBefore)
+    return enqueuePreparedUserMessage(
+      liveRec,
+      session,
+      prepared.userMessage,
+      prepared.triggerText,
+      input.customJudgeInvoker ? { customJudgeInvoker: input.customJudgeInvoker } : undefined,
     )
-    return {
-      accepted: true,
-      sessionId: rec.sessionId,
-      turn: started.turn,
-      mode: 'direct',
-    }
   }
 
   const stopGroupRelay = (
@@ -2245,31 +4267,169 @@ export function apply(ctx: Context, config: Config = {}): void {
       )
     }
 
-    const pendingInit = pendingPersistenceInit.get(rec.sessionId)
-    if (pendingInit) {
-      await pendingInit.catch(() => {})
+    const sid = rec.sessionId
+    const relayState = orchestrator.getRelayState(sid)
+    const owned = ownedGroupAgents.get(sid)
+    const liveAgent = owned ? undefined : lookupLiveAgent(sid)
+    if (
+      activeCompactions.has(sid) ||
+      relayState.thinkingAgentId !== null ||
+      relayState.queuedAgentIds.length > 0 ||
+      relayState.phase === 'compacting' ||
+      orchestrator.isSessionBusy(sid) ||
+      owned?.agent.hasActiveOrPendingWork() ||
+      liveAgent?.status === 'running'
+    ) {
+      throw new GroupChatError(
+        `Group chat session "${sid}" is currently busy; wait for the active turn to finish or stop the relay before compacting.`,
+        'APSIS_GROUP_BUSY',
+        409,
+      )
     }
 
-    const members = resolveRosterMembers(rec.memberAgentIds)
-    const participantLabels = [
-      getHumanDisplayName(),
-      ...members.map(m => `${m.displayName} (@${m.agentId})`),
-    ]
+    const executeCompaction = async (signal?: AbortSignal): Promise<CompactGroupSessionResult> => {
+      activeCompactions.add(sid)
+      orchestrator.setCompactingPhase(sid, true)
+      try {
+        const pendingInit = pendingPersistenceInit.get(sid)
+        if (pendingInit) {
+          await pendingInit.catch(() => {})
+        }
 
-    const summarizeWithModel =
-      options?.customSummarize ?? createCompactionModelSummarizer(false)
+        const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
+          rec.memberAgentIds,
+          rec.hideHumanIdentity,
+          rec.groupId,
+        )
+        const summarizeWithModel =
+          options?.customSummarize ?? createCompactionModelSummarizer(false)
 
-    const result = await compactGroupSession({
-      session,
-      speakerByMessageId: rec.speakerByMessageId,
-      participantLabels,
-      humanDisplayName: getHumanDisplayName(),
-      ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
-      ...(summarizeWithModel ? { summarizeWithModel } : {}),
-    })
-    await flushSessionSafe(session)
+        const result = await compactGroupSession({
+          session,
+          speakerByMessageId: rec.speakerByMessageId,
+          participantLabels,
+          memberDisplayNames,
+          roster,
+          humanDisplayName: getHumanDisplayName(),
+          ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+          ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
+          ...(summarizeWithModel ? { summarizeWithModel } : {}),
+          ...(signal ? { signal } : {}),
+        })
+        await flushSessionSafe(session)
+        if (result.compacted && result.checkpointMessageId && result.checkpointSeq !== undefined) {
+          emitRoomEvent(sid, {
+            type: 'compacted',
+            sessionId: sid,
+            summaryText: result.summaryText,
+            message: {
+              id: result.checkpointMessageId,
+              seq: result.checkpointSeq,
+              role: 'compaction',
+              text: `Neutral third-party summary of earlier group conversation:\n\n${result.summaryText}`,
+              createdAt: result.checkpointCreatedAt ?? Date.now(),
+            },
+          })
+        }
+        return result
+      } finally {
+        activeCompactions.delete(sid)
+        orchestrator.setCompactingPhase(sid, false)
+      }
+    }
+
+    // P1-11: Execute manual compaction inside the maintenance lock of BOTH owned `GroupSessionAgent`
+    // AND natively resumed `ReactLoopAgent` (any agent exposing `runMaintenance`) so turns and
+    // compactions can never interleave on the session surface.
+    const maintenanceOwner =
+      owned?.agent ??
+      (liveAgent &&
+      typeof (liveAgent as unknown as { runMaintenance?: unknown }).runMaintenance === 'function'
+        ? (liveAgent as unknown as {
+            runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T>
+          })
+        : undefined)
+
+    if (maintenanceOwner) {
+      try {
+        return await maintenanceOwner.runMaintenance(signal => executeCompaction(signal))
+      } catch (err) {
+        if (err instanceof GroupChatError) throw err
+        if (err instanceof Error && /already has active work/i.test(err.message)) {
+          throw new GroupChatError(
+            `Group chat session "${sid}" is currently busy; wait for the active turn to finish or stop the relay before compacting.`,
+            'APSIS_GROUP_BUSY',
+            409,
+          )
+        }
+        throw err
+      }
+    }
+
+    return await executeCompaction()
+  }
+
+  // Subscribe to `apsisAgentProfile` updates so edits to displayName, bio, accentColor, avatar,
+  // or primaryModel propagate immediately across loaded & indexed rooms and re-probe vision fallback models.
+  const snapshotProfileModels = (): void => {
+    try {
+      for (const p of getProfileSvc().listProfiles()) {
+        const sig = p.primaryModel ? `${p.primaryModel.provider}\0${p.primaryModel.model}` : ''
+        profileModelSigByAgentId.set(p.agentId, sig)
+      }
+    } catch {
+      // Ignore initial read error
+    }
+  }
+  snapshotProfileModels()
+
+  const handleAgentProfilesChanged = (): void => {
+    if (disposed) return
+    const changedModelAgents = new Set<string>()
+    const currentProfiles = new Map<string, string>()
+    try {
+      for (const p of getProfileSvc().listProfiles()) {
+        const sig = p.primaryModel ? `${p.primaryModel.provider}\0${p.primaryModel.model}` : ''
+        currentProfiles.set(p.agentId, sig)
+        if (profileModelSigByAgentId.get(p.agentId) !== sig) {
+          changedModelAgents.add(p.agentId)
+        }
+      }
+    } catch {
+      return
+    }
+    for (const prevId of profileModelSigByAgentId.keys()) {
+      if (!currentProfiles.has(prevId)) {
+        changedModelAgents.add(prevId)
+      }
+    }
+    profileModelSigByAgentId.clear()
+    for (const [id, sig] of currentProfiles) {
+      profileModelSigByAgentId.set(id, sig)
+    }
+
+    if (groupsBySessionId.size === 0) return
+
+    for (const rec of groupsBySessionId.values()) {
+      if (rec.state === 'loaded' && rec.memberAgentIds.some(id => changedModelAgents.has(id))) {
+        void probeGroupVisionModels(
+          rec,
+          ownedGroupAgents.get(rec.sessionId)?.agent ?? lookupLiveAgent(rec.sessionId),
+        ).catch(() => {})
+      }
+      emitRoomEvent(rec.sessionId, {
+        type: 'roster_updated',
+        sessionId: rec.sessionId,
+        group: toGroupView(rec, { includeAllSpeakers: true }),
+      })
+    }
     emitChange()
-    return result
+  }
+
+  if (typeof getProfileSvc().subscribe === 'function') {
+    unsubscribeProfiles = getProfileSvc().subscribe(() => {
+      handleAgentProfilesChanged()
+    })
   }
 
   // Hydrate existing live sessions on startup (seeding both positive map and O(1) negative cache)
@@ -2313,8 +4473,16 @@ export function apply(ctx: Context, config: Config = {}): void {
   // and settles external `sendGroupMessage` waiters if a claimed native turn aborts before `agent/pre-step` (`P3R4-P1-04`).
   ctx.on('session/event', (session, event) => {
     if (session.header.origin === 'subagent') return
+    const sid = normalizeSessionId(session)
+    if (event.type === 'turn/start') {
+      const existing = groupsBySessionId.get(sid)
+      if (existing && !existing.hasTurnStarted) {
+        existing.hasTurnStarted = true
+        emitChange()
+      }
+      return
+    }
     if (event.type === 'turn/end') {
-      const sid = normalizeSessionId(session)
       const endedTurn = (event.data as { readonly turn?: number } | undefined)?.turn
       if (typeof endedTurn === 'number') {
         for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
@@ -2332,12 +4500,50 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
       return
     }
+    if ((event.type as string) === 'session/title') {
+      const existing = groupsBySessionId.get(sid)
+      const rawT = (event.data as { title?: unknown } | undefined)?.title
+      if (existing && typeof rawT === 'string') {
+        const nextTitle = rawT.trim()
+        if (nextTitle.length > 0 && existing.title !== nextTitle) {
+          existing.title = nextTitle
+          existing.updatedAt = new Date().toISOString()
+          emitRoomEvent(sid, {
+            type: 'roster_updated',
+            sessionId: sid,
+            group: toGroupView(existing, { includeAllSpeakers: true }),
+          })
+          emitChange()
+        }
+      }
+      return
+    }
+    if (event.type === 'user/message') {
+      const existing = groupsBySessionId.get(sid)
+      if (existing && isPublicGroupUserMessage(event.data)) {
+        existing.updatedAt = new Date().toISOString()
+        const timelineMsg = buildTimelineMessageFromMessage({
+          sid,
+          seq: Number(event.seq),
+          createdAt: event.time,
+          message: event.data,
+        })
+        if (timelineMsg) {
+          emitRoomEvent(sid, {
+            type: 'message_committed',
+            sessionId: sid,
+            message: timelineMsg,
+            relay: orchestrator.getRelayState(sid),
+          })
+        }
+      }
+      return
+    }
     const rec = pluginRecordOf(event)
     if (!rec) return
     if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
-      const sid = normalizeSessionId(session)
       nonGroupSessionIds.delete(sid)
-      if (!groupsBySessionId.has(sid)) {
+      if (!groupsBySessionId.has(sid) && !deletingSessionIds.has(sid)) {
         const env = rec.data as GroupSessionEnvelope
         const createdAt = env.createdAt ?? new Date(session.header.createdAt).toISOString()
         const rawHops = env.maxRelayHops ?? getDefaultMaxRelayHops()
@@ -2351,11 +4557,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           state: 'loaded',
           persisted: ownedPersistenceHandles.has(sid),
           title: env.title ?? `Group (${env.memberAgentIds.join(', ')})`,
+          topic: env.topic ?? '',
           memberAgentIds: [...env.memberAgentIds],
           maxRelayHops: safeHops,
           routingMode: VALID_ROUTING_MODES.has(env.routingMode)
             ? env.routingMode
             : getDefaultRoutingMode(),
+          memoryMode: env.memoryMode === 'incognito' ? 'incognito' : 'readonly',
+          hasTurnStarted: false,
+          hideHumanIdentity: Boolean(env.hideHumanIdentity),
+          ...(env.humanBio !== undefined ? { humanBio: env.humanBio } : {}),
+          ...(env.userPersonaId !== undefined ? { userPersonaId: env.userPersonaId } : {}),
           createdAt,
           updatedAt: createdAt,
           speakerAttributions: new Map(),
@@ -2364,21 +4576,33 @@ export function apply(ctx: Context, config: Config = {}): void {
         emitChange()
       }
     } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
-      const sid = normalizeSessionId(session)
       const existing = groupsBySessionId.get(sid)
       if (existing) {
         const upd = rec.data as GroupRosterUpdatedEnvelope
         if (Array.isArray(upd.memberAgentIds)) existing.memberAgentIds = [...upd.memberAgentIds]
-        if (typeof upd.title === 'string' && upd.title.trim()) existing.title = upd.title.trim()
+        if (typeof upd.title === 'string') existing.title = upd.title.trim()
+        if (typeof upd.topic === 'string') existing.topic = upd.topic.trim()
         if (typeof upd.maxRelayHops === 'number' && Number.isFinite(upd.maxRelayHops)) {
           existing.maxRelayHops = Math.max(1, Math.min(10, Math.floor(upd.maxRelayHops)))
         }
         if (VALID_ROUTING_MODES.has(upd.routingMode)) existing.routingMode = upd.routingMode
+        if (typeof upd.hideHumanIdentity === 'boolean') {
+          existing.hideHumanIdentity = upd.hideHumanIdentity
+        }
+        if (typeof upd.humanBio === 'string') {
+          const cleanBio = upd.humanBio.trim()
+          if (cleanBio) existing.humanBio = cleanBio
+          else delete existing.humanBio
+        }
+        if (typeof upd.userPersonaId === 'string') {
+          const cleanPersona = upd.userPersonaId.trim()
+          if (cleanPersona) existing.userPersonaId = cleanPersona
+          else delete existing.userPersonaId
+        }
         if (typeof upd.updatedAt === 'string') existing.updatedAt = upd.updatedAt
         emitChange()
       }
     } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
-      const sid = normalizeSessionId(session)
       const existing = groupsBySessionId.get(sid)
       const sp = rec.data as GroupTurnSpeakerEnvelope
       if (existing && sp.messageId && sp.agentId) {
@@ -2388,6 +4612,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           displayName: sp.displayName || sp.agentId,
           ...(sp.error ? { failed: true } : {}),
         })
+      }
+    } else if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data) {
+      const existing = groupsBySessionId.get(sid)
+      const mode = (rec.data as { mode?: unknown }).mode
+      if (existing && (mode === 'incognito' || mode === 'readonly')) {
+        existing.memoryMode = mode
+        emitChange()
       }
     }
   })
@@ -2415,6 +4646,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     failedInitGroupErrors.delete(sid)
     pendingVisionProbes.delete(sid)
     visionProbeRevision.delete(sid)
+    capturedExternalSessionDetachers.delete(sid)
     for (const [msgId, waiter] of [...pendingExternalTurnResults.entries()]) {
       if (waiter.sessionId === sid) {
         pendingExternalTurnResults.delete(msgId)
@@ -2440,8 +4672,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     const existing = groupsBySessionId.get(sid)
     if (existing) {
-      // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
-      if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
+      if (deletingSessionIds.has(sid)) {
+        // Keep record intact until `deleteGroupSession` either commits Step 5 (removes it)
+        // or fails in Step 3/4 (retains it as retryable `indexed`, `P1-02`).
+        existing.state = 'indexed'
+      } else if (existing.persisted || getSessionPersistenceSvc() !== undefined) {
+        // Keep persisted groups visible as `indexed` after session disposal (`G-P1-04`)
         existing.state = 'indexed'
         emitChange()
       } else {
@@ -2449,6 +4685,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         emitChange()
       }
     }
+  })
+
+  ctx.on('agent/disposed', ({ agent }) => {
+    const sid = normalizeSessionId(agent.id)
+    capturedExternalAgentDisposers.delete(sid)
+    capturedExternalAgentDetachers.delete(sid)
   })
 
   // 0. Keep mixed-roster vision admission synced before cold-resumed ReactLoopAgent publication completes (`P3R4-P2-03`)
@@ -2596,14 +4838,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (combinedText.length > 0) {
         try {
           const turnResult = await orchestrator.runHumanTurn(
-            {
-              session: payload.agent.session,
-              groupId: rec.groupId,
-              memberAgentIds: rec.memberAgentIds,
-              maxRelayHops: rec.maxRelayHops,
-              routingMode: rec.routingMode,
-              speakerByMessageId: rec.speakerByMessageId,
-            },
+            buildRunContextForRecord(payload.agent.session, rec),
             combinedText,
             {
               appendHumanMessage: false,
@@ -2648,16 +4883,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       if ((options as { purpose?: string }).purpose === 'compaction' && options.sessionId) {
         const rec = ensureGroupRecord(String(options.sessionId))
         if (rec) {
-          const members = resolveRosterMembers(rec.memberAgentIds)
-          const labels = [
-            getHumanDisplayName(),
-            ...members.map(m => `${m.displayName} (@${m.agentId})`),
-          ]
+          const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
+            rec.memberAgentIds,
+            rec.hideHumanIdentity,
+            rec.groupId,
+          )
           rewriteCompactionStreamOptionsForGroup(
             options,
             rec.speakerByMessageId,
-            labels,
+            participantLabels,
             getHumanDisplayName(),
+            {
+              ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+              memberDisplayNames,
+              roster,
+            },
           )
         }
       }
@@ -2716,16 +4956,33 @@ export function apply(ctx: Context, config: Config = {}): void {
             case 'create_group':
               return createGroupSession({
                 ...(payload.title === undefined ? {} : { title: payload.title }),
+                ...(payload.topic === undefined ? {} : { topic: payload.topic }),
                 memberAgentIds: payload.memberAgentIds,
                 ...(payload.maxRelayHops === undefined
                   ? {}
                   : { maxRelayHops: payload.maxRelayHops }),
                 ...(payload.routingMode === undefined ? {} : { routingMode: payload.routingMode }),
+                ...(payload.memoryMode === undefined ? {} : { memoryMode: payload.memoryMode }),
+                ...(payload.hideHumanIdentity === undefined
+                  ? {}
+                  : { hideHumanIdentity: payload.hideHumanIdentity }),
+                ...(payload.humanBio === undefined ? {} : { humanBio: payload.humanBio }),
+                ...(payload.userPersonaId === undefined
+                  ? {}
+                  : { userPersonaId: payload.userPersonaId }),
                 ...(payload.cwd === undefined ? {} : { cwd: payload.cwd }),
+              })
+            case 'open_group':
+              return openGroupSession(payload.sessionId)
+            case 'get_messages':
+              return getGroupMessages(payload.sessionId, {
+                ...(payload.beforeSeq === undefined ? {} : { beforeSeq: payload.beforeSeq }),
+                ...(payload.limit === undefined ? {} : { limit: payload.limit }),
               })
             case 'update_roster':
               return updateGroupRoster(payload.sessionId, {
                 ...(payload.title === undefined ? {} : { title: payload.title }),
+                ...(payload.topic === undefined ? {} : { topic: payload.topic }),
                 ...(payload.memberAgentIds === undefined
                   ? {}
                   : { memberAgentIds: payload.memberAgentIds }),
@@ -2733,10 +4990,20 @@ export function apply(ctx: Context, config: Config = {}): void {
                   ? {}
                   : { maxRelayHops: payload.maxRelayHops }),
                 ...(payload.routingMode === undefined ? {} : { routingMode: payload.routingMode }),
+                ...(payload.hideHumanIdentity === undefined
+                  ? {}
+                  : { hideHumanIdentity: payload.hideHumanIdentity }),
+                ...(payload.humanBio === undefined ? {} : { humanBio: payload.humanBio }),
+                ...(payload.userPersonaId === undefined
+                  ? {}
+                  : { userPersonaId: payload.userPersonaId }),
               })
             case 'send_message':
-              // G-P2-04: Return immediately with accepted turn metadata; relay progress streams via SSE + agent/assistant-stream.
-              return enqueueGroupMessage(payload.sessionId, payload.text)
+              // G-P2-04: Return immediately with accepted turn metadata; relay progress streams via room SSE + agent/assistant-stream.
+              return enqueueGroupMessageAsync(payload.sessionId, {
+                ...(payload.text === undefined ? {} : { text: payload.text }),
+                ...(payload.attachments === undefined ? {} : { attachments: payload.attachments }),
+              })
             case 'stop_relay':
               return {
                 stopped: stopGroupRelay(payload.sessionId, {
@@ -2751,6 +5018,8 @@ export function apply(ctx: Context, config: Config = {}): void {
                   ? {}
                   : { keepRecentMessages: payload.keepRecentMessages }),
               })
+            case 'delete_group':
+              return deleteGroupSession(payload.sessionId)
             case 'get_speakers':
               return {
                 sessionId: normalizeSessionId(payload.sessionId),
@@ -2769,6 +5038,16 @@ export function apply(ctx: Context, config: Config = {}): void {
         },
         err => {
           reportError('group-chat:http-bridge', err)
+        },
+        {
+          getInitialRoomRelay(rawSid) {
+            const sid = normalizeSessionId(rawSid)
+            if (!sid || deletingSessionIds.has(sid)) return null
+            const rec = ensureGroupRecord(sid)
+            if (!rec) return null
+            return orchestrator.getRelayState(sid)
+          },
+          readRoomAttachment,
         },
       )
 
@@ -2921,12 +5200,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       return rec ? toGroupView(rec, { includeAllSpeakers: true }) : undefined
     },
     getGroupSpeakers,
+    getGroupMessages,
     getRelayState: sessionOrId => orchestrator.getRelayState(normalizeSessionId(sessionOrId)),
     refreshPersistedGroups: refreshPersistedGroupIndex,
     createGroupSession,
+    openGroupSession,
     updateGroupRoster,
+    deleteGroupSession,
     sendGroupMessage,
     enqueueGroupMessage,
+    enqueueGroupMessageAsync,
     stopGroupRelay,
     compactGroupSession: runCompactGroupSession,
     onSpeakerRequest(listener) {
@@ -2948,6 +5231,8 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.effect(() => async () => {
     disposed = true
+    unsubscribeProfiles?.()
+    unsubscribeProfiles = undefined
 
     // Phase 1 (`P3R3-P1-02`): Signal all active group agents and turns to abort without
     // tearing down persistence handles or controllers yet, so in-flight turns can emit
@@ -2978,7 +5263,26 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // Phase 3: Flush and close owned persistence handles AFTER terminal turn events landed
+    // Phase 3: Drain in-flight cold room activations (`pendingRoomOpens`, `P1-05`) and pending
+    // persistence initializations BEFORE sweeping & closing owned persistence handles so no
+    // hot-disabled cold-room writer can ever be stranded.
+    const inFlightRoomOpens = [...pendingRoomOpens.values()]
+    if (inFlightRoomOpens.length > 0) {
+      let openDrainTimer: ReturnType<typeof setTimeout> | undefined
+      const openDrainTimeout = new Promise<void>(resolveTimeout => {
+        openDrainTimer = setTimeout(resolveTimeout, 4000)
+        if (typeof openDrainTimer === 'object' && typeof openDrainTimer.unref === 'function') {
+          openDrainTimer.unref()
+        }
+      })
+      try {
+        await Promise.race([Promise.allSettled(inFlightRoomOpens), openDrainTimeout])
+      } finally {
+        if (openDrainTimer !== undefined) {
+          clearTimeout(openDrainTimer)
+        }
+      }
+    }
     const pendingInits = [...pendingPersistenceInit.values()]
     if (pendingInits.length > 0) {
       await Promise.allSettled(pendingInits)
@@ -3017,6 +5321,24 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     pendingExternalTurnResults.clear()
 
+    for (const unreg of memorySessionDisposers.values()) {
+      try {
+        unreg()
+      } catch {
+        // Ignore
+      }
+    }
+    memorySessionDisposers.clear()
+    roomLifecycleDisposers.clear()
+    pendingRoomOpens.clear()
+    capturedExternalAgentDisposers.clear()
+    capturedExternalAgentDetachers.clear()
+    capturedExternalSessionDetachers.clear()
+    deletingSessionIds.clear()
+    sessionDeleteGeneration.clear()
+    activeCompactions.clear()
+    profileModelSigByAgentId.clear()
+
     unregisterStreamTopic?.()
     unregisterStreamTopic = undefined
     webBridge?.dispose()
@@ -3035,7 +5357,12 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 }
 
-export { GROUP_CHAT_ACTIONS_PATH, GROUP_CHAT_SNAPSHOT_PATH }
+export {
+  GROUP_CHAT_ACTIONS_PATH,
+  GROUP_CHAT_ATTACHMENTS_PATH,
+  GROUP_CHAT_SNAPSHOT_PATH,
+  GROUP_CHAT_STREAM_PATH,
+}
 
 export default {
   name,

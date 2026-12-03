@@ -3,6 +3,12 @@ import type { ApsisLastError } from '@apsis-ai/core-infra'
 /** Supported routing strategies for multi-agent group sessions. */
 export type GroupRoutingMode = 'mention_and_judge' | 'mention_only' | 'round_robin'
 
+/** Fine-grained live execution phase for a group chat room. */
+export type GroupRelayPhase = 'idle' | 'recalling' | 'thinking' | 'speaking' | 'compacting'
+
+/** Allowed memory privacy modes for multi-agent group chat rooms (never `write` in v1). */
+export type GroupMemoryMode = 'readonly' | 'incognito'
+
 /**
  * Coarse wire-protocol families validated by golden regression fixtures.
  * Used by pure-function perspective projection to apply prefix-binding and
@@ -20,9 +26,16 @@ export type GroupProtocolFamily =
 export interface GroupSessionEnvelope {
   readonly groupId: string
   readonly title?: string
+  readonly topic?: string
   readonly memberAgentIds: readonly string[]
   readonly maxRelayHops: number
   readonly routingMode: GroupRoutingMode
+  readonly memoryMode?: GroupMemoryMode
+  readonly hideHumanIdentity?: boolean
+  /** Reserved for future User Persona integration. */
+  readonly humanBio?: string
+  /** Reserved for future User Persona integration. */
+  readonly userPersonaId?: string
   readonly createdAt?: string
 }
 
@@ -30,9 +43,13 @@ export interface GroupSessionEnvelope {
 export interface GroupRosterUpdatedEnvelope {
   readonly groupId: string
   readonly title?: string
+  readonly topic?: string
   readonly memberAgentIds: readonly string[]
   readonly maxRelayHops: number
   readonly routingMode: GroupRoutingMode
+  readonly hideHumanIdentity?: boolean
+  readonly humanBio?: string
+  readonly userPersonaId?: string
   readonly updatedAt: string
 }
 
@@ -69,9 +86,11 @@ export interface GroupMemberInfo {
   readonly primaryModel?: { readonly provider: string; readonly model: string }
 }
 
-/** Live per-group relay state pushed over `/api/apsis/stream` (`groups` topic). */
+/** Live per-group relay state pushed over `/api/apsis/stream` (`groups` topic) and per-room stream. */
 export interface GroupRelayLiveState {
+  readonly phase: GroupRelayPhase
   readonly thinkingAgentId: string | null
+  readonly activeSpeakerName?: string | null
   readonly queuedAgentIds: readonly string[]
   readonly remainingRelayHops: number
   readonly interruptedByUser: boolean
@@ -91,21 +110,146 @@ export interface GroupSpeakerAttributionView {
   readonly relayHop: number
   readonly provider?: string
   readonly model?: string
+  readonly accentColor?: string
+  readonly avatar?: string
   readonly recallSummary?: readonly GroupRecallSummaryBadge[]
   readonly error?: { readonly code: string; readonly message: string }
 }
+
+/** Wire attachment upload payload accepted by `send_message`. */
+export interface GroupSendAttachmentInput {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly dataBase64: string
+}
+
+/** Safe attachment view exposed on chronological group timeline messages. */
+export interface GroupTimelineAttachmentView {
+  readonly id: string
+  readonly attachmentId: string
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly bytes: number
+  readonly sizeBytes: number
+  readonly width?: number
+  readonly height?: number
+  readonly previewUrl?: string
+}
+
+/** Role discriminator for group chat timeline messages returned by `get_messages` and room SSE. */
+export type GroupTimelineMessageRole = 'user' | 'assistant' | 'compaction'
+
+/** One chronological timeline message in a group chat room. */
+export interface GroupTimelineMessageView {
+  readonly id: string
+  readonly seq: number
+  readonly role: GroupTimelineMessageRole
+  readonly text: string
+  readonly reasoning?: string
+  readonly attachments?: readonly GroupTimelineAttachmentView[]
+  readonly createdAt: number
+  readonly interrupted?: boolean
+  readonly speaker?: GroupSpeakerAttributionView & {
+    readonly accentColor?: string
+    readonly avatar?: string
+  }
+}
+
+/** Paginated chronological message history page returned by `get_messages`. */
+export interface GroupMessagesPageResult {
+  readonly sessionId: string
+  readonly messages: readonly GroupTimelineMessageView[]
+  readonly hasMore: boolean
+  readonly nextBeforeSeq: number | null
+}
+
+/** Result returned by `delete_group`. */
+export interface DeleteGroupSessionResult {
+  readonly deleted: true
+  readonly sessionId: string
+}
+
+/** Real-time per-room SSE event payload emitted by `GET /api/apsis/groups/stream?sessionId=<id>`. */
+export type GroupRoomStreamEvent =
+  | {
+      readonly type: 'relay_phase'
+      readonly sessionId: string
+      readonly relay: GroupRelayLiveState
+    }
+  | {
+      readonly type: 'stream_start'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly displayName: string
+      readonly accentColor?: string
+      readonly avatar?: string
+      readonly relayHop: number
+    }
+  | {
+      readonly type: 'stream_delta'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly deltaText?: string
+      readonly deltaReasoning?: string
+    }
+  | {
+      readonly type: 'stream_end'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly interrupted?: boolean
+    }
+  | {
+      readonly type: 'message_committed'
+      readonly sessionId: string
+      readonly message: GroupTimelineMessageView
+      readonly relay: GroupRelayLiveState
+    }
+  | {
+      readonly type: 'compacted'
+      readonly sessionId: string
+      readonly summaryText: string
+      readonly message: GroupTimelineMessageView
+    }
+  | {
+      readonly type: 'roster_updated'
+      readonly sessionId: string
+      readonly group: GroupSessionView
+    }
+  | {
+      readonly type: 'room_deleted'
+      readonly sessionId: string
+    }
+  | {
+      readonly type: 'error'
+      readonly sessionId: string
+      readonly code: string
+      readonly message: string
+    }
 
 /** Complete read-only view of one group chat session in the SSE snapshot. */
 export interface GroupSessionView {
   readonly sessionId: string
   readonly groupId: string
   readonly title: string
+  readonly topic?: string
   readonly state: GroupSessionLoadState
   readonly memberAgentIds: readonly string[]
   readonly members: readonly GroupMemberInfo[]
   readonly maxRelayHops: number
   readonly routingMode: GroupRoutingMode
   readonly presetId: 'apsis-chat'
+  readonly memoryMode: GroupMemoryMode
+  readonly memoryModeLocked: boolean
+  readonly hideHumanIdentity: boolean
+  /** Reserved for future User Persona integration. */
+  readonly humanBio?: string
+  /** Reserved for future User Persona integration. */
+  readonly userPersonaId?: string
   readonly relay: GroupRelayLiveState
   readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
   /** Total known speaker attribution rows for this session (may exceed bounded SSE snapshot map). */
@@ -153,23 +297,43 @@ export type GroupChatClientActionRequest =
   | {
       readonly action: 'create_group'
       readonly title?: string
+      readonly topic?: string
       readonly memberAgentIds: readonly string[]
       readonly maxRelayHops?: number
       readonly routingMode?: GroupRoutingMode
+      readonly memoryMode?: GroupMemoryMode
+      readonly hideHumanIdentity?: boolean
+      readonly humanBio?: string
+      readonly userPersonaId?: string
       readonly cwd?: string
+    }
+  | {
+      readonly action: 'open_group'
+      readonly sessionId: string
+    }
+  | {
+      readonly action: 'get_messages'
+      readonly sessionId: string
+      readonly beforeSeq?: number
+      readonly limit?: number
     }
   | {
       readonly action: 'update_roster'
       readonly sessionId: string
       readonly title?: string
+      readonly topic?: string
       readonly memberAgentIds?: readonly string[]
       readonly maxRelayHops?: number
       readonly routingMode?: GroupRoutingMode
+      readonly hideHumanIdentity?: boolean
+      readonly humanBio?: string
+      readonly userPersonaId?: string
     }
   | {
       readonly action: 'send_message'
       readonly sessionId: string
-      readonly text: string
+      readonly text?: string
+      readonly attachments?: readonly GroupSendAttachmentInput[]
     }
   | {
       readonly action: 'stop_relay'
@@ -180,6 +344,10 @@ export type GroupChatClientActionRequest =
       readonly action: 'compact_group'
       readonly sessionId: string
       readonly keepRecentMessages?: number
+    }
+  | {
+      readonly action: 'delete_group'
+      readonly sessionId: string
     }
   | {
       readonly action: 'get_speakers'

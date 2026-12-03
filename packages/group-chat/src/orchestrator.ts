@@ -42,8 +42,11 @@ import {
 } from './router.js'
 import type {
   GroupMemberInfo,
+  GroupMemoryMode,
   GroupRecallSummaryBadge,
   GroupRelayLiveState,
+  GroupRelayPhase,
+  GroupRoomStreamEvent,
   GroupRoutingMode,
   GroupTurnSpeakerEnvelope,
 } from './types.js'
@@ -53,6 +56,19 @@ export interface OptionalGroupMemoryProvider {
   readonly isDisposed?: boolean
   isMemoryEnabled?(): boolean
   getSessionMode?(sessionOrId: Session | string): 'write' | 'readonly' | 'incognito'
+  setSessionMode?(sessionOrId: Session | string, mode: 'write' | 'readonly' | 'incognito'): void
+  deleteSessionCascade?(
+    sessionId: string,
+    options?: {
+      readonly agentId?: string
+      readonly forbidLive?: boolean
+      readonly activeSessionId?: string
+    },
+  ): Promise<unknown>
+  registerSessionDisposer?(
+    sessionId: string,
+    dispose: () => Promise<void> | void,
+  ): () => void
   buildFrozenMemoryForAgent?(
     agentId: string,
     options?: {
@@ -84,6 +100,13 @@ export interface OptionalGroupMemoryProvider {
   }>
 }
 
+export interface CommittedSpeakerMessageMeta {
+  readonly seq: number
+  readonly createdAt: number
+  readonly message: Message
+  readonly interrupted?: boolean
+}
+
 /** Dependencies injected into `GroupOrchestrator` for clean runtime & testability. */
 export interface GroupOrchestratorDeps {
   readonly getLlm: () => LlmRuntime
@@ -104,11 +127,17 @@ export interface GroupOrchestratorDeps {
   readonly emitAssistantStreamFrame?: (agent: Agent, frame: AssistantStreamFrame) => void
   readonly autoCompactSession?: (input: {
     readonly runCtx: GroupSessionRunContext
+    readonly turn: number
     readonly keepRecentMessages?: number
     readonly signal: AbortSignal
   }) => Promise<{ readonly compacted: boolean }>
   readonly onRelayStateChange: (sessionId: string) => void
-  readonly onSpeakerMessageCommitted: (sessionId: string, record: GroupTurnSpeakerEnvelope) => void
+  readonly onRoomStreamEvent?: (sessionId: string, event: GroupRoomStreamEvent) => void
+  readonly onSpeakerMessageCommitted: (
+    sessionId: string,
+    record: GroupTurnSpeakerEnvelope,
+    meta?: CommittedSpeakerMessageMeta,
+  ) => void
   readonly onSpeakerRequestBuilt?: (info: {
     readonly sessionId: string
     readonly speaker: GroupMemberInfo
@@ -122,8 +151,16 @@ export interface GroupSessionRunContext {
   readonly session: Session
   readonly groupId: string
   readonly memberAgentIds: readonly string[]
+  readonly getLiveMemberAgentIds?: () => readonly string[]
   readonly maxRelayHops: number
   readonly routingMode: GroupRoutingMode
+  readonly memoryMode?: GroupMemoryMode
+  readonly hideHumanIdentity?: boolean
+  readonly getLiveHideHumanIdentity?: () => boolean
+  readonly humanBio?: string
+  readonly getLiveHumanBio?: () => string | undefined
+  readonly userPersonaId?: string
+  readonly getLiveUserPersonaId?: () => string | undefined
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
 }
 
@@ -155,7 +192,9 @@ export interface OwnedTurnClaimBatch {
 
 interface ActiveRelayController {
   runId: number
+  phase: GroupRelayPhase
   thinkingAgentId: string | null
+  activeSpeakerName: string | null
   activeAttemptId: string | null
   queuedAgentIds: string[]
   remainingRelayHops: number
@@ -163,6 +202,7 @@ interface ActiveRelayController {
   activeTurn: number
   currentRelayHop: number
   lastSpeakerAgentId: string | null
+  compactingManually: boolean
   abortController: AbortController | null
   cancelQueuedOnly: boolean
   activePromise: Promise<void> | null
@@ -302,7 +342,9 @@ class GroupAssistantStreamAttempt {
 
 function defaultRelayState(): GroupRelayLiveState {
   return {
+    phase: 'idle',
     thinkingAgentId: null,
+    activeSpeakerName: null,
     activeAttemptId: null,
     queuedAgentIds: [],
     remainingRelayHops: 0,
@@ -434,11 +476,13 @@ type SpeakerStepOutcome =
       readonly messageId: string
       readonly replyText: string
       readonly speakerRecord: GroupTurnSpeakerEnvelope
+      readonly meta: CommittedSpeakerMessageMeta
     }
   | {
       readonly status: 'aborted'
       readonly messageId?: string
       readonly speakerRecord?: GroupTurnSpeakerEnvelope
+      readonly meta?: CommittedSpeakerMessageMeta
     }
   | {
       readonly status: 'failed'
@@ -446,6 +490,7 @@ type SpeakerStepOutcome =
       readonly failure: LlmFailure
       readonly messageId: string
       readonly speakerRecord: GroupTurnSpeakerEnvelope
+      readonly meta: CommittedSpeakerMessageMeta
     }
 
 /**
@@ -468,7 +513,9 @@ export class GroupOrchestrator {
     if (!ctrl) {
       ctrl = {
         runId: 0,
+        phase: 'idle',
         thinkingAgentId: null,
+        activeSpeakerName: null,
         activeAttemptId: null,
         queuedAgentIds: [],
         remainingRelayHops: 0,
@@ -476,6 +523,7 @@ export class GroupOrchestrator {
         activeTurn: 0,
         currentRelayHop: 0,
         lastSpeakerAgentId: null,
+        compactingManually: false,
         abortController: null,
         cancelQueuedOnly: false,
         activePromise: null,
@@ -489,11 +537,23 @@ export class GroupOrchestrator {
     return ctrl
   }
 
+  private emitRelayPhase(sessionId: string): void {
+    const cleanId = sessionId.replace(/^s_/, '')
+    this.deps.onRoomStreamEvent?.(cleanId, {
+      type: 'relay_phase',
+      sessionId: cleanId,
+      relay: this.getRelayState(cleanId),
+    })
+    this.deps.onRelayStateChange(cleanId)
+  }
+
   getRelayState(sessionId: string): GroupRelayLiveState {
     const ctrl = this.controllers.get(sessionId.replace(/^s_/, ''))
     if (!ctrl) return defaultRelayState()
     return {
+      phase: ctrl.phase,
       thinkingAgentId: ctrl.thinkingAgentId,
+      activeSpeakerName: ctrl.activeSpeakerName,
       activeAttemptId: ctrl.activeAttemptId,
       queuedAgentIds: [...ctrl.queuedAgentIds],
       remainingRelayHops: ctrl.remainingRelayHops,
@@ -502,6 +562,50 @@ export class GroupOrchestrator {
       currentRelayHop: ctrl.currentRelayHop,
       lastSpeakerAgentId: ctrl.lastSpeakerAgentId,
     }
+  }
+
+  /** Whether this session currently has an active/queued turn, relay hop, or compaction in flight. */
+  isSessionBusy(sessionId: string): boolean {
+    const ctrl = this.controllers.get(sessionId.replace(/^s_/, ''))
+    if (!ctrl) return false
+    return (
+      ctrl.compactingManually ||
+      ctrl.phase === 'compacting' ||
+      ctrl.activePromise !== null ||
+      ctrl.thinkingAgentId !== null ||
+      ctrl.queuedAgentIds.length > 0 ||
+      ctrl.pendingQueue.size > 0
+    )
+  }
+
+  /** Transition room relay phase to/from `'compacting'` during manual maintenance compaction. */
+  setCompactingPhase(sessionId: string, compacting: boolean): void {
+    const cleanId = sessionId.replace(/^s_/, '')
+    const ctrl = this.getOrCreateController(cleanId)
+    ctrl.compactingManually = compacting
+    if (compacting) {
+      ctrl.phase = 'compacting'
+    } else if (ctrl.thinkingAgentId === null) {
+      ctrl.phase = 'idle'
+    }
+    this.emitRelayPhase(cleanId)
+  }
+
+  /**
+   * Immediately prune any agents removed from the room roster out of the live relay queue
+   * so removed members are never called on upcoming hops.
+   */
+  pruneQueuedSpeakers(sessionId: string, activeMemberAgentIds: readonly string[]): boolean {
+    const cleanId = sessionId.replace(/^s_/, '')
+    const ctrl = this.controllers.get(cleanId)
+    if (!ctrl || ctrl.queuedAgentIds.length === 0) return false
+    const allowed = new Set(activeMemberAgentIds)
+    const beforeLen = ctrl.queuedAgentIds.length
+    const next = ctrl.queuedAgentIds.filter(id => allowed.has(id))
+    if (next.length === beforeLen) return false
+    ctrl.queuedAgentIds.splice(0, ctrl.queuedAgentIds.length, ...next)
+    this.emitRelayPhase(cleanId)
+    return true
   }
 
   /**
@@ -549,7 +653,7 @@ export class GroupOrchestrator {
     }
 
     if (wasActive) {
-      this.deps.onRelayStateChange(cleanId)
+      this.emitRelayPhase(cleanId)
     }
     return wasActive
   }
@@ -855,7 +959,7 @@ export class GroupOrchestrator {
       if (!abortController.signal.aborted) {
         abortController.abort(upstreamSignal?.reason ?? { kind: 'user' })
       }
-      this.deps.onRelayStateChange(sid)
+      this.emitRelayPhase(sid)
     }
 
     if (upstreamSignal) {
@@ -873,7 +977,9 @@ export class GroupOrchestrator {
     ctrl.queuedAgentIds = []
     ctrl.remainingRelayHops = abortController.signal.aborted ? 0 : maxHops
     ctrl.currentRelayHop = 0
+    ctrl.phase = 'idle'
     ctrl.thinkingAgentId = null
+    ctrl.activeSpeakerName = null
     ctrl.activeAttemptId = null
 
     const turn = options.assignedTurn
@@ -886,12 +992,20 @@ export class GroupOrchestrator {
     let failedSpeakersCount = 0
     let lastSpeakerFailure: Error | null = null
 
+    const resolveCurrentRoster = (): {
+      readonly roster: readonly GroupMemberInfo[]
+      readonly memberMap: Map<string, GroupMemberInfo>
+    } => {
+      const ids = runCtx.getLiveMemberAgentIds?.() ?? runCtx.memberAgentIds
+      const roster = this.deps.getRosterMembers(ids)
+      return { roster, memberMap: new Map(roster.map(m => [m.agentId, m])) }
+    }
+
     const runWork = async (): Promise<void> => {
-      const roster = this.deps.getRosterMembers(runCtx.memberAgentIds)
-      if (roster.length === 0) return
+      const initialRosterSnap = resolveCurrentRoster()
+      if (initialRosterSnap.roster.length === 0) return
 
       const humanDisplayName = this.deps.getHumanDisplayName()
-      const memberMap = new Map(roster.map(m => [m.agentId, m]))
 
       if (!externalTurn) {
         runCtx.session.append('turn/start', { turn })
@@ -938,9 +1052,10 @@ export class GroupOrchestrator {
         }
 
         const judgeInvoker = effectiveCustomJudgeInvoker ?? this.deps.getJudgeInvoker()
+        const initialRoster = resolveCurrentRoster().roster
         const initialSelection = await selectNextGroupSpeakers({
           routingMode: runCtx.routingMode,
-          members: roster,
+          members: initialRoster,
           latestText: effectiveHumanText,
           isAiRelayHop: false,
           lastSpeakerAgentId: ctrl.lastSpeakerAgentId,
@@ -960,29 +1075,35 @@ export class GroupOrchestrator {
           return
         }
 
-        const queue: string[] = [...initialSelection.speakers]
-        ctrl.queuedAgentIds = [...queue]
-        this.deps.onRelayStateChange(sid)
+        // Bind live queue directly onto `ctrl.queuedAgentIds` so mid-turn `pruneQueuedSpeakers()`
+        // immediately removes agents dropped by `update_roster`.
+        ctrl.queuedAgentIds = [...initialSelection.speakers]
+        this.emitRelayPhase(sid)
 
         let step = (externalTurn?.startStep ?? 1) - 1
-        while (queue.length > 0 && relayHopsUsed < maxHops) {
+        while (ctrl.queuedAgentIds.length > 0 && relayHopsUsed < maxHops) {
           if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
             turnEndedReason = { kind: 'aborted', reason: { kind: 'user' } }
             break
           }
 
-          const nextAgentId = queue.shift()!
+          const nextAgentId = ctrl.queuedAgentIds.shift()!
+          const { roster, memberMap } = resolveCurrentRoster()
           const speaker = memberMap.get(nextAgentId)
-          if (!speaker) continue
+          if (!speaker) {
+            this.emitRelayPhase(sid)
+            continue
+          }
 
           relayHopsUsed += 1
           step += 1
           ctrl.currentRelayHop = relayHopsUsed
           ctrl.thinkingAgentId = speaker.agentId
+          ctrl.activeSpeakerName = speaker.displayName
+          ctrl.phase = 'thinking'
           ctrl.activeAttemptId = null
-          ctrl.queuedAgentIds = [...queue]
           ctrl.remainingRelayHops = Math.max(0, maxHops - relayHopsUsed)
-          this.deps.onRelayStateChange(sid)
+          this.emitRelayPhase(sid)
 
           const route = this.deps.resolveModelForMember(speaker)
           if (!route) {
@@ -994,7 +1115,13 @@ export class GroupOrchestrator {
               code: 'APSIS_GROUP_NO_MODEL',
               message: missingRouteErr.message,
             }
-            const failedRecord = this.appendVisibleSpeakerFailure({
+            this.deps.onRoomStreamEvent?.(sid, {
+              type: 'error',
+              sessionId: sid,
+              code: failureInfo.code,
+              message: failureInfo.message,
+            })
+            const failedResult = this.appendVisibleSpeakerFailure({
               runCtx,
               speaker,
               turn,
@@ -1004,10 +1131,12 @@ export class GroupOrchestrator {
             })
             failedSpeakersCount += 1
             lastSpeakerFailure = missingRouteErr
-            this.deps.onSpeakerMessageCommitted(sid, failedRecord)
             ctrl.thinkingAgentId = null
+            ctrl.activeSpeakerName = null
             ctrl.activeAttemptId = null
-            this.deps.onRelayStateChange(sid)
+            ctrl.phase = 'idle'
+            this.deps.onSpeakerMessageCommitted(sid, failedResult.speakerRecord, failedResult.meta)
+            this.emitRelayPhase(sid)
             continue
           }
 
@@ -1027,24 +1156,26 @@ export class GroupOrchestrator {
           })
 
           ctrl.thinkingAgentId = null
+          ctrl.activeSpeakerName = null
           ctrl.activeAttemptId = null
+          ctrl.phase = 'idle'
 
           if (outcome.status === 'spoken') {
             spokenAgentIds.push(speaker.agentId)
             messageIds.push(outcome.messageId)
             ctrl.lastSpeakerAgentId = speaker.agentId
-            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
+            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
           } else if (outcome.status === 'aborted') {
             if (outcome.speakerRecord) {
-              this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
+              this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
             }
           } else if (outcome.status === 'failed') {
             failedSpeakersCount += 1
             lastSpeakerFailure = outcome.error
-            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord)
+            this.deps.onSpeakerMessageCommitted(sid, outcome.speakerRecord, outcome.meta)
           }
 
-          this.deps.onRelayStateChange(sid)
+          this.emitRelayPhase(sid)
 
           // Re-check brake immediately after finishing a hop
           if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
@@ -1054,15 +1185,16 @@ export class GroupOrchestrator {
 
           // If queue is empty and we still have remaining relay budget, ask router whether another member should chime in
           if (
-            queue.length === 0 &&
+            ctrl.queuedAgentIds.length === 0 &&
             relayHopsUsed < maxHops &&
             outcome.status === 'spoken' &&
             outcome.replyText.length > 0
           ) {
             const remaining = maxHops - relayHopsUsed
+            const liveRosterForFollowUp = resolveCurrentRoster().roster
             const followUp = await selectNextGroupSpeakers({
               routingMode: runCtx.routingMode,
-              members: roster,
+              members: liveRosterForFollowUp,
               latestText: outcome.replyText,
               isAiRelayHop: true,
               lastSpeakerAgentId: speaker.agentId,
@@ -1083,13 +1215,17 @@ export class GroupOrchestrator {
             }
 
             if (followUp.speakers.length > 0) {
+              const latestAllowed = new Set(resolveCurrentRoster().roster.map(m => m.agentId))
               for (const nextId of followUp.speakers) {
-                if (nextId !== speaker.agentId && !queue.includes(nextId)) {
-                  queue.push(nextId)
+                if (
+                  nextId !== speaker.agentId &&
+                  latestAllowed.has(nextId) &&
+                  !ctrl.queuedAgentIds.includes(nextId)
+                ) {
+                  ctrl.queuedAgentIds.push(nextId)
                 }
               }
-              ctrl.queuedAgentIds = [...queue]
-              this.deps.onRelayStateChange(sid)
+              this.emitRelayPhase(sid)
             }
           }
         }
@@ -1111,6 +1247,12 @@ export class GroupOrchestrator {
         } else {
           const { failure } = normalizeFailure(err)
           this.deps.onError('group-chat:run-turn', err)
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'error',
+            sessionId: sid,
+            code: failure.code,
+            message: failure.message,
+          })
           turnEndedReason = {
             kind: 'error',
             error: {
@@ -1132,13 +1274,15 @@ export class GroupOrchestrator {
           }
         }
         if (ctrl.runId === myRunId) {
+          ctrl.phase = ctrl.compactingManually ? 'compacting' : 'idle'
           ctrl.thinkingAgentId = null
+          ctrl.activeSpeakerName = null
           ctrl.activeAttemptId = null
           ctrl.queuedAgentIds = []
           ctrl.remainingRelayHops = 0
           ctrl.abortController = null
           ctrl.activePromise = null
-          this.deps.onRelayStateChange(sid)
+          this.emitRelayPhase(sid)
         }
       }
     }
@@ -1166,9 +1310,15 @@ export class GroupOrchestrator {
     readonly model?: string
     readonly failure: { readonly code: string; readonly message: string }
     readonly live?: GroupAssistantStreamAttempt
-  }): GroupTurnSpeakerEnvelope {
+  }): { readonly speakerRecord: GroupTurnSpeakerEnvelope; readonly meta: CommittedSpeakerMessageMeta } {
     const { runCtx, speaker, turn, step, relayHop, provider, model, failure, live } = input
-    const noticeText = `[${speaker.displayName} (@${speaker.agentId}) failed to reply (${failure.code}): ${failure.message}]`
+    const hideHumanIdentity = Boolean(
+      runCtx.getLiveHideHumanIdentity ? runCtx.getLiveHideHumanIdentity() : runCtx.hideHumanIdentity,
+    )
+    const speakerTag = hideHumanIdentity
+      ? speaker.displayName
+      : `${speaker.displayName} (@${speaker.agentId})`
+    const noticeText = `[${speakerTag} failed to reply (${failure.code}): ${failure.message}]`
     const assistantMsg = createAssistantMessage({
       content: [{ type: 'text', text: noticeText }],
       source: {
@@ -1177,8 +1327,10 @@ export class GroupOrchestrator {
       },
     })
 
-    const appendMsg = (): SessionSeq =>
-      runCtx.session.append(
+    let committedSeq = 0
+    let committedTime = Date.now()
+    const appendMsg = (): SessionSeq => {
+      const ev = runCtx.session.append(
         'assistant/message',
         {
           turn,
@@ -1189,7 +1341,11 @@ export class GroupOrchestrator {
           ...(live?.usage === undefined ? {} : { usage: live.usage }),
         },
         { surfaceOp: 'append' },
-      ).seq
+      )
+      committedSeq = Number(ev.seq)
+      committedTime = ev.time
+      return ev.seq
+    }
 
     if (live && live.hasStarted && !live.ended) {
       live.settle('assistant/message', appendMsg)
@@ -1213,7 +1369,15 @@ export class GroupOrchestrator {
       displayName: speaker.displayName,
       failed: true,
     })
-    return speakerRecord
+    return {
+      speakerRecord,
+      meta: {
+        seq: committedSeq,
+        createdAt: committedTime,
+        message: assistantMsg,
+        interrupted: true,
+      },
+    }
   }
 
   private async resolveModelInfoSafe(
@@ -1260,7 +1424,10 @@ export class GroupOrchestrator {
     let recallBadges: readonly GroupRecallSummaryBadge[] = []
 
     if (memorySvc && !memorySvc.isDisposed && memorySvc.isMemoryEnabled?.() !== false) {
-      const memMode = memorySvc.getSessionMode?.(runCtx.session) ?? 'write'
+      const memMode =
+        runCtx.memoryMode === 'incognito'
+          ? 'incognito'
+          : (memorySvc.getSessionMode?.(runCtx.session) ?? 'readonly')
       if (memMode !== 'incognito') {
         const includeShared = this.deps.getSharePublicFactsInGroup()
         try {
@@ -1296,6 +1463,8 @@ export class GroupOrchestrator {
           }
           const latestQuery = cleanedQuery.replace(/\s+/g, ' ').trim()
           if (latestQuery.length > 0) {
+            ctrl.phase = 'recalling'
+            this.emitRelayPhase(sid)
             try {
               const outcome = await memorySvc.searchMemory({
                 query: latestQuery,
@@ -1316,6 +1485,11 @@ export class GroupOrchestrator {
               }
             } catch (err) {
               this.deps.onError('group-chat:turn-recall', err)
+            } finally {
+              if (!signal.aborted && ctrl.thinkingAgentId === speaker.agentId) {
+                ctrl.phase = 'thinking'
+                this.emitRelayPhase(sid)
+              }
             }
           }
         }
@@ -1328,8 +1502,17 @@ export class GroupOrchestrator {
     const modelInfo = await this.resolveModelInfoSafe(route.provider, route.model, signal)
     if (signal.aborted) return { status: 'aborted' }
 
-    const buildProjected = (): ProjectedSpeakerRequest =>
-      projectMessagesForSpeaker({
+    const buildProjected = (): ProjectedSpeakerRequest => {
+      const liveHideHumanIdentity = Boolean(
+        runCtx.getLiveHideHumanIdentity
+          ? runCtx.getLiveHideHumanIdentity()
+          : runCtx.hideHumanIdentity,
+      )
+      const liveHumanBio = runCtx.getLiveHumanBio ? runCtx.getLiveHumanBio() : runCtx.humanBio
+      const liveUserPersonaId = runCtx.getLiveUserPersonaId
+        ? runCtx.getLiveUserPersonaId()
+        : runCtx.userPersonaId
+      return projectMessagesForSpeaker({
         speaker: {
           agentId: speaker.agentId,
           displayName: speaker.displayName,
@@ -1346,8 +1529,13 @@ export class GroupOrchestrator {
         speakerByMessageId: runCtx.speakerByMessageId,
         speakerTurnRecallMessage: turnRecallMsg,
         humanDisplayName: input.humanDisplayName,
+        ...(liveHideHumanIdentity ? { hideHumanIdentity: true } : {}),
+        groupId: runCtx.groupId,
+        ...(liveHumanBio ? { humanBio: liveHumanBio } : {}),
+        ...(liveUserPersonaId ? { userPersonaId: liveUserPersonaId } : {}),
         ...(this.deps.resolveFileBlock ? { resolveFileBlock: this.deps.resolveFileBlock } : {}),
       })
+    }
 
     let projected = buildProjected()
 
@@ -1366,9 +1554,12 @@ export class GroupOrchestrator {
       const thresholdTokens = Math.max(128, Math.floor((contextWindow - reservedOutput) * 0.8))
       const estimatedTokens = estimateProjectedRequestTokens(projected.system, projected.messages)
       if (estimatedTokens >= thresholdTokens) {
+        ctrl.phase = 'compacting'
+        this.emitRelayPhase(sid)
         try {
           const compactRes = await this.deps.autoCompactSession({
             runCtx,
+            turn,
             keepRecentMessages: 4,
             signal,
           })
@@ -1379,6 +1570,11 @@ export class GroupOrchestrator {
         } catch (err) {
           if (signal.aborted) return { status: 'aborted' }
           this.deps.onError('group-chat:auto-compact', err)
+        } finally {
+          if (!signal.aborted && ctrl.thinkingAgentId === speaker.agentId) {
+            ctrl.phase = 'thinking'
+            this.emitRelayPhase(sid)
+          }
         }
       }
     }
@@ -1410,8 +1606,38 @@ export class GroupOrchestrator {
           step,
           emitFrame,
         )
-        ctrl.activeAttemptId = String(live.attemptId)
-        this.deps.onRelayStateChange(sid)
+        const attemptIdStr = String(live.attemptId)
+        ctrl.activeAttemptId = attemptIdStr
+        ctrl.phase = 'thinking'
+        this.emitRelayPhase(sid)
+
+        let roomStreamStarted = false
+        let roomStreamEnded = false
+        const emitRoomStreamStart = (): void => {
+          if (roomStreamStarted) return
+          roomStreamStarted = true
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'stream_start',
+            sessionId: sid,
+            attemptId: attemptIdStr,
+            agentId: speaker.agentId,
+            displayName: speaker.displayName,
+            ...(speaker.accentColor ? { accentColor: speaker.accentColor } : {}),
+            ...(speaker.avatar ? { avatar: speaker.avatar } : {}),
+            relayHop,
+          })
+        }
+        const emitRoomStreamEnd = (interrupted?: boolean): void => {
+          if (!roomStreamStarted || roomStreamEnded) return
+          roomStreamEnded = true
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'stream_end',
+            sessionId: sid,
+            attemptId: attemptIdStr,
+            agentId: speaker.agentId,
+            ...(interrupted ? { interrupted: true } : {}),
+          })
+        }
 
         let abortedMidStream = false
         let thrownError: unknown = null
@@ -1431,12 +1657,34 @@ export class GroupOrchestrator {
             return { status: 'aborted' }
           }
           live.start()
+          emitRoomStreamStart()
           for await (const chunk of stream) {
             if (signal.aborted) {
               abortedMidStream = true
               break
             }
             live.push(chunk)
+            if (chunk.type === 'text-delta' && chunk.text) {
+              if (ctrl.phase !== 'speaking') {
+                ctrl.phase = 'speaking'
+                this.emitRelayPhase(sid)
+              }
+              this.deps.onRoomStreamEvent?.(sid, {
+                type: 'stream_delta',
+                sessionId: sid,
+                attemptId: attemptIdStr,
+                agentId: speaker.agentId,
+                deltaText: chunk.text,
+              })
+            } else if (chunk.type === 'reasoning-delta' && chunk.text) {
+              this.deps.onRoomStreamEvent?.(sid, {
+                type: 'stream_delta',
+                sessionId: sid,
+                attemptId: attemptIdStr,
+                agentId: speaker.agentId,
+                deltaReasoning: chunk.text,
+              })
+            }
           }
         } catch (err) {
           if (signal.aborted) {
@@ -1448,6 +1696,7 @@ export class GroupOrchestrator {
 
         // 1. Handle user/external abort cleanly (matching DSH agent-loop settlement)
         if (abortedMidStream || signal.aborted) {
+          emitRoomStreamEnd(true)
           const partialBlocks = live.interruptedBlocks()
           if (partialBlocks.length > 0) {
             const assistantMsg = createAssistantMessage({
@@ -1458,8 +1707,10 @@ export class GroupOrchestrator {
                 ...(live.replayState === undefined ? {} : { replayState: live.replayState }),
               },
             })
-            live.settle('assistant/message', () =>
-              runCtx.session.append(
+            let committedSeq = 0
+            let committedTime = Date.now()
+            live.settle('assistant/message', () => {
+              const ev = runCtx.session.append(
                 'assistant/message',
                 {
                   turn,
@@ -1470,8 +1721,11 @@ export class GroupOrchestrator {
                   ...(live.usage === undefined ? {} : { usage: live.usage }),
                 },
                 { surfaceOp: 'append' },
-              ).seq,
-            )
+              )
+              committedSeq = Number(ev.seq)
+              committedTime = ev.time
+              return ev.seq
+            })
             const speakerRecord: GroupTurnSpeakerEnvelope = {
               turn,
               messageId: String(assistantMsg.id),
@@ -1487,7 +1741,17 @@ export class GroupOrchestrator {
               agentId: speaker.agentId,
               displayName: speaker.displayName,
             })
-            return { status: 'aborted', messageId: String(assistantMsg.id), speakerRecord }
+            return {
+              status: 'aborted',
+              messageId: String(assistantMsg.id),
+              speakerRecord,
+              meta: {
+                seq: committedSeq,
+                createdAt: committedTime,
+                message: assistantMsg,
+                interrupted: true,
+              },
+            }
           }
           if (live.hasStarted && !live.ended) {
             live.settle('assistant/attempt', () =>
@@ -1509,6 +1773,7 @@ export class GroupOrchestrator {
                 : null
 
         if (terminalFailure !== null) {
+          emitRoomStreamEnd(true)
           if (finish.kind === 'aborted' && signal.aborted) {
             if (live.hasStarted && !live.ended) {
               live.settle('assistant/attempt', () =>
@@ -1530,9 +1795,12 @@ export class GroupOrchestrator {
                 runCtx.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
               )
             }
+            ctrl.phase = 'compacting'
+            this.emitRelayPhase(sid)
             try {
               const compactRes = await this.deps.autoCompactSession({
                 runCtx,
+                turn,
                 keepRecentMessages: 2,
                 signal,
               })
@@ -1549,6 +1817,11 @@ export class GroupOrchestrator {
               }
             } catch (compactErr) {
               this.deps.onError('group-chat:overflow-compact', compactErr)
+            } finally {
+              if (!signal.aborted && ctrl.thinkingAgentId === speaker.agentId) {
+                ctrl.phase = 'thinking'
+                this.emitRelayPhase(sid)
+              }
             }
           }
 
@@ -1557,7 +1830,13 @@ export class GroupOrchestrator {
               ? normalizeFailure(thrownError).error
               : LlmError.fromFailure(terminalFailure)
           this.deps.onError('group-chat:speaker-step', failureError)
-          const failedRecord = this.appendVisibleSpeakerFailure({
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'error',
+            sessionId: sid,
+            code: terminalFailure.code,
+            message: terminalFailure.message,
+          })
+          const failedResult = this.appendVisibleSpeakerFailure({
             runCtx,
             speaker,
             turn,
@@ -1572,8 +1851,9 @@ export class GroupOrchestrator {
             status: 'failed',
             error: failureError,
             failure: terminalFailure,
-            messageId: failedRecord.messageId,
-            speakerRecord: failedRecord,
+            messageId: failedResult.speakerRecord.messageId,
+            speakerRecord: failedResult.speakerRecord,
+            meta: failedResult.meta,
           }
         }
 
@@ -1586,11 +1866,18 @@ export class GroupOrchestrator {
           .trim()
 
         if (blocks.length === 0) {
+          emitRoomStreamEnd(true)
           const emptyErr = new Error(
             `Model "${projected.provider}/${projected.model}" returned an empty response`,
           )
           this.deps.onError('group-chat:speaker-empty', emptyErr)
-          const failedRecord = this.appendVisibleSpeakerFailure({
+          this.deps.onRoomStreamEvent?.(sid, {
+            type: 'error',
+            sessionId: sid,
+            code: 'EMPTY_RESPONSE',
+            message: emptyErr.message,
+          })
+          const failedResult = this.appendVisibleSpeakerFailure({
             runCtx,
             speaker,
             turn,
@@ -1605,11 +1892,13 @@ export class GroupOrchestrator {
             status: 'failed',
             error: emptyErr,
             failure: { code: 'EMPTY_RESPONSE', message: emptyErr.message },
-            messageId: failedRecord.messageId,
-            speakerRecord: failedRecord,
+            messageId: failedResult.speakerRecord.messageId,
+            speakerRecord: failedResult.speakerRecord,
+            meta: failedResult.meta,
           }
         }
 
+        emitRoomStreamEnd(false)
         const assistantMsg = createAssistantMessage({
           content: blocks,
           source: {
@@ -1619,8 +1908,10 @@ export class GroupOrchestrator {
           },
         })
 
-        live.settle('assistant/message', () =>
-          runCtx.session.append(
+        let committedSeq = 0
+        let committedTime = Date.now()
+        live.settle('assistant/message', () => {
+          const ev = runCtx.session.append(
             'assistant/message',
             {
               turn,
@@ -1630,8 +1921,11 @@ export class GroupOrchestrator {
               ...(live.usage === undefined ? {} : { usage: live.usage }),
             },
             { surfaceOp: 'append' },
-          ).seq,
-        )
+          )
+          committedSeq = Number(ev.seq)
+          committedTime = ev.time
+          return ev.seq
+        })
 
         const speakerRecord: GroupTurnSpeakerEnvelope = {
           turn,
@@ -1655,6 +1949,11 @@ export class GroupOrchestrator {
           messageId: String(assistantMsg.id),
           replyText,
           speakerRecord,
+          meta: {
+            seq: committedSeq,
+            createdAt: committedTime,
+            message: assistantMsg,
+          },
         }
       }
     } finally {

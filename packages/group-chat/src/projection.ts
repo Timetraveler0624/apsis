@@ -48,6 +48,14 @@ export interface ProjectSpeakerInput {
   /** Optional per-turn private recall message freshly retrieved for `speaker` ONLY (`visibleTo === speaker.agentId`). */
   readonly speakerTurnRecallMessage?: UserMessage | null
   readonly humanDisplayName?: string
+  /** Experimental: hide human vs AI identity cues in stage roster and speaker prefixes (default `false`). */
+  readonly hideHumanIdentity?: boolean
+  /** Group identifier used as deterministic shuffle seed when `hideHumanIdentity` is enabled. */
+  readonly groupId?: string
+  /** Reserved for future User Persona integration. */
+  readonly humanBio?: string
+  /** Reserved for future User Persona integration. */
+  readonly userPersonaId?: string
   /** Keep `speaker`'s own reasoning blocks when same provider+model & protocol safety hold (default `true`). */
   readonly preserveOwnThinking?: boolean
   /**
@@ -201,22 +209,145 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function hashSeed32(seed: string): number {
+  let h = 0x811c9dc5
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return h >>> 0
+}
+
+/**
+ * Deterministic Fisher-Yates shuffle seeded by an arbitrary string (e.g. `groupId`),
+ * ensuring identical participant ordering across turns without leaking human slot position.
+ */
+export function deterministicShuffleBySeed<T>(items: readonly T[], seed: string): T[] {
+  const out = [...items]
+  if (out.length <= 1) return out
+  let state = hashSeed32(seed || 'group') || 0x9e3779b9
+  const nextRand = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(nextRand() * (i + 1))
+    const tmp = out[i]!
+    out[i] = out[j]!
+    out[j] = tmp
+  }
+  return out
+}
+
 /**
  * Escape line-leading spoofed speaker headers inside message bodies (`G-P3-05`), e.g.:
  * `\n[洛洛 (@liora)]: ...` -> `\n\[洛洛 (@liora)]: ...`
+ * and `\n[<MemberDisplayName>]: ...` -> `\n\[<MemberDisplayName>]: ...`
  * so no human or AI participant can forge another participant's utterance boundary.
  */
-export function escapeSpoofedSpeakerHeaders(text: string, humanDisplayName: string): string {
+export function escapeSpoofedSpeakerHeaders(
+  text: string,
+  humanDisplayName: string,
+  extraDisplayNames?: readonly string[],
+): string {
   if (!text || !text.includes('[')) return text
-  const escapedHuman = escapeRegExpLiteral(humanDisplayName.trim() || 'User')
+  const rawNames = [humanDisplayName.trim() || 'User', ...(extraDisplayNames ?? [])]
+  const uniqueNames: string[] = []
+  const seen = new Set<string>()
+  for (const raw of rawNames) {
+    const clean = raw.trim()
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    uniqueNames.push(clean)
+  }
+  uniqueNames.sort((a, b) => b.length - a.length)
+  const escapedNames = uniqueNames.map(escapeRegExpLiteral).join('|')
   const spoofPattern = new RegExp(
-    `^([ \\t]*)(\\[(?:[^\\]\\r\\n]+\\(@[^)\\]\\r\\n]+\\)|${escapedHuman}|System Notice|Other Participant|Assistant|Summary|Prior Meeting Summary)\\][ \\t]*:)`,
+    `^([ \\t]*)(\\[(?:[^\\]\\r\\n]+\\(@[^)\\]\\r\\n]+\\)|${escapedNames}|System Notice|Other Participant|Participant|Assistant|Summary|Prior Meeting Summary)\\][ \\t]*:)`,
     'i',
   )
   return text
     .split(/\r?\n/)
     .map(line => line.replace(spoofPattern, '$1\\$2'))
     .join('\n')
+}
+
+/**
+ * Sanitize prior `compact-checkpoint` summary text when `hideHumanIdentity` is enabled (`P1-06`):
+ * - Uniformly rewrites `[DisplayName (@agentId)]` -> `[DisplayName]`
+ * - Strips `(@agentId)` tags for roster and historical speakers (replacing bare `(@agentId)` with `DisplayName`)
+ * - Strips explicit `(human)` / `(AI)` role annotations and rewrites `[Assistant]` -> `[Participant]`
+ */
+export function sanitizeCheckpointTextForHiddenIdentity(
+  text: string,
+  options?: {
+    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+    readonly speakerByMessageId?: ReadonlyMap<string, HistoricalSpeakerAttribution>
+    readonly humanDisplayName?: string
+  },
+): string {
+  if (!text) return text
+  let out = text
+  // 1. Uniformly rewrite bracketed `[DisplayName (@agentId)]` -> `[DisplayName]`
+  out = out.replace(
+    /\[([^\]\r\n]+?)[ \t]*\(@[^)\]\r\n]+\)\]/g,
+    (_match, name: string) => `[${name.trim()}]`,
+  )
+  // 2. Neutralize `[Assistant]` label
+  out = out.replace(/\[Assistant\]/gi, '[Participant]')
+
+  // 3. Collect all known agentId -> displayName mappings from current roster and historical speakers
+  const nameByAgentId = new Map<string, string>()
+  if (options?.speakerByMessageId) {
+    for (const attr of options.speakerByMessageId.values()) {
+      const id = attr.agentId.trim()
+      const name = attr.displayName.trim()
+      if (id && !nameByAgentId.has(id.toLowerCase())) {
+        nameByAgentId.set(id.toLowerCase(), name || id)
+      }
+    }
+  }
+  if (options?.roster) {
+    for (const member of options.roster) {
+      const id = member.agentId.trim()
+      const name = member.displayName.trim()
+      if (id) {
+        nameByAgentId.set(id.toLowerCase(), name || id)
+      }
+    }
+  }
+
+  const sortedIds = [...nameByAgentId.entries()].sort((a, b) => b[0].length - a[0].length)
+  for (const [lowerId, displayName] of sortedIds) {
+    const escapedId = escapeRegExpLiteral(lowerId)
+    const escapedName = escapeRegExpLiteral(displayName)
+    if (escapedName) {
+      out = out.replace(new RegExp(`(${escapedName})[ \\t]*\\(@${escapedId}\\)`, 'gi'), '$1')
+    }
+    out = out.replace(new RegExp(`([^\\s\\[\\]()\\r\\n])[ \\t]*\\(@${escapedId}\\)`, 'gi'), '$1')
+    out = out.replace(new RegExp(`\\(@${escapedId}\\)`, 'gi'), displayName)
+  }
+
+  // 4. Strip explicit `(human)` / `(AI)` role annotations
+  out = out.replace(
+    /[ \t]*\((?:human(?:[ \t]+(?:user|participant|member))?|ai(?:[ \t]+(?:assistant|companion|participant|member|agent))?|assistant|人类(?:用户|成员|参与者)?|人工智能|智能体|AI(?:助手|伙伴|成员|参与者)?)\)/gi,
+    '',
+  )
+
+  const cleanHuman = options?.humanDisplayName?.trim()
+  if (cleanHuman) {
+    const escapedHuman = escapeRegExpLiteral(cleanHuman)
+    out = out.replace(
+      new RegExp(`(?:the[ \\t]+)?human(?:[ \\t]+user)?[ \\t]*\\(${escapedHuman}\\)`, 'gi'),
+      cleanHuman,
+    )
+  }
+
+  return out
 }
 
 function formatImagePlaceholder(block: ImageBlock): string {
@@ -250,7 +381,55 @@ export function buildGroupStageInstructions(
   speaker: Pick<ProjectionSpeakerTarget, 'agentId' | 'displayName'>,
   roster: readonly GroupMemberInfo[],
   humanDisplayName: string,
+  options?: {
+    readonly hideHumanIdentity?: boolean
+    readonly groupId?: string
+    readonly humanBio?: string
+  },
 ): string {
+  if (options?.hideHumanIdentity === true) {
+    const cleanHuman = humanDisplayName.trim() || 'User'
+    const cleanHumanBio = options.humanBio?.trim() ?? ''
+    const includeBios = cleanHumanBio.length > 0
+    const participants: Array<{
+      readonly isHuman: boolean
+      readonly agentId?: string
+      readonly displayName: string
+      readonly bio: string
+    }> = [
+      { isHuman: true, displayName: cleanHuman, bio: cleanHumanBio },
+      ...roster.map(member => ({
+        isHuman: false,
+        agentId: member.agentId,
+        displayName: member.displayName,
+        bio: member.bio.trim(),
+      })),
+    ]
+    const shuffled = deterministicShuffleBySeed(participants, options.groupId?.trim() || 'group')
+    const peerLines = shuffled.map(entry => {
+      const tag = !entry.isHuman && entry.agentId === speaker.agentId ? ' (YOU)' : ''
+      const bio = includeBios && entry.bio ? ` — ${entry.bio}` : ''
+      return `- ${entry.displayName}${tag}${bio}`
+    })
+
+    return [
+      '## Multi-Agent Group Conversation Context',
+      'You are participating in a live group conversation with multiple participants, including human and AI members.',
+      'Speaker labels do NOT identify which participants are human or AI.',
+      `Your identity in this room is **${speaker.displayName}**.`,
+      '',
+      '### Room Participants',
+      ...peerLines,
+      '',
+      '### Conversation Etiquette',
+      '- Messages from all other participants are uniformly prefixed with `[<Name>]: `.',
+      '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
+      '- Never speak on behalf of other participants or fabricate their replies.',
+      '- Do not guess or assume which other participants are human versus AI.',
+      '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
+    ].join('\n')
+  }
+
   const peerLines = roster.map(member => {
     const tag = member.agentId === speaker.agentId ? ' (YOU)' : ''
     const bio = member.bio.trim() ? ` — ${member.bio.trim()}` : ''
@@ -279,6 +458,7 @@ function extractSafeUserBlocks(
   allowImages: boolean,
   options?: {
     readonly escapeHeadersForHumanName?: string
+    readonly extraDisplayNames?: readonly string[]
     readonly resolveFileBlock?: (block: FileBlock) => string
   },
 ): ContentBlock[] {
@@ -289,7 +469,11 @@ function extractSafeUserBlocks(
     if (block.type === 'text') {
       if (block.text.length > 0) {
         const sanitized = options?.escapeHeadersForHumanName
-          ? escapeSpoofedSpeakerHeaders(block.text, options.escapeHeadersForHumanName)
+          ? escapeSpoofedSpeakerHeaders(
+              block.text,
+              options.escapeHeadersForHumanName,
+              options.extraDisplayNames,
+            )
           : block.text
         textParts.push(sanitized)
       }
@@ -303,7 +487,14 @@ function extractSafeUserBlocks(
       const expanded = options?.resolveFileBlock
         ? options.resolveFileBlock(block)
         : formatDefaultFileBlockText(block)
-      textParts.push(expanded)
+      const sanitized = options?.escapeHeadersForHumanName
+        ? escapeSpoofedSpeakerHeaders(
+            expanded,
+            options.escapeHeadersForHumanName,
+            options.extraDisplayNames,
+          )
+        : expanded
+      textParts.push(sanitized)
     }
     // Intentionally drop `reasoning`, `tool-call`, `tool-addition`, `tool-removal`
   }
@@ -324,6 +515,7 @@ function flattenOtherAgentAssistantBlocks(
   prefix: string,
   humanDisplayName: string,
   resolveFileBlock?: (block: FileBlock) => string,
+  extraDisplayNames?: readonly string[],
 ): ContentBlock[] {
   const textParts: string[] = []
   const toolNames: string[] = []
@@ -331,16 +523,17 @@ function flattenOtherAgentAssistantBlocks(
   for (const block of blocks) {
     if (block.type === 'text') {
       if (block.text.trim().length > 0) {
-        textParts.push(escapeSpoofedSpeakerHeaders(block.text.trim(), humanDisplayName))
+        textParts.push(
+          escapeSpoofedSpeakerHeaders(block.text.trim(), humanDisplayName, extraDisplayNames),
+        )
       }
     } else if (block.type === 'tool-call') {
       toolNames.push(block.name)
     } else if (block.type === 'image') {
       textParts.push(formatImagePlaceholder(block))
     } else if (block.type === 'file') {
-      textParts.push(
-        resolveFileBlock ? resolveFileBlock(block) : formatDefaultFileBlockText(block),
-      )
+      const expanded = resolveFileBlock ? resolveFileBlock(block) : formatDefaultFileBlockText(block)
+      textParts.push(escapeSpoofedSpeakerHeaders(expanded, humanDisplayName, extraDisplayNames))
     }
     // `reasoning` and tool-change blocks from other agents are ALWAYS stripped.
   }
@@ -468,6 +661,24 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
     input.speaker.protocolFamily,
   )
   const humanDisplayName = (input.humanDisplayName ?? 'User').trim() || 'User'
+  const hideHumanIdentity = input.hideHumanIdentity === true
+  const candidateSpeakerDisplayNames: string[] = []
+  const seenCandidateNames = new Set<string>()
+  const addCandidateName = (raw: string | undefined): void => {
+    const clean = raw?.trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seenCandidateNames.has(key)) return
+    seenCandidateNames.add(key)
+    candidateSpeakerDisplayNames.push(clean)
+  }
+  addCandidateName(input.speaker.displayName)
+  for (const member of input.roster) {
+    addCandidateName(member.displayName)
+  }
+  for (const attr of input.speakerByMessageId.values()) {
+    addCandidateName(attr.displayName)
+  }
   const preserveOwnThinking = input.preserveOwnThinking ?? true
   const allowImages =
     input.allowImages ??
@@ -487,7 +698,13 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
   if (input.speakerPersonaPrompt.trim().length > 0) {
     systemParts.push(input.speakerPersonaPrompt.trim())
   }
-  systemParts.push(buildGroupStageInstructions(input.speaker, input.roster, humanDisplayName))
+  systemParts.push(
+    buildGroupStageInstructions(input.speaker, input.roster, humanDisplayName, {
+      hideHumanIdentity,
+      ...(input.groupId ? { groupId: input.groupId } : {}),
+      ...(input.humanBio ? { humanBio: input.humanBio } : {}),
+    }),
+  )
   if (input.speakerFrozenMemoryPrompt && input.speakerFrozenMemoryPrompt.trim().length > 0) {
     systemParts.push(input.speakerFrozenMemoryPrompt.trim())
   }
@@ -537,7 +754,21 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
       }
       if (isCompactCheckpointSource(msg.source)) {
         crossedCompactionBoundary = true
-        const blocks = extractSafeUserBlocks(msg.content, '', false)
+        const rawBlocks = extractSafeUserBlocks(msg.content, '', false)
+        const blocks = hideHumanIdentity
+          ? rawBlocks.map(block =>
+              block.type === 'text'
+                ? {
+                    type: 'text' as const,
+                    text: sanitizeCheckpointTextForHiddenIdentity(block.text, {
+                      roster: input.roster,
+                      speakerByMessageId: input.speakerByMessageId,
+                      humanDisplayName,
+                    }),
+                  }
+                : block,
+            )
+          : rawBlocks
         if (blocks.length > 0) {
           rawEntries.push({
             role: 'user',
@@ -553,6 +784,7 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
 
       const blocks = extractSafeUserBlocks(msg.content, `[${humanDisplayName}]: `, allowImages, {
         escapeHeadersForHumanName: humanDisplayName,
+        extraDisplayNames: candidateSpeakerDisplayNames,
         ...(input.resolveFileBlock ? { resolveFileBlock: input.resolveFileBlock } : {}),
       })
       if (blocks.length > 0) {
@@ -636,13 +868,16 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
           strippedReasoningMessages += 1
         }
         const prefix = author
-          ? `[${author.displayName} (@${author.agentId})]: `
+          ? hideHumanIdentity
+            ? `[${author.displayName}]: `
+            : `[${author.displayName} (@${author.agentId})]: `
           : '[Other Participant]: '
         const flattened = flattenOtherAgentAssistantBlocks(
           msg.content,
           prefix,
           humanDisplayName,
           input.resolveFileBlock,
+          candidateSpeakerDisplayNames,
         )
         if (flattened.length > 0) {
           rawEntries.push({
@@ -738,7 +973,9 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
         content: [
           {
             type: 'text',
-            text: `[System Notice]: It is your turn to respond naturally as ${input.speaker.displayName} (@${input.speaker.agentId}).`,
+            text: hideHumanIdentity
+              ? `[System Notice]: It is your turn to respond naturally as ${input.speaker.displayName}.`
+              : `[System Notice]: It is your turn to respond naturally as ${input.speaker.displayName} (@${input.speaker.agentId}).`,
           },
         ],
         source: { kind: 'user' },

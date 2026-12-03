@@ -2093,8 +2093,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       persistedEntry?.isGroupSession ||
       persistedEntry?.modeReason === 'group'
     ) {
+      const envIncognito = events.some(ev => {
+        const rec = pluginRecordOf(ev) as
+          | { type?: string; data?: { readonly memoryMode?: unknown } }
+          | undefined
+        return rec?.type === 'plugin:apsis-group-chat/session' && rec.data?.memoryMode === 'incognito'
+      })
       const groupMode: SessionMemoryMode =
-        logMeta.mode === 'incognito' || persistedEntry?.mode === 'incognito' ? 'incognito' : 'readonly'
+        logMeta.mode === 'incognito' || persistedEntry?.mode === 'incognito' || envIncognito
+          ? 'incognito'
+          : 'readonly'
       const groupReason: SessionMemoryModeReason =
         groupMode === 'incognito' ? (logMeta.modeReason ?? persistedEntry?.modeReason ?? 'user') : 'group'
       setHotSessionMapEntry(sessionModes, sid, groupMode)
@@ -2953,9 +2961,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       const sid = String(session.id)
 
       // Detect newly tagged shared group-chat sessions immediately (`P3-P0-01`): lock to `readonly` (`modeReason: 'group'`)
-      // and never register them as writable in `.session-lineage.json`.
-      const evPluginRec = pluginRecordOf(event) as { type?: string } | undefined
+      // unless explicitly tagged `'incognito'`, and never register them as writable in `.session-lineage.json`.
+      const evPluginRec = pluginRecordOf(event) as
+        | { type?: string; data?: { readonly memoryMode?: unknown } }
+        | undefined
       if (evPluginRec?.type === 'plugin:apsis-group-chat/session') {
+        const cleanGroupSid = sid.replace(/^s_/, '')
+        if (evPluginRec.data?.memoryMode === 'incognito' && cleanGroupSid) {
+          setHotSessionMapEntry(sessionModes, cleanGroupSid, 'incognito')
+          setHotSessionMapEntry(sessionModeReasons, cleanGroupSid, 'user')
+        }
         markSessionAsGroup(sid, session)
         emitChange()
         return
@@ -8533,6 +8548,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
 
     const pendingDeleteSet = new Set<string>()
+    const durableGroupIds = new Set<string>()
     const lineageSnap = loadSessionLineageLedger(topology.sessionLineageFile)
     for (const [sid, entry] of Object.entries(lineageSnap.sessions)) {
       if (entry.mode && !Object.prototype.hasOwnProperty.call(modesObj, sid)) {
@@ -8548,6 +8564,9 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       ) {
         bindingsObj[sid] = entry.agentId.trim()
       }
+      if (entry.isGroupSession || entry.modeReason === 'group') {
+        durableGroupIds.add(sid.replace(/^s_/, ''))
+      }
       if (entry.isGroupSession && modesObj[sid] !== 'incognito') {
         modesObj[sid] = 'readonly'
         reasonsObj[sid] = 'group'
@@ -8561,9 +8580,39 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
 
     for (const gSid of groupSessionIds) {
+      const cleanGroupSid = gSid.replace(/^s_/, '')
+      if (cleanGroupSid) durableGroupIds.add(cleanGroupSid)
       if (modesObj[gSid] !== 'incognito') {
         modesObj[gSid] = 'readonly'
         reasonsObj[gSid] = 'group'
+      }
+    }
+
+    const liveSessionsSvc = (
+      ctx as unknown as { get(k: 'sessions'): Context['sessions'] | undefined }
+    ).get('sessions')
+    if (liveSessionsSvc) {
+      for (const liveSession of liveSessionsSvc.list()) {
+        if (isSubagentSession(liveSession)) continue
+        const cleanLiveSid = String(liveSession.id).replace(/^s_/, '')
+        if (!cleanLiveSid || durableGroupIds.has(cleanLiveSid) || nonGroupSessionIds.has(cleanLiveSid)) {
+          continue
+        }
+        if (isSharedGroupSession(liveSession)) {
+          durableGroupIds.add(cleanLiveSid)
+          const liveMode = sessionModes.get(cleanLiveSid)
+          if (liveMode) {
+            modesObj[cleanLiveSid] = liveMode
+          } else if (modesObj[cleanLiveSid] !== 'incognito') {
+            modesObj[cleanLiveSid] = 'readonly'
+          }
+          const liveReason = sessionModeReasons.get(cleanLiveSid)
+          if (liveReason) {
+            reasonsObj[cleanLiveSid] = liveReason
+          } else if (modesObj[cleanLiveSid] !== 'incognito') {
+            reasonsObj[cleanLiveSid] = 'group'
+          }
+        }
       }
     }
 
@@ -8586,6 +8635,7 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
       watcherActive: watcher.isActive,
       sessionModes: modesObj,
       sessionModeReasons: reasonsObj,
+      groupSessionIds: [...durableGroupIds].sort(),
       sessionAgents: bindingsObj,
       ...(pendingDeleteSet.size > 0
         ? { pendingDeleteSessionIds: [...pendingDeleteSet] }

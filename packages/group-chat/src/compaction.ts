@@ -14,8 +14,10 @@ import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { stripReasoningAndCodeFences } from './router.js'
 import {
   escapeSpoofedSpeakerHeaders,
+  sanitizeCheckpointTextForHiddenIdentity,
   type HistoricalSpeakerAttribution,
 } from './projection.js'
+import type { GroupMemberInfo } from './types.js'
 
 /** Input message entry formatted cleanly for neutral third-party group compaction. */
 export interface NeutralGroupTranscriptLine {
@@ -108,14 +110,40 @@ function isUpstreamCompactionInstructionMessage(msg: Message | RequestMessage): 
 /**
  * Strip all private memory recall messages (`apsis:memory-recall`), all `reasoning` blocks,
  * and all `system`/`developer`/`tool` blocks, and emit an explicitly attributed public
- * transcript labeled `[User]` / `[DisplayName (@agentId)]`.
+ * transcript labeled `[User]` / `[DisplayName (@agentId)]` (or uniformly `[DisplayName]`
+ * when `hideHumanIdentity` is enabled).
  */
 export function buildNeutralGroupTranscript(
   messages: readonly (Message | RequestMessage)[],
   speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
   humanDisplayName = 'User',
+  options?: {
+    readonly hideHumanIdentity?: boolean
+    readonly memberDisplayNames?: readonly string[]
+    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+  },
 ): NeutralGroupTranscriptResult {
   const cleanHuman = humanDisplayName.trim() || 'User'
+  const hideHumanIdentity = options?.hideHumanIdentity === true
+  const extraDisplayNames: string[] = []
+  const seenExtraNames = new Set<string>()
+  const addExtraName = (raw: string | undefined): void => {
+    const clean = raw?.trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seenExtraNames.has(key)) return
+    seenExtraNames.add(key)
+    extraDisplayNames.push(clean)
+  }
+  for (const name of options?.memberDisplayNames ?? []) {
+    addExtraName(name)
+  }
+  for (const member of options?.roster ?? []) {
+    addExtraName(member.displayName)
+  }
+  for (const attr of speakerByMessageId.values()) {
+    addExtraName(attr.displayName)
+  }
   const lines: NeutralGroupTranscriptLine[] = []
   let strippedPrivateRecallCount = 0
   let strippedReasoningBlockCount = 0
@@ -164,17 +192,34 @@ export function buildNeutralGroupTranscript(
     if (msg.role === 'user') {
       const isPriorCheckpoint =
         (msg as { source?: { kind?: string } }).source?.kind === 'compact-checkpoint'
+      const checkpointText =
+        isPriorCheckpoint && hideHumanIdentity
+          ? sanitizeCheckpointTextForHiddenIdentity(body, {
+              speakerByMessageId,
+              ...(options?.roster ? { roster: options.roster } : {}),
+              humanDisplayName: cleanHuman,
+            })
+          : body
       lines.push({
         label: isPriorCheckpoint ? '[Prior Meeting Summary]' : `[${cleanHuman}]`,
-        text: isPriorCheckpoint ? body : escapeSpoofedSpeakerHeaders(body, cleanHuman),
+        text: isPriorCheckpoint
+          ? checkpointText
+          : escapeSpoofedSpeakerHeaders(body, cleanHuman, extraDisplayNames),
       })
     } else if (msg.role === 'assistant') {
       const id = 'id' in msg ? String(msg.id) : ''
       const author = id ? speakerByMessageId.get(id) : undefined
       const label = author
-        ? `[${author.displayName} (@${author.agentId})]`
-        : '[Assistant]'
-      lines.push({ label, text: escapeSpoofedSpeakerHeaders(body, cleanHuman) })
+        ? hideHumanIdentity
+          ? `[${author.displayName}]`
+          : `[${author.displayName} (@${author.agentId})]`
+        : hideHumanIdentity
+          ? '[Participant]'
+          : '[Assistant]'
+      lines.push({
+        label,
+        text: escapeSpoofedSpeakerHeaders(body, cleanHuman, extraDisplayNames),
+      })
     }
   }
 
@@ -194,15 +239,26 @@ export function buildNeutralGroupTranscript(
 export function buildNeutralCompactionPrompt(
   transcriptText: string,
   participants: readonly string[],
-  options?: { readonly wrapSummaryTag?: boolean },
+  options?: {
+    readonly wrapSummaryTag?: boolean
+    readonly hideHumanIdentity?: boolean
+  },
 ): { readonly system: string; readonly prompt: string } {
   const wrapSummaryTag = options?.wrapSummaryTag ?? true
+  const hideHumanIdentity = options?.hideHumanIdentity === true
   const rosterSummary = participants.length > 0 ? participants.join(', ') : 'the group participants'
   const system = [
     'You are a strictly neutral third-party meeting recorder summarizing a multi-participant group chat.',
     `Participants in this conversation: ${rosterSummary}.`,
     'Hard rules:',
-    '- Always write from an objective third-person recorder perspective using explicit participant names (e.g., "User", "Liora (@liora)", "Clair (@clair)").',
+    hideHumanIdentity
+      ? '- Always write from an objective third-person recorder perspective using explicit participant display names exactly as labeled in the transcript.'
+      : '- Always write from an objective third-person recorder perspective using explicit participant names (e.g., "User", "Liora (@liora)", "Clair (@clair)").',
+    ...(hideHumanIdentity
+      ? [
+          '- Do NOT identify, label, or speculate which participants are human versus AI; refer to every participant neutrally by display name only.',
+        ]
+      : []),
     '- NEVER use first-person pronouns ("I", "me", "my", "我", "本人") to speak as any participant or assistant.',
     '- Only record facts, decisions, disagreements, preferences, and open questions that were explicitly stated in the public transcript.',
     '- NEVER invent or reference private memories that do not appear in the transcript.',
@@ -255,6 +311,11 @@ export interface CompactGroupSessionOptions {
   readonly speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>
   readonly participantLabels: readonly string[]
   readonly humanDisplayName?: string
+  readonly hideHumanIdentity?: boolean
+  readonly memberDisplayNames?: readonly string[]
+  readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+  /** Open turn number when auto-compacting inside a turn, or `null` when compacting while idle (default `null`). */
+  readonly turn?: number | null
   /** Keep this many recent surface messages verbatim (default `4`). */
   readonly keepRecentMessages?: number
   /** Optional model invoker (backed by `apsisCoreInfra.invokeAuxiliaryModel` slot `organizer`). */
@@ -273,6 +334,9 @@ export interface CompactGroupSessionResult {
   readonly summaryText: string
   readonly strippedPrivateRecallCount: number
   readonly strippedReasoningBlockCount: number
+  readonly checkpointMessageId?: string
+  readonly checkpointSeq?: number
+  readonly checkpointCreatedAt?: number
 }
 
 /**
@@ -328,9 +392,16 @@ export async function compactGroupSession(
     targetMessages,
     options.speakerByMessageId,
     options.humanDisplayName ?? 'User',
+    {
+      ...(options.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+      ...(options.memberDisplayNames ? { memberDisplayNames: options.memberDisplayNames } : {}),
+      ...(options.roster ? { roster: options.roster } : {}),
+    },
   )
 
-  const promptSpec = buildNeutralCompactionPrompt(transcript.text, options.participantLabels)
+  const promptSpec = buildNeutralCompactionPrompt(transcript.text, options.participantLabels, {
+    ...(options.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+  })
   let summaryText: string
   if (options.summarizeWithModel) {
     const raw = await options.summarizeWithModel({
@@ -357,24 +428,35 @@ export async function compactGroupSession(
     source: compactCheckpointSource(compactionId),
   })
 
+  const ownerTurn = options.turn ?? null
+  let checkpointEvent: ReturnType<Session['append']> | undefined
   options.session.append('compaction/start', {
     compactionId,
-    turn: null,
+    turn: ownerTurn,
   })
   try {
-    options.session.append('user/message', checkpointMessage, {
+    options.session.append('compaction/summary', {
+      compactionId,
+      summary: [{ type: 'text', text: summaryText }],
+      shadowedRange: { start: startSeq, end: endSeq },
+      shadowedSeqs: [...targetSeqs],
+      shadowedTokenCount: Math.max(1, Math.ceil(transcript.text.length / 4)),
+      provider: 'apsis-group-chat',
+      model: options.summarizeWithModel ? 'organizer' : 'deterministic',
+    })
+    checkpointEvent = options.session.append('user/message', checkpointMessage, {
       surfaceOp: { op: 'replace', startSeq, endSeq },
       sourceEventSeqs: [...targetSeqs],
     })
     options.session.append('compaction/end', {
       compactionId,
-      turn: null,
+      turn: ownerTurn,
     })
   } catch (err) {
     try {
       options.session.append('compaction/end', {
         compactionId,
-        turn: null,
+        turn: ownerTurn,
         error: err instanceof Error ? err.message : String(err),
       })
     } catch {
@@ -390,6 +472,10 @@ export async function compactGroupSession(
     summaryText,
     strippedPrivateRecallCount: transcript.strippedPrivateRecallCount,
     strippedReasoningBlockCount: transcript.strippedReasoningBlockCount,
+    checkpointMessageId: String(checkpointMessage.id),
+    ...(checkpointEvent
+      ? { checkpointSeq: Number(checkpointEvent.seq), checkpointCreatedAt: checkpointEvent.time }
+      : {}),
   }
 }
 
@@ -403,6 +489,11 @@ export function rewriteCompactionStreamOptionsForGroup(
   speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
   participantLabels: readonly string[],
   humanDisplayName = 'User',
+  opts?: {
+    readonly hideHumanIdentity?: boolean
+    readonly memberDisplayNames?: readonly string[]
+    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+  },
 ): boolean {
   if (Object.isFrozen(options) || !Array.isArray(options.messages)) {
     return false
@@ -411,11 +502,13 @@ export function rewriteCompactionStreamOptionsForGroup(
     options.messages,
     speakerByMessageId,
     humanDisplayName,
+    opts,
   )
   // Upstream `compaction-basic` wraps model output in `<compacted-summary>` itself (`frameSummary`),
   // so disable `<summary>` wrapping here to avoid double-wrapped summary tags (`G-P3-01`).
   const neutral = buildNeutralCompactionPrompt(transcript.text, participantLabels, {
     wrapSummaryTag: false,
+    ...(opts?.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
   })
   options.system = neutral.system
   options.messages = [

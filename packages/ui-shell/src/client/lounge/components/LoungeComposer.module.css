@@ -1,0 +1,433 @@
+@layer apsis-base {
+  .composerDock {
+    position: relative;
+    flex: none;
+    padding: var(--apsis-space-2) var(--apsis-gutter-min) var(--apsis-space-5);
+    isolation: isolate;
+    box-sizing: border-box;
+  }
+
+  .warmPool {
+    position: absolute;
+    left: 50%;
+    bottom: var(--apsis-warm-pool-offset);
+    width: min(var(--apsis-warm-pool-w), 100%);
+    height: var(--apsis-warm-pool-h);
+    transform: translateX(-50%);
+    background: var(--apsis-warm-pool);
+    filter: blur(var(--apsis-warm-pool-blur));
+    pointer-events: none;
+    z-index: -1;
+    transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+  }
+
+  .composerDock[data-beam-active='true'] .warmPool {
+    opacity: var(--apsis-beam-pool-dim);
+    transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+  }
+
+  .composerWrap {
+    position: relative;
+    width: 100%;
+    max-width: var(--apsis-lounge-stream-max-w);
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .attachErrorBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-warn-fill);
+    box-shadow: var(--apsis-warn-ring);
+    color: var(--apsis-warn);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  .attachErrorDismiss {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-lounge-help-btn);
+    height: var(--apsis-lounge-help-btn);
+    border-radius: var(--apsis-radius-full);
+    background: transparent;
+    color: inherit;
+    font-size: var(--apsis-type-sm);
+    cursor: pointer;
+    flex: none;
+  }
+
+  /* ── Crystal-Glass `@mention` Autocomplete Popover ── */
+  .mentionPopover {
+    position: absolute;
+    left: 0;
+    bottom: calc(100% + var(--apsis-space-2));
+    z-index: var(--apsis-z-popover);
+    width: min(var(--apsis-lounge-mention-w), 100%);
+    max-height: var(--apsis-lounge-mention-max-h);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-lounge-overlay-fill);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+    box-sizing: border-box;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .mentionPopover {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .mentionList {
+    display: flex;
+    flex-direction: column;
+    padding: var(--apsis-space-1);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .mentionOption {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-lounge-mention-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    box-sizing: border-box;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .mentionOption:hover,
+  .mentionOptionActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .mentionAllIcon {
+    width: var(--apsis-memory-avatar-sm);
+    height: var(--apsis-memory-avatar-sm);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-lounge-mention-all-fill);
+    box-shadow: var(--apsis-lounge-mention-all-ring);
+    color: var(--apsis-lounge-mention-all-ink);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-strong);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+
+  .mentionTextCol {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .mentionName {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: inherit;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mentionSlug {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mentionSub {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mentionEmpty {
+    padding: var(--apsis-space-3);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    text-align: center;
+  }
+
+  .mentionClippedNote {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    background: var(--apsis-fill-1);
+    color: var(--apsis-warn);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  /* ── Crystal-Glass Composer Card (STRICT: overflow: visible for beam & popover) ── */
+  .composerCard {
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    border-radius: var(--apsis-radius-xl);
+    background: var(--apsis-glass-fill);
+    backdrop-filter: var(--apsis-glass-filter);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-glass-elevation);
+    box-sizing: border-box;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .composerCard {
+      background: var(--apsis-surface-1);
+    }
+  }
+
+  .composerCard::before,
+  .composerCard::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .composerCard::before {
+    z-index: -1;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .composerCard::after {
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge-input);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  .cardContent {
+    position: relative;
+    z-index: var(--apsis-z-room);
+    padding: var(--apsis-lounge-composer-pad);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  /* ── Pending Attachment Previews ── */
+  .pendingAttachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--apsis-space-2);
+  }
+
+  .pendingItem {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    overflow: hidden;
+  }
+
+  .pendingThumb {
+    display: block;
+    width: var(--apsis-lounge-attach-thumb);
+    height: var(--apsis-lounge-attach-thumb);
+    object-fit: cover;
+  }
+
+  .pendingFile {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    max-width: var(--apsis-lounge-attach-chip-max-w);
+    padding: var(--apsis-space-1) var(--apsis-space-6) var(--apsis-space-1) var(--apsis-space-2);
+  }
+
+  .pendingFileName {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pendingFileSize {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pendingRemoveBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    position: absolute;
+    top: var(--apsis-space-1);
+    right: var(--apsis-space-1);
+    width: var(--apsis-lounge-help-btn);
+    height: var(--apsis-lounge-help-btn);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-surface-2);
+    color: var(--apsis-text);
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .pendingRemoveBtn:hover {
+    background: var(--apsis-danger);
+    color: var(--apsis-text-strong);
+  }
+
+  /* ── Textarea & Action Bar ── */
+  .textarea {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    min-height: var(--apsis-lounge-composer-min-h);
+    max-height: var(--apsis-lounge-composer-max-h);
+    resize: none;
+    background: transparent;
+    color: var(--apsis-text);
+    caret-color: var(--apsis-caret);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-body);
+    line-height: var(--apsis-leading-snug);
+    outline: none;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+    box-sizing: border-box;
+  }
+
+  .textarea::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .textarea:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .actionBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+  }
+
+  .leftActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .rightActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .hiddenFileInput {
+    display: none;
+  }
+
+  .attachBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-plus);
+    height: var(--apsis-plus);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .attachBtn:hover:not(:disabled) {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .attachBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .attachBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .attachIcon {
+    width: var(--apsis-plus-icon);
+    height: var(--apsis-plus-icon);
+  }
+
+  .inlineClippedNote {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-warn);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}

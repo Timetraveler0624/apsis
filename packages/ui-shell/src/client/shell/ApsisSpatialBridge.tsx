@@ -26,6 +26,7 @@ import {
   type NavigationSessionItem,
   type SessionDrawerScope,
 } from '../navigation/index.js'
+import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import {
   ApsisAmbientAura,
   ApsisEdgeOutline,
@@ -416,6 +417,8 @@ export interface UseSpatialShellBridgeOptions {
   readonly shellRef: RefObject<HTMLDivElement | null>
   readonly hasSlotError: boolean
   readonly appearanceStore?: ApsisAppearanceStore
+  /** Optional Lounge room deep-link handler invoked when a shared group session is clicked. */
+  readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
   readonly t: ShellTranslate
 }
 
@@ -428,6 +431,8 @@ export interface SpatialShellBridgeResult {
   readonly activeSessionBlank: boolean
   readonly getNavigationSessions: () => readonly NavigationSessionItem[]
   readonly navigationSessionsStore: HostObservable<readonly NavigationSessionItem[]>
+  /** Opens a specific Lounge room (delegating to `onOpenLoungeRoom` when provided, else selecting `'apsis-lounge'`). */
+  readonly openLoungeRoom: (sessionId: string) => void
 }
 
 /**
@@ -447,6 +452,7 @@ export function useSpatialShellBridge({
   shellRef,
   hasSlotError,
   appearanceStore,
+  onOpenLoungeRoom,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -508,11 +514,15 @@ export function useSpatialShellBridge({
       }
     }
 
-    const groupSessionIds = new Set(
-      (groupChatSnapshot?.groups ?? [])
-        .map(g => normalizeApsisSessionId(g?.sessionId))
-        .filter(Boolean),
-    )
+    const groupSessionIds = new Set<string>()
+    for (const g of groupChatSnapshot?.groups ?? []) {
+      const norm = normalizeApsisSessionId(g?.sessionId)
+      if (norm) groupSessionIds.add(norm)
+    }
+    for (const gid of memorySnapshot?.groupSessionIds ?? []) {
+      const norm = normalizeApsisSessionId(gid)
+      if (norm) groupSessionIds.add(norm)
+    }
 
     const result: NavigationSessionItem[] = []
     for (const session of Object.values(byId)) {
@@ -525,16 +535,17 @@ export function useSpatialShellBridge({
         memorySnapshot?.sessionModeReasons?.[session.id] ??
         memorySnapshot?.sessionModeReasons?.[cleanId]
       const isGroupSession = groupSessionIds.has(cleanId) || reason === 'group'
+      // Exclude shared Lounge group sessions from single-character session lists so they never
+      // leak into the default character's drawer or open in single-chat mode.
+      if (isGroupSession) continue
 
-      const resolvedAgent = isGroupSession
-        ? null
-        : resolveSessionAgentView({
-            sessionId: session.id,
-            sessionBlank: session.blank,
-            presetProjection: session.projectionValues?.agentPreset ?? null,
-            agentsSnapshot,
-            memorySnapshot,
-          })
+      const resolvedAgent = resolveSessionAgentView({
+        sessionId: session.id,
+        sessionBlank: session.blank,
+        presetProjection: session.projectionValues?.agentPreset ?? null,
+        agentsSnapshot,
+        memorySnapshot,
+      })
 
       result.push({
         id: session.id,
@@ -821,6 +832,32 @@ export function useSpatialShellBridge({
     layoutStore.setPosture('atlas')
   }, [layout, layoutStore])
 
+  const handleSelectLounge = useCallback(() => {
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(false)
+    }
+    if (!trySelectRegisteredPanel(['apsis-lounge', 'lounge', 'group-chat'])) {
+      layout.selectPanel(null)
+      layoutStore.setPosture('home')
+    }
+  }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layout, layoutStore])
+
+  const openLoungeRoom = useCallback(
+    (sessionId: string) => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) return
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      if (onOpenLoungeRoom) {
+        void onOpenLoungeRoom(trimmed)
+        return
+      }
+      handleSelectLounge()
+    },
+    [effectiveDrawerPinnedInFlow, layoutStore, onOpenLoungeRoom, handleSelectLounge],
+  )
+
   const handleSelectCharacter = useCallback(
     (agentId: string, latestSessionId: string | null) => {
       const isAlreadyFocused =
@@ -832,6 +869,15 @@ export function useSpatialShellBridge({
 
       setDrawerCharacterId(agentId)
       setDrawerScope('character')
+
+      if (
+        latestSessionId &&
+        isSharedGroupSessionId(latestSessionId, groupChatSnapshot, memorySnapshot)
+      ) {
+        openLoungeRoom(latestSessionId)
+        return
+      }
+
       layout.selectPanel(null)
 
       if (isAlreadyFocused) {
@@ -861,6 +907,9 @@ export function useSpatialShellBridge({
       activeSessionId,
       effectiveDrawerPinnedInFlow,
       floatingDrawerOpen,
+      groupChatSnapshot,
+      memorySnapshot,
+      openLoungeRoom,
       layout,
       layoutStore,
       uiWorkspaceService,
@@ -893,27 +942,30 @@ export function useSpatialShellBridge({
     [effectiveDrawerPinnedInFlow, layoutStore],
   )
 
-  const handleSelectLounge = useCallback(() => {
-    if (!trySelectRegisteredPanel(['apsis-lounge', 'lounge', 'group-chat'])) {
-      layout.selectPanel(null)
-      layoutStore.setPosture('home')
-    }
-  }, [trySelectRegisteredPanel, layout, layoutStore])
-
   const handleSelectMemory = useCallback(() => {
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(false)
+    }
     if (!trySelectRegisteredPanel(['apsis-memory', 'memory', 'memory-profiles'])) {
       layoutStore.setPosture('page')
     }
-  }, [trySelectRegisteredPanel, layoutStore])
+  }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layoutStore])
 
   const handleSelectSettings = useCallback(() => {
+    if (!effectiveDrawerPinnedInFlow) {
+      layoutStore.setFloatingDrawerOpen(false)
+    }
     if (!trySelectRegisteredPanel(['apsis-settings', 'settings'])) {
       layoutStore.setPosture('page')
     }
-  }, [trySelectRegisteredPanel, layoutStore])
+  }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layoutStore])
 
   const handleSelectSession = useCallback(
     (sessionId: string) => {
+      if (isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot)) {
+        openLoungeRoom(sessionId)
+        return
+      }
       layout.selectPanel(null)
       layoutStore.setPosture('focus')
       if (!effectiveDrawerPinnedInFlow) {
@@ -921,7 +973,15 @@ export function useSpatialShellBridge({
       }
       void uiWorkspaceService?.openSession?.(sessionId)
     },
-    [effectiveDrawerPinnedInFlow, layout, layoutStore, uiWorkspaceService],
+    [
+      groupChatSnapshot,
+      memorySnapshot,
+      openLoungeRoom,
+      effectiveDrawerPinnedInFlow,
+      layout,
+      layoutStore,
+      uiWorkspaceService,
+    ],
   )
 
   const handleNewSession = useCallback(
@@ -1303,5 +1363,6 @@ export function useSpatialShellBridge({
     activeSessionBlank,
     getNavigationSessions,
     navigationSessionsStore,
+    openLoungeRoom,
   }
 }

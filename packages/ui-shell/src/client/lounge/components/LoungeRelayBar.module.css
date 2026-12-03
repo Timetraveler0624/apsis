@@ -1,0 +1,92 @@
+@layer apsis-base {
+  .barWrap {
+    width: 100%;
+    max-width: var(--apsis-lounge-stream-max-w);
+    margin: 0 auto;
+    min-height: var(--apsis-lounge-status-bar-h);
+    padding: var(--apsis-space-1) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    box-sizing: border-box;
+  }
+
+  .activeGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .statusText {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .trailingGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    flex: none;
+  }
+
+  .queueGroup {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex-wrap: wrap;
+  }
+
+  .queueLabel {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    line-height: 1;
+  }
+
+  .queueChip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-badge-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+  }
+
+  .queueDot {
+    width: var(--apsis-lounge-member-dot);
+    height: var(--apsis-lounge-member-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-speaker-accent, var(--apsis-warm));
+    flex: none;
+  }
+
+  .hopsBadge {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--apsis-badge-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-lounge-mention-all-fill);
+    box-shadow: var(--apsis-lounge-mention-all-ring);
+    color: var(--apsis-lounge-mention-all-ink);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+}

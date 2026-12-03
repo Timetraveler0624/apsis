@@ -1,0 +1,956 @@
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react'
+import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { normalizeHexColor } from '../memory-page/avatar-utils.js'
+
+// ---------------------------------------------------------------------------
+// Public Types
+// ---------------------------------------------------------------------------
+
+export interface LoungeMentionTarget {
+  readonly agentId: string
+  readonly displayName: string
+  readonly accentColor?: string
+}
+
+export interface LoungeMarkdownClassNames {
+  readonly root?: string
+  readonly paragraph?: string
+  readonly heading?: string
+  readonly blockquote?: string
+  readonly list?: string
+  readonly listItem?: string
+  readonly hr?: string
+  readonly inlineCode?: string
+  readonly link?: string
+  readonly mention?: string
+  readonly mentionAll?: string
+  readonly codeBlock?: string
+  readonly codeHeader?: string
+  readonly codeLang?: string
+  readonly codeCopyBtn?: string
+  readonly codeContent?: string
+}
+
+export interface LoungeMarkdownProps {
+  readonly text: string
+  readonly mentions?: readonly LoungeMentionTarget[]
+  /** When `true`, fenced code blocks emit `data-streaming="true"` so `attachLongCodeFoldManager` waits until completion. */
+  readonly streaming?: boolean
+  readonly className?: string
+  readonly classNames?: LoungeMarkdownClassNames
+  readonly t?: ShellTranslate
+}
+
+export type MarkdownBlock =
+  | { readonly type: 'heading'; readonly level: 1 | 2 | 3 | 4; readonly text: string }
+  | { readonly type: 'paragraph'; readonly text: string }
+  | { readonly type: 'code'; readonly language: string; readonly code: string }
+  | { readonly type: 'blockquote'; readonly blocks: readonly MarkdownBlock[] }
+  | { readonly type: 'list'; readonly ordered: boolean; readonly start: number; readonly items: readonly string[] }
+  | { readonly type: 'hr' }
+
+export type MentionTokenSegment =
+  | { readonly type: 'text'; readonly text: string }
+  | {
+      readonly type: 'mention'
+      readonly raw: string
+      readonly kind: 'all' | 'member'
+      readonly target: string
+      readonly accentColor?: string
+    }
+
+// ---------------------------------------------------------------------------
+// URL Sanitization & Mention Tokenization (Pure, Zero-XSS)
+// ---------------------------------------------------------------------------
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const EMAIL_PREFIX_CHAR_RE = /[a-zA-Z0-9._%+-]/
+const ASCII_SLUG_CHAR_RE = /[a-zA-Z0-9_-]/
+const AUTOLINK_START_RE = /^https?:\/\/[^\s<>()]+/i
+const BROADCAST_ALIASES = ['全体成员', '全体', 'everyone', 'all'] as const
+const COPY_FEEDBACK_MS = 1600
+
+function cx(...values: readonly (string | false | null | undefined)[]): string {
+  return values.filter((v): v is string => Boolean(v)).join(' ')
+}
+
+/**
+ * Strictly validates that a markdown link URL uses `http:` or `https:` (rejecting
+ * `javascript:`, `data:`, `vbscript:`, `file:`, and malformed/control-char URIs).
+ */
+export function sanitizeMarkdownUrl(rawUrl: string): string | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null
+  if (!/^https?:\/\//i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null
+    }
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+interface CompiledMentionCandidate {
+  readonly label: string
+  readonly lower: string
+  readonly kind: 'all' | 'member'
+  readonly target: string
+  readonly accentColor?: string
+  readonly endsWithAsciiSlug: boolean
+}
+
+function compileMentionCandidates(
+  mentions: readonly LoungeMentionTarget[] | undefined,
+): readonly CompiledMentionCandidate[] {
+  const candidates: CompiledMentionCandidate[] = []
+  const seenLower = new Set<string>()
+
+  const pushCandidate = (
+    rawLabel: string,
+    kind: 'all' | 'member',
+    target: string,
+    accentColor?: string,
+  ): void => {
+    const trimmed = rawLabel.trim()
+    if (!trimmed) return
+    const lower = trimmed.toLowerCase()
+    if (seenLower.has(lower)) return
+    seenLower.add(lower)
+    const lastChar = trimmed[trimmed.length - 1] ?? ''
+    const safeAccent = accentColor ? (normalizeHexColor(accentColor) ?? undefined) : undefined
+    candidates.push({
+      label: trimmed,
+      lower,
+      kind,
+      target,
+      ...(safeAccent ? { accentColor: safeAccent } : {}),
+      endsWithAsciiSlug: ASCII_SLUG_CHAR_RE.test(lastChar),
+    })
+  }
+
+  for (const alias of BROADCAST_ALIASES) {
+    pushCandidate(alias, 'all', 'all')
+  }
+
+  if (Array.isArray(mentions)) {
+    for (const member of mentions) {
+      if (!member) continue
+      if (member.displayName) {
+        pushCandidate(member.displayName, 'member', member.agentId, member.accentColor)
+      }
+      if (member.agentId) {
+        pushCandidate(member.agentId, 'member', member.agentId, member.accentColor)
+      }
+    }
+  }
+
+  // Longest-first guarantees `@Senior Architect` beats `@Senior` and `@全体成员` beats `@全体`.
+  candidates.sort((a, b) => b.label.length - a.label.length)
+  return candidates
+}
+
+/**
+ * Splits a plain-text segment into text runs and highlighted `@mention` tokens
+ * matching room member names/IDs and broadcast aliases (`@all`, `@everyone`, `@全体`, `@全体成员`),
+ * while guarding against email addresses and partial ASCII slug prefixes.
+ */
+export function tokenizeMentions(
+  text: string,
+  mentions?: readonly LoungeMentionTarget[],
+): readonly MentionTokenSegment[] {
+  if (!text || !text.includes('@')) {
+    return text ? [{ type: 'text', text }] : []
+  }
+
+  const candidates = compileMentionCandidates(mentions)
+  if (candidates.length === 0) {
+    return [{ type: 'text', text }]
+  }
+
+  const lowerText = text.toLowerCase()
+  const segments: MentionTokenSegment[] = []
+  let plainStart = 0
+  let cursor = 0
+
+  while (cursor < text.length) {
+    const atIndex = text.indexOf('@', cursor)
+    if (atIndex === -1) break
+
+    // Email prefix guard: skip `user@domain.com`
+    if (atIndex > 0 && EMAIL_PREFIX_CHAR_RE.test(text[atIndex - 1] ?? '')) {
+      cursor = atIndex + 1
+      continue
+    }
+
+    let matched: CompiledMentionCandidate | null = null
+    const afterAt = atIndex + 1
+    for (const cand of candidates) {
+      if (!lowerText.startsWith(cand.lower, afterAt)) continue
+      const endIndex = afterAt + cand.label.length
+      if (cand.endsWithAsciiSlug && endIndex < text.length) {
+        const nextChar = text[endIndex] ?? ''
+        if (ASCII_SLUG_CHAR_RE.test(nextChar)) continue
+      }
+      matched = cand
+      break
+    }
+
+    if (!matched) {
+      cursor = atIndex + 1
+      continue
+    }
+
+    if (atIndex > plainStart) {
+      segments.push({ type: 'text', text: text.slice(plainStart, atIndex) })
+    }
+    const endIndex = afterAt + matched.label.length
+    segments.push({
+      type: 'mention',
+      raw: text.slice(atIndex, endIndex),
+      kind: matched.kind,
+      target: matched.target,
+      ...(matched.accentColor ? { accentColor: matched.accentColor } : {}),
+    })
+    plainStart = endIndex
+    cursor = endIndex
+  }
+
+  if (plainStart < text.length) {
+    segments.push({ type: 'text', text: text.slice(plainStart) })
+  }
+  return segments
+}
+
+// ---------------------------------------------------------------------------
+// Block-Level Markdown Parser
+// ---------------------------------------------------------------------------
+
+const FENCE_OPEN_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/
+const HEADING_RE = /^[ \t]{0,3}(#{1,4})[ \t]+(.+?)[ \t]*#*$/
+const HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
+const BLOCKQUOTE_RE = /^[ \t]{0,3}>[ \t]?(.*)$/
+const UNORDERED_LIST_RE = /^[ \t]{0,3}[-*+][ \t]+(.*)$/
+const ORDERED_LIST_RE = /^[ \t]{0,3}(\d{1,6})[.)][ \t]+(.*)$/
+
+function isBlockStarter(line: string): boolean {
+  return (
+    FENCE_OPEN_RE.test(line) ||
+    HEADING_RE.test(line) ||
+    HR_RE.test(line) ||
+    BLOCKQUOTE_RE.test(line) ||
+    UNORDERED_LIST_RE.test(line) ||
+    ORDERED_LIST_RE.test(line)
+  )
+}
+
+/**
+ * Parses markdown text into structured blocks safely (without executing or interpreting raw HTML).
+ * Unclosed code fences at EOF are preserved as code blocks for smooth live streaming.
+ */
+export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
+  if (!source) return []
+  const lines = source.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: MarkdownBlock[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i] ?? ''
+
+    if (line.trim().length === 0) {
+      i += 1
+      continue
+    }
+
+    // 1. Fenced code block (``` or ~~~)
+    const fenceMatch = FENCE_OPEN_RE.exec(line)
+    if (fenceMatch) {
+      const fenceChars = fenceMatch[1]!
+      const fenceChar = fenceChars[0]!
+      const fenceLen = fenceChars.length
+      const language = (fenceMatch[2] ?? '').trim().split(/\s+/)[0] ?? ''
+      const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${String(fenceLen)},}[ \\t]*$`)
+      const codeLines: string[] = []
+      i += 1
+      while (i < lines.length) {
+        const cur = lines[i] ?? ''
+        if (closeRe.test(cur)) {
+          i += 1
+          break
+        }
+        codeLines.push(cur)
+        i += 1
+      }
+      blocks.push({
+        type: 'code',
+        language,
+        code: codeLines.join('\n'),
+      })
+      continue
+    }
+
+    // 2. ATX Heading (h1 - h4)
+    const headingMatch = HEADING_RE.exec(line)
+    if (headingMatch) {
+      const level = Math.min(4, Math.max(1, headingMatch[1]!.length)) as 1 | 2 | 3 | 4
+      blocks.push({
+        type: 'heading',
+        level,
+        text: headingMatch[2]!.trim(),
+      })
+      i += 1
+      continue
+    }
+
+    // 3. Horizontal rule
+    if (HR_RE.test(line)) {
+      blocks.push({ type: 'hr' })
+      i += 1
+      continue
+    }
+
+    // 4. Blockquote (recursively parsed)
+    if (BLOCKQUOTE_RE.test(line)) {
+      const quoteLines: string[] = []
+      while (i < lines.length) {
+        const qm = BLOCKQUOTE_RE.exec(lines[i] ?? '')
+        if (!qm) break
+        quoteLines.push(qm[1] ?? '')
+        i += 1
+      }
+      blocks.push({
+        type: 'blockquote',
+        blocks: parseMarkdownBlocks(quoteLines.join('\n')),
+      })
+      continue
+    }
+
+    // 5. Unordered list
+    const ulMatch = UNORDERED_LIST_RE.exec(line)
+    if (ulMatch) {
+      const items: string[] = [ulMatch[1] ?? '']
+      i += 1
+      while (i < lines.length) {
+        const cur = lines[i] ?? ''
+        if (cur.trim().length === 0) break
+        const nextUl = UNORDERED_LIST_RE.exec(cur)
+        if (nextUl) {
+          items.push(nextUl[1] ?? '')
+          i += 1
+          continue
+        }
+        if (/^[ \t]{2,}/.test(cur) && !isBlockStarter(cur.trimStart())) {
+          items[items.length - 1] = `${items[items.length - 1]}\n${cur.trim()}`
+          i += 1
+          continue
+        }
+        break
+      }
+      blocks.push({ type: 'list', ordered: false, start: 1, items })
+      continue
+    }
+
+    // 6. Ordered list
+    const olMatch = ORDERED_LIST_RE.exec(line)
+    if (olMatch) {
+      const startNum = Math.max(1, Number.parseInt(olMatch[1]!, 10) || 1)
+      const items: string[] = [olMatch[2] ?? '']
+      i += 1
+      while (i < lines.length) {
+        const cur = lines[i] ?? ''
+        if (cur.trim().length === 0) break
+        const nextOl = ORDERED_LIST_RE.exec(cur)
+        if (nextOl) {
+          items.push(nextOl[2] ?? '')
+          i += 1
+          continue
+        }
+        if (/^[ \t]{2,}/.test(cur) && !isBlockStarter(cur.trimStart())) {
+          items[items.length - 1] = `${items[items.length - 1]}\n${cur.trim()}`
+          i += 1
+          continue
+        }
+        break
+      }
+      blocks.push({ type: 'list', ordered: true, start: startNum, items })
+      continue
+    }
+
+    // 7. Paragraph (accumulates contiguous plain lines until blank line or block starter)
+    const paraLines: string[] = [line]
+    i += 1
+    while (i < lines.length) {
+      const cur = lines[i] ?? ''
+      if (cur.trim().length === 0 || isBlockStarter(cur)) break
+      paraLines.push(cur)
+      i += 1
+    }
+    blocks.push({
+      type: 'paragraph',
+      text: paraLines.join('\n'),
+    })
+  }
+
+  return blocks
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markdown Parser & Renderer
+// ---------------------------------------------------------------------------
+
+const WORD_CHAR_RE = /[a-zA-Z0-9_]/
+const ESCAPABLE_PUNCTUATION_RE = /^[\\`*_{}[\]()#+\-.!~|]/
+
+interface InlineRenderContext {
+  readonly mentions?: readonly LoungeMentionTarget[]
+  readonly classNames?: LoungeMarkdownClassNames
+}
+
+function findMatchingBracket(text: string, openIdx: number): number {
+  let depth = 0
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\') {
+      i += 1
+      continue
+    }
+    if (ch === '[') depth += 1
+    else if (ch === ']') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function findMatchingLinkParen(text: string, openIdx: number): number {
+  let depth = 0
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\') {
+      i += 1
+      continue
+    }
+    if (ch === '\n') return -1
+    if (ch === '(') depth += 1
+    else if (ch === ')') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function findDelimiterClose(
+  text: string,
+  fromIdx: number,
+  delim: string,
+  requireWordBoundary: boolean,
+): number {
+  let pos = fromIdx
+  while (pos < text.length) {
+    const idx = text.indexOf(delim, pos)
+    if (idx === -1) return -1
+    // Skip escaped delimiter
+    if (idx > 0 && text[idx - 1] === '\\') {
+      pos = idx + 1
+      continue
+    }
+    // Reject empty or whitespace-leading close
+    if (idx === fromIdx || /\s/.test(text[idx - 1] ?? '')) {
+      pos = idx + 1
+      continue
+    }
+    if (requireWordBoundary) {
+      const afterIdx = idx + delim.length
+      if (afterIdx < text.length && WORD_CHAR_RE.test(text[afterIdx] ?? '')) {
+        pos = idx + 1
+        continue
+      }
+    }
+    return idx
+  }
+  return -1
+}
+
+function trimAutolinkTrailingPunctuation(raw: string): string {
+  let end = raw.length
+  while (end > 0) {
+    const ch = raw[end - 1]!
+    if (ch === '.' || ch === ',' || ch === ';' || ch === ':' || ch === '!' || ch === '?' || ch === ']' || ch === '”' || ch === '’') {
+      end -= 1
+      continue
+    }
+    break
+  }
+  return raw.slice(0, end)
+}
+
+function renderMentionText(
+  plain: string,
+  ctx: InlineRenderContext,
+  keyPrefix: string,
+): ReactNode[] {
+  const segments = tokenizeMentions(plain, ctx.mentions)
+  const nodes: ReactNode[] = []
+  segments.forEach((seg, idx) => {
+    const key = `${keyPrefix}-m${String(idx)}`
+    if (seg.type === 'text') {
+      nodes.push(<Fragment key={key}>{seg.text}</Fragment>)
+      return
+    }
+    const accentStyle: CSSProperties | undefined =
+      seg.kind === 'member' && seg.accentColor
+        ? ({ '--apsis-mention-accent': seg.accentColor } as CSSProperties)
+        : undefined
+    nodes.push(
+      <span
+        key={key}
+        className={cx(
+          ctx.classNames?.mention,
+          seg.kind === 'all' && ctx.classNames?.mentionAll,
+        )}
+        data-apsis-lounge-mention={seg.target}
+        data-mention-kind={seg.kind}
+        style={accentStyle}
+      >
+        {seg.raw}
+      </span>,
+    )
+  })
+  return nodes
+}
+
+function renderInlineNodes(
+  text: string,
+  ctx: InlineRenderContext,
+  keyPrefix: string,
+  depth = 0,
+): ReactNode[] {
+  if (!text) return []
+  if (depth > 8) {
+    return renderMentionText(text, ctx, `${keyPrefix}-d`)
+  }
+
+  const out: ReactNode[] = []
+  let plainBuf = ''
+  let tokenSeq = 0
+
+  const flushPlain = (): void => {
+    if (!plainBuf) return
+    out.push(...renderMentionText(plainBuf, ctx, `${keyPrefix}-p${String(tokenSeq++)}`))
+    plainBuf = ''
+  }
+
+  let i = 0
+  while (i < text.length) {
+    const ch = text[i]!
+
+    // Preserve explicit line breaks inside paragraphs/list items
+    if (ch === '\n') {
+      flushPlain()
+      out.push(<br key={`${keyPrefix}-br${String(tokenSeq++)}`} />)
+      i += 1
+      continue
+    }
+
+    // Backslash escape
+    if (ch === '\\' && i + 1 < text.length && ESCAPABLE_PUNCTUATION_RE.test(text[i + 1]!)) {
+      plainBuf += text[i + 1]!
+      i += 2
+      continue
+    }
+
+    // Inline code span (`...` or ``...``)
+    if (ch === '`') {
+      let tickLen = 1
+      while (i + tickLen < text.length && text[i + tickLen] === '`') {
+        tickLen += 1
+      }
+      const marker = '`'.repeat(tickLen)
+      const closeIdx = text.indexOf(marker, i + tickLen)
+      if (closeIdx !== -1) {
+        flushPlain()
+        let codeContent = text.slice(i + tickLen, closeIdx)
+        if (
+          codeContent.length >= 2 &&
+          codeContent.startsWith(' ') &&
+          codeContent.endsWith(' ') &&
+          codeContent.trim().length > 0
+        ) {
+          codeContent = codeContent.slice(1, -1)
+        }
+        out.push(
+          <code
+            key={`${keyPrefix}-c${String(tokenSeq++)}`}
+            className={ctx.classNames?.inlineCode}
+            data-apsis-lounge-inline-code="true"
+          >
+            {codeContent}
+          </code>,
+        )
+        i = closeIdx + tickLen
+        continue
+      }
+    }
+
+    // Markdown link [label](url)
+    if (ch === '[') {
+      const closeBracket = findMatchingBracket(text, i)
+      if (closeBracket !== -1 && text[closeBracket + 1] === '(') {
+        const closeParen = findMatchingLinkParen(text, closeBracket + 1)
+        if (closeParen !== -1) {
+          const label = text.slice(i + 1, closeBracket)
+          const rawHref = text.slice(closeBracket + 2, closeParen).trim()
+          const safeHref = sanitizeMarkdownUrl(rawHref)
+          flushPlain()
+          const linkKey = `${keyPrefix}-a${String(tokenSeq++)}`
+          const children = renderInlineNodes(label, ctx, `${linkKey}-lbl`, depth + 1)
+          if (safeHref) {
+            out.push(
+              <a
+                key={linkKey}
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={ctx.classNames?.link}
+                data-apsis-lounge-link="true"
+              >
+                {children}
+              </a>,
+            )
+          } else {
+            // Unsafe scheme (e.g. javascript:, data:) -> render plain label text only.
+            out.push(<Fragment key={linkKey}>{children}</Fragment>)
+          }
+          i = closeParen + 1
+          continue
+        }
+      }
+    }
+
+    // Bare http(s):// autolink
+    if ((ch === 'h' || ch === 'H') && (i === 0 || /\s|\(|\[/.test(text[i - 1] ?? ''))) {
+      const autoMatch = AUTOLINK_START_RE.exec(text.slice(i))
+      if (autoMatch) {
+        const candidate = trimAutolinkTrailingPunctuation(autoMatch[0])
+        const safeHref = sanitizeMarkdownUrl(candidate)
+        if (safeHref) {
+          flushPlain()
+          out.push(
+            <a
+              key={`${keyPrefix}-u${String(tokenSeq++)}`}
+              href={safeHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={ctx.classNames?.link}
+              data-apsis-lounge-link="true"
+            >
+              {candidate}
+            </a>,
+          )
+          i += candidate.length
+          continue
+        }
+      }
+    }
+
+    // Strikethrough ~~...~~
+    if (ch === '~' && text[i + 1] === '~' && !/\s/.test(text[i + 2] ?? ' ')) {
+      const closeIdx = findDelimiterClose(text, i + 2, '~~', false)
+      if (closeIdx !== -1) {
+        flushPlain()
+        const k = `${keyPrefix}-s${String(tokenSeq++)}`
+        out.push(
+          <del key={k}>{renderInlineNodes(text.slice(i + 2, closeIdx), ctx, k, depth + 1)}</del>,
+        )
+        i = closeIdx + 2
+        continue
+      }
+    }
+
+    // Bold + Italic ***...***
+    if (ch === '*' && text[i + 1] === '*' && text[i + 2] === '*' && !/\s/.test(text[i + 3] ?? ' ')) {
+      const closeIdx = findDelimiterClose(text, i + 3, '***', false)
+      if (closeIdx !== -1) {
+        flushPlain()
+        const k = `${keyPrefix}-bi${String(tokenSeq++)}`
+        out.push(
+          <strong key={k}>
+            <em>{renderInlineNodes(text.slice(i + 3, closeIdx), ctx, k, depth + 1)}</em>
+          </strong>,
+        )
+        i = closeIdx + 3
+        continue
+      }
+    }
+
+    // Bold **...** or __...__
+    if (
+      (ch === '*' && text[i + 1] === '*') ||
+      (ch === '_' && text[i + 1] === '_' && (i === 0 || !WORD_CHAR_RE.test(text[i - 1] ?? '')))
+    ) {
+      const delim = ch === '*' ? '**' : '__'
+      if (!/\s/.test(text[i + 2] ?? ' ')) {
+        const closeIdx = findDelimiterClose(text, i + 2, delim, ch === '_')
+        if (closeIdx !== -1) {
+          flushPlain()
+          const k = `${keyPrefix}-b${String(tokenSeq++)}`
+          out.push(
+            <strong key={k}>
+              {renderInlineNodes(text.slice(i + 2, closeIdx), ctx, k, depth + 1)}
+            </strong>,
+          )
+          i = closeIdx + 2
+          continue
+        }
+      }
+    }
+
+    // Italic *...* or _..._
+    if (
+      (ch === '*' && text[i + 1] !== '*') ||
+      (ch === '_' && text[i + 1] !== '_' && (i === 0 || !WORD_CHAR_RE.test(text[i - 1] ?? '')))
+    ) {
+      if (!/\s/.test(text[i + 1] ?? ' ')) {
+        const closeIdx = findDelimiterClose(text, i + 1, ch, ch === '_')
+        if (closeIdx !== -1) {
+          flushPlain()
+          const k = `${keyPrefix}-i${String(tokenSeq++)}`
+          out.push(
+            <em key={k}>{renderInlineNodes(text.slice(i + 1, closeIdx), ctx, k, depth + 1)}</em>,
+          )
+          i = closeIdx + 1
+          continue
+        }
+      }
+    }
+
+    plainBuf += ch
+    i += 1
+  }
+
+  flushPlain()
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// Fenced Code Block Component (Long-Code-Fold Compatible `.md-code-block`)
+// ---------------------------------------------------------------------------
+
+interface LoungeCodeBlockProps {
+  readonly language: string
+  readonly code: string
+  readonly streaming: boolean
+  readonly classNames?: LoungeMarkdownClassNames
+  readonly t: ShellTranslate
+}
+
+function LoungeCodeBlock({
+  language,
+  code,
+  streaming,
+  classNames,
+  t,
+}: LoungeCodeBlockProps): ReactNode {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current)
+        timerRef.current = null
+      }
+    }
+  }, [])
+
+  const handleCopy = useCallback(() => {
+    const finishCopied = (): void => {
+      setCopied(true)
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current)
+      }
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null
+        setCopied(false)
+      }, COPY_FEEDBACK_MS)
+    }
+
+    try {
+      const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+      if (clipboard && typeof clipboard.writeText === 'function') {
+        void clipboard.writeText(code).then(finishCopied, () => {
+          // Ignore clipboard permission denials in restricted browser contexts.
+        })
+        return
+      }
+    } catch {
+      // Ignore unavailable clipboard API.
+    }
+  }, [code])
+
+  const langLabel = language.trim() || t('lounge.stream.codeBlockLanguageFallback')
+
+  return (
+    <div
+      className={cx('md-code-block', classNames?.codeBlock)}
+      data-apsis-lounge-code-block="true"
+      data-language={langLabel}
+      data-streaming={streaming ? 'true' : 'false'}
+    >
+      <div className={classNames?.codeHeader} data-code-block-banner="true">
+        <span className={classNames?.codeLang}>{langLabel}</span>
+        <button
+          type="button"
+          className={classNames?.codeCopyBtn}
+          data-apsis-lounge-code-copy="true"
+          data-copied={copied ? 'true' : 'false'}
+          onClick={handleCopy}
+        >
+          {copied ? t('lounge.common.copied') : t('lounge.common.copy')}
+        </button>
+      </div>
+      <div className={classNames?.codeContent} data-code-block-content="true">
+        <pre>
+          <code>{code}</code>
+        </pre>
+      </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Main Renderer Component
+// ---------------------------------------------------------------------------
+
+function renderBlocks(
+  blocks: readonly MarkdownBlock[],
+  inlineCtx: InlineRenderContext,
+  streaming: boolean,
+  t: ShellTranslate,
+  keyPrefix: string,
+): ReactNode[] {
+  return blocks.map((block, index) => {
+    const key = `${keyPrefix}-${String(index)}`
+    switch (block.type) {
+      case 'heading': {
+        const children = renderInlineNodes(block.text, inlineCtx, `${key}-h`)
+        const headingClass = inlineCtx.classNames?.heading
+        if (block.level === 1) {
+          return (
+            <h1 key={key} className={headingClass} data-apsis-lounge-md-heading="1">
+              {children}
+            </h1>
+          )
+        }
+        if (block.level === 2) {
+          return (
+            <h2 key={key} className={headingClass} data-apsis-lounge-md-heading="2">
+              {children}
+            </h2>
+          )
+        }
+        if (block.level === 3) {
+          return (
+            <h3 key={key} className={headingClass} data-apsis-lounge-md-heading="3">
+              {children}
+            </h3>
+          )
+        }
+        return (
+          <h4 key={key} className={headingClass} data-apsis-lounge-md-heading="4">
+            {children}
+          </h4>
+        )
+      }
+      case 'paragraph':
+        return (
+          <p key={key} className={inlineCtx.classNames?.paragraph}>
+            {renderInlineNodes(block.text, inlineCtx, `${key}-p`)}
+          </p>
+        )
+      case 'code':
+        return (
+          <LoungeCodeBlock
+            key={key}
+            language={block.language}
+            code={block.code}
+            streaming={streaming}
+            classNames={inlineCtx.classNames}
+            t={t}
+          />
+        )
+      case 'blockquote':
+        return (
+          <blockquote key={key} className={inlineCtx.classNames?.blockquote}>
+            {renderBlocks(block.blocks, inlineCtx, streaming, t, `${key}-q`)}
+          </blockquote>
+        )
+      case 'list': {
+        const ListTag = block.ordered ? 'ol' : 'ul'
+        return (
+          <ListTag
+            key={key}
+            className={inlineCtx.classNames?.list}
+            start={block.ordered && block.start !== 1 ? block.start : undefined}
+          >
+            {block.items.map((itemText, itemIdx) => (
+              <li key={`${key}-li${String(itemIdx)}`} className={inlineCtx.classNames?.listItem}>
+                {renderInlineNodes(itemText, inlineCtx, `${key}-li${String(itemIdx)}`)}
+              </li>
+            ))}
+          </ListTag>
+        )
+      }
+      case 'hr':
+        return <hr key={key} className={inlineCtx.classNames?.hr} />
+    }
+  })
+}
+
+/**
+ * Lightweight, zero-XSS React Markdown renderer for Lounge group-chat messages.
+ * Never uses `dangerouslySetInnerHTML` or raw HTML execution, restricts links strictly to
+ * `http(s)://`, highlights `@mention` tokens (including `@all` / `@全体`), and emits
+ * `.md-code-block` + `[data-code-block-content]` compatible with shell-wide `attachLongCodeFoldManager`.
+ */
+export function LoungeMarkdown({
+  text,
+  mentions,
+  streaming = false,
+  className,
+  classNames,
+  t: providedT,
+}: LoungeMarkdownProps): ReactNode {
+  const fallbackT = useMemo(() => createShellTranslator(), [])
+  const t = providedT ?? fallbackT
+
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text])
+  const inlineCtx = useMemo<InlineRenderContext>(
+    () => ({ mentions, classNames }),
+    [mentions, classNames],
+  )
+
+  return (
+    <div
+      className={cx(classNames?.root, className)}
+      data-apsis-lounge-markdown="true"
+      data-streaming={streaming ? 'true' : 'false'}
+    >
+      {renderBlocks(blocks, inlineCtx, streaming, t, 'md')}
+    </div>
+  )
+}

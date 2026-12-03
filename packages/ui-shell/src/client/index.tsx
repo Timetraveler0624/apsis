@@ -78,6 +78,12 @@ import {
   type MemoryPageDeepLinkEnvelope,
   type MemoryPageDeepLinkTarget,
 } from './memory-page/index.js'
+import {
+  ApsisLoungePage,
+  createLiveLoungeAdapter,
+  type LoungeDeepLinkEnvelope,
+  type LoungeDeepLinkTarget,
+} from './lounge/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
@@ -120,6 +126,7 @@ export * from './wing/index.js'
 export * from './prism/index.js'
 export * from './settings/index.js'
 export * from './memory-page/index.js'
+export * from './lounge/index.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -406,6 +413,7 @@ interface ConnectedShellBodyProps {
   readonly navigationBridge?: HeroNavigationBridge
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
+  readonly onOpenLoungeRoom?: (sessionId: string) => void
   readonly t: ShellTranslate
 }
 
@@ -419,6 +427,7 @@ function ConnectedApsisShellBody({
   navigationBridge,
   environmentStore,
   appearanceStore,
+  onOpenLoungeRoom,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -736,6 +745,7 @@ function ConnectedApsisShellBody({
     shellRef,
     hasSlotError: Object.keys(slotCrashes).length > 0,
     appearanceStore,
+    onOpenLoungeRoom,
     t,
   })
 
@@ -938,6 +948,46 @@ export function apply(ctx: ClientContextLike): void {
       },
     }
 
+    let loungeDeepLinkCurrent: LoungeDeepLinkEnvelope | null = null
+    let loungeDeepLinkSeq = 0
+    let selectingLoungeViaDeepLink = false
+    const loungeDeepLinkListeners = new Set<() => void>()
+    const notifyLoungeDeepLink = (): void => {
+      for (const listener of [...loungeDeepLinkListeners]) {
+        listener()
+      }
+    }
+    const loungeDeepLink = {
+      observable: {
+        getSnapshot: () => loungeDeepLinkCurrent,
+        subscribe(listener: () => void) {
+          loungeDeepLinkListeners.add(listener)
+          return () => {
+            loungeDeepLinkListeners.delete(listener)
+          }
+        },
+      } satisfies HostObservable<LoungeDeepLinkEnvelope | null>,
+      push(target: LoungeDeepLinkTarget): void {
+        loungeDeepLinkSeq += 1
+        loungeDeepLinkCurrent = { target, seq: loungeDeepLinkSeq }
+        notifyLoungeDeepLink()
+      },
+      consume(seq: number): void {
+        if (loungeDeepLinkCurrent?.seq !== seq) return
+        loungeDeepLinkCurrent = null
+        notifyLoungeDeepLink()
+      },
+      clearPending(): void {
+        if (loungeDeepLinkCurrent === null) return
+        loungeDeepLinkCurrent = null
+        notifyLoungeDeepLink()
+      },
+      clear(): void {
+        loungeDeepLinkCurrent = null
+        loungeDeepLinkListeners.clear()
+      },
+    }
+
     const layout: ApsisLayoutService = {
       panelInfo: layoutStore.panelInfo,
       selectPanel(panelId: string | null) {
@@ -952,6 +1002,12 @@ export function apply(ctx: ClientContextLike): void {
           (panelId === 'apsis-memory' || panelId === 'memory' || panelId === 'memory-profiles')
         ) {
           memoryDeepLink.clearPending()
+        }
+        if (
+          !selectingLoungeViaDeepLink &&
+          (panelId === 'apsis-lounge' || panelId === 'lounge' || panelId === 'group-chat')
+        ) {
+          loungeDeepLink.clearPending()
         }
         navAbort.abort()
         layoutStore.selectPanel(panelId)
@@ -1080,6 +1136,35 @@ export function apply(ctx: ClientContextLike): void {
       }
       return true
     }
+    const openLoungePagePanel = (target?: LoungeDeepLinkTarget): boolean => {
+      const loungePanelKey = ctx.slots
+        .entries('main')
+        .map(entry => entry.options.key)
+        .find(
+          (key): key is string =>
+            key === 'apsis-lounge' || key === 'lounge' || key === 'group-chat',
+        )
+      if (!loungePanelKey) return false
+      if (target) {
+        loungeDeepLink.push(target)
+        selectingLoungeViaDeepLink = true
+      } else {
+        loungeDeepLink.clearPending()
+      }
+      try {
+        layoutStore.setFloatingDrawerOpen(false)
+        layoutStore.setPosture('page')
+        layout.selectPanel(loungePanelKey)
+      } finally {
+        selectingLoungeViaDeepLink = false
+      }
+      return true
+    }
+    const openLoungeRoom = (sessionId: string): void => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) return
+      openLoungePagePanel({ sessionId: trimmed, mode: 'room' })
+    }
     const safeGetService = <T,>(serviceName: string): T | undefined => {
       try {
         return ctx.get?.(serviceName) as T | undefined
@@ -1132,6 +1217,9 @@ export function apply(ctx: ClientContextLike): void {
     const liveMemoryPageAdapter = createLiveMemoryPageAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
     })
+    const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
+      localeObservable: settingsAdapter.appearance.locale,
+    })
     const heroNavigationBridge = createHeroNavigationBridge()
 
     const ApsisRootShell = (props: RootShellProps): ReactNode => {
@@ -1151,6 +1239,7 @@ export function apply(ctx: ClientContextLike): void {
                 navigationBridge={heroNavigationBridge}
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
+                onOpenLoungeRoom={openLoungeRoom}
                 t={t}
               />
             </WindowEnvironmentProvider>
@@ -1270,6 +1359,38 @@ export function apply(ctx: ClientContextLike): void {
       ApsisMemoryMainPanel as (props: never) => ReactNode,
     )
 
+    // Register full-viewport `'apsis-lounge'` panel inside DSH `'main'` slot
+    const closeLoungePanel = (): void => {
+      loungeDeepLink.clearPending()
+      layoutStore.setFloatingDrawerOpen(false)
+      layout.selectPanel(null)
+    }
+    const ApsisLoungeMainPanel = (props: {
+      readonly t?: (key: string, params?: Record<string, unknown>) => string
+    }): ReactNode => (
+      <SlotErrorBoundary
+        slotName="main"
+        pluginId="apsis-ui-shell"
+        onReload={() => supervisor.reloadSlot('main')}
+        t={resolveT(props?.t)}
+      >
+        <ApsisLoungePage
+          adapter={liveLoungeAdapter}
+          deepLink={loungeDeepLink.observable}
+          onConsumeDeepLink={loungeDeepLink.consume}
+          onClose={closeLoungePanel}
+        />
+      </SlotErrorBoundary>
+    )
+    const disposeLoungePanel = ctx.slots.register(
+      {
+        name: 'main',
+        key: 'apsis-lounge',
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisLoungeMainPanel as (props: never) => ReactNode,
+    )
+
     const disposeMainSub = ctx.slots.subscribe('main', retainMainPanels)
     retainMainPanels()
 
@@ -1371,6 +1492,7 @@ export function apply(ctx: ClientContextLike): void {
       navigationSessionsStore: heroNavigationBridge.store,
       environmentStore: windowEnvironmentStore,
       onOpenSession: openHomeSession,
+      onOpenLoungeRoom: openLoungeRoom,
       onOpenMemoryPanel: openHomeMemoryPanel,
       resolveT,
       ctx,
@@ -1438,6 +1560,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeSettingsShortcut()
       disposeShortcut()
       navAbort.abort()
+      disposeLoungePanel()
       disposeMainSub()
       disposeMemoryPanel()
       disposeSettingsPanel()
@@ -1450,6 +1573,8 @@ export function apply(ctx: ClientContextLike): void {
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
+      liveLoungeAdapter.dispose()
+      loungeDeepLink.clear()
       liveMemoryPageAdapter.dispose()
       memoryDeepLink.clear()
       settingsAdapter.dispose()

@@ -1,0 +1,223 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import type { ShellTranslate } from '../../i18n.js'
+import { attachLongCodeFoldManager } from '../../prism/long-code-fold.js'
+import { SettingsButton } from '../../settings/components/SettingsControls.js'
+import type { LoungeMentionTarget } from '../markdown.js'
+import type { LoungeRoomSummary, LoungeRoomTimelineState } from '../types.js'
+import { LoungeLiveDraftItem, LoungeMessageItem } from './LoungeMessageItem.js'
+import type { ImageLightboxTarget } from './LoungeShared.js'
+import css from './LoungeMessageStream.module.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const NEAR_BOTTOM_THRESHOLD_PX = 96
+
+export interface LoungeMessageStreamProps {
+  readonly room: LoungeRoomSummary
+  readonly timeline: LoungeRoomTimelineState | undefined
+  readonly humanDisplayName?: string
+  readonly onLoadEarlier: () => void
+  readonly onPreviewImage?: (target: ImageLightboxTarget) => void
+  readonly t: ShellTranslate
+}
+
+export function LoungeMessageStream({
+  room,
+  timeline,
+  humanDisplayName,
+  onLoadEarlier,
+  onPreviewImage,
+  t,
+}: LoungeMessageStreamProps): ReactNode {
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const nearBottomRef = useRef(true)
+  const [showJumpLatest, setShowJumpLatest] = useState(false)
+  const prevScrollHeightRef = useRef<number | null>(null)
+  const prevFirstMsgIdRef = useRef<string | null>(null)
+
+  const messages = timeline?.messages ?? []
+  const liveDrafts = timeline?.liveDrafts ?? []
+  const loading = timeline?.loading ?? false
+  const loadingOlder = timeline?.loadingOlder ?? false
+  const hasMore = timeline?.hasMore ?? false
+
+  const mentionTargets = useMemo<readonly LoungeMentionTarget[]>(
+    () =>
+      room.members.map(member => ({
+        agentId: member.agentId,
+        displayName: member.displayName,
+        accentColor: member.accentColor,
+      })),
+    [room.members],
+  )
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = scrollRef.current
+    if (!el) return
+    if (typeof el.scrollTo === 'function') {
+      el.scrollTo({ top: el.scrollHeight, behavior })
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+    nearBottomRef.current = true
+    setShowJumpLatest(false)
+  }, [])
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX
+    nearBottomRef.current = nearBottom
+    setShowJumpLatest(!nearBottom && el.scrollHeight > el.clientHeight + NEAR_BOTTOM_THRESHOLD_PX)
+  }, [])
+
+  // Reset scroll to bottom when switching rooms.
+  useEffect(() => {
+    nearBottomRef.current = true
+    setShowJumpLatest(false)
+    prevScrollHeightRef.current = null
+    prevFirstMsgIdRef.current = null
+    scrollToBottom('auto')
+  }, [room.sessionId, scrollToBottom])
+
+  // Preserve viewport position when older messages are prepended, or follow bottom if near bottom.
+  const latestDraftSignature = liveDrafts
+    .map(draft => `${draft.attemptId}:${String(draft.text.length)}:${String(draft.reasoning.length)}`)
+    .join('|')
+  const firstMessageId = messages[0]?.id ?? null
+  const lastMessageId = messages[messages.length - 1]?.id ?? null
+
+  useIsomorphicLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+
+    // If older messages were prepended (first message changed while scrollHeight snapshot exists), preserve offset.
+    if (
+      prevScrollHeightRef.current !== null &&
+      prevFirstMsgIdRef.current !== null &&
+      firstMessageId !== null &&
+      firstMessageId !== prevFirstMsgIdRef.current
+    ) {
+      const delta = el.scrollHeight - prevScrollHeightRef.current
+      if (delta > 0) {
+        el.scrollTop += delta
+      }
+      prevScrollHeightRef.current = null
+      prevFirstMsgIdRef.current = firstMessageId
+      return
+    }
+
+    prevFirstMsgIdRef.current = firstMessageId
+    if (nearBottomRef.current) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [firstMessageId, lastMessageId, messages.length, latestDraftSignature])
+
+  // Attach long-code-fold fallback ONLY when mounted standalone (outside ApsisSpatialBridge root shell).
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    if (typeof el.closest === 'function' && el.closest('[data-apsis-root-shell]') !== null) {
+      return
+    }
+    const controller = attachLongCodeFoldManager(el, { scrollContainer: el, t })
+    return () => {
+      controller.dispose()
+    }
+  }, [t])
+
+  const handleLoadEarlierClick = useCallback(() => {
+    const el = scrollRef.current
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight
+      prevFirstMsgIdRef.current = messages[0]?.id ?? null
+    }
+    onLoadEarlier()
+  }, [messages, onLoadEarlier])
+
+  const isEmpty = !loading && messages.length === 0 && liveDrafts.length === 0
+
+  return (
+    <div className={css.streamHost}>
+      <div
+        ref={scrollRef}
+        className={css.scrollArea}
+        data-conversation-scroll="true"
+        data-apsis-lounge-stream="true"
+        onScroll={handleScroll}
+      >
+        <div className={css.streamInner}>
+          {hasMore && (
+            <div className={css.loadEarlierRow}>
+              <SettingsButton
+                size="sm"
+                variant="ghost"
+                disabled={loadingOlder}
+                data-testid="lounge-load-earlier-btn"
+                onClick={handleLoadEarlierClick}
+              >
+                {loadingOlder
+                  ? t('lounge.stream.loadingEarlier')
+                  : t('lounge.stream.loadEarlier')}
+              </SettingsButton>
+            </div>
+          )}
+
+          {loading && messages.length === 0 && liveDrafts.length === 0 ? (
+            <div className={css.emptyState} data-testid="lounge-stream-loading">
+              <p className={css.emptyDesc}>{t('lounge.common.loading')}</p>
+            </div>
+          ) : isEmpty ? (
+            <div className={css.emptyState} data-testid="lounge-stream-empty">
+              <h3 className={css.emptyTitle}>{t('lounge.stream.emptyTitle')}</h3>
+              <p className={css.emptyDesc}>{t('lounge.stream.emptyDesc')}</p>
+            </div>
+          ) : (
+            <div className={css.messageStack}>
+              {messages.map(message => (
+                <LoungeMessageItem
+                  key={message.id}
+                  message={message}
+                  mentionTargets={mentionTargets}
+                  humanDisplayName={humanDisplayName}
+                  onPreviewImage={onPreviewImage}
+                  t={t}
+                />
+              ))}
+
+              {liveDrafts.map(draft => (
+                <LoungeLiveDraftItem
+                  key={draft.attemptId}
+                  draft={draft}
+                  mentionTargets={mentionTargets}
+                  t={t}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {showJumpLatest && (
+        <button
+          type="button"
+          className={css.jumpLatestBtn}
+          aria-label={t('lounge.stream.scrollToLatest')}
+          title={t('lounge.stream.scrollToLatest')}
+          data-testid="lounge-scroll-latest-btn"
+          onClick={() => scrollToBottom('smooth')}
+        >
+          ↓ {t('lounge.stream.scrollToLatest')}
+        </button>
+      )}
+    </div>
+  )
+}

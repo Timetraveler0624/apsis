@@ -692,7 +692,7 @@
   @media (prefers-reduced-motion: reduce) {
     .scopeBtn,
     .iconBtn,
-    .searchInput,
+    .queryInput,
     .groupToggle,
     .row,
     .rowActions,

@@ -1,4 +1,5 @@
 import {
+  includesSessionId,
   lookupBySessionId,
   normalizeApsisSessionId,
   type ApsisAgentProfileSnapshotLike,
@@ -30,6 +31,7 @@ export interface NavigationSessionItem {
   readonly pinned?: boolean
   readonly archived?: boolean
   readonly isFork?: boolean
+  readonly isGroup?: boolean
   readonly parentSessionId?: string | null
   readonly handoffFromSessionId?: string | null
   readonly blank?: boolean
@@ -82,6 +84,7 @@ export interface FilterSessionsOptions {
   readonly excludeBlank?: boolean
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+  readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
 }
 
 const DEFAULT_AWAKE_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -251,7 +254,29 @@ function isSharedGroupSession(
 ): boolean {
   const norm = normalizeApsisSessionId(sessionId)
   if (norm && groupMap.has(norm)) return true
+  if (includesSessionId(memorySnapshot?.groupSessionIds, sessionId)) return true
   return lookupBySessionId(memorySnapshot?.sessionModeReasons, sessionId) === 'group'
+}
+
+/**
+ * Checks whether a session ID belongs to a shared Lounge group room (via
+ * `@apsis-ai/group-chat` snapshot, `@apsis-ai/memory` `groupSessionIds`, or
+ * `@apsis-ai/memory` `sessionModeReasons === 'group'`), defending against `^s_` prefix variance.
+ */
+export function isSharedGroupSessionId(
+  sessionId: string | undefined | null,
+  groupChatSnapshot?: ApsisGroupChatSnapshotLike | null,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+): boolean {
+  if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return false
+  const groupMap = collectGroupSessionMap(groupChatSnapshot)
+  return isSharedGroupSession(sessionId, groupMap, memorySnapshot)
+}
+
+function parseIsoTimestampMs(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || value.trim().length === 0) return undefined
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : undefined
 }
 
 function sortCharacterSessions(
@@ -424,12 +449,17 @@ export function buildCharacterNavItems(
         const hostSession = sessionByNormId.get(norm)
         if (hostSession?.archived) continue
         seenSessionIds.add(norm)
+        const groupUpdatedAt = parseIsoTimestampMs(group.updatedAt)
         visibleSessions.push({
           ...(hostSession ?? {}),
           id: hostSession?.id ?? group.sessionId,
           title: nonEmpty(group.title) ?? hostSession?.title,
           agentId: profile.agentId,
+          ...(hostSession?.updatedAt === undefined && groupUpdatedAt !== undefined
+            ? { updatedAt: groupUpdatedAt }
+            : {}),
           running: true,
+          isGroup: true,
           blank: false,
           archived: false,
         })
@@ -490,8 +520,12 @@ export function filterSessions(
   const query = options.query?.trim() ?? ''
   const includeArchived = Boolean(options.includeArchived)
   const excludeBlank = Boolean(options.excludeBlank)
+  const groupMap = collectGroupSessionMap(options.groupChatSnapshot)
 
   const filtered = sessions.filter(session => {
+    if (session.isGroup || isSharedGroupSession(session.id, groupMap, options.memorySnapshot)) {
+      return false
+    }
     if (!includeArchived && session.archived) return false
     if (excludeBlank && session.blank) return false
     if (scope !== 'all') {

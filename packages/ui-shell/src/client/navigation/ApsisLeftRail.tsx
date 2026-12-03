@@ -147,6 +147,7 @@ export function ApsisLeftRail({
   const indicatorRef = useRef<HTMLDivElement | null>(null)
   const buttonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const prevIndicatorLocalRectRef = useRef<FlipRectLike | null>(null)
+  const lastPointerPosRef = useRef<{ readonly x: number; readonly y: number } | null>(null)
   const [indicatorTop, setIndicatorTop] = useState<number | null>(null)
 
   const setButtonRef = useCallback(
@@ -263,6 +264,11 @@ export function ApsisLeftRail({
       data-apsis-left-rail="true"
       data-apsis-rail-active={activeId}
       onKeyDown={handleKeyDown}
+      onPointerDown={event => {
+        if (event.pointerType === 'mouse') {
+          lastPointerPosRef.current = { x: event.clientX, y: event.clientY }
+        }
+      }}
     >
       <div
         ref={indicatorRef}
@@ -328,7 +334,13 @@ export function ApsisLeftRail({
               onClick={() => handleCharacterClick(char)}
               onPointerEnter={event => {
                 if (event.pointerType === 'mouse') {
-                  ;(onHoverCharacter ?? onRequestOpenDrawer)?.(char.agentId)
+                  const prev = lastPointerPosRef.current
+                  const moved =
+                    prev === null || prev.x !== event.clientX || prev.y !== event.clientY
+                  lastPointerPosRef.current = { x: event.clientX, y: event.clientY }
+                  if (moved) {
+                    ;(onHoverCharacter ?? onRequestOpenDrawer)?.(char.agentId)
+                  }
                 }
               }}
             >

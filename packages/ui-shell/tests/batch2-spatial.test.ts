@@ -2649,4 +2649,121 @@ describe('Round 2 Review Fixes — H6, M6, M12, M13, M16, Low 1 & Low 2', () => 
       })
     })
   })
+
+  it('[P2-08 & V6] excludes memorySnapshot.groupSessionIds from single-chat drawer when group snapshot is unavailable and auto-dismisses floating drawer on Lounge/Memory/Settings navigation', () => {
+    mountInteractive(({ doc }) => {
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const root = createRoot(container as unknown as Element)
+
+      const sessionsStore = createMutableStore({
+        ids: ['s_single_chat', 's_incog_grp_1'],
+        byId: {
+          s_single_chat: {
+            id: 's_single_chat',
+            title: 'Single Chat',
+            blank: false,
+            running: false,
+            updatedAt: 2000,
+            retainedBy: { mainView: 1 },
+          },
+          s_incog_grp_1: {
+            id: 's_incog_grp_1',
+            title: 'Incognito Lounge Room',
+            blank: false,
+            running: false,
+            updatedAt: 3000,
+          },
+        },
+      })
+
+      const agentsStore = createStaticStore<ApsisAgentProfileSnapshotLike>({
+        revision: 1,
+        defaultAgentId: 'architect',
+        activeAgentId: 'architect',
+        profiles: [
+          { agentId: 'architect', displayName: 'Architect', accentColor: '#88C0D0' },
+        ],
+      })
+
+      // Group chat client is unavailable (null snapshot), while memory snapshot reports incognito group IDs
+      const memoryStore = createStaticStore<ApsisMemorySnapshotLike>({
+        revision: 1,
+        enabled: true,
+        defaultAgentId: 'architect',
+        groupSessionIds: ['incog_grp_1'],
+        sessionModes: { incog_grp_1: 'incognito' },
+      })
+
+      const ctx: SpatialShellContextLike = {
+        get(name: string) {
+          if (name === 'sessions') return { list: sessionsStore }
+          if (name === 'apsisAgentProfileClient') return { store: agentsStore }
+          if (name === 'apsisMemoryClient') return { store: memoryStore }
+          if (name === 'apsisCoreInfraClient') return { store: createStaticStore(null) }
+          return undefined
+        },
+      }
+
+      const layoutStore = createApsisLayoutStore({
+        initialWidth: 1360,
+        initialPosture: 'focus',
+        spatialRailEnabled: true,
+        storage: createMemoryStorage(),
+      })
+
+      let latestBridge: ReturnType<typeof useSpatialShellBridge> | null = null
+
+      function BridgeHost() {
+        const shellRef = useRef<HTMLDivElement | null>(null)
+        const snap = layoutStore.getState()
+        const bridge = useSpatialShellBridge({
+          ctx,
+          layoutStore,
+          layout: { selectPanel: vi.fn() },
+          activePanelId: null,
+          posture: snap.posture,
+          drawerPinned: false,
+          floatingDrawerOpen: snap.floatingDrawerOpen,
+          shellRef,
+          hasSlotError: false,
+          t: tEn,
+        })
+        latestBridge = bridge
+        return createElement('div', { ref: shellRef }, bridge.railContent, bridge.sessionDrawerContent)
+      }
+
+      act(() => {
+        root.render(createElement(BridgeHost))
+      })
+
+      // P2-08: Incognito group room is excluded from single-chat navigation sessions even with no groupChatSnapshot
+      expect(latestBridge!.getNavigationSessions().map(s => s.id)).toEqual(['s_single_chat'])
+
+      // V6: Floating drawer opened by hovering past a character is dismissed when navigating to Lounge, Memory, or Settings
+      const railNavButtons = [
+        '[data-apsis-rail-id="lounge"]',
+        '[data-apsis-rail-id="memory"]',
+        '[data-apsis-rail-id="settings"]',
+      ]
+      for (const selector of railNavButtons) {
+        act(() => {
+          layoutStore.setFloatingDrawerOpen(true)
+          root.render(createElement(BridgeHost))
+        })
+        expect(layoutStore.getState().floatingDrawerOpen).toBe(true)
+
+        const btn = container.querySelector(selector) as unknown as { click(): void } | null
+        expect(btn, `expected rail button ${selector}`).not.toBeNull()
+        act(() => {
+          btn!.click()
+        })
+        expect(layoutStore.getState().floatingDrawerOpen).toBe(false)
+      }
+
+      act(() => {
+        root.unmount()
+      })
+    })
+  })
 })

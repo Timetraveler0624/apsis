@@ -697,6 +697,53 @@
   --apsis-agent-accent-6:            #a393cc; /* violet mist */
   --apsis-agent-accent-7:            #6fa8a6; /* teal mist */
   --apsis-agent-accent-8:            #99a9bc; /* slate silver */
+
+  /* ── 第 6 批 客厅多角色群聊专页（Lounge：房间栏、消息流、@点名浮层、房间设置抽屉、实验提示）── */
+  --apsis-lounge-header-h:           58px;
+  --apsis-lounge-status-bar-h:       34px;
+  --apsis-lounge-drawer-w:           332px;
+  --apsis-lounge-stream-max-w:       var(--apsis-read-w);
+  --apsis-lounge-accent-bar-w:       2px;
+  --apsis-lounge-avatar-row-gap:     10px;
+  --apsis-lounge-room-item-pad:      9px 10px;
+  --apsis-lounge-room-item-gap:      6px;
+  --apsis-lounge-member-dot:         7px;
+  --apsis-lounge-member-stack-overlap: -6px;
+  --apsis-lounge-msg-pad:            12px 16px;
+  --apsis-lounge-msg-radius:         var(--apsis-radius-md);
+  --apsis-lounge-user-fill:          color-mix(in srgb, var(--apsis-p-warm) 10%, var(--apsis-fill-2));
+  --apsis-lounge-user-ring:          inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 26%, var(--apsis-line-1));
+  --apsis-lounge-mention-pill-fill:  color-mix(in srgb, var(--apsis-p-link) 16%, transparent);
+  --apsis-lounge-mention-pill-ink:   var(--apsis-link);
+  --apsis-lounge-mention-pill-ring:  inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-link) 32%, transparent);
+  --apsis-lounge-mention-all-fill:   color-mix(in srgb, var(--apsis-p-warm) 18%, transparent);
+  --apsis-lounge-mention-all-ink:    var(--apsis-warm);
+  --apsis-lounge-mention-all-ring:   inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warm) 36%, transparent);
+  --apsis-lounge-compaction-line:    var(--apsis-line-2);
+  --apsis-lounge-compaction-fill:    var(--apsis-fill-1);
+  --apsis-lounge-compaction-ring:    inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-lounge-attach-thumb:       56px;
+  --apsis-lounge-attach-img-max-w:   360px;
+  --apsis-lounge-attach-img-max-h:   260px;
+  --apsis-lounge-attach-chip-max-w:  220px;
+  --apsis-lounge-composer-min-h:     44px;
+  --apsis-lounge-composer-max-h:     180px;
+  --apsis-lounge-composer-pad:       12px 14px 10px 16px;
+  --apsis-lounge-mention-max-h:      240px;
+  --apsis-lounge-mention-w:          280px;
+  --apsis-lounge-mention-item-pad:   7px 10px;
+  --apsis-lounge-tooltip-max-w:      280px;
+  --apsis-lounge-tooltip-bg:         var(--apsis-surface-2);
+  --apsis-lounge-tooltip-pad:        8px 10px;
+  --apsis-lounge-tooltip-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-lounge-overlay-fill:       color-mix(in srgb, var(--apsis-surface-1) 95%, var(--apsis-canvas) 5%);
+  --apsis-lounge-overlay-filter:     blur(24px) saturate(1.25);
+  --apsis-lounge-exp-fill:           color-mix(in srgb, var(--apsis-p-warn) 14%, transparent);
+  --apsis-lounge-exp-ink:            var(--apsis-warn);
+  --apsis-lounge-exp-ring:           inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 32%, transparent);
+  --apsis-lounge-help-btn:           18px;
+  --apsis-lounge-quote-border-w:     2px;
+  --apsis-lounge-md-list-indent:     20px;
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

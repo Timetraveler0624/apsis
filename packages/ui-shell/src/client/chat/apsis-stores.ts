@@ -342,6 +342,7 @@ export interface ApsisMemorySnapshotLike {
   readonly sessionModes?: Readonly<Record<string, ApsisSessionMemoryMode>>
   readonly sessionModeReasons?: Readonly<Record<string, ApsisSessionMemoryModeReason>>
   readonly sessionAgents?: Readonly<Record<string, string>>
+  readonly groupSessionIds?: readonly string[]
   readonly pendingDeleteSessionIds?: readonly string[]
   readonly agents?: Readonly<Record<string, ApsisAgentMemoryViewLike>>
   readonly conflictFiles?: readonly string[]
@@ -1019,28 +1020,271 @@ export interface ApsisWebProvidersClientLike {
   }): Promise<ApsisWebSearchTestResultLike>
 }
 
-// -- @apsis-ai/group-chat (optional Lounge live relay status) ---------------
+// -- @apsis-ai/group-chat (optional Lounge group chat & live relay) ---------
+
+export type ApsisGroupRoutingMode = 'mention_and_judge' | 'mention_only' | 'round_robin'
+
+export type ApsisGroupSessionLoadState = 'loaded' | 'indexed'
+
+export type ApsisGroupMemoryMode = 'readonly' | 'incognito'
+
+export type GroupRelayPhase = 'idle' | 'recalling' | 'thinking' | 'speaking' | 'compacting'
+
+export interface ApsisGroupRecallSummaryBadgeLike {
+  readonly itemId: string
+  readonly sinceDate?: string
+  readonly sourceKind: string
+}
+
+export interface ApsisGroupMemberInfoLike {
+  readonly agentId: string
+  readonly displayName: string
+  readonly bio: string
+  readonly accentColor: string
+  readonly avatar?: string
+  readonly primaryModel?: { readonly provider: string; readonly model: string }
+}
 
 export interface ApsisGroupRelayLiveStateLike {
+  readonly phase?: GroupRelayPhase
   readonly thinkingAgentId?: string | null
+  readonly activeSpeakerName?: string | null
+  readonly activeAttemptId?: string | null
   readonly queuedAgentIds?: readonly string[]
+  readonly remainingRelayHops?: number
+  readonly interruptedByUser?: boolean
+  readonly activeTurn?: number
+  readonly currentRelayHop?: number
+  readonly lastSpeakerAgentId?: string | null
+}
+
+export interface ApsisGroupSpeakerAttributionLike {
+  readonly messageId: string
+  readonly turn: number
+  readonly agentId: string
+  readonly displayName: string
+  readonly relayHop: number
+  readonly provider?: string
+  readonly model?: string
+  readonly accentColor?: string
+  readonly avatar?: string
+  readonly recallSummary?: readonly ApsisGroupRecallSummaryBadgeLike[]
+  readonly error?: { readonly code: string; readonly message: string }
+}
+
+export interface ApsisGroupTimelineAttachmentLike {
+  readonly id?: string
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly sizeBytes?: number
+  readonly previewUrl?: string
+  readonly textPreview?: string
+}
+
+export interface ApsisGroupTimelineMessageLike {
+  readonly id: string
+  readonly seq: number
+  readonly role: 'user' | 'assistant' | 'compaction'
+  readonly text: string
+  readonly reasoning?: string
+  readonly attachments?: readonly ApsisGroupTimelineAttachmentLike[]
+  readonly createdAt: string | number
+  readonly interrupted?: boolean
+  readonly speaker?: ApsisGroupSpeakerAttributionLike
 }
 
 export interface ApsisGroupSessionViewLike {
   readonly sessionId: string
+  readonly groupId?: string
   readonly title?: string
+  readonly topic?: string
+  readonly state?: ApsisGroupSessionLoadState
   readonly memberAgentIds?: readonly string[]
+  readonly members?: readonly ApsisGroupMemberInfoLike[]
+  readonly maxRelayHops?: number
+  readonly routingMode?: ApsisGroupRoutingMode
+  readonly memoryMode?: ApsisGroupMemoryMode
+  readonly memoryModeLocked?: boolean
+  readonly hideHumanIdentity?: boolean
+  readonly humanBio?: string
+  readonly userPersonaId?: string
+  readonly presetId?: 'apsis-chat' | string
   readonly relay?: ApsisGroupRelayLiveStateLike | null
+  readonly speakerByMessageId?: Readonly<Record<string, ApsisGroupSpeakerAttributionLike>>
+  readonly speakerAttributionCount?: number
+  readonly speakersTruncated?: boolean
+  readonly createdAt?: string
+  readonly updatedAt?: string
 }
 
 export interface ApsisGroupChatSnapshotLike {
   readonly revision?: number
+  readonly defaultRoutingMode?: ApsisGroupRoutingMode
+  readonly defaultMaxRelayHops?: number
+  readonly humanDisplayName?: string
+  readonly interruptActiveStreamOnUserMessage?: boolean
+  readonly enablePerTurnMemoryRecall?: boolean
+  readonly sharePublicFactsInGroup?: boolean
+  readonly memoryConnected?: boolean
   readonly groups?: readonly ApsisGroupSessionViewLike[]
+  readonly lastError?: ApsisLastErrorLike | null
 }
+
+export interface ApsisGroupAttachmentInputLike {
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly dataBase64: string
+}
+
+export interface ApsisGroupGetMessagesResultLike {
+  readonly sessionId: string
+  readonly messages: readonly ApsisGroupTimelineMessageLike[]
+  readonly hasMore: boolean
+  readonly nextBeforeSeq: number | null
+}
+
+export interface ApsisGroupEnqueuedTurnResultLike {
+  readonly accepted: true
+  readonly sessionId: string
+  readonly turn: number
+  readonly mode: 'agent' | 'direct'
+}
+
+export interface ApsisGroupCompactResultLike {
+  readonly compacted: boolean
+  readonly compactionId?: string
+  readonly shadowedSeqs?: readonly number[]
+  readonly summaryText?: string
+  readonly strippedPrivateRecallCount?: number
+  readonly strippedReasoningBlockCount?: number
+}
+
+export interface ApsisGroupDeleteResultLike {
+  readonly deleted: boolean
+  readonly sessionId: string
+}
+
+export interface ApsisGroupGetSpeakersResultLike {
+  readonly sessionId: string
+  readonly speakerByMessageId: Readonly<Record<string, ApsisGroupSpeakerAttributionLike>>
+}
+
+export type ApsisGroupRoomStreamEventLike =
+  | {
+      readonly type: 'relay_phase'
+      readonly sessionId: string
+      readonly relay: ApsisGroupRelayLiveStateLike
+    }
+  | {
+      readonly type: 'stream_start'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly displayName: string
+      readonly accentColor?: string
+      readonly avatar?: string
+      readonly relayHop?: number
+    }
+  | {
+      readonly type: 'stream_delta'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly deltaText?: string
+      readonly deltaReasoning?: string
+    }
+  | {
+      readonly type: 'stream_end'
+      readonly sessionId: string
+      readonly attemptId: string
+      readonly agentId: string
+      readonly interrupted?: boolean
+    }
+  | {
+      readonly type: 'message_committed'
+      readonly sessionId: string
+      readonly message: ApsisGroupTimelineMessageLike
+      readonly relay?: ApsisGroupRelayLiveStateLike
+    }
+  | {
+      readonly type: 'compacted'
+      readonly sessionId: string
+      readonly summaryText: string
+      readonly message?: ApsisGroupTimelineMessageLike
+      readonly relay?: ApsisGroupRelayLiveStateLike
+    }
+  | {
+      readonly type: 'roster_updated'
+      readonly sessionId: string
+      readonly group: ApsisGroupSessionViewLike
+    }
+  | {
+      readonly type: 'room_deleted'
+      readonly sessionId: string
+    }
+  | {
+      readonly type: 'error'
+      readonly sessionId?: string
+      readonly code?: string
+      readonly message: string
+    }
 
 export interface ApsisGroupChatClientLike {
   readonly store: HostObservable<ApsisGroupChatSnapshotLike | null>
   refresh?(): Promise<void>
+  invokeAction?<R = unknown>(
+    request: Readonly<Record<string, unknown>>,
+    options?: { readonly skipRefresh?: boolean },
+  ): Promise<R>
+  createGroup?(input: {
+    readonly title?: string
+    readonly topic?: string
+    readonly memberAgentIds: readonly string[]
+    readonly maxRelayHops?: number
+    readonly routingMode?: ApsisGroupRoutingMode
+    readonly memoryMode?: ApsisGroupMemoryMode
+    readonly hideHumanIdentity?: boolean
+    readonly cwd?: string
+  }): Promise<ApsisGroupSessionViewLike>
+  openGroup?(sessionId: string): Promise<ApsisGroupSessionViewLike>
+  getMessages?(
+    sessionId: string,
+    options?: { readonly beforeSeq?: number; readonly limit?: number },
+  ): Promise<ApsisGroupGetMessagesResultLike>
+  updateRoster?(input: {
+    readonly sessionId: string
+    readonly title?: string
+    readonly topic?: string
+    readonly memberAgentIds?: readonly string[]
+    readonly maxRelayHops?: number
+    readonly routingMode?: ApsisGroupRoutingMode
+    readonly hideHumanIdentity?: boolean
+  }): Promise<ApsisGroupSessionViewLike>
+  sendMessage?(input: {
+    readonly sessionId: string
+    readonly text?: string
+    readonly attachments?: readonly ApsisGroupAttachmentInputLike[]
+  }): Promise<ApsisGroupEnqueuedTurnResultLike>
+  stopRelay?(
+    sessionId: string,
+    abortActiveStream?: boolean,
+  ): Promise<{ readonly stopped: boolean } | void>
+  compactGroup?(
+    sessionId: string,
+    options?: { readonly keepRecentMessages?: number } | number,
+  ): Promise<ApsisGroupCompactResultLike | void>
+  deleteGroup?(sessionId: string): Promise<ApsisGroupDeleteResultLike>
+  getSpeakers?(
+    sessionId: string,
+    options?: { readonly messageIds?: readonly string[]; readonly sinceTurn?: number },
+  ): Promise<ApsisGroupGetSpeakersResultLike>
+  subscribeRoomStream?(
+    sessionId: string,
+    onEvent: (event: ApsisGroupRoomStreamEventLike) => void,
+    options?: { readonly onError?: (err: unknown) => void },
+  ): () => void
 }
 
 // -- Client lookup bundle ---------------------------------------------------

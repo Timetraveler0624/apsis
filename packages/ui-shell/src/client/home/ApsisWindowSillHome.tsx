@@ -19,6 +19,7 @@ import {
   resolveSessionAgentView,
   type ApsisCompletedTaskStatus,
   type ApsisCoreInfraSnapshotLike,
+  type ApsisGroupChatSnapshotLike,
   type ApsisGrowthProposalSummaryLike,
   type ApsisMemorySnapshotLike,
   type ApsisModePresetViewLike,
@@ -37,6 +38,7 @@ import { ApsisHeroBrandMark, ApsisHeroMemoryQuickRow } from '../chat/HeroBrand.j
 import { AnchoredPrismPopover } from '../prism/prism-popover.js'
 import {
   buildCharacterNavItems,
+  isSharedGroupSessionId,
   type CharacterPresenceState,
   type NavigationCharacterItem,
   type NavigationSessionItem,
@@ -107,6 +109,8 @@ export interface ApsisWindowSillHomeProps {
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   /** Optional core-infra snapshot used to surface recent finished background tasks in "While You Were Away". */
   readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
+  /** Optional Lounge group-chat snapshot used to detect shared group rooms in "Who's Home" popovers. */
+  readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
   /** Optional away-boundary epoch ms for filtering completed background items. */
   readonly awaySince?: number
   /** Optional pre-derived away summary items. */
@@ -126,6 +130,8 @@ export interface ApsisWindowSillHomeProps {
   readonly onSelectAgent?: (agentId: string) => void | Promise<void>
   /** Jump directly to an existing session from the multi-session hover popover or away detail card. */
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  /** Jump directly to a Lounge group room when clicking an active group session in "Who's Home" popover. */
+  readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
   /** Navigate to the Memory & Profiles panel if registered (returns `true` if handled). */
   readonly onOpenMemoryPanel?: (target: AwayMemoryPanelTarget) => boolean | void
   readonly onSelectMode?: (mode: WindowSillMode) => void | Promise<void>
@@ -660,8 +666,11 @@ interface PresenceCharacterPillProps {
   readonly selected: boolean
   readonly locked: boolean
   readonly nowMs: number
+  readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+  readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly onSelectAgent?: (agentId: string) => void | Promise<void>
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
   readonly t: ShellTranslate
 }
 
@@ -670,8 +679,11 @@ function PresenceCharacterPill({
   selected,
   locked,
   nowMs,
+  groupChatSnapshot,
+  memorySnapshot,
   onSelectAgent,
   onOpenSession,
+  onOpenLoungeRoom,
   t,
 }: PresenceCharacterPillProps): ReactNode {
   const [popoverOpen, setPopoverOpen] = useState(false)
@@ -695,9 +707,28 @@ function PresenceCharacterPill({
   const hasExplicitSessions = character.sessions !== undefined
   const sessions = character.sessions ?? []
   const sessionCount = hasExplicitSessions ? sessions.length : character.activeSessionCount
-  const hasPopoverSessions = hasExplicitSessions
-    ? sessions.length > 0
-    : Boolean(onOpenSession && character.latestSessionId)
+  const isGroupRoomSession = useCallback(
+    (sessionId: string, explicitGroupFlag?: boolean): boolean =>
+      Boolean(explicitGroupFlag) ||
+      isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot),
+    [groupChatSnapshot, memorySnapshot],
+  )
+  const openPresenceTarget = useCallback(
+    (sessionId: string, explicitGroupFlag?: boolean): void => {
+      if (isGroupRoomSession(sessionId, explicitGroupFlag) && onOpenLoungeRoom) {
+        void onOpenLoungeRoom(sessionId)
+        return
+      }
+      void onOpenSession?.(sessionId)
+    },
+    [isGroupRoomSession, onOpenLoungeRoom, onOpenSession],
+  )
+  const canOpenLatestFallback =
+    Boolean(character.latestSessionId) &&
+    (isGroupRoomSession(character.latestSessionId!)
+      ? Boolean(onOpenLoungeRoom || onOpenSession)
+      : Boolean(onOpenSession))
+  const hasPopoverSessions = hasExplicitSessions ? sessions.length > 0 : canOpenLatestFallback
 
   const handleClosePopover = useCallback(() => {
     clearTimers()
@@ -841,16 +872,21 @@ function PresenceCharacterPill({
             <div className={css.presenceSessionList}>
               {sessions.map(session => {
                 const relTime = formatRelativeAwayTime(session.updatedAt ?? session.createdAt, t, nowMs)
+                const isGroup = isGroupRoomSession(session.id, session.isGroup)
+                const canOpen = isGroup
+                  ? Boolean(onOpenLoungeRoom || onOpenSession)
+                  : Boolean(onOpenSession)
                 return (
                   <button
                     key={session.id}
                     type="button"
                     className={css.presenceSessionItem}
                     data-apsis-presence-session={session.id}
-                    disabled={!onOpenSession}
+                    data-apsis-presence-group={isGroup ? 'true' : 'false'}
+                    disabled={!canOpen}
                     onClick={() => {
                       handleClosePopover()
-                      void onOpenSession?.(session.id)
+                      openPresenceTarget(session.id, session.isGroup)
                     }}
                   >
                     <span
@@ -866,15 +902,18 @@ function PresenceCharacterPill({
                 )
               })}
             </div>
-          ) : !hasExplicitSessions && character.latestSessionId && onOpenSession ? (
+          ) : !hasExplicitSessions && character.latestSessionId && canOpenLatestFallback ? (
             <div className={css.presenceSessionList}>
               <button
                 type="button"
                 className={css.presenceSessionItem}
                 data-apsis-presence-session={character.latestSessionId}
+                data-apsis-presence-group={
+                  isGroupRoomSession(character.latestSessionId) ? 'true' : 'false'
+                }
                 onClick={() => {
                   handleClosePopover()
-                  void onOpenSession(character.latestSessionId!)
+                  openPresenceTarget(character.latestSessionId!)
                 }}
               >
                 <span className={css.presenceSessionDot} data-running="false" aria-hidden="true" />
@@ -927,6 +966,7 @@ export function ApsisWindowSillHome({
   onSelectMemoryMode,
   memorySnapshot,
   coreInfraSnapshot,
+  groupChatSnapshot,
   awaySince,
   awayItems: providedAwayItems,
   hideAwayWhenEmpty,
@@ -937,6 +977,7 @@ export function ApsisWindowSillHome({
   locked = false,
   onSelectAgent,
   onOpenSession,
+  onOpenLoungeRoom,
   onOpenMemoryPanel,
   onSelectMode,
   onSelectCustomPreset,
@@ -1105,8 +1146,11 @@ export function ApsisWindowSillHome({
                 selected={Boolean(activeAgentId && char.agentId === activeAgentId)}
                 locked={locked}
                 nowMs={nowMs}
+                groupChatSnapshot={groupChatSnapshot}
+                memorySnapshot={memorySnapshot}
                 onSelectAgent={onSelectAgent}
                 onOpenSession={onOpenSession}
+                onOpenLoungeRoom={onOpenLoungeRoom}
                 t={t}
               />
             ))}
@@ -1370,6 +1414,8 @@ export interface HeroFrameSlotFactoryDeps extends HeaderSlotFactoryDeps {
   readonly awaySince?: number
   /** Optional callback to open an existing session from Who's Home or Away detail card. */
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  /** Optional callback to jump directly to a Lounge group room from Who's Home popover. */
+  readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
   /** Optional callback to navigate to a registered Memory & Profiles main panel (returns `true` if navigated). */
   readonly onOpenMemoryPanel?: (target: AwayMemoryPanelTarget) => boolean | void
   /** Optional `WindowEnvironmentStore` override. */
@@ -1688,12 +1734,14 @@ export function createApsisHeroFrameSlot(
           activePresetId={activeAgent.presetId}
           memorySnapshot={memorySnapshot}
           coreInfraSnapshot={coreInfraSnapshot}
+          groupChatSnapshot={groupChatSnapshot}
           awaySince={deps.awaySince ?? liveAwaySince}
           environmentStore={deps.environmentStore}
           greetingOverride={activeHomeGreeting}
           locked={activeAgent.locked || bindingPending}
           onSelectAgent={handleSelectAgent}
           onOpenSession={deps.onOpenSession}
+          onOpenLoungeRoom={deps.onOpenLoungeRoom}
           onOpenMemoryPanel={deps.onOpenMemoryPanel}
           t={t}
         />

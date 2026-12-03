@@ -1,0 +1,294 @@
+@layer apsis-base {
+  /* ── Mini Member Avatar Stack ── */
+  .avatarStack {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+  }
+
+  .avatarStackItem {
+    display: inline-flex;
+    border-radius: var(--apsis-radius-full);
+    box-shadow: 0 0 0 var(--apsis-line-width) var(--apsis-surface-1);
+  }
+
+  .avatarStackItem + .avatarStackItem {
+    margin-left: var(--apsis-lounge-member-stack-overlap);
+  }
+
+  .avatarStackOverflow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: var(--apsis-memory-avatar-sm);
+    height: var(--apsis-memory-avatar-sm);
+    margin-left: var(--apsis-lounge-member-stack-overlap);
+    padding: 0 var(--apsis-space-1);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-3);
+    box-shadow:
+      0 0 0 var(--apsis-line-width) var(--apsis-surface-1),
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    box-sizing: border-box;
+  }
+
+  /* ── Compact Experimental Toggle Row (`hideHumanIdentity`) ── */
+  .expRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .expLabelCluster {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+  }
+
+  .expLabel {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+  }
+
+  .expBadge {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--apsis-badge-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-lounge-exp-fill);
+    box-shadow: var(--apsis-lounge-exp-ring);
+    color: var(--apsis-lounge-exp-ink);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+  }
+
+  .helpWrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .helpBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-lounge-help-btn);
+    height: var(--apsis-lounge-help-btn);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .helpBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .helpBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .helpTooltip {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + var(--apsis-space-2));
+    transform: translateX(-50%);
+    z-index: var(--apsis-z-tooltip);
+    width: max-content;
+    max-width: var(--apsis-lounge-tooltip-max-w);
+    padding: var(--apsis-lounge-tooltip-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-lounge-overlay-fill);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      var(--apsis-lounge-tooltip-ring),
+      var(--apsis-shadow-float);
+    color: var(--apsis-text);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    pointer-events: none;
+    white-space: normal;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .helpTooltip {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  /* ── Crystal Confirmation Modal ── */
+  .modalBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-dialog);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-4);
+    background: var(--apsis-dialog-backdrop);
+    box-sizing: border-box;
+  }
+
+  .modalPanel {
+    width: min(var(--apsis-dialog-max-w), 100%);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-4);
+    padding: var(--apsis-space-5);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-lounge-overlay-fill);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    box-sizing: border-box;
+    outline: none;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .modalPanel {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .modalHeader {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .modalTitle {
+    margin: 0;
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-strong);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .modalBody {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+  }
+
+  .checkboxRow {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .checkboxInput {
+    accent-color: var(--apsis-warm);
+    cursor: pointer;
+  }
+
+  .modalActions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  /* ── Image Lightbox Preview ── */
+  .lightboxBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-dialog);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--apsis-space-6);
+    background: var(--apsis-dialog-backdrop);
+    box-sizing: border-box;
+  }
+
+  .lightboxPanel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    max-width: 90%;
+    max-height: 90%;
+    padding: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-lounge-overlay-fill);
+    backdrop-filter: var(--apsis-lounge-overlay-filter);
+    -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-shadow-float);
+    outline: none;
+    box-sizing: border-box;
+  }
+
+  @supports not (backdrop-filter: blur(1px)) {
+    .lightboxPanel {
+      background: var(--apsis-surface-2);
+    }
+  }
+
+  .lightboxHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+  }
+
+  .lightboxTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .lightboxImg {
+    display: block;
+    max-width: 100%;
+    max-height: 75vh;
+    border-radius: var(--apsis-radius-md);
+    object-fit: contain;
+  }
+}

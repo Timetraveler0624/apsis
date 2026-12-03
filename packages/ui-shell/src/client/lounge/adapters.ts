@@ -1,0 +1,2966 @@
+import {
+  lookupBySessionId,
+  normalizeApsisSessionId,
+  readApsisClients,
+  type ApsisAgentProfileSummaryLike,
+  type ApsisGroupAttachmentInputLike,
+  type ApsisGroupChatClientLike,
+  type ApsisGroupChatSnapshotLike,
+  type ApsisGroupMemberInfoLike,
+  type ApsisGroupMemoryMode,
+  type ApsisGroupRelayLiveStateLike,
+  type ApsisGroupRoomStreamEventLike,
+  type ApsisGroupRoutingMode,
+  type ApsisGroupSessionViewLike,
+  type ApsisGroupTimelineAttachmentLike,
+  type ApsisGroupTimelineMessageLike,
+  type ApsisMemorySnapshotLike,
+  type GroupRelayPhase,
+  type HostObservable,
+} from '../chat/apsis-stores.js'
+import { detectDocumentLocale } from '../i18n.js'
+import { AGENT_ACCENT_PRESETS, normalizeHexColor } from '../memory-page/avatar-utils.js'
+import {
+  LOUNGE_ALLOWED_IMAGE_MIMES,
+  LOUNGE_MAX_ATTACHMENTS,
+  LOUNGE_MAX_FILE_BYTES,
+  LOUNGE_MAX_IMAGE_BYTES,
+  LOUNGE_MAX_RELAY_HOPS,
+  LOUNGE_MAX_TOPIC_LENGTH,
+  LOUNGE_MIN_MEMBERS,
+  LOUNGE_MIN_RELAY_HOPS,
+  type LiveLoungeAdapterOptions,
+  type LiveLoungeContextLike,
+  type LoungeAdapter,
+  type LoungeAllowedImageMime,
+  type LoungeAttachmentDraft,
+  type LoungeAttachmentFileLike,
+  type LoungeAttachmentValidationError,
+  type LoungeCreateInput,
+  type LoungeLiveDraft,
+  type LoungeLocale,
+  type LoungeLocaleSource,
+  type LoungeMember,
+  type LoungeMessage,
+  type LoungeMessageAttachment,
+  type LoungeMessageSpeaker,
+  type LoungeMockScenario,
+  type LoungePrepareAttachmentsResult,
+  type LoungeRelayState,
+  type LoungeRoomSummary,
+  type LoungeRoomTimelineState,
+  type LoungeRosterUpdateInput,
+  type LoungeSendMessageInput,
+  type LoungeSnapshot,
+  type MockLoungeAdapterOptions,
+} from './types.js'
+
+// ---------------------------------------------------------------------------
+// Internal Observable Box & Defensive Cordis Helpers
+// ---------------------------------------------------------------------------
+
+interface ObservableBox<T> {
+  readonly observable: HostObservable<T>
+  get(): T
+  set(next: T): void
+  clear(): void
+}
+
+function createBox<T>(initial: T): ObservableBox<T> {
+  let value = initial
+  const listeners = new Set<() => void>()
+  return {
+    observable: {
+      getSnapshot: () => value,
+      subscribe(listener) {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      },
+    },
+    get: () => value,
+    set(next) {
+      if (Object.is(value, next)) return
+      value = next
+      for (const listener of [...listeners]) {
+        listener()
+      }
+    },
+    clear() {
+      listeners.clear()
+    },
+  }
+}
+
+interface LocaleServiceLike {
+  getLocale?(): { readonly active: string }
+  getSnapshot?(): { readonly active: string }
+  setLocale?(id: string): void
+  subscribe?(listener: () => void): () => void
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeLocale(raw: unknown): LoungeLocale {
+  if (typeof raw === 'string') {
+    return raw.trim().toLowerCase().startsWith('en') ? 'en' : 'zh'
+  }
+  if (isRecord(raw) && typeof raw.active === 'string') {
+    return raw.active.trim().toLowerCase().startsWith('en') ? 'en' : 'zh'
+  }
+  return detectDocumentLocale()
+}
+
+function softService<T>(
+  ctx: LiveLoungeContextLike | null | undefined,
+  serviceName: string,
+): T | undefined {
+  if (!ctx) return undefined
+  try {
+    if (typeof ctx.get === 'function') {
+      const viaGet = ctx.get(serviceName)
+      if (viaGet !== undefined && viaGet !== null) return viaGet as T
+    }
+  } catch {
+    // Ignore missing optional Cordis services.
+  }
+  try {
+    const rec = ctx as unknown as Record<string, unknown>
+    const direct = rec[serviceName]
+    if (direct !== undefined && direct !== null) return direct as T
+  } catch {
+    // Cordis 4 proxies throw when accessing uninjected properties directly.
+  }
+  return undefined
+}
+
+function attachLocaleMirror(
+  source: LoungeLocaleSource,
+  box: ObservableBox<LoungeLocale>,
+  isDisposed: () => boolean,
+): () => void {
+  const sync = (): void => {
+    if (isDisposed()) return
+    box.set(normalizeLocale(source.getSnapshot()))
+  }
+  sync()
+  return source.subscribe(sync)
+}
+
+function fallbackAccentForAgent(agentId: string): string {
+  let hash = 0
+  for (let i = 0; i < agentId.length; i += 1) {
+    hash = (hash * 31 + agentId.charCodeAt(i)) >>> 0
+  }
+  const preset = AGENT_ACCENT_PRESETS[hash % AGENT_ACCENT_PRESETS.length] ?? AGENT_ACCENT_PRESETS[0]
+  return preset!.hex
+}
+
+function clampRelayHops(raw: number | undefined, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback
+  return Math.max(LOUNGE_MIN_RELAY_HOPS, Math.min(LOUNGE_MAX_RELAY_HOPS, Math.floor(raw)))
+}
+
+function parseTimestampMs(raw: string | number | undefined, fallback: number): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return fallback
+}
+
+function normalizePhase(
+  relay: ApsisGroupRelayLiveStateLike | null | undefined,
+): GroupRelayPhase {
+  const explicit = relay?.phase
+  if (
+    explicit === 'idle' ||
+    explicit === 'recalling' ||
+    explicit === 'thinking' ||
+    explicit === 'speaking' ||
+    explicit === 'compacting'
+  ) {
+    return explicit
+  }
+  if (relay?.activeAttemptId) return 'speaking'
+  if (relay?.thinkingAgentId) return 'thinking'
+  return 'idle'
+}
+
+function normalizeRoutingMode(
+  raw: unknown,
+  fallback: ApsisGroupRoutingMode = 'mention_and_judge',
+): ApsisGroupRoutingMode {
+  if (raw === 'mention_and_judge' || raw === 'mention_only' || raw === 'round_robin') {
+    return raw
+  }
+  return fallback
+}
+
+function normalizeMemoryMode(raw: unknown): ApsisGroupMemoryMode {
+  return raw === 'incognito' ? 'incognito' : 'readonly'
+}
+
+// ---------------------------------------------------------------------------
+// Attachment Encoding & Validation Helpers (Client-Side Preflight)
+// ---------------------------------------------------------------------------
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|svgz?|gif|bmp|ico|avif|heic|tiff?)$/i
+const ALLOWED_IMAGE_MIME_SET = new Set<string>(LOUNGE_ALLOWED_IMAGE_MIMES)
+
+let attachmentIdCounter = 0
+
+function nextAttachmentDraftId(): string {
+  attachmentIdCounter += 1
+  return `att-${String(Date.now())}-${String(attachmentIdCounter)}`
+}
+
+/**
+ * Encodes raw bytes to Base64 without stack overflow on multi-megabyte payloads.
+ */
+export function uint8ArrayToBase64(bytes: Uint8Array): string {
+  if (bytes.length === 0) return ''
+  if (typeof btoa === 'function') {
+    const chunkSize = 0x8000
+    const parts: string[] = []
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length))
+      let binary = ''
+      for (let j = 0; j < slice.length; j += 1) {
+        binary += String.fromCharCode(slice[j]!)
+      }
+      parts.push(binary)
+    }
+    return btoa(parts.join(''))
+  }
+  const maybeBuffer = (globalThis as { Buffer?: { from(b: Uint8Array): { toString(enc: string): string } } }).Buffer
+  if (maybeBuffer) {
+    return maybeBuffer.from(bytes).toString('base64')
+  }
+  throw new Error('Base64 encoding API is unavailable in this environment')
+}
+
+/**
+ * Sniffs PNG, JPEG, or WebP magic bytes strictly (rejecting SVG, GIF, HTML, or disguised files).
+ */
+export function detectAllowedImageMagicMime(bytes: Uint8Array): LoungeAllowedImageMime | null {
+  if (bytes.length >= 8) {
+    const isPng =
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    if (isPng) return 'image/png'
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg'
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp'
+  }
+  return null
+}
+
+function isImageCandidate(name: string, mimeType: string): boolean {
+  const lowerMime = mimeType.trim().toLowerCase()
+  if (lowerMime.startsWith('image/')) return true
+  return IMAGE_EXT_RE.test(name.trim())
+}
+
+function isValidUtf8TextBytes(bytes: Uint8Array): string | null {
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0x00) return null
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Validates and Base64-encodes selected Lounge composer attachments client-side:
+ * - Max 4 attachments per message (counting `existingCount`)
+ * - Images: PNG / JPEG / WebP ONLY (`<= 4 MiB`, verified by magic bytes; rejects SVG/GIF)
+ * - Files: valid UTF-8 text without NUL bytes (`<= 512 KiB`)
+ */
+export async function prepareLoungeAttachments(
+  files: readonly LoungeAttachmentFileLike[],
+  existingCount = 0,
+): Promise<LoungePrepareAttachmentsResult> {
+  const accepted: LoungeAttachmentDraft[] = []
+  const errors: LoungeAttachmentValidationError[] = []
+  const baseCount = Math.max(0, Math.floor(existingCount))
+
+  for (const file of files) {
+    const fileName = (typeof file.name === 'string' && file.name.trim()) || 'attachment'
+    if (baseCount + accepted.length >= LOUNGE_MAX_ATTACHMENTS) {
+      errors.push({ fileName, code: 'max_count_exceeded' })
+      continue
+    }
+
+    const declaredMime = typeof file.type === 'string' ? file.type.trim().toLowerCase() : ''
+    const treatAsImage = isImageCandidate(fileName, declaredMime)
+
+    if (treatAsImage) {
+      if (
+        (declaredMime && !ALLOWED_IMAGE_MIME_SET.has(declaredMime)) ||
+        /\.svgz?$|\.gif$|\.bmp$|\.ico$|\.avif$|\.heic$|\.tiff?$/i.test(fileName)
+      ) {
+        errors.push({ fileName, code: 'unsupported_image_type' })
+        continue
+      }
+      if (typeof file.size === 'number' && file.size > LOUNGE_MAX_IMAGE_BYTES) {
+        errors.push({ fileName, code: 'image_too_large' })
+        continue
+      }
+    } else if (typeof file.size === 'number' && file.size > LOUNGE_MAX_FILE_BYTES) {
+      errors.push({ fileName, code: 'file_too_large' })
+      continue
+    }
+
+    if (typeof file.arrayBuffer !== 'function') {
+      errors.push({ fileName, code: 'read_failed' })
+      continue
+    }
+
+    let bytes: Uint8Array
+    try {
+      const buf = await file.arrayBuffer()
+      bytes = new Uint8Array(buf)
+    } catch {
+      errors.push({ fileName, code: 'read_failed' })
+      continue
+    }
+
+    if (bytes.byteLength === 0) {
+      errors.push({ fileName, code: 'empty_file' })
+      continue
+    }
+
+    if (treatAsImage) {
+      if (bytes.byteLength > LOUNGE_MAX_IMAGE_BYTES) {
+        errors.push({ fileName, code: 'image_too_large' })
+        continue
+      }
+      const sniffedMime = detectAllowedImageMagicMime(bytes)
+      if (!sniffedMime) {
+        errors.push({ fileName, code: 'unsupported_image_type' })
+        continue
+      }
+      try {
+        const dataBase64 = uint8ArrayToBase64(bytes)
+        accepted.push({
+          id: nextAttachmentDraftId(),
+          kind: 'image',
+          name: fileName,
+          mimeType: sniffedMime,
+          sizeBytes: bytes.byteLength,
+          dataBase64,
+          previewUrl: `data:${sniffedMime};base64,${dataBase64}`,
+        })
+      } catch {
+        errors.push({ fileName, code: 'read_failed' })
+      }
+      continue
+    }
+
+    if (bytes.byteLength > LOUNGE_MAX_FILE_BYTES) {
+      errors.push({ fileName, code: 'file_too_large' })
+      continue
+    }
+    const decodedText = isValidUtf8TextBytes(bytes)
+    if (decodedText === null) {
+      errors.push({ fileName, code: 'binary_file_rejected' })
+      continue
+    }
+    try {
+      const dataBase64 = uint8ArrayToBase64(bytes)
+      const excerpt = decodedText.slice(0, 160).trim()
+      accepted.push({
+        id: nextAttachmentDraftId(),
+        kind: 'file',
+        name: fileName,
+        mimeType: declaredMime || 'text/plain',
+        sizeBytes: bytes.byteLength,
+        dataBase64,
+        ...(excerpt ? { textPreview: excerpt } : {}),
+      })
+    } catch {
+      errors.push({ fileName, code: 'read_failed' })
+    }
+  }
+
+  return { accepted, errors }
+}
+
+// ---------------------------------------------------------------------------
+// Shared Normalization & Profile-Merge Helpers
+// ---------------------------------------------------------------------------
+
+function buildProfileMap(
+  profiles: readonly ApsisAgentProfileSummaryLike[] | undefined,
+): Map<string, LoungeMember> {
+  const map = new Map<string, LoungeMember>()
+  if (!Array.isArray(profiles)) return map
+  for (const profile of profiles) {
+    if (!profile?.agentId) continue
+    const accent =
+      (profile.accentColor ? normalizeHexColor(profile.accentColor) : null) ??
+      fallbackAccentForAgent(profile.agentId)
+    map.set(profile.agentId, {
+      agentId: profile.agentId,
+      displayName: profile.displayName?.trim() || profile.agentId,
+      bio: typeof profile.bio === 'string' ? profile.bio : '',
+      accentColor: accent,
+      ...(profile.avatar ? { avatar: profile.avatar } : {}),
+      ...(profile.primaryModel ? { primaryModel: profile.primaryModel } : {}),
+    })
+  }
+  return map
+}
+
+function mergeMember(
+  raw: ApsisGroupMemberInfoLike | undefined,
+  agentId: string,
+  profileMap: ReadonlyMap<string, LoungeMember>,
+): LoungeMember {
+  const prof = profileMap.get(agentId)
+  const accent =
+    prof?.accentColor ??
+    (raw?.accentColor ? normalizeHexColor(raw.accentColor) : null) ??
+    fallbackAccentForAgent(agentId)
+  const avatar = prof?.avatar ?? raw?.avatar
+  const primaryModel = prof?.primaryModel ?? raw?.primaryModel
+  return {
+    agentId,
+    displayName: prof?.displayName ?? raw?.displayName?.trim() ?? agentId,
+    bio: prof?.bio ?? raw?.bio ?? '',
+    accentColor: accent,
+    ...(avatar ? { avatar } : {}),
+    ...(primaryModel ? { primaryModel } : {}),
+  }
+}
+
+function normalizeRelayState(
+  rawRelay: ApsisGroupRelayLiveStateLike | null | undefined,
+  maxRelayHops: number,
+  profileMap: ReadonlyMap<string, LoungeMember>,
+  memberMap: ReadonlyMap<string, LoungeMember>,
+): LoungeRelayState {
+  const phase = normalizePhase(rawRelay)
+  const thinkingAgentId =
+    typeof rawRelay?.thinkingAgentId === 'string' && rawRelay.thinkingAgentId.trim().length > 0
+      ? rawRelay.thinkingAgentId.trim()
+      : null
+  const activeSpeakerName =
+    (typeof rawRelay?.activeSpeakerName === 'string' && rawRelay.activeSpeakerName.trim()) ||
+    (thinkingAgentId
+      ? (profileMap.get(thinkingAgentId)?.displayName ??
+        memberMap.get(thinkingAgentId)?.displayName ??
+        thinkingAgentId)
+      : null)
+  const activeAttemptId =
+    typeof rawRelay?.activeAttemptId === 'string' && rawRelay.activeAttemptId.trim().length > 0
+      ? rawRelay.activeAttemptId.trim()
+      : null
+  const queuedAgentIds = Array.isArray(rawRelay?.queuedAgentIds)
+    ? rawRelay.queuedAgentIds.filter(
+        (id): id is string => typeof id === 'string' && id.trim().length > 0,
+      )
+    : []
+  const remainingRelayHops =
+    typeof rawRelay?.remainingRelayHops === 'number' && Number.isFinite(rawRelay.remainingRelayHops)
+      ? Math.max(0, Math.floor(rawRelay.remainingRelayHops))
+      : maxRelayHops
+
+  return {
+    phase,
+    thinkingAgentId,
+    activeSpeakerName,
+    activeAttemptId,
+    queuedAgentIds,
+    remainingRelayHops,
+    interruptedByUser: Boolean(rawRelay?.interruptedByUser),
+    activeTurn:
+      typeof rawRelay?.activeTurn === 'number' && Number.isFinite(rawRelay.activeTurn)
+        ? Math.max(0, Math.floor(rawRelay.activeTurn))
+        : 0,
+    currentRelayHop:
+      typeof rawRelay?.currentRelayHop === 'number' && Number.isFinite(rawRelay.currentRelayHop)
+        ? Math.max(0, Math.floor(rawRelay.currentRelayHop))
+        : 0,
+    lastSpeakerAgentId:
+      typeof rawRelay?.lastSpeakerAgentId === 'string' &&
+      rawRelay.lastSpeakerAgentId.trim().length > 0
+        ? rawRelay.lastSpeakerAgentId.trim()
+        : null,
+  }
+}
+
+function normalizeRoomSummary(
+  group: ApsisGroupSessionViewLike,
+  profileMap: ReadonlyMap<string, LoungeMember>,
+  memorySnapshot: ApsisMemorySnapshotLike | null,
+  relayOverride: ApsisGroupRelayLiveStateLike | undefined,
+  defaultRoutingMode: ApsisGroupRoutingMode,
+  defaultMaxRelayHops: number,
+): LoungeRoomSummary {
+  const rawMembersById = new Map<string, ApsisGroupMemberInfoLike>()
+  if (Array.isArray(group.members)) {
+    for (const m of group.members) {
+      if (m?.agentId) rawMembersById.set(m.agentId, m)
+    }
+  }
+  const memberIds =
+    Array.isArray(group.memberAgentIds) && group.memberAgentIds.length > 0
+      ? [...group.memberAgentIds]
+      : [...rawMembersById.keys()]
+
+  const members = memberIds.map(agentId =>
+    mergeMember(rawMembersById.get(agentId), agentId, profileMap),
+  )
+  const memberMap = new Map<string, LoungeMember>(members.map(m => [m.agentId, m]))
+
+  const maxRelayHops = clampRelayHops(group.maxRelayHops, defaultMaxRelayHops)
+  const effectiveRelay = relayOverride ?? group.relay
+  const relay = normalizeRelayState(effectiveRelay, maxRelayHops, profileMap, memberMap)
+
+  const memFromSnap = lookupBySessionId(memorySnapshot?.sessionModes, group.sessionId)
+  const memoryMode: ApsisGroupMemoryMode =
+    group.memoryMode === 'incognito' || group.memoryMode === 'readonly'
+      ? group.memoryMode
+      : normalizeMemoryMode(memFromSnap)
+
+  const speakerAttributionCount =
+    typeof group.speakerAttributionCount === 'number' &&
+    Number.isFinite(group.speakerAttributionCount)
+      ? Math.max(0, Math.floor(group.speakerAttributionCount))
+      : Object.keys(group.speakerByMessageId ?? {}).length
+
+  const memoryModeLocked =
+    typeof group.memoryModeLocked === 'boolean'
+      ? group.memoryModeLocked
+      : speakerAttributionCount > 0 || relay.activeTurn > 0
+
+  return {
+    sessionId: group.sessionId,
+    groupId: group.groupId ?? group.sessionId,
+    title: typeof group.title === 'string' ? group.title : '',
+    topic: typeof group.topic === 'string' ? group.topic : '',
+    state: group.state === 'indexed' ? 'indexed' : 'loaded',
+    memberAgentIds: memberIds,
+    members,
+    maxRelayHops,
+    routingMode: normalizeRoutingMode(group.routingMode, defaultRoutingMode),
+    memoryMode,
+    memoryModeLocked,
+    hideHumanIdentity: Boolean(group.hideHumanIdentity),
+    ...(typeof group.humanBio === 'string' ? { humanBio: group.humanBio } : {}),
+    ...(typeof group.userPersonaId === 'string' ? { userPersonaId: group.userPersonaId } : {}),
+    relay,
+    speakerAttributionCount,
+    createdAt: group.createdAt ?? '',
+    updatedAt: group.updatedAt ?? group.createdAt ?? '',
+  }
+}
+
+function normalizeAttachments(
+  attachments: readonly ApsisGroupTimelineAttachmentLike[] | undefined,
+): readonly LoungeMessageAttachment[] | undefined {
+  if (!Array.isArray(attachments) || attachments.length === 0) return undefined
+  return attachments.map(att => ({
+    ...(att.id ? { id: att.id } : {}),
+    kind: att.kind === 'image' ? 'image' : 'file',
+    name: att.name || 'attachment',
+    mimeType: att.mimeType || 'application/octet-stream',
+    ...(typeof att.sizeBytes === 'number' ? { sizeBytes: att.sizeBytes } : {}),
+    ...(att.previewUrl ? { previewUrl: att.previewUrl } : {}),
+    ...(att.textPreview ? { textPreview: att.textPreview } : {}),
+  }))
+}
+
+function enrichSpeaker(
+  rawSpeaker: ApsisGroupTimelineMessageLike['speaker'] | LoungeMessageSpeaker | undefined,
+  room: LoungeRoomSummary | undefined,
+  profileMap: ReadonlyMap<string, LoungeMember>,
+): LoungeMessageSpeaker | undefined {
+  if (!rawSpeaker?.agentId) return undefined
+  const prof = profileMap.get(rawSpeaker.agentId)
+  const activeMember = room?.members.find(m => m.agentId === rawSpeaker.agentId)
+  const accentColor =
+    prof?.accentColor ??
+    activeMember?.accentColor ??
+    (rawSpeaker.accentColor ? normalizeHexColor(rawSpeaker.accentColor) : null) ??
+    fallbackAccentForAgent(rawSpeaker.agentId)
+  const avatar = prof?.avatar ?? activeMember?.avatar ?? rawSpeaker.avatar
+  const displayName =
+    prof?.displayName ?? activeMember?.displayName ?? rawSpeaker.displayName ?? rawSpeaker.agentId
+  const removed = room ? !room.memberAgentIds.includes(rawSpeaker.agentId) : false
+
+  return {
+    agentId: rawSpeaker.agentId,
+    displayName,
+    accentColor,
+    ...(avatar ? { avatar } : {}),
+    relayHop: typeof rawSpeaker.relayHop === 'number' ? rawSpeaker.relayHop : 1,
+    turn: typeof rawSpeaker.turn === 'number' ? rawSpeaker.turn : 0,
+    ...(rawSpeaker.provider ? { provider: rawSpeaker.provider } : {}),
+    ...(rawSpeaker.model ? { model: rawSpeaker.model } : {}),
+    ...(Array.isArray(rawSpeaker.recallSummary) && rawSpeaker.recallSummary.length > 0
+      ? { recallSummary: rawSpeaker.recallSummary }
+      : {}),
+    ...(rawSpeaker.error ? { error: rawSpeaker.error } : {}),
+    ...(removed ? { removed: true } : {}),
+  }
+}
+
+function normalizeTimelineMessage(
+  raw: ApsisGroupTimelineMessageLike,
+  room: LoungeRoomSummary | undefined,
+  rawGroup: ApsisGroupSessionViewLike | undefined,
+  profileMap: ReadonlyMap<string, LoungeMember>,
+  fallbackNowMs: number,
+): LoungeMessage {
+  const speakerRaw =
+    raw.speaker ??
+    (raw.role === 'assistant' ? rawGroup?.speakerByMessageId?.[raw.id] : undefined)
+  const speaker = enrichSpeaker(speakerRaw, room, profileMap)
+  const attachments = normalizeAttachments(raw.attachments)
+
+  return {
+    id: raw.id,
+    seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
+    role: raw.role,
+    text: typeof raw.text === 'string' ? raw.text : '',
+    ...(typeof raw.reasoning === 'string' && raw.reasoning.length > 0
+      ? { reasoning: raw.reasoning }
+      : {}),
+    ...(attachments ? { attachments } : {}),
+    createdAt: parseTimestampMs(raw.createdAt, fallbackNowMs),
+    ...(raw.interrupted ? { interrupted: true } : {}),
+    ...(speaker ? { speaker } : {}),
+  }
+}
+
+function sortTimelineMessages(messages: readonly LoungeMessage[]): readonly LoungeMessage[] {
+  return [...messages].sort((a, b) => {
+    if (Boolean(a.optimistic) !== Boolean(b.optimistic)) {
+      return a.optimistic ? 1 : -1
+    }
+    if (a.seq !== b.seq) return a.seq - b.seq
+    return a.createdAt - b.createdAt
+  })
+}
+
+function createEmptyTimeline(sessionId: string): LoungeRoomTimelineState {
+  return {
+    sessionId,
+    messages: [],
+    liveDrafts: [],
+    hasMore: false,
+    nextBeforeSeq: null,
+    loading: false,
+    loadingOlder: false,
+    streamConnected: false,
+    error: null,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live Lounge Adapter (`apsisGroupChatClient` + `apsisAgentProfileClient` + `apsisMemoryClient`)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_MESSAGE_PAGE_LIMIT = 50
+
+/**
+ * Creates a resilient live Lounge adapter connected to `apsisGroupChatClient`,
+ * `apsisAgentProfileClient`, and `apsisMemoryClient` via Cordis soft-service lookup +
+ * `internal/service` dynamic rebinding. Handles hot-disable (`available: false`),
+ * profile avatar/accent enrichment (including removed past speakers), race-free
+ * per-room SSE streaming (`liveDrafts` keyed by `attemptId`), optimistic user messages,
+ * and client-side attachment validation/encoding.
+ */
+export function createLiveLoungeAdapter(
+  ctx: LiveLoungeContextLike | null | undefined,
+  options: LiveLoungeAdapterOptions = {},
+): LoungeAdapter {
+  let disposed = false
+  const cleanups: (() => void)[] = []
+  const defaultLimit = options.defaultMessageLimit ?? DEFAULT_MESSAGE_PAGE_LIMIT
+
+  const getClients = () => readApsisClients(ctx)
+
+  let activeRoomId: string | null = null
+  const timelines = new Map<string, LoungeRoomTimelineState>()
+  const relayOverrides = new Map<
+    string,
+    { readonly relay: ApsisGroupRelayLiveStateLike; readonly baseRevision: number | undefined }
+  >()
+  const roomOverrides = new Map<
+    string,
+    { readonly view: ApsisGroupSessionViewLike; readonly baseRevision: number | undefined }
+  >()
+  const pendingCreatedRooms = new Map<
+    string,
+    {
+      readonly view: ApsisGroupSessionViewLike
+      readonly baseRevision: number | undefined
+      snapshotsSeen: number
+    }
+  >()
+  const loadedMessageRooms = new Set<string>()
+  const needsBackfillRooms = new Set<string>()
+  let lastKnownUpstreamNorms = new Set<string>(
+    (getClients().groupChat?.store.getSnapshot()?.groups ?? [])
+      .map(g => normalizeApsisSessionId(g.sessionId))
+      .filter(Boolean),
+  )
+  const inFlightOpens = new Map<string, Promise<LoungeRoomSummary>>()
+
+  let activeStreamRoomNorm: string | null = null
+  let unsubRoomStream: (() => void) | null = null
+  let nonceSeq = 0
+  let selectGen = 0
+
+  const disconnectRoomStream = (): void => {
+    const prevRoom = activeStreamRoomNorm
+    unsubRoomStream?.()
+    unsubRoomStream = null
+    activeStreamRoomNorm = null
+    if (prevRoom) {
+      if (loadedMessageRooms.has(prevRoom)) {
+        needsBackfillRooms.add(prevRoom)
+      }
+      const existing = timelines.get(prevRoom)
+      if (existing && existing.streamConnected) {
+        timelines.set(prevRoom, { ...existing, streamConnected: false })
+      }
+    }
+  }
+
+  const getRawGroupByNorm = (
+    groupSnapshot: ApsisGroupChatSnapshotLike | null,
+    normId: string,
+  ): ApsisGroupSessionViewLike | undefined => {
+    const fromSnap = groupSnapshot?.groups?.find(
+      g => normalizeApsisSessionId(g.sessionId) === normId,
+    )
+    const override = roomOverrides.get(normId)
+    if (fromSnap) {
+      return override ? override.view : fromSnap
+    }
+    const pending = pendingCreatedRooms.get(normId)
+    if (pending) return pending.view
+    if (!groupSnapshot && override) return override.view
+    return undefined
+  }
+
+  const buildSnapshot = (): LoungeSnapshot => {
+    const clients = getClients()
+    const groupClient = clients.groupChat
+    const groupSnapshot = groupClient?.store.getSnapshot() ?? null
+    const agentsSnapshot = clients.agentProfile?.store.getSnapshot() ?? null
+    const memorySnapshot = clients.memory?.store.getSnapshot() ?? null
+
+    const profileMap = buildProfileMap(agentsSnapshot?.profiles)
+    const availableProfiles = [...profileMap.values()]
+
+    if (!groupClient) {
+      return {
+        available: false,
+        memoryConnected: Boolean(clients.memory),
+        defaultRoutingMode: 'mention_and_judge',
+        defaultMaxRelayHops: 3,
+        humanDisplayName: 'User',
+        interruptActiveStreamOnUserMessage: true,
+        enablePerTurnMemoryRecall: true,
+        sharePublicFactsInGroup: true,
+        rooms: [],
+        availableProfiles,
+        activeRoomId: null,
+        timelines: {},
+        lastError: null,
+      }
+    }
+
+    const defaultRoutingMode = normalizeRoutingMode(groupSnapshot?.defaultRoutingMode)
+    const defaultMaxRelayHops = clampRelayHops(groupSnapshot?.defaultMaxRelayHops, 3)
+
+    const hasAuthoritativeGroups = Array.isArray(groupSnapshot?.groups)
+    const mergedGroupsByNorm = new Map<string, ApsisGroupSessionViewLike>()
+    for (const g of groupSnapshot?.groups ?? []) {
+      const norm = normalizeApsisSessionId(g.sessionId)
+      if (norm) mergedGroupsByNorm.set(norm, g)
+    }
+    for (const [norm, override] of roomOverrides.entries()) {
+      const fromSnap = mergedGroupsByNorm.get(norm)
+      // Never reinstate a room removed from an authoritative upstream snapshot.
+      if (!fromSnap) {
+        if (!hasAuthoritativeGroups) {
+          mergedGroupsByNorm.set(norm, override.view)
+        }
+      } else {
+        mergedGroupsByNorm.set(norm, override.view)
+      }
+    }
+    for (const [norm, pending] of pendingCreatedRooms.entries()) {
+      if (!mergedGroupsByNorm.has(norm)) {
+        mergedGroupsByNorm.set(norm, pending.view)
+      }
+    }
+
+    const rooms = [...mergedGroupsByNorm.values()]
+      .map(group => {
+        const norm = normalizeApsisSessionId(group.sessionId)
+        return normalizeRoomSummary(
+          group,
+          profileMap,
+          memorySnapshot,
+          relayOverrides.get(norm)?.relay,
+          defaultRoutingMode,
+          defaultMaxRelayHops,
+        )
+      })
+      .sort(
+        (a, b) =>
+          parseTimestampMs(b.updatedAt || b.createdAt, 0) -
+          parseTimestampMs(a.updatedAt || a.createdAt, 0),
+      )
+
+    const roomByNorm = new Map<string, LoungeRoomSummary>(
+      rooms.map(room => [normalizeApsisSessionId(room.sessionId), room]),
+    )
+
+    // Re-enrich cached timelines with latest profile avatars/accents and removed-member flags.
+    const timelineRecord: Record<string, LoungeRoomTimelineState> = {}
+    for (const [norm, state] of timelines.entries()) {
+      const room = roomByNorm.get(norm)
+      const enrichedMessages = state.messages.map(msg => {
+        if (!msg.speaker) return msg
+        const updatedSpeaker = enrichSpeaker(msg.speaker, room, profileMap)
+        return updatedSpeaker ? { ...msg, speaker: updatedSpeaker } : msg
+      })
+      const enrichedDrafts = state.liveDrafts.map(draft => {
+        const prof = profileMap.get(draft.agentId)
+        const activeMember = room?.members.find(m => m.agentId === draft.agentId)
+        const accentColor = prof?.accentColor ?? activeMember?.accentColor ?? draft.accentColor
+        const avatar = prof?.avatar ?? activeMember?.avatar ?? draft.avatar
+        const displayName = prof?.displayName ?? activeMember?.displayName ?? draft.displayName
+        return {
+          ...draft,
+          displayName,
+          accentColor,
+          ...(avatar ? { avatar } : {}),
+        }
+      })
+      const key = room?.sessionId ?? state.sessionId
+      timelineRecord[key] = {
+        ...state,
+        sessionId: key,
+        messages: enrichedMessages,
+        liveDrafts: enrichedDrafts,
+      }
+    }
+
+    const resolvedActiveId =
+      activeRoomId && roomByNorm.has(normalizeApsisSessionId(activeRoomId))
+        ? (roomByNorm.get(normalizeApsisSessionId(activeRoomId))?.sessionId ?? activeRoomId)
+        : activeRoomId
+
+    return {
+      available: true,
+      memoryConnected:
+        typeof groupSnapshot?.memoryConnected === 'boolean'
+          ? groupSnapshot.memoryConnected
+          : Boolean(clients.memory),
+      defaultRoutingMode,
+      defaultMaxRelayHops,
+      humanDisplayName: groupSnapshot?.humanDisplayName?.trim() || 'User',
+      interruptActiveStreamOnUserMessage:
+        groupSnapshot?.interruptActiveStreamOnUserMessage ?? true,
+      enablePerTurnMemoryRecall: groupSnapshot?.enablePerTurnMemoryRecall ?? true,
+      sharePublicFactsInGroup: groupSnapshot?.sharePublicFactsInGroup ?? true,
+      rooms,
+      availableProfiles,
+      activeRoomId: resolvedActiveId,
+      timelines: timelineRecord,
+      lastError: groupSnapshot?.lastError ?? null,
+    }
+  }
+
+  const stateBox = createBox<LoungeSnapshot>(buildSnapshot())
+  const syncState = (): void => {
+    if (!disposed) {
+      stateBox.set(buildSnapshot())
+    }
+  }
+
+  const readHostLocale = (): LoungeLocale => {
+    if (options.localeObservable) {
+      return normalizeLocale(options.localeObservable.getSnapshot())
+    }
+    const localeService = softService<LocaleServiceLike>(ctx, 'locale')
+    const snap = localeService?.getLocale?.() ?? localeService?.getSnapshot?.()
+    return normalizeLocale(snap)
+  }
+
+  const localeBox = createBox<LoungeLocale>(readHostLocale())
+  const syncLocale = (): void => {
+    if (!disposed) {
+      localeBox.set(readHostLocale())
+    }
+  }
+
+  if (options.localeObservable) {
+    cleanups.push(attachLocaleMirror(options.localeObservable, localeBox, () => disposed))
+  }
+
+  const requireGroupClient = (): ApsisGroupChatClientLike => {
+    const client = getClients().groupChat
+    if (!client) {
+      throw new Error('Group chat client service is unavailable')
+    }
+    return client
+  }
+
+  const ensureTimeline = (sessionId: string): LoungeRoomTimelineState => {
+    const norm = normalizeApsisSessionId(sessionId)
+    let entry = timelines.get(norm)
+    if (!entry) {
+      entry = createEmptyTimeline(sessionId)
+      timelines.set(norm, entry)
+    }
+    return entry
+  }
+
+  const updateTimeline = (
+    sessionId: string,
+    updater: (prev: LoungeRoomTimelineState) => LoungeRoomTimelineState,
+  ): void => {
+    const norm = normalizeApsisSessionId(sessionId)
+    const prev = ensureTimeline(sessionId)
+    timelines.set(norm, updater(prev))
+    syncState()
+  }
+
+  const callGetMessages = async (
+    client: ApsisGroupChatClientLike,
+    sessionId: string,
+    opts?: { readonly beforeSeq?: number; readonly limit?: number },
+  ) => {
+    if (typeof client.getMessages === 'function') {
+      return client.getMessages(sessionId, opts)
+    }
+    if (typeof client.invokeAction === 'function') {
+      return client.invokeAction<{
+        readonly sessionId: string
+        readonly messages: readonly ApsisGroupTimelineMessageLike[]
+        readonly hasMore: boolean
+        readonly nextBeforeSeq: number | null
+      }>(
+        {
+          action: 'get_messages',
+          sessionId,
+          ...(opts?.beforeSeq !== undefined ? { beforeSeq: opts.beforeSeq } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        },
+        { skipRefresh: true },
+      )
+    }
+    throw new Error('Group chat client does not support getMessages')
+  }
+
+  const loadMessages = async (
+    sessionId: string,
+    opts?: { readonly beforeSeq?: number; readonly limit?: number },
+  ): Promise<void> => {
+    if (disposed) return
+    const client = requireGroupClient()
+    const norm = normalizeApsisSessionId(sessionId)
+    const isOlder = opts?.beforeSeq !== undefined
+    updateTimeline(sessionId, prev => ({
+      ...prev,
+      loading: isOlder ? prev.loading : true,
+      loadingOlder: isOlder ? true : prev.loadingOlder,
+      error: null,
+    }))
+
+    try {
+      const res = await callGetMessages(client, sessionId, {
+        ...(opts?.beforeSeq !== undefined ? { beforeSeq: opts.beforeSeq } : {}),
+        limit: opts?.limit ?? defaultLimit,
+      })
+      if (disposed) return
+
+      const clients = getClients()
+      const profileMap = buildProfileMap(clients.agentProfile?.store.getSnapshot()?.profiles)
+      const snap = stateBox.get()
+      const room = snap.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+      const rawGroup = getRawGroupByNorm(client.store.getSnapshot() ?? null, norm)
+      const nowMs = Date.now()
+      const incoming = (res.messages ?? []).map(m =>
+        normalizeTimelineMessage(m, room, rawGroup, profileMap, nowMs),
+      )
+
+      const wasLoadedBefore = loadedMessageRooms.has(norm)
+      loadedMessageRooms.add(norm)
+      updateTimeline(sessionId, prev => {
+        const mergedById = new Map<string, LoungeMessage>()
+        const pendingOptimistic: LoungeMessage[] = []
+
+        // Always merge by message `id` so newer SSE-committed messages and earlier
+        // paged messages are never wiped out by a delayed or backfill `get_messages` page.
+        for (const existing of prev.messages) {
+          if (existing.optimistic) {
+            const matched =
+              !isOlder &&
+              incoming.some(
+                srv =>
+                  srv.role === 'user' &&
+                  srv.text.trim() === existing.text.trim() &&
+                  (srv.attachments?.length ?? 0) === (existing.attachments?.length ?? 0),
+              )
+            if (!matched) pendingOptimistic.push(existing)
+          } else {
+            mergedById.set(existing.id, existing)
+          }
+        }
+        for (const msg of incoming) {
+          mergedById.set(msg.id, msg)
+        }
+
+        const prevMinCommittedSeq = prev.messages.reduce<number | null>(
+          (min, m) => (m.optimistic ? min : min === null ? m.seq : Math.min(min, m.seq)),
+          null,
+        )
+        const nextBeforeFromRes = res.nextBeforeSeq ?? null
+        const keepEarlierCursor =
+          !isOlder &&
+          wasLoadedBefore &&
+          prevMinCommittedSeq !== null &&
+          ((nextBeforeFromRes !== null && prevMinCommittedSeq < nextBeforeFromRes) ||
+            (!prev.hasMore && Boolean(res.hasMore)))
+
+        const nextMessages = sortTimelineMessages([...mergedById.values(), ...pendingOptimistic])
+        return {
+          ...prev,
+          messages: nextMessages,
+          hasMore: keepEarlierCursor ? prev.hasMore : Boolean(res.hasMore),
+          nextBeforeSeq: keepEarlierCursor ? prev.nextBeforeSeq : nextBeforeFromRes,
+          loading: false,
+          loadingOlder: false,
+          error: null,
+        }
+      })
+    } catch (err) {
+      if (disposed) return
+      updateTimeline(sessionId, prev => ({
+        ...prev,
+        loading: false,
+        loadingOlder: false,
+        error: err instanceof Error ? err.message : String(err),
+      }))
+      throw err
+    }
+  }
+
+  const handleRoomStreamEvent = (sessionId: string, event: ApsisGroupRoomStreamEventLike): void => {
+    if (disposed) return
+    const norm = normalizeApsisSessionId(event.sessionId || sessionId)
+    if (!norm) return
+
+    const clients = getClients()
+    const groupSnap = clients.groupChat?.store.getSnapshot() ?? null
+    const profileMap = buildProfileMap(clients.agentProfile?.store.getSnapshot()?.profiles)
+    const snap = stateBox.get()
+    const room = snap.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    const rawGroup = getRawGroupByNorm(groupSnap, norm)
+
+    // After a stream disconnect/reconnect, backfill latest messages automatically to close gaps.
+    if (
+      event.type !== 'room_deleted' &&
+      event.type !== 'error' &&
+      needsBackfillRooms.has(norm)
+    ) {
+      needsBackfillRooms.delete(norm)
+      void loadMessages(sessionId).catch(() => {})
+    }
+
+    switch (event.type) {
+      case 'relay_phase': {
+        relayOverrides.set(norm, { relay: event.relay, baseRevision: groupSnap?.revision })
+        const phase = normalizePhase(event.relay)
+        updateTimeline(sessionId, prev => ({
+          ...prev,
+          streamConnected: true,
+          error: null,
+          liveDrafts:
+            phase === 'idle' && !event.relay.activeAttemptId
+              ? prev.liveDrafts.filter(d => !d.ended)
+              : prev.liveDrafts,
+        }))
+        return
+      }
+
+      case 'stream_start': {
+        const prof = profileMap.get(event.agentId)
+        const activeMember = room?.members.find(m => m.agentId === event.agentId)
+        const accentColor =
+          prof?.accentColor ??
+          activeMember?.accentColor ??
+          (event.accentColor ? normalizeHexColor(event.accentColor) : null) ??
+          fallbackAccentForAgent(event.agentId)
+        const avatar = prof?.avatar ?? activeMember?.avatar ?? event.avatar
+        const displayName =
+          prof?.displayName ?? activeMember?.displayName ?? event.displayName ?? event.agentId
+
+        const draft: LoungeLiveDraft = {
+          attemptId: event.attemptId,
+          sessionId,
+          agentId: event.agentId,
+          displayName,
+          accentColor,
+          ...(avatar ? { avatar } : {}),
+          relayHop: typeof event.relayHop === 'number' ? event.relayHop : 1,
+          text: '',
+          reasoning: '',
+          startedAt: Date.now(),
+        }
+
+        updateTimeline(sessionId, prev => {
+          const rest = prev.liveDrafts.filter(d => d.attemptId !== event.attemptId)
+          return {
+            ...prev,
+            streamConnected: true,
+            liveDrafts: [...rest, draft],
+          }
+        })
+        return
+      }
+
+      case 'stream_delta': {
+        updateTimeline(sessionId, prev => {
+          const idx = prev.liveDrafts.findIndex(d => d.attemptId === event.attemptId)
+          if (idx === -1) {
+            const prof = profileMap.get(event.agentId)
+            const activeMember = room?.members.find(m => m.agentId === event.agentId)
+            const created: LoungeLiveDraft = {
+              attemptId: event.attemptId,
+              sessionId,
+              agentId: event.agentId,
+              displayName: prof?.displayName ?? activeMember?.displayName ?? event.agentId,
+              accentColor:
+                prof?.accentColor ??
+                activeMember?.accentColor ??
+                fallbackAccentForAgent(event.agentId),
+              ...(prof?.avatar ?? activeMember?.avatar
+                ? { avatar: prof?.avatar ?? activeMember?.avatar }
+                : {}),
+              relayHop: 1,
+              text: event.deltaText ?? '',
+              reasoning: event.deltaReasoning ?? '',
+              startedAt: Date.now(),
+            }
+            return {
+              ...prev,
+              streamConnected: true,
+              liveDrafts: [...prev.liveDrafts, created],
+            }
+          }
+          const target = prev.liveDrafts[idx]!
+          if (target.agentId !== event.agentId) {
+            // Strict attemptId + agentId invariant: never cross-attribute deltas.
+            return prev
+          }
+          const updated: LoungeLiveDraft = {
+            ...target,
+            text: event.deltaText ? `${target.text}${event.deltaText}` : target.text,
+            reasoning: event.deltaReasoning
+              ? `${target.reasoning}${event.deltaReasoning}`
+              : target.reasoning,
+          }
+          const nextDrafts = [...prev.liveDrafts]
+          nextDrafts[idx] = updated
+          return {
+            ...prev,
+            streamConnected: true,
+            liveDrafts: nextDrafts,
+          }
+        })
+        return
+      }
+
+      case 'stream_end': {
+        updateTimeline(sessionId, prev => {
+          const nextDrafts = prev.liveDrafts
+            .map(d =>
+              d.attemptId === event.attemptId && d.agentId === event.agentId
+                ? { ...d, ended: true, ...(event.interrupted ? { interrupted: true } : {}) }
+                : d,
+            )
+            .filter(d => !(d.ended && d.text.length === 0 && d.reasoning.length === 0))
+          return {
+            ...prev,
+            streamConnected: true,
+            liveDrafts: nextDrafts,
+          }
+        })
+        return
+      }
+
+      case 'message_committed': {
+        if (event.relay) {
+          relayOverrides.set(norm, { relay: event.relay, baseRevision: groupSnap?.revision })
+        }
+        const committed = normalizeTimelineMessage(
+          event.message,
+          room,
+          rawGroup,
+          profileMap,
+          Date.now(),
+        )
+        updateTimeline(sessionId, prev => {
+          let nextMessages = [...prev.messages]
+          if (committed.role === 'user') {
+            // Reconcile against the earliest matching optimistic user message.
+            const optIdx = nextMessages.findIndex(
+              m =>
+                m.optimistic &&
+                m.role === 'user' &&
+                m.text.trim() === committed.text.trim() &&
+                (m.attachments?.length ?? 0) === (committed.attachments?.length ?? 0),
+            )
+            if (optIdx !== -1) {
+              nextMessages.splice(optIdx, 1)
+            }
+          }
+          const existingIdx = nextMessages.findIndex(m => m.id === committed.id)
+          if (existingIdx !== -1) {
+            nextMessages[existingIdx] = committed
+          } else {
+            nextMessages.push(committed)
+          }
+          nextMessages = [...sortTimelineMessages(nextMessages)]
+
+          let nextDrafts = prev.liveDrafts
+          if (committed.role === 'assistant' && committed.speaker?.agentId) {
+            const speakerId = committed.speaker.agentId
+            const endedIdx = nextDrafts.findIndex(d => d.agentId === speakerId && d.ended)
+            if (endedIdx !== -1) {
+              nextDrafts = nextDrafts.filter((_, i) => i !== endedIdx)
+            } else {
+              const anyIdx = nextDrafts.findIndex(d => d.agentId === speakerId)
+              if (anyIdx !== -1) {
+                nextDrafts = nextDrafts.filter((_, i) => i !== anyIdx)
+              }
+            }
+          }
+
+          return {
+            ...prev,
+            streamConnected: true,
+            messages: nextMessages,
+            liveDrafts: nextDrafts,
+          }
+        })
+        return
+      }
+
+      case 'compacted': {
+        if (event.relay) {
+          relayOverrides.set(norm, { relay: event.relay, baseRevision: groupSnap?.revision })
+        }
+        if (event.message) {
+          const compMsg = normalizeTimelineMessage(
+            event.message,
+            room,
+            rawGroup,
+            profileMap,
+            Date.now(),
+          )
+          updateTimeline(sessionId, prev => {
+            const filtered = prev.messages.filter(m => m.id !== compMsg.id)
+            return {
+              ...prev,
+              messages: sortTimelineMessages([...filtered, compMsg]),
+            }
+          })
+        }
+        void loadMessages(sessionId).catch(() => {})
+        return
+      }
+
+      case 'roster_updated': {
+        if (event.group) {
+          roomOverrides.set(norm, { view: event.group, baseRevision: groupSnap?.revision })
+        }
+        syncState()
+        return
+      }
+
+      case 'room_deleted': {
+        if (activeStreamRoomNorm === norm) {
+          disconnectRoomStream()
+        }
+        timelines.delete(norm)
+        relayOverrides.delete(norm)
+        roomOverrides.delete(norm)
+        pendingCreatedRooms.delete(norm)
+        loadedMessageRooms.delete(norm)
+        needsBackfillRooms.delete(norm)
+        if (activeRoomId && normalizeApsisSessionId(activeRoomId) === norm) {
+          selectGen += 1
+          const remaining = stateBox
+            .get()
+            .rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
+          activeRoomId = remaining[0]?.sessionId ?? null
+        }
+        syncState()
+        return
+      }
+
+      case 'error': {
+        updateTimeline(sessionId, prev => ({
+          ...prev,
+          error: event.message,
+        }))
+      }
+    }
+  }
+
+  const bindRoomStream = (sessionId: string | null): void => {
+    if (disposed) {
+      disconnectRoomStream()
+      return
+    }
+    const client = getClients().groupChat
+    const nextNorm = sessionId ? normalizeApsisSessionId(sessionId) : ''
+    if (!client || !sessionId || !nextNorm) {
+      disconnectRoomStream()
+      return
+    }
+    if (activeStreamRoomNorm === nextNorm && unsubRoomStream !== null) {
+      return
+    }
+    disconnectRoomStream()
+    if (disposed || typeof client.subscribeRoomStream !== 'function') {
+      return
+    }
+    activeStreamRoomNorm = nextNorm
+    unsubRoomStream = client.subscribeRoomStream(
+      sessionId,
+      event => handleRoomStreamEvent(sessionId, event),
+      {
+        onError: err => {
+          if (disposed || activeStreamRoomNorm !== nextNorm) return
+          if (loadedMessageRooms.has(nextNorm)) {
+            needsBackfillRooms.add(nextNorm)
+          }
+          updateTimeline(sessionId, prev => ({
+            ...prev,
+            streamConnected: false,
+            error: err instanceof Error ? err.message : prev.error,
+          }))
+        },
+      },
+    )
+  }
+
+  // Dynamic Cordis service rebinding (handles hot-disable & late mount smoothly).
+  type DynamicSubEntry = { readonly target: unknown; readonly unsub: () => void }
+  const dynamicSubs: Partial<
+    Record<'groupChat' | 'agentProfile' | 'memory' | 'locale', DynamicSubEntry>
+  > = {}
+
+  const bindSub = (
+    key: keyof typeof dynamicSubs,
+    target: unknown,
+    subscribeFn: (() => () => void) | undefined,
+    onRebound: () => void,
+  ): void => {
+    const prev = dynamicSubs[key]
+    if (prev?.target === target) return
+    prev?.unsub()
+    delete dynamicSubs[key]
+    if (target && subscribeFn && !disposed) {
+      dynamicSubs[key] = { target, unsub: subscribeFn() }
+    }
+    onRebound()
+  }
+
+  const rebindServices = (): void => {
+    if (disposed) return
+    const clients = getClients()
+    const hadGroupClient = Boolean(dynamicSubs.groupChat?.target)
+    const hasGroupClient = Boolean(clients.groupChat)
+
+    bindSub(
+      'groupChat',
+      clients.groupChat,
+      clients.groupChat
+        ? () =>
+            clients.groupChat!.store.subscribe(() => {
+              if (disposed) return
+              // Reconcile local overrides against authoritative upstream snapshot updates.
+              const upstreamSnap = clients.groupChat?.store.getSnapshot()
+              if (Array.isArray(upstreamSnap?.groups)) {
+                const upstreamRev = upstreamSnap.revision
+                const liveNorms = new Set(
+                  upstreamSnap.groups
+                    .map(g => normalizeApsisSessionId(g.sessionId))
+                    .filter(Boolean),
+                )
+
+                for (const [key, entry] of [...relayOverrides.entries()]) {
+                  const isOlderRev =
+                    typeof upstreamRev === 'number' &&
+                    typeof entry.baseRevision === 'number' &&
+                    upstreamRev < entry.baseRevision
+                  if (!liveNorms.has(key) || !isOlderRev) {
+                    relayOverrides.delete(key)
+                  }
+                }
+
+                for (const [key, entry] of [...roomOverrides.entries()]) {
+                  const isOlderRev =
+                    typeof upstreamRev === 'number' &&
+                    typeof entry.baseRevision === 'number' &&
+                    upstreamRev < entry.baseRevision
+                  if (!liveNorms.has(key) || !isOlderRev) {
+                    roomOverrides.delete(key)
+                  }
+                }
+
+                for (const [key, pending] of [...pendingCreatedRooms.entries()]) {
+                  if (liveNorms.has(key)) {
+                    pendingCreatedRooms.delete(key)
+                  } else {
+                    pending.snapshotsSeen += 1
+                    const revAdvancedPastGrace =
+                      typeof upstreamRev === 'number' &&
+                      typeof pending.baseRevision === 'number' &&
+                      upstreamRev >= pending.baseRevision + 2
+                    if (pending.snapshotsSeen >= 2 || revAdvancedPastGrace) {
+                      pendingCreatedRooms.delete(key)
+                    }
+                  }
+                }
+
+                for (const prevNorm of lastKnownUpstreamNorms) {
+                  if (!liveNorms.has(prevNorm) && !pendingCreatedRooms.has(prevNorm)) {
+                    if (activeStreamRoomNorm === prevNorm) {
+                      disconnectRoomStream()
+                    }
+                    timelines.delete(prevNorm)
+                    loadedMessageRooms.delete(prevNorm)
+                    needsBackfillRooms.delete(prevNorm)
+                    if (activeRoomId && normalizeApsisSessionId(activeRoomId) === prevNorm) {
+                      selectGen += 1
+                      activeRoomId = upstreamSnap.groups[0]?.sessionId ?? null
+                    }
+                  }
+                }
+
+                lastKnownUpstreamNorms = liveNorms
+              }
+              syncState()
+            })
+        : undefined,
+      syncState,
+    )
+    bindSub(
+      'agentProfile',
+      clients.agentProfile,
+      clients.agentProfile ? () => clients.agentProfile!.store.subscribe(syncState) : undefined,
+      syncState,
+    )
+    bindSub(
+      'memory',
+      clients.memory,
+      clients.memory ? () => clients.memory!.store.subscribe(syncState) : undefined,
+      syncState,
+    )
+    if (!options.localeObservable) {
+      const localeService = softService<LocaleServiceLike>(ctx, 'locale')
+      bindSub(
+        'locale',
+        localeService,
+        typeof localeService?.subscribe === 'function'
+          ? () => localeService.subscribe!(syncLocale)
+          : undefined,
+        syncLocale,
+      )
+    }
+
+    if (hadGroupClient && !hasGroupClient) {
+      disconnectRoomStream()
+      relayOverrides.clear()
+      roomOverrides.clear()
+      pendingCreatedRooms.clear()
+      timelines.clear()
+      loadedMessageRooms.clear()
+      needsBackfillRooms.clear()
+      lastKnownUpstreamNorms.clear()
+      syncState()
+    } else if (!hadGroupClient && hasGroupClient) {
+      lastKnownUpstreamNorms = new Set(
+        (clients.groupChat?.store.getSnapshot()?.groups ?? [])
+          .map(g => normalizeApsisSessionId(g.sessionId))
+          .filter(Boolean),
+      )
+      if (activeRoomId) {
+        bindRoomStream(activeRoomId)
+      }
+      if (!clients.groupChat?.store.getSnapshot()) {
+        void clients.groupChat?.refresh?.().catch(() => {})
+      }
+    }
+  }
+
+  rebindServices()
+  cleanups.push(() => {
+    disconnectRoomStream()
+    for (const key of Object.keys(dynamicSubs) as (keyof typeof dynamicSubs)[]) {
+      dynamicSubs[key]?.unsub()
+      delete dynamicSubs[key]
+    }
+  })
+
+  try {
+    const onFn = ctx?.on
+    if (typeof onFn === 'function') {
+      const disposeServiceEvent = onFn.call(ctx, 'internal/service', () => {
+        rebindServices()
+      })
+      if (typeof disposeServiceEvent === 'function') {
+        cleanups.push(disposeServiceEvent)
+      }
+    }
+  } catch {
+    // Ignore runtimes where `ctx.on('internal/service')` is unavailable.
+  }
+
+  const openRoom = async (sessionId: string): Promise<LoungeRoomSummary> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    const inflight = inFlightOpens.get(norm)
+    if (inflight) return inflight
+
+    const client = requireGroupClient()
+    const run = (async (): Promise<LoungeRoomSummary> => {
+      const view =
+        typeof client.openGroup === 'function'
+          ? await client.openGroup(sessionId)
+          : typeof client.invokeAction === 'function'
+            ? await client.invokeAction<ApsisGroupSessionViewLike>({
+                action: 'open_group',
+                sessionId,
+              })
+            : (() => {
+                throw new Error('Group chat client does not support openGroup')
+              })()
+
+      if (disposed) {
+        const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+        return normalizeRoomSummary(
+          view,
+          profileMap,
+          getClients().memory?.store.getSnapshot() ?? null,
+          relayOverrides.get(norm)?.relay,
+          stateBox.get().defaultRoutingMode,
+          stateBox.get().defaultMaxRelayHops,
+        )
+      }
+
+      const latestSnap = getClients().groupChat?.store.getSnapshot() ?? null
+      roomOverrides.set(norm, { view, baseRevision: latestSnap?.revision })
+      syncState()
+      const updated = stateBox
+        .get()
+        .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (updated) return updated
+      const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+      return normalizeRoomSummary(
+        view,
+        profileMap,
+        getClients().memory?.store.getSnapshot() ?? null,
+        relayOverrides.get(norm)?.relay,
+        stateBox.get().defaultRoutingMode,
+        stateBox.get().defaultMaxRelayHops,
+      )
+    })()
+
+    inFlightOpens.set(norm, run)
+    try {
+      return await run
+    } finally {
+      if (inFlightOpens.get(norm) === run) {
+        inFlightOpens.delete(norm)
+      }
+    }
+  }
+
+  const selectRoom = async (sessionId: string | null): Promise<void> => {
+    if (disposed) return
+    const gen = ++selectGen
+    if (!sessionId || !sessionId.trim()) {
+      activeRoomId = null
+      disconnectRoomStream()
+      syncState()
+      return
+    }
+    const trimmed = sessionId.trim()
+    const norm = normalizeApsisSessionId(trimmed)
+    activeRoomId = trimmed
+    ensureTimeline(trimmed)
+    syncState()
+
+    const client = getClients().groupChat
+    if (!client) return
+
+    const currentRoom = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (currentRoom?.state === 'indexed') {
+      try {
+        await api.openRoom(trimmed)
+      } catch (err) {
+        if (disposed || selectGen !== gen) return
+        updateTimeline(trimmed, prev => ({
+          ...prev,
+          error: err instanceof Error ? err.message : String(err),
+        }))
+        return
+      }
+    }
+
+    if (disposed || selectGen !== gen || normalizeApsisSessionId(activeRoomId) !== norm) return
+    const alreadySubscribed = activeStreamRoomNorm === norm && unsubRoomStream !== null
+    const shouldBackfill =
+      !loadedMessageRooms.has(norm) || needsBackfillRooms.has(norm) || !alreadySubscribed
+    needsBackfillRooms.delete(norm)
+    bindRoomStream(trimmed)
+    if (shouldBackfill) {
+      await loadMessages(trimmed)
+    }
+  }
+
+  const loadEarlierMessages = async (sessionId: string): Promise<void> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    const timeline = timelines.get(norm)
+    if (!timeline || !timeline.hasMore || timeline.loadingOlder || timeline.nextBeforeSeq === null) {
+      return
+    }
+    await loadMessages(sessionId, {
+      beforeSeq: timeline.nextBeforeSeq,
+      limit: defaultLimit,
+    })
+  }
+
+  const createRoom = async (input: LoungeCreateInput): Promise<LoungeRoomSummary> => {
+    const client = requireGroupClient()
+    const payload = {
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.topic !== undefined ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) } : {}),
+      memberAgentIds: [...input.memberAgentIds],
+      ...(input.maxRelayHops !== undefined ? { maxRelayHops: input.maxRelayHops } : {}),
+      ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
+      ...(input.memoryMode !== undefined ? { memoryMode: input.memoryMode } : {}),
+      ...(input.hideHumanIdentity !== undefined
+        ? { hideHumanIdentity: input.hideHumanIdentity }
+        : {}),
+      ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+    }
+
+    const view =
+      typeof client.createGroup === 'function'
+        ? await client.createGroup(payload)
+        : typeof client.invokeAction === 'function'
+          ? await client.invokeAction<ApsisGroupSessionViewLike>({
+              action: 'create_group',
+              ...payload,
+            })
+          : (() => {
+              throw new Error('Group chat client does not support createGroup')
+            })()
+
+    if (disposed) {
+      const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+      return normalizeRoomSummary(
+        view,
+        profileMap,
+        getClients().memory?.store.getSnapshot() ?? null,
+        undefined,
+        stateBox.get().defaultRoutingMode,
+        stateBox.get().defaultMaxRelayHops,
+      )
+    }
+
+    const norm = normalizeApsisSessionId(view.sessionId)
+    const latestSnap = getClients().groupChat?.store.getSnapshot() ?? null
+    const alreadyInSnap = Boolean(
+      latestSnap?.groups?.some(g => normalizeApsisSessionId(g.sessionId) === norm),
+    )
+    if (alreadyInSnap) {
+      pendingCreatedRooms.delete(norm)
+      roomOverrides.set(norm, { view, baseRevision: latestSnap?.revision })
+    } else {
+      pendingCreatedRooms.set(norm, {
+        view,
+        baseRevision: latestSnap?.revision,
+        snapshotsSeen: 0,
+      })
+    }
+    selectGen += 1
+    activeRoomId = view.sessionId
+    ensureTimeline(view.sessionId)
+    loadedMessageRooms.add(norm)
+    needsBackfillRooms.delete(norm)
+    syncState()
+    bindRoomStream(view.sessionId)
+
+    const room = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (room) return room
+    const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+    return normalizeRoomSummary(
+      view,
+      profileMap,
+      getClients().memory?.store.getSnapshot() ?? null,
+      undefined,
+      stateBox.get().defaultRoutingMode,
+      stateBox.get().defaultMaxRelayHops,
+    )
+  }
+
+  const updateRoom = async (input: LoungeRosterUpdateInput): Promise<LoungeRoomSummary> => {
+    const client = requireGroupClient()
+    const patch = {
+      ...(input.title !== undefined ? { title: input.title } : {}),
+      ...(input.topic !== undefined
+        ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) }
+        : {}),
+      ...(input.memberAgentIds !== undefined ? { memberAgentIds: [...input.memberAgentIds] } : {}),
+      ...(input.maxRelayHops !== undefined ? { maxRelayHops: input.maxRelayHops } : {}),
+      ...(input.routingMode !== undefined ? { routingMode: input.routingMode } : {}),
+      ...(input.hideHumanIdentity !== undefined
+        ? { hideHumanIdentity: input.hideHumanIdentity }
+        : {}),
+    }
+    const payload = {
+      sessionId: input.sessionId,
+      ...patch,
+    }
+
+    const view =
+      typeof client.updateRoster === 'function'
+        ? client.updateRoster.length >= 2
+          ? await (
+              client.updateRoster as unknown as (
+                sessionId: string,
+                p: typeof patch,
+              ) => Promise<ApsisGroupSessionViewLike>
+            )(input.sessionId, patch)
+          : await client.updateRoster(payload)
+        : typeof client.invokeAction === 'function'
+          ? await client.invokeAction<ApsisGroupSessionViewLike>({
+              action: 'update_roster',
+              ...payload,
+            })
+          : (() => {
+              throw new Error('Group chat client does not support updateRoster')
+            })()
+
+    const norm = normalizeApsisSessionId(view.sessionId)
+    if (disposed) {
+      const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+      return normalizeRoomSummary(
+        view,
+        profileMap,
+        getClients().memory?.store.getSnapshot() ?? null,
+        relayOverrides.get(norm)?.relay,
+        stateBox.get().defaultRoutingMode,
+        stateBox.get().defaultMaxRelayHops,
+      )
+    }
+
+    const latestSnap = getClients().groupChat?.store.getSnapshot() ?? null
+    roomOverrides.set(norm, { view, baseRevision: latestSnap?.revision })
+    syncState()
+    const room = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (room) return room
+    const profileMap = buildProfileMap(getClients().agentProfile?.store.getSnapshot()?.profiles)
+    return normalizeRoomSummary(
+      view,
+      profileMap,
+      getClients().memory?.store.getSnapshot() ?? null,
+      relayOverrides.get(norm)?.relay,
+      stateBox.get().defaultRoutingMode,
+      stateBox.get().defaultMaxRelayHops,
+    )
+  }
+
+  const sendMessage = async (input: LoungeSendMessageInput): Promise<void> => {
+    if (disposed) return
+    const client = requireGroupClient()
+    const trimmedText = typeof input.text === 'string' ? input.text.trim() : ''
+    const drafts = input.attachments ?? []
+    if (!trimmedText && drafts.length === 0) {
+      return
+    }
+
+    const norm = normalizeApsisSessionId(input.sessionId)
+    const currentRoom = stateBox
+      .get()
+      .rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (currentRoom?.state === 'indexed') {
+      await api.openRoom(input.sessionId)
+      if (disposed) return
+    }
+
+    const clientNonce = `opt-${String(Date.now())}-${String(++nonceSeq)}`
+    const currentTimeline = ensureTimeline(input.sessionId)
+    const maxSeq = currentTimeline.messages.reduce((max, m) => Math.max(max, m.seq), 0)
+    const optimisticMessage: LoungeMessage = {
+      id: clientNonce,
+      seq: maxSeq + 1,
+      role: 'user',
+      text: trimmedText,
+      ...(drafts.length > 0
+        ? {
+            attachments: drafts.map(att => ({
+              id: att.id,
+              kind: att.kind,
+              name: att.name,
+              mimeType: att.mimeType,
+              sizeBytes: att.sizeBytes,
+              ...(att.previewUrl ? { previewUrl: att.previewUrl } : {}),
+              ...(att.textPreview ? { textPreview: att.textPreview } : {}),
+            })),
+          }
+        : {}),
+      createdAt: Date.now(),
+      optimistic: true,
+      clientNonce,
+    }
+
+    updateTimeline(input.sessionId, prev => ({
+      ...prev,
+      error: null,
+      messages: sortTimelineMessages([...prev.messages, optimisticMessage]),
+    }))
+
+    const wireAttachments: readonly ApsisGroupAttachmentInputLike[] | undefined =
+      drafts.length > 0
+        ? drafts.map(att => ({
+            kind: att.kind,
+            name: att.name,
+            mimeType: att.mimeType,
+            dataBase64: att.dataBase64,
+          }))
+        : undefined
+
+    try {
+      if (typeof client.sendMessage === 'function') {
+        await client.sendMessage({
+          sessionId: input.sessionId,
+          ...(trimmedText ? { text: trimmedText } : {}),
+          ...(wireAttachments ? { attachments: wireAttachments } : {}),
+        })
+      } else if (typeof client.invokeAction === 'function') {
+        await client.invokeAction({
+          action: 'send_message',
+          sessionId: input.sessionId,
+          ...(trimmedText ? { text: trimmedText } : {}),
+          ...(wireAttachments ? { attachments: wireAttachments } : {}),
+        })
+      } else {
+        throw new Error('Group chat client does not support sendMessage')
+      }
+
+      if (!disposed && typeof client.subscribeRoomStream !== 'function') {
+        void loadMessages(input.sessionId).catch(() => {})
+      }
+    } catch (err) {
+      if (!disposed) {
+        updateTimeline(input.sessionId, prev => ({
+          ...prev,
+          messages: prev.messages.filter(m => m.clientNonce !== clientNonce),
+          error: err instanceof Error ? err.message : String(err),
+        }))
+      }
+      throw err
+    }
+  }
+
+  const stopRelay = async (sessionId: string, abortActiveStream = true): Promise<void> => {
+    const client = requireGroupClient()
+    if (typeof client.stopRelay === 'function') {
+      await client.stopRelay(sessionId, abortActiveStream)
+      return
+    }
+    if (typeof client.invokeAction === 'function') {
+      await client.invokeAction({
+        action: 'stop_relay',
+        sessionId,
+        abortActiveStream,
+      })
+      return
+    }
+    throw new Error('Group chat client does not support stopRelay')
+  }
+
+  const compactRoom = async (sessionId: string, keepRecentMessages?: number): Promise<void> => {
+    const client = requireGroupClient()
+    if (typeof client.invokeAction === 'function') {
+      await client.invokeAction({
+        action: 'compact_group',
+        sessionId,
+        ...(keepRecentMessages !== undefined ? { keepRecentMessages } : {}),
+      })
+    } else if (typeof client.compactGroup === 'function') {
+      await client.compactGroup(
+        sessionId,
+        keepRecentMessages !== undefined ? { keepRecentMessages } : undefined,
+      )
+    } else {
+      throw new Error('Group chat client does not support compactGroup')
+    }
+    if (disposed) return
+    await loadMessages(sessionId)
+  }
+
+  const deleteRoom = async (sessionId: string): Promise<void> => {
+    const client = requireGroupClient()
+    const norm = normalizeApsisSessionId(sessionId)
+    if (typeof client.deleteGroup === 'function') {
+      await client.deleteGroup(sessionId)
+    } else if (typeof client.invokeAction === 'function') {
+      await client.invokeAction({
+        action: 'delete_group',
+        sessionId,
+      })
+    } else {
+      throw new Error('Group chat client does not support deleteGroup')
+    }
+
+    if (disposed) return
+    if (activeStreamRoomNorm === norm) {
+      disconnectRoomStream()
+    }
+    timelines.delete(norm)
+    relayOverrides.delete(norm)
+    roomOverrides.delete(norm)
+    pendingCreatedRooms.delete(norm)
+    loadedMessageRooms.delete(norm)
+    needsBackfillRooms.delete(norm)
+
+    if (activeRoomId && normalizeApsisSessionId(activeRoomId) === norm) {
+      selectGen += 1
+      const remaining = stateBox
+        .get()
+        .rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
+      activeRoomId = remaining[0]?.sessionId ?? null
+    }
+    syncState()
+    if (!disposed && activeRoomId) {
+      bindRoomStream(activeRoomId)
+    }
+  }
+
+  const refresh = async (): Promise<void> => {
+    if (disposed) return
+    rebindServices()
+    const clients = getClients()
+    await Promise.all([
+      clients.groupChat?.refresh?.() ?? Promise.resolve(),
+      clients.agentProfile?.refresh?.() ?? Promise.resolve(),
+      clients.memory?.refresh?.() ?? Promise.resolve(),
+    ])
+    if (disposed) return
+    syncState()
+    if (activeRoomId && clients.groupChat) {
+      await loadMessages(activeRoomId).catch(() => {})
+    }
+  }
+
+  const api: LoungeAdapter = {
+    state: stateBox.observable,
+    locale: localeBox.observable,
+    setLocale(next) {
+      if (disposed) return
+      const localeService = softService<LocaleServiceLike>(ctx, 'locale')
+      localeService?.setLocale?.(next)
+      if (!options.localeObservable && typeof localeService?.subscribe !== 'function') {
+        localeBox.set(next)
+      }
+    },
+    refresh,
+    selectRoom,
+    openRoom,
+    loadMessages,
+    loadEarlierMessages,
+    createRoom,
+    updateRoom,
+    sendMessage,
+    stopRelay,
+    compactRoom,
+    deleteRoom,
+    prepareAttachments: prepareLoungeAttachments,
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const cleanup of [...cleanups].reverse()) {
+        try {
+          cleanup()
+        } catch {
+          // Ignore teardown errors.
+        }
+      }
+      cleanups.length = 0
+      stateBox.clear()
+      localeBox.clear()
+    },
+  }
+
+  return api
+}
+
+// ---------------------------------------------------------------------------
+// 2. Deterministic Mock Lounge Adapter (Showcase & Unit Tests — 7 Scenarios)
+// ---------------------------------------------------------------------------
+
+/** Fixed deterministic timestamp (`2026-12-03T12:00:00.000Z`) for reproducible Showcase screenshots. */
+export const LOUNGE_MOCK_FIXED_NOW_MS = Date.UTC(2026, 11, 3, 12, 0, 0)
+
+function createMockProfiles(): readonly LoungeMember[] {
+  return [
+    {
+      agentId: 'architect',
+      displayName: 'Architect',
+      bio: 'System architecture, interfaces, and modular boundaries',
+      accentColor: AGENT_ACCENT_PRESETS[0]!.hex,
+      primaryModel: { provider: 'openai', model: 'gpt-5.2' },
+    },
+    {
+      agentId: 'researcher',
+      displayName: 'Researcher',
+      bio: 'Technical research, benchmarks, and evidence synthesis',
+      accentColor: AGENT_ACCENT_PRESETS[1]!.hex,
+      primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4' },
+    },
+    {
+      agentId: 'critic',
+      displayName: 'Critic',
+      bio: 'Edge-case review, race detection, and failure-mode analysis',
+      accentColor: AGENT_ACCENT_PRESETS[2]!.hex,
+      primaryModel: { provider: 'deepseek', model: 'deepseek-reasoner' },
+    },
+    {
+      agentId: 'editor',
+      displayName: 'Editor',
+      bio: 'Documentation clarity, concise copy, and information hierarchy',
+      accentColor: AGENT_ACCENT_PRESETS[5]!.hex,
+      primaryModel: { provider: 'google', model: 'gemini-2.5-pro' },
+    },
+  ]
+}
+
+function createSampleCodeMessage(isZh: boolean): string {
+  if (isZh) {
+    return [
+      '### 建议采用按房间隔离的事件订阅',
+      '',
+      '为避免跨轮次切换时把上一位发言者的流式增量写错位置，每个实时草稿都必须以 `attemptId` 为主键并校验 `agentId`：',
+      '',
+      '```ts',
+      'export interface StreamFrame {',
+      '  readonly attemptId: string',
+      '  readonly agentId: string',
+      '  readonly deltaText?: string',
+      '}',
+      '',
+      'export function appendDraftDelta(',
+      '  drafts: Map<string, { agentId: string; text: string }>,',
+      '  frame: StreamFrame,',
+      '): void {',
+      '  const entry = drafts.get(frame.attemptId)',
+      '  if (!entry || entry.agentId !== frame.agentId) return',
+      '  if (frame.deltaText) entry.text += frame.deltaText',
+      '}',
+      '```',
+      '',
+      '@Researcher 麻烦核对一下 `150ms` 节流窗口下快速接力时的实测延迟，再请 @Critic 看看中断边界。',
+    ].join('\n')
+  }
+  return [
+    '### Per-room isolated stream subscriptions',
+    '',
+    'To prevent cross-speaker misattribution during rapid relay handoffs, key every live draft by `attemptId` and guard on `agentId`:',
+    '',
+    '```ts',
+    'export interface StreamFrame {',
+    '  readonly attemptId: string',
+    '  readonly agentId: string',
+    '  readonly deltaText?: string',
+    '}',
+    '',
+    'export function appendDraftDelta(',
+    '  drafts: Map<string, { agentId: string; text: string }>,',
+    '  frame: StreamFrame,',
+    '): void {',
+    '  const entry = drafts.get(frame.attemptId)',
+    '  if (!entry || entry.agentId !== frame.agentId) return',
+    '  if (frame.deltaText) entry.text += frame.deltaText',
+    '}',
+    '```',
+    '',
+    '@Researcher could you verify observed handoff latency under a `150ms` throttle, and @Critic check interrupt edge cases?',
+  ].join('\n')
+}
+
+/**
+ * Creates a deterministic, strictly neutral mock `LoungeAdapter` supporting all 7 Showcase scenarios:
+ * `'active-chat' | 'relay-streaming' | 'mention-picker' | 'room-drawer' | 'create-room' | 'empty' | 'unavailable'`.
+ */
+export function createMockLoungeAdapter(
+  scenarioOrOptions: LoungeMockScenario | MockLoungeAdapterOptions = 'active-chat',
+): LoungeAdapter {
+  const opts: MockLoungeAdapterOptions =
+    typeof scenarioOrOptions === 'string' ? { scenario: scenarioOrOptions } : scenarioOrOptions
+  const scenario: LoungeMockScenario = opts.scenario ?? 'active-chat'
+  const nowMs = opts.nowMs ?? LOUNGE_MOCK_FIXED_NOW_MS
+  const initialLocale: LoungeLocale = opts.initialLocale ?? 'zh'
+  const isZh = initialLocale === 'zh'
+
+  let disposed = false
+  const profiles = createMockProfiles()
+  const profileById = new Map<string, LoungeMember>(profiles.map(p => [p.agentId, p]))
+  const pickMembers = (ids: readonly string[]): readonly LoungeMember[] =>
+    ids.map(id => profileById.get(id)!).filter(Boolean)
+
+  const iso = (offsetMinutes: number): string =>
+    new Date(nowMs - offsetMinutes * 60_000).toISOString()
+
+  const localeBox = createBox<LoungeLocale>(initialLocale)
+  const cleanups: (() => void)[] = []
+  if (opts.localeObservable) {
+    cleanups.push(attachLocaleMirror(opts.localeObservable, localeBox, () => disposed))
+  }
+
+  let nextRoomSeq = 10
+  let nextMsgSeq = 200
+
+  const makeInitialState = (): LoungeSnapshot => {
+    if (scenario === 'unavailable') {
+      return {
+        available: false,
+        memoryConnected: true,
+        defaultRoutingMode: 'mention_and_judge',
+        defaultMaxRelayHops: 3,
+        humanDisplayName: isZh ? '你' : 'User',
+        interruptActiveStreamOnUserMessage: true,
+        enablePerTurnMemoryRecall: true,
+        sharePublicFactsInGroup: true,
+        rooms: [],
+        availableProfiles: profiles,
+        activeRoomId: null,
+        timelines: {},
+        lastError: null,
+      }
+    }
+
+    if (scenario === 'empty') {
+      return {
+        available: true,
+        memoryConnected: true,
+        defaultRoutingMode: 'mention_and_judge',
+        defaultMaxRelayHops: 3,
+        humanDisplayName: isZh ? '你' : 'User',
+        interruptActiveStreamOnUserMessage: true,
+        enablePerTurnMemoryRecall: true,
+        sharePublicFactsInGroup: true,
+        rooms: [],
+        availableProfiles: profiles,
+        activeRoomId: null,
+        timelines: {},
+        lastError: null,
+      }
+    }
+
+    const room1MemberIds =
+      scenario === 'mention-picker'
+        ? (['architect', 'researcher', 'critic', 'editor'] as const)
+        : (['architect', 'researcher', 'critic'] as const)
+
+    const isStreamingScenario = scenario === 'relay-streaming'
+
+    const room1: LoungeRoomSummary = {
+      sessionId: 'room-arch-review',
+      groupId: 'grp_arch0001',
+      title: isZh ? '架构评审室' : 'Architecture Review',
+      topic: isZh
+        ? '多角色实时流隔离、接力预算与中性压缩边界'
+        : 'Multi-speaker stream isolation, relay budget, and neutral compaction',
+      state: 'loaded',
+      memberAgentIds: [...room1MemberIds],
+      members: pickMembers(room1MemberIds),
+      maxRelayHops: 3,
+      routingMode: 'mention_and_judge',
+      memoryMode: 'readonly',
+      memoryModeLocked: true,
+      hideHumanIdentity: false,
+      relay: isStreamingScenario
+        ? {
+            phase: 'speaking',
+            thinkingAgentId: 'researcher',
+            activeSpeakerName: 'Researcher',
+            activeAttemptId: 'mock-att-live-1',
+            queuedAgentIds: ['critic'],
+            remainingRelayHops: 2,
+            interruptedByUser: false,
+            activeTurn: 4,
+            currentRelayHop: 1,
+            lastSpeakerAgentId: 'architect',
+          }
+        : {
+            phase: 'idle',
+            thinkingAgentId: null,
+            activeSpeakerName: null,
+            activeAttemptId: null,
+            queuedAgentIds: [],
+            remainingRelayHops: 3,
+            interruptedByUser: false,
+            activeTurn: 3,
+            currentRelayHop: 0,
+            lastSpeakerAgentId: 'critic',
+          },
+      speakerAttributionCount: 3,
+      createdAt: iso(95),
+      updatedAt: iso(2),
+    }
+
+    const room2: LoungeRoomSummary = {
+      sessionId: 'room-doc-polish',
+      groupId: 'grp_docs0002',
+      title: isZh ? '文档润色间' : 'Documentation Desk',
+      topic: isZh ? '无痕模式下审校发布说明与接口约定' : 'Review release notes and API docs in incognito mode',
+      state: 'loaded',
+      memberAgentIds: ['researcher', 'editor'],
+      members: pickMembers(['researcher', 'editor']),
+      maxRelayHops: 2,
+      routingMode: 'round_robin',
+      memoryMode: 'incognito',
+      memoryModeLocked: false,
+      hideHumanIdentity: false,
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeSpeakerName: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 2,
+        interruptedByUser: false,
+        activeTurn: 0,
+        currentRelayHop: 0,
+        lastSpeakerAgentId: null,
+      },
+      speakerAttributionCount: 0,
+      createdAt: iso(180),
+      updatedAt: iso(35),
+    }
+
+    const room3: LoungeRoomSummary = {
+      sessionId: 'room-cold-archive',
+      groupId: 'grp_cold0003',
+      title: isZh ? '季度复盘档案' : 'Quarterly Retrospective',
+      topic: isZh ? '已落盘的冷房间示例，点击后按需唤醒' : 'Persisted cold room activated on demand',
+      state: 'indexed',
+      memberAgentIds: ['architect', 'researcher', 'critic', 'editor'],
+      members: pickMembers(['architect', 'researcher', 'critic', 'editor']),
+      maxRelayHops: 4,
+      routingMode: 'mention_only',
+      memoryMode: 'readonly',
+      memoryModeLocked: true,
+      hideHumanIdentity: false,
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeSpeakerName: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: 4,
+        interruptedByUser: false,
+        activeTurn: 6,
+        currentRelayHop: 0,
+        lastSpeakerAgentId: 'editor',
+      },
+      speakerAttributionCount: 6,
+      createdAt: iso(1440),
+      updatedAt: iso(320),
+    }
+
+    const arch = profileById.get('architect')!
+    const res = profileById.get('researcher')!
+    const crit = profileById.get('critic')!
+
+    const room1Messages: LoungeMessage[] = [
+      {
+        id: 'mock-msg-compact-1',
+        seq: 10,
+        role: 'compaction',
+        text: isZh
+          ? '此前 6 轮讨论确认了三项共识：\n- 群聊房间复用标准会话持久化，但单独屏蔽单聊侧栏归属；\n- 每位成员发言前仅在内存投影阶段只读召回自身长期记忆，不回写；\n- 压缩纪要统一采用第三人称中性记录，自动剔除所有私有召回和推理片段。'
+          : 'Summary of 6 earlier turns:\n- Group rooms reuse durable session storage while remaining isolated from single-chat drawers.\n- Each speaker performs ephemeral read-only personal recall during projection without writing back.\n- Compaction digests use neutral third-person notes and strip all private recalls and reasoning.',
+        createdAt: nowMs - 40 * 60_000,
+      },
+      {
+        id: 'mock-msg-user-1',
+        seq: 11,
+        role: 'user',
+        text: isZh
+          ? '@Architect @Critic 我们准备接入独立房间 SSE 流来绕过 150ms 节流，请给出一份最小可落地的增量归属方案，并检查中止竞态。'
+          : '@Architect @Critic We are adding a dedicated per-room SSE stream to bypass the 150ms throttle. Propose a minimal delta attribution model and check interrupt races.',
+        attachments: [
+          {
+            id: 'mock-att-spec',
+            kind: 'file',
+            name: 'relay-contract.md',
+            mimeType: 'text/markdown',
+            sizeBytes: 1842,
+            textPreview: '# Relay Stream Contract — attemptId + agentId binding',
+          },
+        ],
+        createdAt: nowMs - 14 * 60_000,
+      },
+      {
+        id: 'mock-msg-arch-1',
+        seq: 12,
+        role: 'assistant',
+        text: createSampleCodeMessage(isZh),
+        createdAt: nowMs - 12 * 60_000,
+        speaker: {
+          agentId: arch.agentId,
+          displayName: arch.displayName,
+          accentColor: arch.accentColor,
+          relayHop: 1,
+          turn: 2,
+          provider: 'openai',
+          model: 'gpt-5.2',
+          recallSummary: [
+            { itemId: 'mem_arch_01', sinceDate: '2026-11-28', sourceKind: 'session' },
+            { itemId: 'mem_arch_02', sinceDate: '2026-12-01', sourceKind: 'manual' },
+          ],
+        },
+      },
+      {
+        id: 'mock-msg-res-1',
+        seq: 13,
+        role: 'assistant',
+        text: isZh
+          ? '实测在连续两跳交接间隔小于 `90ms` 时，共享主题节流确实会把上一位发言者的尾帧和下一位首帧合并。独立房间流参考 [EventSource 规范](https://html.spec.whatwg.org/multipage/server-sent-events.html) 按帧直推后，端到端首字延迟稳定在 **35ms** 以内。'
+          : 'Measured handoffs under `90ms` confirmed that shared-topic throttling coalesces tail and head frames across speakers. Direct per-room streaming per the [Server-Sent Events spec](https://html.spec.whatwg.org/multipage/server-sent-events.html) keeps first-token latency under **35ms**.',
+        createdAt: nowMs - 9 * 60_000,
+        speaker: {
+          agentId: res.agentId,
+          displayName: res.displayName,
+          accentColor: res.accentColor,
+          relayHop: 2,
+          turn: 2,
+          provider: 'anthropic',
+          model: 'claude-sonnet-4',
+          recallSummary: [{ itemId: 'mem_res_04', sinceDate: '2026-11-30', sourceKind: 'session' }],
+        },
+      },
+      {
+        id: 'mock-msg-crit-1',
+        seq: 14,
+        role: 'assistant',
+        text: isZh
+          ? '> 中止竞态需要注意两点：\n\n1. `stop_relay` 后仍可能收到一条尾部 `stream_end(interrupted: true)`，草稿应保留直到 `message_committed` 落盘，避免画面闪烁。\n2. 手动执行中性压缩前必须校验 `thinkingAgentId === null && queuedAgentIds.length === 0`，否则返回 `409 APSIS_GROUP_BUSY`。'
+          : '> Two edge cases to guard on interrupts:\n\n1. A trailing `stream_end(interrupted: true)` can arrive right after `stop_relay`; keep the draft visible until `message_committed` arrives to prevent flicker.\n2. Manual neutral compaction must reject active relays with `409 APSIS_GROUP_BUSY`.',
+        createdAt: nowMs - 5 * 60_000,
+        speaker: {
+          agentId: crit.agentId,
+          displayName: crit.displayName,
+          accentColor: crit.accentColor,
+          relayHop: 3,
+          turn: 2,
+          provider: 'deepseek',
+          model: 'deepseek-reasoner',
+        },
+      },
+    ]
+
+    const liveDrafts: LoungeLiveDraft[] = isStreamingScenario
+      ? [
+          {
+            attemptId: 'mock-att-live-1',
+            sessionId: room1.sessionId,
+            agentId: res.agentId,
+            displayName: res.displayName,
+            accentColor: res.accentColor,
+            relayHop: 1,
+            reasoning: isZh
+              ? '正在比对冷房间唤醒与实时订阅的先后顺序，确保不会漏掉首条 relay_phase 事件…'
+              : 'Comparing cold-room activation ordering against SSE attachment to ensure zero missed relay_phase events…',
+            text: isZh
+              ? '补充一条边界建议：当房间从 `indexed` 状态被唤醒时，先等待 `open_group` 返回 `loaded` 后再建立房间实时流，同时保持 `get_messages` 的乐观去重逻辑，这样即使首条消息紧随其后也不会出现重复气泡。'
+              : 'One additional guard: when activating a cold `indexed` room, await `open_group` before attaching the per-room SSE stream while keeping optimistic deduplication active in `get_messages`…',
+            startedAt: nowMs - 8_000,
+          },
+        ]
+      : []
+
+    return {
+      available: true,
+      memoryConnected: true,
+      defaultRoutingMode: 'mention_and_judge',
+      defaultMaxRelayHops: 3,
+      humanDisplayName: isZh ? '你' : 'User',
+      interruptActiveStreamOnUserMessage: true,
+      enablePerTurnMemoryRecall: true,
+      sharePublicFactsInGroup: true,
+      rooms: [room1, room2, room3],
+      availableProfiles: profiles,
+      activeRoomId: scenario === 'create-room' ? null : room1.sessionId,
+      timelines: {
+        [room1.sessionId]: {
+          sessionId: room1.sessionId,
+          messages: room1Messages,
+          liveDrafts,
+          hasMore: true,
+          nextBeforeSeq: 10,
+          loading: false,
+          loadingOlder: false,
+          streamConnected: true,
+          error: null,
+        },
+        [room2.sessionId]: {
+          sessionId: room2.sessionId,
+          messages: [],
+          liveDrafts: [],
+          hasMore: false,
+          nextBeforeSeq: null,
+          loading: false,
+          loadingOlder: false,
+          streamConnected: true,
+          error: null,
+        },
+      },
+      lastError: null,
+    }
+  }
+
+  const stateBox = createBox<LoungeSnapshot>(makeInitialState())
+
+  const updateState = (updater: (prev: LoungeSnapshot) => LoungeSnapshot): void => {
+    if (!disposed) {
+      stateBox.set(updater(stateBox.get()))
+    }
+  }
+
+  const openRoom = async (sessionId: string): Promise<LoungeRoomSummary> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    let found: LoungeRoomSummary | undefined
+    updateState(prev => {
+      const nextRooms = prev.rooms.map(room => {
+        if (normalizeApsisSessionId(room.sessionId) !== norm) return room
+        const activated: LoungeRoomSummary = { ...room, state: 'loaded' }
+        found = activated
+        return activated
+      })
+      const existingTimeline = prev.timelines[sessionId]
+      return {
+        ...prev,
+        rooms: nextRooms,
+        timelines: existingTimeline
+          ? prev.timelines
+          : {
+              ...prev.timelines,
+              [sessionId]: { ...createEmptyTimeline(sessionId), streamConnected: true },
+            },
+      }
+    })
+    if (!found) {
+      const err = new Error(`Group room "${sessionId}" not found`) as Error & { code?: string }
+      err.code = 'APSIS_GROUP_NOT_FOUND'
+      throw err
+    }
+    return found
+  }
+
+  let mockSelectGen = 0
+
+  const selectRoom = async (sessionId: string | null): Promise<void> => {
+    if (disposed) return
+    const gen = ++mockSelectGen
+    if (!sessionId) {
+      updateState(prev => ({ ...prev, activeRoomId: null }))
+      return
+    }
+    const norm = normalizeApsisSessionId(sessionId)
+    const target = stateBox.get().rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    const resolvedId = target?.sessionId ?? sessionId
+    updateState(prev => ({
+      ...prev,
+      activeRoomId: resolvedId,
+      timelines: prev.timelines[resolvedId]
+        ? prev.timelines
+        : {
+            ...prev.timelines,
+            [resolvedId]: {
+              ...createEmptyTimeline(resolvedId),
+              streamConnected: true,
+            },
+          },
+    }))
+    if (target?.state === 'indexed') {
+      await api.openRoom(target.sessionId)
+      if (disposed || mockSelectGen !== gen) return
+    }
+  }
+
+  const loadMessages = async (sessionId: string): Promise<void> => {
+    updateState(prev => {
+      if (prev.timelines[sessionId]) return prev
+      return {
+        ...prev,
+        timelines: {
+          ...prev.timelines,
+          [sessionId]: { ...createEmptyTimeline(sessionId), streamConnected: true },
+        },
+      }
+    })
+  }
+
+  const loadEarlierMessages = async (sessionId: string): Promise<void> => {
+    const curLocale = localeBox.get()
+    const zh = curLocale === 'zh'
+    const arch = profileById.get('architect')!
+    updateState(prev => {
+      const tl = prev.timelines[sessionId]
+      if (!tl || !tl.hasMore) return prev
+      const earlier: LoungeMessage[] = [
+        {
+          id: `mock-earlier-u-${String(++nextMsgSeq)}`,
+          seq: 1,
+          role: 'user',
+          text: zh
+            ? '先对齐一下群聊房间和单聊侧栏的隔离规则吧。'
+            : 'Let us align on isolation rules between group rooms and single-chat drawers first.',
+          createdAt: nowMs - 75 * 60_000,
+        },
+        {
+          id: `mock-earlier-a-${String(++nextMsgSeq)}`,
+          seq: 2,
+          role: 'assistant',
+          text: zh
+            ? '群聊会话标记为 `group` 并在侧栏过滤层直接排除，确保不会泄漏到默认角色的单聊列表中。'
+            : 'Group sessions carry the `group` reason and are filtered out of single-character drawers so they never leak into the default profile list.',
+          createdAt: nowMs - 72 * 60_000,
+          speaker: {
+            agentId: arch.agentId,
+            displayName: arch.displayName,
+            accentColor: arch.accentColor,
+            relayHop: 1,
+            turn: 1,
+          },
+        },
+      ]
+      return {
+        ...prev,
+        timelines: {
+          ...prev.timelines,
+          [sessionId]: {
+            ...tl,
+            messages: sortTimelineMessages([...earlier, ...tl.messages]),
+            hasMore: false,
+            nextBeforeSeq: null,
+          },
+        },
+      }
+    })
+  }
+
+  const createRoom = async (input: LoungeCreateInput): Promise<LoungeRoomSummary> => {
+    const distinctIds = [...new Set(input.memberAgentIds.filter(id => profileById.has(id)))]
+    if (distinctIds.length < LOUNGE_MIN_MEMBERS) {
+      const err = new Error('At least 2 members are required') as Error & { code?: string }
+      err.code = 'APSIS_GROUP_BAD_REQUEST'
+      throw err
+    }
+    const id = `room-mock-${String(++nextRoomSeq)}`
+    const maxHops = clampRelayHops(input.maxRelayHops, 3)
+    const createdAt = new Date(nowMs).toISOString()
+    const room: LoungeRoomSummary = {
+      sessionId: id,
+      groupId: `grp_mock${String(nextRoomSeq)}`,
+      title: input.title?.trim() ?? '',
+      topic: input.topic?.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) ?? '',
+      state: 'loaded',
+      memberAgentIds: distinctIds,
+      members: pickMembers(distinctIds),
+      maxRelayHops: maxHops,
+      routingMode: normalizeRoutingMode(input.routingMode),
+      memoryMode: normalizeMemoryMode(input.memoryMode),
+      memoryModeLocked: false,
+      hideHumanIdentity: Boolean(input.hideHumanIdentity),
+      relay: {
+        phase: 'idle',
+        thinkingAgentId: null,
+        activeSpeakerName: null,
+        activeAttemptId: null,
+        queuedAgentIds: [],
+        remainingRelayHops: maxHops,
+        interruptedByUser: false,
+        activeTurn: 0,
+        currentRelayHop: 0,
+        lastSpeakerAgentId: null,
+      },
+      speakerAttributionCount: 0,
+      createdAt,
+      updatedAt: createdAt,
+    }
+
+    mockSelectGen += 1
+    updateState(prev => ({
+      ...prev,
+      rooms: [room, ...prev.rooms],
+      activeRoomId: room.sessionId,
+      timelines: {
+        ...prev.timelines,
+        [room.sessionId]: { ...createEmptyTimeline(room.sessionId), streamConnected: true },
+      },
+    }))
+    return room
+  }
+
+  const updateRoom = async (input: LoungeRosterUpdateInput): Promise<LoungeRoomSummary> => {
+    const norm = normalizeApsisSessionId(input.sessionId)
+    let updated: LoungeRoomSummary | undefined
+    updateState(prev => {
+      const nextRooms = prev.rooms.map(room => {
+        if (normalizeApsisSessionId(room.sessionId) !== norm) return room
+        const nextMemberIds =
+          input.memberAgentIds !== undefined
+            ? [...new Set(input.memberAgentIds.filter(id => profileById.has(id)))]
+            : [...room.memberAgentIds]
+        if (nextMemberIds.length < LOUNGE_MIN_MEMBERS) {
+          const err = new Error('At least 2 members are required') as Error & { code?: string }
+          err.code = 'APSIS_GROUP_BAD_REQUEST'
+          throw err
+        }
+        const nextMaxHops =
+          input.maxRelayHops !== undefined
+            ? clampRelayHops(input.maxRelayHops, room.maxRelayHops)
+            : room.maxRelayHops
+        const nextQueued = room.relay.queuedAgentIds.filter(id => nextMemberIds.includes(id))
+        const nextRoom: LoungeRoomSummary = {
+          ...room,
+          title: input.title !== undefined ? input.title.trim() : room.title,
+          topic:
+            input.topic !== undefined
+              ? input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH)
+              : room.topic,
+          memberAgentIds: nextMemberIds,
+          members: pickMembers(nextMemberIds),
+          maxRelayHops: nextMaxHops,
+          routingMode:
+            input.routingMode !== undefined
+              ? normalizeRoutingMode(input.routingMode, room.routingMode)
+              : room.routingMode,
+          hideHumanIdentity:
+            input.hideHumanIdentity !== undefined
+              ? input.hideHumanIdentity
+              : room.hideHumanIdentity,
+          relay: {
+            ...room.relay,
+            queuedAgentIds: nextQueued,
+            remainingRelayHops: Math.min(room.relay.remainingRelayHops, nextMaxHops),
+          },
+          updatedAt: new Date(nowMs).toISOString(),
+        }
+        updated = nextRoom
+        return nextRoom
+      })
+      return { ...prev, rooms: nextRooms }
+    })
+
+    if (!updated) {
+      const err = new Error(`Group room "${input.sessionId}" not found`) as Error & { code?: string }
+      err.code = 'APSIS_GROUP_NOT_FOUND'
+      throw err
+    }
+    return updated
+  }
+
+  const sendMessage = async (input: LoungeSendMessageInput): Promise<void> => {
+    const trimmed = typeof input.text === 'string' ? input.text.trim() : ''
+    const drafts = input.attachments ?? []
+    if (!trimmed && drafts.length === 0) return
+
+    const norm = normalizeApsisSessionId(input.sessionId)
+    const curLocale = localeBox.get()
+    const zh = curLocale === 'zh'
+
+    updateState(prev => {
+      const room = prev.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (!room) return prev
+      const tl = prev.timelines[room.sessionId] ?? createEmptyTimeline(room.sessionId)
+      const maxSeq = tl.messages.reduce((m, msg) => Math.max(m, msg.seq), 0)
+      const userMsg: LoungeMessage = {
+        id: `mock-u-${String(++nextMsgSeq)}`,
+        seq: maxSeq + 1,
+        role: 'user',
+        text: trimmed,
+        ...(drafts.length > 0
+          ? {
+              attachments: drafts.map(att => ({
+                id: att.id,
+                kind: att.kind,
+                name: att.name,
+                mimeType: att.mimeType,
+                sizeBytes: att.sizeBytes,
+                ...(att.previewUrl ? { previewUrl: att.previewUrl } : {}),
+                ...(att.textPreview ? { textPreview: att.textPreview } : {}),
+              })),
+            }
+          : {}),
+        createdAt: nowMs,
+      }
+
+      // Deterministic mock reply from first mentioned member or first roster member.
+      const lower = trimmed.toLowerCase()
+      const mentioned = room.members.find(
+        m =>
+          lower.includes(`@${m.agentId.toLowerCase()}`) ||
+          lower.includes(`@${m.displayName.toLowerCase()}`),
+      )
+      const responder = mentioned ?? room.members[0]!
+      const replyMsg: LoungeMessage = {
+        id: `mock-a-${String(++nextMsgSeq)}`,
+        seq: maxSeq + 2,
+        role: 'assistant',
+        text: zh
+          ? `收到，我这边顺着「${trimmed.slice(0, 48) || '附件内容'}」先整理一个要点方案供大家评审。`
+          : `Got it — outlining a concise proposal for "${trimmed.slice(0, 48) || 'the attachment'}" for the room to review.`,
+        createdAt: nowMs + 1000,
+        speaker: {
+          agentId: responder.agentId,
+          displayName: responder.displayName,
+          accentColor: responder.accentColor,
+          relayHop: 1,
+          turn: room.relay.activeTurn + 1,
+        },
+      }
+
+      const nextRoom: LoungeRoomSummary = {
+        ...room,
+        memoryModeLocked: true,
+        speakerAttributionCount: room.speakerAttributionCount + 1,
+        relay: {
+          ...room.relay,
+          phase: 'idle',
+          thinkingAgentId: null,
+          activeSpeakerName: null,
+          activeAttemptId: null,
+          queuedAgentIds: [],
+          remainingRelayHops: Math.max(0, room.maxRelayHops - 1),
+          interruptedByUser: false,
+          activeTurn: room.relay.activeTurn + 1,
+          currentRelayHop: 1,
+          lastSpeakerAgentId: responder.agentId,
+        },
+        updatedAt: new Date(nowMs + 1000).toISOString(),
+      }
+
+      return {
+        ...prev,
+        rooms: prev.rooms.map(r => (r.sessionId === room.sessionId ? nextRoom : r)),
+        timelines: {
+          ...prev.timelines,
+          [room.sessionId]: {
+            ...tl,
+            messages: sortTimelineMessages([...tl.messages, userMsg, replyMsg]),
+            liveDrafts: [],
+          },
+        },
+      }
+    })
+  }
+
+  const stopRelay = async (sessionId: string): Promise<void> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    updateState(prev => {
+      const room = prev.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+      if (!room) return prev
+      const tl = prev.timelines[room.sessionId] ?? createEmptyTimeline(room.sessionId)
+      let maxSeq = tl.messages.reduce((m, msg) => Math.max(m, msg.seq), 0)
+      const committedPartials: LoungeMessage[] = tl.liveDrafts
+        .filter(d => d.text.trim().length > 0)
+        .map(d => ({
+          id: `mock-int-${String(++nextMsgSeq)}`,
+          seq: ++maxSeq,
+          role: 'assistant',
+          text: d.text,
+          ...(d.reasoning ? { reasoning: d.reasoning } : {}),
+          createdAt: nowMs,
+          interrupted: true,
+          speaker: {
+            agentId: d.agentId,
+            displayName: d.displayName,
+            accentColor: d.accentColor,
+            ...(d.avatar ? { avatar: d.avatar } : {}),
+            relayHop: d.relayHop,
+            turn: room.relay.activeTurn,
+          },
+        }))
+
+      const nextRoom: LoungeRoomSummary = {
+        ...room,
+        relay: {
+          ...room.relay,
+          phase: 'idle',
+          thinkingAgentId: null,
+          activeSpeakerName: null,
+          activeAttemptId: null,
+          queuedAgentIds: [],
+          remainingRelayHops: 0,
+          interruptedByUser: true,
+        },
+      }
+
+      return {
+        ...prev,
+        rooms: prev.rooms.map(r => (r.sessionId === room.sessionId ? nextRoom : r)),
+        timelines: {
+          ...prev.timelines,
+          [room.sessionId]: {
+            ...tl,
+            messages: sortTimelineMessages([...tl.messages, ...committedPartials]),
+            liveDrafts: [],
+          },
+        },
+      }
+    })
+  }
+
+  const compactRoom = async (sessionId: string): Promise<void> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    const snap = stateBox.get()
+    const room = snap.rooms.find(r => normalizeApsisSessionId(r.sessionId) === norm)
+    if (!room) {
+      const err = new Error(`Group room "${sessionId}" not found`) as Error & { code?: string }
+      err.code = 'APSIS_GROUP_NOT_FOUND'
+      throw err
+    }
+    if (room.relay.thinkingAgentId !== null || room.relay.queuedAgentIds.length > 0) {
+      const err = new Error('Cannot compact while relay is active') as Error & { code?: string }
+      err.code = 'APSIS_GROUP_BUSY'
+      throw err
+    }
+
+    const zh = localeBox.get() === 'zh'
+    updateState(prev => {
+      const tl = prev.timelines[room.sessionId] ?? createEmptyTimeline(room.sessionId)
+      const maxSeq = tl.messages.reduce((m, msg) => Math.max(m, msg.seq), 0)
+      const compMsg: LoungeMessage = {
+        id: `mock-compact-${String(++nextMsgSeq)}`,
+        seq: maxSeq + 1,
+        role: 'compaction',
+        text: zh
+          ? '已将当前房间的历史讨论浓缩为第三人称中性纪要，并保留最近上下文。'
+          : 'Earlier room turns were condensed into a neutral third-person digest while preserving recent context.',
+        createdAt: nowMs,
+      }
+      return {
+        ...prev,
+        timelines: {
+          ...prev.timelines,
+          [room.sessionId]: {
+            ...tl,
+            messages: sortTimelineMessages([...tl.messages, compMsg]),
+          },
+        },
+      }
+    })
+  }
+
+  const deleteRoom = async (sessionId: string): Promise<void> => {
+    const norm = normalizeApsisSessionId(sessionId)
+    mockSelectGen += 1
+    updateState(prev => {
+      const nextRooms = prev.rooms.filter(r => normalizeApsisSessionId(r.sessionId) !== norm)
+      const nextTimelines = { ...prev.timelines }
+      delete nextTimelines[sessionId]
+      const nextActive =
+        prev.activeRoomId && normalizeApsisSessionId(prev.activeRoomId) === norm
+          ? (nextRooms[0]?.sessionId ?? null)
+          : prev.activeRoomId
+      return {
+        ...prev,
+        rooms: nextRooms,
+        activeRoomId: nextActive,
+        timelines: nextTimelines,
+      }
+    })
+  }
+
+  const api: LoungeAdapter = {
+    state: stateBox.observable,
+    locale: localeBox.observable,
+    setLocale(next) {
+      if (!disposed) {
+        localeBox.set(next)
+      }
+    },
+    async refresh() {
+      // Deterministic mock state is already current.
+    },
+    selectRoom,
+    openRoom,
+    loadMessages,
+    loadEarlierMessages,
+    createRoom,
+    updateRoom,
+    sendMessage,
+    stopRelay,
+    compactRoom,
+    deleteRoom,
+    prepareAttachments: prepareLoungeAttachments,
+    dispose() {
+      if (disposed) return
+      disposed = true
+      for (const cleanup of [...cleanups].reverse()) {
+        cleanup()
+      }
+      cleanups.length = 0
+      stateBox.clear()
+      localeBox.clear()
+    },
+  }
+
+  return api
+}

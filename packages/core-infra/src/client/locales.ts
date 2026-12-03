@@ -32,6 +32,15 @@ export type CoreInfraLocaleKey =
   | 'uiMode.switchToApsisDesc'
   | 'uiMode.switchToNativeDesc'
   | 'uiMode.toggleShortcutLabel'
+  | 'uiMode.sectionTitle'
+  | 'uiMode.currentModeLabel'
+  | 'uiMode.modeApsis'
+  | 'uiMode.modeNative'
+  | 'uiMode.returnToApsis'
+  | 'uiMode.bannerSwitchToApsis'
+  | 'uiMode.bannerSwitchToNative'
+  | 'uiMode.switching'
+  | 'uiMode.switchFailedPrefix'
   | 'fields.organizerModel'
   | 'fields.organizerModel.hint'
   | 'fields.judgeModel'
@@ -77,6 +86,15 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   'uiMode.switchToApsisDesc': '热切换到 Apsis 界面布局，免重启并自动记住选择。',
   'uiMode.switchToNativeDesc': '热切换回原生界面布局，免重启并自动记住选择。',
   'uiMode.toggleShortcutLabel': '切换 Apsis / 原生界面',
+  'uiMode.sectionTitle': '界面布局模式',
+  'uiMode.currentModeLabel': '当前界面',
+  'uiMode.modeApsis': 'Apsis 界面',
+  'uiMode.modeNative': '原生 DSH 界面',
+  'uiMode.returnToApsis': '返回 Apsis 界面',
+  'uiMode.bannerSwitchToApsis': '切换到 Apsis 界面',
+  'uiMode.bannerSwitchToNative': '切换到原生界面',
+  'uiMode.switching': '正在切换…',
+  'uiMode.switchFailedPrefix': '切换界面失败',
   'fields.organizerModel': '后台整理模型',
   'fields.organizerModel.hint': '用于空闲期记忆巩固与结构化提取；留空则自动跟随默认主模型。',
   'fields.judgeModel': '轻量判断模型',
@@ -123,6 +141,15 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   'uiMode.switchToApsisDesc': 'Hot-switch to the Apsis UI shell without restarting and persist across launches.',
   'uiMode.switchToNativeDesc': 'Hot-switch back to the native UI layout without restarting and persist across launches.',
   'uiMode.toggleShortcutLabel': 'Toggle Apsis / Native UI',
+  'uiMode.sectionTitle': 'Interface Mode',
+  'uiMode.currentModeLabel': 'Current interface',
+  'uiMode.modeApsis': 'Apsis UI',
+  'uiMode.modeNative': 'Native DSH UI',
+  'uiMode.returnToApsis': 'Return to Apsis UI',
+  'uiMode.bannerSwitchToApsis': 'Switch to Apsis UI',
+  'uiMode.bannerSwitchToNative': 'Switch to Native UI',
+  'uiMode.switching': 'Switching…',
+  'uiMode.switchFailedPrefix': 'Failed to switch UI mode',
   'fields.organizerModel': 'Background Organizer Model',
   'fields.organizerModel.hint': 'Used for idle-time memory consolidation and structured extraction. Leave empty to follow the default primary model.',
   'fields.judgeModel': 'Lightweight Judge Model',

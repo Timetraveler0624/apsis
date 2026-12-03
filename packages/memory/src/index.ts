@@ -71,6 +71,7 @@ import {
   importExternalMarkdownDir,
   importIsomorphicBundle,
   rollbackImportBatch,
+  type ExportMemoryBundleOptions,
   type ExportMemoryBundleResult,
   type ImportExternalMarkdownResult,
   type ImportIsomorphicOptions,
@@ -540,7 +541,11 @@ export interface ApsisMemoryService {
   listPersonaVersions(agentId?: string): readonly PersonaVersionBackupSummary[]
   rollbackPersonaVersion(versionId: string, agentId?: string): Promise<PersonaVersionBackupSummary>
 
-  exportBundle(destinationDir: string, agentId?: string): ExportMemoryBundleResult
+  exportBundle(
+    destinationDir: string,
+    agentId?: string,
+    options?: ExportMemoryBundleOptions,
+  ): ExportMemoryBundleResult
   importBundle(
     sourceBundleDir: string,
     agentId?: string,
@@ -840,6 +845,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
+  const pendingImportTasks = new Set<{ cancel(reason?: string): boolean }>()
   const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
@@ -1048,6 +1054,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const getWorkerForAgent = (rawAgentId?: string): MemoryIndexWorkerClient => {
+    if (disposed) {
+      throw conflictError('Memory service has been disposed; cannot open SQLite index worker.')
+    }
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     ensureAgentState(agentId)
     const embedCfg = getEffectiveEmbeddingConfig()
@@ -1198,6 +1207,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     forceFull = false,
     persistNormalizedManualTags = false,
   ): Promise<MemoryIndexStats> => {
+    if (disposed) {
+      throw conflictError('Memory service has been disposed; cannot reconcile SQLite index.')
+    }
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     const worker = getWorkerForAgent(agentId)
     const todayDate = computeJournalDate(
@@ -1212,8 +1224,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       persistNormalizedManualTags,
       syncEmbeddingsIfCached: isMemoryEnabled(),
     })
+    if (disposed) {
+      throw conflictError('Memory service was disposed during index reconciliation.')
+    }
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
+    if (disposed) {
+      return stats
+    }
     const st = bumpAgentRevision(agentId)
     st.stats = stats
     if (embeddingStatus) {
@@ -8241,6 +8259,172 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     }
   }
 
+  const exportBundle = (
+    destDir: string,
+    rawAgentId?: string,
+    options?: ExportMemoryBundleOptions,
+  ): ExportMemoryBundleResult => {
+    const targetId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const res = exportMemoryBundle(topology, targetId, destDir, options)
+    traceLogger.record({
+      kind: 'governance',
+      agentId: targetId,
+      action: 'memory_export_bundle',
+      outcome: 'exported',
+      details: {
+        exportedFileCount: res.exportedFiles.length,
+        overwrite: Boolean(options?.overwrite),
+      },
+    })
+    return res
+  }
+
+  const importBundle = async (
+    srcDir: string,
+    rawAgentId?: string,
+    options?: ImportIsomorphicOptions,
+  ): Promise<ImportIsomorphicResult> => {
+    const assertActiveForImport = (): void => {
+      if (disposed) {
+        throw conflictError('Memory service has been disposed; refusing to import memory bundle.')
+      }
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; enable memory before importing a memory bundle.')
+      }
+    }
+
+    assertActiveForImport()
+    const targetId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const coreInfra = getCoreInfra()
+
+    const runSync = (): ImportIsomorphicResult => {
+      assertActiveForImport()
+      return importIsomorphicBundle(topology, cas, srcDir, targetId, options)
+    }
+
+    let res: ImportIsomorphicResult
+    if (coreInfra) {
+      const handle = coreInfra.enqueueTask({
+        kind: 'memory:import-bundle',
+        label: `Import memory bundle for ${targetId}`,
+        scopeKey: 'apsis-memory:import',
+        priority: 'high',
+        preemptible: false,
+        async run(taskCtx) {
+          assertActiveForImport()
+          return taskCtx.commit(runSync)
+        },
+      })
+      pendingImportTasks.add(handle)
+      try {
+        res = await handle.result
+      } finally {
+        pendingImportTasks.delete(handle)
+      }
+    } else {
+      res = runSync()
+    }
+
+    const affectedAgentIds = options?.includeShared
+      ? [...new Set([...getAllKnownAgentIds(), targetId])].sort()
+      : [targetId]
+
+    if (coreInfra && !disposed) {
+      for (const id of affectedAgentIds) {
+        coreInfra.bumpGeneration(`agent:${id}`)
+      }
+    }
+
+    // Clear per-agent parse caches and frozen prompt cache so snapshot & prompts reflect newly imported data immediately
+    for (const id of affectedAgentIds) {
+      const st = agentStates.get(id)
+      if (st) {
+        st.handoffCache = undefined
+        st.proposalsCache = undefined
+        st.soloCache = undefined
+      }
+    }
+    frozenPromptCache.clear()
+
+    // Refresh in-memory `purgedItemIds` from imported `.forgotten.jsonl` files and immediately strip
+    // newly tombstoned recall entries across live sessions (`P1-05`, matching `forgetItem`).
+    const newlyPurgedItemIds: string[] = []
+    const absorbTombstoneFile = (allowedSubroot: string, filePath: string): void => {
+      try {
+        const checked = resolveAllowedMemoryPath(topology.memoryRootDir, allowedSubroot, filePath)
+        if (!checked.exists || !checked.lstat?.isFile()) return
+        for (const tomb of readAgentTombstones(cas, checked.realPath)) {
+          if (tomb.itemId) {
+            if (!purgedItemIds.has(tomb.itemId)) {
+              newlyPurgedItemIds.push(tomb.itemId)
+            }
+            purgedItemIds.add(tomb.itemId)
+          }
+        }
+      } catch {
+        // Never mask committed import on defensive tombstone refresh errors
+      }
+    }
+    absorbTombstoneFile(topology.forAgent(targetId).agentDir, topology.forAgent(targetId).forgottenFile)
+    if (options?.includeShared) {
+      absorbTombstoneFile(topology.sharedDir, topology.sharedForgottenFile)
+    }
+    if (!disposed) {
+      if (purgedItemIds.size > 0) {
+        redactPurgedRecallsAcrossLiveSessions()
+      }
+      if (newlyPurgedItemIds.length > 0) {
+        traceLogger.scrubItems(newlyPurgedItemIds)
+      }
+    }
+
+    // Reconcile each affected agent independently so one agent's SQLite failure neither skips remaining
+    // agents nor masks the committed import result & snapshotDir (`P2-01`), while strictly refusing to
+    // spawn new SQLite/embedding workers if the plugin was disposed or disabled (`P1-09`).
+    const reconcileErrors: { readonly agentId: string; readonly message: string }[] = []
+    for (const id of affectedAgentIds) {
+      if (disposed || !isMemoryEnabled()) {
+        reconcileErrors.push({
+          agentId: id,
+          message: disposed
+            ? 'Memory service was disposed before index reconciliation.'
+            : 'Memory system was disabled before index reconciliation.',
+        })
+        continue
+      }
+      try {
+        await reconcileAgentIndex(id, true, false)
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        reconcileErrors.push({ agentId: id, message })
+        if (!disposed) {
+          reportError(`memory:import-reconcile:${id}`, err)
+        }
+      }
+    }
+
+    if (!disposed) {
+      traceLogger.record({
+        kind: 'governance',
+        agentId: targetId,
+        action: 'memory_import_bundle',
+        outcome: reconcileErrors.length > 0 ? 'imported_with_reconcile_errors' : 'imported',
+        details: {
+          modeUsed: res.modeUsed,
+          includeShared: Boolean(options?.includeShared),
+          importedFileCount: res.importedFiles.length,
+          hasSnapshot: res.snapshotDir !== null,
+          ...(reconcileErrors.length > 0 ? { reconcileErrorCount: reconcileErrors.length } : {}),
+        },
+      })
+      if (reconcileErrors.length > 0) {
+        emitChange()
+      }
+    }
+
+    return reconcileErrors.length > 0 ? { ...res, reconcileErrors } : res
+  }
+
   const dispatchMemoryClientAction = async (req: MemoryClientActionRequest): Promise<unknown> => {
     switch (req.action) {
       case 'set_session_mode': {
@@ -8435,6 +8619,20 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
           ...(safeAgent ? { agentId: safeAgent } : {}),
           ...(req.sessionId ? { sessionId: req.sessionId } : {}),
           ...(req.kind ? { kind: req.kind } : {}),
+        })
+      }
+      case 'export_bundle': {
+        return exportBundle(
+          req.destinationDir,
+          req.agentId,
+          req.overwrite === undefined ? undefined : { overwrite: req.overwrite },
+        )
+      }
+      case 'import_bundle': {
+        return importBundle(req.sourceBundleDir, req.agentId, {
+          ...(req.sourceAgentId !== undefined ? { sourceAgentId: req.sourceAgentId } : {}),
+          ...(req.mode !== undefined ? { mode: req.mode } : {}),
+          ...(req.includeShared !== undefined ? { includeShared: req.includeShared } : {}),
         })
       }
       case 'clear_last_error': {
@@ -8755,19 +8953,8 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     reviewGrowthProposal,
     listPersonaVersions,
     rollbackPersonaVersion,
-    exportBundle: (destDir, agentId) => exportMemoryBundle(topology, agentId ?? getDefaultAgentId(), destDir),
-    async importBundle(srcDir, agentId, options) {
-      const targetId = agentId ?? getDefaultAgentId()
-      const res = importIsomorphicBundle(topology, cas, srcDir, targetId, options)
-      if (options?.includeShared) {
-        for (const id of getAllKnownAgentIds()) {
-          await reconcileAgentIndex(id, true, false)
-        }
-      } else {
-        await reconcileAgentIndex(targetId, true, false)
-      }
-      return res
-    },
+    exportBundle,
+    importBundle,
     async importExternalMarkdown(extDir, opts) {
       const targetId = opts?.agentId ?? getDefaultAgentId()
       const res = importExternalMarkdownDir({
@@ -8862,6 +9049,14 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
 
   ctx.effect(() => async () => {
     disposed = true
+    for (const handle of [...pendingImportTasks]) {
+      try {
+        handle.cancel('Memory plugin disposed')
+      } catch {
+        // Best-effort cancellation on plugin teardown
+      }
+    }
+    pendingImportTasks.clear()
     pendingEmbeddingBackfillAgents.clear()
     workerEmbeddingGenerations.clear()
     persistedSessionModeLogKeys.clear()

@@ -192,6 +192,20 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     ]),
     limit: z.number().min(1),
   }),
+  export_bundle: z.object({
+    action: z.const('export_bundle').required(),
+    agentId: z.string(),
+    destinationDir: z.string().required(),
+    overwrite: z.boolean(),
+  }),
+  import_bundle: z.object({
+    action: z.const('import_bundle').required(),
+    agentId: z.string(),
+    sourceBundleDir: z.string().required(),
+    sourceAgentId: z.string(),
+    mode: z.union([z.const('merge'), z.const('replace')]),
+    includeShared: z.boolean(),
+  }),
   clear_last_error: z.object({
     action: z.const('clear_last_error').required(),
   }),
@@ -218,51 +232,109 @@ export function mountMemoryWebRoutes(
     }),
   })
 
+  const pendingErrorExtras = new WeakMap<IncomingMessage, Readonly<Record<string, unknown>>>()
+
+  const baseActionHandler = createApsisActionHandler<MemoryClientActionRequest>({
+    rejectUnauthorized,
+    maxBodyBytes: DEFAULT_APSIS_ACTION_BODY_BYTES,
+    actionSchemas: MEMORY_ACTION_SCHEMAS,
+    async dispatch(payload, req) {
+      if (!dispatchAction) {
+        throw Object.assign(new Error('Memory action dispatcher not configured'), {
+          statusCode: 501,
+          code: 'APSIS_MEMORY_NOT_IMPLEMENTED',
+        })
+      }
+      try {
+        return await dispatchAction(payload)
+      } catch (err) {
+        const extras: Record<string, unknown> = {}
+        const slugs = (err as { availableSlugs?: unknown } | undefined)?.availableSlugs
+        if (Array.isArray(slugs) && slugs.every(s => typeof s === 'string')) {
+          extras.availableSlugs = [...slugs]
+        }
+        const snapDir = (err as { snapshotDir?: unknown } | undefined)?.snapshotDir
+        if (typeof snapDir === 'string' && snapDir.length > 0) {
+          extras.snapshotDir = snapDir
+        }
+        if (Object.keys(extras).length > 0) {
+          pendingErrorExtras.set(req, extras)
+        }
+        throw err
+      }
+    },
+    mapError(err) {
+      const code = (err as { code?: string; statusCode?: number } | undefined)?.code
+      const rawStatus = (err as { statusCode?: number } | undefined)?.statusCode
+      const explicitStatus =
+        typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+          ? rawStatus
+          : undefined
+      const status =
+        explicitStatus ??
+        (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' ||
+        code === 'APSIS_MEMORY_CONFLICT' ||
+        code === 'APSIS_MEMORY_CAS_CONFLICT' ||
+        code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN' ||
+        code === 'APSIS_MEMORY_IMPORT_TARGET_NOT_EMPTY' ||
+        code === 'APSIS_MEMORY_EXPORT_TARGET_NOT_EMPTY'
+          ? 409
+          : code === 'APSIS_MEMORY_PERMISSION_DENIED'
+            ? 403
+            : code === 'APSIS_MEMORY_NOT_FOUND'
+              ? 404
+              : code === 'APSIS_MEMORY_BAD_REQUEST' ||
+                  code === 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT' ||
+                  code === 'APSIS_MEMORY_INVALID_BUNDLE' ||
+                  code === 'APSIS_PATH_INVALID' ||
+                  code === 'APSIS_PATH_FORBIDDEN'
+                ? 400
+                : undefined)
+      if (status === undefined) return undefined
+      return {
+        status,
+        ...(code ? { code } : {}),
+        message: err instanceof Error ? err.message : String(err),
+      }
+    },
+  })
+
   const unregisterActions = webServer.register({
     kind: 'exact',
     path: MEMORY_ACTIONS_PATH,
-    handler: createApsisActionHandler<MemoryClientActionRequest>({
-      rejectUnauthorized,
-      maxBodyBytes: DEFAULT_APSIS_ACTION_BODY_BYTES,
-      actionSchemas: MEMORY_ACTION_SCHEMAS,
-      async dispatch(payload) {
-        if (!dispatchAction) {
-          throw Object.assign(new Error('Memory action dispatcher not configured'), {
-            statusCode: 501,
-            code: 'APSIS_MEMORY_NOT_IMPLEMENTED',
-          })
-        }
-        return dispatchAction(payload)
-      },
-      mapError(err) {
-        const code = (err as { code?: string; statusCode?: number } | undefined)?.code
-        const rawStatus = (err as { statusCode?: number } | undefined)?.statusCode
-        const explicitStatus =
-          typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
-            ? rawStatus
-            : undefined
-        const status =
-          explicitStatus ??
-          (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' ||
-          code === 'APSIS_MEMORY_CONFLICT' ||
-          code === 'APSIS_MEMORY_CAS_CONFLICT' ||
-          code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN'
-            ? 409
-            : code === 'APSIS_MEMORY_PERMISSION_DENIED'
-              ? 403
-              : code === 'APSIS_MEMORY_NOT_FOUND'
-                ? 404
-                : code === 'APSIS_MEMORY_BAD_REQUEST'
-                  ? 400
-                  : undefined)
-        if (status === undefined) return undefined
-        return {
-          status,
-          ...(code ? { code } : {}),
-          message: err instanceof Error ? err.message : String(err),
-        }
-      },
-    }),
+    handler: async (req, res) => {
+      const proxiedRes = new Proxy(res, {
+        get(target, prop) {
+          if (prop === 'end') {
+            return (chunk?: unknown, ...rest: unknown[]) => {
+              const extras = pendingErrorExtras.get(req)
+              if (extras && typeof chunk === 'string') {
+                pendingErrorExtras.delete(req)
+                try {
+                  const parsed = JSON.parse(chunk) as Record<string, unknown>
+                  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    return (target.end as (...args: unknown[]) => unknown)(
+                      JSON.stringify({ ...parsed, ...extras }),
+                      ...rest,
+                    )
+                  }
+                } catch {
+                  // Fall through with original JSON payload
+                }
+              }
+              return (target.end as (...args: unknown[]) => unknown)(chunk, ...rest)
+            }
+          }
+          const value = Reflect.get(target, prop, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      try {
+        await baseActionHandler(req, proxiedRes)
+      } finally {
+        pendingErrorExtras.delete(req)
+      }
+    },
   })
 
   return {

@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, type Stats } from 'node:fs'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { isWindowsReservedDeviceName } from '@apsis-ai/core-infra'
-import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type { AtomicItemCategory } from './types.js'
 
 const AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
@@ -58,13 +58,28 @@ function nativeRealpath(targetPath: string): string {
   return stripNativeExtendedPathPrefix(raw)
 }
 
+function isParentTraversalRelPath(rel: string): boolean {
+  if (rel === '..') return true
+  if (process.platform === 'win32') {
+    return rel.startsWith('..\\') || rel.startsWith('../')
+  }
+  return rel.startsWith('../')
+}
+
+function splitNativePathSegments(relPath: string): string[] {
+  if (!relPath) return []
+  return (process.platform === 'win32' ? relPath.split(/[\\/]+/) : relPath.split(/\/+/)).filter(
+    Boolean,
+  )
+}
+
 function isStrictSubpathOrSamePath(parentPath: string, candidatePath: string): boolean {
   const isWin = process.platform === 'win32'
   const p = isWin ? resolve(parentPath).toLowerCase() : resolve(parentPath)
   const c = isWin ? resolve(candidatePath).toLowerCase() : resolve(candidatePath)
   if (p === c) return true
   const rel = relative(p, c)
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+  return rel.length > 0 && !isParentTraversalRelPath(rel) && !isAbsolute(rel)
 }
 
 function sameCanonicalPath(a: string, b: string): boolean {
@@ -135,12 +150,12 @@ export function resolveAllowedMemoryPath(
   }
 
   const relSubroot = relative(lexRoot, lexSubroot)
-  const subrootSegments = relSubroot ? relSubroot.split(/[\\/]+/).filter(Boolean) : []
+  const subrootSegments = splitNativePathSegments(relSubroot)
   const expectedRealSubroot =
     subrootSegments.length > 0 ? join(realRoot, ...subrootSegments) : realRoot
 
   const relTarget = relative(lexRoot, lexTarget)
-  const targetSegments = relTarget ? relTarget.split(/[\\/]+/).filter(Boolean) : []
+  const targetSegments = splitNativePathSegments(relTarget)
 
   if (targetSegments.length === 0) {
     const rootLst = lstatSync(realRoot)
@@ -257,6 +272,7 @@ export type ResolvedMemoryFileTarget =
   | { readonly kind: 'other' }
 
 export interface MemoryStorageTopology {
+  readonly dshHome?: string
   readonly memoryRootDir: string
   readonly configFile: string
   readonly sessionLineageFile: string
@@ -305,6 +321,7 @@ export function createMemoryTopology(
   options: CreateTopologyOptions = {},
   writeInitialFile?: (filePath: string, content: string) => void,
 ): MemoryStorageTopology {
+  const dshHome = resolveDshHome()
   const rawMemRoot = options.memoryRootDir?.trim()
   const memoryRootDir = rawMemRoot ? resolve(rawMemRoot) : dshHomePath('memory')
   const externalIndexRootDir = options.externalIndexRootDir?.trim()
@@ -395,7 +412,7 @@ export function createMemoryTopology(
       return paths
     }
 
-    const dirs = [
+    const memoryDirs = [
       sharedDir,
       paths.agentDir,
       paths.itemsDir,
@@ -407,29 +424,51 @@ export function createMemoryTopology(
       paths.snapshotsDir,
       paths.baselineDir,
       paths.personaVersionsDir,
-      indexDir,
     ]
-    for (const dir of dirs) {
+    // Fail closed BEFORE creating any subdirectory or template file if an existing ancestor/subdir
+    // inside `memoryRootDir` is a symlink/junction or non-directory (`P1-03`).
+    for (const dir of memoryDirs) {
+      const checked = resolveAllowedMemoryPath(memoryRootDir, memoryRootDir, dir)
+      if (checked.exists && !checked.lstat?.isDirectory()) {
+        throw memoryPathPermissionError(
+          `[apsis-memory] Refusing non-directory memory path "${toPosixRelPath(memoryRootDir, dir)}".`,
+        )
+      }
+    }
+    for (const dir of [...memoryDirs, indexDir]) {
       mkdirSync(dir, { recursive: true })
+    }
+    for (const dir of memoryDirs) {
+      const checked = resolveAllowedMemoryPath(memoryRootDir, memoryRootDir, dir)
+      if (!checked.exists || !checked.lstat?.isDirectory()) {
+        throw memoryPathPermissionError(
+          `[apsis-memory] Failed to verify canonical memory directory "${toPosixRelPath(memoryRootDir, dir)}".`,
+        )
+      }
     }
 
     if (writeInitialFile) {
-      const seedPairs: readonly [string, string][] = [
-        [sharedFactsFile, INITIAL_FILE_HEADERS.sharedFacts!],
-        [paths.coreFile, INITIAL_FILE_HEADERS.core!],
-        [paths.handoffFile, INITIAL_FILE_HEADERS.handoff!],
-        [paths.itemFiles.facts_and_prefs, INITIAL_FILE_HEADERS.factsAndPrefs!],
-        [paths.itemFiles.experiences, INITIAL_FILE_HEADERS.experiences!],
-        [paths.itemFiles.observations, INITIAL_FILE_HEADERS.observations!],
-        [paths.itemFiles.passersby, INITIAL_FILE_HEADERS.passersby!],
-        [paths.selfCognitionFile, INITIAL_FILE_HEADERS.selfCognition!],
-        [paths.worldviewFile, INITIAL_FILE_HEADERS.worldview!],
-        [paths.growthProposalsFile, INITIAL_FILE_HEADERS.growthProposals!],
-        [paths.quickNotesFile, INITIAL_FILE_HEADERS.quickNotes!],
+      const seedPairs: readonly [string, string, string][] = [
+        [sharedDir, sharedFactsFile, INITIAL_FILE_HEADERS.sharedFacts!],
+        [paths.agentDir, paths.coreFile, INITIAL_FILE_HEADERS.core!],
+        [paths.agentDir, paths.handoffFile, INITIAL_FILE_HEADERS.handoff!],
+        [paths.agentDir, paths.itemFiles.facts_and_prefs, INITIAL_FILE_HEADERS.factsAndPrefs!],
+        [paths.agentDir, paths.itemFiles.experiences, INITIAL_FILE_HEADERS.experiences!],
+        [paths.agentDir, paths.itemFiles.observations, INITIAL_FILE_HEADERS.observations!],
+        [paths.agentDir, paths.itemFiles.passersby, INITIAL_FILE_HEADERS.passersby!],
+        [paths.agentDir, paths.selfCognitionFile, INITIAL_FILE_HEADERS.selfCognition!],
+        [paths.agentDir, paths.worldviewFile, INITIAL_FILE_HEADERS.worldview!],
+        [paths.agentDir, paths.growthProposalsFile, INITIAL_FILE_HEADERS.growthProposals!],
+        [paths.agentDir, paths.quickNotesFile, INITIAL_FILE_HEADERS.quickNotes!],
       ]
-      for (const [filePath, initialText] of seedPairs) {
-        if (!existsSync(filePath)) {
+      for (const [subroot, filePath, initialText] of seedPairs) {
+        const checked = resolveAllowedMemoryPath(memoryRootDir, subroot, filePath)
+        if (!checked.exists) {
           writeInitialFile(filePath, initialText)
+        } else if (!checked.lstat?.isFile()) {
+          throw memoryPathPermissionError(
+            `[apsis-memory] Refusing non-file memory target "${toPosixRelPath(memoryRootDir, filePath)}".`,
+          )
         }
       }
     }
@@ -452,7 +491,7 @@ export function createMemoryTopology(
   function resolveFileTarget(filePath: string): ResolvedMemoryFileTarget {
     const abs = resolve(filePath)
     const relFromRoot = toPosixRelPath(memoryRootDir, abs)
-    if (relFromRoot.startsWith('..')) {
+    if (relFromRoot === '..' || relFromRoot.startsWith('../') || isAbsolute(relFromRoot)) {
       return { kind: 'other' }
     }
     if (relFromRoot === 'shared' || relFromRoot.startsWith('shared/')) {
@@ -514,6 +553,7 @@ export function createMemoryTopology(
   }
 
   return {
+    dshHome,
     memoryRootDir,
     configFile,
     sessionLineageFile,

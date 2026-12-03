@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Readable } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
@@ -21,11 +21,13 @@ import CoreInfraPlugin, {
   DailyBackgroundBudgetExceededError,
   estimateModelCallCostUsd,
   inferUsageBudgetClass,
+  isSubpathOrSameCanonical,
   mountCoreInfraWebRoutes,
   normalizeDisjointTokenUsage,
   PreemptedByForegroundError,
   StaleGenerationError,
   TaskCancelledError,
+  validateApsisExternalPath,
   writeUtf8AtomicSync,
 } from '../src/index.js'
 
@@ -1122,6 +1124,50 @@ describe('Phase 3 Review Batch 1: Budget Isolation (§5-②), Reasoning Token Ac
       unreg2()
     } finally {
       bridge.dispose()
+    }
+  })
+
+  it('[P1-04] treats a `..foo` child directory inside a protected root as contained rather than parent traversal', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'apsis-path-guard-dotdot-'))
+    try {
+      const protectedRoot = join(tempDir, '.dsh')
+      const dotDotChildDir = join(protectedRoot, '..foo')
+      const dotDotNestedFile = join(dotDotChildDir, 'persona.md')
+      const outsideSiblingDir = join(tempDir, 'outside-safe')
+      const outsideDotDotSibling = join(tempDir, '..foo')
+      mkdirSync(dotDotChildDir, { recursive: true })
+      mkdirSync(outsideSiblingDir, { recursive: true })
+      mkdirSync(outsideDotDotSibling, { recursive: true })
+
+      // Child directory literally named `..foo` INSIDE protectedRoot MUST be detected as a subpath
+      expect(isSubpathOrSameCanonical(protectedRoot, dotDotChildDir)).toBe(true)
+      expect(isSubpathOrSameCanonical(protectedRoot, dotDotNestedFile)).toBe(true)
+      expect(isSubpathOrSameCanonical(protectedRoot, join(protectedRoot, '..nonexistent'))).toBe(true)
+
+      // Genuine parent and sibling directories (even sibling named `..foo`) remain outside
+      expect(isSubpathOrSameCanonical(protectedRoot, dirname(protectedRoot))).toBe(false)
+      expect(isSubpathOrSameCanonical(protectedRoot, outsideSiblingDir)).toBe(false)
+      expect(isSubpathOrSameCanonical(protectedRoot, outsideDotDotSibling)).toBe(false)
+
+      // validateApsisExternalPath MUST reject `..foo` inside forbidden root while allowing outside sibling
+      const rejected = validateApsisExternalPath({
+        rawPath: dotDotNestedFile,
+        requireMarkdownExtension: true,
+        forbiddenRoots: [{ rootDir: protectedRoot, label: '~/.dsh' }],
+      })
+      expect(rejected.ok).toBe(false)
+      if (!rejected.ok) {
+        expect(rejected.reason).toBe('forbidden_root')
+      }
+
+      const allowed = validateApsisExternalPath({
+        rawPath: join(outsideSiblingDir, 'persona.md'),
+        requireMarkdownExtension: true,
+        forbiddenRoots: [{ rootDir: protectedRoot, label: '~/.dsh' }],
+      })
+      expect(allowed.ok).toBe(true)
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
     }
   })
 })

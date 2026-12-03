@@ -13,10 +13,11 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CommandDefinition } from '@deepseek-ai/dsh-commands'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { createUserMessage, type Message } from '@deepseek-ai/dsh-llm'
+import { createSystemMessage, createUserMessage, type GenerateOptions, type Message } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-plan-mode'
 import {
   Session,
+  SessionSeq,
   appendPluginRecord,
   deriveEventMessage,
   foldSurface,
@@ -25,7 +26,6 @@ import {
   type SessionEvent,
   type SessionId,
   type SessionLogOffset,
-  type SessionSeq,
 } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -41,6 +41,7 @@ import {
   AGENT_PROFILE_ACTIONS_PATH,
   AGENT_PROFILE_AVATARS_PATH,
   AGENT_PROFILE_SNAPSHOT_PATH,
+  AGENT_PROFILE_USER_AVATARS_PATH,
   mountAgentProfileWebRoutes,
   type AgentProfileWebBridgeHandle,
 } from './sse-bridge.js'
@@ -49,6 +50,7 @@ import {
   AgentProfileStore,
   AgentSessionLockedError,
   assertSafeAgentSlug,
+  assertSafeUserPersonaSlug,
   DEFAULT_ACCENT_PALETTE,
   validateDefaultWorkspacePath,
   validateExternalPersonaFilePath,
@@ -68,6 +70,7 @@ import type {
   AgentProfileSummary,
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
+  CreateUserPersonaInput,
   CustomBundleBackupSummary,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionSummary,
@@ -82,8 +85,12 @@ import type {
   TurnVersionRecord,
   TurnVersionsListResult,
   UpdateAgentProfileInput,
+  UpdateUserPersonaInput,
   UploadAgentAvatarInput,
   UploadAgentAvatarResult,
+  UploadUserPersonaAvatarInput,
+  UploadUserPersonaAvatarResult,
+  UserPersonaRecord,
 } from './types.js'
 
 export { APSIS_CHAT_ALLOWED_TOOL_NAMES, parseSimpleSkillMarkdown } from './chat-skills.js'
@@ -112,6 +119,52 @@ export interface FrozenPersonaRecord {
   readonly frozenAt: string
 }
 
+export interface FrozenUserPersonaRecord {
+  readonly personaId: string | null
+  readonly sha256: string
+  readonly text: string
+  readonly frozenAt: string
+}
+
+const USER_PROFILE_TAG_TEST_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/i
+const USER_PROFILE_TAG_STRIP_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/gi
+
+function escapeUserProfileXmlText(value: string): string {
+  return value.replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+/**
+ * Strip any `<user-profile>...</user-profile>` XML section from system prompt text
+ * (used for forked subagent isolation `P1-10`).
+ */
+export function stripUserProfileBlocks(text: string): string {
+  if (!text || !USER_PROFILE_TAG_TEST_RE.test(text)) return text
+  return text
+    .replace(USER_PROFILE_TAG_STRIP_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Format an active User Persona into a compact `<user-profile>` system prompt section.
+ * Escapes angle brackets inside `displayName` and `bio` (`P2-12`) so user-supplied text
+ * cannot close `<user-profile>` or inject spoofed XML tags.
+ * Returns `""` when no persona is active or both trimmed `displayName` and `bio` are empty.
+ */
+export function renderUserProfilePrompt(
+  persona: Pick<UserPersonaRecord, 'displayName' | 'bio'> | undefined | null,
+): string {
+  if (!persona) return ''
+  const name = persona.displayName.trim()
+  const bio = persona.bio.trim()
+  if (!name && !bio) return ''
+  const lines: string[] = ['<user-profile>']
+  if (name) lines.push(`Name: ${escapeUserProfileXmlText(name)}`)
+  if (bio) lines.push(`Bio: ${escapeUserProfileXmlText(bio)}`)
+  lines.push('</user-profile>')
+  return lines.join('\n')
+}
+
 declare module '@deepseek-ai/dsh-session' {
   interface PluginRecordMap {
     'plugin:apsis-agent-profile/binding': {
@@ -119,6 +172,7 @@ declare module '@deepseek-ai/dsh-session' {
       readonly boundAt: string
     }
     'plugin:apsis-agent-profile/frozen-persona': FrozenPersonaRecord
+    'plugin:apsis-agent-profile/frozen-user-persona': FrozenUserPersonaRecord
     'plugin:apsis-agent-profile/task-handoff': TaskHandoffRecord
     'plugin:apsis-agent-profile/turn-versions': TurnVersionRecord
   }
@@ -139,6 +193,19 @@ export interface ApsisAgentProfileService {
   updateProfile(agentId: string, patch: UpdateAgentProfileInput): AgentProfileRecord
   deleteProfile(agentId: string): { readonly deletedAgentId: string; readonly activeAgentId: string }
   uploadAvatar(input: UploadAgentAvatarInput): UploadAgentAvatarResult
+
+  listUserPersonas(): readonly UserPersonaRecord[]
+  getUserPersona(personaId: string): UserPersonaRecord | undefined
+  getActiveUserPersonaId(): string | null
+  getActiveUserPersona(): UserPersonaRecord | undefined
+  createUserPersona(input: CreateUserPersonaInput): UserPersonaRecord
+  updateUserPersona(personaId: string, patch: UpdateUserPersonaInput): UserPersonaRecord
+  deleteUserPersona(personaId: string): {
+    readonly deletedPersonaId: string
+    readonly activeUserPersonaId: string | null
+  }
+  setActiveUserPersona(personaId: string | null): string | null
+  uploadUserAvatar(input: UploadUserPersonaAvatarInput): UploadUserPersonaAvatarResult
 
   writeManagedPersona(agentId: string, content: string): PersonaReadResult
   linkExternalPersona(agentId: string, filePath: string): PersonaReadResult
@@ -383,6 +450,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const sessionHandoffs = new Map<string, TaskHandoffRecord>()
   const frozenPersonaBySession = new Map<string, FrozenPersonaRecord>()
   const persistedFrozenSessions = new Set<string>()
+  const frozenUserPersonaBySession = new Map<string, FrozenUserPersonaRecord>()
+  const persistedFrozenUserSessions = new Set<string>()
   const frozenBlockedSkillsBySession = new Map<string, readonly string[]>()
   const warnedOverlapSessions = new Set<string>()
   const startedSessions = new Set<string>()
@@ -591,6 +660,31 @@ export function apply(ctx: Context, config: Config = {}): void {
           // Ignore malformed frozen persona record
         }
       } else if (
+        rec.type === 'plugin:apsis-agent-profile/frozen-user-persona' &&
+        rec.data &&
+        typeof (rec.data as { text?: unknown }).text === 'string'
+      ) {
+        const data = rec.data as Partial<FrozenUserPersonaRecord>
+        let safePersonaId: string | null = null
+        if (typeof data.personaId === 'string' && data.personaId.trim()) {
+          try {
+            safePersonaId = assertSafeUserPersonaSlug(data.personaId)
+          } catch {
+            safePersonaId = null
+          }
+        }
+        const text = data.text as string
+        frozenUserPersonaBySession.set(sid, {
+          personaId: safePersonaId,
+          sha256:
+            typeof data.sha256 === 'string' && data.sha256
+              ? data.sha256
+              : createHash('sha256').update(text).digest('hex'),
+          text,
+          frozenAt: typeof data.frozenAt === 'string' ? data.frozenAt : new Date().toISOString(),
+        })
+        persistedFrozenUserSessions.add(sid)
+      } else if (
         rec.type === 'plugin:apsis-agent-profile/task-handoff' &&
         rec.data &&
         typeof (rec.data as { fromSessionId?: unknown }).fromSessionId === 'string'
@@ -778,6 +872,183 @@ export function apply(ctx: Context, config: Config = {}): void {
     return undefined
   }
 
+  /**
+   * Look up a frozen user-persona record on this session or along its `parentSession` fork lineage.
+   */
+  const findInheritedFrozenUserPersona = (
+    session: Session,
+  ): FrozenUserPersonaRecord | undefined => {
+    const visited = new Set<string>()
+    let cur: Session | string | undefined = session
+
+    while (cur !== undefined && visited.size < 16) {
+      const live = lookupLiveSession(cur)
+      if (live) hydrateSessionRecords(live)
+      const sid = (typeof cur === 'string' ? cur : String(cur.id)).trim().replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      const rec = frozenUserPersonaBySession.get(sid)
+      if (rec) {
+        return rec
+      }
+
+      const parentId = live?.header?.parentSession ? String(live.header.parentSession) : undefined
+      cur = parentId
+    }
+    return undefined
+  }
+
+  /**
+   * Returns `true` when `session` already contains prior conversation history (messages, system
+   * prompt, completed turns, or turn > 1), distinguishing pre-existing sessions resumed after
+   * the User Personas feature launched from brand-new sessions starting Turn 1 (`P1-11`).
+   */
+  const sessionHasPriorConversationHistory = (session: Session): boolean => {
+    const events = readSessionEventsSafe(session)
+    let turnStartCount = 0
+    for (const ev of events) {
+      if (
+        ev.type === 'user/message' ||
+        ev.type === 'assistant/message' ||
+        ev.type === 'system/message' ||
+        ev.type === 'turn/end'
+      ) {
+        return true
+      }
+      if (ev.type === 'turn/start') {
+        turnStartCount += 1
+        const turnNum = (ev.data as { turn?: unknown } | undefined)?.turn
+        if (turnStartCount > 1 || (typeof turnNum === 'number' && turnNum > 1)) {
+          return true
+        }
+      }
+    }
+
+    const agentsSvc = getAgentsSvc()
+    if (agentsSvc && typeof agentsSvc.turnBoundaryOf === 'function') {
+      try {
+        const boundary = agentsSvc.turnBoundaryOf(session)
+        if (
+          boundary.lastTurn > 1 ||
+          (boundary.lastTurn >= 1 && boundary.openTurnStartSeq === null)
+        ) {
+          return true
+        }
+      } catch {
+        // Fallback below for lightweight test stubs
+      }
+    }
+
+    if (events.length === 0) {
+      const maybeDerive = session as unknown as { deriveMessages?: () => readonly Message[] }
+      if (typeof maybeDerive.deriveMessages === 'function') {
+        try {
+          const derived = maybeDerive.deriveMessages()
+          if (
+            Array.isArray(derived) &&
+            derived.some(m => m.role === 'user' || m.role === 'assistant' || m.role === 'system')
+          ) {
+            return true
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    return false
+  }
+
+  /**
+   * Returns `true` if `session` or any ancestor along its `parentSession` lineage already has
+   * prior conversation history without a recorded `frozen-user-persona` (`P1-11`).
+   */
+  const isLegacyPreFeatureUserPersonaLineage = (session: Session): boolean => {
+    const visited = new Set<string>()
+    let cur: Session | string | undefined = session
+    let depth = 0
+
+    while (cur !== undefined && visited.size < 16) {
+      const live = lookupLiveSession(cur)
+      if (live) hydrateSessionRecords(live)
+      const sid = (typeof cur === 'string' ? cur : String(cur.id)).trim().replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      if (frozenUserPersonaBySession.has(sid)) {
+        return false
+      }
+
+      if (live) {
+        if (sessionHasPriorConversationHistory(live)) {
+          return true
+        }
+        if (depth > 0 && hasSessionStarted(live)) {
+          return true
+        }
+      }
+
+      const parentId = live?.header?.parentSession ? String(live.header.parentSession) : undefined
+      cur = parentId
+      depth += 1
+    }
+
+    return false
+  }
+
+  /**
+   * Persist frozen `<user-profile>` text (including `""` when no persona is active) into an
+   * ignorable session plugin record once a single-chat session starts so mid-session persona
+   * switches never churn the prompt Prefix KV Cache.
+   * Pre-existing sessions resumed after feature launch (or forked from pre-feature parents
+   * that already have messages without a `frozen-user-persona` record) freeze `""` instead of
+   * backfilling today's active global User Persona (`P1-11`).
+   */
+  const ensureSessionUserPersonaFrozen = (
+    session: Session,
+    options?: { readonly legacyIfMissing?: boolean },
+  ): FrozenUserPersonaRecord | undefined => {
+    if (session.header?.origin === 'subagent' || isSharedGroupSession(session)) {
+      return undefined
+    }
+    hydrateSessionRecords(session)
+    const sid = String(session.id).replace(/^s_/, '')
+
+    let frozen = findInheritedFrozenUserPersona(session)
+    if (!frozen) {
+      const isLegacy =
+        options?.legacyIfMissing === true || isLegacyPreFeatureUserPersonaLineage(session)
+      if (isLegacy) {
+        frozen = {
+          personaId: null,
+          sha256: createHash('sha256').update('').digest('hex'),
+          text: '',
+          frozenAt: new Date().toISOString(),
+        }
+      } else {
+        const active = store.getActiveUserPersona()
+        const rendered = renderUserProfilePrompt(active)
+        frozen = {
+          personaId: active?.personaId ?? null,
+          sha256: createHash('sha256').update(rendered).digest('hex'),
+          text: rendered,
+          frozenAt: new Date().toISOString(),
+        }
+      }
+    }
+
+    frozenUserPersonaBySession.set(sid, frozen)
+    if (!persistedFrozenUserSessions.has(sid)) {
+      if (
+        tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/frozen-user-persona', frozen)
+      ) {
+        persistedFrozenUserSessions.add(sid)
+      }
+    }
+    return frozen
+  }
+
   const warnIfWorkspaceAgentsMdOverlaps = (session: Session, agentId: string): void => {
     const sid = String(session.id).replace(/^s_/, '')
     if (warnedOverlapSessions.has(sid)) return
@@ -795,7 +1066,10 @@ export function apply(ctx: Context, config: Config = {}): void {
    * Persist both session identity binding (even for `default`!) and frozen persona text/sha256
    * into ignorable session plugin records once a session starts (`A-P1-03` & `A-P2-01`).
    */
-  const ensureSessionIdentityAndPersonaFrozen = (session: Session): FrozenPersonaRecord | undefined => {
+  const ensureSessionIdentityAndPersonaFrozen = (
+    session: Session,
+    options?: { readonly legacyIfMissingUserPersona?: boolean },
+  ): FrozenPersonaRecord | undefined => {
     if (session.header?.origin === 'subagent' || isSharedGroupSession(session)) {
       return undefined
     }
@@ -842,6 +1116,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       frozenBlockedSkillsBySession.set(sid, [...blocked])
     }
 
+    ensureSessionUserPersonaFrozen(session, {
+      ...(options?.legacyIfMissingUserPersona ? { legacyIfMissing: true } : {}),
+    })
     warnIfWorkspaceAgentsMdOverlaps(session, agentId)
     return frozen
   }
@@ -959,6 +1236,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionBindings.set(sid, profile.agentId)
     frozenPersonaBySession.delete(sid)
     persistedFrozenSessions.delete(sid)
+    frozenUserPersonaBySession.delete(sid)
+    persistedFrozenUserSessions.delete(sid)
     frozenBlockedSkillsBySession.delete(sid)
     if (
       tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/binding', {
@@ -2034,6 +2313,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       defaultAgentId: store.getDefaultAgentId(),
       activeAgentId: store.getActiveAgentId(),
       profiles: store.listProfileSummaries(),
+      activeUserPersonaId: store.getActiveUserPersonaId(),
+      userPersonas: store.listUserPersonas(),
       availablePresets: cachedPresets,
       sessions: sessionsMap,
       customBundleBackups: store.listCustomBundleBackups(),
@@ -2092,6 +2373,35 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
     uploadAvatar(input) {
       const res = store.uploadAvatar(input)
+      emitChange()
+      return res
+    },
+    listUserPersonas: () => store.listUserPersonas(),
+    getUserPersona: personaId => store.getUserPersona(personaId),
+    getActiveUserPersonaId: () => store.getActiveUserPersonaId(),
+    getActiveUserPersona: () => store.getActiveUserPersona(),
+    createUserPersona(input) {
+      const created = store.createUserPersona(input)
+      emitChange()
+      return created
+    },
+    updateUserPersona(personaId, patch) {
+      const updated = store.updateUserPersona(personaId, patch)
+      emitChange()
+      return updated
+    },
+    deleteUserPersona(personaId) {
+      const res = store.deleteUserPersona(personaId)
+      emitChange()
+      return res
+    },
+    setActiveUserPersona(personaId) {
+      const next = store.setActiveUserPersona(personaId)
+      emitChange()
+      return next
+    },
+    uploadUserAvatar(input) {
+      const res = store.uploadUserAvatar(input)
       emitChange()
       return res
     },
@@ -2173,6 +2483,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       sessionHandoffs.clear()
       frozenPersonaBySession.clear()
       persistedFrozenSessions.clear()
+      frozenUserPersonaBySession.clear()
+      persistedFrozenUserSessions.clear()
       frozenBlockedSkillsBySession.clear()
       warnedOverlapSessions.clear()
       startedSessions.clear()
@@ -2409,6 +2721,42 @@ export function apply(ctx: Context, config: Config = {}): void {
       }),
     )
 
+    // Mount `apsis:user-profile` (`order: 150`, `interpolate: false`, `skipSubagents: true`, durably frozen per started session!)
+    child.effect(() =>
+      child.systemPrompt.section({
+        name: 'apsis:user-profile',
+        order: 150,
+        interpolate: false,
+        text({ agent }) {
+          try {
+            if (!isForegroundAgent(agent)) {
+              return ''
+            }
+            if (isSharedGroupSession(agent.session)) {
+              return ''
+            }
+            if (hasSessionStarted(agent.session)) {
+              const frozen = ensureSessionUserPersonaFrozen(agent.session)
+              return frozen?.text ?? ''
+            }
+            const inherited = findInheritedFrozenUserPersona(agent.session)
+            if (inherited) {
+              return inherited.text
+            }
+            // P1-11: Pre-existing session with prior messages (or forked from a pre-feature parent)
+            // without a frozen-user-persona record MUST NOT backfill today's active global persona!
+            if (isLegacyPreFeatureUserPersonaLineage(agent.session)) {
+              return ''
+            }
+            return renderUserProfilePrompt(store.getActiveUserPersona())
+          } catch (err) {
+            reportError('agent-profile:user-profile-prompt', err)
+            return ''
+          }
+        },
+      }),
+    )
+
     // When `apsis:agent-persona` supplies a non-empty identity, strip generic boilerplate `deployment:persona-prefix`
     // (or convert Creator Mode's prefix into a clean capability note) so the model never gets conflicting identities!
     child.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -2483,8 +2831,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isForegroundAgent(agent) || isSharedGroupSession(agent.session)) return undefined
       hydrateSessionRecords(agent.session)
       const sid = String(agent.session.id).replace(/^s_/, '')
-      if (hasSessionStarted(agent.session)) {
-        ensureSessionIdentityAndPersonaFrozen(agent.session)
+      if (hasSessionStarted(agent.session) || sessionHasPriorConversationHistory(agent.session)) {
+        ensureSessionIdentityAndPersonaFrozen(agent.session, { legacyIfMissingUserPersona: true })
         return undefined
       }
 
@@ -2569,6 +2917,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionHandoffs.delete(sid)
     frozenPersonaBySession.delete(sid)
     persistedFrozenSessions.delete(sid)
+    frozenUserPersonaBySession.delete(sid)
+    persistedFrozenUserSessions.delete(sid)
     frozenBlockedSkillsBySession.delete(sid)
     warnedOverlapSessions.delete(sid)
     startedSessions.delete(sid)
@@ -2601,12 +2951,166 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
+  /**
+   * Strip any parent-inherited `<user-profile>...</user-profile>` blocks from surviving
+   * `system/message` surface nodes of a forked subagent session (`P1-10`).
+   * Mutates ONLY the subagent's own cloned/seeded session via native `surfaceOp: 'replace'`,
+   * never touching the parent session.
+   */
+  const stripUserProfileFromSubagentSessionSurface = (
+    session: Session,
+    position?: { readonly turn?: number; readonly step?: number },
+  ): number => {
+    if (session.header?.origin !== 'subagent') return 0
+    const surface = (session as unknown as { surface?: { nodes?: readonly number[] } }).surface
+    const appendFn = (session as unknown as { append?: Session['append'] }).append
+    if (!surface || !Array.isArray(surface.nodes) || typeof appendFn !== 'function') {
+      return 0
+    }
+    const events = readSessionEventsSafe(session)
+    const eventBySeq = new Map<number, SessionEvent>()
+    let lastPositiveTurn = 1
+    for (const ev of events) {
+      eventBySeq.set(Number(ev.seq), ev)
+      if (ev.type === 'turn/start' && ev.data && typeof ev.data === 'object') {
+        const t = Number((ev.data as { turn?: unknown }).turn ?? 0)
+        if (Number.isInteger(t) && t >= 1) lastPositiveTurn = t
+      }
+    }
+    const resolvedTurn = Math.max(1, Math.floor(position?.turn ?? lastPositiveTurn))
+    const resolvedStep = Math.max(1, Math.floor(position?.step ?? 1))
+    const activeNodes = [...surface.nodes].map(Number)
+    let strippedCount = 0
+
+    for (const nodeSeq of activeNodes) {
+      const ev = eventBySeq.get(nodeSeq)
+      if (!ev || ev.type !== 'system/message' || !ev.data || typeof ev.data !== 'object') continue
+      const msg = (ev.data as { readonly message?: Message }).message
+      if (!msg || !Array.isArray(msg.content)) continue
+      const needsStrip = msg.content.some(
+        b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text),
+      )
+      if (!needsStrip) continue
+
+      const strippedText = msg.content
+        .filter((b): b is Extract<(typeof msg.content)[number], { type: 'text' }> => b.type === 'text')
+        .map(b => stripUserProfileBlocks(b.text))
+        .filter(t => t.length > 0)
+        .join('\n\n')
+      const seqBranded = SessionSeq(nodeSeq)
+      try {
+        session.append(
+          'system/message',
+          {
+            turn: resolvedTurn,
+            step: resolvedStep,
+            message: createSystemMessage(strippedText),
+          },
+          {
+            surfaceOp: { op: 'replace', startSeq: seqBranded, endSeq: seqBranded },
+            sourceEventSeqs: [seqBranded],
+          },
+        )
+        strippedCount += 1
+      } catch {
+        // Session may be detached/read-only; `llm/stream` guard below acts as defense-in-depth
+      }
+    }
+    return strippedCount
+  }
+
+  // Defense-in-depth `llm/stream` guard for subagents (`P1-10`): strips any inherited
+  // `<user-profile>...</user-profile>` blocks from outgoing subagent system messages / system prompt
+  // even when invoked directly outside `agent/pre-step` or on routes using `in-history` system prompts.
+  const sanitizedSubagentStreamRequests = new WeakSet<object>()
+  ctx.on('llm/stream', (options, next) => {
+    try {
+      if (sanitizedSubagentStreamRequests.has(options)) {
+        return next()
+      }
+      const sessionId = options.sessionId ? String(options.sessionId) : undefined
+      if (!sessionId) return next()
+      const liveSession = lookupLiveSession(sessionId)
+      if (!liveSession || liveSession.header?.origin !== 'subagent') {
+        return next()
+      }
+
+      const hasSystemTag =
+        typeof options.system === 'string' && USER_PROFILE_TAG_TEST_RE.test(options.system)
+      const hasMessageTag =
+        Array.isArray(options.messages) &&
+        options.messages.some(
+          m =>
+            m.role === 'system' &&
+            m.content.some(b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text)),
+        )
+      if (!hasSystemTag && !hasMessageTag) {
+        return next()
+      }
+
+      const nextSystem =
+        hasSystemTag && typeof options.system === 'string'
+          ? stripUserProfileBlocks(options.system)
+          : options.system
+      const nextMessages = hasMessageTag
+        ? options.messages.map(m => {
+            if (m.role !== 'system') return m
+            const needsStrip = m.content.some(
+              b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text),
+            )
+            if (!needsStrip) return m
+            const nextContent = m.content
+              .map(b =>
+                b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text)
+                  ? { ...b, text: stripUserProfileBlocks(b.text) }
+                  : b,
+              )
+              .filter(b => b.type !== 'text' || b.text.length > 0)
+            return { ...m, content: nextContent }
+          })
+        : options.messages
+
+      if (!Object.isFrozen(options)) {
+        if (hasSystemTag) options.system = nextSystem
+        if (hasMessageTag) options.messages = nextMessages
+        return next()
+      }
+
+      const llmSvc = (
+        ctx as unknown as {
+          get(k: 'llm'): { stream?: (opts: GenerateOptions) => ReturnType<typeof next> } | undefined
+        }
+      ).get('llm')
+      if (llmSvc && typeof llmSvc.stream === 'function') {
+        const cloned: GenerateOptions = {
+          ...options,
+          ...(hasSystemTag ? { system: nextSystem } : {}),
+          ...(hasMessageTag ? { messages: nextMessages } : {}),
+        }
+        sanitizedSubagentStreamRequests.add(cloned)
+        return llmSvc.stream(cloned)
+      }
+    } catch (err) {
+      reportError('agent-profile:subagent-user-profile-guard', err)
+    }
+    return next()
+  })
+
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next()
     if (decision.kind !== 'enter') return decision
 
     try {
-      if (!isForegroundAgent(payload.agent)) return decision
+      const currentAgent = payload.agent as Agent | undefined
+      if (!isForegroundAgent(currentAgent)) {
+        const subSession = (payload.agent as Agent | undefined)?.session
+        if (!subSession) return decision
+        const stripped = stripUserProfileFromSubagentSessionSurface(subSession, {
+          turn: payload.turn,
+          step: payload.step,
+        })
+        return stripped > 0 ? { ...decision, startsRequestSeries: true } : decision
+      }
 
       const sid = String(payload.agent.session.id).replace(/^s_/, '')
       if (!startedSessions.has(sid)) {
@@ -3058,6 +3562,27 @@ export function apply(ctx: Context, config: Config = {}): void {
           return regenerateLastTurn(payload.sessionId)
         case 'list_turn_versions':
           return listTurnVersions(payload.sessionId)
+        case 'list_user_personas':
+          return {
+            activeUserPersonaId: store.getActiveUserPersonaId(),
+            userPersonas: store.listUserPersonas(),
+          }
+        case 'create_user_persona':
+          return service.createUserPersona(payload.input)
+        case 'update_user_persona':
+          return service.updateUserPersona(payload.personaId, payload.patch)
+        case 'delete_user_persona':
+          return service.deleteUserPersona(payload.personaId)
+        case 'set_active_user_persona': {
+          if (payload.personaId !== null && typeof payload.personaId !== 'string') {
+            throw new AgentProfileError(
+              'personaId must be a string or null.',
+              'APSIS_AGENT_BAD_REQUEST',
+              400,
+            )
+          }
+          return { activeUserPersonaId: service.setActiveUserPersona(payload.personaId) }
+        }
         default: {
           const unknownAction = String((payload as { action?: unknown }).action)
           throw new AgentProfileError(
@@ -3086,6 +3611,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           readAvatar: (agentId, filename) => store.readLocalAvatar(agentId, filename),
           isActiveAvatar: (agentId, filename) => store.isActiveLocalAvatar(agentId, filename),
         },
+        {
+          uploadUserAvatar: input => service.uploadUserAvatar(input),
+          readUserAvatar: (personaId, filename) => store.readLocalUserAvatar(personaId, filename),
+          isActiveUserAvatar: (personaId, filename) =>
+            store.isActiveUserPersonaAvatar(personaId, filename),
+        },
       )
       return () => {
         webBridge?.dispose()
@@ -3104,6 +3635,7 @@ export {
   AGENT_PROFILE_ACTIONS_PATH,
   AGENT_PROFILE_AVATARS_PATH,
   AGENT_PROFILE_SNAPSHOT_PATH,
+  AGENT_PROFILE_USER_AVATARS_PATH,
   validateDefaultWorkspacePath,
   validateExternalPersonaFilePath,
 }

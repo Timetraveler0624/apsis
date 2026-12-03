@@ -41,6 +41,7 @@ import {
   type RecentGroupUtterance,
 } from './router.js'
 import type {
+  GroupHumanSpeakerEnvelope,
   GroupMemberInfo,
   GroupMemoryMode,
   GroupRecallSummaryBadge,
@@ -144,6 +145,9 @@ export interface GroupOrchestratorDeps {
     readonly relayHop: number
     readonly request: ProjectedSpeakerRequest
   }) => void
+  readonly consumePendingHumanSpeaker?: (messageId: string) =>
+    | { readonly displayName: string; readonly personaId: string | null }
+    | undefined
   readonly onError: (where: string, err: unknown) => void
 }
 
@@ -157,11 +161,13 @@ export interface GroupSessionRunContext {
   readonly memoryMode?: GroupMemoryMode
   readonly hideHumanIdentity?: boolean
   readonly getLiveHideHumanIdentity?: () => boolean
+  readonly getLiveHumanDisplayName?: () => string
   readonly humanBio?: string
   readonly getLiveHumanBio?: () => string | undefined
   readonly userPersonaId?: string
   readonly getLiveUserPersonaId?: () => string | undefined
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+  readonly humanSpeakerByMessageId?: Map<string, string>
 }
 
 export interface RunGroupTurnResult {
@@ -417,6 +423,7 @@ function buildRecentTranscript(
   session: Session,
   speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
   humanDisplayName: string,
+  humanSpeakerByMessageId?: ReadonlyMap<string, string>,
 ): RecentGroupUtterance[] {
   const out: RecentGroupUtterance[] = []
   for (const msg of session.deriveMessages()) {
@@ -432,8 +439,11 @@ function buildRecentTranscript(
       }
       const text = extractPlainText(msg)
       if (!text) continue
+      const msgId = 'id' in msg && msg.id !== undefined ? String(msg.id) : ''
+      const effectiveHumanName =
+        (msgId ? humanSpeakerByMessageId?.get(msgId)?.trim() : undefined) || humanDisplayName
       out.push({
-        speakerLabel: kind === 'compact-checkpoint' ? '[Summary]' : `[${humanDisplayName}]`,
+        speakerLabel: kind === 'compact-checkpoint' ? '[Summary]' : `[${effectiveHumanName}]`,
         agentId: null,
         text,
       })
@@ -1005,7 +1015,8 @@ export class GroupOrchestrator {
       const initialRosterSnap = resolveCurrentRoster()
       if (initialRosterSnap.roster.length === 0) return
 
-      const humanDisplayName = this.deps.getHumanDisplayName()
+      const resolveHumanDisplayName = (): string =>
+        runCtx.getLiveHumanDisplayName?.().trim() || this.deps.getHumanDisplayName()
 
       if (!externalTurn) {
         runCtx.session.append('turn/start', { turn })
@@ -1018,6 +1029,38 @@ export class GroupOrchestrator {
         | { kind: 'aborted'; reason: { kind: 'user' } }
         | { kind: 'error'; error: { message: string; code: string } } = { kind: 'completed' }
 
+      const appendHumanMessageWithAttribution = (userMsg: UserMessage): void => {
+        const msgId = String(userMsg.id)
+        const pending = this.deps.consumePendingHumanSpeaker?.(msgId)
+        const displayName =
+          pending?.displayName.trim() ||
+          runCtx.getLiveHumanDisplayName?.().trim() ||
+          this.deps.getHumanDisplayName()
+        const personaId =
+          pending !== undefined
+            ? pending.personaId
+            : ((runCtx.getLiveUserPersonaId
+                ? runCtx.getLiveUserPersonaId()
+                : runCtx.userPersonaId) ?? null)
+        const hadPrior = runCtx.humanSpeakerByMessageId?.has(msgId) ?? false
+        runCtx.humanSpeakerByMessageId?.set(msgId, displayName)
+        try {
+          runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
+        } catch (err) {
+          if (!hadPrior) {
+            runCtx.humanSpeakerByMessageId?.delete(msgId)
+          }
+          throw err
+        }
+        const humanRecord: GroupHumanSpeakerEnvelope = {
+          messageId: msgId,
+          displayName,
+          personaId,
+          recordedAt: new Date().toISOString(),
+        }
+        appendPluginRecord(runCtx.session, 'plugin:apsis-group-chat/human-speaker', humanRecord)
+      }
+
       try {
         if (options.onTurnOpened) {
           const claimed = options.onTurnOpened(turn)
@@ -1027,7 +1070,7 @@ export class GroupOrchestrator {
           }
           if (options.appendHumanMessage !== false) {
             for (const userMsg of claimed.userMessages) {
-              runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
+              appendHumanMessageWithAttribution(userMsg)
             }
           }
           if (claimed.userMessages.length === 0 || effectiveHumanText.trim().length === 0) {
@@ -1043,7 +1086,7 @@ export class GroupOrchestrator {
               content: [{ type: 'text', text: effectiveHumanText.trim() }],
               source: { kind: 'user' },
             })
-          runCtx.session.append('user/message', userMsg, { surfaceOp: 'append' })
+          appendHumanMessageWithAttribution(userMsg)
         }
 
         if (ctrl.runId !== myRunId || ctrl.cancelQueuedOnly || abortController.signal.aborted) {
@@ -1064,7 +1107,8 @@ export class GroupOrchestrator {
           recentTranscript: buildRecentTranscript(
             runCtx.session,
             runCtx.speakerByMessageId,
-            humanDisplayName,
+            resolveHumanDisplayName(),
+            runCtx.humanSpeakerByMessageId,
           ),
           ...(judgeInvoker ? { judgeInvoker } : {}),
           signal: abortController.signal,
@@ -1150,7 +1194,7 @@ export class GroupOrchestrator {
             step,
             relayHop: relayHopsUsed,
             latestTriggerText: effectiveHumanText,
-            humanDisplayName,
+            humanDisplayName: resolveHumanDisplayName(),
             signal: abortController.signal,
             ...(liveAgent ? { liveAgent } : {}),
           })
@@ -1203,7 +1247,8 @@ export class GroupOrchestrator {
               recentTranscript: buildRecentTranscript(
                 runCtx.session,
                 runCtx.speakerByMessageId,
-                humanDisplayName,
+                resolveHumanDisplayName(),
+                runCtx.humanSpeakerByMessageId,
               ),
               ...(judgeInvoker ? { judgeInvoker } : {}),
               signal: abortController.signal,
@@ -1447,6 +1492,7 @@ export class GroupOrchestrator {
             runCtx.session,
             runCtx.speakerByMessageId,
             input.humanDisplayName,
+            runCtx.humanSpeakerByMessageId,
           )
           const rawQuery = recent.at(-1)?.text ?? input.latestTriggerText
           // Strip `@agentId` / `@displayName` / `@all` routing prefixes so mention tokens
@@ -1508,6 +1554,8 @@ export class GroupOrchestrator {
           ? runCtx.getLiveHideHumanIdentity()
           : runCtx.hideHumanIdentity,
       )
+      const liveHumanDisplayName =
+        runCtx.getLiveHumanDisplayName?.().trim() || input.humanDisplayName
       const liveHumanBio = runCtx.getLiveHumanBio ? runCtx.getLiveHumanBio() : runCtx.humanBio
       const liveUserPersonaId = runCtx.getLiveUserPersonaId
         ? runCtx.getLiveUserPersonaId()
@@ -1527,8 +1575,11 @@ export class GroupOrchestrator {
         speakerFrozenMemoryPrompt: frozenMemoryPrompt,
         historyMessages: runCtx.session.deriveMessages(),
         speakerByMessageId: runCtx.speakerByMessageId,
+        ...(runCtx.humanSpeakerByMessageId
+          ? { humanSpeakerByMessageId: runCtx.humanSpeakerByMessageId }
+          : {}),
         speakerTurnRecallMessage: turnRecallMsg,
-        humanDisplayName: input.humanDisplayName,
+        humanDisplayName: liveHumanDisplayName,
         ...(liveHideHumanIdentity ? { hideHumanIdentity: true } : {}),
         groupId: runCtx.groupId,
         ...(liveHumanBio ? { humanBio: liveHumanBio } : {}),

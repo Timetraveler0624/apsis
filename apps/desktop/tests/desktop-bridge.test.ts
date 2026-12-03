@@ -3,15 +3,24 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  createDesktopDirectoryPicker,
+  createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
+  DESKTOP_PICK_DIRECTORY_CHANNEL,
   getDesktopPrefsPath,
+  isTrustedMainFrameIpcSender,
+  MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
+  MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH,
+  MAX_PICK_DIRECTORY_TITLE_LENGTH,
   normalizeAndValidateAccelerator,
+  normalizePickDirectoryOptions,
   readDesktopPrefs,
   resolveInitialDesktopHotkey,
   writeDesktopPrefsAtomic,
   type GlobalShortcutRegistrarLike,
+  type OpenDirectoryDialogOptions,
 } from '../src/desktop-bridge.js'
 
 const tempDirs: string[] = []
@@ -325,5 +334,325 @@ describe('apps/desktop local-fonts permission origin guard', () => {
     expect(permissionCheckHandler(mainWc, 'local-fonts', 'http://127.0.0.1:3180')).toBe(false)
     expect(permissionCheckHandler(mainWc, 'local-fonts', 'http://127.0.0.1:41234')).toBe(true)
     expect(requestResult(mainWc, 'local-fonts', { requestingUrl: 'http://127.0.0.1:41234/settings' })).toBe(true)
+  })
+})
+
+describe('apps/desktop native folder picker IPC helpers', () => {
+  it('sanitizes dialog options by stripping NUL/control characters, dropping non-strings, and bounding lengths', () => {
+    expect(DESKTOP_PICK_DIRECTORY_CHANNEL).toBe('apsis:desktop:pick-directory')
+    expect(normalizePickDirectoryOptions(undefined)).toEqual({})
+    expect(normalizePickDirectoryOptions(null)).toEqual({})
+    expect(normalizePickDirectoryOptions('not-an-object')).toEqual({})
+    expect(normalizePickDirectoryOptions(['array'])).toEqual({})
+
+    expect(
+      normalizePickDirectoryOptions({
+        title: '  Select\u0000 Export\nFolder\u001b\t  ',
+        defaultPath: '  D:\\backups\\\u0000memory\r\n  ',
+        buttonLabel: '  Choose\u0007  ',
+      }),
+    ).toEqual({
+      title: 'Select ExportFolder',
+      defaultPath: 'D:\\backups\\memory',
+      buttonLabel: 'Choose',
+    })
+
+    expect(
+      normalizePickDirectoryOptions({
+        title: '\u0000\n\t   ',
+        defaultPath: 12345,
+        buttonLabel: null,
+      }),
+    ).toEqual({})
+
+    const longNormalized = normalizePickDirectoryOptions({
+      title: 'A'.repeat(MAX_PICK_DIRECTORY_TITLE_LENGTH + 40),
+      buttonLabel: 'B'.repeat(MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH + 20),
+      defaultPath: `D:\\${'C'.repeat(MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH + 100)}`,
+    })
+    expect(longNormalized.title?.length).toBe(MAX_PICK_DIRECTORY_TITLE_LENGTH)
+    expect(longNormalized.buttonLabel?.length).toBe(MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH)
+    expect(longNormalized.defaultPath?.length).toBe(MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH)
+  })
+
+  it('[P2-02] filters defaultPath to reject UNC, Windows device/NT, relative, and scheme paths while keeping local absolute paths', async () => {
+    const disallowedDefaultPaths = [
+      '\\\\server\\share',
+      '\\\\server\\share\\backups',
+      '//server/share',
+      '//server/share/backups',
+      '\\\\127.0.0.1\\C$\\secret',
+      '/\\server\\share',
+      '\\/server/share',
+      '\\\\?\\C:\\backups',
+      '\\\\.\\C:\\backups',
+      '//?/C:/backups',
+      '//./PhysicalDrive0',
+      '\\??\\C:\\backups',
+      '\\??\\UNC\\server\\share',
+      '/??/UNC/server/share',
+      '\\Device\\HarddiskVolume1\\backups',
+      '\\root-relative',
+      'relative/folder',
+      './local-rel',
+      '../parent-rel',
+      'just-a-folder',
+      'C:drive-relative',
+      'C:',
+      'file:///C:/backups',
+      'file://server/share',
+      'smb://fileserver/share',
+      'http://127.0.0.1:8080/share',
+      'https://example.com/dir',
+      'shell:Desktop',
+      'ms-settings:about',
+      '  \u0000\\\\evil-smb\\share\r\n  ',
+    ]
+
+    for (const badPath of disallowedDefaultPaths) {
+      expect(
+        normalizePickDirectoryOptions({
+          title: 'Choose Folder',
+          defaultPath: badPath,
+        }),
+      ).toEqual({
+        title: 'Choose Folder',
+      })
+    }
+
+    // Valid local absolute paths (Windows drive + POSIX root) remain preserved
+    const allowedDefaultPaths = [
+      'D:\\backups\\memory',
+      'C:/Users/me/Documents',
+      'D:\\',
+      '/home/user/backups',
+      '/Users/me/Documents',
+      '/',
+    ]
+    for (const goodPath of allowedDefaultPaths) {
+      expect(normalizePickDirectoryOptions({ defaultPath: goodPath })).toEqual({
+        defaultPath: goodPath,
+      })
+    }
+
+    // End-to-end picker check: UNC defaultPath is stripped BEFORE reaching Electron dialog.showOpenDialog
+    const received: OpenDirectoryDialogOptions[] = []
+    const picker = createDesktopDirectoryPicker({
+      showOpenDialog: async opts => {
+        received.push(opts)
+        return { canceled: true, filePaths: [] }
+      },
+    })
+    await picker.pickDirectory({
+      title: 'Import Backup',
+      defaultPath: '\\\\attacker.example\\smb-probe',
+    })
+    expect(received).toHaveLength(1)
+    expect(received[0]).toEqual({
+      properties: ['openDirectory', 'createDirectory'],
+      title: 'Import Backup',
+    })
+    expect('defaultPath' in received[0]!).toBe(false)
+  })
+
+  it('enforces single-flight lock, handles cancel vs selected path, and recovers cleanly after dialog errors', async () => {
+    let releaseFirst: ((val: { canceled: boolean; filePaths: string[] }) => void) | null = null
+    let callCount = 0
+    const receivedOptions: OpenDirectoryDialogOptions[] = []
+
+    const showOpenDialog = vi.fn(async (opts: OpenDirectoryDialogOptions) => {
+      receivedOptions.push(opts)
+      callCount += 1
+      if (callCount === 1) {
+        return await new Promise<{ canceled: boolean; filePaths: string[] }>(resolve => {
+          releaseFirst = resolve
+        })
+      }
+      if (callCount === 2) {
+        return { canceled: true, filePaths: [] }
+      }
+      if (callCount === 3) {
+        return { canceled: false, filePaths: [] }
+      }
+      if (callCount === 4) {
+        throw new Error('OS dialog backend unavailable')
+      }
+      return { canceled: false, filePaths: ['D:\\workspace\\recovered'] }
+    })
+
+    const picker = createDesktopDirectoryPicker({ showOpenDialog })
+    expect(picker.isBusy()).toBe(false)
+
+    // 1. Rapid concurrent calls -> second call rejected immediately with busy error without stacking OS dialogs
+    const firstPromise = picker.pickDirectory({
+      title: 'Select Folder\u0000',
+      defaultPath: 'D:\\workspace',
+      buttonLabel: 'Select',
+    })
+    expect(picker.isBusy()).toBe(true)
+
+    const concurrentRes = await picker.pickDirectory({ title: 'Second Click' })
+    expect(concurrentRes).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'Directory picker is already open.',
+    })
+    expect(showOpenDialog).toHaveBeenCalledTimes(1)
+
+    releaseFirst!({ canceled: false, filePaths: ['D:\\workspace\\exported-memory'] })
+    const firstRes = await firstPromise
+    expect(firstRes).toEqual({
+      ok: true,
+      canceled: false,
+      path: 'D:\\workspace\\exported-memory',
+    })
+    expect(picker.isBusy()).toBe(false)
+    expect(receivedOptions[0]).toEqual({
+      properties: ['openDirectory', 'createDirectory'],
+      title: 'Select Folder',
+      defaultPath: 'D:\\workspace',
+      buttonLabel: 'Select',
+    })
+
+    // 2. User cancels dialog
+    const canceledRes = await picker.pickDirectory()
+    expect(canceledRes).toEqual({
+      ok: true,
+      canceled: true,
+      path: null,
+    })
+
+    // 3. Empty filePaths treated safely as canceled
+    const emptyRes = await picker.pickDirectory()
+    expect(emptyRes).toEqual({
+      ok: true,
+      canceled: true,
+      path: null,
+    })
+
+    // 4. Dialog throws -> structured error returned AND lock released
+    const errRes = await picker.pickDirectory()
+    expect(errRes).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'OS dialog backend unavailable',
+    })
+    expect(picker.isBusy()).toBe(false)
+
+    // 5. Subsequent call succeeds cleanly after error recovery
+    const recoveredRes = await picker.pickDirectory()
+    expect(recoveredRes).toEqual({
+      ok: true,
+      canceled: false,
+      path: 'D:\\workspace\\recovered',
+    })
+  })
+
+  it('rejects untrusted IPC senders (destroyed window, wrong webContents, subframe, foreign origin) without opening any dialog', async () => {
+    const hostOrigin = 'http://127.0.0.1:3180'
+    const mainFrame = { url: `${hostOrigin}/settings` }
+    const subFrame = { url: `${hostOrigin}/iframe` }
+    const foreignFrame = { url: 'https://evil.example/phish' }
+    let destroyed = false
+
+    const mainWebContents = {
+      mainFrame,
+      getURL: () => `${hostOrigin}/settings`,
+    }
+    const otherWebContents = {
+      mainFrame,
+      getURL: () => `${hostOrigin}/settings`,
+    }
+    const mainWindow = {
+      isDestroyed: () => destroyed,
+      webContents: mainWebContents,
+    }
+
+    const showOpenDialog = vi.fn(async () => ({
+      canceled: false,
+      filePaths: ['D:\\workspace\\picked'],
+    }))
+
+    const ipcHandler = createDesktopDirectoryPickerIpcHandler({
+      isTrustedSender: (event) =>
+        isTrustedMainFrameIpcSender({
+          event: event as Parameters<typeof isTrustedMainFrameIpcSender>[0]['event'],
+          mainWindow,
+          hostOrigin,
+        }),
+      isWindowAvailable: () => !destroyed,
+      showOpenDialog,
+    })
+
+    // Wrong webContents -> rejected
+    expect(
+      await ipcHandler.handle({ sender: otherWebContents, senderFrame: mainFrame }),
+    ).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'Untrusted sender',
+    })
+
+    // Subframe -> rejected
+    expect(
+      await ipcHandler.handle({ sender: mainWebContents, senderFrame: subFrame }),
+    ).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'Untrusted sender',
+    })
+
+    // Null senderFrame -> rejected
+    expect(
+      await ipcHandler.handle({ sender: mainWebContents, senderFrame: null }),
+    ).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'Untrusted sender',
+    })
+
+    // Foreign origin on mainFrame -> rejected
+    const foreignMainWin = {
+      isDestroyed: () => false,
+      webContents: { mainFrame: foreignFrame, getURL: () => foreignFrame.url },
+    }
+    expect(
+      isTrustedMainFrameIpcSender({
+        event: { sender: foreignMainWin.webContents, senderFrame: foreignFrame },
+        mainWindow: foreignMainWin,
+        hostOrigin,
+      }),
+    ).toBe(false)
+
+    // Destroyed window -> rejected
+    destroyed = true
+    expect(
+      await ipcHandler.handle({ sender: mainWebContents, senderFrame: mainFrame }),
+    ).toEqual({
+      ok: false,
+      canceled: true,
+      path: null,
+      error: 'Untrusted sender',
+    })
+    expect(showOpenDialog).not.toHaveBeenCalled()
+
+    // Restored trusted main window + mainFrame + hostOrigin -> succeeds
+    destroyed = false
+    expect(
+      await ipcHandler.handle(
+        { sender: mainWebContents, senderFrame: mainFrame },
+        { title: 'Pick Backup Folder' },
+      ),
+    ).toEqual({
+      ok: true,
+      canceled: false,
+      path: 'D:\\workspace\\picked',
+    })
+    expect(showOpenDialog).toHaveBeenCalledTimes(1)
   })
 })

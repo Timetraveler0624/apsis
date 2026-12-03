@@ -198,6 +198,14 @@ export function canonicalizePathWithNativeRealpath(targetPath: string): Canonica
   }
 }
 
+function isParentTraversalRelPath(rel: string): boolean {
+  if (rel === '..') return true
+  if (process.platform === 'win32') {
+    return rel.startsWith('..\\') || rel.startsWith('../')
+  }
+  return rel.startsWith('../')
+}
+
 /**
  * Case-aware (case-insensitive on Windows) canonical subpath check using `realpathSync.native`
  * on the longest existing ancestor of both `parentDir` and `candidatePath`.
@@ -214,7 +222,7 @@ export function isSubpathOrSameCanonical(parentDir: string, candidatePath: strin
     const c = isWin ? cRaw.toLowerCase() : cRaw
     if (p === c) return true
     const rel = relative(p, c)
-    return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+    return rel.length > 0 && !isParentTraversalRelPath(rel) && !isAbsolute(rel)
   }
 
   return (

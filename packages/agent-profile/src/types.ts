@@ -44,6 +44,52 @@ export interface UploadAgentAvatarResult {
   readonly profile: AgentProfileRecord
 }
 
+/** Durable User Persona entry stored in `$DSH_HOME/agents/user-personas.json`. */
+export interface UserPersonaRecord {
+  /** Immutable safe slug (`[a-z0-9][a-z0-9_-]{0,47}`). */
+  readonly personaId: string
+  readonly displayName: string
+  readonly bio: string
+  readonly avatar?: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
+/** Persisted `user-personas.json` envelope on disk. */
+export interface PersistedUserPersonasFile {
+  readonly schemaVersion: 1
+  readonly activeUserPersonaId: string | null
+  readonly userPersonas: readonly UserPersonaRecord[]
+}
+
+/** Input for creating a new User Persona. */
+export interface CreateUserPersonaInput {
+  readonly personaId?: string
+  readonly displayName: string
+  readonly bio?: string
+  readonly avatar?: string | null
+}
+
+/** Input for mutating an existing User Persona (`personaId` is immutable). */
+export interface UpdateUserPersonaInput {
+  readonly displayName?: string
+  readonly bio?: string
+  readonly avatar?: string | null
+}
+
+/** Input payload for `POST /api/apsis/agents/user-avatars`. */
+export interface UploadUserPersonaAvatarInput {
+  readonly personaId: string
+  readonly mimeType: AllowedAvatarMimeType
+  readonly dataBase64: string
+}
+
+/** Result returned by `POST /api/apsis/agents/user-avatars` and `uploadUserAvatar()`. */
+export interface UploadUserPersonaAvatarResult {
+  readonly avatar: string
+  readonly persona: UserPersonaRecord
+}
+
 /** Reason recorded for a managed `SOUL.md` snapshot under `$DSH_HOME/agents/<agentId>/.soul-history/`. */
 export type ManagedPersonaVersionReason = 'manual_edit' | 'unlink_copy' | 'rollback_before'
 
@@ -254,6 +300,8 @@ export interface ApsisAgentProfileSnapshot {
   readonly defaultAgentId: string
   readonly activeAgentId: string
   readonly profiles: readonly AgentProfileSummary[]
+  readonly activeUserPersonaId: string | null
+  readonly userPersonas: readonly UserPersonaRecord[]
   readonly availablePresets: readonly ModePresetView[]
   readonly sessions: Readonly<Record<string, SessionAgentModeView>>
   readonly customBundleBackups: readonly CustomBundleBackupSummary[]
@@ -355,4 +403,22 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'list_turn_versions'
       readonly sessionId: string
+    }
+  | { readonly action: 'list_user_personas' }
+  | {
+      readonly action: 'create_user_persona'
+      readonly input: CreateUserPersonaInput
+    }
+  | {
+      readonly action: 'update_user_persona'
+      readonly personaId: string
+      readonly patch: UpdateUserPersonaInput
+    }
+  | {
+      readonly action: 'delete_user_persona'
+      readonly personaId: string
+    }
+  | {
+      readonly action: 'set_active_user_persona'
+      readonly personaId: string | null
     }

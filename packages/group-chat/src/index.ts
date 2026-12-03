@@ -77,6 +77,7 @@ import {
   type DeleteGroupSessionResult,
   type EnqueuedGroupTurnResult,
   type GroupChatClientActionRequest,
+  type GroupHumanSpeakerEnvelope,
   type GroupMemberInfo,
   type GroupMemoryMode,
   type GroupMessagesPageResult,
@@ -107,6 +108,7 @@ declare module '@deepseek-ai/dsh-session' {
     'plugin:apsis-group-chat/session': GroupSessionEnvelope
     'plugin:apsis-group-chat/roster-updated': GroupRosterUpdatedEnvelope
     'plugin:apsis-group-chat/turn-speaker': GroupTurnSpeakerEnvelope
+    'plugin:apsis-group-chat/human-speaker': GroupHumanSpeakerEnvelope
   }
 }
 
@@ -118,8 +120,8 @@ export interface CreateGroupSessionInput {
   readonly routingMode?: GroupRoutingMode
   readonly memoryMode?: GroupMemoryMode
   readonly hideHumanIdentity?: boolean
-  readonly humanBio?: string
-  readonly userPersonaId?: string
+  readonly humanBio?: string | null
+  readonly userPersonaId?: string | null
   readonly cwd?: string
 }
 
@@ -130,8 +132,8 @@ export interface UpdateGroupRosterInput {
   readonly maxRelayHops?: number
   readonly routingMode?: GroupRoutingMode
   readonly hideHumanIdentity?: boolean
-  readonly humanBio?: string
-  readonly userPersonaId?: string
+  readonly humanBio?: string | null
+  readonly userPersonaId?: string | null
 }
 
 export interface GetGroupSpeakersOptions {
@@ -439,6 +441,7 @@ interface InternalGroupRecord {
   updatedAt: string
   readonly speakerAttributions: Map<string, GroupSpeakerAttributionView>
   readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
+  readonly humanSpeakerByMessageId: Map<string, string>
 }
 
 const MAX_TOPIC_LENGTH = 200
@@ -470,6 +473,22 @@ function assertOptionalBoolean(raw: unknown, fieldName: string): boolean | undef
   if (typeof raw !== 'boolean') {
     throw new GroupChatError(
       `Invalid "${fieldName}": expected a boolean.`,
+      'APSIS_GROUP_BAD_REQUEST',
+      400,
+    )
+  }
+  return raw
+}
+
+function assertOptionalNullableString(
+  raw: unknown,
+  fieldName: string,
+): string | null | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return null
+  if (typeof raw !== 'string') {
+    throw new GroupChatError(
+      `Invalid "${fieldName}": expected a string or null.`,
       'APSIS_GROUP_BAD_REQUEST',
       400,
     )
@@ -748,6 +767,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       claimedTurn?: number
     }
   >()
+  /** Effective human speaker snapshot captured at send/enqueue time before the turn opens (`P1-14`). */
+  const pendingHumanSpeakerByMessageId = new Map<
+    string,
+    {
+      readonly sessionId: string
+      readonly displayName: string
+      readonly personaId: string | null
+    }
+  >()
   /** Terminal `agent/created` initialization failure per owned group session (`P3R4-P1-05`). */
   const failedInitGroupErrors = new Map<string, unknown>()
   /** Cached image-modality support per `provider\0model` for mixed-roster admission (`P3R3-P2-03`). */
@@ -996,6 +1024,78 @@ export function apply(ctx: Context, config: Config = {}): void {
   const getHumanDisplayName = (): string => {
     const raw = String(readVolatile(config.humanDisplayName, 'User')).trim()
     return raw || 'User'
+  }
+
+  interface ResolvedEffectiveHumanIdentity {
+    readonly displayName: string
+    readonly bio?: string
+    readonly avatar?: string
+    readonly resolvedUserPersonaId: string | null
+    readonly userPersonaMissing: boolean
+  }
+
+  const resolveEffectiveHumanIdentity = (
+    rec: Pick<InternalGroupRecord, 'userPersonaId' | 'humanBio'>,
+  ): ResolvedEffectiveHumanIdentity => {
+    const fallbackName = getHumanDisplayName()
+    const roomBio = rec.humanBio?.trim() || undefined
+    const profileSvc = getProfileSvc()
+    const explicitPersonaId = rec.userPersonaId?.trim() || undefined
+
+    if (explicitPersonaId) {
+      let persona: ReturnType<ApsisAgentProfileService['getUserPersona']>
+      try {
+        persona =
+          typeof profileSvc?.getUserPersona === 'function'
+            ? profileSvc.getUserPersona(explicitPersonaId)
+            : undefined
+      } catch {
+        persona = undefined
+      }
+      if (persona) {
+        const bio = roomBio || persona.bio.trim() || undefined
+        return {
+          displayName: persona.displayName.trim() || fallbackName,
+          ...(bio ? { bio } : {}),
+          ...(persona.avatar ? { avatar: persona.avatar } : {}),
+          resolvedUserPersonaId: persona.personaId,
+          userPersonaMissing: false,
+        }
+      }
+      return {
+        displayName: fallbackName,
+        ...(roomBio ? { bio: roomBio } : {}),
+        resolvedUserPersonaId: null,
+        userPersonaMissing: true,
+      }
+    }
+
+    let activePersona: ReturnType<ApsisAgentProfileService['getActiveUserPersona']>
+    try {
+      activePersona =
+        typeof profileSvc?.getActiveUserPersona === 'function'
+          ? profileSvc.getActiveUserPersona()
+          : undefined
+    } catch {
+      activePersona = undefined
+    }
+    if (activePersona) {
+      const bio = roomBio || activePersona.bio.trim() || undefined
+      return {
+        displayName: activePersona.displayName.trim() || fallbackName,
+        ...(bio ? { bio } : {}),
+        ...(activePersona.avatar ? { avatar: activePersona.avatar } : {}),
+        resolvedUserPersonaId: activePersona.personaId,
+        userPersonaMissing: false,
+      }
+    }
+
+    return {
+      displayName: fallbackName,
+      ...(roomBio ? { bio: roomBio } : {}),
+      resolvedUserPersonaId: null,
+      userPersonaMissing: false,
+    }
   }
 
   const getInterruptActiveStream = (): boolean =>
@@ -1299,12 +1399,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     let base: GroupSessionEnvelope | undefined
     let latestRoster: GroupRosterUpdatedEnvelope | undefined
     let latestRosterSeq = -1
+    let latestRosterHumanBio: string | undefined
+    let hasRosterHumanBio = false
+    let latestRosterUserPersonaId: string | undefined
+    let hasRosterUserPersonaId = false
     let latestSessionTitle: string | undefined
     let latestSessionTitleSeq = -1
     let recordedMemoryMode: GroupMemoryMode | undefined
     let hasTurnStarted = false
     const attributions = new Map<string, GroupSpeakerAttributionView>()
     const speakerMap = new Map<string, HistoricalSpeakerAttribution>()
+    const humanSpeakerMap = new Map<string, string>()
     let lastEventTs: number | undefined
 
     for (const ev of events) {
@@ -1329,8 +1434,23 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (rec.type === 'plugin:apsis-group-chat/session' && rec.data) {
         base = rec.data as GroupSessionEnvelope
       } else if (rec.type === 'plugin:apsis-group-chat/roster-updated' && rec.data) {
-        latestRoster = rec.data as GroupRosterUpdatedEnvelope
+        const upd = rec.data as GroupRosterUpdatedEnvelope
+        latestRoster = upd
         latestRosterSeq = Number(ev.seq)
+        if ('humanBio' in upd && upd.humanBio !== undefined) {
+          hasRosterHumanBio = true
+          latestRosterHumanBio =
+            typeof upd.humanBio === 'string' && upd.humanBio.trim().length > 0
+              ? upd.humanBio.trim()
+              : undefined
+        }
+        if ('userPersonaId' in upd && upd.userPersonaId !== undefined) {
+          hasRosterUserPersonaId = true
+          latestRosterUserPersonaId =
+            typeof upd.userPersonaId === 'string' && upd.userPersonaId.trim().length > 0
+              ? upd.userPersonaId.trim()
+              : undefined
+        }
       } else if (rec.type === 'plugin:apsis-group-chat/turn-speaker' && rec.data) {
         const sp = rec.data as GroupTurnSpeakerEnvelope
         if (sp.messageId && sp.agentId) {
@@ -1340,6 +1460,11 @@ export function apply(ctx: Context, config: Config = {}): void {
             displayName: sp.displayName || sp.agentId,
             ...(sp.error ? { failed: true } : {}),
           })
+        }
+      } else if (rec.type === 'plugin:apsis-group-chat/human-speaker' && rec.data) {
+        const hs = rec.data as GroupHumanSpeakerEnvelope
+        if (hs.messageId && typeof hs.displayName === 'string' && hs.displayName.trim().length > 0) {
+          humanSpeakerMap.set(hs.messageId, hs.displayName.trim())
         }
       } else if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data) {
         const mode = (rec.data as { mode?: unknown }).mode
@@ -1373,10 +1498,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       latestRoster?.hideHumanIdentity !== undefined
         ? Boolean(latestRoster.hideHumanIdentity)
         : Boolean(base.hideHumanIdentity)
-    const activeHumanBio =
-      latestRoster?.humanBio !== undefined ? latestRoster.humanBio : base.humanBio
-    const activeUserPersonaId =
-      latestRoster?.userPersonaId !== undefined ? latestRoster.userPersonaId : base.userPersonaId
+    const baseHumanBio =
+      typeof base.humanBio === 'string' && base.humanBio.trim().length > 0
+        ? base.humanBio.trim()
+        : undefined
+    const activeHumanBio = hasRosterHumanBio ? latestRosterHumanBio : baseHumanBio
+    const baseUserPersonaId =
+      typeof base.userPersonaId === 'string' && base.userPersonaId.trim().length > 0
+        ? base.userPersonaId.trim()
+        : undefined
+    const activeUserPersonaId = hasRosterUserPersonaId
+      ? latestRosterUserPersonaId
+      : baseUserPersonaId
     const createdAt = base.createdAt ?? new Date(headerCreatedAt || Date.now()).toISOString()
     const updatedAt =
       latestRoster?.updatedAt ??
@@ -1401,6 +1534,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       updatedAt,
       speakerAttributions: attributions,
       speakerByMessageId: speakerMap,
+      humanSpeakerByMessageId: humanSpeakerMap,
     }
   }
 
@@ -1760,6 +1894,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     memberAgentIds: readonly string[],
     hideHumanIdentity: boolean,
     groupId: string,
+    humanDisplayName = getHumanDisplayName(),
   ): {
     readonly participantLabels: readonly string[]
     readonly memberDisplayNames: readonly string[]
@@ -1767,16 +1902,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   } => {
     const members = resolveRosterMembers(memberAgentIds)
     const memberDisplayNames = members.map(m => m.displayName.trim()).filter(Boolean)
+    const cleanHumanName = humanDisplayName.trim() || getHumanDisplayName()
     if (hideHumanIdentity) {
       const names = deterministicShuffleBySeed(
-        [getHumanDisplayName(), ...members.map(m => m.displayName)],
+        [cleanHumanName, ...members.map(m => m.displayName)],
         groupId,
       )
       return { participantLabels: names, memberDisplayNames, roster: members }
     }
     return {
       participantLabels: [
-        getHumanDisplayName(),
+        cleanHumanName,
         ...members.map(m => `${m.displayName} (@${m.agentId})`),
       ],
       memberDisplayNames,
@@ -1828,9 +1964,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly createdAt: number
     readonly message: Message
     readonly interrupted?: boolean
+    readonly senderDisplayName?: string
     readonly speaker?: GroupSpeakerAttributionView
   }): GroupTimelineMessageView | null => {
-    const { sid, seq, createdAt, message, interrupted, speaker } = input
+    const { sid, seq, createdAt, message, interrupted, senderDisplayName, speaker } = input
     if (message.role === 'user') {
       const isCompaction = isCompactCheckpointSource(message.source)
       if (!isCompaction && !isPublicGroupUserMessage(message)) {
@@ -1849,6 +1986,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         text,
         ...(attachments.length > 0 ? { attachments } : {}),
         createdAt,
+        ...(role === 'user' && senderDisplayName ? { senderDisplayName } : {}),
       }
     }
     if (message.role === 'assistant') {
@@ -1880,11 +2018,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     sid: string,
     events: readonly SessionEvent[],
     extraSpeakers?: ReadonlyMap<string, GroupSpeakerAttributionView>,
+    extraHumanSpeakers?: ReadonlyMap<string, string>,
   ): GroupTimelineMessageView[] => {
     const speakerByMsgId = new Map<string, GroupSpeakerAttributionView>()
     if (extraSpeakers) {
       for (const [mid, attr] of extraSpeakers) {
         speakerByMsgId.set(mid, attr)
+      }
+    }
+    const humanSpeakerByMsgId = new Map<string, string>()
+    if (extraHumanSpeakers) {
+      for (const [mid, displayName] of extraHumanSpeakers) {
+        humanSpeakerByMsgId.set(mid, displayName)
       }
     }
     for (const ev of events) {
@@ -1894,17 +2039,24 @@ export function apply(ctx: Context, config: Config = {}): void {
         if (sp.messageId && sp.agentId) {
           speakerByMsgId.set(sp.messageId, toAttributionView(sp))
         }
+      } else if (rec && rec.type === 'plugin:apsis-group-chat/human-speaker' && rec.data) {
+        const hs = rec.data as GroupHumanSpeakerEnvelope
+        if (hs.messageId && typeof hs.displayName === 'string' && hs.displayName.trim().length > 0) {
+          humanSpeakerByMsgId.set(hs.messageId, hs.displayName.trim())
+        }
       }
     }
 
     const out: GroupTimelineMessageView[] = []
     for (const ev of events) {
       if (ev.type === 'user/message') {
+        const senderDisplayName = humanSpeakerByMsgId.get(String(ev.data.id))
         const view = buildTimelineMessageFromMessage({
           sid,
           seq: Number(ev.seq),
           createdAt: ev.time,
           message: ev.data,
+          ...(senderDisplayName ? { senderDisplayName } : {}),
         })
         if (view) out.push(view)
       } else if (ev.type === 'assistant/message') {
@@ -2034,6 +2186,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       sid,
       loaded.events,
       loaded.rec.speakerAttributions,
+      loaded.rec.humanSpeakerByMessageId,
     )
     const eligible =
       beforeSeq !== undefined ? allMessages.filter(m => m.seq < beforeSeq) : allMessages
@@ -2285,6 +2438,60 @@ export function apply(ctx: Context, config: Config = {}): void {
     return { userMessage, triggerText }
   }
 
+  const capturePendingHumanSpeaker = (rec: InternalGroupRecord, msg: UserMessage): void => {
+    const eff = resolveEffectiveHumanIdentity(rec)
+    pendingHumanSpeakerByMessageId.set(String(msg.id), {
+      sessionId: rec.sessionId,
+      displayName: eff.displayName,
+      personaId: eff.resolvedUserPersonaId,
+    })
+  }
+
+  const consumePendingHumanSpeaker = (
+    messageId: string,
+  ): { readonly displayName: string; readonly personaId: string | null } | undefined => {
+    const entry = pendingHumanSpeakerByMessageId.get(messageId)
+    if (!entry) return undefined
+    pendingHumanSpeakerByMessageId.delete(messageId)
+    return { displayName: entry.displayName, personaId: entry.personaId }
+  }
+
+  const clearPendingHumanSpeakersForSession = (sid: string): void => {
+    for (const [msgId, entry] of [...pendingHumanSpeakerByMessageId.entries()]) {
+      if (entry.sessionId === sid) {
+        pendingHumanSpeakerByMessageId.delete(msgId)
+      }
+    }
+  }
+
+  const appendHumanMessageWithAttribution = (
+    session: Session,
+    rec: InternalGroupRecord,
+    userMsg: UserMessage,
+  ): void => {
+    const msgId = String(userMsg.id)
+    const pending = consumePendingHumanSpeaker(msgId)
+    const eff = pending ? undefined : resolveEffectiveHumanIdentity(rec)
+    const displayName = pending?.displayName.trim() || eff?.displayName || getHumanDisplayName()
+    const personaId = pending !== undefined ? pending.personaId : (eff?.resolvedUserPersonaId ?? null)
+    const hadPrior = rec.humanSpeakerByMessageId.has(msgId)
+    rec.humanSpeakerByMessageId.set(msgId, displayName)
+    try {
+      session.append('user/message', userMsg, { surfaceOp: 'append' })
+    } catch (err) {
+      if (!hadPrior) {
+        rec.humanSpeakerByMessageId.delete(msgId)
+      }
+      throw err
+    }
+    appendPluginRecord(session, 'plugin:apsis-group-chat/human-speaker', {
+      messageId: msgId,
+      displayName,
+      personaId,
+      recordedAt: new Date().toISOString(),
+    })
+  }
+
   const orchestrator = new GroupOrchestrator({
     getLlm: getLlmSvc,
     getRosterMembers: resolveRosterMembers,
@@ -2343,10 +2550,15 @@ export function apply(ctx: Context, config: Config = {}): void {
           ? runCtx.getLiveHideHumanIdentity()
           : runCtx.hideHumanIdentity,
       )
+      const liveRec = groupsBySessionId.get(sid)
+      const effectiveHumanName =
+        runCtx.getLiveHumanDisplayName?.().trim() ||
+        (liveRec ? resolveEffectiveHumanIdentity(liveRec).displayName : getHumanDisplayName())
       const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
         liveIds,
         liveHideHuman,
         runCtx.groupId,
+        effectiveHumanName,
       )
       const modelSummarizer = createCompactionModelSummarizer(true)
       const emitCompactedIfNeeded = (res: CompactGroupSessionResult): void => {
@@ -2371,10 +2583,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         const res = await compactGroupSession({
           session: runCtx.session,
           speakerByMessageId: runCtx.speakerByMessageId,
+          ...(runCtx.humanSpeakerByMessageId
+            ? { humanSpeakerByMessageId: runCtx.humanSpeakerByMessageId }
+            : {}),
           participantLabels,
           memberDisplayNames,
           roster,
-          humanDisplayName: getHumanDisplayName(),
+          groupId: runCtx.groupId,
+          humanDisplayName: effectiveHumanName,
           turn,
           ...(liveHideHuman ? { hideHumanIdentity: true } : {}),
           ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
@@ -2389,10 +2605,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         const res = await compactGroupSession({
           session: runCtx.session,
           speakerByMessageId: runCtx.speakerByMessageId,
+          ...(runCtx.humanSpeakerByMessageId
+            ? { humanSpeakerByMessageId: runCtx.humanSpeakerByMessageId }
+            : {}),
           participantLabels,
           memberDisplayNames,
           roster,
-          humanDisplayName: getHumanDisplayName(),
+          groupId: runCtx.groupId,
+          humanDisplayName: effectiveHumanName,
           turn,
           ...(liveHideHuman ? { hideHumanIdentity: true } : {}),
           ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
@@ -2450,6 +2670,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
     },
+    consumePendingHumanSpeaker,
     onError: (where, err) => {
       reportError(where, err)
     },
@@ -2487,6 +2708,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       speakerRecord[mid] = enrichSpeakerAttribution(attr)
     }
     const memoryMode = resolveEffectiveMemoryMode(rec)
+    const effectiveHuman = resolveEffectiveHumanIdentity(rec)
     const liveSession = lookupLiveSession(rec.sessionId)
     const memoryModeLocked =
       rec.hasTurnStarted ||
@@ -2508,6 +2730,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       hideHumanIdentity: rec.hideHumanIdentity,
       ...(rec.humanBio !== undefined ? { humanBio: rec.humanBio } : {}),
       ...(rec.userPersonaId !== undefined ? { userPersonaId: rec.userPersonaId } : {}),
+      effectiveHumanDisplayName: effectiveHuman.displayName,
+      ...(effectiveHuman.bio !== undefined ? { effectiveHumanBio: effectiveHuman.bio } : {}),
+      ...(effectiveHuman.avatar !== undefined
+        ? { effectiveHumanAvatar: effectiveHuman.avatar }
+        : {}),
+      resolvedUserPersonaId: effectiveHuman.resolvedUserPersonaId,
+      userPersonaMissing: effectiveHuman.userPersonaMissing,
       relay: orchestrator.getRelayState(rec.sessionId),
       speakerByMessageId: speakerRecord,
       speakerAttributionCount: totalCount,
@@ -2802,25 +3031,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       executeClaimedTurn: async ({ signal, claimBatch }) => {
         const currentRec = groupsBySessionId.get(sid) ?? rec
         return await orchestrator.runOwnedTurnExclusive(
-          {
-            session,
-            groupId: currentRec.groupId,
-            memberAgentIds: currentRec.memberAgentIds,
-            getLiveMemberAgentIds: () => (groupsBySessionId.get(sid) ?? currentRec).memberAgentIds,
-            maxRelayHops: currentRec.maxRelayHops,
-            routingMode: currentRec.routingMode,
-            memoryMode: resolveEffectiveMemoryMode(currentRec),
-            hideHumanIdentity: currentRec.hideHumanIdentity,
-            getLiveHideHumanIdentity: () =>
-              (groupsBySessionId.get(sid) ?? currentRec).hideHumanIdentity,
-            ...(currentRec.humanBio !== undefined ? { humanBio: currentRec.humanBio } : {}),
-            getLiveHumanBio: () => (groupsBySessionId.get(sid) ?? currentRec).humanBio,
-            ...(currentRec.userPersonaId !== undefined
-              ? { userPersonaId: currentRec.userPersonaId }
-              : {}),
-            getLiveUserPersonaId: () => (groupsBySessionId.get(sid) ?? currentRec).userPersonaId,
-            speakerByMessageId: currentRec.speakerByMessageId,
-          },
+          buildRunContextForRecord(session, currentRec),
           {
             liveAgent: groupAgent,
             signal,
@@ -3006,8 +3217,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     const memoryMode = assertOptionalMemoryMode(input.memoryMode) ?? 'readonly'
     const hideHumanIdentity =
       assertOptionalBoolean(input.hideHumanIdentity, 'hideHumanIdentity') ?? false
-    const humanBio = assertOptionalString(input.humanBio, 'humanBio')?.trim()
-    const userPersonaId = assertOptionalString(input.userPersonaId, 'userPersonaId')?.trim()
+    const rawHumanBio = assertOptionalNullableString(input.humanBio, 'humanBio')
+    const humanBio = typeof rawHumanBio === 'string' ? rawHumanBio.trim() || undefined : undefined
+    const rawUserPersonaId = assertOptionalNullableString(input.userPersonaId, 'userPersonaId')
+    const userPersonaId =
+      typeof rawUserPersonaId === 'string' ? rawUserPersonaId.trim() || undefined : undefined
     const rawCwd = assertOptionalString(input.cwd, 'cwd')
     // P3R2-P1-01: Always populate an absolute `cwd` in `session.header` so native
     // `sessionController.resumeObserved` and persistence backends never reject default rooms.
@@ -3107,6 +3321,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       updatedAt: createdAt,
       speakerAttributions: new Map(),
       speakerByMessageId: new Map(),
+      humanSpeakerByMessageId: new Map(),
     }
     nonGroupSessionIds.delete(sid)
     groupsBySessionId.set(sid, rec)
@@ -3503,11 +3718,20 @@ export function apply(ctx: Context, config: Config = {}): void {
       patch.hideHumanIdentity !== undefined
         ? (assertOptionalBoolean(patch.hideHumanIdentity, 'hideHumanIdentity') ?? false)
         : rec.hideHumanIdentity
-    const rawHumanBio = assertOptionalString(patch.humanBio, 'humanBio')
-    const nextHumanBio = rawHumanBio !== undefined ? rawHumanBio.trim() : rec.humanBio
-    const rawUserPersonaId = assertOptionalString(patch.userPersonaId, 'userPersonaId')
+    const rawHumanBio = assertOptionalNullableString(patch.humanBio, 'humanBio')
+    const nextHumanBio =
+      rawHumanBio === undefined
+        ? rec.humanBio
+        : rawHumanBio === null
+          ? ''
+          : rawHumanBio.trim()
+    const rawUserPersonaId = assertOptionalNullableString(patch.userPersonaId, 'userPersonaId')
     const nextUserPersonaId =
-      rawUserPersonaId !== undefined ? rawUserPersonaId.trim() : rec.userPersonaId
+      rawUserPersonaId === undefined
+        ? rec.userPersonaId
+        : rawUserPersonaId === null
+          ? ''
+          : rawUserPersonaId.trim()
     const titleChanged = nextTitle !== rec.title
     const updatedAt = new Date().toISOString()
 
@@ -3521,8 +3745,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       maxRelayHops: nextMaxHops,
       routingMode: nextMode,
       hideHumanIdentity: nextHideHumanIdentity,
-      ...(nextHumanBio !== undefined ? { humanBio: nextHumanBio } : {}),
-      ...(nextUserPersonaId !== undefined ? { userPersonaId: nextUserPersonaId } : {}),
+      humanBio: nextHumanBio ?? '',
+      userPersonaId: nextUserPersonaId ?? '',
       updatedAt,
     })
 
@@ -3847,6 +4071,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       // 5. Immediately purge ALL in-memory tracking maps (ZERO stale `indexed` ghosts)
       bumpDeleteGeneration(sid)
+      clearPendingHumanSpeakersForSession(sid)
       orchestrator.cleanupSession(sid)
       groupsBySessionId.delete(sid)
       persistedScannedRevisions.delete(sid)
@@ -3903,27 +4128,41 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly memoryMode: GroupMemoryMode
     readonly hideHumanIdentity: boolean
     readonly getLiveHideHumanIdentity: () => boolean
+    readonly getLiveHumanDisplayName: () => string
     readonly humanBio?: string
     readonly getLiveHumanBio: () => string | undefined
     readonly userPersonaId?: string
     readonly getLiveUserPersonaId: () => string | undefined
     readonly speakerByMessageId: Map<string, HistoricalSpeakerAttribution>
-  } => ({
-    session,
-    groupId: rec.groupId,
-    memberAgentIds: rec.memberAgentIds,
-    getLiveMemberAgentIds: () => (groupsBySessionId.get(rec.sessionId) ?? rec).memberAgentIds,
-    maxRelayHops: rec.maxRelayHops,
-    routingMode: rec.routingMode,
-    memoryMode: resolveEffectiveMemoryMode(rec),
-    hideHumanIdentity: rec.hideHumanIdentity,
-    getLiveHideHumanIdentity: () => (groupsBySessionId.get(rec.sessionId) ?? rec).hideHumanIdentity,
-    ...(rec.humanBio !== undefined ? { humanBio: rec.humanBio } : {}),
-    getLiveHumanBio: () => (groupsBySessionId.get(rec.sessionId) ?? rec).humanBio,
-    ...(rec.userPersonaId !== undefined ? { userPersonaId: rec.userPersonaId } : {}),
-    getLiveUserPersonaId: () => (groupsBySessionId.get(rec.sessionId) ?? rec).userPersonaId,
-    speakerByMessageId: rec.speakerByMessageId,
-  })
+    readonly humanSpeakerByMessageId: Map<string, string>
+  } => {
+    const initialHuman = resolveEffectiveHumanIdentity(rec)
+    return {
+      session,
+      groupId: rec.groupId,
+      memberAgentIds: rec.memberAgentIds,
+      getLiveMemberAgentIds: () => (groupsBySessionId.get(rec.sessionId) ?? rec).memberAgentIds,
+      maxRelayHops: rec.maxRelayHops,
+      routingMode: rec.routingMode,
+      memoryMode: resolveEffectiveMemoryMode(rec),
+      hideHumanIdentity: rec.hideHumanIdentity,
+      getLiveHideHumanIdentity: () =>
+        (groupsBySessionId.get(rec.sessionId) ?? rec).hideHumanIdentity,
+      getLiveHumanDisplayName: () =>
+        resolveEffectiveHumanIdentity(groupsBySessionId.get(rec.sessionId) ?? rec).displayName,
+      ...(initialHuman.bio !== undefined ? { humanBio: initialHuman.bio } : {}),
+      getLiveHumanBio: () =>
+        resolveEffectiveHumanIdentity(groupsBySessionId.get(rec.sessionId) ?? rec).bio,
+      ...(initialHuman.resolvedUserPersonaId !== null
+        ? { userPersonaId: initialHuman.resolvedUserPersonaId }
+        : {}),
+      getLiveUserPersonaId: () =>
+        resolveEffectiveHumanIdentity(groupsBySessionId.get(rec.sessionId) ?? rec)
+          .resolvedUserPersonaId ?? undefined,
+      speakerByMessageId: rec.speakerByMessageId,
+      humanSpeakerByMessageId: rec.humanSpeakerByMessageId,
+    }
+  }
 
   const assertRoomAliveForSend = (
     sid: string,
@@ -4003,6 +4242,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw failedInitGroupErrors.get(liveRec.sessionId)
     }
 
+    // P1-14: Capture effective human persona at the exact moment this message is sent
+    capturePendingHumanSpeaker(liveRec, prepared.userMessage)
+
     const owned = ownedGroupAgents.get(liveRec.sessionId)
     let result: RunGroupTurnResult
     if (owned) {
@@ -4059,6 +4301,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (failedInitGroupErrors.has(rec.sessionId)) {
       throw failedInitGroupErrors.get(rec.sessionId)
     }
+
+    // P1-14: Capture effective human persona at enqueue time before any queued persona switch
+    capturePendingHumanSpeaker(rec, userMessage)
 
     const owned = ownedGroupAgents.get(rec.sessionId)
     if (owned) {
@@ -4296,10 +4541,12 @@ export function apply(ctx: Context, config: Config = {}): void {
           await pendingInit.catch(() => {})
         }
 
+        const effectiveHumanName = resolveEffectiveHumanIdentity(rec).displayName
         const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
           rec.memberAgentIds,
           rec.hideHumanIdentity,
           rec.groupId,
+          effectiveHumanName,
         )
         const summarizeWithModel =
           options?.customSummarize ?? createCompactionModelSummarizer(false)
@@ -4307,10 +4554,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         const result = await compactGroupSession({
           session,
           speakerByMessageId: rec.speakerByMessageId,
+          humanSpeakerByMessageId: rec.humanSpeakerByMessageId,
           participantLabels,
           memberDisplayNames,
           roster,
-          humanDisplayName: getHumanDisplayName(),
+          groupId: rec.groupId,
+          humanDisplayName: effectiveHumanName,
           ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
           ...(keepRecentMessages === undefined ? {} : { keepRecentMessages }),
           ...(summarizeWithModel ? { summarizeWithModel } : {}),
@@ -4522,11 +4771,13 @@ export function apply(ctx: Context, config: Config = {}): void {
       const existing = groupsBySessionId.get(sid)
       if (existing && isPublicGroupUserMessage(event.data)) {
         existing.updatedAt = new Date().toISOString()
+        const senderDisplayName = existing.humanSpeakerByMessageId.get(String(event.data.id))
         const timelineMsg = buildTimelineMessageFromMessage({
           sid,
           seq: Number(event.seq),
           createdAt: event.time,
           message: event.data,
+          ...(senderDisplayName ? { senderDisplayName } : {}),
         })
         if (timelineMsg) {
           emitRoomEvent(sid, {
@@ -4566,12 +4817,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           memoryMode: env.memoryMode === 'incognito' ? 'incognito' : 'readonly',
           hasTurnStarted: false,
           hideHumanIdentity: Boolean(env.hideHumanIdentity),
-          ...(env.humanBio !== undefined ? { humanBio: env.humanBio } : {}),
-          ...(env.userPersonaId !== undefined ? { userPersonaId: env.userPersonaId } : {}),
+          ...(typeof env.humanBio === 'string' && env.humanBio.trim()
+            ? { humanBio: env.humanBio.trim() }
+            : {}),
+          ...(typeof env.userPersonaId === 'string' && env.userPersonaId.trim()
+            ? { userPersonaId: env.userPersonaId.trim() }
+            : {}),
           createdAt,
           updatedAt: createdAt,
           speakerAttributions: new Map(),
           speakerByMessageId: new Map(),
+          humanSpeakerByMessageId: new Map(),
         })
         emitChange()
       }
@@ -4613,6 +4869,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           ...(sp.error ? { failed: true } : {}),
         })
       }
+    } else if (rec.type === 'plugin:apsis-group-chat/human-speaker' && rec.data) {
+      const existing = groupsBySessionId.get(sid)
+      const hs = rec.data as GroupHumanSpeakerEnvelope
+      if (
+        existing &&
+        hs.messageId &&
+        typeof hs.displayName === 'string' &&
+        hs.displayName.trim().length > 0
+      ) {
+        existing.humanSpeakerByMessageId.set(hs.messageId, hs.displayName.trim())
+      }
     } else if (rec.type === 'plugin:apsis-memory/session-mode' && rec.data) {
       const existing = groupsBySessionId.get(sid)
       const mode = (rec.data as { mode?: unknown }).mode
@@ -4637,6 +4904,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.on('session/disposed', session => {
     const sid = normalizeSessionId(session)
+    clearPendingHumanSpeakersForSession(sid)
     orchestrator.cleanupSession(sid)
     nonGroupSessionIds.delete(sid)
     pendingWakeOnIdle.delete(sid)
@@ -4752,6 +5020,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       agent.inbox.nextTurn.some(m => String(m.id) === msgId) ||
       agent.inbox.nextStep.some(m => String(m.id) === msgId)
     if (stillPending) return
+    pendingHumanSpeakerByMessageId.delete(msgId)
     const waiter = pendingExternalTurnResults.get(msgId)
     if (waiter) {
       pendingExternalTurnResults.delete(msgId)
@@ -4824,7 +5093,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             customJudgeInvoker = waiter.customJudgeInvoker
           }
         }
-        payload.agent.session.append('user/message', msg, { surfaceOp: 'append' })
+        appendHumanMessageWithAttribution(payload.agent.session, rec, msg)
         for (const block of msg.content) {
           if (block.type === 'text' && block.text.trim().length > 0) {
             textParts.push(block.text.trim())
@@ -4883,20 +5152,24 @@ export function apply(ctx: Context, config: Config = {}): void {
       if ((options as { purpose?: string }).purpose === 'compaction' && options.sessionId) {
         const rec = ensureGroupRecord(String(options.sessionId))
         if (rec) {
+          const effectiveHumanName = resolveEffectiveHumanIdentity(rec).displayName
           const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
             rec.memberAgentIds,
             rec.hideHumanIdentity,
             rec.groupId,
+            effectiveHumanName,
           )
           rewriteCompactionStreamOptionsForGroup(
             options,
             rec.speakerByMessageId,
             participantLabels,
-            getHumanDisplayName(),
+            effectiveHumanName,
             {
               ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+              groupId: rec.groupId,
               memberDisplayNames,
               roster,
+              humanSpeakerByMessageId: rec.humanSpeakerByMessageId,
             },
           )
         }
@@ -5320,6 +5593,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
     }
     pendingExternalTurnResults.clear()
+    pendingHumanSpeakerByMessageId.clear()
 
     for (const unreg of memorySessionDisposers.values()) {
       try {

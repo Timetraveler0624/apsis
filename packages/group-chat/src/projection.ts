@@ -45,6 +45,8 @@ export interface ProjectSpeakerInput {
   readonly historyMessages: readonly Message[]
   /** Structural attribution mapping `assistant` message IDs to their true speaker `agentId`. */
   readonly speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>
+  /** Historical per-message human speaker names (`messageId -> displayName`) preserving attribution across persona switches (`P1-14`). */
+  readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
   /** Optional per-turn private recall message freshly retrieved for `speaker` ONLY (`visibleTo === speaker.agentId`). */
   readonly speakerTurnRecallMessage?: UserMessage | null
   readonly humanDisplayName?: string
@@ -288,6 +290,7 @@ export function sanitizeCheckpointTextForHiddenIdentity(
     readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
     readonly speakerByMessageId?: ReadonlyMap<string, HistoricalSpeakerAttribution>
     readonly humanDisplayName?: string
+    readonly extraHumanDisplayNames?: readonly string[]
   },
 ): string {
   if (!text) return text
@@ -338,8 +341,17 @@ export function sanitizeCheckpointTextForHiddenIdentity(
     '',
   )
 
-  const cleanHuman = options?.humanDisplayName?.trim()
-  if (cleanHuman) {
+  const humanNamesToSanitize: string[] = []
+  const seenHumanNames = new Set<string>()
+  for (const candidate of [options?.humanDisplayName, ...(options?.extraHumanDisplayNames ?? [])]) {
+    const clean = candidate?.trim()
+    if (!clean) continue
+    const key = clean.toLowerCase()
+    if (seenHumanNames.has(key)) continue
+    seenHumanNames.add(key)
+    humanNamesToSanitize.push(clean)
+  }
+  for (const cleanHuman of humanNamesToSanitize) {
     const escapedHuman = escapeRegExpLiteral(cleanHuman)
     out = out.replace(
       new RegExp(`(?:the[ \\t]+)?human(?:[ \\t]+user)?[ \\t]*\\(${escapedHuman}\\)`, 'gi'),
@@ -430,6 +442,9 @@ export function buildGroupStageInstructions(
     ].join('\n')
   }
 
+  const cleanHuman = humanDisplayName.trim() || 'User'
+  const cleanHumanBio = options?.humanBio?.trim() ?? ''
+  const humanPeerLine = `- ${cleanHuman}${cleanHumanBio ? ` — ${cleanHumanBio}` : ''}`
   const peerLines = roster.map(member => {
     const tag = member.agentId === speaker.agentId ? ' (YOU)' : ''
     const bio = member.bio.trim() ? ` — ${member.bio.trim()}` : ''
@@ -438,14 +453,15 @@ export function buildGroupStageInstructions(
 
   return [
     '## Multi-Agent Group Conversation Context',
-    `You are participating in a live group conversation with the human user (${humanDisplayName}) and other AI companions.`,
+    `You are participating in a live group conversation with the human user (${cleanHuman}) and other AI companions.`,
     `Your identity in this room is **${speaker.displayName}** (@${speaker.agentId}).`,
     '',
     '### Room Participants',
+    humanPeerLine,
     ...peerLines,
     '',
     '### Conversation Etiquette',
-    '- Messages from the human user are prefixed with `[' + humanDisplayName + ']: `, and messages from other AI participants are prefixed with `[<Name> (@<id>)]: `.',
+    '- Messages from the human user are prefixed with `[' + cleanHuman + ']: `, and messages from other AI participants are prefixed with `[<Name> (@<id>)]: `.',
     '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
     '- Never speak on behalf of other participants or fabricate their replies.',
     '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
@@ -673,6 +689,17 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
     candidateSpeakerDisplayNames.push(clean)
   }
   addCandidateName(input.speaker.displayName)
+  addCandidateName(humanDisplayName)
+  const historicalHumanNames: string[] = []
+  if (input.humanSpeakerByMessageId) {
+    for (const hName of input.humanSpeakerByMessageId.values()) {
+      const clean = hName.trim()
+      if (clean) {
+        historicalHumanNames.push(clean)
+        addCandidateName(clean)
+      }
+    }
+  }
   for (const member of input.roster) {
     addCandidateName(member.displayName)
   }
@@ -764,6 +791,9 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
                       roster: input.roster,
                       speakerByMessageId: input.speakerByMessageId,
                       humanDisplayName,
+                      ...(historicalHumanNames.length > 0
+                        ? { extraHumanDisplayNames: historicalHumanNames }
+                        : {}),
                     }),
                   }
                 : block,
@@ -782,8 +812,11 @@ export function projectMessagesForSpeaker(input: ProjectSpeakerInput): Projected
         continue
       }
 
-      const blocks = extractSafeUserBlocks(msg.content, `[${humanDisplayName}]: `, allowImages, {
-        escapeHeadersForHumanName: humanDisplayName,
+      const msgId = 'id' in msg && msg.id !== undefined ? String(msg.id) : ''
+      const recordedHumanName = msgId ? input.humanSpeakerByMessageId?.get(msgId)?.trim() : undefined
+      const effectiveMsgHumanName = recordedHumanName || humanDisplayName
+      const blocks = extractSafeUserBlocks(msg.content, `[${effectiveMsgHumanName}]: `, allowImages, {
+        escapeHeadersForHumanName: effectiveMsgHumanName,
         extraDisplayNames: candidateSpeakerDisplayNames,
         ...(input.resolveFileBlock ? { resolveFileBlock: input.resolveFileBlock } : {}),
       })

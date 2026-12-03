@@ -13,6 +13,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  type Stats,
 } from 'node:fs'
 import { open as fsOpen } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -36,19 +37,25 @@ import type {
   AgentProfileSummary,
   AllowedAvatarMimeType,
   CreateAgentProfileInput,
+  CreateUserPersonaInput,
   CustomBundleBackupSummary,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionReason,
   ManagedPersonaVersionSummary,
   PersistedAgentProfilesFile,
+  PersistedUserPersonasFile,
   PersonaReadResult,
   PersonaSourceConfig,
   PersonaStatusView,
   RollbackManagedPersonaVersionResult,
   SkillFilterConfig,
   UpdateAgentProfileInput,
+  UpdateUserPersonaInput,
   UploadAgentAvatarInput,
   UploadAgentAvatarResult,
+  UploadUserPersonaAvatarInput,
+  UploadUserPersonaAvatarResult,
+  UserPersonaRecord,
 } from './types.js'
 
 const SAFE_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
@@ -57,6 +64,18 @@ const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
 /** Public HTTP path prefix for local avatar uploads (`POST`) and static serving (`GET /:agentId/:filename`). */
 export const AGENT_PROFILE_AVATARS_PATH = '/api/apsis/agents/avatars'
+
+/** Public HTTP path prefix for user persona avatar uploads (`POST`) and static serving (`GET /:personaId/:filename`). */
+export const AGENT_PROFILE_USER_AVATARS_PATH = '/api/apsis/agents/user-avatars'
+
+/** Reserved subdirectory under `$DSH_HOME/agents/` for user persona avatars (cannot collide with safe agent slugs). */
+export const USER_PERSONAS_DIR_NAME = '_user-personas'
+
+/** Maximum allowed length of a User Persona `displayName`. */
+export const MAX_USER_PERSONA_DISPLAY_NAME_LENGTH = 80
+
+/** Maximum allowed length of a User Persona `bio`. */
+export const MAX_USER_PERSONA_BIO_LENGTH = 1000
 
 /** Strict local avatar filename regex (`avatar-<timestamp>-<rand4..8>.<png|jpg|webp>`). */
 export const SAFE_AVATAR_FILENAME_RE = /^avatar-\d+-[a-z0-9]{4,8}\.(png|jpg|webp)$/
@@ -107,6 +126,19 @@ const KNOWN_PROFILE_KEYS = new Set([
   'defaultWorkspace',
   'defaultMode',
   'skillFilter',
+  'createdAt',
+  'updatedAt',
+])
+const KNOWN_USER_PERSONAS_TOP_LEVEL_KEYS = new Set([
+  'schemaVersion',
+  'activeUserPersonaId',
+  'userPersonas',
+])
+const KNOWN_USER_PERSONA_KEYS = new Set([
+  'personaId',
+  'displayName',
+  'bio',
+  'avatar',
   'createdAt',
   'updatedAt',
 ])
@@ -181,6 +213,95 @@ export function assertSafeAgentSlug(raw: string): string {
   if (isWindowsReservedDeviceName(trimmed)) {
     throw new AgentProfileError(
       `Invalid agentId "${raw}": Windows reserved device names (con, prn, aux, nul, com1-com9, lpt1-lpt9) are not allowed.`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  return trimmed
+}
+
+export function assertSafeUserPersonaSlug(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new AgentProfileError(
+      `Invalid personaId "${String(raw)}": expected a safe slug string.`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  const trimmed = raw.trim()
+  if (!SAFE_AGENT_SLUG_RE.test(trimmed)) {
+    throw new AgentProfileError(
+      `Invalid personaId "${raw}": expected 1-48 lowercase ASCII letters, digits, hyphens, or underscores starting with [a-z0-9].`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  if (isWindowsReservedDeviceName(trimmed)) {
+    throw new AgentProfileError(
+      `Invalid personaId "${raw}": Windows reserved device names (con, prn, aux, nul, com1-com9, lpt1-lpt9) are not allowed.`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  return trimmed
+}
+
+function generateSafeUserPersonaSlug(displayName: string, existingIds: ReadonlySet<string>): string {
+  const stem = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  const baseIsValid =
+    stem.length > 0 && SAFE_AGENT_SLUG_RE.test(stem) && !isWindowsReservedDeviceName(stem)
+  if (baseIsValid && !existingIds.has(stem)) {
+    return assertSafeUserPersonaSlug(stem)
+  }
+  const prefix = baseIsValid ? stem : 'persona'
+  for (let i = 0; i < 32; i += 1) {
+    const candidate = `${prefix}-${randomBytes(3).toString('hex')}`
+    if (!existingIds.has(candidate) && SAFE_AGENT_SLUG_RE.test(candidate)) {
+      return assertSafeUserPersonaSlug(candidate)
+    }
+  }
+  return assertSafeUserPersonaSlug(`persona-${String(Date.now())}-${randomBytes(2).toString('hex')}`)
+}
+
+function normalizeUserPersonaDisplayNameInput(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new AgentProfileError(
+      'displayName must be a non-empty string.',
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    throw new AgentProfileError(
+      'displayName must be a non-empty string.',
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  if (trimmed.length > MAX_USER_PERSONA_DISPLAY_NAME_LENGTH) {
+    throw new AgentProfileError(
+      `displayName must be at most ${String(MAX_USER_PERSONA_DISPLAY_NAME_LENGTH)} characters (got ${String(trimmed.length)}).`,
+      'APSIS_AGENT_BAD_REQUEST',
+      400,
+    )
+  }
+  return trimmed
+}
+
+function normalizeUserPersonaBioInput(raw: unknown): string {
+  if (raw === undefined) return ''
+  if (typeof raw !== 'string') {
+    throw new AgentProfileError('bio must be a string.', 'APSIS_AGENT_BAD_REQUEST', 400)
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length > MAX_USER_PERSONA_BIO_LENGTH) {
+    throw new AgentProfileError(
+      `bio must be at most ${String(MAX_USER_PERSONA_BIO_LENGTH)} characters (got ${String(trimmed.length)}).`,
       'APSIS_AGENT_BAD_REQUEST',
       400,
     )
@@ -680,25 +801,11 @@ export interface AssertContainedAgentSubpathOptions {
   readonly expectLeafKind?: 'file' | 'dir' | 'any'
 }
 
-/**
- * Strictly validate an agent storage subpath (`<agentsRootDir>/<agentId>/<...segments>`)
- * without trusting lexical `join` or leaf-only `lstat`:
- * 1. Resolves `realpath` of `agentsRootDir` (when present);
- * 2. Walks EVERY existing component (`<agentId>`, `.soul-history`, leaf files) via `lstat`
- *    (rejecting any symlink/junction or unexpected entry type);
- * 3. Verifies `realpath` of EVERY existing component remains strictly contained inside
- *    `agentsRootDir` and matches the expected canonical path (defeating both outside escapes
- *    and cross-agent internal redirections).
- */
-export function assertContainedAgentSubpath(
+function assertContainedStorageSubpath(
   agentsRootDir: string,
-  rawAgentId: string,
-  segments: readonly string[] = [],
+  allSegments: readonly string[],
   options: AssertContainedAgentSubpathOptions = {},
 ): ContainedAgentSubpathResult {
-  const safeAgentId = assertSafeAgentSlug(rawAgentId)
-  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
-  const allSegments = [safeAgentId, ...safeSegments]
   const expectLeafKind = options.expectLeafKind ?? 'any'
 
   let rootStat: ReturnType<typeof statSync>
@@ -835,15 +942,7 @@ export function assertContainedAgentSubpath(
   }
 }
 
-function ensureContainedAgentSubdir(
-  agentsRootDir: string,
-  rawAgentId: string,
-  segments: readonly string[] = [],
-): string {
-  const safeAgentId = assertSafeAgentSlug(rawAgentId)
-  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
-  const allSegments = [safeAgentId, ...safeSegments]
-
+function ensureContainedStorageSubdir(agentsRootDir: string, allSegments: readonly string[]): string {
   mkdirSync(agentsRootDir, { recursive: true })
   const rootStat = statSync(agentsRootDir)
   if (!rootStat.isDirectory()) {
@@ -907,6 +1006,70 @@ function ensureContainedAgentSubdir(
   return currentPath
 }
 
+/**
+ * Strictly validate an agent storage subpath (`<agentsRootDir>/<agentId>/<...segments>`)
+ * without trusting lexical `join` or leaf-only `lstat`:
+ * 1. Resolves `realpath` of `agentsRootDir` (when present);
+ * 2. Walks EVERY existing component (`<agentId>`, `.soul-history`, leaf files) via `lstat`
+ *    (rejecting any symlink/junction or unexpected entry type);
+ * 3. Verifies `realpath` of EVERY existing component remains strictly contained inside
+ *    `agentsRootDir` and matches the expected canonical path (defeating both outside escapes
+ *    and cross-agent internal redirections).
+ */
+export function assertContainedAgentSubpath(
+  agentsRootDir: string,
+  rawAgentId: string,
+  segments: readonly string[] = [],
+  options: AssertContainedAgentSubpathOptions = {},
+): ContainedAgentSubpathResult {
+  const safeAgentId = assertSafeAgentSlug(rawAgentId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  return assertContainedStorageSubpath(agentsRootDir, [safeAgentId, ...safeSegments], options)
+}
+
+function ensureContainedAgentSubdir(
+  agentsRootDir: string,
+  rawAgentId: string,
+  segments: readonly string[] = [],
+): string {
+  const safeAgentId = assertSafeAgentSlug(rawAgentId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  return ensureContainedStorageSubdir(agentsRootDir, [safeAgentId, ...safeSegments])
+}
+
+/**
+ * Strictly validate a user-persona storage subpath (`<agentsRootDir>/_user-personas/<personaId>/<...segments>`)
+ * walking every segment from `agentsRootDir` via `lstatSync` + `realpathSync.native`.
+ */
+export function assertContainedUserPersonaSubpath(
+  agentsRootDir: string,
+  rawPersonaId: string,
+  segments: readonly string[] = [],
+  options: AssertContainedAgentSubpathOptions = {},
+): ContainedAgentSubpathResult {
+  const safePersonaId = assertSafeUserPersonaSlug(rawPersonaId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  return assertContainedStorageSubpath(
+    agentsRootDir,
+    [USER_PERSONAS_DIR_NAME, safePersonaId, ...safeSegments],
+    options,
+  )
+}
+
+function ensureContainedUserPersonaSubdir(
+  agentsRootDir: string,
+  rawPersonaId: string,
+  segments: readonly string[] = [],
+): string {
+  const safePersonaId = assertSafeUserPersonaSlug(rawPersonaId)
+  const safeSegments = segments.map(assertSafeAgentSubpathSegment)
+  return ensureContainedStorageSubdir(agentsRootDir, [
+    USER_PERSONAS_DIR_NAME,
+    safePersonaId,
+    ...safeSegments,
+  ])
+}
+
 function directoryContainsSymlink(dirPath: string, maxDepth = 4): boolean {
   if (maxDepth < 0) return true
   for (const entry of readdirSync(dirPath)) {
@@ -968,6 +1131,8 @@ export class AgentProfileStore {
   readonly dshHomeDir: string
   readonly agentsRootDir: string
   readonly profilesFilePath: string
+  readonly userPersonasFilePath: string
+  readonly userPersonasRootDir: string
   readonly customBundlesRootDir: string
   readonly customBundleBackupsDir: string
   private readonly userHomeDir: string
@@ -985,6 +1150,15 @@ export class AgentProfileStore {
   private degradedReadOnlyReason: 'corrupt' | 'future_schema' | 'io_error' | null = null
   private lastStoreError: string | null = null
 
+  // In-memory user-personas registry cache keyed by `(mtimeMs, size)` (sibling file `$DSH_HOME/agents/user-personas.json`)
+  private cachedUserPersonasState: PersistedUserPersonasFile | null = null
+  private cachedUserPersonasMtimeMs: number | null = null
+  private cachedUserPersonasSize: number | null = null
+  private cachedUserPersonasTopExtras: Record<string, unknown> = {}
+  private cachedUserPersonaExtras = new Map<string, Record<string, unknown>>()
+  private userPersonasDegradedReason: 'corrupt' | 'future_schema' | 'io_error' | null = null
+  private lastUserPersonasStoreError: string | null = null
+
   // In-memory external persona cache & in-flight async refreshes (`A-P1-02`, `P3R2-P1-06`)
   private readonly externalMemoryCache = new Map<string, ExternalPersonaMemoryEntry>()
   private readonly inFlightExternalRefreshes = new Map<
@@ -1000,6 +1174,11 @@ export class AgentProfileStore {
   // Pending stale local avatar files (e.g. transiently locked on Windows) retried on timer & subsequent mutations (`P2-11`)
   private readonly pendingStaleAvatars = new Map<string, PendingStaleAvatarEntry>()
   private staleAvatarCleanupTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly pendingStaleUserAvatars = new Map<
+    string,
+    { readonly personaId: string; readonly filename: string; timerAttempts: number }
+  >()
+  private staleUserAvatarCleanupTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(options: AgentProfileStoreOptions) {
     this.dshHomeDir = resolve(options.dshHomeDir)
@@ -1010,6 +1189,8 @@ export class AgentProfileStore {
     this.onExternalCacheUpdated = options.onExternalCacheUpdated
     this.agentsRootDir = join(this.dshHomeDir, 'agents')
     this.profilesFilePath = join(this.agentsRootDir, 'profiles.json')
+    this.userPersonasFilePath = join(this.agentsRootDir, 'user-personas.json')
+    this.userPersonasRootDir = join(this.agentsRootDir, USER_PERSONAS_DIR_NAME)
     this.customBundlesRootDir = join(this.dshHomeDir, 'profiles', 'apsis', 'custom-bundles')
     this.customBundleBackupsDir = join(
       this.dshHomeDir,
@@ -1041,15 +1222,26 @@ export class AgentProfileStore {
   }
 
   getLastStoreError(): string | null {
-    return this.lastStoreError
+    return (
+      joinWarnings(this.lastStoreError ?? undefined, this.lastUserPersonasStoreError ?? undefined) ??
+      null
+    )
   }
 
   isReadOnlyDegraded(): boolean {
     return this.degradedReadOnlyReason !== null
   }
 
+  isUserPersonasReadOnlyDegraded(): boolean {
+    return this.userPersonasDegradedReason !== null
+  }
+
   agentDirFor(rawAgentId: string): string {
     return join(this.agentsRootDir, assertSafeAgentSlug(rawAgentId))
+  }
+
+  userPersonaDirFor(rawPersonaId: string): string {
+    return join(this.userPersonasRootDir, assertSafeUserPersonaSlug(rawPersonaId))
   }
 
   managedSoulPathFor(rawAgentId: string): string {
@@ -1073,10 +1265,24 @@ export class AgentProfileStore {
     }
   }
 
+  private listCorruptUserPersonasQuarantineFiles(): string[] {
+    try {
+      return readdirSync(this.agentsRootDir).filter(name =>
+        name.startsWith('user-personas.json.corrupt-'),
+      )
+    } catch {
+      return []
+    }
+  }
+
   dispose(): void {
     if (this.staleAvatarCleanupTimer !== null) {
       clearTimeout(this.staleAvatarCleanupTimer)
       this.staleAvatarCleanupTimer = null
+    }
+    if (this.staleUserAvatarCleanupTimer !== null) {
+      clearTimeout(this.staleUserAvatarCleanupTimer)
+      this.staleUserAvatarCleanupTimer = null
     }
   }
 
@@ -3176,6 +3382,756 @@ export class AgentProfileStore {
       this.getProfile(this.getDefaultAgentId()) ??
       this.buildSeededDefaultProfile()
     return this.readPersonaForProfile(profile, options)
+  }
+
+  // --- Multi-Set User Personas (`$DSH_HOME/agents/user-personas.json` & `_user-personas/`) ---
+
+  private assertContainedUserPersonaSubpath(
+    rawPersonaId: string,
+    segments: readonly string[] = [],
+    options: AssertContainedAgentSubpathOptions = {},
+  ): ContainedAgentSubpathResult {
+    return assertContainedUserPersonaSubpath(this.agentsRootDir, rawPersonaId, segments, options)
+  }
+
+  private ensureContainedUserPersonaSubdir(
+    rawPersonaId: string,
+    segments: readonly string[] = [],
+  ): string {
+    return ensureContainedUserPersonaSubdir(this.agentsRootDir, rawPersonaId, segments)
+  }
+
+  private buildEmptyUserPersonasState(): PersistedUserPersonasFile {
+    return {
+      schemaVersion: 1,
+      activeUserPersonaId: null,
+      userPersonas: [],
+    }
+  }
+
+  private assertUserPersonasWritable(): void {
+    this.loadUserPersonasState()
+    if (this.userPersonasDegradedReason !== null) {
+      throw new AgentProfileError(
+        `User personas registry is currently in read-only degraded mode (${this.userPersonasDegradedReason}): ${this.lastUserPersonasStoreError ?? 'manual recovery required'}.`,
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+  }
+
+  private persistUserPersonasState(state: PersistedUserPersonasFile): void {
+    mkdirSync(this.agentsRootDir, { recursive: true })
+    const serializedPersonas = state.userPersonas.map(p => {
+      const extras = this.cachedUserPersonaExtras.get(p.personaId)
+      return extras ? { ...extras, ...p } : p
+    })
+    const payload = {
+      ...this.cachedUserPersonasTopExtras,
+      schemaVersion: 1,
+      activeUserPersonaId: state.activeUserPersonaId,
+      userPersonas: serializedPersonas,
+    }
+    writeJsonAtomicSync(this.userPersonasFilePath, payload, { mode: PRIVATE_FILE_MODE })
+    this.cachedUserPersonasState = state
+    this.userPersonasDegradedReason = null
+    this.lastUserPersonasStoreError = null
+    try {
+      const st = statSync(this.userPersonasFilePath)
+      this.cachedUserPersonasMtimeMs = st.mtimeMs
+      this.cachedUserPersonasSize = st.size
+    } catch {
+      this.cachedUserPersonasMtimeMs = null
+      this.cachedUserPersonasSize = null
+    }
+  }
+
+  private quarantineCorruptUserPersonasFile(reason: string): PersistedUserPersonasFile {
+    const ts = `${String(Date.now())}-${randomBytes(2).toString('hex')}`
+    const corruptName = `user-personas.json.corrupt-${ts}`
+    const corruptPath = join(this.agentsRootDir, corruptName)
+    let movedMsg = ''
+    try {
+      renameSyncWithRetry(this.userPersonasFilePath, corruptPath)
+      movedMsg = ` Original file preserved at "${corruptName}".`
+    } catch (renameErr) {
+      movedMsg = ` Failed to rename corrupt file (${renameErr instanceof Error ? renameErr.message : String(renameErr)}); left untouched.`
+    }
+    this.userPersonasDegradedReason = 'corrupt'
+    this.lastUserPersonasStoreError = `Failed to load user-personas.json (${reason}); entered read-only fallback without overwriting.${movedMsg}`
+    this.cachedUserPersonasMtimeMs = null
+    this.cachedUserPersonasSize = null
+    this.cachedUserPersonasState =
+      this.cachedUserPersonasState ?? this.buildEmptyUserPersonasState()
+    return this.cachedUserPersonasState
+  }
+
+  private parseUserPersonasEnvelope(raw: Record<string, unknown>): {
+    readonly state: PersistedUserPersonasFile
+    readonly topExtras: Record<string, unknown>
+    readonly personaExtras: Map<string, Record<string, unknown>>
+    readonly futureSchemaVersion: number | null
+    readonly corruptEntryReasons: readonly string[]
+    readonly activeNormalized: boolean
+  } {
+    const schemaVersionRaw = raw.schemaVersion
+    const futureSchemaVersion =
+      typeof schemaVersionRaw === 'number' &&
+      Number.isFinite(schemaVersionRaw) &&
+      schemaVersionRaw > 1
+        ? schemaVersionRaw
+        : null
+
+    const topExtras = extractUnknownFields(raw, KNOWN_USER_PERSONAS_TOP_LEVEL_KEYS)
+    const personaExtras = new Map<string, Record<string, unknown>>()
+    const userPersonas: UserPersonaRecord[] = []
+    const seen = new Set<string>()
+    const corruptEntryReasons: string[] = []
+    const rawList = raw.userPersonas as readonly unknown[]
+
+    for (let idx = 0; idx < rawList.length; idx += 1) {
+      const entry = rawList[idx] as Record<string, unknown> | undefined
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        corruptEntryReasons.push(`userPersonas[${String(idx)}]: expected object`)
+        continue
+      }
+      if (typeof entry.personaId !== 'string') {
+        corruptEntryReasons.push(`userPersonas[${String(idx)}]: missing string personaId`)
+        continue
+      }
+      let slug: string
+      try {
+        slug = assertSafeUserPersonaSlug(entry.personaId)
+      } catch {
+        corruptEntryReasons.push(`userPersonas[${String(idx)}]: invalid personaId`)
+        continue
+      }
+      if (seen.has(slug)) {
+        corruptEntryReasons.push(`userPersonas[${String(idx)}]: duplicate personaId "${slug}"`)
+        continue
+      }
+      seen.add(slug)
+
+      const extras = extractUnknownFields(entry, KNOWN_USER_PERSONA_KEYS)
+      if (Object.keys(extras).length > 0) {
+        personaExtras.set(slug, extras)
+      }
+
+      const now = new Date().toISOString()
+      userPersonas.push({
+        personaId: slug,
+        displayName:
+          typeof entry.displayName === 'string' && entry.displayName.trim()
+            ? entry.displayName.trim().slice(0, MAX_USER_PERSONA_DISPLAY_NAME_LENGTH)
+            : slug,
+        bio:
+          typeof entry.bio === 'string'
+            ? entry.bio.trim().slice(0, MAX_USER_PERSONA_BIO_LENGTH)
+            : '',
+        ...(typeof entry.avatar === 'string' && entry.avatar.trim()
+          ? { avatar: entry.avatar.trim().slice(0, 512) }
+          : {}),
+        createdAt: typeof entry.createdAt === 'string' ? entry.createdAt : now,
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : now,
+      })
+    }
+
+    let activeUserPersonaId: string | null = null
+    let activeNormalized = false
+    if (raw.activeUserPersonaId === null || raw.activeUserPersonaId === undefined) {
+      activeUserPersonaId = null
+      if (raw.activeUserPersonaId === undefined) activeNormalized = true
+    } else if (typeof raw.activeUserPersonaId === 'string') {
+      const candidate = raw.activeUserPersonaId.trim()
+      if (candidate && seen.has(candidate)) {
+        activeUserPersonaId = candidate
+        if (candidate !== raw.activeUserPersonaId) activeNormalized = true
+      } else {
+        activeUserPersonaId = null
+        activeNormalized = true
+      }
+    } else {
+      activeUserPersonaId = null
+      activeNormalized = true
+    }
+
+    return {
+      state: {
+        schemaVersion: 1,
+        activeUserPersonaId,
+        userPersonas,
+      },
+      topExtras,
+      personaExtras,
+      futureSchemaVersion,
+      corruptEntryReasons,
+      activeNormalized,
+    }
+  }
+
+  private statUserPersonasFileSync(): Stats {
+    return statSync(this.userPersonasFilePath)
+  }
+
+  private readUserPersonasFileSync(): string {
+    return readUtf8SyncWithRetry(this.userPersonasFilePath)
+  }
+
+  private loadUserPersonasState(): PersistedUserPersonasFile {
+    let fileStat: Stats | null = null
+    try {
+      fileStat = this.statUserPersonasFileSync()
+    } catch (err) {
+      const code = (err as { code?: string } | undefined)?.code
+      if (code === 'ENOENT') {
+        if (this.userPersonasDegradedReason === 'corrupt' && this.cachedUserPersonasState) {
+          return this.cachedUserPersonasState
+        }
+        const quarantineFiles = this.listCorruptUserPersonasQuarantineFiles()
+        if (quarantineFiles.length > 0) {
+          this.userPersonasDegradedReason = 'corrupt'
+          this.lastUserPersonasStoreError = `user-personas.json is missing while quarantined backup(s) exist (${quarantineFiles.join(', ')}); remaining in read-only degraded mode until repaired or restored.`
+          this.cachedUserPersonasMtimeMs = null
+          this.cachedUserPersonasSize = null
+          this.cachedUserPersonasState =
+            this.cachedUserPersonasState ?? this.buildEmptyUserPersonasState()
+          return this.cachedUserPersonasState
+        }
+        const empty = this.buildEmptyUserPersonasState()
+        this.userPersonasDegradedReason = null
+        this.lastUserPersonasStoreError = null
+        this.cachedUserPersonasTopExtras = {}
+        this.cachedUserPersonaExtras.clear()
+        this.cachedUserPersonasMtimeMs = null
+        this.cachedUserPersonasSize = null
+        this.cachedUserPersonasState = empty
+        return empty
+      }
+
+      // P1-12: Always enter read-only degraded mode on non-ENOENT stat I/O failure even when a cache exists,
+      // so subsequent mutations can NEVER overwrite externally updated disk state with stale cached data.
+      this.userPersonasDegradedReason = 'io_error'
+      this.lastUserPersonasStoreError = `Transient I/O error inspecting user-personas.json: ${err instanceof Error ? err.message : String(err)}`
+      if (this.cachedUserPersonasState) {
+        return this.cachedUserPersonasState
+      }
+      this.cachedUserPersonasState = this.buildEmptyUserPersonasState()
+      return this.cachedUserPersonasState
+    }
+
+    if (
+      this.userPersonasDegradedReason !== 'io_error' &&
+      this.cachedUserPersonasState !== null &&
+      this.cachedUserPersonasMtimeMs === fileStat.mtimeMs &&
+      this.cachedUserPersonasSize === fileStat.size
+    ) {
+      return this.cachedUserPersonasState
+    }
+
+    let rawText: string
+    try {
+      rawText = this.readUserPersonasFileSync()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // P1-12: Always enter read-only degraded mode on read I/O failure even when a cache exists,
+      // preventing stale cache writes from clobbering disk until a clean read succeeds.
+      this.userPersonasDegradedReason = 'io_error'
+      this.lastUserPersonasStoreError = isTransientFsLockError(err)
+        ? `Transient file lock reading user-personas.json (${msg}); using fallback without overwriting.`
+        : `Failed to read user-personas.json (${msg}); using read-only fallback without overwriting.`
+      if (this.cachedUserPersonasState) {
+        return this.cachedUserPersonasState
+      }
+      this.cachedUserPersonasState = this.buildEmptyUserPersonasState()
+      return this.cachedUserPersonasState
+    }
+
+    let rawObj: unknown
+    try {
+      rawObj = JSON.parse(rawText) as unknown
+    } catch (err) {
+      return this.quarantineCorruptUserPersonasFile(
+        `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    if (
+      !rawObj ||
+      typeof rawObj !== 'object' ||
+      Array.isArray(rawObj) ||
+      !Array.isArray((rawObj as Record<string, unknown>).userPersonas)
+    ) {
+      return this.quarantineCorruptUserPersonasFile(
+        'expected top-level JSON object with array "userPersonas"',
+      )
+    }
+
+    const parsed = this.parseUserPersonasEnvelope(rawObj as Record<string, unknown>)
+    this.cachedUserPersonasTopExtras = parsed.topExtras
+    this.cachedUserPersonaExtras = parsed.personaExtras
+
+    if (parsed.futureSchemaVersion !== null) {
+      this.userPersonasDegradedReason = 'future_schema'
+      this.lastUserPersonasStoreError = `user-personas.json uses newer schemaVersion ${String(parsed.futureSchemaVersion)} (this runtime supports v1); writes are disabled to preserve unknown fields.`
+      this.cachedUserPersonasState = parsed.state
+      this.cachedUserPersonasMtimeMs = fileStat.mtimeMs
+      this.cachedUserPersonasSize = fileStat.size
+      return parsed.state
+    }
+
+    if (parsed.corruptEntryReasons.length > 0) {
+      this.userPersonasDegradedReason = 'corrupt'
+      this.lastUserPersonasStoreError = `user-personas.json contains invalid persona entries (${parsed.corruptEntryReasons.join('; ')}); writes are disabled to preserve recoverable metadata.`
+      this.cachedUserPersonasState = parsed.state
+      this.cachedUserPersonasMtimeMs = fileStat.mtimeMs
+      this.cachedUserPersonasSize = fileStat.size
+      return parsed.state
+    }
+
+    if (parsed.activeNormalized) {
+      this.persistUserPersonasState(parsed.state)
+      return parsed.state
+    }
+
+    this.userPersonasDegradedReason = null
+    this.lastUserPersonasStoreError = null
+    this.cachedUserPersonasState = parsed.state
+    this.cachedUserPersonasMtimeMs = fileStat.mtimeMs
+    this.cachedUserPersonasSize = fileStat.size
+    return parsed.state
+  }
+
+  listUserPersonas(): readonly UserPersonaRecord[] {
+    return this.loadUserPersonasState().userPersonas
+  }
+
+  getActiveUserPersonaId(): string | null {
+    return this.loadUserPersonasState().activeUserPersonaId
+  }
+
+  getUserPersona(rawPersonaId: string): UserPersonaRecord | undefined {
+    let personaId: string
+    try {
+      personaId = assertSafeUserPersonaSlug(rawPersonaId)
+    } catch {
+      return undefined
+    }
+    return this.loadUserPersonasState().userPersonas.find(p => p.personaId === personaId)
+  }
+
+  getActiveUserPersona(): UserPersonaRecord | undefined {
+    const state = this.loadUserPersonasState()
+    if (!state.activeUserPersonaId) return undefined
+    return state.userPersonas.find(p => p.personaId === state.activeUserPersonaId)
+  }
+
+  requireUserPersona(rawPersonaId: string): UserPersonaRecord {
+    const slug = assertSafeUserPersonaSlug(rawPersonaId)
+    const found = this.getUserPersona(slug)
+    if (!found) {
+      throw new AgentProfileError(
+        `User persona "${slug}" not found.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+    return found
+  }
+
+  setActiveUserPersona(rawPersonaId: string | null): string | null {
+    this.assertUserPersonasWritable()
+    const state = this.loadUserPersonasState()
+    if (rawPersonaId === null) {
+      if (state.activeUserPersonaId !== null) {
+        this.persistUserPersonasState({
+          ...state,
+          activeUserPersonaId: null,
+        })
+      }
+      return null
+    }
+    const personaId = assertSafeUserPersonaSlug(rawPersonaId)
+    if (!state.userPersonas.some(p => p.personaId === personaId)) {
+      throw new AgentProfileError(
+        `User persona "${personaId}" does not exist.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+    if (state.activeUserPersonaId !== personaId) {
+      this.persistUserPersonasState({
+        ...state,
+        activeUserPersonaId: personaId,
+      })
+    }
+    return personaId
+  }
+
+  createUserPersona(input: CreateUserPersonaInput): UserPersonaRecord {
+    this.assertUserPersonasWritable()
+    const state = this.loadUserPersonasState()
+    const displayName = normalizeUserPersonaDisplayNameInput(input.displayName)
+    const bio = normalizeUserPersonaBioInput(input.bio)
+
+    const existingIds = new Set(state.userPersonas.map(p => p.personaId))
+    const personaId =
+      input.personaId === undefined || input.personaId === ''
+        ? generateSafeUserPersonaSlug(displayName, existingIds)
+        : assertSafeUserPersonaSlug(input.personaId)
+
+    if (existingIds.has(personaId)) {
+      throw new AgentProfileError(
+        `User persona "${personaId}" already exists (personaId is immutable; use updateUserPersona to edit metadata).`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    const avatar =
+      typeof input.avatar === 'string' && input.avatar.trim()
+        ? input.avatar.trim().slice(0, 512)
+        : undefined
+    const now = new Date().toISOString()
+
+    const created: UserPersonaRecord = {
+      personaId,
+      displayName,
+      bio,
+      ...(avatar ? { avatar } : {}),
+      createdAt: now,
+      updatedAt: now,
+    }
+
+    // Validate containment of `_user-personas/<personaId>` BEFORE any cleanup/commit
+    this.assertContainedUserPersonaSubpath(personaId, [], { expectLeafKind: 'dir' })
+    this.cleanupLocalUserAvatarFilesBestEffort(
+      personaId,
+      this.parseLocalUserAvatarFilename(personaId, created.avatar),
+    )
+
+    this.cachedUserPersonaExtras.delete(personaId)
+    this.persistUserPersonasState({
+      ...state,
+      userPersonas: [...state.userPersonas, created],
+    })
+    return created
+  }
+
+  updateUserPersona(rawPersonaId: string, patch: UpdateUserPersonaInput): UserPersonaRecord {
+    const personaId = assertSafeUserPersonaSlug(rawPersonaId)
+    if ('personaId' in (patch as Record<string, unknown>)) {
+      const attempted = (patch as { personaId?: unknown }).personaId
+      if (attempted !== undefined && attempted !== personaId) {
+        throw new AgentProfileError(
+          `personaId "${personaId}" is immutable and cannot be renamed to "${String(attempted)}".`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+
+    this.assertUserPersonasWritable()
+    const state = this.loadUserPersonasState()
+    const index = state.userPersonas.findIndex(p => p.personaId === personaId)
+    if (index === -1) {
+      throw new AgentProfileError(
+        `User persona "${personaId}" not found.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+    const current = state.userPersonas[index]!
+
+    const nextDisplayName =
+      patch.displayName !== undefined
+        ? normalizeUserPersonaDisplayNameInput(patch.displayName)
+        : current.displayName
+
+    const nextBio =
+      patch.bio !== undefined ? normalizeUserPersonaBioInput(patch.bio) : current.bio
+
+    const nextAvatar =
+      patch.avatar === null
+        ? undefined
+        : patch.avatar !== undefined
+          ? patch.avatar.trim().slice(0, 512) || undefined
+          : current.avatar
+
+    const updated: UserPersonaRecord = {
+      personaId,
+      displayName: nextDisplayName,
+      bio: nextBio,
+      ...(nextAvatar ? { avatar: nextAvatar } : {}),
+      createdAt: current.createdAt,
+      updatedAt: new Date().toISOString(),
+    }
+
+    const nextPersonas = [...state.userPersonas]
+    nextPersonas[index] = updated
+    this.persistUserPersonasState({
+      ...state,
+      userPersonas: nextPersonas,
+    })
+
+    if (patch.avatar !== undefined && current.avatar !== updated.avatar) {
+      this.cleanupLocalUserAvatarFilesBestEffort(
+        personaId,
+        this.parseLocalUserAvatarFilename(personaId, updated.avatar),
+      )
+    } else if (this.pendingStaleUserAvatars.size > 0) {
+      this.retryPendingStaleUserAvatarCleanup(false)
+    }
+
+    return updated
+  }
+
+  deleteUserPersona(rawPersonaId: string): {
+    readonly deletedPersonaId: string
+    readonly activeUserPersonaId: string | null
+  } {
+    const personaId = assertSafeUserPersonaSlug(rawPersonaId)
+    this.assertUserPersonasWritable()
+    const state = this.loadUserPersonasState()
+    if (!state.userPersonas.some(p => p.personaId === personaId)) {
+      throw new AgentProfileError(
+        `User persona "${personaId}" not found.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+
+    const nextPersonas = state.userPersonas.filter(p => p.personaId !== personaId)
+    const nextActive = state.activeUserPersonaId === personaId ? null : state.activeUserPersonaId
+    this.persistUserPersonasState({
+      ...state,
+      activeUserPersonaId: nextActive,
+      userPersonas: nextPersonas,
+    })
+    this.cleanupLocalUserAvatarFilesBestEffort(personaId, null)
+    this.cachedUserPersonaExtras.delete(personaId)
+    return { deletedPersonaId: personaId, activeUserPersonaId: nextActive }
+  }
+
+  private parseLocalUserAvatarFilename(
+    personaId: string,
+    avatarUrl: string | undefined,
+  ): string | null {
+    if (!avatarUrl) return null
+    const prefix = `${AGENT_PROFILE_USER_AVATARS_PATH}/${personaId}/`
+    if (!avatarUrl.startsWith(prefix)) return null
+    const candidate = avatarUrl.slice(prefix.length)
+    return SAFE_AVATAR_FILENAME_RE.test(candidate) ? candidate : null
+  }
+
+  /**
+   * Returns true iff `rawPersonaId` exists in `user-personas.json` AND its active `avatar` field
+   * points to `/api/apsis/agents/user-avatars/<personaId>/<filename>`.
+   * Fails closed (returns `false`) whenever the user-personas store is in read-only degraded/quarantined mode (`P1-13`).
+   */
+  isActiveUserPersonaAvatar(rawPersonaId: string, rawFilename: string): boolean {
+    if (
+      typeof rawPersonaId !== 'string' ||
+      !SAFE_AGENT_SLUG_RE.test(rawPersonaId) ||
+      isWindowsReservedDeviceName(rawPersonaId) ||
+      typeof rawFilename !== 'string' ||
+      !SAFE_AVATAR_FILENAME_RE.test(rawFilename)
+    ) {
+      return false
+    }
+    const state = this.loadUserPersonasState()
+    if (this.userPersonasDegradedReason !== null) {
+      return false
+    }
+    const persona = state.userPersonas.find(p => p.personaId === rawPersonaId)
+    if (!persona) return false
+    const expectedUrl = `${AGENT_PROFILE_USER_AVATARS_PATH}/${persona.personaId}/${rawFilename}`
+    return persona.avatar === expectedUrl
+  }
+
+  private tryUnlinkStaleUserAvatarFile(
+    personaId: string,
+    filename: string,
+    options: { readonly fromTimer?: boolean } = {},
+  ): boolean {
+    const key = `${personaId}/${filename}`
+    if (this.isActiveUserPersonaAvatar(personaId, filename)) {
+      this.pendingStaleUserAvatars.delete(key)
+      return true
+    }
+    // P1-13: Never delete avatar files on disk while user-personas.json is in read-only degraded/quarantined mode!
+    if (this.userPersonasDegradedReason !== null) {
+      return false
+    }
+
+    let fileInfo: ContainedAgentSubpathResult
+    try {
+      fileInfo = this.assertContainedUserPersonaSubpath(personaId, [filename], {
+        expectLeafKind: 'file',
+      })
+    } catch {
+      this.pendingStaleUserAvatars.delete(key)
+      return false
+    }
+
+    if (!fileInfo.exists) {
+      this.pendingStaleUserAvatars.delete(key)
+      return true
+    }
+
+    try {
+      this.unlinkFileSync(fileInfo.canonicalPath)
+      this.pendingStaleUserAvatars.delete(key)
+      return true
+    } catch {
+      const existing = this.pendingStaleUserAvatars.get(key)
+      if (existing) {
+        existing.timerAttempts = options.fromTimer ? existing.timerAttempts + 1 : 0
+      } else {
+        if (this.pendingStaleUserAvatars.size >= MAX_PENDING_STALE_AVATARS) {
+          const oldestKey = this.pendingStaleUserAvatars.keys().next().value
+          if (oldestKey !== undefined) this.pendingStaleUserAvatars.delete(oldestKey)
+        }
+        this.pendingStaleUserAvatars.set(key, {
+          personaId,
+          filename,
+          timerAttempts: options.fromTimer ? 1 : 0,
+        })
+      }
+      this.schedulePendingStaleUserAvatarRetry()
+      return false
+    }
+  }
+
+  private schedulePendingStaleUserAvatarRetry(): void {
+    if (this.staleUserAvatarCleanupTimer !== null) return
+    let hasTimerEligible = false
+    for (const entry of this.pendingStaleUserAvatars.values()) {
+      if (entry.timerAttempts < MAX_STALE_AVATAR_TIMER_ATTEMPTS) {
+        hasTimerEligible = true
+        break
+      }
+    }
+    if (!hasTimerEligible) return
+    this.staleUserAvatarCleanupTimer = setTimeout(() => {
+      this.staleUserAvatarCleanupTimer = null
+      this.retryPendingStaleUserAvatarCleanup(true)
+    }, STALE_AVATAR_RETRY_DELAY_MS)
+    this.staleUserAvatarCleanupTimer.unref?.()
+  }
+
+  retryPendingStaleUserAvatarCleanup(fromTimer = false): void {
+    if (this.pendingStaleUserAvatars.size === 0) return
+    const snapshot = [...this.pendingStaleUserAvatars.values()]
+    for (const entry of snapshot) {
+      if (fromTimer && entry.timerAttempts >= MAX_STALE_AVATAR_TIMER_ATTEMPTS) continue
+      this.tryUnlinkStaleUserAvatarFile(entry.personaId, entry.filename, { fromTimer })
+    }
+  }
+
+  private cleanupLocalUserAvatarFilesBestEffort(
+    personaId: string,
+    keepFilename: string | null,
+  ): void {
+    this.retryPendingStaleUserAvatarCleanup(false)
+    try {
+      const dirInfo = this.assertContainedUserPersonaSubpath(personaId, [], {
+        expectLeafKind: 'dir',
+      })
+      if (!dirInfo.exists) return
+      for (const entry of readdirSync(dirInfo.canonicalPath)) {
+        if (!SAFE_AVATAR_FILENAME_RE.test(entry)) continue
+        if (keepFilename && entry === keepFilename) continue
+        this.tryUnlinkStaleUserAvatarFile(personaId, entry)
+      }
+    } catch {
+      // Best-effort cleanup (never follows symlinks/junctions or deletes outside agentsRootDir)
+    }
+  }
+
+  uploadUserAvatar(input: UploadUserPersonaAvatarInput): UploadUserPersonaAvatarResult {
+    const personaId = assertSafeUserPersonaSlug(input.personaId)
+    this.assertUserPersonasWritable()
+    this.requireUserPersona(personaId)
+
+    const mimeType = assertAllowedAvatarMimeType(input.mimeType)
+    const bytes = decodeStrictBase64Avatar(input.dataBase64)
+    if (!matchesAvatarMagicBytes(bytes, mimeType)) {
+      throw new AgentProfileError(
+        `Avatar payload magic bytes do not match declared mimeType "${mimeType}".`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const personaDir = this.ensureContainedUserPersonaSubdir(personaId)
+
+    const ext = AVATAR_MIME_TO_EXT[mimeType]
+    const ts = Date.now()
+    let filename = `avatar-${String(ts)}-${randomBytes(2).toString('hex')}.${ext}`
+    let targetPath = join(personaDir, filename)
+    while (existsSync(targetPath)) {
+      filename = `avatar-${String(ts)}-${randomBytes(2).toString('hex')}.${ext}`
+      targetPath = join(personaDir, filename)
+    }
+    const targetInfo = this.assertContainedUserPersonaSubpath(personaId, [filename], {
+      expectLeafKind: 'file',
+    })
+
+    writeBufferAtomicSync(targetInfo.canonicalPath, bytes, PRIVATE_FILE_MODE)
+    const avatarUrl = `${AGENT_PROFILE_USER_AVATARS_PATH}/${personaId}/${filename}`
+
+    try {
+      const persona = this.updateUserPersona(personaId, { avatar: avatarUrl })
+      return { avatar: avatarUrl, persona }
+    } catch (err) {
+      this.tryUnlinkStaleUserAvatarFile(personaId, filename)
+      throw err
+    }
+  }
+
+  readLocalUserAvatar(rawPersonaId: string, rawFilename: string): ReadLocalAvatarResult | null {
+    if (
+      typeof rawPersonaId !== 'string' ||
+      !SAFE_AGENT_SLUG_RE.test(rawPersonaId) ||
+      isWindowsReservedDeviceName(rawPersonaId)
+    ) {
+      throw new AgentProfileError(
+        `Invalid personaId "${String(rawPersonaId)}" in user avatar path.`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+    if (typeof rawFilename !== 'string' || !SAFE_AVATAR_FILENAME_RE.test(rawFilename)) {
+      throw new AgentProfileError(
+        `Invalid avatar filename "${String(rawFilename)}".`,
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const fileInfo = this.assertContainedUserPersonaSubpath(rawPersonaId, [rawFilename], {
+      expectLeafKind: 'file',
+    })
+
+    if (!this.isActiveUserPersonaAvatar(rawPersonaId, rawFilename)) {
+      // P1-13: Preserve recoverable avatar assets on disk whenever user-personas.json is degraded/quarantined
+      if (fileInfo.exists && this.userPersonasDegradedReason === null) {
+        this.tryUnlinkStaleUserAvatarFile(rawPersonaId, rawFilename)
+      }
+      return null
+    }
+
+    if (!fileInfo.exists || !fileInfo.stat) return null
+    if (fileInfo.stat.size <= 0 || fileInfo.stat.size > MAX_AVATAR_DECODED_BYTES) {
+      return null
+    }
+
+    const ext = rawFilename.slice(rawFilename.lastIndexOf('.') + 1)
+    const mimeType = AVATAR_EXT_TO_MIME[ext]
+    if (!mimeType) return null
+
+    const bytes = readFileSync(fileInfo.canonicalPath)
+    return { bytes, mimeType, filename: rawFilename }
   }
 
   // --- Custom Bundle Snapshot Backup & Rollback (`Step 3A` AI-guided customization safety net) ---

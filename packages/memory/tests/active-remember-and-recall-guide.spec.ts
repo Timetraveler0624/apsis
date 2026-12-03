@@ -688,7 +688,8 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       })
 
       // Following the `<apsis-memory-recall status="timeout">` fallback rule, `memory_search` (`2500ms` budget) succeeds cleanly!
-      const fallbackSearch = (await searchTool.execute(
+      const liveSearchTool = ctx.tools.get('memory_search')!
+      const fallbackSearch = (await liveSearchTool.execute(
         { query: '编译器目标版本' },
         { agent } as any,
       )) as { hits: { itemId: string }[] }

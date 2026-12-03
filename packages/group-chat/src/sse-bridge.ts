@@ -120,10 +120,11 @@ const GROUP_CHAT_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEntry>
       routingMode: routingModeOptionalSchema,
       memoryMode: memoryModeOptionalSchema,
       hideHumanIdentity: z.boolean(),
-      humanBio: z.string(),
-      userPersonaId: z.string(),
+      humanBio: z.union([z.string(), z.const(null), z.const(undefined)]),
+      userPersonaId: z.union([z.string(), z.const(null), z.const(undefined)]),
       cwd: z.string(),
     }),
+    allowNullPaths: ['userPersonaId', 'humanBio'],
   },
   open_group: {
     schema: z.object({
@@ -145,13 +146,14 @@ const GROUP_CHAT_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEntry>
       sessionId: z.string().required(),
       title: z.string(),
       topic: z.string(),
-      memberAgentIds: z.array(z.string()),
+      memberAgentIds: z.union([z.const(undefined), z.array(z.string())]),
       maxRelayHops: z.number(),
       routingMode: routingModeOptionalSchema,
       hideHumanIdentity: z.boolean(),
-      humanBio: z.string(),
-      userPersonaId: z.string(),
+      humanBio: z.union([z.string(), z.const(null), z.const(undefined)]),
+      userPersonaId: z.union([z.string(), z.const(null), z.const(undefined)]),
     }),
+    allowNullPaths: ['userPersonaId', 'humanBio'],
   },
   send_message: {
     schema: z.object({

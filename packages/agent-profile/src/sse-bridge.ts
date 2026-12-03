@@ -15,6 +15,7 @@ import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
 import {
   AGENT_PROFILE_AVATARS_PATH,
+  AGENT_PROFILE_USER_AVATARS_PATH,
   AgentProfileError,
   type ReadLocalAvatarResult,
 } from './store.js'
@@ -23,11 +24,13 @@ import type {
   ApsisAgentProfileSnapshot,
   UploadAgentAvatarInput,
   UploadAgentAvatarResult,
+  UploadUserPersonaAvatarInput,
+  UploadUserPersonaAvatarResult,
 } from './types.js'
 
 export const AGENT_PROFILE_SNAPSHOT_PATH = '/api/apsis/agents/snapshot'
 export const AGENT_PROFILE_ACTIONS_PATH = '/api/apsis/agents/actions'
-export { AGENT_PROFILE_AVATARS_PATH }
+export { AGENT_PROFILE_AVATARS_PATH, AGENT_PROFILE_USER_AVATARS_PATH }
 
 const MAX_ACTION_BODY_BYTES = 256 * 1024
 const MAX_AVATAR_UPLOAD_BODY_BYTES = 512 * 1024
@@ -43,6 +46,21 @@ export interface AgentProfileAvatarRouteHandlers {
    * to verifying against `getSnapshot().profiles` so unreferenced/stale local avatars are never served.
    */
   isActiveAvatar?(agentId: string, filename: string): boolean | Promise<boolean>
+}
+
+export interface AgentProfileUserAvatarRouteHandlers {
+  uploadUserAvatar(
+    input: UploadUserPersonaAvatarInput,
+  ): UploadUserPersonaAvatarResult | Promise<UploadUserPersonaAvatarResult>
+  readUserAvatar(
+    personaId: string,
+    filename: string,
+  ): ReadLocalAvatarResult | null | Promise<ReadLocalAvatarResult | null>
+  /**
+   * Optional active user-persona avatar reference check. When omitted, falls back to
+   * verifying against `getSnapshot().userPersonas` so unreferenced/stale user avatars are never served.
+   */
+  isActiveUserAvatar?(personaId: string, filename: string): boolean | Promise<boolean>
 }
 
 export interface AgentProfileWebBridgeHandle {
@@ -100,6 +118,25 @@ const updateProfilePatchSchema = z.object({
 
 const uploadAvatarBodySchema = z.object({
   agentId: z.string().required(),
+  mimeType: z.string().required(),
+  dataBase64: z.string().required(),
+})
+
+const createUserPersonaInputSchema = z.object({
+  personaId: z.string(),
+  displayName: z.string().required(),
+  bio: z.string(),
+  avatar: z.union([z.string(), z.const(null), z.const(undefined)]),
+})
+
+const updateUserPersonaPatchSchema = z.object({
+  displayName: z.string(),
+  bio: z.string(),
+  avatar: z.union([z.string(), z.const(null), z.const(undefined)]),
+})
+
+const uploadUserAvatarBodySchema = z.object({
+  personaId: z.string().required(),
   mimeType: z.string().required(),
   dataBase64: z.string().required(),
 })
@@ -249,6 +286,39 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       sessionId: z.string().required(),
     }),
   },
+  list_user_personas: {
+    schema: z.object({
+      action: z.const('list_user_personas').required(),
+    }),
+  },
+  create_user_persona: {
+    schema: z.object({
+      action: z.const('create_user_persona').required(),
+      input: createUserPersonaInputSchema.required(),
+    }),
+    allowNullPaths: ['input.avatar'],
+  },
+  update_user_persona: {
+    schema: z.object({
+      action: z.const('update_user_persona').required(),
+      personaId: z.string().required(),
+      patch: updateUserPersonaPatchSchema.required(),
+    }),
+    allowNullPaths: ['patch.avatar'],
+  },
+  delete_user_persona: {
+    schema: z.object({
+      action: z.const('delete_user_persona').required(),
+      personaId: z.string().required(),
+    }),
+  },
+  set_active_user_persona: {
+    schema: z.object({
+      action: z.const('set_active_user_persona').required(),
+      personaId: z.union([z.string(), z.const(null)]),
+    }),
+    allowNullPaths: ['personaId'],
+  },
 }
 
 function sendBinaryResponse(
@@ -296,7 +366,9 @@ export function mountAgentProfileWebRoutes(
   rejectUnauthorized: (req: IncomingMessage) => number | undefined,
   dispatchAction: (payload: AgentProfileClientActionRequest) => Promise<unknown>,
   avatarHandlers?: AgentProfileAvatarRouteHandlers,
+  userAvatarHandlers?: AgentProfileUserAvatarRouteHandlers,
 ): AgentProfileWebBridgeHandle {
+  let disposed = false
   const snapshotHandler = createApsisSnapshotHandler({
     rejectUnauthorized,
     getSnapshot: () => getSnapshot(),
@@ -442,11 +514,140 @@ export function mountAgentProfileWebRoutes(
     })
   }
 
+  let unregisterUserAvatars: (() => void) | undefined
+  if (userAvatarHandlers) {
+    const userAvatarHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      if (!enforceApsisAuth(req, res, rejectUnauthorized)) return
+
+      const rawUrl = req.url ?? '/'
+      const qIdx = rawUrl.indexOf('?')
+      const rawPathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx)
+      const method = (req.method ?? 'GET').toUpperCase()
+
+      if (disposed) {
+        sendApsisJson(res, 404, {
+          ok: false,
+          code: 'APSIS_AGENT_NOT_FOUND',
+          error: 'User avatar not found',
+        })
+        return
+      }
+
+      if (rawPathname === AGENT_PROFILE_USER_AVATARS_PATH) {
+        if (!enforceApsisMethod(req, res, 'POST')) return
+        if (!enforceApsisJsonContentType(req, res)) return
+        try {
+          const parsed = await readBoundedJsonBody(req, MAX_AVATAR_UPLOAD_BODY_BYTES)
+          if (disposed) {
+            sendApsisJson(res, 404, {
+              ok: false,
+              code: 'APSIS_AGENT_NOT_FOUND',
+              error: 'User avatar endpoint unavailable',
+            })
+            return
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            sendApsisJson(res, 400, {
+              ok: false,
+              code: 'APSIS_HTTP_BAD_REQUEST',
+              error: 'Expected JSON object payload',
+            })
+            return
+          }
+          const validated = validateWithSchemastery(uploadUserAvatarBodySchema, parsed)
+          const result = await userAvatarHandlers.uploadUserAvatar(
+            validated as UploadUserPersonaAvatarInput,
+          )
+          sendApsisJson(res, 200, { ok: true, result })
+        } catch (err) {
+          sendAvatarRouteError(res, err)
+        }
+        return
+      }
+
+      if (rawPathname.startsWith(`${AGENT_PROFILE_USER_AVATARS_PATH}/`)) {
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendApsisJson(
+            res,
+            405,
+            { ok: false, error: 'Method Not Allowed (expected GET, HEAD)' },
+            { allow: 'GET, HEAD' },
+          )
+          return
+        }
+        const suffix = rawPathname.slice(AGENT_PROFILE_USER_AVATARS_PATH.length + 1)
+        const segments = suffix.split('/')
+        if (segments.length !== 2 || !segments[0] || !segments[1]) {
+          sendApsisJson(res, 400, {
+            ok: false,
+            code: 'APSIS_AGENT_BAD_REQUEST',
+            error:
+              'Invalid user avatar URL path (expected /api/apsis/agents/user-avatars/:personaId/:filename)',
+          })
+          return
+        }
+        const [rawPersonaId, rawFilename] = segments as [string, string]
+        try {
+          const avatar = await userAvatarHandlers.readUserAvatar(rawPersonaId, rawFilename)
+          if (!avatar || disposed) {
+            sendApsisJson(res, 404, {
+              ok: false,
+              code: 'APSIS_AGENT_NOT_FOUND',
+              error: 'User avatar not found',
+            })
+            return
+          }
+          const expectedAvatarUrl = `${AGENT_PROFILE_USER_AVATARS_PATH}/${rawPersonaId}/${avatar.filename}`
+          const isStillActive = userAvatarHandlers.isActiveUserAvatar
+            ? await userAvatarHandlers.isActiveUserAvatar(rawPersonaId, avatar.filename)
+            : getSnapshot().userPersonas.some(
+                p => p.personaId === rawPersonaId && p.avatar === expectedAvatarUrl,
+              )
+          if (!isStillActive || disposed) {
+            sendApsisJson(res, 404, {
+              ok: false,
+              code: 'APSIS_AGENT_NOT_FOUND',
+              error: 'User avatar not found',
+            })
+            return
+          }
+          const headers: Record<string, string> = {
+            'content-type': avatar.mimeType,
+            'content-length': String(avatar.bytes.byteLength),
+            'x-content-type-options': 'nosniff',
+            'cache-control': 'private, no-store',
+            'content-security-policy': "default-src 'none'",
+          }
+          sendBinaryResponse(res, 200, headers, method === 'HEAD' ? undefined : avatar.bytes)
+        } catch (err) {
+          sendAvatarRouteError(res, err)
+        }
+        return
+      }
+
+      sendApsisJson(res, 404, {
+        ok: false,
+        code: 'APSIS_AGENT_NOT_FOUND',
+        error: 'Not found',
+      })
+    }
+
+    unregisterUserAvatars = webServer.register({
+      kind: 'prefix',
+      path: AGENT_PROFILE_USER_AVATARS_PATH,
+      handler(req, res) {
+        void userAvatarHandler(req, res)
+      },
+    })
+  }
+
   return {
     dispose(): void {
+      disposed = true
       unregisterSnapshot()
       unregisterActions()
       unregisterAvatars?.()
+      unregisterUserAvatars?.()
     },
   }
 }

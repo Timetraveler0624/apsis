@@ -66,6 +66,14 @@ export interface GroupTurnSpeakerEnvelope {
   readonly error?: { readonly code: string; readonly message: string }
 }
 
+/** Durable human speaker attribution event (`ignorable: true`) preserving historical human author identity across persona switches (`P1-14`). */
+export interface GroupHumanSpeakerEnvelope {
+  readonly messageId: string
+  readonly displayName: string
+  readonly personaId?: string | null
+  readonly recordedAt: string
+}
+
 /** Whether a group session is open in live memory or discovered from durable persistence. */
 export type GroupSessionLoadState = 'loaded' | 'indexed'
 
@@ -151,6 +159,8 @@ export interface GroupTimelineMessageView {
   readonly attachments?: readonly GroupTimelineAttachmentView[]
   readonly createdAt: number
   readonly interrupted?: boolean
+  /** Historical human display name recorded when a `role: 'user'` message was sent (`P1-14`). */
+  readonly senderDisplayName?: string
   readonly speaker?: GroupSpeakerAttributionView & {
     readonly accentColor?: string
     readonly avatar?: string
@@ -246,10 +256,20 @@ export interface GroupSessionView {
   readonly memoryMode: GroupMemoryMode
   readonly memoryModeLocked: boolean
   readonly hideHumanIdentity: boolean
-  /** Reserved for future User Persona integration. */
+  /** Optional per-room human bio override. */
   readonly humanBio?: string
-  /** Reserved for future User Persona integration. */
+  /** Optional per-room User Persona ID override (unset = inherit active global User Persona). */
   readonly userPersonaId?: string
+  /** Effective human display name resolved from room override -> active global User Persona -> default config. */
+  readonly effectiveHumanDisplayName: string
+  /** Effective human bio resolved from room override -> active User Persona bio. */
+  readonly effectiveHumanBio?: string
+  /** Effective human avatar URL resolved from the bound or active User Persona. */
+  readonly effectiveHumanAvatar?: string
+  /** Effective User Persona ID in use for this room (`null` when using fallback default). */
+  readonly resolvedUserPersonaId: string | null
+  /** True when the room explicitly references a `userPersonaId` that no longer exists (gracefully fallen back). */
+  readonly userPersonaMissing?: boolean
   readonly relay: GroupRelayLiveState
   readonly speakerByMessageId: Readonly<Record<string, GroupSpeakerAttributionView>>
   /** Total known speaker attribution rows for this session (may exceed bounded SSE snapshot map). */
@@ -303,8 +323,8 @@ export type GroupChatClientActionRequest =
       readonly routingMode?: GroupRoutingMode
       readonly memoryMode?: GroupMemoryMode
       readonly hideHumanIdentity?: boolean
-      readonly humanBio?: string
-      readonly userPersonaId?: string
+      readonly humanBio?: string | null
+      readonly userPersonaId?: string | null
       readonly cwd?: string
     }
   | {
@@ -326,8 +346,8 @@ export type GroupChatClientActionRequest =
       readonly maxRelayHops?: number
       readonly routingMode?: GroupRoutingMode
       readonly hideHumanIdentity?: boolean
-      readonly humanBio?: string
-      readonly userPersonaId?: string
+      readonly humanBio?: string | null
+      readonly userPersonaId?: string | null
     }
   | {
       readonly action: 'send_message'

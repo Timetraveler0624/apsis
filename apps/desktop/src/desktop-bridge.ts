@@ -7,6 +7,24 @@ export const DESKTOP_PREFS_FILENAME = 'desktop-prefs.json'
 export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 export const DESKTOP_HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
+export const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+
+export const MAX_PICK_DIRECTORY_TITLE_LENGTH = 120
+export const MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH = 48
+export const MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH = 1024
+
+export interface DesktopPickDirectoryOptions {
+  readonly title?: string
+  readonly defaultPath?: string
+  readonly buttonLabel?: string
+}
+
+export interface DesktopPickDirectoryResult {
+  readonly ok: boolean
+  readonly canceled: boolean
+  readonly path: string | null
+  readonly error?: string
+}
 
 export interface DesktopPrefs {
   readonly globalHotkey?: string | null
@@ -112,6 +130,7 @@ const SINGLE_CHAR_KEY_RE = /^[A-Za-z0-9,./\\;'`[\]=\-]$/
 const FUNCTION_KEY_RE = /^F([1-9]|1[0-9]|2[0-4])$/i
 const NUMPAD_DIGIT_RE = /^num([0-9])$/i
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]/g
 
 /**
  * Validate and normalize an Electron Accelerator string for a global summon hotkey.
@@ -530,5 +549,243 @@ export function createLocalFontsPermissionHandlers(options: {
   return {
     permissionCheckHandler,
     permissionRequestHandler,
+  }
+}
+
+export interface MainFrameSenderWindowLike {
+  isDestroyed(): boolean
+  readonly webContents: {
+    readonly mainFrame: unknown
+    getURL(): string
+  }
+}
+
+export interface IpcSenderEventLike {
+  readonly sender?: {
+    getURL(): string
+  } | null
+  readonly senderFrame?: {
+    readonly url?: string
+  } | null
+}
+
+/**
+ * Verify that an Electron IPC event originated strictly from the non-destroyed
+ * main window's mainFrame at the exact trusted local `hostOrigin`.
+ */
+export function isTrustedMainFrameIpcSender(input: {
+  readonly event: IpcSenderEventLike | null | undefined
+  readonly mainWindow: MainFrameSenderWindowLike | null | undefined
+  readonly hostOrigin: string
+}): boolean {
+  const { event, mainWindow, hostOrigin } = input
+  if (!event || !mainWindow || mainWindow.isDestroyed()) return false
+  if (event.sender !== mainWindow.webContents) return false
+  if (!event.senderFrame || event.senderFrame !== mainWindow.webContents.mainFrame) return false
+  const senderUrl = event.senderFrame.url ?? event.sender.getURL()
+  return isTrustedOrigin(senderUrl, hostOrigin)
+}
+
+function sanitizeOptionalDialogText(value: unknown, maxLength: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const cleaned = value.replace(CONTROL_CHAR_GLOBAL_RE, '').trim()
+  if (cleaned.length === 0) return undefined
+  const bounded = cleaned.length > maxLength ? cleaned.slice(0, maxLength).trim() : cleaned
+  return bounded.length > 0 ? bounded : undefined
+}
+
+const WIN32_LOCAL_DRIVE_ABSOLUTE_RE = /^[a-zA-Z]:[\\/]/
+const POSIX_LOCAL_ABSOLUTE_RE = /^\/(?![\\/])/
+const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/
+const NT_OBJECT_OR_DEVICE_PATH_RE = /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?(?:[\\/]|$)|[\\/]Device(?:[\\/]|$)|[\\/]Global\?\?(?:[\\/]|$))/i
+
+/**
+ * Filter `defaultPath` before handing it to Electron `dialog.showOpenDialog`:
+ * drops UNC paths (`\\server\share`, `//server/share`), Windows device/NT paths
+ * (`\\?\`, `\\.\`, `\??\`, `/??/`), relative / drive-relative paths (`foo`, `./foo`, `C:rel`, `\foo`),
+ * and URI/shell schemes (`file://`, `smb://`, `http://`, `shell:Desktop`) so Windows never
+ * auto-probes remote SMB shares before user confirmation. Keeps valid local absolute paths.
+ */
+function sanitizeOptionalDefaultDirectoryPath(value: unknown): string | undefined {
+  const cleaned = sanitizeOptionalDialogText(value, MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH)
+  if (!cleaned) return undefined
+
+  // Reject any UNC prefix (`\\`, `//`, `/\`, `\/`) or leading backslash (`\??\`, `\foo`)
+  if (cleaned.startsWith('\\') || /^[\\/]{2}/.test(cleaned)) {
+    return undefined
+  }
+  if (NT_OBJECT_OR_DEVICE_PATH_RE.test(cleaned)) {
+    return undefined
+  }
+  // Allow valid local Windows drive absolute paths (`C:\...` or `C:/...`)
+  if (WIN32_LOCAL_DRIVE_ABSOLUTE_RE.test(cleaned)) {
+    return cleaned
+  }
+  // Reject any URI/shell scheme (`file:`, `smb:`, `http:`, `shell:`, etc.) or drive-relative `C:foo`
+  if (SCHEME_PREFIX_RE.test(cleaned)) {
+    return undefined
+  }
+  // Allow valid local POSIX absolute paths (`/` or `/path/...` without double-slash/NT prefix)
+  if (cleaned === '/' || POSIX_LOCAL_ABSOLUTE_RE.test(cleaned)) {
+    return cleaned
+  }
+  return undefined
+}
+
+/**
+ * Sanitize optional native directory picker dialog options received over IPC:
+ * strips NUL/ASCII control characters, trims whitespace, ignores non-strings,
+ * bounds lengths (`title <= 120`, `buttonLabel <= 48`, `defaultPath <= 1024`),
+ * and restricts `defaultPath` strictly to valid local absolute paths.
+ */
+export function normalizePickDirectoryOptions(raw: unknown): DesktopPickDirectoryOptions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const record = raw as Record<string, unknown>
+  const title = sanitizeOptionalDialogText(record.title, MAX_PICK_DIRECTORY_TITLE_LENGTH)
+  const defaultPath = sanitizeOptionalDefaultDirectoryPath(record.defaultPath)
+  const buttonLabel = sanitizeOptionalDialogText(
+    record.buttonLabel,
+    MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
+  )
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(defaultPath !== undefined ? { defaultPath } : {}),
+    ...(buttonLabel !== undefined ? { buttonLabel } : {}),
+  }
+}
+
+export interface OpenDirectoryDialogOptions extends DesktopPickDirectoryOptions {
+  readonly properties: readonly ('openDirectory' | 'createDirectory')[]
+}
+
+export interface OpenDirectoryDialogReturnValue {
+  readonly canceled: boolean
+  readonly filePaths: readonly string[]
+}
+
+export interface CreateDesktopDirectoryPickerOptions {
+  readonly showOpenDialog: (
+    options: OpenDirectoryDialogOptions,
+  ) => Promise<OpenDirectoryDialogReturnValue>
+}
+
+export interface DesktopDirectoryPicker {
+  pickDirectory(rawOptions?: unknown): Promise<DesktopPickDirectoryResult>
+  isBusy(): boolean
+}
+
+/**
+ * Create a single-flight native directory picker wrapper that normalizes untrusted
+ * renderer options, prevents stacked OS dialogs on rapid clicks, and maps
+ * cancel/selection/error outcomes into a structured result.
+ */
+export function createDesktopDirectoryPicker(
+  options: CreateDesktopDirectoryPickerOptions,
+): DesktopDirectoryPicker {
+  let inFlight = false
+
+  const pickDirectory = async (rawOptions?: unknown): Promise<DesktopPickDirectoryResult> => {
+    if (inFlight) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Directory picker is already open.',
+      }
+    }
+
+    const normalized = normalizePickDirectoryOptions(rawOptions)
+    inFlight = true
+    try {
+      const dialogResult = await options.showOpenDialog({
+        properties: ['openDirectory', 'createDirectory'],
+        ...normalized,
+      })
+      const firstPath =
+        !dialogResult.canceled &&
+        Array.isArray(dialogResult.filePaths) &&
+        typeof dialogResult.filePaths[0] === 'string' &&
+        dialogResult.filePaths[0].trim().length > 0
+          ? dialogResult.filePaths[0]
+          : null
+
+      if (dialogResult.canceled || firstPath === null) {
+        return {
+          ok: true,
+          canceled: true,
+          path: null,
+        }
+      }
+
+      return {
+        ok: true,
+        canceled: false,
+        path: firstPath,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error:
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : String(err || 'Failed to open directory picker.'),
+      }
+    } finally {
+      inFlight = false
+    }
+  }
+
+  return {
+    pickDirectory,
+    isBusy: () => inFlight,
+  }
+}
+
+export interface CreateDesktopDirectoryPickerIpcHandlerOptions
+  extends CreateDesktopDirectoryPickerOptions {
+  readonly isTrustedSender: (event: unknown) => boolean
+  readonly isWindowAvailable?: () => boolean
+}
+
+export function createDesktopDirectoryPickerIpcHandler(
+  options: CreateDesktopDirectoryPickerIpcHandlerOptions,
+): {
+  readonly handle: (event: unknown, rawOptions?: unknown) => Promise<DesktopPickDirectoryResult>
+  readonly isBusy: () => boolean
+} {
+  const picker = createDesktopDirectoryPicker({
+    showOpenDialog: options.showOpenDialog,
+  })
+
+  const handle = async (
+    event: unknown,
+    rawOptions?: unknown,
+  ): Promise<DesktopPickDirectoryResult> => {
+    if (!options.isTrustedSender(event)) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Untrusted sender',
+      }
+    }
+    if (options.isWindowAvailable && !options.isWindowAvailable()) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Main window is not available.',
+      }
+    }
+    return picker.pickDirectory(rawOptions)
+  }
+
+  return {
+    handle,
+    isBusy: picker.isBusy,
   }
 }

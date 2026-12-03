@@ -55,8 +55,8 @@ export interface GroupClientUpdateRosterPatch {
   readonly maxRelayHops?: number
   readonly routingMode?: GroupRoutingMode
   readonly hideHumanIdentity?: boolean
-  readonly humanBio?: string
-  readonly userPersonaId?: string
+  readonly humanBio?: string | null
+  readonly userPersonaId?: string | null
 }
 
 export interface GroupClientSendMessageInput {
@@ -80,8 +80,8 @@ export interface ApsisGroupChatClientService {
     readonly routingMode?: GroupRoutingMode
     readonly memoryMode?: GroupMemoryMode
     readonly hideHumanIdentity?: boolean
-    readonly humanBio?: string
-    readonly userPersonaId?: string
+    readonly humanBio?: string | null
+    readonly userPersonaId?: string | null
     readonly cwd?: string
   }): Promise<GroupSessionView>
   openGroup(sessionId: string): Promise<GroupSessionView>

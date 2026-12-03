@@ -10,9 +10,13 @@ import type {
   DeleteSessionCascadeOptions,
   DeleteSessionCascadePreview,
   DeleteSessionCascadeResult,
+  ExportMemoryBundleActionOptions,
+  ExportMemoryBundleResult,
   ForgetItemResult,
   GrowthProposalSummary,
   HistoricalSessionsPreview,
+  ImportIsomorphicResult,
+  ImportMemoryBundleActionOptions,
   ListGrowthProposalsOptions,
   ListMemoryFilesResult,
   ListMemoryItemsOptions,
@@ -128,6 +132,8 @@ export interface ApsisMemoryClientService {
   evaluateGrowthProposal(proposalId: string, agentId?: string): Promise<GrowthProposalSummary>
   listPersonaVersions(agentId?: string): Promise<readonly PersonaVersionBackupSummary[]>
   readDiagnosticTraces(options?: ReadDiagnosticTracesOptions): Promise<readonly MemoryTraceEntry[]>
+  exportBundle(options: ExportMemoryBundleActionOptions): Promise<ExportMemoryBundleResult>
+  importBundle(options: ImportMemoryBundleActionOptions): Promise<ImportIsomorphicResult>
   clearLastError(): Promise<{ readonly cleared: boolean }>
 }
 
@@ -216,6 +222,7 @@ export function apply(ctx: Context): () => void {
     'list_growth_proposals',
     'list_persona_versions',
     'read_diagnostic_traces',
+    'export_bundle',
   ])
 
   const invokeAction = async <R = unknown>(
@@ -233,11 +240,20 @@ export function apply(ctx: Context): () => void {
       result?: R
       error?: string
       code?: string
+      availableSlugs?: readonly string[]
+      snapshotDir?: string
     }
     if (!resp.ok || payload.ok === false) {
       const err = new Error(payload.error || `HTTP ${String(resp.status)} calling ${request.action}`)
       if (payload.code) {
         ;(err as Error & { code?: string }).code = payload.code
+      }
+      if (Array.isArray(payload.availableSlugs)) {
+        ;(err as Error & { availableSlugs?: readonly string[] }).availableSlugs =
+          payload.availableSlugs
+      }
+      if (typeof payload.snapshotDir === 'string' && payload.snapshotDir.length > 0) {
+        ;(err as Error & { snapshotDir?: string }).snapshotDir = payload.snapshotDir
       }
       ;(err as Error & { statusCode?: number }).statusCode = resp.status
       throw err
@@ -472,6 +488,25 @@ export function apply(ctx: Context): () => void {
         },
         { skipRefresh: true },
       ),
+    exportBundle: opts =>
+      invokeAction<ExportMemoryBundleResult>(
+        {
+          action: 'export_bundle',
+          destinationDir: opts.destinationDir,
+          ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}),
+          ...(opts.overwrite !== undefined ? { overwrite: opts.overwrite } : {}),
+        },
+        { skipRefresh: true },
+      ),
+    importBundle: opts =>
+      invokeAction<ImportIsomorphicResult>({
+        action: 'import_bundle',
+        sourceBundleDir: opts.sourceBundleDir,
+        ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}),
+        ...(opts.sourceAgentId !== undefined ? { sourceAgentId: opts.sourceAgentId } : {}),
+        ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
+        ...(opts.includeShared !== undefined ? { includeShared: opts.includeShared } : {}),
+      }),
     clearLastError: () =>
       invokeAction<{ readonly cleared: boolean }>({
         action: 'clear_last_error',

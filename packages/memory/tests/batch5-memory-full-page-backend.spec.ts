@@ -319,14 +319,18 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(typeof snap2.firstEnabledAt).toBe('number')
       expect((snap2.firstEnabledAt ?? 0) > 0).toBe(true)
 
-      // Deferred actions export_bundle / import_bundle MUST NOT be exposed in Batch 5
+      // Hardened export_bundle / import_bundle actions validate required path payloads (400), while unknown actions still reject cleanly
       const expRes = await host.postAction({ action: 'export_bundle' })
       expect(expRes.status).toBe(400)
-      expect(expRes.body.code).toBe('APSIS_HTTP_UNKNOWN_ACTION')
+      expect(expRes.body.code).toBe('APSIS_HTTP_VALIDATION_ERROR')
 
       const impRes = await host.postAction({ action: 'import_bundle' })
       expect(impRes.status).toBe(400)
-      expect(impRes.body.code).toBe('APSIS_HTTP_UNKNOWN_ACTION')
+      expect(impRes.body.code).toBe('APSIS_HTTP_VALIDATION_ERROR')
+
+      const unknownRes = await host.postAction({ action: 'nonexistent_memory_action' })
+      expect(unknownRes.status).toBe(400)
+      expect(unknownRes.body.code).toBe('APSIS_HTTP_UNKNOWN_ACTION')
 
       // Verify CasConflictError maps directly to HTTP 409 APSIS_MEMORY_CAS_CONFLICT in sse-bridge
       const directRoutes = new Map<string, (req: IncomingMessage, res: ServerResponse) => void>()

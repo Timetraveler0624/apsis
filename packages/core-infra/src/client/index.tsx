@@ -20,17 +20,40 @@ import {
   zh,
   type CoreInfraLocaleKey,
 } from './locales.js'
-import { createUiModeClientBridge, registerUiModeClientEntries } from './ui-mode-client.js'
+import {
+  createUiModeClientBridge,
+  registerReturnToApsisSidebarAction,
+  registerUiModeClientEntries,
+} from './ui-mode-client.js'
+import {
+  createReturnToApsisSidebarButton,
+  UiModeSettingsBanner,
+} from './ui-mode-views.js'
 
 export { en as localeEn, LOCALE_DICTS, LOCALE_NS, zh as localeZh, type CoreInfraLocaleKey }
 export {
+  APSIS_SIDEBAR_SLOT_NAME,
   createUiModeClientBridge,
+  isApsisShellActive,
+  registerReturnToApsisSidebarAction,
   registerUiModeClientEntries,
+  RETURN_TO_APSIS_SIDEBAR_ENTRY_ID,
+  RETURN_TO_APSIS_SIDEBAR_ENTRY_ORDER,
+  SIDEBAR_FOOTER_ACTION_SLOT_NAME,
   UI_MODE_ENDPOINT,
   UI_MODE_SHORTCUT_DEFAULTS,
   UI_MODE_SHORTCUT_ID,
   UI_MODE_SLASH_COMMAND_NAME,
+  type UiModeClientBridge,
+  type UiModeClientState,
 } from './ui-mode-client.js'
+export {
+  ApsisOrbitalIcon,
+  createReturnToApsisSidebarButton,
+  UiModeSettingsBanner,
+  type ReturnToApsisSidebarButtonProps,
+  type UiModeSettingsBannerProps,
+} from './ui-mode-views.js'
 
 const MULTIPLEX_STREAM_ENDPOINT = '/api/apsis/stream'
 const MULTIPLEX_SNAPSHOT_ENDPOINT = '/api/apsis/snapshot'
@@ -218,11 +241,20 @@ export function apply(ctx: Context): () => void {
   void uiModeBridge.syncMode()
   registerUiModeClientEntries({ ctx, t, bridge: uiModeBridge })
 
+  const ReturnToApsisSidebarButton = createReturnToApsisSidebarButton({
+    bridge: uiModeBridge,
+    t,
+  })
+  const disposeSidebarAction = registerReturnToApsisSidebarAction({
+    slots: ctx.slots,
+    component: ReturnToApsisSidebarButton,
+  })
+
   const form = ctx.configForms.get<CoreInfraEditableSettings>(SETTINGS_FORM_ID)
   const subscribeForm = (listener: () => void): (() => void) => form.subscribe(listener)
   const getFormSnapshot = () => form.getSnapshot()
 
-  const CoreInfraSettingsPanel: React.FC = () => {
+  const CoreInfraSettingsPanel: React.FC<{ readonly close?: () => void }> = (props) => {
     const infraSnap = useSyncExternalStore(coreStore.subscribe, coreStore.getSnapshot)
     const formSnap = useSyncExternalStore(subscribeForm, getFormSnapshot)
     const [catalogGroups, setCatalogGroups] = useState<readonly CatalogProviderGroup[]>([])
@@ -315,6 +347,13 @@ export function apply(ctx: Context): () => void {
       <div style={{ maxWidth: '720px', padding: '8px 4px', lineHeight: 1.55 }}>
         <h2 style={{ margin: '0 0 4px', fontSize: '18px', fontWeight: 600 }}>{t('title')}</h2>
         <p style={{ margin: '0 0 18px', opacity: 0.75, fontSize: '13px' }}>{t('subtitle')}</p>
+
+        <UiModeSettingsBanner
+          bridge={uiModeBridge}
+          t={t}
+          cardStyle={cardStyle}
+          {...(props.close ? { onClose: props.close } : {})}
+        />
 
         {lastError && (
           <div
@@ -456,7 +495,7 @@ export function apply(ctx: Context): () => void {
     )
   }
 
-  ctx.slots.inject('settings.section', () =>
+  const disposeSettingsSection = ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       {
         name: 'settings.section',
@@ -471,6 +510,8 @@ export function apply(ctx: Context): () => void {
 
   return () => {
     disposed = true
+    disposeSidebarAction()
+    disposeSettingsSection()
     uiModeBridge.dispose()
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer)

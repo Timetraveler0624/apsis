@@ -1,3 +1,5 @@
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { Context } from '@deepseek-ai/cordis'
 import {
   bindingIssue,
@@ -17,15 +19,26 @@ import type { ShortcutCommand, Shortcuts } from '@deepseek-ai/dsh-client-shortcu
 import type { CommandContribution, CommandUiContract } from '@deepseek-ai/dsh-client-ui-commands/client'
 import { describe, expect, it, vi } from 'vitest'
 import {
+  APSIS_SIDEBAR_SLOT_NAME,
   createUiModeClientBridge,
+  isApsisShellActive,
+  registerReturnToApsisSidebarAction,
   registerRootTransitionBridge,
   registerUiModeClientEntries,
+  RETURN_TO_APSIS_SIDEBAR_ENTRY_ID,
+  RETURN_TO_APSIS_SIDEBAR_ENTRY_ORDER,
   ROOT_TRANSITION_BRIDGE_PRIORITY,
+  SIDEBAR_FOOTER_ACTION_SLOT_NAME,
   UI_MODE_ENDPOINT,
   UI_MODE_SHORTCUT_DEFAULTS,
   UI_MODE_SHORTCUT_ID,
   UI_MODE_SLASH_COMMAND_NAME,
+  type UiModeClientBridge,
 } from '../src/client/ui-mode-client.js'
+import {
+  createReturnToApsisSidebarButton,
+  UiModeSettingsBanner,
+} from '../src/client/ui-mode-views.js'
 import { en, zh, type CoreInfraLocaleKey } from '../src/client/locales.js'
 
 function sleep(ms: number): Promise<void> {
@@ -359,6 +372,123 @@ describe('UI Mode Client Bridge, Soft Injection & Dynamic Labels', () => {
     bridge.dispose()
   })
 
+  it('[P2-03] ignores stale in-flight GET /api/apsis/ui-mode responses that resolve after switchMode', async () => {
+    let resolveStaleGet1!: (resp: Response) => void
+    let resolveStaleGet2!: (resp: Response) => void
+    let resolveSecondPost!: (resp: Response) => void
+    let getCount = 0
+    let postCount = 0
+
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        getCount += 1
+        if (getCount === 1) {
+          return new Promise<Response>(resolve => {
+            resolveStaleGet1 = resolve
+          })
+        }
+        return new Promise<Response>(resolve => {
+          resolveStaleGet2 = resolve
+        })
+      }
+
+      postCount += 1
+      const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as { mode: 'apsis' | 'native' }) : { mode: 'apsis' as const }
+      const makePostResp = (mode: 'apsis' | 'native') =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            result: {
+              mode,
+              requestedMode: mode,
+              changed: true,
+              hotSwitched: true,
+              restartRequired: false,
+              overriddenByCliPatch: false,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+
+      if (postCount === 1) {
+        return makePostResp(body.mode)
+      }
+      return new Promise<Response>(resolve => {
+        resolveSecondPost = resolve
+      })
+    }) as unknown as typeof fetch
+
+    const bridge = createUiModeClientBridge({
+      fetchImpl: mockFetch,
+      getDocument: () => undefined,
+    })
+
+    // 1. Start GET #1 before switchMode('apsis'); switchMode resolves first
+    const staleGet1Promise = bridge.syncMode()
+    const switch1 = await bridge.switchMode('apsis')
+    expect(switch1?.mode).toBe('apsis')
+    expect(bridge.getState().mode).toBe('apsis')
+
+    // Now late GET #1 arrives with stale 'native' -> MUST NOT revert mode back to 'native'!
+    resolveStaleGet1(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'native',
+          hotSwitchAvailable: true,
+          overriddenByCliPatch: false,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const staleRes1 = await staleGet1Promise
+    expect(staleRes1).toBe('apsis')
+    expect(bridge.getState().mode).toBe('apsis')
+
+    // 2. Start switchMode('native'), then start GET #2 while POST #2 is still in flight;
+    //    POST #2 commits 'native' first, and GET #2 resolves late with stale 'apsis' -> MUST NOT revert!
+    const switch2Promise = bridge.switchMode('native')
+    const staleGet2Promise = bridge.syncMode()
+
+    resolveSecondPost(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            mode: 'native',
+            requestedMode: 'native',
+            changed: true,
+            hotSwitched: true,
+            restartRequired: false,
+            overriddenByCliPatch: false,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const switch2 = await switch2Promise
+    expect(switch2?.mode).toBe('native')
+    expect(bridge.getState().mode).toBe('native')
+
+    resolveStaleGet2(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'apsis',
+          hotSwitchAvailable: true,
+          overriddenByCliPatch: false,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const staleRes2 = await staleGet2Promise
+    expect(staleRes2).toBe('native')
+    expect(bridge.getState().mode).toBe('native')
+
+    bridge.dispose()
+  })
+
   it('soft-injects slash command and global shortcut without blocking when absent, updates labels dynamically, and disposes cleanly', async () => {
     const ctx = new Context()
     let currentMode: 'apsis' | 'native' = 'native'
@@ -374,8 +504,10 @@ describe('UI Mode Client Bridge, Soft Injection & Dynamic Labels', () => {
       }
     })
 
-    const bridge = {
+    const bridge: UiModeClientBridge = {
       getCurrentMode: () => currentMode,
+      getState: () => ({ mode: currentMode, switching: false, error: null }),
+      subscribe: () => () => {},
       syncMode: async () => currentMode,
       switchMode: switchSpy,
       dispose: () => {},
@@ -618,5 +750,404 @@ describe('UI Mode Client Bridge, Soft Injection & Dynamic Labels', () => {
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('tracks reactive getState/subscribe transitions, surfaces HTTP & network errors, clears on sync/next switch, and keeps single-flight lock', async () => {
+    const warnings: string[] = []
+    let postAttempt = 0
+    let releaseSecondPost: (() => void) | null = null
+
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return new Response(JSON.stringify({ ok: true, mode: 'native' }), { status: 200 })
+      }
+      postAttempt += 1
+      if (postAttempt === 1) {
+        return new Response(JSON.stringify({ ok: false, error: 'Forbidden' }), { status: 403 })
+      }
+      if (postAttempt === 2) {
+        throw new TypeError('Failed to fetch')
+      }
+      await new Promise<void>(resolve => {
+        releaseSecondPost = resolve
+      })
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            mode: 'apsis',
+            requestedMode: 'apsis',
+            changed: true,
+            hotSwitched: true,
+            restartRequired: false,
+            overriddenByCliPatch: false,
+          },
+        }),
+        { status: 200 },
+      )
+    }) as unknown as typeof fetch
+
+    const bridge = createUiModeClientBridge({
+      fetchImpl: mockFetch,
+      getDocument: () => undefined,
+      onWarn: msg => warnings.push(msg),
+    })
+
+    // Snapshot stability for useSyncExternalStore
+    const s0 = bridge.getState()
+    expect(s0).toEqual({ mode: 'native', switching: false, error: null })
+    expect(bridge.getState()).toBe(s0)
+
+    const observed: Array<{ mode: string; switching: boolean; error: string | null }> = []
+    const unsub = bridge.subscribe(() => {
+      observed.push({ ...bridge.getState() })
+    })
+
+    // 1. HTTP 403 failure sets structured error string and resets switching
+    const failedHttp = await bridge.switchMode('apsis')
+    expect(failedHttp).toBeNull()
+    expect(bridge.getState()).toEqual({
+      mode: 'native',
+      switching: false,
+      error: 'Failed to switch UI mode to "apsis": Forbidden',
+    })
+    expect(observed.some(s => s.switching === true && s.error === null)).toBe(true)
+    expect(observed[observed.length - 1]).toEqual({
+      mode: 'native',
+      switching: false,
+      error: 'Failed to switch UI mode to "apsis": Forbidden',
+    })
+
+    // 2. syncMode clears previous error
+    await bridge.syncMode()
+    expect(bridge.getState().error).toBeNull()
+
+    // 3. Network failure sets structured network error string
+    const failedNet = await bridge.switchMode('apsis')
+    expect(failedNet).toBeNull()
+    expect(bridge.getState().switching).toBe(false)
+    expect(bridge.getState().error).toBe('UI mode switch request failed: Failed to fetch')
+
+    // 4. Next switch clears prior error synchronously, enforces single-flight, and commits new mode
+    const p1 = bridge.switchMode('apsis')
+    expect(bridge.getState()).toEqual({ mode: 'native', switching: true, error: null })
+    const p2 = bridge.switchMode('apsis')
+    expect(p2).toBe(p1)
+    expect(postAttempt).toBe(3)
+
+    releaseSecondPost!()
+    const [res1, res2] = await Promise.all([p1, p2])
+    expect(res1?.mode).toBe('apsis')
+    expect(res2?.mode).toBe('apsis')
+    expect(bridge.getState()).toEqual({ mode: 'apsis', switching: false, error: null })
+
+    // 5. Unsubscribe stops notifications
+    const countBeforeUnsub = observed.length
+    unsub()
+    await bridge.syncMode()
+    expect(observed.length).toBe(countBeforeUnsub)
+    expect(warnings.length).toBe(2)
+
+    bridge.dispose()
+  })
+})
+
+describe('Classic DSH -> Apsis Zero-Residue Sidebar Return Action', () => {
+  it('detects active Apsis shell via apsis.slot.sidebar spec, root children declaration, or DOM marker', () => {
+    const emptyDoc = { querySelector: () => null }
+    const activeDoc = {
+      querySelector: (sel: string) => (sel === '[data-apsis-root-shell="active"]' ? {} : null),
+    }
+
+    // Native DSH state -> false
+    expect(
+      isApsisShellActive(
+        {
+          spec: () => undefined,
+          entries: () => [{ children: { sidebar: { kind: 'single', scope: 'root' } } }],
+        },
+        () => emptyDoc,
+      ),
+    ).toBe(false)
+
+    // 1. slots.spec('apsis.slot.sidebar') !== undefined -> true
+    expect(
+      isApsisShellActive(
+        {
+          spec: (key: string) => (key === APSIS_SIDEBAR_SLOT_NAME ? { kind: 'single', scope: 'root' } : undefined),
+          entries: () => [],
+        },
+        () => emptyDoc,
+      ),
+    ).toBe(true)
+
+    // 2. root entry declares children['apsis.slot.sidebar'] -> true
+    expect(
+      isApsisShellActive(
+        {
+          spec: () => undefined,
+          entries: (key: string) =>
+            key === 'root' ? [{ children: { [APSIS_SIDEBAR_SLOT_NAME]: { kind: 'single', scope: 'root' } } }] : [],
+        },
+        () => emptyDoc,
+      ),
+    ).toBe(true)
+
+    // 3. DOM marker [data-apsis-root-shell="active"] -> true
+    expect(
+      isApsisShellActive(
+        {
+          spec: () => undefined,
+          entries: () => [],
+        },
+        () => activeDoc,
+      ),
+    ).toBe(true)
+  })
+
+  it('registers into sidebar.footer.action ONLY when Apsis shell is absent, disposes immediately on Apsis mount, and re-registers on unmount with zero residue', () => {
+    const declaredSpecs = new Map<string, { kind: string; scope: string }>()
+    const rootEntries: Array<{ readonly children?: Record<string, unknown> }> = []
+    const footerActionEntries: Array<{
+      readonly id: string
+      readonly order: number
+      readonly component: unknown
+    }> = []
+    const rootListeners = new Set<() => void>()
+    const injectCallbacks = new Map<string, Set<{ callback: () => () => void; cleanup: (() => void) | null }>>()
+
+    const emitRoot = (): void => {
+      for (const fn of [...rootListeners]) fn()
+    }
+
+    const declareSlot = (slotName: string, spec: { kind: string; scope: string }): void => {
+      declaredSpecs.set(slotName, spec)
+      const waiters = injectCallbacks.get(slotName)
+      if (waiters) {
+        for (const waiter of [...waiters]) {
+          waiter.cleanup?.()
+          waiter.cleanup = waiter.callback()
+        }
+      }
+    }
+
+    const collapseSlot = (slotName: string): void => {
+      declaredSpecs.delete(slotName)
+      const waiters = injectCallbacks.get(slotName)
+      if (waiters) {
+        for (const waiter of [...waiters]) {
+          waiter.cleanup?.()
+          waiter.cleanup = null
+        }
+      }
+      if (slotName === SIDEBAR_FOOTER_ACTION_SLOT_NAME) {
+        footerActionEntries.length = 0
+      }
+    }
+
+    const slotsStub = {
+      spec(slotName: string) {
+        return declaredSpecs.get(slotName)
+      },
+      entries(slotName: string) {
+        if (slotName === 'root') return [...rootEntries]
+        if (slotName === SIDEBAR_FOOTER_ACTION_SLOT_NAME) return [...footerActionEntries]
+        return []
+      },
+      subscribe(slotName: string, fn: () => void) {
+        if (slotName !== 'root') return () => {}
+        rootListeners.add(fn)
+        return () => {
+          rootListeners.delete(fn)
+        }
+      },
+      inject(slotName: string, callback: () => () => void) {
+        const record: { callback: () => () => void; cleanup: (() => void) | null } = {
+          callback,
+          cleanup: null,
+        }
+        let bucket = injectCallbacks.get(slotName)
+        if (!bucket) {
+          bucket = new Set()
+          injectCallbacks.set(slotName, bucket)
+        }
+        bucket.add(record)
+        if (declaredSpecs.has(slotName)) {
+          record.cleanup = callback()
+        }
+        return () => {
+          record.cleanup?.()
+          record.cleanup = null
+          bucket.delete(record)
+        }
+      },
+      register(options: { readonly name: string; readonly id: string; readonly order: number }, component: unknown) {
+        if (options.name !== SIDEBAR_FOOTER_ACTION_SLOT_NAME) {
+          throw new Error(`Unexpected slot registration: ${options.name}`)
+        }
+        const entry = { id: options.id, order: options.order, component }
+        footerActionEntries.push(entry)
+        return () => {
+          const idx = footerActionEntries.indexOf(entry)
+          if (idx !== -1) footerActionEntries.splice(idx, 1)
+        }
+      },
+    }
+
+    const DummyButton = () => null
+    const disposeAction = registerReturnToApsisSidebarAction({
+      slots: slotsStub,
+      component: DummyButton,
+      getDocument: () => undefined,
+    })
+
+    // 1. Native DSH mounts root + sidebar.footer.action -> button registers with id & order 10
+    rootEntries.push({ children: { sidebar: { kind: 'single', scope: 'root' } } })
+    emitRoot()
+    declareSlot(SIDEBAR_FOOTER_ACTION_SLOT_NAME, { kind: 'list', scope: 'root' })
+    expect(footerActionEntries).toHaveLength(1)
+    expect(footerActionEntries[0]).toEqual({
+      id: RETURN_TO_APSIS_SIDEBAR_ENTRY_ID,
+      order: RETURN_TO_APSIS_SIDEBAR_ENTRY_ORDER,
+      component: DummyButton,
+    })
+
+    // 2. If Apsis shell registers into 'root' even BEFORE sidebar collapses -> disposed immediately (0 residue)
+    declaredSpecs.set(APSIS_SIDEBAR_SLOT_NAME, { kind: 'single', scope: 'root' })
+    rootEntries.length = 0
+    rootEntries.push({ children: { [APSIS_SIDEBAR_SLOT_NAME]: { kind: 'single', scope: 'root' } } })
+    emitRoot()
+    expect(footerActionEntries).toHaveLength(0)
+
+    // 3. Apsis shell mounts hidden ui-sidebar declaring sidebar.footer.action -> MUST stay strictly 0 entries!
+    collapseSlot(SIDEBAR_FOOTER_ACTION_SLOT_NAME)
+    declareSlot(SIDEBAR_FOOTER_ACTION_SLOT_NAME, { kind: 'list', scope: 'root' })
+    expect(footerActionEntries).toHaveLength(0)
+
+    // 4. Switch back to native DSH: Apsis shell unmounts, native ui-layout + ui-sidebar mounts -> re-registers cleanly!
+    collapseSlot(SIDEBAR_FOOTER_ACTION_SLOT_NAME)
+    declaredSpecs.delete(APSIS_SIDEBAR_SLOT_NAME)
+    rootEntries.length = 0
+    rootEntries.push({ children: { sidebar: { kind: 'single', scope: 'root' } } })
+    emitRoot()
+    declareSlot(SIDEBAR_FOOTER_ACTION_SLOT_NAME, { kind: 'list', scope: 'root' })
+    expect(footerActionEntries).toHaveLength(1)
+    expect(footerActionEntries[0]?.id).toBe(RETURN_TO_APSIS_SIDEBAR_ENTRY_ID)
+
+    // 5. Full plugin teardown cleans up slot entry and all listeners
+    disposeAction()
+    expect(footerActionEntries).toHaveLength(0)
+    expect(rootListeners.size).toBe(0)
+    expect(injectCallbacks.get(SIDEBAR_FOOTER_ACTION_SLOT_NAME)?.size ?? 0).toBe(0)
+  })
+
+  it('renders native-styled ReturnToApsisSidebarButton for wide/collapsed modes, switching state, and error tooltip', () => {
+    let state: { readonly mode: 'apsis' | 'native'; readonly switching: boolean; readonly error: string | null } = {
+      mode: 'native',
+      switching: false,
+      error: null,
+    }
+    const bridge: UiModeClientBridge = {
+      getCurrentMode: () => state.mode,
+      getState: () => state,
+      subscribe: () => () => {},
+      syncMode: async () => state.mode,
+      switchMode: async () => null,
+      dispose: () => {},
+    }
+    const Button = createReturnToApsisSidebarButton({
+      bridge,
+      t: (key: CoreInfraLocaleKey) => en[key],
+    })
+
+    // Wide mode renders pill with label
+    const wideHtml = renderToStaticMarkup(React.createElement(Button, { wide: true }))
+    expect(wideHtml).toContain('data-apsis-return-btn="sidebar"')
+    expect(wideHtml).toContain('data-apsis-sidebar-wide="true"')
+    expect(wideHtml).toContain('Return to Apsis UI')
+    expect(wideHtml).toContain('<svg')
+
+    // Collapsed mode renders 36x36 icon button with tooltip & aria-label, without text span
+    const railHtml = renderToStaticMarkup(React.createElement(Button, { wide: false }))
+    expect(railHtml).toContain('data-apsis-return-btn="sidebar"')
+    expect(railHtml).toContain('data-apsis-sidebar-wide="false"')
+    expect(railHtml).toContain('width:36px')
+    expect(railHtml).toContain('height:36px')
+    expect(railHtml).toContain('title="Return to Apsis UI"')
+    expect(railHtml).toContain('aria-label="Return to Apsis UI"')
+    expect(railHtml).not.toContain('<span>Return to Apsis UI</span>')
+
+    // Switching state disables button and updates label
+    state = { mode: 'native', switching: true, error: null }
+    const switchingHtml = renderToStaticMarkup(React.createElement(Button, { wide: true }))
+    expect(switchingHtml).toContain('disabled=""')
+    expect(switchingHtml).toContain('Switching…')
+
+    // Error state surfaces error detail in tooltip
+    state = { mode: 'native', switching: false, error: 'HTTP 500' }
+    const errorHtml = renderToStaticMarkup(React.createElement(Button, { wide: false }))
+    expect(errorHtml).toContain('Failed to switch UI mode: HTTP 500')
+
+    // Bilingual dictionary completeness check for new UI mode keys
+    const requiredKeys: CoreInfraLocaleKey[] = [
+      'uiMode.sectionTitle',
+      'uiMode.currentModeLabel',
+      'uiMode.modeApsis',
+      'uiMode.modeNative',
+      'uiMode.returnToApsis',
+      'uiMode.bannerSwitchToApsis',
+      'uiMode.bannerSwitchToNative',
+      'uiMode.switching',
+      'uiMode.switchFailedPrefix',
+    ]
+    for (const key of requiredKeys) {
+      expect(zh[key].trim().length).toBeGreaterThan(0)
+      expect(en[key].trim().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('renders UiModeSettingsBanner for native/apsis modes and inline error, closing settings before switching', () => {
+    let state: { readonly mode: 'apsis' | 'native'; readonly switching: boolean; readonly error: string | null } = {
+      mode: 'native',
+      switching: false,
+      error: null,
+    }
+    const switchMode = vi.fn(async () => null)
+    const bridge: UiModeClientBridge = {
+      getCurrentMode: () => state.mode,
+      getState: () => state,
+      subscribe: () => () => {},
+      syncMode: async () => state.mode,
+      switchMode,
+      dispose: () => {},
+    }
+
+    const nativeHtml = renderToStaticMarkup(
+      React.createElement(UiModeSettingsBanner, {
+        bridge,
+        t: (key: CoreInfraLocaleKey) => en[key],
+        cardStyle: {},
+      }),
+    )
+    expect(nativeHtml).toContain('data-apsis-ui-mode-banner="true"')
+    expect(nativeHtml).toContain('Native DSH UI')
+    expect(nativeHtml).toContain('data-apsis-ui-mode-action="apsis"')
+    expect(nativeHtml).toContain('Switch to Apsis UI')
+    expect(nativeHtml).not.toContain('data-apsis-ui-mode-error="true"')
+
+    state = { mode: 'apsis', switching: false, error: 'HTTP 503' }
+    const apsisErrorHtml = renderToStaticMarkup(
+      React.createElement(UiModeSettingsBanner, {
+        bridge,
+        t: (key: CoreInfraLocaleKey) => en[key],
+        cardStyle: {},
+      }),
+    )
+    expect(apsisErrorHtml).toContain('Apsis UI')
+    expect(apsisErrorHtml).toContain('data-apsis-ui-mode-action="native"')
+    expect(apsisErrorHtml).toContain('Switch to Native UI')
+    expect(apsisErrorHtml).toContain('data-apsis-ui-mode-error="true"')
+    expect(apsisErrorHtml).toContain('HTTP 503')
   })
 })

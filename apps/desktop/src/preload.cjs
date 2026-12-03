@@ -6,6 +6,7 @@ const CHANNEL = 'apsis:desktop:native-theme-set'
 const HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 const HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 const HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
+const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
 const VALID_SOURCES = new Set(['light', 'dark', 'system'])
 
 contextBridge.exposeInMainWorld(
@@ -15,6 +16,7 @@ contextBridge.exposeInMainWorld(
     getGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_GET_CHANNEL),
     setGlobalHotkey: (next) => ipcRenderer.invoke(HOTKEY_SET_CHANNEL, next),
     resetGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_RESET_CHANNEL),
+    pickDirectory: (options) => ipcRenderer.invoke(DESKTOP_PICK_DIRECTORY_CHANNEL, options),
   }),
 )
 

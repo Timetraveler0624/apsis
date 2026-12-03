@@ -10,6 +10,7 @@ import type {
   AgentProfileRecord,
   ApsisAgentProfileSnapshot,
   CreateAgentProfileInput,
+  CreateUserPersonaInput,
   CustomBundleBackupSummary,
   GetAgentProfileResult,
   ManagedPersonaVersionDetail,
@@ -20,8 +21,12 @@ import type {
   TaskHandoffResult,
   TurnVersionsListResult,
   UpdateAgentProfileInput,
+  UpdateUserPersonaInput,
   UploadAgentAvatarInput,
   UploadAgentAvatarResult,
+  UploadUserPersonaAvatarInput,
+  UploadUserPersonaAvatarResult,
+  UserPersonaRecord,
 } from '../types.js'
 
 import {
@@ -48,6 +53,7 @@ interface AgentProfileEditableSettings {
 const SNAPSHOT_ENDPOINT = '/api/apsis/agents/snapshot'
 const ACTIONS_ENDPOINT = '/api/apsis/agents/actions'
 const AVATARS_ENDPOINT = '/api/apsis/agents/avatars'
+const USER_AVATARS_ENDPOINT = '/api/apsis/agents/user-avatars'
 const SETTINGS_FORM_ID = 'apsis-agent-profile'
 
 const READ_ONLY_ACTIONS = new Set<AgentProfileClientActionRequest['action']>([
@@ -57,6 +63,7 @@ const READ_ONLY_ACTIONS = new Set<AgentProfileClientActionRequest['action']>([
   'list_persona_versions',
   'get_persona_version',
   'list_custom_bundle_backups',
+  'list_user_personas',
 ])
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -81,6 +88,20 @@ export interface ApsisAgentProfileClientService {
   deleteProfile(agentId: string): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
   uploadAvatar(input: UploadAgentAvatarInput): Promise<UploadAgentAvatarResult>
+  listUserPersonas(): Promise<{
+    readonly activeUserPersonaId: string | null
+    readonly userPersonas: readonly UserPersonaRecord[]
+  }>
+  createUserPersona(input: CreateUserPersonaInput): Promise<UserPersonaRecord>
+  updateUserPersona(personaId: string, patch: UpdateUserPersonaInput): Promise<UserPersonaRecord>
+  deleteUserPersona(personaId: string): Promise<{
+    readonly deletedPersonaId: string
+    readonly activeUserPersonaId: string | null
+  }>
+  setActiveUserPersona(
+    personaId: string | null,
+  ): Promise<{ readonly activeUserPersonaId: string | null }>
+  uploadUserAvatar(input: UploadUserPersonaAvatarInput): Promise<UploadUserPersonaAvatarResult>
   writeManagedPersona(agentId: string, content: string): Promise<PersonaReadResult>
   linkExternalPersona(agentId: string, filePath: string): Promise<PersonaReadResult>
   unlinkExternalPersona(agentId: string, copyCachedToManaged?: boolean): Promise<PersonaReadResult>
@@ -241,6 +262,33 @@ export function apply(ctx: Context): () => void {
     return payload.result
   }
 
+  const uploadUserAvatar = async (
+    input: UploadUserPersonaAvatarInput,
+  ): Promise<UploadUserPersonaAvatarResult> => {
+    const resp = await fetch(USER_AVATARS_ENDPOINT, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    })
+    const payload = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean
+      result?: UploadUserPersonaAvatarResult
+      error?: string
+      code?: string
+    }
+    if (!resp.ok || payload.ok === false || !payload.result) {
+      const err = new Error(payload.error || `HTTP ${String(resp.status)} uploading user avatar`)
+      if (payload.code) {
+        ;(err as Error & { code?: string }).code = payload.code
+      }
+      ;(err as Error & { statusCode?: number }).statusCode = resp.status
+      throw err
+    }
+    await refreshSnapshot()
+    return payload.result
+  }
+
   ctx.provide('apsisAgentProfileClient', {
     store,
     refresh: refreshSnapshot,
@@ -267,6 +315,26 @@ export function apply(ctx: Context): () => void {
     setActiveAgent: agentId =>
       invokeAction<{ readonly activeAgentId: string }>({ action: 'set_active_agent', agentId }),
     uploadAvatar,
+    listUserPersonas: () =>
+      invokeAction<{
+        readonly activeUserPersonaId: string | null
+        readonly userPersonas: readonly UserPersonaRecord[]
+      }>({ action: 'list_user_personas' }, { skipRefresh: true }),
+    createUserPersona: input =>
+      invokeAction<UserPersonaRecord>({ action: 'create_user_persona', input }),
+    updateUserPersona: (personaId, patch) =>
+      invokeAction<UserPersonaRecord>({ action: 'update_user_persona', personaId, patch }),
+    deleteUserPersona: personaId =>
+      invokeAction<{
+        readonly deletedPersonaId: string
+        readonly activeUserPersonaId: string | null
+      }>({ action: 'delete_user_persona', personaId }),
+    setActiveUserPersona: personaId =>
+      invokeAction<{ readonly activeUserPersonaId: string | null }>({
+        action: 'set_active_user_persona',
+        personaId,
+      }),
+    uploadUserAvatar,
     writeManagedPersona: (agentId, content) =>
       invokeAction<PersonaReadResult>({ action: 'write_managed_persona', agentId, content }),
     linkExternalPersona: (agentId, filePath) =>

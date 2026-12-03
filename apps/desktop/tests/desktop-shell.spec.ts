@@ -63,6 +63,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
             platform?: string
             initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
             invalidRejected?: boolean
+            hasPickDirectory?: boolean
           }
         }>((resolve, reject) => {
           const child = spawn(
@@ -120,6 +121,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+S')
         expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
         expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)
+        expect(result.apsisDesktopProbe?.hasPickDirectory).toBe(true)
 
         // Allow brief OS handle teardown and assert zero zombie Host process remains
         await new Promise(r => setTimeout(r, 250))

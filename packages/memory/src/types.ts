@@ -438,6 +438,58 @@ export interface ArchiveExpiredItemsResult {
   readonly archivedItemIds: readonly string[]
 }
 
+export interface ExportMemoryBundleOptions {
+  /** Allow overwriting existing files inside a non-empty `destinationDir` (`false` by default -> 409). */
+  readonly overwrite?: boolean
+}
+
+export interface ExportMemoryBundleResult {
+  readonly exportedFiles: readonly string[]
+  readonly destinationDir: string
+}
+
+export interface ImportIsomorphicOptions {
+  /**
+   * Required when the target agent already contains non-empty memory data (`P1-9`).
+   * - `'merge'`: appends new atomic items, tombstones, and journal paragraphs without clobbering existing ones.
+   * - `'replace'`: backs up existing files to `.snapshots/pre-import-<ts>/` and replaces agent files.
+   */
+  readonly mode?: 'merge' | 'replace'
+  /**
+   * Whether to also import `shared/facts.md` (`false` by default so importing into one agent never silently
+   * clobbers shared facts visible to all other agents!).
+   */
+  readonly includeShared?: boolean
+  /** Explicit source slug when importing from a multi-agent bundle into a differently named agent. */
+  readonly sourceAgentId?: string
+}
+
+export interface ImportReconcileError {
+  readonly agentId: string
+  readonly message: string
+}
+
+export interface ImportIsomorphicResult {
+  readonly importedFiles: readonly string[]
+  readonly snapshotDir: string | null
+  readonly modeUsed: 'merge' | 'replace'
+  readonly reconcileErrors?: readonly ImportReconcileError[]
+}
+
+export interface ExportMemoryBundleActionOptions {
+  readonly agentId?: string
+  readonly destinationDir: string
+  readonly overwrite?: boolean
+}
+
+export interface ImportMemoryBundleActionOptions {
+  readonly agentId?: string
+  readonly sourceBundleDir: string
+  readonly sourceAgentId?: string
+  readonly mode?: 'merge' | 'replace'
+  readonly includeShared?: boolean
+}
+
 export interface DreamingProgressView {
   readonly done: number
   readonly total: number
@@ -661,6 +713,20 @@ export type MemoryClientActionRequest =
       readonly sessionId?: string
       readonly kind?: MemoryTraceEventKind
       readonly limit?: number
+    }
+  | {
+      readonly action: 'export_bundle'
+      readonly agentId?: string
+      readonly destinationDir: string
+      readonly overwrite?: boolean
+    }
+  | {
+      readonly action: 'import_bundle'
+      readonly agentId?: string
+      readonly sourceBundleDir: string
+      readonly sourceAgentId?: string
+      readonly mode?: 'merge' | 'replace'
+      readonly includeShared?: boolean
     }
   | {
       readonly action: 'clear_last_error'

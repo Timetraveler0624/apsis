@@ -17,13 +17,15 @@ import {
   Tray,
 } from 'electron'
 import {
+  createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
-  isTrustedOrigin,
+  DESKTOP_PICK_DIRECTORY_CHANNEL,
+  isTrustedMainFrameIpcSender,
 } from './desktop-bridge.js'
 import { createApsisOrbitIconPng } from './icon.js'
 
@@ -32,6 +34,7 @@ export {
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
+  DESKTOP_PICK_DIRECTORY_CHANNEL,
 } from './desktop-bridge.js'
 
 interface DesktopFlags {
@@ -400,13 +403,12 @@ async function bootstrapDesktop(): Promise<void> {
 
   const isTrustedMainFrameSender = (
     event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent,
-  ): boolean => {
-    if (!mainWindow || mainWindow.isDestroyed()) return false
-    if (event.sender !== mainWindow.webContents) return false
-    if (event.senderFrame !== mainWindow.webContents.mainFrame) return false
-    const senderUrl = event.senderFrame?.url ?? event.sender.getURL()
-    return isTrustedOrigin(senderUrl, hostOrigin)
-  }
+  ): boolean =>
+    isTrustedMainFrameIpcSender({
+      event,
+      mainWindow,
+      hostOrigin,
+    })
 
   const handleNativeThemeSet = (event: Electron.IpcMainEvent, rawSource: unknown): void => {
     if (!isTrustedMainFrameSender(event)) return
@@ -465,6 +467,31 @@ async function bootstrapDesktop(): Promise<void> {
     }
     return hotkeyManager.resetHotkey()
   })
+
+  const directoryPickerHandler = createDesktopDirectoryPickerIpcHandler({
+    isTrustedSender: (event) =>
+      isTrustedMainFrameSender(event as Electron.IpcMainInvokeEvent),
+    isWindowAvailable: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+    showOpenDialog: async (dialogOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        throw new Error('Main window is not available.')
+      }
+      const res = await dialog.showOpenDialog(mainWindow, {
+        properties: [...dialogOptions.properties],
+        ...(dialogOptions.title !== undefined ? { title: dialogOptions.title } : {}),
+        ...(dialogOptions.defaultPath !== undefined ? { defaultPath: dialogOptions.defaultPath } : {}),
+        ...(dialogOptions.buttonLabel !== undefined ? { buttonLabel: dialogOptions.buttonLabel } : {}),
+      })
+      return {
+        canceled: res.canceled,
+        filePaths: res.filePaths,
+      }
+    },
+  })
+
+  ipcMain.handle(DESKTOP_PICK_DIRECTORY_CHANNEL, (event, rawOptions: unknown) =>
+    directoryPickerHandler.handle(event, rawOptions),
+  )
 
   // External popup windows open in system default browser instead of hijacking the app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -531,6 +558,7 @@ async function bootstrapDesktop(): Promise<void> {
     ipcMain.removeHandler(DESKTOP_HOTKEY_GET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
     session.defaultSession.setPermissionCheckHandler(null)
     session.defaultSession.setPermissionRequestHandler(null)
     globalShortcut.unregisterAll()
@@ -590,7 +618,7 @@ async function bootstrapDesktop(): Promise<void> {
     )
     const nativeThemeMirroredSystem = await waitForThemeSource('system')
 
-    // Exercise `window.apsisDesktop` preload bridge (platform + IPC getGlobalHotkey + invalid accelerator rejection)
+    // Exercise `window.apsisDesktop` preload bridge (platform + IPC getGlobalHotkey + invalid accelerator rejection + pickDirectory presence)
     const apsisDesktopProbe = (await mainWindow.webContents.executeJavaScript(`(async () => {
       const api = window.apsisDesktop;
       if (!api || typeof api.getGlobalHotkey !== 'function') return { exposed: false };
@@ -601,12 +629,14 @@ async function bootstrapDesktop(): Promise<void> {
         platform: api.platform,
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
+        hasPickDirectory: typeof api.pickDirectory === 'function',
       };
     })()`)) as {
       exposed: boolean
       platform?: string
       initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
       invalidRejected?: boolean
+      hasPickDirectory?: boolean
     }
 
     process.stdout.write(

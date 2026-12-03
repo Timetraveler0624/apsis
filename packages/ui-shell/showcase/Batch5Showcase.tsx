@@ -42,7 +42,7 @@ import {
 } from '../src/client/shell/layout-store.ts'
 import styles from './Batch5Showcase.module.css'
 
-type ShowcaseViewKind = 'agent' | 'shared' | 'create'
+type ShowcaseViewKind = 'agent' | 'user-personas' | 'shared' | 'create'
 
 const SCENARIO_LIST: readonly MockMemoryPageScenario[] = [
   'default',
@@ -53,7 +53,7 @@ const SCENARIO_LIST: readonly MockMemoryPageScenario[] = [
 ]
 
 const AGENT_ID_LIST = ['default', 'nova', 'atlas'] as const
-const VIEW_LIST: readonly ShowcaseViewKind[] = ['agent', 'shared', 'create']
+const VIEW_LIST: readonly ShowcaseViewKind[] = ['agent', 'user-personas', 'shared', 'create']
 
 const VALID_THEMES = new Set<string>(APSIS_THEME_CATALOG.map(item => item.id))
 const VALID_SCENARIOS = new Set<string>(SCENARIO_LIST)
@@ -82,7 +82,7 @@ function parseInitialParams(): {
     return {
       view: 'agent',
       agent: 'default',
-      tab: 'memories',
+      tab: 'profile',
       scenario: 'default',
       theme: 'nord',
       locale: 'zh',
@@ -92,7 +92,7 @@ function parseInitialParams(): {
   const params = new URLSearchParams(window.location.search)
   const rawView = (params.get('view') ?? 'agent').trim().toLowerCase()
   const rawAgent = (params.get('agent') ?? 'default').trim()
-  const rawTab = (params.get('tab') ?? 'memories').trim().toLowerCase()
+  const rawTab = (params.get('tab') ?? 'profile').trim().toLowerCase()
   const rawScenario = (params.get('scenario') ?? 'default').trim().toLowerCase()
   const rawLang = (params.get('lang') ?? params.get('locale') ?? 'zh').trim().toLowerCase()
   const isCapture = params.get('capture') === '1'
@@ -101,7 +101,7 @@ function parseInitialParams(): {
   return {
     view: VALID_VIEWS.has(rawView) ? (rawView as ShowcaseViewKind) : 'agent',
     agent: rawAgent || 'default',
-    tab: VALID_TABS.has(rawTab) ? (rawTab as MemoryPageTab) : 'memories',
+    tab: VALID_TABS.has(rawTab) ? (rawTab as MemoryPageTab) : 'profile',
     scenario: VALID_SCENARIOS.has(rawScenario) ? (rawScenario as MockMemoryPageScenario) : 'default',
     theme: resolveThemeParam(params.get('theme')),
     locale: rawLang.startsWith('en') ? 'en' : 'zh',
@@ -114,6 +114,7 @@ function buildNavSelection(
   agent: string,
   tab: MemoryPageTab,
 ): MemoryPageNavSelection {
+  if (view === 'user-personas') return { kind: 'user-personas' }
   if (view === 'shared') return { kind: 'shared' }
   if (view === 'create') return { kind: 'create-agent' }
   return { kind: 'agent', agentId: agent, tab }

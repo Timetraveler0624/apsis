@@ -218,7 +218,7 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     )
     expect(lockedHtml).toContain('data-locked="true"')
     expect(lockedHtml).toContain('任务')
-    expect(lockedHtml).toContain('title="角色与模式已在首轮后锁定"')
+    expect(lockedHtml).toContain('title="伙伴与模式已在首轮后锁定"')
     expect(lockedHtml).toContain('aria-haspopup="dialog"')
 
     // Degradation when apsisAgentProfileClient is absent

@@ -26,6 +26,86 @@
     color: var(--apsis-text-muted);
   }
 
+  /* ── Global Memory Master Switch Row ── */
+  .masterSwitchControl {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+  }
+
+  .masterSwitchState {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+  }
+
+  /* ── Memory Bundle Export & Import Subsections ── */
+  .bundleSection {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  .bundleSection + .bundleSection {
+    padding-top: var(--apsis-space-4);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .bundleSubheading {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-strong);
+  }
+
+  .bundlePathRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .bundlePathInput {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .bundleFieldStack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .checkboxRow {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .checkboxRowDisabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .bundleActionsRow {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
   /* ── Shared Facts Flat List ── */
   .factList {
     display: flex;

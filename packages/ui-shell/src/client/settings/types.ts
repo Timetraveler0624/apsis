@@ -578,11 +578,27 @@ export interface ApsisDesktopHotkeyMutationResult extends ApsisDesktopHotkeyInfo
   readonly error?: string
 }
 
+export interface ApsisDesktopPickDirectoryOptions {
+  readonly title?: string
+  readonly defaultPath?: string
+  readonly buttonLabel?: string
+}
+
+export interface ApsisDesktopPickDirectoryResult {
+  readonly ok: boolean
+  readonly canceled: boolean
+  readonly path: string | null
+  readonly error?: string
+}
+
 export interface ApsisDesktopBridgeLike {
   readonly platform: string
   getGlobalHotkey(): Promise<ApsisDesktopHotkeyInfo>
   setGlobalHotkey(next: string | null): Promise<ApsisDesktopHotkeyMutationResult>
   resetGlobalHotkey(): Promise<ApsisDesktopHotkeyMutationResult>
+  pickDirectory?(
+    options?: ApsisDesktopPickDirectoryOptions,
+  ): Promise<ApsisDesktopPickDirectoryResult>
 }
 
 export type SettingsShortcutModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'

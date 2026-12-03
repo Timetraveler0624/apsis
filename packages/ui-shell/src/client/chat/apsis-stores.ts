@@ -607,6 +607,31 @@ export interface ApsisReadDiagnosticTracesOptionsLike {
   readonly limit?: number
 }
 
+export interface ApsisExportMemoryBundleInputLike {
+  readonly agentId?: string
+  readonly destinationDir: string
+  readonly overwrite?: boolean
+}
+
+export interface ApsisExportMemoryBundleResultLike {
+  readonly exportedFiles: readonly string[]
+  readonly destinationDir: string
+}
+
+export interface ApsisImportMemoryBundleInputLike {
+  readonly agentId?: string
+  readonly sourceBundleDir: string
+  readonly sourceAgentId?: string
+  readonly mode?: 'merge' | 'replace'
+  readonly includeShared?: boolean
+}
+
+export interface ApsisImportMemoryBundleResultLike {
+  readonly importedFiles: readonly string[]
+  readonly snapshotDir: string | null
+  readonly modeUsed: 'merge' | 'replace'
+}
+
 export interface ApsisMemoryClientLike {
   readonly store: HostObservable<ApsisMemorySnapshotLike | null>
   refresh?(): Promise<void>
@@ -689,6 +714,12 @@ export interface ApsisMemoryClientLike {
   readDiagnosticTraces?(
     options?: ApsisReadDiagnosticTracesOptionsLike,
   ): Promise<readonly ApsisMemoryTraceEntryLike[]>
+  exportBundle?(
+    options: ApsisExportMemoryBundleInputLike,
+  ): Promise<ApsisExportMemoryBundleResultLike>
+  importBundle?(
+    options: ApsisImportMemoryBundleInputLike,
+  ): Promise<ApsisImportMemoryBundleResultLike>
   clearLastError?(): Promise<{ readonly cleared: boolean }>
 }
 
@@ -751,6 +782,39 @@ export interface ApsisAgentProfileSummaryLike {
 export interface ApsisUploadAgentAvatarResultLike {
   readonly avatar: string
   readonly profile: ApsisAgentProfileSummaryLike
+}
+
+export interface ApsisUserPersonaRecordLike {
+  readonly personaId: string
+  readonly displayName: string
+  readonly bio: string
+  readonly avatar?: string
+  readonly createdAt?: string
+  readonly updatedAt?: string
+}
+
+export interface ApsisCreateUserPersonaInputLike {
+  readonly personaId?: string
+  readonly displayName: string
+  readonly bio?: string
+  readonly avatar?: string | null
+}
+
+export interface ApsisUpdateUserPersonaInputLike {
+  readonly displayName?: string
+  readonly bio?: string
+  readonly avatar?: string | null
+}
+
+export interface ApsisUploadUserPersonaAvatarInputLike {
+  readonly personaId: string
+  readonly mimeType: ApsisAllowedAvatarMimeType
+  readonly dataBase64: string
+}
+
+export interface ApsisUploadUserPersonaAvatarResultLike {
+  readonly avatar: string
+  readonly persona: ApsisUserPersonaRecordLike
 }
 
 export interface ApsisPersonaReadResultLike {
@@ -875,6 +939,8 @@ export interface ApsisAgentProfileSnapshotLike {
   readonly defaultAgentId?: string
   readonly activeAgentId?: string
   readonly profiles?: readonly ApsisAgentProfileSummaryLike[]
+  readonly activeUserPersonaId?: string | null
+  readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
   readonly availablePresets?: readonly ApsisModePresetViewLike[]
   readonly sessions?: Readonly<Record<string, ApsisSessionAgentModeViewLike>>
   readonly customBundleBackups?: readonly ApsisCustomBundleBackupSummaryLike[]
@@ -903,6 +969,25 @@ export interface ApsisAgentProfileClientLike {
   ): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
   setActiveAgent?(agentId: string): Promise<unknown>
   uploadAvatar?(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
+  listUserPersonas?(): Promise<{
+    readonly activeUserPersonaId: string | null
+    readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
+  }>
+  createUserPersona?(input: ApsisCreateUserPersonaInputLike): Promise<ApsisUserPersonaRecordLike>
+  updateUserPersona?(
+    personaId: string,
+    patch: ApsisUpdateUserPersonaInputLike,
+  ): Promise<ApsisUserPersonaRecordLike>
+  deleteUserPersona?(personaId: string): Promise<{
+    readonly deletedPersonaId: string
+    readonly activeUserPersonaId: string | null
+  }>
+  setActiveUserPersona?(
+    personaId: string | null,
+  ): Promise<{ readonly activeUserPersonaId: string | null }>
+  uploadUserAvatar?(
+    input: ApsisUploadUserPersonaAvatarInputLike,
+  ): Promise<ApsisUploadUserPersonaAvatarResultLike>
   writeManagedPersona?(agentId: string, content: string): Promise<ApsisPersonaReadResultLike>
   linkExternalPersona?(agentId: string, filePath: string): Promise<ApsisPersonaReadResultLike>
   unlinkExternalPersona?(
@@ -1109,6 +1194,11 @@ export interface ApsisGroupSessionViewLike {
   readonly hideHumanIdentity?: boolean
   readonly humanBio?: string
   readonly userPersonaId?: string
+  readonly effectiveHumanDisplayName?: string
+  readonly effectiveHumanBio?: string
+  readonly effectiveHumanAvatar?: string
+  readonly resolvedUserPersonaId?: string | null
+  readonly userPersonaMissing?: boolean
   readonly presetId?: 'apsis-chat' | string
   readonly relay?: ApsisGroupRelayLiveStateLike | null
   readonly speakerByMessageId?: Readonly<Record<string, ApsisGroupSpeakerAttributionLike>>
@@ -1246,6 +1336,8 @@ export interface ApsisGroupChatClientLike {
     readonly routingMode?: ApsisGroupRoutingMode
     readonly memoryMode?: ApsisGroupMemoryMode
     readonly hideHumanIdentity?: boolean
+    readonly humanBio?: string | null
+    readonly userPersonaId?: string | null
     readonly cwd?: string
   }): Promise<ApsisGroupSessionViewLike>
   openGroup?(sessionId: string): Promise<ApsisGroupSessionViewLike>
@@ -1261,6 +1353,8 @@ export interface ApsisGroupChatClientLike {
     readonly maxRelayHops?: number
     readonly routingMode?: ApsisGroupRoutingMode
     readonly hideHumanIdentity?: boolean
+    readonly humanBio?: string | null
+    readonly userPersonaId?: string | null
   }): Promise<ApsisGroupSessionViewLike>
   sendMessage?(input: {
     readonly sessionId: string

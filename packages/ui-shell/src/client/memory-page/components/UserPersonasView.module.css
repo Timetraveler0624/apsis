@@ -1,0 +1,265 @@
+@layer apsis-base {
+  .root {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-4);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .statusBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    padding: var(--apsis-space-3) var(--apsis-space-4);
+    border-radius: var(--apsis-settings-card-radius);
+    background: var(--apsis-settings-card-fill);
+    box-shadow: var(--apsis-settings-card-ring);
+    min-width: 0;
+  }
+
+  .statusBarMeta {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .statusBarTextGroup {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+  }
+
+  .statusBarPrimary {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-strong);
+  }
+
+  .statusBarNote {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .statusBarActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  /* ── Inline Create / Edit Form ── */
+  .form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  .hiddenFileInput {
+    display: none;
+  }
+
+  .avatarRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-4);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .avatarMeta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    flex: 1 1 var(--apsis-settings-field-min-w);
+    min-width: 0;
+  }
+
+  .avatarActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .fieldStack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .fieldHint {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .fieldError {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+  }
+
+  .counterLine {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    font-size: var(--apsis-type-xs);
+    font-variant-numeric: tabular-nums;
+    color: var(--apsis-text-faint);
+  }
+
+  .formFooter {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    padding-top: var(--apsis-space-2);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  /* ── Persona Card List ── */
+  .personaList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  .personaCard {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-settings-card-pad);
+    border-radius: var(--apsis-settings-card-radius);
+    background: var(--apsis-settings-card-fill);
+    box-shadow: var(--apsis-settings-card-ring);
+    min-width: 0;
+    transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .personaCardActive {
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .personaIdentity {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .personaMeta {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .personaTitleRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .personaName {
+    margin: 0;
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+    overflow-wrap: anywhere;
+  }
+
+  .personaSlug {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    padding: var(--apsis-code-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-1);
+  }
+
+  .personaBio {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+  }
+
+  .personaActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex-wrap: wrap;
+    flex: none;
+  }
+
+  .emptyCard {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-6) var(--apsis-space-4);
+    border-radius: var(--apsis-settings-card-radius);
+    background: var(--apsis-settings-card-fill);
+    box-shadow: var(--apsis-settings-card-ring);
+    text-align: center;
+  }
+
+  .emptyTitle {
+    margin: 0;
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+  }
+
+  .emptyDesc {
+    margin: 0;
+    max-width: var(--apsis-read-w);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+  }
+
+  @media (max-width: 768px) {
+    .personaCard {
+      flex-direction: column;
+    }
+
+    .personaActions {
+      width: 100%;
+      justify-content: flex-end;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .personaCard {
+      transition: none;
+    }
+  }
+}

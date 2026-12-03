@@ -439,7 +439,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(27)
+    expect(inventoryRows.length).toBe(28)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -455,5 +455,120 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(docMarkdown).toContain('[data-turn-process-member]')
     expect(docMarkdown).toContain('[data-message-bubble]')
     expect(docMarkdown).toContain('header[data-window-drag]')
+  })
+
+  it('implements Hero Option B (Rule 20), downward Hero overlays & opaque menu surface (Rule 25), and fullscreen transition locks (Rules 3 & 5)', () => {
+    const findRule = (selector: string): ParsedCssRule | undefined =>
+      rules.find(rule => rule.selectors.includes(selector))
+
+    const getDeclMap = (selector: string): Record<string, string> => {
+      const rule = findRule(selector)
+      expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
+      return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
+    }
+
+    // Rule 3 & Rule 5: fullscreen exit + transition width/layer protection
+    expect(
+      getDeclMap('[data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel]'),
+    ).toMatchObject({
+      inset: '0 !important',
+      width: '100% !important',
+      'max-width': '100% !important',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel]"),
+    ).toMatchObject({
+      inset: '0 !important',
+      width: '100% !important',
+    })
+    const rule5Transition = rules.find(
+      rule =>
+        rule.selectors.includes('[data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel]') &&
+        rule.body.includes('--dsh-dockkit-dock-layer'),
+    )
+    expect(rule5Transition).toBeDefined()
+    expect(rule5Transition?.selectors).toContain(
+      "[data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel]",
+    )
+
+    // Rule 20: Hero Option B
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card]))",
+      ),
+    ).toMatchObject({ display: 'contents' })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.hero.workspace'] > span:empty",
+      ),
+    ).toMatchObject({ display: 'none' })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true'])",
+      ),
+    ).toMatchObject({
+      order: '-1',
+      width: '100%',
+      'justify-content': 'center',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > div:has(> [data-composer-card])",
+      ),
+    ).toMatchObject({
+      order: '1',
+      'z-index': 'var(--apsis-z-sticky)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child",
+      ),
+    ).toMatchObject({
+      order: '2',
+      'align-self': 'center',
+      background: 'var(--apsis-home-pill-fill)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:not([aria-expanded='true'])",
+      ),
+    ).toMatchObject({
+      visibility: 'hidden',
+      opacity: '0',
+      'pointer-events': 'none',
+    })
+
+    // Rule 25: Hero unclip + downward `/` overlay + opaque menu surface in Hero & Active
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-conversation-scroll]",
+      ),
+    ).toMatchObject({
+      overflow: 'visible',
+      'scrollbar-gutter': 'auto',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-composer-overlay]')).toMatchObject({
+      'z-index': 'calc(var(--apsis-z-popover) + 1)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-composer-overlay]",
+      ),
+    ).toMatchObject({
+      inset: 'auto 0 0',
+      height: '0',
+    })
+    const heroOverlayMenu = getDeclMap(
+      "[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-composer-overlay] [data-menu-material]",
+    )
+    expect(heroOverlayMenu.top).toBe('calc(100% + var(--apsis-space-1))')
+    expect(heroOverlayMenu.bottom).toBe('auto')
+    expect(heroOverlayMenu['max-height']).toContain('--apsis-composer-below-h')
+    expect(heroOverlayMenu['max-height']).toContain('--apsis-composer-overlay-hero-max-h')
+    expect(getDeclMap('[data-apsis-root-shell] [data-composer-overlay] [data-menu-material]')).toMatchObject({
+      '--dsw-menu-surface-fill': 'var(--apsis-lounge-overlay-fill)',
+      '--dsw-specific-menu': 'var(--apsis-lounge-overlay-fill)',
+      '--dsw-menu-backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+    })
   })
 })

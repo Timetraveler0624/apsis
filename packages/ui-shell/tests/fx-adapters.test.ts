@@ -8,6 +8,8 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 // @ts-expect-error ESM script helper without .d.ts
 import { buildClientBundle, PLATFORM_MODULES } from '../../../scripts/normalize-client-banner.mjs'
+import { createApsisInputAttachSlot } from '../src/client/chat/ComposerFxBridge.js'
+import { createShellTranslator } from '../src/client/i18n.js'
 import {
   APSIS_ATTACH_MENU_DEFAULTS,
   APSIS_BORDER_BEAM_DEFAULTS,
@@ -335,6 +337,14 @@ function createMinimalDom() {
       child.parentNode = null
       return child
     }
+    contains(other: unknown): boolean {
+      let cur = other as FakeNode | null
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentNode
+      }
+      return false
+    }
     addEventListener() {}
     removeEventListener() {}
   }
@@ -516,6 +526,254 @@ describe('ApsisAttachMenu closed vs open ARIA menu roles', () => {
       )
       expect(openHtml).toContain('role="menu"')
       expect(openHtml.match(/role="menuitem"/g)?.length).toBe(sampleItems.length)
+    }
+  })
+
+  it('supports upward and downward direction anchoring, stamps data-apsis-attach-direction, and auto-closes when direction flips', () => {
+    const upHtml = renderToStaticMarkup(
+      createElement(ApsisAttachMenu, {
+        items: sampleItems,
+        mode: 'glass',
+        direction: 'up',
+        open: true,
+        reducedMotion: true,
+      }),
+    )
+    expect(upHtml).toContain('data-apsis-attach-direction="up"')
+
+    const downHtml = renderToStaticMarkup(
+      createElement(ApsisAttachMenu, {
+        items: sampleItems,
+        mode: 'gooey',
+        direction: 'down',
+        open: false,
+      }),
+    )
+    expect(downHtml).toContain('data-apsis-attach-direction="down"')
+
+    const cssText = readFileSync(
+      resolve(pkgRoot, 'src', 'client', 'fx', 'ApsisAttachMenu.module.css'),
+      'utf8',
+    )
+    expect(cssText).toContain(".wrap[data-apsis-attach-direction='down'] .gooeyStage")
+    expect(cssText).toContain(".wrap[data-apsis-attach-direction='down'] .popover")
+
+    const tokensText = readFileSync(tokensCssPath, 'utf8')
+    expect(tokensText).toContain('--apsis-gooey-stage-h:          204px;')
+    expect(tokensText).toContain('--apsis-switch-track-on:')
+    expect(tokensText).toContain('--apsis-env-switch-active-fill:')
+    expect(tokensText).toContain('--apsis-composer-overlay-hero-max-h:')
+    expect(tokensText).toContain('--apsis-settings-plugin-list-max-h: 420px;')
+
+    // Auto-close when direction flips while open
+    const { doc, win } = createMinimalDom()
+    const g = globalThis as Record<string, unknown>
+    const prevWindow = g.window
+    const prevDocument = g.document
+    const prevAct = g.IS_REACT_ACT_ENVIRONMENT
+    g.window = win
+    g.document = doc
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    const onOpenChange = vi.fn()
+    const container = doc.createElement('div')
+    doc.body.appendChild(container)
+    const root = createRoot(container as unknown as Element)
+
+    try {
+      act(() => {
+        root.render(
+          createElement(ApsisAttachMenu, {
+            items: sampleItems,
+            mode: 'glass',
+            direction: 'down',
+            defaultOpen: true,
+            reducedMotion: true,
+            onOpenChange,
+          }),
+        )
+      })
+      const wrap = container.childNodes[0] as unknown as { getAttribute(k: string): string | null }
+      expect(wrap.getAttribute('data-apsis-attach-direction')).toBe('down')
+      expect(wrap.getAttribute('data-apsis-attach-open')).toBe('true')
+      expect(onOpenChange).not.toHaveBeenCalled()
+
+      act(() => {
+        root.render(
+          createElement(ApsisAttachMenu, {
+            items: sampleItems,
+            mode: 'glass',
+            direction: 'up',
+            defaultOpen: true,
+            reducedMotion: true,
+            onOpenChange,
+          }),
+        )
+      })
+      expect(wrap.getAttribute('data-apsis-attach-direction')).toBe('up')
+      expect(wrap.getAttribute('data-apsis-attach-open')).toBe('false')
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      if (prevWindow === undefined) delete g.window
+      else g.window = prevWindow
+      if (prevDocument === undefined) delete g.document
+      else g.document = prevDocument
+      if (prevAct === undefined) delete g.IS_REACT_ACT_ENVIRONMENT
+      else g.IS_REACT_ACT_ENVIRONMENT = prevAct
+    }
+  })
+
+  it('ApsisInputAttachSlot detects Hero vs Active phase, switches attach direction, and publishes/clears --apsis-composer-below-h', () => {
+    const { doc, win } = createMinimalDom()
+    const g = globalThis as Record<string, unknown>
+    const prevWindow = g.window
+    const prevDocument = g.document
+    const prevAct = g.IS_REACT_ACT_ENVIRONMENT
+    const prevMO = g.MutationObserver
+
+    const observers: Array<{ callback: () => void; targets: unknown[] }> = []
+    class FakeMutationObserver {
+      private entry: { callback: () => void; targets: unknown[] }
+      constructor(cb: () => void) {
+        this.entry = { callback: cb, targets: [] }
+        observers.push(this.entry)
+      }
+      observe(target: unknown) {
+        this.entry.targets.push(target)
+      }
+      disconnect() {
+        this.entry.targets = []
+      }
+    }
+
+    ;(win as Record<string, unknown>).innerHeight = 900
+    ;(win as Record<string, unknown>).matchMedia = () => ({
+      matches: false,
+      addEventListener() {},
+      removeEventListener() {},
+    })
+    const prevRO = g.ResizeObserver
+    const prevRAF = g.requestAnimationFrame
+    const prevCAF = g.cancelAnimationFrame
+    g.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    }
+    g.requestAnimationFrame = () => 1
+    g.cancelAnimationFrame = () => {}
+    g.window = win
+    g.document = doc
+    g.MutationObserver = FakeMutationObserver
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    const heroFrame = doc.createElement('div')
+    heroFrame.setAttribute('data-apsis-hero-frame', 'true')
+    heroFrame.setAttribute('data-hero', 'true')
+    const card = doc.createElement('div')
+    card.setAttribute('data-composer-card', 'true')
+    const cssProps = new Map<string, string>()
+    ;(card.style as Record<string, unknown>).setProperty = (k: string, v: string) => {
+      cssProps.set(k, v)
+    }
+    ;(card.style as Record<string, unknown>).removeProperty = (k: string) => {
+      cssProps.delete(k)
+    }
+    card.getBoundingClientRect = () => ({ left: 100, top: 400, width: 704, height: 100, right: 804, bottom: 500 })
+
+    // Wire minimal closest() on FakeElement prototype for the test hierarchy
+    const attachClosest = (el: typeof card) => {
+      ;(el as unknown as { closest: (sel: string) => unknown }).closest = function (sel: string) {
+        let cur: unknown = this
+        while (cur && typeof cur === 'object') {
+          const node = cur as { getAttribute?: (k: string) => string | null; parentNode?: unknown }
+          if (sel === '[data-composer-card]' && node.getAttribute?.('data-composer-card') !== null) return cur
+          if (sel === '[data-apsis-hero-frame]' && node.getAttribute?.('data-apsis-hero-frame') !== null) return cur
+          if (sel === '[data-conversation-content]' && node.getAttribute?.('data-conversation-content') !== null)
+            return cur
+          if (sel === '[data-content-phase]' && node.getAttribute?.('data-content-phase') !== null) return cur
+          cur = node.parentNode
+        }
+        return null
+      }
+    }
+    const slotHost = doc.createElement('div')
+    heroFrame.appendChild(card)
+    card.appendChild(slotHost)
+    doc.body.appendChild(heroFrame)
+
+    // Ensure every created element inherits closest()
+    const origCreate = doc.createElement.bind(doc)
+    doc.createElement = (tag: string) => {
+      const el = origCreate(tag)
+      attachClosest(el)
+      return el
+    }
+    attachClosest(heroFrame)
+    attachClosest(card)
+    attachClosest(slotHost)
+
+    const AttachSlot = createApsisInputAttachSlot(() => createShellTranslator('zh'))
+    const root = createRoot(slotHost as unknown as Element)
+
+    const findMenu = (node: typeof slotHost): typeof slotHost | null => {
+      if (node.getAttribute?.('data-apsis-attach-menu') === 'true') return node
+      for (const ch of node.childNodes) {
+        const hit = findMenu(ch as typeof slotHost)
+        if (hit) return hit
+      }
+      return null
+    }
+
+    try {
+      act(() => {
+        root.render(createElement(AttachSlot, {}))
+      })
+
+      const menuEl = findMenu(slotHost)!
+      expect(menuEl).not.toBeNull()
+      expect(menuEl.getAttribute('data-apsis-attach-direction')).toBe('down')
+      // 900 - 500 - 16 = 384px
+      expect(cssProps.get('--apsis-composer-below-h')).toBe('384px')
+      const stageBefore = menuEl.childNodes[0]?.childNodes[0] ?? null
+
+      // Transition Hero -> Active
+      heroFrame.setAttribute('data-hero', 'false')
+      act(() => {
+        for (const obs of observers) {
+          if (obs.targets.includes(heroFrame)) obs.callback()
+        }
+      })
+
+      expect(menuEl.getAttribute('data-apsis-attach-direction')).toBe('up')
+      expect(cssProps.has('--apsis-composer-below-h')).toBe(false)
+      // Verify <Liquid key={direction}> remounted its DOM container so MirroredItem re-measures offsetTop
+      const stageAfter = menuEl.childNodes[0]?.childNodes[0] ?? null
+      expect(stageBefore).not.toBeNull()
+      expect(stageAfter).not.toBeNull()
+      expect(stageAfter).not.toBe(stageBefore)
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      if (prevWindow === undefined) delete g.window
+      else g.window = prevWindow
+      if (prevDocument === undefined) delete g.document
+      else g.document = prevDocument
+      if (prevAct === undefined) delete g.IS_REACT_ACT_ENVIRONMENT
+      else g.IS_REACT_ACT_ENVIRONMENT = prevAct
+      if (prevMO === undefined) delete g.MutationObserver
+      else g.MutationObserver = prevMO
+      if (prevRO === undefined) delete g.ResizeObserver
+      else g.ResizeObserver = prevRO
+      if (prevRAF === undefined) delete g.requestAnimationFrame
+      else g.requestAnimationFrame = prevRAF
+      if (prevCAF === undefined) delete g.cancelAnimationFrame
+      else g.cancelAnimationFrame = prevCAF
     }
   })
 })

@@ -248,6 +248,28 @@
     flex: none;
   }
 
+  .wrap[data-apsis-attach-direction='down'] .gooeyStage {
+    top: calc(var(--apsis-gooey-stage-pad) * -1);
+    bottom: auto;
+  }
+
+  .wrap[data-apsis-attach-direction='down'] .gooeyPillItem,
+  .wrap[data-apsis-attach-direction='down'] .gooeyTriggerItem {
+    top: var(--apsis-gooey-stage-pad);
+    bottom: auto;
+  }
+
+  .wrap[data-apsis-attach-direction='down'] .popover {
+    top: calc(100% + var(--apsis-popover-offset));
+    bottom: auto;
+    transform: translateY(calc(var(--apsis-space-1) * -1)) scale(0.98);
+    transform-origin: top left;
+  }
+
+  .wrap[data-apsis-attach-direction='down'] .popover[data-open='true'] {
+    transform: translateY(0) scale(1);
+  }
+
   .wrap[data-apsis-reduced-motion='true'] .plusGlyph,
   .wrap[data-apsis-reduced-motion='true'] .popover {
     transition-duration: 0ms;

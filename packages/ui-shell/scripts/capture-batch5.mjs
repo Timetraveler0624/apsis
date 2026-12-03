@@ -924,9 +924,12 @@ main().catch((err) => { console.error(err); process.exit(1); });
       await page.waitForSelector('[data-apsis-left-rail="true"]', { timeout: 25_000 })
       await dismissOnboardingModals(page)
 
-      // 11. Click left-rail Memory button -> opens 'apsis-memory' in posture="page"
+      // 11. Click left-rail Memory button -> opens 'apsis-memory' in posture="page" (defaults to Profile & Identity tab)
       await page.locator('[data-apsis-rail-id="memory"]').first().click()
       await page.waitForSelector('[data-apsis-memory-page="true"]', { timeout: 15_000 })
+      await page.waitForSelector('[data-testid="agent-profile-tab"]', { timeout: 15_000 })
+      // Switch explicitly to the Memory Browser tab before seeding & capturing Memories states
+      await page.locator('[data-testid="memory-tab-memories"]').click()
       await page.waitForSelector('[data-testid="memory-browser-tab"]', { timeout: 15_000 })
       await waitStable(page, 300)
 
@@ -968,6 +971,7 @@ main().catch((err) => { console.error(err); process.exit(1); });
       })
       report.assertions.liveMemories = {
         ...liveMemLayout,
+        defaultProfileTabVisible: true,
         seededMemoryVisible: true,
       }
 
@@ -1329,7 +1333,7 @@ async function main() {
   }
 
   const em = targetA.assertions.englishMidnight
-  if (em?.themeAttr !== 'night' || em?.memoriesTabLabel !== 'Memories') {
+  if (em?.themeAttr !== 'night' || em?.memoriesTabLabel !== 'Memory') {
     failures.push(`Showcase midnight EN audit failed: ${JSON.stringify(em)}`)
   }
 

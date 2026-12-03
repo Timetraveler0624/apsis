@@ -15,6 +15,7 @@ import {
   type ApsisGroupTimelineAttachmentLike,
   type ApsisGroupTimelineMessageLike,
   type ApsisMemorySnapshotLike,
+  type ApsisUserPersonaRecordLike,
   type GroupRelayPhase,
   type HostObservable,
 } from '../chat/apsis-stores.js'
@@ -438,6 +439,38 @@ function buildProfileMap(
   return map
 }
 
+function normalizeUserPersonas(
+  raw: readonly ApsisUserPersonaRecordLike[] | undefined,
+): readonly ApsisUserPersonaRecordLike[] {
+  if (!Array.isArray(raw)) return []
+  const result: ApsisUserPersonaRecordLike[] = []
+  for (const item of raw) {
+    const personaId = typeof item?.personaId === 'string' ? item.personaId.trim() : ''
+    if (!personaId) continue
+    const displayName =
+      typeof item.displayName === 'string' && item.displayName.trim()
+        ? item.displayName.trim()
+        : personaId
+    result.push({
+      personaId,
+      displayName,
+      bio: typeof item.bio === 'string' ? item.bio : '',
+      ...(typeof item.avatar === 'string' && item.avatar.trim()
+        ? { avatar: item.avatar.trim() }
+        : {}),
+      ...(typeof item.createdAt === 'string' ? { createdAt: item.createdAt } : {}),
+      ...(typeof item.updatedAt === 'string' ? { updatedAt: item.updatedAt } : {}),
+    })
+  }
+  return result
+}
+
+function normalizeDefaultUserPersonaId(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
 function mergeMember(
   raw: ApsisGroupMemberInfoLike | undefined,
   agentId: string,
@@ -575,7 +608,30 @@ function normalizeRoomSummary(
     memoryModeLocked,
     hideHumanIdentity: Boolean(group.hideHumanIdentity),
     ...(typeof group.humanBio === 'string' ? { humanBio: group.humanBio } : {}),
-    ...(typeof group.userPersonaId === 'string' ? { userPersonaId: group.userPersonaId } : {}),
+    ...(typeof group.userPersonaId === 'string' && group.userPersonaId.trim()
+      ? { userPersonaId: group.userPersonaId.trim() }
+      : {}),
+    ...(typeof group.effectiveHumanDisplayName === 'string' &&
+    group.effectiveHumanDisplayName.trim()
+      ? { effectiveHumanDisplayName: group.effectiveHumanDisplayName.trim() }
+      : {}),
+    ...(typeof group.effectiveHumanBio === 'string' && group.effectiveHumanBio.trim()
+      ? { effectiveHumanBio: group.effectiveHumanBio.trim() }
+      : {}),
+    ...(typeof group.effectiveHumanAvatar === 'string' && group.effectiveHumanAvatar.trim()
+      ? { effectiveHumanAvatar: group.effectiveHumanAvatar.trim() }
+      : {}),
+    ...(group.resolvedUserPersonaId !== undefined
+      ? {
+          resolvedUserPersonaId:
+            typeof group.resolvedUserPersonaId === 'string' && group.resolvedUserPersonaId.trim()
+              ? group.resolvedUserPersonaId.trim()
+              : null,
+        }
+      : {}),
+    ...(typeof group.userPersonaMissing === 'boolean'
+      ? { userPersonaMissing: group.userPersonaMissing }
+      : {}),
     relay,
     speakerAttributionCount,
     createdAt: group.createdAt ?? '',
@@ -783,6 +839,8 @@ export function createLiveLoungeAdapter(
 
     const profileMap = buildProfileMap(agentsSnapshot?.profiles)
     const availableProfiles = [...profileMap.values()]
+    const userPersonas = normalizeUserPersonas(agentsSnapshot?.userPersonas)
+    const defaultUserPersonaId = normalizeDefaultUserPersonaId(agentsSnapshot?.activeUserPersonaId)
 
     if (!groupClient) {
       return {
@@ -796,6 +854,8 @@ export function createLiveLoungeAdapter(
         sharePublicFactsInGroup: true,
         rooms: [],
         availableProfiles,
+        userPersonas,
+        defaultUserPersonaId,
         activeRoomId: null,
         timelines: {},
         lastError: null,
@@ -901,6 +961,8 @@ export function createLiveLoungeAdapter(
       sharePublicFactsInGroup: groupSnapshot?.sharePublicFactsInGroup ?? true,
       rooms,
       availableProfiles,
+      userPersonas,
+      defaultUserPersonaId,
       activeRoomId: resolvedActiveId,
       timelines: timelineRecord,
       lastError: groupSnapshot?.lastError ?? null,
@@ -1677,6 +1739,8 @@ export function createLiveLoungeAdapter(
 
   const createRoom = async (input: LoungeCreateInput): Promise<LoungeRoomSummary> => {
     const client = requireGroupClient()
+    const trimmedUserPersonaId =
+      typeof input.userPersonaId === 'string' ? input.userPersonaId.trim() : ''
     const payload = {
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.topic !== undefined ? { topic: input.topic.trim().slice(0, LOUNGE_MAX_TOPIC_LENGTH) } : {}),
@@ -1687,6 +1751,7 @@ export function createLiveLoungeAdapter(
       ...(input.hideHumanIdentity !== undefined
         ? { hideHumanIdentity: input.hideHumanIdentity }
         : {}),
+      ...(trimmedUserPersonaId ? { userPersonaId: trimmedUserPersonaId } : {}),
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
     }
 
@@ -1754,6 +1819,15 @@ export function createLiveLoungeAdapter(
 
   const updateRoom = async (input: LoungeRosterUpdateInput): Promise<LoungeRoomSummary> => {
     const client = requireGroupClient()
+    const userPersonaPatch =
+      input.userPersonaId === undefined
+        ? {}
+        : {
+            userPersonaId:
+              typeof input.userPersonaId === 'string' && input.userPersonaId.trim()
+                ? input.userPersonaId.trim()
+                : null,
+          }
     const patch = {
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.topic !== undefined
@@ -1765,6 +1839,7 @@ export function createLiveLoungeAdapter(
       ...(input.hideHumanIdentity !== undefined
         ? { hideHumanIdentity: input.hideHumanIdentity }
         : {}),
+      ...userPersonaPatch,
     }
     const payload = {
       sessionId: input.sessionId,
@@ -2087,6 +2162,78 @@ function createMockProfiles(): readonly LoungeMember[] {
   ]
 }
 
+function createMockUserPersonas(isZh: boolean): readonly ApsisUserPersonaRecordLike[] {
+  return [
+    {
+      personaId: 'reviewer-alex',
+      displayName: isZh ? '主控审校' : 'Alex Chen',
+      bio: isZh
+        ? '系统设计与架构评审负责人，偏好清晰边界与低噪声结论。'
+        : 'Systems architecture reviewer focused on clean interfaces and concise tradeoffs.',
+    },
+    {
+      personaId: 'product-morgan',
+      displayName: isZh ? '产品策划' : 'Morgan Lin',
+      bio: isZh
+        ? '关注交互节奏、信息层级与跨端可用性体验。'
+        : 'Product lead focused on interaction pacing, clarity, and workflow ergonomics.',
+    },
+  ]
+}
+
+function resolveMockRoomIdentity(
+  explicitPersonaId: string | undefined,
+  userPersonas: readonly ApsisUserPersonaRecordLike[],
+  defaultUserPersonaId: string | null,
+  fallbackDisplayName: string,
+): Pick<
+  LoungeRoomSummary,
+  | 'userPersonaId'
+  | 'effectiveHumanDisplayName'
+  | 'effectiveHumanBio'
+  | 'effectiveHumanAvatar'
+  | 'resolvedUserPersonaId'
+  | 'userPersonaMissing'
+> {
+  const trimmed = explicitPersonaId?.trim() || ''
+  if (trimmed) {
+    const matched = userPersonas.find(p => p.personaId === trimmed)
+    if (matched) {
+      return {
+        userPersonaId: matched.personaId,
+        effectiveHumanDisplayName: matched.displayName.trim() || fallbackDisplayName,
+        ...(matched.bio.trim() ? { effectiveHumanBio: matched.bio.trim() } : {}),
+        ...(matched.avatar ? { effectiveHumanAvatar: matched.avatar } : {}),
+        resolvedUserPersonaId: matched.personaId,
+        userPersonaMissing: false,
+      }
+    }
+    return {
+      userPersonaId: trimmed,
+      effectiveHumanDisplayName: fallbackDisplayName,
+      resolvedUserPersonaId: null,
+      userPersonaMissing: true,
+    }
+  }
+  const active = defaultUserPersonaId
+    ? userPersonas.find(p => p.personaId === defaultUserPersonaId)
+    : undefined
+  if (active) {
+    return {
+      effectiveHumanDisplayName: active.displayName.trim() || fallbackDisplayName,
+      ...(active.bio.trim() ? { effectiveHumanBio: active.bio.trim() } : {}),
+      ...(active.avatar ? { effectiveHumanAvatar: active.avatar } : {}),
+      resolvedUserPersonaId: active.personaId,
+      userPersonaMissing: false,
+    }
+  }
+  return {
+    effectiveHumanDisplayName: fallbackDisplayName,
+    resolvedUserPersonaId: null,
+    userPersonaMissing: false,
+  }
+}
+
 function createSampleCodeMessage(isZh: boolean): string {
   if (isZh) {
     return [
@@ -2156,6 +2303,9 @@ export function createMockLoungeAdapter(
 
   let disposed = false
   const profiles = createMockProfiles()
+  const mockUserPersonas = createMockUserPersonas(isZh)
+  const mockDefaultUserPersonaId = mockUserPersonas[0]?.personaId ?? null
+  const mockFallbackHumanName = isZh ? '你' : 'User'
   const profileById = new Map<string, LoungeMember>(profiles.map(p => [p.agentId, p]))
   const pickMembers = (ids: readonly string[]): readonly LoungeMember[] =>
     ids.map(id => profileById.get(id)!).filter(Boolean)
@@ -2179,12 +2329,14 @@ export function createMockLoungeAdapter(
         memoryConnected: true,
         defaultRoutingMode: 'mention_and_judge',
         defaultMaxRelayHops: 3,
-        humanDisplayName: isZh ? '你' : 'User',
+        humanDisplayName: mockFallbackHumanName,
         interruptActiveStreamOnUserMessage: true,
         enablePerTurnMemoryRecall: true,
         sharePublicFactsInGroup: true,
         rooms: [],
         availableProfiles: profiles,
+        userPersonas: mockUserPersonas,
+        defaultUserPersonaId: mockDefaultUserPersonaId,
         activeRoomId: null,
         timelines: {},
         lastError: null,
@@ -2197,12 +2349,14 @@ export function createMockLoungeAdapter(
         memoryConnected: true,
         defaultRoutingMode: 'mention_and_judge',
         defaultMaxRelayHops: 3,
-        humanDisplayName: isZh ? '你' : 'User',
+        humanDisplayName: mockFallbackHumanName,
         interruptActiveStreamOnUserMessage: true,
         enablePerTurnMemoryRecall: true,
         sharePublicFactsInGroup: true,
         rooms: [],
         availableProfiles: profiles,
+        userPersonas: mockUserPersonas,
+        defaultUserPersonaId: mockDefaultUserPersonaId,
         activeRoomId: null,
         timelines: {},
         lastError: null,
@@ -2231,6 +2385,12 @@ export function createMockLoungeAdapter(
       memoryMode: 'readonly',
       memoryModeLocked: true,
       hideHumanIdentity: false,
+      ...resolveMockRoomIdentity(
+        undefined,
+        mockUserPersonas,
+        mockDefaultUserPersonaId,
+        mockFallbackHumanName,
+      ),
       relay: isStreamingScenario
         ? {
             phase: 'speaking',
@@ -2274,6 +2434,12 @@ export function createMockLoungeAdapter(
       memoryMode: 'incognito',
       memoryModeLocked: false,
       hideHumanIdentity: false,
+      ...resolveMockRoomIdentity(
+        'product-morgan',
+        mockUserPersonas,
+        mockDefaultUserPersonaId,
+        mockFallbackHumanName,
+      ),
       relay: {
         phase: 'idle',
         thinkingAgentId: null,
@@ -2304,6 +2470,12 @@ export function createMockLoungeAdapter(
       memoryMode: 'readonly',
       memoryModeLocked: true,
       hideHumanIdentity: false,
+      ...resolveMockRoomIdentity(
+        undefined,
+        mockUserPersonas,
+        mockDefaultUserPersonaId,
+        mockFallbackHumanName,
+      ),
       relay: {
         phase: 'idle',
         thinkingAgentId: null,
@@ -2438,12 +2610,14 @@ export function createMockLoungeAdapter(
       memoryConnected: true,
       defaultRoutingMode: 'mention_and_judge',
       defaultMaxRelayHops: 3,
-      humanDisplayName: isZh ? '你' : 'User',
+      humanDisplayName: mockFallbackHumanName,
       interruptActiveStreamOnUserMessage: true,
       enablePerTurnMemoryRecall: true,
       sharePublicFactsInGroup: true,
       rooms: [room1, room2, room3],
       availableProfiles: profiles,
+      userPersonas: mockUserPersonas,
+      defaultUserPersonaId: mockDefaultUserPersonaId,
       activeRoomId: scenario === 'create-room' ? null : room1.sessionId,
       timelines: {
         [room1.sessionId]: {
@@ -2614,6 +2788,17 @@ export function createMockLoungeAdapter(
     const id = `room-mock-${String(++nextRoomSeq)}`
     const maxHops = clampRelayHops(input.maxRelayHops, 3)
     const createdAt = new Date(nowMs).toISOString()
+    const currentSnap = stateBox.get()
+    const trimmedPersonaId =
+      typeof input.userPersonaId === 'string' && input.userPersonaId.trim()
+        ? input.userPersonaId.trim()
+        : undefined
+    const roomIdentity = resolveMockRoomIdentity(
+      trimmedPersonaId,
+      currentSnap.userPersonas,
+      currentSnap.defaultUserPersonaId,
+      currentSnap.humanDisplayName,
+    )
     const room: LoungeRoomSummary = {
       sessionId: id,
       groupId: `grp_mock${String(nextRoomSeq)}`,
@@ -2627,6 +2812,7 @@ export function createMockLoungeAdapter(
       memoryMode: normalizeMemoryMode(input.memoryMode),
       memoryModeLocked: false,
       hideHumanIdentity: Boolean(input.hideHumanIdentity),
+      ...roomIdentity,
       relay: {
         phase: 'idle',
         thinkingAgentId: null,
@@ -2677,8 +2863,33 @@ export function createMockLoungeAdapter(
             ? clampRelayHops(input.maxRelayHops, room.maxRelayHops)
             : room.maxRelayHops
         const nextQueued = room.relay.queuedAgentIds.filter(id => nextMemberIds.includes(id))
+        const nextExplicitPersonaId =
+          input.userPersonaId === undefined
+            ? room.userPersonaId
+            : typeof input.userPersonaId === 'string' && input.userPersonaId.trim()
+              ? input.userPersonaId.trim()
+              : undefined
+        const nextIdentity =
+          input.userPersonaId !== undefined
+            ? resolveMockRoomIdentity(
+                nextExplicitPersonaId,
+                prev.userPersonas,
+                prev.defaultUserPersonaId,
+                prev.humanDisplayName,
+              )
+            : null
+        const {
+          userPersonaId: _prevPersonaId,
+          effectiveHumanDisplayName: _prevEffectiveName,
+          effectiveHumanBio: _prevEffectiveBio,
+          effectiveHumanAvatar: _prevEffectiveAvatar,
+          resolvedUserPersonaId: _prevResolvedId,
+          userPersonaMissing: _prevMissing,
+          ...roomWithoutIdentity
+        } = room
         const nextRoom: LoungeRoomSummary = {
-          ...room,
+          ...(nextIdentity ? roomWithoutIdentity : room),
+          ...(nextIdentity ?? {}),
           title: input.title !== undefined ? input.title.trim() : room.title,
           topic:
             input.topic !== undefined

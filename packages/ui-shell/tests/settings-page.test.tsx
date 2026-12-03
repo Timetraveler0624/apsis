@@ -1,7 +1,7 @@
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createShellTranslator } from '../src/client/i18n.js'
+import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator, type ApsisShellLocaleKey } from '../src/client/i18n.js'
 import {
   APSIS_THEME_CATALOG,
   createMockSettingsAdapter,
@@ -18,7 +18,14 @@ import {
   isSupportedDshShortcutCode,
 } from '../src/client/settings/components/HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from '../src/client/settings/components/MemoryDefaultsSection.js'
-import { PluginsAdvancedSection } from '../src/client/settings/components/PluginsAdvancedSection.js'
+import {
+  isConfiguredOrCustomProvider,
+  ModelsSection,
+} from '../src/client/settings/components/ModelsSection.js'
+import {
+  classifyPluginOrigin,
+  PluginsAdvancedSection,
+} from '../src/client/settings/components/PluginsAdvancedSection.js'
 import { WebSearchSection } from '../src/client/settings/components/WebSearchSection.js'
 
 const tZh = createShellTranslator('zh')
@@ -37,6 +44,8 @@ interface FakeEventInit {
   readonly altKey?: boolean
   readonly shiftKey?: boolean
   readonly metaKey?: boolean
+  readonly isComposing?: boolean
+  readonly target?: unknown
   readonly relatedTarget?: unknown
 }
 
@@ -55,6 +64,7 @@ interface FakeEvent {
   altKey: boolean
   shiftKey: boolean
   metaKey: boolean
+  isComposing: boolean
   preventDefault(): void
   stopPropagation(): void
 }
@@ -66,7 +76,7 @@ function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
     cancelable: init?.cancelable ?? false,
     defaultPrevented: false,
     propagationStopped: false,
-    target: null,
+    target: init?.target ?? null,
     currentTarget: null,
     relatedTarget: init?.relatedTarget ?? null,
     key: init?.key ?? '',
@@ -75,6 +85,7 @@ function createFakeEvent(type: string, init?: FakeEventInit): FakeEvent {
     altKey: Boolean(init?.altKey),
     shiftKey: Boolean(init?.shiftKey),
     metaKey: Boolean(init?.metaKey),
+    isComposing: Boolean(init?.isComposing),
     preventDefault() {
       if (evt.cancelable) evt.defaultPrevented = true
     },
@@ -100,9 +111,21 @@ function createInteractiveDom() {
         const closeIdx = rest.indexOf(']')
         if (closeIdx === -1) return false
         const body = rest.slice(1, closeIdx)
+        const prefixIdx = body.indexOf('^=')
         const eqIdx = body.indexOf('=')
         if (eqIdx === -1) {
           if (!el.hasAttribute(body.trim())) return false
+        } else if (prefixIdx !== -1 && prefixIdx + 1 === eqIdx) {
+          const name = body.slice(0, prefixIdx).trim()
+          let expected = body.slice(eqIdx + 1).trim()
+          if (
+            (expected.startsWith('"') && expected.endsWith('"')) ||
+            (expected.startsWith("'") && expected.endsWith("'"))
+          ) {
+            expected = expected.slice(1, -1)
+          }
+          const actual = el.getAttribute(name)
+          if (!actual || !actual.startsWith(expected)) return false
         } else {
           const name = body.slice(0, eqIdx).trim()
           let expected = body.slice(eqIdx + 1).trim()
@@ -453,6 +476,7 @@ function createInteractiveDom() {
     readonly body: FakeElement
     activeElement: FakeElement | null = null
     hidden = false
+    readonly windowCaptureListeners = new Map<string, Set<(e: FakeEvent) => void>>()
     readonly windowListeners = new Map<string, Set<(e: FakeEvent) => void>>()
     readonly defaultView: Record<string, unknown>
 
@@ -466,7 +490,10 @@ function createInteractiveDom() {
       this.documentElement.appendChild(this.body)
       this.appendChild(this.documentElement)
 
+      const winCaptureListeners = this.windowCaptureListeners
       const winListeners = this.windowListeners
+      const isCaptureOption = (options?: boolean | { readonly capture?: boolean }): boolean =>
+        typeof options === 'boolean' ? options : Boolean(options?.capture)
       this.defaultView = {
         document: this,
         innerWidth: 1360,
@@ -478,21 +505,37 @@ function createInteractiveDom() {
         HTMLInputElement: FakeElement,
         HTMLSelectElement: FakeElement,
         HTMLIFrameElement: class HTMLIFrameElement {},
-        addEventListener(type: string, fn: (e: FakeEvent) => void) {
-          let set = winListeners.get(type)
+        addEventListener(
+          type: string,
+          fn: (e: FakeEvent) => void,
+          options?: boolean | { readonly capture?: boolean },
+        ) {
+          const map = isCaptureOption(options) ? winCaptureListeners : winListeners
+          let set = map.get(type)
           if (!set) {
             set = new Set()
-            winListeners.set(type, set)
+            map.set(type, set)
           }
           set.add(fn)
         },
-        removeEventListener(type: string, fn: (e: FakeEvent) => void) {
-          winListeners.get(type)?.delete(fn)
+        removeEventListener(
+          type: string,
+          fn: (e: FakeEvent) => void,
+          options?: boolean | { readonly capture?: boolean },
+        ) {
+          const map = isCaptureOption(options) ? winCaptureListeners : winListeners
+          map.get(type)?.delete(fn)
         },
         dispatchEvent(evt: FakeEvent) {
-          const set = winListeners.get(evt.type)
-          if (set) {
-            for (const fn of [...set]) fn(evt)
+          const captureSet = winCaptureListeners.get(evt.type)
+          if (captureSet) {
+            for (const fn of [...captureSet]) fn(evt)
+          }
+          if (!evt.propagationStopped) {
+            const bubbleSet = winListeners.get(evt.type)
+            if (bubbleSet) {
+              for (const fn of [...bubbleSet]) fn(evt)
+            }
           }
           return !evt.defaultPrevented
         },
@@ -1407,13 +1450,27 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
         root.render(createElement(PluginsAdvancedSection, { adapter, t: tEn }))
       })
 
-      // Protected apsis-ui-shell toggle is disabled
+      // Protected apsis-ui-shell toggle is disabled (Tier 1 upfront)
       const shellToggle = container.querySelector(
         '[data-testid="settings-plugin-toggle-apsis-ui-shell"]',
       )!
       expect(shellToggle.disabled).toBe(true)
 
-      // Non-protected plugin toggle works
+      // Core DSH built-in ui-sidebar-terminal starts tucked inside collapsed disclosure
+      expect(
+        container.querySelector('[data-testid="settings-plugin-toggle-ui-sidebar-terminal"]'),
+      ).toBeNull()
+      const builtinDisclosure = container.querySelector(
+        '[data-testid="settings-plugins-builtin-disclosure"]',
+      )!
+      expect(builtinDisclosure).not.toBeNull()
+      expect(builtinDisclosure.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        builtinDisclosure.click()
+      })
+      expect(builtinDisclosure.getAttribute('aria-expanded')).toBe('true')
+
+      // Non-protected built-in plugin toggle works once expanded
       const termToggle = container.querySelector(
         '[data-testid="settings-plugin-toggle-ui-sidebar-terminal"]',
       )!
@@ -1455,5 +1512,426 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
       expect(openDocSpy).toHaveBeenCalledTimes(1)
       expect(openClassicSpy).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('supports Plugins origin classification, segment filters, bounded viewport, and search auto-expansion of built-ins', async () => {
+    expect(
+      classifyPluginOrigin({
+        id: 'apsis-memory',
+        moduleName: '@apsis-ai/memory',
+        title: 'Apsis Memory',
+        enabled: true,
+        phase: 'active',
+      }),
+    ).toBe('apsis')
+    expect(
+      classifyPluginOrigin({
+        id: 'ui-sidebar-terminal',
+        moduleName: '@deepseek-ai/dsh-client-ui-sidebar-terminal',
+        title: 'Sidebar Terminal',
+        enabled: false,
+        phase: null,
+      }),
+    ).toBe('builtin')
+    expect(
+      classifyPluginOrigin({
+        id: 'community-notes',
+        moduleName: 'dsh-plugin-community-notes',
+        title: 'Community Notes',
+        enabled: true,
+        phase: 'active',
+      }),
+    ).toBe('external')
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(PluginsAdvancedSection, { adapter, t: tEn }))
+      })
+
+      expect(container.querySelector('[data-testid="settings-plugins-scroll-viewport"]')).not.toBeNull()
+
+      const filterGroup = container.querySelector('[data-testid="settings-plugins-filter"]')!
+      expect(filterGroup).not.toBeNull()
+
+      // 'apsis' filter hides built-in disclosure completely
+      const apsisFilterBtn = filterGroup.querySelector('[data-segment-value="apsis"]')!
+      act(() => {
+        apsisFilterBtn.click()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-plugins-builtin-disclosure"]'),
+      ).toBeNull()
+      expect(container.querySelectorAll('[data-apsis-plugin-row]')).toHaveLength(5)
+
+      // 'disabled' filter has 0 Tier-1 matches -> auto-expands built-ins so ui-sidebar-terminal is immediately reachable
+      const disabledFilterBtn = filterGroup.querySelector('[data-segment-value="disabled"]')!
+      act(() => {
+        disabledFilterBtn.click()
+      })
+      const disclosureAfterDisabled = container.querySelector(
+        '[data-testid="settings-plugins-builtin-disclosure"]',
+      )!
+      expect(disclosureAfterDisabled.getAttribute('aria-expanded')).toBe('true')
+      expect(
+        container.querySelector('[data-apsis-plugin-row="ui-sidebar-terminal"]'),
+      ).not.toBeNull()
+
+      // Switch back to 'all' -> built-in disclosure returns to collapsed
+      const allFilterBtn = filterGroup.querySelector('[data-segment-value="all"]')!
+      act(() => {
+        allFilterBtn.click()
+      })
+      expect(
+        container
+          .querySelector('[data-testid="settings-plugins-builtin-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('false')
+
+      // Searching 'terminal' auto-expands built-in disclosure
+      const searchInput = container.querySelector('[data-testid="settings-plugins-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'terminal')
+      })
+      expect(
+        container
+          .querySelector('[data-testid="settings-plugins-builtin-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('true')
+      expect(
+        container.querySelector('[data-apsis-plugin-row="ui-sidebar-terminal"]'),
+      ).not.toBeNull()
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 6. Phase 4 Live Polish — Providers Grid/Filter, Top-Right Close & Esc Guard
+// ---------------------------------------------------------------------------
+
+describe('Phase 4 Live Polish — Providers compact grid, top-right close × & Escape guard', () => {
+  it('partitions configured/custom providers upfront, collapses unconfigured built-ins, and supports search & filter segment', async () => {
+    expect(
+      isConfiguredOrCustomProvider({
+        provider: 'anthropic',
+        displayName: 'Anthropic',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'anthropic'],
+        active: false,
+        configured: false,
+        removable: false,
+        derivedKeyRef: 'ANTHROPIC_API_KEY',
+        keyConfigured: false,
+        keyWritable: true,
+        models: [],
+      }),
+    ).toBe(false)
+    expect(
+      isConfiguredOrCustomProvider({
+        provider: 'custom-proxy',
+        displayName: 'Custom Proxy',
+        settingsNs: 'llm-pi-ai',
+        settingsPath: ['providers', 'custom-proxy'],
+        active: false,
+        configured: false,
+        removable: true,
+        derivedKeyRef: 'CUSTOM_PROXY_API_KEY',
+        keyConfigured: false,
+        keyWritable: true,
+        models: [],
+      }),
+    ).toBe(true)
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn }))
+      })
+
+      // Configured providers upfront (deepseek-official, openai, google); unconfigured anthropic collapsed
+      const configuredGrid = container.querySelector('[data-testid="settings-providers-configured-grid"]')!
+      expect(configuredGrid).not.toBeNull()
+      expect(configuredGrid.querySelectorAll('[data-apsis-provider-row]')).toHaveLength(3)
+      expect(container.querySelector('[data-apsis-provider-row="anthropic"]')).toBeNull()
+
+      const builtinDisclosure = container.querySelector(
+        '[data-testid="settings-providers-builtin-disclosure"]',
+      )!
+      expect(builtinDisclosure).not.toBeNull()
+      expect(builtinDisclosure.getAttribute('aria-expanded')).toBe('false')
+
+      // Manual disclosure click reveals unconfigured Anthropic and allows inline expand
+      act(() => {
+        builtinDisclosure.click()
+      })
+      expect(builtinDisclosure.getAttribute('aria-expanded')).toBe('true')
+      expect(container.querySelector('[data-apsis-provider-row="anthropic"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-anthropic"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="provider-editor-anthropic"]')).not.toBeNull()
+
+      // Collapse disclosure again, then search 'anthropic' -> auto-expands built-in disclosure
+      act(() => {
+        builtinDisclosure.click()
+      })
+      expect(builtinDisclosure.getAttribute('aria-expanded')).toBe('false')
+
+      const searchInput = container.querySelector('[data-testid="settings-providers-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'anthropic')
+      })
+      expect(
+        container
+          .querySelector('[data-testid="settings-providers-builtin-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('true')
+      expect(container.querySelector('[data-apsis-provider-row="anthropic"]')).not.toBeNull()
+
+      // Clear search and switch filter segment to 'configured' -> hides unconfigured built-ins disclosure
+      act(() => {
+        changeInputValue(searchInput, '')
+      })
+      const filterGroup = container.querySelector('[data-testid="settings-providers-filter"]')!
+      act(() => {
+        filterGroup.querySelector('[data-segment-value="configured"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]'),
+      ).toBeNull()
+      expect(container.querySelectorAll('[data-apsis-provider-row]')).toHaveLength(3)
+    })
+  })
+
+  it('mounts top-right close × outside nav and closes on Escape while ignoring editable targets, hotkey recorders, and open modals', async () => {
+    await withMountedDom(async ({ container, doc, root, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter('desktop')
+      const onClose = vi.fn()
+
+      act(() => {
+        root.render(
+          createElement(ApsisSettingsPage, {
+            adapter,
+            defaultSection: 'plugins',
+            onClose,
+            t: tZh,
+          }),
+        )
+      })
+
+      // Close button is top-right outside left navColumn and carries localized tooltip
+      const closeBtn = container.querySelector('[data-testid="settings-close-btn"]')!
+      expect(closeBtn).not.toBeNull()
+      expect(closeBtn.getAttribute('title')).toBe(tZh('settings.backToChat'))
+      expect(closeBtn.getAttribute('aria-label')).toBe(tZh('settings.backToChat'))
+      expect(
+        container.querySelector('[data-apsis-settings-nav]')?.querySelector('[data-testid="settings-close-btn"]'),
+      ).toBeNull()
+
+      // 1. Escape while an input is focused must NOT close
+      const searchInput = container.querySelector('[data-testid="settings-plugins-search"]')!
+      searchInput.focus()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape', target: searchInput })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+      searchInput.blur()
+
+      // 2. Escape with modifier must NOT close
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape', ctrlKey: true })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+
+      // 3. Escape while an open modal dialog exists must NOT close
+      const modalEl = doc.createElement('div')
+      modalEl.setAttribute('role', 'dialog')
+      modalEl.setAttribute('aria-modal', 'true')
+      doc.body.appendChild(modalEl)
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+      doc.body.removeChild(modalEl)
+
+      // 4. Escape while recording a hotkey in HotkeysDesktopSection cancels recording and does NOT close Settings
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-hotkeys"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="settings-desktop-hotkey-record-btn"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="settings-desktop-hotkey-recorder"]'),
+      ).not.toBeNull()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(
+        container.querySelector('[data-testid="settings-desktop-hotkey-recorder"]'),
+      ).toBeNull()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // 5. Escape at idle closes Settings cleanly
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('[P2-09] keeps unsaved baseURL draft intact when saving an API key promotes an expanded built-in provider', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tEn }))
+      })
+
+      // Expand built-in disclosure and expand unconfigured 'anthropic'
+      const builtinDisclosure = container.querySelector(
+        '[data-testid="settings-providers-builtin-disclosure"]',
+      )!
+      act(() => {
+        builtinDisclosure.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-anthropic"]')!.click()
+      })
+
+      const editor = container.querySelector('[data-testid="provider-editor-anthropic"]')!
+      expect(editor).not.toBeNull()
+
+      // Enter unsaved draft baseURL + API key
+      const baseUrlInput = editor.querySelector('input[type="url"]')!
+      const apiKeyInput = editor.querySelector('input[type="password"]')!
+      const saveKeyBtn = editor
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('settings.models.providers.saveKey'))!
+
+      act(() => {
+        changeInputValue(baseUrlInput, 'https://proxy.anthropic.example/v1')
+        changeInputValue(apiKeyInput, 'sk-ant-test-secret-9999')
+      })
+      expect(baseUrlInput.value).toBe('https://proxy.anthropic.example/v1')
+
+      // Save API key -> store marks anthropic as keyConfigured: true, active: true
+      await act(async () => {
+        saveKeyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(
+        adapter.models.state.getSnapshot().providers.find(p => p.provider === 'anthropic')
+          ?.keyConfigured,
+      ).toBe(true)
+
+      // ProviderRowEditor MUST remain mounted in the built-in grid with the unsaved baseURL draft intact!
+      const editorAfterSaveKey = container.querySelector(
+        '[data-testid="settings-providers-builtin-grid"] [data-testid="provider-editor-anthropic"]',
+      )
+      expect(editorAfterSaveKey).not.toBeNull()
+      expect(editorAfterSaveKey?.querySelector('input[type="url"]')?.value).toBe(
+        'https://proxy.anthropic.example/v1',
+      )
+
+      // Collapsing the card unpins it and promotes anthropic cleanly into the configured grid
+      act(() => {
+        container.querySelector('[data-testid="provider-expand-anthropic"]')!.click()
+      })
+      expect(
+        container.querySelector(
+          '[data-testid="settings-providers-configured-grid"] [data-apsis-provider-row="anthropic"]',
+        ),
+      ).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="settings-providers-builtin-disclosure"]'),
+      ).toBeNull()
+    })
+  })
+
+  it('[P2-10] ignores Escape dispatched inside Dockkit floating windows or rightbar panels', async () => {
+    await withMountedDom(async ({ doc, root, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter('desktop')
+      const onClose = vi.fn()
+
+      act(() => {
+        root.render(
+          createElement(ApsisSettingsPage, {
+            adapter,
+            defaultSection: 'plugins',
+            onClose,
+            t: tEn,
+          }),
+        )
+      })
+
+      // 1. Escape on a button inside [data-dockkit-float] MUST NOT close Settings
+      const floatHost = doc.createElement('div')
+      floatHost.setAttribute('data-dockkit-float', '')
+      const floatBtn = doc.createElement('button')
+      floatBtn.textContent = 'Floating Terminal Action'
+      floatHost.appendChild(floatBtn)
+      doc.body.appendChild(floatHost)
+
+      floatBtn.focus()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape', target: floatBtn })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Even if event.target is window/body while document.activeElement sits inside [data-dockkit-float]
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape', target: doc.body })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+      floatBtn.blur()
+      doc.body.removeChild(floatHost)
+
+      // 2. Escape inside [data-apsis-slot="rightbar"] MUST NOT close Settings
+      const rightbarHost = doc.createElement('aside')
+      rightbarHost.setAttribute('data-apsis-slot', 'rightbar')
+      const rightbarBtn = doc.createElement('button')
+      rightbarBtn.textContent = 'Rightbar Action'
+      rightbarHost.appendChild(rightbarBtn)
+      doc.body.appendChild(rightbarHost)
+
+      rightbarBtn.focus()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape', target: rightbarBtn })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+      rightbarBtn.blur()
+      doc.body.removeChild(rightbarHost)
+
+      // 3. Clean Escape outside external surfaces still closes Settings
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('maintains 1:1 ZH/EN parity and strictly neutral wording across the entire shell i18n catalog', () => {
+    const zhKeys = Object.keys(APSIS_SHELL_ZH) as ApsisShellLocaleKey[]
+    const enKeys = Object.keys(APSIS_SHELL_EN) as ApsisShellLocaleKey[]
+    expect(zhKeys).toEqual(enKeys)
+
+    const forbidden = /洛洛|Liora|澄澄|Clair|团子|恋人|陪伴/i
+    for (const key of zhKeys) {
+      expect(APSIS_SHELL_ZH[key].trim().length, `empty ZH ${key}`).toBeGreaterThan(0)
+      expect(APSIS_SHELL_EN[key].trim().length, `empty EN ${key}`).toBeGreaterThan(0)
+      expect(APSIS_SHELL_ZH[key], `forbidden ZH ${key}`).not.toMatch(forbidden)
+      expect(APSIS_SHELL_EN[key], `forbidden EN ${key}`).not.toMatch(forbidden)
+    }
+
+    // Spot-check key global renames
+    expect(APSIS_SHELL_ZH['rail.memory']).toBe('伙伴与记忆')
+    expect(APSIS_SHELL_EN['rail.memory']).toBe('Partners & Memory')
+    expect(APSIS_SHELL_ZH['memoryPage.tab.profile']).toBe('档案与设定')
+    expect(APSIS_SHELL_EN['memoryPage.tab.profile']).toBe('Profile & Identity')
+    expect(APSIS_SHELL_ZH['memoryPage.nav.createAgent']).toBe('添加伙伴')
+    expect(APSIS_SHELL_EN['memoryPage.nav.createAgent']).toBe('Add partner')
   })
 })

@@ -365,58 +365,110 @@
   }
 
   /* ── Plugins inventory & escape hatches (Section 7) ── */
-  .pluginList {
+  .pluginScrollViewport {
+    max-height: var(--apsis-settings-plugin-list-max-h);
+    overflow-y: auto;
+    overflow-x: hidden;
     display: flex;
     flex-direction: column;
-  }
-
-  .pluginRow {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
     gap: var(--apsis-space-3);
-    padding: var(--apsis-space-3) 0;
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    padding-right: var(--apsis-space-1);
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
     min-width: 0;
   }
 
-  .pluginRow:first-child {
-    border-top: 0;
-    padding-top: 0;
+  .pluginScrollViewport::-webkit-scrollbar {
+    width: var(--apsis-scrollbar-w);
   }
 
-  .pluginInfo {
+  .pluginScrollViewport::-webkit-scrollbar-thumb {
+    background: var(--apsis-scrollbar);
+    border-radius: var(--apsis-radius-full);
+  }
+
+  .pluginScrollViewport::-webkit-scrollbar-thumb:hover {
+    background: var(--apsis-scrollbar-hover);
+  }
+
+  .pluginCardGrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  @media (max-width: 768px) {
+    .pluginCardGrid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .pluginCard {
     display: flex;
     flex-direction: column;
-    gap: calc(var(--apsis-space-1) / 2);
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pluginCard:hover {
+    background: var(--apsis-hover);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .pluginCardHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .pluginCardTitleGroup {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
     min-width: 0;
     flex: 1 1 auto;
   }
 
-  .pluginTitleLine {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-  }
-
-  .pluginTitle {
-    font-size: var(--apsis-type-md);
+  .pluginCardTitle {
+    font-size: var(--apsis-type-sm);
     font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
-  .pluginModule {
+  .pluginCardModule {
     font-size: var(--apsis-type-xs);
     font-family: var(--apsis-font-mono);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-faint);
-    overflow-wrap: anywhere;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
-  .pluginDesc {
+  .pluginCardDesc {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
 
   .pluginDiagnostic {

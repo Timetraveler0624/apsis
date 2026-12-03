@@ -1090,7 +1090,7 @@ export function ApsisWindowSillHome({
     [onSelectAwayItem, onOpenSession, onOpenMemoryPanel],
   )
 
-  const showWorkspacePill = modeKind === 'task' || modeKind === 'creator'
+  const showWorkspacePill = modeKind === 'task' || modeKind === 'creator' || modeKind === 'custom'
   const showControlBar = variant === 'standalone'
   const showAwayCard = awayItems.length > 0 || !effectiveHideAwayWhenEmpty
   const showSubTray =

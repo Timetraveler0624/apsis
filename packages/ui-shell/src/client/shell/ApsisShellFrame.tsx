@@ -232,6 +232,37 @@ export interface ApsisShellViewProps {
   readonly t?: ShellTranslate
 }
 
+interface RightbarExitState {
+  readonly kind: 'float' | 'docked' | 'fullscreen'
+  readonly width: number
+  readonly content: ReactNode
+}
+
+interface RightbarFullscreenTransition {
+  readonly direction: 'enter' | 'exit'
+  readonly phase: 'from' | 'to'
+  readonly fromWidth: number
+  readonly toWidth: number
+  readonly fromTopPx: number | null
+  readonly toTopPx: number | null
+  readonly fromBottomPx: number | null
+  readonly toBottomPx: number | null
+  readonly holdDockedTrackW: number | null
+  readonly suppressRoomTransition: boolean
+}
+
+interface PrevRightbarGeo {
+  readonly mode: RightbarMode
+  readonly visibleW: number
+  readonly dockedTrackW: number
+  readonly isFloatingCard: boolean
+}
+
+interface MeasuredCardRect {
+  readonly top: number
+  readonly bottom: number
+}
+
 /**
  * Pure presentational/interactive Apsis shell view shared by live `ApsisRootShell`
  * and Wave 3's standalone Showcase (zero Cordis dependency).
@@ -296,23 +327,30 @@ export function ApsisShellView({
       : 0
     : geometry.sideTrack
 
-  const scrimCenterX =
+  const baseScrimCenterX =
     isSpatialRail && !geometry.spatialRailEnabled
       ? effectiveLeftTrack + Math.max(0, geometry.mainW + geometry.sideTrack - effectiveLeftTrack) / 2
       : geometry.readColCenterX
 
-  // Track docked/float -> collapsed transitions synchronously on frame 0 so glass and content
-  // exit together with zero instant pop-out or empty-glass pause (V7/V8/V9).
-  const prevRightbarModeRef = useRef<RightbarMode>(rightbarMode)
+  // Track rightbar exit transitions (`float` / `docked` / `fullscreen` -> `collapsed`),
+  // strict `collapsed -> float | fullscreen` float-enter replay gating, and right-edge-anchored
+  // width/rect transitions (`docked <-> fullscreen`, `float <-> fullscreen`) synchronously on frame 0.
+  const roomRef = useRef<HTMLDivElement | null>(null)
+  const backdropRef = useRef<HTMLDivElement | null>(null)
+  const liveCardRectRef = useRef<MeasuredCardRect | null>(null)
+  const prevRightbarGeoRef = useRef<PrevRightbarGeo>({
+    mode: rightbarMode,
+    visibleW: geometry.rightbarVisibleW,
+    dockedTrackW: geometry.dockedTrackW,
+    isFloatingCard: isDockedFloatingCard,
+  })
   const lastRightbarWidthRef = useRef<number>(geometry.rightbarVisibleW)
   const retainedRightbarContentRef = useRef<ReactNode>(null)
-  const [exitState, setExitState] = useState<{
-    readonly kind: 'float' | 'docked'
-    readonly width: number
-    readonly content: ReactNode
-  } | null>(null)
+  const [exitState, setExitState] = useState<RightbarExitState | null>(null)
+  const [floatEnterActive, setFloatEnterActive] = useState(false)
+  const [fsTransition, setFsTransition] = useState<RightbarFullscreenTransition | null>(null)
 
-  if (rightbarMode === 'docked' || rightbarMode === 'float') {
+  if (rightbarMode !== 'collapsed') {
     lastRightbarWidthRef.current = geometry.rightbarVisibleW
   }
   if (rightbarMode !== 'collapsed' && rightbarContent !== null && rightbarContent !== undefined) {
@@ -324,17 +362,21 @@ export function ApsisShellView({
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-  const prevMode = prevRightbarModeRef.current
-  const enteringExitKind: 'float' | 'docked' | null =
+  const prevGeo = prevRightbarGeoRef.current
+  const prevMode = prevGeo.mode
+
+  const enteringExitKind: 'float' | 'docked' | 'fullscreen' | null =
     rightbarMode === 'collapsed'
       ? prevMode === 'float'
         ? 'float'
-        : prevMode === 'docked' && animateLayout && !dragging && !prefersReducedMotion
-          ? 'docked'
-          : null
+        : prevMode === 'fullscreen'
+          ? 'fullscreen'
+          : prevMode === 'docked' && animateLayout && !dragging && !prefersReducedMotion
+            ? 'docked'
+            : null
       : null
 
-  const activeExit =
+  const activeExit: RightbarExitState | null =
     rightbarMode !== 'collapsed'
       ? null
       : enteringExitKind !== null
@@ -346,31 +388,175 @@ export function ApsisShellView({
         : exitState
 
   const exitingFloat = activeExit?.kind === 'float'
+  const exitingFullscreen = activeExit?.kind === 'fullscreen'
+  const exitingOverlay = exitingFloat || exitingFullscreen
   const exitingDocked = activeExit?.kind === 'docked'
 
+  const isFsEnter =
+    rightbarMode === 'fullscreen' && (prevMode === 'docked' || prevMode === 'float')
+  const isFsExit =
+    prevMode === 'fullscreen' && (rightbarMode === 'docked' || rightbarMode === 'float')
+
+  let enteringFsTransition: RightbarFullscreenTransition | null = null
+  if ((isFsEnter || isFsExit) && animateLayout && !dragging && !prefersReducedMotion) {
+    const fromWidth = prevGeo.visibleW
+    const toWidth = geometry.rightbarVisibleW
+    const savedCard = liveCardRectRef.current
+    const useFromCardRect = isFsEnter && prevGeo.isFloatingCard && savedCard !== null
+    const useToCardRect = isFsExit && isDockedFloatingCard && savedCard !== null
+    const fromTopPx = useFromCardRect ? savedCard.top : useToCardRect ? metrics.frameGap : null
+    const toTopPx = useFromCardRect ? metrics.frameGap : useToCardRect ? savedCard.top : null
+    const fromBottomPx = useFromCardRect
+      ? savedCard.bottom
+      : useToCardRect
+        ? metrics.frameGap
+        : null
+    const toBottomPx = useFromCardRect
+      ? metrics.frameGap
+      : useToCardRect
+        ? savedCard.bottom
+        : null
+    const cardRectChanged = fromTopPx !== toTopPx || fromBottomPx !== toBottomPx
+    if (Math.abs(fromWidth - toWidth) >= 2 || cardRectChanged) {
+      const involvesDocked =
+        (isFsEnter && prevMode === 'docked') || (isFsExit && rightbarMode === 'docked')
+      enteringFsTransition = {
+        direction: isFsEnter ? 'enter' : 'exit',
+        phase: 'from',
+        fromWidth,
+        toWidth,
+        fromTopPx,
+        toTopPx,
+        fromBottomPx,
+        toBottomPx,
+        holdDockedTrackW: isFsEnter && prevMode === 'docked' ? prevGeo.dockedTrackW : null,
+        suppressRoomTransition: involvesDocked,
+      }
+    }
+  }
+
+  const activeFsTransition: RightbarFullscreenTransition | null =
+    dragging || !animateLayout || prefersReducedMotion || rightbarMode === 'collapsed'
+      ? null
+      : enteringFsTransition !== null
+        ? enteringFsTransition
+        : prevMode !== rightbarMode
+          ? null
+          : fsTransition
+
+  const enteringFloatEnter =
+    prevMode === 'collapsed' &&
+    (rightbarMode === 'float' || rightbarMode === 'fullscreen') &&
+    !dragging
+
+  const isFloatEntering =
+    activeFsTransition === null &&
+    (rightbarMode === 'float' || rightbarMode === 'fullscreen') &&
+    (enteringFloatEnter || floatEnterActive)
+
+  const effectiveDockedTrackW = activeFsTransition?.holdDockedTrackW ?? geometry.dockedTrackW
+  const scrimCenterX =
+    activeFsTransition?.holdDockedTrackW !== null &&
+    activeFsTransition?.holdDockedTrackW !== undefined
+      ? baseScrimCenterX - (activeFsTransition.holdDockedTrackW - geometry.dockedTrackW) / 2
+      : baseScrimCenterX
+
   useIsomorphicLayoutEffect(() => {
-    const prev = prevRightbarModeRef.current
-    prevRightbarModeRef.current = rightbarMode
-    if (rightbarMode !== 'collapsed') {
-      setExitState(null)
+    if (!isDockedFloatingCard || activeFsTransition !== null) return
+    const measure = (): void => {
+      const roomEl = roomRef.current
+      const backdropEl = backdropRef.current
+      if (
+        !roomEl ||
+        !backdropEl ||
+        typeof roomEl.getBoundingClientRect !== 'function' ||
+        typeof backdropEl.getBoundingClientRect !== 'function'
+      ) {
+        return
+      }
+      const roomRect = roomEl.getBoundingClientRect()
+      const backdropRect = backdropEl.getBoundingClientRect()
+      if (roomRect.height <= 0 || backdropRect.height <= 0) return
+      liveCardRectRef.current = {
+        top: Math.max(metrics.frameGap, Math.round(backdropRect.top - roomRect.top)),
+        bottom: Math.max(metrics.frameGap, Math.round(roomRect.bottom - backdropRect.bottom)),
+      }
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    if (backdropRef.current) ro.observe(backdropRef.current)
+    if (roomRef.current) ro.observe(roomRef.current)
+    return () => {
+      ro.disconnect()
+    }
+  }, [isDockedFloatingCard, activeFsTransition, metrics.frameGap])
+
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevRightbarGeoRef.current
+    prevRightbarGeoRef.current = {
+      mode: rightbarMode,
+      visibleW: geometry.rightbarVisibleW,
+      dockedTrackW: geometry.dockedTrackW,
+      isFloatingCard: isDockedFloatingCard,
+    }
+
+    if (rightbarMode === 'docked' && !isDockedFloatingCard) {
+      liveCardRectRef.current = null
+    }
+
+    if (rightbarMode === 'collapsed') {
+      setFsTransition(null)
+      setFloatEnterActive(false)
+      if (prev.mode === 'float' || prev.mode === 'fullscreen') {
+        const snapshot = retainedRightbarContentRef.current
+        retainedRightbarContentRef.current = null
+        setExitState({ kind: prev.mode, width: lastRightbarWidthRef.current, content: snapshot })
+      } else if (prev.mode === 'docked' && animateLayout && !dragging && !prefersReducedMotion) {
+        const snapshot = retainedRightbarContentRef.current
+        retainedRightbarContentRef.current = null
+        setExitState({ kind: 'docked', width: lastRightbarWidthRef.current, content: snapshot })
+      } else if (prev.mode !== 'collapsed') {
+        retainedRightbarContentRef.current = null
+      }
       return
     }
-    if (prev === 'float') {
-      const snapshot = retainedRightbarContentRef.current
-      retainedRightbarContentRef.current = null
-      setExitState({ kind: 'float', width: lastRightbarWidthRef.current, content: snapshot })
-    } else if (prev === 'docked' && animateLayout && !dragging && !prefersReducedMotion) {
-      const snapshot = retainedRightbarContentRef.current
-      retainedRightbarContentRef.current = null
-      setExitState({ kind: 'docked', width: lastRightbarWidthRef.current, content: snapshot })
-    } else if (prev !== 'collapsed') {
-      retainedRightbarContentRef.current = null
+
+    setExitState(null)
+
+    if (dragging || !animateLayout || prefersReducedMotion) {
+      setFsTransition(null)
+    } else if (enteringFsTransition !== null) {
+      setFsTransition(enteringFsTransition)
+    } else if (
+      prev.mode !== rightbarMode ||
+      (prev.mode === rightbarMode && prev.visibleW !== geometry.rightbarVisibleW)
+    ) {
+      setFsTransition(null)
     }
-  }, [rightbarMode, animateLayout, dragging, prefersReducedMotion])
+
+    if (
+      prev.mode === 'collapsed' &&
+      (rightbarMode === 'float' || rightbarMode === 'fullscreen') &&
+      !dragging
+    ) {
+      setFloatEnterActive(true)
+    } else if (prev.mode !== rightbarMode || dragging) {
+      setFloatEnterActive(false)
+    }
+  }, [
+    rightbarMode,
+    geometry.rightbarVisibleW,
+    geometry.dockedTrackW,
+    isDockedFloatingCard,
+    animateLayout,
+    dragging,
+    prefersReducedMotion,
+  ])
 
   useEffect(() => {
     if (exitState === null) return
-    const fallbackMs = exitState.kind === 'float' ? 280 : 480
+    const fallbackMs = exitState.kind === 'docked' ? 480 : 280
     const timer = setTimeout(() => {
       setExitState(null)
     }, fallbackMs)
@@ -378,6 +564,58 @@ export function ApsisShellView({
       clearTimeout(timer)
     }
   }, [exitState])
+
+  useEffect(() => {
+    if (fsTransition === null) return
+    let raf1: number | null = null
+    let raf2: number | null = null
+    let stepTimer: ReturnType<typeof setTimeout> | null = null
+
+    if (fsTransition.phase === 'from') {
+      if (typeof requestAnimationFrame === 'function') {
+        raf1 = requestAnimationFrame(() => {
+          raf1 = null
+          raf2 = requestAnimationFrame(() => {
+            raf2 = null
+            setFsTransition(prev =>
+              prev && prev.phase === 'from' ? { ...prev, phase: 'to' } : prev,
+            )
+          })
+        })
+      } else {
+        stepTimer = setTimeout(() => {
+          stepTimer = null
+          setFsTransition(prev =>
+            prev && prev.phase === 'from' ? { ...prev, phase: 'to' } : prev,
+          )
+        }, 0)
+      }
+    }
+
+    const fallbackTimer = setTimeout(
+      () => {
+        setFsTransition(null)
+      },
+      fsTransition.phase === 'from' ? 540 : 480,
+    )
+
+    return () => {
+      if (raf1 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
+      if (raf2 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
+      if (stepTimer !== null) clearTimeout(stepTimer)
+      clearTimeout(fallbackTimer)
+    }
+  }, [fsTransition])
+
+  useEffect(() => {
+    if (!floatEnterActive) return
+    const timer = setTimeout(() => {
+      setFloatEnterActive(false)
+    }, prefersReducedMotion ? 220 : 480)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [floatEnterActive, prefersReducedMotion])
 
   const hasDesktopLeadingPair =
     typeof document !== 'undefined' && document.documentElement.hasAttribute('data-platform')
@@ -392,32 +630,57 @@ export function ApsisShellView({
     ? geometry.drawerWidth
     : Math.max(0, metrics.sideW - metrics.frameGap)
 
-  const rightbarBackdropStyle: CSSProperties | undefined =
-    rightbarMode === 'fullscreen'
-      ? { left: `${geometry.fullscreenLeftPx}px` }
-      : rightbarMode === 'float'
-        ? { width: `${geometry.rightbarVisibleW}px` }
-        : exitingFloat
-          ? { width: `${activeExit.width}px` }
-          : undefined
+  const rightbarOverlayStyle: CSSProperties | undefined =
+    activeFsTransition !== null
+      ? {
+          width: `${
+            activeFsTransition.phase === 'from'
+              ? activeFsTransition.fromWidth
+              : activeFsTransition.toWidth
+          }px`,
+          ...(activeFsTransition.phase === 'from'
+            ? activeFsTransition.fromTopPx !== null
+              ? { top: `${activeFsTransition.fromTopPx}px` }
+              : {}
+            : activeFsTransition.toTopPx !== null
+              ? { top: `${activeFsTransition.toTopPx}px` }
+              : {}),
+          ...(activeFsTransition.phase === 'from'
+            ? activeFsTransition.fromBottomPx !== null
+              ? { bottom: `${activeFsTransition.fromBottomPx}px` }
+              : {}
+            : activeFsTransition.toBottomPx !== null
+              ? { bottom: `${activeFsTransition.toBottomPx}px` }
+              : {}),
+        }
+      : rightbarMode === 'fullscreen'
+        ? {
+            width: `${geometry.rightbarVisibleW}px`,
+            maxWidth: `calc(100% - ${geometry.fullscreenLeftPx + metrics.frameGap}px)`,
+          }
+        : rightbarMode === 'float'
+          ? { width: `${geometry.rightbarVisibleW}px` }
+          : exitingOverlay
+            ? { width: `${activeExit.width}px` }
+            : undefined
 
-  const rightbarHostStyle: CSSProperties | undefined =
-    rightbarMode === 'fullscreen'
-      ? { left: `${geometry.fullscreenLeftPx}px` }
-      : rightbarMode === 'float'
-        ? { width: `${geometry.rightbarVisibleW}px` }
-        : exitingFloat
-          ? { width: `${activeExit.width}px` }
-          : undefined
+  const rightbarBackdropStyle: CSSProperties | undefined = rightbarOverlayStyle
+  const rightbarHostStyle: CSSProperties | undefined = rightbarOverlayStyle
 
   const rightbarInnerStyle: CSSProperties | undefined =
-    rightbarMode === 'docked'
-      ? { width: `${geometry.rightbarVisibleW}px` }
-      : exitingDocked
-        ? { width: `${activeExit.width}px` }
-        : rightbarMode === 'float' || rightbarMode === 'fullscreen' || exitingFloat
-          ? { width: '100%' }
-          : undefined
+    activeFsTransition !== null
+      ? { width: '100%' }
+      : rightbarMode === 'docked'
+        ? { width: `${geometry.rightbarVisibleW}px` }
+        : exitingDocked
+          ? { width: `${activeExit.width}px` }
+          : rightbarMode === 'float' || rightbarMode === 'fullscreen' || exitingOverlay
+            ? { width: '100%' }
+            : undefined
+
+  const useCardWrap = isDockedFloatingCard && activeFsTransition === null
+  const rightbarTransitionAttr =
+    activeFsTransition !== null ? `fullscreen-${activeFsTransition.direction}` : undefined
 
   const effectiveRightbarContent =
     rightbarMode !== 'collapsed'
@@ -446,6 +709,10 @@ export function ApsisShellView({
       data-apsis-sidebar-drawer={isDrawer ? 'true' : undefined}
       data-apsis-drawer-open={isDrawer && drawerOpen ? 'true' : undefined}
       data-apsis-rightbar-mode={rightbarMode}
+      data-apsis-rightbar-transition={rightbarTransitionAttr}
+      data-apsis-suppress-room-transition={
+        activeFsTransition?.suppressRoomTransition ? 'true' : undefined
+      }
       data-apsis-has-rightbar={
         rightbarContent !== undefined && rightbarContent !== null ? 'true' : undefined
       }
@@ -509,10 +776,11 @@ export function ApsisShellView({
       {/* 2. Two-row shell grid: row 1 = .room (3 columns), row 2 = shell.bottom */}
       <div className={css.shellGrid}>
         <div
+          ref={roomRef}
           className={css.room}
           data-apsis-room="true"
           style={{
-            gridTemplateColumns: `${effectiveLeftTrack}px minmax(0, 1fr) ${geometry.dockedTrackW}px`,
+            gridTemplateColumns: `${effectiveLeftTrack}px minmax(0, 1fr) ${effectiveDockedTrackW}px`,
           }}
         >
           {!isSpatialRail && isDrawer && (
@@ -641,43 +909,72 @@ export function ApsisShellView({
           </main>
 
           <div
-            className={isDockedFloatingCard ? css.rightbarCardWrap : css.rightbarPassThrough}
-            data-apsis-rightbar-card-wrap={isDockedFloatingCard ? 'floating-card' : undefined}
+            className={useCardWrap ? css.rightbarCardWrap : css.rightbarPassThrough}
+            data-apsis-rightbar-card-wrap={useCardWrap ? 'floating-card' : undefined}
           >
             {/* Sibling crystal glass backdrop for rightbar (never wraps ui-dockkit fixed floats!) */}
             <div
+              ref={backdropRef}
               className={cx(
                 css.panelBackdrop,
                 css.glass,
-                rightbarMode === 'docked' &&
+                activeFsTransition !== null && css.panelBackdropFsTransition,
+                activeFsTransition?.phase === 'to' && css.fsTransitionActive,
+                activeFsTransition === null &&
+                  rightbarMode === 'docked' &&
                   (isDockedFloatingCard ? css.panelBackdropDockedCard : css.panelBackdropDocked),
-                rightbarMode === 'float' && css.panelBackdropFloat,
-                rightbarMode === 'fullscreen' && css.panelBackdropFullscreen,
+                activeFsTransition === null && rightbarMode === 'float' && css.panelBackdropFloat,
+                activeFsTransition === null &&
+                  rightbarMode === 'fullscreen' &&
+                  css.panelBackdropFullscreen,
+                activeFsTransition === null && isFloatEntering && css.panelBackdropFloatEntering,
                 rightbarMode === 'collapsed' &&
-                  !exitingFloat &&
+                  !exitingOverlay &&
                   !exitingDocked &&
                   css.panelBackdropCollapsed,
                 rightbarMode === 'collapsed' && exitingDocked && css.panelBackdropDockedExiting,
-                rightbarMode === 'collapsed' && exitingFloat && css.panelBackdropExiting,
+                rightbarMode === 'collapsed' && exitingOverlay && css.panelBackdropExiting,
               )}
               data-apsis-rightbar-backdrop={rightbarMode}
+              data-apsis-rightbar-entering={isFloatEntering ? 'true' : undefined}
+              data-apsis-rightbar-transition-phase={activeFsTransition?.phase}
               aria-hidden="true"
               style={rightbarBackdropStyle}
               onAnimationEnd={
-                exitingFloat
+                exitingOverlay
                   ? (event) => {
                       if (event.target === event.currentTarget) setExitState(null)
                     }
-                  : undefined
+                  : isFloatEntering
+                    ? (event) => {
+                        if (event.target === event.currentTarget) setFloatEnterActive(false)
+                      }
+                    : undefined
               }
               onTransitionEnd={
-                exitingDocked
+                activeFsTransition !== null && activeFsTransition.phase === 'to'
                   ? (event) => {
-                      if (event.target === event.currentTarget && event.propertyName === 'opacity') {
-                        setExitState(null)
+                      if (event.target !== event.currentTarget) return
+                      const widthChanged =
+                        Math.abs(activeFsTransition.fromWidth - activeFsTransition.toWidth) >= 2
+                      if (
+                        event.propertyName === 'width' ||
+                        (!widthChanged &&
+                          (event.propertyName === 'top' || event.propertyName === 'bottom'))
+                      ) {
+                        setFsTransition(null)
                       }
                     }
-                  : undefined
+                  : exitingDocked
+                    ? (event) => {
+                        if (
+                          event.target === event.currentTarget &&
+                          event.propertyName === 'opacity'
+                        ) {
+                          setExitState(null)
+                        }
+                      }
+                    : undefined
               }
             />
 
@@ -686,29 +983,34 @@ export function ApsisShellView({
               ref={rightbarRef}
               className={cx(
                 css.rightbarHost,
-                rightbarMode === 'docked' &&
+                activeFsTransition !== null && css.rightbarFsTransition,
+                activeFsTransition?.phase === 'to' && css.fsTransitionActive,
+                activeFsTransition === null &&
+                  rightbarMode === 'docked' &&
                   (isDockedFloatingCard ? css.rightbarDockedCard : css.rightbarDocked),
-                rightbarMode === 'float' && css.rightbarFloat,
-                rightbarMode === 'fullscreen' && css.rightbarFullscreen,
+                activeFsTransition === null && rightbarMode === 'float' && css.rightbarFloat,
+                activeFsTransition === null &&
+                  rightbarMode === 'fullscreen' &&
+                  css.rightbarFullscreen,
+                activeFsTransition === null && isFloatEntering && css.rightbarFloatEntering,
                 rightbarMode === 'collapsed' &&
-                  !exitingFloat &&
+                  !exitingOverlay &&
                   !exitingDocked &&
                   css.rightbarCollapsed,
                 rightbarMode === 'collapsed' && exitingDocked && css.rightbarDockedExiting,
-                rightbarMode === 'collapsed' && exitingFloat && css.rightbarFloatExiting,
+                rightbarMode === 'collapsed' && exitingOverlay && css.rightbarFloatExiting,
               )}
               data-apsis-slot="rightbar"
               data-apsis-rightbar-surface={rightbarMode}
               data-apsis-rightbar-card={effectiveRightbarCardMode}
               data-apsis-rightbar-exiting={activeExit?.kind}
+              data-apsis-rightbar-entering={isFloatEntering ? 'true' : undefined}
+              data-apsis-rightbar-transition={rightbarTransitionAttr}
               style={rightbarHostStyle}
               {...inertProp(!isSpatialRail && isDrawer && drawerOpen)}
             >
               <div
-                className={cx(
-                  css.rightbarInner,
-                  isDockedFloatingCard && css.rightbarInnerCard,
-                )}
+                className={cx(css.rightbarInner, useCardWrap && css.rightbarInnerCard)}
                 style={rightbarInnerStyle}
               >
                 {effectiveRightbarContent}
@@ -717,6 +1019,7 @@ export function ApsisShellView({
           </div>
 
           {(rightbarMode === 'docked' || rightbarMode === 'float') &&
+            activeFsTransition === null &&
             onRightbarResizeStart &&
             onRightbarResizeDelta &&
             onRightbarResizeEnd && (

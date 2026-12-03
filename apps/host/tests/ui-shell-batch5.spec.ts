@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
-import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import { chromium, type Browser, type Page } from 'playwright-core'
@@ -196,6 +196,7 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
         openBrowser: false,
       })
 
+      const exportDir = mkdtempSync(join(tmpdir(), 'apsis-b5-bundle-export-'))
       try {
         const context = await browser.newContext({
           viewport: { width: 1360, height: 860 },
@@ -620,7 +621,14 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
             { timeout: 12_000 },
           )
 
-          // [V1 & V2] Verify search input is visible (>120px) and page shell clears left rail at 1360x860
+          // Default entry tab is Profile & Identity (`agent-profile-tab`)
+          await page.locator('[data-testid="agent-profile-tab"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
+
+          // Switch to Memories tab and verify search input (>120px) & page shell clears left rail at 1360x860
+          await page.locator('[data-testid="memory-tab-memories"]').click()
           await page.locator('[data-testid="memory-search-input"]').waitFor({
             state: 'visible',
             timeout: 12_000,
@@ -646,13 +654,22 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
           expect(liveLayout.shellLeft).not.toBeNull()
           expect(liveLayout.shellLeft!).toBeGreaterThanOrEqual(liveLayout.railRight!)
 
-          // Select newly created `e2e-nova` in the left roster & verify uploaded avatar renders
+          // Switch to another partner (`default`), confirm default tab resets to Profile,
+          // then select `e2e-nova` again -> defaults to Profile & renders uploaded avatar
+          await page.locator('[data-testid="memory-nav-agent-default"]').click()
+          await page.locator('[data-testid="agent-profile-tab"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
           await page.locator('[data-testid="memory-nav-agent-e2e-nova"]').waitFor({
             state: 'visible',
             timeout: 12_000,
           })
           await page.locator('[data-testid="memory-nav-agent-e2e-nova"]').click()
-          await page.locator('[data-testid="memory-tab-profile"]').click()
+          await page.locator('[data-testid="agent-profile-tab"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
           await page.waitForFunction(
             () => {
               const img = document.querySelector(
@@ -660,6 +677,139 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
               ) as HTMLImageElement | null
               return Boolean(img && img.complete && img.naturalWidth > 0)
             },
+            undefined,
+            { timeout: 12_000 },
+          )
+
+          // -------------------------------------------------------------------
+          // 4b. Live UI: My Identities (User Personas CRUD + Default + Reload + Delete)
+          // -------------------------------------------------------------------
+          await page.locator('[data-testid="memory-nav-user-personas"]').click()
+          await page.locator('[data-testid="user-personas-view"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
+          await page.locator('[data-testid="user-persona-create-btn"]').click()
+          await page.locator('[data-testid="user-persona-name-input"]').fill('E2E Reviewer')
+          await page.locator('[data-testid="user-persona-slug-input"]').fill('e2e-reviewer')
+          await page
+            .locator('[data-testid="user-persona-bio-input"]')
+            .fill('Concise systems reviewer for E2E verification.')
+          await page.locator('[data-testid="user-persona-form-submit"]').click()
+
+          const reviewerCard = page.locator('[data-testid="user-persona-card-e2e-reviewer"]')
+          await reviewerCard.waitFor({ state: 'visible', timeout: 12_000 })
+          await page.locator('[data-testid="user-persona-set-default-e2e-reviewer"]').click()
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-testid="user-persona-card-e2e-reviewer"]')
+                ?.getAttribute('data-active') === 'true',
+            undefined,
+            { timeout: 12_000 },
+          )
+
+          // Verify persistence across snapshot API and full browser reload
+          const agentsSnapRes = await context.request.get(apiUrl('/api/apsis/agents/snapshot'))
+          expect(agentsSnapRes.status()).toBe(200)
+          const agentsSnapJson = (await agentsSnapRes.json()) as {
+            activeUserPersonaId?: string | null
+            userPersonas?: Array<{ personaId: string; displayName: string }>
+          }
+          expect(agentsSnapJson.activeUserPersonaId).toBe('e2e-reviewer')
+          expect(agentsSnapJson.userPersonas?.some(p => p.personaId === 'e2e-reviewer')).toBe(true)
+
+          await page.reload({ waitUntil: 'domcontentloaded' })
+          await waitForApsisReady(page)
+          await page.locator('[data-apsis-rail-id="memory"]').first().click()
+          await page.locator('[data-apsis-memory-page="true"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
+          await page.locator('[data-testid="memory-nav-user-personas"]').click()
+          await page
+            .locator('[data-testid="user-persona-card-e2e-reviewer"][data-active="true"]')
+            .waitFor({ state: 'visible', timeout: 12_000 })
+
+          // Delete persona via modal confirmation and verify activeUserPersonaId clears to null
+          await page.locator('[data-testid="user-persona-delete-e2e-reviewer"]').click()
+          const deleteModal = page.locator('[data-testid="user-persona-delete-modal"]')
+          await deleteModal.waitFor({ state: 'visible', timeout: 10_000 })
+          await deleteModal.locator('button').last().click()
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="user-persona-card-e2e-reviewer"]') === null,
+            undefined,
+            { timeout: 12_000 },
+          )
+          const agentsAfterDeleteRes = await context.request.get(apiUrl('/api/apsis/agents/snapshot'))
+          expect(agentsAfterDeleteRes.status()).toBe(200)
+          const agentsAfterDeleteJson = (await agentsAfterDeleteRes.json()) as {
+            activeUserPersonaId?: string | null
+            userPersonas?: Array<{ personaId: string }>
+          }
+          expect(agentsAfterDeleteJson.activeUserPersonaId).toBeNull()
+          expect(agentsAfterDeleteJson.userPersonas?.some(p => p.personaId === 'e2e-reviewer')).toBe(
+            false,
+          )
+
+          // -------------------------------------------------------------------
+          // 4c. Live UI: Shared & Maintenance (relocated master switch + bundle export)
+          // -------------------------------------------------------------------
+          await page.locator('[data-testid="memory-nav-shared"]').click()
+          await page.locator('[data-testid="shared-maintenance-view"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
+          const masterSwitch = page.locator(
+            '[data-testid="shared-master-switch-card"] [data-testid="memory-page-master-switch"]',
+          )
+          await masterSwitch.waitFor({ state: 'visible', timeout: 10_000 })
+          expect(await masterSwitch.getAttribute('aria-checked')).toBe('true')
+
+          // Toggle master switch OFF -> verify disabled banner -> toggle back ON
+          await masterSwitch.click()
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-testid="memory-page-master-switch"]')
+                ?.getAttribute('aria-checked') === 'false' &&
+              document.querySelector('[data-testid="memory-page-disabled-banner"]') !== null,
+            undefined,
+            { timeout: 12_000 },
+          )
+          await masterSwitch.click()
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-testid="memory-page-master-switch"]')
+                ?.getAttribute('aria-checked') === 'true' &&
+              document.querySelector('[data-testid="memory-page-disabled-banner"]') === null,
+            undefined,
+            { timeout: 12_000 },
+          )
+
+          // Export memory bundle to temp dir outside $DSH_HOME and verify exported files exist
+          await page.locator('[data-testid="memory-bundle-export-dir"]').fill(exportDir)
+          await page.locator('[data-testid="memory-bundle-export-btn"]').click()
+          await page.locator('[data-testid="memory-bundle-export-result"]').waitFor({
+            state: 'visible',
+            timeout: 15_000,
+          })
+          const exportedEntries = readdirSync(exportDir)
+          expect(exportedEntries.length).toBeGreaterThan(0)
+
+          // -------------------------------------------------------------------
+          // 4d. Live UI: Top-right `memory-page-close` button returns cleanly to chat
+          // -------------------------------------------------------------------
+          const closePageBtn = page.locator('[data-testid="memory-page-close"]')
+          await closePageBtn.waitFor({ state: 'visible', timeout: 10_000 })
+          await closePageBtn.click()
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-apsis-memory-page="true"]') === null &&
+              document
+                .querySelector('[data-apsis-root-shell="active"]')
+                ?.getAttribute('data-apsis-posture') !== 'page',
             undefined,
             { timeout: 12_000 },
           )
@@ -739,8 +889,9 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
         }
       } finally {
         await host.stop()
+        rmSync(exportDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
       }
     },
-    120_000,
+    180_000,
   )
 })

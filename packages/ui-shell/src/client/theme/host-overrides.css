@@ -64,9 +64,12 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   border-left: none;
 }
 
-/* 3. Native SidebarRight fullscreen panel (`SidebarRight.tsx:342-345`):
- *    constrain inline `width: 100vw` into Apsis's main-area fullscreen rightbar frame (leaving sidebar visible). */
-[data-apsis-root-shell] [data-sidebar-right-panel='fullscreen'] {
+/* 3. Native SidebarRight fullscreen, fullscreen-exit & transition panel (`SidebarRight.tsx:342-345`):
+ *    constrain inline `width: 100vw` (fullscreen) or `312px` (mid-shrink transition / fullscreen exit)
+ *    into Apsis's rightbar frame (leaving sidebar visible). */
+[data-apsis-root-shell] [data-sidebar-right-panel='fullscreen'],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel] {
   inset: 0 !important;
   width: 100% !important;
   max-width: 100% !important;
@@ -92,12 +95,14 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 }
 
 /* 5. Native SidebarRight dock layer z-index (`SidebarRight.module.css:31-32, 82-84`):
- *    override `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]` in float/fullscreen/exiting-float
+ *    override `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]` in float/fullscreen/exiting/transition
  *    modes so docked panes render at `calc(var(--apsis-z-panel-float) + 1)` (21) above `.panelBackdrop` (20)
  *    instead of being shadowed by upstream `.panel { --dsh-dockkit-dock-layer: 10 }`. */
 [data-apsis-root-shell] [data-apsis-rightbar-surface='float'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-exiting='float'] [data-sidebar-right-panel],
-[data-apsis-root-shell] [data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel] {
+[data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel] {
   --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
 }
 
@@ -656,28 +661,78 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   display: none;
 }
 
-/* 20. Hide native Hero workspace button while in calm `chat` mode (revealed automatically in `task` / `creator`)
- *     and lock hero options row geometry so toggling modes shifts Mode/Memory by 0px on both axes
- *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-135`,
- *     `ConversationRoot.module.css:608-628`). */
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) {
-  min-height: var(--apsis-icon-btn);
+/* 20. Hero Option B: unwrap `.heroWorkspaceRow` via `display: contents` so Mode+Memory sits centered above
+ *     `[data-composer-card]`, composer stacks above downward popups (`z-index: --apsis-z-sticky`), and the
+ *     refined Workspace glass chip sits centered below the composer (hidden with `visibility: hidden; opacity: 0`
+ *     in calm `chat` mode so toggling `chat <-> task/creator/custom` shifts 0px on both axes)
+ *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-188`,
+ *     `ConversationRoot.module.css:419-427, 595-628`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) {
+  display: contents;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.hero.workspace'] > span:empty {
+  display: none;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true']) {
+  order: -1;
+  width: 100%;
+  margin-left: 0;
+  margin-inline: auto;
+  display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-}
-
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
-  min-width: 0;
-  flex: 0 1 auto;
-}
-
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has([data-apsis-hero-options='true']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true']) {
-  margin-inline-start: auto;
+  justify-content: center;
   flex: none;
+  min-height: var(--apsis-icon-btn);
+  position: relative;
+  z-index: var(--apsis-z-room);
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > div:has(> [data-composer-card]) {
+  order: 1;
+  position: relative;
+  z-index: var(--apsis-z-sticky);
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+  order: 2;
+  align-self: center;
+  position: relative;
+  z-index: var(--apsis-z-room);
+  min-width: 0;
+  min-height: var(--apsis-home-subtray-min-h);
+  margin-top: var(--apsis-space-1);
+  padding: var(--apsis-pill-pad);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-home-pill-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: var(--apsis-home-pill-ring);
+  color: var(--apsis-text-dim);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
+  transition:
+    opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+    background: var(--apsis-surface-1);
+  }
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:hover:not(:disabled),
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child[aria-expanded='true'] {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:not([aria-expanded='true']) {
   visibility: hidden;
+  opacity: 0;
   pointer-events: none;
 }
 
@@ -710,4 +765,43 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *     while previous versions stay accessible inside the turn-tail `< 1 / N >` version pager. */
 [data-apsis-root-shell] [data-apsis-superseded-turn='true'] {
   display: none;
+}
+
+/* 25. Hero scrollport unclip, elevated composer & overlay stacking, Hero downward `/` & `@` overlay flip,
+ *     and high-opacity readable overlay surface in both Hero & Active phases
+ *     (`ui-conversation/src/client/skeleton/ConversationRoot.module.css:494, 639`, `InputBar.tsx:467-469`,
+ *     `InputBar.module.css:136-140`, `ui-input-trigger/MenuView.tsx:97-103`,
+ *     `ui-commands/PopupSelectView.tsx:158-164`, `ui-primitives/MenuSurface.module.css:21-29`). */
+[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-conversation-scroll] {
+  overflow: visible;
+  scrollbar-gutter: auto;
+}
+
+[data-apsis-root-shell] [data-composer-card] {
+  z-index: var(--apsis-z-sticky);
+}
+
+[data-apsis-root-shell] [data-composer-overlay] {
+  z-index: calc(var(--apsis-z-popover) + 1);
+}
+
+[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-composer-overlay] {
+  inset: auto 0 0;
+  height: 0;
+}
+
+[data-apsis-root-shell] :is([data-apsis-hero-frame='true'][data-hero='true'], [data-content-phase='hero']) [data-composer-overlay] [data-menu-material] {
+  top: calc(100% + var(--apsis-space-1));
+  bottom: auto;
+  max-height: min(
+    var(--apsis-popover-max-h),
+    var(--apsis-composer-below-h, var(--apsis-composer-overlay-hero-max-h))
+  ) !important;
+}
+
+[data-apsis-root-shell] [data-composer-overlay] [data-menu-material] {
+  --dsw-menu-surface-fill: var(--apsis-lounge-overlay-fill);
+  --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
+  --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
 }

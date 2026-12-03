@@ -73,7 +73,7 @@
     background: var(--apsis-far-scrim);
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .farScrim {
+  .app[data-apsis-animating]:not([data-apsis-dragging]):not([data-apsis-suppress-room-transition='true']) .farScrim {
     transition:
       left var(--apsis-dur-slow) var(--apsis-ease-out),
       width var(--apsis-dur-slow) var(--apsis-ease-out);
@@ -149,7 +149,7 @@
     min-height: 0;
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .room {
+  .app[data-apsis-animating]:not([data-apsis-dragging]):not([data-apsis-suppress-room-transition='true']) .room {
     transition: grid-template-columns var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
@@ -266,6 +266,11 @@
     pointer-events: none;
   }
 
+  .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'] .main {
+    visibility: visible;
+    pointer-events: none;
+  }
+
   .leading {
     position: absolute;
     top: calc((var(--apsis-head-h) - var(--apsis-icon-btn)) / 2);
@@ -338,6 +343,9 @@
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     opacity: 1;
     visibility: visible;
+  }
+
+  .panelBackdropFloatEntering {
     animation: apsisFloatEnter var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
@@ -350,6 +358,18 @@
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     opacity: 1;
     visibility: visible;
+  }
+
+  .panelBackdropFsTransition {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
+    z-index: var(--apsis-z-panel-float);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    opacity: 1;
+    visibility: visible;
+    transition: none;
   }
 
   .panelBackdropCollapsed {
@@ -393,7 +413,9 @@
   }
 
   .rightbarFloat :global([data-apsis-rightbar-content]),
-  .rightbarFullscreen :global([data-apsis-rightbar-content]) {
+  .rightbarFloatExiting :global([data-apsis-rightbar-content]),
+  .rightbarFullscreen :global([data-apsis-rightbar-content]),
+  .rightbarFsTransition :global([data-apsis-rightbar-content]) {
     z-index: calc(var(--apsis-z-panel-float) + 1);
   }
 
@@ -459,10 +481,10 @@
     --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
   }
 
-  .rightbarFloat :global([data-dockkit-host='dock']),
-  .rightbarFloat :global([data-dockkit-empty]),
-  .rightbarFloat :global([data-apsis-slot-crash]),
-  .rightbarFloat :global([data-apsis-rightbar-content]) {
+  .rightbarFloatEntering :global([data-dockkit-host='dock']),
+  .rightbarFloatEntering :global([data-dockkit-empty]),
+  .rightbarFloatEntering :global([data-apsis-slot-crash]),
+  .rightbarFloatEntering :global([data-apsis-rightbar-content]) {
     animation: apsisFloatEnter var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
@@ -496,6 +518,24 @@
     border-radius: var(--apsis-radius-lg);
     overflow: clip;
     --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
+  }
+
+  .rightbarFsTransition {
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
+    border-radius: var(--apsis-radius-lg);
+    overflow: clip;
+    --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
+    transition: none;
+  }
+
+  .fsTransitionActive {
+    transition:
+      width var(--apsis-dur-slow) var(--apsis-ease-out),
+      top var(--apsis-dur-slow) var(--apsis-ease-out),
+      bottom var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
   /* ── Rightbar left-edge 8px drag handle (shows 2px --apsis-line-3 on hover/drag) ── */
@@ -648,7 +688,7 @@
     opacity: 0;
   }
 
-  .app[data-apsis-animating] .farScrim {
+  .app[data-apsis-animating]:not([data-apsis-dragging]):not([data-apsis-suppress-room-transition='true']) .farScrim {
     transition:
       opacity var(--apsis-dur-slow) var(--apsis-ease-out),
       left var(--apsis-dur-slow) var(--apsis-ease-out),
@@ -940,6 +980,7 @@
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .app[data-apsis-animating] .dragHandle,
+    .fsTransitionActive,
     .rightbarCardWrap,
     .homeOverlayHost {
       transition: none;
@@ -980,11 +1021,11 @@
       transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
     }
 
-    .panelBackdropFloat,
-    .rightbarFloat :global([data-dockkit-host='dock']),
-    .rightbarFloat :global([data-dockkit-empty]),
-    .rightbarFloat :global([data-apsis-slot-crash]),
-    .rightbarFloat :global([data-apsis-rightbar-content]) {
+    .panelBackdropFloatEntering,
+    .rightbarFloatEntering :global([data-dockkit-host='dock']),
+    .rightbarFloatEntering :global([data-dockkit-empty]),
+    .rightbarFloatEntering :global([data-apsis-slot-crash]),
+    .rightbarFloatEntering :global([data-apsis-rightbar-content]) {
       animation: apsisFadeOnlyIn var(--apsis-dur-fast) var(--apsis-ease-out);
     }
 

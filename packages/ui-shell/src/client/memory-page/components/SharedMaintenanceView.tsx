@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react'
 import type { ShellTranslate } from '../../i18n.js'
 import {
   SettingsBadge,
@@ -7,10 +16,16 @@ import {
   SettingsCard,
   SettingsEmptyState,
   SettingsInput,
+  SettingsRow,
   SettingsSectionHeader,
   SettingsSegment,
+  SettingsSelect,
+  SettingsToggle,
 } from '../../settings/components/SettingsControls.js'
+import type { ApsisDesktopBridgeLike } from '../../settings/types.js'
 import {
+  extractAmbiguousBundleSlugs,
+  isAmbiguousBundleAgentError,
   isMemoryCasConflictError,
   type ApsisMemoryBrowserItemLike,
   type ApsisMemoryPageAdapter,
@@ -47,8 +62,84 @@ interface NoticeState {
 
 export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps): ReactNode {
   const state = useMemoryPageState(adapter)
-  const { memoryAvailable, memoryEnabled, memorySnapshot, activeAgentId } = state
+  const {
+    memoryAvailable,
+    memoryEnabled,
+    memoryEnabledWritable,
+    memorySnapshot,
+    activeAgentId,
+    defaultAgentId,
+    profiles,
+  } = state
   const revision = memorySnapshot?.revision ?? 0
+
+  // Relocated Global Memory Master Switch state
+  const [masterToggleBusy, setMasterToggleBusy] = useState(false)
+  const [masterToggleError, setMasterToggleError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const partnerOptions = useMemo(() => {
+    if (profiles.length > 0) {
+      return profiles.map(p => ({
+        agentId: p.agentId,
+        displayName: p.displayName || p.agentId,
+      }))
+    }
+    const fallbackId = activeAgentId || defaultAgentId || 'default'
+    return [{ agentId: fallbackId, displayName: fallbackId }]
+  }, [profiles, activeAgentId, defaultAgentId])
+
+  const defaultBundleAgentId = useMemo(
+    () =>
+      partnerOptions.find(p => p.agentId === activeAgentId)?.agentId ??
+      partnerOptions[0]?.agentId ??
+      'default',
+    [partnerOptions, activeAgentId],
+  )
+
+  // Bundle export state
+  const [exportAgentId, setExportAgentId] = useState(defaultBundleAgentId)
+  const [exportDir, setExportDir] = useState('')
+  const [exportOverwrite, setExportOverwrite] = useState(false)
+  const [exportBusy, setExportBusy] = useState(false)
+  const [exportNotice, setExportNotice] = useState<NoticeState | null>(null)
+
+  // Bundle import state
+  const [importDir, setImportDir] = useState('')
+  const [importAgentId, setImportAgentId] = useState(defaultBundleAgentId)
+  const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge')
+  const [importIncludeShared, setImportIncludeShared] = useState(false)
+  const [importSourceAgentId, setImportSourceAgentId] = useState('')
+  const [ambiguousSlugs, setAmbiguousSlugs] = useState<readonly string[]>([])
+  const [importBusy, setImportBusy] = useState(false)
+  const [importNotice, setImportNotice] = useState<NoticeState | null>(null)
+  const [replaceModalOpen, setReplaceModalOpen] = useState(false)
+
+  // Keep selected export/import partner valid if roster changes
+  useEffect(() => {
+    if (!partnerOptions.some(p => p.agentId === exportAgentId)) {
+      setExportAgentId(defaultBundleAgentId)
+    }
+    if (!partnerOptions.some(p => p.agentId === importAgentId)) {
+      setImportAgentId(defaultBundleAgentId)
+    }
+  }, [partnerOptions, exportAgentId, importAgentId, defaultBundleAgentId])
+
+  const exportAgentSelectId = useId()
+  const exportDirInputId = useId()
+  const importDirInputId = useId()
+  const importAgentSelectId = useId()
+  const importSourceAgentInputId = useId()
+
+  const desktopBridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
+  const canPickDir = typeof desktopBridge?.pickDirectory === 'function'
 
   // Shared facts list state
   const [facts, setFacts] = useState<readonly ApsisMemoryBrowserItemLike[]>([])
@@ -364,6 +455,190 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
     }
   }
 
+  const handleToggleMasterSwitch = async (nextEnabled: boolean): Promise<void> => {
+    if (masterToggleBusy || !memoryEnabledWritable) return
+    setMasterToggleBusy(true)
+    setMasterToggleError(null)
+    try {
+      await adapter.setMemoryEnabled(nextEnabled)
+    } catch (err) {
+      if (mountedRef.current) {
+        setMasterToggleError(formatErrorMessage(err))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setMasterToggleBusy(false)
+      }
+    }
+  }
+
+  const handlePickExportDir = async (): Promise<void> => {
+    const bridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
+    if (typeof bridge?.pickDirectory !== 'function') return
+    try {
+      const res = await bridge.pickDirectory({
+        title: t('memoryPage.bundle.dirLabel'),
+        ...(exportDir.trim() ? { defaultPath: exportDir.trim() } : {}),
+      })
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        if (res.error) {
+          setExportNotice({ tone: 'danger', message: res.error })
+        }
+        return
+      }
+      if (!res.canceled && res.path) {
+        setExportDir(res.path)
+        setExportNotice(null)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setExportNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      }
+    }
+  }
+
+  const applyImportDirChange = (nextDir: string): void => {
+    setImportDir(nextDir)
+    setAmbiguousSlugs([])
+    setImportSourceAgentId('')
+    setImportNotice(null)
+  }
+
+  const handlePickImportDir = async (): Promise<void> => {
+    const bridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
+    if (typeof bridge?.pickDirectory !== 'function') return
+    try {
+      const res = await bridge.pickDirectory({
+        title: t('memoryPage.bundle.sourceDirLabel'),
+        ...(importDir.trim() ? { defaultPath: importDir.trim() } : {}),
+      })
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        if (res.error) {
+          setImportNotice({ tone: 'danger', message: res.error })
+        }
+        return
+      }
+      if (!res.canceled && res.path) {
+        applyImportDirChange(res.path)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setImportNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      }
+    }
+  }
+
+  const handleExportBundle = async (): Promise<void> => {
+    if (exportBusy) return
+    const trimmedDir = exportDir.trim()
+    if (!trimmedDir) {
+      setExportNotice({ tone: 'danger', message: t('memoryPage.bundle.dirRequired') })
+      return
+    }
+    setExportBusy(true)
+    setExportNotice(null)
+    try {
+      const res = await adapter.memory.exportBundle({
+        agentId: exportAgentId,
+        destinationDir: trimmedDir,
+        overwrite: exportOverwrite,
+      })
+      if (!mountedRef.current) return
+      setExportNotice({
+        tone: 'success',
+        message: t('memoryPage.bundle.exportSuccess', {
+          count: res.exportedFiles.length,
+          dir: res.destinationDir,
+        }),
+      })
+    } catch (err) {
+      if (mountedRef.current) {
+        setExportNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      }
+    } finally {
+      if (mountedRef.current) {
+        setExportBusy(false)
+      }
+    }
+  }
+
+  const executeImportBundle = async (): Promise<void> => {
+    if (!memoryEnabled || importBusy) return
+    const trimmedDir = importDir.trim()
+    if (!trimmedDir) {
+      setImportNotice({ tone: 'danger', message: t('memoryPage.bundle.dirRequired') })
+      return
+    }
+    setImportBusy(true)
+    setImportNotice(null)
+    try {
+      const trimmedSourceSlug = importSourceAgentId.trim()
+      const res = await adapter.memory.importBundle({
+        agentId: importAgentId,
+        sourceBundleDir: trimmedDir,
+        mode: importMode,
+        includeShared: importIncludeShared,
+        ...(trimmedSourceSlug ? { sourceAgentId: trimmedSourceSlug } : {}),
+      })
+      if (!mountedRef.current) return
+      setReplaceModalOpen(false)
+      setAmbiguousSlugs([])
+      const modeLabel =
+        res.modeUsed === 'replace'
+          ? t('memoryPage.bundle.modeReplace')
+          : t('memoryPage.bundle.modeMerge')
+      setImportNotice({
+        tone: 'success',
+        message: res.snapshotDir
+          ? t('memoryPage.bundle.importSuccessWithSnapshot', {
+              mode: modeLabel,
+              count: res.importedFiles.length,
+              snapshotDir: res.snapshotDir,
+            })
+          : t('memoryPage.bundle.importSuccess', {
+              mode: modeLabel,
+              count: res.importedFiles.length,
+            }),
+      })
+      await Promise.all([loadFacts({ keepCount: true }), loadTombstones()])
+    } catch (err) {
+      if (!mountedRef.current) return
+      setReplaceModalOpen(false)
+      const slugs = extractAmbiguousBundleSlugs(err)
+      if (slugs && slugs.length > 0) {
+        setAmbiguousSlugs(slugs)
+        setImportSourceAgentId(prev => (prev && slugs.includes(prev) ? prev : slugs[0] ?? ''))
+        setImportNotice({ tone: 'warn', message: t('memoryPage.bundle.ambiguousHint') })
+      } else if (isAmbiguousBundleAgentError(err)) {
+        setImportNotice({ tone: 'warn', message: t('memoryPage.bundle.ambiguousHint') })
+      } else {
+        setImportNotice({ tone: 'danger', message: formatErrorMessage(err) })
+      }
+    } finally {
+      if (mountedRef.current) {
+        setImportBusy(false)
+      }
+    }
+  }
+
+  const handleRequestImportBundle = (): void => {
+    if (!memoryEnabled || importBusy) return
+    if (!importDir.trim()) {
+      setImportNotice({ tone: 'danger', message: t('memoryPage.bundle.dirRequired') })
+      return
+    }
+    if (importMode === 'replace') {
+      setReplaceModalOpen(true)
+      return
+    }
+    void executeImportBundle()
+  }
+
+  const targetPartnerDisplayName =
+    partnerOptions.find(p => p.agentId === importAgentId)?.displayName ?? importAgentId
+
   const conflictFiles = memorySnapshot?.conflictFiles ?? []
   const duplicateEntries = useMemo(() => {
     const out: Array<{ readonly agentId: string; readonly ids: readonly string[] }> = []
@@ -397,7 +672,44 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
         }
       />
 
-      {/* Shared Public Facts Card */}
+      {/* Card 1: Global Memory Master Switch */}
+      <SettingsCard
+        title={t('memoryPage.shared.masterSwitchTitle')}
+        description={t('memoryPage.shared.masterSwitchDesc')}
+        data-testid="shared-master-switch-card"
+      >
+        <SettingsRow
+          label={t('settings.memory.core.enabled')}
+          description={
+            memoryEnabledWritable ? undefined : t('memoryPage.masterSwitch.readOnly')
+          }
+          control={
+            <div className={css.masterSwitchControl}>
+              <span className={css.masterSwitchState}>
+                {masterToggleBusy
+                  ? t('memoryPage.masterSwitch.toggling')
+                  : memoryEnabled
+                    ? t('memoryPage.masterSwitch.on')
+                    : t('memoryPage.masterSwitch.off')}
+              </span>
+              <SettingsToggle
+                checked={memoryEnabled}
+                disabled={!memoryEnabledWritable || masterToggleBusy}
+                ariaLabel={t('settings.memory.core.enabled')}
+                data-testid="memory-page-master-switch"
+                onChange={next => void handleToggleMasterSwitch(next)}
+              />
+            </div>
+          }
+        />
+        {masterToggleError && (
+          <SettingsBanner tone="danger" data-testid="shared-master-switch-error">
+            {masterToggleError}
+          </SettingsBanner>
+        )}
+      </SettingsCard>
+
+      {/* Card 2: Shared Public Facts Card */}
       <SettingsCard title={t('memoryPage.shared.factsTitle')} data-testid="shared-facts-card">
         <form className={css.addForm} onSubmit={event => void handleAddFact(event)}>
           <div className={css.addInputWrap}>
@@ -582,7 +894,291 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
         )}
       </SettingsCard>
 
-      {/* Conflict Files & Duplicate IDs Card */}
+      {/* Card 3: Memory Bundle Export & Import Card */}
+      <SettingsCard
+        title={t('memoryPage.bundle.title')}
+        description={t('memoryPage.bundle.subtitle')}
+        data-testid="shared-bundle-card"
+      >
+        {/* Export Subsection */}
+        <div className={css.bundleSection} data-testid="memory-bundle-export-section">
+          <h4 className={css.bundleSubheading}>{t('memoryPage.bundle.exportSection')}</h4>
+
+          <SettingsRow
+            label={t('memoryPage.bundle.partnerLabel')}
+            htmlFor={exportAgentSelectId}
+            control={
+              <SettingsSelect
+                id={exportAgentSelectId}
+                value={exportAgentId}
+                disabled={exportBusy}
+                aria-label={t('memoryPage.bundle.partnerLabel')}
+                data-testid="memory-bundle-export-agent"
+                onChange={e => setExportAgentId(e.target.value)}
+              >
+                {partnerOptions.map(partner => (
+                  <option key={partner.agentId} value={partner.agentId}>
+                    {`${partner.displayName} (${partner.agentId})`}
+                  </option>
+                ))}
+              </SettingsSelect>
+            }
+          />
+
+          <SettingsRow
+            label={t('memoryPage.bundle.dirLabel')}
+            description={canPickDir ? undefined : t('memoryPage.bundle.browseHint')}
+            htmlFor={exportDirInputId}
+            stacked
+            control={
+              <div className={css.bundlePathRow}>
+                <SettingsInput
+                  id={exportDirInputId}
+                  mono
+                  value={exportDir}
+                  disabled={exportBusy}
+                  placeholder={t('memoryPage.bundle.dirPlaceholder')}
+                  className={css.bundlePathInput}
+                  data-testid="memory-bundle-export-dir"
+                  onChange={e => {
+                    setExportDir(e.target.value)
+                    setExportNotice(null)
+                  }}
+                />
+                {canPickDir && (
+                  <SettingsButton
+                    size="sm"
+                    variant="default"
+                    disabled={exportBusy}
+                    data-testid="memory-bundle-export-browse"
+                    onClick={() => void handlePickExportDir()}
+                  >
+                    {t('memoryPage.bundle.browseBtn')}
+                  </SettingsButton>
+                )}
+              </div>
+            }
+          />
+
+          <label className={cx(css.checkboxRow, exportBusy && css.checkboxRowDisabled)}>
+            <input
+              type="checkbox"
+              checked={exportOverwrite}
+              disabled={exportBusy}
+              data-testid="memory-bundle-export-overwrite"
+              onChange={e => setExportOverwrite(e.target.checked)}
+            />
+            <span>{t('memoryPage.bundle.overwriteLabel')}</span>
+          </label>
+
+          {exportNotice && (
+            <SettingsBanner
+              tone={exportNotice.tone}
+              data-testid="memory-bundle-export-result"
+              action={
+                <SettingsButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setExportNotice(null)}
+                >
+                  {t('memoryPage.memories.dismissNotice')}
+                </SettingsButton>
+              }
+            >
+              {exportNotice.message}
+            </SettingsBanner>
+          )}
+
+          <div className={css.bundleActionsRow}>
+            <SettingsButton
+              size="sm"
+              variant="default"
+              disabled={exportBusy}
+              data-testid="memory-bundle-export-btn"
+              onClick={() => void handleExportBundle()}
+            >
+              {exportBusy ? t('memoryPage.bundle.exporting') : t('memoryPage.bundle.exportBtn')}
+            </SettingsButton>
+          </div>
+        </div>
+
+        {/* Import Subsection */}
+        <div className={css.bundleSection} data-testid="memory-bundle-import-section">
+          <h4 className={css.bundleSubheading}>{t('memoryPage.bundle.importSection')}</h4>
+
+          {!memoryEnabled && (
+            <SettingsBanner tone="warn" data-testid="memory-bundle-import-disabled">
+              {t('memoryPage.bundle.disabledNotice')}
+            </SettingsBanner>
+          )}
+
+          <SettingsRow
+            label={t('memoryPage.bundle.sourceDirLabel')}
+            description={canPickDir ? undefined : t('memoryPage.bundle.browseHint')}
+            htmlFor={importDirInputId}
+            stacked
+            control={
+              <div className={css.bundlePathRow}>
+                <SettingsInput
+                  id={importDirInputId}
+                  mono
+                  value={importDir}
+                  disabled={!memoryEnabled || importBusy}
+                  placeholder={t('memoryPage.bundle.sourceDirPlaceholder')}
+                  className={css.bundlePathInput}
+                  data-testid="memory-bundle-import-dir"
+                  onChange={e => {
+                    applyImportDirChange(e.target.value)
+                  }}
+                />
+                {canPickDir && (
+                  <SettingsButton
+                    size="sm"
+                    variant="default"
+                    disabled={!memoryEnabled || importBusy}
+                    data-testid="memory-bundle-import-browse"
+                    onClick={() => void handlePickImportDir()}
+                  >
+                    {t('memoryPage.bundle.browseBtn')}
+                  </SettingsButton>
+                )}
+              </div>
+            }
+          />
+
+          <SettingsRow
+            label={t('memoryPage.bundle.targetPartnerLabel')}
+            htmlFor={importAgentSelectId}
+            control={
+              <SettingsSelect
+                id={importAgentSelectId}
+                value={importAgentId}
+                disabled={!memoryEnabled || importBusy}
+                aria-label={t('memoryPage.bundle.targetPartnerLabel')}
+                data-testid="memory-bundle-import-agent"
+                onChange={e => setImportAgentId(e.target.value)}
+              >
+                {partnerOptions.map(partner => (
+                  <option key={partner.agentId} value={partner.agentId}>
+                    {`${partner.displayName} (${partner.agentId})`}
+                  </option>
+                ))}
+              </SettingsSelect>
+            }
+          />
+
+          <SettingsRow
+            label={t('memoryPage.bundle.modeLabel')}
+            description={
+              importMode === 'replace'
+                ? t('memoryPage.bundle.modeReplaceHint')
+                : t('memoryPage.bundle.modeMergeHint')
+            }
+            control={
+              <SettingsSegment<'merge' | 'replace'>
+                compact
+                value={importMode}
+                disabled={!memoryEnabled || importBusy}
+                ariaLabel={t('memoryPage.bundle.modeLabel')}
+                data-testid="memory-bundle-import-mode"
+                options={[
+                  { value: 'merge', label: t('memoryPage.bundle.modeMerge') },
+                  { value: 'replace', label: t('memoryPage.bundle.modeReplace') },
+                ]}
+                onChange={setImportMode}
+              />
+            }
+          />
+
+          <label
+            className={cx(
+              css.checkboxRow,
+              (!memoryEnabled || importBusy) && css.checkboxRowDisabled,
+            )}
+          >
+            <input
+              type="checkbox"
+              checked={importIncludeShared}
+              disabled={!memoryEnabled || importBusy}
+              data-testid="memory-bundle-import-include-shared"
+              onChange={e => setImportIncludeShared(e.target.checked)}
+            />
+            <span>{t('memoryPage.bundle.includeSharedLabel')}</span>
+          </label>
+
+          <SettingsRow
+            label={t('memoryPage.bundle.sourceSlugLabel')}
+            description={
+              ambiguousSlugs.length > 0 ? t('memoryPage.bundle.ambiguousHint') : undefined
+            }
+            htmlFor={importSourceAgentInputId}
+            stacked
+            control={
+              <div className={css.bundleFieldStack}>
+                {ambiguousSlugs.length > 0 ? (
+                  <SettingsSelect
+                    id={importSourceAgentInputId}
+                    mono
+                    value={importSourceAgentId}
+                    disabled={!memoryEnabled || importBusy}
+                    aria-label={t('memoryPage.bundle.sourceSlugLabel')}
+                    data-testid="memory-bundle-import-source-agent"
+                    onChange={e => setImportSourceAgentId(e.target.value)}
+                  >
+                    {ambiguousSlugs.map(slugOption => (
+                      <option key={slugOption} value={slugOption}>
+                        {slugOption}
+                      </option>
+                    ))}
+                  </SettingsSelect>
+                ) : (
+                  <SettingsInput
+                    id={importSourceAgentInputId}
+                    mono
+                    value={importSourceAgentId}
+                    disabled={!memoryEnabled || importBusy}
+                    placeholder={t('memoryPage.bundle.sourceSlugPlaceholder')}
+                    data-testid="memory-bundle-import-source-agent"
+                    onChange={e => setImportSourceAgentId(e.target.value)}
+                  />
+                )}
+              </div>
+            }
+          />
+
+          {importNotice && (
+            <SettingsBanner
+              tone={importNotice.tone}
+              data-testid="memory-bundle-import-result"
+              action={
+                <SettingsButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setImportNotice(null)}
+                >
+                  {t('memoryPage.memories.dismissNotice')}
+                </SettingsButton>
+              }
+            >
+              {importNotice.message}
+            </SettingsBanner>
+          )}
+
+          <div className={css.bundleActionsRow}>
+            <SettingsButton
+              size="sm"
+              variant={importMode === 'replace' ? 'danger' : 'primary'}
+              disabled={!memoryEnabled || importBusy}
+              data-testid="memory-bundle-import-btn"
+              onClick={handleRequestImportBundle}
+            >
+              {importBusy ? t('memoryPage.bundle.importing') : t('memoryPage.bundle.importBtn')}
+            </SettingsButton>
+          </div>
+        </div>
+      </SettingsCard>
+
+      {/* Card 4: Conflict Files & Duplicate IDs Card */}
       <SettingsCard
         title={t('memoryPage.shared.conflictsTitle')}
         data-testid="shared-conflicts-card"
@@ -750,6 +1346,27 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
           setForgetError(null)
         }}
         data-testid="shared-forget-modal"
+      />
+
+      {/* Replace Mode Bundle Import Confirmation Modal */}
+      <MemoryConfirmModal
+        open={replaceModalOpen}
+        title={t('memoryPage.bundle.replaceConfirmTitle')}
+        description={t('memoryPage.bundle.replaceConfirmBody', {
+          partner: targetPartnerDisplayName,
+        })}
+        confirmLabel={t('memoryPage.bundle.replaceConfirmAction')}
+        busyLabel={t('memoryPage.bundle.importing')}
+        cancelLabel={t('memoryPage.common.cancel')}
+        confirmVariant="danger"
+        busy={importBusy}
+        onConfirm={() => void executeImportBundle()}
+        onCancel={() => {
+          if (!importBusy) {
+            setReplaceModalOpen(false)
+          }
+        }}
+        data-testid="memory-bundle-replace-modal"
       />
 
       {/* Conflict File Read-Only Inspector Drawer */}

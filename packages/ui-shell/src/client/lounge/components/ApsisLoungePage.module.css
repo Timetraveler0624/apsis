@@ -23,6 +23,13 @@
     overflow: hidden;
   }
 
+  .workspaceCloseSlot {
+    position: absolute;
+    top: var(--apsis-space-3);
+    right: var(--apsis-space-4);
+    z-index: var(--apsis-z-sticky);
+  }
+
   .bannerSlot {
     flex: none;
     padding: var(--apsis-space-3) var(--apsis-gutter-min) 0;
@@ -30,6 +37,10 @@
     max-width: calc(var(--apsis-lounge-stream-max-w) + var(--apsis-gutter-min) * 2);
     margin: 0 auto;
     box-sizing: border-box;
+  }
+
+  .bannerSlotWithClose {
+    padding-right: var(--apsis-space-12);
   }
 
   .roomStage {

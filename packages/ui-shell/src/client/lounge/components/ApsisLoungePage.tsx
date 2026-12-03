@@ -11,8 +11,10 @@ import { normalizeApsisSessionId } from '../../chat/apsis-stores.js'
 import type { ShellTranslate } from '../../i18n.js'
 import { MemoryConfirmModal } from '../../memory-page/components/MemoryPageShared.js'
 import {
+  ApsisPageCloseButton,
   SettingsBanner,
   SettingsButton,
+  usePageEscapeToClose,
 } from '../../settings/components/SettingsControls.js'
 import {
   isRoomRelayActive,
@@ -74,6 +76,7 @@ export interface ApsisLoungePageProps {
     | LoungeDeepLinkTarget
     | null
   readonly onConsumeDeepLink?: (seq: number) => void
+  readonly onOpenUserPersonas?: () => void
   readonly onClose?: () => void
   readonly initialDrawerOpen?: boolean
   readonly initialCreateMode?: boolean
@@ -87,6 +90,7 @@ export function ApsisLoungePage({
   t: explicitT,
   deepLink,
   onConsumeDeepLink,
+  onOpenUserPersonas,
   onClose,
   initialDrawerOpen = false,
   initialCreateMode = false,
@@ -96,6 +100,8 @@ export function ApsisLoungePage({
 }: ApsisLoungePageProps): ReactNode {
   const snapshot = useLoungeState(adapter)
   const t = useLoungeTranslator(adapter, explicitT)
+
+  usePageEscapeToClose(onClose)
 
   const deepLinkObs = isDeepLinkObservable(deepLink) ? deepLink : null
   const subscribeDeepLink = useCallback(
@@ -459,6 +465,37 @@ export function ApsisLoungePage({
   const activeRoomDisplayName =
     activeRoom?.title.trim() || t('lounge.common.untitledRoom')
 
+  const resolvedHumanDisplayName = useMemo(() => {
+    const fromRoomEffective = activeRoom?.effectiveHumanDisplayName?.trim()
+    if (fromRoomEffective) return fromRoomEffective
+    const roomPersonaId = activeRoom?.userPersonaId?.trim()
+    if (roomPersonaId) {
+      const matchedRoomPersona = snapshot.userPersonas.find(
+        persona => persona.personaId === roomPersonaId,
+      )
+      if (matchedRoomPersona?.displayName.trim()) {
+        return matchedRoomPersona.displayName.trim()
+      }
+    }
+    if (snapshot.defaultUserPersonaId) {
+      const defaultPersona = snapshot.userPersonas.find(
+        persona => persona.personaId === snapshot.defaultUserPersonaId,
+      )
+      if (defaultPersona?.displayName.trim()) {
+        return defaultPersona.displayName.trim()
+      }
+    }
+    return snapshot.humanDisplayName
+  }, [
+    activeRoom?.effectiveHumanDisplayName,
+    activeRoom?.userPersonaId,
+    snapshot.userPersonas,
+    snapshot.defaultUserPersonaId,
+    snapshot.humanDisplayName,
+  ])
+
+  const showFloatingClose = Boolean(onClose) && workspaceView !== 'room'
+
   return (
     <div
       className={cx(css.pageShell, className)}
@@ -476,13 +513,21 @@ export function ApsisLoungePage({
         onSelectRoom={room => void activateRoom(room)}
         onStartCreate={handleStartCreate}
         onRefresh={handleRefresh}
-        onClose={onClose}
         t={t}
       />
 
       <main className={css.workspace}>
+        {showFloatingClose && onClose && (
+          <ApsisPageCloseButton
+            className={css.workspaceCloseSlot}
+            label={t('lounge.backToChat')}
+            onClose={onClose}
+            data-testid="lounge-page-close"
+          />
+        )}
+
         {notice && (
-          <div className={css.bannerSlot}>
+          <div className={cx(css.bannerSlot, showFloatingClose && css.bannerSlotWithClose)}>
             <SettingsBanner
               tone={notice.tone}
               data-testid="lounge-status-banner"
@@ -504,7 +549,7 @@ export function ApsisLoungePage({
         )}
 
         {showStreamDisconnected && !notice && (
-          <div className={css.bannerSlot}>
+          <div className={cx(css.bannerSlot, showFloatingClose && css.bannerSlotWithClose)}>
             <SettingsBanner tone="warn" data-testid="lounge-stream-disconnected-banner">
               {t('lounge.error.disconnected')}
             </SettingsBanner>
@@ -541,11 +586,16 @@ export function ApsisLoungePage({
             availableProfiles={snapshot.availableProfiles}
             defaultRoutingMode={snapshot.defaultRoutingMode}
             defaultMaxRelayHops={snapshot.defaultMaxRelayHops}
+            userPersonas={snapshot.userPersonas}
+            defaultUserPersonaId={snapshot.defaultUserPersonaId}
+            humanDisplayName={snapshot.humanDisplayName}
             submitting={creatingRoom}
             canCancel={snapshot.rooms.length > 0}
+            hasTopCloseButton={showFloatingClose}
             initialHideIdentityModalOpen={initialHideIdentityModalOpen}
             onSubmit={handleCreateRoom}
             onCancel={() => setCreateMode(false)}
+            onOpenUserPersonas={onOpenUserPersonas}
             t={t}
           />
         )}
@@ -558,13 +608,14 @@ export function ApsisLoungePage({
               compacting={compacting}
               onToggleDrawer={() => setDrawerOpen(prev => !prev)}
               onRequestCompact={handleOpenCompactModal}
+              onClose={onClose}
               t={t}
             />
 
             <LoungeMessageStream
               room={activeRoom}
               timeline={activeTimeline}
-              humanDisplayName={snapshot.humanDisplayName}
+              humanDisplayName={resolvedHumanDisplayName}
               onLoadEarlier={handleLoadEarlier}
               onPreviewImage={setLightboxTarget}
               t={t}
@@ -593,6 +644,9 @@ export function ApsisLoungePage({
               open={drawerOpen}
               room={activeRoom}
               availableProfiles={snapshot.availableProfiles}
+              userPersonas={snapshot.userPersonas}
+              defaultUserPersonaId={snapshot.defaultUserPersonaId}
+              humanDisplayName={snapshot.humanDisplayName}
               saving={savingDrawer}
               compacting={compacting}
               hasTopModalOpen={compactModalOpen || deleteModalOpen || lightboxTarget !== null}
@@ -601,6 +655,7 @@ export function ApsisLoungePage({
               onSave={handleSaveDrawer}
               onRequestCompact={handleOpenCompactModal}
               onRequestDelete={handleOpenDeleteModal}
+              onOpenUserPersonas={onOpenUserPersonas}
               t={t}
             />
           </div>

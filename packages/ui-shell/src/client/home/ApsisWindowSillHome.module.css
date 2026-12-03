@@ -638,7 +638,7 @@
   }
 
   .heroOptionsBundle {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .homeMemoryRow {
@@ -915,7 +915,8 @@
   }
 
   .heroFrameHoc[data-hero='true'] {
-    justify-content: center;
+    justify-content: safe center;
+    overflow-y: auto;
   }
 
   .heroFrameTop {

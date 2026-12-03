@@ -25,6 +25,7 @@ import {
   LOUNGE_MAX_TOPIC_LENGTH,
   LOUNGE_MIN_MEMBERS,
   LOUNGE_MIN_RELAY_HOPS,
+  type ApsisUserPersonaRecordLike,
   type LoungeMember,
   type LoungeRoomSummary,
   type LoungeRosterUpdateInput,
@@ -41,6 +42,9 @@ export interface LoungeRoomDrawerProps {
   readonly open: boolean
   readonly room: LoungeRoomSummary
   readonly availableProfiles: readonly LoungeMember[]
+  readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
+  readonly defaultUserPersonaId?: string | null
+  readonly humanDisplayName?: string
   readonly saving?: boolean
   readonly compacting?: boolean
   readonly hasTopModalOpen?: boolean
@@ -49,6 +53,7 @@ export interface LoungeRoomDrawerProps {
   readonly onSave: (input: LoungeRosterUpdateInput) => Promise<void>
   readonly onRequestCompact: () => void
   readonly onRequestDelete: () => void
+  readonly onOpenUserPersonas?: () => void
   readonly t: ShellTranslate
 }
 
@@ -58,10 +63,15 @@ const ROUTING_MODES: readonly LoungeRoutingMode[] = [
   'round_robin',
 ]
 
+const MISSING_PERSONA_SENTINEL = '__apsis_missing_persona__'
+
 export function LoungeRoomDrawer({
   open,
   room,
   availableProfiles,
+  userPersonas = [],
+  defaultUserPersonaId = null,
+  humanDisplayName,
   saving = false,
   compacting = false,
   hasTopModalOpen = false,
@@ -70,13 +80,29 @@ export function LoungeRoomDrawer({
   onSave,
   onRequestCompact,
   onRequestDelete,
+  onOpenUserPersonas,
   t,
 }: LoungeRoomDrawerProps): ReactNode {
+  const explicitPersonaId = room.userPersonaId?.trim() ?? ''
+
+  const isPersonaMissing = Boolean(
+    room.userPersonaMissing ||
+      (explicitPersonaId &&
+        userPersonas.length > 0 &&
+        !userPersonas.some(persona => persona.personaId === explicitPersonaId)),
+  )
+
+  const initialPersonaValue = useMemo(
+    () => (isPersonaMissing ? MISSING_PERSONA_SENTINEL : explicitPersonaId),
+    [explicitPersonaId, isPersonaMissing],
+  )
+
   const [title, setTitle] = useState(room.title)
   const [topic, setTopic] = useState(room.topic)
   const [memberIds, setMemberIds] = useState<readonly string[]>(() => [...room.memberAgentIds])
   const [routingMode, setRoutingMode] = useState<LoungeRoutingMode>(room.routingMode)
   const [maxRelayHops, setMaxRelayHops] = useState<number>(room.maxRelayHops)
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>(initialPersonaValue)
   const [hideHumanIdentity, setHideHumanIdentity] = useState<boolean>(room.hideHumanIdentity)
   const [addCandidateId, setAddCandidateId] = useState('')
 
@@ -89,6 +115,7 @@ export function LoungeRoomDrawer({
   const topicInputId = useId()
   const routingId = useId()
   const hopsId = useId()
+  const userPersonaSelectId = useId()
   const addSelectId = useId()
 
   // Sync draft state when switching rooms or receiving updated server metadata.
@@ -100,6 +127,9 @@ export function LoungeRoomDrawer({
     room.routingMode,
     String(room.maxRelayHops),
     String(room.hideHumanIdentity),
+    explicitPersonaId,
+    initialPersonaValue,
+    String(isPersonaMissing),
   ].join('|')
 
   useEffect(() => {
@@ -108,6 +138,7 @@ export function LoungeRoomDrawer({
     setMemberIds([...room.memberAgentIds])
     setRoutingMode(room.routingMode)
     setMaxRelayHops(room.maxRelayHops)
+    setSelectedPersonaId(initialPersonaValue)
     setHideHumanIdentity(room.hideHumanIdentity)
     setAddCandidateId('')
   }, [roomSyncKey])
@@ -171,15 +202,40 @@ export function LoungeRoomDrawer({
     setAddCandidateId('')
   }, [addCandidateId, addableProfiles])
 
+  const defaultPersona = useMemo(
+    () =>
+      defaultUserPersonaId
+        ? (userPersonas.find(persona => persona.personaId === defaultUserPersonaId) ?? null)
+        : null,
+    [defaultUserPersonaId, userPersonas],
+  )
+  const followGlobalLabel = defaultPersona
+    ? t('lounge.userPersona.followGlobal', { name: defaultPersona.displayName })
+    : t('lounge.userPersona.followGlobalFallback')
+  const fallbackDisplayName =
+    room.effectiveHumanDisplayName?.trim() || humanDisplayName?.trim() || 'User'
+
+  const userPersonaChanged = selectedPersonaId !== initialPersonaValue
+
   const isDirty = useMemo(() => {
     if (title.trim() !== room.title.trim()) return true
     if (topic.trim() !== room.topic.trim()) return true
     if (routingMode !== room.routingMode) return true
     if (maxRelayHops !== room.maxRelayHops) return true
+    if (userPersonaChanged) return true
     if (hideHumanIdentity !== room.hideHumanIdentity) return true
     if (memberIds.length !== room.memberAgentIds.length) return true
     return memberIds.some((id, idx) => id !== room.memberAgentIds[idx])
-  }, [title, topic, routingMode, maxRelayHops, hideHumanIdentity, memberIds, room])
+  }, [
+    title,
+    topic,
+    routingMode,
+    maxRelayHops,
+    userPersonaChanged,
+    hideHumanIdentity,
+    memberIds,
+    room,
+  ])
 
   const canSave = isDirty && memberIds.length >= LOUNGE_MIN_MEMBERS && !saving
   const relayActive = isRoomRelayActive(room.relay)
@@ -194,6 +250,9 @@ export function LoungeRoomDrawer({
       routingMode,
       maxRelayHops,
       hideHumanIdentity,
+      ...(userPersonaChanged && selectedPersonaId !== MISSING_PERSONA_SENTINEL
+        ? { userPersonaId: selectedPersonaId || null }
+        : {}),
     })
   }, [
     canSave,
@@ -205,6 +264,8 @@ export function LoungeRoomDrawer({
     routingMode,
     maxRelayHops,
     hideHumanIdentity,
+    userPersonaChanged,
+    selectedPersonaId,
   ])
 
   if (!open) return null
@@ -436,6 +497,58 @@ export function LoungeRoomDrawer({
                   <SettingsBadge tone="neutral">{t('lounge.header.memoryLocked')}</SettingsBadge>
                 )}
               </div>
+            </div>
+
+            <div className={css.field}>
+              <div className={css.fieldLabelRow}>
+                <label htmlFor={userPersonaSelectId} className={css.fieldLabel}>
+                  {t('lounge.userPersona.label')}
+                </label>
+                {onOpenUserPersonas && (
+                  <button
+                    type="button"
+                    className={css.manageLinkBtn}
+                    disabled={saving}
+                    data-testid="lounge-manage-identities-btn"
+                    onClick={onOpenUserPersonas}
+                  >
+                    {t('lounge.userPersona.manageLink')}
+                  </button>
+                )}
+              </div>
+              <SettingsSelect
+                id={userPersonaSelectId}
+                value={selectedPersonaId}
+                disabled={saving}
+                data-testid="lounge-drawer-user-persona-select"
+                onChange={event => setSelectedPersonaId(event.target.value)}
+              >
+                {isPersonaMissing && (
+                  <option value={MISSING_PERSONA_SENTINEL}>
+                    {t('lounge.userPersona.missingOption', { name: fallbackDisplayName })}
+                  </option>
+                )}
+                <option value="">{followGlobalLabel}</option>
+                {userPersonas.map(persona => (
+                  <option key={persona.personaId} value={persona.personaId}>
+                    {persona.displayName}
+                  </option>
+                ))}
+              </SettingsSelect>
+              {isPersonaMissing && (
+                <p
+                  className={css.personaMissingNotice}
+                  role="status"
+                  data-testid="lounge-drawer-user-persona-missing"
+                >
+                  {t('lounge.userPersona.missingNotice', { name: fallbackDisplayName })}
+                </p>
+              )}
+              <p className={css.sectionHint}>
+                {userPersonas.length > 0
+                  ? t('lounge.userPersona.desc')
+                  : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })}
+              </p>
             </div>
 
             <HideHumanIdentityField

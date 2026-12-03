@@ -223,11 +223,11 @@
     border: 0;
     margin: 0;
     padding: 0;
-    width: var(--apsis-env-switch-w);
-    height: var(--apsis-env-switch-h);
+    width: var(--apsis-switch-w);
+    height: var(--apsis-switch-h);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    background: var(--apsis-switch-track-off);
+    box-shadow: var(--apsis-switch-ring-off);
     cursor: pointer;
     flex: none;
     transition:
@@ -235,9 +235,22 @@
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
+  .switchBtn:hover:not(:disabled) {
+    background: var(--apsis-switch-track-off-hover);
+  }
+
   .switchBtn[aria-checked='true'] {
-    background: var(--apsis-env-switch-active-fill);
-    box-shadow: var(--apsis-env-switch-active-ring);
+    background: var(--apsis-switch-track-on);
+    box-shadow: var(--apsis-switch-ring-on);
+  }
+
+  .switchBtn[aria-checked='true']:hover:not(:disabled) {
+    background: var(--apsis-switch-track-on-hover);
+  }
+
+  .switchBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
   }
 
   .switchBtn:focus-visible {
@@ -247,21 +260,34 @@
 
   .switchThumb {
     position: absolute;
-    top: var(--apsis-env-switch-offset);
-    left: var(--apsis-env-switch-offset);
-    width: var(--apsis-env-switch-thumb);
-    height: var(--apsis-env-switch-thumb);
+    top: var(--apsis-switch-pad);
+    left: var(--apsis-switch-pad);
+    width: var(--apsis-switch-thumb);
+    height: var(--apsis-switch-thumb);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-text-muted);
-    box-shadow: var(--apsis-env-thumb-shadow);
+    background: var(--apsis-switch-thumb-off);
+    box-shadow: var(--apsis-switch-thumb-off-shadow);
     transition:
-      transform var(--apsis-dur-fast) var(--apsis-ease-out),
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+      transform var(--apsis-dur-base) var(--apsis-switch-ease),
+      width var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .switchBtn[aria-checked='true'] .switchThumb {
-    transform: translateX(var(--apsis-env-switch-travel));
-    background: var(--apsis-text-strong);
+    transform: translateX(var(--apsis-switch-travel));
+    background: var(--apsis-switch-thumb-on);
+    box-shadow: var(--apsis-switch-thumb-on-shadow);
+  }
+
+  .switchBtn:active:not(:disabled) .switchThumb {
+    width: var(--apsis-switch-thumb-press-w);
+  }
+
+  .switchBtn[aria-checked='true']:active:not(:disabled) .switchThumb {
+    transform: translateX(
+      calc(var(--apsis-switch-travel) - (var(--apsis-switch-thumb-press-w) - var(--apsis-switch-thumb)))
+    );
   }
 
   .mediaControls {
@@ -443,6 +469,14 @@
     .rangeInput::-webkit-slider-thumb,
     .rangeInput::-moz-range-thumb {
       transition: none;
+    }
+
+    .switchBtn:active:not(:disabled) .switchThumb {
+      width: var(--apsis-switch-thumb);
+    }
+
+    .switchBtn[aria-checked='true']:active:not(:disabled) .switchThumb {
+      transform: translateX(var(--apsis-switch-travel));
     }
 
     .rangeInput:hover::-webkit-slider-thumb,

@@ -20,6 +20,7 @@ import {
   type ApsisGroupTimelineAttachmentLike,
   type ApsisGroupTimelineMessageLike,
   type ApsisLastErrorLike,
+  type ApsisUserPersonaRecordLike,
   type GroupRelayPhase,
   type HostObservable,
 } from '../chat/apsis-stores.js'
@@ -45,6 +46,7 @@ export type {
   ApsisGroupTimelineAttachmentLike,
   ApsisGroupTimelineMessageLike,
   ApsisLastErrorLike,
+  ApsisUserPersonaRecordLike,
   GroupRelayPhase,
   HostObservable,
 }
@@ -127,6 +129,11 @@ export interface LoungeRoomSummary {
   readonly hideHumanIdentity: boolean
   readonly humanBio?: string
   readonly userPersonaId?: string
+  readonly effectiveHumanDisplayName?: string
+  readonly effectiveHumanBio?: string
+  readonly effectiveHumanAvatar?: string
+  readonly resolvedUserPersonaId?: string | null
+  readonly userPersonaMissing?: boolean
   readonly relay: LoungeRelayState
   readonly speakerAttributionCount: number
   readonly createdAt: string
@@ -243,6 +250,7 @@ export interface LoungeCreateInput {
   readonly routingMode?: LoungeRoutingMode
   readonly memoryMode?: LoungeMemoryMode
   readonly hideHumanIdentity?: boolean
+  readonly userPersonaId?: string | null
   readonly cwd?: string
 }
 
@@ -254,6 +262,7 @@ export interface LoungeRosterUpdateInput {
   readonly maxRelayHops?: number
   readonly routingMode?: LoungeRoutingMode
   readonly hideHumanIdentity?: boolean
+  readonly userPersonaId?: string | null
 }
 
 export interface LoungeSendMessageInput {
@@ -285,6 +294,8 @@ export interface LoungeSnapshot {
   readonly sharePublicFactsInGroup: boolean
   readonly rooms: readonly LoungeRoomSummary[]
   readonly availableProfiles: readonly LoungeMember[]
+  readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
+  readonly defaultUserPersonaId: string | null
   readonly activeRoomId: string | null
   readonly timelines: Readonly<Record<string, LoungeRoomTimelineState>>
   readonly lastError: ApsisLastErrorLike | null

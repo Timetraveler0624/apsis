@@ -7,7 +7,11 @@ import { HotkeysDesktopSection } from './HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
 import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
-import { useSettingsTranslator } from './SettingsControls.js'
+import {
+  ApsisPageCloseButton,
+  usePageEscapeToClose,
+  useSettingsTranslator,
+} from './SettingsControls.js'
 import { WebSearchSection } from './WebSearchSection.js'
 import css from './ApsisSettingsPage.module.css'
 
@@ -115,6 +119,8 @@ export function ApsisSettingsPage({
 
   const currentSection = controlledSection ?? internalSection
 
+  usePageEscapeToClose(onClose)
+
   const handleSelectSection = (next: SettingsSectionId): void => {
     if (controlledSection === undefined) {
       setInternalSection(next)
@@ -158,7 +164,7 @@ export function ApsisSettingsPage({
         aria-label={t('settings.nav.aria')}
         data-apsis-settings-nav=""
       >
-        <div className={css.navHeader}>
+        <div className={onClose ? `${css.navHeader} ${css.navHeaderWithClose}` : css.navHeader}>
           <h1 className={css.navTitle}>{t('settings.title')}</h1>
         </div>
 
@@ -181,32 +187,6 @@ export function ApsisSettingsPage({
             )
           })}
         </div>
-
-        {onClose && (
-          <div className={css.navFooter}>
-            <button
-              type="button"
-              className={css.backBtn}
-              aria-label={t('settings.close')}
-              data-testid="settings-close-btn"
-              onClick={onClose}
-            >
-              <svg
-                className={css.navIcon}
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M10 3.5 5.5 8 10 12.5" />
-              </svg>
-              <span>{t('settings.backToChat')}</span>
-            </button>
-          </div>
-        )}
       </nav>
 
       <main
@@ -214,8 +194,21 @@ export function ApsisSettingsPage({
         className={css.detailPane}
         data-apsis-settings-detail=""
       >
-        <div className={css.detailInner}>{renderSection()}</div>
+        <div
+          className={onClose ? `${css.detailInner} ${css.detailInnerWithClose}` : css.detailInner}
+        >
+          {renderSection()}
+        </div>
       </main>
+
+      {onClose && (
+        <ApsisPageCloseButton
+          className={css.pageCloseSlot}
+          label={t('settings.backToChat')}
+          onClose={onClose}
+          data-testid="settings-close-btn"
+        />
+      )}
     </div>
   )
 }

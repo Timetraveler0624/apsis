@@ -151,18 +151,18 @@
     flex-wrap: wrap;
   }
 
-  /* ── Switch toggle ── */
+  /* ── Switch toggle (unified high-contrast tokenized track & tactile press stretch) ── */
   .switchBtn {
     appearance: none;
     border: 0;
     margin: 0;
     padding: 0;
     position: relative;
-    width: var(--apsis-env-switch-w);
-    height: var(--apsis-env-switch-h);
+    width: var(--apsis-switch-w);
+    height: var(--apsis-switch-h);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    background: var(--apsis-switch-track-off);
+    box-shadow: var(--apsis-switch-ring-off);
     cursor: pointer;
     flex: none;
     transition:
@@ -171,17 +171,16 @@
   }
 
   .switchBtn:hover:not(:disabled) {
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    background: var(--apsis-switch-track-off-hover);
   }
 
   .switchBtn[aria-checked='true'] {
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    background: var(--apsis-switch-track-on);
+    box-shadow: var(--apsis-switch-ring-on);
   }
 
   .switchBtn[aria-checked='true']:hover:not(:disabled) {
-    background: var(--apsis-selected-hover);
+    background: var(--apsis-switch-track-on-hover);
   }
 
   .switchBtn:disabled {
@@ -196,21 +195,49 @@
 
   .switchThumb {
     position: absolute;
-    top: var(--apsis-env-switch-offset);
-    left: var(--apsis-env-switch-offset);
-    width: var(--apsis-env-switch-thumb);
-    height: var(--apsis-env-switch-thumb);
+    top: var(--apsis-switch-pad);
+    left: var(--apsis-switch-pad);
+    width: var(--apsis-switch-thumb);
+    height: var(--apsis-switch-thumb);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-text-dim);
-    box-shadow: var(--apsis-env-thumb-shadow);
+    background: var(--apsis-switch-thumb-off);
+    box-shadow: var(--apsis-switch-thumb-off-shadow);
     transition:
-      transform var(--apsis-dur-fast) var(--apsis-ease-out),
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+      transform var(--apsis-dur-base) var(--apsis-switch-ease),
+      width var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .switchBtn[aria-checked='true'] .switchThumb {
-    transform: translateX(var(--apsis-env-switch-travel));
-    background: var(--apsis-text);
+    transform: translateX(var(--apsis-switch-travel));
+    background: var(--apsis-switch-thumb-on);
+    box-shadow: var(--apsis-switch-thumb-on-shadow);
+  }
+
+  .switchBtn:active:not(:disabled) .switchThumb {
+    width: var(--apsis-switch-thumb-press-w);
+  }
+
+  .switchBtn[aria-checked='true']:active:not(:disabled) .switchThumb {
+    transform: translateX(
+      calc(var(--apsis-switch-travel) - (var(--apsis-switch-thumb-press-w) - var(--apsis-switch-thumb)))
+    );
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .switchBtn,
+    .switchThumb {
+      transition: none;
+    }
+
+    .switchBtn:active:not(:disabled) .switchThumb {
+      width: var(--apsis-switch-thumb);
+    }
+
+    .switchBtn[aria-checked='true']:active:not(:disabled) .switchThumb {
+      transform: translateX(var(--apsis-switch-travel));
+    }
   }
 
   /* ── Segmented control ── */
@@ -929,5 +956,151 @@
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text-muted);
+  }
+
+  /* ── Shared top-right close button for full-page overlays ── */
+  .pageCloseBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-icon-btn);
+    height: var(--apsis-icon-btn);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pageCloseBtn:hover:not(:disabled) {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .pageCloseBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .pageCloseIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    flex: none;
+  }
+
+  /* ── Filter toolbar & responsive 2-col compact provider card grid ── */
+  .filterToolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .filterQueryBox {
+    flex: 1 1 var(--apsis-settings-field-min-w);
+    min-width: 0;
+  }
+
+  .compactCardGrid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  @media (max-width: 768px) {
+    .compactCardGrid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .compactCard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    min-width: 0;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .compactCard:hover {
+    background: var(--apsis-hover);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  }
+
+  .compactCardExpanded {
+    grid-column: 1 / -1;
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .compactCardExpanded:hover {
+    background: var(--apsis-fill-2);
+    box-shadow: var(--apsis-settings-card-ring-active);
+  }
+
+  .compactCardHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .compactCardHeadInteractive {
+    cursor: pointer;
+  }
+
+  .compactCardTitleGroup {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .compactCardTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .compactCardMeta {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .compactCardSub {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 }

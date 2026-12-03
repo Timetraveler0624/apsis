@@ -631,7 +631,7 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
         const subTray = container.querySelector('[data-apsis-home-subtray="true"]')!
         expect(subTray).not.toBeNull()
         const wsChip = subTray.querySelector('[data-apsis-home-workspace="true"]')
-        if (mode === 'task' || mode === 'creator') {
+        if (mode === 'task' || mode === 'creator' || mode === 'custom') {
           expect(wsChip).not.toBeNull()
           expect(wsChip?.textContent).toContain('Apsis/repo')
         } else {
@@ -2093,5 +2093,27 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       expect(vi.getTimerCount()).toBe(0)
       envStore.dispose()
     })
+  })
+
+  it('uses safe-center Hero scroll framing and unified --apsis-switch-* tokens in Window Environment popover', () => {
+    const homeCss = readFileSync(
+      resolve(pkgRoot, 'src', 'client', 'home', 'ApsisWindowSillHome.module.css'),
+      'utf8',
+    )
+    expect(homeCss).toMatch(/\.heroFrameHoc\[data-hero='true'\]\s*\{[^}]*justify-content:\s*safe center;/u)
+    expect(homeCss).toMatch(/\.heroFrameHoc\[data-hero='true'\]\s*\{[^}]*overflow-y:\s*auto;/u)
+
+    const envCss = readFileSync(
+      resolve(pkgRoot, 'src', 'client', 'home', 'ApsisWindowEnvironmentPopover.module.css'),
+      'utf8',
+    )
+    expect(envCss).toContain('width: var(--apsis-switch-w);')
+    expect(envCss).toContain('height: var(--apsis-switch-h);')
+    expect(envCss).toContain('background: var(--apsis-switch-track-off);')
+    expect(envCss).toContain('background: var(--apsis-switch-track-on);')
+    expect(envCss).toContain('box-shadow: var(--apsis-switch-ring-on);')
+    expect(envCss).toContain('background: var(--apsis-switch-thumb-on);')
+    expect(envCss).toContain('width: var(--apsis-switch-thumb-press-w);')
+    expect(envCss).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*width:\s*var\(--apsis-switch-thumb\);/u)
   })
 })

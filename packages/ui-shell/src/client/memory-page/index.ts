@@ -46,3 +46,7 @@ export {
 } from './components/SharedMaintenanceView.js'
 export { AgentProfileTab, type AgentProfileTabProps } from './components/AgentProfileTab.js'
 export { AgentCreateView, type AgentCreateViewProps } from './components/AgentCreateView.js'
+export {
+  UserPersonasView,
+  type UserPersonasViewProps,
+} from './components/UserPersonasView.js'

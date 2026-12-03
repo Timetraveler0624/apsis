@@ -362,11 +362,20 @@ function createInteractiveDom() {
       this.attributes.set('class', String(v))
     }
     get value(): string {
+      if (this.tagName === 'SELECT') {
+        const selectedOpt = this.options.find(opt => opt.selected)
+        if (selectedOpt) return selectedOpt.value
+      }
       return this._value
     }
     set value(v: string) {
       this._value = String(v)
       this.attributes.set('value', this._value)
+      if (this.tagName === 'SELECT') {
+        for (const opt of this.options) {
+          opt.selected = opt.value === this._value
+        }
+      }
       this.selectionStart = this._value.length
       this.selectionEnd = this._value.length
     }
@@ -1786,6 +1795,481 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
       const lightbox = doc.body.querySelector('[data-testid="lounge-image-lightbox"]')
       expect(lightbox).not.toBeNull()
       expect(lightbox?.getAttribute('data-apsis-theme')).toBe('warm-charcoal')
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 7. User Persona Selector (Create & Drawer), humanDisplayName Resolution,
+//    Top-Right Close × & Escape Precedence
+// ---------------------------------------------------------------------------
+
+describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape Precedence', () => {
+  it('supports User Persona selection in LoungeCreateView and Manage Identities callback', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter({ scenario: 'create-room' })
+      const createSpy = vi.spyOn(adapter, 'createRoom')
+      const onOpenUserPersonas = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            initialCreateMode: true,
+            onOpenUserPersonas,
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const select = container.querySelector('[data-testid="lounge-create-user-persona-select"]')!
+      expect(select).not.toBeNull()
+      expect(select.value).toBe('')
+      expect(select.options.map(opt => opt.value)).toEqual([
+        '',
+        'reviewer-alex',
+        'product-morgan',
+      ])
+      expect(select.options[0]?.textContent).toBe('Follow global default (Alex Chen)')
+      expect(select.options[2]?.textContent).toBe('Morgan Lin')
+
+      // Clicking "Manage identities" invokes onOpenUserPersonas
+      const manageBtn = container.querySelector('[data-testid="lounge-manage-identities-btn"]')!
+      expect(manageBtn).not.toBeNull()
+      act(() => {
+        manageBtn.click()
+      })
+      expect(onOpenUserPersonas).toHaveBeenCalledTimes(1)
+
+      // Pick 2 members + explicit persona 'product-morgan' and submit
+      act(() => {
+        container.querySelector('[data-testid="lounge-create-member-architect"]')!.click()
+        container.querySelector('[data-testid="lounge-create-member-researcher"]')!.click()
+        changeSelectValue(select, 'product-morgan')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="lounge-create-submit-btn"]')!.click()
+        await flushMicrotasks()
+      })
+
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          memberAgentIds: ['architect', 'researcher'],
+          userPersonaId: 'product-morgan',
+        }),
+      )
+    })
+
+    // Also verify empty userPersonas renders fallback global option + emptyHint and omits userPersonaId on submit
+    await withMountedDom(async ({ container, root }) => {
+      const base = makeAdapter({ scenario: 'create-room' })
+      const emptyPersonasSnap: LoungeSnapshot = {
+        ...base.state.getSnapshot(),
+        userPersonas: [],
+        defaultUserPersonaId: null,
+        humanDisplayName: 'Operator',
+      }
+      const createRoom = vi.fn(base.createRoom)
+      const adapter: LoungeAdapter = {
+        ...base,
+        state: {
+          getSnapshot: () => emptyPersonasSnap,
+          subscribe: () => () => {},
+        },
+        createRoom,
+      }
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            initialCreateMode: true,
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const select = container.querySelector('[data-testid="lounge-create-user-persona-select"]')!
+      expect(select.options.map(opt => opt.value)).toEqual([''])
+      expect(select.options[0]?.textContent).toBe('Follow global default')
+      expect(container.querySelector('[data-testid="lounge-manage-identities-btn"]')).toBeNull()
+      expect(container.textContent).toContain('No custom identities yet; using default display name "Operator"')
+
+      act(() => {
+        container.querySelector('[data-testid="lounge-create-member-architect"]')!.click()
+        container.querySelector('[data-testid="lounge-create-member-researcher"]')!.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="lounge-create-submit-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(createRoom).toHaveBeenCalledTimes(1)
+      expect('userPersonaId' in (createRoom.mock.calls[0]?.[0] ?? {})).toBe(false)
+    })
+  })
+
+  it('supports User Persona switching, clearing back to null, missing-persona notice in LoungeRoomDrawer, and effectiveHumanDisplayName in stream', async () => {
+    await withMountedDom(async ({ container, root, changeSelectValue }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+      const updateSpy = vi.spyOn(adapter, 'updateRoom')
+      const onOpenUserPersonas = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisLoungePage, {
+            adapter,
+            onOpenUserPersonas,
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // Stream displays resolved effectiveHumanDisplayName ('Alex Chen' via default persona) on user message
+      const userMsg = container.querySelector('article[data-role="user"]')!
+      expect(userMsg.textContent).toContain('Alex Chen')
+
+      // Switch to room-doc-polish (bound to 'product-morgan') and open drawer
+      await act(async () => {
+        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+
+      const drawerSelect = container.querySelector(
+        '[data-testid="lounge-drawer-user-persona-select"]',
+      )!
+      const saveBtn = container.querySelector('[data-testid="lounge-drawer-save-btn"]')!
+      expect(drawerSelect.value).toBe('product-morgan')
+      expect(saveBtn.disabled).toBe(true)
+      expect(container.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).toBeNull()
+
+      // Manage identities link inside drawer works
+      act(() => {
+        container.querySelector('[data-testid="lounge-manage-identities-btn"]')!.click()
+      })
+      expect(onOpenUserPersonas).toHaveBeenCalledTimes(1)
+
+      // Clear room override back to "follow global default" (sends userPersonaId: null!)
+      act(() => {
+        changeSelectValue(drawerSelect, '')
+      })
+      expect(saveBtn.disabled).toBe(false)
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'room-doc-polish',
+          userPersonaId: null,
+        }),
+      )
+
+      // Simulate a missing/deleted persona on the room -> displays calm warning notice
+      await act(async () => {
+        await adapter.updateRoom({
+          sessionId: 'room-doc-polish',
+          userPersonaId: 'removed-persona-id',
+        })
+        await flushMicrotasks()
+      })
+      const missingNotice = container.querySelector(
+        '[data-testid="lounge-drawer-user-persona-missing"]',
+      )
+      expect(missingNotice).not.toBeNull()
+      expect(missingNotice?.textContent).toContain('User')
+
+      // Saving from missing state stays disabled until the user explicitly chooses a replacement or "Follow global default"
+      const saveBtnAfterMissing = container.querySelector('[data-testid="lounge-drawer-save-btn"]')!
+      expect(saveBtnAfterMissing.disabled).toBe(true)
+      const selectAfterMissing = container.querySelector(
+        '[data-testid="lounge-drawer-user-persona-select"]',
+      )!
+      expect(selectAfterMissing.value).toBe('__apsis_missing_persona__')
+
+      act(() => {
+        changeSelectValue(selectAfterMissing, '')
+      })
+      expect(saveBtnAfterMissing.disabled).toBe(false)
+      await act(async () => {
+        saveBtnAfterMissing.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'room-doc-polish',
+          userPersonaId: null,
+        }),
+      )
+      expect(container.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).toBeNull()
+    })
+  })
+
+  it('[P1-15] keeps missing userPersonaId clean on drawer open, omits userPersonaId when editing only title, and sends userPersonaId: null only when explicitly cleared', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+      // Bind room-doc-polish to a deleted persona before opening the drawer
+      await adapter.updateRoom({
+        sessionId: 'room-doc-polish',
+        userPersonaId: 'deleted-persona-id',
+      })
+      const updateSpy = vi.spyOn(adapter, 'updateRoom')
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      // Switch to room-doc-polish and open room drawer
+      await act(async () => {
+        container.querySelector('[data-testid="lounge-room-item-room-doc-polish"]')!.click()
+        await flushMicrotasks()
+      })
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+
+      const personaSelect = container.querySelector(
+        '[data-testid="lounge-drawer-user-persona-select"]',
+      )!
+      const saveBtn = container.querySelector('[data-testid="lounge-drawer-save-btn"]')!
+      expect(container.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).not.toBeNull()
+      expect(personaSelect.value).toBe('__apsis_missing_persona__')
+      expect(personaSelect.options[0]?.value).toBe('__apsis_missing_persona__')
+      expect(saveBtn.disabled).toBe(true)
+
+      // Edit ONLY the room title and click Save -> payload MUST NOT include userPersonaId
+      const titleInput = container.querySelector('[data-testid="lounge-drawer-title-input"]')!
+      act(() => {
+        changeInputValue(titleInput, 'Docs Desk Renamed')
+      })
+      expect(saveBtn.disabled).toBe(false)
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      const firstPayload = updateSpy.mock.calls[0]?.[0]
+      expect(firstPayload).toEqual(
+        expect.objectContaining({
+          sessionId: 'room-doc-polish',
+          title: 'Docs Desk Renamed',
+        }),
+      )
+      expect(firstPayload && 'userPersonaId' in firstPayload).toBe(false)
+      // Missing binding remains intact on room until explicitly changed
+      expect(container.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).not.toBeNull()
+      expect(saveBtn.disabled).toBe(true)
+
+      // Explicitly select "Follow global default" -> Save DOES send userPersonaId: null
+      act(() => {
+        changeSelectValue(personaSelect, '')
+      })
+      expect(saveBtn.disabled).toBe(false)
+      await act(async () => {
+        saveBtn.click()
+        await flushMicrotasks()
+      })
+
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sessionId: 'room-doc-polish',
+          userPersonaId: null,
+        }),
+      )
+      expect(container.querySelector('[data-testid="lounge-drawer-user-persona-missing"]')).toBeNull()
+    })
+  })
+
+  it('places top-right close button in LoungeHeader (room view) and workspace top-right (non-room views) and removes bottom-left footer close button', async () => {
+    // 1. Room view: lounge-page-close sits inside LoungeHeader, NOT inside sidebar aside
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      const sidebar = container.querySelector('aside')!
+      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
+      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).not.toBeNull()
+
+      const header = container.querySelector('[data-apsis-lounge-header="true"]')!
+      const headerClose = header.querySelector('[data-testid="lounge-page-close"]')!
+      expect(headerClose).not.toBeNull()
+      expect(headerClose.getAttribute('title')).toBe('Back to chat')
+      expect(headerClose.getAttribute('aria-label')).toBe('Back to chat')
+
+      act(() => {
+        headerClose.click()
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+
+      // 2. Switch to create view -> close button renders floating inside <main>, NOT in sidebar
+      act(() => {
+        container.querySelector('[data-testid="lounge-new-room-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-apsis-lounge-header="true"]')).toBeNull()
+      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
+      const mainEl = container.querySelector('main')!
+      const createClose = mainEl.querySelector('[data-testid="lounge-page-close"]')!
+      expect(createClose).not.toBeNull()
+      act(() => {
+        createClose.click()
+      })
+      expect(onClose).toHaveBeenCalledTimes(2)
+    })
+
+    // 3. Empty view: floating top-right close inside <main>
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter({ scenario: 'empty' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      const sidebar = container.querySelector('aside')!
+      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
+      const emptyClose = container.querySelector('main [data-testid="lounge-page-close"]')!
+      expect(emptyClose).not.toBeNull()
+      act(() => {
+        emptyClose.click()
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    // 4. Unavailable view: floating top-right close inside <main>, and sidebar omits navFooter completely
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter({ scenario: 'unavailable' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      const sidebar = container.querySelector('aside')!
+      expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
+      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).toBeNull()
+      const unavailableClose = container.querySelector('main [data-testid="lounge-page-close"]')!
+      expect(unavailableClose).not.toBeNull()
+      act(() => {
+        unavailableClose.click()
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('enforces Escape close precedence: modal -> drawer -> editable input/mention popover -> clean workspace closes Lounge', async () => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue, dispatchKeyDown, dispatchWindowKeyDown }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, onClose, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      // 1. Open drawer, then open HideHumanIdentity modal inside drawer
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="lounge-drawer-hide-human-toggle"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).not.toBeNull()
+
+      // First Escape: closes modal ONLY (drawer stays open, Lounge does NOT close)
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-drawer-hide-human-modal"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // Second Escape: closes drawer ONLY (Lounge does NOT close)
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // 2. Open compact confirm modal -> Escape closes modal without closing Lounge
+      act(() => {
+        container.querySelector('[data-testid="lounge-header-compact-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // 2b. Open ImageLightboxModal -> Escape closes lightbox without closing Lounge
+      await act(async () => {
+        await adapter.sendMessage({
+          sessionId: 'room-arch-review',
+          text: 'Lightbox check',
+          attachments: [
+            {
+              id: 'att-esc-img',
+              kind: 'image',
+              name: 'esc-shot.png',
+              mimeType: 'image/png',
+              sizeBytes: 64,
+              dataBase64: 'iVBORw0KGgo=',
+              previewUrl: 'data:image/png;base64,iVBORw0KGgo=',
+            },
+          ],
+        })
+        await flushMicrotasks()
+      })
+      act(() => {
+        container.querySelector('button[title="esc-shot.png"]')!.click()
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-image-lightbox"]')).not.toBeNull()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(doc.body.querySelector('[data-testid="lounge-image-lightbox"]')).toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // 3. Focused editable composer / mention popover blocks page Escape close
+      const composer = container.querySelector('[data-testid="lounge-composer-input"]')!
+      act(() => {
+        changeInputValue(composer, '@', 1)
+      })
+      expect(container.querySelector('[data-testid="lounge-mention-popover"]')).not.toBeNull()
+      act(() => {
+        dispatchKeyDown(composer, { key: 'Escape' })
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="lounge-mention-popover"]')).toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // Still focused in textarea -> Escape does NOT close Lounge
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).toHaveBeenCalledTimes(0)
+
+      // Blur textarea -> clean workspace Escape closes Lounge!
+      act(() => {
+        composer.blur()
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
     })
   })
 })

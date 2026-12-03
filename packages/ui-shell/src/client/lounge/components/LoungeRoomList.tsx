@@ -17,7 +17,6 @@ export interface LoungeRoomListProps {
   readonly onSelectRoom: (room: LoungeRoomSummary) => void
   readonly onStartCreate: () => void
   readonly onRefresh?: () => void
-  readonly onClose?: () => void
   readonly t: ShellTranslate
 }
 
@@ -43,7 +42,6 @@ export function LoungeRoomList({
   onSelectRoom,
   onStartCreate,
   onRefresh,
-  onClose,
   t,
 }: LoungeRoomListProps): ReactNode {
   const [query, setQuery] = useState('')
@@ -177,8 +175,8 @@ export function LoungeRoomList({
         )}
       </nav>
 
-      <div className={css.navFooter}>
-        {onRefresh && available && (
+      {onRefresh && available && (
+        <div className={css.navFooter}>
           <button
             type="button"
             className={css.footerBtn}
@@ -201,32 +199,8 @@ export function LoungeRoomList({
             </svg>
             <span>{t('lounge.common.refresh')}</span>
           </button>
-        )}
-
-        {onClose && (
-          <button
-            type="button"
-            className={css.footerBtn}
-            aria-label={t('lounge.close')}
-            data-testid="lounge-page-close"
-            onClick={onClose}
-          >
-            <svg
-              className={css.footerIcon}
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M9.5 3.5 5 8l4.5 4.5" />
-            </svg>
-            <span>{t('lounge.backToChat')}</span>
-          </button>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   )
 }

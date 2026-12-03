@@ -21,12 +21,16 @@ export interface ApsisAttachMenuItem {
   readonly onSelect?: () => void
 }
 
+export type ApsisAttachMenuDirection = 'up' | 'down'
+
 export interface ApsisAttachMenuProps {
   readonly items: readonly ApsisAttachMenuItem[]
   readonly onSelect?: (item: ApsisAttachMenuItem) => void
   readonly open?: boolean
   readonly defaultOpen?: boolean
   readonly onOpenChange?: (open: boolean) => void
+  /** Expansion direction: `'up'` (active bottom composer) or `'down'` (centered Hero composer). Defaults to `'up'`. */
+  readonly direction?: ApsisAttachMenuDirection
   /** Locked L default: `'gooey'`. Automatically degrades to crisp non-filter popover under reduced motion. */
   readonly mode?: ApsisAttachMenuMode
   /** Gooey SVG blur sigma (px). Locked L default: `7`. */
@@ -68,7 +72,11 @@ interface ResolvedGooeySurface {
 }
 
 function readGooeySurfaceTokens(host: Element | null): ResolvedGooeySurface {
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
+  if (
+    typeof document === 'undefined' ||
+    typeof window === 'undefined' ||
+    typeof window.getComputedStyle !== 'function'
+  ) {
     return { fill: 'currentColor', shadow: undefined }
   }
   const parent = host ?? document.documentElement
@@ -93,6 +101,7 @@ export function ApsisAttachMenu({
   open: controlledOpen,
   defaultOpen = false,
   onOpenChange,
+  direction = 'up',
   mode = APSIS_ATTACH_MENU_DEFAULTS.mode,
   gooeyBlurPx = APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx,
   reducedMotion: reducedMotionOverride,
@@ -117,7 +126,19 @@ export function ApsisAttachMenu({
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const prevDirectionRef = useRef<ApsisAttachMenuDirection>(direction)
   const menuId = useId()
+
+  // Close menu cleanly if expansion direction flips (e.g. Hero -> Active transition)
+  // while open so pills never appear detached mid-flight.
+  useEffect(() => {
+    if (prevDirectionRef.current !== direction) {
+      prevDirectionRef.current = direction
+      if (isOpen) {
+        setOpen(false)
+      }
+    }
+  }, [direction, isOpen, setOpen])
 
   // Resolve SVG-safe concrete color & shadow from tokens.css (zero nested backdrop-filter / color-mix bleed).
   const [surface, setSurface] = useState<ResolvedGooeySurface>(() => ({
@@ -206,6 +227,8 @@ export function ApsisAttachMenu({
   )
 
   const effectiveMode: ApsisAttachMenuMode = reducedMotion ? 'glass' : mode
+  const isDown = direction === 'down'
+  const closedPillY = isDown ? -CLOSED_PILL_Y_PX : CLOSED_PILL_Y_PX
   const gooeyTransition = useMemo(() => ({ stiffness: 360, damping: 24, mass: 0.9 }), [])
 
   return (
@@ -214,6 +237,7 @@ export function ApsisAttachMenu({
       className={className ? `${styles.wrap} ${className}` : styles.wrap}
       data-apsis-attach-menu="true"
       data-apsis-attach-mode={effectiveMode}
+      data-apsis-attach-direction={direction}
       data-apsis-attach-open={isOpen ? 'true' : 'false'}
       data-apsis-reduced-motion={reducedMotion ? 'true' : 'false'}
       onKeyDown={handleMenuKeyDown}
@@ -221,6 +245,7 @@ export function ApsisAttachMenu({
       {effectiveMode === 'gooey' ? (
         <div className={styles.gooeyAnchor}>
           <Liquid
+            key={direction}
             blur={gooeyBlurPx}
             contrast={APSIS_ATTACH_MENU_DEFAULTS.gooeyContrast}
             fill={surface.fill}
@@ -232,13 +257,14 @@ export function ApsisAttachMenu({
             aria-label={isOpen ? triggerLabel : undefined}
           >
             {items.map((item, idx) => {
-              const targetY = -(DROP_BASE_OFFSET_PX + idx * DROP_STEP_PX)
+              const offsetPx = DROP_BASE_OFFSET_PX + idx * DROP_STEP_PX
+              const targetY = isDown ? offsetPx : -offsetPx
               const staggerMs = isOpen ? idx * 28 : (items.length - 1 - idx) * 18
               return (
                 <Liquid.Item
                   key={item.id}
                   x={isOpen ? 0 : CLOSED_PILL_X_PX}
-                  y={isOpen ? targetY : CLOSED_PILL_Y_PX}
+                  y={isOpen ? targetY : closedPillY}
                   scale={isOpen ? 1 : CLOSED_PILL_SCALE}
                   radius={PILL_RADIUS_PX}
                   transition={gooeyTransition}

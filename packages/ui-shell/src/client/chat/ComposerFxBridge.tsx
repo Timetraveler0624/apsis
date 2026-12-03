@@ -43,7 +43,33 @@ const NON_TRAILING_CONTAINER_MARKERS =
 const OPEN_COMPOSER_OVERLAY_SELECTOR =
   '[data-composer-overlay] [role="listbox"], [data-composer-overlay] [role="menu"], [data-composer-overlay] [role="option"], [data-composer-overlay] [aria-selected]'
 const IMAGE_ACCEPT_FOCUS_RESTORE_DELAY_MS = 300
+const COMPOSER_BELOW_MIN_H_PX = 160
+const COMPOSER_BELOW_VIEWPORT_GAP_PX = 16
+const COMPOSER_BELOW_CSS_VAR = '--apsis-composer-below-h'
 const EMPTY_ATTACHMENT_IDS: readonly string[] = Object.freeze([])
+
+function findPhaseAncestors(cardEl: HTMLElement): {
+  readonly heroFrameEl: HTMLElement | null
+  readonly contentEl: HTMLElement | null
+} {
+  if (typeof cardEl.closest !== 'function') {
+    return { heroFrameEl: null, contentEl: null }
+  }
+  const heroFrameEl = cardEl.closest<HTMLElement>('[data-apsis-hero-frame]')
+  const contentEl =
+    cardEl.closest<HTMLElement>('[data-conversation-content]') ??
+    cardEl.closest<HTMLElement>('[data-content-phase]')
+  return { heroFrameEl, contentEl }
+}
+
+function isHeroComposer(cardEl: HTMLElement | null): boolean {
+  if (!cardEl) return false
+  const { heroFrameEl, contentEl } = findPhaseAncestors(cardEl)
+  if (heroFrameEl) {
+    return heroFrameEl.getAttribute('data-hero') === 'true'
+  }
+  return contentEl?.getAttribute('data-content-phase') === 'hero'
+}
 
 function hasExpandedPopupControl(el: Element | null): boolean {
   if (!el || typeof el.getAttribute !== 'function') return false
@@ -230,6 +256,7 @@ export function createApsisInputAttachSlot(
     const anchorRef = useRef<HTMLSpanElement | null>(null)
     const cardRef = useRef<HTMLElement | null>(null)
     const activeAcceptOverrideRef = useRef<ActiveAcceptOverride | null>(null)
+    const [isHero, setIsHero] = useState(false)
     const [availability, setAvailability] = useState<{
       readonly canUpload: boolean
       readonly canCommand: boolean
@@ -262,10 +289,44 @@ export function createApsisInputAttachSlot(
       cardEl.setAttribute('data-apsis-attach-active', 'true')
       syncAvailability(cardEl)
 
+      const syncHeroAndBelowHeight = (): void => {
+        const hero = isHeroComposer(cardEl)
+        setIsHero(prev => (prev === hero ? prev : hero))
+        if (
+          hero &&
+          typeof window !== 'undefined' &&
+          typeof window.innerHeight === 'number' &&
+          window.innerHeight > 0 &&
+          typeof cardEl.getBoundingClientRect === 'function' &&
+          cardEl.style &&
+          typeof cardEl.style.setProperty === 'function'
+        ) {
+          const rect = cardEl.getBoundingClientRect()
+          if (rect.height > 0 || rect.bottom > 0) {
+            const belowPx = Math.max(
+              COMPOSER_BELOW_MIN_H_PX,
+              Math.floor(window.innerHeight - rect.bottom - COMPOSER_BELOW_VIEWPORT_GAP_PX),
+            )
+            cardEl.style.setProperty(COMPOSER_BELOW_CSS_VAR, `${belowPx}px`)
+          } else if (typeof cardEl.style.removeProperty === 'function') {
+            cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
+          }
+        } else if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
+          cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
+        }
+      }
+
+      syncHeroAndBelowHeight()
+
       let observer: MutationObserver | null = null
+      let phaseObserver: MutationObserver | null = null
+      let resizeObserver: ResizeObserver | null = null
+      const { heroFrameEl, contentEl } = findPhaseAncestors(cardEl)
+
       if (typeof MutationObserver !== 'undefined') {
         observer = new MutationObserver(() => {
           syncAvailability(cardEl)
+          syncHeroAndBelowHeight()
         })
         observer.observe(cardEl, {
           subtree: true,
@@ -273,12 +334,64 @@ export function createApsisInputAttachSlot(
           attributes: true,
           attributeFilter: ['disabled'],
         })
+
+        if (heroFrameEl || contentEl) {
+          phaseObserver = new MutationObserver(() => {
+            syncHeroAndBelowHeight()
+          })
+          if (heroFrameEl) {
+            phaseObserver.observe(heroFrameEl, {
+              attributes: true,
+              attributeFilter: ['data-hero'],
+            })
+          }
+          if (contentEl && contentEl !== heroFrameEl) {
+            phaseObserver.observe(contentEl, {
+              attributes: true,
+              attributeFilter: ['data-content-phase'],
+            })
+          }
+        }
+      }
+
+      const heroWelcomeEl = heroFrameEl?.querySelector<HTMLElement>('[data-apsis-hero-welcome]') ?? null
+
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => {
+          syncHeroAndBelowHeight()
+        })
+        resizeObserver.observe(cardEl)
+        if (heroFrameEl && heroFrameEl !== cardEl) {
+          resizeObserver.observe(heroFrameEl)
+        }
+        if (heroWelcomeEl && heroWelcomeEl !== cardEl && heroWelcomeEl !== heroFrameEl) {
+          resizeObserver.observe(heroWelcomeEl)
+        }
+      }
+
+      if (heroFrameEl && typeof heroFrameEl.addEventListener === 'function') {
+        heroFrameEl.addEventListener('scroll', syncHeroAndBelowHeight, { passive: true })
+      }
+
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('resize', syncHeroAndBelowHeight)
       }
 
       return () => {
         observer?.disconnect()
+        phaseObserver?.disconnect()
+        resizeObserver?.disconnect()
+        if (heroFrameEl && typeof heroFrameEl.removeEventListener === 'function') {
+          heroFrameEl.removeEventListener('scroll', syncHeroAndBelowHeight)
+        }
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('resize', syncHeroAndBelowHeight)
+        }
         activeAcceptOverrideRef.current?.restore()
         cardEl.removeAttribute('data-apsis-attach-active')
+        if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
+          cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
+        }
         if (cardRef.current === cardEl) {
           cardRef.current = null
         }
@@ -318,6 +431,7 @@ export function createApsisInputAttachSlot(
       <>
         <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
         <ApsisAttachMenu
+          direction={isHero ? 'down' : 'up'}
           mode={APSIS_ATTACH_MENU_DEFAULTS.mode}
           gooeyBlurPx={APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx}
           items={items}

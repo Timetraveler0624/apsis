@@ -717,8 +717,8 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', () => {
-  it('renders left roster with pending counts, switches agents/shared/create views, and invokes onClose', async () => {
-    await withMountedDom(async ({ container, root }) => {
+  it('renders reordered sidebar & tabs (default profile), switches partners/identities/shared/create, and closes via top-right × & Esc', async () => {
+    await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const onClose = vi.fn()
 
@@ -731,6 +731,28 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(container.querySelector('[data-testid="memory-nav-agent-default"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="memory-nav-agent-nova"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="memory-nav-agent-atlas"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="memory-nav-user-personas"]')).not.toBeNull()
+
+      // Master switch is no longer in the left sidebar top; close button is top-right ApsisPageCloseButton
+      const sidebar = container.querySelector('aside')!
+      expect(sidebar.querySelector('[data-testid="memory-page-master-switch"]')).toBeNull()
+      expect(sidebar.querySelector('[data-testid="memory-page-close"]')).toBeNull()
+      const closeBtn = container.querySelector('[data-testid="memory-page-close"]')!
+      expect(closeBtn).not.toBeNull()
+      expect(closeBtn.hasAttribute('data-apsis-page-close')).toBe(true)
+      expect(closeBtn.getAttribute('title')).toBe(tEn('memoryPage.backToChat'))
+
+      // Default tab is now 'profile' and tab bar order is profile -> memories -> growth -> dreaming
+      const tabIds = container
+        .querySelectorAll('[role="tab"]')
+        .map(tab => tab.getAttribute('data-testid'))
+      expect(tabIds).toEqual([
+        'memory-tab-profile',
+        'memory-tab-memories',
+        'memory-tab-growth',
+        'memory-tab-dreaming',
+      ])
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
 
       // Pending growth proposal badges on left roster
       expect(
@@ -741,7 +763,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       )
       expect(container.querySelector('[data-testid="memory-nav-pending-atlas"]')).toBeNull()
 
-      // Switch to Nova and verify header updates
+      // Switch to Nova -> defaults to 'profile' tab, then click 'memories' tab to view Nova's memories
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
         await flushMicrotasks()
@@ -749,7 +771,20 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
         'Nova',
       )
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
+
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
       expect(container.querySelector('[data-testid="memory-item-m_nov0010a1b"]')).not.toBeNull()
+
+      // Switch to My Identities (User Personas) view
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
 
       // Switch to Shared & Maintenance view
       await act(async () => {
@@ -757,6 +792,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="shared-maintenance-view"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="shared-master-switch-card"]')).not.toBeNull()
 
       // Switch to Create Agent view
       await act(async () => {
@@ -765,15 +801,69 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       })
       expect(container.querySelector('[data-testid="agent-create-view"]')).not.toBeNull()
 
-      // Close / back button triggers onClose
+      // Esc inside an input stays passive and does NOT close page
+      const nameInput = container.querySelector('[data-testid="agent-create-display-name"]')!
       act(() => {
-        container.querySelector('[data-testid="memory-page-close"]')!.click()
+        nameInput.focus()
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Blur input -> Esc triggers onClose cleanly
+      act(() => {
+        nameInput.blur()
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(onClose).toHaveBeenCalledTimes(1)
+
+      // Top-right close × button triggers onClose
+      act(() => {
+        closeBtn.click()
+      })
+      expect(onClose).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  it('gives Escape precedence to open modals and drawers before closing ApsisMemoryPage', async () => {
+    await withMountedDom(async ({ container, root, dispatchWindowKeyDown }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+            onClose,
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // Open raw File Inspector drawer
+      await act(async () => {
+        container.querySelector('[data-testid="memory-inspect-files-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="memory-files-drawer"]')).not.toBeNull()
+
+      // First Esc closes only the drawer, NOT the page
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="memory-files-drawer"]')).toBeNull()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Second Esc with no open overlays closes the page
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(onClose).toHaveBeenCalledTimes(1)
     })
   })
 
-  it('toggles Memory Master Switch OFF -> renders paused banner & disables writes -> Re-enable restores writes', async () => {
+  it('toggles Memory Master Switch inside Shared Maintenance OFF -> renders paused banner & disables writes -> Re-enable restores writes', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
 
@@ -782,11 +872,17 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
         await flushMicrotasks()
       })
 
+      // Navigate to Shared & Maintenance where the master switch lives
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks()
+      })
+
       const masterToggle = container.querySelector('[data-testid="memory-page-master-switch"]')!
       expect(masterToggle.getAttribute('aria-checked')).toBe('true')
       expect(container.querySelector('[data-testid="memory-page-disabled-banner"]')).toBeNull()
       expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).toBeNull()
-      expect(container.querySelector('[data-testid="memory-add-toggle-btn"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-nav-shared-paused"]')).toBeNull()
 
       // Toggle master switch OFF
       await act(async () => {
@@ -800,11 +896,22 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
           .querySelector('[data-apsis-memory-page="true"]')
           ?.getAttribute('data-apsis-memory-enabled'),
       ).toBe('false')
+      expect(container.querySelector('[data-testid="memory-nav-shared-paused"]')).not.toBeNull()
       const pausedBanner = container.querySelector('[data-testid="memory-page-disabled-banner"]')
       expect(pausedBanner).not.toBeNull()
       expect(pausedBanner?.textContent).toContain(tEn('memoryPage.disabledBanner.title'))
       expect(pausedBanner?.textContent).toContain(tEn('memoryPage.disabledBanner.desc'))
       expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).not.toBeNull()
+
+      // Switch to default partner -> Memory tab -> Add memory disabled
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-default"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
       expect(container.querySelector('[data-testid="memory-add-toggle-btn"]')!.disabled).toBe(true)
 
       // Check Growth tab "New growth draft" disabled
@@ -834,7 +941,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
     })
   })
 
-  it('reacts to deepLink observable across growth, dreaming, profile, memories, and shared targets', async () => {
+  it('reacts to deepLink observable across growth, dreaming, profile, memories, solo, user-personas, and shared targets', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
       const deepLink = createDeepLinkSubject()
@@ -877,16 +984,23 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       )
       expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
 
-      // 4. Deep-link to Default -> Memories
+      // 4. Deep-link to Default -> Memories & Home 'solo' -> Memories
       await act(async () => {
-        deepLink.push({ target: { agentId: 'default', kind: 'memories' }, seq: 4 })
+        deepLink.push({ target: { agentId: 'default', kind: 'solo' }, seq: 4 })
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="memory-browser-tab"]')).not.toBeNull()
 
-      // 5. Deep-link to Shared
+      // 5. Deep-link to My Identities (user-personas & identities alias)
       await act(async () => {
-        deepLink.push({ target: { kind: 'shared' }, seq: 5 })
+        deepLink.push({ target: { kind: 'user-personas' }, seq: 5 })
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
+
+      // 6. Deep-link to Shared
+      await act(async () => {
+        deepLink.push({ target: { kind: 'shared' }, seq: 6 })
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="shared-maintenance-view"]')).not.toBeNull()
@@ -906,6 +1020,10 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
 
         expect(container.querySelector('[data-apsis-memory-page="true"]')).not.toBeNull()
         if (scenario === 'empty') {
+          await act(async () => {
+            container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+            await flushMicrotasks()
+          })
           expect(container.querySelector('[data-testid="memory-items-empty"]')).not.toBeNull()
         }
         if (scenario === 'disabled') {
@@ -930,7 +1048,13 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       const searchSpy = vi.spyOn(adapter.memory, 'search')
 
       await act(async () => {
-        root.render(createElement(ApsisMemoryPage, { adapter, t: tEn }))
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+            t: tEn,
+          }),
+        )
         await flushMicrotasks()
       })
 
@@ -1009,7 +1133,13 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
 
       await act(async () => {
-        root.render(createElement(ApsisMemoryPage, { adapter, t: tEn }))
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+            t: tEn,
+          }),
+        )
         await flushMicrotasks()
       })
 
@@ -1212,7 +1342,13 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
         const origUpdate = adapter.memory.updateItem.bind(adapter.memory)
 
         await act(async () => {
-          root.render(createElement(ApsisMemoryPage, { adapter, t: tEn }))
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+              t: tEn,
+            }),
+          )
           await flushMicrotasks()
         })
 
@@ -1627,9 +1763,14 @@ describe('DreamingImportTab — Live Progress, Run Now, Historical Pagination & 
       })
       expect(container.querySelector('[data-testid="historical-scan-btn"]')!.disabled).toBe(true)
 
-      // Switch to nova before default's scan finishes
+      // Switch to nova before default's scan finishes (defaults to profile tab, then open dreaming tab)
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-dreaming"]')!.click()
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="historical-scan-btn"]')!.disabled).toBe(false)
@@ -2180,5 +2321,858 @@ describe('MemoryDefaultsSection — Open Memory & Profiles jump button', () => {
       })
       expect(openMemoryPage).toHaveBeenCalledTimes(1)
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8. User Personas ("My Identities") View
+// ---------------------------------------------------------------------------
+
+describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Delete Confirm', () => {
+  it('renders saved personas, sets/clears global default, creates/edits personas, and deletes with confirmation modal', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, dispatchWindowKeyDown }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const onClose = vi.fn()
+      const createSpy = vi.spyOn(adapter.profiles, 'createUserPersona')
+      const updateSpy = vi.spyOn(adapter.profiles, 'updateUserPersona')
+      const deleteSpy = vi.spyOn(adapter.profiles, 'deleteUserPersona')
+      const setDefaultSpy = vi.spyOn(adapter.profiles, 'setActiveUserPersona')
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'user-personas' },
+            onClose,
+            t: tEn,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="user-persona-card-architect"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="user-persona-card-night-reader"]')).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="user-personas-status-bar"]')?.textContent,
+      ).toContain('Architect')
+
+      // Clear global default -> falls back to noDefaultNote
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-clear-default-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(setDefaultSpy).toHaveBeenCalledWith(null)
+      expect(adapter.state.getSnapshot().activeUserPersonaId).toBeNull()
+      expect(
+        container.querySelector('[data-testid="user-personas-status-bar"]')?.textContent,
+      ).toContain(tEn('memoryPage.identities.noDefaultNote'))
+      expect(container.querySelector('[data-testid="memory-nav-identities-count"]')?.textContent).toBe(
+        '2',
+      )
+
+      // Set night-reader as default -> sidebar and card update
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-set-default-night-reader"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(setDefaultSpy).toHaveBeenLastCalledWith('night-reader')
+      expect(adapter.state.getSnapshot().activeUserPersonaId).toBe('night-reader')
+      expect(
+        container.querySelector('[data-testid="memory-nav-user-personas"]')?.textContent,
+      ).toContain('Night Reader')
+
+      // Open create form -> validate invalid slug -> create valid persona
+      act(() => {
+        container.querySelector('[data-testid="user-persona-create-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
+
+      const nameInput = container.querySelector('[data-testid="user-persona-name-input"]')!
+      const slugInput = container.querySelector('[data-testid="user-persona-slug-input"]')!
+      const bioInput = container.querySelector('[data-testid="user-persona-bio-input"]')!
+      const submitBtn = container.querySelector('[data-testid="user-persona-form-submit"]')!
+
+      expect(submitBtn.disabled).toBe(true)
+      act(() => {
+        changeInputValue(nameInput, 'Field Reviewer')
+        changeInputValue(slugInput, 'invalid slug!')
+      })
+      expect(container.querySelector('[data-testid="user-persona-slug-error"]')).not.toBeNull()
+      expect(submitBtn.disabled).toBe(true)
+
+      act(() => {
+        changeInputValue(slugInput, 'field-reviewer')
+        changeInputValue(bioInput, 'Focuses on protocol invariants and edge-case tests.')
+      })
+      expect(container.querySelector('[data-testid="user-persona-slug-error"]')).toBeNull()
+      expect(submitBtn.disabled).toBe(false)
+
+      await act(async () => {
+        submitBtn.click()
+        await flushMicrotasks()
+      })
+      expect(createSpy).toHaveBeenCalledWith({
+        displayName: 'Field Reviewer',
+        bio: 'Focuses on protocol invariants and edge-case tests.',
+        personaId: 'field-reviewer',
+      })
+      expect(container.querySelector('[data-testid="user-persona-card-field-reviewer"]')).not.toBeNull()
+
+      // Edit newly created persona
+      act(() => {
+        container.querySelector('[data-testid="user-persona-edit-field-reviewer"]')!.click()
+      })
+      const editNameInput = container.querySelector('[data-testid="user-persona-name-input"]')!
+      const editBioInput = container.querySelector('[data-testid="user-persona-bio-input"]')!
+      act(() => {
+        changeInputValue(editNameInput, 'Lead Reviewer')
+        changeInputValue(editBioInput, 'Reviews contracts and regression suites.')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith(
+        'field-reviewer',
+        expect.objectContaining({
+          displayName: 'Lead Reviewer',
+          bio: 'Reviews contracts and regression suites.',
+        }),
+      )
+      expect(
+        container.querySelector('[data-testid="user-persona-card-field-reviewer"]')?.textContent,
+      ).toContain('Lead Reviewer')
+
+      // Delete persona -> opens MemoryConfirmModal; Escape closes modal first without closing page
+      act(() => {
+        container.querySelector('[data-testid="user-persona-delete-field-reviewer"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-delete-modal"]')).not.toBeNull()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="user-persona-delete-modal"]')).toBeNull()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Re-open delete modal and confirm deletion
+      act(() => {
+        container.querySelector('[data-testid="user-persona-delete-field-reviewer"]')!.click()
+      })
+      const deleteModal = container.querySelector('[data-testid="user-persona-delete-modal"]')!
+      const confirmDeleteBtn = deleteModal
+        .querySelectorAll('button')
+        .find(b => b.textContent === tEn('memoryPage.identities.delete'))!
+      await act(async () => {
+        confirmDeleteBtn.click()
+        await flushMicrotasks()
+      })
+      expect(deleteSpy).toHaveBeenCalledWith('field-reviewer')
+      expect(container.querySelector('[data-testid="user-persona-card-field-reviewer"]')).toBeNull()
+    })
+  })
+
+  it('surfaces avatarDeferredError cleanly when persona creation succeeds but uploadUserAvatar fails', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      vi.spyOn(adapter.profiles, 'uploadUserAvatar').mockRejectedValueOnce(
+        new Error('Disk quota exceeded'),
+      )
+
+      // Provide lightweight raster decode + canvas stubs for prepareAvatarUploadPayload in pure-Node DOM
+      const g = globalThis as Record<string, unknown>
+      const prevCreateImageBitmap = g.createImageBitmap
+      const origCreateElement = doc.createElement.bind(doc)
+      const tinyPngB64 = Buffer.from(new Uint8Array(64).fill(7)).toString('base64')
+      g.createImageBitmap = async () => ({ width: 512, height: 512, close: vi.fn() })
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === 'canvas') {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ clearRect: vi.fn(), drawImage: vi.fn() }),
+            toDataURL: () => `data:image/png;base64,${tinyPngB64}`,
+          } as unknown as ReturnType<typeof origCreateElement>
+        }
+        return origCreateElement(tag)
+      }) as typeof doc.createElement
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'user-personas' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        act(() => {
+          container.querySelector('[data-testid="user-persona-create-btn"]')!.click()
+        })
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-testid="user-persona-name-input"]')!,
+            'Photo Persona',
+          )
+        })
+
+        const fileInput = container.querySelector('[data-testid="user-persona-avatar-input"]')!
+        const fakeFile = Object.assign(new Blob([new Uint8Array(128)], { type: 'image/png' }), {
+          name: 'portrait.png',
+        })
+        fileInput.files = [fakeFile]
+        await act(async () => {
+          fileInput.dispatchEvent({
+            type: 'change',
+            bubbles: true,
+            cancelable: true,
+            defaultPrevented: false,
+            propagationStopped: false,
+            target: fileInput,
+            currentTarget: fileInput,
+            relatedTarget: null,
+            key: '',
+            code: '',
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            metaKey: false,
+            preventDefault() {},
+            stopPropagation() {},
+          })
+          await flushMicrotasks(12)
+        })
+
+        await act(async () => {
+          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+          await flushMicrotasks(12)
+        })
+
+        // Persona was created AND deferred avatar warning is surfaced without losing the persona
+        expect(
+          adapter.state.getSnapshot().userPersonas.some(p => p.personaId === 'photo-persona'),
+        ).toBe(true)
+        const warningBanner = container.querySelector(
+          '[data-testid="user-persona-avatar-deferred-error"]',
+        )
+        expect(warningBanner).not.toBeNull()
+        expect(warningBanner?.textContent).toContain(tEn('memoryPage.identities.avatarDeferredError'))
+      } finally {
+        g.createImageBitmap = prevCreateImageBitmap
+        doc.createElement = origCreateElement
+      }
+    })
+  })
+
+  it('[P2-04] sends dirty-diff patches in edit mode so untouched fields are never clobbered', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const updateSpy = vi.spyOn(adapter.profiles, 'updateUserPersona')
+      const uploadSpy = vi.spyOn(adapter.profiles, 'uploadUserAvatar')
+
+      const g = globalThis as Record<string, unknown>
+      const prevCreateImageBitmap = g.createImageBitmap
+      const origCreateElement = doc.createElement.bind(doc)
+      const tinyPngB64 = Buffer.from(new Uint8Array(64).fill(9)).toString('base64')
+      g.createImageBitmap = async () => ({ width: 256, height: 256, close: vi.fn() })
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === 'canvas') {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ clearRect: vi.fn(), drawImage: vi.fn() }),
+            toDataURL: () => `data:image/png;base64,${tinyPngB64}`,
+          } as unknown as ReturnType<typeof origCreateElement>
+        }
+        return origCreateElement(tag)
+      }) as typeof doc.createElement
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'user-personas' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // 1. Change ONLY displayName on 'architect' -> patch omits bio and avatar
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+        })
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-testid="user-persona-name-input"]')!,
+            'Principal Architect',
+          )
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+          await flushMicrotasks()
+        })
+
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+        const nameOnlyPatch = updateSpy.mock.calls[0]?.[1]
+        expect(updateSpy.mock.calls[0]?.[0]).toBe('architect')
+        expect(nameOnlyPatch).toEqual({ displayName: 'Principal Architect' })
+        expect(nameOnlyPatch && 'bio' in nameOnlyPatch).toBe(false)
+        expect(nameOnlyPatch && 'avatar' in nameOnlyPatch).toBe(false)
+
+        // 2. Upload ONLY a new avatar on 'night-reader' without editing name/bio -> skips updateUserPersona
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-night-reader"]')!.click()
+        })
+        const fileInput = container.querySelector('[data-testid="user-persona-avatar-input"]')!
+        const fakeFile = Object.assign(new Blob([new Uint8Array(96)], { type: 'image/png' }), {
+          name: 'avatar-only.png',
+        })
+        fileInput.files = [fakeFile]
+        await act(async () => {
+          fileInput.dispatchEvent({
+            type: 'change',
+            bubbles: true,
+            cancelable: true,
+            defaultPrevented: false,
+            propagationStopped: false,
+            target: fileInput,
+            currentTarget: fileInput,
+            relatedTarget: null,
+            key: '',
+            code: '',
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            metaKey: false,
+            preventDefault() {},
+            stopPropagation() {},
+          })
+          await flushMicrotasks(12)
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+          await flushMicrotasks(12)
+        })
+
+        expect(updateSpy).toHaveBeenCalledTimes(1)
+        expect(uploadSpy).toHaveBeenCalledTimes(1)
+        expect(uploadSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ personaId: 'night-reader' }),
+        )
+      } finally {
+        g.createImageBitmap = prevCreateImageBitmap
+        doc.createElement = origCreateElement
+      }
+    })
+  })
+
+  it('[P2-05] generation-fences slow avatar decode and late save callbacks across persona switches', async () => {
+    await withMountedDom(async ({ container, doc, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const uploadSpy = vi.spyOn(adapter.profiles, 'uploadUserAvatar')
+
+      const g = globalThis as Record<string, unknown>
+      const prevCreateImageBitmap = g.createImageBitmap
+      const origCreateElement = doc.createElement.bind(doc)
+      const personaAPngB64 = Buffer.from(new Uint8Array(64).fill(5)).toString('base64')
+      let resolveBitmap!: (bitmap: { width: number; height: number; close: () => void }) => void
+      g.createImageBitmap = () =>
+        new Promise<{ width: number; height: number; close: () => void }>(resolve => {
+          resolveBitmap = resolve
+        })
+      doc.createElement = ((tag: string) => {
+        if (tag.toLowerCase() === 'canvas') {
+          return {
+            width: 0,
+            height: 0,
+            getContext: () => ({ clearRect: vi.fn(), drawImage: vi.fn() }),
+            toDataURL: () => `data:image/png;base64,${personaAPngB64}`,
+          } as unknown as ReturnType<typeof origCreateElement>
+        }
+        return origCreateElement(tag)
+      }) as typeof doc.createElement
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'user-personas' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // 1. Start slow avatar decode on Persona A ('architect'), then immediately switch to Persona B ('night-reader')
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+        })
+        const fileInputA = container.querySelector('[data-testid="user-persona-avatar-input"]')!
+        fileInputA.files = [
+          Object.assign(new Blob([new Uint8Array(128)], { type: 'image/png' }), {
+            name: 'persona-a.png',
+          }),
+        ]
+        await act(async () => {
+          fileInputA.dispatchEvent({
+            type: 'change',
+            bubbles: true,
+            cancelable: true,
+            defaultPrevented: false,
+            propagationStopped: false,
+            target: fileInputA,
+            currentTarget: fileInputA,
+            relatedTarget: null,
+            key: '',
+            code: '',
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            metaKey: false,
+            preventDefault() {},
+            stopPropagation() {},
+          })
+          await flushMicrotasks(6)
+        })
+        expect(typeof resolveBitmap).toBe('function')
+        expect(container.querySelector('[data-testid="user-persona-avatar-upload"]')!.disabled).toBe(
+          true,
+        )
+
+        // Switch to Persona B before Persona A's decode finishes
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-night-reader"]')!.click()
+        })
+        expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
+          'Night Reader',
+        )
+        expect(container.querySelector('[data-testid="user-persona-avatar-upload"]')!.disabled).toBe(
+          false,
+        )
+
+        // Resolve Persona A's stale decode -> MUST NOT leak into Persona B's draft
+        await act(async () => {
+          resolveBitmap({ width: 512, height: 512, close: vi.fn() })
+          await flushMicrotasks(12)
+        })
+        expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
+          'Night Reader',
+        )
+        expect(container.querySelector('[data-testid="user-persona-avatar-clear"]')).toBeNull()
+
+        // Saving Persona B after editing bio MUST NOT upload Persona A's stale decoded avatar
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-testid="user-persona-bio-input"]')!,
+            'Updated B bio only.',
+          )
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(uploadSpy).not.toHaveBeenCalled()
+
+        // 2. Start slow save on Persona A ('architect'), switch to Persona B ('night-reader') mid-flight
+        const origUpdate = adapter.profiles.updateUserPersona.bind(adapter.profiles)
+        let resolveSlowSave!: (record: Awaited<ReturnType<typeof origUpdate>>) => void
+        vi.spyOn(adapter.profiles, 'updateUserPersona').mockImplementationOnce(
+          () =>
+            new Promise(resolve => {
+              resolveSlowSave = resolve
+            }),
+        )
+
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-architect"]')!.click()
+        })
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-testid="user-persona-name-input"]')!,
+            'Architect In-Flight',
+          )
+        })
+        act(() => {
+          container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
+        })
+
+        // Switch to Persona B before Persona A's save resolves
+        act(() => {
+          container.querySelector('[data-testid="user-persona-edit-night-reader"]')!.click()
+        })
+        expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
+          'Night Reader',
+        )
+        expect(container.querySelector('[data-testid="user-persona-form-submit"]')!.disabled).toBe(
+          false,
+        )
+
+        // Resolve Persona A's late save -> MUST NOT close or clobber Persona B's open edit form
+        await act(async () => {
+          resolveSlowSave({
+            personaId: 'architect',
+            displayName: 'Architect In-Flight',
+            bio: 'Systems design',
+          })
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
+        expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
+          'Night Reader',
+        )
+      } finally {
+        g.createImageBitmap = prevCreateImageBitmap
+        doc.createElement = origCreateElement
+      }
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 9. SharedMaintenanceView — Card Order & Memory Bundle Export/Import
+// ---------------------------------------------------------------------------
+
+describe('SharedMaintenanceView — Master Switch Card & Memory Bundle Export/Import UI', () => {
+  it('enforces card order, desktop pickDirectory, export/merge/replace confirm modal, ambiguous availableSlugs recovery, and disabled guard', async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevDesktop = g.apsisDesktop
+
+    try {
+      // 1. Browser mode (no apsisDesktop.pickDirectory): Browse buttons hidden
+      delete g.apsisDesktop
+      await withMountedDom(async ({ container, root }) => {
+        const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'shared' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // Exact card order in SharedMaintenanceView
+        const cardOrder = container
+          .querySelectorAll('[data-testid="shared-maintenance-view"] section')
+          .map(sec => sec.getAttribute('data-testid'))
+        expect(cardOrder).toEqual([
+          'shared-master-switch-card',
+          'shared-facts-card',
+          'shared-bundle-card',
+          'shared-conflicts-card',
+          'shared-tombstones-card',
+          'shared-storage-card',
+        ])
+
+        expect(container.querySelector('[data-testid="memory-bundle-export-browse"]')).toBeNull()
+        expect(container.querySelector('[data-testid="memory-bundle-import-browse"]')).toBeNull()
+        expect(container.querySelector('[data-testid="shared-bundle-card"]')?.textContent).toContain(
+          tEn('memoryPage.bundle.browseHint'),
+        )
+      })
+
+      // 2. Desktop mode (apsisDesktop.pickDirectory present): full export, merge, replace confirm, ambiguous recovery, disabled guard
+      const pickDirectory = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\nova-export' })
+        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\nova-export' })
+      g.apsisDesktop = {
+        platform: 'win32',
+        getGlobalHotkey: vi.fn(),
+        setGlobalHotkey: vi.fn(),
+        resetGlobalHotkey: vi.fn(),
+        pickDirectory,
+      }
+
+      await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+        const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+        const exportSpy = vi.spyOn(adapter.memory, 'exportBundle')
+        const importSpy = vi.spyOn(adapter.memory, 'importBundle')
+
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'shared' },
+              t: tEn,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // Export flow with desktop Browse… + overwrite
+        const exportBrowseBtn = container.querySelector('[data-testid="memory-bundle-export-browse"]')!
+        expect(exportBrowseBtn).not.toBeNull()
+        await act(async () => {
+          exportBrowseBtn.click()
+          await flushMicrotasks()
+        })
+        expect(pickDirectory).toHaveBeenCalledTimes(1)
+        expect(container.querySelector('[data-testid="memory-bundle-export-dir"]')!.value).toBe(
+          'D:\\backups\\nova-export',
+        )
+
+        act(() => {
+          changeSelectValue(
+            container.querySelector('[data-testid="memory-bundle-export-agent"]')!,
+            'nova',
+          )
+          container.querySelector('[data-testid="memory-bundle-export-overwrite"]')!.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-export-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(exportSpy).toHaveBeenCalledWith({
+          agentId: 'nova',
+          destinationDir: 'D:\\backups\\nova-export',
+          overwrite: true,
+        })
+        expect(
+          container.querySelector('[data-testid="memory-bundle-export-result"]')?.textContent,
+        ).toContain('D:\\backups\\nova-export')
+
+        // Import merge flow with desktop Browse… + includeShared
+        const importBrowseBtn = container.querySelector('[data-testid="memory-bundle-import-browse"]')!
+        await act(async () => {
+          importBrowseBtn.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="memory-bundle-import-dir"]')!.value).toBe(
+          'D:\\backups\\nova-export',
+        )
+
+        act(() => {
+          container.querySelector('[data-testid="memory-bundle-import-include-shared"]')!.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="memory-bundle-replace-modal"]')).toBeNull()
+        expect(importSpy).toHaveBeenLastCalledWith({
+          agentId: 'default',
+          sourceBundleDir: 'D:\\backups\\nova-export',
+          mode: 'merge',
+          includeShared: true,
+        })
+
+        // Import replace mode -> opens danger MemoryConfirmModal -> confirm runs replace & shows snapshotDir
+        const replaceRadio = container
+          .querySelector('[data-testid="memory-bundle-import-mode"]')!
+          .querySelector('[data-segment-value="replace"]')!
+        act(() => {
+          replaceRadio.click()
+        })
+        act(() => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+        })
+        const replaceModal = container.querySelector('[data-testid="memory-bundle-replace-modal"]')!
+        expect(replaceModal).not.toBeNull()
+        expect(replaceModal.textContent).toContain('.snapshots/pre-import-*')
+
+        const confirmReplaceBtn = replaceModal
+          .querySelectorAll('button')
+          .find(b => b.textContent === tEn('memoryPage.bundle.replaceConfirmAction'))!
+        await act(async () => {
+          confirmReplaceBtn.click()
+          await flushMicrotasks()
+        })
+        expect(container.querySelector('[data-testid="memory-bundle-replace-modal"]')).toBeNull()
+        expect(importSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            agentId: 'default',
+            mode: 'replace',
+          }),
+        )
+        expect(
+          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
+        ).toContain('.snapshots/pre-import-')
+
+        // Ambiguous bundle recovery -> switches sourceAgentId control into <select> populated with availableSlugs
+        const mergeRadio = container
+          .querySelector('[data-testid="memory-bundle-import-mode"]')!
+          .querySelector('[data-segment-value="merge"]')!
+        act(() => {
+          mergeRadio.click()
+          changeInputValue(
+            container.querySelector('[data-testid="memory-bundle-import-dir"]')!,
+            'D:\\backups\\ambiguous-multi-bundle',
+          )
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(
+          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
+        ).toContain(tEn('memoryPage.bundle.ambiguousHint'))
+
+        const sourceAgentControl = container.querySelector(
+          '[data-testid="memory-bundle-import-source-agent"]',
+        )!
+        expect(sourceAgentControl.tagName).toBe('SELECT')
+        expect(sourceAgentControl.options.map(opt => opt.value)).toEqual(['nova', 'atlas'])
+
+        act(() => {
+          changeSelectValue(sourceAgentControl, 'atlas')
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(importSpy).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            sourceBundleDir: 'D:\\backups\\ambiguous-multi-bundle',
+            sourceAgentId: 'atlas',
+            mode: 'merge',
+          }),
+        )
+        expect(
+          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
+        ).toContain('Imported')
+
+        // Disable memory master switch -> Import controls disabled with calm disabledNotice, Export still enabled
+        await act(async () => {
+          container.querySelector('[data-testid="memory-page-master-switch"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(
+          container.querySelector('[data-testid="memory-bundle-import-disabled"]')?.textContent,
+        ).toContain(tEn('memoryPage.bundle.disabledNotice'))
+        expect(container.querySelector('[data-testid="memory-bundle-import-btn"]')!.disabled).toBe(
+          true,
+        )
+        expect(container.querySelector('[data-testid="memory-bundle-export-btn"]')!.disabled).toBe(
+          false,
+        )
+      })
+    } finally {
+      if (prevDesktop === undefined) {
+        delete g.apsisDesktop
+      } else {
+        g.apsisDesktop = prevDesktop
+      }
+    }
+  })
+
+  it('[P2-06 & V1] clears importSourceAgentId on manual or picked directory changes and deduplicates Card 1 master switch title', async () => {
+    const g = globalThis as Record<string, unknown>
+    const prevDesktop = g.apsisDesktop
+
+    try {
+      const pickDirectory = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\picked-clean-bundle' })
+      g.apsisDesktop = {
+        platform: 'win32',
+        getGlobalHotkey: vi.fn(),
+        setGlobalHotkey: vi.fn(),
+        resetGlobalHotkey: vi.fn(),
+        pickDirectory,
+      }
+
+      await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
+        const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+        const importSpy = vi.spyOn(adapter.memory, 'importBundle')
+
+        await act(async () => {
+          root.render(
+            createElement(ApsisMemoryPage, {
+              adapter,
+              initialSelection: { kind: 'shared' },
+              t: tZh,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // V1: Card 1 header title and inner SettingsRow label must NOT duplicate "长期记忆总开关"
+        const masterCard = container.querySelector('[data-testid="shared-master-switch-card"]')!
+        const cardTitle = masterCard.querySelector('h3')?.textContent
+        expect(cardTitle).toBe(tZh('memoryPage.shared.masterSwitchTitle'))
+        const switchEl = masterCard.querySelector('[data-testid="memory-page-master-switch"]')!
+        expect(switchEl.getAttribute('aria-label')).toBe(tZh('settings.memory.core.enabled'))
+        expect(switchEl.getAttribute('aria-label')).not.toBe(cardTitle)
+        expect(masterCard.textContent).toContain(tZh('settings.memory.core.enabled'))
+
+        // 1. Trigger ambiguous bundle so sourceAgentId becomes 'atlas'
+        const importDirInput = container.querySelector('[data-testid="memory-bundle-import-dir"]')!
+        act(() => {
+          changeInputValue(importDirInput, 'D:\\backups\\ambiguous-multi-bundle')
+        })
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        const sourceSelect = container.querySelector(
+          '[data-testid="memory-bundle-import-source-agent"]',
+        )!
+        expect(sourceSelect.tagName).toBe('SELECT')
+        act(() => {
+          changeSelectValue(sourceSelect, 'atlas')
+        })
+        expect(sourceSelect.value).toBe('atlas')
+
+        // 2. Manual directory change MUST clear both ambiguousSlugs AND importSourceAgentId
+        act(() => {
+          changeInputValue(importDirInput, 'D:\\backups\\single-clean-bundle')
+        })
+        const sourceAfterManual = container.querySelector(
+          '[data-testid="memory-bundle-import-source-agent"]',
+        )!
+        expect(sourceAfterManual.tagName).toBe('INPUT')
+        expect(sourceAfterManual.value).toBe('')
+
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        const payloadAfterManual = importSpy.mock.calls[importSpy.mock.calls.length - 1]?.[0]
+        expect(payloadAfterManual).toEqual(
+          expect.objectContaining({ sourceBundleDir: 'D:\\backups\\single-clean-bundle' }),
+        )
+        expect(payloadAfterManual && 'sourceAgentId' in payloadAfterManual).toBe(false)
+
+        // 3. Desktop pickDirectory MUST ALSO clear stale importSourceAgentId
+        act(() => {
+          changeInputValue(sourceAfterManual, 'stale-partner-slug')
+        })
+        expect(sourceAfterManual.value).toBe('stale-partner-slug')
+
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-browse"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(importDirInput.value).toBe('D:\\backups\\picked-clean-bundle')
+        expect(
+          container.querySelector('[data-testid="memory-bundle-import-source-agent"]')!.value,
+        ).toBe('')
+
+        await act(async () => {
+          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
+          await flushMicrotasks()
+        })
+        const payloadAfterPick = importSpy.mock.calls[importSpy.mock.calls.length - 1]?.[0]
+        expect(payloadAfterPick).toEqual(
+          expect.objectContaining({ sourceBundleDir: 'D:\\backups\\picked-clean-bundle' }),
+        )
+        expect(payloadAfterPick && 'sourceAgentId' in payloadAfterPick).toBe(false)
+      })
+    } finally {
+      if (prevDesktop === undefined) {
+        delete g.apsisDesktop
+      } else {
+        g.apsisDesktop = prevDesktop
+      }
+    }
   })
 })

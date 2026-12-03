@@ -10,10 +10,11 @@ import {
 } from 'react'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
 import {
+  ApsisPageCloseButton,
   SettingsBadge,
   SettingsBanner,
   SettingsButton,
-  SettingsToggle,
+  usePageEscapeToClose,
 } from '../../settings/components/SettingsControls.js'
 import { normalizeHexColor } from '../avatar-utils.js'
 import {
@@ -37,6 +38,7 @@ import {
   useMemoryPageTranslator,
 } from './MemoryPageShared.js'
 import { SharedMaintenanceView } from './SharedMaintenanceView.js'
+import { UserPersonasView } from './UserPersonasView.js'
 import css from './ApsisMemoryPage.module.css'
 
 export interface MemoryPageDeepLinkEnvelope {
@@ -60,10 +62,10 @@ const NOOP_SUB = (): (() => void) => NOOP_UNSUB
 const NULL_SNAP = (): MemoryPageDeepLinkEnvelope | null => null
 
 const TAB_LABEL_KEYS: Readonly<Record<MemoryPageTab, ApsisShellLocaleKey>> = {
+  profile: 'memoryPage.tab.profile',
   memories: 'memoryPage.tab.memories',
   growth: 'memoryPage.tab.growth',
   dreaming: 'memoryPage.tab.dreaming',
-  profile: 'memoryPage.tab.profile',
 }
 
 const SAFE_APSIS_VAR_RE = /^var\(--apsis-[a-z0-9-]+\)$/i
@@ -93,6 +95,8 @@ export function ApsisMemoryPage({
 }: ApsisMemoryPageProps): ReactNode {
   const state = useMemoryPageState(adapter)
   const t = useMemoryPageTranslator(adapter, explicitT)
+
+  usePageEscapeToClose(onClose)
 
   const subscribeDeepLink = useCallback(
     (listener: () => void) => (deepLink ? deepLink.subscribe(listener) : NOOP_SUB()),
@@ -205,11 +209,19 @@ export function ApsisMemoryPage({
   const selectedDreamingRunning = selectedAgentMemoryView?.dreaming?.state === 'running'
   const conflictCount = state.memorySnapshot?.conflictFiles?.length ?? 0
 
+  const activeUserPersona = useMemo(
+    () =>
+      state.activeUserPersonaId
+        ? state.userPersonas.find(p => p.personaId === state.activeUserPersonaId) ?? null
+        : null,
+    [state.activeUserPersonaId, state.userPersonas],
+  )
+
   const handleSelectAgent = useCallback((agentId: string) => {
     setSelection(prev => ({
       kind: 'agent',
       agentId,
-      tab: prev.kind === 'agent' ? prev.tab : 'memories',
+      tab: prev.kind !== 'agent' || prev.agentId !== agentId ? 'profile' : prev.tab,
     }))
   }, [])
 
@@ -224,7 +236,7 @@ export function ApsisMemoryPage({
   const handleAgentDeleted = useCallback(
     (nextFallbackId: string) => {
       const targetId = nextFallbackId.trim() || fallbackAgentId
-      setSelection({ kind: 'agent', agentId: targetId, tab: 'memories' })
+      setSelection({ kind: 'agent', agentId: targetId, tab: 'profile' })
     },
     [fallbackAgentId],
   )
@@ -243,7 +255,7 @@ export function ApsisMemoryPage({
   )
 
   const handleCancelCreate = useCallback(() => {
-    setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'memories' })
+    setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'profile' })
   }, [fallbackAgentId])
 
   return (
@@ -255,104 +267,139 @@ export function ApsisMemoryPage({
     >
       {/* Left Navigation Column */}
       <aside className={css.navColumn} aria-label={t('memoryPage.nav.aria')}>
-        <div className={css.navHeader}>
+        <div className={cx(css.navHeader, onClose && css.navHeaderWithClose)}>
           <h1 className={css.navTitle}>{t('memoryPage.title')}</h1>
-
-          <div
-            className={css.masterSwitchRow}
-            title={state.memoryEnabledWritable ? undefined : t('memoryPage.masterSwitch.readOnly')}
-          >
-            <div className={css.masterSwitchMeta}>
-              <span className={css.masterSwitchLabel}>{t('memoryPage.masterSwitch.label')}</span>
-              <span className={css.masterSwitchState}>
-                {toggleBusy
-                  ? t('memoryPage.masterSwitch.toggling')
-                  : state.memoryEnabled
-                    ? t('memoryPage.masterSwitch.on')
-                    : t('memoryPage.masterSwitch.off')}
-              </span>
-            </div>
-            <SettingsToggle
-              checked={state.memoryEnabled}
-              disabled={!state.memoryEnabledWritable || toggleBusy}
-              ariaLabel={t('memoryPage.masterSwitch.label')}
-              data-testid="memory-page-master-switch"
-              onChange={next => void handleToggleMemoryEnabled(next)}
-            />
-          </div>
         </div>
 
-        <nav className={css.navScroll} aria-label={t('memoryPage.nav.agentsGroup')}>
-          <span className={css.navGroupLabel}>{t('memoryPage.nav.agentsGroup')}</span>
+        <nav className={css.navScroll} aria-label={t('memoryPage.nav.aria')}>
+          {/* Partners Section */}
+          <div className={css.navSection}>
+            <span className={css.navGroupLabel}>{t('memoryPage.nav.agentsGroup')}</span>
 
-          <div className={css.agentList}>
-            {state.profiles.map(profile => {
-              const active =
-                selection.kind === 'agent' && selection.agentId === profile.agentId
-              const pendingCount =
-                state.memorySnapshot?.agents?.[profile.agentId]?.pendingGrowthProposals?.length ?? 0
-              const safeDot = sanitizeDotColor(profile.accentColor)
-              const dotStyle: CSSProperties | undefined = safeDot
-                ? ({ '--apsis-agent-dot': safeDot } as CSSProperties)
-                : undefined
+            <div className={css.agentList}>
+              {state.profiles.map(profile => {
+                const active =
+                  selection.kind === 'agent' && selection.agentId === profile.agentId
+                const pendingCount =
+                  state.memorySnapshot?.agents?.[profile.agentId]?.pendingGrowthProposals?.length ?? 0
+                const safeDot = sanitizeDotColor(profile.accentColor)
+                const dotStyle: CSSProperties | undefined = safeDot
+                  ? ({ '--apsis-agent-dot': safeDot } as CSSProperties)
+                  : undefined
 
-              return (
-                <button
-                  key={profile.agentId}
-                  type="button"
-                  aria-current={active ? 'page' : undefined}
-                  data-testid={`memory-nav-agent-${profile.agentId}`}
-                  data-active={active ? 'true' : 'false'}
-                  className={cx(css.navItem, active && css.navItemActive)}
-                  onClick={() => handleSelectAgent(profile.agentId)}
-                >
-                  <AgentAvatarBadge
-                    displayName={profile.displayName}
-                    avatar={profile.avatar}
-                    accentColor={profile.accentColor}
-                    size="sm"
-                  />
-                  <span className={css.agentName}>{profile.displayName}</span>
-                  <span className={css.agentDot} style={dotStyle} aria-hidden="true" />
-                  {pendingCount > 0 && (
-                    <span
-                      className={css.navCountPill}
-                      title={t('memoryPage.nav.pendingProposalsBadge', { count: pendingCount })}
-                      data-testid={`memory-nav-pending-${profile.agentId}`}
-                    >
-                      {pendingCount}
-                    </span>
-                  )}
-                </button>
-              )
-            })}
+                return (
+                  <button
+                    key={profile.agentId}
+                    type="button"
+                    aria-current={active ? 'page' : undefined}
+                    data-testid={`memory-nav-agent-${profile.agentId}`}
+                    data-active={active ? 'true' : 'false'}
+                    className={cx(css.navItem, active && css.navItemActive)}
+                    onClick={() => handleSelectAgent(profile.agentId)}
+                  >
+                    <AgentAvatarBadge
+                      displayName={profile.displayName}
+                      avatar={profile.avatar}
+                      accentColor={profile.accentColor}
+                      size="sm"
+                    />
+                    <span className={css.agentName}>{profile.displayName}</span>
+                    <span className={css.agentDot} style={dotStyle} aria-hidden="true" />
+                    {pendingCount > 0 && (
+                      <span
+                        className={css.navCountPill}
+                        title={t('memoryPage.nav.pendingProposalsBadge', { count: pendingCount })}
+                        data-testid={`memory-nav-pending-${profile.agentId}`}
+                      >
+                        {pendingCount}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+
+            <button
+              type="button"
+              aria-current={selection.kind === 'create-agent' ? 'page' : undefined}
+              data-testid="memory-nav-create-agent"
+              data-active={selection.kind === 'create-agent' ? 'true' : 'false'}
+              className={cx(
+                css.navItem,
+                css.createNavBtn,
+                selection.kind === 'create-agent' && css.navItemActive,
+              )}
+              onClick={() => setSelection({ kind: 'create-agent' })}
+            >
+              <svg
+                className={css.navIcon}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <path d="M8 3.5v9M3.5 8h9" />
+              </svg>
+              <span className={css.agentName}>{t('memoryPage.nav.createAgent')}</span>
+            </button>
           </div>
 
-          <button
-            type="button"
-            aria-current={selection.kind === 'create-agent' ? 'page' : undefined}
-            data-testid="memory-nav-create-agent"
-            data-active={selection.kind === 'create-agent' ? 'true' : 'false'}
-            className={cx(
-              css.navItem,
-              css.createNavBtn,
-              selection.kind === 'create-agent' && css.navItemActive,
-            )}
-            onClick={() => setSelection({ kind: 'create-agent' })}
-          >
-            <svg
-              className={css.navIcon}
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              aria-hidden="true"
+          <div className={css.navDivider} role="separator" />
+
+          {/* My Identities Section */}
+          <div className={css.navSection}>
+            <span className={css.navGroupLabel}>{t('memoryPage.nav.identitiesGroup')}</span>
+
+            <button
+              type="button"
+              aria-current={selection.kind === 'user-personas' ? 'page' : undefined}
+              data-testid="memory-nav-user-personas"
+              data-active={selection.kind === 'user-personas' ? 'true' : 'false'}
+              title={
+                state.userPersonas.length > 0
+                  ? t('memoryPage.nav.identitiesCount', { count: state.userPersonas.length })
+                  : t('memoryPage.identities.noDefaultNote')
+              }
+              className={cx(css.navItem, selection.kind === 'user-personas' && css.navItemActive)}
+              onClick={() => setSelection({ kind: 'user-personas' })}
             >
-              <path d="M8 3.5v9M3.5 8h9" />
-            </svg>
-            <span className={css.agentName}>{t('memoryPage.nav.createAgent')}</span>
-          </button>
+              {activeUserPersona ? (
+                <AgentAvatarBadge
+                  displayName={activeUserPersona.displayName}
+                  avatar={activeUserPersona.avatar}
+                  size="sm"
+                />
+              ) : (
+                <svg
+                  className={css.navIcon}
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="5.5" r="2.75" />
+                  <path d="M3.25 13a4.75 4.75 0 0 1 9.5 0" />
+                </svg>
+              )}
+              <span className={css.agentName}>
+                {activeUserPersona ? activeUserPersona.displayName : t('memoryPage.nav.identities')}
+              </span>
+              {activeUserPersona ? (
+                <span className={css.navDefaultPill} data-testid="memory-nav-identities-default">
+                  {t('memoryPage.identities.defaultBadge')}
+                </span>
+              ) : state.userPersonas.length > 0 ? (
+                <span className={css.navCountPill} data-testid="memory-nav-identities-count">
+                  {state.userPersonas.length}
+                </span>
+              ) : null}
+            </button>
+          </div>
         </nav>
 
         <div className={css.navFooter}>
@@ -378,42 +425,26 @@ export function ApsisMemoryPage({
               <circle cx="10.5" cy="8" r="2.75" />
             </svg>
             <span className={css.agentName}>{t('memoryPage.nav.shared')}</span>
+            {!state.memoryEnabled && (
+              <span
+                className={css.navPausedDot}
+                title={t('memoryPage.masterSwitch.off')}
+                data-testid="memory-nav-shared-paused"
+                aria-hidden="true"
+              />
+            )}
             {conflictCount > 0 && (
               <span className={css.navConflictPill} data-testid="memory-nav-conflicts-count">
                 {conflictCount}
               </span>
             )}
           </button>
-
-          {onClose && (
-            <button
-              type="button"
-              className={css.backBtn}
-              aria-label={t('memoryPage.close')}
-              data-testid="memory-page-close"
-              onClick={onClose}
-            >
-              <svg
-                className={css.navIcon}
-                viewBox="0 0 16 16"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-              >
-                <path d="M9.5 3.5 5 8l4.5 4.5" />
-              </svg>
-              <span>{t('memoryPage.backToChat')}</span>
-            </button>
-          )}
         </div>
       </aside>
 
       {/* Right Detail Pane */}
       <main className={css.detailPane}>
-        <div className={css.detailInner}>
+        <div className={cx(css.detailInner, onClose && css.detailInnerWithClose)}>
           {toggleError && (
             <SettingsBanner tone="danger" data-testid="memory-page-toggle-error">
               {toggleError}
@@ -580,6 +611,8 @@ export function ApsisMemoryPage({
             </>
           )}
 
+          {selection.kind === 'user-personas' && <UserPersonasView adapter={adapter} t={t} />}
+
           {selection.kind === 'create-agent' && (
             <AgentCreateView
               adapter={adapter}
@@ -592,6 +625,15 @@ export function ApsisMemoryPage({
           {selection.kind === 'shared' && <SharedMaintenanceView adapter={adapter} t={t} />}
         </div>
       </main>
+
+      {onClose && (
+        <ApsisPageCloseButton
+          className={css.pageCloseSlot}
+          label={t('memoryPage.backToChat')}
+          onClose={onClose}
+          data-testid="memory-page-close"
+        />
+      )}
     </div>
   )
 }

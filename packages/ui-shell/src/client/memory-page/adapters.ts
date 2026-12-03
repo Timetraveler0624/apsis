@@ -5,12 +5,17 @@ import {
   type ApsisAgentProfileSnapshotLike,
   type ApsisAgentProfileSummaryLike,
   type ApsisCreateAgentProfileInputLike,
+  type ApsisCreateUserPersonaInputLike,
   type ApsisCustomBundleBackupSummaryLike,
+  type ApsisExportMemoryBundleInputLike,
+  type ApsisExportMemoryBundleResultLike,
   type ApsisForgetItemResultLike,
   type ApsisGetAgentProfileResultLike,
   type ApsisGrowthProposalSummaryLike,
   type ApsisHistoricalSessionPreviewItemLike,
   type ApsisHistoricalSessionsPreviewLike,
+  type ApsisImportMemoryBundleInputLike,
+  type ApsisImportMemoryBundleResultLike,
   type ApsisLastErrorLike,
   type ApsisListGrowthProposalsOptionsLike,
   type ApsisListMemoryFilesResultLike,
@@ -43,8 +48,12 @@ import {
   type ApsisUpdateAgentProfileInputLike,
   type ApsisUpdateMemoryItemOptionsLike,
   type ApsisUpdateMemoryItemResultLike,
+  type ApsisUpdateUserPersonaInputLike,
   type ApsisUploadAgentAvatarInputLike,
   type ApsisUploadAgentAvatarResultLike,
+  type ApsisUploadUserPersonaAvatarInputLike,
+  type ApsisUploadUserPersonaAvatarResultLike,
+  type ApsisUserPersonaRecordLike,
   type HostObservable,
 } from '../chat/apsis-stores.js'
 import { detectDocumentLocale } from '../i18n.js'
@@ -323,6 +332,12 @@ export function createLiveMemoryPageAdapter(
     const defaultAgentId =
       agentsSnapshot?.defaultAgentId ?? memorySnapshot?.defaultAgentId ?? 'default'
     const activeAgentId = agentsSnapshot?.activeAgentId ?? defaultAgentId
+    const userPersonas = agentsSnapshot?.userPersonas ?? []
+    const activeUserPersonaId =
+      typeof agentsSnapshot?.activeUserPersonaId === 'string' &&
+      agentsSnapshot.activeUserPersonaId.trim()
+        ? agentsSnapshot.activeUserPersonaId.trim()
+        : null
 
     return {
       memoryAvailable: Boolean(clients.memory),
@@ -338,6 +353,8 @@ export function createLiveMemoryPageAdapter(
       profiles,
       activeAgentId,
       defaultAgentId,
+      userPersonas,
+      activeUserPersonaId,
       availablePresets: agentsSnapshot?.availablePresets ?? [],
       customBundleBackups: agentsSnapshot?.customBundleBackups ?? [],
       lastMemoryError: memorySnapshot?.lastError ?? null,
@@ -900,6 +917,41 @@ export function createLiveMemoryPageAdapter(
         }
         throw new Error('Memory client does not support readDiagnosticTraces')
       },
+      async exportBundle(opts: ApsisExportMemoryBundleInputLike): Promise<ApsisExportMemoryBundleResultLike> {
+        const client = requireMemoryClient()
+        if (typeof client.exportBundle === 'function') {
+          return client.exportBundle(opts)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisExportMemoryBundleResultLike>(
+            {
+              action: 'export_bundle',
+              destinationDir: opts.destinationDir,
+              ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}),
+              ...(opts.overwrite !== undefined ? { overwrite: opts.overwrite } : {}),
+            },
+            { skipRefresh: true },
+          )
+        }
+        throw new Error('Memory client does not support exportBundle')
+      },
+      async importBundle(opts: ApsisImportMemoryBundleInputLike): Promise<ApsisImportMemoryBundleResultLike> {
+        const client = requireMemoryClient()
+        if (typeof client.importBundle === 'function') {
+          return client.importBundle(opts)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisImportMemoryBundleResultLike>({
+            action: 'import_bundle',
+            sourceBundleDir: opts.sourceBundleDir,
+            ...(opts.agentId !== undefined ? { agentId: opts.agentId } : {}),
+            ...(opts.sourceAgentId !== undefined ? { sourceAgentId: opts.sourceAgentId } : {}),
+            ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
+            ...(opts.includeShared !== undefined ? { includeShared: opts.includeShared } : {}),
+          })
+        }
+        throw new Error('Memory client does not support importBundle')
+      },
       async clearLastError() {
         const client = requireMemoryClient()
         if (typeof client.clearLastError === 'function') {
@@ -1018,6 +1070,83 @@ export function createLiveMemoryPageAdapter(
           return client.uploadAvatar(input)
         }
         throw new Error('Agent profile client does not support uploadAvatar')
+      },
+      async listUserPersonas() {
+        const client = requireAgentProfileClient()
+        if (typeof client.listUserPersonas === 'function') {
+          return client.listUserPersonas()
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<{
+            readonly activeUserPersonaId: string | null
+            readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
+          }>({ action: 'list_user_personas' }, { skipRefresh: true })
+        }
+        const snap = client.store.getSnapshot()
+        return {
+          activeUserPersonaId: snap?.activeUserPersonaId ?? null,
+          userPersonas: snap?.userPersonas ?? [],
+        }
+      },
+      async createUserPersona(input: ApsisCreateUserPersonaInputLike) {
+        const client = requireAgentProfileClient()
+        if (typeof client.createUserPersona === 'function') {
+          return client.createUserPersona(input)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisUserPersonaRecordLike>({
+            action: 'create_user_persona',
+            input,
+          })
+        }
+        throw new Error('Agent profile client does not support createUserPersona')
+      },
+      async updateUserPersona(personaId: string, patch: ApsisUpdateUserPersonaInputLike) {
+        const client = requireAgentProfileClient()
+        if (typeof client.updateUserPersona === 'function') {
+          return client.updateUserPersona(personaId, patch)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisUserPersonaRecordLike>({
+            action: 'update_user_persona',
+            personaId,
+            patch,
+          })
+        }
+        throw new Error('Agent profile client does not support updateUserPersona')
+      },
+      async deleteUserPersona(personaId: string) {
+        const client = requireAgentProfileClient()
+        if (typeof client.deleteUserPersona === 'function') {
+          return client.deleteUserPersona(personaId)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<{
+            readonly deletedPersonaId: string
+            readonly activeUserPersonaId: string | null
+          }>({ action: 'delete_user_persona', personaId })
+        }
+        throw new Error('Agent profile client does not support deleteUserPersona')
+      },
+      async setActiveUserPersona(personaId: string | null) {
+        const client = requireAgentProfileClient()
+        if (typeof client.setActiveUserPersona === 'function') {
+          return client.setActiveUserPersona(personaId)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<{ readonly activeUserPersonaId: string | null }>({
+            action: 'set_active_user_persona',
+            personaId,
+          })
+        }
+        throw new Error('Agent profile client does not support setActiveUserPersona')
+      },
+      async uploadUserAvatar(input: ApsisUploadUserPersonaAvatarInputLike) {
+        const client = requireAgentProfileClient()
+        if (typeof client.uploadUserAvatar === 'function') {
+          return client.uploadUserAvatar(input)
+        }
+        throw new Error('Agent profile client does not support uploadUserAvatar')
       },
       async writeManagedPersona(agentId, content) {
         const client = requireAgentProfileClient()
@@ -2149,6 +2278,52 @@ export function createMockMemoryPageAdapter(
         },
       ]
 
+  const userPersonas: ApsisUserPersonaRecordLike[] = isEmpty
+    ? []
+    : [
+        {
+          personaId: 'architect',
+          displayName: 'Architect',
+          bio: 'Prefers concise design trade-offs, explicit contracts, and verifiable test matrices.',
+          createdAt: '2026-10-12T09:00:00.000Z',
+          updatedAt: new Date(nowMs - 86_400_000 * 2).toISOString(),
+        },
+        {
+          personaId: 'night-reader',
+          displayName: 'Night Reader',
+          bio: 'Enjoys exploratory technical reading and calm late-night brainstorming.',
+          createdAt: '2026-11-01T21:30:00.000Z',
+          updatedAt: new Date(nowMs - 86_400_000).toISOString(),
+        },
+      ]
+  let activeUserPersonaId: string | null = isEmpty ? null : 'architect'
+
+  const exportedBundles = new Map<
+    string,
+    { readonly agentSlugs: string[]; readonly files: string[]; readonly hasShared: boolean }
+  >()
+
+  const normalizeMockBundleKey = (rawDir: string): string =>
+    rawDir.trim().replace(/\\/g, '/').replace(/\/+$/u, '').toLowerCase()
+
+  const generateUniquePersonaSlug = (displayName: string): string => {
+    const ascii = displayName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .replace(/^[^a-z0-9]+/, '')
+      .slice(0, 40)
+    const base = isValidAgentSlug(ascii) ? ascii : 'user-persona'
+    const taken = new Set(userPersonas.map(p => p.personaId))
+    if (!taken.has(base)) return base
+    let suffix = 2
+    while (taken.has(`${base}-${String(suffix)}`)) {
+      suffix += 1
+    }
+    return `${base}-${String(suffix)}`
+  }
+
   const buildSnapshots = (): {
     readonly memorySnapshot: ApsisMemorySnapshotLike
     readonly agentsSnapshot: ApsisAgentProfileSnapshotLike
@@ -2230,6 +2405,8 @@ export function createMockMemoryPageAdapter(
       defaultAgentId,
       activeAgentId,
       profiles: profilesList,
+      activeUserPersonaId,
+      userPersonas: [...userPersonas],
       availablePresets: MOCK_AVAILABLE_PRESETS,
       sessions: {},
       customBundleBackups: [...customBundleBackups],
@@ -2255,6 +2432,8 @@ export function createMockMemoryPageAdapter(
       profiles: agentsSnapshot.profiles ?? [],
       activeAgentId,
       defaultAgentId,
+      userPersonas: agentsSnapshot.userPersonas ?? [],
+      activeUserPersonaId: agentsSnapshot.activeUserPersonaId ?? null,
       availablePresets: agentsSnapshot.availablePresets ?? [],
       customBundleBackups: agentsSnapshot.customBundleBackups ?? [],
       lastMemoryError,
@@ -3081,6 +3260,118 @@ export function createMockMemoryPageAdapter(
           .slice(0, limit)
       },
 
+      async exportBundle(
+        opts: ApsisExportMemoryBundleInputLike,
+      ): Promise<ApsisExportMemoryBundleResultLike> {
+        const dir = typeof opts.destinationDir === 'string' ? opts.destinationDir.trim() : ''
+        if (!dir) {
+          throw createCodedError(
+            'Export destination directory is required.',
+            'APSIS_PATH_INVALID',
+            400,
+          )
+        }
+        const agent = ensureAgent(opts.agentId)
+        const key = normalizeMockBundleKey(dir)
+        const existing = exportedBundles.get(key)
+        if (existing && opts.overwrite !== true) {
+          throw createCodedError(
+            `Export destination "${dir}" is not empty. Pass overwrite: true to overwrite.`,
+            'APSIS_MEMORY_EXPORT_TARGET_NOT_EMPTY',
+            409,
+          )
+        }
+        const fileMap = buildAgentFileMap(agent)
+        const exportedFiles = [...fileMap.entries()]
+          .filter(([, info]) => info.kind !== 'conflict')
+          .map(([relPath]) => relPath)
+          .sort()
+        const mergedSlugs = existing
+          ? [...new Set([...existing.agentSlugs, agent.profile.agentId])]
+          : [agent.profile.agentId]
+        exportedBundles.set(key, {
+          agentSlugs: mergedSlugs,
+          files: exportedFiles,
+          hasShared: exportedFiles.some(f => f.startsWith('shared/')),
+        })
+        return {
+          exportedFiles,
+          destinationDir: dir,
+        }
+      },
+
+      async importBundle(
+        opts: ApsisImportMemoryBundleInputLike,
+      ): Promise<ApsisImportMemoryBundleResultLike> {
+        assertMemoryWriteAllowed()
+        const dir = typeof opts.sourceBundleDir === 'string' ? opts.sourceBundleDir.trim() : ''
+        if (!dir) {
+          throw createCodedError(
+            'Source bundle directory is required.',
+            'APSIS_PATH_INVALID',
+            400,
+          )
+        }
+        const target = ensureAgent(opts.agentId)
+        const sourceAgentId = opts.sourceAgentId?.trim() || ''
+        const key = normalizeMockBundleKey(dir)
+        const saved = exportedBundles.get(key)
+
+        if (!sourceAgentId) {
+          if (key.includes('ambiguous')) {
+            const availableSlugs =
+              target.profile.agentId === 'default' ? ['nova', 'atlas'] : ['default', 'nova']
+            const err = createCodedError(
+              `Bundle does not contain "agents/${target.profile.agentId}" and holds multiple agents (${availableSlugs.join(', ')}). Specify sourceAgentId explicitly.`,
+              'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT',
+              400,
+            ) as Error & { availableSlugs?: readonly string[] }
+            err.availableSlugs = availableSlugs
+            throw err
+          }
+          if (
+            saved &&
+            saved.agentSlugs.length > 1 &&
+            !saved.agentSlugs.includes(target.profile.agentId)
+          ) {
+            const err = createCodedError(
+              `Bundle does not contain "agents/${target.profile.agentId}" and holds multiple agents (${saved.agentSlugs.join(', ')}). Specify sourceAgentId explicitly.`,
+              'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT',
+              400,
+            ) as Error & { availableSlugs?: readonly string[] }
+            err.availableSlugs = [...saved.agentSlugs]
+            throw err
+          }
+        }
+
+        const modeUsed: 'merge' | 'replace' = opts.mode === 'replace' ? 'replace' : 'merge'
+        idSeq += 1
+        const ts = nowMs + idSeq * 1000
+        const snapshotDir =
+          modeUsed === 'replace'
+            ? `~/.apsis/memory/.snapshots/pre-import-${target.profile.agentId}-${String(idSeq)}`
+            : null
+        const importedFiles = [
+          `agents/${target.profile.agentId}/CORE.md`,
+          `agents/${target.profile.agentId}/items/facts_and_prefs.md`,
+          ...(opts.includeShared ? ['shared/facts.md'] : []),
+        ]
+        diagnosticTraces.unshift({
+          ts: new Date(ts).toISOString(),
+          kind: 'governance',
+          agentId: target.profile.agentId,
+          action: 'import_bundle',
+          outcome: `${modeUsed}:${String(importedFiles.length)}_files`,
+          elapsedMs: 36,
+        })
+        emitState()
+        return {
+          importedFiles,
+          snapshotDir,
+          modeUsed,
+        }
+      },
+
       async clearLastError(): Promise<{ readonly cleared: boolean }> {
         const hadError = lastMemoryError !== null
         lastMemoryError = null
@@ -3316,6 +3607,189 @@ export function createMockMemoryPageAdapter(
         }
         emitState()
         return { avatar, profile: agent.profile }
+      },
+
+      async listUserPersonas() {
+        return {
+          activeUserPersonaId,
+          userPersonas: [...userPersonas],
+        }
+      },
+
+      async createUserPersona(
+        input: ApsisCreateUserPersonaInputLike,
+      ): Promise<ApsisUserPersonaRecordLike> {
+        const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : ''
+        if (!displayName || displayName.length > 80) {
+          throw createCodedError(
+            'User persona displayName must be 1–80 characters.',
+            'APSIS_AGENT_BAD_REQUEST',
+            400,
+          )
+        }
+        const bio = typeof input.bio === 'string' ? input.bio.trim() : ''
+        if (bio.length > 1000) {
+          throw createCodedError(
+            'User persona bio cannot exceed 1000 characters.',
+            'APSIS_AGENT_BAD_REQUEST',
+            400,
+          )
+        }
+        let personaId: string
+        if (typeof input.personaId === 'string' && input.personaId.trim()) {
+          personaId = input.personaId.trim()
+          if (!isValidAgentSlug(personaId)) {
+            throw createCodedError(
+              `Invalid user persona slug "${input.personaId}".`,
+              'APSIS_AGENT_BAD_REQUEST',
+              400,
+            )
+          }
+          if (userPersonas.some(p => p.personaId === personaId)) {
+            throw createCodedError(
+              `User persona "${personaId}" already exists.`,
+              'APSIS_AGENT_CONFLICT',
+              409,
+            )
+          }
+        } else {
+          personaId = generateUniquePersonaSlug(displayName)
+        }
+
+        idSeq += 1
+        const ts = new Date(nowMs + idSeq * 1000).toISOString()
+        const trimmedAvatar =
+          typeof input.avatar === 'string' && input.avatar.trim() ? input.avatar.trim() : undefined
+        const created: ApsisUserPersonaRecordLike = {
+          personaId,
+          displayName,
+          bio,
+          ...(trimmedAvatar ? { avatar: trimmedAvatar } : {}),
+          createdAt: ts,
+          updatedAt: ts,
+        }
+        userPersonas.push(created)
+        emitState()
+        return created
+      },
+
+      async updateUserPersona(
+        personaId: string,
+        patch: ApsisUpdateUserPersonaInputLike,
+      ): Promise<ApsisUserPersonaRecordLike> {
+        const key = personaId.trim()
+        const idx = userPersonas.findIndex(p => p.personaId === key)
+        if (idx < 0) {
+          throw createCodedError(`User persona "${key}" not found.`, 'APSIS_AGENT_NOT_FOUND', 404)
+        }
+        const cur = userPersonas[idx]!
+        let nextName = cur.displayName
+        if (patch.displayName !== undefined) {
+          const trimmed = patch.displayName.trim()
+          if (!trimmed || trimmed.length > 80) {
+            throw createCodedError(
+              'User persona displayName must be 1–80 characters.',
+              'APSIS_AGENT_BAD_REQUEST',
+              400,
+            )
+          }
+          nextName = trimmed
+        }
+        let nextBio = cur.bio
+        if (patch.bio !== undefined) {
+          const trimmed = patch.bio.trim()
+          if (trimmed.length > 1000) {
+            throw createCodedError(
+              'User persona bio cannot exceed 1000 characters.',
+              'APSIS_AGENT_BAD_REQUEST',
+              400,
+            )
+          }
+          nextBio = trimmed
+        }
+        const nextAvatar =
+          patch.avatar === null
+            ? undefined
+            : patch.avatar !== undefined
+              ? patch.avatar.trim() || undefined
+              : cur.avatar
+
+        idSeq += 1
+        const ts = new Date(nowMs + idSeq * 1000).toISOString()
+        const updated: ApsisUserPersonaRecordLike = {
+          personaId: cur.personaId,
+          displayName: nextName,
+          bio: nextBio,
+          ...(nextAvatar ? { avatar: nextAvatar } : {}),
+          ...(cur.createdAt ? { createdAt: cur.createdAt } : {}),
+          updatedAt: ts,
+        }
+        userPersonas[idx] = updated
+        emitState()
+        return updated
+      },
+
+      async deleteUserPersona(personaId: string) {
+        const key = personaId.trim()
+        const idx = userPersonas.findIndex(p => p.personaId === key)
+        if (idx < 0) {
+          throw createCodedError(`User persona "${key}" not found.`, 'APSIS_AGENT_NOT_FOUND', 404)
+        }
+        userPersonas.splice(idx, 1)
+        if (activeUserPersonaId === key) {
+          activeUserPersonaId = null
+        }
+        emitState()
+        return { deletedPersonaId: key, activeUserPersonaId }
+      },
+
+      async setActiveUserPersona(personaId: string | null) {
+        if (personaId === null || personaId.trim() === '') {
+          activeUserPersonaId = null
+          emitState()
+          return { activeUserPersonaId: null }
+        }
+        const key = personaId.trim()
+        if (!userPersonas.some(p => p.personaId === key)) {
+          throw createCodedError(`User persona "${key}" not found.`, 'APSIS_AGENT_NOT_FOUND', 404)
+        }
+        activeUserPersonaId = key
+        emitState()
+        return { activeUserPersonaId }
+      },
+
+      async uploadUserAvatar(
+        input: ApsisUploadUserPersonaAvatarInputLike,
+      ): Promise<ApsisUploadUserPersonaAvatarResultLike> {
+        const key = input.personaId.trim()
+        const idx = userPersonas.findIndex(p => p.personaId === key)
+        if (idx < 0) {
+          throw createCodedError(`User persona "${key}" not found.`, 'APSIS_AGENT_NOT_FOUND', 404)
+        }
+        if (
+          input.mimeType !== 'image/png' &&
+          input.mimeType !== 'image/jpeg' &&
+          input.mimeType !== 'image/webp'
+        ) {
+          throw createCodedError('Unsupported avatar MIME type.', 'APSIS_AGENT_BAD_REQUEST', 400)
+        }
+        const bytes = estimateBase64DecodedBytes(input.dataBase64)
+        if (bytes <= 0 || bytes > MAX_AVATAR_DECODED_BYTES) {
+          throw createCodedError(
+            'Avatar payload exceeds 300 KiB limit.',
+            'APSIS_AGENT_PAYLOAD_TOO_LARGE',
+            413,
+          )
+        }
+        const avatar = `data:${input.mimeType};base64,${input.dataBase64.replace(/\s+/g, '')}`
+        const updated: ApsisUserPersonaRecordLike = {
+          ...userPersonas[idx]!,
+          avatar,
+          updatedAt: new Date(nowMs + (++idSeq) * 1000).toISOString(),
+        }
+        userPersonas[idx] = updated
+        emitState()
+        return { avatar, persona: updated }
       },
 
       async writeManagedPersona(agentId: string, content: string): Promise<ApsisPersonaReadResultLike> {

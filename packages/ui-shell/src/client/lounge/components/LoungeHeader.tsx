@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import { SettingsButton } from '../../settings/components/SettingsControls.js'
+import {
+  ApsisPageCloseButton,
+  SettingsButton,
+} from '../../settings/components/SettingsControls.js'
 import { isRoomRelayActive, type LoungeRoomSummary } from '../types.js'
 import {
   cx,
@@ -16,6 +19,7 @@ export interface LoungeHeaderProps {
   readonly compacting?: boolean
   readonly onToggleDrawer: () => void
   readonly onRequestCompact: () => void
+  readonly onClose?: () => void
   readonly t: ShellTranslate
 }
 
@@ -25,6 +29,7 @@ export function LoungeHeader({
   compacting = false,
   onToggleDrawer,
   onRequestCompact,
+  onClose,
   t,
 }: LoungeHeaderProps): ReactNode {
   const relayActive = isRoomRelayActive(room.relay)
@@ -151,6 +156,17 @@ export function LoungeHeader({
         >
           {t('lounge.header.settingsTrigger')}
         </SettingsButton>
+
+        {onClose && (
+          <>
+            <span className={css.closeDivider} aria-hidden="true" />
+            <ApsisPageCloseButton
+              label={t('lounge.backToChat')}
+              onClose={onClose}
+              data-testid="lounge-page-close"
+            />
+          </>
+        )}
       </div>
     </header>
   )

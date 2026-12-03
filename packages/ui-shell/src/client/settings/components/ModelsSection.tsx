@@ -1,4 +1,13 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type MouseEvent,
+  type ReactNode,
+} from 'react'
 import type { ApsisModelSlotViewLike } from '../../chat/apsis-stores.js'
 import type { ShellTranslate } from '../../i18n.js'
 import type {
@@ -11,10 +20,12 @@ import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
   SettingsRow,
   SettingsSectionHeader,
+  SettingsSegment,
   SettingsSelect,
   settingsControlsCss as css,
   useSettingsObservable,
@@ -23,6 +34,42 @@ import {
 } from './SettingsControls.js'
 
 const ROUTE_DELIMITER = '::'
+
+export type SettingsProvidersFilter = 'configured' | 'all'
+
+/**
+ * Classifies whether a provider row is already active, configured, custom-added,
+ * or carrying models/custom endpoints/diagnostics so it surfaces upfront ahead of
+ * unconfigured built-in providers.
+ */
+export function isConfiguredOrCustomProvider(row: SettingsProviderRow): boolean {
+  return (
+    row.active ||
+    row.keyConfigured ||
+    row.removable ||
+    row.models.length > 0 ||
+    Boolean(row.baseURL && row.baseURL !== row.defaultBaseURL) ||
+    Boolean(row.error) ||
+    (row.configured && row.settingsPath.length > 0)
+  )
+}
+
+function matchesProviderQuery(row: SettingsProviderRow, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true
+  if (
+    row.displayName.toLowerCase().includes(normalizedQuery) ||
+    row.provider.toLowerCase().includes(normalizedQuery) ||
+    (row.baseURL?.toLowerCase().includes(normalizedQuery) ?? false) ||
+    (row.defaultBaseURL?.toLowerCase().includes(normalizedQuery) ?? false)
+  ) {
+    return true
+  }
+  return row.models.some(
+    model =>
+      model.id.toLowerCase().includes(normalizedQuery) ||
+      (model.name?.toLowerCase().includes(normalizedQuery) ?? false),
+  )
+}
 
 function encodeRouteValue(provider: string, model: string): string {
   const p = provider.trim()
@@ -236,30 +283,39 @@ function ProviderRowEditor({
     })
   }
 
+  const handleCardHeaderClick = (event: MouseEvent<HTMLDivElement>): void => {
+    if (row.editable === false) return
+    const target = event.target as { closest?: (selector: string) => unknown } | null
+    if (target?.closest?.('button, a, input, select, textarea')) return
+    onToggleExpand()
+  }
+
+  const endpointDisplay = row.baseURL || row.defaultBaseURL
+  const isCustomProvider = row.removable
+
   return (
-    <div className={css.itemRow} data-apsis-provider-row={row.provider}>
-      <div className={css.itemHeader}>
-        <div className={css.itemMain}>
-          <div className={css.itemTitleRow}>
-            <span className={css.itemTitle}>{row.displayName}</span>
-            {showProviderIdTag && <span className={css.inlineCode}>{row.provider}</span>}
-            <SettingsBadge tone={row.active ? 'success' : 'neutral'} dot>
-              {row.active
-                ? t('settings.models.providers.statusActive')
-                : t('settings.models.providers.statusInactive')}
-            </SettingsBadge>
-            <SettingsBadge tone={row.keyConfigured ? 'success' : 'warn'}>
-              {row.keyConfigured
-                ? row.keyMasked || t('settings.models.providers.keyStored')
-                : t('settings.models.providers.keyMissing')}
-            </SettingsBadge>
-            <SettingsBadge tone="neutral">
-              {t('settings.models.providers.modelsCount', { count: row.models.length })}
-            </SettingsBadge>
-          </div>
-          {(row.baseURL || row.defaultBaseURL) && (
-            <span className={css.itemSub}>{row.baseURL || row.defaultBaseURL}</span>
-          )}
+    <div
+      className={expanded ? `${css.compactCard} ${css.compactCardExpanded}` : css.compactCard}
+      data-apsis-provider-row={row.provider}
+      data-provider-expanded={expanded ? 'true' : 'false'}
+    >
+      <div
+        className={
+          row.editable !== false
+            ? `${css.compactCardHead} ${css.compactCardHeadInteractive}`
+            : css.compactCardHead
+        }
+        onClick={handleCardHeaderClick}
+      >
+        <div className={css.compactCardTitleGroup}>
+          <span className={css.compactCardTitle} title={row.displayName}>
+            {row.displayName}
+          </span>
+          <SettingsBadge tone={row.active ? 'success' : 'neutral'} dot>
+            {row.active
+              ? t('settings.models.providers.statusActive')
+              : t('settings.models.providers.statusInactive')}
+          </SettingsBadge>
         </div>
 
         <div className={css.itemActions}>
@@ -279,6 +335,29 @@ function ProviderRowEditor({
           )}
         </div>
       </div>
+
+      <div className={css.compactCardMeta}>
+        <SettingsBadge tone={row.keyConfigured ? 'success' : 'warn'}>
+          {row.keyConfigured
+            ? row.keyMasked || t('settings.models.providers.keyStored')
+            : t('settings.models.providers.keyMissing')}
+        </SettingsBadge>
+        <SettingsBadge tone="neutral">
+          {t('settings.models.providers.modelsCount', { count: row.models.length })}
+        </SettingsBadge>
+        {isCustomProvider && (
+          <SettingsBadge tone="warm">
+            {t('settings.models.providers.customBadge')}
+          </SettingsBadge>
+        )}
+        {expanded && showProviderIdTag && <span className={css.inlineCode}>{row.provider}</span>}
+      </div>
+
+      {expanded && endpointDisplay && (
+        <span className={css.compactCardSub} title={endpointDisplay}>
+          {endpointDisplay}
+        </span>
+      )}
 
       {row.error && <SettingsBanner tone="warn">{row.error}</SettingsBanner>}
 
@@ -540,7 +619,14 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const t = useSettingsTranslator(adapter, explicitT)
   const state = useSettingsObservable(adapter.models.state)
 
-  const [expandedProviderId, setExpandedProviderId] = useState<string | null>(null)
+  const [expandedProvider, setExpandedProvider] = useState<{
+    readonly providerId: string
+    readonly section: 'configured' | 'builtin'
+  } | null>(null)
+  const expandedProviderId = expandedProvider?.providerId ?? null
+  const [providerQuery, setProviderQuery] = useState('')
+  const [providerFilter, setProviderFilter] = useState<SettingsProvidersFilter>('all')
+  const [builtinsOpenOverride, setBuiltinsOpenOverride] = useState<boolean | null>(null)
   const [addFormOpen, setAddFormOpen] = useState(false)
   const [newProviderId, setNewProviderId] = useState('')
   const [newBaseUrl, setNewBaseUrl] = useState('')
@@ -553,6 +639,7 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const [slotSaving, setSlotSaving] = useState<'organizer' | 'judge' | null>(null)
   const [slotError, setSlotError] = useState<string | null>(null)
 
+  const providerSearchId = useId()
   const newProviderIdInputId = useId()
   const newBaseUrlInputId = useId()
   const newProtocolSelectId = useId()
@@ -564,6 +651,51 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
       void adapter.models.load()
     }
   }, [adapter, state.status])
+
+  const normalizedProviderQuery = providerQuery.trim().toLowerCase()
+  const hasProviderQuery = normalizedProviderQuery.length > 0
+
+  const allConfiguredCount = useMemo(
+    () => state.providers.filter(isConfiguredOrCustomProvider).length,
+    [state.providers],
+  )
+
+  const { configuredRows, unconfiguredRows } = useMemo(() => {
+    const configured: SettingsProviderRow[] = []
+    const unconfigured: SettingsProviderRow[] = []
+    for (const row of state.providers) {
+      if (!matchesProviderQuery(row, normalizedProviderQuery)) continue
+      const isPinnedExpanded = expandedProvider?.providerId === row.provider
+      if (isPinnedExpanded && expandedProvider.section === 'builtin' && providerFilter === 'all') {
+        // Keep an expanded built-in card pinned in place while editing so saving an API key
+        // never unmounts ProviderRowEditor and wipes unsaved baseURL/protocol/model drafts.
+        unconfigured.push(row)
+      } else if (isPinnedExpanded && expandedProvider.section === 'configured') {
+        configured.push(row)
+      } else if (isConfiguredOrCustomProvider(row)) {
+        configured.push(row)
+      } else {
+        unconfigured.push(row)
+      }
+    }
+    return { configuredRows: configured, unconfiguredRows: unconfigured }
+  }, [expandedProvider, normalizedProviderQuery, providerFilter, state.providers])
+
+  const hasPinnedBuiltinExpanded =
+    providerFilter === 'all' &&
+    expandedProvider?.section === 'builtin' &&
+    unconfiguredRows.some(row => row.provider === expandedProvider.providerId)
+
+  const autoExpandBuiltins =
+    (hasProviderQuery && unconfiguredRows.length > 0) ||
+    allConfiguredCount === 0 ||
+    hasPinnedBuiltinExpanded
+
+  useEffect(() => {
+    setBuiltinsOpenOverride(null)
+  }, [hasProviderQuery, allConfiguredCount === 0])
+
+  const builtinsExpanded = builtinsOpenOverride ?? autoExpandBuiltins
 
   const filteredCatalogGroups = useMemo<readonly SettingsModelCatalogGroup[]>(() => {
     const q = slotFilter.trim().toLowerCase()
@@ -597,8 +729,9 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
       })
       setNewProviderId('')
       setNewBaseUrl('')
+      setProviderQuery('')
       setAddFormOpen(false)
-      setExpandedProviderId(id)
+      setExpandedProvider({ providerId: id, section: 'configured' })
     } catch (err) {
       setAddError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -823,36 +956,146 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
           </form>
         )}
 
+        {state.providers.length > 0 && (
+          <div className={css.filterToolbar}>
+            <div className={css.filterQueryBox}>
+              <SettingsInput
+                id={providerSearchId}
+                type="search"
+                value={providerQuery}
+                onChange={e => setProviderQuery(e.target.value)}
+                placeholder={t('settings.models.providers.searchPlaceholder')}
+                aria-label={t('settings.models.providers.searchPlaceholder')}
+                data-testid="settings-providers-search"
+              />
+            </div>
+            <SettingsSegment<SettingsProvidersFilter>
+              compact
+              value={providerFilter}
+              onChange={next => {
+                setProviderFilter(next)
+                if (next === 'configured') {
+                  setExpandedProvider(prev => (prev?.section === 'builtin' ? null : prev))
+                }
+              }}
+              ariaLabel={t('settings.models.providers.title')}
+              data-testid="settings-providers-filter"
+              options={[
+                {
+                  value: 'all',
+                  label: t('settings.models.providers.filterAll', {
+                    count: state.providers.length,
+                  }),
+                },
+                {
+                  value: 'configured',
+                  label: t('settings.models.providers.filterConfigured', {
+                    count: allConfiguredCount,
+                  }),
+                },
+              ]}
+            />
+          </div>
+        )}
+
         {state.providers.length === 0 && state.status !== 'loading' ? (
           <SettingsEmptyState message={t('settings.models.providers.empty')} />
+        ) : providerFilter === 'configured' && configuredRows.length === 0 ? (
+          <SettingsEmptyState
+            message={
+              hasProviderQuery
+                ? t('settings.models.providers.noMatches')
+                : t('settings.models.providers.noConfigured')
+            }
+          />
+        ) : configuredRows.length === 0 && unconfiguredRows.length === 0 ? (
+          <SettingsEmptyState message={t('settings.models.providers.noMatches')} />
         ) : (
-          <div className={css.itemList}>
-            {state.providers.map(row => (
-              <ProviderRowEditor
-                key={row.provider}
-                row={row}
-                writable={state.writable}
-                protocolChoices={state.protocolChoices}
-                expanded={expandedProviderId === row.provider}
-                onToggleExpand={() =>
-                  setExpandedProviderId(prev => (prev === row.provider ? null : row.provider))
-                }
-                onSaveConfig={(providerId, patch) =>
-                  adapter.models.saveProviderConfig(providerId, patch)
-                }
-                onRemoveProvider={async providerId => {
-                  await adapter.models.removeProviderConfig(providerId)
-                  setExpandedProviderId(prev => (prev === providerId ? null : prev))
+          <>
+            {configuredRows.length > 0 && (
+              <div className={css.compactCardGrid} data-testid="settings-providers-configured-grid">
+                {configuredRows.map(row => (
+                  <ProviderRowEditor
+                    key={row.provider}
+                    row={row}
+                    writable={state.writable}
+                    protocolChoices={state.protocolChoices}
+                    expanded={expandedProviderId === row.provider}
+                    onToggleExpand={() =>
+                      setExpandedProvider(prev =>
+                        prev?.providerId === row.provider
+                          ? null
+                          : { providerId: row.provider, section: 'configured' },
+                      )
+                    }
+                    onSaveConfig={(providerId, patch) =>
+                      adapter.models.saveProviderConfig(providerId, patch)
+                    }
+                    onRemoveProvider={async providerId => {
+                      await adapter.models.removeProviderConfig(providerId)
+                      setExpandedProvider(prev => (prev?.providerId === providerId ? null : prev))
+                    }}
+                    onSetApiKey={(ref, value, providerId) =>
+                      adapter.models.setApiKey(ref, value, providerId)
+                    }
+                    onUnsetApiKey={ref => adapter.models.unsetApiKey(ref)}
+                    onDiscoverModels={handleDiscoverAndMerge}
+                    t={t}
+                  />
+                ))}
+              </div>
+            )}
+
+            {providerFilter === 'all' && unconfiguredRows.length > 0 && (
+              <SettingsDisclosure
+                label={t('settings.models.providers.moreBuiltins', {
+                  count: unconfiguredRows.length,
+                })}
+                open={builtinsExpanded}
+                onToggle={next => {
+                  setBuiltinsOpenOverride(next)
+                  if (!next) {
+                    setExpandedProvider(prev => (prev?.section === 'builtin' ? null : prev))
+                  }
                 }}
-                onSetApiKey={(ref, value, providerId) =>
-                  adapter.models.setApiKey(ref, value, providerId)
-                }
-                onUnsetApiKey={ref => adapter.models.unsetApiKey(ref)}
-                onDiscoverModels={handleDiscoverAndMerge}
-                t={t}
-              />
-            ))}
-          </div>
+                data-testid="settings-providers-builtin-disclosure"
+              >
+                <div className={css.compactCardGrid} data-testid="settings-providers-builtin-grid">
+                  {unconfiguredRows.map(row => (
+                    <ProviderRowEditor
+                      key={row.provider}
+                      row={row}
+                      writable={state.writable}
+                      protocolChoices={state.protocolChoices}
+                      expanded={expandedProviderId === row.provider}
+                      onToggleExpand={() =>
+                        setExpandedProvider(prev =>
+                          prev?.providerId === row.provider
+                            ? null
+                            : { providerId: row.provider, section: 'builtin' },
+                        )
+                      }
+                      onSaveConfig={(providerId, patch) =>
+                        adapter.models.saveProviderConfig(providerId, patch)
+                      }
+                      onRemoveProvider={async providerId => {
+                        await adapter.models.removeProviderConfig(providerId)
+                        setExpandedProvider(prev =>
+                          prev?.providerId === providerId ? null : prev,
+                        )
+                      }}
+                      onSetApiKey={(ref, value, providerId) =>
+                        adapter.models.setApiKey(ref, value, providerId)
+                      }
+                      onUnsetApiKey={ref => adapter.models.unsetApiKey(ref)}
+                      onDiscoverModels={handleDiscoverAndMerge}
+                      t={t}
+                    />
+                  ))}
+                </div>
+              </SettingsDisclosure>
+            )}
+          </>
         )}
       </SettingsCard>
 

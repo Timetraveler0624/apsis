@@ -208,15 +208,32 @@ export function LoungeComposer({
     room.members.length > room.maxRelayHops &&
     (draftMentionsAll || highlightedOption?.kind === 'all')
 
-  const syncMentionAtCaret = useCallback((nextText: string, caret: number | null | undefined) => {
-    const pos = typeof caret === 'number' ? caret : nextText.length
-    const span = detectActiveMention(nextText, pos)
-    setMentionSpan(span)
-    setMentionDismissed(false)
-    if (span) {
-      setActiveMentionIdx(0)
-    }
-  }, [])
+  const mentionSpanRef = useRef<ActiveMentionSpan | null>(mentionSpan)
+  mentionSpanRef.current = mentionSpan
+
+  const syncMentionAtCaret = useCallback(
+    (nextText: string, caret: number | null | undefined, preserveDismissedIfSameSpan = false) => {
+      const pos = typeof caret === 'number' ? caret : nextText.length
+      const span = detectActiveMention(nextText, pos)
+      const prev = mentionSpanRef.current
+      const sameSpan =
+        prev !== null &&
+        span !== null &&
+        prev.start === span.start &&
+        prev.end === span.end &&
+        prev.query === span.query
+      if (sameSpan && preserveDismissedIfSameSpan) {
+        return
+      }
+      mentionSpanRef.current = span
+      setMentionSpan(span)
+      setMentionDismissed(false)
+      if (span) {
+        setActiveMentionIdx(0)
+      }
+    },
+    [],
+  )
 
   const applyMentionOption = useCallback(
     (option: MentionOption) => {
@@ -556,7 +573,11 @@ export function LoungeComposer({
               }}
               onSelect={event => {
                 if (!composingRef.current) {
-                  syncMentionAtCaret(event.currentTarget.value, event.currentTarget.selectionStart)
+                  syncMentionAtCaret(
+                    event.currentTarget.value,
+                    event.currentTarget.selectionStart,
+                    true,
+                  )
                 }
               }}
               onKeyDown={handleKeyDown}

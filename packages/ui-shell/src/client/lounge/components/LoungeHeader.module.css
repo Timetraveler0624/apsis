@@ -142,4 +142,12 @@
     flex: none;
     opacity: 0.82;
   }
+
+  .closeDivider {
+    width: var(--apsis-line-width);
+    height: var(--apsis-space-4);
+    margin: 0 calc(var(--apsis-space-1) / 2);
+    background: var(--apsis-line-2);
+    flex: none;
+  }
 }

@@ -246,6 +246,17 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             expect(res.status()).toBe(200)
           }
 
+          // Seed a User Persona for Lounge room creation & drawer verification
+          const createPersonaRes = await postAgentAction({
+            action: 'create_user_persona',
+            input: {
+              personaId: 'e2e-reviewer',
+              displayName: 'Alex Reviewer',
+              bio: 'Focuses on interface geometry and contract clarity.',
+            },
+          })
+          expect(createPersonaRes.status()).toBe(200)
+
           // -------------------------------------------------------------------
           // 3. Group Chat HTTP API lifecycle: snapshot, create, open, get_messages,
           //    update_roster, compact, attachment 404/400, delete_group
@@ -608,6 +619,90 @@ describe('Phase 4 Batch 6 — Live Lounge Group Chat, Security, Isolation & Hot-
             .locator('[data-testid^="lounge-drawer-member-"]')
             .count()
           expect(drawerMemberCount).toBe(3)
+
+          // Close room drawer before creating a new room with a User Persona
+          await page.locator('[data-testid="lounge-drawer-close-btn"]').click()
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="lounge-room-drawer"]') === null,
+            undefined,
+            { timeout: 8_000 },
+          )
+
+          // Create a Lounge room via UI with User Persona selected
+          await page.locator('[data-testid="lounge-new-room-btn"]').click()
+          await page.locator('[data-testid="lounge-create-view"]').waitFor({
+            state: 'visible',
+            timeout: 10_000,
+          })
+          await page.locator('[data-testid="lounge-create-name-input"]').fill('Persona Lounge Room')
+          await page.locator('[data-testid="lounge-create-member-e2e-arch"]').click()
+          await page.locator('[data-testid="lounge-create-member-e2e-res"]').click()
+          await page
+            .locator('[data-testid="lounge-create-user-persona-select"]')
+            .selectOption('e2e-reviewer')
+          await page.locator('[data-testid="lounge-create-submit-btn"]').click()
+
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-testid="lounge-header-title"]')?.textContent?.trim() ===
+              'Persona Lounge Room',
+            undefined,
+            { timeout: 12_000 },
+          )
+
+          // Verify single-line LoungeHeader + rightmost top-right `lounge-page-close` at 1360x860
+          const headerMetrics = await page.evaluate(() => {
+            const header = document.querySelector('[data-apsis-lounge-header="true"]')
+            const settingsBtn = header?.querySelector('[data-testid="lounge-header-settings-btn"]')
+            const closeBtn = header?.querySelector('[data-testid="lounge-page-close"]')
+            if (!header || !settingsBtn || !closeBtn) return null
+            const hr = header.getBoundingClientRect()
+            const sr = settingsBtn.getBoundingClientRect()
+            const cr = closeBtn.getBoundingClientRect()
+            return {
+              headerHeight: hr.height,
+              closeLeft: cr.left,
+              settingsRight: sr.right,
+              verticalDelta: Math.abs((cr.top + cr.bottom) / 2 - (sr.top + sr.bottom) / 2),
+            }
+          })
+          expect(headerMetrics).not.toBeNull()
+          expect(headerMetrics!.headerHeight).toBeLessThanOrEqual(72)
+          expect(headerMetrics!.closeLeft).toBeGreaterThanOrEqual(headerMetrics!.settingsRight - 1)
+          expect(headerMetrics!.verticalDelta).toBeLessThanOrEqual(4)
+
+          // Verify room drawer preserves selected User Persona
+          await page.locator('[data-testid="lounge-header-settings-btn"]').click()
+          await page.locator('[data-testid="lounge-room-drawer"]').waitFor({
+            state: 'visible',
+            timeout: 10_000,
+          })
+          expect(
+            await page.locator('[data-testid="lounge-drawer-user-persona-select"]').inputValue(),
+          ).toBe('e2e-reviewer')
+          await page.locator('[data-testid="lounge-drawer-close-btn"]').click()
+          await page.waitForFunction(
+            () => document.querySelector('[data-testid="lounge-room-drawer"]') === null,
+            undefined,
+            { timeout: 8_000 },
+          )
+
+          // Verify top-right `lounge-page-close` exits Lounge cleanly back to chat, then re-open for hot-disable check
+          await page.locator('[data-testid="lounge-page-close"]').click()
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-apsis-lounge-page="true"]') === null &&
+              document
+                .querySelector('[data-apsis-root-shell="active"]')
+                ?.getAttribute('data-apsis-posture') !== 'page',
+            undefined,
+            { timeout: 12_000 },
+          )
+          await page.locator('[data-apsis-rail-id="lounge"]').first().click()
+          await page.locator('[data-apsis-lounge-page="true"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
 
           // Keep collecting pageerror & unexpected console.error through hot-disable teardown
           inHotDisableTeardown = true

@@ -33,7 +33,9 @@ import {
   type AvatarImageSourceLike,
 } from '../src/client/memory-page/avatar-utils.js'
 import {
+  extractAmbiguousBundleSlugs,
   hasAgentsMdOverlapWarning,
+  isAmbiguousBundleAgentError,
   isMemoryCasConflictError,
   isMemoryDisabledError,
   isValidAgentSlug,
@@ -151,9 +153,15 @@ describe('memory-page types & pure helpers', () => {
     { agentId: 'atlas', displayName: 'Atlas' },
   ]
 
-  it('resolves deep links for shared, create-agent, explicit tab, away kinds, and fallbacks', () => {
-    expect(MEMORY_PAGE_TABS).toEqual(['memories', 'growth', 'dreaming', 'profile'])
+  it('resolves deep links for user-personas, shared, create-agent, explicit tab, away kinds, and fallbacks', () => {
+    expect(MEMORY_PAGE_TABS).toEqual(['profile', 'memories', 'growth', 'dreaming'])
 
+    expect(resolveMemoryPageDeepLink({ kind: 'user-personas' }, profiles, 'nova')).toEqual({
+      kind: 'user-personas',
+    })
+    expect(resolveMemoryPageDeepLink({ kind: 'identities' }, profiles, 'nova')).toEqual({
+      kind: 'user-personas',
+    })
     expect(resolveMemoryPageDeepLink({ kind: 'shared' }, profiles, 'nova')).toEqual({
       kind: 'shared',
     })
@@ -195,6 +203,20 @@ describe('memory-page types & pure helpers', () => {
       agentId: 'nova',
       tab: 'memories',
     })
+    expect(
+      resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'memories' }, profiles, 'default'),
+    ).toEqual({
+      kind: 'agent',
+      agentId: 'nova',
+      tab: 'memories',
+    })
+    expect(
+      resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'memory' }, profiles, 'default'),
+    ).toEqual({
+      kind: 'agent',
+      agentId: 'nova',
+      tab: 'memories',
+    })
     // Unknown agent falls back to activeAgentId, then first profile
     expect(
       resolveMemoryPageDeepLink({ agentId: 'deleted-agent', tab: 'growth' }, profiles, 'nova'),
@@ -206,7 +228,7 @@ describe('memory-page types & pure helpers', () => {
     expect(resolveMemoryPageDeepLink(undefined, profiles, 'missing-active')).toEqual({
       kind: 'agent',
       agentId: 'default',
-      tab: 'memories',
+      tab: 'profile',
     })
     // Empty profiles list (e.g. still loading) preserves explicit target agentId
     expect(resolveMemoryPageDeepLink({ agentId: 'nova', tab: 'profile' }, [], 'default')).toEqual({
@@ -244,6 +266,22 @@ describe('memory-page types & pure helpers', () => {
       isMemoryDisabledError({ code: 'APSIS_MEMORY_CONFLICT', message: 'Memory is disabled' }),
     ).toBe(true)
     expect(isMemoryDisabledError(new Error('network error'))).toBe(false)
+
+    // Ambiguous bundle agent error & availableSlugs extraction
+    const ambiguousErr = Object.assign(new Error('Multiple agents in bundle'), {
+      code: 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT',
+      availableSlugs: ['default', 'nova', 'default'],
+    })
+    expect(isAmbiguousBundleAgentError(ambiguousErr)).toBe(true)
+    expect(extractAmbiguousBundleSlugs(ambiguousErr)).toEqual(['default', 'nova'])
+    expect(
+      extractAmbiguousBundleSlugs({ cause: { availableSlugs: ['alpha', 'beta'] } }),
+    ).toEqual(['alpha', 'beta'])
+    expect(
+      isAmbiguousBundleAgentError({ code: 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT' }),
+    ).toBe(true)
+    expect(extractAmbiguousBundleSlugs(cyclic)).toBeNull()
+    expect(isAmbiguousBundleAgentError(new Error('other error'))).toBe(false)
 
     const structured = normalizePersonaStatus({
       state: 'cached_fallback',
@@ -844,6 +882,18 @@ describe('createLiveMemoryPageAdapter', () => {
     const previewHistoricalSessions = vi.fn(async () => ({ agentId: 'default', sessionIds: [], sessionCount: 0, totalTurns: 0, estimatedInputTokens: 0, items: [], nextCursor: null, hasMore: false }))
     const consolidateHistoricalSessions = vi.fn(async () => ({ ok: true }))
     const readDiagnosticTraces = vi.fn(async () => [])
+    const exportBundle = vi.fn(async () => ({ exportedFiles: ['agents/default/CORE.md'], destinationDir: '/tmp/out' }))
+    const importBundle = vi.fn(async (opts: { readonly sourceAgentId?: string }) => {
+      if (!opts.sourceAgentId) {
+        const err = Object.assign(new Error('Ambiguous bundle'), {
+          code: 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT',
+          statusCode: 400,
+          availableSlugs: ['nova', 'atlas'],
+        })
+        throw err
+      }
+      return { importedFiles: ['agents/default/CORE.md'], snapshotDir: null, modeUsed: 'merge' as const }
+    })
     const clearLastError = vi.fn(async () => ({ cleared: true }))
 
     const memClient: ApsisMemoryClientLike = {
@@ -866,6 +916,8 @@ describe('createLiveMemoryPageAdapter', () => {
       previewHistoricalSessions,
       consolidateHistoricalSessions,
       readDiagnosticTraces,
+      exportBundle,
+      importBundle,
       clearLastError,
     }
 
@@ -876,6 +928,18 @@ describe('createLiveMemoryPageAdapter', () => {
     const deleteProfile = vi.fn(async () => ({ deletedAgentId: 'nova', activeAgentId: 'default' }))
     const setActiveAgent = vi.fn(async () => ({ activeAgentId: 'nova' }))
     const uploadAvatar = vi.fn(async () => ({ avatar: '/api/apsis/agents/avatars/default/a.png', profile: { agentId: 'default', displayName: 'Default' } }))
+    const listUserPersonas = vi.fn(async () => ({
+      activeUserPersonaId: 'architect',
+      userPersonas: [{ personaId: 'architect', displayName: 'Architect', bio: 'Systems' }],
+    }))
+    const createUserPersona = vi.fn(async () => ({ personaId: 'reader', displayName: 'Reader', bio: '' }))
+    const updateUserPersona = vi.fn(async () => ({ personaId: 'reader', displayName: 'Night Reader', bio: 'Updated' }))
+    const deleteUserPersona = vi.fn(async () => ({ deletedPersonaId: 'reader', activeUserPersonaId: null }))
+    const setActiveUserPersona = vi.fn(async () => ({ activeUserPersonaId: 'architect' }))
+    const uploadUserAvatar = vi.fn(async () => ({
+      avatar: '/api/apsis/agents/user-avatars/architect/a.png',
+      persona: { personaId: 'architect', displayName: 'Architect', bio: 'Systems', avatar: '/api/apsis/agents/user-avatars/architect/a.png' },
+    }))
     const writeManagedPersona = vi.fn(async () => ({ agentId: 'default', content: '# New', source: { kind: 'managed' as const }, status: { state: 'ready' as const, targetFilePath: 'SOUL.md', charCount: 5 } }))
     const linkExternalPersona = vi.fn(async () => ({ agentId: 'default', content: '# Ext', source: { kind: 'external' as const, filePath: '/x.md' }, status: { state: 'ready' as const, targetFilePath: '/x.md', charCount: 5 } }))
     const unlinkExternalPersona = vi.fn(async () => ({ agentId: 'default', content: '# Ext', source: { kind: 'managed' as const }, status: { state: 'ready' as const, targetFilePath: 'SOUL.md', charCount: 5 } }))
@@ -888,7 +952,13 @@ describe('createLiveMemoryPageAdapter', () => {
     const rollbackCustomBundle = vi.fn(async () => ({ backupId: 'b1', bundleId: 'custom-1', bundleDir: 'd', existedBefore: true, createdAt: '' }))
 
     const agentClient: ApsisAgentProfileClientLike = {
-      store: createTestObservable<ApsisAgentProfileSnapshotLike | null>({ defaultAgentId: 'default', activeAgentId: 'default', profiles: [] }),
+      store: createTestObservable<ApsisAgentProfileSnapshotLike | null>({
+        defaultAgentId: 'default',
+        activeAgentId: 'default',
+        profiles: [],
+        activeUserPersonaId: 'architect',
+        userPersonas: [{ personaId: 'architect', displayName: 'Architect', bio: 'Systems' }],
+      }),
       invokeAction: invokeAgentAction,
       getProfile,
       createProfile,
@@ -896,6 +966,12 @@ describe('createLiveMemoryPageAdapter', () => {
       deleteProfile,
       setActiveAgent,
       uploadAvatar,
+      listUserPersonas,
+      createUserPersona,
+      updateUserPersona,
+      deleteUserPersona,
+      setActiveUserPersona,
+      uploadUserAvatar,
       writeManagedPersona,
       linkExternalPersona,
       unlinkExternalPersona,
@@ -923,6 +999,8 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(adapter.locale.getSnapshot()).toBe('zh')
     externalLocale.set({ active: 'en-US' })
     expect(adapter.locale.getSnapshot()).toBe('en')
+    expect(adapter.state.getSnapshot().activeUserPersonaId).toBe('architect')
+    expect(adapter.state.getSnapshot().userPersonas).toHaveLength(1)
 
     await adapter.memory.listItems({ agentId: 'default' })
     await adapter.memory.search({ query: 'ts', bypassGreetingShortCircuit: true })
@@ -942,6 +1020,19 @@ describe('createLiveMemoryPageAdapter', () => {
     await adapter.memory.previewHistoricalSessions({ agentId: 'default', limit: 10 })
     await adapter.memory.consolidateHistoricalSessions({ agentId: 'default', sessionIds: ['s1'] })
     await adapter.memory.readDiagnosticTraces({ kind: 'recall', limit: 20 })
+    await adapter.memory.exportBundle({ agentId: 'default', destinationDir: '/tmp/out', overwrite: true })
+    // importBundle preserves availableSlugs on thrown ambiguous-bundle error
+    await expect(
+      adapter.memory.importBundle({ agentId: 'default', sourceBundleDir: '/tmp/in' }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const slugs = extractAmbiguousBundleSlugs(err)
+      return Array.isArray(slugs) && slugs.join(',') === 'nova,atlas'
+    })
+    await adapter.memory.importBundle({
+      agentId: 'default',
+      sourceBundleDir: '/tmp/in',
+      sourceAgentId: 'nova',
+    })
     await adapter.memory.clearLastError()
 
     expect(listMemoryItems).toHaveBeenCalledTimes(1)
@@ -962,6 +1053,8 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(previewHistoricalSessions).toHaveBeenCalledTimes(1)
     expect(consolidateHistoricalSessions).toHaveBeenCalledTimes(1)
     expect(readDiagnosticTraces).toHaveBeenCalledTimes(1)
+    expect(exportBundle).toHaveBeenCalledTimes(1)
+    expect(importBundle).toHaveBeenCalledTimes(2)
     expect(clearLastError).toHaveBeenCalledTimes(1)
 
     await adapter.profiles.listProfiles()
@@ -971,6 +1064,12 @@ describe('createLiveMemoryPageAdapter', () => {
     await adapter.profiles.deleteProfile('nova')
     await adapter.profiles.setActiveAgent('nova')
     await adapter.profiles.uploadAvatar({ agentId: 'default', mimeType: 'image/png', dataBase64: 'AAAA' })
+    await adapter.profiles.listUserPersonas()
+    await adapter.profiles.createUserPersona({ displayName: 'Reader' })
+    await adapter.profiles.updateUserPersona('reader', { displayName: 'Night Reader', bio: 'Updated' })
+    await adapter.profiles.setActiveUserPersona('architect')
+    await adapter.profiles.uploadUserAvatar({ personaId: 'architect', mimeType: 'image/png', dataBase64: 'AAAA' })
+    await adapter.profiles.deleteUserPersona('reader')
     await adapter.profiles.writeManagedPersona('default', '# New')
     await adapter.profiles.linkExternalPersona('default', '/x.md')
     await adapter.profiles.unlinkExternalPersona('default', true)
@@ -989,6 +1088,12 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(deleteProfile).toHaveBeenCalledTimes(1)
     expect(setActiveAgent).toHaveBeenCalledTimes(1)
     expect(uploadAvatar).toHaveBeenCalledTimes(1)
+    expect(listUserPersonas).toHaveBeenCalledTimes(1)
+    expect(createUserPersona).toHaveBeenCalledTimes(1)
+    expect(updateUserPersona).toHaveBeenCalledTimes(1)
+    expect(setActiveUserPersona).toHaveBeenCalledTimes(1)
+    expect(uploadUserAvatar).toHaveBeenCalledTimes(1)
+    expect(deleteUserPersona).toHaveBeenCalledTimes(1)
     expect(writeManagedPersona).toHaveBeenCalledTimes(1)
     expect(linkExternalPersona).toHaveBeenCalledTimes(1)
     expect(unlinkExternalPersona).toHaveBeenCalledTimes(1)
@@ -1493,6 +1598,124 @@ describe('createMockMemoryPageAdapter', () => {
     })
     expect(rightSharedForget.found).toBe(true)
     expect(rightSharedForget.agentId).toBe('shared')
+
+    adapter.dispose()
+  })
+
+  it('supports user personas CRUD/default/avatar and memory bundle export/import with ambiguous-slug recovery in mock adapter', async () => {
+    const adapter = createMockMemoryPageAdapter()
+
+    // Seeded neutral user personas
+    expect(adapter.state.getSnapshot().userPersonas.map(p => p.personaId)).toEqual([
+      'architect',
+      'night-reader',
+    ])
+    expect(adapter.state.getSnapshot().activeUserPersonaId).toBe('architect')
+
+    // Create with auto-generated slug, update, upload avatar, set default, clear default, delete
+    const created = await adapter.profiles.createUserPersona({
+      displayName: 'Field Researcher',
+      bio: 'Collects reproducible benchmarks.',
+    })
+    expect(created.personaId).toBe('field-researcher')
+
+    const uploaded = await adapter.profiles.uploadUserAvatar({
+      personaId: created.personaId,
+      mimeType: 'image/webp',
+      dataBase64: makeBase64OfByteLength(1024),
+    })
+    expect(uploaded.avatar).toMatch(/^data:image\/webp;base64,/)
+
+    const updated = await adapter.profiles.updateUserPersona(created.personaId, {
+      displayName: 'Lead Researcher',
+      avatar: null,
+    })
+    expect(updated.displayName).toBe('Lead Researcher')
+    expect(updated.avatar).toBeUndefined()
+
+    await adapter.profiles.setActiveUserPersona(created.personaId)
+    expect(adapter.state.getSnapshot().activeUserPersonaId).toBe(created.personaId)
+
+    // Deleting active persona clears activeUserPersonaId back to null
+    const deleted = await adapter.profiles.deleteUserPersona(created.personaId)
+    expect(deleted).toEqual({ deletedPersonaId: created.personaId, activeUserPersonaId: null })
+    expect(adapter.state.getSnapshot().activeUserPersonaId).toBeNull()
+
+    // Bundle export -> conflict without overwrite -> overwrite succeeds
+    const exported = await adapter.memory.exportBundle({
+      agentId: 'default',
+      destinationDir: '/backups/apsis-mem',
+    })
+    expect(exported.destinationDir).toBe('/backups/apsis-mem')
+    expect(exported.exportedFiles.length).toBeGreaterThan(0)
+
+    await expect(
+      adapter.memory.exportBundle({
+        agentId: 'default',
+        destinationDir: '/backups/apsis-mem',
+        overwrite: false,
+      }),
+    ).rejects.toMatchObject({ code: 'APSIS_MEMORY_EXPORT_TARGET_NOT_EMPTY' })
+
+    const overwritten = await adapter.memory.exportBundle({
+      agentId: 'nova',
+      destinationDir: '/backups/apsis-mem',
+      overwrite: true,
+    })
+    expect(overwritten.exportedFiles.length).toBeGreaterThan(0)
+
+    // Bundle import: merge, replace (with snapshotDir), ambiguous availableSlugs recovery
+    const merged = await adapter.memory.importBundle({
+      agentId: 'default',
+      sourceBundleDir: '/backups/apsis-mem',
+      mode: 'merge',
+      includeShared: true,
+    })
+    expect(merged.modeUsed).toBe('merge')
+    expect(merged.snapshotDir).toBeNull()
+    expect(merged.importedFiles).toContain('shared/facts.md')
+
+    const replaced = await adapter.memory.importBundle({
+      agentId: 'default',
+      sourceBundleDir: '/backups/apsis-mem',
+      mode: 'replace',
+    })
+    expect(replaced.modeUsed).toBe('replace')
+    expect(replaced.snapshotDir).toContain('.snapshots/pre-import-')
+
+    await expect(
+      adapter.memory.importBundle({
+        agentId: 'default',
+        sourceBundleDir: '/backups/ambiguous-pack',
+        mode: 'merge',
+      }),
+    ).rejects.toSatisfy((err: unknown) => {
+      const slugs = extractAmbiguousBundleSlugs(err)
+      return isAmbiguousBundleAgentError(err) && Array.isArray(slugs) && slugs.length >= 2
+    })
+
+    const resolvedImport = await adapter.memory.importBundle({
+      agentId: 'default',
+      sourceBundleDir: '/backups/ambiguous-pack',
+      sourceAgentId: 'nova',
+      mode: 'merge',
+    })
+    expect(resolvedImport.importedFiles.length).toBeGreaterThan(0)
+
+    // Disabled memory blocks import while allowing export
+    await adapter.setMemoryEnabled(false)
+    await expect(
+      adapter.memory.importBundle({
+        agentId: 'default',
+        sourceBundleDir: '/backups/apsis-mem',
+      }),
+    ).rejects.toSatisfy((err: unknown) => isMemoryDisabledError(err))
+
+    const exportWhileOff = await adapter.memory.exportBundle({
+      agentId: 'default',
+      destinationDir: '/backups/apsis-mem-offline',
+    })
+    expect(exportWhileOff.exportedFiles.length).toBeGreaterThan(0)
 
     adapter.dispose()
   })

@@ -17,6 +17,7 @@ import {
   SettingsButton,
   SettingsInput,
   SettingsSegment,
+  SettingsSelect,
   SettingsSlider,
 } from '../../settings/components/SettingsControls.js'
 import {
@@ -24,6 +25,7 @@ import {
   LOUNGE_MAX_TOPIC_LENGTH,
   LOUNGE_MIN_MEMBERS,
   LOUNGE_MIN_RELAY_HOPS,
+  type ApsisUserPersonaRecordLike,
   type LoungeCreateInput,
   type LoungeMember,
   type LoungeMemoryMode,
@@ -42,11 +44,16 @@ export interface LoungeCreateViewProps {
   readonly availableProfiles: readonly LoungeMember[]
   readonly defaultRoutingMode: LoungeRoutingMode
   readonly defaultMaxRelayHops: number
+  readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
+  readonly defaultUserPersonaId?: string | null
+  readonly humanDisplayName?: string
   readonly submitting?: boolean
   readonly canCancel?: boolean
+  readonly hasTopCloseButton?: boolean
   readonly initialHideIdentityModalOpen?: boolean
   readonly onSubmit: (input: LoungeCreateInput) => Promise<void>
   readonly onCancel?: () => void
+  readonly onOpenUserPersonas?: () => void
   readonly t: ShellTranslate
 }
 
@@ -60,11 +67,16 @@ export function LoungeCreateView({
   availableProfiles,
   defaultRoutingMode,
   defaultMaxRelayHops,
+  userPersonas = [],
+  defaultUserPersonaId = null,
+  humanDisplayName,
   submitting = false,
   canCancel = true,
+  hasTopCloseButton = false,
   initialHideIdentityModalOpen = false,
   onSubmit,
   onCancel,
+  onOpenUserPersonas,
   t,
 }: LoungeCreateViewProps): ReactNode {
   const [title, setTitle] = useState('')
@@ -73,14 +85,28 @@ export function LoungeCreateView({
   const [routingMode, setRoutingMode] = useState<LoungeRoutingMode>(defaultRoutingMode)
   const [maxRelayHops, setMaxRelayHops] = useState<number>(defaultMaxRelayHops)
   const [memoryMode, setMemoryMode] = useState<LoungeMemoryMode>('readonly')
+  const [userPersonaId, setUserPersonaId] = useState('')
   const [hideHumanIdentity, setHideHumanIdentity] = useState(false)
   const [validationError, setValidationError] = useState<string | null>(null)
 
   const nameId = useId()
   const topicId = useId()
   const hopsId = useId()
+  const userPersonaSelectId = useId()
 
   const notEnoughProfiles = availableProfiles.length < LOUNGE_MIN_MEMBERS
+
+  const defaultPersona = useMemo(
+    () =>
+      defaultUserPersonaId
+        ? (userPersonas.find(persona => persona.personaId === defaultUserPersonaId) ?? null)
+        : null,
+    [defaultUserPersonaId, userPersonas],
+  )
+  const followGlobalLabel = defaultPersona
+    ? t('lounge.userPersona.followGlobal', { name: defaultPersona.displayName })
+    : t('lounge.userPersona.followGlobalFallback')
+  const fallbackDisplayName = humanDisplayName?.trim() || 'User'
 
   const routingOptions = useMemo(
     () =>
@@ -123,13 +149,14 @@ export function LoungeCreateView({
       maxRelayHops,
       memoryMode,
       hideHumanIdentity,
+      ...(userPersonaId ? { userPersonaId } : {}),
     })
   }
 
   return (
     <div className={css.createScroll} data-apsis-lounge-create="true" data-testid="lounge-create-view">
       <form className={css.createForm} onSubmit={handleSubmit}>
-        <header className={css.header}>
+        <header className={cx(css.header, hasTopCloseButton && css.headerWithClose)}>
           <h2 className={css.title}>{t('lounge.create.title')}</h2>
           <p className={css.subtitle}>{t('lounge.create.subtitle')}</p>
         </header>
@@ -280,6 +307,44 @@ export function LoungeCreateView({
                 : t('lounge.create.memoryModeDesc.readonly')}
             </p>
             <p className={css.subtleNote}>{t('lounge.create.memoryModeLockNote')}</p>
+          </div>
+
+          <div className={css.field}>
+            <div className={css.labelRow}>
+              <label htmlFor={userPersonaSelectId} className={css.label}>
+                {t('lounge.userPersona.label')}
+              </label>
+              {onOpenUserPersonas && (
+                <button
+                  type="button"
+                  className={css.manageLinkBtn}
+                  disabled={submitting}
+                  data-testid="lounge-manage-identities-btn"
+                  onClick={onOpenUserPersonas}
+                >
+                  {t('lounge.userPersona.manageLink')}
+                </button>
+              )}
+            </div>
+            <SettingsSelect
+              id={userPersonaSelectId}
+              value={userPersonaId}
+              disabled={submitting}
+              data-testid="lounge-create-user-persona-select"
+              onChange={event => setUserPersonaId(event.target.value)}
+            >
+              <option value="">{followGlobalLabel}</option>
+              {userPersonas.map(persona => (
+                <option key={persona.personaId} value={persona.personaId}>
+                  {persona.displayName}
+                </option>
+              ))}
+            </SettingsSelect>
+            <p className={css.hint}>
+              {userPersonas.length > 0
+                ? t('lounge.userPersona.desc')
+                : t('lounge.userPersona.emptyHint', { name: fallbackDisplayName })}
+            </p>
           </div>
 
           <HideHumanIdentityField

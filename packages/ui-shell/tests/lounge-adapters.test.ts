@@ -1684,3 +1684,197 @@ describe('createLiveLoungeAdapter — Codex Frontend Regressions', () => {
     adapter.dispose()
   })
 })
+
+// ---------------------------------------------------------------------------
+// 9. Lounge User Persona Plumbing (Live & Mock Adapters)
+// ---------------------------------------------------------------------------
+
+describe('Lounge user personas plumbing (live & mock adapters)', () => {
+  it('maps userPersonas, defaultUserPersonaId, effectiveHumanDisplayName, and userPersonaMissing in live adapter and forwards userPersonaId on create/update', async () => {
+    const groupStore = createTestObservable<ApsisGroupChatSnapshotLike | null>({
+      revision: 1,
+      humanDisplayName: 'Operator',
+      groups: [
+        makeGroupView({
+          sessionId: 'room_p1',
+          userPersonaId: 'p_lead',
+          effectiveHumanDisplayName: 'Alex Lead',
+          effectiveHumanBio: 'Architecture lead',
+          effectiveHumanAvatar: '/api/apsis/agents/avatars/user-personas/p_lead/a.png',
+          resolvedUserPersonaId: 'p_lead',
+          userPersonaMissing: false,
+        }),
+        makeGroupView({
+          sessionId: 'room_missing',
+          userPersonaId: 'p_deleted',
+          effectiveHumanDisplayName: 'Operator',
+          resolvedUserPersonaId: null,
+          userPersonaMissing: true,
+        }),
+      ],
+    })
+    const profileStore = createTestObservable<ApsisAgentProfileSnapshotLike | null>({
+      revision: 1,
+      activeUserPersonaId: 'p_lead',
+      userPersonas: [
+        {
+          personaId: 'p_lead',
+          displayName: 'Alex Lead',
+          bio: 'Architecture lead',
+          avatar: '/api/apsis/agents/avatars/user-personas/p_lead/a.png',
+        },
+        {
+          personaId: 'p_design',
+          displayName: 'Morgan Design',
+          bio: 'Interaction clarity',
+        },
+      ],
+      profiles: [
+        { agentId: 'architect', displayName: 'Architect' },
+        { agentId: 'researcher', displayName: 'Researcher' },
+      ],
+    })
+
+    const createCalls: Array<Record<string, unknown>> = []
+    const updateCalls: Array<Record<string, unknown>> = []
+
+    const groupClient: ApsisGroupChatClientLike = {
+      store: groupStore,
+      createGroup: async input => {
+        createCalls.push({ ...input })
+        return makeGroupView({
+          sessionId: `room_created_${String(createCalls.length)}`,
+          ...(input.userPersonaId ? { userPersonaId: input.userPersonaId } : {}),
+        })
+      },
+      updateRoster: async input => {
+        updateCalls.push({ ...input })
+        return makeGroupView({
+          sessionId: input.sessionId,
+          ...(typeof input.userPersonaId === 'string' && input.userPersonaId
+            ? {
+                userPersonaId: input.userPersonaId,
+                resolvedUserPersonaId: input.userPersonaId,
+                userPersonaMissing: false,
+              }
+            : {
+                resolvedUserPersonaId: 'p_lead',
+                userPersonaMissing: false,
+              }),
+        })
+      },
+      subscribeRoomStream: () => () => {},
+    }
+
+    const adapter = createLiveLoungeAdapter({
+      get(name: string) {
+        if (name === 'apsisGroupChatClient') return groupClient
+        if (name === 'apsisAgentProfileClient') return { store: profileStore }
+        return undefined
+      },
+    })
+
+    const snap = adapter.state.getSnapshot()
+    expect(snap.defaultUserPersonaId).toBe('p_lead')
+    expect(snap.userPersonas).toHaveLength(2)
+    expect(snap.userPersonas[0]).toMatchObject({
+      personaId: 'p_lead',
+      displayName: 'Alex Lead',
+    })
+
+    const roomP1 = snap.rooms.find(r => r.sessionId === 'room_p1')!
+    expect(roomP1.userPersonaId).toBe('p_lead')
+    expect(roomP1.effectiveHumanDisplayName).toBe('Alex Lead')
+    expect(roomP1.effectiveHumanBio).toBe('Architecture lead')
+    expect(roomP1.effectiveHumanAvatar).toBe('/api/apsis/agents/avatars/user-personas/p_lead/a.png')
+    expect(roomP1.resolvedUserPersonaId).toBe('p_lead')
+    expect(roomP1.userPersonaMissing).toBe(false)
+
+    const roomMissing = snap.rooms.find(r => r.sessionId === 'room_missing')!
+    expect(roomMissing.userPersonaId).toBe('p_deleted')
+    expect(roomMissing.effectiveHumanDisplayName).toBe('Operator')
+    expect(roomMissing.resolvedUserPersonaId).toBeNull()
+    expect(roomMissing.userPersonaMissing).toBe(true)
+
+    // createRoom: forwards string when selected, omits when null/empty
+    await adapter.createRoom({
+      title: 'With Persona',
+      memberAgentIds: ['architect', 'researcher'],
+      userPersonaId: 'p_design',
+    })
+    await adapter.createRoom({
+      title: 'Follow Global',
+      memberAgentIds: ['architect', 'researcher'],
+      userPersonaId: null,
+    })
+    expect(createCalls[0]).toMatchObject({ userPersonaId: 'p_design' })
+    expect('userPersonaId' in createCalls[1]!).toBe(false)
+
+    // updateRoom: omits when undefined, forwards string, explicitly sends null when clearing
+    await adapter.updateRoom({ sessionId: 'room_p1', title: 'Renamed Only' })
+    await adapter.updateRoom({ sessionId: 'room_p1', userPersonaId: 'p_design' })
+    await adapter.updateRoom({ sessionId: 'room_p1', userPersonaId: null })
+    await adapter.updateRoom({ sessionId: 'room_p1', userPersonaId: '' })
+
+    expect('userPersonaId' in updateCalls[0]!).toBe(false)
+    expect(updateCalls[1]).toMatchObject({ sessionId: 'room_p1', userPersonaId: 'p_design' })
+    expect(updateCalls[2]).toMatchObject({ sessionId: 'room_p1', userPersonaId: null })
+    expect(updateCalls[3]).toMatchObject({ sessionId: 'room_p1', userPersonaId: null })
+
+    adapter.dispose()
+  })
+
+  it('populates neutral mock user personas and updates/clears room bindings in createMockLoungeAdapter', async () => {
+    const adapter = createMockLoungeAdapter({
+      scenario: 'active-chat',
+      initialLocale: 'en',
+      nowMs: LOUNGE_MOCK_FIXED_NOW_MS,
+    })
+
+    const snap = adapter.state.getSnapshot()
+    expect(snap.userPersonas.length).toBeGreaterThanOrEqual(2)
+    expect(snap.defaultUserPersonaId).toBe('reviewer-alex')
+
+    const archRoom = snap.rooms.find(r => r.sessionId === 'room-arch-review')!
+    expect(archRoom.userPersonaId).toBeUndefined()
+    expect(archRoom.resolvedUserPersonaId).toBe('reviewer-alex')
+    expect(archRoom.effectiveHumanDisplayName).toBe('Alex Chen')
+    expect(archRoom.userPersonaMissing).toBe(false)
+
+    const docRoom = snap.rooms.find(r => r.sessionId === 'room-doc-polish')!
+    expect(docRoom.userPersonaId).toBe('product-morgan')
+    expect(docRoom.effectiveHumanDisplayName).toBe('Morgan Lin')
+
+    // Create room with explicit persona
+    const created = await adapter.createRoom({
+      title: 'Persona Bound',
+      memberAgentIds: ['architect', 'researcher'],
+      userPersonaId: 'product-morgan',
+    })
+    expect(created.userPersonaId).toBe('product-morgan')
+    expect(created.effectiveHumanDisplayName).toBe('Morgan Lin')
+    expect(created.userPersonaMissing).toBe(false)
+
+    // Clear binding back to follow global default
+    const cleared = await adapter.updateRoom({
+      sessionId: created.sessionId,
+      userPersonaId: null,
+    })
+    expect(cleared.userPersonaId).toBeUndefined()
+    expect(cleared.resolvedUserPersonaId).toBe('reviewer-alex')
+    expect(cleared.effectiveHumanDisplayName).toBe('Alex Chen')
+    expect(cleared.userPersonaMissing).toBe(false)
+
+    // Unknown persona marks userPersonaMissing: true and falls back to humanDisplayName
+    const broken = await adapter.updateRoom({
+      sessionId: created.sessionId,
+      userPersonaId: 'deleted-persona-id',
+    })
+    expect(broken.userPersonaId).toBe('deleted-persona-id')
+    expect(broken.userPersonaMissing).toBe(true)
+    expect(broken.resolvedUserPersonaId).toBeNull()
+    expect(broken.effectiveHumanDisplayName).toBe('User')
+
+    adapter.dispose()
+  })
+})

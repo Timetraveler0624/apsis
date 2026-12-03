@@ -1365,6 +1365,10 @@ export function apply(ctx: ClientContextLike): void {
       layoutStore.setFloatingDrawerOpen(false)
       layout.selectPanel(null)
     }
+    const openUserPersonasFromLounge = (): void => {
+      loungeDeepLink.clearPending()
+      openMemoryPagePanel({ kind: 'user-personas' })
+    }
     const ApsisLoungeMainPanel = (props: {
       readonly t?: (key: string, params?: Record<string, unknown>) => string
     }): ReactNode => (
@@ -1378,6 +1382,7 @@ export function apply(ctx: ClientContextLike): void {
           adapter={liveLoungeAdapter}
           deepLink={loungeDeepLink.observable}
           onConsumeDeepLink={loungeDeepLink.consume}
+          onOpenUserPersonas={openUserPersonasFromLounge}
           onClose={closeLoungePanel}
         />
       </SlotErrorBoundary>

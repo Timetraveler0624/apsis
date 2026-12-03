@@ -331,4 +331,101 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
     },
     90_000,
   )
+
+  it(
+    'keeps zero return-button residue in Apsis mode, shows [data-apsis-return-btn="sidebar"] in Native DSH mode, and round-trips cleanly back to Apsis',
+    async () => {
+      const host = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+      })
+
+      try {
+        const context = await browser.newContext({
+          viewport: { width: 1360, height: 860 },
+          deviceScaleFactor: 1,
+          locale: 'zh-CN',
+        })
+        try {
+          const page = await context.newPage()
+          const consoleErrors: string[] = []
+          const pageErrors: string[] = []
+          page.on('console', msg => {
+            if (msg.type() === 'error') consoleErrors.push(msg.text())
+          })
+          page.on('pageerror', err => {
+            pageErrors.push(err instanceof Error ? err.message : String(err))
+          })
+
+          await page.goto(host.entryUrl, { waitUntil: 'domcontentloaded' })
+          await page.waitForSelector(COMPOSER_SELECTOR, { timeout: 25_000 })
+
+          const hasApsis = await page.evaluate(() =>
+            Boolean(document.querySelector('[data-apsis-root-shell="active"]')),
+          )
+          if (!hasApsis) {
+            const enableRes = await page.evaluate(async () => {
+              const r = await fetch('/api/apsis/ui-mode', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'setUiMode', mode: 'apsis' }),
+              })
+              return { ok: r.ok, status: r.status }
+            })
+            expect(enableRes.ok).toBe(true)
+          }
+          await waitForApsisReady(page)
+
+          // 1. In Apsis mode: zero DOM residue of native return button
+          expect(await page.locator('[data-apsis-return-btn="sidebar"]').count()).toBe(0)
+
+          // 2. Switch to Native DSH -> verify native return button becomes visible in sidebar footer
+          const toNativeRes = await page.evaluate(async () => {
+            const r = await fetch('/api/apsis/ui-mode', {
+              method: 'POST',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ action: 'setUiMode', mode: 'native' }),
+            })
+            return { ok: r.ok, status: r.status }
+          })
+          expect(toNativeRes.ok).toBe(true)
+
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-apsis-root-shell]') === null &&
+              document.querySelectorAll('style[data-apsis-style]').length === 0,
+            undefined,
+            { timeout: 15_000 },
+          )
+          await dismissInitialPreviewModal(page)
+
+          const returnBtn = page.locator('[data-apsis-return-btn="sidebar"]').first()
+          await returnBtn.waitFor({ state: 'visible', timeout: 15_000 })
+          expect(await returnBtn.isVisible()).toBe(true)
+
+          // 3. Click native sidebar return button -> Apsis shell returns cleanly & return button count drops to 0
+          await returnBtn.click()
+          await waitForApsisReady(page)
+
+          await page.waitForFunction(
+            () => document.querySelectorAll('[data-apsis-return-btn="sidebar"]').length === 0,
+            undefined,
+            { timeout: 10_000 },
+          )
+          expect(await page.locator('[data-apsis-root-shell="active"]').count()).toBe(1)
+          expect(await page.locator('[data-apsis-return-btn="sidebar"]').count()).toBe(0)
+          expect(consoleErrors).toEqual([])
+          expect(pageErrors).toEqual([])
+        } finally {
+          await context.close()
+        }
+      } finally {
+        await host.stop()
+      }
+    },
+    90_000,
+  )
 })

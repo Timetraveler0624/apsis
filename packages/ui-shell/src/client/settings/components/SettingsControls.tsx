@@ -1,5 +1,7 @@
 import {
+  useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ChangeEvent,
@@ -199,6 +201,7 @@ export interface SettingsSegmentProps<T extends string> {
   readonly disabled?: boolean
   readonly ariaLabel?: string
   readonly compact?: boolean
+  readonly 'data-testid'?: string
 }
 
 export function SettingsSegment<T extends string>({
@@ -208,9 +211,15 @@ export function SettingsSegment<T extends string>({
   disabled = false,
   ariaLabel,
   compact = false,
+  'data-testid': testId,
 }: SettingsSegmentProps<T>): ReactNode {
   return (
-    <div className={css.segmentGroup} role="radiogroup" aria-label={ariaLabel}>
+    <div
+      className={css.segmentGroup}
+      role="radiogroup"
+      aria-label={ariaLabel}
+      data-testid={testId}
+    >
       {options.map(opt => {
         const active = opt.value === value
         return (
@@ -221,6 +230,7 @@ export function SettingsSegment<T extends string>({
             aria-checked={active}
             title={opt.title}
             disabled={disabled || opt.disabled}
+            data-segment-value={opt.value}
             className={cx(
               css.segmentBtn,
               compact && css.segmentBtnCompact,
@@ -434,6 +444,7 @@ export interface SettingsDisclosureProps {
   readonly onToggle?: (nextOpen: boolean) => void
   readonly children: ReactNode
   readonly className?: string
+  readonly 'data-testid'?: string
 }
 
 export function SettingsDisclosure({
@@ -443,6 +454,7 @@ export function SettingsDisclosure({
   onToggle,
   children,
   className,
+  'data-testid': testId,
 }: SettingsDisclosureProps): ReactNode {
   const [internalOpen, setInternalOpen] = useState(defaultOpen)
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen
@@ -456,11 +468,12 @@ export function SettingsDisclosure({
   }
 
   return (
-    <div className={cx(css.disclosure, className)}>
+    <div className={cx(css.disclosure, className)} data-apsis-disclosure={testId}>
       <button
         type="button"
         className={css.disclosureTrigger}
         aria-expanded={isOpen}
+        data-testid={testId}
         onClick={handleToggle}
       >
         <span
@@ -550,4 +563,212 @@ export interface SettingsEmptyStateProps {
 
 export function SettingsEmptyState({ message, className }: SettingsEmptyStateProps): ReactNode {
   return <div className={cx(css.emptyState, className)}>{message}</div>
+}
+
+// ---------------------------------------------------------------------------
+// Shared full-page overlay close button & Escape-to-close hook
+// ---------------------------------------------------------------------------
+
+export interface ApsisPageCloseButtonProps {
+  readonly label: string
+  readonly onClose: () => void
+  readonly className?: string
+  readonly 'data-testid'?: string
+}
+
+export function ApsisPageCloseButton({
+  label,
+  onClose,
+  className,
+  'data-testid': testId,
+}: ApsisPageCloseButtonProps): ReactNode {
+  return (
+    <button
+      type="button"
+      className={cx(css.pageCloseBtn, className)}
+      title={label}
+      aria-label={label}
+      data-apsis-page-close=""
+      data-testid={testId}
+      onClick={onClose}
+    >
+      <svg
+        className={css.pageCloseIcon}
+        viewBox="0 0 16 16"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M4 4l8 8M12 4l-8 8" />
+      </svg>
+    </button>
+  )
+}
+
+const PAGE_ESCAPE_BLOCKING_OVERLAY_SELECTOR =
+  '[role="dialog"][aria-modal="true"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-apsis-lounge-drawer="true"], [data-apsis-popover], [data-apsis-memory-drawer]'
+
+const PAGE_ESCAPE_EXTERNAL_SURFACE_SELECTOR =
+  '[data-dockkit-float], [data-apsis-slot="rightbar"]'
+
+function isInsideExternalSurface(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false
+  const el = node as {
+    readonly closest?: (selector: string) => unknown
+    readonly hasAttribute?: (name: string) => boolean
+    readonly getAttribute?: (name: string) => string | null
+    readonly parentElement?: unknown
+    readonly parentNode?: unknown
+  }
+  if (typeof el.closest === 'function') {
+    try {
+      return Boolean(el.closest(PAGE_ESCAPE_EXTERNAL_SURFACE_SELECTOR))
+    } catch {
+      // Fall through to ancestor walk in minimal DOM shims.
+    }
+  }
+  let cur: unknown = node
+  while (cur && typeof cur === 'object') {
+    const candidate = cur as {
+      readonly hasAttribute?: (name: string) => boolean
+      readonly getAttribute?: (name: string) => string | null
+      readonly parentElement?: unknown
+      readonly parentNode?: unknown
+    }
+    if (
+      candidate.hasAttribute?.('data-dockkit-float') ||
+      (typeof candidate.getAttribute === 'function' &&
+        candidate.getAttribute('data-dockkit-float') !== null)
+    ) {
+      return true
+    }
+    if (
+      typeof candidate.getAttribute === 'function' &&
+      candidate.getAttribute('data-apsis-slot') === 'rightbar'
+    ) {
+      return true
+    }
+    cur = candidate.parentElement ?? candidate.parentNode ?? null
+  }
+  return false
+}
+
+function isEditableOrInteractiveKeyTarget(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false
+  const el = node as {
+    readonly tagName?: unknown
+    readonly isContentEditable?: unknown
+    readonly getAttribute?: (name: string) => string | null
+    readonly closest?: (selector: string) => unknown
+  }
+  if (typeof el.tagName === 'string') {
+    const tag = el.tagName.toUpperCase()
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return true
+    }
+  }
+  if (el.isContentEditable === true) {
+    return true
+  }
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable')
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') {
+      return true
+    }
+    const role = el.getAttribute('role')
+    if (role === 'combobox' || role === 'listbox') {
+      return true
+    }
+  }
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest('[role="combobox"], [role="listbox"], [contenteditable="true"]')) {
+        return true
+      }
+    } catch {
+      // Ignore unsupported selectors in minimal DOM shims.
+    }
+  }
+  return false
+}
+
+function hasBlockingPageOverlay(doc: Document | undefined): boolean {
+  if (!doc || typeof doc.querySelector !== 'function') return false
+  try {
+    if (doc.querySelector(PAGE_ESCAPE_BLOCKING_OVERLAY_SELECTOR) !== null) {
+      return true
+    }
+  } catch {
+    // Ignore selector errors in minimal DOM shims.
+  }
+  // Guard against active hotkey recorders even if synthetic window events fire at AT_TARGET order.
+  try {
+    if (doc.querySelector('[data-testid="settings-desktop-hotkey-recorder"]') !== null) {
+      return true
+    }
+    if (doc.querySelector('[data-testid^="settings-shortcut-recorder-"]') !== null) {
+      return true
+    }
+  } catch {
+    if (typeof doc.querySelectorAll === 'function') {
+      const statusNodes = doc.querySelectorAll('[role="status"]')
+      for (let i = 0; i < statusNodes.length; i += 1) {
+        const tid = statusNodes[i]?.getAttribute?.('data-testid')
+        if (tid && tid.startsWith('settings-shortcut-recorder-')) {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Closes a full-page Apsis overlay (`Settings`, `Partners & Memory`, `Lounge`) on `Escape`,
+ * while staying strictly passive inside inputs/editors, hotkey recorders, or open modals/drawers.
+ */
+export function usePageEscapeToClose(onClose?: () => void): void {
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  const enabled = typeof onClose === 'function'
+
+  useEffect(() => {
+    if (!enabled) return
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return
+      }
+      const doc = typeof document !== 'undefined' ? document : undefined
+      if (
+        isEditableOrInteractiveKeyTarget(event.target) ||
+        isEditableOrInteractiveKeyTarget(doc?.activeElement) ||
+        isInsideExternalSurface(event.target) ||
+        isInsideExternalSurface(doc?.activeElement)
+      ) {
+        return
+      }
+      if (hasBlockingPageOverlay(doc)) {
+        return
+      }
+      event.preventDefault()
+      onCloseRef.current?.()
+    }
+
+    window.addEventListener('keydown', handleKeyDown, false)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, false)
+    }
+  }, [enabled])
 }

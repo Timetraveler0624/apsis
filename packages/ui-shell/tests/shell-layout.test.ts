@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createElement } from 'react'
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
@@ -492,6 +493,19 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     expect(cssText).toContain('.panelBackdropDockedExiting')
     expect(cssText).toContain('.rightbarDockedExiting')
     expect(cssText).toContain('.rightbarFloatExiting')
+    // Fullscreen enter/exit transition classes + strict float-enter gating (never on fullscreen -> float)
+    expect(cssText).toContain('.panelBackdropFloatEntering')
+    expect(cssText).toContain('.rightbarFloatEntering')
+    expect(cssText).toContain('.panelBackdropFsTransition')
+    expect(cssText).toContain('.rightbarFsTransition')
+    expect(cssText).toContain('.fsTransitionActive')
+    expect(cssText).toContain(
+      ".app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'] .main",
+    )
+    // .rightbarFsTransition MUST remain free of transform / backdrop-filter / z-index so [data-dockkit-float] never clips
+    const fsHostMatch = /\.rightbarFsTransition\s*\{([^}]*)\}/u.exec(cssText)
+    expect(fsHostMatch).not.toBeNull()
+    expect(fsHostMatch?.[1]).not.toMatch(/\b(transform|backdrop-filter|z-index)\s*:/u)
 
     // Strip the SVG data URI & comments before checking for stray hardcoded hex/rgb/px/ms
     const cleaned = cssText
@@ -503,5 +517,335 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     expect(cleaned).not.toMatch(/\b[1-9]\d*(?:\.\d+)?px\b/)
     expect(cleaned).not.toMatch(/\b[1-9]\d*ms\b/)
     expect(cleaned).not.toMatch(/cubic-bezier\s*\(/)
+  })
+
+  it('animates docked/float <-> fullscreen smoothly via right-edge width, suppresses floatEnter replay on fullscreen -> float, and exits fullscreen -> collapsed cleanly', () => {
+    class MiniNode {
+      nodeType: number
+      ownerDocument: MiniDoc | null
+      parentNode: MiniNode | null = null
+      childNodes: MiniNode[] = []
+      textContent: string | null = ''
+      constructor(nodeType: number, ownerDocument: MiniDoc | null) {
+        this.nodeType = nodeType
+        this.ownerDocument = ownerDocument
+      }
+      get firstChild(): MiniNode | null {
+        return this.childNodes[0] ?? null
+      }
+      appendChild<T extends MiniNode>(child: T): T {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        this.childNodes.push(child)
+        return child
+      }
+      insertBefore<T extends MiniNode>(child: T, ref: MiniNode | null): T {
+        if (child.parentNode) child.parentNode.removeChild(child)
+        child.parentNode = this
+        const idx = ref ? this.childNodes.indexOf(ref) : -1
+        if (idx === -1) this.childNodes.push(child)
+        else this.childNodes.splice(idx, 0, child)
+        return child
+      }
+      removeChild<T extends MiniNode>(child: T): T {
+        const idx = this.childNodes.indexOf(child)
+        if (idx !== -1) this.childNodes.splice(idx, 1)
+        child.parentNode = null
+        return child
+      }
+      addEventListener() {}
+      removeEventListener() {}
+    }
+
+    class MiniEl extends MiniNode {
+      tagName: string
+      nodeName: string
+      namespaceURI = 'http://www.w3.org/1999/xhtml'
+      attributes = new Map<string, string>()
+      style: Record<string, string> & { setProperty(k: string, v: string): void; removeProperty(k: string): void } = {
+        setProperty(k: string, v: string) {
+          this[k] = v
+        },
+        removeProperty(k: string) {
+          delete this[k]
+        },
+      }
+      className = ''
+      constructor(tag: string, doc: MiniDoc) {
+        super(1, doc)
+        this.tagName = tag.toUpperCase()
+        this.nodeName = this.tagName
+      }
+      setAttribute(name: string, value: string) {
+        this.attributes.set(name, String(value))
+      }
+      getAttribute(name: string): string | null {
+        return this.attributes.get(name) ?? null
+      }
+      hasAttribute(name: string): boolean {
+        return this.attributes.has(name)
+      }
+      removeAttribute(name: string) {
+        this.attributes.delete(name)
+      }
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 }
+      }
+      findByAttr(attr: string, value?: string): MiniEl | null {
+        const visit = (node: MiniNode): MiniEl | null => {
+          if (node instanceof MiniEl && node.hasAttribute(attr)) {
+            if (value === undefined || node.getAttribute(attr) === value) return node
+          }
+          for (const child of node.childNodes) {
+            const found = visit(child)
+            if (found) return found
+          }
+          return null
+        }
+        return visit(this)
+      }
+    }
+
+    class MiniDoc extends MiniNode {
+      defaultView: Record<string, unknown>
+      documentElement: MiniEl
+      body: MiniEl
+      constructor() {
+        super(9, null)
+        this.documentElement = new MiniEl('html', this)
+        this.body = new MiniEl('body', this)
+        this.documentElement.appendChild(this.body)
+        this.defaultView = {
+          document: this,
+          addEventListener() {},
+          removeEventListener() {},
+          matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+          HTMLIFrameElement: class {},
+        }
+      }
+      createElement(tag: string) {
+        return new MiniEl(tag, this)
+      }
+      createElementNS(_ns: string, tag: string) {
+        return new MiniEl(tag, this)
+      }
+      createTextNode(text: string) {
+        const node = new MiniNode(3, this)
+        node.textContent = text
+        return node
+      }
+    }
+
+    const doc = new MiniDoc()
+    const g = globalThis as Record<string, unknown>
+    const saved = {
+      window: g.window,
+      document: g.document,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+    }
+    const rafQueue: Array<() => void> = []
+    g.window = doc.defaultView
+    g.document = doc
+    g.requestAnimationFrame = (cb: () => void) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }
+    g.cancelAnimationFrame = () => {}
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    const flushRaf = () => {
+      const pending = rafQueue.splice(0, rafQueue.length)
+      for (const fn of pending) fn()
+    }
+
+    const container = doc.createElement('div')
+    doc.body.appendChild(container)
+    const root = createRoot(container as unknown as Element)
+
+    try {
+      const renderStore = (store: ReturnType<typeof createApsisLayoutStore>) => {
+        act(() => {
+          root.render(
+            createElement(ApsisShellView, {
+              geometry: resolveShellGeometry(store.getState()),
+              drawerOpen: false,
+              animateLayout: true,
+              rightbarCardMode: 'docked-wing',
+              onRightbarResizeStart: vi.fn(),
+              onRightbarResizeDelta: vi.fn(),
+              onRightbarResizeEnd: vi.fn(),
+              sidebarContent: createElement('div', null, 'SIDE'),
+              mainContent: createElement('div', null, 'MAIN'),
+              rightbarContent: createElement('div', null, 'RIGHT'),
+              t: createShellTranslator('zh'),
+            }),
+          )
+        })
+      }
+
+      // 1) Float scenario (1360px): collapsed -> float triggers floatEnter; float -> fullscreen -> float transitions smoothly WITHOUT floatEnter replay
+      const floatStore = createApsisLayoutStore({ initialWidth: 1360, storage: createMemoryStorage() })
+      renderStore(floatStore)
+
+      floatStore.openRightbar(true, false)
+      renderStore(floatStore)
+      const appEl = container.findByAttr('data-apsis-root-shell')!
+      const backdropEl = container.findByAttr('data-apsis-rightbar-backdrop')!
+      const rightbarEl = container.findByAttr('data-apsis-slot', 'rightbar')!
+      expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('float')
+      expect(backdropEl.getAttribute('data-apsis-rightbar-entering')).toBe('true')
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-entering')).toBe('true')
+      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.left).toBeUndefined()
+
+      // float -> fullscreen
+      floatStore.openRightbar(false, true)
+      renderStore(floatStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('fullscreen')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
+      expect(backdropEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
+      expect(backdropEl.style.width).toBe('312px')
+      expect(backdropEl.style.left).toBeUndefined()
+      expect(container.findByAttr('data-apsis-resize-handle')).toBeNull()
+
+      // Advance double-rAF -> target fullscreen width (1360 - 284 - 12 = 1064px)
+      act(() => {
+        flushRaf()
+        flushRaf()
+      })
+      expect(backdropEl.style.width).toBe('1064px')
+      expect(backdropEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('to')
+
+      // Finish transition via onTransitionEnd -> steady fullscreen with unified width + maxWidth (NO left)
+      const backdropPropsKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const backdropProps = backdropPropsKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[backdropPropsKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        backdropProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'width',
+        })
+      })
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBeNull()
+      expect(backdropEl.style.width).toBe('1064px')
+      expect(backdropEl.style.left).toBeUndefined()
+      expect(backdropEl.style.maxWidth).toBe('calc(100% - 296px)')
+
+      // fullscreen -> float: MUST shrink 1064px -> 312px and NEVER replay floatEnter
+      floatStore.openRightbar(true, false)
+      renderStore(floatStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('float')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-exit')
+      expect(backdropEl.getAttribute('data-apsis-rightbar-entering')).toBeNull()
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-entering')).toBeNull()
+      expect(backdropEl.style.width).toBe('1064px')
+      expect(container.findByAttr('data-apsis-resize-handle')).toBeNull()
+
+      act(() => {
+        flushRaf()
+        flushRaf()
+      })
+      expect(backdropEl.style.width).toBe('312px')
+
+      const exitPropsKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const exitProps = exitPropsKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[exitPropsKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        exitProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'width',
+        })
+      })
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBeNull()
+      expect(backdropEl.getAttribute('data-apsis-rightbar-entering')).toBeNull()
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-entering')).toBeNull()
+      expect(container.findByAttr('data-apsis-resize-handle')).not.toBeNull()
+
+      // fullscreen -> collapsed: stamps data-apsis-rightbar-exiting="fullscreen" at fullscreen width
+      floatStore.openRightbar(false, true)
+      renderStore(floatStore)
+      floatStore.closeRightbar()
+      renderStore(floatStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('collapsed')
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-exiting')).toBe('fullscreen')
+      expect(backdropEl.style.width).toBe('1064px')
+
+      // 2) Docked scenario (1800px): docked <-> fullscreen holds/snaps Grid col 3 with suppressRoomTransition
+      const dockedStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })
+      dockedStore.openRightbar(true, false)
+      renderStore(dockedStore)
+      const roomEl = container.findByAttr('data-apsis-room')!
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
+
+      // docked -> fullscreen: holds col 3 at 324px & stamps suppress-room-transition
+      dockedStore.openRightbar(false, true)
+      renderStore(dockedStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
+      expect(backdropEl.style.width).toBe('312px')
+
+      act(() => {
+        flushRaf()
+        flushRaf()
+      })
+      expect(backdropEl.style.width).toBe('1504px')
+
+      const dockedEnterKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const dockedEnterProps = dockedEnterKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[dockedEnterKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        dockedEnterProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'width',
+        })
+      })
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBeNull()
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 0px')
+
+      // fullscreen -> docked: snaps col 3 immediately to 324px behind full-width panel on Frame 0
+      dockedStore.openRightbar(true, false)
+      renderStore(dockedStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-exit')
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
+      expect(backdropEl.style.width).toBe('1504px')
+
+      act(() => {
+        flushRaf()
+        flushRaf()
+      })
+      expect(backdropEl.style.width).toBe('312px')
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      if (saved.window === undefined) delete g.window
+      else g.window = saved.window
+      if (saved.document === undefined) delete g.document
+      else g.document = saved.document
+      if (saved.requestAnimationFrame === undefined) delete g.requestAnimationFrame
+      else g.requestAnimationFrame = saved.requestAnimationFrame
+      if (saved.cancelAnimationFrame === undefined) delete g.cancelAnimationFrame
+      else g.cancelAnimationFrame = saved.cancelAnimationFrame
+      if (saved.IS_REACT_ACT_ENVIRONMENT === undefined) delete g.IS_REACT_ACT_ENVIRONMENT
+      else g.IS_REACT_ACT_ENVIRONMENT = saved.IS_REACT_ACT_ENVIRONMENT
+    }
   })
 })

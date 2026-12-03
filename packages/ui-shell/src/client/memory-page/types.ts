@@ -7,15 +7,20 @@ import type {
   ApsisAllowedAvatarMimeType,
   ApsisAtomicItemCategory,
   ApsisCreateAgentProfileInputLike,
+  ApsisCreateUserPersonaInputLike,
   ApsisCustomBundleBackupSummaryLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
+  ApsisExportMemoryBundleInputLike,
+  ApsisExportMemoryBundleResultLike,
   ApsisForgetItemInputLike,
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
   ApsisHistoricalSessionPreviewItemLike,
   ApsisHistoricalSessionsPreviewLike,
+  ApsisImportMemoryBundleInputLike,
+  ApsisImportMemoryBundleResultLike,
   ApsisLastErrorLike,
   ApsisListGrowthProposalsOptionsLike,
   ApsisListMemoryFilesResultLike,
@@ -58,8 +63,12 @@ import type {
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
   ApsisUpdateMemoryItemResultLike,
+  ApsisUpdateUserPersonaInputLike,
   ApsisUploadAgentAvatarInputLike,
   ApsisUploadAgentAvatarResultLike,
+  ApsisUploadUserPersonaAvatarInputLike,
+  ApsisUploadUserPersonaAvatarResultLike,
+  ApsisUserPersonaRecordLike,
   HostObservable,
 } from '../chat/apsis-stores.js'
 
@@ -72,15 +81,20 @@ export type {
   ApsisAllowedAvatarMimeType,
   ApsisAtomicItemCategory,
   ApsisCreateAgentProfileInputLike,
+  ApsisCreateUserPersonaInputLike,
   ApsisCustomBundleBackupSummaryLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
+  ApsisExportMemoryBundleInputLike,
+  ApsisExportMemoryBundleResultLike,
   ApsisForgetItemInputLike,
   ApsisForgetItemResultLike,
   ApsisGetAgentProfileResultLike,
   ApsisGrowthProposalSummaryLike,
   ApsisHistoricalSessionPreviewItemLike,
   ApsisHistoricalSessionsPreviewLike,
+  ApsisImportMemoryBundleInputLike,
+  ApsisImportMemoryBundleResultLike,
   ApsisLastErrorLike,
   ApsisListGrowthProposalsOptionsLike,
   ApsisListMemoryFilesResultLike,
@@ -123,8 +137,12 @@ export type {
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
   ApsisUpdateMemoryItemResultLike,
+  ApsisUpdateUserPersonaInputLike,
   ApsisUploadAgentAvatarInputLike,
   ApsisUploadAgentAvatarResultLike,
+  ApsisUploadUserPersonaAvatarInputLike,
+  ApsisUploadUserPersonaAvatarResultLike,
+  ApsisUserPersonaRecordLike,
   HostObservable,
 }
 
@@ -132,17 +150,18 @@ export type {
 // Navigation, Tabs & Deep-Link Resolution
 // ---------------------------------------------------------------------------
 
-export type MemoryPageTab = 'memories' | 'growth' | 'dreaming' | 'profile'
+export type MemoryPageTab = 'profile' | 'memories' | 'growth' | 'dreaming'
 
 export const MEMORY_PAGE_TABS: readonly MemoryPageTab[] = Object.freeze([
+  'profile',
   'memories',
   'growth',
   'dreaming',
-  'profile',
 ])
 
 export type MemoryPageNavSelection =
   | { readonly kind: 'agent'; readonly agentId: string; readonly tab: MemoryPageTab }
+  | { readonly kind: 'user-personas' }
   | { readonly kind: 'shared' }
   | { readonly kind: 'create-agent' }
 
@@ -153,7 +172,7 @@ export interface MemoryPageDeepLinkTarget {
 }
 
 export function isMemoryPageTab(value: unknown): value is MemoryPageTab {
-  return value === 'memories' || value === 'growth' || value === 'dreaming' || value === 'profile'
+  return value === 'profile' || value === 'memories' || value === 'growth' || value === 'dreaming'
 }
 
 function inferTabFromDeepLink(target: MemoryPageDeepLinkTarget | null | undefined): MemoryPageTab {
@@ -161,8 +180,9 @@ function inferTabFromDeepLink(target: MemoryPageDeepLinkTarget | null | undefine
   const rawKind = typeof target?.kind === 'string' ? target.kind.trim().toLowerCase() : ''
   if (rawKind === 'growth') return 'growth'
   if (rawKind === 'dreaming' || rawKind === 'task' || rawKind === 'diagnostics') return 'dreaming'
+  if (rawKind === 'solo' || rawKind === 'memories' || rawKind === 'memory') return 'memories'
   if (rawKind === 'profile' || rawKind === 'persona') return 'profile'
-  return 'memories'
+  return 'profile'
 }
 
 /**
@@ -175,6 +195,9 @@ export function resolveMemoryPageDeepLink(
   activeAgentId?: string | null,
 ): MemoryPageNavSelection {
   const rawKind = typeof target?.kind === 'string' ? target.kind.trim().toLowerCase() : ''
+  if (rawKind === 'user-personas' || rawKind === 'identities') {
+    return { kind: 'user-personas' }
+  }
   if (rawKind === 'shared') {
     return { kind: 'shared' }
   }
@@ -216,6 +239,7 @@ const SAFE_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/
 const WINDOWS_RESERVED_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 const MEMORY_CAS_CONFLICT_CODE = 'APSIS_MEMORY_CAS_CONFLICT'
 const MEMORY_CONFLICT_CODE = 'APSIS_MEMORY_CONFLICT'
+const MEMORY_AMBIGUOUS_BUNDLE_CODE = 'APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT'
 
 /**
  * Mirrors `@apsis-ai/agent-profile`'s `assertSafeAgentSlug` validation rules.
@@ -274,6 +298,51 @@ export function isMemoryDisabledError(err: unknown): boolean {
     const code = typeof rec.code === 'string' ? rec.code.trim() : ''
     if (code === MEMORY_CONFLICT_CODE && /disabled/i.test(message)) return true
     return /memory.*disabled/i.test(message)
+  })
+}
+
+/**
+ * Extracts `availableSlugs` from an `APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT` error (traversing `cause`/`response`).
+ */
+export function extractAmbiguousBundleSlugs(err: unknown): readonly string[] | null {
+  const seen = new Set<unknown>()
+  const visit = (node: unknown, depth: number): readonly string[] | null => {
+    if (node === null || node === undefined || typeof node !== 'object' || depth > 3) return null
+    if (seen.has(node)) return null
+    seen.add(node)
+    const rec = node as Record<string, unknown>
+    if (Array.isArray(rec.availableSlugs)) {
+      const slugs = rec.availableSlugs
+        .filter((s): s is string => typeof s === 'string')
+        .map(s => s.trim())
+        .filter(Boolean)
+      if (slugs.length > 0) {
+        return [...new Set(slugs)]
+      }
+    }
+    if ('cause' in rec) {
+      const found = visit(rec.cause, depth + 1)
+      if (found) return found
+    }
+    if ('response' in rec) {
+      const found = visit(rec.response, depth + 1)
+      if (found) return found
+    }
+    return null
+  }
+  return visit(err, 0)
+}
+
+/**
+ * Detects `APSIS_MEMORY_AMBIGUOUS_BUNDLE_AGENT` thrown when importing a multi-partner bundle without `sourceAgentId`.
+ */
+export function isAmbiguousBundleAgentError(err: unknown): boolean {
+  if (extractAmbiguousBundleSlugs(err) !== null) return true
+  return inspectErrorField(err, (rec, message) => {
+    const code = typeof rec.code === 'string' ? rec.code.trim() : ''
+    if (code === MEMORY_AMBIGUOUS_BUNDLE_CODE) return true
+    if (code !== '') return false
+    return message.includes(MEMORY_AMBIGUOUS_BUNDLE_CODE)
   })
 }
 
@@ -367,11 +436,15 @@ export interface MemoryPageAdapterState {
   readonly profiles: readonly ApsisAgentProfileSummaryLike[]
   readonly activeAgentId: string
   readonly defaultAgentId: string
+  readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
+  readonly activeUserPersonaId: string | null
   readonly availablePresets: readonly ApsisModePresetViewLike[]
   readonly customBundleBackups: readonly ApsisCustomBundleBackupSummaryLike[]
   readonly lastMemoryError: ApsisLastErrorLike | null
   readonly lastAgentsError: ApsisLastErrorLike | null
 }
+
+export type MemoryPageSnapshot = MemoryPageAdapterState
 
 export interface MemoryPageMemoryActions {
   listItems(options?: ApsisListMemoryItemsOptionsLike): Promise<ApsisListMemoryItemsResultLike>
@@ -427,6 +500,12 @@ export interface MemoryPageMemoryActions {
   readDiagnosticTraces(
     options?: ApsisReadDiagnosticTracesOptionsLike,
   ): Promise<readonly ApsisMemoryTraceEntryLike[]>
+  exportBundle(
+    options: ApsisExportMemoryBundleInputLike,
+  ): Promise<ApsisExportMemoryBundleResultLike>
+  importBundle(
+    options: ApsisImportMemoryBundleInputLike,
+  ): Promise<ApsisImportMemoryBundleResultLike>
   clearLastError(): Promise<{ readonly cleared: boolean }>
 }
 
@@ -446,6 +525,25 @@ export interface MemoryPageAgentProfileActions {
   ): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
   uploadAvatar(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
+  listUserPersonas(): Promise<{
+    readonly activeUserPersonaId: string | null
+    readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
+  }>
+  createUserPersona(input: ApsisCreateUserPersonaInputLike): Promise<ApsisUserPersonaRecordLike>
+  updateUserPersona(
+    personaId: string,
+    patch: ApsisUpdateUserPersonaInputLike,
+  ): Promise<ApsisUserPersonaRecordLike>
+  deleteUserPersona(personaId: string): Promise<{
+    readonly deletedPersonaId: string
+    readonly activeUserPersonaId: string | null
+  }>
+  setActiveUserPersona(
+    personaId: string | null,
+  ): Promise<{ readonly activeUserPersonaId: string | null }>
+  uploadUserAvatar(
+    input: ApsisUploadUserPersonaAvatarInputLike,
+  ): Promise<ApsisUploadUserPersonaAvatarResultLike>
   writeManagedPersona(agentId: string, content: string): Promise<ApsisPersonaReadResultLike>
   linkExternalPersona(agentId: string, filePath: string): Promise<ApsisPersonaReadResultLike>
   unlinkExternalPersona(

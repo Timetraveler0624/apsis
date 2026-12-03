@@ -232,7 +232,7 @@ function loadClientBundleAndCaptureLocales(clientBundlePath: string): CapturedCl
     },
     slots: {
       provideRoot: () => undefined,
-      inject: () => undefined,
+      inject: () => () => undefined,
       register: () => () => undefined,
     },
     locale: {

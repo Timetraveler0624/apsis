@@ -109,6 +109,39 @@ function findProviderStatus(
   return providers.find(p => p.id === id)
 }
 
+export function formatWebRouteReason(
+  route: ApsisWebRouteResolutionLike,
+  t: ShellTranslate,
+): string {
+  switch (route.kind) {
+    case 'disabled':
+      return t('settings.web.route.reasonDisabled')
+    case 'deepseek-native':
+      return t('settings.web.route.reasonDeepSeek', {
+        llm: route.llmProvider ?? 'DeepSeek',
+      })
+    case 'model-grounding':
+      return t('settings.web.route.reasonModelGrounding', {
+        llm: route.llmProvider ?? route.resolvedProviderId ?? '',
+        provider: route.resolvedProviderId ?? '',
+      })
+    case 'third-party':
+      return t('settings.web.route.reasonThirdParty', {
+        provider: route.resolvedProviderId ?? '',
+      })
+    case 'explicit-provider':
+      return route.resolvedProviderId
+        ? t('settings.web.route.reasonExplicit', { provider: route.resolvedProviderId })
+        : t('settings.web.route.reasonExplicitNotReady', { provider: route.requestedProvider })
+    case 'unconfigured':
+      return route.llmProvider
+        ? t('settings.web.route.reasonUnconfiguredForLlm', { llm: route.llmProvider })
+        : t('settings.web.route.reasonUnconfigured')
+    default:
+      return route.reason
+  }
+}
+
 interface ThirdPartyCredentialRowProps {
   readonly engine: ThirdPartyKeyEngineDef
   readonly status: ApsisWebProviderStatusLike | undefined
@@ -387,6 +420,10 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
   }
 
   const activeRoute = probedRoute ?? snapshot?.currentRoute ?? null
+  const deepseekNativeStatus = useMemo(
+    () => findProviderStatus(snapshot?.providers, 'deepseek-search-api'),
+    [snapshot?.providers],
+  )
   const searxngStatus = useMemo(
     () => findProviderStatus(snapshot?.providers, 'searxng'),
     [snapshot?.providers],
@@ -584,7 +621,9 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                 {activeRoute?.resolvedProviderId ?? t('settings.common.unconfigured')}
               </span>
             </span>
-            {activeRoute?.reason && <span className={css.itemSub}>{activeRoute.reason}</span>}
+            {activeRoute && (
+              <span className={css.itemSub}>{formatWebRouteReason(activeRoute, t)}</span>
+            )}
           </div>
         </div>
 
@@ -593,7 +632,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
             <span data-testid="web-probe-result">
               {t('settings.web.route.probedResult', {
                 provider: probedRoute.resolvedProviderId ?? t('settings.common.unconfigured'),
-                reason: probedRoute.reason,
+                reason: formatWebRouteReason(probedRoute, t),
               })}
             </span>
           </SettingsBanner>
@@ -613,8 +652,49 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
       </SettingsCard>
 
       {/* 3. Model-Native Grounding Channels */}
-      <SettingsCard title={t('settings.web.grounding.title')}>
+      <SettingsCard
+        title={t('settings.web.grounding.title')}
+        description={t('settings.web.grounding.desc')}
+      >
         <div className={css.itemList}>
+          {/* Built-in DeepSeek native search channel (follows preferNativeModelSearch policy) */}
+          <div className={css.itemRow} data-apsis-web-grounding="deepseek-search-api">
+            <div className={css.itemHeader}>
+              <div className={css.itemMain}>
+                <div className={css.itemTitleRow}>
+                  <span className={css.itemTitle}>{t('settings.web.grounding.deepseek')}</span>
+                  <SettingsBadge
+                    tone={
+                      deepseekNativeStatus?.ready
+                        ? 'success'
+                        : deepseekNativeStatus?.configured
+                          ? 'neutral'
+                          : 'warn'
+                    }
+                    dot
+                  >
+                    {deepseekNativeStatus?.ready
+                      ? t('settings.common.ready')
+                      : deepseekNativeStatus?.configured
+                        ? t('settings.common.configured')
+                        : t('settings.common.unconfigured')}
+                  </SettingsBadge>
+                </div>
+                <span className={css.itemSub}>{t('settings.web.grounding.deepseekSub')}</span>
+              </div>
+
+              <div className={css.itemActions}>
+                <SettingsBadge
+                  tone={enableWebSearch && preferNativeModelSearch ? 'neutral' : 'warn'}
+                >
+                  {enableWebSearch && preferNativeModelSearch
+                    ? t('settings.web.grounding.followsNative')
+                    : t('settings.web.grounding.pausedByPolicy')}
+                </SettingsBadge>
+              </div>
+            </div>
+          </div>
+
           {GROUNDING_CHANNELS.map(channel => {
             const status = findProviderStatus(snapshot?.providers, channel.id)
             const checked = formValues[channel.toggleField] ?? status?.enabled ?? true
@@ -663,7 +743,10 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
       </SettingsCard>
 
       {/* 4. Third-Party Engines & Credentials + Advanced Drawer */}
-      <SettingsCard title={t('settings.web.thirdParty.title')}>
+      <SettingsCard
+        title={t('settings.web.thirdParty.title')}
+        description={t('settings.web.thirdParty.desc')}
+      >
         <div className={css.itemList}>
           {THIRD_PARTY_KEY_ENGINES.map(engine => {
             const status = findProviderStatus(snapshot?.providers, engine.id)

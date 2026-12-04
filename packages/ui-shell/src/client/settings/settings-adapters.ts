@@ -506,7 +506,12 @@ interface RemoteLike {
         Readonly<
           Record<
             string,
-            { readonly configured: boolean; readonly writable: boolean; readonly masked?: string }
+            {
+              readonly configured: boolean
+              readonly source?: string
+              readonly writable: boolean
+              readonly masked?: string
+            }
           >
         >
       >
@@ -1116,7 +1121,12 @@ export function createLiveSettingsAdapter(
 
       const credMap: Record<
         string,
-        { readonly configured: boolean; readonly writable: boolean; readonly masked?: string }
+        {
+          readonly configured: boolean
+          readonly source?: string
+          readonly writable: boolean
+          readonly masked?: string
+        }
       > = {}
       let credentialError: string | null = null
       if (remote.credentials && refsToDescribe.size > 0) {
@@ -1133,56 +1143,70 @@ export function createLiveSettingsAdapter(
         }
       }
 
-      const providers: SettingsProviderRow[] = interimRows.map(item => {
-        const editable = Boolean(
-          item.entry.settingsNs &&
-            (item.entry.settingsNs === 'llm-deepseek' || item.entry.settingsPath.length > 0),
-        )
-        // Runtime only reads explicitly bound `apiKeyEnv`, or declared `nativeAuth.env`.
-        // Never mark an unbound `derivedKeyRef` as configured if the runtime cannot read it.
-        const activeCandidateRefs = item.apiKeyEnv
-          ? [item.apiKeyEnv]
-          : [...item.entry.nativeAuthEnv]
-        const configuredRef = activeCandidateRefs.find(ref => credMap[ref]?.configured)
-        const primaryRef =
-          item.apiKeyEnv ?? configuredRef ?? item.entry.nativeAuthEnv[0] ?? item.derivedKeyRef
-        const cred = credMap[primaryRef]
-        const keyConfigured = Boolean(configuredRef)
-        return {
-          provider: item.entry.provider,
-          displayName: item.entry.displayName,
-          settingsNs: item.entry.settingsNs,
-          settingsPath: item.entry.settingsPath,
-          active: item.entry.active,
-          configured: item.configured,
-          removable: editable && item.removable,
-          editable,
-          ...(item.entry.declared !== undefined ? { declared: item.entry.declared } : {}),
-          ...(item.entry.defaultBaseURL !== undefined
-            ? { defaultBaseURL: item.entry.defaultBaseURL }
-            : {}),
-          ...(typeof item.profileRec?.baseURL === 'string'
-            ? { baseURL: item.profileRec.baseURL }
-            : {}),
-          ...(typeof item.profileRec?.api === 'string' ? { api: item.profileRec.api } : {}),
-          ...(item.apiKeyEnv ? { apiKeyEnv: item.apiKeyEnv } : {}),
-          ...(item.entry.nativeAuthEnv.length > 0
-            ? { nativeAuthEnv: [...item.entry.nativeAuthEnv] }
-            : {}),
-          derivedKeyRef: primaryRef,
-          keyConfigured,
-          ...(keyConfigured && cred?.masked ? { keyMasked: cred.masked } : {}),
-          keyWritable: editable && (cred ? Boolean(cred.writable) : true),
-          models: parseProviderModels(item.profileRec?.models),
-          ...(item.entry.error ? { error: item.entry.error } : {}),
-          ...(item.ns?.revision !== undefined ? { revision: item.ns.revision } : {}),
-        }
-      })
-
       const catalogGroups =
         catalogRes && catalogRes.ok && Array.isArray(catalogRes.value.groups)
           ? catalogRes.value.groups
           : modelsBox.get().catalogGroups
+      const catalogCountByProvider = new Map<string, number>()
+      for (const group of catalogGroups) {
+        catalogCountByProvider.set(group.id, group.models.length)
+      }
+
+      const providers: SettingsProviderRow[] = interimRows
+        .filter(item => {
+          if (item.entry.provider !== 'deepseek-account') return true
+          return (catalogCountByProvider.get('deepseek-account') ?? 0) > 0
+        })
+        .map(item => {
+          const editable = Boolean(
+            item.entry.settingsNs &&
+              (item.entry.settingsNs === 'llm-deepseek' || item.entry.settingsPath.length > 0),
+          )
+          // Runtime only reads explicitly bound `apiKeyEnv`, or declared `nativeAuth.env`.
+          // Never mark an unbound `derivedKeyRef` as configured if the runtime cannot read it.
+          const activeCandidateRefs = item.apiKeyEnv
+            ? [item.apiKeyEnv]
+            : [...item.entry.nativeAuthEnv]
+          const configuredRef = activeCandidateRefs.find(ref => credMap[ref]?.configured)
+          const primaryRef =
+            item.apiKeyEnv ?? configuredRef ?? item.entry.nativeAuthEnv[0] ?? item.derivedKeyRef
+          const cred = credMap[primaryRef]
+          const keyConfigured = Boolean(configuredRef)
+          const catalogModelCount = catalogCountByProvider.get(item.entry.provider) ?? 0
+          const isDeepSeekAccount = item.entry.provider === 'deepseek-account'
+          return {
+            provider: item.entry.provider,
+            displayName: item.entry.displayName,
+            settingsNs: item.entry.settingsNs,
+            settingsPath: item.entry.settingsPath,
+            active: item.entry.active,
+            configured: item.configured,
+            removable: editable && item.removable,
+            editable,
+            ...(item.entry.declared !== undefined ? { declared: item.entry.declared } : {}),
+            ...(item.entry.defaultBaseURL !== undefined
+              ? { defaultBaseURL: item.entry.defaultBaseURL }
+              : {}),
+            ...(typeof item.profileRec?.baseURL === 'string'
+              ? { baseURL: item.profileRec.baseURL }
+              : {}),
+            ...(typeof item.profileRec?.api === 'string' ? { api: item.profileRec.api } : {}),
+            ...(item.apiKeyEnv ? { apiKeyEnv: item.apiKeyEnv } : {}),
+            ...(item.entry.nativeAuthEnv.length > 0
+              ? { nativeAuthEnv: [...item.entry.nativeAuthEnv] }
+              : {}),
+            derivedKeyRef: primaryRef,
+            keyConfigured,
+            ...(keyConfigured && cred?.source ? { keySource: cred.source } : {}),
+            ...(keyConfigured && cred?.masked ? { keyMasked: cred.masked } : {}),
+            keyWritable: editable && (cred ? Boolean(cred.writable) : true),
+            models: parseProviderModels(item.profileRec?.models),
+            ...(catalogModelCount > 0 ? { catalogModelCount } : {}),
+            ...(isDeepSeekAccount ? { accountAvailable: catalogModelCount > 0 } : {}),
+            ...(item.entry.error ? { error: item.entry.error } : {}),
+            ...(item.ns?.revision !== undefined ? { revision: item.ns.revision } : {}),
+          }
+        })
 
       modelsBox.set({
         status: 'ready',
@@ -1245,7 +1269,21 @@ export function createLiveSettingsAdapter(
     if (patch.headers !== undefined) {
       ops.push({ op: 'set', path: [...basePath, 'headers'], value: patch.headers })
     }
-    if (ops.length === 0) return
+    if (ops.length === 0) {
+      if (row && !row.configured && ns === 'llm-pi-ai' && basePath.length > 0) {
+        if (row.keyConfigured && row.keySource === 'file') {
+          ops.push({
+            op: 'set',
+            path: [...basePath, 'apiKeyEnv'],
+            value: row.apiKeyEnv || row.derivedKeyRef,
+          })
+        } else {
+          ops.push({ op: 'set', path: [...basePath], value: {} })
+        }
+      } else {
+        return
+      }
+    }
 
     const revision = patch.expectedRevision ?? row?.revision ?? latestNamespaces.get(ns)?.revision
     const res = await remote.settings.mutate(ns, ops, revision)
@@ -1334,15 +1372,19 @@ export function createLiveSettingsAdapter(
       throw new Error(`Provider "${row.provider}" is runtime-only and cannot bind an API key`)
     }
 
-    const wasAlreadyConfigured = Boolean(
-      row?.keyConfigured && (row.apiKeyEnv === ref || row.nativeAuthEnv?.includes(ref)),
+    const wasAlreadyStoredInFile = Boolean(
+      row?.keyConfigured &&
+        (!row.keySource || row.keySource === 'file') &&
+        (row.apiKeyEnv === ref || row.nativeAuthEnv?.includes(ref)),
     )
+    // Built-in `llm-pi-ai` routes stay dormant until `providers.<id>` exists in settings.
+    // Always bind `apiKeyEnv` when storing a key on an unconfigured or unbound `llm-pi-ai` row
+    // so saving an API key activates the provider and loads its model catalog immediately.
     const needsBindApiKeyEnv = Boolean(
       row &&
         row.settingsNs === 'llm-pi-ai' &&
         row.settingsPath.length > 0 &&
-        !row.apiKeyEnv &&
-        !row.nativeAuthEnv?.includes(ref),
+        (!row.configured || !row.apiKeyEnv),
     )
 
     const credRes = await remote.credentials.set(ref, value)
@@ -1350,7 +1392,7 @@ export function createLiveSettingsAdapter(
 
     if (needsBindApiKeyEnv && row) {
       if (!remote.settings) {
-        if (!wasAlreadyConfigured) {
+        if (!wasAlreadyStoredInFile) {
           await remote.credentials.unset(ref).catch(() => {})
         }
         throw new Error(
@@ -1373,7 +1415,7 @@ export function createLiveSettingsAdapter(
       }
 
       if (bindErrorMessage !== null) {
-        if (!wasAlreadyConfigured) {
+        if (!wasAlreadyStoredInFile) {
           const rollback = await remote.credentials.unset(ref).catch(() => null)
           if (rollback?.ok) {
             throw new Error(
@@ -2599,12 +2641,14 @@ export function createMockSettingsAdapter(
       apiKeyEnv: 'DEEPSEEK_API_KEY',
       derivedKeyRef: 'DEEPSEEK_API_KEY',
       keyConfigured: true,
+      keySource: 'file',
       keyMasked: 'sk-••••8f2a',
       keyWritable: true,
       models: [
         { id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 128000 },
         { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', reasoning: true, contextWindow: 128000 },
       ],
+      catalogModelCount: 2,
     },
     {
       provider: 'openai',
@@ -2620,12 +2664,14 @@ export function createMockSettingsAdapter(
       apiKeyEnv: 'OPENAI_API_KEY',
       derivedKeyRef: 'OPENAI_API_KEY',
       keyConfigured: true,
+      keySource: 'file',
       keyMasked: 'sk-proj-••••91c0',
       keyWritable: true,
       models: [
         { id: 'gpt-4.1', name: 'GPT-4.1', contextWindow: 1000000 },
         { id: 'gpt-4.1-mini', name: 'GPT-4.1 Mini', contextWindow: 1000000 },
       ],
+      catalogModelCount: 2,
     },
     {
       provider: 'anthropic',
@@ -2655,12 +2701,14 @@ export function createMockSettingsAdapter(
       apiKeyEnv: 'GEMINI_API_KEY',
       derivedKeyRef: 'GEMINI_API_KEY',
       keyConfigured: true,
+      keySource: 'file',
       keyMasked: 'AIza••••7d3e',
       keyWritable: true,
       models: [
         { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', reasoning: true },
         { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
       ],
+      catalogModelCount: 2,
     },
   ]
 
@@ -2715,6 +2763,15 @@ export function createMockSettingsAdapter(
         : 'Matched native Gemini Grounding for active google provider',
     },
     providers: [
+      {
+        id: 'deepseek-search-api',
+        kind: 'deepseek-native',
+        title: 'DeepSeek Search API (Native)',
+        enabled: true,
+        configured: true,
+        ready: !isError,
+        credentialRef: 'DEEPSEEK_API_KEY',
+      },
       {
         id: 'gemini-grounding',
         kind: 'model-grounding',
@@ -3286,6 +3343,7 @@ export function createMockSettingsAdapter(
                   apiKeyEnv: p.apiKeyEnv ?? ref,
                   derivedKeyRef: ref,
                   keyConfigured: true,
+                  keySource: 'file',
                   keyMasked: masked,
                   active: true,
                   configured: true,
@@ -3299,7 +3357,7 @@ export function createMockSettingsAdapter(
           ...prev,
           providers: prev.providers.map(p =>
             (p.apiKeyEnv ?? p.derivedKeyRef) === ref
-              ? { ...p, keyConfigured: false, keyMasked: undefined }
+              ? { ...p, keyConfigured: false, keySource: undefined, keyMasked: undefined }
               : p,
           ),
         }))

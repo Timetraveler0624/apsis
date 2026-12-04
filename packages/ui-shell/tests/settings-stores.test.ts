@@ -1518,4 +1518,152 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(mockZh.hotkeys.state.getSnapshot().catalog[0]?.label).toBe('Toggle left sidebar')
     mockZh.dispose()
   })
+
+  it('activates dormant built-in llm-pi-ai providers on setApiKey/saveProviderConfig, surfaces keySource & catalogModelCount, and hides unsigned-in deepseek-account', async () => {
+    const mutateCalls: { ns: string; ops: readonly unknown[]; rev: number | undefined }[] = []
+    const credSet = vi.fn(async () => ({ ok: true as const, value: {} }))
+    let accountSignedIn = false
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        remote: {
+          llm: {
+            listProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                { id: 'deepseek-official', name: 'DeepSeek' },
+                { id: 'deepseek-account', name: 'DeepSeek Account' },
+              ],
+            })),
+            listConfigurableProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                {
+                  provider: 'deepseek-official',
+                  displayName: 'DeepSeek',
+                  settingsNs: 'llm-deepseek',
+                  settingsPath: [],
+                  defaultBaseURL: 'https://api.deepseek.com',
+                },
+                {
+                  provider: 'openrouter',
+                  displayName: 'openrouter',
+                  settingsNs: 'llm-pi-ai',
+                  settingsPath: ['providers', 'openrouter'],
+                  declared: false,
+                  defaultBaseURL: 'https://openrouter.ai/api/v1',
+                  nativeAuth: { env: ['OPENROUTER_API_KEY'] },
+                },
+              ],
+            })),
+            discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+          },
+          session: {
+            modelCatalog: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                groups: [
+                  {
+                    id: 'deepseek-official',
+                    name: 'DeepSeek',
+                    models: [
+                      { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+                      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' },
+                    ],
+                  },
+                  ...(accountSignedIn
+                    ? [
+                        {
+                          id: 'deepseek-account',
+                          name: 'DeepSeek Account',
+                          models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            })),
+          },
+          credentials: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                DEEPSEEK_API_KEY: { configured: false, writable: true },
+                OPENROUTER_API_KEY: { configured: true, source: 'env', writable: true },
+              },
+            })),
+            set: credSet,
+            unset: vi.fn(async () => ({ ok: true as const, value: {} })),
+          },
+          settings: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                writable: true,
+                namespaces: [
+                  {
+                    ns: 'llm-deepseek',
+                    value: { apiKeyEnv: 'DEEPSEEK_API_KEY', models: [] },
+                    revision: 1,
+                  },
+                  {
+                    ns: 'llm-pi-ai',
+                    value: { providers: {} },
+                    user: { providers: {} },
+                    base: { providers: {} },
+                    revision: 3,
+                  },
+                ],
+              },
+            })),
+            mutate: vi.fn(async (ns: string, ops: readonly unknown[], rev?: number) => {
+              mutateCalls.push({ ns, ops, rev })
+              return { ok: true as const, value: { ns, value: {}, revision: (rev ?? 0) + 1 } }
+            }),
+          },
+        },
+      },
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    await adapter.models.load()
+    const snap = adapter.models.state.getSnapshot()
+    // Unsigned-in deepseek-account is filtered out (matches upstream DSH)
+    expect(snap.providers.find(p => p.provider === 'deepseek-account')).toBeUndefined()
+    expect(snap.providers.find(p => p.provider === 'deepseek-official')?.catalogModelCount).toBe(2)
+
+    const orRow = snap.providers.find(p => p.provider === 'openrouter')!
+    expect(orRow.keyConfigured).toBe(true)
+    expect(orRow.keySource).toBe('env')
+    expect(orRow.configured).toBe(false)
+
+    // 1. One-click enable (saveProviderConfig with empty patch) materializes native profile `{}` for env-backed dormant provider
+    await adapter.models.saveProviderConfig('openrouter', {})
+    expect(mutateCalls[mutateCalls.length - 1]).toEqual({
+      ns: 'llm-pi-ai',
+      ops: [{ op: 'set', path: ['providers', 'openrouter'], value: {} }],
+      rev: 3,
+    })
+
+    // 2. setApiKey on dormant built-in openrouter (whose ref IS in nativeAuthEnv) MUST still bind `apiKeyEnv` so llm-pi-ai activates it
+    await adapter.models.setApiKey('OPENROUTER_API_KEY', 'sk-or-v1-test-key', 'openrouter')
+    expect(credSet).toHaveBeenCalledWith('OPENROUTER_API_KEY', 'sk-or-v1-test-key')
+    expect(mutateCalls[mutateCalls.length - 1]).toEqual({
+      ns: 'llm-pi-ai',
+      ops: [{ op: 'set', path: ['providers', 'openrouter', 'apiKeyEnv'], value: 'OPENROUTER_API_KEY' }],
+      rev: 3,
+    })
+
+    // 3. When deepseek-account IS signed in (has catalog models), it appears with accountAvailable: true
+    accountSignedIn = true
+    await adapter.models.load()
+    const accountRow = adapter.models.state
+      .getSnapshot()
+      .providers.find(p => p.provider === 'deepseek-account')
+    expect(accountRow).toBeDefined()
+    expect(accountRow?.accountAvailable).toBe(true)
+    expect(accountRow?.catalogModelCount).toBe(1)
+
+    adapter.dispose()
+  })
 })

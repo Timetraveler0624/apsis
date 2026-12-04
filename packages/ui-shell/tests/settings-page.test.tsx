@@ -19,14 +19,19 @@ import {
 } from '../src/client/settings/components/HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from '../src/client/settings/components/MemoryDefaultsSection.js'
 import {
+  formatCompactMaskedKey,
   isConfiguredOrCustomProvider,
+  isShadowedByActiveOfficialProvider,
   ModelsSection,
 } from '../src/client/settings/components/ModelsSection.js'
 import {
   classifyPluginOrigin,
   PluginsAdvancedSection,
 } from '../src/client/settings/components/PluginsAdvancedSection.js'
-import { WebSearchSection } from '../src/client/settings/components/WebSearchSection.js'
+import {
+  formatWebRouteReason,
+  WebSearchSection,
+} from '../src/client/settings/components/WebSearchSection.js'
 
 const tZh = createShellTranslator('zh')
 const tEn = createShellTranslator('en')
@@ -1933,5 +1938,191 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
     expect(APSIS_SHELL_EN['memoryPage.tab.profile']).toBe('Profile & Identity')
     expect(APSIS_SHELL_ZH['memoryPage.nav.createAgent']).toBe('添加伙伴')
     expect(APSIS_SHELL_EN['memoryPage.nav.createAgent']).toBe('Add partner')
+  })
+
+  it('compacts long masked API keys, hides discovery on llm-deepseek, deduplicates shadowed deepseek clone, and exposes one-click enable for env-detected providers', async () => {
+    expect(
+      formatCompactMaskedKey(
+        'sk-or-v1•••••••••••••••••••••••••••••••••••••••••••••••••••••••3d73',
+      ),
+    ).toBe('sk-or-v1••••3d73')
+    expect(formatCompactMaskedKey('sk-0020c•••••••••••••••••••••••••••••d38e')).toBe(
+      'sk-0020c••••d38e',
+    )
+
+    const officialDeepSeek = {
+      provider: 'deepseek-official',
+      displayName: 'DeepSeek',
+      settingsNs: 'llm-deepseek',
+      settingsPath: [] as readonly string[],
+      active: true,
+      configured: true,
+      removable: false,
+      apiKeyEnv: 'DEEPSEEK_API_KEY',
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: false,
+      keyWritable: true,
+      models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      catalogModelCount: 2,
+    }
+    const dormantPiAiDeepSeek = {
+      provider: 'deepseek',
+      displayName: 'deepseek',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'deepseek'] as readonly string[],
+      active: false,
+      configured: false,
+      removable: false,
+      declared: false,
+      nativeAuthEnv: ['DEEPSEEK_API_KEY'],
+      derivedKeyRef: 'DEEPSEEK_API_KEY',
+      keyConfigured: true,
+      keySource: 'file',
+      keyMasked: 'sk-0020c•••••••••••••••••••••••••••••d38e',
+      keyWritable: true,
+      models: [],
+    }
+    const dormantEnvOpenRouter = {
+      provider: 'openrouter',
+      displayName: 'openrouter',
+      settingsNs: 'llm-pi-ai',
+      settingsPath: ['providers', 'openrouter'] as readonly string[],
+      active: false,
+      configured: false,
+      removable: false,
+      declared: false,
+      nativeAuthEnv: ['OPENROUTER_API_KEY'],
+      derivedKeyRef: 'OPENROUTER_API_KEY',
+      keyConfigured: true,
+      keySource: 'env',
+      keyWritable: true,
+      models: [],
+      catalogModelCount: 240,
+    }
+    const rows = [officialDeepSeek, dormantPiAiDeepSeek, dormantEnvOpenRouter]
+    expect(isShadowedByActiveOfficialProvider(dormantPiAiDeepSeek, rows)).toBe(true)
+    expect(isShadowedByActiveOfficialProvider(dormantEnvOpenRouter, rows)).toBe(false)
+
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const saveProviderConfig = vi.fn(async () => {})
+      const customState = {
+        ...baseAdapter.models.state.getSnapshot(),
+        providers: rows,
+      }
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        models: {
+          ...baseAdapter.models,
+          state: {
+            getSnapshot: () => customState,
+            subscribe: () => () => {},
+          },
+          saveProviderConfig,
+        },
+      }
+
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
+
+      // Top grid contains deepseek-official + openrouter, NOT shadowed pi-ai `deepseek` clone
+      const configuredGrid = container.querySelector(
+        '[data-testid="settings-providers-configured-grid"]',
+      )!
+      expect(
+        configuredGrid.querySelector('[data-apsis-provider-row="deepseek-official"]'),
+      ).not.toBeNull()
+      expect(
+        configuredGrid.querySelector('[data-apsis-provider-row="openrouter"]'),
+      ).not.toBeNull()
+      expect(configuredGrid.querySelector('[data-apsis-provider-row="deepseek"]')).toBeNull()
+
+      // Active deepseek-official without key shows "待配置密钥" (not "已就绪")
+      const dsCard = configuredGrid.querySelector('[data-apsis-provider-row="deepseek-official"]')!
+      expect(dsCard.textContent).toContain(tZh('settings.models.providers.statusNeedsKey'))
+      expect(dsCard.textContent).not.toContain(tZh('settings.models.providers.statusActive'))
+
+      // Expanding deepseek-official MUST NOT render "探测模型" (llm-deepseek has no discovery)
+      act(() => {
+        dsCard.querySelector('[data-testid="provider-expand-deepseek-official"]')!.click()
+      })
+      expect(
+        container.querySelector('[data-testid="provider-discover-deepseek-official"]'),
+      ).toBeNull()
+
+      // Env-backed dormant openrouter shows "环境变量", catalog count 240, and one-click "启用"
+      const orCard = configuredGrid.querySelector('[data-apsis-provider-row="openrouter"]')!
+      expect(orCard.textContent).toContain(tZh('settings.models.providers.keyEnv'))
+      expect(orCard.textContent).toContain(
+        tZh('settings.models.providers.modelsCount', { count: 240 }),
+      )
+      const enableBtn = orCard.querySelector('[data-testid="provider-enable-openrouter"]')!
+      expect(enableBtn).not.toBeNull()
+      await act(async () => {
+        enableBtn.click()
+        await flushMicrotasks()
+      })
+      expect(saveProviderConfig).toHaveBeenCalledWith('openrouter', {})
+
+      // Expanding env-backed openrouter hides Clear Key (cannot unset OS env) and omits protocol select on declared:false
+      act(() => {
+        orCard.querySelector('[data-testid="provider-expand-openrouter"]')!.click()
+      })
+      const orEditor = container.querySelector('[data-testid="provider-editor-openrouter"]')!
+      expect(orEditor.textContent).not.toContain(tZh('settings.models.providers.clearKey'))
+      expect(orEditor.querySelector('select')).toBeNull()
+      expect(orEditor.textContent).toContain(
+        tZh('settings.models.providers.catalogInheritedHint', { count: 240 }),
+      )
+    })
+  })
+
+  it('renders DeepSeek Search API first in WebSearchSection and localizes route diagnostics in Chinese', async () => {
+    expect(
+      formatWebRouteReason(
+        {
+          requestedProvider: 'apsis-auto',
+          llmProvider: 'deepseek-official',
+          resolvedProviderId: null,
+          kind: 'unconfigured',
+          reason: 'No ready native or third-party web search provider for "deepseek-official".',
+        },
+        tZh,
+      ),
+    ).toContain('deepseek-official')
+    expect(
+      formatWebRouteReason(
+        {
+          requestedProvider: 'apsis-auto',
+          llmProvider: 'deepseek-official',
+          resolvedProviderId: null,
+          kind: 'unconfigured',
+          reason: 'No ready native or third-party web search provider for "deepseek-official".',
+        },
+        tZh,
+      ),
+    ).not.toContain('No ready native')
+
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter, t: tZh }))
+      })
+
+      const groundingRows = container.querySelectorAll('[data-apsis-web-grounding]')
+      expect(groundingRows).toHaveLength(5)
+      expect(groundingRows[0]?.getAttribute('data-apsis-web-grounding')).toBe('deepseek-search-api')
+      expect(groundingRows[0]?.textContent).toContain(tZh('settings.web.grounding.deepseek'))
+
+      // Both clarifying subtitles render cleanly
+      expect(container.textContent).toContain(tZh('settings.web.grounding.desc'))
+      expect(container.textContent).toContain(tZh('settings.web.thirdParty.desc'))
+
+      // Resolved route explanation uses localized Chinese copy instead of raw English backend reason
+      expect(container.textContent).toContain('gemini-grounding')
+      expect(container.textContent).not.toContain('Matched native Gemini Grounding')
+    })
   })
 })

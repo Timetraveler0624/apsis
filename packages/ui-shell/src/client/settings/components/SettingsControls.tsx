@@ -379,6 +379,7 @@ export interface SettingsBadgeProps {
   readonly dot?: boolean
   readonly children: ReactNode
   readonly className?: string
+  readonly title?: string
 }
 
 export function SettingsBadge({
@@ -386,9 +387,11 @@ export function SettingsBadge({
   dot = false,
   children,
   className,
+  title,
 }: SettingsBadgeProps): ReactNode {
   return (
     <span
+      title={title}
       className={cx(
         css.badge,
         tone === 'success' && css.badgeSuccess,
@@ -399,7 +402,7 @@ export function SettingsBadge({
       )}
     >
       {dot && <span className={css.statusDot} aria-hidden="true" />}
-      {children}
+      <span className={css.badgeLabel}>{children}</span>
     </span>
   )
 }

@@ -38,6 +38,15 @@ const ROUTE_DELIMITER = '::'
 export type SettingsProvidersFilter = 'configured' | 'all'
 
 /**
+ * Collapses long runs of bullet/asterisk masking characters from full-length credential previews
+ * (e.g. 73-char OpenRouter keys) into a compact 4-dot ellipsis so badges stay scannable and never
+ * overflow provider cards or expose raw secret length.
+ */
+export function formatCompactMaskedKey(masked: string): string {
+  return masked.replace(/[•*]{5,}/gu, '••••')
+}
+
+/**
  * Classifies whether a provider row is already active, configured, custom-added,
  * or carrying models/custom endpoints/diagnostics so it surfaces upfront ahead of
  * unconfigured built-in providers.
@@ -52,6 +61,40 @@ export function isConfiguredOrCustomProvider(row: SettingsProviderRow): boolean 
     Boolean(row.error) ||
     (row.configured && row.settingsPath.length > 0)
   )
+}
+
+/**
+ * Prevents dormant `llm-pi-ai` catalog rows (such as `deepseek`) from popping into the top
+ * "Configured" grid merely because they share an ambient/stored credential reference (e.g.
+ * `DEEPSEEK_API_KEY`) with an already-active official provider (`deepseek-official`).
+ */
+export function isShadowedByActiveOfficialProvider(
+  row: SettingsProviderRow,
+  allRows: readonly SettingsProviderRow[],
+): boolean {
+  if (
+    row.active ||
+    row.configured ||
+    row.removable ||
+    row.models.length > 0 ||
+    Boolean(row.error) ||
+    row.settingsNs !== 'llm-pi-ai'
+  ) {
+    return false
+  }
+  const candidateRefs = new Set<string>(
+    [row.apiKeyEnv, row.derivedKeyRef, ...(row.nativeAuthEnv ?? [])].filter(
+      (ref): ref is string => Boolean(ref),
+    ),
+  )
+  if (candidateRefs.size === 0) return false
+  return allRows.some(other => {
+    if (other.provider === row.provider || !other.active || other.settingsNs !== 'llm-deepseek') {
+      return false
+    }
+    const otherRef = other.apiKeyEnv || other.derivedKeyRef
+    return Boolean(otherRef && candidateRefs.has(otherRef))
+  })
 }
 
 function matchesProviderQuery(row: SettingsProviderRow, normalizedQuery: string): boolean {
@@ -157,9 +200,34 @@ function ProviderRowEditor({
   }, [row.api])
 
   const keyRef = row.apiKeyEnv || row.derivedKeyRef
-  const rowEditable = writable && row.editable !== false
-  const supportsProtocol = row.settingsNs !== 'llm-deepseek'
+  const isDeepSeekAccount = row.provider === 'deepseek-account'
+  const rowEditable = writable && row.editable !== false && !isDeepSeekAccount
+  const supportsProtocol =
+    row.settingsNs !== 'llm-deepseek' &&
+    (row.declared !== false || row.removable || Boolean(row.api))
+  const supportsDiscovery = row.settingsNs === 'llm-pi-ai'
   const showProviderIdTag = row.displayName.toLowerCase() !== row.provider.toLowerCase()
+  const isFileStoredKey = row.keyConfigured && (!row.keySource || row.keySource === 'file')
+  const isEnvKey = row.keyConfigured && row.keySource === 'env'
+  const isDotenvKey =
+    row.keyConfigured && (row.keySource === 'project-env' || row.keySource === 'user-env')
+  const activeMissingKey =
+    row.active &&
+    !isDeepSeekAccount &&
+    !row.keyConfigured &&
+    Boolean(
+      row.apiKeyEnv ||
+        row.settingsNs === 'llm-deepseek' ||
+        (row.nativeAuthEnv && row.nativeAuthEnv.length > 0),
+    )
+  const canQuickEnable =
+    !row.active &&
+    row.keyConfigured &&
+    rowEditable &&
+    row.settingsNs === 'llm-pi-ai' &&
+    row.settingsPath.length > 0
+  const effectiveModelCount =
+    row.models.length > 0 ? row.models.length : (row.catalogModelCount ?? 0)
   const wasExpandedRef = useRef(false)
   const syncRevisionAfterSelfSaveRef = useRef(false)
   const editStartRevisionRef = useRef<number | undefined>(row.revision)
@@ -215,9 +283,23 @@ function ProviderRowEditor({
   const handleSaveConfig = async (): Promise<void> => {
     await runAction('save-config', async () => {
       syncRevisionAfterSelfSaveRef.current = true
+      const trimmedBaseUrl = baseUrlDraft.trim()
+      const currentBaseUrl = row.baseURL ?? ''
       await onSaveConfig(row.provider, {
-        baseURL: baseUrlDraft.trim(),
-        ...(supportsProtocol ? { api: apiDraft } : {}),
+        ...(trimmedBaseUrl !== currentBaseUrl ? { baseURL: trimmedBaseUrl } : {}),
+        ...(supportsProtocol && apiDraft !== (row.api ?? '') ? { api: apiDraft } : {}),
+        ...(editStartRevisionRef.current !== undefined
+          ? { expectedRevision: editStartRevisionRef.current }
+          : {}),
+      })
+      setFeedback({ tone: 'success', text: t('settings.common.saved') })
+    })
+  }
+
+  const handleEnableProvider = async (): Promise<void> => {
+    await runAction('enable-provider', async () => {
+      syncRevisionAfterSelfSaveRef.current = true
+      await onSaveConfig(row.provider, {
         ...(editStartRevisionRef.current !== undefined
           ? { expectedRevision: editStartRevisionRef.current }
           : {}),
@@ -284,7 +366,7 @@ function ProviderRowEditor({
   }
 
   const handleCardHeaderClick = (event: MouseEvent<HTMLDivElement>): void => {
-    if (row.editable === false) return
+    if (row.editable === false || isDeepSeekAccount) return
     const target = event.target as { closest?: (selector: string) => unknown } | null
     if (target?.closest?.('button, a, input, select, textarea')) return
     onToggleExpand()
@@ -292,6 +374,34 @@ function ProviderRowEditor({
 
   const endpointDisplay = row.baseURL || row.defaultBaseURL
   const isCustomProvider = row.removable
+  const statusTone = isDeepSeekAccount
+    ? 'success'
+    : activeMissingKey
+      ? 'warn'
+      : row.active
+        ? 'success'
+        : 'neutral'
+  const statusLabel = isDeepSeekAccount
+    ? t('settings.models.providers.accountSignedIn')
+    : activeMissingKey
+      ? t('settings.models.providers.statusNeedsKey')
+      : row.active
+        ? t('settings.models.providers.statusActive')
+        : t('settings.models.providers.statusInactive')
+  const keyBadgeLabel = isEnvKey
+    ? t('settings.models.providers.keyEnv')
+    : isDotenvKey
+      ? t('settings.models.providers.keyDotenv')
+      : row.keyConfigured
+        ? row.keyMasked
+          ? formatCompactMaskedKey(row.keyMasked)
+          : t('settings.models.providers.keyStored')
+        : t('settings.models.providers.keyMissing')
+  const keyDescription = isEnvKey
+    ? t('settings.models.providers.apiKeyRefEnvHint', { ref: keyRef })
+    : isDotenvKey
+      ? t('settings.models.providers.apiKeyRefDotenvHint', { ref: keyRef })
+      : t('settings.models.providers.apiKeyRef', { ref: keyRef })
 
   return (
     <div
@@ -301,7 +411,7 @@ function ProviderRowEditor({
     >
       <div
         className={
-          row.editable !== false
+          row.editable !== false && !isDeepSeekAccount
             ? `${css.compactCardHead} ${css.compactCardHeadInteractive}`
             : css.compactCardHead
         }
@@ -311,15 +421,32 @@ function ProviderRowEditor({
           <span className={css.compactCardTitle} title={row.displayName}>
             {row.displayName}
           </span>
-          <SettingsBadge tone={row.active ? 'success' : 'neutral'} dot>
-            {row.active
-              ? t('settings.models.providers.statusActive')
-              : t('settings.models.providers.statusInactive')}
+          <SettingsBadge tone={statusTone} dot>
+            {statusLabel}
           </SettingsBadge>
         </div>
 
         <div className={css.itemActions}>
-          {row.editable === false ? (
+          {canQuickEnable && (
+            <SettingsButton
+              size="sm"
+              variant="primary"
+              disabled={busyAction !== null}
+              data-testid={`provider-enable-${row.provider}`}
+              onClick={() => {
+                void handleEnableProvider()
+              }}
+            >
+              {busyAction === 'enable-provider'
+                ? t('settings.models.providers.enabling')
+                : t('settings.models.providers.enable')}
+            </SettingsButton>
+          )}
+          {isDeepSeekAccount ? (
+            <SettingsBadge tone="neutral">
+              {t('settings.models.providers.accountAuth')}
+            </SettingsBadge>
+          ) : row.editable === false ? (
             <SettingsBadge tone="neutral">{t('settings.common.readOnly')}</SettingsBadge>
           ) : (
             <SettingsButton
@@ -337,13 +464,16 @@ function ProviderRowEditor({
       </div>
 
       <div className={css.compactCardMeta}>
-        <SettingsBadge tone={row.keyConfigured ? 'success' : 'warn'}>
-          {row.keyConfigured
-            ? row.keyMasked || t('settings.models.providers.keyStored')
-            : t('settings.models.providers.keyMissing')}
-        </SettingsBadge>
+        {!isDeepSeekAccount && (
+          <SettingsBadge
+            tone={row.keyConfigured ? 'success' : 'warn'}
+            title={row.keyConfigured ? keyRef : undefined}
+          >
+            {keyBadgeLabel}
+          </SettingsBadge>
+        )}
         <SettingsBadge tone="neutral">
-          {t('settings.models.providers.modelsCount', { count: row.models.length })}
+          {t('settings.models.providers.modelsCount', { count: effectiveModelCount })}
         </SettingsBadge>
         {isCustomProvider && (
           <SettingsBadge tone="warm">
@@ -361,14 +491,14 @@ function ProviderRowEditor({
 
       {row.error && <SettingsBanner tone="warn">{row.error}</SettingsBanner>}
 
-      {expanded && row.editable !== false && (
+      {expanded && row.editable !== false && !isDeepSeekAccount && (
         <div className={css.itemEditor} data-testid={`provider-editor-${row.provider}`}>
           {feedback && <SettingsBanner tone={feedback.tone}>{feedback.text}</SettingsBanner>}
 
           {/* API Key row */}
           <SettingsRow
             label={t('settings.models.providers.apiKey')}
-            description={t('settings.models.providers.apiKeyRef', { ref: keyRef })}
+            description={keyDescription}
             htmlFor={keyInputId}
             stacked
             control={
@@ -396,7 +526,7 @@ function ProviderRowEditor({
                     ? t('settings.common.saving')
                     : t('settings.models.providers.saveKey')}
                 </SettingsButton>
-                {row.keyConfigured && (
+                {isFileStoredKey && (
                   <SettingsButton
                     size="sm"
                     variant="ghost"
@@ -469,18 +599,20 @@ function ProviderRowEditor({
                 : t('settings.models.providers.saveConfig')}
             </SettingsButton>
 
-            <SettingsButton
-              size="sm"
-              disabled={busyAction !== null}
-              data-testid={`provider-discover-${row.provider}`}
-              onClick={() => {
-                void handleDiscover()
-              }}
-            >
-              {busyAction === 'discover'
-                ? t('settings.models.providers.discovering')
-                : t('settings.models.providers.discover')}
-            </SettingsButton>
+            {supportsDiscovery && (
+              <SettingsButton
+                size="sm"
+                disabled={busyAction !== null}
+                data-testid={`provider-discover-${row.provider}`}
+                onClick={() => {
+                  void handleDiscover()
+                }}
+              >
+                {busyAction === 'discover'
+                  ? t('settings.models.providers.discovering')
+                  : t('settings.models.providers.discover')}
+              </SettingsButton>
+            )}
 
             {row.removable && (
               <SettingsButton
@@ -544,7 +676,15 @@ function ProviderRowEditor({
               ))}
             </div>
           ) : (
-            <span className={css.itemSub}>{t('settings.models.providers.noModels')}</span>
+            <span className={css.itemSub}>
+              {(row.catalogModelCount ?? 0) > 0
+                ? t('settings.models.providers.catalogInheritedHint', {
+                    count: row.catalogModelCount ?? 0,
+                  })
+                : supportsDiscovery
+                  ? t('settings.models.providers.noModels')
+                  : t('settings.models.providers.noModelsManualOnly')}
+            </span>
           )}
         </div>
       )}
@@ -656,7 +796,12 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const hasProviderQuery = normalizedProviderQuery.length > 0
 
   const allConfiguredCount = useMemo(
-    () => state.providers.filter(isConfiguredOrCustomProvider).length,
+    () =>
+      state.providers.filter(
+        row =>
+          isConfiguredOrCustomProvider(row) &&
+          !isShadowedByActiveOfficialProvider(row, state.providers),
+      ).length,
     [state.providers],
   )
 
@@ -672,7 +817,10 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
         unconfigured.push(row)
       } else if (isPinnedExpanded && expandedProvider.section === 'configured') {
         configured.push(row)
-      } else if (isConfiguredOrCustomProvider(row)) {
+      } else if (
+        isConfiguredOrCustomProvider(row) &&
+        !isShadowedByActiveOfficialProvider(row, state.providers)
+      ) {
         configured.push(row)
       } else {
         unconfigured.push(row)

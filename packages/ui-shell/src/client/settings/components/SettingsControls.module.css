@@ -517,6 +517,15 @@
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     white-space: nowrap;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .badgeLabel {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .badgeSuccess {
@@ -1034,6 +1043,7 @@
     background: var(--apsis-fill-1);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     min-width: 0;
+    overflow: hidden;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
@@ -1092,6 +1102,7 @@
     gap: var(--apsis-space-1);
     flex-wrap: wrap;
     min-width: 0;
+    max-width: 100%;
   }
 
   .compactCardSub {

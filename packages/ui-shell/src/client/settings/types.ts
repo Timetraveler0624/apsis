@@ -292,9 +292,12 @@ export interface SettingsProviderRow {
   readonly nativeAuthEnv?: readonly string[]
   readonly derivedKeyRef: string
   readonly keyConfigured: boolean
+  readonly keySource?: string
   readonly keyMasked?: string
   readonly keyWritable: boolean
   readonly models: readonly SettingsProviderModelEntry[]
+  readonly catalogModelCount?: number
+  readonly accountAvailable?: boolean
   readonly error?: string
   readonly revision?: number
 }

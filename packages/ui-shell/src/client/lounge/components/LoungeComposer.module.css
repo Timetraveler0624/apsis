@@ -132,11 +132,11 @@
     width: var(--apsis-memory-avatar-sm);
     height: var(--apsis-memory-avatar-sm);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-lounge-mention-all-fill);
-    box-shadow: var(--apsis-lounge-mention-all-ring);
-    color: var(--apsis-lounge-mention-all-ink);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-strong);
+    font-weight: var(--apsis-weight-regular);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -152,12 +152,16 @@
 
   .mentionName {
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: inherit;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .mentionOptionActive .mentionName {
+    font-weight: var(--apsis-weight-medium);
   }
 
   .mentionSlug {
@@ -338,6 +342,7 @@
     caret-color: var(--apsis-caret);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-body);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-snug);
     outline: none;
     overflow-y: auto;

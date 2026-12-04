@@ -8,10 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import {
-  AgentAvatarBadge,
-  MemoryTextarea,
-} from '../../memory-page/components/MemoryPageShared.js'
+import { MemoryTextarea } from '../../memory-page/components/MemoryPageShared.js'
 import {
   SettingsBadge,
   SettingsButton,
@@ -33,6 +30,7 @@ import {
 } from '../types.js'
 import {
   HideHumanIdentityField,
+  LoungeAvatarBadge,
   routingModeDescKey,
   routingModeLabelKey,
 } from './LoungeShared.js'
@@ -359,11 +357,10 @@ export function LoungeRoomDrawer({
                     className={css.rosterRow}
                     data-testid={`lounge-drawer-member-${agentId}`}
                   >
-                    <AgentAvatarBadge
+                    <LoungeAvatarBadge
                       displayName={displayName}
                       avatar={member?.avatar}
                       accentColor={member?.accentColor}
-                      size="sm"
                     />
                     <div className={css.rosterMeta}>
                       <span className={css.rosterName}>{displayName}</span>
@@ -488,7 +485,7 @@ export function LoungeRoomDrawer({
             <div className={css.memoryStatusRow}>
               <span className={css.fieldLabel}>{t('lounge.create.memoryModeLabel')}</span>
               <div className={css.memoryBadges}>
-                <SettingsBadge tone={room.memoryMode === 'readonly' ? 'warn' : 'neutral'}>
+                <SettingsBadge tone="neutral">
                   {room.memoryMode === 'incognito'
                     ? t('lounge.create.memoryMode.incognito')
                     : t('lounge.create.memoryMode.readonly')}

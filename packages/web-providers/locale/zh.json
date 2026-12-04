@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "联网搜索与原生检索路由",
-    "description": "统一管理 apsis-auto 防歧义路由、各家模型幕后原生联网以及博查、Tavily、Brave、SearXNG 第三方搜索引擎。"
+    "title": "联网检索",
+    "description": "自动选择模型原生联网或第三方搜索引擎进行网页检索。"
   }
 }

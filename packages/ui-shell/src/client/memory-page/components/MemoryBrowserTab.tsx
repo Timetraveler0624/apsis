@@ -906,7 +906,9 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
                     css.itemRow,
                     item.pinned && !isInactive && css.itemRowPinned,
                     isInactive && css.itemRowDimmed,
+                    isEditing && css.itemRowEditing,
                   )}
+                  data-editing={isEditing ? 'true' : undefined}
                   data-testid={`memory-item-${item.itemId}`}
                 >
                   <div className={css.itemTop}>
@@ -927,7 +929,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
                           </SettingsBadge>
                         )}
                         {isInvalidated && (
-                          <SettingsBadge tone="warn">
+                          <SettingsBadge tone="neutral">
                             {item.invalidReason
                               ? `${t('memoryPage.memories.badge.invalidated')} · ${item.invalidReason}`
                               : t('memoryPage.memories.badge.invalidated')}

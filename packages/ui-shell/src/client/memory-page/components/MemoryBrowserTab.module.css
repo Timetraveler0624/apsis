@@ -69,6 +69,7 @@
     color: var(--apsis-text-muted);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     cursor: pointer;
     white-space: nowrap;
@@ -105,6 +106,7 @@
     gap: var(--apsis-space-2);
     flex-wrap: wrap;
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     font-variant-numeric: tabular-nums;
@@ -134,6 +136,7 @@
 
   .fieldLabel {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
     white-space: nowrap;
   }
@@ -156,7 +159,7 @@
 
   .checkboxInput {
     margin: 0;
-    accent-color: var(--apsis-warm);
+    accent-color: var(--apsis-link);
     cursor: pointer;
   }
 
@@ -199,11 +202,15 @@
   }
 
   .itemRowPinned {
-    box-shadow: var(--apsis-memory-item-pin-ring);
+    box-shadow: inset 2px 0 0 var(--apsis-line-3);
   }
 
   .itemRowDimmed {
     opacity: var(--apsis-memory-invalid-opacity);
+  }
+
+  .itemRowEditing {
+    background: var(--apsis-hover);
   }
 
   .itemTop {
@@ -225,6 +232,7 @@
   .itemText {
     margin: 0;
     font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-snug);
     color: var(--apsis-text);
     overflow-wrap: anywhere;
@@ -257,6 +265,14 @@
     gap: var(--apsis-space-1);
     flex: none;
     flex-wrap: wrap;
+    opacity: 0;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .itemRow:hover .itemActions,
+  .itemRow:focus-within .itemActions,
+  .itemRowEditing .itemActions {
+    opacity: 1;
   }
 
   /* ── Inline Edit Drawer inside Row ── */
@@ -288,7 +304,7 @@
   .emptyTitle {
     margin: 0;
     font-size: var(--apsis-type-md);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-dim);
   }
 
@@ -305,5 +321,18 @@
     justify-content: center;
     padding: var(--apsis-space-3) var(--apsis-space-4);
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  @media (hover: none) {
+    .itemActions {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .itemRow,
+    .itemActions {
+      transition: none;
+    }
   }
 }

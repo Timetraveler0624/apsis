@@ -34,6 +34,7 @@
   .sectionSubtitle {
     margin: 0;
     font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
@@ -45,16 +46,22 @@
     flex: none;
   }
 
-  /* ── Calm flat card (zero nested card-in-card stacks) ── */
+  /* ── Calm borderless section group (eliminates 3-layer nested card-in-card stacks) ── */
   .card {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-settings-row-gap);
-    padding: var(--apsis-settings-card-pad);
-    border-radius: var(--apsis-settings-card-radius);
-    background: var(--apsis-settings-card-fill);
-    box-shadow: var(--apsis-settings-card-ring);
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
     min-width: 0;
+  }
+
+  .card ~ .card {
+    padding-top: var(--apsis-space-5);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
   .cardHeader {
@@ -82,6 +89,7 @@
   .cardDescription {
     margin: 0;
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
@@ -134,6 +142,7 @@
 
   .rowDesc {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
@@ -316,7 +325,7 @@
     color: var(--apsis-text-dim);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     display: inline-flex;
     align-items: center;
@@ -403,6 +412,7 @@
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     box-sizing: border-box;
     transition:
@@ -442,6 +452,7 @@
   .select optgroup {
     background-color: var(--apsis-surface-2);
     color: var(--apsis-text);
+    font-weight: var(--apsis-weight-regular);
   }
 
   /* ── Slider ── */
@@ -497,6 +508,7 @@
 
   .sliderValue {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     font-variant-numeric: tabular-nums;
     color: var(--apsis-text-dim);
     min-width: var(--apsis-space-12);
@@ -515,6 +527,7 @@
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     white-space: nowrap;
     max-width: 100%;
@@ -547,9 +560,9 @@
   }
 
   .badgeWarm {
-    background: var(--apsis-env-switch-active-fill);
-    box-shadow: var(--apsis-env-switch-active-ring);
-    color: var(--apsis-warm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
   }
 
   .statusDot {
@@ -572,6 +585,7 @@
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
   }
 
@@ -617,7 +631,7 @@
     color: var(--apsis-text-muted);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     display: inline-flex;
     align-items: center;
@@ -722,6 +736,7 @@
     color: var(--apsis-text);
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     box-sizing: border-box;
   }
@@ -768,6 +783,7 @@
 
   .fieldCellLabel {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
     line-height: var(--apsis-leading-ui);
   }
@@ -825,13 +841,14 @@
 
   .itemTitle {
     font-size: var(--apsis-type-md);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-strong);
+    color: var(--apsis-text);
   }
 
   .itemSub {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     overflow-wrap: anywhere;
@@ -851,9 +868,17 @@
     gap: var(--apsis-space-3);
     padding: var(--apsis-space-3) var(--apsis-space-4);
     border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-2);
+    background: var(--apsis-fill-1);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     min-width: 0;
+  }
+
+  .compactCardExpanded .itemEditor {
+    padding: var(--apsis-space-3) 0 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
   .inlineActionRow {
@@ -889,6 +914,7 @@
     color: var(--apsis-text-dim);
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     max-width: 100%;
   }
@@ -940,6 +966,7 @@
 
   .kvLabel {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
     line-height: var(--apsis-leading-ui);
   }
@@ -950,7 +977,8 @@
     gap: var(--apsis-space-2);
     flex-wrap: wrap;
     font-size: var(--apsis-type-sm);
-    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-regular);
+    color: var(--apsis-text);
     line-height: var(--apsis-leading-ui);
     overflow-wrap: anywhere;
   }
@@ -1057,12 +1085,12 @@
   .compactCardExpanded {
     grid-column: 1 / -1;
     background: var(--apsis-fill-2);
-    box-shadow: var(--apsis-settings-card-ring-active);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   }
 
   .compactCardExpanded:hover {
     background: var(--apsis-fill-2);
-    box-shadow: var(--apsis-settings-card-ring-active);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   }
 
   .compactCardHead {
@@ -1087,9 +1115,9 @@
 
   .compactCardTitle {
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-strong);
+    color: var(--apsis-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;

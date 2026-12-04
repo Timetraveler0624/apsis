@@ -540,10 +540,7 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
       />
 
       {/* 1. Themes (6 Soft + 4 Deep) */}
-      <SettingsCard
-        title={t('settings.appearance.themes.title')}
-        description={t('settings.appearance.themes.desc')}
-      >
+      <SettingsCard title={t('settings.appearance.themes.title')}>
         <div className={css.themeGroups}>
           {renderThemeGroup(t('settings.appearance.themes.group.soft'), softThemes, 'soft')}
           {renderThemeGroup(t('settings.appearance.themes.group.deep'), deepThemes, 'deep')}

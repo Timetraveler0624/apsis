@@ -255,7 +255,7 @@
     background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-wing-badge-h);
     font-variant-numeric: tabular-nums;
     color: var(--apsis-text-muted);
@@ -517,7 +517,7 @@
     background: var(--apsis-fill-2);
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -563,7 +563,7 @@
   }
 
   .statusDotRunning {
-    background: var(--apsis-warm);
+    background: var(--apsis-link);
     animation: wingStatusPulse var(--apsis-dur-ambient) var(--apsis-ease-in-out) infinite;
   }
 
@@ -639,7 +639,7 @@
 
   .handoffLabel {
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-dim);
     overflow: hidden;

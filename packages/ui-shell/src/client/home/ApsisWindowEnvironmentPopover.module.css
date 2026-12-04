@@ -417,7 +417,7 @@
 
   .rangeInput:hover::-webkit-slider-thumb,
   .rangeInput:active::-webkit-slider-thumb {
-    border-color: color-mix(in srgb, var(--apsis-warm) 48%, var(--apsis-line-3));
+    border-color: var(--apsis-text-muted);
     transform: scale(1.08);
   }
 
@@ -449,7 +449,7 @@
 
   .rangeInput:hover::-moz-range-thumb,
   .rangeInput:active::-moz-range-thumb {
-    border-color: color-mix(in srgb, var(--apsis-warm) 48%, var(--apsis-line-3));
+    border-color: var(--apsis-text-muted);
     transform: scale(1.08);
   }
 

@@ -104,7 +104,7 @@
   .sessionCheckbox {
     margin: 0;
     flex: none;
-    accent-color: var(--apsis-warm);
+    accent-color: var(--apsis-link);
     cursor: pointer;
   }
 

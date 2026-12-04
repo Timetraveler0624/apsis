@@ -54,7 +54,7 @@
 
   .tickBtn[data-active='true'] .tickBar {
     width: var(--apsis-outline-tick-active-w);
-    background: var(--apsis-warm);
+    background: var(--apsis-text);
   }
 
   /* Crystal-glass hover/focus turn directory */
@@ -174,7 +174,8 @@
 
   .outlineItem[data-active='true'] {
     background: var(--apsis-selected);
-    color: var(--apsis-warm);
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-medium);
   }
 
   .itemIndex {
@@ -184,7 +185,7 @@
   }
 
   .outlineItem[data-active='true'] .itemIndex {
-    color: var(--apsis-warm);
+    color: var(--apsis-text-dim);
   }
 
   .itemPrompt {

@@ -30,6 +30,7 @@ import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
+  computeAvatarInitial,
   isValidHexColor,
   normalizeHexColor,
   prepareAvatarUploadPayload,
@@ -80,14 +81,7 @@ function computeAvatarGlyph(
   avatar: string | undefined,
   agentId: string,
 ): string {
-  if (avatar && !isImageAvatarUrl(avatar)) {
-    const trimmed = avatar.trim()
-    if (trimmed.length > 0) {
-      return Array.from(trimmed).slice(0, 2).join('')
-    }
-  }
-  const source = (displayName ?? '').trim() || agentId.trim()
-  return source ? Array.from(source).slice(0, 2).join('') : '?'
+  return computeAvatarInitial(displayName, agentId, avatar)
 }
 
 function resolveAccentCssValue(rawColor: string | undefined): string | undefined {
@@ -187,7 +181,7 @@ function personaStatusBadgeMeta(state: ApsisPersonaStatusState): {
 } {
   switch (state) {
     case 'ready':
-      return { tone: 'success', labelKey: 'agentProfile.persona.status.ready' }
+      return { tone: 'neutral', labelKey: 'agentProfile.persona.status.ready' }
     case 'cached_fallback':
       return { tone: 'warn', labelKey: 'agentProfile.persona.status.cached_fallback' }
     case 'missing_empty':
@@ -1253,16 +1247,6 @@ export function AgentProfileTab({
       <SettingsSectionHeader
         title={t('agentProfile.title')}
         subtitle={t('agentProfile.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={loadingProfile || busyAction !== null}
-            onClick={() => void loadAgentData(agentId, { hydrateForm: true })}
-          >
-            {t('memoryPage.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {loadError && (
@@ -1326,30 +1310,19 @@ export function AgentProfileTab({
           </div>
 
           <div className={css.identityMeta}>
-            <div className={css.identityTopRow}>
-              <div className={css.slugGroup}>
-                <code className={css.slugBadge} data-testid="agent-profile-slug">
-                  {agentId}
-                </code>
-                {isActiveAgent ? (
-                  <span data-testid="agent-profile-active-badge">
-                    <SettingsBadge tone="warm" dot>
-                      {t('agentProfile.action.isActive')}
-                    </SettingsBadge>
-                  </span>
-                ) : (
-                  <SettingsButton
-                    size="sm"
-                    variant="default"
-                    disabled={busyAction !== null}
-                    data-testid="agent-profile-set-active"
-                    onClick={() => void handleSetActive()}
-                  >
-                    {t('agentProfile.action.setActive')}
-                  </SettingsButton>
-                )}
+            {!isActiveAgent && (
+              <div className={css.identityTopRow}>
+                <SettingsButton
+                  size="sm"
+                  variant="default"
+                  disabled={busyAction !== null}
+                  data-testid="agent-profile-set-active"
+                  onClick={() => void handleSetActive()}
+                >
+                  {t('agentProfile.action.setActive')}
+                </SettingsButton>
               </div>
-            </div>
+            )}
 
             <div className={css.avatarActions}>
               <input
@@ -1386,7 +1359,6 @@ export function AgentProfileTab({
               )}
             </div>
 
-            <p className={css.fieldHint}>{t('agentProfile.field.avatarHint')}</p>
             {avatarError && (
               <p className={css.fieldError} role="alert" data-testid="agent-profile-avatar-error">
                 {avatarError}
@@ -1431,7 +1403,6 @@ export function AgentProfileTab({
 
         <SettingsRow
           label={t('agentProfile.field.homeGreeting')}
-          description={t('agentProfile.field.homeGreetingPlaceholder')}
           htmlFor={greetingId}
           stacked
           control={

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Agent Profiles & Session Modes",
-    "description": "Manage immutable Agent identities, managed/external Markdown personas, Chat/Task/Creator presets, and cross-window task handoff."
+    "title": "Partner Profiles & Modes",
+    "description": "Manages partner profiles, persona files, and Chat, Task, and Creator modes."
   }
 }

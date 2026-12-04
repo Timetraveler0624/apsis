@@ -12,7 +12,6 @@ import {
 import { ApsisBorderBeam } from '../../fx/ApsisBorderBeam.js'
 import { ApsisMetalSend } from '../../fx/ApsisMetalSend.js'
 import type { ShellTranslate } from '../../i18n.js'
-import { AgentAvatarBadge } from '../../memory-page/components/MemoryPageShared.js'
 import { scoreFuzzyMatch } from '../../navigation/session-model.js'
 import { SettingsButton } from '../../settings/components/SettingsControls.js'
 import {
@@ -28,6 +27,7 @@ import {
   cx,
   formatAttachmentValidationError,
   formatByteSize,
+  LoungeAvatarBadge,
 } from './LoungeShared.js'
 import css from './LoungeComposer.module.css'
 
@@ -481,11 +481,10 @@ export function LoungeComposer({
                         </>
                       ) : (
                         <>
-                          <AgentAvatarBadge
+                          <LoungeAvatarBadge
                             displayName={option.member.displayName}
                             avatar={option.member.avatar}
                             accentColor={option.member.accentColor}
-                            size="sm"
                           />
                           <span className={css.mentionTextCol}>
                             <span className={css.mentionName}>{option.member.displayName}</span>

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Long-Term Memory",
-    "description": "Plain Markdown source of truth, atomic item governance, isolated worker FTS5 index, and multi-session handoff."
+    "description": "Stores and recalls long-term memory and preferences across sessions."
   },
   "fields": {
     "defaultSessionMemoryMode": {

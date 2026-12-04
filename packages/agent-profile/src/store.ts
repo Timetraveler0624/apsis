@@ -143,16 +143,16 @@ const KNOWN_USER_PERSONA_KEYS = new Set([
   'updatedAt',
 ])
 
-/** Curated warm low-saturation accent palette aligned with Apsis VISION.md. */
+/** Curated calm low-saturation accent palette aligned 1:1 with ui-shell AGENT_ACCENT_PRESETS. */
 export const DEFAULT_ACCENT_PALETTE: readonly string[] = [
-  '#6E8EF5',
-  '#D98A6C',
-  '#5BA897',
-  '#9B7EDE',
-  '#D4A359',
-  '#C97B96',
-  '#5C9EAD',
-  '#7D9D74',
+  '#88C0D0',
+  '#97B38B',
+  '#D2C5AC',
+  '#A393CC',
+  '#6FA8A6',
+  '#C98899',
+  '#D4A96A',
+  '#99A9BC',
 ]
 
 export type AgentProfileErrorCode =

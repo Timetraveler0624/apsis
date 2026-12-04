@@ -2125,4 +2125,128 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
       expect(container.textContent).not.toContain('Matched native Gemini Grounding')
     })
   })
+
+  it('enforces Phase 4 aesthetic polish: omits page-level refresh buttons, Themes subtitle, fallback clutter, and redundant active/disabled plugin badges', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
+      })
+
+      // 1. None of the 7 settings sections render a page-level "刷新" button in their header
+      const refreshLabel = tZh('settings.common.refresh')
+      for (const sectionId of SETTINGS_SECTION_IDS) {
+        act(() => {
+          container.querySelector(`[data-testid="settings-nav-${sectionId}"]`)!.click()
+        })
+        const header = container.querySelector(`[data-apsis-settings-section="${sectionId}"] header`)
+        expect(header).not.toBeNull()
+        const headerButtons = header!.querySelectorAll('button')
+        expect(headerButtons.some(btn => btn.textContent.trim() === refreshLabel)).toBe(false)
+      }
+
+      // 2. Appearance Themes group omits its calibration subtitle
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-appearance"]')!.click()
+      })
+      expect(container.textContent).not.toContain(tZh('settings.appearance.themes.desc'))
+
+      // 3. Models auxiliary slots omit noisy effectiveFallback copy and show concise role hints
+      act(() => {
+        container.querySelector('[data-testid="settings-nav-models"]')!.click()
+      })
+      expect(container.textContent).not.toContain('当前生效回退')
+      expect(container.textContent).toContain(tZh('settings.models.slots.organizerHint'))
+      expect(container.textContent).toContain(tZh('settings.models.slots.judgeHint'))
+    })
+
+    // 4. Plugins omit redundant active/disabled badges while keeping abnormal/transitional & external badges
+    await withMountedDom(async ({ container, root }) => {
+      const baseAdapter = makeAdapter('default')
+      const customPluginsState = {
+        ...baseAdapter.plugins.state.getSnapshot(),
+        plugins: [
+          {
+            id: 'apsis-memory',
+            entryId: 'apsis-memory',
+            moduleName: '@apsis-ai/memory',
+            title: 'Apsis Memory',
+            enabled: true,
+            phase: 'active' as const,
+          },
+          {
+            id: 'community-notes',
+            entryId: 'community-notes',
+            moduleName: 'dsh-plugin-community-notes',
+            title: 'Community Notes',
+            enabled: false,
+            phase: null,
+          },
+          {
+            id: 'broken-ext',
+            entryId: 'broken-ext',
+            moduleName: 'dsh-plugin-broken',
+            title: 'Broken Ext',
+            enabled: true,
+            phase: 'failed' as const,
+            diagnostic: 'Module load failed',
+          },
+          {
+            id: 'loading-ext',
+            entryId: 'loading-ext',
+            moduleName: 'dsh-plugin-loading',
+            title: 'Loading Ext',
+            enabled: true,
+            phase: 'loading' as const,
+          },
+          {
+            id: 'disabled-dep-ext',
+            entryId: 'disabled-dep-ext',
+            moduleName: 'dsh-plugin-disabled-dep',
+            title: 'Disabled Dep Ext',
+            enabled: false,
+            phase: null,
+            diagnostic: 'Required by companion plugin',
+          },
+        ],
+      }
+      const adapter: ApsisSettingsAdapter = {
+        ...baseAdapter,
+        plugins: {
+          ...baseAdapter.plugins,
+          state: {
+            getSnapshot: () => customPluginsState,
+            subscribe: () => () => {},
+          },
+        },
+      }
+
+      act(() => {
+        root.render(createElement(PluginsAdvancedSection, { adapter, t: tZh }))
+      })
+
+      // Normal active plugin: NO "运行中" badge
+      const activeRow = container.querySelector('[data-apsis-plugin-row="apsis-memory"]')!
+      expect(activeRow.textContent).not.toContain(tZh('settings.plugins.list.phase.active'))
+
+      // Cleanly disabled external plugin: NO "未启用" badge, keeps "扩展" origin tag
+      const cleanDisabledRow = container.querySelector('[data-apsis-plugin-row="community-notes"]')!
+      expect(cleanDisabledRow.textContent).not.toContain(tZh('settings.plugins.list.phase.inactive'))
+      expect(cleanDisabledRow.textContent).toContain(tZh('settings.plugins.list.externalOrigin'))
+
+      // Failed plugin: shows "加载失败" badge + diagnostic
+      const failedRow = container.querySelector('[data-apsis-plugin-row="broken-ext"]')!
+      expect(failedRow.textContent).toContain(tZh('settings.plugins.list.phase.failed'))
+      expect(failedRow.textContent).toContain('Module load failed')
+
+      // Loading plugin: shows "加载中" badge
+      const loadingRow = container.querySelector('[data-apsis-plugin-row="loading-ext"]')!
+      expect(loadingRow.textContent).toContain(tZh('settings.plugins.list.phase.loading'))
+
+      // Disabled plugin with diagnostic fault: shows "未启用" badge
+      const diagDisabledRow = container.querySelector('[data-apsis-plugin-row="disabled-dep-ext"]')!
+      expect(diagDisabledRow.textContent).toContain(tZh('settings.plugins.list.phase.inactive'))
+    })
+  })
 })

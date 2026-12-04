@@ -53,7 +53,7 @@
   }
 
   .effortCaption {
-    color: var(--apsis-warm);
+    color: var(--apsis-text-muted);
     font-size: var(--apsis-type-xs);
     white-space: nowrap;
     flex: none;
@@ -323,8 +323,8 @@
   }
 
   .effortValue {
-    color: var(--apsis-warm);
-    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-regular);
   }
 
   .sliderTrackWrap {

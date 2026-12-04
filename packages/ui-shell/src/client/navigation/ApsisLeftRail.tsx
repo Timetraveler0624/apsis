@@ -11,7 +11,7 @@ import {
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
-import type { NavigationCharacterItem } from './session-model.js'
+import { formatSingleAvatarInitial, type NavigationCharacterItem } from './session-model.js'
 import css from './ApsisLeftRail.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -59,12 +59,7 @@ function isImageAvatar(avatar: string | undefined): boolean {
 }
 
 function avatarGlyph(displayName: string, avatar?: string): string {
-  if (avatar && !isImageAvatar(avatar)) {
-    const trimmed = avatar.trim()
-    if (trimmed.length > 0) return trimmed.slice(0, 2)
-  }
-  const clean = displayName.trim()
-  return clean.length > 0 ? Array.from(clean)[0] ?? '?' : '?'
+  return formatSingleAvatarInitial(displayName, avatar)
 }
 
 const HOME_ORBIT_ICON = (

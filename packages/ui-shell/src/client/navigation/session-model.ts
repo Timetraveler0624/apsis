@@ -97,6 +97,29 @@ function nonEmpty(value: string | null | undefined): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+function isImageAvatarUrl(avatar: string | undefined): boolean {
+  if (!avatar) return false
+  return (
+    avatar.startsWith('http://') ||
+    avatar.startsWith('https://') ||
+    avatar.startsWith('data:image/') ||
+    avatar.startsWith('/')
+  )
+}
+
+/**
+ * Standardizes non-image avatar fallback text to strictly 1 visible character:
+ * first CJK / emoji / symbol code point, or uppercase first Latin letter.
+ * Never returns 2+ characters.
+ */
+export function formatSingleAvatarInitial(displayName: string, avatar?: string): string {
+  const customGlyph = avatar && !isImageAvatarUrl(avatar) ? avatar.trim() : ''
+  const source = customGlyph || displayName.trim()
+  if (!source) return '?'
+  const firstChar = Array.from(source)[0]
+  return firstChar ? firstChar.toLocaleUpperCase() : '?'
+}
+
 function stripFuzzySeparators(text: string): string {
   return text.toLowerCase().replace(FUZZY_SEPARATOR_RE, '')
 }

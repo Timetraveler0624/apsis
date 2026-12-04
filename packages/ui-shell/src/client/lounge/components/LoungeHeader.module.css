@@ -35,6 +35,7 @@
   .roomTopic {
     margin: 0;
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     overflow: hidden;
@@ -68,6 +69,7 @@
     color: var(--apsis-text-dim);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     display: inline-flex;
     align-items: center;
@@ -106,34 +108,38 @@
     gap: var(--apsis-space-1);
     padding: var(--apsis-chip-pad);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-1);
+    background: var(--apsis-fill-2);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    color: var(--apsis-text-muted);
+    color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     white-space: nowrap;
   }
 
   .hopsPill {
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
     font-variant-numeric: tabular-nums;
   }
 
-  .hopsPillActive {
-    background: var(--apsis-lounge-mention-all-fill);
-    box-shadow: var(--apsis-lounge-mention-all-ring);
-    color: var(--apsis-lounge-mention-all-ink);
-  }
-
   .memoryReadonly {
-    background: var(--apsis-mem-readonly-fill);
-    box-shadow: var(--apsis-mem-readonly-ring);
-    color: var(--apsis-mem-readonly-ink);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
   }
 
   .memoryIncognito {
-    background: var(--apsis-mem-incognito-fill);
-    box-shadow: var(--apsis-mem-incognito-ring);
-    color: var(--apsis-mem-incognito-ink);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+  }
+
+  .settingsBtnActive {
+    background: var(--apsis-selected);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-text-strong);
   }
 
   .lockIcon {

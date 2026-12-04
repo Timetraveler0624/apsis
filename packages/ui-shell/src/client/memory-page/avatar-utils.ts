@@ -95,6 +95,34 @@ export const AGENT_ACCENT_PRESETS: readonly AgentAccentPreset[] = Object.freeze(
   }),
 ])
 
+/** Calm default partner accent color (`#88C0D0`, nord-ice) inside the 8-color palette. */
+export const DEFAULT_AGENT_ACCENT_HEX: string = AGENT_ACCENT_PRESETS[1]!.hex
+
+const SAFE_AVATAR_IMAGE_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
+
+/**
+ * Computes a unified single-character avatar fallback initial:
+ * first CJK/symbol character or uppercase first Latin character (never 2+ chars).
+ */
+export function computeAvatarInitial(
+  displayName?: string,
+  fallback?: string,
+  rawAvatar?: string,
+): string {
+  const nonImageAvatar =
+    typeof rawAvatar === 'string' && !SAFE_AVATAR_IMAGE_SRC_RE.test(rawAvatar.trim())
+      ? rawAvatar
+      : ''
+  for (const candidate of [nonImageAvatar, displayName ?? '', fallback ?? '']) {
+    const trimmed = candidate.trim()
+    if (!trimmed) continue
+    const first = Array.from(trimmed)[0]
+    if (!first) continue
+    return first.toUpperCase()
+  }
+  return '·'
+}
+
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
 
 /**

@@ -36,6 +36,7 @@
 
   .fieldLabel {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
@@ -67,7 +68,7 @@
   }
 
   .proposalCardPending {
-    box-shadow: var(--apsis-memory-item-pin-ring), var(--apsis-settings-card-ring);
+    box-shadow: inset 2px 0 0 var(--apsis-line-3), var(--apsis-settings-card-ring);
   }
 
   .proposalHeader {
@@ -89,7 +90,7 @@
   .proposalTitle {
     margin: 0;
     font-size: var(--apsis-type-lg);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
     overflow-wrap: anywhere;
@@ -164,7 +165,7 @@
 
   .feedbackLabel {
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
   }
 

@@ -7,57 +7,6 @@
     min-width: 0;
   }
 
-  .statusBar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--apsis-space-3);
-    flex-wrap: wrap;
-    padding: var(--apsis-space-3) var(--apsis-space-4);
-    border-radius: var(--apsis-settings-card-radius);
-    background: var(--apsis-settings-card-fill);
-    box-shadow: var(--apsis-settings-card-ring);
-    min-width: 0;
-  }
-
-  .statusBarMeta {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex-wrap: wrap;
-    min-width: 0;
-    flex: 1 1 auto;
-  }
-
-  .statusBarTextGroup {
-    display: flex;
-    flex-direction: column;
-    gap: calc(var(--apsis-space-1) / 2);
-    min-width: 0;
-  }
-
-  .statusBarPrimary {
-    margin: 0;
-    font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-strong);
-  }
-
-  .statusBarNote {
-    margin: 0;
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-muted);
-  }
-
-  .statusBarActions {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    flex: none;
-  }
-
   /* ── Inline Create / Edit Form ── */
   .form {
     display: flex;
@@ -99,13 +48,6 @@
     gap: var(--apsis-space-1);
     width: 100%;
     min-width: 0;
-  }
-
-  .fieldHint {
-    margin: 0;
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-muted);
   }
 
   .fieldError {
@@ -156,7 +98,7 @@
   }
 
   .personaCardActive {
-    box-shadow: var(--apsis-settings-card-ring-active);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
   }
 
   .personaIdentity {
@@ -186,7 +128,7 @@
   .personaName {
     margin: 0;
     font-size: var(--apsis-type-md);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
     overflow-wrap: anywhere;
@@ -234,7 +176,7 @@
   .emptyTitle {
     margin: 0;
     font-size: var(--apsis-type-md);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-strong);
   }
 

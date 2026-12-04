@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Multi-Agent Group Chat",
-    "description": "Living-room multi-agent conversation orchestration, per-speaker perspective projection, zero cross-agent memory leak isolation, neutral compaction, and instant human interruption."
+    "title": "Lounge Group Chat",
+    "description": "Multi-partner group rooms with @mentions, relay turns, and isolated private memory."
   }
 }

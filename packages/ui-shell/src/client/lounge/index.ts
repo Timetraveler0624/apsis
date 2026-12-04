@@ -45,9 +45,11 @@ export {
   formatByteSize as formatLoungeByteSize,
   formatLoungeError,
   formatLoungeTimestamp,
+  getLoungeAvatarInitial,
   HideHumanIdentityField,
   ImageLightboxModal,
   isHideHumanNoticeDismissed,
+  LoungeAvatarBadge,
   loungeSharedCss,
   MemberAvatarStack,
   persistHideHumanNoticeDismissed,
@@ -62,5 +64,6 @@ export {
   type HideHumanIdentityFieldProps,
   type ImageLightboxModalProps,
   type ImageLightboxTarget,
+  type LoungeAvatarBadgeProps,
   type MemberAvatarStackProps,
 } from './components/LoungeShared.js'

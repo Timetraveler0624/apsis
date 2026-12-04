@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -38,6 +39,7 @@ import { ApsisHeroBrandMark, ApsisHeroMemoryQuickRow } from '../chat/HeroBrand.j
 import { AnchoredPrismPopover } from '../prism/prism-popover.js'
 import {
   buildCharacterNavItems,
+  formatSingleAvatarInitial,
   isSharedGroupSessionId,
   type CharacterPresenceState,
   type NavigationCharacterItem,
@@ -219,13 +221,10 @@ function isImageAvatar(avatar: string | undefined): boolean {
   )
 }
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
 function avatarGlyph(displayName: string, avatar?: string): string {
-  if (avatar && !isImageAvatar(avatar)) {
-    const trimmed = avatar.trim()
-    if (trimmed.length > 0) return trimmed.slice(0, 2)
-  }
-  const clean = displayName.trim()
-  return clean.length > 0 ? Array.from(clean)[0] ?? '?' : '?'
+  return formatSingleAvatarInitial(displayName, avatar)
 }
 
 function resolveNowMs(dateOrHour?: Date | number): number {
@@ -1102,6 +1101,12 @@ export function ApsisWindowSillHome({
     ? formatRelativeAwayTime(activeAwayDetail.timestamp, t, nowMs)
     : null
 
+  const chatPlaceholder = t('home.composer.placeholderChat')
+  const stageStyle = useMemo<CSSProperties>(
+    () => ({ '--apsis-hero-chat-placeholder': JSON.stringify(chatPlaceholder) }) as CSSProperties,
+    [chatPlaceholder],
+  )
+
   return (
     <section
       className={cx(
@@ -1112,7 +1117,9 @@ export function ApsisWindowSillHome({
       data-apsis-window-sill-home="true"
       data-variant={variant}
       data-mode={modeKind}
+      data-apsis-chat-placeholder={chatPlaceholder}
       data-density={effectiveDensity}
+      style={stageStyle}
       aria-label={t('rail.home')}
     >
       {/* Reserved full-bleed background mount (e.g. WebGL2 rain glass canvas) */}
@@ -1541,10 +1548,12 @@ export function createApsisHeroFrameSlot(
     sessionId,
     useSessions,
     slotT,
+    onActiveModeChange,
   }: {
     readonly sessionId?: string
     readonly useSessions?: HeroFrameSlotRuntimeProps['useSessions']
     readonly slotT?: HeroFrameSlotRuntimeProps['t']
+    readonly onActiveModeChange?: (mode: WindowSillMode) => void
   }): ReactNode {
     const t = deps.resolveT(slotT)
     const agentsSnapshot = deps.hooks.useAgents()
@@ -1724,13 +1733,19 @@ export function createApsisHeroFrameSlot(
       [bindingPending, activeAgent.locked, resolveCurrentSessionId],
     )
 
+    const activeMode = normalizeWindowSillMode(activeAgent.modeKind)
+
+    useIsomorphicLayoutEffect(() => {
+      onActiveModeChange?.(activeMode)
+    }, [activeMode, onActiveModeChange])
+
     return (
       <div className={css.heroFrameTop} data-apsis-hero-welcome="true">
         <ApsisWindowSillHome
           variant="framed"
           characters={characters}
           activeAgentId={activeAgent.agentId}
-          modeKind={normalizeWindowSillMode(activeAgent.modeKind)}
+          modeKind={activeMode}
           activePresetId={activeAgent.presetId}
           memorySnapshot={memorySnapshot}
           coreInfraSnapshot={coreInfraSnapshot}
@@ -1756,12 +1771,48 @@ export function createApsisHeroFrameSlot(
     useSessions,
     t: slotT,
   }: HeroFrameSlotRuntimeProps): ReactNode {
+    const t = deps.resolveT(slotT)
+    const agentsSnapshot = deps.hooks.useAgents()
+    const memorySnapshot = deps.hooks.useMemory()
+    const [welcomeMode, setWelcomeMode] = useState<WindowSillMode | null>(null)
+    const fallbackSessionId =
+      sessionId?.trim() ||
+      deps.getActiveSessionId?.()?.trim() ||
+      readMainSessionIdFromSnapshot(readHostSessionsSnapshotFromCtx(deps.ctx))
+    const fallbackMode = useMemo(
+      () =>
+        normalizeWindowSillMode(
+          resolveSessionAgentView({
+            sessionId: fallbackSessionId,
+            sessionBlank: true,
+            agentsSnapshot,
+            memorySnapshot,
+          }).modeKind,
+        ),
+      [fallbackSessionId, agentsSnapshot, memorySnapshot],
+    )
+
+    useEffect(() => {
+      if (!hero) {
+        setWelcomeMode(null)
+      }
+    }, [hero])
+
+    const activeMode: WindowSillMode = hero ? (welcomeMode ?? fallbackMode) : fallbackMode
+    const chatPlaceholder = t('home.composer.placeholderChat')
+    const heroFrameStyle = useMemo<CSSProperties>(
+      () => ({ '--apsis-hero-chat-placeholder': JSON.stringify(chatPlaceholder) }) as CSSProperties,
+      [chatPlaceholder],
+    )
     const hookKey = Number(typeof useSessions === 'function')
     return (
       <div
         className={css.heroFrameHoc}
         data-apsis-hero-frame="true"
         data-hero={hero ? 'true' : 'false'}
+        data-apsis-hero-mode={hero ? activeMode : undefined}
+        data-apsis-chat-placeholder={hero ? chatPlaceholder : undefined}
+        style={hero ? heroFrameStyle : undefined}
       >
         {hero && deps.renderBackground ? (
           <div
@@ -1779,6 +1830,7 @@ export function createApsisHeroFrameSlot(
             sessionId={sessionId}
             useSessions={useSessions}
             slotT={slotT}
+            onActiveModeChange={setWelcomeMode}
           />
         ) : null}
 

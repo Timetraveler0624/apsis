@@ -249,26 +249,16 @@ export function BudgetLedgerSection({
   const canNext = recordsPage.offset + recordsPage.limit < recordsPage.total && !state.recordsLoading
 
   const schedulerBadge = scheduler?.foregroundBusy
-    ? { tone: 'warn' as const, label: t('settings.budget.scheduler.statusBusy') }
+    ? { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusBusy') }
     : scheduler?.yieldCooldownActive
-      ? { tone: 'warm' as const, label: t('settings.budget.scheduler.statusCooldown') }
-      : { tone: 'success' as const, label: t('settings.budget.scheduler.statusIdle') }
+      ? { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusCooldown') }
+      : { tone: 'neutral' as const, label: t('settings.budget.scheduler.statusIdle') }
 
   return (
     <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="budget">
       <SettingsSectionHeader
         title={t('settings.budget.title')}
         subtitle={t('settings.budget.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={state.status === 'loading'}
-            onClick={() => void runAction('refresh', () => adapter.budget.refresh())}
-          >
-            {t('settings.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {state.error && (
@@ -523,7 +513,7 @@ export function BudgetLedgerSection({
             <div className={opsCss.statusStrip}>
               <p className={opsCss.subtleNote}>{t('settings.budget.summary.costNote')}</p>
               {usage?.totals && usage.totals.unpricedCallCount > 0 && (
-                <SettingsBadge tone="warn">
+                <SettingsBadge tone="neutral">
                   {t('settings.budget.summary.unpricedCalls', {
                     count: usage.totals.unpricedCallCount,
                   })}
@@ -562,12 +552,7 @@ export function BudgetLedgerSection({
                     <tbody>
                       {recordsPage.records.map(rec => {
                         const totalTok = rec.totalInputTokens + rec.outputTokens
-                        const statusTone =
-                          rec.status === 'ok'
-                            ? 'success'
-                            : rec.status === 'error'
-                              ? 'danger'
-                              : 'warn'
+                        const statusTone = rec.status === 'error' ? 'danger' : 'neutral'
                         const statusLabel =
                           rec.status === 'ok'
                             ? t('settings.budget.records.statusOk')
@@ -644,7 +629,7 @@ export function BudgetLedgerSection({
           >
             <div className={opsCss.statusStrip}>
               <div className={opsCss.inlineGroup}>
-                <SettingsBadge tone="warm">
+                <SettingsBadge>
                   {t('settings.budget.scheduler.running', {
                     count: scheduler?.runningTasks.length ?? 0,
                   })}
@@ -683,7 +668,7 @@ export function BudgetLedgerSection({
                       <span className={opsCss.taskTitle}>{task.label || task.kind}</span>
                       <span className={opsCss.taskSub}>{task.kind}</span>
                     </div>
-                    <SettingsBadge tone="warm" dot>
+                    <SettingsBadge tone="neutral" dot>
                       {t('chat.process.status.running')}
                     </SettingsBadge>
                   </li>
@@ -704,13 +689,7 @@ export function BudgetLedgerSection({
                       <span className={opsCss.taskSub}>{task.kind}</span>
                     </div>
                     <SettingsBadge
-                      tone={
-                        task.status === 'completed'
-                          ? 'success'
-                          : task.status === 'failed'
-                            ? 'danger'
-                            : 'warn'
-                      }
+                      tone={task.status === 'failed' ? 'danger' : 'neutral'}
                     >
                       {task.status === 'completed'
                         ? t('settings.budget.records.statusOk')

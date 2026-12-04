@@ -1,5 +1,47 @@
 @layer apsis-base {
-  /* ── Mini Member Avatar Stack ── */
+  /* ── Single-Character Lounge Avatar Badge (opaque surface backing prevents stack bleed-through) ── */
+  .avatarBadge {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: var(--apsis-memory-avatar-sm);
+    height: var(--apsis-memory-avatar-sm);
+    border-radius: var(--apsis-radius-full);
+    overflow: hidden;
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--apsis-avatar-accent, var(--apsis-text-muted)) 28%, var(--apsis-surface-3)),
+      color-mix(in srgb, var(--apsis-avatar-accent, var(--apsis-text-muted)) 12%, var(--apsis-surface-2))
+    );
+    box-shadow: inset 0 0 0 var(--apsis-line-width)
+      color-mix(in srgb, var(--apsis-avatar-accent, var(--apsis-line-2)) 44%, var(--apsis-line-2));
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    user-select: none;
+    line-height: 1;
+  }
+
+  .avatarImg {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .avatarGlyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 100%;
+    line-height: 1;
+  }
+
+  /* ── Mini Member Avatar Stack (2px surface ring separates overlapping circles cleanly) ── */
   .avatarStack {
     display: inline-flex;
     align-items: center;
@@ -7,9 +49,12 @@
   }
 
   .avatarStackItem {
+    position: relative;
     display: inline-flex;
     border-radius: var(--apsis-radius-full);
-    box-shadow: 0 0 0 var(--apsis-line-width) var(--apsis-surface-1);
+    border: 2px solid var(--apsis-surface-1);
+    background: var(--apsis-surface-1);
+    box-sizing: content-box;
   }
 
   .avatarStackItem + .avatarStackItem {
@@ -17,6 +62,7 @@
   }
 
   .avatarStackOverflow {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -25,16 +71,15 @@
     margin-left: var(--apsis-lounge-member-stack-overlap);
     padding: 0 var(--apsis-space-1);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-fill-3);
-    box-shadow:
-      0 0 0 var(--apsis-line-width) var(--apsis-surface-1),
-      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    border: 2px solid var(--apsis-surface-1);
+    background: var(--apsis-surface-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     font-variant-numeric: tabular-nums;
-    box-sizing: border-box;
+    box-sizing: content-box;
   }
 
   /* ── Compact Experimental Toggle Row (`hideHumanIdentity`) ── */
@@ -70,11 +115,11 @@
     align-items: center;
     padding: var(--apsis-badge-pad);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-lounge-exp-fill);
-    box-shadow: var(--apsis-lounge-exp-ring);
-    color: var(--apsis-lounge-exp-ink);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
   }
 
@@ -97,7 +142,7 @@
     color: var(--apsis-text-muted);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     display: inline-flex;
     align-items: center;

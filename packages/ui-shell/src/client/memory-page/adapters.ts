@@ -59,6 +59,7 @@ import {
 import { detectDocumentLocale } from '../i18n.js'
 import {
   AGENT_ACCENT_PRESETS,
+  DEFAULT_AGENT_ACCENT_HEX,
   estimateBase64DecodedBytes,
   MAX_AVATAR_DECODED_BYTES,
   normalizeHexColor,
@@ -1499,9 +1500,9 @@ export function createMockMemoryPageAdapter(
   let idSeq = 100
   const cleanups: (() => void)[] = []
 
-  const champagneHex = AGENT_ACCENT_PRESETS[0]!.hex
-  const nordIceHex = AGENT_ACCENT_PRESETS[1]!.hex
+  const nordIceHex = DEFAULT_AGENT_ACCENT_HEX
   const sageHex = AGENT_ACCENT_PRESETS[2]!.hex
+  const violetMistHex = AGENT_ACCENT_PRESETS[5]!.hex
 
   let memoryEnabled = !isDisabledInit
   const autoDreamOnIdle = true
@@ -1562,7 +1563,7 @@ export function createMockMemoryPageAdapter(
     profile: {
       agentId: 'default',
       displayName: 'Default Assistant',
-      accentColor: champagneHex,
+      accentColor: nordIceHex,
       bio: 'General-purpose engineering and daily workflow assistant.',
       homeGreeting: 'Quiet workspace ready — pick up where you left off.',
       defaultMode: 'task',
@@ -1935,7 +1936,7 @@ export function createMockMemoryPageAdapter(
       profile: {
         agentId: 'nova',
         displayName: 'Nova',
-        accentColor: nordIceHex,
+        accentColor: violetMistHex,
         bio: 'Research synthesis, architecture brainstorming, and technical writing partner.',
         homeGreeting: 'Ready to untangle a new idea together.',
         defaultMode: 'chat',
@@ -3410,7 +3411,7 @@ export function createMockMemoryPageAdapter(
         const ts = new Date(nowMs + idSeq * 1000).toISOString()
         const accentColor =
           (input.accentColor ? normalizeHexColor(input.accentColor) : null) ??
-          AGENT_ACCENT_PRESETS[agents.size % AGENT_ACCENT_PRESETS.length]!.hex
+          DEFAULT_AGENT_ACCENT_HEX
         const homeGreeting =
           typeof input.homeGreeting === 'string' && input.homeGreeting.trim()
             ? input.homeGreeting.replace(/\s*[\r\n]+\s*/g, ' ').trim().slice(0, 160)

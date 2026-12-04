@@ -661,15 +661,6 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
       <SettingsSectionHeader
         title={t('memoryPage.shared.title')}
         subtitle={t('memoryPage.shared.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            onClick={() => void Promise.all([loadFacts({ keepCount: true }), loadTombstones()])}
-          >
-            {t('memoryPage.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {/* Card 1: Global Memory Master Switch */}
@@ -725,7 +716,7 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
           <SettingsButton
             type="submit"
             size="sm"
-            variant="primary"
+            variant={addText.trim() ? 'primary' : 'default'}
             disabled={!memoryEnabled || addBusy || !addText.trim()}
             data-testid="shared-fact-add-submit"
           >
@@ -1167,7 +1158,13 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
           <div className={css.bundleActionsRow}>
             <SettingsButton
               size="sm"
-              variant={importMode === 'replace' ? 'danger' : 'primary'}
+              variant={
+                importMode === 'replace'
+                  ? 'danger'
+                  : importDir.trim() && !addText.trim()
+                    ? 'primary'
+                    : 'default'
+              }
               disabled={!memoryEnabled || importBusy}
               data-testid="memory-bundle-import-btn"
               onClick={handleRequestImportBundle}
@@ -1245,14 +1242,6 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
             ]}
             onChange={next => setTombstoneScope(next)}
           />
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={tombstonesLoading}
-            onClick={() => void loadTombstones()}
-          >
-            {t('memoryPage.common.refresh')}
-          </SettingsButton>
         </div>
 
         {tombstonesError && <SettingsBanner tone="danger">{tombstonesError}</SettingsBanner>}

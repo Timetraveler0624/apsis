@@ -57,7 +57,7 @@ function resolveEmbeddingBadgeMeta(status: ApsisMemoryEmbeddingRuntimeStatusLike
           ? Math.max(0, Math.min(1, status.downloadedBytes / status.totalBytes))
           : 0
       return {
-        tone: 'warm',
+        tone: 'neutral',
         labelKey: 'settings.memory.embedding.status.downloading',
         percent: Math.round(ratio * 100),
       }
@@ -314,16 +314,6 @@ export function MemoryDefaultsSection({
       <SettingsSectionHeader
         title={t('settings.memory.title')}
         subtitle={t('settings.memory.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={state.status === 'loading'}
-            onClick={() => void runAction('refresh', () => adapter.memory.refresh())}
-          >
-            {t('settings.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {state.error && (

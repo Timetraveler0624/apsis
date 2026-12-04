@@ -1,9 +1,6 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import {
-  AgentAvatarBadge,
-  memorySourceLabelKey,
-} from '../../memory-page/components/MemoryPageShared.js'
+import { memorySourceLabelKey } from '../../memory-page/components/MemoryPageShared.js'
 import type { ApsisMemorySourceKind } from '../../memory-page/types.js'
 import {
   LoungeMarkdown,
@@ -19,6 +16,7 @@ import {
   cx,
   formatByteSize,
   formatLoungeTimestamp,
+  LoungeAvatarBadge,
   sanitizeSpeakerAccent,
   type ImageLightboxTarget,
 } from './LoungeShared.js'
@@ -232,11 +230,10 @@ export function LoungeMessageItem({
       data-speaker-agent-id={speaker?.agentId ?? ''}
     >
       <header className={css.agentHeader}>
-        <AgentAvatarBadge
+        <LoungeAvatarBadge
           displayName={speakerName}
           avatar={speaker?.avatar}
           accentColor={speaker?.accentColor}
-          size="sm"
         />
         <span className={css.speakerName}>{speakerName}</span>
 
@@ -244,13 +241,6 @@ export function LoungeMessageItem({
           <span className={css.subtleBadge}>{t('lounge.stream.removedMember')}</span>
         )}
 
-        {speaker && speaker.relayHop > 1 && (
-          <span className={css.subtleBadge}>
-            {t('lounge.stream.relayHopBadge', { hop: speaker.relayHop })}
-          </span>
-        )}
-
-        {speaker?.model && <span className={css.metaModel}>{speaker.model}</span>}
         {timeLabel && <span className={css.metaTime}>{timeLabel}</span>}
 
         {hasRecall && (
@@ -268,6 +258,21 @@ export function LoungeMessageItem({
 
         {message.interrupted && (
           <span className={css.interruptedBadge}>{t('lounge.stream.interruptedBadge')}</span>
+        )}
+
+        {((speaker && speaker.relayHop > 1) || speaker?.model) && (
+          <span className={css.hoverMeta} data-apsis-lounge-hover-meta="true">
+            {speaker && speaker.relayHop > 1 && (
+              <span className={css.subtleBadge} data-apsis-lounge-meta="relay-hop">
+                {t('lounge.stream.relayHopBadge', { hop: speaker.relayHop })}
+              </span>
+            )}
+            {speaker?.model && (
+              <span className={css.metaModel} data-apsis-lounge-meta="model">
+                {speaker.model}
+              </span>
+            )}
+          </span>
         )}
       </header>
 
@@ -348,24 +353,25 @@ export function LoungeLiveDraftItem({
       data-testid={`lounge-live-draft-${draft.attemptId}`}
     >
       <header className={css.agentHeader}>
-        <AgentAvatarBadge
+        <LoungeAvatarBadge
           displayName={draft.displayName}
           avatar={draft.avatar}
           accentColor={draft.accentColor}
-          size="sm"
         />
         <span className={css.speakerName}>{draft.displayName}</span>
-
-        {draft.relayHop > 1 && (
-          <span className={css.subtleBadge}>
-            {t('lounge.stream.relayHopBadge', { hop: draft.relayHop })}
-          </span>
-        )}
 
         {draft.interrupted ? (
           <span className={css.interruptedBadge}>{t('lounge.stream.interruptedBadge')}</span>
         ) : (
           <span className={css.streamingBadge}>{t('lounge.stream.streamingBadge')}</span>
+        )}
+
+        {draft.relayHop > 1 && (
+          <span className={css.hoverMeta} data-apsis-lounge-hover-meta="true">
+            <span className={css.subtleBadge} data-apsis-lounge-meta="relay-hop">
+              {t('lounge.stream.relayHopBadge', { hop: draft.relayHop })}
+            </span>
+          </span>
         )}
       </header>
 

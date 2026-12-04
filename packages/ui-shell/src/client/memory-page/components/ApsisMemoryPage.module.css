@@ -74,7 +74,7 @@
   .navGroupLabel {
     padding: 0 var(--apsis-space-2);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     letter-spacing: var(--apsis-tracking-label);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-faint);
@@ -147,7 +147,7 @@
     width: var(--apsis-status-dot);
     height: var(--apsis-status-dot);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-agent-dot, var(--apsis-warm));
+    background: var(--apsis-agent-dot, var(--apsis-agent-accent-2));
     flex: none;
     opacity: 0.85;
   }
@@ -162,6 +162,7 @@
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     font-variant-numeric: tabular-nums;
     flex: none;
@@ -177,23 +178,9 @@
     box-shadow: var(--apsis-warn-ring);
     color: var(--apsis-warn);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     font-variant-numeric: tabular-nums;
-    flex: none;
-  }
-
-  .navDefaultPill {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: var(--apsis-badge-pad);
-    border-radius: var(--apsis-radius-full);
-    background: var(--apsis-env-switch-active-fill);
-    box-shadow: var(--apsis-env-switch-active-ring);
-    color: var(--apsis-warm);
-    font-size: var(--apsis-type-xs);
-    line-height: 1;
-    white-space: nowrap;
     flex: none;
   }
 
@@ -276,7 +263,7 @@
   }
 
   .disabledBannerTitle {
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-strong);
   }
 
@@ -403,6 +390,7 @@
     background: var(--apsis-fill-2);
     color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     font-variant-numeric: tabular-nums;
   }
@@ -411,7 +399,7 @@
     width: var(--apsis-status-dot);
     height: var(--apsis-status-dot);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warm);
+    background: var(--apsis-link);
     flex: none;
   }
 

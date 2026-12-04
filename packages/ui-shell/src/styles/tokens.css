@@ -310,9 +310,9 @@
   --apsis-summary-card-radius:    var(--apsis-radius-md);
   --apsis-mem-ghost-ink:          var(--apsis-text-faint);
   --apsis-mem-ghost-hover-ink:    var(--apsis-text-dim);
-  --apsis-mem-readonly-fill:      var(--apsis-warn-fill);
-  --apsis-mem-readonly-ink:       var(--apsis-warn);
-  --apsis-mem-readonly-ring:      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 34%, transparent);
+  --apsis-mem-readonly-fill:      var(--apsis-fill-2);
+  --apsis-mem-readonly-ink:       var(--apsis-text-dim);
+  --apsis-mem-readonly-ring:      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   --apsis-mem-incognito-fill:     var(--apsis-fill-2);
   --apsis-mem-incognito-ink:      var(--apsis-text-dim);
   --apsis-mem-incognito-ring:     inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
@@ -523,9 +523,10 @@
   --apsis-wing-tab-h:        28px;
 
   --apsis-home-max-w:           760px;
-  --apsis-home-greeting-size:   32px;
+  --apsis-home-greeting-size:   clamp(32px, 2.2vw, 44px);
   --apsis-home-greeting-leading: 1.25;
   --apsis-home-greeting-shadow: 0 2px 18px color-mix(in srgb, var(--apsis-p-shade) 34%, transparent);
+  --apsis-hero-chat-placeholder: "";
   --apsis-home-sub-size:        14px;
   --apsis-home-card-fill:       color-mix(in srgb, var(--apsis-p-tint) 38%, transparent);
   --apsis-home-card-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
@@ -760,9 +761,9 @@
   --apsis-lounge-tooltip-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   --apsis-lounge-overlay-fill:       color-mix(in srgb, var(--apsis-surface-1) 95%, var(--apsis-canvas) 5%);
   --apsis-lounge-overlay-filter:     blur(24px) saturate(1.25);
-  --apsis-lounge-exp-fill:           color-mix(in srgb, var(--apsis-p-warn) 14%, transparent);
-  --apsis-lounge-exp-ink:            var(--apsis-warn);
-  --apsis-lounge-exp-ring:           inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-p-warn) 32%, transparent);
+  --apsis-lounge-exp-fill:           var(--apsis-fill-2);
+  --apsis-lounge-exp-ink:            var(--apsis-text-muted);
+  --apsis-lounge-exp-ring:           inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-lounge-help-btn:           18px;
   --apsis-lounge-quote-border-w:     2px;
   --apsis-lounge-md-list-indent:     20px;

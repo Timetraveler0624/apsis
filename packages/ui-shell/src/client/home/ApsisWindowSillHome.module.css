@@ -92,7 +92,7 @@
   .presenceItemSelected {
     background: var(--apsis-popover-fill);
     box-shadow:
-      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 52%, transparent),
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3),
       var(--apsis-shadow-glass);
   }
 
@@ -163,7 +163,6 @@
 
   @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
     .presenceItem,
-    .awayCard,
     .segmentPill {
       background: var(--apsis-surface-1);
     }
@@ -180,14 +179,14 @@
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text-strong);
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     flex: none;
   }
 
   .charAvatarTinted {
     background: linear-gradient(
       145deg,
-      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-warm)) 26%, var(--apsis-surface-3)),
+      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-line-3)) 26%, var(--apsis-surface-3)),
       var(--apsis-surface-2)
     );
   }
@@ -237,9 +236,13 @@
 
   .presenceName {
     font-size: var(--apsis-home-sub-size);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
+  }
+
+  .presenceItemSelected .presenceName {
+    font-weight: var(--apsis-weight-medium);
   }
 
   .presenceStatus {
@@ -371,7 +374,7 @@
     color: var(--apsis-text);
     font-family: inherit;
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     text-align: left;
     cursor: pointer;
@@ -395,60 +398,63 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
-  /* ── "While You Were Away" lightweight glass strip + detail popover ── */
+  /* ── "While You Were Away" calm low-contrast floating lines (no card box) + detail popover ── */
   .awayCard {
     position: relative;
-    isolation: isolate;
-    width: 100%;
+    width: auto;
     max-width: var(--apsis-read-w);
-    padding: var(--apsis-space-3) var(--apsis-space-4);
-    border-radius: var(--apsis-radius-lg);
-    background: var(--apsis-home-card-fill);
-    -webkit-backdrop-filter: var(--apsis-glass-filter);
-    backdrop-filter: var(--apsis-glass-filter);
-    box-shadow: var(--apsis-home-card-ring), var(--apsis-shadow-glass);
+    padding: 0 var(--apsis-space-2);
+    border: 0;
+    background: transparent;
+    box-shadow: none;
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-space-2);
+    align-items: center;
+    gap: calc(var(--apsis-space-1) / 2);
     box-sizing: border-box;
+    text-shadow: var(--apsis-home-label-shadow);
   }
 
   .awayHeader {
     font-size: var(--apsis-type-xs);
     letter-spacing: var(--apsis-tracking-label);
-    color: var(--apsis-text-muted);
+    color: var(--apsis-text-faint);
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: center;
   }
 
   .awayEmpty {
-    font-size: var(--apsis-type-sm);
+    font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
+    text-align: center;
   }
 
   .awayList {
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-space-1);
+    align-items: center;
+    gap: calc(var(--apsis-space-1) / 2);
+    max-width: 100%;
   }
 
   .awayItem {
     appearance: none;
     border: 0;
-    margin: 0 calc(var(--apsis-space-2) * -1);
-    padding: var(--apsis-space-1) var(--apsis-space-2);
+    margin: 0;
+    padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
     border-radius: var(--apsis-radius-sm);
     background: transparent;
-    color: var(--apsis-text-dim);
+    color: var(--apsis-home-label-ink);
     font-family: inherit;
-    font-size: var(--apsis-type-sm);
+    font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     text-align: left;
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: var(--apsis-space-2);
+    max-width: 100%;
     cursor: pointer;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -457,7 +463,7 @@
 
   .awayItem:hover:not(:disabled) {
     background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
+    color: var(--apsis-text);
   }
 
   .awayItem:focus-visible {
@@ -473,7 +479,7 @@
     width: var(--apsis-warm-dot);
     height: var(--apsis-warm-dot);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warm);
+    background: var(--apsis-text-muted);
     flex: none;
   }
 
@@ -482,7 +488,7 @@
   }
 
   .awayDot[data-kind='growth'] {
-    background: var(--apsis-warm);
+    background: var(--apsis-text-muted);
   }
 
   .awayDot[data-kind='task'] {
@@ -571,7 +577,7 @@
 
   .awayProposalTitle {
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-strong);
   }
 
@@ -797,12 +803,16 @@
 
   .customModeOptionName {
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .customModeOption[data-selected='true'] .customModeOptionName {
+    font-weight: var(--apsis-weight-medium);
   }
 
   .customModeOptionDesc {

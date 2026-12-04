@@ -53,12 +53,12 @@
     width: var(--apsis-step-dot);
     height: var(--apsis-step-dot);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warm);
+    background: var(--apsis-text-muted);
     flex: none;
   }
 
   .agentName {
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text);
   }
 
@@ -112,7 +112,8 @@
 
   .memoryReadonly:hover,
   .memoryReadonly[aria-expanded='true'] {
-    background: color-mix(in srgb, var(--apsis-warn) 20%, transparent);
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text);
   }
 
   .memoryIncognito {
@@ -376,9 +377,13 @@
 
   .menuItemTitle {
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: inherit;
+  }
+
+  .menuItem[data-selected='true'] .menuItemTitle {
+    font-weight: var(--apsis-weight-medium);
   }
 
   .menuItemDesc {

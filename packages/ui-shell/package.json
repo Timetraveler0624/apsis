@@ -15,10 +15,12 @@
       "browser": "./lib/client.browser.js",
       "default": "./lib/client.browser.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib",
+    "locale",
     "src",
     "assets"
   ],

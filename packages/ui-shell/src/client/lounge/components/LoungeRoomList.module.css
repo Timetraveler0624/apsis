@@ -37,6 +37,12 @@
     white-space: nowrap;
   }
 
+  .newRoomBtnActive {
+    background: var(--apsis-selected);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-text-strong);
+  }
+
   .queryFieldWrap {
     position: relative;
     display: flex;
@@ -75,6 +81,7 @@
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     outline: none;
   }
@@ -204,7 +211,7 @@
     min-width: 0;
     flex: 1 1 auto;
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: inherit;
     overflow: hidden;
@@ -212,11 +219,15 @@
     white-space: nowrap;
   }
 
+  .roomItemActive .roomTitle {
+    font-weight: var(--apsis-weight-medium);
+  }
+
   .livePulseDot {
     width: var(--apsis-lounge-member-dot);
     height: var(--apsis-lounge-member-dot);
     border-radius: var(--apsis-radius-full);
-    background: var(--apsis-warm);
+    background: var(--apsis-text-dim);
     flex: none;
     animation: loungePulse var(--apsis-dur-ambient) var(--apsis-ease-in-out) infinite;
   }
@@ -231,6 +242,7 @@
 
   .memberCount {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-muted);
     font-variant-numeric: tabular-nums;
@@ -241,75 +253,24 @@
     padding: var(--apsis-badge-pad);
     border-radius: var(--apsis-radius-full);
     background: var(--apsis-fill-2);
-    color: var(--apsis-text-muted);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: 1;
     white-space: nowrap;
   }
 
   .stateTagLive {
-    background: var(--apsis-lounge-mention-all-fill);
-    box-shadow: var(--apsis-lounge-mention-all-ring);
-    color: var(--apsis-lounge-mention-all-ink);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-dim);
   }
 
   .stateTagIndexed {
     background: var(--apsis-fill-1);
     box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
     color: var(--apsis-text-faint);
-  }
-
-  .navFooter {
-    padding-top: var(--apsis-space-2);
-    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-1);
-  }
-
-  .footerBtn {
-    appearance: none;
-    border: 0;
-    margin: 0;
-    width: 100%;
-    min-height: var(--apsis-settings-nav-item-h);
-    padding: var(--apsis-settings-nav-item-pad);
-    border-radius: var(--apsis-radius-sm);
-    background: transparent;
-    color: var(--apsis-text-muted);
-    font-family: var(--apsis-font-sans);
-    font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
-    line-height: var(--apsis-leading-ui);
-    display: inline-flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
-    cursor: pointer;
-    box-sizing: border-box;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .footerBtn:hover:not(:disabled) {
-    background: var(--apsis-hover);
-    color: var(--apsis-text-strong);
-  }
-
-  .footerBtn:focus-visible {
-    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
-    outline-offset: var(--apsis-focus-ring-offset);
-  }
-
-  .footerBtn:disabled {
-    opacity: var(--apsis-disabled-opacity);
-    cursor: not-allowed;
-  }
-
-  .footerIcon {
-    width: var(--apsis-action-icon);
-    height: var(--apsis-action-icon);
-    flex: none;
   }
 
   @keyframes loungePulse {
@@ -339,15 +300,6 @@
     .roomScroll {
       flex: none;
       max-height: var(--apsis-settings-dropdown-max-h);
-    }
-
-    .navFooter {
-      flex-direction: row;
-      flex-wrap: wrap;
-    }
-
-    .footerBtn {
-      width: auto;
     }
   }
 }

@@ -167,6 +167,10 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   --dsh-chat-flow-gap: var(--apsis-space-3);
 }
 
+[data-apsis-root-shell] {
+  -webkit-font-smoothing: antialiased;
+}
+
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] > div {
   background: transparent;
   border: none;
@@ -175,6 +179,15 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   font-size: var(--dsh-content-font-size, var(--apsis-type-body));
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd) {
+  font-weight: var(--apsis-weight-regular);
+  line-height: var(--apsis-leading-body);
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *) {
+  color: var(--apsis-text);
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :is(strong, b, h1, h2, h3, h4, th) {
@@ -233,6 +246,12 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
   text-align: left;
+}
+
+[data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'], [data-submission-echo], [data-pending-steering]) [data-message-bubble] :is(p, li) {
+  color: var(--apsis-text-dim);
+  font-weight: var(--apsis-weight-regular);
+  line-height: var(--apsis-leading-body);
 }
 
 [data-apsis-root-shell] [data-message-attachments] {
@@ -543,6 +562,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   color: var(--apsis-text-muted);
   font-size: var(--apsis-type-sm);
+  font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-ui);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -734,6 +754,22 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder] {
+  display: block;
+  font-size: 0;
+  line-height: 0;
+  color: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before {
+  content: var(--apsis-hero-chat-placeholder);
+  display: block;
+  font-size: var(--dsh-content-font-size, var(--apsis-type-md));
+  line-height: var(--apsis-leading-body);
+  white-space: normal;
+  color: var(--apsis-text-faint);
 }
 
 /* 21. Spatial rail floating minimal header capsule (`[data-apsis-spatial-rail='true']`):

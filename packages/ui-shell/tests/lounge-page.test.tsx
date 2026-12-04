@@ -9,10 +9,12 @@ import { createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisLoungePage,
   createMockLoungeAdapter,
+  getLoungeAvatarInitial,
   LOUNGE_HIDE_HUMAN_DISMISSED_STORAGE_KEY,
   LOUNGE_MOCK_FIXED_NOW_MS,
   LoungeComposer,
   LoungeHeader,
+  MemberAvatarStack,
   type LoungeAdapter,
   type LoungeAttachmentDraft,
   type LoungeDeepLinkEnvelope,
@@ -39,6 +41,33 @@ const headerCssPath = resolve(
   'lounge',
   'components',
   'LoungeHeader.module.css',
+)
+const sharedCssPath = resolve(
+  __dirname,
+  '..',
+  'src',
+  'client',
+  'lounge',
+  'components',
+  'LoungeShared.module.css',
+)
+const roomListCssPath = resolve(
+  __dirname,
+  '..',
+  'src',
+  'client',
+  'lounge',
+  'components',
+  'LoungeRoomList.module.css',
+)
+const relayBarCssPath = resolve(
+  __dirname,
+  '..',
+  'src',
+  'client',
+  'lounge',
+  'components',
+  'LoungeRelayBar.module.css',
 )
 
 const tEn = createShellTranslator('en')
@@ -1660,7 +1689,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
     })
   })
 
-  it('[V2, V3, V4, V7] enforces single-line header discipline with short routing pills, idle hop limit display, stream top fade, and themed lightbox portal', async () => {
+  it('[V2, V3, V4, V7] enforces slim single-line header (3 persistent controls + dynamic live relay hops), stream top fade, and themed lightbox portal', async () => {
     // V3 & V4 CSS invariants
     const headerCss = readFileSync(headerCssPath, 'utf8')
     expect(headerCss).toContain('flex-wrap: nowrap')
@@ -1672,7 +1701,7 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
       const adapter = makeAdapter({ scenario: 'active-chat' })
       const baseRoom = adapter.state.getSnapshot().rooms[0]!
 
-      // V3 & V7: Idle room with remainingRelayHops=0 displays clean configured hop limit instead of 0/3
+      // Idle room: ONLY 3 persistent controls (members, memory, settings) — no routing, no compact, no idle hops pill
       const idleZeroRoom = {
         ...baseRoom,
         routingMode: 'mention_and_judge' as const,
@@ -1693,38 +1722,34 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
             room: idleZeroRoom,
             drawerOpen: false,
             onToggleDrawer: () => {},
-            onRequestCompact: () => {},
             t: tEn,
           }),
         )
       })
-      expect(container.querySelector('[data-testid="lounge-header-routing"]')?.textContent).toBe(
-        'Auto',
-      )
-      expect(container.querySelector('[data-testid="lounge-header-hops"]')?.textContent).toBe(
-        'Max 3 hops',
-      )
+      expect(container.querySelector('[data-testid="lounge-header-members-btn"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-memory"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-settings-btn"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-routing"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-compact-btn"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-header-hops"]')).toBeNull()
 
-      // ZH idle header check
+      // Idle room after user interruption also hides the live relay counter pill
       await act(async () => {
         root.render(
           createElement(LoungeHeader, {
-            room: { ...idleZeroRoom, routingMode: 'mention_only' },
+            room: {
+              ...idleZeroRoom,
+              relay: { ...idleZeroRoom.relay, phase: 'idle', remainingRelayHops: 0, interruptedByUser: true },
+            },
             drawerOpen: false,
             onToggleDrawer: () => {},
-            onRequestCompact: () => {},
             t: tZh,
           }),
         )
       })
-      expect(container.querySelector('[data-testid="lounge-header-routing"]')?.textContent).toBe(
-        '仅 @',
-      )
-      expect(container.querySelector('[data-testid="lounge-header-hops"]')?.textContent).toBe(
-        '接力 ≤3',
-      )
+      expect(container.querySelector('[data-testid="lounge-header-hops"]')).toBeNull()
 
-      // Active relay & interrupted states show live remaining hops (remaining/max)
+      // Active relay (speaking / thinking / queued) dynamically reveals the live hops counter pill
       await act(async () => {
         root.render(
           createElement(LoungeHeader, {
@@ -1735,14 +1760,11 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
             },
             drawerOpen: false,
             onToggleDrawer: () => {},
-            onRequestCompact: () => {},
             t: tEn,
           }),
         )
       })
-      expect(container.querySelector('[data-testid="lounge-header-routing"]')?.textContent).toBe(
-        'Round-robin',
-      )
+      expect(container.querySelector('[data-testid="lounge-header-routing"]')).toBeNull()
       expect(container.querySelector('[data-testid="lounge-header-hops"]')?.textContent).toBe(
         'Hops 2/3',
       )
@@ -1752,17 +1774,16 @@ describe('ApsisLoungePage — Codex P1-10 / P2-07 & Liora Visual/UX Regressions'
           createElement(LoungeHeader, {
             room: {
               ...idleZeroRoom,
-              relay: { ...idleZeroRoom.relay, phase: 'idle', remainingRelayHops: 0, interruptedByUser: true },
+              relay: { ...idleZeroRoom.relay, phase: 'idle', queuedAgentIds: ['critic'], remainingRelayHops: 1 },
             },
             drawerOpen: false,
             onToggleDrawer: () => {},
-            onRequestCompact: () => {},
             t: tZh,
           }),
         )
       })
       expect(container.querySelector('[data-testid="lounge-header-hops"]')?.textContent).toBe(
-        '接力 0/3',
+        '接力 1/3',
       )
 
       // V2: ImageLightboxModal portals to document.body with active data-apsis-theme
@@ -2101,7 +2122,7 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
 
       const sidebar = container.querySelector('aside')!
       expect(sidebar.querySelector('[data-testid="lounge-page-close"]')).toBeNull()
-      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).not.toBeNull()
+      expect(sidebar.querySelector('[data-testid="lounge-refresh-btn"]')).toBeNull()
 
       const header = container.querySelector('[data-apsis-lounge-header="true"]')!
       const headerClose = header.querySelector('[data-testid="lounge-page-close"]')!
@@ -2205,15 +2226,25 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
       expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(onClose).toHaveBeenCalledTimes(0)
 
-      // 2. Open compact confirm modal -> Escape closes modal without closing Lounge
+      // 2. Open drawer -> open compact confirm modal -> Escape closes modal without closing drawer or Lounge
       act(() => {
-        container.querySelector('[data-testid="lounge-header-compact-btn"]')!.click()
+        container.querySelector('[data-testid="lounge-header-settings-btn"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="lounge-drawer-compact-btn"]')!.click()
       })
       expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).not.toBeNull()
       act(() => {
         dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(container.querySelector('[data-testid="lounge-compact-confirm-modal"]')).toBeNull()
+      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).not.toBeNull()
+      expect(onClose).toHaveBeenCalledTimes(0)
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="lounge-room-drawer"]')).toBeNull()
       expect(onClose).toHaveBeenCalledTimes(0)
 
       // 2b. Open ImageLightboxModal -> Escape closes lightbox without closing Lounge
@@ -2270,6 +2301,113 @@ describe('ApsisLoungePage — User Persona Selector, Top-Right Close × & Escape
         dispatchWindowKeyDown({ key: 'Escape' })
       })
       expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8. Clair Aesthetic Audit Pass (1-char Avatars, Stacked Ring & Cap-3,
+//    Neutral Status Tags, Hover-Reveal Meta & Soft Inline @Mentions)
+// ---------------------------------------------------------------------------
+
+describe('ApsisLoungePage — Clair Aesthetic Audit Pass', () => {
+  it('enforces 1-character initials everywhere and caps MemberAvatarStack at 3 with +N chip and 2px surface separation ring', async () => {
+    expect(getLoungeAvatarInitial('Architect')).toBe('A')
+    expect(getLoungeAvatarInitial('researcher')).toBe('R')
+    expect(getLoungeAvatarInitial('Critic')).toBe('C')
+    expect(getLoungeAvatarInitial('Alex Reviewer')).toBe('A')
+    expect(getLoungeAvatarInitial('助理')).toBe('助')
+    expect(getLoungeAvatarInitial('研究员')).toBe('研')
+    expect(getLoungeAvatarInitial('   ')).toBe('·')
+
+    const sharedCss = readFileSync(sharedCssPath, 'utf8')
+    expect(sharedCss).toContain('border: 2px solid var(--apsis-surface-1);')
+
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter({ scenario: 'mention-picker' })
+      const roomWith4 = adapter.state.getSnapshot().rooms[0]!
+      expect(roomWith4.members).toHaveLength(4)
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, initialDrawerOpen: true, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      // Every fallback avatar across sidebar, header, message stream & drawer renders strictly 1 character
+      const avatars = container.querySelectorAll('[data-apsis-lounge-avatar="true"][data-avatar-initial]')
+      expect(avatars.length).toBeGreaterThan(0)
+      for (const el of avatars) {
+        const init = el.getAttribute('data-avatar-initial') ?? ''
+        expect(Array.from(init).length, `expected 1-char initial, got "${init}"`).toBe(1)
+        expect(el.textContent).toBe(init)
+      }
+
+      // Header avatar stack caps at 3 visible circles + "+1" overflow chip for 4-member room
+      const headerStack = container.querySelector(
+        '[data-testid="lounge-header-members-btn"] [data-apsis-lounge-avatar-stack="true"]',
+      )!
+      expect(headerStack.querySelectorAll('[data-apsis-lounge-avatar="true"]').length).toBe(3)
+      const overflowChip = headerStack.querySelector('[data-apsis-lounge-avatar-overflow="1"]')
+      expect(overflowChip?.textContent).toBe('+1')
+
+      // Even if a caller passes maxVisible > 3, MemberAvatarStack enforces cap of 3
+      await act(async () => {
+        root.render(createElement(MemberAvatarStack, { members: roomWith4.members, maxVisible: 6 }))
+      })
+      expect(container.querySelectorAll('[data-apsis-lounge-avatar="true"]').length).toBe(3)
+      expect(container.querySelector('[data-apsis-lounge-avatar-overflow="1"]')?.textContent).toBe(
+        '+1',
+      )
+    })
+  })
+
+  it('reveals model ID and relay hop index only inside hover-reveal meta, softens @mentions to inline underline, and keeps status tags neutral', async () => {
+    const streamCss = readFileSync(streamCssPath, 'utf8')
+    const headerCss = readFileSync(headerCssPath, 'utf8')
+    const roomListCss = readFileSync(roomListCssPath, 'utf8')
+    const relayBarCss = readFileSync(relayBarCssPath, 'utf8')
+    const sharedCss = readFileSync(sharedCssPath, 'utf8')
+
+    // Hover-reveal meta rules + touch media query
+    expect(streamCss).toContain('.hoverMeta')
+    expect(streamCss).toContain('.agentMessage:hover .hoverMeta')
+    expect(streamCss).toContain('.agentMessage:focus-within .hoverMeta')
+    expect(streamCss).toContain('@media (hover: none)')
+
+    // Soft inline @Mention styling (zero pill box)
+    expect(streamCss).toContain('background: transparent;')
+    expect(streamCss).toContain('text-decoration: underline;')
+    expect(streamCss).toContain('color-mix(in srgb, currentColor 32%, transparent)')
+    expect(streamCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
+
+    // Neutral status badges (no champagne or amber fills on routine status tags)
+    expect(headerCss).not.toContain('var(--apsis-mem-readonly-fill)')
+    expect(headerCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
+    expect(roomListCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
+    expect(relayBarCss).not.toContain('var(--apsis-lounge-mention-all-fill)')
+    expect(sharedCss).not.toContain('var(--apsis-lounge-exp-fill)')
+
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeAdapter({ scenario: 'active-chat' })
+
+      await act(async () => {
+        root.render(createElement(ApsisLoungePage, { adapter, t: tEn }))
+        await flushMicrotasks()
+      })
+
+      // Model ID and relay hop sit inside [data-apsis-lounge-hover-meta="true"]
+      const hoverMetas = container.querySelectorAll('[data-apsis-lounge-hover-meta="true"]')
+      expect(hoverMetas.length).toBeGreaterThan(0)
+      const modelMeta = container.querySelector('[data-apsis-lounge-hover-meta="true"] [data-apsis-lounge-meta="model"]')
+      const relayHopMeta = container.querySelector(
+        '[data-apsis-lounge-hover-meta="true"] [data-apsis-lounge-meta="relay-hop"]',
+      )
+      expect(modelMeta).not.toBeNull()
+      expect(relayHopMeta).not.toBeNull()
+
+      // Recall pill stays outside hoverMeta (always visible)
+      const recallPill = container.querySelector('[data-testid="lounge-recall-pill-mock-msg-arch-1"]')!
+      expect(recallPill.closest('[data-apsis-lounge-hover-meta="true"]')).toBeNull()
     })
   })
 })

@@ -17,7 +17,9 @@ import {
   type HostObservable,
 } from '../src/client/chat/apsis-stores.js'
 import {
+  ApsisLeftRail,
   buildCharacterNavItems,
+  formatSingleAvatarInitial,
   resolveCharacterPresence,
   type NavigationCharacterItem,
   type NavigationSessionItem,
@@ -2115,5 +2117,148 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     expect(envCss).toContain('background: var(--apsis-switch-thumb-on);')
     expect(envCss).toContain('width: var(--apsis-switch-thumb-press-w);')
     expect(envCss).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*width:\s*var\(--apsis-switch-thumb\);/u)
+  })
+
+  it('applies Clair aesthetic audit: responsive greeting clamp, de-carded Away strip, Hero chat placeholder attrs, neutral non-warning tokens, and 1-char avatar initials', () => {
+    const tokensCss = readFileSync(resolve(pkgRoot, 'src', 'styles', 'tokens.css'), 'utf8')
+    expect(tokensCss).toMatch(/--apsis-home-greeting-size:\s+clamp\(32px,\s*2\.2vw,\s*44px\);/u)
+    expect(tokensCss).toMatch(/--apsis-hero-chat-placeholder:\s*"";/u)
+    expect(tokensCss).toMatch(/--apsis-mem-readonly-fill:\s+var\(--apsis-fill-2\);/u)
+    expect(tokensCss).toMatch(/--apsis-mem-readonly-ink:\s+var\(--apsis-text-dim\);/u)
+    expect(tokensCss).toMatch(/--apsis-lounge-exp-fill:\s+var\(--apsis-fill-2\);/u)
+    expect(tokensCss).toMatch(/--apsis-lounge-exp-ink:\s+var\(--apsis-text-muted\);/u)
+
+    const homeCss = readFileSync(
+      resolve(pkgRoot, 'src', 'client', 'home', 'ApsisWindowSillHome.module.css'),
+      'utf8',
+    )
+    const awayCardRule = homeCss.match(/\.awayCard\s*\{([^}]*)\}/u)?.[1] ?? ''
+    expect(awayCardRule).toContain('background: transparent;')
+    expect(awayCardRule).toContain('box-shadow: none;')
+    expect(awayCardRule).toContain('border: 0;')
+    expect(awayCardRule).not.toContain('backdrop-filter')
+    expect(awayCardRule).not.toContain('--apsis-home-card-fill')
+    expect(homeCss).not.toMatch(/@supports not[^}]*\.awayCard/u)
+
+    // Unified single-character avatar initials (1 CJK / uppercase Latin / emoji; never 2 chars)
+    expect(formatSingleAvatarInitial('Assistant', 'AS')).toBe('A')
+    expect(formatSingleAvatarInitial('Assistant', 'As')).toBe('A')
+    expect(formatSingleAvatarInitial('assistant')).toBe('A')
+    expect(formatSingleAvatarInitial('Alex Reviewer')).toBe('A')
+    expect(formatSingleAvatarInitial('洛洛', '洛洛')).toBe('洛')
+    expect(formatSingleAvatarInitial('Clair', '✨')).toBe('✨')
+    expect(formatSingleAvatarInitial('Clair', 'https://example.com/a.png')).toBe('C')
+    expect(formatSingleAvatarInitial('   ')).toBe('?')
+
+    const characters: NavigationCharacterItem[] = [
+      {
+        agentId: 'a_as',
+        displayName: 'assistant',
+        avatar: 'AS',
+        presence: 'awake',
+        sessionCount: 1,
+        runningSessionCount: 0,
+        latestUpdatedAt: 1000,
+      },
+      {
+        agentId: 'a_luo',
+        displayName: '洛洛',
+        avatar: '洛洛',
+        presence: 'awake',
+        sessionCount: 1,
+        runningSessionCount: 0,
+        latestUpdatedAt: 900,
+      },
+    ]
+
+    const homeMarkup = renderToStaticMarkup(
+      createElement(ApsisWindowSillHome, {
+        characters,
+        activeAgentId: 'a_as',
+        modeKind: 'chat',
+        t: tZh,
+      }),
+    )
+    expect(homeMarkup).toContain(`data-apsis-chat-placeholder="${tZh('home.composer.placeholderChat')}"`)
+    expect(homeMarkup).toContain('<span aria-hidden="true">A</span>')
+    expect(homeMarkup).toContain('<span aria-hidden="true">洛</span>')
+    expect(homeMarkup).not.toContain('<span aria-hidden="true">AS</span>')
+    expect(homeMarkup).not.toContain('<span aria-hidden="true">洛洛</span>')
+
+    const railMarkup = renderToStaticMarkup(
+      createElement(ApsisLeftRail, {
+        characters,
+        activeView: 'home',
+        t: tZh,
+      }),
+    )
+    expect(railMarkup).toContain('>A<')
+    expect(railMarkup).toContain('>洛<')
+    expect(railMarkup).not.toContain('>AS<')
+    expect(railMarkup).not.toContain('>洛洛<')
+
+    // Live HeroFrame exposes data-apsis-hero-mode & localized chat placeholder in Hero and clears in Active
+    mountInteractive(({ doc }) => {
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const agentsStore = createMutableStore<ApsisAgentProfileSnapshotLike>({
+        profiles: [{ agentId: 'a1', displayName: 'Liora', defaultMode: 'chat' }],
+        activeAgentId: 'a1',
+        sessions: {
+          s1: { sessionId: 's1', agentId: 'a1', presetId: null, modeKind: 'chat', locked: false },
+        },
+      })
+      const memoryStore = createStaticStore<ApsisMemorySnapshotLike>({})
+      const hooks = createApsisStoreHooks({
+        agentProfile: { store: agentsStore },
+        memory: { store: memoryStore },
+      })
+      const envStore = createWindowEnvironmentStore({ storage: createMemoryStorage() })
+      const HeroFrame = createApsisHeroFrameSlot({
+        hooks,
+        getClients: () => ({}),
+        resolveT: () => tEn,
+        environmentStore: envStore,
+        getActiveSessionId: () => 's1',
+      })
+
+      const root = createRoot(container as unknown as Element)
+      act(() => {
+        root.render(
+          createElement(HeroFrame, { hero: true, sessionId: 's1' }, createElement('div', null, 'composer')),
+        )
+      })
+      const frameEl = container.querySelector('[data-apsis-hero-frame="true"]')!
+      expect(frameEl.getAttribute('data-apsis-hero-mode')).toBe('chat')
+      expect(frameEl.getAttribute('data-apsis-chat-placeholder')).toBe(
+        tEn('home.composer.placeholderChat'),
+      )
+
+      // Switching session mode to task updates data-apsis-hero-mode immediately
+      act(() => {
+        agentsStore.set({
+          profiles: [{ agentId: 'a1', displayName: 'Liora', defaultMode: 'chat' }],
+          activeAgentId: 'a1',
+          sessions: {
+            s1: { sessionId: 's1', agentId: 'a1', presetId: null, modeKind: 'task', locked: false },
+          },
+        })
+      })
+      expect(frameEl.getAttribute('data-apsis-hero-mode')).toBe('task')
+
+      // Transitioning hero -> false clears hero mode & chat placeholder attributes
+      act(() => {
+        root.render(
+          createElement(HeroFrame, { hero: false, sessionId: 's1' }, createElement('div', null, 'chat')),
+        )
+      })
+      expect(frameEl.getAttribute('data-apsis-hero-mode')).toBeNull()
+      expect(frameEl.getAttribute('data-apsis-chat-placeholder')).toBeNull()
+
+      act(() => {
+        root.unmount()
+      })
+      envStore.dispose()
+    })
   })
 })

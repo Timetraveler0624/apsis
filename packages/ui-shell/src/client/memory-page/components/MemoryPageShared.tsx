@@ -21,7 +21,7 @@ import {
   SettingsEmptyState,
   SettingsInput,
 } from '../../settings/components/SettingsControls.js'
-import { normalizeHexColor } from '../avatar-utils.js'
+import { computeAvatarInitial, normalizeHexColor } from '../avatar-utils.js'
 import type {
   ApsisAtomicItemCategory,
   ApsisMemoryFileEntryLike,
@@ -216,16 +216,16 @@ export function AgentAvatarBadge({
     [safeAccent],
   )
 
-  const glyph = useMemo(() => {
-    const trimmed = displayName.trim()
-    if (!trimmed) return '·'
-    return Array.from(trimmed).slice(0, 2).join('')
-  }, [displayName])
+  const glyph = useMemo(
+    () => computeAvatarInitial(displayName, undefined, trimmedAvatar),
+    [displayName, trimmedAvatar],
+  )
 
   return (
     <span
       className={cx(
         css.avatarBadge,
+        safeAccent && css.avatarBadgeTinted,
         size === 'sm' && css.avatarSm,
         size === 'md' && css.avatarMd,
         size === 'lg' && css.avatarLg,

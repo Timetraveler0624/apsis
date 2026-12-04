@@ -71,14 +71,14 @@ function resolveEmbeddingStatusMeta(
 } {
   switch (state) {
     case 'ready':
-      return { tone: 'success', labelKey: 'settings.memory.embedding.status.ready' }
+      return { tone: 'neutral', labelKey: 'settings.memory.embedding.status.ready' }
     case 'downloading': {
       const ratio =
         totalBytes && totalBytes > 0 && downloadedBytes !== undefined
           ? Math.max(0, Math.min(1, downloadedBytes / totalBytes))
           : 0
       return {
-        tone: 'warn',
+        tone: 'neutral',
         labelKey: 'settings.memory.embedding.status.downloading',
         percent: Math.round(ratio * 100),
       }
@@ -433,8 +433,7 @@ export function DreamingImportTab({ adapter, agentId, t }: DreamingImportTabProp
       : dreamingState === 'queued'
         ? t('memoryPage.dreaming.status.queued')
         : t('memoryPage.dreaming.status.idle')
-  const dreamingBadgeTone: SettingsBadgeProps['tone'] =
-    dreamingState === 'running' ? 'warn' : dreamingState === 'queued' ? 'warn' : 'neutral'
+  const dreamingBadgeTone: SettingsBadgeProps['tone'] = 'neutral'
 
   const progress = dreaming?.progress
   const progressRatio =

@@ -1,7 +1,6 @@
 import {
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -165,14 +164,6 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
       setFormMode(null)
     }
   }, [formMode, userPersonas])
-
-  const activePersona = useMemo(
-    () =>
-      activeUserPersonaId
-        ? userPersonas.find(p => p.personaId === activeUserPersonaId) ?? null
-        : null,
-    [activeUserPersonaId, userPersonas],
-  )
 
   const openCreateForm = (): void => {
     formSessionRef.current += 1
@@ -459,7 +450,7 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
         actions={
           <SettingsButton
             size="sm"
-            variant="primary"
+            variant={formMode ? 'default' : 'primary'}
             disabled={submitting}
             data-testid="user-persona-create-btn"
             onClick={openCreateForm}
@@ -468,44 +459,6 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
           </SettingsButton>
         }
       />
-
-      {/* Global Default Status Bar */}
-      <div className={css.statusBar} data-testid="user-personas-status-bar">
-        <div className={css.statusBarMeta}>
-          {activePersona && (
-            <AgentAvatarBadge
-              displayName={activePersona.displayName}
-              avatar={activePersona.avatar}
-              size="sm"
-            />
-          )}
-          <div className={css.statusBarTextGroup}>
-            <p className={css.statusBarPrimary}>
-              {activePersona
-                ? t('memoryPage.identities.activeNote', { name: activePersona.displayName })
-                : t('memoryPage.identities.noDefaultNote')}
-            </p>
-            <p className={css.statusBarNote}>{t('memoryPage.identities.fallbackNote')}</p>
-          </div>
-          {activePersona && (
-            <SettingsBadge tone="warm">{t('memoryPage.identities.defaultBadge')}</SettingsBadge>
-          )}
-        </div>
-
-        {activePersona && (
-          <div className={css.statusBarActions}>
-            <SettingsButton
-              size="sm"
-              variant="ghost"
-              disabled={clearingDefault || busyPersonaId !== null}
-              data-testid="user-persona-clear-default-btn"
-              onClick={() => void handleClearDefault()}
-            >
-              {t('memoryPage.identities.clearDefault')}
-            </SettingsButton>
-          </div>
-        )}
-      </div>
 
       {notice && (
         <SettingsBanner
@@ -600,7 +553,6 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
                     </SettingsButton>
                   )}
                 </div>
-                <p className={css.fieldHint}>{t('agentProfile.field.avatarHint')}</p>
                 {avatarError && (
                   <p
                     className={css.fieldError}
@@ -760,7 +712,7 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
                       <h3 className={css.personaName}>{persona.displayName}</h3>
                       <code className={css.personaSlug}>{persona.personaId}</code>
                       {isActive && (
-                        <SettingsBadge tone="warm">
+                        <SettingsBadge tone="neutral">
                           {t('memoryPage.identities.defaultBadge')}
                         </SettingsBadge>
                       )}
@@ -770,7 +722,17 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
                 </div>
 
                 <div className={css.personaActions}>
-                  {!isActive && (
+                  {isActive ? (
+                    <SettingsButton
+                      size="sm"
+                      variant="ghost"
+                      disabled={clearingDefault || busyPersonaId !== null}
+                      data-testid="user-persona-clear-default-btn"
+                      onClick={() => void handleClearDefault()}
+                    >
+                      {t('memoryPage.identities.clearDefault')}
+                    </SettingsButton>
+                  ) : (
                     <SettingsButton
                       size="sm"
                       variant="default"

@@ -466,7 +466,7 @@ function ProviderRowEditor({
       <div className={css.compactCardMeta}>
         {!isDeepSeekAccount && (
           <SettingsBadge
-            tone={row.keyConfigured ? 'success' : 'warn'}
+            tone="neutral"
             title={row.keyConfigured ? keyRef : undefined}
           >
             {keyBadgeLabel}
@@ -476,7 +476,7 @@ function ProviderRowEditor({
           {t('settings.models.providers.modelsCount', { count: effectiveModelCount })}
         </SettingsBadge>
         {isCustomProvider && (
-          <SettingsBadge tone="warm">
+          <SettingsBadge tone="neutral">
             {t('settings.models.providers.customBadge')}
           </SettingsBadge>
         )}
@@ -941,22 +941,6 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
     }
   }
 
-  const formatSlotStatus = (slot: ApsisModelSlotViewLike): string | undefined => {
-    if (slot.configured?.provider && slot.configured?.model) {
-      return t('settings.models.slots.effectiveConfigured', {
-        provider: slot.configured.provider,
-        model: slot.configured.model,
-      })
-    }
-    if (slot.effective?.provider && slot.effective?.model) {
-      return t('settings.models.slots.effectiveFallback', {
-        provider: slot.effective.provider,
-        model: slot.effective.model,
-      })
-    }
-    return undefined
-  }
-
   const totalCatalogModels = state.catalogGroups.reduce((acc, g) => acc + g.models.length, 0)
 
   return (
@@ -964,18 +948,6 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
       <SettingsSectionHeader
         title={t('settings.models.title')}
         subtitle={t('settings.models.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={state.status === 'loading'}
-            onClick={() => {
-              void adapter.models.load()
-            }}
-          >
-            {t('settings.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {state.status === 'loading' && (
@@ -1266,10 +1238,7 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
 
         <SettingsRow
           label={t('settings.models.slots.organizer')}
-          description={
-            formatSlotStatus(state.auxiliarySlots.organizer) ??
-            t('settings.models.slots.organizerHint')
-          }
+          description={t('settings.models.slots.organizerHint')}
           htmlFor={organizerSelectId}
           stacked
           control={
@@ -1289,9 +1258,7 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
 
         <SettingsRow
           label={t('settings.models.slots.judge')}
-          description={
-            formatSlotStatus(state.auxiliarySlots.judge) ?? t('settings.models.slots.judgeHint')
-          }
+          description={t('settings.models.slots.judgeHint')}
           htmlFor={judgeSelectId}
           stacked
           control={

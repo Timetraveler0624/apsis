@@ -415,14 +415,6 @@ export function GrowthProposalsTab({ adapter, agentId, t }: GrowthProposalsTabPr
           ]}
           onChange={next => setStatusFilter(next)}
         />
-        <SettingsButton
-          size="sm"
-          variant="ghost"
-          disabled={proposalsLoading}
-          onClick={() => void Promise.all([loadProposals(), loadVersions()])}
-        >
-          {t('memoryPage.common.refresh')}
-        </SettingsButton>
       </div>
 
       {actionError && <SettingsBanner tone="danger">{actionError}</SettingsBanner>}

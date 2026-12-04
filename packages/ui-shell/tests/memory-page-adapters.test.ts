@@ -19,7 +19,9 @@ import {
   assertSafeAvatarDimensions,
   AVATAR_TARGET_SIZE,
   AvatarProcessingError,
+  computeAvatarInitial,
   computeCenterSquareCrop,
+  DEFAULT_AGENT_ACCENT_HEX,
   estimateBase64DecodedBytes,
   isValidHexColor,
   MAX_AVATAR_DECODED_BYTES,
@@ -323,6 +325,18 @@ describe('avatar-utils validation, center-crop, < 300 KiB encoding & accent pres
     expect(isValidHexColor('#GGGGGG')).toBe(false)
     expect(normalizeHexColor('  #88c0d0  ')).toBe('#88C0D0')
     expect(normalizeHexColor('red')).toBeNull()
+    expect(DEFAULT_AGENT_ACCENT_HEX).toBe('#88C0D0')
+    expect(DEFAULT_AGENT_ACCENT_HEX).toBe(AGENT_ACCENT_PRESETS[1]!.hex)
+
+    // Unified single-character avatar initials (1 CJK char or 1 uppercase Latin char)
+    expect(computeAvatarInitial('Assistant')).toBe('A')
+    expect(computeAvatarInitial('assistant')).toBe('A')
+    expect(computeAvatarInitial('Alex Reviewer')).toBe('A')
+    expect(computeAvatarInitial('Default Assistant')).toBe('D')
+    expect(computeAvatarInitial('助手伙伴')).toBe('助')
+    expect(computeAvatarInitial('', 'nova')).toBe('N')
+    expect(computeAvatarInitial('', '')).toBe('·')
+    expect(computeAvatarInitial('Nova', 'nova', '/api/apsis/agents/avatars/nova/a.png')).toBe('N')
   })
 
   it('accepts PNG/JPEG/WebP and rejects SVG, GIF, empty, and oversized files', () => {
@@ -1347,7 +1361,7 @@ describe('createMockMemoryPageAdapter', () => {
   it('supports full agent profile lifecycle, avatar upload, dual-track persona history/rollback, and bundle backups', async () => {
     const adapter = createMockMemoryPageAdapter()
 
-    // Create new profile
+    // Create new profile without explicit accentColor -> defaults to calm nord-ice #88C0D0
     const created = await adapter.profiles.createProfile({
       agentId: 'scout',
       displayName: 'Scout',
@@ -1356,7 +1370,11 @@ describe('createMockMemoryPageAdapter', () => {
       initialPersonaContent: '# Scout v1',
     })
     expect(created.agentId).toBe('scout')
+    expect(created.accentColor).toBe('#88C0D0')
     expect(created.homeGreeting).toBe('Ready to inspect logs.')
+    expect(adapter.state.getSnapshot().profiles.find(p => p.agentId === 'default')?.accentColor).toBe(
+      '#88C0D0',
+    )
 
     // Update profile + upload avatar + clear avatar
     const updated = await adapter.profiles.updateProfile('scout', {

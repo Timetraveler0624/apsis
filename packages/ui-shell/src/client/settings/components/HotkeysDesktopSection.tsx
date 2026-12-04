@@ -697,7 +697,7 @@ export function HotkeysDesktopSection({
                     <div className={opsCss.shortcutTitleLine}>
                       <span className={opsCss.shortcutName}>{row.label}</span>
                       {row.modified && (
-                        <SettingsBadge tone="warm">
+                        <SettingsBadge tone="neutral">
                           {t('settings.hotkeys.inApp.modified')}
                         </SettingsBadge>
                       )}

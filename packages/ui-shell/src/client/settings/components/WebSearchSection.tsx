@@ -176,7 +176,7 @@ function ThirdPartyCredentialRow({
             <label className={css.itemTitle} htmlFor={inputId}>
               {t(engine.labelKey)}
             </label>
-            <SettingsBadge tone={ready ? 'success' : configured ? 'neutral' : 'warn'} dot>
+            <SettingsBadge tone={ready ? 'success' : 'neutral'} dot>
               {ready
                 ? t('settings.common.ready')
                 : configured
@@ -447,18 +447,6 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
       <SettingsSectionHeader
         title={t('settings.web.title')}
         subtitle={t('settings.web.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={busyAction !== null}
-            onClick={() => {
-              void runAction('refresh', () => adapter.web.refresh())
-            }}
-          >
-            {t('settings.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {state.status === 'loading' && (
@@ -664,13 +652,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                 <div className={css.itemTitleRow}>
                   <span className={css.itemTitle}>{t('settings.web.grounding.deepseek')}</span>
                   <SettingsBadge
-                    tone={
-                      deepseekNativeStatus?.ready
-                        ? 'success'
-                        : deepseekNativeStatus?.configured
-                          ? 'neutral'
-                          : 'warn'
-                    }
+                    tone={deepseekNativeStatus?.ready ? 'success' : 'neutral'}
                     dot
                   >
                     {deepseekNativeStatus?.ready
@@ -684,9 +666,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
               </div>
 
               <div className={css.itemActions}>
-                <SettingsBadge
-                  tone={enableWebSearch && preferNativeModelSearch ? 'neutral' : 'warn'}
-                >
+                <SettingsBadge tone="neutral">
                   {enableWebSearch && preferNativeModelSearch
                     ? t('settings.web.grounding.followsNative')
                     : t('settings.web.grounding.pausedByPolicy')}
@@ -712,7 +692,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                   <div className={css.itemMain}>
                     <div className={css.itemTitleRow}>
                       <span className={css.itemTitle}>{t(channel.labelKey)}</span>
-                      <SettingsBadge tone={ready ? 'success' : configured ? 'neutral' : 'warn'} dot>
+                      <SettingsBadge tone={ready ? 'success' : 'neutral'} dot>
                         {ready
                           ? t('settings.common.ready')
                           : configured
@@ -776,13 +756,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                     {t('settings.web.thirdParty.searxng')}
                   </label>
                   <SettingsBadge
-                    tone={
-                      searxngStatus?.ready
-                        ? 'success'
-                        : searxngStatus?.configured
-                          ? 'neutral'
-                          : 'warn'
-                    }
+                    tone={searxngStatus?.ready ? 'success' : 'neutral'}
                     dot
                   >
                     {searxngStatus?.ready
@@ -1157,7 +1131,7 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                             ? 'success'
                             : item.status === 'error'
                               ? 'danger'
-                              : 'warn'
+                              : 'neutral'
                         }
                         dot
                       >

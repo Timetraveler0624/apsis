@@ -8,10 +8,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { ShellTranslate } from '../../i18n.js'
-import {
-  AgentAvatarBadge,
-  MemoryTextarea,
-} from '../../memory-page/components/MemoryPageShared.js'
+import { MemoryTextarea } from '../../memory-page/components/MemoryPageShared.js'
 import {
   SettingsBanner,
   SettingsButton,
@@ -34,6 +31,7 @@ import {
 import {
   cx,
   HideHumanIdentityField,
+  LoungeAvatarBadge,
   routingModeDescKey,
   routingModeLabelKey,
   sanitizeSpeakerAccent,
@@ -239,11 +237,10 @@ export function LoungeCreateView({
                   className={cx(css.memberCard, selected && css.memberCardSelected)}
                   onClick={() => toggleProfile(profile.agentId)}
                 >
-                  <AgentAvatarBadge
+                  <LoungeAvatarBadge
                     displayName={profile.displayName}
                     avatar={profile.avatar}
                     accentColor={profile.accentColor}
-                    size="sm"
                   />
                   <div className={css.memberInfo}>
                     <div className={css.memberTopLine}>

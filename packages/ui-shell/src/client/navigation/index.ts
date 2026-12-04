@@ -3,6 +3,7 @@ export {
   extractWorkspaceLabel,
   filterSessions,
   findLatestSessionForAgent,
+  formatSingleAvatarInitial,
   fuzzyMatchSession,
   groupSessions,
   groupSessionsByTime,

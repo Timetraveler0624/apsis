@@ -570,5 +570,77 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       '--dsw-specific-menu': 'var(--apsis-lounge-overlay-fill)',
       '--dsw-menu-backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
     })
+
+    // Clair aesthetic audit: antialiased root, weight-400 single-chat body prose, and Hero Chat-mode placeholder override
+    const rootAntialiasRule = rules.find(
+      rule =>
+        rule.selectors.length === 1 &&
+        rule.selectors[0] === '[data-apsis-root-shell]' &&
+        rule.body.includes('-webkit-font-smoothing'),
+    )
+    expect(rootAntialiasRule).toBeDefined()
+    expect(
+      Object.fromEntries(parseDeclarations(rootAntialiasRule!.body).map(d => [d.property, d.value])),
+    ).toMatchObject({
+      '-webkit-font-smoothing': 'antialiased',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd)",
+      ),
+    ).toMatchObject({
+      'font-weight': 'var(--apsis-weight-regular)',
+      'line-height': 'var(--apsis-leading-body)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *)",
+      ),
+    ).toMatchObject({
+      color: 'var(--apsis-text)',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :is(strong, b, h1, h2, h3, h4, th)"),
+    ).toMatchObject({
+      'font-weight': 'var(--apsis-weight-bold)',
+      color: 'var(--apsis-text-strong)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'], [data-submission-echo], [data-pending-steering]) [data-message-bubble] :is(p, li)",
+      ),
+    ).toMatchObject({
+      color: 'var(--apsis-text-dim)',
+      'font-weight': 'var(--apsis-weight-regular)',
+      'line-height': 'var(--apsis-leading-body)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-slot='conversation.input.model'] button[aria-haspopup='menu']",
+      ),
+    ).toMatchObject({
+      'font-weight': 'var(--apsis-weight-regular)',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]",
+      ),
+    ).toMatchObject({
+      display: 'block',
+      'font-size': '0',
+      'line-height': '0',
+      color: 'transparent',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before",
+      ),
+    ).toMatchObject({
+      content: 'var(--apsis-hero-chat-placeholder)',
+      display: 'block',
+      'font-size': 'var(--dsh-content-font-size, var(--apsis-type-md))',
+      'line-height': 'var(--apsis-leading-body)',
+      color: 'var(--apsis-text-faint)',
+    })
   })
 })

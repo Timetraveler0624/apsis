@@ -25,6 +25,8 @@ import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
+  computeAvatarInitial,
+  DEFAULT_AGENT_ACCENT_HEX,
   isValidHexColor,
   normalizeHexColor,
   prepareAvatarUploadPayload,
@@ -48,7 +50,7 @@ export interface AgentCreateViewProps {
 
 const MAX_HOME_GREETING_LENGTH = 160
 const MODEL_VALUE_SEPARATOR = '::'
-const DEFAULT_ACCENT_HEX = AGENT_ACCENT_PRESETS[0]?.hex ?? ''
+const DEFAULT_ACCENT_HEX = DEFAULT_AGENT_ACCENT_HEX
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
@@ -70,8 +72,7 @@ function suggestSlugFromDisplayName(raw: string): string {
 }
 
 function computeAvatarGlyph(displayName: string, agentId: string): string {
-  const source = displayName.trim() || agentId.trim()
-  return source ? Array.from(source).slice(0, 2).join('') : '?'
+  return computeAvatarInitial(displayName, agentId)
 }
 
 function resolveAccentCssValue(rawColor: string | undefined): string | undefined {
@@ -424,7 +425,6 @@ export function AgentCreateView({
                   </SettingsButton>
                 )}
               </div>
-              <p className={css.fieldHint}>{t('agentProfile.field.avatarHint')}</p>
               {avatarError && (
                 <p className={css.fieldError} role="alert" data-testid="agent-create-avatar-error">
                   {avatarError}
@@ -543,7 +543,6 @@ export function AgentCreateView({
 
           <SettingsRow
             label={t('agentProfile.field.homeGreeting')}
-            description={t('agentProfile.field.homeGreetingPlaceholder')}
             htmlFor={greetingId}
             stacked
             control={

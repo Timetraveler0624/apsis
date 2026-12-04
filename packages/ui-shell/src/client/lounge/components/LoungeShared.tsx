@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -15,7 +16,6 @@ import {
   type ShellTranslate,
 } from '../../i18n.js'
 import { normalizeHexColor } from '../../memory-page/avatar-utils.js'
-import { AgentAvatarBadge } from '../../memory-page/components/MemoryPageShared.js'
 import { SettingsButton, SettingsToggle } from '../../settings/components/SettingsControls.js'
 import {
   isGroupBusyError,
@@ -217,7 +217,81 @@ export function persistHideHumanNoticeDismissed(): void {
 }
 
 // ---------------------------------------------------------------------------
-// MemberAvatarStack (overlapping mini member badges)
+// Single-Character Avatar Initials & LoungeAvatarBadge
+// ---------------------------------------------------------------------------
+
+const SAFE_AVATAR_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
+const LOUNGE_AVATAR_STACK_MAX_VISIBLE = 3
+
+function isRenderableAvatarSrc(raw: string | undefined): raw is string {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  return trimmed.length > 0 && SAFE_AVATAR_SRC_RE.test(trimmed)
+}
+
+/**
+ * Extracts a single fallback initial for Lounge avatars:
+ * the first CJK character or uppercase first Latin/alphanumeric character (never 2-letter strings).
+ */
+export function getLoungeAvatarInitial(displayName: string): string {
+  const trimmed = displayName.trim()
+  if (!trimmed) return '·'
+  const chars = Array.from(trimmed)
+  const first = chars.find(ch => /[\p{L}\p{N}]/u.test(ch)) ?? chars[0]
+  if (!first) return '·'
+  const upper = first.toUpperCase()
+  return Array.from(upper)[0] ?? first
+}
+
+export interface LoungeAvatarBadgeProps {
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor?: string
+  readonly className?: string
+}
+
+export function LoungeAvatarBadge({
+  displayName,
+  avatar,
+  accentColor,
+  className,
+}: LoungeAvatarBadgeProps): ReactNode {
+  const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  const trimmedAvatar = typeof avatar === 'string' ? avatar.trim() : ''
+  const showImage = isRenderableAvatarSrc(trimmedAvatar) && failedSrc !== trimmedAvatar
+
+  const safeAccent = sanitizeSpeakerAccent(accentColor)
+  const accentStyle = useMemo<CSSProperties | undefined>(
+    () => (safeAccent ? ({ '--apsis-avatar-accent': safeAccent } as CSSProperties) : undefined),
+    [safeAccent],
+  )
+
+  const initial = useMemo(() => getLoungeAvatarInitial(displayName), [displayName])
+
+  return (
+    <span
+      className={cx(css.avatarBadge, className)}
+      style={accentStyle}
+      data-apsis-lounge-avatar="true"
+      data-avatar-initial={showImage ? undefined : initial}
+      aria-hidden="true"
+    >
+      {showImage ? (
+        <img
+          className={css.avatarImg}
+          src={trimmedAvatar}
+          alt={displayName}
+          onError={() => setFailedSrc(trimmedAvatar)}
+        />
+      ) : (
+        <span className={css.avatarGlyph}>{initial}</span>
+      )}
+    </span>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// MemberAvatarStack (overlapping mini member badges, capped at 3 + overflow)
 // ---------------------------------------------------------------------------
 
 export interface MemberAvatarStackProps {
@@ -228,25 +302,36 @@ export interface MemberAvatarStackProps {
 
 export function MemberAvatarStack({
   members,
-  maxVisible = 4,
+  maxVisible = LOUNGE_AVATAR_STACK_MAX_VISIBLE,
   className,
 }: MemberAvatarStackProps): ReactNode {
-  const visible = members.slice(0, maxVisible)
+  const cappedMax = Math.max(
+    1,
+    Math.min(LOUNGE_AVATAR_STACK_MAX_VISIBLE, Math.floor(maxVisible)),
+  )
+  const visible = members.slice(0, cappedMax)
   const overflow = Math.max(0, members.length - visible.length)
 
   return (
-    <span className={cx(css.avatarStack, className)} aria-hidden="true">
+    <span
+      className={cx(css.avatarStack, className)}
+      data-apsis-lounge-avatar-stack="true"
+      aria-hidden="true"
+    >
       {visible.map(member => (
         <span key={member.agentId} className={css.avatarStackItem}>
-          <AgentAvatarBadge
+          <LoungeAvatarBadge
             displayName={member.displayName}
             avatar={member.avatar}
             accentColor={member.accentColor}
-            size="sm"
           />
         </span>
       ))}
-      {overflow > 0 && <span className={css.avatarStackOverflow}>+{overflow}</span>}
+      {overflow > 0 && (
+        <span className={css.avatarStackOverflow} data-apsis-lounge-avatar-overflow={String(overflow)}>
+          +{overflow}
+        </span>
+      )}
     </span>
   )
 }

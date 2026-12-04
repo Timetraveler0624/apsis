@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -2351,22 +2354,23 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
       })
 
       expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="user-persona-card-architect"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="user-personas-status-bar"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-nav-identities-default"]')).toBeNull()
+      const architectCard = container.querySelector('[data-testid="user-persona-card-architect"]')!
+      expect(architectCard).not.toBeNull()
+      expect(architectCard.getAttribute('data-active')).toBe('true')
+      expect(architectCard.textContent).toContain(tEn('memoryPage.identities.defaultBadge'))
+      expect(architectCard.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
       expect(container.querySelector('[data-testid="user-persona-card-night-reader"]')).not.toBeNull()
-      expect(
-        container.querySelector('[data-testid="user-personas-status-bar"]')?.textContent,
-      ).toContain('Architect')
 
-      // Clear global default -> falls back to noDefaultNote
+      // Clear global default right from the active persona card -> sidebar falls back to count pill
       await act(async () => {
-        container.querySelector('[data-testid="user-persona-clear-default-btn"]')!.click()
+        architectCard.querySelector('[data-testid="user-persona-clear-default-btn"]')!.click()
         await flushMicrotasks()
       })
       expect(setDefaultSpy).toHaveBeenCalledWith(null)
       expect(adapter.state.getSnapshot().activeUserPersonaId).toBeNull()
-      expect(
-        container.querySelector('[data-testid="user-personas-status-bar"]')?.textContent,
-      ).toContain(tEn('memoryPage.identities.noDefaultNote'))
+      expect(container.querySelector('[data-testid="user-persona-clear-default-btn"]')).toBeNull()
       expect(container.querySelector('[data-testid="memory-nav-identities-count"]')?.textContent).toBe(
         '2',
       )
@@ -3174,5 +3178,185 @@ describe('SharedMaintenanceView — Master Switch Card & Memory Bundle Export/Im
         g.apsisDesktop = prevDesktop
       }
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 10. Clair Phase 4 Aesthetic Audit Invariants
+// ---------------------------------------------------------------------------
+
+describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () => {
+  const __dirname = dirname(fileURLToPath(import.meta.url))
+  const memoryComponentsDir = resolve(
+    __dirname,
+    '..',
+    'src',
+    'client',
+    'memory-page',
+    'components',
+  )
+
+  it('removes duplicated slug/default badges, avatar engineering hint, duplicated homeGreeting copy, and non-diagnostic Refresh buttons', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // 1. Partner Profile (active partner): no duplicate slug or active badge in card, no avatarHint, no Refresh button
+      const profileTab = container.querySelector('[data-testid="agent-profile-tab"]')!
+      expect(profileTab.querySelector('[data-testid="agent-profile-slug"]')).toBeNull()
+      expect(profileTab.querySelector('[data-testid="agent-profile-active-badge"]')).toBeNull()
+      expect(profileTab.querySelector('[data-testid="agent-profile-set-active"]')).toBeNull()
+      expect(profileTab.textContent).not.toContain(tZh('agentProfile.field.avatarHint'))
+      expect(profileTab.textContent).not.toContain(tZh('agentProfile.field.homeGreetingPlaceholder'))
+      expect(
+        profileTab.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
+      ).toBe(false)
+      expect(profileTab.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
+
+      // Unified 1-char uppercase avatar glyph across nav, header, and 64px profile preview
+      expect(
+        container.querySelector('[data-testid="agent-profile-avatar-preview"]')?.textContent,
+      ).toBe('D')
+      expect(
+        container.querySelector('[data-testid="memory-nav-agent-default"] span')?.textContent,
+      ).toBe('D')
+
+      // Switch to non-active partner (nova): set-active button IS shown; single-char glyph is 'N'
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-set-active"]')).not.toBeNull()
+      expect(
+        container.querySelector('[data-testid="agent-profile-avatar-preview"]')?.textContent,
+      ).toBe('N')
+
+      // 2. Memories tab: no Refresh button, invalidated badge uses neutral tone, editing row sets data-editing="true"
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-default"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
+      const memoriesTab = container.querySelector('[data-testid="memory-browser-tab"]')!
+      expect(
+        memoriesTab.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
+      ).toBe(false)
+      await act(async () => {
+        container.querySelector('[data-testid="memory-filter-invalidated"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(memoriesTab.querySelector(`.${settingsControlsCss.badgeWarn}`)).toBeNull()
+
+      const firstItem = container.querySelector('[data-testid="memory-item-m_def0010a1b"]')!
+      expect(firstItem.getAttribute('data-editing')).toBeNull()
+      const editBtn = firstItem
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.memories.action.edit'))!
+      act(() => {
+        editBtn.click()
+      })
+      expect(
+        container.querySelector('[data-testid="memory-item-m_def0010a1b"]')?.getAttribute('data-editing'),
+      ).toBe('true')
+
+      // 3. Growth tab: no Refresh button, no warm/amber badges
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-growth"]')!.click()
+        await flushMicrotasks()
+      })
+      const growthTab = container.querySelector('[data-testid="growth-proposals-tab"]')!
+      expect(
+        growthTab.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
+      ).toBe(false)
+      expect(growthTab.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
+      expect(growthTab.querySelector(`.${settingsControlsCss.badgeWarn}`)).toBeNull()
+
+      // 4. Dreaming & Diagnostics tab: keeps manual Refresh button inside diagnostics
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-dreaming"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="traces-refresh-btn"]')).not.toBeNull()
+
+      // 5. Shared & Maintenance: no Refresh buttons in header or tombstones toolbar
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks()
+      })
+      const sharedView = container.querySelector('[data-testid="shared-maintenance-view"]')!
+      expect(
+        sharedView.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
+      ).toBe(false)
+
+      // 6. Agent Create View: calm default #88C0D0, no avatarHint, no duplicated homeGreeting copy
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
+        await flushMicrotasks()
+      })
+      const createView = container.querySelector('[data-testid="agent-create-view"]')!
+      expect(
+        createView.querySelector('[data-testid="agent-create-accent-input"]')?.value,
+      ).toBe('#88C0D0')
+      expect(
+        createView.querySelector('[data-testid="agent-create-swatch-nord-ice"]')?.getAttribute('aria-checked'),
+      ).toBe('true')
+      expect(createView.textContent).not.toContain(tZh('agentProfile.field.avatarHint'))
+      expect(createView.textContent).not.toContain(tZh('agentProfile.field.homeGreetingPlaceholder'))
+
+      // 7. User Personas View: single-char initials, no top banner, no avatarHint when form opens
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
+        await flushMicrotasks()
+      })
+      const personasView = container.querySelector('[data-testid="user-personas-view"]')!
+      expect(
+        personasView.querySelector('[data-testid="user-persona-card-architect"] span')?.textContent,
+      ).toBe('A')
+      act(() => {
+        personasView.querySelector('[data-testid="user-persona-create-btn"]')!.click()
+      })
+      expect(personasView.textContent).not.toContain(tZh('agentProfile.field.avatarHint'))
+    })
+  })
+
+  it('uses neutral badges for running dreaming status and hover/focus reveal CSS for memory row actions', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ scenario: 'dreaming', initialLocale: 'zh' })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const dreamingTab = container.querySelector('[data-testid="dreaming-import-tab"]')!
+      expect(dreamingTab.querySelector(`.${settingsControlsCss.badgeWarn}`)).toBeNull()
+      expect(dreamingTab.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
+    })
+
+    const browserCss = readFileSync(resolve(memoryComponentsDir, 'MemoryBrowserTab.module.css'), 'utf8')
+    expect(browserCss).toMatch(/\.itemActions\s*\{[^}]*opacity:\s*0;/s)
+    expect(browserCss).toContain('.itemRow:hover .itemActions')
+    expect(browserCss).toContain('.itemRow:focus-within .itemActions')
+    expect(browserCss).toContain('.itemRowEditing .itemActions')
+    expect(browserCss).toContain('@media (hover: none)')
   })
 })

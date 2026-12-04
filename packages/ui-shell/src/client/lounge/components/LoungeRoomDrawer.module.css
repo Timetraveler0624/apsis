@@ -109,7 +109,7 @@
 
   .fieldLabel {
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-dim);
   }
@@ -146,9 +146,9 @@
 
   .rosterName {
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
-    color: var(--apsis-text-strong);
+    color: var(--apsis-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -235,7 +235,7 @@
     color: var(--apsis-link);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     cursor: pointer;
     text-decoration: none;

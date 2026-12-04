@@ -38,10 +38,8 @@ export function LoungeRoomList({
   createMode,
   openingRoomId,
   available,
-  refreshing = false,
   onSelectRoom,
   onStartCreate,
-  onRefresh,
   t,
 }: LoungeRoomListProps): ReactNode {
   const [query, setQuery] = useState('')
@@ -60,7 +58,8 @@ export function LoungeRoomList({
           <h1 className={css.navTitle}>{t('lounge.title')}</h1>
           <SettingsButton
             size="sm"
-            variant={createMode ? 'primary' : 'default'}
+            variant="default"
+            className={createMode ? css.newRoomBtnActive : undefined}
             disabled={!available}
             data-testid="lounge-new-room-btn"
             onClick={onStartCreate}
@@ -174,33 +173,6 @@ export function LoungeRoomList({
           </div>
         )}
       </nav>
-
-      {onRefresh && available && (
-        <div className={css.navFooter}>
-          <button
-            type="button"
-            className={css.footerBtn}
-            disabled={refreshing}
-            data-testid="lounge-refresh-btn"
-            onClick={onRefresh}
-          >
-            <svg
-              className={css.footerIcon}
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
-              <path d="M13.5 2.5v3.2h-3.2" />
-            </svg>
-            <span>{t('lounge.common.refresh')}</span>
-          </button>
-        </div>
-      )}
     </aside>
   )
 }

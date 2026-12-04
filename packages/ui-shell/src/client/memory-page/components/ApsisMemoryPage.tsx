@@ -16,7 +16,7 @@ import {
   SettingsButton,
   usePageEscapeToClose,
 } from '../../settings/components/SettingsControls.js'
-import { normalizeHexColor } from '../avatar-utils.js'
+import { DEFAULT_AGENT_ACCENT_HEX, normalizeHexColor } from '../avatar-utils.js'
 import {
   MEMORY_PAGE_TABS,
   resolveMemoryPageDeepLink,
@@ -300,7 +300,7 @@ export function ApsisMemoryPage({
                     <AgentAvatarBadge
                       displayName={profile.displayName}
                       avatar={profile.avatar}
-                      accentColor={profile.accentColor}
+                      accentColor={profile.accentColor ?? DEFAULT_AGENT_ACCENT_HEX}
                       size="sm"
                     />
                     <span className={css.agentName}>{profile.displayName}</span>
@@ -389,15 +389,11 @@ export function ApsisMemoryPage({
               <span className={css.agentName}>
                 {activeUserPersona ? activeUserPersona.displayName : t('memoryPage.nav.identities')}
               </span>
-              {activeUserPersona ? (
-                <span className={css.navDefaultPill} data-testid="memory-nav-identities-default">
-                  {t('memoryPage.identities.defaultBadge')}
-                </span>
-              ) : state.userPersonas.length > 0 ? (
+              {!activeUserPersona && state.userPersonas.length > 0 && (
                 <span className={css.navCountPill} data-testid="memory-nav-identities-count">
                   {state.userPersonas.length}
                 </span>
-              ) : null}
+              )}
             </button>
           </div>
         </nav>
@@ -485,7 +481,7 @@ export function ApsisMemoryPage({
                   <AgentAvatarBadge
                     displayName={selectedProfile?.displayName ?? selection.agentId}
                     avatar={selectedProfile?.avatar}
-                    accentColor={selectedProfile?.accentColor}
+                    accentColor={selectedProfile?.accentColor ?? DEFAULT_AGENT_ACCENT_HEX}
                     size="md"
                   />
                   <div className={css.agentHeaderMeta}>

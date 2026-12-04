@@ -129,7 +129,7 @@
 
   .backBtn:hover {
     background: var(--apsis-selected-hover);
-    color: var(--apsis-warm);
+    color: var(--apsis-text-strong);
   }
 
   .backBtn:focus-visible {

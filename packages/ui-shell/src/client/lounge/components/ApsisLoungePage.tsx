@@ -509,10 +509,8 @@ export function ApsisLoungePage({
         createMode={createMode}
         openingRoomId={openingRoomId}
         available={snapshot.available}
-        refreshing={refreshing}
         onSelectRoom={room => void activateRoom(room)}
         onStartCreate={handleStartCreate}
-        onRefresh={handleRefresh}
         t={t}
       />
 
@@ -605,9 +603,7 @@ export function ApsisLoungePage({
             <LoungeHeader
               room={activeRoom}
               drawerOpen={drawerOpen}
-              compacting={compacting}
               onToggleDrawer={() => setDrawerOpen(prev => !prev)}
-              onRequestCompact={handleOpenCompactModal}
               onClose={onClose}
               t={t}
             />

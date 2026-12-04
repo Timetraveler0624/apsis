@@ -104,13 +104,14 @@
 
   .metricLabel {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
   }
 
   .metricValue {
     font-size: var(--apsis-type-lg);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-tight);
     color: var(--apsis-text-strong);
     font-variant-numeric: tabular-nums;
@@ -144,7 +145,7 @@
 
   .table th {
     text-align: left;
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
     padding: var(--apsis-space-2) var(--apsis-space-3);
     border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
@@ -153,6 +154,7 @@
 
   .table td {
     padding: var(--apsis-space-2) var(--apsis-space-3);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-dim);
     border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
     vertical-align: middle;
@@ -228,6 +230,7 @@
 
   .taskTitle {
     font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -237,6 +240,7 @@
   .taskSub {
     font-size: var(--apsis-type-xs);
     font-family: var(--apsis-font-mono);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -261,7 +265,7 @@
 
   .hotkeyStageRecording {
     background: var(--apsis-fill-2);
-    box-shadow: var(--apsis-settings-card-ring-active);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
   }
 
   .hotkeyStageDisabled {
@@ -282,10 +286,11 @@
     gap: var(--apsis-chip-gap);
     padding: var(--apsis-pill-pad);
     border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-env-switch-active-fill);
-    box-shadow: var(--apsis-env-switch-active-ring);
-    color: var(--apsis-warm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+    color: var(--apsis-text-strong);
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     outline: none;
   }
@@ -332,6 +337,7 @@
 
   .shortcutName {
     font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
     color: var(--apsis-text);
   }
 
@@ -358,7 +364,7 @@
   .groupHeading {
     margin: 0;
     font-size: var(--apsis-type-xs);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     letter-spacing: var(--apsis-tracking-label);
     color: var(--apsis-text-muted);
     line-height: var(--apsis-leading-ui);
@@ -441,9 +447,9 @@
 
   .pluginCardTitle {
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-medium);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
-    color: var(--apsis-text-strong);
+    color: var(--apsis-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -453,6 +459,7 @@
   .pluginCardModule {
     font-size: var(--apsis-type-xs);
     font-family: var(--apsis-font-mono);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-faint);
     overflow: hidden;
@@ -463,6 +470,7 @@
 
   .pluginCardDesc {
     font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     display: -webkit-box;

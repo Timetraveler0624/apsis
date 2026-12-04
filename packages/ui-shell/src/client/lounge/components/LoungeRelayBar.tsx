@@ -2,13 +2,12 @@ import type { CSSProperties, ReactNode } from 'react'
 import { ApsisThinkingOrb } from '../../fx/ApsisThinkingOrb.js'
 import type { ApsisOrbState } from '../../fx/stage.js'
 import type { ShellTranslate } from '../../i18n.js'
-import { AgentAvatarBadge } from '../../memory-page/components/MemoryPageShared.js'
 import {
   isRoomRelayActive,
   type LoungeMember,
   type LoungeRoomSummary,
 } from '../types.js'
-import { sanitizeSpeakerAccent } from './LoungeShared.js'
+import { LoungeAvatarBadge, sanitizeSpeakerAccent } from './LoungeShared.js'
 import css from './LoungeRelayBar.module.css'
 
 export interface LoungeRelayBarProps {
@@ -111,11 +110,10 @@ export function LoungeRelayBar({
         )}
 
         {relay.phase !== 'compacting' && (activeSpeaker || relay.thinkingAgentId) && (
-          <AgentAvatarBadge
+          <LoungeAvatarBadge
             displayName={speakerName}
             avatar={activeSpeaker?.avatar}
             accentColor={activeSpeaker?.accentColor}
-            size="sm"
           />
         )}
 

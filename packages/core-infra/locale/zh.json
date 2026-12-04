@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "后台任务与辅助模型",
-    "description": "提供忙时让路后台任务调度器、双辅助模型槽位配置与后台 Token 用量账本。"
+    "description": "调度后台任务、配置辅助模型并记录后台用量。"
   },
   "uiMode": {
     "switchToApsis": "切换到 Apsis 界面",

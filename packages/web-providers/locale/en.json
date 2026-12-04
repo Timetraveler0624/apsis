@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "Web Search & Native Grounding",
-    "description": "Unified apsis-auto anti-ambiguity routing, Route-A model-native grounding, and Bocha/Tavily/Brave/SearXNG search engines."
+    "title": "Web Search",
+    "description": "Routes web queries across model-native grounding and third-party search engines."
   }
 }

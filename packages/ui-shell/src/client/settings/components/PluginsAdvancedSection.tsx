@@ -55,26 +55,35 @@ export function classifyPluginOrigin(plugin: SettingsPluginRow): SettingsPluginO
 
 function resolvePluginPhaseMeta(
   plugin: SettingsPluginRow,
-): { readonly tone: SettingsBadgeProps['tone']; readonly labelKey: ApsisShellLocaleKey } {
+): { readonly tone: SettingsBadgeProps['tone']; readonly labelKey: ApsisShellLocaleKey } | null {
   const phase: SettingsPluginPhase = plugin.phase
-  if (!plugin.enabled && phase === null) {
-    return { tone: 'neutral', labelKey: 'settings.plugins.list.phase.inactive' }
+  if (plugin.enabled && phase === 'active') {
+    return null
+  }
+  if (!plugin.enabled && (phase === null || (phase as string) === 'inactive')) {
+    return plugin.diagnostic
+      ? { tone: 'warn', labelKey: 'settings.plugins.list.phase.inactive' }
+      : null
   }
   switch (phase) {
-    case 'active':
-      return { tone: 'success', labelKey: 'settings.plugins.list.phase.active' }
-    case 'loading':
-      return { tone: 'warn', labelKey: 'settings.plugins.list.phase.loading' }
-    case 'pending':
-      return { tone: 'warn', labelKey: 'settings.plugins.list.phase.pending' }
     case 'failed':
       return { tone: 'danger', labelKey: 'settings.plugins.list.phase.failed' }
+    case 'loading':
+      return { tone: 'neutral', labelKey: 'settings.plugins.list.phase.loading' }
+    case 'pending':
+      return {
+        tone: plugin.diagnostic ? 'warn' : 'neutral',
+        labelKey: 'settings.plugins.list.phase.pending',
+      }
     case 'unloading':
       return { tone: 'neutral', labelKey: 'settings.plugins.list.phase.unloading' }
+    case 'active':
+      return { tone: 'warn', labelKey: 'settings.plugins.list.phase.active' }
     default:
-      return plugin.enabled
-        ? { tone: 'neutral', labelKey: 'settings.plugins.list.phase.pending' }
-        : { tone: 'neutral', labelKey: 'settings.plugins.list.phase.inactive' }
+      return {
+        tone: plugin.diagnostic ? 'warn' : 'neutral',
+        labelKey: 'settings.plugins.list.phase.pending',
+      }
   }
 }
 
@@ -229,9 +238,11 @@ export function PluginsAdvancedSection({
             <span className={opsCss.pluginCardTitle} title={plugin.title}>
               {plugin.title}
             </span>
-            <SettingsBadge tone={phaseMeta.tone} dot>
-              {t(phaseMeta.labelKey)}
-            </SettingsBadge>
+            {phaseMeta && (
+              <SettingsBadge tone={phaseMeta.tone} dot>
+                {t(phaseMeta.labelKey)}
+              </SettingsBadge>
+            )}
             {origin === 'external' && (
               <SettingsBadge tone="neutral">
                 {t('settings.plugins.list.externalOrigin')}
@@ -280,16 +291,6 @@ export function PluginsAdvancedSection({
       <SettingsSectionHeader
         title={t('settings.plugins.title')}
         subtitle={t('settings.plugins.subtitle')}
-        actions={
-          <SettingsButton
-            size="sm"
-            variant="ghost"
-            disabled={state.status === 'loading'}
-            onClick={() => void runAction(() => adapter.plugins.load())}
-          >
-            {t('settings.common.refresh')}
-          </SettingsButton>
-        }
       />
 
       {state.error && (

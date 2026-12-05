@@ -53,6 +53,12 @@ export type CoreInfraLocaleKey =
   | 'fields.dailyBackgroundTokenBudget.hint'
   | 'fields.dailyForegroundTokenBudget'
   | 'fields.dailyForegroundTokenBudget.hint'
+  | 'fields.autoCompactionThresholdRatio'
+  | 'fields.autoCompactionThresholdRatio.hint'
+  | 'compactionGroup'
+  | 'compactionThresholdLabel'
+  | 'compactionThresholdHint'
+  | 'compactionResetDefault'
 
 export const zh: Record<CoreInfraLocaleKey, string> = {
   title: '后台任务与辅助模型',
@@ -107,6 +113,12 @@ export const zh: Record<CoreInfraLocaleKey, string> = {
   'fields.dailyBackgroundTokenBudget.hint': '限制离线记忆整理等后台任务的每日 Token 消耗（默认 500000；设为 0 表示不设限）。',
   'fields.dailyForegroundTokenBudget': '每日前台辅助 Token 预算上限',
   'fields.dailyForegroundTokenBudget.hint': '限制联网检索、群聊路由与交接摘要等前台辅助调用的每日消耗（默认 0 不设限），与后台预算彼此独立。',
+  'fields.autoCompactionThresholdRatio': '自动压缩触发阈值',
+  'fields.autoCompactionThresholdRatio.hint': '上下文占用达到窗口容量的该比例时触发自动压缩（15%–85%，默认 30%）；滑块实时生效并自动适配不同窗口大小的模型。',
+  compactionGroup: '上下文自动压缩',
+  compactionThresholdLabel: '自动压缩触发阈值',
+  compactionThresholdHint: '当对话上下文达到当前模型窗口容量的该比例时自动触发压缩（15%–85%，默认 30%，修改后对活跃会话实时生效）。',
+  compactionResetDefault: '恢复默认 (30%)',
 }
 
 export const en: Record<CoreInfraLocaleKey, string> = {
@@ -162,6 +174,12 @@ export const en: Record<CoreInfraLocaleKey, string> = {
   'fields.dailyBackgroundTokenBudget.hint': 'Daily token cap for offline background tasks such as Dreaming (default 500000; set 0 for unlimited).',
   'fields.dailyForegroundTokenBudget': 'Daily Foreground Auxiliary Token Budget',
   'fields.dailyForegroundTokenBudget.hint': 'Optional daily token cap for foreground auxiliary calls (web grounding, group routing/compaction, handoff; default 0 for unlimited), isolated from background budget.',
+  'fields.autoCompactionThresholdRatio': 'Auto-Compaction Threshold',
+  'fields.autoCompactionThresholdRatio.hint': 'Trigger automatic context compaction when prompt usage reaches this share of the context window (15%–85%, default 30%); applies live and adapts safely to smaller windows.',
+  compactionGroup: 'Automatic Context Compaction',
+  compactionThresholdLabel: 'Auto-Compaction Trigger Threshold',
+  compactionThresholdHint: 'Automatically compacts earlier turns once context usage reaches this fraction of the active model window (15%–85%, default 30%; applies immediately to active sessions).',
+  compactionResetDefault: 'Reset Default (30%)',
 }
 
 export const LOCALE_DICTS = { zh, en } as const

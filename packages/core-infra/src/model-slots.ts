@@ -27,6 +27,12 @@ declare module '@deepseek-ai/dsh-llm' {
   }
 }
 
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface LlmRequestPurposeMap {
+    'apsis-background': true
+  }
+}
+
 export type AuxiliaryModelTarget = AuxiliaryModelSlotId | ModelRouteConfig
 
 export interface AuxiliaryModelPromptInput {

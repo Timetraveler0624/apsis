@@ -177,6 +177,13 @@ export interface UsageRecordsPage {
   readonly records: readonly UsageRecord[]
 }
 
+export interface CompactionConfigSnapshot {
+  readonly autoThresholdRatio: number
+  readonly defaultThresholdRatio: number
+  readonly minThresholdRatio: number
+  readonly maxThresholdRatio: number
+}
+
 export interface ApsisCoreInfraSnapshot {
   readonly revision: number
   readonly runtime: ApsisRuntimeInfo
@@ -187,6 +194,7 @@ export interface ApsisCoreInfraSnapshot {
     readonly judge: ModelSlotView
   }
   readonly usage: UsageLedgerSnapshot
+  readonly compaction?: CompactionConfigSnapshot
   readonly lastError: ApsisLastError | null
 }
 
@@ -216,6 +224,7 @@ export interface CoreInfraEditableSettings {
   maxConcurrentTasks: number
   dailyBackgroundTokenBudget?: number
   dailyForegroundTokenBudget?: number
+  autoCompactionThresholdRatio?: number
 }
 
 export type ApsisUiMode = 'apsis' | 'native'

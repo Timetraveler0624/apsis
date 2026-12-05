@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useSyncExternalStore } from 'react'
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-remotes/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
@@ -6,6 +6,12 @@ import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import {
+  clampAutoCompactionThresholdRatio,
+  DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+  MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+  MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
+} from '../compaction-policy.js'
 import type {
   ApsisCoreInfraSnapshot,
   ApsisMultiplexSseFrame,
@@ -298,6 +304,57 @@ export function apply(ctx: Context): () => void {
     )
     const cooldownVal = values.yieldCooldownMs ?? infraSnap?.scheduler.yieldCooldownMs ?? 1500
     const maxConcVal = values.maxConcurrentTasks ?? infraSnap?.scheduler.maxConcurrent ?? 1
+    const committedThresholdRatio = clampAutoCompactionThresholdRatio(
+      values.autoCompactionThresholdRatio ??
+        infraSnap?.compaction?.autoThresholdRatio ??
+        DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+    )
+    const committedThresholdPct = Math.round(committedThresholdRatio * 100)
+    const defaultThresholdPct = Math.round(DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO * 100)
+    const [thresholdDraftPct, setThresholdDraftPct] = useState<number>(committedThresholdPct)
+    const [savingThreshold, setSavingThreshold] = useState(false)
+    const [thresholdError, setThresholdError] = useState<string | null>(null)
+    const latestCommittedThresholdPctRef = useRef<number>(committedThresholdPct)
+    latestCommittedThresholdPctRef.current = committedThresholdPct
+    const lastCommittedThresholdPctRef = useRef<number>(committedThresholdPct)
+
+    useEffect(() => {
+      setThresholdDraftPct(committedThresholdPct)
+      lastCommittedThresholdPctRef.current = committedThresholdPct
+    }, [committedThresholdPct])
+
+    const commitThresholdPct = (nextPct: number): void => {
+      const clampedRatio = clampAutoCompactionThresholdRatio(nextPct / 100)
+      const nextRoundedPct = Math.round(clampedRatio * 100)
+      setThresholdDraftPct(nextRoundedPct)
+      if (nextRoundedPct === lastCommittedThresholdPctRef.current) return
+      lastCommittedThresholdPctRef.current = nextRoundedPct
+      setSavingThreshold(true)
+      setThresholdError(null)
+      void Promise.resolve(form.set('autoCompactionThresholdRatio', clampedRatio))
+        .then(accepted => {
+          if (accepted === false) {
+            throw new Error('Failed to save auto-compaction threshold')
+          }
+        })
+        .catch(err => {
+          // Restore from the latest authoritative form/snapshot value (never stale pre-request
+          // closure state) so cross-tab updates arriving during a conflict are not overwritten.
+          const latestFormRatio = form.getSnapshot().value?.autoCompactionThresholdRatio
+          const latestSnapRatio = coreStore.getSnapshot()?.compaction?.autoThresholdRatio
+          const latestPct = Math.round(
+            clampAutoCompactionThresholdRatio(
+              latestFormRatio ?? latestSnapRatio ?? latestCommittedThresholdPctRef.current / 100,
+            ) * 100,
+          )
+          lastCommittedThresholdPctRef.current = latestPct
+          setThresholdDraftPct(latestPct)
+          setThresholdError(err instanceof Error ? err.message : String(err))
+        })
+        .finally(() => {
+          setSavingThreshold(false)
+        })
+    }
 
     const organizerEffective = infraSnap?.modelSlots.organizer.effective
     const judgeEffective = infraSnap?.modelSlots.judge.effective
@@ -455,6 +512,58 @@ export function apply(ctx: Context): () => void {
               </div>
             )}
           </div>
+        </section>
+
+        <section style={cardStyle}>
+          <h3 style={{ margin: '0 0 10px', fontSize: '14px', fontWeight: 600 }}>{t('compactionGroup')}</h3>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+            <span style={{ fontSize: '13px', fontWeight: 500 }}>{t('compactionThresholdLabel')}</span>
+            <strong style={{ fontSize: '13px', fontVariantNumeric: 'tabular-nums' }}>{`${String(thresholdDraftPct)}%`}</strong>
+          </div>
+          <div style={{ fontSize: '12px', opacity: 0.72, marginBottom: '10px' }}>{t('compactionThresholdHint')}</div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <input
+              type="range"
+              min={Math.round(MIN_AUTO_COMPACTION_THRESHOLD_RATIO * 100)}
+              max={Math.round(MAX_AUTO_COMPACTION_THRESHOLD_RATIO * 100)}
+              step={1}
+              value={thresholdDraftPct}
+              disabled={savingThreshold}
+              style={{ flex: 1 }}
+              aria-label={t('compactionThresholdLabel')}
+              onChange={e => setThresholdDraftPct(Number(e.target.value))}
+              onPointerUp={e => commitThresholdPct(Number((e.target as HTMLInputElement).value))}
+              onMouseUp={e => commitThresholdPct(Number((e.target as HTMLInputElement).value))}
+              onTouchEnd={e => commitThresholdPct(Number((e.target as HTMLInputElement).value))}
+              onKeyUp={e => commitThresholdPct(Number((e.target as HTMLInputElement).value))}
+              onBlur={e => commitThresholdPct(Number(e.target.value))}
+            />
+            <button
+              type="button"
+              disabled={
+                savingThreshold ||
+                (thresholdDraftPct === defaultThresholdPct &&
+                  committedThresholdPct === defaultThresholdPct)
+              }
+              onClick={() => commitThresholdPct(defaultThresholdPct)}
+              style={{
+                padding: '4px 10px',
+                borderRadius: '6px',
+                border: '1px solid var(--dsw-alias-border-def, rgba(128,128,128,0.3))',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                fontSize: '12px',
+              }}
+            >
+              {t('compactionResetDefault')}
+            </button>
+          </div>
+          {thresholdError && (
+            <div role="alert" style={{ marginTop: '6px', fontSize: '12px', color: 'var(--dsw-alias-danger, #d9534f)' }}>
+              {thresholdError}
+            </div>
+          )}
         </section>
 
         <section style={cardStyle}>

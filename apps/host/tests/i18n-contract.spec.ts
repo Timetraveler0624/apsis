@@ -19,7 +19,7 @@ const PACKAGES: readonly ApsisPackageContract[] = [
     dirName: 'core-infra',
     pkgName: '@apsis-ai/core-infra',
     expectedNs: 'apsis.coreInfra',
-    minFieldCount: 6,
+    minFieldCount: 7,
   },
   {
     dirName: 'memory',
@@ -372,6 +372,6 @@ describe('Cross-Package Bilingual i18n Contract (C-P2-01)', () => {
       totalUiFieldsVerified += uiFields.length
     }
 
-    expect(totalUiFieldsVerified).toBe(60)
+    expect(totalUiFieldsVerified).toBe(61)
   })
 })

@@ -532,6 +532,119 @@ describe('Batch 4 · G-P1-03: Automatic Neutral Compaction, Overflow Retry & Exp
       await ctx.fiber.dispose()
     }
   })
+
+  it('W-09 (#12): honors real defaultMaxTokens budget at 85% slider and clamps oversized defaultMaxTokens on stream()', async () => {
+    const root = makeTempDir('apsis-b4-w09-')
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(Projections)
+    await ctx.plugin(SystemPrompt, {})
+    await ctx.plugin(ToolRuntime)
+    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(AgentRegistry)
+    await ctx.plugin(AgentLoop, { agents: [] })
+
+    const capturedOptions: Array<{ readonly model: string; readonly maxTokens?: number }> = []
+    class BudgetAlignmentAdapter extends LlmAdapter {
+      override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        if (model === 'half-out-m') {
+          // 50% output reservation (like 128k window + 64k defaultMaxTokens): usable input budget = 600
+          return Promise.resolve({
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 1_200 },
+            defaultMaxTokens: 600,
+          })
+        }
+        if (model === 'oversized-out-m') {
+          // Adapter default >= contextWindow -> must clamp both compaction & stream() maxTokens to floor(1200 * 0.25) = 300
+          return Promise.resolve({
+            provider,
+            id: model,
+            name: model,
+            context: { contextWindow: 1_200 },
+            defaultMaxTokens: 2_000,
+          })
+        }
+        return Promise.resolve({ provider, id: model, name: model })
+      }
+      override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+        capturedOptions.push({ model: options.model, maxTokens: options.maxTokens })
+        const text =
+          options.model === 'org-m'
+            ? '<summary>\n- Neutral summary.\n</summary>'
+            : `Reply from ${options.model}`
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'text-delta', index: 0, text }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+        yield { type: 'usage', usage: { inputTokens: 80, outputTokens: 20 } }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+
+    ctx.effect(() => ctx.llm.registerAdapter(['mock'], new BudgetAlignmentAdapter()))
+    ctx.plugin(CoreInfraPlugin, {
+      storageDir: join(root, 'infra'),
+      organizerModel: { provider: 'mock', model: 'org-m' },
+      autoCompactionThresholdRatio: 0.85,
+    })
+    ctx.plugin(AgentProfilePlugin, { dshHomeDir: join(root, 'dsh') })
+    ctx.plugin(GroupChatPlugin, {
+      defaultRoutingMode: 'mention_only',
+      defaultMaxRelayHops: 2,
+      humanDisplayName: '团子',
+    })
+    await sleep(80)
+
+    try {
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'halfout',
+        displayName: '大输出模型',
+        bio: '50% defaultMaxTokens member',
+        primaryModel: { provider: 'mock', model: 'half-out-m' },
+        managedPersonaContent: 'You are HalfOut.',
+      })
+      ctx.apsisAgentProfile.createProfile({
+        agentId: 'oversized',
+        displayName: '超窗默认输出模型',
+        bio: 'Oversized defaultMaxTokens member',
+        primaryModel: { provider: 'mock', model: 'oversized-out-m' },
+        managedPersonaContent: 'You are Oversized.',
+      })
+
+      const g = ctx.apsisGroupChat.createGroupSession({
+        memberAgentIds: ['halfout', 'oversized'],
+        routingMode: 'mention_only',
+      })
+      const session = ctx.sessions.get(g.sessionId as SessionId)!
+      // ~680 estimated tokens: above real usable budget (1200 - 600 = 600),
+      // but BELOW the old buggy truncated threshold (1200 - 420 = 780).
+      for (let i = 0; i < 6; i += 1) {
+        session.append(
+          'user/message',
+          createUserMessage({
+            content: [{ type: 'text', text: `Turn ${String(i)}: ${'abcd '.repeat(60)}` }],
+            source: { kind: 'user' },
+          }),
+          { surfaceOp: 'append' },
+        )
+      }
+
+      const turn1 = await ctx.apsisGroupChat.sendGroupMessage(g.sessionId, '@halfout 简要回复')
+      expect(turn1.spokenAgentIds).toEqual(['halfout'])
+      const compactions = session.snapshotEvents().filter(e => e.type === 'compaction/end').length
+      expect(compactions).toBeGreaterThanOrEqual(1)
+
+      const turn2 = await ctx.apsisGroupChat.sendGroupMessage(g.sessionId, '@oversized 你好')
+      expect(turn2.spokenAgentIds).toEqual(['oversized'])
+      const oversizedCall = capturedOptions.find(c => c.model === 'oversized-out-m')
+      expect(oversizedCall?.maxTokens).toBe(300)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 })
 
 describe('Batch 4 · G-P1-04 & G-P2-03: Persisted Group Index (loaded/indexed), Non-Group Negative Cache & Bounded SSE Speakers', () => {

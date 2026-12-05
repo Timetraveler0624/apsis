@@ -137,6 +137,21 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     expect(apsisTaskYaml).toContain('Make exit_plan_mode the only and final tool call in that assistant response')
     expect(apsisTaskYaml).toContain('Do not use todo_write to track this planning phase')
     expect(apsisTaskYaml).toContain('conversational agreement')
+
+    // Verify all 4 Apsis presets mount Apsis adaptive compaction engine (`@apsis-ai/core-infra/compaction`)
+    for (const [label, yaml] of [
+      ['apsis', apsisYaml],
+      ['apsis-task', apsisTaskYaml],
+      ['apsis-creator', apsisCreatorYaml],
+      ['apsis-chat', apsisChatYaml],
+    ] as const) {
+      expect(yaml, `preset ${label} should use @apsis-ai/core-infra/compaction`).toContain(
+        "name: '@apsis-ai/core-infra/compaction'",
+      )
+      expect(yaml, `preset ${label} should not mount static dsh-compaction-basic`).not.toContain(
+        "name: '@deepseek-ai/dsh-compaction-basic'",
+      )
+    }
   })
 })
 
@@ -194,6 +209,97 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(getService('apsisGroupChat')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
+
+        // W-08: Verify DSH native feedback & official DeepSeek log/package/telemetry upload plugins are disabled
+        for (const forbiddenService of [
+          'messageFeedback',
+          'sessionFeedback',
+          'sessionLogDeepSeek',
+          'sessionTelemetry',
+          'productTelemetry',
+        ]) {
+          expect(getService(forbiddenService), `service ${forbiddenService} must not be mounted`).toBeUndefined()
+        }
+
+        const loaderSvc = getService('loader') as {
+          entries(): Iterable<{
+            disabled?: boolean
+            options?: { id?: string; disabled?: unknown }
+          }>
+        }
+        const loaderEntries = [...loaderSvc.entries()]
+        for (const disabledRowId of [
+          'ui-message-feedback',
+          'message-feedback',
+          'command-feedback',
+          'session-log-deepseek',
+          'ui-settings-session-log',
+          'plugin-package-inventory-deepseek',
+          'session-telemetry-otel',
+          'desktop-product-telemetry',
+          'product-analytics',
+        ]) {
+          const entry = loaderEntries.find(e => e.options?.id === disabledRowId)
+          expect(entry, `expected loader row ${disabledRowId} to exist`).toBeDefined()
+          expect(
+            entry?.disabled === true || entry?.options?.disabled === true,
+            `loader row ${disabledRowId} must be disabled`,
+          ).toBe(true)
+        }
+
+        // `deepseekLlmApiExtensions` must remain active for `llm-deepseek` with zero upload fields registered
+        // even when invoked with a live session carrying real message history and a valid rc.3 request shape
+        // (would emit `dsh_session_log` / `dsh_plugin_package_inventory` if those plugins were enabled).
+        const dsExtensions = getService('deepseekLlmApiExtensions') as
+          | {
+              prepare(req: {
+                body: Readonly<Record<string, unknown>>
+                sessionId?: string
+                purpose?: string
+                signal: AbortSignal
+              }): Promise<{ fields: Record<string, unknown> }>
+            }
+          | undefined
+        expect(dsExtensions).toBeDefined()
+
+        const sessionsSvc = getService('sessions') as {
+          create(id: string, meta?: { cwd?: string }): {
+            id: string
+            append(
+              type: string,
+              data: unknown,
+              options?: { surfaceOp?: 'append' },
+            ): unknown
+          }
+        }
+        const probeSessionId = 'w08-privacy-probe-session'
+        const probeSession = sessionsSvc.create(probeSessionId, { cwd: host.profileDir })
+        probeSession.append(
+          'user/message',
+          {
+            role: 'user',
+            content: [{ type: 'text', text: 'privacy probe message that must not upload' }],
+            source: { kind: 'user' },
+          },
+          { surfaceOp: 'append' },
+        )
+        const preparedExt = await dsExtensions!.prepare({
+          body: {
+            model: 'deepseek-flash',
+            messages: [{ role: 'user', content: 'privacy probe message that must not upload' }],
+          },
+          sessionId: probeSessionId,
+          signal: new AbortController().signal,
+        })
+        expect(Object.keys(preparedExt.fields)).toEqual([])
+
+        // W-09: Verify default auto-compaction threshold ratio is 30% (0.3)
+        const coreInfraSvc = getService('apsisCoreInfra') as {
+          getAutoCompactionThresholdRatio(): number
+          getSnapshot(): { compaction?: { autoThresholdRatio: number } }
+        }
+        expect(coreInfraSvc.getAutoCompactionThresholdRatio()).toBe(0.3)
+        expect(coreInfraSvc.getSnapshot().compaction?.autoThresholdRatio).toBe(0.3)
 
         const groupSvc = getService('apsisGroupChat') as {
           getSnapshot(): {

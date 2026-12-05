@@ -663,6 +663,13 @@ describe('@apsis-ai/core-infra Cordis Plugin Integration', () => {
       await sleep(30)
       expect(ctx.apsisCoreInfra).toBeDefined()
       expect(ctx.apsisRuntime).toBeDefined()
+      expect(ctx.apsisCoreInfra.getAutoCompactionThresholdRatio()).toBe(0.3)
+      expect(ctx.apsisCoreInfra.getSnapshot().compaction).toEqual({
+        autoThresholdRatio: 0.3,
+        defaultThresholdRatio: 0.3,
+        minThresholdRatio: 0.15,
+        maxThresholdRatio: 0.85,
+      })
       ctx.apsisCoreInfra.reportError('test:probe', new Error('Simulated non-fatal warning'))
       expect(ctx.apsisCoreInfra.getSnapshot().lastError?.where).toBe('test:probe')
       ctx.apsisCoreInfra.clearLastError()
@@ -671,6 +678,41 @@ describe('@apsis-ai/core-infra Cordis Plugin Integration', () => {
       fork.dispose()
       await sleep(30)
       expect((ctx as unknown as { get(k: string): unknown }).get('apsisCoreInfra')).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('tracks live volatile autoCompactionThresholdRatio updates and clamps into [0.15, 0.85]', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-plugin-compaction-vol-'))
+    const ctx = new Context()
+    let ratio = 0.45
+
+    try {
+      const fork = ctx.plugin(childCtx => {
+        CoreInfraPlugin.apply(childCtx, {
+          version: '0.1.0-test',
+          storageDir: dir,
+          autoCompactionThresholdRatio: { get: () => ratio } as never,
+        })
+      })
+
+      await sleep(30)
+      expect(ctx.apsisCoreInfra.getAutoCompactionThresholdRatio()).toBe(0.45)
+      expect(ctx.apsisCoreInfra.getSnapshot().compaction?.autoThresholdRatio).toBe(0.45)
+
+      // Clamp below min & above max
+      ratio = 0.05
+      expect(ctx.apsisCoreInfra.getAutoCompactionThresholdRatio()).toBe(0.15)
+      ratio = 0.95
+      expect(ctx.apsisCoreInfra.getAutoCompactionThresholdRatio()).toBe(0.85)
+      ratio = 0.25
+      ;(ctx as unknown as { emit(event: string): void }).emit('loader/volatile-update')
+      expect(ctx.apsisCoreInfra.getSnapshot().compaction?.autoThresholdRatio).toBe(0.25)
+
+      fork.dispose()
+      await sleep(30)
     } finally {
       await ctx.fiber.dispose()
       rmSync(dir, { recursive: true, force: true })

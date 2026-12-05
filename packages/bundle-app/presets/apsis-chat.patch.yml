@@ -21,7 +21,7 @@
               compaction: true
             config:
               - id: compaction-basic
-                name: '@deepseek-ai/dsh-compaction-basic'
+                name: '@apsis-ai/core-infra/compaction'
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
           - id: tool-ask-user

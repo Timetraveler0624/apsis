@@ -33,6 +33,36 @@
     searchProvider: apsis-auto
     fetchProvider: http
 
+# W-08: Disable DSH native message/command feedback surfaces & backends and all official DeepSeek
+# log/inventory/telemetry upload plugins by default. Keep `deepseek-llm-api-extensions` active
+# (injected by `llm-deepseek`; with no upload contributors mounted it emits empty fields `{}`).
+- id: ui-message-feedback
+  disabled: true
+
+- id: message-feedback
+  disabled: true
+
+- id: command-feedback
+  disabled: true
+
+- id: session-log-deepseek
+  disabled: true
+
+- id: ui-settings-session-log
+  disabled: true
+
+- id: plugin-package-inventory-deepseek
+  disabled: true
+
+- id: session-telemetry-otel
+  disabled: true
+
+- id: desktop-product-telemetry
+  disabled: true
+
+- id: product-analytics
+  disabled: true
+
 # Mount Apsis shared background infrastructure, long-term memory, multi-agent profiles, web providers, and vetted MIT community plugins.
 - insert:
     - id: apsis-core-infra

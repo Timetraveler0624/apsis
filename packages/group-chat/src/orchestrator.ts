@@ -132,6 +132,7 @@ export interface GroupOrchestratorDeps {
     readonly keepRecentMessages?: number
     readonly signal: AbortSignal
   }) => Promise<{ readonly compacted: boolean }>
+  readonly getAutoCompactionThresholdRatio?: () => number
   readonly onRelayStateChange: (sessionId: string) => void
   readonly onRoomStreamEvent?: (sessionId: string, event: GroupRoomStreamEvent) => void
   readonly onSpeakerMessageCommitted: (
@@ -1590,19 +1591,48 @@ export class GroupOrchestrator {
 
     let projected = buildProjected()
 
-    // G-P1-03: Proactive per-speaker context pressure check -> automatic neutral third-party compaction
+    // G-P1-03 + W-09: Resolve effective output reservation shared by BOTH proactive compaction
+    // budgeting and the outbound `stream()` request (never truncating a real `< contextWindow`
+    // `defaultMaxTokens` below what `stream()` reserves, while clamping oversized `>= contextWindow`
+    // adapter defaults identically on both sides).
     const contextWindow = modelInfo?.context?.contextWindow
+    let outboundMaxTokensOverride: number | undefined
+    let effectiveReservedOutput = 0
+    if (
+      typeof contextWindow === 'number' &&
+      Number.isFinite(contextWindow) &&
+      contextWindow > 0
+    ) {
+      const defaultMax = modelInfo?.defaultMaxTokens
+      if (typeof defaultMax === 'number' && Number.isFinite(defaultMax) && defaultMax > 0) {
+        if (defaultMax >= contextWindow) {
+          const clampedOut = Math.max(1, Math.floor(contextWindow * 0.25))
+          effectiveReservedOutput = clampedOut
+          outboundMaxTokensOverride = clampedOut
+        } else {
+          effectiveReservedOutput = defaultMax
+        }
+      } else {
+        effectiveReservedOutput = Math.min(4096, Math.floor(contextWindow * 0.2))
+      }
+    }
+
     if (
       typeof contextWindow === 'number' &&
       Number.isFinite(contextWindow) &&
       contextWindow > 0 &&
       this.deps.autoCompactSession
     ) {
-      const reservedOutput =
-        typeof modelInfo?.defaultMaxTokens === 'number' && modelInfo.defaultMaxTokens > 0
-          ? Math.min(modelInfo.defaultMaxTokens, Math.floor(contextWindow * 0.35))
-          : Math.min(4096, Math.floor(contextWindow * 0.2))
-      const thresholdTokens = Math.max(128, Math.floor((contextWindow - reservedOutput) * 0.8))
+      const rawRatio = this.deps.getAutoCompactionThresholdRatio?.()
+      const thresholdRatio =
+        typeof rawRatio === 'number' && Number.isFinite(rawRatio)
+          ? Math.max(0.15, Math.min(0.85, rawRatio))
+          : 0.3
+      const messageBudget = Math.max(1, contextWindow - effectiveReservedOutput)
+      const thresholdTokens = Math.max(
+        128,
+        Math.floor(Math.min(contextWindow * thresholdRatio, messageBudget)),
+      )
       const estimatedTokens = estimateProjectedRequestTokens(projected.system, projected.messages)
       if (estimatedTokens >= thresholdTokens) {
         ctrl.phase = 'compacting'
@@ -1699,6 +1729,9 @@ export class GroupOrchestrator {
             model: projected.model,
             system: projected.system,
             messages: [...projected.messages],
+            ...(outboundMaxTokensOverride !== undefined
+              ? { maxTokens: outboundMaxTokensOverride }
+              : {}),
             sessionId: runCtx.session.id,
             signal,
           }

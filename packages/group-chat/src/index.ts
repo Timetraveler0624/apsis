@@ -2533,6 +2533,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     getInterruptActiveStreamOnUserMessage: getInterruptActiveStream,
     getEnablePerTurnMemoryRecall: getEnablePerTurnRecall,
     getSharePublicFactsInGroup: getSharePublicFacts,
+    getAutoCompactionThresholdRatio: () =>
+      getCoreInfra()?.getAutoCompactionThresholdRatio?.() ?? 0.3,
     resolveFileBlock: resolveFileBlockForGroup,
     resolveLiveAgent: lookupLiveAgent,
     emitAssistantStreamFrame: (agent: Agent, frame: AssistantStreamFrame) => {

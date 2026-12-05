@@ -9,6 +9,12 @@ import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-settings'
 import z from '@deepseek-ai/schemastery'
 import {
+  clampAutoCompactionThresholdRatio,
+  DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+  MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+  MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
+} from './compaction-policy.js'
+import {
   AuxiliaryModelGateway,
   type AuxiliaryModelCallResult,
   type AuxiliaryModelPromptInput,
@@ -45,6 +51,7 @@ import {
 } from './ui-mode.js'
 import { BackgroundUsageLedger, type ModelPricingRatePerMillion } from './usage-ledger.js'
 
+export * from './compaction-policy.js'
 export * from './errors.js'
 export * from './fs-atomic.js'
 export * from './http-action.js'
@@ -99,6 +106,8 @@ export interface ApsisCoreInfraService {
   isDailyBudgetExceeded(): boolean
   getDailyForegroundTokenBudget(): number
   isDailyForegroundBudgetExceeded(): boolean
+  /** Current live automatic context-compaction trigger ratio (`0.15–0.85`, default `0.3`). */
+  getAutoCompactionThresholdRatio(): number
   registerPricingRate(rate: ModelPricingRatePerMillion): void
   getUsageRecordsPage(offset?: number, limit?: number): UsageRecordsPage
 
@@ -214,6 +223,20 @@ export const Config = z.object({
         i18nKey: 'apsis.coreInfra.fields.dailyForegroundTokenBudget',
       }),
     ),
+  autoCompactionThresholdRatio: z
+    .number()
+    .min(MIN_AUTO_COMPACTION_THRESHOLD_RATIO)
+    .max(MAX_AUTO_COMPACTION_THRESHOLD_RATIO)
+    .default(DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO)
+    .volatile()
+    .extra(
+      'apsisUi',
+      uiMeta({
+        group: 'compaction',
+        order: 50,
+        i18nKey: 'apsis.coreInfra.fields.autoCompactionThresholdRatio',
+      }),
+    ),
 })
 
 export interface Config {
@@ -225,6 +248,7 @@ export interface Config {
   maxConcurrentTasks?: Volatile<number> | number
   dailyBackgroundTokenBudget?: Volatile<number> | number
   dailyForegroundTokenBudget?: Volatile<number> | number
+  autoCompactionThresholdRatio?: Volatile<number> | number
 }
 
 export const name = 'apsis-core-infra'
@@ -315,6 +339,11 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const getDailyForegroundTokenBudget = (): number =>
     Math.max(0, Math.floor(readVolatile(config.dailyForegroundTokenBudget, 0)))
+
+  const getAutoCompactionThresholdRatio = (): number =>
+    clampAutoCompactionThresholdRatio(
+      readVolatile(config.autoCompactionThresholdRatio, DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO),
+    )
 
   const ledger = new BackgroundUsageLedger({
     storageFilePath: usageFilePath,
@@ -502,6 +531,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         judge,
       },
       usage: ledger.getSnapshot(),
+      compaction: {
+        autoThresholdRatio: getAutoCompactionThresholdRatio(),
+        defaultThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+        minThresholdRatio: MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
+        maxThresholdRatio: MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+      },
       lastError,
     }
   }
@@ -534,6 +569,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     getDailyForegroundTokenBudget,
     isDailyForegroundBudgetExceeded: () =>
       ledger.isDailyForegroundBudgetExceeded(getDailyForegroundTokenBudget()),
+    getAutoCompactionThresholdRatio,
     registerPricingRate: rate => ledger.registerPricingRate(rate),
     getUsageRecordsPage: (offset, limit) => ledger.getRecordsPage(offset, limit),
     registerStreamTopic,

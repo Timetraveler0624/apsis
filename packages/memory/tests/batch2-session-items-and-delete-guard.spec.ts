@@ -32,7 +32,7 @@ vi.mock('@deepseek-ai/dsh-client-store', () => ({
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import ApsisMemoryClient from '../src/client/index.js'
 import { extractAuthenticIncrementalTurns } from '../src/dreaming.js'
-import { upsertSessionLineageEntry } from '../src/governance.js'
+import { encodeDshSessionSegment, upsertSessionLineageEntry } from '../src/governance.js'
 import { MemoryIndexWorkerClient } from '../src/index-worker/client.js'
 import ApsisMemory, {
   ActiveSessionDeleteForbiddenError,
@@ -350,126 +350,350 @@ describe('Phase 4 Batch 2 · @apsis-ai/memory list_session_items & delete_sessio
     }
   })
 
-  it('enforces delete_session active/live guard (409 APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN) across target & cascaded children while preserving legacy compatibility', async () => {
+  it('enforces delete_session running-only guard (409 APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN) across target & cascaded children while allowing idle/resident session deletion and broadcasting removal (W-01)', async () => {
     const root = makeSandbox('delete-guard')
     const host = await bootMemoryHost(root)
     try {
       const mem = host.ctx.apsisMemory
+      const removedBroadcasts: string[] = []
+      const unarchiveCalls: string[] = []
+      const unpinCalls: string[] = []
+      const detachCalls: string[] = []
 
-      // Create live parent + live child session via real AgentRegistry handles so we can detach cleanly
-      const parentHandle = await host.ctx.agents.create({
-        sessionId: 'parent-live' as SessionId,
-        meta: { cwd: root },
-        agentOptions: { provider: 'mock', model: 'm' },
-      })
-      const parentSession = parentHandle.agent.session
-      const childHandle = await host.ctx.agents.create({
-        sessionId: 'child-live' as SessionId,
-        meta: { cwd: root, parentSession: 'parent-live' as SessionId },
-        agentOptions: { provider: 'mock', model: 'm' },
-      })
-      const childSession = childHandle.agent.session
-      upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'parent-live', {
-        agentId: 'liora',
-        origin: 'foreground',
-      })
-      upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'child-live', {
-        agentId: 'liora',
-        origin: 'foreground',
-        parentSessionId: 'parent-live',
-      })
-      await mem.rememberItem({
-        agentId: 'liora',
-        sessionId: 'parent-live',
-        turnNumber: 1,
-        text: '父会话的关键记忆不得被误删。',
-      })
-
-      // 1. `forbidLive: true` blocks live parent deletion with 409 + APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN
-      await expect(
-        mem.deleteSessionCascade('parent-live', { forbidLive: true }),
-      ).rejects.toSatisfy(
-        (err: unknown) =>
-          err instanceof ActiveSessionDeleteForbiddenError &&
-          err.statusCode === 409 &&
-          err.code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
-      )
-      // H1: Public HTTP `delete_session` UNCONDITIONALLY enforces live-session protection even when `forbidLive` is omitted or explicitly `false`!
-      const httpLiveOmitted = await host.postAction({
-        action: 'delete_session',
-        sessionId: 'parent-live',
-      })
-      expect(httpLiveOmitted.status).toBe(409)
-      expect(httpLiveOmitted.body.ok).toBe(false)
-      expect(httpLiveOmitted.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
-
-      const httpLiveBypassAttempt = await host.postAction({
-        action: 'delete_session',
-        sessionId: 'parent-live',
-        forbidLive: false,
-      })
-      expect(httpLiveBypassAttempt.status).toBe(409)
-      expect(httpLiveBypassAttempt.body.ok).toBe(false)
-      expect(httpLiveBypassAttempt.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
-
-      // Verify zero side effects: session still live & memory item still active
-      expect(host.ctx.sessions.get(parentSession.id)).toBeDefined()
-      expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(1)
-
-      // 2. Dispose parent (now cold), keep child live -> `forbidLive: true` AND HTTP `forbidLive: false` BOTH block because cascaded child is live!
-      await parentHandle.dispose()
-      expect(host.ctx.sessions.get(parentSession.id)).toBeUndefined()
-      await expect(
-        mem.deleteSessionCascade('parent-live', { forbidLive: true }),
-      ).rejects.toMatchObject({
-        statusCode: 409,
-        code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
-      })
-      const httpChildLiveBypass = await host.postAction({
-        action: 'delete_session',
-        sessionId: 'parent-live',
-        forbidLive: false,
-      })
-      expect(httpChildLiveBypass.status).toBe(409)
-      expect(httpChildLiveBypass.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
-      expect(host.ctx.sessions.get(childSession.id)).toBeDefined()
-
-      // 3. Dispose child too (both cold), pass `activeSessionId: 's_child-live'` -> blocks because normalized activeSessionId hits cascade!
-      await childHandle.dispose()
-      expect(host.ctx.sessions.get(childSession.id)).toBeUndefined()
-      await expect(
-        mem.deleteSessionCascade('parent-live', { activeSessionId: 's_child-live' }),
-      ).rejects.toMatchObject({
-        statusCode: 409,
-        code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+      host.ctx.provide('workspaceRegistry' as never, {
+        list() {
+          return [
+            {
+              sessionIds: ['parent-live', 'child-live', 'cold-delete-me'],
+              async detachSession(id: SessionId) {
+                detachCalls.push(String(id))
+              },
+            },
+          ]
+        },
+        async unarchiveSession(id: SessionId) {
+          unarchiveCalls.push(String(id))
+        },
+        async unpinSession(id: SessionId) {
+          unpinCalls.push(String(id))
+        },
+      } as never)
+      const offRemoved = (host.ctx as unknown as {
+        on(event: string, listener: (sid: SessionId) => void): () => void
+      }).on('api-session/removed', sid => {
+        removedBroadcasts.push(String(sid))
       })
 
-      // 4. HTTP `POST /api/apsis/memory/actions` returns 409 JSON error with exact code
-      const httpForbidden = await host.postAction({
-        action: 'delete_session',
-        sessionId: 's_parent-live',
-        activeSessionId: 'parent-live',
-      })
-      expect(httpForbidden.status).toBe(409)
-      expect(httpForbidden.body.ok).toBe(false)
-      expect(httpForbidden.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
+      try {
+        // Create resident parent + child session via real AgentRegistry handles
+        const parentHandle = await host.ctx.agents.create({
+          sessionId: 'parent-live' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        const parentSession = parentHandle.agent.session
+        const childHandle = await host.ctx.agents.create({
+          sessionId: 'child-live' as SessionId,
+          meta: { cwd: root, parentSession: 'parent-live' as SessionId },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        const childSession = childHandle.agent.session
+        upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'parent-live', {
+          agentId: 'liora',
+          origin: 'foreground',
+        })
+        upsertSessionLineageEntry(mem.topology.sessionLineageFile, 'child-live', {
+          agentId: 'liora',
+          origin: 'foreground',
+          parentSessionId: 'parent-live',
+        })
+        await mem.rememberItem({
+          agentId: 'liora',
+          sessionId: 'parent-live',
+          turnNumber: 1,
+          text: '父会话的关键记忆不得被误删。',
+        })
 
-      // 5. Cold cascade with unrelated `activeSessionId` and `forbidLive: true` succeeds cleanly
-      const httpAllowed = await host.postAction({
-        action: 'delete_session',
-        sessionId: 'parent-live',
-        forbidLive: true,
-        activeSessionId: 'unrelated-active-session',
-      })
-      expect(httpAllowed.status).toBe(200)
-      expect(httpAllowed.body.ok).toBe(true)
-      expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(0)
+        // Simulate real running status on parent and child agents via status property override
+        let parentRunning = true
+        let childRunning = true
+        const origAgentsGet = host.ctx.agents.get.bind(host.ctx.agents)
+        const agentsGetSpy = vi.spyOn(host.ctx.agents, 'get').mockImplementation(sid => {
+          const agent = origAgentsGet(sid)
+          if (!agent) return undefined
+          const key = String(sid)
+          if (key === 'parent-live' && parentRunning) {
+            return new Proxy(agent, {
+              get(target, prop, receiver) {
+                if (prop === 'status') return 'running'
+                return Reflect.get(target, prop, receiver)
+              },
+            })
+          }
+          if (key === 'child-live' && childRunning) {
+            return new Proxy(agent, {
+              get(target, prop, receiver) {
+                if (prop === 'status') return 'running'
+                return Reflect.get(target, prop, receiver)
+              },
+            })
+          }
+          return agent
+        })
 
-      // 6. Legacy call without `forbidLive` or `activeSessionId` still deletes a live session (100% backward compatible)
-      const legacyLive = host.ctx.sessions.create('legacy-live-ok' as SessionId, { cwd: root })
-      const legacyDel = await mem.deleteSessionCascade(String(legacyLive.id))
-      expect(legacyDel.sessionId).toBe('legacy-live-ok')
-      expect(host.ctx.sessions.get(legacyLive.id)).toBeUndefined()
+        // 1. Running parent reports `isLive: true` and blocks deletion with 409 + APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN
+        const previewWhileRunning = await mem.previewDeleteSessionCascade('parent-live')
+        expect(previewWhileRunning.isLive).toBe(true)
+
+        await expect(
+          mem.deleteSessionCascade('parent-live', { forbidLive: true }),
+        ).rejects.toSatisfy(
+          (err: unknown) =>
+            err instanceof ActiveSessionDeleteForbiddenError &&
+            err.statusCode === 409 &&
+            err.code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+        )
+        // H1: Public HTTP `delete_session` UNCONDITIONALLY enforces running-session protection even when `forbidLive` is omitted or `false`!
+        const httpLiveOmitted = await host.postAction({
+          action: 'delete_session',
+          sessionId: 'parent-live',
+        })
+        expect(httpLiveOmitted.status).toBe(409)
+        expect(httpLiveOmitted.body.ok).toBe(false)
+        expect(httpLiveOmitted.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
+
+        const httpLiveBypassAttempt = await host.postAction({
+          action: 'delete_session',
+          sessionId: 'parent-live',
+          forbidLive: false,
+        })
+        expect(httpLiveBypassAttempt.status).toBe(409)
+        expect(httpLiveBypassAttempt.body.ok).toBe(false)
+        expect(httpLiveBypassAttempt.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
+
+        // Verify zero side effects: session still live & memory item still active
+        expect(host.ctx.sessions.get(parentSession.id)).toBeDefined()
+        expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(1)
+
+        // 2. Parent becomes idle while child is still running -> cascade MUST still block with 409!
+        parentRunning = false
+        expect((await mem.previewDeleteSessionCascade('parent-live')).isLive).toBe(true)
+        await expect(
+          mem.deleteSessionCascade('parent-live', { forbidLive: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+        })
+        const httpChildLiveBypass = await host.postAction({
+          action: 'delete_session',
+          sessionId: 'parent-live',
+          forbidLive: false,
+        })
+        expect(httpChildLiveBypass.status).toBe(409)
+        expect(httpChildLiveBypass.body.code).toBe('APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN')
+        expect(host.ctx.sessions.get(childSession.id)).toBeDefined()
+
+        // 3. Both parent and child become idle (still resident in memory!) -> W-01: preview.isLive === false and
+        //    deletion succeeds cleanly even when `activeSessionId` points to the idle target session!
+        childRunning = false
+        agentsGetSpy.mockRestore()
+        expect(host.ctx.agents.get(parentSession.id)?.status).toBe('idle')
+        expect(host.ctx.agents.get(childSession.id)?.status).toBe('idle')
+        expect((await mem.previewDeleteSessionCascade('parent-live')).isLive).toBe(false)
+
+        const httpIdleActiveAllowed = await host.postAction({
+          action: 'delete_session',
+          sessionId: 's_parent-live',
+          forbidLive: true,
+          activeSessionId: 'parent-live',
+        })
+        expect(httpIdleActiveAllowed.status).toBe(200)
+        expect(httpIdleActiveAllowed.body.ok).toBe(true)
+        expect(host.ctx.sessions.get(parentSession.id)).toBeUndefined()
+        expect(host.ctx.sessions.get(childSession.id)).toBeUndefined()
+        expect(host.ctx.agents.get(parentSession.id)).toBeUndefined()
+        expect(host.ctx.agents.get(childSession.id)).toBeUndefined()
+        expect(await mem.listSessionItems('parent-live', { agentId: 'liora' })).toHaveLength(0)
+        expect(removedBroadcasts).toContain('parent-live')
+        expect(removedBroadcasts).toContain('child-live')
+        expect(unarchiveCalls).toContain('parent-live')
+        expect(unarchiveCalls).toContain('child-live')
+        expect(unpinCalls).toContain('parent-live')
+        expect(unpinCalls).toContain('child-live')
+        expect(detachCalls).toContain('parent-live')
+        expect(detachCalls).toContain('child-live')
+
+        // 4. Cold session deletion also broadcasts `api-session/removed` and cleans workspace metadata
+        const coldHandle = await host.ctx.agents.create({
+          sessionId: 'cold-delete-me' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await coldHandle.dispose()
+        expect(host.ctx.sessions.get('cold-delete-me' as SessionId)).toBeUndefined()
+        removedBroadcasts.length = 0
+
+        const httpColdAllowed = await host.postAction({
+          action: 'delete_session',
+          sessionId: 'cold-delete-me',
+          forbidLive: true,
+        })
+        expect(httpColdAllowed.status).toBe(200)
+        expect(httpColdAllowed.body.ok).toBe(true)
+        expect(removedBroadcasts).toContain('cold-delete-me')
+        expect(unarchiveCalls).toContain('cold-delete-me')
+
+        // 5. Legacy call without `forbidLive` still deletes a resident session cleanly
+        const legacyLive = host.ctx.sessions.create('legacy-live-ok' as SessionId, { cwd: root })
+        const legacyDel = await mem.deleteSessionCascade(String(legacyLive.id))
+        expect(legacyDel.sessionId).toBe('legacy-live-ok')
+        expect(host.ctx.sessions.get(legacyLive.id)).toBeUndefined()
+
+        // 6. Peer-review P1: resident agent lacking any registered AgentHandle disposer fails
+        //    pre-flight BEFORE mutating lineage / pendingDelete or touching `liveAgent.scope.dispose()`!
+        const scopeDisposeSpy = vi.fn()
+        const orphanAgent = {
+          id: 'orphan-no-disposer' as SessionId,
+          status: 'idle' as const,
+          scope: { dispose: scopeDisposeSpy },
+        }
+        const origGetForOrphan = host.ctx.agents.get.bind(host.ctx.agents)
+        const orphanSpy = vi.spyOn(host.ctx.agents, 'get').mockImplementation(sid => {
+          if (String(sid) === 'orphan-no-disposer') return orphanAgent as never
+          return origGetForOrphan(sid)
+        })
+        try {
+          await expect(
+            mem.deleteSessionCascade('orphan-no-disposer', { forbidLive: true }),
+          ).rejects.toThrow(/no registered AgentHandle disposer/)
+          expect(scopeDisposeSpy).not.toHaveBeenCalled()
+        } finally {
+          orphanSpy.mockRestore()
+        }
+
+        // 7. Codex #1: Active `/compact` maintenance (status still `'idle'`, `runMaintenance` active) blocks deletion with 409
+        const compactHandle = await host.ctx.agents.create({
+          sessionId: 'compact-maint-sess' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        let releaseCompact!: () => void
+        const compactGate = new Promise<void>(r => {
+          releaseCompact = r
+        })
+        const maintPromise = compactHandle.agent.runMaintenance(async () => {
+          await compactGate
+        })
+        expect(compactHandle.agent.status).toBe('idle')
+        await expect(
+          mem.deleteSessionCascade('compact-maint-sess', { forbidLive: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+        })
+        expect(host.ctx.agents.get('compact-maint-sess' as SessionId)).toBeDefined()
+        releaseCompact()
+        await maintPromise
+        await compactHandle.dispose()
+
+        // 8. Codex #2: In-flight `agents.create` async `setup` blocks deletion with 409
+        let releaseSetup!: () => void
+        const setupEntered = new Promise<void>(resolveEntered => {
+          void host.ctx.agents.create({
+            sessionId: 'setup-inflight-sess' as SessionId,
+            meta: { cwd: root },
+            agentOptions: { provider: 'mock', model: 'm' },
+            setup: async () => {
+              resolveEntered()
+              await new Promise<void>(r => {
+                releaseSetup = r
+              })
+            },
+          })
+        })
+        await setupEntered
+        expect((await mem.previewDeleteSessionCascade('setup-inflight-sess')).isLive).toBe(true)
+        await expect(
+          mem.deleteSessionCascade('setup-inflight-sess', { forbidLive: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+        })
+        releaseSetup()
+        await sleep(30)
+        await mem.deleteSessionCascade('setup-inflight-sess', { forbidLive: true })
+
+        // 9. Codex #3: Distinct `alias-x` vs `s_alias-x` do NOT collide when deleting `alias-x`
+        const plainAlias = await host.ctx.agents.create({
+          sessionId: 'alias-x' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        const prefixedAlias = await host.ctx.agents.create({
+          sessionId: 's_alias-x' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        await mem.deleteSessionCascade('alias-x', { forbidLive: true })
+        expect(host.ctx.agents.get(plainAlias.agent.id)).toBeUndefined()
+        expect(host.ctx.agents.get(prefixedAlias.agent.id)).toBeDefined()
+        await prefixedAlias.dispose()
+
+        // 10. Codex #4: Cross-process JSONL write lease held by another owner blocks cold deletion with 409 BEFORE memory mutation
+        await mem.rememberItem({
+          agentId: 'liora',
+          sessionId: 'leased-cold-sess',
+          turnNumber: 1,
+          text: '跨进程持有租约时不得被误删的记忆。',
+        })
+        const persistenceAny = (host.ctx as unknown as {
+          get(k: 'sessionPersistence'): { open(id: SessionId, access: 'read' | 'write'): Promise<unknown> }
+        }).get('sessionPersistence')
+        const openSpy = vi.spyOn(persistenceAny, 'open').mockImplementationOnce(async () => {
+          const err = new Error('session "leased-cold-sess" is already owned by another writer')
+          err.name = 'SessionAlreadyOwnedError'
+          throw err
+        })
+        await expect(
+          mem.deleteSessionCascade('leased-cold-sess', { forbidLive: true }),
+        ).rejects.toMatchObject({
+          statusCode: 409,
+          code: 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN',
+        })
+        openSpy.mockRestore()
+        expect(await mem.listSessionItems('leased-cold-sess', { agentId: 'liora' })).toHaveLength(1)
+
+        // 11. Codex #6: DSH path-encoded session directory (`team:1` -> `team~003A1`) purges entire dir including legacy logs
+        expect(encodeDshSessionSegment('team:1')).toBe('team~003A1')
+        const encodedHandle = await host.ctx.agents.create({
+          sessionId: 'team:1' as SessionId,
+          meta: { cwd: root },
+          agentOptions: { provider: 'mock', model: 'm' },
+        })
+        encodedHandle.agent.session.append('turn/start', { turn: 1 })
+        await encodedHandle.dispose()
+        const encodedStat = await (host.ctx as unknown as {
+          get(k: 'sessionPersistence'): { stat(id: SessionId): Promise<{ location?: { path: string } } | undefined> }
+        })
+          .get('sessionPersistence')
+          .stat('team:1' as SessionId)
+        expect(encodedStat?.location?.path).toBeTruthy()
+        const encodedDir = dirname(encodedStat!.location!.path)
+        const legacySibling = join(encodedDir, 'events.v1.jsonl')
+        writeFileSync(legacySibling, '{"legacy":true}\n', 'utf8')
+        expect(existsSync(legacySibling)).toBe(true)
+        await mem.deleteSessionCascade('team:1', { forbidLive: true })
+        expect(existsSync(encodedDir)).toBe(false)
+        expect(existsSync(legacySibling)).toBe(false)
+
+        // 12. Codex #13: Symbol.for host-root registry survives and holds live map on ctx.root
+        const symReg = (host.ctx.root as unknown as Record<symbol, unknown>)[
+          Symbol.for('apsis.memory.liveSessionRegistry.v1')
+        ]
+        expect(symReg).toBeDefined()
+      } finally {
+        offRemoved()
+      }
     } finally {
       await host.dispose()
     }

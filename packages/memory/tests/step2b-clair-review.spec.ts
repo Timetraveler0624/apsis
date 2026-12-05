@@ -482,7 +482,8 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
 
       const preview = await mem.previewDeleteSessionCascade('probe-del-clair')
       expect(preview.agentId).toBe('clair')
-      expect(preview.isLive).toBe(true)
+      // W-01: Resident idle agents are deletable; `isLive` is true only when `agent.status === 'running'`.
+      expect(preview.isLive).toBe(false)
 
       chmodSync(clairFacts, 0o444)
       let firstErr: unknown = null

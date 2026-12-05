@@ -797,6 +797,34 @@ interface AgentRuntimeState {
   soloCache?: { sha256: string | null; summary: string | null }
 }
 
+interface HostSessionLifecycleRegistry {
+  readonly disposers: Map<string, () => Promise<void> | void>
+  readonly detachers: Map<string, () => void>
+  readonly inFlight: Set<string>
+}
+
+// Store captured AgentHandle.dispose() / SessionStore.enter() teardown closures & in-flight
+// create/resume tracking on a well-known Symbol on `ctx.root` so handles survive ESM/HMR module
+// reloads and plugin disable/re-enable cycles (swept against live registries on `apply()`).
+const HOST_SESSION_LIFECYCLE_REGISTRY_SYM = Symbol.for('apsis.memory.liveSessionRegistry.v1')
+
+function getHostSessionLifecycleRegistry(ctx: Context): HostSessionLifecycleRegistry {
+  const hostCarrier = ((ctx as unknown as { readonly root?: Record<symbol, unknown> }).root ??
+    (ctx as unknown as Record<symbol, unknown>)) as Record<symbol, unknown>
+  let entry = hostCarrier[HOST_SESSION_LIFECYCLE_REGISTRY_SYM] as
+    | HostSessionLifecycleRegistry
+    | undefined
+  if (!entry) {
+    entry = {
+      disposers: new Map<string, () => Promise<void> | void>(),
+      detachers: new Map<string, () => void>(),
+      inFlight: new Set<string>(),
+    }
+    hostCarrier[HOST_SESSION_LIFECYCLE_REGISTRY_SYM] = entry
+  }
+  return entry
+}
+
 export function apply(ctx: Context, config: Config = {}): void {
   let disposed = false
   const logger = ctx.logger('apsis-memory')
@@ -1503,13 +1531,44 @@ export function apply(ctx: Context, config: Config = {}): void {
     },
   })
 
-  const registeredSessionDisposers = new Map<string, () => Promise<void> | void>()
-  const capturedSessionDetachers = new Map<string, () => void>()
+  const lifecycleRegistry = getHostSessionLifecycleRegistry(ctx)
+  const registeredSessionDisposers = lifecycleRegistry.disposers
+  const capturedSessionDetachers = lifecycleRegistry.detachers
+  const inFlightSessionCreates = lifecycleRegistry.inFlight
+
+  // Sweep stale lifecycle closures for sessions that closed while `@apsis-ai/memory` was disabled.
+  const sweepStaleSessionLifecycleHandles = (): void => {
+    const liveAgentsSvc = (ctx as unknown as { get(k: 'agents'): Context['agents'] | undefined }).get(
+      'agents',
+    )
+    const liveSessionsSvc = (
+      ctx as unknown as { get(k: 'sessions'): { get(id: SessionId): Session | undefined } | undefined }
+    ).get('sessions')
+    if (!liveAgentsSvc && !liveSessionsSvc) return
+    for (const key of [...registeredSessionDisposers.keys()]) {
+      if (inFlightSessionCreates.has(key)) continue
+      const inAgents = liveAgentsSvc?.get(key as SessionId) !== undefined
+      const inSessions = liveSessionsSvc?.get(key as SessionId) !== undefined
+      if (!inAgents && !inSessions) {
+        registeredSessionDisposers.delete(key)
+      }
+    }
+    for (const key of [...capturedSessionDetachers.keys()]) {
+      if (inFlightSessionCreates.has(key)) continue
+      const inAgents = liveAgentsSvc?.get(key as SessionId) !== undefined
+      const inSessions = liveSessionsSvc?.get(key as SessionId) !== undefined
+      if (!inAgents && !inSessions) {
+        capturedSessionDetachers.delete(key)
+      }
+    }
+  }
+  sweepStaleSessionLifecycleHandles()
+
   const registerSessionDisposer: ApsisMemoryService['registerSessionDisposer'] = (
     rawSessionId,
     disposeFn,
   ) => {
-    const sid = rawSessionId.trim().replace(/^s_/, '')
+    const sid = rawSessionId.trim()
     registeredSessionDisposers.set(sid, disposeFn)
     return () => {
       if (registeredSessionDisposers.get(sid) === disposeFn) {
@@ -1522,6 +1581,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // even when upstream callers (`dsh-api-session-controller`) discard `(await ctx.agents.create(...)).dispose` (`C-P1-01`)!
   ctx.inject(['agents'], child => {
     child.effect(() => {
+      sweepStaleSessionLifecycleHandles()
       const svc = child.agents as unknown as Record<PropertyKey, unknown>
       const raw = (svc[cordisSymbols.original] ?? svc) as {
         create?: (...args: unknown[]) => Promise<{ agent?: { id?: unknown }; dispose?: () => Promise<void> }>
@@ -1534,20 +1594,37 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (typeof origCreate === 'function') {
         raw.create = async function (this: unknown, ...args: unknown[]) {
-          const handle = await Reflect.apply(origCreate, this, args)
-          if (handle?.agent?.id && typeof handle.dispose === 'function') {
-            registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())
+          const reqSid = (args[0] as { readonly sessionId?: unknown } | undefined)?.sessionId
+          const trackedKey = typeof reqSid === 'string' && reqSid.trim().length > 0 ? reqSid.trim() : null
+          if (trackedKey) inFlightSessionCreates.add(trackedKey)
+          try {
+            const handle = await Reflect.apply(origCreate, this, args)
+            if (handle?.agent?.id && typeof handle.dispose === 'function') {
+              registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())
+            }
+            return handle
+          } finally {
+            if (trackedKey) inFlightSessionCreates.delete(trackedKey)
           }
-          return handle
         }
       }
       if (typeof origResume === 'function') {
         raw.resume = async function (this: unknown, ...args: unknown[]) {
-          const handle = await Reflect.apply(origResume, this, args)
-          if (handle?.agent?.id && typeof handle.dispose === 'function') {
-            registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())
+          const reqSid = (
+            args[0] as { readonly resumeSessionId?: unknown; readonly sessionId?: unknown } | undefined
+          )
+          const rawId = reqSid?.resumeSessionId ?? reqSid?.sessionId
+          const trackedKey = typeof rawId === 'string' && rawId.trim().length > 0 ? rawId.trim() : null
+          if (trackedKey) inFlightSessionCreates.add(trackedKey)
+          try {
+            const handle = await Reflect.apply(origResume, this, args)
+            if (handle?.agent?.id && typeof handle.dispose === 'function') {
+              registeredSessionDisposers.set(String(handle.agent.id), () => handle.dispose!())
+            }
+            return handle
+          } finally {
+            if (trackedKey) inFlightSessionCreates.delete(trackedKey)
           }
-          return handle
         }
       }
       if (typeof origRegister === 'function') {
@@ -1570,6 +1647,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.inject(['sessions'], child => {
     child.effect(() => {
+      sweepStaleSessionLifecycleHandles()
       const svc = child.sessions as unknown as Record<PropertyKey, unknown>
       const raw = (svc[cordisSymbols.original] ?? svc) as {
         enter?: (session: { id?: unknown }) => () => void
@@ -5317,6 +5395,11 @@ export function apply(ctx: Context, config: Config = {}): void {
               stat(
                 id: SessionId,
               ): Promise<{ location?: { kind: string; path: string } } | undefined>
+              open?(
+                id: SessionId,
+                access: 'read' | 'write',
+              ): Promise<{ close(): Promise<void> }>
+              flush?(): Promise<void>
             }
           | undefined
       }
@@ -5411,17 +5494,55 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (bound) affectedAgentIds.add(bound)
     }
 
-    const isLive = cascadedSessionIds.some(
-      sid =>
-        sessionsSvc?.get(sid as SessionId) !== undefined ||
-        agentsSvc?.get(sid as SessionId) !== undefined,
-    )
+    // Resolve the exact verified host SessionId for each normalized cascade entry so distinct
+    // sessions `abc` and `s_abc` NEVER collide during live checks or teardown.
+    const rawTrimmed = rawSessionId.trim()
+    const resolveHostSessionId = (normalizedSid: string): string => {
+      // Exact match in host registries or persistence always wins.
+      if (
+        agentsSvc?.get(normalizedSid as SessionId) !== undefined ||
+        sessionsSvc?.get(normalizedSid as SessionId) !== undefined ||
+        inFlightSessionCreates.has(normalizedSid) ||
+        registeredSessionDisposers.has(normalizedSid) ||
+        capturedSessionDetachers.has(normalizedSid)
+      ) {
+        return normalizedSid
+      }
+      // Only map to `s_<sid>` when the caller explicitly passed `s_<sid>` AND that exact ID exists in host registries.
+      if (rawTrimmed === `s_${normalizedSid}`) {
+        const prefixed = `s_${normalizedSid}`
+        if (
+          agentsSvc?.get(prefixed as SessionId) !== undefined ||
+          sessionsSvc?.get(prefixed as SessionId) !== undefined ||
+          inFlightSessionCreates.has(prefixed) ||
+          registeredSessionDisposers.has(prefixed) ||
+          capturedSessionDetachers.has(prefixed)
+        ) {
+          return prefixed
+        }
+      }
+      return normalizedSid
+    }
+    const hostCascadedSessionIds = cascadedSessionIds.map(resolveHostSessionId)
+
+    // W-01 + Codex #1/#2: Treat a session as live/non-deletable when an agent in the cascade
+    // is actively running, has queued inbox work, or is mid-`create`/`resume` async setup.
+    const isAgentBusy = (sid: string): boolean => {
+      if (inFlightSessionCreates.has(sid)) return true
+      const agent = agentsSvc?.get(sid as SessionId) as
+        | { readonly status?: string; readonly inbox?: { readonly hasPending?: boolean } }
+        | undefined
+      if (!agent) return false
+      return agent.status === 'running' || agent.inbox?.hasPending === true
+    }
+    const isLive = hostCascadedSessionIds.some(isAgentBusy)
 
     return {
       cleanSid,
       lineageLedger,
       resolvedPrimaryAgentId,
       cascadedSessionIds,
+      hostCascadedSessionIds,
       affectedAgentIds: [...affectedAgentIds],
       isLive,
       sessionsSvc,
@@ -5455,6 +5576,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       lineageLedger,
       resolvedPrimaryAgentId,
       cascadedSessionIds,
+      hostCascadedSessionIds,
       affectedAgentIds,
       isLive,
       sessionsSvc,
@@ -5466,168 +5588,394 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (opts?.forbidLive === true && isLive) {
       throw new ActiveSessionDeleteForbiddenError(
         cleanSid,
-        `[apsis-memory] Refusing to delete session "${cleanSid}" while it or a cascaded child session is still live.`,
+        `[apsis-memory] Refusing to delete session "${cleanSid}" while it or a cascaded child session is still running.`,
       )
     }
 
     const normalizedActiveSid = opts?.activeSessionId?.trim().replace(/^s_/, '')
     if (
       normalizedActiveSid &&
+      isLive &&
       (normalizedActiveSid === cleanSid ||
         cascadedSessionIds.some(sid => sid.trim().replace(/^s_/, '') === normalizedActiveSid))
     ) {
       throw new ActiveSessionDeleteForbiddenError(
         cleanSid,
-        `[apsis-memory] Refusing to delete session "${cleanSid}" because active session "${normalizedActiveSid}" is included in the deletion cascade.`,
+        `[apsis-memory] Refusing to delete running active session "${normalizedActiveSid}" in deletion cascade.`,
       )
     }
 
-    const coreInfra = getCoreInfra()
-
-    // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
-    // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
-    let generationAfterBump: number | null = null
-    const allKnownBeforeDelete = new Set<string>([
-      ...affectedAgentIds,
-      ...getAllKnownAgentIds(),
-    ])
-    for (const entry of Object.values(lineageLedger.sessions)) {
-      if (entry.agentId) allKnownBeforeDelete.add(entry.agentId)
-    }
-    if (coreInfra) {
-      generationAfterBump = coreInfra.bumpGeneration(`agent:${resolvedPrimaryAgentId}`)
-      for (const otherId of allKnownBeforeDelete) {
-        if (otherId !== resolvedPrimaryAgentId) {
-          coreInfra.bumpGeneration(`agent:${otherId}`)
+    // Pre-flight teardown capability & in-flight check BEFORE mutating generations, `pendingDelete`, or disk:
+    // If any resident session in the cascade is mid-bootstrap or lacks a real `AgentHandle` disposer
+    // (or session detacher for session-only entries), fail cleanly up front without partial mutations.
+    for (const hostSid of hostCascadedSessionIds) {
+      if (inFlightSessionCreates.has(hostSid)) {
+        throw new ActiveSessionDeleteForbiddenError(
+          cleanSid,
+          `[apsis-memory] Refusing to delete session "${hostSid}" while it is being created or resumed.`,
+        )
+      }
+      const hasDisposer = registeredSessionDisposers.has(hostSid)
+      const hasDetacher = capturedSessionDetachers.has(hostSid)
+      const liveAgent = agentsSvc?.get(hostSid as SessionId) as
+        | { readonly dispose?: () => Promise<void> | void }
+        | undefined
+      const liveSession = sessionsSvc?.get(hostSid as SessionId)
+      if (liveAgent !== undefined) {
+        if (!hasDisposer && typeof liveAgent.dispose !== 'function') {
+          throw new Error(
+            `[apsis-memory] Cannot delete resident session "${hostSid}": no registered AgentHandle disposer is available to close its session handle safely.`,
+          )
+        }
+      } else if (liveSession !== undefined) {
+        if (!hasDisposer && !hasDetacher && typeof sessionsSvc?.detach !== 'function') {
+          throw new Error(
+            `[apsis-memory] Cannot delete resident session "${hostSid}": no registered SessionStore detacher is available.`,
+          )
         }
       }
     }
 
-    // STEP 1B (`CR-P1-3`): Persist `pendingDelete` intent in `.session-lineage.json` BEFORE running the plain-text cascade!
-    // If a file lock (`EPERM` / `EBUSY`) interrupts `executeSessionMemoryCascadeSync`, the retry still knows
-    // the exact `primaryAgentId`, `affectedAgentIds`, and `cascadedSessionIds`!
-    upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
-      agentId: resolvedPrimaryAgentId,
-      pendingDelete: {
-        primaryAgentId: resolvedPrimaryAgentId,
-        affectedAgentIds,
-        cascadedSessionIds,
-      },
-    })
+    // Codex #1 + #4: Atomically fence ALL resident agents in the cascade (via `runMaintenance` when
+    // `forbidLive` is set — rejects synchronously if any turn OR `/compact` maintenance is active,
+    // and prevents new work from starting during sequential teardown) AND acquire cross-process JSONL
+    // write leases for cold sessions BEFORE mutating generations, `pendingDelete`, or plain-text memory!
+    const maintenanceGates: Array<{ resolve(): void; readonly done: Promise<void> }> = []
+    const releaseMaintenanceGates = async (): Promise<void> => {
+      const gates = maintenanceGates.splice(0, maintenanceGates.length)
+      for (const gate of gates) gate.resolve()
+      await Promise.allSettled(gates.map(g => g.done))
+    }
 
-    // STEP 2: Stop & detach live in-memory Agent/Session handles so no live turn can write during cascade,
-    // while keeping durable JSONL logs & lineage ledger intact until plain-text cascade succeeds!
-    const disposeLiveCallback = async (sidToDispose: string): Promise<void> => {
-      const fn = registeredSessionDisposers.get(sidToDispose)
-      if (fn) {
-        registeredSessionDisposers.delete(sidToDispose)
-        await fn()
-      }
-      const detachFn = capturedSessionDetachers.get(sidToDispose)
-      if (detachFn) {
-        capturedSessionDetachers.delete(sidToDispose)
-        detachFn()
+    const acquiredWriteHandles: Array<{ close(): Promise<void> }> = []
+    const closeAcquiredWriteHandles = async (): Promise<void> => {
+      const handles = acquiredWriteHandles.splice(0, acquiredWriteHandles.length)
+      for (const handle of handles) {
+        try {
+          await handle.close()
+        } catch {
+          // Best-effort lease release
+        }
       }
     }
 
-    await teardownLiveHostSessionsAsync({
-      sessionIds: cascadedSessionIds,
-      ...(sessionsSvc ? { sessionsSvc } : {}),
-      ...(agentsSvc ? { agentsSvc } : {}),
-      disposeLiveSession: disposeLiveCallback,
-    })
+    try {
+      if (opts?.forbidLive === true) {
+        for (const hostSid of hostCascadedSessionIds) {
+          if (inFlightSessionCreates.has(hostSid)) {
+            throw new ActiveSessionDeleteForbiddenError(
+              cleanSid,
+              `[apsis-memory] Refusing to delete session "${hostSid}" while it is being created or resumed.`,
+            )
+          }
+          const liveAgent = agentsSvc?.get(hostSid as SessionId) as
+            | {
+                readonly status?: string
+                readonly inbox?: { readonly hasPending?: boolean }
+                runMaintenance?<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T>
+              }
+            | undefined
+          if (!liveAgent) continue
+          if (liveAgent.status === 'running' || liveAgent.inbox?.hasPending === true) {
+            throw new ActiveSessionDeleteForbiddenError(
+              cleanSid,
+              `[apsis-memory] Refusing to delete session "${hostSid}" while it has active or queued work.`,
+            )
+          }
+          if (typeof liveAgent.runMaintenance === 'function') {
+            let resolveGate!: () => void
+            const gatePromise = new Promise<void>(resolve => {
+              resolveGate = resolve
+            })
+            let maintDone: Promise<void>
+            try {
+              maintDone = liveAgent.runMaintenance(async signal => {
+                await new Promise<void>(resolve => {
+                  if (signal.aborted) {
+                    resolve()
+                    return
+                  }
+                  const onAbort = (): void => resolve()
+                  signal.addEventListener('abort', onAbort, { once: true })
+                  void gatePromise.then(() => {
+                    signal.removeEventListener('abort', onAbort)
+                    resolve()
+                  })
+                })
+              })
+            } catch {
+              throw new ActiveSessionDeleteForbiddenError(
+                cleanSid,
+                `[apsis-memory] Refusing to delete session "${hostSid}": agent is busy in an active turn or maintenance operation (such as /compact).`,
+              )
+            }
+            // Suppress unhandled rejection if disposal cancels maintenance
+            const settled = maintDone.then(
+              () => undefined,
+              () => undefined,
+            )
+            maintenanceGates.push({ resolve: resolveGate, done: settled })
+            const hasQueuedAfterFence = Boolean(
+              (liveAgent as { readonly inbox?: { readonly hasPending?: boolean } }).inbox?.hasPending,
+            )
+            if (hasQueuedAfterFence) {
+              throw new ActiveSessionDeleteForbiddenError(
+                cleanSid,
+                `[apsis-memory] Refusing to delete session "${hostSid}": queued input arrived before teardown.`,
+              )
+            }
+          }
+        }
+      }
 
-    // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST!
-    const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-    const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+      // Codex #4: Verify cross-process JSONL write ownership for cold sessions BEFORE mutating memory!
+      if (typeof persistenceSvc?.open === 'function') {
+        for (const hostSid of hostCascadedSessionIds) {
+          const residentHere =
+            agentsSvc?.get(hostSid as SessionId) !== undefined ||
+            sessionsSvc?.get(hostSid as SessionId) !== undefined
+          if (residentHere) continue
+          try {
+            const handle = await persistenceSvc.open(hostSid as SessionId, 'write')
+            acquiredWriteHandles.push(handle)
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : ''
+            const errMsg = err instanceof Error ? err.message : String(err)
+            if (
+              errName === 'SessionAlreadyOwnedError' ||
+              /already[-_ ]?owned|write lease|locked by another/i.test(errMsg)
+            ) {
+              throw new ActiveSessionDeleteForbiddenError(
+                cleanSid,
+                `[apsis-memory] Refusing to delete session "${hostSid}": JSONL write lease is currently held by another process or owner.`,
+              )
+            }
+            // Session not found on disk or corrupted cold log: safe to proceed with cleanup
+          }
+        }
+      }
 
-    let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = null
-    for (const targetAgent of affectedAgentIds) {
-      const runCascadeCommit = () =>
-        executeSessionMemoryCascadeSync({
-          agentId: targetAgent,
+      const coreInfra = getCoreInfra()
+
+      // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
+      // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
+      let generationAfterBump: number | null = null
+      const allKnownBeforeDelete = new Set<string>([
+        ...affectedAgentIds,
+        ...getAllKnownAgentIds(),
+      ])
+      for (const entry of Object.values(lineageLedger.sessions)) {
+        if (entry.agentId) allKnownBeforeDelete.add(entry.agentId)
+      }
+      if (coreInfra) {
+        generationAfterBump = coreInfra.bumpGeneration(`agent:${resolvedPrimaryAgentId}`)
+        for (const otherId of allKnownBeforeDelete) {
+          if (otherId !== resolvedPrimaryAgentId) {
+            coreInfra.bumpGeneration(`agent:${otherId}`)
+          }
+        }
+      }
+
+      // STEP 1B (`CR-P1-3`): Persist `pendingDelete` intent in `.session-lineage.json` BEFORE running the plain-text cascade!
+      // If a file lock (`EPERM` / `EBUSY`) interrupts `executeSessionMemoryCascadeSync`, the retry still knows
+      // the exact `primaryAgentId`, `affectedAgentIds`, and `cascadedSessionIds`!
+      upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
+        agentId: resolvedPrimaryAgentId,
+        pendingDelete: {
+          primaryAgentId: resolvedPrimaryAgentId,
+          affectedAgentIds,
           cascadedSessionIds,
-          topology,
-          cas,
-          sharePublicFacts,
-          todayDate,
-        })
+        },
+      })
 
-      const resForAgent = coreInfra
-        ? await coreInfra.enqueueTask({
-            kind: 'memory:delete-session',
-            label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
-            scopeKey: `agent:${targetAgent}`,
-            priority: 'high',
-            preemptible: false,
-            async run(taskCtx) {
-              return taskCtx.commit(runCascadeCommit)
-            },
-          }).result
-        : runCascadeCommit()
-
-      for (const delId of resForAgent.deletedItemIds) {
-        purgedItemIds.add(delId)
+      // STEP 2: Stop & detach resident idle Agent/Session handles strictly by exact verified `hostSid`
+      // (Codex #3: never blindly dispose both `abc` and `s_abc`), while keeping durable JSONL logs &
+      // lineage ledger intact until plain-text cascade succeeds!
+      const disposeLiveCallback = async (sidToDispose: string): Promise<void> => {
+        const fn = registeredSessionDisposers.get(sidToDispose)
+        if (fn) {
+          registeredSessionDisposers.delete(sidToDispose)
+          await fn()
+          return
+        }
+        const detachFn = capturedSessionDetachers.get(sidToDispose)
+        if (detachFn) {
+          capturedSessionDetachers.delete(sidToDispose)
+          detachFn()
+        }
       }
-      if (targetAgent === resolvedPrimaryAgentId) {
-        primaryCascadeRes = resForAgent
+
+      await teardownLiveHostSessionsAsync({
+        sessionIds: hostCascadedSessionIds,
+        ...(sessionsSvc ? { sessionsSvc } : {}),
+        ...(agentsSvc ? { agentsSvc } : {}),
+        disposeLiveSession: disposeLiveCallback,
+      })
+      await releaseMaintenanceGates()
+
+      // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST!
+      const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
+      const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+
+      let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = null
+      for (const targetAgent of affectedAgentIds) {
+        const runCascadeCommit = () =>
+          executeSessionMemoryCascadeSync({
+            agentId: targetAgent,
+            cascadedSessionIds,
+            topology,
+            cas,
+            sharePublicFacts,
+            todayDate,
+          })
+
+        const resForAgent = coreInfra
+          ? await coreInfra.enqueueTask({
+              kind: 'memory:delete-session',
+              label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
+              scopeKey: `agent:${targetAgent}`,
+              priority: 'high',
+              preemptible: false,
+              async run(taskCtx) {
+                return taskCtx.commit(runCascadeCommit)
+              },
+            }).result
+          : runCascadeCommit()
+
+        for (const delId of resForAgent.deletedItemIds) {
+          purgedItemIds.add(delId)
+        }
+        if (targetAgent === resolvedPrimaryAgentId) {
+          primaryCascadeRes = resForAgent
+        }
       }
-    }
 
-    // STEP 4: Only AFTER plain-text cascade succeeds across all Agent partitions, purge host JSONL logs & lineage ledger!
-    const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({
-      sessionIds: cascadedSessionIds,
-      ...(sessionsSvc ? { sessionsSvc } : {}),
-      ...(agentsSvc ? { agentsSvc } : {}),
-      ...(persistenceSvc ? { persistenceSvc } : {}),
-      ...(sessionQuerySvc ? { sessionQuerySvc } : {}),
-      disposeLiveSession: disposeLiveCallback,
-    })
+      // Release our own cold write handles right before disk purge so Windows file descriptors are closed.
+      await closeAcquiredWriteHandles()
 
-    for (const sid of cascadedSessionIds) {
-      cleanupDisposedSession(sid, undefined, true)
-    }
-    removeSessionsFromLineageLedger(topology.sessionLineageFile, cascadedSessionIds)
-    frozenPromptCache.clear()
+      // STEP 4: Only AFTER plain-text cascade succeeds across all Agent partitions, purge host JSONL logs & lineage ledger!
+      const purgedPersistedSessionLogs = await purgeHostSessionArtifactsAsync({
+        sessionIds: hostCascadedSessionIds,
+        ...(sessionsSvc ? { sessionsSvc } : {}),
+        ...(agentsSvc ? { agentsSvc } : {}),
+        ...(persistenceSvc ? { persistenceSvc } : {}),
+        ...(sessionQuerySvc ? { sessionQuerySvc } : {}),
+        disposeLiveSession: disposeLiveCallback,
+      })
 
-    redactPurgedRecallsAcrossLiveSessions()
-    traceLogger.scrubSessions(cascadedSessionIds)
-    traceLogger.scrubItems(primaryCascadeRes!.deletedItemIds)
-    traceLogger.record({
-      kind: 'governance',
-      agentId: resolvedPrimaryAgentId,
-      action: 'delete_session_cascade',
-      outcome: 'purged',
-      details: {
-        cascadedCount: cascadedSessionIds.length,
-        deletedItemCount: primaryCascadeRes!.deletedItemIds.length,
-        prunedMultiSourceCount: primaryCascadeRes!.prunedMultiSourceItemIds.length,
+      // Codex #7: Best-effort cleanup of archived/pinned metadata AND workspace membership (`detachSession`)
+      // in DSH `workspaceRegistry` for all purged sessions.
+      const workspaceRegistrySvc = (
+        ctx as unknown as {
+          get(k: 'workspaceRegistry'):
+            | {
+                list?(): readonly {
+                  readonly sessionIds?: readonly SessionId[]
+                  detachSession?(id: SessionId): Promise<void>
+                }[]
+                unarchiveSession?(id: SessionId): Promise<void>
+                unpinSession?(id: SessionId): Promise<void>
+              }
+            | undefined
+        }
+      ).get('workspaceRegistry')
+      if (workspaceRegistrySvc) {
+        const workspaces = (() => {
+          try {
+            return workspaceRegistrySvc.list?.() ?? []
+          } catch {
+            return []
+          }
+        })()
+        for (const hostSid of hostCascadedSessionIds) {
+          try {
+            await workspaceRegistrySvc.unarchiveSession?.(hostSid as SessionId)
+          } catch {
+            // Ignore workspace cleanup failures
+          }
+          try {
+            await workspaceRegistrySvc.unpinSession?.(hostSid as SessionId)
+          } catch {
+            // Ignore workspace cleanup failures
+          }
+          for (const ws of workspaces) {
+            try {
+              if (!ws.sessionIds || ws.sessionIds.includes(hostSid as SessionId)) {
+                await ws.detachSession?.(hostSid as SessionId)
+              }
+            } catch {
+              // Ignore workspace detach failures
+            }
+          }
+        }
+      }
+
+      // W-01: Broadcast `api-session/removed` for every purged session after disk cleanup
+      // (`handleSessionRemoved` is idempotent) so all connected DSH clients drop deleted rows immediately.
+      const hostEmit = (ctx as unknown as { emit?: (event: string, ...args: unknown[]) => void }).emit
+      if (typeof hostEmit === 'function') {
+        for (const hostSid of hostCascadedSessionIds) {
+          try {
+            hostEmit.call(ctx, 'api-session/removed', hostSid as SessionId)
+          } catch {
+            // Ignore event emission errors in minimal test harnesses
+          }
+        }
+      }
+
+      for (const sid of cascadedSessionIds) {
+        cleanupDisposedSession(sid, undefined, true)
+      }
+      for (const hostSid of hostCascadedSessionIds) {
+        if (!cascadedSessionIds.includes(hostSid)) {
+          cleanupDisposedSession(hostSid, undefined, true)
+        }
+      }
+      removeSessionsFromLineageLedger(topology.sessionLineageFile, cascadedSessionIds)
+      frozenPromptCache.clear()
+
+      redactPurgedRecallsAcrossLiveSessions()
+      traceLogger.scrubSessions(cascadedSessionIds)
+      traceLogger.scrubItems(primaryCascadeRes!.deletedItemIds)
+      traceLogger.record({
+        kind: 'governance',
+        agentId: resolvedPrimaryAgentId,
+        action: 'delete_session_cascade',
+        outcome: 'purged',
+        details: {
+          cascadedCount: cascadedSessionIds.length,
+          deletedItemCount: primaryCascadeRes!.deletedItemIds.length,
+          prunedMultiSourceCount: primaryCascadeRes!.prunedMultiSourceItemIds.length,
+          purgedPersistedSessionLogs,
+        },
+      })
+      const cascadeRes = primaryCascadeRes!
+
+      const toReconcile = new Set<string>([
+        ...affectedAgentIds,
+        ...(sharePublicFacts ? getAllKnownAgentIds() : []),
+      ])
+      for (const idToRec of toReconcile) {
+        await reconcileAgentIndex(idToRec, true, false)
+      }
+      emitChange()
+
+      return {
+        sessionId: cleanSid,
+        agentId: resolvedPrimaryAgentId,
+        generationAfterBump,
+        cascadedSessionIds,
+        removedHandoffCount: cascadeRes.removedHandoffCount,
+        strippedJournalParagraphs: cascadeRes.strippedJournalParagraphs,
+        deletedJournalFiles: cascadeRes.deletedJournalFiles,
+        deletedItemIds: cascadeRes.deletedItemIds,
+        prunedMultiSourceItemIds: cascadeRes.prunedMultiSourceItemIds,
+        refreshedDerivedPages: cascadeRes.refreshedDerivedPages,
         purgedPersistedSessionLogs,
-      },
-    })
-    const cascadeRes = primaryCascadeRes!
-
-    const toReconcile = new Set<string>([
-      ...affectedAgentIds,
-      ...(sharePublicFacts ? getAllKnownAgentIds() : []),
-    ])
-    for (const idToRec of toReconcile) {
-      await reconcileAgentIndex(idToRec, true, false)
-    }
-    emitChange()
-
-    return {
-      sessionId: cleanSid,
-      agentId: resolvedPrimaryAgentId,
-      generationAfterBump,
-      cascadedSessionIds,
-      removedHandoffCount: cascadeRes.removedHandoffCount,
-      strippedJournalParagraphs: cascadeRes.strippedJournalParagraphs,
-      deletedJournalFiles: cascadeRes.deletedJournalFiles,
-      deletedItemIds: cascadeRes.deletedItemIds,
-      prunedMultiSourceItemIds: cascadeRes.prunedMultiSourceItemIds,
-      refreshedDerivedPages: cascadeRes.refreshedDerivedPages,
-      purgedPersistedSessionLogs,
+      }
+    } finally {
+      await closeAcquiredWriteHandles()
+      await releaseMaintenanceGates()
     }
   }
 
@@ -9076,8 +9424,6 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     backgroundReconcileInFlight.clear()
     pendingDerivedPagesByAgent.clear()
     replacementRollbackPromises.clear()
-    registeredSessionDisposers.clear()
-    capturedSessionDetachers.clear()
     watcher.dispose()
     unregisterMultiplexTopic?.()
     unregisterMultiplexTopic = undefined

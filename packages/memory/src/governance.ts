@@ -1470,13 +1470,40 @@ export function collectCascadedSessionIds(
   return [...visited]
 }
 
+/**
+ * Mirrors `@deepseek-ai/dsh-session-persistence-jsonl` `encodeSegment()` (`format.ts:199-214`):
+ * encodes non-`[A-Za-z0-9._-]` code units (and `~`, `.`, `..`) as `~XXXX` uppercase UTF-16 hex
+ * so dedicated session directories like `team:1` -> `team~003A1` match reliably on deletion.
+ */
+export function encodeDshSessionSegment(raw: string): string {
+  if (raw.length === 0) return ''
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      out += ch
+    } else {
+      out += `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+    }
+  }
+  return out
+}
+
 function matchesDedicatedSessionDirName(parentDirName: string, rawSid: string): boolean {
   if (!parentDirName || !rawSid) return false
-  if (parentDirName === rawSid) return true
-  if (parentDirName === `session-${rawSid}` || parentDirName === `s_${rawSid}`) return true
-  // Exact delimiter boundary check (`<prefix>--<sid>` or `<prefix>_<sid>`), NEVER substring `.includes()` (`CR-P2-03`)!
-  const escaped = rawSid.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`(?:^|[-_.])${escaped}$`, 'u').test(parentDirName)
+  const encodedSid = encodeDshSessionSegment(rawSid)
+  const candidates = encodedSid && encodedSid !== rawSid ? [rawSid, encodedSid] : [rawSid]
+  for (const candidate of candidates) {
+    if (parentDirName === candidate) return true
+    if (parentDirName === `session-${candidate}` || parentDirName === `s_${candidate}`) return true
+    // Exact delimiter boundary check (`<prefix>--<sid>` or `<prefix>_<sid>`), NEVER substring `.includes()` (`CR-P2-03`)!
+    const escaped = candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?:^|[-_.])${escaped}$`, 'u').test(parentDirName)) return true
+  }
+  return false
 }
 
 export async function teardownLiveHostSessionsAsync(options: {
@@ -1490,10 +1517,10 @@ export async function teardownLiveHostSessionsAsync(options: {
   readonly agentsSvc?: {
     get(id: SessionId):
       | {
+          readonly status?: string
           cancel?(cause: unknown): void
           whenIdle?(): Promise<void>
           dispose?(): Promise<void> | void
-          scope?: { dispose?(): Promise<void> | void }
         }
       | undefined
   }
@@ -1510,17 +1537,16 @@ export async function teardownLiveHostSessionsAsync(options: {
 
     const liveAgent = options.agentsSvc?.get(sid)
     if (liveAgent) {
-      try {
-        liveAgent.cancel?.({ kind: 'disposed' })
-      } catch {
-        // Ignore cancel failure during teardown
-      }
+      // Never call `liveAgent.scope.dispose()` directly on a DSH `ReactLoopAgent`: that tears down
+      // the Cordis scope without closing `stored.handle` (leaving Windows `.lock` leases open) or
+      // detaching from `AgentRegistry`. Only invoke an explicit `liveAgent.dispose()` capability.
       if (typeof liveAgent.dispose === 'function') {
+        try {
+          liveAgent.cancel?.({ kind: 'disposed' })
+        } catch {
+          // Ignore cancel failure during teardown
+        }
         await liveAgent.dispose()
-      } else if (typeof liveAgent.scope?.dispose === 'function') {
-        await liveAgent.scope.dispose()
-      } else {
-        await liveAgent.whenIdle?.()
       }
     }
 
@@ -1532,7 +1558,7 @@ export async function teardownLiveHostSessionsAsync(options: {
     const stillInAgentRegistry = options.agentsSvc?.get(sid) !== undefined
     if (stillInSessionStore || stillInAgentRegistry) {
       throw new Error(
-        `[apsis-memory] Cannot delete live session "${rawSid}": session remains active in host registry without a disposable AgentLoop scope or registered lifecycle handle.`,
+        `[apsis-memory] Cannot delete live session "${rawSid}": session remains active in host registry without a registered AgentHandle disposer.`,
       )
     }
   }
@@ -1549,15 +1575,16 @@ export async function purgeHostSessionArtifactsAsync(options: {
   readonly agentsSvc?: {
     get(id: SessionId):
       | {
+          readonly status?: string
           cancel?(cause: unknown): void
           whenIdle?(): Promise<void>
           dispose?(): Promise<void> | void
-          scope?: { dispose?(): Promise<void> | void }
         }
       | undefined
   }
   readonly persistenceSvc?: {
     stat(id: SessionId): Promise<{ location?: { kind: string; path: string } } | undefined>
+    flush?(): Promise<void>
   }
   readonly sessionQuerySvc?: {
     searchSessions?(req: { query: string; limit: number }): Promise<unknown>
@@ -1565,6 +1592,13 @@ export async function purgeHostSessionArtifactsAsync(options: {
   readonly disposeLiveSession?: (sessionId: string) => Promise<void> | void
 }): Promise<number> {
   await teardownLiveHostSessionsAsync(options)
+  if (typeof options.persistenceSvc?.flush === 'function') {
+    try {
+      await options.persistenceSvc.flush()
+    } catch {
+      // Best-effort flush to release Windows file handles prior to rmSync
+    }
+  }
 
   let purgedPersistedLogs = 0
 

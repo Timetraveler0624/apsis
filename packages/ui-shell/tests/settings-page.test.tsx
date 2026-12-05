@@ -549,6 +549,13 @@ function createInteractiveDom() {
           addEventListener: vi.fn(),
           removeEventListener: vi.fn(),
         }),
+        getSelection: () => ({
+          anchorNode: null,
+          anchorOffset: 0,
+          focusNode: null,
+          focusOffset: 0,
+          rangeCount: 0,
+        }),
       }
     }
 
@@ -1149,6 +1156,77 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         delete (globalThis as Record<string, unknown>).navigator
       }
     }
+  })
+
+  it('W-09: renders auto-compaction threshold slider (15%–85%, default 30%), commits only on release, and resets to 30%', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+      const updateSpy = vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio')
+
+      act(() => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+      })
+
+      const card = container.querySelector('[data-testid="settings-memory-compaction"]')!
+      expect(card).not.toBeNull()
+      expect(card.textContent).toContain('30%')
+
+      const slider = container.querySelector('[data-testid="settings-compaction-threshold-slider"]')!
+      expect(slider).not.toBeNull()
+      expect(slider.getAttribute('min')).toBe('15')
+      expect(slider.getAttribute('max')).toBe('85')
+      expect(slider.value).toBe('30')
+
+      const resetBtn = container.querySelector('[data-testid="settings-compaction-reset-default"]')!
+      expect(resetBtn).not.toBeNull()
+      expect(resetBtn.disabled).toBe(true)
+
+      // Dragging updates local preview WITHOUT spamming backend writes
+      act(() => {
+        changeInputValue(slider, '55')
+      })
+      expect(card.textContent).toContain('55%')
+      expect(updateSpy).not.toHaveBeenCalled()
+
+      // Releasing pointer + mouseup + blur commits ONCE with 0.55
+      await act(async () => {
+        slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+        slider.dispatchEvent(createFakeEvent('mouseup', { bubbles: true }))
+        slider.dispatchEvent(createFakeEvent('blur', { bubbles: false }))
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(1)
+      expect(updateSpy).toHaveBeenLastCalledWith(0.55)
+      expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.55)
+      expect(resetBtn.disabled).toBe(false)
+
+      // Clicking "Reset default (30%)" restores 0.3
+      await act(async () => {
+        resetBtn.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledTimes(2)
+      expect(updateSpy).toHaveBeenLastCalledWith(0.3)
+      expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
+      expect(card.textContent).toContain('30%')
+      expect(resetBtn.disabled).toBe(true)
+
+      // #14: On save failure after another tab synced 60%, rollback preserves authoritative 60% (never stale 30%)
+      const originalUpdate = adapter.memory.updateCompactionThresholdRatio.bind(adapter.memory)
+      updateSpy.mockImplementationOnce(async () => {
+        await originalUpdate(0.6)
+        throw new Error('SETTINGS_CONFLICT')
+      })
+      act(() => {
+        changeInputValue(slider, '40')
+      })
+      await act(async () => {
+        slider.dispatchEvent(createFakeEvent('pointerup', { bubbles: true }))
+        await flushMicrotasks()
+      })
+      expect(card.textContent).toContain('60%')
+      expect(slider.value).toBe('60')
+    })
   })
 })
 

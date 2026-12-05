@@ -22,6 +22,8 @@ import {
   ApsisLeftRail,
   ApsisSessionDrawer,
   buildCharacterNavItems,
+  extractArchivedMessagesFromRecords,
+  type ArchivedSessionHistoryPage,
   type LeftRailActiveId,
   type NavigationSessionItem,
   type SessionDrawerScope,
@@ -73,6 +75,7 @@ interface HostSessionListStateLike {
 
 interface HostSessionsServiceLike {
   readonly list?: HostObservable<HostSessionListStateLike>
+  refresh?(): Promise<void>
   using?<R>(
     sessionId: string,
     options: { readonly source: string },
@@ -81,6 +84,33 @@ interface HostSessionsServiceLike {
   fork?(options: { readonly sessionId: string; readonly increaseTitle?: boolean }): Promise<
     string | { readonly sessionId?: string } | undefined
   >
+}
+
+interface HostRemoteSessionPageResponseLike {
+  readonly ok?: boolean
+  readonly value?: {
+    readonly records?: readonly unknown[]
+    readonly hasMore?: boolean
+  }
+  readonly records?: readonly unknown[]
+  readonly hasMore?: boolean
+}
+
+interface HostRemoteSessionNamespaceLike {
+  page?(request: {
+    readonly address: { readonly kind: 'session'; readonly sessionId: string }
+    readonly maxMessages?: number
+    readonly beforeSeq?: number
+  }): Promise<HostRemoteSessionPageResponseLike>
+  events?(request: {
+    readonly address: { readonly kind: 'session'; readonly sessionId: string }
+    readonly maxMessages?: number
+    readonly beforeSeq?: number
+  }): Promise<HostRemoteSessionPageResponseLike>
+}
+
+interface HostRemoteServiceLike {
+  readonly session?: HostRemoteSessionNamespaceLike
 }
 
 interface HostUiSessionServiceLike {
@@ -102,6 +132,8 @@ interface HostWorkspaceSnapshotLike {
 
 interface HostWorkspacesServiceLike {
   readonly list?: HostObservable<HostWorkspaceSnapshotLike>
+  archiveSession?(sessionId: string): void | Promise<void>
+  unarchiveSession?(sessionId: string): void | Promise<void>
 }
 
 interface HostUiWorkspaceServiceLike {
@@ -114,6 +146,7 @@ interface HostUiWorkspaceServiceLike {
   unpinSession?(sessionId: string): void | Promise<void>
   forkSession?(sessionId: string): void | Promise<void>
   archiveSession?(sessionId: string): void | Promise<void>
+  unarchiveSession?(sessionId: string): void | Promise<void>
 }
 
 interface HostLayoutBridgeLike {
@@ -151,6 +184,32 @@ function resolveHostService<T>(ctx: SpatialShellContextLike | undefined, name: s
   } catch {
     return undefined
   }
+}
+
+/**
+ * Resolves DSH's `remote.session` namespace dynamically: in DSH 0.2.2-rc.3 gateway, every Remote
+ * namespace is registered as a dotted Cordis service (`ctx.get('remote.session')`), whereas mock/test
+ * harnesses may expose `ctx.get('remote')?.session`. Guard property access against Cordis 4 uninjected throws.
+ */
+function resolveRemoteSessionNamespace(
+  ctx: SpatialShellContextLike | undefined,
+): HostRemoteSessionNamespaceLike | undefined {
+  const direct = resolveHostService<HostRemoteSessionNamespaceLike>(ctx, 'remote.session')
+  if (direct && (typeof direct.page === 'function' || typeof direct.events === 'function')) {
+    return direct
+  }
+  const remoteSvc = resolveHostService<HostRemoteServiceLike>(ctx, 'remote')
+  if (remoteSvc) {
+    try {
+      const sub = remoteSvc.session
+      if (sub && (typeof sub.page === 'function' || typeof sub.events === 'function')) {
+        return sub
+      }
+    } catch {
+      // Cordis 4 throws on uninjected remote.<subservice> proxy access.
+    }
+  }
+  return undefined
 }
 
 function escapeCssAttrValue(value: string): string {
@@ -528,7 +587,7 @@ export function useSpatialShellBridge({
     for (const session of Object.values(byId)) {
       if (!session || session.origin === 'subagent') continue
       const cleanId = normalizeApsisSessionId(session.id)
-      if (!cleanId || archivedSet.has(cleanId)) continue
+      if (!cleanId) continue
 
       const wsInfo = wsBySessionId.get(cleanId)
       const reason =
@@ -560,7 +619,7 @@ export function useSpatialShellBridge({
         updatedAt: typeof session.updatedAt === 'number' ? session.updatedAt : Date.now(),
         running: Boolean(session.running),
         pinned: pinnedSet.has(cleanId),
-        archived: false,
+        archived: archivedSet.has(cleanId),
         blank: Boolean(session.blank),
         isFork: Boolean(session.meta?.isSeeded || reason === 'fork_readonly'),
       })
@@ -599,6 +658,9 @@ export function useSpatialShellBridge({
   }, [sessionsState])
 
   const activeSessionId = activeHostSession?.id ?? null
+  const activeSessionIdRef = useRef<string | null>(activeSessionId)
+  activeSessionIdRef.current = activeSessionId
+  const prevFocusedSessionIdRef = useRef<string | null>(null)
   const activeSessionBlank = Boolean(activeHostSession?.blank)
   const activeSessionRunning = Boolean(activeHostSession?.running)
 
@@ -667,6 +729,29 @@ export function useSpatialShellBridge({
       layoutStore.setPosture('focus')
     }
   }, [activePanelId, activeSessionBlank, activeSessionId, layoutStore])
+
+  // Codex #8: Multi-tab deleted-session recovery — if the currently viewed non-blank session in this
+  // tab disappears from `sessionsState.byId` (deleted in another tab via `api-session/removed`),
+  // cleanly transition this tab back to `'home'` and open a fresh session without touching brand-new boots.
+  useEffect(() => {
+    if (activeSessionId && !activeSessionBlank) {
+      prevFocusedSessionIdRef.current = activeSessionId
+      return
+    }
+    const prevId = prevFocusedSessionIdRef.current
+    if (!prevId) return
+    const byId = sessionsState?.byId
+    if (!byId || prevId in byId) {
+      if (activeSessionBlank) prevFocusedSessionIdRef.current = null
+      return
+    }
+    prevFocusedSessionIdRef.current = null
+    if (activePanelId === null && layoutStore.getState().posture === 'focus') {
+      layout.selectPanel(null)
+      layoutStore.setPosture('home')
+      void uiWorkspaceService?.startSession?.()
+    }
+  }, [activeSessionId, activeSessionBlank, sessionsState, activePanelId, layout, layoutStore, uiWorkspaceService])
 
   // One-shot per-tab startup landing check: when set to `'home'` and DSH restored a non-blank
   // previous session on fresh boot, open a blank Rain Window Home session once without hijacking HMR.
@@ -1048,26 +1133,90 @@ export function useSpatialShellBridge({
 
   const handleArchiveSession = useCallback(
     async (sessionId: string) => {
-      await uiWorkspaceService?.archiveSession?.(sessionId)
+      if (typeof uiWorkspaceService?.archiveSession === 'function') {
+        await uiWorkspaceService.archiveSession(sessionId)
+        return
+      }
+      await workspacesService?.archiveSession?.(sessionId)
     },
-    [uiWorkspaceService],
+    [uiWorkspaceService, workspacesService],
+  )
+
+  const handleUnarchiveSession = useCallback(
+    async (sessionId: string) => {
+      if (typeof uiWorkspaceService?.unarchiveSession === 'function') {
+        await uiWorkspaceService.unarchiveSession(sessionId)
+        return
+      }
+      await workspacesService?.unarchiveSession?.(sessionId)
+    },
+    [uiWorkspaceService, workspacesService],
+  )
+
+  const handleRestoreAndOpenSession = useCallback(
+    async (sessionId: string) => {
+      await handleUnarchiveSession(sessionId)
+      handleSelectSession(sessionId)
+    },
+    [handleUnarchiveSession, handleSelectSession],
+  )
+
+  const handleLoadArchivedHistory = useCallback(
+    async (
+      sessionId: string,
+      options?: { readonly beforeSeq?: number },
+    ): Promise<ArchivedSessionHistoryPage> => {
+      const remoteSession = resolveRemoteSessionNamespace(ctx)
+      const loader = remoteSession?.page ?? remoteSession?.events
+      if (typeof loader !== 'function') {
+        throw new Error('Archived session history service unavailable')
+      }
+      const raw = await loader({
+        address: { kind: 'session', sessionId },
+        maxMessages: 80,
+        ...(options?.beforeSeq !== undefined ? { beforeSeq: options.beforeSeq } : {}),
+      })
+      if (raw && typeof raw === 'object' && 'ok' in raw && raw.ok === false) {
+        throw new Error('Failed to fetch archived session history')
+      }
+      const payload =
+        raw && typeof raw === 'object' && 'value' in raw && raw.value
+          ? raw.value
+          : raw
+      const records = Array.isArray(payload?.records) ? payload.records : []
+      const parsed = extractArchivedMessagesFromRecords(records, {
+        imagePlaceholder: t('drawer.archived.imagePlaceholder'),
+        attachmentPlaceholder: t('drawer.archived.attachmentPlaceholder'),
+      })
+      return {
+        messages: parsed.messages,
+        hasMore: Boolean(payload?.hasMore),
+        ...(parsed.oldestSeq !== undefined ? { oldestSeq: parsed.oldestSeq } : {}),
+        ...(parsed.replacedRanges.length > 0 ? { replacedRanges: parsed.replacedRanges } : {}),
+      }
+    },
+    [ctx, t],
   )
 
   const handlePreviewDeleteSession = useCallback(
     async (sessionId: string, agentId?: string) => {
       const memClient = getClients().memory
       if (!memClient || typeof memClient.previewDeleteSession !== 'function') {
+        const targetNorm = normalizeApsisSessionId(sessionId)
+        const matched = navigationSessionsRef.current.find(
+          s => normalizeApsisSessionId(s.id) === targetNorm,
+        )
         return {
           sessionId,
           agentId: agentId ?? 'default',
           cascadedSessionIds: [sessionId],
           affectedAgentIds: [agentId ?? 'default'],
-          isLive: normalizeApsisSessionId(sessionId) === normalizeApsisSessionId(activeSessionId),
+          isLive: Boolean(matched?.running),
         }
       }
       return memClient.previewDeleteSession(sessionId, agentId)
     },
-    [getClients, activeSessionId],
+    [getClients],
   )
 
   const handleDeleteSession = useCallback(
@@ -1080,14 +1229,36 @@ export function useSpatialShellBridge({
       },
     ) => {
       const memClient = getClients().memory
-      if (!memClient || typeof memClient.deleteSession !== 'function') return
-      return memClient.deleteSession(sessionId, {
+      if (!memClient || typeof memClient.deleteSession !== 'function') {
+        throw new Error('Memory delete service unavailable')
+      }
+      const initialActiveId = activeSessionIdRef.current
+      const result = await memClient.deleteSession(sessionId, {
         ...(options?.agentId ? { agentId: options.agentId } : {}),
         forbidLive: true,
-        ...(activeSessionId ? { activeSessionId } : {}),
+        ...(initialActiveId ? { activeSessionId: initialActiveId } : {}),
       })
+      try {
+        await sessionsService?.refresh?.()
+      } catch {
+        // Best-effort client list reconciliation
+      }
+      // Codex #8: Read the LIVE `activeSessionIdRef.current` AFTER async delete completes so
+      // switching from A -> B while A deletes never pulls the user off B back to Home.
+      const currentActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+      const deletedNorms = new Set<string>([
+        normalizeApsisSessionId(sessionId),
+        ...(result?.cascadedSessionIds ?? []).map(cid => normalizeApsisSessionId(cid)),
+      ])
+      if (currentActiveNorm && deletedNorms.has(currentActiveNorm)) {
+        prevFocusedSessionIdRef.current = null
+        layout.selectPanel(null)
+        layoutStore.setPosture('home')
+        void uiWorkspaceService?.startSession?.()
+      }
+      return result
     },
-    [getClients, activeSessionId],
+    [getClients, sessionsService, layout, layoutStore, uiWorkspaceService],
   )
 
   const activeRailId = useMemo<LeftRailActiveId>(() => {
@@ -1300,6 +1471,9 @@ export function useSpatialShellBridge({
         onForkSession={handleForkSession}
         onHandoffToTask={handleHandoffToTask}
         onArchiveSession={handleArchiveSession}
+        onUnarchiveSession={handleUnarchiveSession}
+        onRestoreAndOpenSession={handleRestoreAndOpenSession}
+        loadArchivedHistory={handleLoadArchivedHistory}
         previewDeleteSession={handlePreviewDeleteSession}
         deleteSession={handleDeleteSession}
         memorySnapshot={memorySnapshot}
@@ -1322,6 +1496,9 @@ export function useSpatialShellBridge({
       handleForkSession,
       handleHandoffToTask,
       handleArchiveSession,
+      handleUnarchiveSession,
+      handleRestoreAndOpenSession,
+      handleLoadArchivedHistory,
       handlePreviewDeleteSession,
       handleDeleteSession,
       memorySnapshot,

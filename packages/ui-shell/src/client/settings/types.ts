@@ -498,6 +498,9 @@ export interface SettingsMemoryState {
   readonly embeddingStatus: ApsisMemoryEmbeddingRuntimeStatusLike | null
   readonly memoryRootDir: string
   readonly externalIndexDir: string
+  readonly compactionAvailable: boolean
+  readonly compactionWritable: boolean
+  readonly autoCompactionThresholdRatio: number
   readonly agentDefaultsAvailable: boolean
   readonly agentDefaultsWritable: boolean
   readonly agentDefaults: SettingsAgentDefaultsFormValues
@@ -514,6 +517,7 @@ export interface SettingsMemorySectionAdapter {
     value: SettingsMemoryFormValues[K],
   ): Promise<void>
   updateEmbeddingConfig(patch: Partial<SettingsMemoryEmbeddingConfig>): Promise<void>
+  updateCompactionThresholdRatio(ratio: number): Promise<void>
   updateAgentDefaultField<K extends keyof SettingsAgentDefaultsFormValues>(
     field: K,
     value: SettingsAgentDefaultsFormValues[K],

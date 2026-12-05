@@ -8,6 +8,7 @@ import {
   type InputHTMLAttributes,
   type ReactNode,
   type SelectHTMLAttributes,
+  type SyntheticEvent,
 } from 'react'
 import type { HostObservable } from '../../chat/apsis-stores.js'
 import { createShellTranslator, type ShellTranslate } from '../../i18n.js'
@@ -328,10 +329,12 @@ export interface SettingsSliderProps {
   readonly max: number
   readonly step?: number
   readonly onChange: (value: number) => void
+  readonly onCommit?: (value: number) => void
   readonly displayValue?: string
   readonly disabled?: boolean
   readonly id?: string
   readonly ariaLabel?: string
+  readonly 'data-testid'?: string
 }
 
 export function SettingsSlider({
@@ -340,10 +343,12 @@ export function SettingsSlider({
   max,
   step = 1,
   onChange,
+  onCommit,
   displayValue,
   disabled = false,
   id,
   ariaLabel,
+  'data-testid': testId,
 }: SettingsSliderProps): ReactNode {
   const handleChange = (event: ChangeEvent<HTMLInputElement>): void => {
     const parsed = Number(event.target.value)
@@ -351,6 +356,14 @@ export function SettingsSlider({
       onChange(parsed)
     }
   }
+  const handleCommit = onCommit
+    ? (event: SyntheticEvent<HTMLInputElement>): void => {
+        const parsed = Number(event.currentTarget.value)
+        if (Number.isFinite(parsed)) {
+          onCommit(parsed)
+        }
+      }
+    : undefined
   return (
     <div className={css.sliderWrap}>
       <input
@@ -363,7 +376,13 @@ export function SettingsSlider({
         value={value}
         disabled={disabled}
         aria-label={ariaLabel}
+        data-testid={testId}
         onChange={handleChange}
+        onPointerUp={handleCommit}
+        onMouseUp={handleCommit}
+        onTouchEnd={handleCommit}
+        onKeyUp={handleCommit}
+        onBlur={handleCommit}
       />
       {displayValue !== undefined && <span className={css.sliderValue}>{displayValue}</span>}
     </div>

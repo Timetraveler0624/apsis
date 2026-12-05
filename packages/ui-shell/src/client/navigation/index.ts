@@ -32,3 +32,10 @@ export {
   type ApsisSessionDrawerProps,
   type SessionDrawerScope,
 } from './ApsisSessionDrawer.js'
+export {
+  ApsisArchivedSessionModal,
+  extractArchivedMessagesFromRecords,
+  type ApsisArchivedSessionModalProps,
+  type ArchivedSessionHistoryPage,
+  type ArchivedSessionMessageItem,
+} from './ApsisArchivedSessionModal.js'

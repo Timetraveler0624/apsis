@@ -117,6 +117,23 @@ const DEFAULT_MEMORY_FORM: SettingsMemoryFormValues = Object.freeze({
   archiveInvalidatedAfterDays: 30,
 })
 
+const DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO = 0.3
+const MIN_AUTO_COMPACTION_THRESHOLD_RATIO = 0.15
+const MAX_AUTO_COMPACTION_THRESHOLD_RATIO = 0.85
+
+function clampCompactionThresholdRatio(
+  value: unknown,
+  fallback = DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+): number {
+  const num = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(num)) return fallback
+  const clamped = Math.min(
+    MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+    Math.max(MIN_AUTO_COMPACTION_THRESHOLD_RATIO, num),
+  )
+  return Math.round(clamped * 10_000) / 10_000
+}
+
 const DEFAULT_AGENT_DEFAULTS: SettingsAgentDefaultsFormValues = Object.freeze({
   autoApplyActiveAgentOnNewSession: true,
   allowUncExternalPersona: false,
@@ -1534,14 +1551,25 @@ export function createLiveSettingsAdapter(
 
   const buildMemoryState = (prevError: string | null = null): SettingsMemoryState => {
     const memClient = getApsisClients().memory
+    const coreClient = getApsisClients().coreInfra
     const snap = memClient?.store.getSnapshot() ?? null
+    const coreSnap = coreClient?.store.getSnapshot() ?? null
     const memFormSnap = memoryForm?.getSnapshot()
+    const coreFormSnap = coreInfraForm?.getSnapshot()
     const agentFormSnap = agentProfileForm?.getSnapshot()
     const groupFormSnap = groupChatForm?.getSnapshot()
     const available = Boolean(memClient || (memFormSnap && memFormSnap.status !== 'unavailable'))
+    const compactionAvailable = Boolean(
+      coreClient || (coreFormSnap && coreFormSnap.status !== 'unavailable'),
+    )
     const rawMem = isRecord(memFormSnap?.value) ? memFormSnap.value : undefined
+    const rawCore = isRecord(coreFormSnap?.value) ? coreFormSnap.value : undefined
     const rawAgent = isRecord(agentFormSnap?.value) ? agentFormSnap.value : undefined
     const rawGroup = isRecord(groupFormSnap?.value) ? groupFormSnap.value : undefined
+    const rawCompactionRatio =
+      rawCore && typeof rawCore.autoCompactionThresholdRatio === 'number'
+        ? rawCore.autoCompactionThresholdRatio
+        : coreSnap?.compaction?.autoThresholdRatio
 
     return {
       available,
@@ -1553,6 +1581,9 @@ export function createLiveSettingsAdapter(
       embeddingStatus: extractEmbeddingStatus(snap),
       memoryRootDir: snap?.memoryRootDir ?? '',
       externalIndexDir: snap?.externalIndexDir ?? '',
+      compactionAvailable,
+      compactionWritable: Boolean(coreFormSnap?.writable),
+      autoCompactionThresholdRatio: clampCompactionThresholdRatio(rawCompactionRatio),
       agentDefaultsAvailable: Boolean(agentFormSnap && agentFormSnap.status !== 'unavailable'),
       agentDefaultsWritable: Boolean(agentFormSnap?.writable),
       agentDefaults: mergeAgentDefaults(rawAgent),
@@ -1601,6 +1632,7 @@ export function createLiveSettingsAdapter(
     const prev = budgetBox.get()
     budgetBox.set(buildBudgetState(prev.recordsPage, prev.recordsLoading, prev.recordsError))
     modelsBox.update(m => ({ ...m, auxiliarySlots: buildAuxiliarySlots() }))
+    syncMemory()
   }
   if (coreInfraForm) {
     cleanups.push(coreInfraForm.subscribe(syncCoreInfra))
@@ -2031,7 +2063,10 @@ export function createLiveSettingsAdapter(
       state: memoryBox.observable,
       async refresh() {
         rebindApsisClients()
-        await getApsisClients().memory?.refresh?.()
+        await Promise.allSettled([
+          getApsisClients().memory?.refresh?.(),
+          getApsisClients().coreInfra?.refresh?.('core-infra'),
+        ])
         syncMemory()
       },
       async updateMemoryField(field, value) {
@@ -2062,6 +2097,16 @@ export function createLiveSettingsAdapter(
           )
         }
         await getApsisClients().memory?.refresh?.()
+      },
+      async updateCompactionThresholdRatio(ratio) {
+        if (!coreInfraForm) throw new Error('Core infra settings form is unavailable')
+        const clamped = clampCompactionThresholdRatio(ratio)
+        const accepted = await coreInfraForm.set('autoCompactionThresholdRatio', clamped)
+        if (!accepted) {
+          throw new Error('Failed to update auto-compaction threshold ratio')
+        }
+        await getApsisClients().coreInfra?.refresh?.('core-infra')
+        syncCoreInfra()
       },
       async updateAgentDefaultField(field, value) {
         if (!agentProfileForm) throw new Error('Agent profile settings form is unavailable')
@@ -2954,6 +2999,9 @@ export function createMockSettingsAdapter(
     embeddingStatus: isLoading ? null : mockEmbeddingStatus,
     memoryRootDir: '~/.apsis/memory',
     externalIndexDir: '~/.apsis/index',
+    compactionAvailable: true,
+    compactionWritable: true,
+    autoCompactionThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
     agentDefaultsAvailable: true,
     agentDefaultsWritable: true,
     agentDefaults: { ...DEFAULT_AGENT_DEFAULTS },
@@ -2976,6 +3024,12 @@ export function createMockSettingsAdapter(
       revision: 2,
       organizer: modelsBox.get().auxiliarySlots.organizer,
       judge: modelsBox.get().auxiliarySlots.judge,
+    },
+    compaction: {
+      autoThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+      defaultThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+      minThresholdRatio: MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
+      maxThresholdRatio: MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
     },
     scheduler: {
       revision: 5,
@@ -3485,6 +3539,27 @@ export function createMockSettingsAdapter(
                 state: patch.mode === 'disabled' ? 'disabled' : prev.embeddingStatus.state,
               }
             : prev.embeddingStatus,
+        }))
+      },
+      async updateCompactionThresholdRatio(ratio) {
+        const clamped = clampCompactionThresholdRatio(ratio)
+        memoryBox.update(prev => ({
+          ...prev,
+          autoCompactionThresholdRatio: clamped,
+        }))
+        budgetBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                compaction: {
+                  autoThresholdRatio: clamped,
+                  defaultThresholdRatio: DEFAULT_AUTO_COMPACTION_THRESHOLD_RATIO,
+                  minThresholdRatio: MIN_AUTO_COMPACTION_THRESHOLD_RATIO,
+                  maxThresholdRatio: MAX_AUTO_COMPACTION_THRESHOLD_RATIO,
+                },
+              }
+            : prev.snapshot,
         }))
       },
       async updateAgentDefaultField(field, value) {

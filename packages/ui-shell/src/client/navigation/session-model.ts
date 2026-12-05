@@ -78,8 +78,15 @@ export interface FilterSessionsOptions {
   readonly scope: 'all' | string
   /** Optional free-text `[H24]` fuzzy query matched against title, workspace, cwd, and id. */
   readonly query?: string
-  /** Include archived sessions (default `false`). */
+  /** Include archived sessions (default `false`). Superseded by `archivedMode` when set. */
   readonly includeArchived?: boolean
+  /**
+   * Explicit archived visibility filter:
+   * - `'exclude'` (default when `includeArchived` is false): non-archived sessions only
+   * - `'include'`: both active and archived sessions
+   * - `'only'`: archived sessions only
+   */
+  readonly archivedMode?: 'exclude' | 'include' | 'only'
   /** Exclude blank sessions with no messages (default `false`). */
   readonly excludeBlank?: boolean
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
@@ -541,7 +548,8 @@ export function filterSessions(
 ): readonly NavigationSessionItem[] {
   const scope = options.scope
   const query = options.query?.trim() ?? ''
-  const includeArchived = Boolean(options.includeArchived)
+  const archivedMode: 'exclude' | 'include' | 'only' =
+    options.archivedMode ?? (options.includeArchived ? 'include' : 'exclude')
   const excludeBlank = Boolean(options.excludeBlank)
   const groupMap = collectGroupSessionMap(options.groupChatSnapshot)
 
@@ -549,7 +557,9 @@ export function filterSessions(
     if (session.isGroup || isSharedGroupSession(session.id, groupMap, options.memorySnapshot)) {
       return false
     }
-    if (!includeArchived && session.archived) return false
+    const isArchived = Boolean(session.archived)
+    if (archivedMode === 'exclude' && isArchived) return false
+    if (archivedMode === 'only' && !isArchived) return false
     if (excludeBlank && session.blank) return false
     if (scope !== 'all') {
       const owner = resolveSessionAgentId(session, options.memorySnapshot, options.agentsSnapshot)

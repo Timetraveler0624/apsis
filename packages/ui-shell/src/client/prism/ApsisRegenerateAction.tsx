@@ -2,10 +2,12 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react'
+import { createPortal } from 'react-dom'
 import type {
   ApsisClientsBundle,
   ApsisRegenerateLastTurnResultLike,
@@ -455,6 +457,8 @@ function formatToolTurnForbiddenNotice(t: ShellTranslate): string {
     : '本轮包含工具调用，暂不支持原地重新生成'
 }
 
+const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
+
 const REGENERATE_ICON_PATH = (
   <>
     <path d="M13 8a5 5 0 1 1-1.3-3.36" />
@@ -515,6 +519,8 @@ export function ApsisRegenerateAction({
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
   const rootRef = useRef<HTMLSpanElement | null>(null)
+  const btnRef = useRef<HTMLButtonElement | null>(null)
+  const touchPointerRef = useRef(false)
   const mountedRef = useRef(true)
 
   const [regenerating, setRegenerating] = useState(false)
@@ -528,6 +534,12 @@ export function ApsisRegenerateAction({
   const [localSupersededTurns, setLocalSupersededTurns] = useState<readonly number[]>([])
   // `previewIndex`: null = latest live reply (`totalVersions - 1`), otherwise 0-based index into `versions`
   const [previewIndex, setPreviewIndex] = useState<number | null>(null)
+  const [previewHostEl, setPreviewHostEl] = useState<HTMLDivElement | null>(null)
+  const [tooltipPos, setTooltipPos] = useState<{
+    readonly left: number
+    readonly top: number
+    readonly side: 'bottom' | 'top'
+  } | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -596,10 +608,73 @@ export function ApsisRegenerateAction({
 
   const previewedVersion =
     effectiveIndex < versions.length ? (versions[effectiveIndex] ?? null) : null
+  const hasPreview = previewedVersion !== null
+  const isBtnDisabled = regenerating || running || !onRegenerate
 
   useEffect(() => {
     onPreviewVersionChange?.(previewedVersion)
   }, [previewedVersion, onPreviewVersionChange])
+
+  // W-03: Portal preview card out of fixed-height `.actions` row into ancestor `[data-turn-tail]`
+  // flex column before paint (`useLayoutEffect`) so there is zero 1-frame inline flash or prose collision.
+  useIsomorphicLayoutEffect(() => {
+    if (!hasPreview || !isLastTurn || (running && !regenerating) || typeof document === 'undefined') {
+      setPreviewHostEl(null)
+      return
+    }
+    const turnTail = rootRef.current?.closest('[data-turn-tail]')
+    if (!turnTail) {
+      setPreviewHostEl(null)
+      return
+    }
+    const hostEl = document.createElement('div')
+    hostEl.setAttribute('data-apsis-version-preview-host', 'true')
+    hostEl.className = styles.previewHost ?? ''
+    turnTail.appendChild(hostEl)
+    setPreviewHostEl(hostEl)
+    return () => {
+      setPreviewHostEl(null)
+      hostEl.remove()
+    }
+  }, [hasPreview, isLastTurn, running, regenerating])
+
+  useEffect(() => {
+    if (isBtnDisabled || hasTools) {
+      setTooltipPos(null)
+    }
+  }, [isBtnDisabled, hasTools])
+
+  const showTooltip = useCallback(() => {
+    if (isBtnDisabled) return
+    const rect = btnRef.current?.getBoundingClientRect()
+    const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0
+    const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0
+    const rawLeft = rect ? rect.left + rect.width / 2 : 0
+    const left = vw > 96 && rawLeft > 0 ? Math.max(48, Math.min(vw - 48, rawLeft)) : rawLeft
+    const shouldFlipTop = Boolean(rect && vh > 0 && rect.bottom + 48 > vh && rect.top >= 44)
+    const side: 'bottom' | 'top' = shouldFlipTop ? 'top' : 'bottom'
+    const top = shouldFlipTop
+      ? Math.max(8, (rect?.top ?? 0) - 8)
+      : (rect?.bottom ?? 0) + 8
+    setTooltipPos({ left, top, side })
+  }, [isBtnDisabled])
+
+  const hideTooltip = useCallback(() => {
+    setTooltipPos(null)
+  }, [])
+
+  // Dismiss fixed tooltip immediately on viewport/container scroll or window resize so it never floats detached.
+  useEffect(() => {
+    if (!tooltipPos || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return
+    }
+    window.addEventListener('scroll', hideTooltip, true)
+    window.addEventListener('resize', hideTooltip)
+    return () => {
+      window.removeEventListener('scroll', hideTooltip, true)
+      window.removeEventListener('resize', hideTooltip)
+    }
+  }, [tooltipPos, hideTooltip])
 
   // Sync externalVersions updates cleanly when newer versions arrive from backend.
   useEffect(() => {
@@ -677,6 +752,61 @@ export function ApsisRegenerateAction({
     current: currentHuman,
     total: totalVersions,
   })
+  const regenLabel = regenerating
+    ? t('chat.message.regenerating')
+    : t('chat.message.regenerate')
+
+  const resolveThemeAttr = (): string | undefined => {
+    if (!rootRef.current || typeof rootRef.current.closest !== 'function') return undefined
+    return (
+      rootRef.current
+        .closest<HTMLElement>('[data-apsis-theme]')
+        ?.getAttribute('data-apsis-theme') ?? undefined
+    )
+  }
+
+  const tooltipNode =
+    tooltipPos && showRegenerateButton && !isBtnDisabled ? (
+      <span
+        role="tooltip"
+        className={styles.regenTooltip}
+        data-apsis-regenerate-tooltip="true"
+        data-side={tooltipPos.side}
+        data-apsis-theme={resolveThemeAttr()}
+        style={{ left: tooltipPos.left, top: tooltipPos.top }}
+      >
+        {regenLabel}
+      </span>
+    ) : null
+
+  const hasTurnTailAncestor = Boolean(rootRef.current?.closest?.('[data-turn-tail]'))
+
+  const previewCardNode = previewedVersion ? (
+    <div
+      className={styles.previewCard}
+      role="region"
+      aria-label={t('chat.message.versionArchivedBadge')}
+      data-apsis-version-preview="true"
+      data-preview-version={previewedVersion.version}
+    >
+      <div className={styles.previewHeader}>
+        <span className={styles.previewBadge}>
+          <span>{t('chat.message.versionArchivedBadge')}</span>
+          <span>·</span>
+          <span>{versionLabel}</span>
+        </span>
+        <button
+          type="button"
+          className={styles.previewCloseBtn}
+          data-apsis-version-return-latest="true"
+          onClick={() => setPreviewIndex(null)}
+        >
+          {t('chat.error.dismiss')}
+        </button>
+      </div>
+      <p className={styles.previewBody}>{previewedVersion.assistantText}</p>
+    </div>
+  ) : null
 
   return (
     <span
@@ -687,13 +817,37 @@ export function ApsisRegenerateAction({
     >
       {showRegenerateButton ? (
         <button
+          ref={btnRef}
           type="button"
           className={styles.regenBtn}
           data-apsis-regenerate-btn="true"
-          aria-label={regenerating ? t('chat.message.regenerating') : t('chat.message.regenerate')}
+          aria-label={regenLabel}
           aria-busy={regenerating}
-          disabled={regenerating || running || !onRegenerate}
+          disabled={isBtnDisabled}
+          onPointerDown={event => {
+            touchPointerRef.current = event.pointerType === 'touch'
+          }}
+          onPointerEnter={event => {
+            touchPointerRef.current = event.pointerType === 'touch'
+            if (!touchPointerRef.current) showTooltip()
+          }}
+          onPointerLeave={hideTooltip}
+          onMouseEnter={() => {
+            if (!touchPointerRef.current) showTooltip()
+          }}
+          onMouseLeave={hideTooltip}
+          onKeyDown={() => {
+            touchPointerRef.current = false
+          }}
+          onFocus={() => {
+            if (!touchPointerRef.current) showTooltip()
+          }}
+          onBlur={() => {
+            touchPointerRef.current = false
+            hideTooltip()
+          }}
           onClick={() => {
+            hideTooltip()
             void handleRegenerate()
           }}
         >
@@ -711,7 +865,6 @@ export function ApsisRegenerateAction({
           >
             {REGENERATE_ICON_PATH}
           </svg>
-          <span>{regenerating ? t('chat.message.regenerating') : t('chat.message.regenerate')}</span>
         </button>
       ) : null}
 
@@ -759,32 +912,17 @@ export function ApsisRegenerateAction({
         </span>
       ) : null}
 
-      {previewedVersion ? (
-        <div
-          className={styles.previewCard}
-          role="region"
-          aria-label={t('chat.message.versionArchivedBadge')}
-          data-apsis-version-preview="true"
-          data-preview-version={previewedVersion.version}
-        >
-          <div className={styles.previewHeader}>
-            <span className={styles.previewBadge}>
-              <span>{t('chat.message.versionArchivedBadge')}</span>
-              <span>·</span>
-              <span>{versionLabel}</span>
-            </span>
-            <button
-              type="button"
-              className={styles.previewCloseBtn}
-              data-apsis-version-return-latest="true"
-              onClick={() => setPreviewIndex(null)}
-            >
-              {t('chat.error.dismiss')}
-            </button>
-          </div>
-          <p className={styles.previewBody}>{previewedVersion.assistantText}</p>
-        </div>
-      ) : null}
+      {tooltipNode &&
+        (typeof document !== 'undefined' && document.body
+          ? createPortal(tooltipNode, document.body)
+          : tooltipNode)}
+
+      {previewCardNode &&
+        (previewHostEl
+          ? createPortal(previewCardNode, previewHostEl)
+          : !hasTurnTailAncestor
+            ? previewCardNode
+            : null)}
     </span>
   )
 }

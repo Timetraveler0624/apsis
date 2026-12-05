@@ -23,6 +23,7 @@ import {
   SettingsSectionHeader,
   SettingsSegment,
   SettingsSelect,
+  SettingsSlider,
   SettingsToggle,
   settingsControlsCss,
   useSettingsObservable,
@@ -32,6 +33,17 @@ import {
 } from './SettingsControls.js'
 
 const MODEL_VALUE_SEPARATOR = '::'
+const DEFAULT_COMPACTION_THRESHOLD_PCT = 30
+const MIN_COMPACTION_THRESHOLD_PCT = 15
+const MAX_COMPACTION_THRESHOLD_PCT = 85
+
+function clampCompactionPct(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_COMPACTION_THRESHOLD_PCT
+  return Math.min(
+    MAX_COMPACTION_THRESHOLD_PCT,
+    Math.max(MIN_COMPACTION_THRESHOLD_PCT, Math.round(value)),
+  )
+}
 
 function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
@@ -98,6 +110,11 @@ export function MemoryDefaultsSection({
     String(formValues.archiveInvalidatedAfterDays),
   )
 
+  // Auto-compaction threshold slider draft (commits only on pointer/key release or blur)
+  const committedCompactionPct = clampCompactionPct(state.autoCompactionThresholdRatio * 100)
+  const [compactionDraftPct, setCompactionDraftPct] = useState(committedCompactionPct)
+  const lastCommittedCompactionPctRef = useRef(committedCompactionPct)
+
   // Lounge text/numeric drafts
   const [maxRelayHopsDraft, setMaxRelayHopsDraft] = useState(
     String(groupDefaults.defaultMaxRelayHops),
@@ -136,6 +153,11 @@ export function MemoryDefaultsSection({
   ])
 
   useEffect(() => {
+    setCompactionDraftPct(committedCompactionPct)
+    lastCommittedCompactionPctRef.current = committedCompactionPct
+  }, [committedCompactionPct])
+
+  useEffect(() => {
     setMaxRelayHopsDraft(String(groupDefaults.defaultMaxRelayHops))
     setHumanNameDraft(groupDefaults.humanDisplayName)
   }, [groupDefaults.defaultMaxRelayHops, groupDefaults.humanDisplayName])
@@ -167,6 +189,7 @@ export function MemoryDefaultsSection({
   const sharePublicId = useId()
   const awaySummaryId = useId()
   const autoDreamId = useId()
+  const compactionThresholdId = useId()
   const embModeId = useId()
   const embLocalModelId = useId()
   const embHfEndpointId = useId()
@@ -266,6 +289,38 @@ export function MemoryDefaultsSection({
     })
   }
 
+  const handleCompactionDraftChange = (nextPct: number): void => {
+    setCompactionDraftPct(clampCompactionPct(nextPct))
+  }
+
+  const commitCompactionPct = (rawPct: number): void => {
+    const clamped = clampCompactionPct(rawPct)
+    if (clamped === lastCommittedCompactionPctRef.current) {
+      setCompactionDraftPct(clamped)
+      return
+    }
+    lastCommittedCompactionPctRef.current = clamped
+    setCompactionDraftPct(clamped)
+    void runAction('compaction-threshold', async () => {
+      try {
+        await adapter.memory.updateCompactionThresholdRatio(clamped / 100)
+      } catch (err) {
+        // Restore from the latest authoritative adapter snapshot (never stale closure `prevPct`)
+        // so concurrent cross-tab updates synced during a version conflict are preserved.
+        const latestPct = clampCompactionPct(
+          adapter.memory.state.getSnapshot().autoCompactionThresholdRatio * 100,
+        )
+        lastCommittedCompactionPctRef.current = latestPct
+        setCompactionDraftPct(latestPct)
+        throw err
+      }
+    })
+  }
+
+  const handleResetCompactionThreshold = (): void => {
+    commitCompactionPct(DEFAULT_COMPACTION_THRESHOLD_PCT)
+  }
+
   const handleSaveLoungeFields = (): void => {
     const parsedHops = Math.max(1, Math.round(Number(maxRelayHopsDraft)))
     const nextName = humanNameDraft.trim()
@@ -295,6 +350,7 @@ export function MemoryDefaultsSection({
   }, [currentSelfModelKey, modelsState.catalogGroups])
 
   const memoryReadOnly = !state.writable
+  const compactionReadOnly = !state.compactionWritable
   const embeddingMode = formValues.embedding.mode
   const downloadRatio =
     embeddingStatus?.state === 'downloading' &&
@@ -308,6 +364,51 @@ export function MemoryDefaultsSection({
     embeddingStatus && embeddingStatus.activeCount > 0
       ? Math.round((embeddingStatus.vectorizedCount / embeddingStatus.activeCount) * 100)
       : 0
+
+  const compactionCard = state.compactionAvailable ? (
+    <SettingsCard
+      title={t('settings.memory.compaction.title')}
+      data-testid="settings-memory-compaction"
+    >
+      <SettingsRow
+        label={t('settings.memory.compaction.threshold')}
+        description={t('settings.memory.compaction.thresholdDesc')}
+        htmlFor={compactionThresholdId}
+        control={
+          <SettingsSlider
+            id={compactionThresholdId}
+            data-testid="settings-compaction-threshold-slider"
+            min={MIN_COMPACTION_THRESHOLD_PCT}
+            max={MAX_COMPACTION_THRESHOLD_PCT}
+            step={1}
+            value={compactionDraftPct}
+            displayValue={`${compactionDraftPct}%`}
+            disabled={compactionReadOnly || savingTarget === 'compaction-threshold'}
+            ariaLabel={t('settings.memory.compaction.threshold')}
+            onChange={handleCompactionDraftChange}
+            onCommit={commitCompactionPct}
+          />
+        }
+      />
+      <div className={opsCss.statusStrip}>
+        <span className={opsCss.metaMuted}>{t('settings.memory.compaction.rangeHint')}</span>
+        <SettingsButton
+          size="sm"
+          variant="ghost"
+          data-testid="settings-compaction-reset-default"
+          disabled={
+            compactionReadOnly ||
+            savingTarget === 'compaction-threshold' ||
+            (compactionDraftPct === DEFAULT_COMPACTION_THRESHOLD_PCT &&
+              committedCompactionPct === DEFAULT_COMPACTION_THRESHOLD_PCT)
+          }
+          onClick={handleResetCompactionThreshold}
+        >
+          {t('settings.memory.compaction.resetDefault')}
+        </SettingsButton>
+      </div>
+    </SettingsCard>
+  ) : null
 
   return (
     <div className={settingsControlsCss.sectionStack} data-apsis-settings-section="memory">
@@ -339,9 +440,15 @@ export function MemoryDefaultsSection({
       )}
 
       {state.status === 'loading' && !state.snapshot ? (
-        <SettingsEmptyState message={t('settings.common.loading')} />
+        <>
+          <SettingsEmptyState message={t('settings.common.loading')} />
+          {compactionCard}
+        </>
       ) : !state.available ? (
-        <SettingsEmptyState message={t('settings.common.unavailable')} />
+        <>
+          <SettingsEmptyState message={t('settings.common.unavailable')} />
+          {compactionCard}
+        </>
       ) : (
         <>
           {memoryReadOnly && (
@@ -528,6 +635,8 @@ export function MemoryDefaultsSection({
               </div>
             </SettingsDisclosure>
           </SettingsCard>
+
+          {compactionCard}
 
           {/* Embedding Engine Card */}
           <SettingsCard

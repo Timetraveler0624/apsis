@@ -2160,6 +2160,144 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
       })
     })
   })
+
+  it('W-07 + W-03: renders icon-only regenerate button with hover/focus capsule tooltip and portals archived preview card into [data-turn-tail] with zero DOM residue', async () => {
+    await withTestDom(async ({ doc, win, createFakeEvent }) => {
+      // Build realistic DSH turn-tail DOM structure: [data-turn-tail] > [data-clock="end"] > .actions
+      const turnTail = doc.createElement('div')
+      turnTail.setAttribute('data-turn-tail', 'true')
+      const clockRow = doc.createElement('div')
+      clockRow.setAttribute('data-clock', 'end')
+      const actionsRow = doc.createElement('div')
+      clockRow.appendChild(actionsRow)
+      turnTail.appendChild(clockRow)
+      doc.body.appendChild(turnTail)
+
+      const root = createRoot(actionsRow as unknown as Element)
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisRegenerateAction, {
+            isLastTurn: true,
+            running: false,
+            hasTools: false,
+            previousVersions: [
+              {
+                version: 1,
+                replacedAt: '2026-12-01T08:00:00Z',
+                startSeq: 1,
+                endSeq: 3,
+                assistantText: '第一版历史回复，应当独立排布在 [data-turn-tail] 下方不遮挡正文。',
+              },
+            ],
+            onRegenerate: vi.fn(async () => undefined),
+            t: tZh,
+          }),
+        )
+        await Promise.resolve()
+      })
+
+      // W-07: Icon-only button has empty visible textContent and preserves accessible label
+      const btn = actionsRow.querySelector('[data-apsis-regenerate-btn="true"]')!
+      expect(btn).not.toBeNull()
+      expect((btn.textContent ?? '').trim()).toBe('')
+      expect(btn.getAttribute('aria-label')).toBe(tZh('chat.message.regenerate'))
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+
+      // Touch pointerdown + pointerover + focus MUST NOT display hover tooltip
+      act(() => {
+        btn.dispatchEvent(
+          createFakeEvent('pointerdown', { bubbles: true, pointerType: 'touch' }),
+        )
+        btn.dispatchEvent(
+          createFakeEvent('pointerover', { bubbles: true, pointerType: 'touch', relatedTarget: null }),
+        )
+        btn.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+      act(() => {
+        btn.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
+
+      // Position near bottom viewport edge -> tooltip flips to `data-side="top"`
+      ;(win as unknown as { innerWidth: number; innerHeight: number }).innerWidth = 1280
+      ;(win as unknown as { innerWidth: number; innerHeight: number }).innerHeight = 720
+      ;(btn as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+        ({ left: 200, top: 670, right: 228, bottom: 698, width: 28, height: 28 } as DOMRect)
+
+      // Mouse pointerover displays dark capsule tooltip in document.body flipped above button
+      act(() => {
+        btn.dispatchEvent(
+          createFakeEvent('pointerover', { bubbles: true, pointerType: 'mouse', relatedTarget: null }),
+        )
+      })
+      const tooltip = doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')!
+      expect(tooltip).not.toBeNull()
+      expect(tooltip.getAttribute('role')).toBe('tooltip')
+      expect(tooltip.getAttribute('data-side')).toBe('top')
+      expect(tooltip.textContent).toBe(tZh('chat.message.regenerate'))
+
+      // Capture scroll dismisses tooltip cleanly so it never floats detached
+      act(() => {
+        win.dispatchEvent(createFakeEvent('scroll', { bubbles: false }))
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+
+      // Keyboard focus opens tooltip; window resize dismisses it
+      act(() => {
+        btn.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).not.toBeNull()
+      act(() => {
+        win.dispatchEvent(createFakeEvent('resize', { bubbles: false }))
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+
+      // Pointer leave dismisses tooltip cleanly
+      act(() => {
+        btn.dispatchEvent(
+          createFakeEvent('pointerover', { bubbles: true, pointerType: 'mouse', relatedTarget: null }),
+        )
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).not.toBeNull()
+      act(() => {
+        btn.dispatchEvent(
+          createFakeEvent('pointerout', { bubbles: true, pointerType: 'mouse', relatedTarget: null }),
+        )
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+
+      // W-03: Clicking '<' portals previewCard into a direct child host under [data-turn-tail], NOT inside [data-clock="end"]
+      const prevBtn = actionsRow.querySelector('[data-apsis-version-prev="true"]')!
+      act(() => {
+        prevBtn.click()
+      })
+      const previewHost = turnTail.querySelector('[data-apsis-version-preview-host="true"]')!
+      expect(previewHost).not.toBeNull()
+      expect(previewHost.parentNode).toBe(turnTail)
+      expect(clockRow.querySelector('[data-apsis-version-preview="true"]')).toBeNull()
+      const previewCard = previewHost.querySelector('[data-apsis-version-preview="true"]')!
+      expect(previewCard).not.toBeNull()
+      expect(previewCard.textContent).toContain('第一版历史回复')
+
+      // Returning to latest removes host cleanly (zero DOM residue)
+      act(() => {
+        previewCard.querySelector('[data-apsis-version-return-latest="true"]')!.click()
+      })
+      expect(turnTail.querySelector('[data-apsis-version-preview-host="true"]')).toBeNull()
+
+      // Re-open preview and unmount -> host is ALSO cleaned with zero DOM residue
+      act(() => {
+        prevBtn.click()
+      })
+      expect(turnTail.querySelector('[data-apsis-version-preview-host="true"]')).not.toBeNull()
+      act(() => {
+        root.unmount()
+      })
+      expect(turnTail.querySelector('[data-apsis-version-preview-host="true"]')).toBeNull()
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+    })
+  })
 })
 
 // ---------------------------------------------------------------------------

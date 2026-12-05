@@ -25,6 +25,10 @@ import {
   type SessionGroupMode,
   type SessionTimeBucket,
 } from './session-model.js'
+import {
+  ApsisArchivedSessionModal,
+  type ArchivedSessionHistoryPage,
+} from './ApsisArchivedSessionModal.js'
 import css from './ApsisSessionDrawer.module.css'
 
 export type SessionDrawerScope = 'character' | 'all'
@@ -56,6 +60,12 @@ export interface ApsisSessionDrawerProps {
   readonly onForkSession?: (sessionId: string) => void | Promise<void>
   readonly onHandoffToTask?: (sessionId: string) => void | Promise<void>
   readonly onArchiveSession?: (sessionId: string) => void | Promise<void>
+  readonly onUnarchiveSession?: (sessionId: string) => void | Promise<void>
+  readonly onRestoreAndOpenSession?: (sessionId: string) => void | Promise<void>
+  readonly loadArchivedHistory?: (
+    sessionId: string,
+    options?: { readonly beforeSeq?: number },
+  ) => Promise<ArchivedSessionHistoryPage>
   /** Required preview hook invoked BEFORE any cascade deletion confirmation. */
   readonly previewDeleteSession?: (
     sessionId: string,
@@ -151,6 +161,20 @@ const ARCHIVE_ICON = (
   </svg>
 )
 
+const UNARCHIVE_ICON = (
+  <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
+    <rect x="3" y="4" width="18" height="4" rx="1" />
+    <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8" />
+    <path d="M12 16v-5M9.5 13.5 12 11l2.5 2.5" />
+  </svg>
+)
+
+const CHEVRON_ICON = (
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <path d="m9 6 6 6-6 6" />
+  </svg>
+)
+
 const DELETE_ICON = (
   <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
     <path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6" />
@@ -194,6 +218,9 @@ export function ApsisSessionDrawer({
   onForkSession,
   onHandoffToTask,
   onArchiveSession,
+  onUnarchiveSession,
+  onRestoreAndOpenSession,
+  loadArchivedHistory,
   previewDeleteSession,
   deleteSession,
   memorySnapshot,
@@ -224,6 +251,8 @@ export function ApsisSessionDrawer({
   } | null>(null)
   const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null)
   const deleteRequestSeqRef = useRef(0)
+  const [archivedExpanded, setArchivedExpanded] = useState(false)
+  const [inspectedArchivedId, setInspectedArchivedId] = useState<string | null>(null)
 
   const effectiveScope: SessionDrawerScope =
     controlledScope ?? (activeCharacterId ? uncontrolledScope : 'all')
@@ -275,11 +304,40 @@ export function ApsisSessionDrawer({
       filterSessions(sessions, {
         scope: filterScope,
         query,
+        archivedMode: 'exclude',
         memorySnapshot,
         agentsSnapshot,
       }),
     [sessions, filterScope, query, memorySnapshot, agentsSnapshot],
   )
+
+  const archivedSessions = useMemo(
+    () =>
+      filterSessions(sessions, {
+        scope: filterScope,
+        query,
+        archivedMode: 'only',
+        memorySnapshot,
+        agentsSnapshot,
+      }),
+    [sessions, filterScope, query, memorySnapshot, agentsSnapshot],
+  )
+
+  const inspectedArchivedSession = useMemo(() => {
+    if (!inspectedArchivedId) return null
+    return (
+      sessions.find(s => s.id === inspectedArchivedId && Boolean(s.archived)) ?? null
+    )
+  }, [sessions, inspectedArchivedId])
+
+  useEffect(() => {
+    if (inspectedArchivedId !== null && inspectedArchivedSession === null) {
+      setInspectedArchivedId(null)
+    }
+  }, [inspectedArchivedId, inspectedArchivedSession])
+
+  const effectiveArchivedExpanded =
+    archivedExpanded || (query.trim().length > 0 && archivedSessions.length > 0)
 
   const groups = useMemo(
     () =>
@@ -342,14 +400,6 @@ export function ApsisSessionDrawer({
 
   const requestDelete = useCallback(
     (session: NavigationSessionItem) => {
-      const targetNorm = normalizeApsisSessionId(session.id)
-      if (normalizedActiveId && targetNorm === normalizedActiveId) {
-        setBlockedNotice({
-          reason: 'active',
-          message: t('drawer.action.deleteActiveBlocked'),
-        })
-        return
-      }
       if (session.running) {
         setBlockedNotice({
           reason: 'live',
@@ -417,7 +467,7 @@ export function ApsisSessionDrawer({
         },
       )
     },
-    [normalizedActiveId, memorySnapshot, agentsSnapshot, previewDeleteSession, t],
+    [memorySnapshot, agentsSnapshot, previewDeleteSession, t],
   )
 
   const handleConfirmDelete = useCallback(async () => {
@@ -501,28 +551,34 @@ export function ApsisSessionDrawer({
           <p className={css.dialogWarning} role="alert" data-apsis-delete-live="true">
             {t('drawer.delete.liveWarning')}
           </p>
-        ) : deleteModal.preview ? (
-          <>
-            <p className={css.dialogBody}>
-              {deleteModal.preview.cascadedSessionIds.length > 0
-                ? t('drawer.delete.summary', {
-                    count: deleteModal.preview.cascadedSessionIds.length,
-                  })
-                : t('drawer.delete.singleSummary')}
-            </p>
-            {deleteModal.preview.cascadedSessionIds.length > 0 && (
-              <ul className={css.cascadeList} data-apsis-cascade-list="true">
-                {deleteModal.preview.cascadedSessionIds.map(cid => (
-                  <li key={cid} className={css.cascadeItem}>
-                    {sessionTitleById.get(cid) ??
-                      sessionTitleById.get(normalizeApsisSessionId(cid)) ??
-                      cid}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </>
-        ) : null}
+        ) : deleteModal.preview ? (() => {
+          const targetNorm = normalizeApsisSessionId(deleteModal.session.id)
+          const derivedCascadeIds = deleteModal.preview.cascadedSessionIds.filter(
+            cid => normalizeApsisSessionId(cid) !== targetNorm,
+          )
+          return (
+            <>
+              <p className={css.dialogBody}>
+                {derivedCascadeIds.length > 0
+                  ? t('drawer.delete.summary', {
+                      count: derivedCascadeIds.length,
+                    })
+                  : t('drawer.delete.singleSummary')}
+              </p>
+              {derivedCascadeIds.length > 0 && (
+                <ul className={css.cascadeList} data-apsis-cascade-list="true">
+                  {derivedCascadeIds.map(cid => (
+                    <li key={cid} className={css.cascadeItem}>
+                      {sessionTitleById.get(cid) ??
+                        sessionTitleById.get(normalizeApsisSessionId(cid)) ??
+                        cid}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )
+        })() : null}
 
         {deleteModal.errorMessage && (
           <p className={css.dialogError} role="alert" data-apsis-delete-error="true">
@@ -684,193 +740,286 @@ export function ApsisSessionDrawer({
 
       {/* Session list */}
       <div className={css.list} role="list" data-apsis-session-list="true">
-        {groups.length === 0 ? (
+        {groups.length === 0 && archivedSessions.length === 0 ? (
           <div className={css.emptyState} data-apsis-drawer-empty="true">
             {query.trim().length > 0 ? t('drawer.search.empty') : t('drawer.empty')}
           </div>
         ) : (
-          groups.map(group => {
-            const heading =
-              group.kind === 'time' && group.timeBucket
-                ? t(timeBucketLocaleKey(group.timeBucket))
-                : group.label || t('drawer.workspace.unassigned')
+          <>
+            {groups.map(group => {
+              const heading =
+                group.kind === 'time' && group.timeBucket
+                  ? t(timeBucketLocaleKey(group.timeBucket))
+                  : group.label || t('drawer.workspace.unassigned')
 
-            return (
-              <div key={group.id} className={css.groupBlock} data-apsis-group-id={group.id}>
-                <div className={css.groupTitle}>
-                  <span>{heading}</span>
-                  <span className={css.groupCount}>{group.sessions.length}</span>
+              return (
+                <div key={group.id} className={css.groupBlock} data-apsis-group-id={group.id}>
+                  <div className={css.groupTitle}>
+                    <span>{heading}</span>
+                    <span className={css.groupCount}>{group.sessions.length}</span>
+                  </div>
+
+                  {group.sessions.map(session => {
+                    const isActive =
+                      normalizedActiveId.length > 0 &&
+                      normalizeApsisSessionId(session.id) === normalizedActiveId
+                    const isRenaming = renamingId === session.id
+                    const titleText = session.title?.trim() || t('drawer.untitled')
+                    const isTaskLike =
+                      session.modeKind === 'task' || session.modeKind === 'creator'
+                    const canHandoff = !isTaskLike && Boolean(onHandoffToTask)
+
+                    return (
+                      <div
+                        key={session.id}
+                        role="listitem"
+                        className={cx(css.row, isActive && css.rowActive)}
+                        data-apsis-session-row={session.id}
+                        data-active={isActive ? 'true' : 'false'}
+                        data-running={session.running ? 'true' : 'false'}
+                        data-pinned={session.pinned ? 'true' : 'false'}
+                      >
+                        {isRenaming ? (
+                          <div className={css.renameRow}>
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              className={css.renameInput}
+                              data-apsis-rename-input="true"
+                              value={renameDraft}
+                              aria-label={t('drawer.action.rename')}
+                              onChange={event => setRenameDraft(event.target.value)}
+                              onKeyDown={event => handleRenameKeyDown(event, session.id)}
+                            />
+                            <button
+                              type="button"
+                              className={css.actBtn}
+                              aria-label={t('drawer.action.renameSave')}
+                              title={t('drawer.action.renameSave')}
+                              onClick={() => commitRename(session.id)}
+                            >
+                              {CHECK_ICON}
+                            </button>
+                            <button
+                              type="button"
+                              className={css.actBtn}
+                              aria-label={t('drawer.action.renameCancel')}
+                              title={t('drawer.action.renameCancel')}
+                              onClick={cancelRename}
+                            >
+                              {CLOSE_ICON}
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className={css.rowTrigger}
+                              aria-current={isActive ? 'page' : undefined}
+                              onClick={() => onSelectSession?.(session.id)}
+                            >
+                              <span
+                                className={cx(
+                                  css.statusDot,
+                                  session.running && css.statusDotRunning,
+                                )}
+                                aria-hidden="true"
+                              />
+                              <span className={css.rowMain}>
+                                <span className={css.rowTitle}>{titleText}</span>
+                                {(session.isFork ||
+                                  isTaskLike ||
+                                  session.running ||
+                                  session.pinned) && (
+                                  <span className={css.rowMeta}>
+                                    {session.running && (
+                                      <span className={cx(css.badge, css.badgeRunning)}>
+                                        {t('drawer.badge.running')}
+                                      </span>
+                                    )}
+                                    {session.isFork && (
+                                      <span className={css.badge}>{t('drawer.badge.fork')}</span>
+                                    )}
+                                    {isTaskLike && (
+                                      <span className={cx(css.badge, css.badgeTask)}>
+                                        {t('drawer.badge.task')}
+                                      </span>
+                                    )}
+                                    {session.pinned && (
+                                      <span className={css.badge}>{t('drawer.action.pin')}</span>
+                                    )}
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+
+                            <div className={css.rowActions} role="group" aria-label={titleText}>
+                              {onTogglePinSession && (
+                                <button
+                                  type="button"
+                                  className={cx(css.actBtn, session.pinned && css.actBtnOn)}
+                                  data-apsis-row-action="pin"
+                                  aria-label={
+                                    session.pinned
+                                      ? t('drawer.action.unpin')
+                                      : t('drawer.action.pin')
+                                  }
+                                  title={
+                                    session.pinned
+                                      ? t('drawer.action.unpin')
+                                      : t('drawer.action.pin')
+                                  }
+                                  onClick={() => {
+                                    void onTogglePinSession(session.id, !session.pinned)
+                                  }}
+                                >
+                                  {PIN_ICON}
+                                </button>
+                              )}
+                              {onRenameSession && (
+                                <button
+                                  type="button"
+                                  className={css.actBtn}
+                                  data-apsis-row-action="rename"
+                                  aria-label={t('drawer.action.rename')}
+                                  title={t('drawer.action.rename')}
+                                  onClick={() => startRename(session)}
+                                >
+                                  {RENAME_ICON}
+                                </button>
+                              )}
+                              {onForkSession && (
+                                <button
+                                  type="button"
+                                  className={css.actBtn}
+                                  data-apsis-row-action="fork"
+                                  aria-label={t('drawer.action.fork')}
+                                  title={t('drawer.action.fork')}
+                                  onClick={() => {
+                                    void onForkSession(session.id)
+                                  }}
+                                >
+                                  {FORK_ICON}
+                                </button>
+                              )}
+                              {canHandoff && (
+                                <button
+                                  type="button"
+                                  className={css.actBtn}
+                                  data-apsis-row-action="handoff"
+                                  aria-label={t('drawer.action.handoffTask')}
+                                  title={t('drawer.action.handoffTask')}
+                                  onClick={() => {
+                                    void onHandoffToTask?.(session.id)
+                                  }}
+                                >
+                                  {HANDOFF_ICON}
+                                </button>
+                              )}
+                              {onArchiveSession && (
+                                <button
+                                  type="button"
+                                  className={css.actBtn}
+                                  data-apsis-row-action="archive"
+                                  aria-label={t('drawer.action.archive')}
+                                  title={t('drawer.action.archive')}
+                                  onClick={() => {
+                                    void onArchiveSession(session.id)
+                                  }}
+                                >
+                                  {ARCHIVE_ICON}
+                                </button>
+                              )}
+                              {(previewDeleteSession || deleteSession) && (
+                                <button
+                                  type="button"
+                                  className={cx(css.actBtn, css.actBtnDanger)}
+                                  data-apsis-row-action="delete"
+                                  aria-label={t('drawer.action.delete')}
+                                  title={t('drawer.action.delete')}
+                                  onClick={() => requestDelete(session)}
+                                >
+                                  {DELETE_ICON}
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
+              )
+            })}
 
-                {group.sessions.map(session => {
-                  const isActive =
-                    normalizedActiveId.length > 0 &&
-                    normalizeApsisSessionId(session.id) === normalizedActiveId
-                  const isRenaming = renamingId === session.id
-                  const titleText = session.title?.trim() || t('drawer.untitled')
-                  const isTaskLike =
-                    session.modeKind === 'task' || session.modeKind === 'creator'
-                  const canHandoff = !isTaskLike && Boolean(onHandoffToTask)
-
-                  return (
-                    <div
-                      key={session.id}
-                      role="listitem"
-                      className={cx(css.row, isActive && css.rowActive)}
-                      data-apsis-session-row={session.id}
-                      data-active={isActive ? 'true' : 'false'}
-                      data-running={session.running ? 'true' : 'false'}
-                      data-pinned={session.pinned ? 'true' : 'false'}
+            {archivedSessions.length > 0 && (
+              <div className={css.archivedSection} data-apsis-archived-section="true">
+                <button
+                  type="button"
+                  className={css.archivedToggle}
+                  data-apsis-archived-toggle="true"
+                  aria-expanded={effectiveArchivedExpanded}
+                  onClick={() => setArchivedExpanded(prev => !prev)}
+                >
+                  <span className={css.archivedToggleLeft}>
+                    <span
+                      className={cx(
+                        css.archivedChevron,
+                        effectiveArchivedExpanded && css.archivedChevronOpen,
+                      )}
+                      aria-hidden="true"
                     >
-                      {isRenaming ? (
-                        <div className={css.renameRow}>
-                          <input
-                            ref={renameInputRef}
-                            type="text"
-                            className={css.renameInput}
-                            data-apsis-rename-input="true"
-                            value={renameDraft}
-                            aria-label={t('drawer.action.rename')}
-                            onChange={event => setRenameDraft(event.target.value)}
-                            onKeyDown={event => handleRenameKeyDown(event, session.id)}
-                          />
-                          <button
-                            type="button"
-                            className={css.actBtn}
-                            aria-label={t('drawer.action.renameSave')}
-                            title={t('drawer.action.renameSave')}
-                            onClick={() => commitRename(session.id)}
-                          >
-                            {CHECK_ICON}
-                          </button>
-                          <button
-                            type="button"
-                            className={css.actBtn}
-                            aria-label={t('drawer.action.renameCancel')}
-                            title={t('drawer.action.renameCancel')}
-                            onClick={cancelRename}
-                          >
-                            {CLOSE_ICON}
-                          </button>
-                        </div>
-                      ) : (
-                        <>
+                      {CHEVRON_ICON}
+                    </span>
+                    <span>{t('drawer.archived.section')}</span>
+                  </span>
+                  <span className={css.groupCount}>{archivedSessions.length}</span>
+                </button>
+
+                {effectiveArchivedExpanded && (
+                  <div className={css.archivedList} data-apsis-archived-list="true">
+                    {archivedSessions.map(session => {
+                      const titleText = session.title?.trim() || t('drawer.untitled')
+                      return (
+                        <div
+                          key={session.id}
+                          role="listitem"
+                          className={cx(css.row, css.rowArchived)}
+                          data-apsis-session-row={session.id}
+                          data-archived="true"
+                          data-active="false"
+                          data-running={session.running ? 'true' : 'false'}
+                        >
                           <button
                             type="button"
                             className={css.rowTrigger}
-                            aria-current={isActive ? 'page' : undefined}
-                            onClick={() => onSelectSession?.(session.id)}
+                            title={t('drawer.action.inspectArchived')}
+                            onClick={() => setInspectedArchivedId(session.id)}
                           >
-                            <span
-                              className={cx(
-                                css.statusDot,
-                                session.running && css.statusDotRunning,
-                              )}
-                              aria-hidden="true"
-                            />
+                            <span className={css.statusDot} aria-hidden="true" />
                             <span className={css.rowMain}>
                               <span className={css.rowTitle}>{titleText}</span>
-                              {(session.isFork ||
-                                isTaskLike ||
-                                session.running ||
-                                session.pinned) && (
-                                <span className={css.rowMeta}>
-                                  {session.running && (
-                                    <span className={cx(css.badge, css.badgeRunning)}>
-                                      {t('drawer.badge.running')}
-                                    </span>
-                                  )}
-                                  {session.isFork && (
-                                    <span className={css.badge}>{t('drawer.badge.fork')}</span>
-                                  )}
-                                  {isTaskLike && (
-                                    <span className={cx(css.badge, css.badgeTask)}>
-                                      {t('drawer.badge.task')}
-                                    </span>
-                                  )}
-                                  {session.pinned && (
-                                    <span className={css.badge}>{t('drawer.action.pin')}</span>
-                                  )}
+                              <span className={css.rowMeta}>
+                                <span className={cx(css.badge, css.badgeArchived)}>
+                                  {t('drawer.archived.badge')}
                                 </span>
-                              )}
+                              </span>
                             </span>
                           </button>
 
                           <div className={css.rowActions} role="group" aria-label={titleText}>
-                            {onTogglePinSession && (
-                              <button
-                                type="button"
-                                className={cx(css.actBtn, session.pinned && css.actBtnOn)}
-                                data-apsis-row-action="pin"
-                                aria-label={
-                                  session.pinned
-                                    ? t('drawer.action.unpin')
-                                    : t('drawer.action.pin')
-                                }
-                                title={
-                                  session.pinned
-                                    ? t('drawer.action.unpin')
-                                    : t('drawer.action.pin')
-                                }
-                                onClick={() => {
-                                  void onTogglePinSession(session.id, !session.pinned)
-                                }}
-                              >
-                                {PIN_ICON}
-                              </button>
-                            )}
-                            {onRenameSession && (
+                            {onUnarchiveSession && (
                               <button
                                 type="button"
                                 className={css.actBtn}
-                                data-apsis-row-action="rename"
-                                aria-label={t('drawer.action.rename')}
-                                title={t('drawer.action.rename')}
-                                onClick={() => startRename(session)}
-                              >
-                                {RENAME_ICON}
-                              </button>
-                            )}
-                            {onForkSession && (
-                              <button
-                                type="button"
-                                className={css.actBtn}
-                                data-apsis-row-action="fork"
-                                aria-label={t('drawer.action.fork')}
-                                title={t('drawer.action.fork')}
+                                data-apsis-row-action="unarchive"
+                                aria-label={t('drawer.action.unarchive')}
+                                title={t('drawer.action.unarchive')}
                                 onClick={() => {
-                                  void onForkSession(session.id)
+                                  void onUnarchiveSession(session.id)
                                 }}
                               >
-                                {FORK_ICON}
-                              </button>
-                            )}
-                            {canHandoff && (
-                              <button
-                                type="button"
-                                className={css.actBtn}
-                                data-apsis-row-action="handoff"
-                                aria-label={t('drawer.action.handoffTask')}
-                                title={t('drawer.action.handoffTask')}
-                                onClick={() => {
-                                  void onHandoffToTask?.(session.id)
-                                }}
-                              >
-                                {HANDOFF_ICON}
-                              </button>
-                            )}
-                            {onArchiveSession && (
-                              <button
-                                type="button"
-                                className={css.actBtn}
-                                data-apsis-row-action="archive"
-                                aria-label={t('drawer.action.archive')}
-                                title={t('drawer.action.archive')}
-                                onClick={() => {
-                                  void onArchiveSession(session.id)
-                                }}
-                              >
-                                {ARCHIVE_ICON}
+                                {UNARCHIVE_ICON}
                               </button>
                             )}
                             {(previewDeleteSession || deleteSession) && (
@@ -878,24 +1027,48 @@ export function ApsisSessionDrawer({
                                 type="button"
                                 className={cx(css.actBtn, css.actBtnDanger)}
                                 data-apsis-row-action="delete"
-                                aria-label={t('drawer.action.delete')}
-                                title={t('drawer.action.delete')}
+                                aria-label={t('drawer.action.deletePermanent')}
+                                title={t('drawer.action.deletePermanent')}
                                 onClick={() => requestDelete(session)}
                               >
                                 {DELETE_ICON}
                               </button>
                             )}
                           </div>
-                        </>
-                      )}
-                    </div>
-                  )
-                })}
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
-            )
-          })
+            )}
+          </>
         )}
       </div>
+
+      {inspectedArchivedSession && (
+        <ApsisArchivedSessionModal
+          session={inspectedArchivedSession}
+          loadHistory={loadArchivedHistory}
+          onUnarchive={onUnarchiveSession}
+          onRestoreAndOpen={
+            onRestoreAndOpenSession ??
+            (onUnarchiveSession
+              ? async sid => {
+                  await onUnarchiveSession(sid)
+                  onSelectSession?.(sid)
+                }
+              : undefined)
+          }
+          onRequestDelete={
+            previewDeleteSession || deleteSession ? session => requestDelete(session) : undefined
+          }
+          onClose={() => setInspectedArchivedId(null)}
+          themeAttr={resolveThemeAttr()}
+          portalDialog={portalDialog}
+          t={t}
+        />
+      )}
 
       {deleteDialogNode &&
         (portalDialog && typeof document !== 'undefined' && document.body

@@ -59,6 +59,7 @@ import {
   ApsisLeftRail,
   ApsisSessionDrawer,
   buildCharacterNavItems,
+  extractArchivedMessagesFromRecords,
   filterSessions,
   findLatestSessionForAgent,
   fuzzyMatchSession,
@@ -1310,15 +1311,32 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
       expect(onHandoffToTask).toHaveBeenCalledWith('s_beta_1')
       expect(onArchiveSession).toHaveBeenCalledWith('s_beta_1')
 
-      // Active session delete is strictly intercepted without opening delete confirmation or calling deleteSession
-      act(() => {
+      // W-01: Active IDLE session CAN open delete confirmation; self-only cascadedSessionIds renders singleSummary (no derived list)
+      previewDeleteSession.mockResolvedValueOnce({
+        sessionId: 's_alpha_1',
+        agentId: 'agent_a',
+        cascadedSessionIds: ['s_alpha_1'],
+        affectedAgentIds: ['agent_a'],
+        isLive: false,
+      })
+      await act(async () => {
         container
           .querySelector('[data-apsis-session-row="s_alpha_1"]')!
           .querySelector('[data-apsis-row-action="delete"]')!
           .click()
+        await Promise.resolve()
       })
-      expect(container.querySelector('[data-apsis-delete-blocked="active"]')).not.toBeNull()
-      expect(previewDeleteSession).not.toHaveBeenCalled()
+      expect(container.querySelector('[data-apsis-delete-blocked]')).toBeNull()
+      expect(previewDeleteSession).toHaveBeenCalledWith('s_alpha_1', 'agent_a')
+      const activeIdleDialog = container.querySelector('[data-apsis-delete-dialog="true"]')!
+      expect(activeIdleDialog).not.toBeNull()
+      expect(activeIdleDialog.textContent).toContain(tZh('drawer.delete.singleSummary'))
+      expect(activeIdleDialog.querySelector('[data-apsis-cascade-list="true"]')).toBeNull()
+      // Close dialog via Escape before continuing
+      act(() => {
+        doc.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      expect(container.querySelector('[data-apsis-delete-dialog="true"]')).toBeNull()
       expect(deleteSession).not.toHaveBeenCalled()
 
       // Running session delete is strictly intercepted
@@ -2760,6 +2778,520 @@ describe('Round 2 Review Fixes — H6, M6, M12, M13, M16, Low 1 & Low 2', () => 
         })
         expect(layoutStore.getState().floatingDrawerOpen).toBe(false)
       }
+
+      act(() => {
+        root.unmount()
+      })
+    })
+  })
+
+  it('W-02: filterSessions archivedMode & extractArchivedMessagesFromRecords parse cold history cleanly', () => {
+    const mixed: readonly NavigationSessionItem[] = [
+      { id: 's_live', title: 'Active Chat', agentId: 'agent_a', updatedAt: 200, archived: false },
+      { id: 's_arch_1', title: 'Archived Note', agentId: 'agent_a', updatedAt: 100, archived: true },
+      { id: 's_arch_2', title: 'Other Archived', agentId: 'agent_b', updatedAt: 150, archived: true },
+    ]
+    expect(filterSessions(mixed, { scope: 'all' }).map(s => s.id)).toEqual(['s_live'])
+    expect(filterSessions(mixed, { scope: 'all', archivedMode: 'include' }).map(s => s.id)).toEqual([
+      's_live',
+      's_arch_2',
+      's_arch_1',
+    ])
+    expect(filterSessions(mixed, { scope: 'all', archivedMode: 'only' }).map(s => s.id)).toEqual([
+      's_arch_2',
+      's_arch_1',
+    ])
+    expect(filterSessions(mixed, { scope: 'agent_a', archivedMode: 'only' }).map(s => s.id)).toEqual([
+      's_arch_1',
+    ])
+
+    const parsed = extractArchivedMessagesFromRecords(
+      [
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 9,
+            time: 999,
+            data: {
+              source: { kind: 'compact-checkpoint' },
+              content: [{ type: 'text', text: '<compacted-summary>hidden checkpoint</compacted-summary>' }],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 10,
+            time: 1000,
+            data: {
+              source: { kind: 'apsis:memory-recall' },
+              content: [{ type: 'text', text: '[internal recall should be hidden]' }],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 11,
+            time: 1001,
+            data: {
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: '旧雨夜话题开场' }],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq: 12,
+            time: 1002,
+            data: {
+              message: {
+                content: [{ type: 'text', text: '被重新生成替代的旧版回答 v1' }],
+              },
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 13,
+            time: 1003,
+            surfaceOp: { op: 'replace', startSeq: 11, endSeq: 12 },
+            data: {
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: '旧雨夜话题开场' }],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'assistant/message',
+            seq: 14,
+            time: 1004,
+            data: {
+              message: {
+                content: [{ type: 'text', text: '这是归档会话里的最终保留回复 v2。' }],
+              },
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 15,
+            time: 1005,
+            data: {
+              source: { kind: 'user' },
+              content: [{ type: 'image', url: 'data:image/png;base64,AAA' }],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 16,
+            time: 1006,
+            data: {
+              source: { kind: 'user' },
+              content: [{ type: 'file', name: 'spec.pdf' }],
+            },
+          },
+        },
+      ],
+      {
+        imagePlaceholder: tZh('drawer.archived.imagePlaceholder'),
+        attachmentPlaceholder: tZh('drawer.archived.attachmentPlaceholder'),
+      },
+    )
+    expect(parsed.oldestSeq).toBe(9)
+    expect(parsed.replacedRanges).toEqual([{ startSeq: 11, endSeq: 12 }])
+    expect(parsed.messages).toEqual([
+      { id: 'user-13', role: 'user', text: '旧雨夜话题开场', time: 1003, seq: 13 },
+      {
+        id: 'assistant-14',
+        role: 'assistant',
+        text: '这是归档会话里的最终保留回复 v2。',
+        time: 1004,
+        seq: 14,
+      },
+      { id: 'user-15', role: 'user', text: '[图片]', time: 1005, seq: 15 },
+      { id: 'user-16', role: 'user', text: '[附件]', time: 1006, seq: 16 },
+    ])
+  })
+
+  it('W-01 + W-02: drawer collapsible archived section supports cold inspection, unarchive, restore & open, and active-idle deletion via bridge', async () => {
+    await mountInteractiveAsync(async ({ doc }) => {
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const root = createRoot(container as unknown as Element)
+
+      const sessionsStore = createMutableStore({
+        ids: ['s_active_idle', 's_archived_old'],
+        byId: {
+          s_active_idle: {
+            id: 's_active_idle',
+            title: 'Current Idle Chat',
+            updatedAt: 2000,
+            running: false,
+            blank: false,
+            retainedBy: { mainView: 1 },
+          },
+          s_archived_old: {
+            id: 's_archived_old',
+            title: 'Archived Design Memo',
+            updatedAt: 1000,
+            running: false,
+            blank: false,
+          },
+        },
+      })
+      const workspacesStore = createMutableStore({
+        items: [],
+        archivedSessionIds: ['s_archived_old'],
+        pinnedSessionIds: [],
+      })
+      const agentsStore = createStaticStore({
+        defaultAgentId: 'agent_a',
+        activeAgentId: 'agent_a',
+        profiles: [{ id: 'agent_a', displayName: 'Alpha' }],
+      })
+      const memoryStore = createStaticStore({
+        sessionAgents: {
+          s_active_idle: 'agent_a',
+          s_archived_old: 'agent_a',
+        },
+      })
+
+      const refreshSessions = vi.fn(async () => {})
+      const openSession = vi.fn(async () => {})
+      const startSession = vi.fn(async () => {})
+      const unarchiveSession = vi.fn(async () => {})
+      const selectPanel = vi.fn()
+      const deleteSession = vi.fn(async (sessionId: string) => ({
+        sessionId,
+        agentId: 'agent_a',
+        cascadedSessionIds: [sessionId],
+        deletedItemIds: [],
+      }))
+      const previewDeleteSession = vi.fn(async (sessionId: string) => ({
+        sessionId,
+        agentId: 'agent_a',
+        cascadedSessionIds: [sessionId],
+        affectedAgentIds: ['agent_a'],
+        isLive: false,
+      }))
+      const pageLoader = vi.fn(async (req?: { readonly beforeSeq?: number }) => {
+        // First page: tool-only / internal records (0 visible text messages) with `hasMore: true`
+        if (req?.beforeSeq === undefined) {
+          return {
+            ok: true,
+            value: {
+              hasMore: true,
+              records: [
+                {
+                  type: 'event',
+                  event: {
+                    type: 'user/message',
+                    seq: 10,
+                    time: 1005,
+                    data: {
+                      source: { kind: 'apsis:memory-recall' },
+                      content: [{ type: 'text', text: '[internal recall]' }],
+                    },
+                  },
+                },
+              ],
+            },
+          }
+        }
+        // Second page (`beforeSeq: 10`): older visible messages
+        return {
+          ok: true,
+          value: {
+            hasMore: false,
+            records: [
+              {
+                type: 'event',
+                event: {
+                  type: 'user/message',
+                  seq: 1,
+                  time: 1000,
+                  data: { source: { kind: 'user' }, content: [{ type: 'text', text: '归档前的提问' }] },
+                },
+              },
+              {
+                type: 'event',
+                event: {
+                  type: 'assistant/message',
+                  seq: 2,
+                  time: 1001,
+                  data: {
+                    message: { content: [{ type: 'text', text: '归档前的答复' }] },
+                  },
+                },
+              },
+            ],
+          },
+        }
+      })
+
+      const ctx: SpatialShellContextLike = {
+        get(name: string) {
+          if (name === 'sessions') return { list: sessionsStore, refresh: refreshSessions }
+          if (name === 'workspaces') return { list: workspacesStore }
+          if (name === 'uiWorkspace') {
+            return { openSession, startSession, unarchiveSession }
+          }
+          // Match real DSH 0.2.2-rc.3 gateway: dotted `'remote.session'` service, while raw `'remote'`
+          // throws on uninjected `.session` property access (Cordis 4 behavior).
+          if (name === 'remote.session') return { page: pageLoader }
+          if (name === 'remote') {
+            return {
+              get session() {
+                throw new Error('property remote.session is not injected')
+              },
+            }
+          }
+          if (name === 'apsisAgentProfileClient') return { store: agentsStore }
+          if (name === 'apsisMemoryClient') {
+            return { store: memoryStore, previewDeleteSession, deleteSession }
+          }
+          if (name === 'apsisCoreInfraClient') return { store: createStaticStore(null) }
+          return undefined
+        },
+      }
+
+      const layoutStore = createApsisLayoutStore({
+        initialWidth: 1360,
+        initialPosture: 'focus',
+        spatialRailEnabled: true,
+        storage: createMemoryStorage(),
+      })
+
+      let latestBridge: ReturnType<typeof useSpatialShellBridge> | null = null
+      function BridgeHost() {
+        const shellRef = useRef<HTMLDivElement | null>(null)
+        const snap = layoutStore.getState()
+        const bridge = useSpatialShellBridge({
+          ctx,
+          layoutStore,
+          layout: { selectPanel },
+          activePanelId: null,
+          posture: snap.posture,
+          drawerPinned: true,
+          floatingDrawerOpen: false,
+          shellRef,
+          hasSlotError: false,
+          t: tZh,
+        })
+        latestBridge = bridge
+        return createElement('div', { ref: shellRef }, bridge.sessionDrawerContent)
+      }
+
+      act(() => {
+        root.render(createElement(BridgeHost))
+      })
+
+      // Bridge preserves archived session with `archived: true`
+      const navList = latestBridge!.getNavigationSessions()
+      expect(navList.find(s => s.id === 's_archived_old')?.archived).toBe(true)
+      expect(navList.find(s => s.id === 's_active_idle')?.archived).toBe(false)
+
+      // Drawer renders collapsed archived toggle showing count 1
+      const archivedToggle = container.querySelector('[data-apsis-archived-toggle="true"]')!
+      expect(archivedToggle).not.toBeNull()
+      expect(archivedToggle.textContent).toContain('已归档')
+      expect(archivedToggle.textContent).toContain('1')
+      expect(container.querySelector('[data-apsis-archived-list="true"]')).toBeNull()
+
+      // Expand archived section -> click archived row -> read-only modal loads via dotted `'remote.session'`
+      act(() => {
+        archivedToggle.click()
+      })
+      const archivedRow = container.querySelector('[data-apsis-session-row="s_archived_old"]')!
+      expect(archivedRow).not.toBeNull()
+      expect(archivedRow.getAttribute('data-archived')).toBe('true')
+
+      await act(async () => {
+        archivedRow.querySelector('button')!.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(pageLoader).toHaveBeenCalledWith({
+        address: { kind: 'session', sessionId: 's_archived_old' },
+        maxMessages: 80,
+      })
+      const archivedModal = doc.body.querySelector('[data-apsis-archived-modal="true"]')!
+      expect(archivedModal).not.toBeNull()
+      // Peer-review P2: even when latest page has 0 visible text messages, `hasMore: true` still shows "Load earlier"
+      const loadOlderBtn = archivedModal.querySelector('[data-apsis-archived-load-older="true"]')!
+      expect(loadOlderBtn).not.toBeNull()
+      await act(async () => {
+        loadOlderBtn.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(pageLoader).toHaveBeenLastCalledWith({
+        address: { kind: 'session', sessionId: 's_archived_old' },
+        maxMessages: 80,
+        beforeSeq: 10,
+      })
+      expect(archivedModal.textContent).toContain('归档前的提问')
+      expect(archivedModal.textContent).toContain('归档前的答复')
+
+      // Peer-review P2: external unarchive clears stale `inspectedArchivedId` so later re-archiving does not auto-reopen modal
+      act(() => {
+        workspacesStore.set({ items: [], archivedSessionIds: [], pinnedSessionIds: [] })
+      })
+      expect(doc.body.querySelector('[data-apsis-archived-modal="true"]')).toBeNull()
+      act(() => {
+        workspacesStore.set({
+          items: [],
+          archivedSessionIds: ['s_archived_old'],
+          pinnedSessionIds: [],
+        })
+      })
+      expect(doc.body.querySelector('[data-apsis-archived-modal="true"]')).toBeNull()
+
+      // Re-open archived modal and click "还原并打开" -> unarchiveSession + openSession + modal closes
+      await act(async () => {
+        container
+          .querySelector('[data-apsis-session-row="s_archived_old"]')!
+          .querySelector('button')!
+          .click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      const reopenedModal = doc.body.querySelector('[data-apsis-archived-modal="true"]')!
+      expect(reopenedModal).not.toBeNull()
+      await act(async () => {
+        reopenedModal.querySelector('[data-apsis-archived-restore-open="true"]')!.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(unarchiveSession).toHaveBeenCalledWith('s_archived_old')
+      expect(openSession).toHaveBeenCalledWith('s_archived_old')
+      expect(doc.body.querySelector('[data-apsis-archived-modal="true"]')).toBeNull()
+
+      // W-01: Delete the currently active IDLE session -> preview -> confirm -> refresh + navigate home + startSession
+      await act(async () => {
+        container
+          .querySelector('[data-apsis-session-row="s_active_idle"]')!
+          .querySelector('[data-apsis-row-action="delete"]')!
+          .click()
+        await Promise.resolve()
+      })
+      const deleteDialog = doc.body.querySelector('[data-apsis-delete-dialog="true"]')!
+      expect(deleteDialog).not.toBeNull()
+      await act(async () => {
+        deleteDialog.querySelector('[data-apsis-delete-confirm="true"]')!.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(deleteSession).toHaveBeenCalledWith('s_active_idle', {
+        agentId: 'agent_a',
+        forbidLive: true,
+        activeSessionId: 's_active_idle',
+      })
+      expect(refreshSessions).toHaveBeenCalledTimes(1)
+      expect(selectPanel).toHaveBeenCalledWith(null)
+      expect(layoutStore.getState().posture).toBe('home')
+      expect(startSession).toHaveBeenCalledTimes(1)
+
+      // Codex #8A: Switching from session A -> B while A's delete is in-flight MUST NOT pull user off B!
+      startSession.mockClear()
+      let resolveSlowDelete!: (val: {
+        sessionId: string
+        agentId: string
+        cascadedSessionIds: string[]
+        deletedItemIds: string[]
+      }) => void
+      deleteSession.mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            resolveSlowDelete = resolve
+          }),
+      )
+      act(() => {
+        layoutStore.setPosture('focus')
+        sessionsStore.set({
+          ids: ['s_a', 's_b'],
+          byId: {
+            s_a: {
+              id: 's_a',
+              title: 'Session A',
+              updatedAt: 3000,
+              running: false,
+              blank: false,
+              retainedBy: { mainView: 1 },
+            },
+            s_b: {
+              id: 's_b',
+              title: 'Session B',
+              updatedAt: 2500,
+              running: false,
+              blank: false,
+            },
+          },
+        })
+      })
+      await act(async () => {
+        container
+          .querySelector('[data-apsis-session-row="s_a"]')!
+          .querySelector('[data-apsis-row-action="delete"]')!
+          .click()
+        await Promise.resolve()
+      })
+      const slowDialog = doc.body.querySelector('[data-apsis-delete-dialog="true"]')!
+      act(() => {
+        slowDialog.querySelector('[data-apsis-delete-confirm="true"]')!.click()
+      })
+      // User switches active view to Session B BEFORE slow delete resolves
+      act(() => {
+        sessionsStore.set({
+          ids: ['s_a', 's_b'],
+          byId: {
+            s_a: { id: 's_a', title: 'Session A', updatedAt: 3000, running: false, blank: false },
+            s_b: {
+              id: 's_b',
+              title: 'Session B',
+              updatedAt: 2500,
+              running: false,
+              blank: false,
+              retainedBy: { mainView: 1 },
+            },
+          },
+        })
+      })
+      await act(async () => {
+        resolveSlowDelete({
+          sessionId: 's_a',
+          agentId: 'agent_a',
+          cascadedSessionIds: ['s_a'],
+          deletedItemIds: [],
+        })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(layoutStore.getState().posture).toBe('focus')
+      expect(startSession).not.toHaveBeenCalled()
+
+      // Codex #8B: Multi-tab removal — if currently focused Session B disappears from `sessions.byId`,
+      // this tab recovers cleanly to `'home'` and calls `startSession()`.
+      act(() => {
+        sessionsStore.set({ ids: [], byId: {} })
+      })
+      expect(layoutStore.getState().posture).toBe('home')
+      expect(startSession).toHaveBeenCalledTimes(1)
 
       act(() => {
         root.unmount()

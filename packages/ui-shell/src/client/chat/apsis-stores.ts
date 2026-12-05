@@ -211,12 +211,20 @@ export interface ApsisUsageLedgerSnapshotLike {
   readonly updatedAt?: number
 }
 
+export interface ApsisCompactionConfigSnapshotLike {
+  readonly autoThresholdRatio?: number
+  readonly defaultThresholdRatio?: number
+  readonly minThresholdRatio?: number
+  readonly maxThresholdRatio?: number
+}
+
 export interface ApsisCoreInfraSnapshotLike {
   readonly revision?: number
   readonly runtime?: ApsisRuntimeInfoLike
   readonly scheduler?: ApsisSchedulerSnapshotLike
   readonly modelSlots?: ApsisModelSlotsSnapshotLike
   readonly usage?: ApsisUsageLedgerSnapshotLike
+  readonly compaction?: ApsisCompactionConfigSnapshotLike
   readonly lastError?: ApsisLastErrorLike | null
 }
 

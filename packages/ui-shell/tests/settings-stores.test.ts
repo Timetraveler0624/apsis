@@ -633,6 +633,14 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     expect(adapter.memory.state.getSnapshot().agentDefaults.allowUncExternalPersona).toBe(true)
     await adapter.memory.updateGroupDefaultField('defaultMaxRelayHops', 5)
     expect(adapter.memory.state.getSnapshot().groupDefaults.defaultMaxRelayHops).toBe(5)
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
+    await adapter.memory.updateCompactionThresholdRatio(0.65)
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.65)
+    expect(adapter.budget.state.getSnapshot().snapshot?.compaction?.autoThresholdRatio).toBe(0.65)
+    await adapter.memory.updateCompactionThresholdRatio(0.05)
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.15)
+    await adapter.memory.updateCompactionThresholdRatio(0.95)
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.85)
 
     // 5. Budget & pagination
     await adapter.budget.updateBudgetField('dailyBackgroundTokenBudget', 750_000)
@@ -971,6 +979,27 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
       { op: 'set', path: ['embedding', 'hfEndpoint'], value: 'https://hf-mirror.com' },
     ])
     expect(memRefresh).toHaveBeenCalled()
+
+    // W-09: Auto-compaction threshold reads core-infra snapshot/form, clamps to [0.15, 0.85], and persists via apsis-core-infra form
+    expect(adapter.memory.state.getSnapshot().compactionAvailable).toBe(true)
+    expect(adapter.memory.state.getSnapshot().compactionWritable).toBe(true)
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.3)
+    coreStore.set({
+      ...coreStore.getSnapshot()!,
+      compaction: {
+        autoThresholdRatio: 0.7,
+        defaultThresholdRatio: 0.3,
+        minThresholdRatio: 0.15,
+        maxThresholdRatio: 0.85,
+      },
+    })
+    expect(adapter.memory.state.getSnapshot().autoCompactionThresholdRatio).toBe(0.7)
+    await adapter.memory.updateCompactionThresholdRatio(0.45)
+    expect(coreFormSet).toHaveBeenCalledWith('autoCompactionThresholdRatio', 0.45)
+    await adapter.memory.updateCompactionThresholdRatio(0.05)
+    expect(coreFormSet).toHaveBeenCalledWith('autoCompactionThresholdRatio', 0.15)
+    await adapter.memory.updateCompactionThresholdRatio(0.99)
+    expect(coreFormSet).toHaveBeenCalledWith('autoCompactionThresholdRatio', 0.85)
 
     // Web probe
     const route = await adapter.web.probeRoute('deepseek')

@@ -1,0 +1,491 @@
+import { EventEmitter } from 'node:events'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import { Context } from '@deepseek-ai/cordis'
+import type { WebResourceRoute, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  APSIS_ARTIFACT_RUNTIME_ALLOWLIST,
+  APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX,
+  APSIS_ARTIFACT_SAVE_ROUTE_PATH,
+  apply as applyUiShell,
+  createApsisArtifactRuntimesResource,
+  mountArtifactSaveWebRoute,
+  normalizeArtifactRelativePath,
+  resolveSessionWorkspaceRoot,
+  saveArtifactToWorkspace,
+} from '../src/index.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const pkgDir = resolve(__dirname, '..')
+const libRuntimesDir = join(pkgDir, 'lib', 'artifact-runtimes')
+
+function makeMockRequest(url: string, method = 'GET'): Request {
+  return { url, method } as unknown as Request
+}
+
+interface CapturedHttpResponse {
+  statusCode: number
+  headers: Record<string, string>
+  bodyText: string
+  json: Record<string, unknown> | null
+}
+
+async function invokeNodeRouteHandler(
+  handler: (req: IncomingMessage, res: ServerResponse) => Promise<void> | void,
+  options: {
+    readonly method?: string
+    readonly contentType?: string
+    readonly body?: string
+    readonly contentLength?: string
+    readonly headers?: Record<string, string>
+  } = {},
+): Promise<CapturedHttpResponse> {
+  const req = new EventEmitter() as IncomingMessage & {
+    method: string
+    headers: Record<string, string>
+    resume: () => void
+  }
+  req.method = options.method ?? 'POST'
+  req.headers = {
+    ...(options.contentType !== undefined ? { 'content-type': options.contentType } : {}),
+    ...(options.contentLength !== undefined ? { 'content-length': options.contentLength } : {}),
+    ...(options.headers ?? {}),
+  }
+  req.resume = () => {}
+
+  let statusCode = 200
+  let headers: Record<string, string> = {}
+  const chunks: Buffer[] = []
+  let endedResolve: () => void = () => {}
+  const endedPromise = new Promise<void>((resolveEnd) => {
+    endedResolve = resolveEnd
+  })
+
+  const res = {
+    writeHead(code: number, hdrs?: Record<string, string>) {
+      statusCode = code
+      headers = Object.fromEntries(
+        Object.entries(hdrs ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]),
+      )
+      return res
+    },
+    end(chunk?: Buffer | string) {
+      if (chunk !== undefined) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'))
+      }
+      endedResolve()
+      return res
+    },
+  } as unknown as ServerResponse
+
+  const handlerPromise = Promise.resolve(handler(req, res))
+  queueMicrotask(() => {
+    if (options.body !== undefined) {
+      req.emit('data', Buffer.from(options.body, 'utf8'))
+    }
+    req.emit('end')
+  })
+
+  await Promise.all([handlerPromise, endedPromise])
+  const bodyText = Buffer.concat(chunks).toString('utf8')
+  let json: Record<string, unknown> | null = null
+  try {
+    json = JSON.parse(bodyText) as Record<string, unknown>
+  } catch {
+    json = null
+  }
+  return { statusCode, headers, bodyText, json }
+}
+
+describe('Step 5C offline artifact runtimes & /apsis-artifact-runtimes route', () => {
+  let tempRoot: string
+  let runtimesDir: string
+  let outsideSecret: string
+
+  beforeAll(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'apsis-artifact-runtimes-test-'))
+    runtimesDir = join(tempRoot, 'runtimes')
+    outsideSecret = join(tempRoot, 'mermaid.min.js')
+    mkdirSync(runtimesDir, { recursive: true })
+    for (const file of APSIS_ARTIFACT_RUNTIME_ALLOWLIST) {
+      writeFileSync(join(runtimesDir, file), `/* mock ${file} */\n`, 'utf8')
+    }
+    writeFileSync(join(runtimesDir, 'manifest.json'), '{"files":[]}', 'utf8')
+    writeFileSync(join(runtimesDir, 'evil.js'), 'alert(1)', 'utf8')
+    writeFileSync(outsideSecret, 'SECRET_OUTSIDE', 'utf8')
+  })
+
+  afterAll(() => {
+    rmSync(tempRoot, { recursive: true, force: true })
+  })
+
+  it('prepares all 4 offline runtimes in lib/artifact-runtimes and exposes ApsisSucrase.transform in browser VM', () => {
+    expect(existsSync(join(libRuntimesDir, 'manifest.json'))).toBe(true)
+    const manifest = JSON.parse(readFileSync(join(libRuntimesDir, 'manifest.json'), 'utf8')) as {
+      routePrefix: string
+      totalFiles: number
+      files: Array<{ file: string; bytes: number }>
+    }
+    expect(manifest.routePrefix).toBe(APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX)
+    expect(manifest.totalFiles).toBe(4)
+
+    for (const file of APSIS_ARTIFACT_RUNTIME_ALLOWLIST) {
+      const fullPath = join(libRuntimesDir, file)
+      expect(existsSync(fullPath), `Missing built runtime ${file}`).toBe(true)
+      expect(readFileSync(fullPath).byteLength).toBeGreaterThan(100)
+    }
+
+    const sucraseCode = readFileSync(join(libRuntimesDir, 'sucrase.min.js'), 'utf8')
+    const browserSandbox: Record<string, unknown> = {}
+    browserSandbox.globalThis = browserSandbox
+    browserSandbox.window = browserSandbox
+    vm.runInNewContext(sucraseCode, browserSandbox)
+
+    const apsisSucrase = browserSandbox.ApsisSucrase as {
+      transform: (code: string, opts: Record<string, unknown>) => { code: string }
+    }
+    expect(typeof apsisSucrase?.transform).toBe('function')
+    const out = apsisSucrase.transform(
+      'export default function Card({ title }: { title: string }) { return <h1>{title}</h1>; }',
+      { transforms: ['typescript', 'jsx', 'imports'], jsxRuntime: 'classic' },
+    )
+    expect(out.code).toContain('React.createElement')
+    expect(out.code).not.toContain(': { title: string }')
+  })
+
+  it('serves all allowlisted runtimes with must-revalidate Cache-Control, SHA-256 ETag, 304, and HEAD', async () => {
+    const manifestSha = 'a'.repeat(64)
+    writeFileSync(
+      join(runtimesDir, 'manifest.json'),
+      JSON.stringify({
+        files: [{ file: 'mermaid.min.js', sha256: manifestSha }],
+      }),
+      'utf8',
+    )
+    const resource = createApsisArtifactRuntimesResource(runtimesDir)
+
+    for (const file of APSIS_ARTIFACT_RUNTIME_ALLOWLIST) {
+      const getRes = await resource(
+        new Request(`http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/${file}`),
+      )
+      expect(getRes.status).toBe(200)
+      expect(getRes.headers.get('content-type')).toBe('application/javascript; charset=utf-8')
+      expect(getRes.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
+      expect(getRes.headers.get('x-content-type-options')).toBe('nosniff')
+      const etag = getRes.headers.get('etag')
+      expect(etag).toMatch(/^"[0-9a-f]{32}"$/)
+      if (file === 'mermaid.min.js') {
+        expect(etag).toBe(`"${manifestSha.slice(0, 32)}"`)
+      }
+      expect(await getRes.text()).toContain(file)
+
+      const res304 = await resource(
+        new Request(`http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/${file}`, {
+          headers: { 'if-none-match': etag! },
+        }),
+      )
+      expect(res304.status).toBe(304)
+      expect(res304.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
+      expect(res304.headers.get('etag')).toBe(etag)
+      expect((await res304.arrayBuffer()).byteLength).toBe(0)
+
+      const headRes = await resource(
+        new Request(`http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/${file}`, {
+          method: 'HEAD',
+        }),
+      )
+      expect(headRes.status).toBe(200)
+      expect(headRes.headers.get('etag')).toBe(etag)
+      expect((await headRes.arrayBuffer()).byteLength).toBe(0)
+    }
+  })
+
+  it('strictly blocks non-allowlisted files, traversal, nested paths, symlink escapes, and POST', async () => {
+    const resource = createApsisArtifactRuntimesResource(runtimesDir)
+
+    for (const badUrl of [
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/manifest.json`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/evil.js`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/sub/mermaid.min.js`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/../mermaid.min.js`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/%2e%2e/mermaid.min.js`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/mermaid.min.js%00.js`,
+      `http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/..\\mermaid.min.js`,
+    ]) {
+      const res = await resource(makeMockRequest(badUrl))
+      expect(res.status, `Expected 403 for ${badUrl}`).toBe(403)
+    }
+
+    const postRes = await resource(
+      new Request(`http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/mermaid.min.js`, {
+        method: 'POST',
+      }),
+    )
+    expect(postRes.status).toBe(405)
+    expect(postRes.headers.get('allow')).toBe('GET, HEAD')
+
+    // Symlink escape detection (deterministic via injected realpath)
+    const escapingResource = createApsisArtifactRuntimesResource(runtimesDir, {
+      realpath: (p) => (p.endsWith('mermaid.min.js') ? outsideSecret : realpathSync(p)),
+    })
+    const escapedRes = await escapingResource(
+      new Request(`http://127.0.0.1:4200${APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX}/mermaid.min.js`),
+    )
+    expect(escapedRes.status).toBe(403)
+  })
+})
+
+describe('Step 5C authenticated Host POST /api/apsis/ui-shell/artifacts/save route', () => {
+  let tempRoot: string
+  let workspaceDir: string
+  let outsideDir: string
+
+  beforeAll(() => {
+    tempRoot = mkdtempSync(join(tmpdir(), 'apsis-artifact-save-test-'))
+    workspaceDir = join(tempRoot, 'workspace')
+    outsideDir = join(tempRoot, 'outside')
+    mkdirSync(workspaceDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+    mkdirSync(join(workspaceDir, 'existing-dir'), { recursive: true })
+  })
+
+  afterAll(() => {
+    rmSync(tempRoot, { recursive: true, force: true })
+  })
+
+  it('validates and rejects traversal, absolute, Windows drive, backslash, and reserved paths', () => {
+    expect(normalizeArtifactRelativePath('artifacts/demo.html')).toBe('artifacts/demo.html')
+    expect(normalizeArtifactRelativePath('流程图/architecture.mmd')).toBe('流程图/architecture.mmd')
+
+    for (const bad of [
+      '',
+      '../escape.html',
+      'a/../../escape.html',
+      '/etc/passwd',
+      'C:\\Windows\\win.ini',
+      'C:/temp/a.html',
+      'a\\b.html',
+      'foo/bar\0.html',
+      'artifacts/CON.txt',
+      'artifacts/./demo.html',
+      'artifacts//demo.html',
+    ]) {
+      expect(() => normalizeArtifactRelativePath(bad), `Should reject "${bad}"`).toThrow()
+    }
+  })
+
+  it('enforces fail-closed auth (401/403/503), method/content-type/size gates, confinement, and writes atomically', async () => {
+    let registeredRoute: WebRoute | undefined
+    const mockWebServer = {
+      register(route: WebRoute | WebResourceRoute) {
+        if ('handler' in route) registeredRoute = route
+        return () => {
+          registeredRoute = undefined
+        }
+      },
+    } as unknown as WebServer
+
+    let authRejection: number | undefined = 401
+    const unregister = mountArtifactSaveWebRoute({
+      webServer: mockWebServer,
+      rejectUnauthorized: () => authRejection,
+      resolveWorkspaceRoot: (sessionId) => (sessionId === 'sess-1' ? workspaceDir : undefined),
+      maxContentBytes: 128,
+      maxBodyBytes: 512,
+    })
+
+    expect(registeredRoute?.path).toBe(APSIS_ARTIFACT_SAVE_ROUTE_PATH)
+    const handler = registeredRoute!.handler
+
+    // Fail-closed auth BEFORE inspecting method or body
+    authRejection = 401
+    expect((await invokeNodeRouteHandler(handler, { method: 'GET' })).statusCode).toBe(401)
+    authRejection = 403
+    expect((await invokeNodeRouteHandler(handler, { method: 'GET' })).statusCode).toBe(403)
+    authRejection = 503
+    expect((await invokeNodeRouteHandler(handler, { method: 'POST' })).statusCode).toBe(503)
+
+    // Authenticated validation gates
+    authRejection = undefined
+    const methodRes = await invokeNodeRouteHandler(handler, { method: 'GET' })
+    expect(methodRes.statusCode).toBe(405)
+    expect(methodRes.headers.allow).toBe('POST')
+
+    const ctRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'text/plain',
+      body: '{}',
+    })
+    expect(ctRes.statusCode).toBe(415)
+
+    const badJsonRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: '{invalid',
+    })
+    expect(badJsonRes.statusCode).toBe(400)
+
+    const unknownSessionRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({ sessionId: 'no-such-session', relativePath: 'a.html', content: 'hi' }),
+    })
+    expect(unknownSessionRes.statusCode).toBe(404)
+    expect(unknownSessionRes.json?.code).toBe('APSIS_ARTIFACT_WORKSPACE_NOT_FOUND')
+
+    const traversalRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({ sessionId: 'sess-1', relativePath: '../pwn.html', content: 'hi' }),
+    })
+    expect(traversalRes.statusCode).toBe(403)
+
+    const tooLargeRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        relativePath: 'big.html',
+        content: 'x'.repeat(200),
+      }),
+    })
+    expect(tooLargeRes.statusCode).toBe(413)
+
+    const dirConflictRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        relativePath: 'existing-dir',
+        content: 'hello',
+      }),
+    })
+    expect(dirConflictRes.statusCode).toBe(409)
+
+    // Valid nested write
+    const okRes = await invokeNodeRouteHandler(handler, {
+      method: 'POST',
+      contentType: 'application/json',
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        relativePath: 'artifacts/sub/card.html',
+        content: '<h1>Hello Apsis</h1>',
+      }),
+    })
+    expect(okRes.statusCode).toBe(200)
+    expect(okRes.json).toEqual({
+      ok: true,
+      relativePath: 'artifacts/sub/card.html',
+      bytes: Buffer.byteLength('<h1>Hello Apsis</h1>', 'utf8'),
+    })
+    expect(readFileSync(join(workspaceDir, 'artifacts', 'sub', 'card.html'), 'utf8')).toBe(
+      '<h1>Hello Apsis</h1>',
+    )
+
+    unregister()
+    expect(registeredRoute).toBeUndefined()
+  })
+
+  it('rejects symlink segments escaping workspace root (including pre-rename TOCTOU target swap)', async () => {
+    const fakeSymlinkStat = {
+      isSymbolicLink: () => true,
+      isFile: () => false,
+      isDirectory: () => false,
+    } as ReturnType<typeof lstatSync>
+
+    await expect(
+      saveArtifactToWorkspace({
+        workspaceRoot: workspaceDir,
+        relativePath: 'linked/escape.html',
+        content: '<p>bad</p>',
+        lstat: (p) => (p.endsWith('linked') ? fakeSymlinkStat : lstatSync(p)),
+      }),
+    ).rejects.toMatchObject({ statusCode: 403, code: 'APSIS_ARTIFACT_SYMLINK_FORBIDDEN' })
+
+    // Simulate TOCTOU race where target appears as a symlink right before rename
+    let targetInspections = 0
+    await expect(
+      saveArtifactToWorkspace({
+        workspaceRoot: workspaceDir,
+        relativePath: 'race-target.html',
+        content: '<p>race</p>',
+        lstat: (p) => {
+          if (p.endsWith('race-target.html')) {
+            targetInspections += 1
+            if (targetInspections >= 2) return fakeSymlinkStat
+          }
+          return lstatSync(p)
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 403, code: 'APSIS_ARTIFACT_SYMLINK_FORBIDDEN' })
+    expect(existsSync(join(workspaceDir, 'race-target.html'))).toBe(false)
+  })
+
+  it('resolves workspaceRoot via Host sessions -> sessionPersistence -> sandboxPolicy and wires routes in apply()', async () => {
+    const mockCtx = {
+      get(key: string) {
+        if (key === 'sessions') {
+          return {
+            get: (id: string) =>
+              id === 'live-1'
+                ? { header: { cwd: workspaceDir } }
+                : id === 'no-cwd'
+                  ? { header: {} }
+                  : undefined,
+          }
+        }
+        if (key === 'sessionPersistence') {
+          return {
+            stat: async (id: string) =>
+              id === 'stored-1' ? { header: { cwd: workspaceDir } } : undefined,
+          }
+        }
+        if (key === 'sandboxPolicy') {
+          return { workspaceRoot: outsideDir }
+        }
+        return undefined
+      },
+    }
+
+    expect(await resolveSessionWorkspaceRoot(mockCtx, 'live-1')).toBe(workspaceDir)
+    expect(await resolveSessionWorkspaceRoot(mockCtx, 'stored-1')).toBe(workspaceDir)
+    expect(await resolveSessionWorkspaceRoot(mockCtx, 'no-cwd')).toBe(outsideDir)
+    expect(await resolveSessionWorkspaceRoot(mockCtx, 'missing')).toBeUndefined()
+
+    // Full Cordis plugin apply() mounts both `/apsis-artifact-runtimes` and `/api/apsis/ui-shell/artifacts/save`
+    const ctx = new Context()
+    const mountedPaths = new Set<string>()
+    ctx.provide('webServer', {
+      register(route: { path: string }) {
+        mountedPaths.add(route.path)
+        return () => {
+          mountedPaths.delete(route.path)
+        }
+      },
+    } as never)
+
+    const fiber = ctx.plugin({ name: 'apsis-ui-shell', apply: applyUiShell })
+    await fiber.await()
+
+    expect(mountedPaths.has(APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX)).toBe(true)
+    expect(mountedPaths.has(APSIS_ARTIFACT_SAVE_ROUTE_PATH)).toBe(true)
+
+    await fiber.dispose()
+    expect(mountedPaths.size).toBe(0)
+    await ctx.fiber.dispose()
+  })
+})

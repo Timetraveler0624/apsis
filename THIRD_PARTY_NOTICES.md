@@ -251,3 +251,13 @@ No changes were made to either shader's source.
 - **OpenStreetMap Nominatim** (`https://nominatim.openstreetmap.org/search`, one-shot cached geocoding fallback only for cities outside the bundled offline coordinate table): Data © OpenStreetMap contributors, licensed under **ODbL 1.0**.
 - **Open-Meteo** (`https://api.open-meteo.com`, optional user-selectable provider): Data licensed under **CC BY 4.0**; the public hosted free tier is limited to non-commercial use under Open-Meteo's terms of service.
 
+---
+
+## 7. Offline Artifact Preview Runtimes (`mermaid`, `sucrase`, `react` / `react-dom` UMD)
+
+`@apsis-ai/ui-shell` bundles static offline browser runtimes under `lib/artifact-runtimes/` for local Mermaid diagram pre-rendering and isolated sandboxed JSX/TSX preview without external CDN requests:
+
+- **`mermaid@12.4.1`** (`https://github.com/mermaid-js/mermaid`) — MIT License (`Copyright (c) 2014 - 2022 Knut Sveidqvist`)
+- **`sucrase@3.35.1`** (`https://github.com/alangpierce/sucrase`) — MIT License (`Copyright (c) 2012-2018 various contributors`)
+- **`react@18.3.1` & `react-dom@18.3.1`** (`https://github.com/facebook/react`) — MIT License (`Copyright (c) Meta Platforms, Inc. and affiliates.`)
+

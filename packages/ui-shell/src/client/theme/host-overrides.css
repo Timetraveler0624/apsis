@@ -897,3 +897,55 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   height: auto;
   min-height: 0;
 }
+
+/* 27. Native DSH right-sidebar document preview glass polish: upgrades 0.5px hairlines to `--apsis-line-width`
+ *     and aligns header, change/error banners, action buttons, and Markdown frontmatter with Apsis glass tokens
+ *     (`ui-sidebar-documentpreview/src/client/PreviewFrame.tsx:68-80`, `TextPreview.tsx:262-448`,
+ *     `TextPreview.module.css:42-90, 199-292`, `markdown/MarkdownBody.tsx:52-70`, `MarkdownBody.module.css:2-21`). */
+[data-apsis-root-shell] [data-textpreview-state] > div:has(> [data-textpreview-path]) {
+  background: var(--apsis-fill-1);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-textpreview-changed],
+[data-apsis-root-shell] [data-textpreview-meta-failed] {
+  background: var(--apsis-surface-2);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-textpreview-body] {
+  background: transparent;
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-textpreview-reload-now],
+[data-apsis-root-shell] [data-textpreview-retry],
+[data-apsis-root-shell] [data-textpreview-more] {
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-textpreview-reload-now]:hover:not(:disabled),
+[data-apsis-root-shell] [data-textpreview-retry]:hover:not(:disabled),
+[data-apsis-root-shell] [data-textpreview-more]:hover:not(:disabled) {
+  background: var(--apsis-fill-3);
+}
+
+[data-apsis-root-shell] [data-document-markdown] {
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+  line-height: var(--apsis-leading-body);
+}
+
+[data-apsis-root-shell] [data-document-frontmatter] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-md);
+  color: var(--apsis-text-dim);
+}

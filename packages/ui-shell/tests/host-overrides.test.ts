@@ -439,7 +439,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(29)
+    expect(inventoryRows.length).toBe(30)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -742,5 +742,32 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       ),
     )
     expect(floatingWindowOverrides).toEqual([])
+  })
+
+  it('implements Step 5C native DSH document preview glass polish & 1px borders (Rule 27)', () => {
+    const findRule = (selector: string): ParsedCssRule | undefined =>
+      rules.find(rule => rule.selectors.includes(selector))
+
+    const getDeclMap = (selector: string): Record<string, string> => {
+      const rule = findRule(selector)
+      expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
+      return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
+    }
+
+    expect(
+      getDeclMap('[data-apsis-root-shell] [data-textpreview-state] > div:has(> [data-textpreview-path])'),
+    ).toMatchObject({
+      background: 'var(--apsis-fill-1)',
+      'border-bottom': 'var(--apsis-line-width) solid var(--apsis-line-1)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-textpreview-body]')).toMatchObject({
+      background: 'transparent',
+      color: 'var(--apsis-text)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-document-frontmatter]')).toMatchObject({
+      background: 'var(--apsis-fill-1)',
+      border: 'var(--apsis-line-width) solid var(--apsis-line-2)',
+      'border-radius': 'var(--apsis-radius-md)',
+    })
   })
 })

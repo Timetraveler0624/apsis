@@ -1304,8 +1304,13 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // Batch 5: full-viewport `'apsis-memory'` main panel (1 registration)
       // Batch 6: full-viewport `'apsis-lounge'` main panel (1 registration)
       // Step 5B: `conversation.chat.node[key='turn-trigger']` hairline wake divider (1 registration)
+      // Step 5C: Artifacts — 9 fence HOC layers (`mermaid` + 8 artifact card langs), 2 right-sidebar
+      //          `apsis-artifact` tab/title slots, & 1 `.md` Mermaid document preview slot (12 registrations)
       expect(registeredNames).toContain('main')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1)
+      expect(registeredNames).toContain('conversation.chat.markdown.fence')
+      expect(registeredNames).toContain('sidebar.right.pane.tab.title')
+      expect(registeredNames).toContain('sidebar.right.tab.document')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

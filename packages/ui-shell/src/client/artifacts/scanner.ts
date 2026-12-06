@@ -1,0 +1,708 @@
+import type {
+  ArtifactEntry,
+  ArtifactKind,
+  ArtifactLiveBlockRegistration,
+  ArtifactVersionGroup,
+} from './types.js'
+
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)$/
+const META_KV_RE = /\b(title|filename|file|name|id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+))/gi
+const HTML_TITLE_RE = /<title[^>]*>([\s\S]*?)<\/title>/i
+const MD_HEADING_RE = /^[ ]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/m
+const MD_ANY_HEADING_RE = /^[ ]{0,3}#{1,6}[ \t]+\S/gm
+const REACT_COMPONENT_NAME_RE =
+  /(?:export\s+default\s+)?(?:function|const|class)\s+([A-Z][A-Za-z0-9_]*)\b/
+
+export interface ParsedFenceBlock {
+  readonly lang: string
+  readonly meta: string
+  readonly code: string
+}
+
+export interface ParsedFenceMeta {
+  readonly title?: string
+  readonly filename?: string
+  readonly explicitId?: string
+  readonly explicitArtifact: boolean
+}
+
+export function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+export function parseFenceMeta(meta?: string): ParsedFenceMeta {
+  if (!meta || !meta.trim()) {
+    return { explicitArtifact: false }
+  }
+  let title: string | undefined
+  let filename: string | undefined
+  let explicitId: string | undefined
+  META_KV_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = META_KV_RE.exec(meta)) !== null) {
+    const key = (match[1] ?? '').toLowerCase()
+    const val = (match[2] ?? match[3] ?? match[4] ?? '').trim()
+    if (!val) continue
+    if (key === 'title') title = val
+    else if (key === 'filename' || key === 'file' || key === 'name') filename = val
+    else if (key === 'id') explicitId = val
+  }
+  const explicitArtifact =
+    Boolean(title || filename || explicitId) || /\b(?:artifact|preview)\b/i.test(meta)
+  return {
+    ...(title ? { title } : {}),
+    ...(filename ? { filename } : {}),
+    ...(explicitId ? { explicitId } : {}),
+    explicitArtifact,
+  }
+}
+
+export function countLines(code: string): number {
+  if (code.length === 0) return 0
+  return code.replace(/\r\n?/g, '\n').split('\n').length
+}
+
+/**
+ * Determine whether a fenced code block should be treated as an Apsis Artifact.
+ * - Always matches `mermaid`, `html`/`htm`, `svg`, `jsx`/`tsx`/`react`.
+ * - Matches `markdown`/`md` only when explicitly tagged via meta OR substantial enough
+ *   to be a standalone document (>= 2 headings, or >= 12 lines with heading / >= 400 chars).
+ */
+export function classifyArtifactFence(
+  lang: string,
+  code: string,
+  meta?: string,
+): ArtifactKind | null {
+  const normalized = lang.trim().toLowerCase()
+  if (normalized === 'mermaid') return 'mermaid'
+  if (normalized === 'html' || normalized === 'htm') return 'html'
+  if (normalized === 'svg') return 'svg'
+  if (normalized === 'jsx' || normalized === 'tsx' || normalized === 'react') return 'react'
+  if (normalized === 'markdown' || normalized === 'md') {
+    const parsedMeta = parseFenceMeta(meta)
+    if (parsedMeta.explicitArtifact) return 'markdown'
+    const trimmed = code.trim()
+    if (trimmed.length === 0) return null
+    MD_ANY_HEADING_RE.lastIndex = 0
+    const headings = trimmed.match(MD_ANY_HEADING_RE) ?? []
+    if (headings.length >= 2) return 'markdown'
+    const lines = countLines(trimmed)
+    if (lines >= 12 && (headings.length >= 1 || trimmed.length >= 400)) {
+      return 'markdown'
+    }
+    return null
+  }
+  return null
+}
+
+function inferMermaidLabel(code: string): string | undefined {
+  const firstMeaningful = code
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith('%%'))
+  if (!firstMeaningful) return undefined
+  const lower = firstMeaningful.toLowerCase()
+  if (lower.startsWith('flowchart') || lower.startsWith('graph')) return 'Flowchart'
+  if (lower.startsWith('sequencediagram')) return 'Sequence Diagram'
+  if (lower.startsWith('classdiagram')) return 'Class Diagram'
+  if (lower.startsWith('statediagram')) return 'State Diagram'
+  if (lower.startsWith('erdiagram')) return 'ER Diagram'
+  if (lower.startsWith('gantt')) return 'Gantt Chart'
+  if (lower.startsWith('pie')) return 'Pie Chart'
+  if (lower.startsWith('mindmap')) return 'Mindmap'
+  if (lower.startsWith('timeline')) return 'Timeline'
+  if (lower.startsWith('gitgraph')) return 'Git Graph'
+  return undefined
+}
+
+export function deriveArtifactTitle(
+  kind: ArtifactKind,
+  code: string,
+  meta?: string,
+  ordinal = 1,
+): { readonly title: string; readonly semanticKey?: string } {
+  const parsedMeta = parseFenceMeta(meta)
+  // Prefer stable explicit `id` / `filename` over `title` for revision grouping,
+  // while keeping the human-friendly `title` for display.
+  const stableMetaKey = parsedMeta.explicitId
+    ? `id:${parsedMeta.explicitId.toLowerCase()}`
+    : parsedMeta.filename
+      ? `file:${parsedMeta.filename.toLowerCase()}`
+      : parsedMeta.title
+        ? `meta:${parsedMeta.title.toLowerCase()}`
+        : undefined
+  if (parsedMeta.title) {
+    return { title: parsedMeta.title, semanticKey: stableMetaKey }
+  }
+  if (parsedMeta.filename) {
+    return { title: parsedMeta.filename, semanticKey: stableMetaKey }
+  }
+  if (parsedMeta.explicitId) {
+    return { title: parsedMeta.explicitId, semanticKey: stableMetaKey }
+  }
+
+  if (kind === 'html' || kind === 'svg') {
+    const titleMatch = HTML_TITLE_RE.exec(code)
+    const extracted = titleMatch?.[1]?.replace(/\s+/g, ' ').trim()
+    if (extracted && extracted.length > 0 && extracted.length <= 80) {
+      return { title: extracted, semanticKey: `title:${extracted.toLowerCase()}` }
+    }
+  }
+
+  if (kind === 'markdown') {
+    const headingMatch = MD_HEADING_RE.exec(code)
+    const heading = headingMatch?.[1]?.trim()
+    if (heading && heading.length > 0 && heading.length <= 80) {
+      return { title: heading, semanticKey: `heading:${heading.toLowerCase()}` }
+    }
+  }
+
+  if (kind === 'react') {
+    const compMatch = REACT_COMPONENT_NAME_RE.exec(code)
+    const compName = compMatch?.[1]
+    if (compName) {
+      return { title: compName, semanticKey: `component:${compName.toLowerCase()}` }
+    }
+  }
+
+  if (kind === 'mermaid') {
+    const diagramLabel = inferMermaidLabel(code)
+    if (diagramLabel) {
+      return { title: diagramLabel }
+    }
+  }
+
+  const defaults: Record<ArtifactKind, string> = {
+    mermaid: 'Mermaid',
+    html: 'HTML',
+    svg: 'SVG',
+    react: 'React',
+    markdown: 'Markdown',
+  }
+  return { title: `${defaults[kind]} #${String(ordinal)}` }
+}
+
+function defaultExtensionForArtifact(kind: ArtifactKind, lang: string): string {
+  switch (kind) {
+    case 'mermaid':
+      return 'mmd'
+    case 'html':
+      return 'html'
+    case 'svg':
+      return 'svg'
+    case 'markdown':
+      return 'md'
+    case 'react':
+      return lang === 'jsx' ? 'jsx' : 'tsx'
+  }
+}
+
+function sanitizeSlug(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+  return cleaned || 'artifact'
+}
+
+export function deriveArtifactFilename(
+  kind: ArtifactKind,
+  lang: string,
+  title: string,
+  meta?: string,
+): string {
+  const parsedMeta = parseFenceMeta(meta)
+  if (parsedMeta.filename) {
+    const cleaned = parsedMeta.filename
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .split('/')
+      .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..')
+      .join('/')
+    if (cleaned.length > 0) return cleaned
+  }
+  const ext = defaultExtensionForArtifact(kind, lang)
+  return `artifacts/${sanitizeSlug(title)}.${ext}`
+}
+
+/**
+ * CommonMark-compatible fenced block extractor handling both ```` ``` ```` and `~~~`
+ * fences of arbitrary backtick/tilde counts (preserving nested shorter fences).
+ */
+export function extractFencedBlocksFromMarkdown(markdown: string): ParsedFenceBlock[] {
+  if (!markdown || markdown.length === 0) return []
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
+  const blocks: ParsedFenceBlock[] = []
+  let i = 0
+
+  while (i < lines.length) {
+    const line = lines[i] ?? ''
+    const open = FENCE_OPEN_RE.exec(line)
+    if (!open) {
+      i += 1
+      continue
+    }
+    const marker = open[1]!
+    const markerChar = marker[0]!
+    const markerLen = marker.length
+    const infoRaw = (open[2] ?? '').trim()
+    const langMatch = /^([\w-]+)/.exec(infoRaw)
+    const lang = (langMatch?.[1] ?? '').toLowerCase()
+    const meta = langMatch ? infoRaw.slice(langMatch[0].length).trim() : infoRaw
+    const closeRe = new RegExp(
+      `^[ ]{0,3}${markerChar === '`' ? '`' : '~'}{${String(markerLen)},}[ \\t]*$`,
+    )
+    const bodyLines: string[] = []
+    i += 1
+    let closed = false
+    while (i < lines.length) {
+      const cur = lines[i] ?? ''
+      if (closeRe.test(cur)) {
+        closed = true
+        i += 1
+        break
+      }
+      bodyLines.push(cur)
+      i += 1
+    }
+    if (closed && lang.length > 0) {
+      blocks.push({ lang, meta, code: bodyLines.join('\n') })
+    }
+  }
+
+  return blocks
+}
+
+function collectTextFromBlocks(blocks: unknown, out: string[]): void {
+  if (!Array.isArray(blocks)) return
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue
+    const rec = block as Record<string, unknown>
+    if (rec.kind === 'text' && typeof rec.text === 'string' && rec.text.length > 0) {
+      out.push(rec.text)
+    } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.length > 0) {
+      out.push(rec.text)
+    }
+  }
+}
+
+function collectTextFromNodeOrEvent(item: unknown, out: string[]): void {
+  if (!item || typeof item !== 'object') return
+  const rec = item as Record<string, unknown>
+  const kind = typeof rec.kind === 'string' ? rec.kind : undefined
+  const type = typeof rec.type === 'string' ? rec.type : undefined
+  const role = typeof rec.role === 'string' ? rec.role : undefined
+
+  const isAssistant =
+    kind === 'assistant-step' ||
+    kind === 'assistant' ||
+    type === 'assistant-step' ||
+    type === 'assistant' ||
+    type === 'assistant/message' ||
+    role === 'assistant'
+
+  if (!isAssistant) return
+
+  const data = rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : undefined
+  if (data) {
+    collectTextFromBlocks(data.blocks, out)
+    if (typeof data.text === 'string' && data.text.length > 0) out.push(data.text)
+    if (typeof data.content === 'string' && data.content.length > 0) out.push(data.content)
+    // Real DSH 0.2.2-rc.3 durable `assistant/message` event shape: `event.data.message.content`
+    const message =
+      data.message && typeof data.message === 'object'
+        ? (data.message as Record<string, unknown>)
+        : undefined
+    if (message) {
+      if (typeof message.content === 'string' && message.content.length > 0) {
+        out.push(message.content)
+      } else {
+        collectTextFromBlocks(message.content, out)
+      }
+      collectTextFromBlocks(message.blocks, out)
+      if (typeof message.text === 'string' && message.text.length > 0) {
+        out.push(message.text)
+      }
+    }
+  }
+
+  collectTextFromBlocks(rec.blocks, out)
+  if (typeof rec.text === 'string' && rec.text.length > 0) out.push(rec.text)
+  if (typeof rec.content === 'string' && rec.content.length > 0) out.push(rec.content)
+}
+
+/** Extract chronological assistant Markdown text segments from a DSH `useChat` snapshot. */
+export function extractAssistantTextsFromChatSnapshot(snapshot: unknown): string[] {
+  if (!snapshot || typeof snapshot !== 'object') return []
+  const rec = snapshot as Record<string, unknown>
+  const out: string[] = []
+
+  const legacy = rec.legacy as Record<string, unknown> | undefined
+  if (legacy && Array.isArray(legacy.nodes)) {
+    for (const node of legacy.nodes) collectTextFromNodeOrEvent(node, out)
+    return out
+  }
+
+  const nodesStore = rec.nodes as
+    | { values?: () => readonly unknown[]; get?: (id: string) => unknown }
+    | undefined
+  if (Array.isArray(rec.order) && nodesStore && typeof nodesStore.get === 'function') {
+    for (const id of rec.order) {
+      if (typeof id === 'string') {
+        collectTextFromNodeOrEvent(nodesStore.get(id), out)
+      }
+    }
+    return out
+  }
+  if (nodesStore && typeof nodesStore.values === 'function') {
+    const values = nodesStore.values()
+    if (Array.isArray(values)) {
+      for (const node of values) collectTextFromNodeOrEvent(node, out)
+    }
+    return out
+  }
+  if (Array.isArray(rec.nodes)) {
+    for (const node of rec.nodes) collectTextFromNodeOrEvent(node, out)
+  }
+  return out
+}
+
+/** Extract chronological assistant Markdown text segments from `sessions.binding(id).eventSource`. */
+export function extractAssistantTextsFromEventSourceSnapshot(snapshot: unknown): string[] {
+  if (!snapshot || typeof snapshot !== 'object') return []
+  const rec = snapshot as Record<string, unknown>
+  const out: string[] = []
+
+  if (Array.isArray(rec.entries)) {
+    for (const entry of rec.entries) {
+      if (!entry || typeof entry !== 'object') continue
+      const ev = (entry as { readonly event?: unknown }).event ?? entry
+      collectTextFromNodeOrEvent(ev, out)
+    }
+    return out
+  }
+  if (Array.isArray(rec.events)) {
+    for (const ev of rec.events) collectTextFromNodeOrEvent(ev, out)
+  }
+  return out
+}
+
+export interface ScannedArtifactsResult {
+  readonly entries: readonly ArtifactEntry[]
+  readonly groups: readonly ArtifactVersionGroup[]
+}
+
+export function buildArtifactFingerprint(
+  kind: ArtifactKind,
+  lang: string,
+  code: string,
+  meta?: string,
+): string {
+  return `${kind}:${fnv1a32Hex(`${lang}\u0000${meta ?? ''}\u0000${code}`)}`
+}
+
+/**
+ * Scan ordered assistant markdown segments (plus any live mounted fence registrations)
+ * into deterministic `ArtifactEntry` items grouped into `v1 / v2 / ...` version chains.
+ */
+export function scanArtifactsFromSources(
+  markdownTexts: readonly string[],
+  liveRegistrations: readonly ArtifactLiveBlockRegistration[] = [],
+): ScannedArtifactsResult {
+  const rawBlocks: ArtifactLiveBlockRegistration[] = []
+  const seenFingerprints = new Set<string>()
+  const hasHistoryTexts = markdownTexts.some((text) => text.trim().length > 0)
+
+  for (const text of markdownTexts) {
+    for (const fence of extractFencedBlocksFromMarkdown(text)) {
+      const kind = classifyArtifactFence(fence.lang, fence.code, fence.meta)
+      if (!kind) continue
+      const fp = buildArtifactFingerprint(kind, fence.lang, fence.code, fence.meta)
+      seenFingerprints.add(fp)
+      rawBlocks.push({ kind, lang: fence.lang, code: fence.code, meta: fence.meta })
+    }
+  }
+
+  // When conversation history is present, prune stale chat `liveRegistrations` that no longer
+  // appear in active history (avoiding ghost artifacts after regeneration/rollback), while
+  // preserving document-originated artifacts (e.g. Mermaid zoomed from a workspace `.md` file).
+  for (const reg of liveRegistrations) {
+    if (hasHistoryTexts && reg.origin !== 'document') continue
+    const fp = buildArtifactFingerprint(reg.kind, reg.lang, reg.code, reg.meta)
+    if (!seenFingerprints.has(fp)) {
+      seenFingerprints.add(fp)
+      rawBlocks.push(reg)
+    }
+  }
+
+  const perKindCount = new Map<ArtifactKind, number>()
+  const groupedRaw = new Map<
+    string,
+    Array<{
+      readonly kind: ArtifactKind
+      readonly lang: string
+      readonly code: string
+      readonly meta?: string
+      readonly title: string
+      readonly filename: string
+      readonly sourceIndex: number
+    }>
+  >()
+  const groupOrder: string[] = []
+
+  for (let idx = 0; idx < rawBlocks.length; idx += 1) {
+    const block = rawBlocks[idx]!
+    const ordinal = (perKindCount.get(block.kind) ?? 0) + 1
+    perKindCount.set(block.kind, ordinal)
+
+    const { title, semanticKey } = deriveArtifactTitle(block.kind, block.code, block.meta, ordinal)
+    const filename = deriveArtifactFilename(block.kind, block.lang, title, block.meta)
+    const groupKey = semanticKey ? `${block.kind}:${semanticKey}` : `${block.kind}:default`
+
+    let bucket = groupedRaw.get(groupKey)
+    if (!bucket) {
+      bucket = []
+      groupedRaw.set(groupKey, bucket)
+      groupOrder.push(groupKey)
+    }
+    bucket.push({
+      kind: block.kind,
+      lang: block.lang,
+      code: block.code,
+      ...(block.meta ? { meta: block.meta } : {}),
+      title,
+      filename,
+      sourceIndex: idx,
+    })
+  }
+
+  const allEntries: ArtifactEntry[] = []
+  const groups: ArtifactVersionGroup[] = []
+
+  for (const groupKey of groupOrder) {
+    const bucket = groupedRaw.get(groupKey)!
+    const totalVersions = bucket.length
+    const versions: ArtifactEntry[] = bucket.map((item, vIdx) => {
+      const version = vIdx + 1
+      const id = `${buildArtifactFingerprint(item.kind, item.lang, item.code, item.meta)}-v${String(version)}-${String(item.sourceIndex)}`
+      return {
+        id,
+        groupKey,
+        version,
+        totalVersions,
+        kind: item.kind,
+        lang: item.lang,
+        title: item.title,
+        filename: item.filename,
+        code: item.code,
+        ...(item.meta ? { meta: item.meta } : {}),
+        lineCount: countLines(item.code),
+        sourceIndex: item.sourceIndex,
+      }
+    })
+    const latest = versions[versions.length - 1]!
+    groups.push({
+      groupKey,
+      kind: latest.kind,
+      title: latest.title,
+      filename: latest.filename,
+      versions,
+      latest,
+    })
+    allEntries.push(...versions)
+  }
+
+  allEntries.sort((a, b) => a.sourceIndex - b.sourceIndex)
+  return { entries: allEntries, groups }
+}
+
+// ---------------------------------------------------------------------------
+// Reactive per-session Artifact Store (`useSyncExternalStore`-compatible)
+// ---------------------------------------------------------------------------
+
+export interface ArtifactSessionSelection {
+  readonly artifactId?: string
+  readonly fingerprint?: string
+  readonly groupKey?: string
+}
+
+export interface ArtifactStoreSnapshot {
+  readonly revision: number
+  readonly liveBySession: Readonly<Record<string, readonly ArtifactLiveBlockRegistration[]>>
+  readonly selectionBySession: Readonly<Record<string, ArtifactSessionSelection>>
+  /** Per-session, per-artifact external HTTPS opt-in map keyed by `${sessionKey}::${artifactId}` (STRICTLY `false` by default). */
+  readonly allowExternalByKey: Readonly<Record<string, boolean>>
+}
+
+export interface ArtifactStore {
+  readonly getSnapshot: () => ArtifactStoreSnapshot
+  readonly subscribe: (listener: () => void) => () => void
+  readonly registerLiveBlock: (sessionId: string, block: ArtifactLiveBlockRegistration) => string
+  readonly selectArtifact: (sessionId: string, selection: ArtifactSessionSelection) => void
+  readonly getAllowExternal: (sessionId: string, artifactId: string) => boolean
+  readonly setAllowExternal: (sessionId: string, artifactId: string, allow: boolean) => void
+  readonly clearSession: (sessionId: string) => void
+  readonly clear: () => void
+}
+
+const DEFAULT_SESSION_BUCKET = '__default__'
+
+export function normalizeArtifactSessionKey(sessionId: string | null | undefined): string {
+  if (typeof sessionId !== 'string') return DEFAULT_SESSION_BUCKET
+  const trimmed = sessionId.trim()
+  return trimmed.length > 0 ? trimmed : DEFAULT_SESSION_BUCKET
+}
+
+export function makeArtifactExternalKey(
+  sessionId: string | null | undefined,
+  artifactId: string,
+): string {
+  return `${normalizeArtifactSessionKey(sessionId)}::${artifactId}`
+}
+
+export function createArtifactStore(): ArtifactStore {
+  const listeners = new Set<() => void>()
+  let revision = 0
+  let liveBySession: Record<string, readonly ArtifactLiveBlockRegistration[]> = {}
+  let selectionBySession: Record<string, ArtifactSessionSelection> = {}
+  let allowExternalByKey: Record<string, boolean> = {}
+
+  let snapshot: ArtifactStoreSnapshot = {
+    revision,
+    liveBySession,
+    selectionBySession,
+    allowExternalByKey,
+  }
+
+  const emit = (): void => {
+    revision += 1
+    snapshot = {
+      revision,
+      liveBySession,
+      selectionBySession,
+      allowExternalByKey,
+    }
+    for (const listener of [...listeners]) {
+      try {
+        listener()
+      } catch {
+        // Isolate subscriber failures.
+      }
+    }
+  }
+
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    registerLiveBlock(sessionId: string, block: ArtifactLiveBlockRegistration): string {
+      const key = normalizeArtifactSessionKey(sessionId)
+      const fp = buildArtifactFingerprint(block.kind, block.lang, block.code, block.meta)
+      const existing = liveBySession[key] ?? []
+      const existingIdx = existing.findIndex(
+        (item) => buildArtifactFingerprint(item.kind, item.lang, item.code, item.meta) === fp,
+      )
+      if (existingIdx !== -1) {
+        const prevItem = existing[existingIdx]!
+        if (prevItem.origin === block.origin || block.origin !== 'document') {
+          return fp
+        }
+        const nextList = [...existing]
+        nextList[existingIdx] = { ...prevItem, origin: 'document' }
+        liveBySession = { ...liveBySession, [key]: nextList }
+        emit()
+        return fp
+      }
+      liveBySession = {
+        ...liveBySession,
+        [key]: [...existing, block],
+      }
+      emit()
+      return fp
+    },
+    selectArtifact(sessionId: string, selection: ArtifactSessionSelection): void {
+      const key = normalizeArtifactSessionKey(sessionId)
+      const prev = selectionBySession[key]
+      if (
+        prev &&
+        prev.artifactId === selection.artifactId &&
+        prev.fingerprint === selection.fingerprint &&
+        prev.groupKey === selection.groupKey
+      ) {
+        return
+      }
+      selectionBySession = {
+        ...selectionBySession,
+        [key]: selection,
+      }
+      emit()
+    },
+    getAllowExternal(sessionId: string, artifactId: string): boolean {
+      return allowExternalByKey[makeArtifactExternalKey(sessionId, artifactId)] === true
+    },
+    setAllowExternal(sessionId: string, artifactId: string, allow: boolean): void {
+      const compositeKey = makeArtifactExternalKey(sessionId, artifactId)
+      const normalized = Boolean(allow)
+      if ((allowExternalByKey[compositeKey] === true) === normalized) return
+      if (!normalized) {
+        const next = { ...allowExternalByKey }
+        delete next[compositeKey]
+        allowExternalByKey = next
+      } else {
+        allowExternalByKey = {
+          ...allowExternalByKey,
+          [compositeKey]: true,
+        }
+      }
+      emit()
+    },
+    clearSession(sessionId: string): void {
+      const key = normalizeArtifactSessionKey(sessionId)
+      const prefix = `${key}::`
+      let changed = false
+      if (Object.prototype.hasOwnProperty.call(liveBySession, key)) {
+        const nextLive = { ...liveBySession }
+        delete nextLive[key]
+        liveBySession = nextLive
+        changed = true
+      }
+      if (Object.prototype.hasOwnProperty.call(selectionBySession, key)) {
+        const nextSel = { ...selectionBySession }
+        delete nextSel[key]
+        selectionBySession = nextSel
+        changed = true
+      }
+      const remainingExternal: Record<string, boolean> = {}
+      let removedExternal = false
+      for (const [k, v] of Object.entries(allowExternalByKey)) {
+        if (k.startsWith(prefix)) {
+          removedExternal = true
+        } else {
+          remainingExternal[k] = v
+        }
+      }
+      if (removedExternal) {
+        allowExternalByKey = remainingExternal
+        changed = true
+      }
+      if (changed) emit()
+    },
+    clear(): void {
+      liveBySession = {}
+      selectionBySession = {}
+      allowExternalByKey = {}
+      emit()
+    },
+  }
+}

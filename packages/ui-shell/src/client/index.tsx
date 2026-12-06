@@ -69,6 +69,7 @@ import {
   createRightWingController,
 } from './wing/index.js'
 import { registerBatch2PrismSlots } from './prism/index.js'
+import { registerArtifacts } from './artifacts/index.js'
 import {
   AppearanceProvider,
   ApsisSettingsPage,
@@ -1706,6 +1707,10 @@ export function apply(ctx: ClientContextLike): void {
       resolveT,
     })
 
+    const disposeArtifacts = registerArtifacts(ctx, {
+      resolveT,
+    })
+
     // Step 5B: Reactive service readiness listener + Desktop notification click-ack + Browser fallback + Global presence-return
     const serviceReadyListeners = new Set<() => void>()
     const subscribeServiceReady = (listener: () => void): (() => void) => {
@@ -1794,6 +1799,7 @@ export function apply(ctx: ClientContextLike): void {
       disposeDesktopNotificationNav()
       disposeServiceReadyEvent?.()
       serviceReadyListeners.clear()
+      disposeArtifacts()
       disposePrismSlots()
       disposeRightWing()
       disposeHeroFrame()

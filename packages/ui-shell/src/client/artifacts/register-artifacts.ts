@@ -1,0 +1,762 @@
+import {
+  createElement,
+  memo,
+  useCallback,
+  useMemo,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
+import {
+  APSIS_SHELL_LOCALE_NS,
+  createShellTranslator,
+  type ShellTranslate,
+} from '../i18n.js'
+import type { HostObservable } from '../shell/layout-store.js'
+import type {
+  RightWingContextLike,
+  SidebarRightServiceLike,
+  SidebarRightTabInfoLike,
+  SidebarRightTabsRegistryLike,
+} from '../wing/register-right-wing.js'
+import { ArtifactCanvasTab } from './ArtifactCanvasTab.js'
+import { ArtifactCardBlock } from './ArtifactCardBlock.js'
+import { DocumentMarkdownMermaid, type DocumentMarkdownContentLike } from './DocumentMarkdownMermaid.js'
+import { MermaidInlineBlock } from './MermaidInlineBlock.js'
+import type { MermaidApiLike } from './runtime-loader.js'
+import {
+  createArtifactStore,
+  extractAssistantTextsFromChatSnapshot,
+  extractAssistantTextsFromEventSourceSnapshot,
+  normalizeArtifactSessionKey,
+  scanArtifactsFromSources,
+  type ArtifactStore,
+} from './scanner.js'
+import type { ArtifactKind } from './types.js'
+import canvasCss from './ArtifactCanvasTab.module.css'
+
+/** Stage 1 tab definition ID & Stage 2 keyed slot key for Apsis Artifact Canvas. */
+export const APSIS_ARTIFACT_TAB_ID = 'apsis-artifact-canvas-tab'
+
+/** Tab kind passed to `ctx.sidebarRight.openTab('apsis-artifact', { params })`. */
+export const APSIS_ARTIFACT_TAB_KIND = 'apsis-artifact'
+
+/** Extension document preview ID for `.md` / `.markdown` files with Mermaid support. */
+export const APSIS_DOC_PREVIEW_MARKDOWN_MERMAID_ID = 'apsis-markdown-mermaid'
+
+/** Fenced code languages routed to `<ArtifactCardBlock>` (user-clicked right canvas). */
+export const ARTIFACT_CARD_FENCE_LANGS = Object.freeze([
+  'html',
+  'htm',
+  'svg',
+  'jsx',
+  'tsx',
+  'react',
+  'markdown',
+  'md',
+] as const)
+
+export interface DocumentPreviewDefinitionLike {
+  readonly id: string
+  readonly extensions: readonly string[]
+  readonly priority?: 'builtin' | 'extension'
+  readonly loading: 'text-pages' | 'bytes-complete' | 'renderer'
+  readonly title: () => string
+  readonly wrap?: boolean
+  readonly sourceLines?: boolean
+}
+
+export interface DocumentPreviewRegistryLike {
+  register(definition: DocumentPreviewDefinitionLike): () => void
+}
+
+export interface ArtifactsContextLike extends RightWingContextLike {
+  readonly documentPreviews?: DocumentPreviewRegistryLike
+  inject?(
+    deps: readonly string[],
+    callback: (child: ArtifactsContextLike & { effect?(fn: () => (() => void) | void, label?: string): void }) => void,
+  ): (() => void) | { dispose?(): void } | void
+}
+
+export interface FenceLayerRuntimeProps {
+  readonly lang?: string
+  readonly code?: string
+  readonly streaming?: boolean
+  readonly meta?: string
+  readonly children?: ReactNode
+  readonly sessionId?: string
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export interface ArtifactCanvasSlotRuntimeProps {
+  readonly sessionId?: string
+  readonly useTabInfo?: () =>
+    | (SidebarRightTabInfoLike & {
+        readonly tab?: SidebarRightTabInfoLike['tab'] & {
+          readonly navigation?: {
+            readonly revision?: number
+            readonly params?: Readonly<Record<string, unknown>>
+          }
+        }
+      })
+    | undefined
+  readonly useChat?: <R>(selector: (snapshot: unknown) => R) => R
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export interface DocumentResourceSnapshotLike {
+  readonly value?: {
+    readonly absolutePath?: string
+  }
+}
+
+export interface DocumentPreviewSlotRuntimeProps {
+  readonly content?: DocumentMarkdownContentLike
+  readonly resourceAddress?: string
+  readonly useResource?: (address: string) => DocumentResourceSnapshotLike | undefined
+  readonly sessionId?: string
+  readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export type ResolveArtifactsTranslate = (
+  slotT?: (key: string, params?: Record<string, unknown>) => string,
+) => ShellTranslate
+
+export interface RegisterArtifactsOptions {
+  readonly resolveT?: ResolveArtifactsTranslate
+  readonly store?: ArtifactStore
+  readonly fetchImpl?: typeof fetch
+  readonly mermaidApi?: MermaidApiLike
+}
+
+export interface ArtifactsControllerHandle {
+  readonly store: ArtifactStore
+  readonly openInCanvas: (
+    sessionId: string | undefined,
+    params: {
+      readonly kind: ArtifactKind
+      readonly lang: string
+      readonly code: string
+      readonly meta?: string
+      readonly origin?: 'chat' | 'document'
+    },
+  ) => void
+  readonly dispose: () => void
+}
+
+const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([])
+
+const NOOP_OBSERVABLE: HostObservable<unknown> = {
+  getSnapshot: () => undefined,
+  subscribe: () => () => {},
+}
+
+/**
+ * Safely resolve an optional Cordis service without crashing on Cordis strict Proxy getters
+ * (`Error: cannot get property "..." without inject`). Always prefers `ctx.get?.(key)` inside
+ * `try/catch` and only falls back to direct property lookup inside `try/catch` for test mocks.
+ */
+function resolveCordisServiceSafe<T>(
+  ctx: ArtifactsContextLike,
+  key: 'sidebarRight' | 'sidebarRightTabs' | 'documentPreviews',
+): T | undefined {
+  if (typeof ctx.get === 'function') {
+    try {
+      const svc = ctx.get(key) as T | undefined
+      if (svc !== undefined) return svc
+    } catch {
+      // Uninjected service or strict proxy guard.
+    }
+  }
+  try {
+    return (ctx as unknown as Record<string, unknown>)[key] as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+function resolveSessionEventSource(
+  ctx: ArtifactsContextLike,
+  sessionId: string | undefined,
+): HostObservable<unknown> {
+  if (!sessionId || typeof ctx.get !== 'function') return NOOP_OBSERVABLE
+  try {
+    const sessionsSvc = ctx.get('sessions') as
+      | {
+          binding?(id: string): {
+            readonly eventSource?: HostObservable<unknown>
+          } | undefined
+        }
+      | undefined
+    const eventSource = sessionsSvc?.binding?.(sessionId)?.eventSource
+    if (
+      eventSource &&
+      typeof eventSource.getSnapshot === 'function' &&
+      typeof eventSource.subscribe === 'function'
+    ) {
+      return eventSource
+    }
+  } catch {
+    // Session binding may not exist yet.
+  }
+  return NOOP_OBSERVABLE
+}
+
+function resolveSidebarRight(ctx: ArtifactsContextLike): SidebarRightServiceLike | undefined {
+  return resolveCordisServiceSafe<SidebarRightServiceLike>(ctx, 'sidebarRight')
+}
+
+function resolveSidebarRightTabs(
+  ctx: ArtifactsContextLike,
+): SidebarRightTabsRegistryLike | undefined {
+  return resolveCordisServiceSafe<SidebarRightTabsRegistryLike>(ctx, 'sidebarRightTabs')
+}
+
+function resolveDocumentPreviews(
+  ctx: ArtifactsContextLike,
+): DocumentPreviewRegistryLike | undefined {
+  return resolveCordisServiceSafe<DocumentPreviewRegistryLike>(ctx, 'documentPreviews')
+}
+
+function closeOpenArtifactTabs(sidebarRight: SidebarRightServiceLike | undefined): void {
+  if (!sidebarRight) return
+  const mountedSession = sidebarRight.mounted?.getSnapshot?.()
+  const closedKeys = new Set<string>()
+
+  const tryClose = (tabSessionId: string | undefined, tabId: string): void => {
+    const key = `${tabSessionId ?? ''}:${tabId}`
+    if (closedKeys.has(key)) return
+    closedKeys.add(key)
+    try {
+      if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
+        sidebarRight.closeIn(tabSessionId, tabId)
+        return
+      }
+      if (
+        typeof sidebarRight.close === 'function' &&
+        (!tabSessionId || tabSessionId === mountedSession)
+      ) {
+        sidebarRight.close(tabId)
+      }
+    } catch {
+      // Ignore unmounted/non-adopted sessions during teardown.
+    }
+  }
+
+  const inventory = sidebarRight.openTabs?.getSnapshot?.() ?? []
+  for (const entry of inventory) {
+    if (entry.kind === APSIS_ARTIFACT_TAB_KIND) {
+      tryClose(entry.sessionId, entry.tabId)
+    }
+  }
+
+  if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
+    try {
+      for (const tab of sidebarRight.tabsIn(mountedSession)) {
+        if (tab.kind === APSIS_ARTIFACT_TAB_KIND) {
+          tryClose(mountedSession, tab.id)
+        }
+      }
+    } catch {
+      // Ignore non-adopted session.
+    }
+  }
+
+  try {
+    const active = sidebarRight.active?.()
+    if (active && active.kind === APSIS_ARTIFACT_TAB_KIND) {
+      tryClose(mountedSession, active.id)
+    }
+  } catch {
+    // Ignore active lookup failure during teardown.
+  }
+}
+
+function registerSlotSafe(
+  ctx: ArtifactsContextLike,
+  slotName: string,
+  options: { readonly name: string; readonly key?: string; readonly id?: string; readonly locale?: string },
+  component: (props: never) => ReactNode,
+): () => void {
+  const doRegister = (): (() => void) => ctx.slots.register(options, component)
+  if (typeof ctx.slots.inject === 'function') {
+    return ctx.slots.inject(slotName, doRegister)
+  }
+  return doRegister()
+}
+
+function disposeScopeHandle(handle: unknown): void {
+  if (typeof handle === 'function') {
+    ;(handle as () => void)()
+  } else if (handle && typeof (handle as { dispose?: () => void }).dispose === 'function') {
+    ;(handle as { dispose: () => void }).dispose()
+  }
+}
+
+/**
+ * Register the full Step 5C Track A Right-Side Live Preview Canvas (Artifacts) system:
+ * 1. `conversation.chat.markdown.fence` HOC layers for `mermaid`, `html`/`htm`, `svg`,
+ *    `jsx`/`tsx`/`react`, and substantial `markdown`/`md` blocks.
+ * 2. Two-stage right-sidebar tab (`id: 'apsis-artifact-canvas-tab'`, `kind: 'apsis-artifact'`)
+ *    plus tab title slot.
+ * 3. Native `.md` / `.markdown` workspace preview extension (`id: 'apsis-markdown-mermaid'`).
+ * 4. Symmetric hot-disable disposal closing open `apsis-artifact` tabs cleanly per sidebar scope.
+ */
+export function createArtifactsController(
+  ctx: ArtifactsContextLike,
+  options: RegisterArtifactsOptions = {},
+): ArtifactsControllerHandle {
+  const fallbackT = createShellTranslator()
+  const resolveT: ResolveArtifactsTranslate =
+    options.resolveT ??
+    ((slotT) => {
+      if (slotT) {
+        return (key, params) => slotT(key, params as Record<string, unknown> | undefined)
+      }
+      return fallbackT
+    })
+  const store = options.store ?? createArtifactStore()
+  const disposers: Array<() => void> = []
+  let disposed = false
+  let liveSidebarRight: SidebarRightServiceLike | undefined =
+    typeof ctx.inject === 'function' ? undefined : resolveSidebarRight(ctx)
+  const activeScopeTabClosers = new Set<() => void>()
+
+  const openInCanvas = (
+    sessionId: string | undefined,
+    params: {
+      readonly kind: ArtifactKind
+      readonly lang: string
+      readonly code: string
+      readonly meta?: string
+      readonly origin?: 'chat' | 'document'
+    },
+  ): void => {
+    const sr = liveSidebarRight ?? resolveSidebarRight(ctx)
+    const resolvedSessionId = sessionId ?? sr?.mounted?.getSnapshot?.()
+    const sessionKey = normalizeArtifactSessionKey(resolvedSessionId)
+    const fp = store.registerLiveBlock(sessionKey, {
+      kind: params.kind,
+      lang: params.lang,
+      code: params.code,
+      ...(params.meta ? { meta: params.meta } : {}),
+      ...(params.origin ? { origin: params.origin } : {}),
+    })
+    store.selectArtifact(sessionKey, { fingerprint: fp })
+
+    if (sr && typeof sr.openTab === 'function') {
+      try {
+        sr.openTab(APSIS_ARTIFACT_TAB_KIND, {
+          params: { fingerprint: fp },
+        })
+      } catch {
+        // Host rightbar may not yet be mounted for blank sessions.
+      }
+    }
+  }
+
+  // 1. Register `conversation.chat.markdown.fence` HOC layers
+  const MermaidFenceLayer = memo(function MermaidFenceLayer(
+    props: FenceLayerRuntimeProps,
+  ): ReactNode {
+    const t = resolveT(props.t)
+    const code = props.code ?? ''
+    const meta = props.meta
+    const streaming = Boolean(props.streaming)
+    const sessionKey = normalizeArtifactSessionKey(props.sessionId)
+
+    const handleSettledRegister = useCallback(() => {
+      store.registerLiveBlock(sessionKey, {
+        kind: 'mermaid',
+        lang: 'mermaid',
+        code,
+        ...(meta ? { meta } : {}),
+        origin: 'chat',
+      })
+    }, [sessionKey, code, meta])
+
+    const handleOpen = useCallback(() => {
+      openInCanvas(props.sessionId, {
+        kind: 'mermaid',
+        lang: 'mermaid',
+        code,
+        ...(meta ? { meta } : {}),
+        origin: 'chat',
+      })
+    }, [props.sessionId, code, meta])
+
+    return createElement(MermaidInlineBlock, {
+      code,
+      ...(meta ? { meta } : {}),
+      streaming,
+      t,
+      onSettledRegister: handleSettledRegister,
+      onOpenInCanvas: handleOpen,
+      ...(options.mermaidApi ? { mermaidApi: options.mermaidApi } : {}),
+      children: props.children,
+    })
+  })
+
+  disposers.push(
+    registerSlotSafe(
+      ctx,
+      'conversation.chat.markdown.fence',
+      {
+        name: 'conversation.chat.markdown.fence',
+        key: 'mermaid',
+        id: '@apsis-ai/ui-shell/fence/mermaid',
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      MermaidFenceLayer as (props: never) => ReactNode,
+    ),
+  )
+
+  const ArtifactCardFenceLayer = memo(function ArtifactCardFenceLayer(
+    props: FenceLayerRuntimeProps,
+  ): ReactNode {
+    const t = resolveT(props.t)
+    const lang = (props.lang ?? '').toLowerCase()
+    const code = props.code ?? ''
+    const meta = props.meta
+    const streaming = Boolean(props.streaming)
+    const sessionKey = normalizeArtifactSessionKey(props.sessionId)
+
+    const handleSettledRegister = useCallback(
+      (kind: ArtifactKind) => {
+        store.registerLiveBlock(sessionKey, {
+          kind,
+          lang,
+          code,
+          ...(meta ? { meta } : {}),
+          origin: 'chat',
+        })
+      },
+      [sessionKey, lang, code, meta],
+    )
+
+    const handleOpen = useCallback(() => {
+      const normalizedKind: ArtifactKind =
+        lang === 'svg'
+          ? 'svg'
+          : lang === 'jsx' || lang === 'tsx' || lang === 'react'
+            ? 'react'
+            : lang === 'markdown' || lang === 'md'
+              ? 'markdown'
+              : 'html'
+      openInCanvas(props.sessionId, {
+        kind: normalizedKind,
+        lang,
+        code,
+        ...(meta ? { meta } : {}),
+        origin: 'chat',
+      })
+    }, [props.sessionId, lang, code, meta])
+
+    return createElement(ArtifactCardBlock, {
+      lang,
+      code,
+      ...(meta ? { meta } : {}),
+      streaming,
+      t,
+      onOpenInCanvas: handleOpen,
+      onSettledRegister: handleSettledRegister,
+      children: props.children,
+    })
+  })
+
+  for (const lang of ARTIFACT_CARD_FENCE_LANGS) {
+    disposers.push(
+      registerSlotSafe(
+        ctx,
+        'conversation.chat.markdown.fence',
+        {
+          name: 'conversation.chat.markdown.fence',
+          key: lang,
+          id: `@apsis-ai/ui-shell/fence/${lang}`,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ArtifactCardFenceLayer as (props: never) => ReactNode,
+      ),
+    )
+  }
+
+  // 2. Register Right-Sidebar Artifact Canvas tab (two-stage)
+  const ArtifactCanvasSlot = memo(function ArtifactCanvasSlot(
+    props: ArtifactCanvasSlotRuntimeProps,
+  ): ReactNode {
+    const t = resolveT(props.t)
+    const tabInfo = props.useTabInfo?.()
+    const effectiveSessionId =
+      props.sessionId ?? (liveSidebarRight ?? resolveSidebarRight(ctx))?.mounted?.getSnapshot?.()
+    const sessionKey = normalizeArtifactSessionKey(effectiveSessionId)
+
+    const chatSnapshot = props.useChat ? props.useChat((snap) => snap) : undefined
+    const eventSource = useMemo(
+      () => resolveSessionEventSource(ctx, effectiveSessionId),
+      [effectiveSessionId],
+    )
+    // Preserve `this` binding on DSH `eventSource` methods (class instances reading `this.snapshot`/`this.listeners`).
+    const subscribeEventSource = useCallback(
+      (listener: () => void) => eventSource.subscribe(listener),
+      [eventSource],
+    )
+    const getEventSourceSnapshot = useCallback(
+      () => eventSource.getSnapshot(),
+      [eventSource],
+    )
+    const eventSourceSnap = useSyncExternalStore(
+      subscribeEventSource,
+      getEventSourceSnapshot,
+      getEventSourceSnapshot,
+    )
+    const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+
+    const chatTexts = useMemo(() => {
+      const fromChat = extractAssistantTextsFromChatSnapshot(chatSnapshot)
+      if (fromChat.length > 0) return fromChat
+      const fromEvents = extractAssistantTextsFromEventSourceSnapshot(eventSourceSnap)
+      return fromEvents.length > 0 ? fromEvents : EMPTY_STRING_ARRAY
+    }, [chatSnapshot, eventSourceSnap])
+
+    const liveBlocks = storeSnap.liveBySession[sessionKey] ?? []
+    const scanned = useMemo(
+      () => scanArtifactsFromSources(chatTexts, liveBlocks),
+      [chatTexts, liveBlocks],
+    )
+
+    return createElement(ArtifactCanvasTab, {
+      sessionId: effectiveSessionId,
+      groups: scanned.groups,
+      entries: scanned.entries,
+      store,
+      navigationParams: tabInfo?.tab?.navigation?.params,
+      t,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      ...(options.mermaidApi ? { mermaidApi: options.mermaidApi } : {}),
+    })
+  })
+
+  const ArtifactCanvasTitleSlot = memo(function ArtifactCanvasTitleSlot(
+    props: ArtifactCanvasSlotRuntimeProps,
+  ): ReactNode {
+    const t = resolveT(props.t)
+    return createElement(
+      'span',
+      { className: canvasCss.tabTitleChip },
+      t('artifact.tab.title'),
+    )
+  })
+
+  const registerSidebarRightTab = (
+    targetCtx: ArtifactsContextLike,
+    tabsRegistry: SidebarRightTabsRegistryLike | undefined,
+    srService: SidebarRightServiceLike | undefined,
+  ): (() => void) => {
+    if (srService) liveSidebarRight = srService
+    const localDisposers: Array<() => void> = []
+
+    // Per-scope tab closer flag so sidebar remounts still close newly opened tabs cleanly.
+    let scopeTabsClosed = false
+    const closeScopeTabsOnce = (): void => {
+      if (scopeTabsClosed) return
+      scopeTabsClosed = true
+      closeOpenArtifactTabs(srService ?? liveSidebarRight)
+    }
+    activeScopeTabClosers.add(closeScopeTabsOnce)
+
+    if (tabsRegistry && typeof tabsRegistry.register === 'function') {
+      localDisposers.push(
+        tabsRegistry.register({
+          id: APSIS_ARTIFACT_TAB_ID,
+          kind: APSIS_ARTIFACT_TAB_KIND,
+          priority: 'extension',
+          title: () => resolveT()('artifact.tab.title'),
+          guide: [
+            {
+              id: 'apsis-artifact-canvas',
+              order: 25,
+              title: () => resolveT()('artifact.tab.guideTitle'),
+              description: () => resolveT()('artifact.tab.guideDesc'),
+            },
+          ],
+        }),
+      )
+    }
+
+    localDisposers.push(
+      registerSlotSafe(
+        targetCtx,
+        'sidebar.right.pane.tab',
+        {
+          name: 'sidebar.right.pane.tab',
+          key: APSIS_ARTIFACT_TAB_ID,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ArtifactCanvasSlot as (props: never) => ReactNode,
+      ),
+    )
+
+    localDisposers.push(
+      registerSlotSafe(
+        targetCtx,
+        'sidebar.right.pane.tab.title',
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key: APSIS_ARTIFACT_TAB_ID,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ArtifactCanvasTitleSlot as (props: never) => ReactNode,
+      ),
+    )
+
+    return () => {
+      closeScopeTabsOnce()
+      activeScopeTabClosers.delete(closeScopeTabsOnce)
+      if (srService && liveSidebarRight === srService) {
+        liveSidebarRight = undefined
+      }
+      for (let i = localDisposers.length - 1; i >= 0; i -= 1) {
+        localDisposers[i]?.()
+      }
+      localDisposers.length = 0
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    const scope = ctx.inject(['sidebarRightTabs', 'sidebarRight'], (child) => {
+      const mount = (): (() => void) =>
+        registerSidebarRightTab(
+          child,
+          resolveSidebarRightTabs(child),
+          resolveSidebarRight(child),
+        )
+      if (typeof child.effect === 'function') {
+        child.effect(mount, 'apsis-ui-shell: apsis-artifact right-sidebar tab')
+      } else {
+        disposers.push(mount())
+      }
+    })
+    disposers.push(() => disposeScopeHandle(scope))
+  } else {
+    disposers.push(
+      registerSidebarRightTab(
+        ctx,
+        resolveSidebarRightTabs(ctx),
+        resolveSidebarRight(ctx),
+      ),
+    )
+  }
+
+  // 3. Register Native Workspace `.md` / `.markdown` Mermaid Extension Preview
+  const DocumentMarkdownMermaidSlot = memo(function DocumentMarkdownMermaidSlot(
+    props: DocumentPreviewSlotRuntimeProps,
+  ): ReactNode {
+    const t = resolveT(props.t)
+    const content = props.content
+    const resourceSnapshot =
+      typeof props.useResource === 'function' && typeof props.resourceAddress === 'string'
+        ? props.useResource(props.resourceAddress)
+        : undefined
+    const documentAbsolutePath = resourceSnapshot?.value?.absolutePath
+
+    const handleOpenMermaid = useCallback(
+      (code: string, meta?: string) => {
+        openInCanvas(props.sessionId, {
+          kind: 'mermaid',
+          lang: 'mermaid',
+          code,
+          ...(meta ? { meta } : {}),
+          origin: 'document',
+        })
+      },
+      [props.sessionId],
+    )
+    if (!content) return null
+    return createElement(DocumentMarkdownMermaid, {
+      content,
+      t,
+      ...(documentAbsolutePath ? { documentAbsolutePath } : {}),
+      onOpenMermaidInCanvas: handleOpenMermaid,
+      ...(options.mermaidApi ? { mermaidApi: options.mermaidApi } : {}),
+    })
+  })
+
+  const registerDocPreview = (
+    targetCtx: ArtifactsContextLike,
+    registry: DocumentPreviewRegistryLike | undefined,
+  ): (() => void) => {
+    const localDisposers: Array<() => void> = []
+    if (registry && typeof registry.register === 'function') {
+      localDisposers.push(
+        registry.register({
+          id: APSIS_DOC_PREVIEW_MARKDOWN_MERMAID_ID,
+          extensions: ['md', 'markdown'],
+          priority: 'extension',
+          loading: 'text-pages',
+          title: () => resolveT()('artifact.docPreview.markdownMermaid'),
+        }),
+      )
+    }
+    localDisposers.push(
+      registerSlotSafe(
+        targetCtx,
+        'sidebar.right.tab.document',
+        {
+          name: 'sidebar.right.tab.document',
+          key: APSIS_DOC_PREVIEW_MARKDOWN_MERMAID_ID,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        DocumentMarkdownMermaidSlot as (props: never) => ReactNode,
+      ),
+    )
+    return () => {
+      for (let i = localDisposers.length - 1; i >= 0; i -= 1) {
+        localDisposers[i]?.()
+      }
+      localDisposers.length = 0
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    const docScope = ctx.inject(['documentPreviews'], (child) => {
+      const mount = (): (() => void) =>
+        registerDocPreview(child, resolveDocumentPreviews(child))
+      if (typeof child.effect === 'function') {
+        child.effect(mount, 'apsis-ui-shell: markdown mermaid document preview')
+      } else {
+        disposers.push(mount())
+      }
+    })
+    disposers.push(() => disposeScopeHandle(docScope))
+  } else {
+    disposers.push(registerDocPreview(ctx, resolveDocumentPreviews(ctx)))
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    for (const closeTabs of [...activeScopeTabClosers]) {
+      closeTabs()
+    }
+    activeScopeTabClosers.clear()
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      disposers[i]?.()
+    }
+    disposers.length = 0
+    liveSidebarRight = undefined
+    store.clear()
+  }
+
+  return {
+    store,
+    openInCanvas,
+    dispose,
+  }
+}
+
+export function registerArtifacts(
+  ctx: ArtifactsContextLike,
+  options: RegisterArtifactsOptions = {},
+): () => void {
+  const controller = createArtifactsController(ctx, options)
+  return controller.dispose
+}

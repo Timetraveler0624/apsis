@@ -25,7 +25,7 @@
     "assets"
   ],
   "scripts": {
-    "build": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && tsc -p tsconfig.node.json && node ../../scripts/normalize-client-banner.mjs",
+    "build": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && node ./scripts/prepare-artifact-runtimes.mjs && tsc -p tsconfig.node.json && node ../../scripts/normalize-client-banner.mjs",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
     "lint:tokens": "node ./scripts/check-tokens.mjs",
@@ -74,8 +74,10 @@
     "@types/react-dom": "catalog:",
     "border-beam": "catalog:",
     "liquid-gooey": "catalog:",
+    "mermaid": "catalog:",
     "metal-fx": "catalog:",
     "playwright-core": "catalog:",
+    "sucrase": "catalog:",
     "thinking-orbs": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",

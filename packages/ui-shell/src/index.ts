@@ -4,6 +4,15 @@ import { fileURLToPath } from 'node:url'
 import type { Context, Volatile } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import z from '@deepseek-ai/schemastery'
+import {
+  APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX,
+  createApsisArtifactRuntimesResource,
+} from './artifact-runtimes-route.js'
+import {
+  APSIS_ARTIFACT_SAVE_ROUTE_PATH,
+  mountArtifactSaveWebRoute,
+  resolveSessionWorkspaceRoot,
+} from './artifact-save-route.js'
 import { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 import { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 import {
@@ -16,6 +25,27 @@ import {
   type RealWeatherProvider,
 } from './weather-route.js'
 
+export {
+  APSIS_ARTIFACT_RUNTIME_ALLOWLIST,
+  APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX,
+  createApsisArtifactRuntimesResource,
+  type ApsisArtifactRuntimeFilename,
+  type ApsisArtifactRuntimesResourceOptions,
+} from './artifact-runtimes-route.js'
+export {
+  APSIS_ARTIFACT_SAVE_ROUTE_PATH,
+  ArtifactSaveHttpError,
+  MAX_ARTIFACT_SAVE_BODY_BYTES,
+  MAX_ARTIFACT_SAVE_BYTES,
+  mountArtifactSaveWebRoute,
+  normalizeArtifactRelativePath,
+  resolveSessionWorkspaceRoot,
+  saveArtifactToWorkspace,
+  type HostWorkspaceLookupContextLike,
+  type MountArtifactSaveWebRouteOptions,
+  type SaveArtifactFileInput,
+  type SaveArtifactFileResult,
+} from './artifact-save-route.js'
 export { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 export { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 export * from './shared/weather-cities.js'
@@ -41,6 +71,7 @@ export const name = 'apsis-ui-shell'
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_FONTS_DIR = join(MODULE_DIR, 'fonts')
 const DEFAULT_BACKDROPS_DIR = join(MODULE_DIR, 'backdrops')
+const DEFAULT_ARTIFACT_RUNTIMES_DIR = join(MODULE_DIR, 'artifact-runtimes')
 
 interface HostConnectionGate {
   requestRejection?(req: IncomingMessage): number | undefined
@@ -190,14 +221,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     }, 'apsis-ui-shell: backdrops route')
 
     child.effect(() => {
-      const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
-        const conn = ctxAny.get('connection') as HostConnectionGate | undefined
-        if (!conn || typeof conn.requestRejection !== 'function') {
-          return 503
-        }
-        return conn.requestRejection(req)
-      }
+      return child.webServer.register({
+        kind: 'prefix',
+        path: APSIS_ARTIFACT_RUNTIMES_ROUTE_PREFIX,
+        resource: createApsisArtifactRuntimesResource(DEFAULT_ARTIFACT_RUNTIMES_DIR),
+      })
+    }, 'apsis-ui-shell: artifact runtimes route')
 
+    const rejectUnauthorized = (req: IncomingMessage): number | undefined => {
+      const conn = ctxAny.get('connection') as HostConnectionGate | undefined
+      if (!conn || typeof conn.requestRejection !== 'function') {
+        return 503
+      }
+      return conn.requestRejection(req)
+    }
+
+    child.effect(() => {
       const unregisterWeather = mountWeatherWebRoute({
         webServer: child.webServer,
         controller: weatherController,
@@ -209,6 +248,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         unregisterWeather()
       }
     }, `apsis-ui-shell: weather route (${APSIS_WEATHER_ROUTE_PATH})`)
+
+    child.effect(() => {
+      return mountArtifactSaveWebRoute({
+        webServer: child.webServer,
+        rejectUnauthorized,
+        resolveWorkspaceRoot: (sessionId) => resolveSessionWorkspaceRoot(ctxAny, sessionId),
+      })
+    }, `apsis-ui-shell: artifact save route (${APSIS_ARTIFACT_SAVE_ROUTE_PATH})`)
   })
 
   ctx.effect(() => {

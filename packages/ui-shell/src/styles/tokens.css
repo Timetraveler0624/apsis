@@ -778,6 +778,37 @@
   --apsis-btw-card-w:                384px;
   --apsis-btw-card-max-h:            min(64vh, 540px);
   --apsis-trigger-divider-max-w:     440px;
+
+  /* ── 第 5C 批 右侧实时预览画布（Artifacts）与行内 Mermaid 图表 ── */
+  --apsis-artifact-card-pad:         11px 14px;
+  --apsis-artifact-card-gap:         10px;
+  --apsis-artifact-card-radius:      var(--apsis-radius-md);
+  --apsis-artifact-card-fill:        var(--apsis-fill-1);
+  --apsis-artifact-card-fill-hover:  var(--apsis-fill-2);
+  --apsis-artifact-card-ring:        inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-artifact-card-ring-hover:  inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+  --apsis-artifact-badge-pad:        2px 7px;
+  --apsis-artifact-badge-radius:     var(--apsis-radius-xs);
+  --apsis-artifact-badge-fill:       var(--apsis-fill-3);
+  --apsis-artifact-mermaid-fill:     color-mix(in srgb, var(--apsis-p-shade) 14%, var(--apsis-fill-1));
+  --apsis-artifact-mermaid-pad:      14px 16px;
+  --apsis-artifact-mermaid-max-h:    480px;
+  --apsis-artifact-mermaid-min-h:    88px;
+  --apsis-artifact-toolbar-h:        40px;
+  --apsis-artifact-toolbar-pad:      6px 10px;
+  --apsis-artifact-toolbar-gap:      6px;
+  --apsis-artifact-ctrl-h:           26px;
+  --apsis-artifact-ctrl-pad:         0 8px;
+  --apsis-artifact-select-max-w:     180px;
+  --apsis-artifact-viewport-tablet-w: 768px;
+  --apsis-artifact-viewport-mobile-w: 390px;
+  --apsis-artifact-stage-pad:        12px;
+  --apsis-artifact-stage-bg:         color-mix(in srgb, var(--apsis-p-shade) 20%, transparent);
+  --apsis-artifact-frame-radius:     var(--apsis-radius-sm);
+  --apsis-artifact-frame-shadow:     0 8px 24px color-mix(in srgb, var(--apsis-p-shade) 32%, transparent);
+  --apsis-artifact-notice-pad:       7px 12px;
+  --apsis-artifact-icon-size:        14px;
+  --apsis-artifact-save-input-w:     196px;
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

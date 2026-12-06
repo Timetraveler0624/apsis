@@ -87,6 +87,7 @@ import {
   doesCompactionOverlapDisabledRanges,
   estimatePromptTokens,
   extractAuthenticIncrementalTurns,
+  isHeartbeatSoloSession,
   loadPersistedDreamingState,
   runIncrementalDreaming,
   type DreamingLlmCallInput,
@@ -111,6 +112,7 @@ import {
   extractSessionLogGovernanceMeta,
   filterPurgedItemsFromRecallMessages,
   getPendingDeleteSessionSet,
+  hasPromotedBtwRecord,
   isSeededForkSession,
   isUserConversationReplacementEvent,
   loadGovernanceMeta,
@@ -396,6 +398,28 @@ export interface ApsisMemoryService {
   setSessionMode(sessionOrId: Session | string, mode: SessionMemoryMode): void
   /** System-only unilateral `write -> readonly` downgrade used on child fork branch detection (`Option ②`). */
   lockSessionReadonlyOnFork(sessionOrId: Session | string, boundarySeq?: number): void
+  /**
+   * Monotonically lock a fork or `/btw` child session to `'readonly'` or `'incognito'`
+   * (never upgrading `'incognito'` to `'readonly'` or `'write'`), persisting both
+   * `plugin:apsis-memory/session-mode` (`ignorable: true`) and `.session-lineage.json`.
+   */
+  lockForkSessionMode(
+    sessionOrId: Session | string,
+    mode: 'readonly' | 'incognito',
+    parentOrOptions?:
+      | string
+      | {
+          readonly parentSessionId?: string
+          readonly agentId?: string
+          readonly isBtwSession?: boolean
+          readonly isSeededFork?: boolean
+        },
+  ): void
+  /**
+   * Record that an `/btw` branch has been promoted into an independent formal session so
+   * deleting its original parent will NOT cascade-delete it, while preserving its locked memory mode.
+   */
+  markBtwSessionPromoted(sessionOrId: Session | string): void
 
   reconcileAgentIndex(
     agentId?: string,
@@ -1886,7 +1910,10 @@ export function apply(ctx: Context, config: Config = {}): void {
             const obs = await sessionQuerySvc.observeSession(sid as SessionId)
             try {
               if (obs.header?.origin === 'subagent') continue
-              const logMeta = extractSessionLogGovernanceMeta(obs.events)
+              const obsInheritedCut = Number(
+                (obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount ?? 0,
+              )
+              const logMeta = extractSessionLogGovernanceMeta(obs.events, obsInheritedCut)
               if (logMeta.isGroupSession || isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)) {
                 rebuiltSessions[sid] = {
                   origin: 'foreground',
@@ -1934,12 +1961,13 @@ export function apply(ctx: Context, config: Config = {}): void {
                 continue
               }
 
-              const effectiveMode = seeded
+              const isMonotonicBranch = seeded || logMeta.isBtwSession
+              const effectiveMode = isMonotonicBranch
                 ? logMeta.mode === 'incognito'
                   ? 'incognito'
                   : 'readonly'
                 : logMeta.mode
-              const effectiveReason = seeded
+              const effectiveReason = isMonotonicBranch
                 ? logMeta.mode === 'incognito'
                   ? (logMeta.modeReason ?? 'user')
                   : 'fork_readonly'
@@ -1952,6 +1980,8 @@ export function apply(ctx: Context, config: Config = {}): void {
                 ...(effectiveMode ? { mode: effectiveMode } : {}),
                 ...(effectiveReason ? { modeReason: effectiveReason } : {}),
                 ...(seeded ? { isSeededFork: true } : {}),
+                ...(logMeta.isBtwSession ? { isBtwSession: true } : {}),
+                ...(logMeta.isPromotedBtwSession ? { isPromotedBtw: true } : {}),
                 ...(obs.header?.parentSession
                   ? { parentSessionId: String(obs.header.parentSession) }
                   : {}),
@@ -2175,7 +2205,10 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const events = readSessionEventsSafe(session)
     const persistedEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
-    const logMeta = extractSessionLogGovernanceMeta(events)
+    const logMeta = extractSessionLogGovernanceMeta(
+      events,
+      Number(session.inheritedEventCount ?? 0),
+    )
     if (logMeta.sawTurnStart) {
       sessionStartedCache.add(sid)
     }
@@ -2218,6 +2251,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sawMemoryPluginRecord = logMeta.sawMemoryPluginRecord
 
     const seededFork = isSeededForkSession(session, events) || Boolean(persistedEntry?.isSeededFork)
+    const isBtwFork = logMeta.isBtwSession || Boolean(persistedEntry?.isBtwSession)
+    const isPromotedBtw = logMeta.isPromotedBtwSession || Boolean(persistedEntry?.isPromotedBtw)
+    const isMonotonicFork = seededFork || isBtwFork
     const effectiveAgentId = logAgentId ?? persistedEntry?.agentId
     if (effectiveAgentId) {
       setHotSessionMapEntry(sessionAgentBindings, sid, effectiveAgentId)
@@ -2226,13 +2262,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     // Auto-heal migration (`CR-P0-1`, `R2-P2-08` + Option ②): heal non-forked main-line sessions mis-locked
     // with `fork_readonly` OR legacy reasonless mid-session `readonly`!
     const wasLegacyReasonlessMisLock =
-      !seededFork &&
+      !isMonotonicFork &&
       persistedEntry?.mode === 'readonly' &&
       persistedEntry?.modeReason === undefined &&
       logReason !== 'user' &&
       !sawBlankUserReadonly
     const wasMisLockedMainline =
-      !seededFork &&
+      !isMonotonicFork &&
       ((logMode === 'readonly' && logReason === 'fork_readonly') ||
         (persistedEntry?.mode === 'readonly' && persistedEntry?.modeReason === 'fork_readonly') ||
         wasLegacyReasonlessMisLock)
@@ -2248,13 +2284,14 @@ export function apply(ctx: Context, config: Config = {}): void {
           reason: 'user',
         })
       }
-    } else if (
-      seededFork &&
-      (persistedEntry?.mode === 'readonly' || logMode === undefined || logMode === 'write')
-    ) {
-      effectiveMode = logMode === 'incognito' ? 'incognito' : 'readonly'
-      effectiveReason =
-        logMode === 'incognito' ? (logReason ?? 'user') : (persistedEntry?.modeReason ?? 'fork_readonly')
+    } else if (isMonotonicFork) {
+      const isIncognito = logMode === 'incognito' || persistedEntry?.mode === 'incognito'
+      effectiveMode = isIncognito ? 'incognito' : 'readonly'
+      effectiveReason = isIncognito
+        ? (logReason ?? persistedEntry?.modeReason ?? 'user')
+        : logMode === 'readonly' && logReason
+          ? logReason
+          : (persistedEntry?.modeReason ?? 'fork_readonly')
     } else {
       effectiveMode = logMode ?? persistedEntry?.mode
       effectiveReason =
@@ -2281,7 +2318,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     // `R3-P2-03`: Do NOT register passive 0-event blank sessions on `session/created` / `getSessionMode`;
     // wait until first `turn/end` or explicit `setSessionMode` / `bindSessionToAgent` so empty tabs never bloat `.session-lineage.json`!
-    if (persistedEntry === undefined && currentSeq <= 0 && !sawMemoryPluginRecord && !seededFork) {
+    if (
+      persistedEntry === undefined &&
+      currentSeq <= 0 &&
+      !sawMemoryPluginRecord &&
+      !isMonotonicFork
+    ) {
       return
     }
 
@@ -2301,7 +2343,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const isUntrackedHistoricalResume =
       persistedEntry === undefined &&
       !sawMemoryPluginRecord &&
-      !seededFork &&
+      !isMonotonicFork &&
       completedTurnSeq > 0
     if (isUntrackedHistoricalResume) {
       nextDisabledRanges = mergeDisabledSeqRanges(nextDisabledRanges, [1, completedTurnSeq])
@@ -2312,6 +2354,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
       ...(effectiveMode ? { mode: effectiveMode } : {}),
       ...(effectiveReason ? { modeReason: effectiveReason } : {}),
+      ...(seededFork ? { isSeededFork: true } : {}),
+      ...(isBtwFork ? { isBtwSession: true } : {}),
+      ...(isPromotedBtw ? { isPromotedBtw: true } : {}),
       ...(currentSeq > 0 ? { lastKnownSeq: currentSeq } : {}),
       ...(nextDisabledRanges.length > 0 ? { disabledSeqRanges: nextDisabledRanges } : {}),
     })
@@ -2548,6 +2593,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (isGroup && mode === 'write') {
       throw new SessionMemoryPermissionError(sid, 'readonly', 'write')
     }
+    const existingLedger = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    const liveLogMeta = session
+      ? extractSessionLogGovernanceMeta(
+          readSessionEventsSafe(session),
+          Number(session.inheritedEventCount ?? 0),
+        )
+      : undefined
+    if (
+      sessionModeReasons.get(sid) === 'fork_readonly' ||
+      existingLedger?.modeReason === 'fork_readonly' ||
+      existingLedger?.isBtwSession === true ||
+      liveLogMeta?.isBtwSession === true ||
+      liveLogMeta?.modeReason === 'fork_readonly'
+    ) {
+      throw new SessionModeLockedError(sid)
+    }
     if (hasSessionStarted(session ?? sid)) {
       throw new SessionModeLockedError(sid)
     }
@@ -2575,7 +2636,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     const sid = String(session.id).replace(/^s_/, '')
     const ledgerEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
     const events = readSessionEventsSafe(session)
-    const logMeta = extractSessionLogGovernanceMeta(events)
+    const logMeta = extractSessionLogGovernanceMeta(
+      events,
+      Number(session.inheritedEventCount ?? 0),
+    )
     const resolvedMode: SessionMemoryMode =
       logMeta.mode ?? ledgerEntry?.mode ?? sessionModes.get(sid) ?? getDefaultSessionMemoryMode()
     const resolvedReason: SessionMemoryModeReason | undefined =
@@ -2613,6 +2677,49 @@ export function apply(ctx: Context, config: Config = {}): void {
     return resolvedReason ? { mode: resolvedMode, reason: resolvedReason } : { mode: resolvedMode }
   }
 
+  const MEMORY_SNAPSHOT_BLOCK_RE = /<apsis-memory-snapshot>[\s\S]*?<\/apsis-memory-snapshot>/u
+
+  /**
+   * Extract the exact committed `<apsis-memory-snapshot>...</apsis-memory-snapshot>` block from
+   * a session's head `system/message` (returning `''` if a committed `system/message` exists
+   * without any memory snapshot, or `undefined` if no `system/message` has been committed yet).
+   * Guarantees byte-identical Prefix KV Cache preservation for seeded forks & `/btw` branches!
+   */
+  const extractCommittedMemorySnapshotFromSession = (session: Session): string | undefined => {
+    const events = readSessionEventsSafe(session)
+    if (events.length === 0) return undefined
+    const surfaceNodes = session.surface?.nodes ?? []
+    let headSysEvent: SessionEvent | undefined
+    if (surfaceNodes.length > 0) {
+      const headSeq = surfaceNodes[0]!
+      const idx = Number(headSeq)
+      const candidate =
+        events[idx]?.seq === headSeq ? events[idx] : events.find(ev => ev.seq === headSeq)
+      if (candidate?.type === 'system/message') {
+        headSysEvent = candidate
+      }
+    }
+    if (!headSysEvent) {
+      headSysEvent = events.find(ev => ev.type === 'system/message')
+    }
+    if (!headSysEvent || headSysEvent.type !== 'system/message') return undefined
+    const blocks = (
+      headSysEvent.data as
+        | { readonly message?: { readonly content?: readonly ContentBlock[] } }
+        | undefined
+    )?.message?.content
+    if (!Array.isArray(blocks)) return ''
+    const sysText = blocks
+      .filter(
+        (b): b is Extract<ContentBlock, { type: 'text' }> =>
+          b.type === 'text' && typeof b.text === 'string',
+      )
+      .map(b => b.text)
+      .join('\n')
+    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(sysText)
+    return match ? match[0] : ''
+  }
+
   const lockSessionReadonlyOnFork = (
     sessionOrId: Session | string,
     _legacyBoundarySeq?: number,
@@ -2634,7 +2741,6 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     setHotSessionMapEntry(sessionModes, sid, 'readonly')
     setHotSessionMapEntry(sessionModeReasons, sid, 'fork_readonly')
-    frozenPromptCache.delete(sid)
 
     upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
       mode: 'readonly',
@@ -2651,6 +2757,160 @@ export function apply(ctx: Context, config: Config = {}): void {
       sessionId: sid,
       action: 'fork_readonly_locked',
       outcome: 'readonly',
+    })
+    emitChange()
+  }
+
+  const lockForkSessionMode: ApsisMemoryService['lockForkSessionMode'] = (
+    sessionOrId,
+    requestedMode,
+    parentOrOptions,
+  ) => {
+    const session = lookupLiveSession(sessionOrId)
+    if (isSubagentSession(session)) return
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!sid) return
+
+    const opts =
+      typeof parentOrOptions === 'string'
+        ? { parentSessionId: parentOrOptions }
+        : (parentOrOptions ?? {})
+
+    const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+    const ledgerEntry = ledger.sessions[sid]
+    const events = session ? readSessionEventsSafe(session) : []
+    const inheritedCut = Number(session?.inheritedEventCount ?? 0)
+    const logMeta =
+      events.length > 0 ? extractSessionLogGovernanceMeta(events, inheritedCut) : undefined
+
+    const parentSidRaw =
+      opts.parentSessionId ??
+      (session?.header?.parentSession ? String(session.header.parentSession) : undefined) ??
+      ledgerEntry?.parentSessionId
+    const cleanParentSid = parentSidRaw ? parentSidRaw.trim().replace(/^s_/, '') : undefined
+    const parentLedgerEntry = cleanParentSid ? ledger.sessions[cleanParentSid] : undefined
+
+    // Strictly monotonic downgrade-only: never upgrade an already-incognito session (or child of an incognito parent) to readonly!
+    const alreadyIncognito =
+      sessionModes.get(sid) === 'incognito' ||
+      ledgerEntry?.mode === 'incognito' ||
+      logMeta?.mode === 'incognito' ||
+      (cleanParentSid !== undefined &&
+        (sessionModes.get(cleanParentSid) === 'incognito' ||
+          parentLedgerEntry?.mode === 'incognito'))
+    const finalMode: 'readonly' | 'incognito' =
+      alreadyIncognito || requestedMode === 'incognito' ? 'incognito' : 'readonly'
+    const finalReason: SessionMemoryModeReason =
+      finalMode === 'incognito' ? 'user' : 'fork_readonly'
+
+    let safeAgentId: string | undefined
+    if (opts.agentId) {
+      try {
+        safeAgentId = assertSafeAgentSlug(opts.agentId)
+      } catch {
+        safeAgentId = undefined
+      }
+    }
+    const effectiveAgentId =
+      safeAgentId ??
+      logMeta?.agentId ??
+      ledgerEntry?.agentId ??
+      (cleanParentSid ? resolveAgentIdForSession(cleanParentSid) : undefined)
+
+    const isSeededFork =
+      opts.isSeededFork ??
+      Boolean(session?.header?.isSeeded || (session ? isSeededForkSession(session, events) : false) || ledgerEntry?.isSeededFork)
+    const isBtwSession = opts.isBtwSession ?? true
+
+    setHotSessionMapEntry(sessionModes, sid, finalMode)
+    setHotSessionMapEntry(sessionModeReasons, sid, finalReason)
+    if (effectiveAgentId) {
+      setHotSessionMapEntry(sessionAgentBindings, sid, effectiveAgentId)
+    }
+    // Preserve parent's byte-identical frozen memory prompt prefix for Prefix KV Cache hits!
+    // Never delete `frozenPromptCache` here; instead seed it from the inherited `system/message`
+    // (or live parent's frozen snapshot) when not yet populated.
+    if (finalMode !== 'incognito' && !frozenPromptCache.has(sid)) {
+      const inheritedSnap =
+        (session ? extractCommittedMemorySnapshotFromSession(session) : undefined) ??
+        (cleanParentSid ? frozenPromptCache.get(cleanParentSid) : undefined)
+      if (inheritedSnap !== undefined) {
+        frozenPromptCache.set(sid, inheritedSnap)
+      }
+    }
+
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      origin: 'foreground',
+      mode: finalMode,
+      modeReason: finalReason,
+      ...(cleanParentSid ? { parentSessionId: cleanParentSid } : {}),
+      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+      ...(isSeededFork ? { isSeededFork: true } : {}),
+      ...(isBtwSession ? { isBtwSession: true } : {}),
+    })
+
+    const logKey = `${finalMode}:${finalReason}`
+    if (
+      (logMeta?.mode !== finalMode || logMeta?.modeReason !== finalReason) &&
+      persistedSessionModeLogKeys.get(sid) !== logKey
+    ) {
+      persistedSessionModeLogKeys.set(sid, logKey)
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
+        mode: finalMode,
+        reason: finalReason,
+      })
+    } else {
+      persistedSessionModeLogKeys.set(sid, logKey)
+    }
+
+    if (effectiveAgentId && logMeta?.agentId !== effectiveAgentId) {
+      tryAppendPluginRecord(session, 'plugin:apsis-memory/agent-binding', {
+        agentId: effectiveAgentId,
+      })
+    }
+
+    traceLogger.record({
+      kind: 'governance',
+      sessionId: sid,
+      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+      action: 'fork_mode_locked',
+      outcome: finalMode,
+    })
+    emitChange()
+  }
+
+  const markBtwSessionPromoted: ApsisMemoryService['markBtwSessionPromoted'] = sessionOrId => {
+    const session = lookupLiveSession(sessionOrId)
+    const sid = (typeof sessionOrId === 'string' ? sessionOrId : String(sessionOrId.id))
+      .trim()
+      .replace(/^s_/, '')
+    if (!sid) return
+    const existing = loadSessionLineageLedger(topology.sessionLineageFile).sessions[sid]
+    const currentMode = sessionModes.get(sid) ?? existing?.mode
+    const safeMode: 'readonly' | 'incognito' =
+      currentMode === 'incognito' ? 'incognito' : 'readonly'
+    const safeReason: SessionMemoryModeReason =
+      safeMode === 'incognito'
+        ? (sessionModeReasons.get(sid) ?? existing?.modeReason ?? 'user')
+        : (sessionModeReasons.get(sid) ?? existing?.modeReason ?? 'fork_readonly')
+
+    setHotSessionMapEntry(sessionModes, sid, safeMode)
+    setHotSessionMapEntry(sessionModeReasons, sid, safeReason)
+
+    upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
+      origin: 'foreground',
+      mode: safeMode,
+      modeReason: safeReason,
+      isBtwSession: true,
+      isPromotedBtw: true,
+    })
+    traceLogger.record({
+      kind: 'governance',
+      sessionId: sid,
+      action: 'btw_session_promoted',
+      outcome: safeMode,
     })
     emitChange()
   }
@@ -2837,6 +3097,33 @@ export function apply(ctx: Context, config: Config = {}): void {
             const cached = frozenPromptCache.get(sid)
             if (cached !== undefined) {
               return cached
+            }
+
+            // Preserve byte-identical parent Prefix KV Cache for seeded forks & `/btw` branches:
+            // reuse the exact `<apsis-memory-snapshot>` committed in surface node 0 instead of
+            // rebuilding with `sessionMode: 'readonly'` or a newer `CORE.md`/`HANDOFF.md`!
+            const sessionEvents = readSessionEventsSafe(agent.session)
+            const cleanSid = sid.replace(/^s_/, '')
+            const isForkBranch =
+              isSeededForkSession(agent.session, sessionEvents) ||
+              sessionModeReasons.get(cleanSid) === 'fork_readonly' ||
+              loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanSid]?.isBtwSession === true
+            if (isForkBranch) {
+              const committedInherited = extractCommittedMemorySnapshotFromSession(agent.session)
+              if (committedInherited !== undefined) {
+                frozenPromptCache.set(sid, committedInherited)
+                return committedInherited
+              }
+              const parentSid = agent.session.header?.parentSession
+                ? String(agent.session.header.parentSession).replace(/^s_/, '')
+                : undefined
+              if (parentSid) {
+                const parentCached = frozenPromptCache.get(parentSid)
+                if (parentCached !== undefined) {
+                  frozenPromptCache.set(sid, parentCached)
+                  return parentCached
+                }
+              }
             }
 
             const agentId = resolveAgentIdForSession(agent.session)
@@ -3069,6 +3356,27 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
         markSessionAsGroup(sid, session)
         emitChange()
+        return
+      }
+      if (evPluginRec?.type === 'plugin:apsis-btw/meta') {
+        if (Number(event.seq ?? 0) < Number(session.inheritedEventCount ?? 0)) return
+        const metaData = evPluginRec.data as
+          | { readonly memoryMode?: unknown; readonly parentSessionId?: unknown; readonly agentId?: unknown }
+          | undefined
+        const requestedBtwMode: 'readonly' | 'incognito' =
+          metaData?.memoryMode === 'incognito' ? 'incognito' : 'readonly'
+        lockForkSessionMode(session, requestedBtwMode, {
+          ...(typeof metaData?.parentSessionId === 'string'
+            ? { parentSessionId: metaData.parentSessionId }
+            : {}),
+          ...(typeof metaData?.agentId === 'string' ? { agentId: metaData.agentId } : {}),
+          isBtwSession: true,
+        })
+        return
+      }
+      if (evPluginRec?.type === 'plugin:apsis-btw/promoted') {
+        if (Number(event.seq ?? 0) < Number(session.inheritedEventCount ?? 0)) return
+        markBtwSessionPromoted(session)
         return
       }
 
@@ -3351,7 +3659,11 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      const liveLogMeta = extractSessionLogGovernanceMeta(events)
+      const liveLogMeta = extractSessionLogGovernanceMeta(
+        events,
+        Number(session.inheritedEventCount ?? 0),
+      )
+      if (liveLogMeta.isBtwSession || lineage.sessions[sid]?.isBtwSession) return
       const liveTimeRanges = computeTimeWindowDisabledSeqRanges(events, govMeta.disabledTimeIntervals)
       const mergedDisabled = mergeDisabledRangeLists(
         lineage.sessions[sid]?.disabledSeqRanges,
@@ -3361,6 +3673,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       collected.push({
         sessionId: sid,
         currentSeq,
+        isSoloSession: isHeartbeatSoloSession(events),
         ...(mergedDisabled.length > 0 ? { disabledSeqRanges: mergedDisabled } : {}),
         events,
       })
@@ -3413,6 +3726,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           entry.origin === 'subagent' ||
           entry.pendingDelete ||
           entry.isGroupSession ||
+          entry.isBtwSession ||
           entry.modeReason === 'group'
         ) {
           continue
@@ -3476,17 +3790,26 @@ export function apply(ctx: Context, config: Config = {}): void {
               closedStaleColdCount += 1
               continue
             }
-            if (obs.header?.isSeeded) {
+            const coldEvents = obs.events
+            const coldInheritedCut = Number(
+              (obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount ?? 0,
+            )
+            const coldLogMeta = extractSessionLogGovernanceMeta(coldEvents, coldInheritedCut)
+            if (obs.header?.isSeeded || coldLogMeta.isBtwSession) {
+              const preserveIncognito =
+                coldLogMeta.mode === 'incognito' || coldEntry.mode === 'incognito'
               upsertSessionLineageEntry(topology.sessionLineageFile, coldSid, {
-                mode: 'readonly',
-                modeReason: 'fork_readonly',
-                isSeededFork: true,
+                mode: preserveIncognito ? 'incognito' : 'readonly',
+                modeReason: preserveIncognito
+                  ? (coldLogMeta.modeReason ?? coldEntry.modeReason ?? 'user')
+                  : 'fork_readonly',
+                ...(obs.header?.isSeeded ? { isSeededFork: true } : {}),
+                ...(coldLogMeta.isBtwSession ? { isBtwSession: true } : {}),
+                ...(coldLogMeta.isPromotedBtwSession ? { isPromotedBtw: true } : {}),
               })
               closedStaleColdCount += 1
               continue
             }
-            const coldEvents = obs.events
-            const coldLogMeta = extractSessionLogGovernanceMeta(coldEvents)
             if (
               coldLogMeta.isGroupSession ||
               isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, coldEvents)
@@ -3562,6 +3885,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             collected.unshift({
               sessionId: coldSid,
               currentSeq: coldSeq,
+              isSoloSession: isHeartbeatSoloSession(coldEvents),
               ...(mergedColdDisabled.length > 0 ? { disabledSeqRanges: mergedColdDisabled } : {}),
               events: coldEvents,
             })
@@ -5418,14 +5742,26 @@ export function apply(ctx: Context, config: Config = {}): void {
     ).get('sessionQuery')
 
     const knownHeaders: Session['header'][] = []
+    const detachedSessionIds = new Set<string>()
+    const liveSessionIdSet = new Set<string>()
     if (sessionsSvc) {
       for (const s of sessionsSvc.list()) {
         if (s.header) knownHeaders.push(s.header)
+        const sClean = String(s.id).trim().replace(/^s_/, '')
+        liveSessionIdSet.add(sClean)
         if (!isSubagentSession(s)) {
           const evs = readSessionEventsSafe(s)
           const rMsg = extractRootUserMessageId(evs)
           if (rMsg) sessionRootUserMsgIds.set(String(s.id), rMsg)
+          if (hasPromotedBtwRecord(evs, Number(s.inheritedEventCount ?? 0))) {
+            detachedSessionIds.add(sClean)
+          }
         }
+      }
+    }
+    for (const [ledgerSid, ledgerEntry] of Object.entries(lineageLedger.sessions)) {
+      if (ledgerEntry.isPromotedBtw) {
+        detachedSessionIds.add(ledgerSid.trim().replace(/^s_/, ''))
       }
     }
     if (persistenceSvc) {
@@ -5477,9 +5813,49 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? fallbackAgentId
         : (persistedBoundAgent ?? coldObservedAgentId ?? fallbackAgentId)
 
+    // Inspect any cold candidate children for `plugin:apsis-btw/promoted` so promoted `/btw`
+    // formal sessions are ALWAYS detached from parent cascade delete even after cold restarts!
+    if (sessionQuerySvc?.observeSession) {
+      const prelimCascaded = collectCascadedSessionIds(cleanSid, knownHeaders, {
+        ledger: lineageLedger,
+        rootUserMessageIdBySession: sessionRootUserMsgIds,
+        detachedSessionIds,
+      })
+      for (const candidateSid of prelimCascaded) {
+        const cleanCandidate = candidateSid.trim().replace(/^s_/, '')
+        if (
+          cleanCandidate === cleanSid ||
+          liveSessionIdSet.has(cleanCandidate) ||
+          detachedSessionIds.has(cleanCandidate)
+        ) {
+          continue
+        }
+        try {
+          const obs = await sessionQuerySvc.observeSession(candidateSid as SessionId)
+          try {
+            const obsInheritedCut = Number(
+              (obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount ?? 0,
+            )
+            if (hasPromotedBtwRecord(obs.events, obsInheritedCut)) {
+              detachedSessionIds.add(cleanCandidate)
+              upsertSessionLineageEntry(topology.sessionLineageFile, cleanCandidate, {
+                isBtwSession: true,
+                isPromotedBtw: true,
+              })
+            }
+          } finally {
+            obs[Symbol.dispose]?.()
+          }
+        } catch {
+          // Ignore unreadable cold child during promoted-btw probe
+        }
+      }
+    }
+
     const freshCascaded = collectCascadedSessionIds(cleanSid, knownHeaders, {
       ledger: lineageLedger,
       rootUserMessageIdBySession: sessionRootUserMsgIds,
+      detachedSessionIds,
     })
     const cascadedSessionIds = [
       ...new Set([...(existingPending?.cascadedSessionIds ?? []), ...freshCascaded]),
@@ -9207,6 +9583,8 @@ Read your current self-cognition and core memory, reflect genuinely from your ow
     resolveInheritedHandoffMemoryMode,
     setSessionMode,
     lockSessionReadonlyOnFork,
+    lockForkSessionMode,
+    markBtwSessionPromoted,
     reconcileAgentIndex,
     flushQuietMaintenance,
     async searchMemory(opts) {

@@ -600,12 +600,14 @@ export function isUserConversationReplacementEvent(event: SessionEvent): boolean
   }
   if (event.type === 'user/message') {
     const srcKind = (event.data as { source?: { kind?: string } } | undefined)?.source?.kind
-    // Compaction checkpoints shadow historical surface ranges — NEVER treat compaction as undo/regenerate!
+    // Compaction checkpoints & stateless trigger anchors shadow historical surface ranges —
+    // NEVER treat them as user undo/regenerate replacements!
     if (
       srcKind === 'compact-checkpoint' ||
       srcKind === 'apsis:memory-recall' ||
       srcKind === 'runtime-context' ||
-      srcKind === 'tool-registry'
+      srcKind === 'tool-registry' ||
+      srcKind === 'apsis:trigger-stateless-anchor'
     ) {
       return false
     }
@@ -935,6 +937,10 @@ export interface PersistedSessionLineageEntry {
   readonly isSeededFork?: boolean
   /** True when the session is a shared multi-agent group chat (v1 always `readonly`, `P3-P0-01`). */
   readonly isGroupSession?: boolean
+  /** True when the session originated as an `/btw` side-question fork (permanently monotonic non-writable). */
+  readonly isBtwSession?: boolean
+  /** True when an `/btw` side-question session was explicitly promoted into a detached formal session. */
+  readonly isPromotedBtw?: boolean
   /** Latest observed session `seq` for cold-session Dreaming catch-up (`CR-P1-2`). */
   readonly lastKnownSeq?: number
   /** Highest cold `seq` already confirmed caught up with `dreamedUpToSeq` to avoid redundant cold I/O. */
@@ -966,6 +972,8 @@ export interface ExtractedSessionLogGovernanceMeta {
   readonly mode?: 'write' | 'readonly' | 'incognito'
   readonly modeReason?: 'user' | 'fork_readonly' | 'group'
   readonly isGroupSession: boolean
+  readonly isBtwSession: boolean
+  readonly isPromotedBtwSession: boolean
   readonly sawBlankUserReadonly: boolean
   readonly sawTurnStart: boolean
   readonly sawMemoryPluginRecord: boolean
@@ -1151,13 +1159,65 @@ export function computeTimeWindowDisabledSeqRanges(
   return out
 }
 
+/**
+ * Resolve the inclusive start `seq` of events locally owned by this session
+ * (strictly after the last fork-inherited `session/end-seed { inherited: true }` marker
+ * and at or after any explicitly provided `inheritedEventCount`).
+ */
+export function resolveLocalForkStartSeq(
+  events: readonly SessionEvent[],
+  inheritedEventCount?: number,
+): number {
+  let start =
+    typeof inheritedEventCount === 'number' && Number.isFinite(inheritedEventCount)
+      ? Math.max(0, Math.floor(inheritedEventCount))
+      : 0
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i]!
+    if (
+      ev.type === 'session/end-seed' &&
+      ev.data &&
+      typeof ev.data === 'object' &&
+      (ev.data as { readonly inherited?: unknown }).inherited === true
+    ) {
+      const afterCut = Number(ev.seq) + 1
+      if (Number.isFinite(afterCut) && afterCut > start) {
+        start = afterCut
+      }
+      break
+    }
+  }
+  return start
+}
+
+export function hasPromotedBtwRecord(
+  events: readonly SessionEvent[],
+  inheritedEventCount?: number,
+): boolean {
+  const localStartSeq = resolveLocalForkStartSeq(events, inheritedEventCount)
+  for (const ev of events) {
+    if (Number(ev.seq) < localStartSeq) continue
+    const rec = pluginRecordOf(ev) as
+      | { type?: string; data?: { readonly promoted?: unknown } }
+      | undefined
+    if (!rec?.type) continue
+    if (rec.type === 'plugin:apsis-btw/promoted') return true
+    if (rec.type === 'plugin:apsis-btw/meta' && rec.data?.promoted === true) return true
+  }
+  return false
+}
+
 export function extractSessionLogGovernanceMeta(
   events: readonly SessionEvent[],
+  inheritedEventCount?: number,
 ): ExtractedSessionLogGovernanceMeta {
+  const localStartSeq = resolveLocalForkStartSeq(events, inheritedEventCount)
   let agentId: string | undefined
   let mode: 'write' | 'readonly' | 'incognito' | undefined
   let modeReason: 'user' | 'fork_readonly' | 'group' | undefined
   let isGroupSession = false
+  let isBtwSession = false
+  let isPromotedBtwSession = false
   let sawTurnStart = false
   let sawBlankUserReadonly = false
   let sawMemoryPluginRecord = false
@@ -1172,6 +1232,24 @@ export function extractSessionLogGovernanceMeta(
     if (!rec?.type) continue
     if (rec.type === 'plugin:apsis-group-chat/session') {
       isGroupSession = true
+      continue
+    }
+    if (rec.type === 'plugin:apsis-btw/meta') {
+      if (Number(ev.seq) < localStartSeq) continue
+      isBtwSession = true
+      if (
+        rec.data &&
+        typeof rec.data === 'object' &&
+        (rec.data as { promoted?: unknown }).promoted === true
+      ) {
+        isPromotedBtwSession = true
+      }
+      continue
+    }
+    if (rec.type === 'plugin:apsis-btw/promoted') {
+      if (Number(ev.seq) < localStartSeq) continue
+      isBtwSession = true
+      isPromotedBtwSession = true
       continue
     }
     if (!rec.data || typeof rec.data !== 'object') continue
@@ -1212,6 +1290,8 @@ export function extractSessionLogGovernanceMeta(
     ...(mode ? { mode } : {}),
     ...(modeReason ? { modeReason } : {}),
     isGroupSession,
+    isBtwSession,
+    isPromotedBtwSession,
     sawBlankUserReadonly,
     sawTurnStart,
     sawMemoryPluginRecord,
@@ -1327,6 +1407,8 @@ export function upsertSessionLineageEntry(
     prev.rootUserMessageId === nextEntry.rootUserMessageId &&
     prev.isSeededFork === nextEntry.isSeededFork &&
     prev.isGroupSession === nextEntry.isGroupSession &&
+    prev.isBtwSession === nextEntry.isBtwSession &&
+    prev.isPromotedBtw === nextEntry.isPromotedBtw &&
     prev.lastKnownSeq === nextEntry.lastKnownSeq &&
     prev.dreamCaughtUpSeq === nextEntry.dreamCaughtUpSeq &&
     prev.coldReadFailures === nextEntry.coldReadFailures &&
@@ -1382,12 +1464,54 @@ export function collectCascadedSessionIds(
   lineageContext?: {
     readonly ledger?: PersistedSessionLineageLedger
     readonly rootUserMessageIdBySession?: ReadonlyMap<string, string>
+    /** Sessions explicitly detached from their original parent (e.g. promoted `/btw` formal sessions). */
+    readonly detachedSessionIds?: ReadonlySet<string>
+    /** Optional per-session event logs inspected for `plugin:apsis-btw/promoted` detachment markers. */
+    readonly knownEventsBySession?: ReadonlyMap<string, readonly SessionEvent[]>
+    /** Optional per-session `inheritedEventCount` cutoffs for local-boundary promoted detection. */
+    readonly inheritedEventCountBySession?: ReadonlyMap<string, number>
   },
 ): string[] {
-  const cleanRoot = rootSessionId.replace(/^s_/, '')
+  const normalizeSid = (raw: string): string => raw.trim().replace(/^s_/, '')
+  const cleanRoot = normalizeSid(rootSessionId)
+  const detachedSet = new Set<string>()
+  if (lineageContext?.detachedSessionIds) {
+    for (const rawDetached of lineageContext.detachedSessionIds) {
+      const normalized = normalizeSid(rawDetached)
+      if (normalized) detachedSet.add(normalized)
+    }
+  }
+  const ledger = lineageContext?.ledger
+  if (ledger) {
+    for (const [sid, entry] of Object.entries(ledger.sessions)) {
+      if (entry.isPromotedBtw) {
+        detachedSet.add(normalizeSid(sid))
+      }
+    }
+  }
+  if (lineageContext?.knownEventsBySession) {
+    for (const [sid, evs] of lineageContext.knownEventsBySession.entries()) {
+      const inheritedCut =
+        lineageContext.inheritedEventCountBySession?.get(sid) ??
+        lineageContext.inheritedEventCountBySession?.get(normalizeSid(sid))
+      if (hasPromotedBtwRecord(evs, inheritedCut)) {
+        detachedSet.add(normalizeSid(sid))
+      }
+    }
+  }
+
+  const isDetachedChild = (cid: string): boolean => {
+    const normalized = normalizeSid(cid)
+    return normalized !== cleanRoot && detachedSet.has(normalized)
+  }
+
   const childrenByParent = new Map<string, Set<string>>()
-  const addEdge = (pid: string, cid: string): void => {
+  const explicitParentByChild = new Map<string, string>()
+  const addEdge = (rawPid: string, rawCid: string): void => {
+    const pid = normalizeSid(rawPid)
+    const cid = normalizeSid(rawCid)
     if (!pid || !cid || pid === cid) return
+    if (isDetachedChild(cid)) return
     let set = childrenByParent.get(pid)
     if (!set) {
       set = new Set<string>()
@@ -1398,29 +1522,39 @@ export function collectCascadedSessionIds(
 
   for (const h of knownHeaders) {
     if (!h.parentSession) continue
-    addEdge(String(h.parentSession), String(h.id))
+    const pid = normalizeSid(String(h.parentSession))
+    const cid = normalizeSid(String(h.id))
+    if (pid && cid && pid !== cid) {
+      explicitParentByChild.set(cid, pid)
+    }
+    addEdge(pid, cid)
   }
 
-  const ledger = lineageContext?.ledger
   const rootMsgMap = new Map<string, string>()
   const seededSet = new Set<string>()
   const subagentSet = new Set<string>()
 
   for (const h of knownHeaders) {
+    const hid = normalizeSid(String(h.id))
     if (h.origin === 'subagent') {
-      subagentSet.add(String(h.id))
+      subagentSet.add(hid)
     } else if (h.isSeeded) {
-      seededSet.add(String(h.id))
+      seededSet.add(hid)
     }
   }
 
   if (ledger) {
-    for (const [sid, entry] of Object.entries(ledger.sessions)) {
+    for (const [rawSid, entry] of Object.entries(ledger.sessions)) {
+      const sid = normalizeSid(rawSid)
       if (entry.origin === 'subagent') {
         subagentSet.add(sid)
       }
       if (entry.parentSessionId) {
-        addEdge(entry.parentSessionId, sid)
+        const pid = normalizeSid(entry.parentSessionId)
+        if (pid && sid && pid !== sid && !explicitParentByChild.has(sid)) {
+          explicitParentByChild.set(sid, pid)
+        }
+        addEdge(pid, sid)
       }
       if (entry.rootUserMessageId && entry.origin !== 'subagent' && !subagentSet.has(sid)) {
         rootMsgMap.set(sid, entry.rootUserMessageId)
@@ -1432,11 +1566,23 @@ export function collectCascadedSessionIds(
   }
 
   if (lineageContext?.rootUserMessageIdBySession) {
-    for (const [sid, msgId] of lineageContext.rootUserMessageIdBySession.entries()) {
+    for (const [rawSid, msgId] of lineageContext.rootUserMessageIdBySession.entries()) {
+      const sid = normalizeSid(rawSid)
       if (!subagentSet.has(sid)) {
         rootMsgMap.set(sid, msgId)
       }
     }
+  }
+
+  const explicitChainCrossesDetached = (cid: string): boolean => {
+    const seen = new Set<string>()
+    let cur: string | undefined = cid
+    while (cur && !seen.has(cur) && seen.size < 32) {
+      seen.add(cur)
+      if (isDetachedChild(cur)) return true
+      cur = explicitParentByChild.get(cur)
+    }
+    return false
   }
 
   // Link foreground seeded fork branches (`isSeeded: true`) sharing an exact root human `MessageId` with their ancestor session (`C-P1-07`)
@@ -1448,6 +1594,11 @@ export function collectCascadedSessionIds(
         seededSet.has(candidateSid) &&
         !seededSet.has(parentSid)
       ) {
+        // Never allow `rootUserMessageId` fallback to link past an explicit parent relationship
+        // (or a detached promoted `/btw` ancestor) into independent grandchildren!
+        if (explicitParentByChild.has(candidateSid) || explicitChainCrossesDetached(candidateSid)) {
+          continue
+        }
         addEdge(parentSid, candidateSid)
       }
     }

@@ -188,7 +188,8 @@ export function formatLocalTimestampWithOffset(isoString: string): string {
 
 /**
  * Deterministic source-filter that strips injected transient recall blocks (`apsis:memory-recall`),
- * runtime contexts, and compaction checkpoints before extracting session handoff or Dreaming input.
+ * runtime contexts, compaction checkpoints, and background system trigger envelopes before
+ * extracting session handoff or Dreaming input.
  */
 export function filterAuthenticConversationMessages(messages: readonly Message[]): Message[] {
   return messages.filter(msg => {
@@ -198,13 +199,48 @@ export function filterAuthenticConversationMessages(messages: readonly Message[]
         kind === 'apsis:memory-recall' ||
         kind === 'runtime-context' ||
         kind === 'compact-checkpoint' ||
-        kind === 'tool-registry'
+        kind === 'tool-registry' ||
+        kind === 'skill-catalog' ||
+        kind === 'apsis:regenerate-sentinel' ||
+        kind === 'apsis:trigger-stateless-anchor' ||
+        kind === 'apsis:trigger-wake'
       ) {
         return false
       }
     }
     return true
   })
+}
+
+function extractCompactTriggerWakeLabel(messages: readonly Message[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]
+    if (!msg || msg.role !== 'user') continue
+    const src = msg.source as
+      | {
+          readonly kind?: string
+          readonly wakeKind?: unknown
+          readonly label?: unknown
+          readonly ruleName?: unknown
+        }
+      | undefined
+    if (src?.kind !== 'apsis:trigger-wake') continue
+    const parts: string[] = []
+    if (typeof src.wakeKind === 'string' && src.wakeKind.trim()) {
+      parts.push(src.wakeKind.trim())
+    }
+    const label =
+      typeof src.label === 'string' && src.label.trim()
+        ? src.label.trim()
+        : typeof src.ruleName === 'string' && src.ruleName.trim()
+          ? src.ruleName.trim()
+          : ''
+    if (label && !parts.includes(label)) {
+      parts.push(label)
+    }
+    return parts.length > 0 ? parts.join(' · ') : 'system_trigger'
+  }
+  return ''
 }
 
 /**
@@ -237,11 +273,16 @@ export function buildDeterministicSessionHandoff(options: {
 
   const latestUser = userTexts[userTexts.length - 1] ?? ''
   const latestAssistant = assistantTexts[assistantTexts.length - 1] ?? ''
-  const inferredTitle = options.title?.trim() || truncateClean(latestUser || 'Active Session', 42)
+  const latestTriggerWakeLabel = latestUser ? '' : extractCompactTriggerWakeLabel(options.messages)
+  const inferredTitle =
+    options.title?.trim() ||
+    truncateClean(latestUser || latestTriggerWakeLabel || 'Active Session', 42)
 
   const summaryParts: string[] = []
   if (latestUser) {
     summaryParts.push(`User: ${truncateClean(latestUser, 140)}`)
+  } else if (latestTriggerWakeLabel) {
+    summaryParts.push(`System trigger: ${truncateClean(latestTriggerWakeLabel, 100)}`)
   }
   if (latestAssistant) {
     summaryParts.push(`Latest outcome: ${truncateClean(latestAssistant, 160)}`)

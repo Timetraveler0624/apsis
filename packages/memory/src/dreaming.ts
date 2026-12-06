@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { writeJsonAtomicSync, type ModelRouteConfig } from '@apsis-ai/core-infra'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { CasFileStore } from './cas-fs.js'
 import {
   archiveExpiredInvalidatedItemsSync,
@@ -43,6 +43,8 @@ export interface DreamSessionTurn {
   readonly turnNumber: number
   readonly userText: string
   readonly assistantText: string
+  /** Optional non-human system wake metadata (never attributed as user-spoken facts). */
+  readonly systemWakeLabel?: string
   /** Highest session event `seq` covered by this turn. */
   readonly endEventSeq: number
 }
@@ -342,6 +344,71 @@ export function doesCompactionOverlapDisabledRanges(input: {
   return false
 }
 
+function hasHumanUserContentBlocks(blocks: readonly ContentBlock[] | undefined): boolean {
+  if (!Array.isArray(blocks) || blocks.length === 0) return false
+  return blocks.some(
+    b =>
+      b &&
+      typeof b === 'object' &&
+      (b.type !== 'text' || (typeof b.text === 'string' && b.text.trim().length > 0)),
+  )
+}
+
+export function isHeartbeatSoloSession(events: readonly SessionEvent[]): boolean {
+  let sawHeartbeatWake = false
+  let sawHumanUserMessage = false
+
+  for (const ev of events) {
+    const rec = pluginRecordOf(ev) as
+      | { type?: string; data?: { readonly wakeKind?: unknown } }
+      | undefined
+    if (rec?.type === 'plugin:apsis-triggers/wake' && rec.data?.wakeKind === 'heartbeat') {
+      sawHeartbeatWake = true
+      continue
+    }
+    if (ev.type === 'user/message' && ev.data && typeof ev.data === 'object') {
+      const msg = ev.data as {
+        source?: { kind?: string; wakeKind?: unknown }
+        content?: readonly ContentBlock[]
+      }
+      const kind = msg.source?.kind
+      if (kind === 'apsis:trigger-wake') {
+        if (msg.source?.wakeKind === 'heartbeat') {
+          sawHeartbeatWake = true
+        }
+        continue
+      }
+      if ((kind === 'user' || kind === 'retry') && hasHumanUserContentBlocks(msg.content)) {
+        sawHumanUserMessage = true
+      }
+    }
+  }
+
+  return sawHeartbeatWake && !sawHumanUserMessage
+}
+
+function formatTriggerWakeLabel(source: {
+  readonly wakeKind?: unknown
+  readonly label?: unknown
+  readonly ruleName?: unknown
+}): string {
+  const parts: string[] = []
+  if (typeof source.wakeKind === 'string' && source.wakeKind.trim()) {
+    parts.push(source.wakeKind.trim())
+  }
+  const label =
+    typeof source.label === 'string' && source.label.trim()
+      ? source.label.trim()
+      : typeof source.ruleName === 'string' && source.ruleName.trim()
+        ? source.ruleName.trim()
+        : ''
+  if (label && !parts.includes(label)) {
+    parts.push(label)
+  }
+  const raw = parts.length > 0 ? parts.join(' · ') : 'system_trigger'
+  return sanitizeSecrets(raw).sanitizedText.slice(0, 160)
+}
+
 export function extractAuthenticIncrementalTurns(input: {
   readonly events?: readonly SessionEvent[]
   /** @internal Synthetic uncompacted test fixtures only (`CR-P2-02`). */
@@ -355,6 +422,7 @@ export function extractAuthenticIncrementalTurns(input: {
 }): {
   readonly primaryTurns: readonly DreamSessionTurn[]
   readonly secondarySummaries: readonly string[]
+  readonly isSoloSession: boolean
 } {
   const secondarySummaries: string[] = (input.compactedSummaries ?? [])
     .map(s => sanitizeSecrets(s.trim()).sanitizedText)
@@ -392,7 +460,7 @@ export function extractAuthenticIncrementalTurns(input: {
       })
       .filter(t => t.userText.length > 0 || t.assistantText.length > 0)
 
-    return { primaryTurns: filtered, secondarySummaries }
+    return { primaryTurns: filtered, secondarySummaries, isSoloSession: false }
   }
 
   // Preferred authentic event-log path (`C-P1-08`): shares exact `#tN` turn numbering with `extractReplacedTurnsFromLog`,
@@ -418,7 +486,7 @@ export function extractAuthenticIncrementalTurns(input: {
       } else if (!sawExplicitTurnStart) {
         if (ev.type === 'user/message') {
           const kind = (ev.data as { source?: { kind?: string } } | undefined)?.source?.kind
-          if (kind === 'user' || kind === 'retry') {
+          if (kind === 'user' || kind === 'retry' || kind === 'apsis:trigger-wake') {
             if (scanTurn === 0 || pendingAssistantInInferred) {
               scanTurn += 1
               pendingAssistantInInferred = false
@@ -542,12 +610,12 @@ export function extractAuthenticIncrementalTurns(input: {
 
     const turnBuckets = new Map<
       number,
-      { userParts: string[]; assistantParts: string[]; endSeq: number }
+      { userParts: string[]; assistantParts: string[]; systemWakeLabels: string[]; endSeq: number }
     >()
     const ensureBucket = (tNum: number, seq: number) => {
       let b = turnBuckets.get(tNum)
       if (!b) {
-        b = { userParts: [], assistantParts: [], endSeq: seq }
+        b = { userParts: [], assistantParts: [], systemWakeLabels: [], endSeq: seq }
         turnBuckets.set(tNum, b)
       } else if (seq > b.endSeq) {
         b.endSeq = seq
@@ -556,10 +624,25 @@ export function extractAuthenticIncrementalTurns(input: {
     }
 
     let openTurn: number | null = null
+    let sawHeartbeatWake = false
+    let sawFullHistoryHumanMessage = false
     const taintedCompactionIds = new Set<string>()
     for (const ev of evs) {
       const seq = Number(ev.seq)
       if (seq > seqCeiling) break
+
+      const pluginRec = pluginRecordOf(ev) as
+        | { type?: string; data?: { readonly wakeKind?: unknown } }
+        | undefined
+      if (pluginRec?.type === 'plugin:apsis-triggers/wake') {
+        if (
+          pluginRec.data?.wakeKind === 'heartbeat' &&
+          !isSeqInDisabledRanges(seq, input.disabledSeqRanges)
+        ) {
+          sawHeartbeatWake = true
+        }
+        continue
+      }
       if (ev.type === 'compaction/summary' && ev.data && typeof ev.data === 'object') {
         const d = ev.data as {
           compactionId?: unknown
@@ -615,7 +698,13 @@ export function extractAuthenticIncrementalTurns(input: {
 
       if (ev.type === 'user/message' && ev.data && typeof ev.data === 'object') {
         const msg = ev.data as {
-          source?: { kind?: string; compactionId?: unknown }
+          source?: {
+            kind?: string
+            compactionId?: unknown
+            wakeKind?: unknown
+            label?: unknown
+            ruleName?: unknown
+          }
           content?: readonly ContentBlock[]
         }
         const kind: string | undefined = msg.source?.kind
@@ -646,8 +735,27 @@ export function extractAuthenticIncrementalTurns(input: {
           kind === 'apsis:memory-recall' ||
           kind === 'runtime-context' ||
           kind === 'tool-registry' ||
-          kind === 'apsis:regenerate-sentinel'
+          kind === 'apsis:regenerate-sentinel' ||
+          kind === 'apsis:trigger-stateless-anchor'
         ) {
+          continue
+        }
+        if (kind === 'apsis:trigger-wake') {
+          if (msg.source?.wakeKind === 'heartbeat') {
+            sawHeartbeatWake = true
+          }
+          const tNum =
+            openTurn ??
+            regeneratedPromptTurnBySeq.get(seq) ??
+            replacementTurnHintBySeq.get(seq) ??
+            seqTurnNumber.get(seq) ??
+            1
+          const bucket = ensureBucket(tNum, seq)
+          const wakeLabel = formatTriggerWakeLabel(msg.source ?? {})
+          if (wakeLabel && !bucket.systemWakeLabels.includes(wakeLabel)) {
+            bucket.systemWakeLabels.push(wakeLabel)
+          }
+          // NEVER attribute system trigger wake envelope content to `userParts` / human-spoken facts!
           continue
         }
         if (
@@ -655,6 +763,9 @@ export function extractAuthenticIncrementalTurns(input: {
           (!Array.isArray(msg.content) || msg.content.length === 0)
         ) {
           continue
+        }
+        if ((kind === 'user' || kind === 'retry') && hasHumanUserContentBlocks(msg.content)) {
+          sawFullHistoryHumanMessage = true
         }
         const tNum =
           openTurn ??
@@ -690,6 +801,9 @@ export function extractAuthenticIncrementalTurns(input: {
         turnNumber,
         userText: b.userParts.join('\n').trim(),
         assistantText: b.assistantParts.join('\n').trim(),
+        ...(b.systemWakeLabels.length > 0
+          ? { systemWakeLabel: b.systemWakeLabels.join(' / ') }
+          : {}),
         endEventSeq: b.endSeq,
       }))
       .filter(
@@ -700,9 +814,16 @@ export function extractAuthenticIncrementalTurns(input: {
           !isSeqInDisabledRanges(t.endEventSeq, input.disabledSeqRanges),
       )
 
+    const inferredSolo =
+      sawHeartbeatWake &&
+      !sawFullHistoryHumanMessage &&
+      eventTurns.length > 0 &&
+      eventTurns.every(t => t.userText.length === 0)
+
     return {
       primaryTurns: eventTurns,
       secondarySummaries,
+      isSoloSession: inferredSolo,
     }
   }
 
@@ -719,7 +840,9 @@ export function extractAuthenticIncrementalTurns(input: {
       } else if (
         k !== 'apsis:memory-recall' &&
         k !== 'runtime-context' &&
-        k !== 'tool-registry'
+        k !== 'tool-registry' &&
+        k !== 'apsis:trigger-wake' &&
+        k !== 'apsis:trigger-stateless-anchor'
       ) {
         const cleaned = extractCleanPrimaryTextFromBlocks(m.content, [])
         if (cleaned) sawPrimaryMessage = true
@@ -755,12 +878,15 @@ export function extractAuthenticIncrementalTurns(input: {
     })
   }
 
+  let sawHeartbeatWakeInMessages = false
+  let sawHumanMessageInMessages = false
   for (let i = 0; i < msgs.length; i += 1) {
     const msg = msgs[i]!
     const approxSeq = Math.max(1, Math.round(((i + 1) / Math.max(1, msgs.length)) * seqCeiling))
 
     if (msg.role === 'user') {
-      const kind = (msg.source as { kind?: string } | undefined)?.kind
+      const src = msg.source as { kind?: string; wakeKind?: unknown } | undefined
+      const kind = src?.kind
       if (kind === 'compact-checkpoint') {
         extractCleanPrimaryTextFromBlocks(msg.content, secondarySummaries)
         continue
@@ -768,9 +894,22 @@ export function extractAuthenticIncrementalTurns(input: {
       if (
         kind === 'apsis:memory-recall' ||
         kind === 'runtime-context' ||
-        kind === 'tool-registry'
+        kind === 'tool-registry' ||
+        kind === 'apsis:trigger-stateless-anchor'
       ) {
         continue
+      }
+      if (kind === 'apsis:trigger-wake') {
+        if (src?.wakeKind === 'heartbeat') {
+          sawHeartbeatWakeInMessages = true
+        }
+        if (pendingAssistantParts.length > 0) {
+          flushTurn(approxSeq - 1)
+        }
+        continue
+      }
+      if (hasHumanUserContentBlocks(msg.content)) {
+        sawHumanMessageInMessages = true
       }
       if (pendingAssistantParts.length > 0) {
         flushTurn(approxSeq - 1)
@@ -789,9 +928,15 @@ export function extractAuthenticIncrementalTurns(input: {
   flushTurn(seqCeiling)
 
   const incremental = turns.filter(t => t.endEventSeq > input.dreamedUpToSeq && t.endEventSeq <= seqCeiling)
+  const inferredMsgSolo =
+    sawHeartbeatWakeInMessages &&
+    !sawHumanMessageInMessages &&
+    incremental.length > 0 &&
+    incremental.every(t => t.userText.length === 0)
   return {
     primaryTurns: incremental,
     secondarySummaries,
+    isSoloSession: inferredMsgSolo,
   }
 }
 
@@ -1259,6 +1404,7 @@ export async function runIncrementalDreaming(
 
   interface SessionPlannedBatch {
     readonly session: DreamSessionInput
+    readonly isSoloSession: boolean
     readonly sessionDate: string
     readonly validTurnSet: ReadonlySet<number>
     readonly watermarkTargetSeq: number
@@ -1277,6 +1423,7 @@ export async function runIncrementalDreaming(
 
   const renderUserPromptForTurns = (
     session: DreamSessionInput,
+    isSoloSession: boolean,
     sessionDate: string,
     existingLines: string,
     secondarySummaries: readonly string[],
@@ -1285,6 +1432,11 @@ export async function runIncrementalDreaming(
     const turnsFormatted = turnsToFormat
       .map(t => {
         const parts: string[] = []
+        if (t.systemWakeLabel) {
+          parts.push(
+            `[Turn #t${String(t.turnNumber)} · SYSTEM WAKE (not user-spoken)]: ${t.systemWakeLabel}`,
+          )
+        }
         if (t.userText) parts.push(`[Turn #t${String(t.turnNumber)} · USER]: ${t.userText}`)
         if (t.assistantText) {
           parts.push(`[Turn #t${String(t.turnNumber)} · AGENT]: ${t.assistantText}`)
@@ -1301,7 +1453,7 @@ export async function runIncrementalDreaming(
     return [
       `Session ID: ${session.sessionId}`,
       `Session Event Date: ${sessionDate}`,
-      `Session Mode: ${session.isSoloSession ? 'solo_exploration' : 'conversation'}`,
+      `Session Mode: ${isSoloSession ? 'solo_exploration' : 'conversation'}`,
       '',
       `<existing-active-items>`,
       existingLines || '(empty)',
@@ -1345,6 +1497,7 @@ export async function runIncrementalDreaming(
       continue
     }
 
+    const effectiveIsSoloSession = session.isSoloSession ?? extracted.isSoloSession
     const sessionDate = session.sessionDate ?? todayDate
     let semanticHitIds = new Set<string>()
     if (options.findRelevantItemIds && workingActiveItems.length > 80) {
@@ -1389,6 +1542,7 @@ export async function runIncrementalDreaming(
     let selectedTurns: DreamSessionTurn[] = [...extracted.primaryTurns]
     let userPrompt = renderUserPromptForTurns(
       session,
+      effectiveIsSoloSession,
       sessionDate,
       existingLines,
       extracted.secondarySummaries,
@@ -1403,6 +1557,7 @@ export async function runIncrementalDreaming(
       for (let k = 1; k <= extracted.primaryTurns.length; k += 1) {
         const candidatePrompt = renderUserPromptForTurns(
           session,
+          effectiveIsSoloSession,
           sessionDate,
           existingLines,
           extracted.secondarySummaries,
@@ -1426,6 +1581,7 @@ export async function runIncrementalDreaming(
         const firstTurn = extracted.primaryTurns[0]!
         const emptyEnvelopePrompt = renderUserPromptForTurns(
           session,
+          effectiveIsSoloSession,
           sessionDate,
           existingLines,
           [],
@@ -1446,6 +1602,7 @@ export async function runIncrementalDreaming(
         ]
         userPrompt = renderUserPromptForTurns(
           session,
+          effectiveIsSoloSession,
           sessionDate,
           existingLines,
           [],
@@ -1460,6 +1617,7 @@ export async function runIncrementalDreaming(
         selectedTurns = extracted.primaryTurns.slice(0, fitCount)
         userPrompt = renderUserPromptForTurns(
           session,
+          effectiveIsSoloSession,
           sessionDate,
           existingLines,
           extracted.secondarySummaries,
@@ -1516,7 +1674,7 @@ export async function runIncrementalDreaming(
     for (const op of ops) {
       const srcAnchor = buildDeterministicSrcTag(
         session.sessionId,
-        Boolean(session.isSoloSession),
+        effectiveIsSoloSession,
         op.turnNumbers,
         validTurnSet,
       )
@@ -1587,6 +1745,7 @@ export async function runIncrementalDreaming(
 
     plannedBatches.push({
       session,
+      isSoloSession: effectiveIsSoloSession,
       sessionDate,
       validTurnSet,
       watermarkTargetSeq,
@@ -1774,7 +1933,7 @@ export async function runIncrementalDreaming(
       for (const op of batch.ops) {
         const srcAnchor = buildDeterministicSrcTag(
           batch.session.sessionId,
-          Boolean(batch.session.isSoloSession),
+          batch.isSoloSession,
           op.turnNumbers,
           batch.validTurnSet,
         )

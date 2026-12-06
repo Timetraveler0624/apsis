@@ -31,6 +31,7 @@ export const inject = ['tools']
  * - Web tools: `web_search`, `web_fetch`
  * - Conversational UI tools: `ask_user_question`, `present`
  * - Opt-in allowlisted conversational skills: `skill` (further gated by frozen `chatAllowedSkills`)
+ * - Background heartbeat/trigger self-control: `trigger_control` (safe no-op outside trigger-owned sessions)
  */
 export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'memory_search',
@@ -41,6 +42,7 @@ export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'ask_user_question',
   'present',
   'skill',
+  'trigger_control',
 ])
 
 declare module '@deepseek-ai/dsh-session' {

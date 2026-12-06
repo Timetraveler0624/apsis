@@ -23,6 +23,7 @@ import {
   SettingsSectionHeader,
   SettingsSegment,
   SettingsSelect,
+  SettingsToggle,
   settingsControlsCss,
   type SettingsBadgeProps,
 } from '../../settings/components/SettingsControls.js'
@@ -347,6 +348,39 @@ export function AgentProfileTab({
 
   // Operation feedback & busy locks
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [togglingTriggerIds, setTogglingTriggerIds] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  )
+  const [triggerToggleError, setTriggerToggleError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setTriggerToggleError(null)
+  }, [agentId])
+
+  const handleTogglePartnerTrigger = useCallback(
+    async (ruleId: string, nextEnabled: boolean) => {
+      if (!adapter.toggleTriggerRule) return
+      setTriggerToggleError(null)
+      setTogglingTriggerIds(prev => {
+        const next = new Set(prev)
+        next.add(ruleId)
+        return next
+      })
+      try {
+        await adapter.toggleTriggerRule(ruleId, nextEnabled)
+      } catch (err) {
+        setTriggerToggleError(formatActionError(err, t))
+      } finally {
+        setTogglingTriggerIds(prev => {
+          if (!prev.has(ruleId)) return prev
+          const next = new Set(prev)
+          next.delete(ruleId)
+          return next
+        })
+      }
+    },
+    [adapter, t],
+  )
   const [actionError, setActionError] = useState<string | null>(null)
   const [savedNotice, setSavedNotice] = useState<'profile' | 'persona' | null>(null)
 
@@ -1643,6 +1677,71 @@ export function AgentProfileTab({
           </div>
         )}
       </SettingsCard>
+
+      {/* ── Section 2B: Partner-Linked Autonomous Triggers Card ── */}
+      {(() => {
+        const partnerTriggers = (state.triggersSnapshot?.rules ?? []).filter(
+          rule => rule.agentId === agentId,
+        )
+        return (
+          <SettingsCard
+            title={t('agentProfile.triggers.title')}
+            description={t('agentProfile.triggers.desc')}
+            actions={
+              adapter.openTriggersSettings && (
+                <SettingsButton
+                  size="sm"
+                  data-testid="agent-profile-manage-triggers"
+                  onClick={() => adapter.openTriggersSettings?.(agentId)}
+                >
+                  {t('agentProfile.triggers.manageInSettings')}
+                </SettingsButton>
+              )
+            }
+            data-testid="agent-profile-triggers-card"
+          >
+            {triggerToggleError && (
+              <SettingsBanner tone="danger" data-testid="agent-profile-triggers-error">
+                {triggerToggleError}
+              </SettingsBanner>
+            )}
+            {state.triggersAvailable === false ? (
+              <SettingsEmptyState message={t('agentProfile.triggers.unavailable')} />
+            ) : partnerTriggers.length === 0 ? (
+              <SettingsEmptyState message={t('agentProfile.triggers.empty')} />
+            ) : (
+              partnerTriggers.map(rule => (
+                <SettingsRow
+                  key={rule.id}
+                  label={rule.name}
+                  description={
+                    rule.nextRunAt
+                      ? t('triggers.rules.nextRun', {
+                          time: formatDateTime(rule.nextRunAt, locale),
+                        })
+                      : rule.lastSummary ?? t(`triggers.kind.${rule.kind}` as ApsisShellLocaleKey)
+                  }
+                  control={
+                    <SettingsToggle
+                      checked={rule.enabled}
+                      disabled={
+                        !adapter.toggleTriggerRule ||
+                        busyAction !== null ||
+                        togglingTriggerIds.has(rule.id)
+                      }
+                      ariaLabel={rule.name}
+                      data-testid={`agent-profile-trigger-toggle-${rule.id}`}
+                      onChange={next => {
+                        void handleTogglePartnerTrigger(rule.id, next)
+                      }}
+                    />
+                  }
+                />
+              ))
+            )}
+          </SettingsCard>
+        )
+      })()}
 
       {/* ── Section 3: Persona Source (SOUL.md vs External .md) Card ── */}
       <SettingsCard

@@ -1,11 +1,15 @@
 import type { CuratedWeatherCity } from '../../shared/weather-cities.js'
 import type {
+  ApsisAgentProfileSummaryLike,
   ApsisCoreInfraSnapshotLike,
   ApsisMemoryEmbeddingRuntimeStatusLike,
   ApsisMemorySnapshotLike,
   ApsisModelRouteConfigLike,
   ApsisModelSlotViewLike,
   ApsisSessionMemoryMode,
+  ApsisTriggerRuleDraftInput,
+  ApsisTriggerRulePatchInput,
+  ApsisTriggersSnapshotLike,
   ApsisUsageRecordLike,
   ApsisWebProvidersSnapshotLike,
   ApsisWebRouteResolutionLike,
@@ -29,6 +33,7 @@ export type SettingsSectionId =
   | 'models'
   | 'web'
   | 'memory'
+  | 'triggers'
   | 'budget'
   | 'hotkeys'
   | 'plugins'
@@ -38,6 +43,7 @@ export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = Object.freeze(
   'models',
   'web',
   'memory',
+  'triggers',
   'budget',
   'hotkeys',
   'plugins',
@@ -598,6 +604,12 @@ export interface ApsisDesktopPickDirectoryResult {
   readonly error?: string
 }
 
+export interface ApsisDesktopNavigateSessionPayload {
+  readonly id?: string
+  readonly sessionId: string
+  readonly agentId?: string
+}
+
 export interface ApsisDesktopBridgeLike {
   readonly platform: string
   getGlobalHotkey(): Promise<ApsisDesktopHotkeyInfo>
@@ -606,6 +618,12 @@ export interface ApsisDesktopBridgeLike {
   pickDirectory?(
     options?: ApsisDesktopPickDirectoryOptions,
   ): Promise<ApsisDesktopPickDirectoryResult>
+  onNavigateSession?(
+    callback: (payload: ApsisDesktopNavigateSessionPayload) => void,
+  ): () => void
+  consumePendingNavigation?(): Promise<ApsisDesktopNavigateSessionPayload | null>
+  peekPendingNavigation?(): Promise<ApsisDesktopNavigateSessionPayload | null>
+  ackPendingNavigation?(id: string): Promise<boolean>
 }
 
 export type SettingsShortcutModifier = 'primary' | 'control' | 'alt' | 'shift' | 'meta'
@@ -748,6 +766,33 @@ export interface SettingsPluginsSectionAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// Section 8 (Step 5B): Triggers & Schedules
+// ---------------------------------------------------------------------------
+
+export interface SettingsTriggersState {
+  readonly status: 'idle' | 'loading' | 'ready' | 'error'
+  readonly available: boolean
+  readonly busy: boolean
+  readonly error: string | null
+  readonly snapshot: ApsisTriggersSnapshotLike | null
+  readonly agents: readonly ApsisAgentProfileSummaryLike[]
+}
+
+export interface SettingsTriggersSectionAdapter {
+  readonly state: HostObservable<SettingsTriggersState>
+  refresh(): Promise<void>
+  setGlobalPaused(paused: boolean): Promise<void>
+  setMaxConcurrency(maxConcurrency: number): Promise<void>
+  createRule(rule: ApsisTriggerRuleDraftInput): Promise<void>
+  updateRule(ruleId: string, patch: ApsisTriggerRulePatchInput): Promise<void>
+  toggleRule(ruleId: string, enabled: boolean): Promise<void>
+  deleteRule(ruleId: string): Promise<void>
+  runNow(ruleId: string): Promise<void>
+  revealWebhookToken(ruleId: string): Promise<string>
+  rotateWebhookToken(ruleId: string): Promise<string>
+}
+
+// ---------------------------------------------------------------------------
 // Root unified Settings adapter
 // ---------------------------------------------------------------------------
 
@@ -756,15 +801,28 @@ export interface SettingsMemoryPageJumpTarget {
   readonly tab?: 'memories' | 'growth' | 'dreaming' | 'profile'
 }
 
+export interface SettingsDeepLinkTarget {
+  readonly section?: SettingsSectionId
+  readonly agentId?: string
+}
+
+export interface SettingsDeepLinkEnvelope {
+  readonly target: SettingsDeepLinkTarget
+  readonly seq: number
+}
+
 export interface ApsisSettingsAdapter {
   readonly appearance: SettingsAppearanceSectionAdapter
   readonly models: SettingsModelsSectionAdapter
   readonly web: SettingsWebSectionAdapter
   readonly memory: SettingsMemorySectionAdapter
+  readonly triggers: SettingsTriggersSectionAdapter
   readonly budget: SettingsBudgetSectionAdapter
   readonly hotkeys: SettingsHotkeysSectionAdapter
   readonly plugins: SettingsPluginsSectionAdapter
   /** Optional jump handler to open the full-viewport Memory & Agent Profiles page. */
   readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
+  /** Optional jump handler to focus/open a dedicated trigger session directly in Chat. */
+  readonly openSession?: (sessionId: string) => void
   dispose(): void
 }

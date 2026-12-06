@@ -59,6 +59,7 @@ import type {
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
+  ApsisTriggersSnapshotLike,
   ApsisUpdateAgentProfileInputLike,
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
@@ -133,6 +134,7 @@ export type {
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
+  ApsisTriggersSnapshotLike,
   ApsisUpdateAgentProfileInputLike,
   ApsisUpdateMemoryItemInputLike,
   ApsisUpdateMemoryItemOptionsLike,
@@ -442,6 +444,8 @@ export interface MemoryPageAdapterState {
   readonly customBundleBackups: readonly ApsisCustomBundleBackupSummaryLike[]
   readonly lastMemoryError: ApsisLastErrorLike | null
   readonly lastAgentsError: ApsisLastErrorLike | null
+  readonly triggersAvailable?: boolean
+  readonly triggersSnapshot?: ApsisTriggersSnapshotLike | null
 }
 
 export type MemoryPageSnapshot = MemoryPageAdapterState
@@ -577,6 +581,8 @@ export interface ApsisMemoryPageAdapter {
   setMemoryEnabled(enabled: boolean): Promise<void>
   readonly memory: MemoryPageMemoryActions
   readonly profiles: MemoryPageAgentProfileActions
+  toggleTriggerRule?(ruleId: string, enabled: boolean): Promise<void>
+  openTriggersSettings?(agentId: string): void
   dispose(): void
 }
 
@@ -588,6 +594,7 @@ export interface MockMemoryPageAdapterOptions {
   readonly localeObservable?: MemoryPageLocaleSource
   readonly nowMs?: number
   readonly dreamingStepDelayMs?: number
+  readonly openTriggersSettings?: (agentId: string) => void
 }
 
 export interface LiveMemoryPageContextLike {
@@ -597,4 +604,5 @@ export interface LiveMemoryPageContextLike {
 
 export interface LiveMemoryPageAdapterOptions {
   readonly localeObservable?: MemoryPageLocaleSource
+  readonly openTriggersSettings?: (agentId: string) => void
 }

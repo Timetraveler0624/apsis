@@ -1,0 +1,342 @@
+import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import {
+  normalizeApsisSessionId,
+  openBtwCard,
+  readApsisClients,
+  type ApsisBtwClientLike,
+  type ApsisServiceLookupLike,
+} from './apsis-stores.js'
+
+// ---------------------------------------------------------------------------
+// Defensive DSH `ui-input-trigger` service contracts (zero runtime coupling)
+// ---------------------------------------------------------------------------
+
+export interface InputTriggerSessionProjectionLike {
+  readonly sessionId: string
+  readonly blank?: boolean
+  readonly running?: boolean
+}
+
+export interface InputTriggerCandidateLike {
+  readonly name: string
+  readonly label?: string
+  readonly description?: string
+  readonly hint?: string
+}
+
+export interface InputTriggerCandidateRequestLike {
+  readonly query: string
+  readonly position: 'leading' | 'inline' | string
+  readonly signal?: AbortSignal
+}
+
+export interface InputTriggerSubmitOutcomeLike {
+  readonly kind: 'success' | 'error'
+  readonly text?: string
+}
+
+export interface InputTriggerCommandClaimLike {
+  readonly name: string
+  readonly token: string
+  readonly hint?: string
+  readonly attachments?: boolean
+  submit(
+    args: string,
+    actx?: unknown,
+    attachments?: readonly unknown[],
+  ): Promise<InputTriggerSubmitOutcomeLike>
+}
+
+export interface InputTriggerPickLike {
+  readonly candidate: InputTriggerCandidateLike
+  readonly session: InputTriggerSessionProjectionLike
+  readonly span?: unknown
+}
+
+export type InputTriggerPickOutcomeLike =
+  | undefined
+  | 'handled'
+  | { readonly claim: InputTriggerCommandClaimLike }
+
+export interface InputTriggerSourceLike {
+  readonly trigger: string
+  readonly name: string
+  readonly order?: number
+  readonly showGroupTitle?: boolean
+  candidates(
+    session: InputTriggerSessionProjectionLike,
+    req: InputTriggerCandidateRequestLike,
+  ): Promise<readonly InputTriggerCandidateLike[]>
+  onPick(pick: InputTriggerPickLike): InputTriggerPickOutcomeLike
+  matchSpace?(session: InputTriggerSessionProjectionLike, token: string): InputTriggerPickOutcomeLike
+  matchEnter?(
+    session: InputTriggerSessionProjectionLike,
+    line: string,
+    signal: AbortSignal,
+    envelope?: { readonly attachments?: number },
+  ): Promise<InputTriggerPickOutcomeLike>
+  matchClaim?(
+    session: InputTriggerSessionProjectionLike,
+    token: string,
+    signal: AbortSignal,
+  ): Promise<InputTriggerCommandClaimLike | undefined>
+}
+
+export interface InputTriggersServiceLike {
+  registerSource(source: InputTriggerSourceLike): () => void
+}
+
+export interface BtwInputTriggerContextLike extends ApsisServiceLookupLike {
+  inject?(
+    deps: readonly string[],
+    callback: (scope: BtwInputTriggerContextLike & { effect?(fn: () => () => void, label?: string): void }) => void,
+  ): (() => void) | { dispose(): void } | void
+}
+
+export interface RegisterBtwInputTriggerOptions {
+  readonly resolveT?: () => ShellTranslate
+  readonly getBtwClient?: () => ApsisBtwClientLike | undefined
+  readonly isSessionBlank?: (sessionId: string) => boolean
+  readonly onBranchCreated?: (parentSessionId: string, branchSessionId: string) => void
+}
+
+interface HostSessionsLookupLike {
+  readonly list?: {
+    getSnapshot?(): {
+      readonly byId?: Readonly<Record<string, { readonly id?: string; readonly blank?: boolean } | undefined>>
+    }
+  }
+}
+
+/**
+ * Resolves live blank-session status from DSH's `sessions.list` store so `/btw`
+ * uses the exact same blank-session truth as the shell (DSH rc.3's `ui-input-trigger`
+ * session projection omits `blank`).
+ */
+export function readLiveSessionBlank(
+  ctx: ApsisServiceLookupLike | null | undefined,
+  sessionId: string | undefined | null,
+): boolean {
+  const trimmed = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!trimmed) return true
+  if (!ctx || typeof ctx.get !== 'function') return false
+  try {
+    const sessionsSvc = ctx.get('sessions') as HostSessionsLookupLike | undefined
+    const byId = sessionsSvc?.list?.getSnapshot?.()?.byId
+    if (!byId || typeof byId !== 'object') return false
+    const direct = byId[trimmed]
+    if (direct && typeof direct.blank === 'boolean') return direct.blank
+    const norm = normalizeApsisSessionId(trimmed)
+    if (!norm) return false
+    for (const entry of Object.values(byId)) {
+      if (!entry) continue
+      if (normalizeApsisSessionId(entry.id) === norm && typeof entry.blank === 'boolean') {
+        return entry.blank
+      }
+    }
+  } catch {
+    // Ignore uninjected service errors.
+  }
+  return false
+}
+
+const BTW_COMMAND_NAME = 'btw'
+const BTW_COMMAND_TOKEN = '/btw '
+const BTW_ENTER_RE = /^\/btw(?:\s+([\s\S]*))?$/iu
+
+function matchesBtwQuery(query: string, label: string): boolean {
+  const q = query.trim().toLowerCase()
+  if (q === '') return true
+  if (BTW_COMMAND_NAME.includes(q)) return true
+  if (label.toLowerCase().includes(q)) return true
+  if ('side'.includes(q) || '旁路'.includes(q)) return true
+  return false
+}
+
+/**
+ * Builds the pure `InputTriggerSource` for `/btw <question>`.
+ * Fires via DSH's client-side `ui-input-trigger` pipeline — works immediately even
+ * while the main parent session is `running === true` with ZERO events written to
+ * the parent session log.
+ */
+export function createBtwInputTriggerSource(
+  options: {
+    readonly getT: () => ShellTranslate
+    readonly getBtwClient: () => ApsisBtwClientLike | undefined
+    readonly isSessionBlank?: (sessionId: string) => boolean
+    readonly onBranchCreated?: (parentSessionId: string, branchSessionId: string) => void
+  },
+): InputTriggerSourceLike {
+  const isBlankSession = (session: InputTriggerSessionProjectionLike): boolean => {
+    const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
+    if (!sid) return true
+    if (session.blank === true) return true
+    return Boolean(options.isSessionBlank?.(sid))
+  }
+
+  const buildClaim = (session: InputTriggerSessionProjectionLike): InputTriggerCommandClaimLike => {
+    const t = options.getT()
+    return {
+      name: BTW_COMMAND_NAME,
+      token: BTW_COMMAND_TOKEN,
+      hint: t('btw.command.hint'),
+      submit: async (args: string): Promise<InputTriggerSubmitOutcomeLike> => {
+        const currentT = options.getT()
+        if (isBlankSession(session)) {
+          return { kind: 'error', text: currentT('btw.command.blankSession') }
+        }
+        const question = args.trim()
+        if (!question) {
+          return { kind: 'error', text: currentT('btw.command.emptyQuestion') }
+        }
+        const btwClient = options.getBtwClient()
+        if (!btwClient || typeof btwClient.create !== 'function') {
+          return { kind: 'error', text: currentT('btw.command.desc') }
+        }
+        try {
+          const result = await btwClient.create(session.sessionId, question)
+          const branchSessionId = result?.branch?.sessionId
+          openBtwCard(session.sessionId, branchSessionId)
+          if (branchSessionId) {
+            options.onBranchCreated?.(session.sessionId, branchSessionId)
+          }
+          return { kind: 'success' }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          return { kind: 'error', text: msg }
+        }
+      },
+    }
+  }
+
+  return {
+    trigger: '/',
+    name: 'apsis-btw',
+    order: -5,
+    showGroupTitle: false,
+
+    async candidates(session, req) {
+      if (req.position !== 'leading') return []
+      if (isBlankSession(session)) return []
+      const btwClient = options.getBtwClient()
+      if (!btwClient) return []
+      const t = options.getT()
+      const label = t('btw.command.label')
+      if (!matchesBtwQuery(req.query, label)) return []
+      return [
+        {
+          name: BTW_COMMAND_NAME,
+          label,
+          description: t('btw.command.desc'),
+          hint: t('btw.command.hint'),
+        },
+      ]
+    },
+
+    onPick(pick) {
+      if (pick.candidate.name !== BTW_COMMAND_NAME) return undefined
+      if (isBlankSession(pick.session)) return undefined
+      return { claim: buildClaim(pick.session) }
+    },
+
+    matchSpace(session, token) {
+      if (token.trim().toLowerCase() !== '/btw') return undefined
+      if (isBlankSession(session)) return undefined
+      if (!options.getBtwClient()) return undefined
+      return { claim: buildClaim(session) }
+    },
+
+    async matchClaim(session, token) {
+      if (token.trim().toLowerCase() !== '/btw') return undefined
+      if (isBlankSession(session)) return undefined
+      if (!options.getBtwClient()) return undefined
+      return buildClaim(session)
+    },
+
+    async matchEnter(session, line) {
+      const match = BTW_ENTER_RE.exec(line.trim())
+      if (!match) return undefined
+      const t = options.getT()
+      if (isBlankSession(session)) {
+        throw new Error(t('btw.command.blankSession'))
+      }
+      const btwClient = options.getBtwClient()
+      if (!btwClient) {
+        return undefined
+      }
+      const question = (match[1] ?? '').trim()
+      if (!question) {
+        throw new Error(t('btw.command.emptyQuestion'))
+      }
+      return { claim: buildClaim(session) }
+    },
+  }
+}
+
+/**
+ * Registers the `/btw` composer input trigger cleanly on DSH `ctx.inputTriggers`,
+ * waiting dynamically if `ui-input-trigger` mounts after `ui-shell`, and returning
+ * an idempotent disposer for zero-residue teardown.
+ */
+export function registerBtwInputTrigger(
+  ctx: BtwInputTriggerContextLike,
+  options: RegisterBtwInputTriggerOptions = {},
+): () => void {
+  const fallbackT = createShellTranslator()
+  const getT = options.resolveT ?? (() => fallbackT)
+  const getBtwClient = options.getBtwClient ?? (() => readApsisClients(ctx).btw)
+  const isSessionBlank =
+    options.isSessionBlank ?? ((sessionId: string) => readLiveSessionBlank(ctx, sessionId))
+
+  const source = createBtwInputTriggerSource({
+    getT,
+    getBtwClient,
+    isSessionBlank,
+    onBranchCreated: options.onBranchCreated,
+  })
+
+  const bindOn = (targetCtx: BtwInputTriggerContextLike): (() => void) => {
+    try {
+      const svc =
+        (targetCtx.get?.('inputTriggers') as InputTriggersServiceLike | undefined) ??
+        ((targetCtx as { readonly inputTriggers?: InputTriggersServiceLike }).inputTriggers)
+      if (svc && typeof svc.registerSource === 'function') {
+        return svc.registerSource(source)
+      }
+    } catch {
+      // Service unavailable in minimal/headless environments.
+    }
+    return () => {}
+  }
+
+  if (typeof ctx.inject === 'function') {
+    let activeCleanup: (() => void) | null = null
+    const scope = ctx.inject(['inputTriggers'], child => {
+      if (typeof child.effect === 'function') {
+        child.effect(() => {
+          activeCleanup = bindOn(child)
+          return () => {
+            activeCleanup?.()
+            activeCleanup = null
+          }
+        }, 'apsis-ui-shell: /btw input trigger')
+      } else {
+        activeCleanup = bindOn(child)
+      }
+    })
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      activeCleanup?.()
+      activeCleanup = null
+      if (typeof scope === 'function') {
+        scope()
+      } else if (scope && typeof scope.dispose === 'function') {
+        scope.dispose()
+      }
+    }
+  }
+
+  return bindOn(ctx)
+}

@@ -4,11 +4,13 @@ import {
   normalizeApsisSessionId,
   type ApsisAgentProfileSnapshotLike,
   type ApsisAgentProfileSummaryLike,
+  type ApsisBtwSnapshotLike,
   type ApsisCoreInfraSnapshotLike,
   type ApsisGroupChatSnapshotLike,
   type ApsisGroupSessionViewLike,
   type ApsisMemorySnapshotLike,
   type ApsisSessionModeKind,
+  type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
 
 export type CharacterPresenceState = 'busy' | 'awake' | 'solo' | 'sleep'
@@ -32,6 +34,10 @@ export interface NavigationSessionItem {
   readonly archived?: boolean
   readonly isFork?: boolean
   readonly isGroup?: boolean
+  readonly isSideQuestion?: boolean
+  readonly isTriggerSession?: boolean
+  readonly triggerRuleId?: string | null
+  readonly hasUnreadTrigger?: boolean
   readonly parentSessionId?: string | null
   readonly handoffFromSessionId?: string | null
   readonly blank?: boolean
@@ -71,6 +77,10 @@ export interface PresenceResolutionOptions {
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
   /** Optional Lounge group-chat snapshot used to elevate actively speaking members to `busy` (§9.2). */
   readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+  /** Optional `@apsis-ai/triggers` snapshot so background trigger executions light `solo` instead of `busy`. */
+  readonly triggersSnapshot?: ApsisTriggersSnapshotLike | null
+  /** Optional `@apsis-ai/btw` snapshot so unpromoted side-question sessions stay hidden from drawer & presence. */
+  readonly btwSnapshot?: ApsisBtwSnapshotLike | null
 }
 
 export interface FilterSessionsOptions {
@@ -92,6 +102,7 @@ export interface FilterSessionsOptions {
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
   readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+  readonly btwSnapshot?: ApsisBtwSnapshotLike | null
 }
 
 const DEFAULT_AWAKE_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -303,6 +314,27 @@ export function isSharedGroupSessionId(
   return isSharedGroupSession(sessionId, groupMap, memorySnapshot)
 }
 
+/**
+ * Checks whether a session ID is an unpromoted `/btw` side-question branch hidden from main navigation.
+ */
+export function isHiddenBtwSessionId(
+  sessionId: string | undefined | null,
+  btwSnapshot?: ApsisBtwSnapshotLike | null,
+): boolean {
+  if (!btwSnapshot || typeof sessionId !== 'string' || sessionId.trim().length === 0) return false
+  return includesSessionId(btwSnapshot.hiddenSessionIds, sessionId)
+}
+
+function isRunningTriggerSessionId(
+  sessionId: string | undefined | null,
+  triggersSnapshot?: ApsisTriggersSnapshotLike | null,
+): boolean {
+  if (!triggersSnapshot || typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+    return false
+  }
+  return includesSessionId(triggersSnapshot.runningSessionIds, sessionId)
+}
+
 function parseIsoTimestampMs(value: string | undefined): number | undefined {
   if (typeof value !== 'string' || value.trim().length === 0) return undefined
   const parsed = Date.parse(value)
@@ -344,11 +376,13 @@ export function resolveCharacterPresence(
 
   const ownedSessions: NavigationSessionItem[] = []
   const ownedSessionIds = new Set<string>()
-  let hasRunningSession = false
+  let hasForegroundRunningSession = false
+  let hasTriggerRunningSession = false
 
   for (const session of sessions) {
     if (session.archived) continue
-    // Exclude shared Lounge group sessions from falling back to the default single-chat character.
+    // Exclude unpromoted `/btw` side-question branches and shared Lounge group sessions.
+    if (session.isSideQuestion || isHiddenBtwSessionId(session.id, options?.btwSnapshot)) continue
     if (isSharedGroupSession(session.id, groupMap, memorySnapshot)) continue
     const owner = resolveSessionAgentId(session, memorySnapshot, options?.agentsSnapshot)
     if (owner !== targetId) continue
@@ -356,11 +390,15 @@ export function resolveCharacterPresence(
     const normId = normalizeApsisSessionId(session.id)
     if (normId) ownedSessionIds.add(normId)
     if (session.running) {
-      hasRunningSession = true
+      if (isRunningTriggerSessionId(session.id, options?.triggersSnapshot)) {
+        hasTriggerRunningSession = true
+      } else {
+        hasForegroundRunningSession = true
+      }
     }
   }
 
-  if (hasRunningSession) {
+  if (hasForegroundRunningSession) {
     return 'busy'
   }
 
@@ -381,6 +419,14 @@ export function resolveCharacterPresence(
       : undefined
 
   if (agentMemory?.dreaming?.state === 'running') {
+    return 'solo'
+  }
+
+  if (
+    hasTriggerRunningSession ||
+    (Array.isArray(options?.triggersSnapshot?.runningAgentIds) &&
+      options!.triggersSnapshot!.runningAgentIds.includes(targetId))
+  ) {
     return 'solo'
   }
 
@@ -419,6 +465,7 @@ export function findLatestSessionForAgent(
   memorySnapshot?: ApsisMemorySnapshotLike | null,
   agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
   groupChatSnapshot?: ApsisGroupChatSnapshotLike | null,
+  btwSnapshot?: ApsisBtwSnapshotLike | null,
 ): NavigationSessionItem | null {
   const targetId = nonEmpty(agentId)
   if (!targetId) return null
@@ -426,6 +473,7 @@ export function findLatestSessionForAgent(
   const groupMap = collectGroupSessionMap(groupChatSnapshot)
   const candidates = sessions.filter(session => {
     if (session.archived || session.blank) return false
+    if (session.isSideQuestion || isHiddenBtwSessionId(session.id, btwSnapshot)) return false
     if (isSharedGroupSession(session.id, groupMap, memorySnapshot)) return false
     return resolveSessionAgentId(session, memorySnapshot, agentsSnapshot) === targetId
   })
@@ -459,6 +507,7 @@ export function buildCharacterNavItems(
 
     for (const s of sessions) {
       if (s.archived || s.blank) continue
+      if (s.isSideQuestion || isHiddenBtwSessionId(s.id, options?.btwSnapshot)) continue
       if (isSharedGroupSession(s.id, groupMap, memorySnapshot)) continue
       if (resolveSessionAgentId(s, memorySnapshot, options?.agentsSnapshot) !== profile.agentId) {
         continue
@@ -554,6 +603,9 @@ export function filterSessions(
   const groupMap = collectGroupSessionMap(options.groupChatSnapshot)
 
   const filtered = sessions.filter(session => {
+    if (session.isSideQuestion || isHiddenBtwSessionId(session.id, options.btwSnapshot)) {
+      return false
+    }
     if (session.isGroup || isSharedGroupSession(session.id, groupMap, options.memorySnapshot)) {
       return false
     }

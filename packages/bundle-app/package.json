@@ -32,9 +32,11 @@
   },
   "dependencies": {
     "@apsis-ai/agent-profile": "workspace:*",
+    "@apsis-ai/btw": "workspace:*",
     "@apsis-ai/core-infra": "workspace:*",
     "@apsis-ai/group-chat": "workspace:*",
     "@apsis-ai/memory": "workspace:*",
+    "@apsis-ai/triggers": "workspace:*",
     "@apsis-ai/ui-shell": "workspace:*",
     "@apsis-ai/web-providers": "workspace:*",
     "@deepseek-ai/cordis": "catalog:",

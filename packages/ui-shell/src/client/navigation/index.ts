@@ -8,6 +8,7 @@ export {
   groupSessions,
   groupSessionsByTime,
   groupSessionsByWorkspace,
+  isHiddenBtwSessionId,
   resolveCharacterPresence,
   resolveSessionAgentId,
   resolveTimeBucket,

@@ -11,6 +11,11 @@ import {
   type ParsedMemoryRecall,
   type ParsedMemorySourceKind,
 } from './process-model.js'
+import {
+  ApsisTriggerWakeDivider,
+  isStatelessTriggerAnchorSource,
+  parseApsisTriggerWakeSource,
+} from './TriggerWakeNode.js'
 import styles from './MemoryRecallNode.module.css'
 
 const MAX_FALLBACK_TEXT_CHARS = 20_000
@@ -234,6 +239,7 @@ export interface GenericContextContentBlockLike {
 }
 
 export interface GenericContextNodeDataLike {
+  readonly time?: number
   readonly content?: readonly GenericContextContentBlockLike[]
   readonly text?: string
   readonly source?: unknown
@@ -750,11 +756,38 @@ export function createApsisContextNodeSlot(
   }: ApsisContextNodeSlotProps): ReactNode {
     const t = resolveT(slotT)
     const data = node?.data
+    const isStatelessAnchor = isStatelessTriggerAnchorSource(data?.source)
+    const triggerWake = useMemo(() => parseApsisTriggerWakeSource(data?.source), [data?.source])
+    const triggerWakeFallbackText = useMemo(() => {
+      if (!triggerWake || !Array.isArray(data?.content)) return undefined
+      const parts: string[] = []
+      for (const block of data.content) {
+        if (block && typeof block.text === 'string' && block.text.trim().length > 0) {
+          parts.push(block.text.trim())
+        }
+      }
+      return parts.length > 0 ? parts.join('\n') : undefined
+    }, [triggerWake, data?.content])
     const recall = useMemo(() => parseMemoryRecallSource(data?.source), [data?.source])
     const previews = useMemo(
       () => (recall ? extractRecallPreviewsFromContent(data?.content) : undefined),
       [recall, data?.content],
     )
+
+    if (isStatelessAnchor) {
+      return null
+    }
+
+    if (triggerWake) {
+      return (
+        <ApsisTriggerWakeDivider
+          wake={triggerWake}
+          fallbackTime={data?.time}
+          fallbackText={triggerWakeFallbackText}
+          t={t}
+        />
+      )
+    }
 
     if (recall) {
       return <ApsisMemoryRecallCard recall={recall} previews={previews} t={t} />

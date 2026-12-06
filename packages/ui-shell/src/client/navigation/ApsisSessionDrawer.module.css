@@ -383,6 +383,11 @@
     box-shadow: 0 0 var(--apsis-space-2) color-mix(in srgb, var(--apsis-presence-busy) 70%, transparent);
   }
 
+  .statusDotTriggerUnread {
+    background: var(--apsis-presence-solo);
+    box-shadow: 0 0 var(--apsis-space-2) color-mix(in srgb, var(--apsis-presence-solo) 62%, transparent);
+  }
+
   .rowMain {
     display: flex;
     flex-direction: column;
@@ -418,6 +423,11 @@
   .badgeTask {
     color: var(--apsis-link);
     background: color-mix(in srgb, var(--apsis-link) 12%, transparent);
+  }
+
+  .badgeTrigger {
+    color: var(--apsis-presence-solo);
+    background: color-mix(in srgb, var(--apsis-presence-solo) 12%, transparent);
   }
 
   .badgeRunning {

@@ -521,6 +521,8 @@ export function useSpatialShellBridge({
   const memorySnapshot = apsisHooks.useMemory()
   const coreInfraSnapshot = apsisHooks.useCoreInfra()
   const groupChatSnapshot = apsisHooks.useGroupChat ? apsisHooks.useGroupChat() : null
+  const triggersSnapshot = apsisHooks.useTriggers ? apsisHooks.useTriggers() : null
+  const btwSnapshot = apsisHooks.useBtw ? apsisHooks.useBtw() : null
   const effectiveMotionLevel = useEffectiveMotionLevel()
 
   const liveLayoutState = useOptionalObservable(layoutStore.state) ?? layoutStore.getState()
@@ -583,11 +585,34 @@ export function useSpatialShellBridge({
       if (norm) groupSessionIds.add(norm)
     }
 
+    const hiddenBtwIds = new Set<string>()
+    for (const bid of btwSnapshot?.hiddenSessionIds ?? []) {
+      const norm = normalizeApsisSessionId(bid)
+      if (norm) hiddenBtwIds.add(norm)
+    }
+
+    const unreadTriggerIds = new Set<string>()
+    for (const uid of triggersSnapshot?.unreadSessionIds ?? []) {
+      const norm = normalizeApsisSessionId(uid)
+      if (norm) unreadTriggerIds.add(norm)
+    }
+
+    const triggerRuleBySessionId = new Map<string, string>()
+    for (const rule of triggersSnapshot?.rules ?? []) {
+      const norm = normalizeApsisSessionId(rule?.sessionId)
+      if (norm) {
+        triggerRuleBySessionId.set(norm, rule.id)
+        if (rule.hasUnread) unreadTriggerIds.add(norm)
+      }
+    }
+
     const result: NavigationSessionItem[] = []
     for (const session of Object.values(byId)) {
       if (!session || session.origin === 'subagent') continue
       const cleanId = normalizeApsisSessionId(session.id)
       if (!cleanId) continue
+      // Hide unpromoted `/btw` side-question child sessions from main left navigation.
+      if (hiddenBtwIds.has(cleanId)) continue
 
       const wsInfo = wsBySessionId.get(cleanId)
       const reason =
@@ -606,6 +631,9 @@ export function useSpatialShellBridge({
         memorySnapshot,
       })
 
+      const triggerRuleId = triggerRuleBySessionId.get(cleanId) ?? null
+      const hasUnreadTrigger = unreadTriggerIds.has(cleanId)
+
       result.push({
         id: session.id,
         title: session.displayTitle?.trim() || session.title?.trim() || t('drawer.untitled'),
@@ -622,11 +650,23 @@ export function useSpatialShellBridge({
         archived: archivedSet.has(cleanId),
         blank: Boolean(session.blank),
         isFork: Boolean(session.meta?.isSeeded || reason === 'fork_readonly'),
+        isTriggerSession: triggerRuleId !== null,
+        triggerRuleId,
+        hasUnreadTrigger,
       })
     }
 
     return result
-  }, [sessionsState, workspacesState, agentsSnapshot, memorySnapshot, groupChatSnapshot, t])
+  }, [
+    sessionsState,
+    workspacesState,
+    agentsSnapshot,
+    memorySnapshot,
+    groupChatSnapshot,
+    triggersSnapshot,
+    btwSnapshot,
+    t,
+  ])
 
   const navigationSessionsRef = useRef(navigationSessions)
   navigationSessionsRef.current = navigationSessions
@@ -687,6 +727,8 @@ export function useSpatialShellBridge({
         activeSessionId,
         agentsSnapshot,
         groupChatSnapshot,
+        triggersSnapshot,
+        btwSnapshot,
       },
     )
   }, [
@@ -695,8 +737,22 @@ export function useSpatialShellBridge({
     memorySnapshot,
     coreInfraSnapshot,
     groupChatSnapshot,
+    triggersSnapshot,
+    btwSnapshot,
     activeSessionId,
   ])
+
+  // Auto-clear trigger unread micro-dot when the user focuses/opens a trigger-owned session.
+  useEffect(() => {
+    if (!activeSessionId || activePanelId !== null || posture !== 'focus') return
+    const activeNorm = normalizeApsisSessionId(activeSessionId)
+    if (!activeNorm) return
+    const unreadIds = triggersSnapshot?.unreadSessionIds ?? []
+    const isUnread = unreadIds.some(id => normalizeApsisSessionId(id) === activeNorm)
+    if (isUnread) {
+      void getClients().triggers?.markSessionRead?.(activeSessionId)
+    }
+  }, [activeSessionId, activePanelId, posture, triggersSnapshot, getClients])
 
   // Real foreground active character (drives `activeRailId`; never changed by mouse hover)
   const activeCharacterId =
@@ -1056,6 +1112,7 @@ export function useSpatialShellBridge({
       if (!effectiveDrawerPinnedInFlow) {
         layoutStore.setFloatingDrawerOpen(false)
       }
+      void getClients().triggers?.markSessionRead?.(sessionId)
       void uiWorkspaceService?.openSession?.(sessionId)
     },
     [
@@ -1065,6 +1122,7 @@ export function useSpatialShellBridge({
       effectiveDrawerPinnedInFlow,
       layout,
       layoutStore,
+      getClients,
       uiWorkspaceService,
     ],
   )
@@ -1478,6 +1536,7 @@ export function useSpatialShellBridge({
         deleteSession={handleDeleteSession}
         memorySnapshot={memorySnapshot}
         agentsSnapshot={agentsSnapshot}
+        btwSnapshot={btwSnapshot}
         t={t}
       />
     ),
@@ -1503,6 +1562,7 @@ export function useSpatialShellBridge({
       handleDeleteSession,
       memorySnapshot,
       agentsSnapshot,
+      btwSnapshot,
       t,
     ],
   )

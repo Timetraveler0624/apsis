@@ -26,6 +26,11 @@ import {
 } from '../home/index.js'
 import { createApsisContextNodeSlot } from './MemoryRecallNode.js'
 import { createApsisTurnProcessSlot } from './TurnProcessNode.js'
+import { createApsisTurnTriggerNodeSlot } from './TriggerWakeNode.js'
+import {
+  registerBtwInputTrigger,
+  type BtwInputTriggerContextLike,
+} from './register-btw-trigger.js'
 
 export interface Batch1SlotRegisterOptions {
   readonly name: string
@@ -419,5 +424,49 @@ export function registerBatch1ChatSlots(
     }
     disposers.length = 0
     cleanupMetalFxStyleResidue()
+  }
+}
+
+/**
+ * Registers Step 5B chat-surface extensions cleanly with zero declared child slots:
+ *   1. `conversation.chat.node[key='turn-trigger']` (`priority: -10`) — quiet trigger wake hairline
+ *      divider & invisible `apsis:trigger-stateless-anchor` suppression.
+ *   2. `/btw <question>` client-side `ui-input-trigger` source (fires immediately while `running`,
+ *      zero mutation to parent session log).
+ */
+export function registerStep5bChatSlots(
+  ctx: Batch1ChatSlotContextLike & BtwInputTriggerContextLike,
+  resolveT: ResolveShellTranslate,
+  options?: { readonly isSessionBlank?: (sessionId: string) => boolean },
+): () => void {
+  const ApsisTurnTriggerSlot = createApsisTurnTriggerNodeSlot(resolveT)
+
+  const doRegisterTriggerNode = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'conversation.chat.node',
+        key: 'turn-trigger',
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      ApsisTurnTriggerSlot as (props: never) => ReactNode,
+    )
+
+  const disposeTriggerNode =
+    typeof ctx.slots.inject === 'function'
+      ? ctx.slots.inject('conversation.chat.node', doRegisterTriggerNode)
+      : doRegisterTriggerNode()
+
+  const disposeBtwInput = registerBtwInputTrigger(ctx, {
+    resolveT: () => resolveT(),
+    ...(options?.isSessionBlank ? { isSessionBlank: options.isSessionBlank } : {}),
+  })
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    disposeBtwInput()
+    disposeTriggerNode()
   }
 }

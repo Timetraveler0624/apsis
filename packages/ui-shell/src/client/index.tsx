@@ -47,7 +47,10 @@ import { ApsisMetalContextKeeper, cleanupMetalFxStyleResidue } from './fx/index.
 import {
   createApsisStoreHooks,
   readApsisClients,
+  readLiveSessionBlank,
   registerBatch1ChatSlots,
+  registerStep5bChatSlots,
+  type ApsisTriggersSnapshotLike,
 } from './chat/index.js'
 import {
   ApsisAtlasPlaceholder,
@@ -60,7 +63,11 @@ import {
   type WindowEnvironmentStore,
 } from './home/index.js'
 import type { NavigationSessionItem } from './navigation/index.js'
-import { createRightWingController } from './wing/index.js'
+import {
+  ApsisBtwFloatingOverlay,
+  ConnectedWingBtwBranchBadge,
+  createRightWingController,
+} from './wing/index.js'
 import { registerBatch2PrismSlots } from './prism/index.js'
 import {
   AppearanceProvider,
@@ -71,6 +78,8 @@ import {
   type ApsisAppearanceStore,
   type ApsisThemeMirrorLike,
   type LiveSettingsContextLike,
+  type SettingsDeepLinkEnvelope,
+  type SettingsDeepLinkTarget,
 } from './settings/index.js'
 import {
   ApsisMemoryPage,
@@ -85,6 +94,11 @@ import {
   type LoungeDeepLinkTarget,
 } from './lounge/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
+import {
+  attachBrowserNotificationFallback,
+  attachDesktopNotificationNavigation,
+  attachPresenceReturnTracker,
+} from './shell/desktop-notifications.js'
 
 export { ApsisShellView, DocumentTitle } from './shell/ApsisShellFrame.js'
 export type { ApsisShellViewProps } from './shell/ApsisShellFrame.js'
@@ -127,6 +141,7 @@ export * from './prism/index.js'
 export * from './settings/index.js'
 export * from './memory-page/index.js'
 export * from './lounge/index.js'
+export * from './shell/desktop-notifications.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
@@ -414,6 +429,7 @@ interface ConnectedShellBodyProps {
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
+  readonly onOpenSession?: (sessionId: string) => void | Promise<void>
   readonly t: ShellTranslate
 }
 
@@ -428,6 +444,7 @@ function ConnectedApsisShellBody({
   environmentStore,
   appearanceStore,
   onOpenLoungeRoom,
+  onOpenSession,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -766,6 +783,49 @@ function ConnectedApsisShellBody({
       ) : null,
     [isHomePosture, environmentStore, t],
   )
+  const [serviceRev, setServiceRev] = useState(0)
+  useEffect(() => {
+    try {
+      const onFn = ctx.on
+      if (typeof onFn !== 'function') return
+      return onFn.call(ctx, 'internal/service' as never, (() => {
+        setServiceRev(prev => prev + 1)
+      }) as never)
+    } catch {
+      return undefined
+    }
+  }, [ctx])
+
+  const liveBtwClient = useMemo(() => {
+    void serviceRev
+    return readApsisClients(ctx).btw
+  }, [ctx, serviceRev])
+
+  const activeSessionIsBlank =
+    spatialBridge.activeSessionBlank ||
+    readLiveSessionBlank(ctx, spatialBridge.activeSessionId)
+
+  const sideQuestionOverlayContent = useMemo(
+    () =>
+      layoutState.posture === 'focus' &&
+      spatialBridge.activeSessionId &&
+      !activeSessionIsBlank ? (
+        <ApsisBtwFloatingOverlay
+          parentSessionId={spatialBridge.activeSessionId}
+          btwClient={liveBtwClient}
+          onOpenPromotedSession={onOpenSession}
+          t={t}
+        />
+      ) : null,
+    [
+      layoutState.posture,
+      spatialBridge.activeSessionId,
+      activeSessionIsBlank,
+      liveBtwClient,
+      onOpenSession,
+      t,
+    ],
+  )
 
   const effectiveMainContent =
     layoutState.posture === 'atlas' ? (
@@ -812,6 +872,7 @@ function ConnectedApsisShellBody({
         homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}
+        sideQuestionOverlayContent={sideQuestionOverlayContent}
         t={t}
       />
     </>
@@ -988,6 +1049,46 @@ export function apply(ctx: ClientContextLike): void {
       },
     }
 
+    let settingsDeepLinkCurrent: SettingsDeepLinkEnvelope | null = null
+    let settingsDeepLinkSeq = 0
+    let selectingSettingsViaDeepLink = false
+    const settingsDeepLinkListeners = new Set<() => void>()
+    const notifySettingsDeepLink = (): void => {
+      for (const listener of [...settingsDeepLinkListeners]) {
+        listener()
+      }
+    }
+    const settingsDeepLink = {
+      observable: {
+        getSnapshot: () => settingsDeepLinkCurrent,
+        subscribe(listener: () => void) {
+          settingsDeepLinkListeners.add(listener)
+          return () => {
+            settingsDeepLinkListeners.delete(listener)
+          }
+        },
+      } satisfies HostObservable<SettingsDeepLinkEnvelope | null>,
+      push(target: SettingsDeepLinkTarget): void {
+        settingsDeepLinkSeq += 1
+        settingsDeepLinkCurrent = { target, seq: settingsDeepLinkSeq }
+        notifySettingsDeepLink()
+      },
+      consume(seq: number): void {
+        if (settingsDeepLinkCurrent?.seq !== seq) return
+        settingsDeepLinkCurrent = null
+        notifySettingsDeepLink()
+      },
+      clearPending(): void {
+        if (settingsDeepLinkCurrent === null) return
+        settingsDeepLinkCurrent = null
+        notifySettingsDeepLink()
+      },
+      clear(): void {
+        settingsDeepLinkCurrent = null
+        settingsDeepLinkListeners.clear()
+      },
+    }
+
     const layout: ApsisLayoutService = {
       panelInfo: layoutStore.panelInfo,
       selectPanel(panelId: string | null) {
@@ -1008,6 +1109,12 @@ export function apply(ctx: ClientContextLike): void {
           (panelId === 'apsis-lounge' || panelId === 'lounge' || panelId === 'group-chat')
         ) {
           loungeDeepLink.clearPending()
+        }
+        if (
+          !selectingSettingsViaDeepLink &&
+          (panelId === 'apsis-settings' || panelId === 'settings')
+        ) {
+          settingsDeepLink.clearPending()
         }
         navAbort.abort()
         layoutStore.selectPanel(panelId)
@@ -1165,6 +1272,38 @@ export function apply(ctx: ClientContextLike): void {
       if (!trimmed) return
       openLoungePagePanel({ sessionId: trimmed, mode: 'room' })
     }
+    const openSettingsPanel = (target?: SettingsDeepLinkTarget): boolean => {
+      const settingsPanelKey = ctx.slots
+        .entries('main')
+        .map(entry => entry.options.key)
+        .find((key): key is string => key === 'apsis-settings' || key === 'settings')
+      if (!settingsPanelKey) return false
+      if (target) {
+        settingsDeepLink.push(target)
+        selectingSettingsViaDeepLink = true
+      } else {
+        settingsDeepLink.clearPending()
+      }
+      try {
+        layoutStore.setFloatingDrawerOpen(false)
+        layoutStore.setPosture('page')
+        layout.selectPanel(settingsPanelKey)
+      } finally {
+        selectingSettingsViaDeepLink = false
+      }
+      return true
+    }
+    const openHomeSession = (sessionId: string): void | Promise<void> => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) return
+      const uiWorkspace = ctx.get?.('uiWorkspace') as
+        | { readonly openSession?: (id: string) => void | Promise<void> }
+        | undefined
+      layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.selectPanel(null)
+      layoutStore.setPosture('focus')
+      return uiWorkspace?.openSession?.(trimmed)
+    }
     const safeGetService = <T,>(serviceName: string): T | undefined => {
       try {
         return ctx.get?.(serviceName) as T | undefined
@@ -1213,9 +1352,15 @@ export function apply(ctx: ClientContextLike): void {
       openMemoryPage: target => {
         openMemoryPagePanel(target)
       },
+      openSession: sessionId => {
+        void openHomeSession(sessionId)
+      },
     })
     const liveMemoryPageAdapter = createLiveMemoryPageAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
+      openTriggersSettings: agentId => {
+        openSettingsPanel({ section: 'triggers', agentId })
+      },
     })
     const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
@@ -1240,6 +1385,7 @@ export function apply(ctx: ClientContextLike): void {
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
+                onOpenSession={openHomeSession}
                 t={t}
               />
             </WindowEnvironmentProvider>
@@ -1303,6 +1449,7 @@ export function apply(ctx: ClientContextLike): void {
 
     // Register full-viewport `'apsis-settings'` panel inside DSH `'main'` slot
     const closeSettingsPanel = (): void => {
+      settingsDeepLink.clearPending()
       layoutStore.setFloatingDrawerOpen(false)
       layout.selectPanel(null)
     }
@@ -1315,7 +1462,12 @@ export function apply(ctx: ClientContextLike): void {
         onReload={() => supervisor.reloadSlot('main')}
         t={resolveT(props?.t)}
       >
-        <ApsisSettingsPage adapter={settingsAdapter} onClose={closeSettingsPanel} />
+        <ApsisSettingsPage
+          adapter={settingsAdapter}
+          deepLink={settingsDeepLink.observable}
+          onConsumeDeepLink={settingsDeepLink.consume}
+          onClose={closeSettingsPanel}
+        />
       </SlotErrorBoundary>
     )
     const disposeSettingsPanel = ctx.slots.register(
@@ -1477,17 +1629,6 @@ export function apply(ctx: ClientContextLike): void {
     // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
     const getBatch2Clients = () => readApsisClients(ctx)
     const batch2Hooks = createApsisStoreHooks(getBatch2Clients)
-    const openHomeSession = (sessionId: string): void | Promise<void> => {
-      const trimmed = sessionId.trim()
-      if (!trimmed) return
-      const uiWorkspace = ctx.get?.('uiWorkspace') as
-        | { readonly openSession?: (id: string) => void | Promise<void> }
-        | undefined
-      layoutStore.setFloatingDrawerOpen(false)
-      layoutStore.selectPanel(null)
-      layoutStore.setPosture('focus')
-      return uiWorkspace?.openSession?.(trimmed)
-    }
     const openHomeMemoryPanel = (target?: AwayMemoryPanelTarget): boolean =>
       openMemoryPagePanel(target)
     const ApsisHeroFrameSlot = createApsisHeroFrameSlot({
@@ -1517,6 +1658,14 @@ export function apply(ctx: ClientContextLike): void {
         ? ctx.slots.inject('conversation.hero.frame', registerHeroFrame)
         : registerHeroFrame()
 
+    const renderWingSideQuestionSlot = (sessionId: string): ReactNode => (
+      <ConnectedWingBtwBranchBadge
+        parentSessionId={sessionId}
+        btwClient={readApsisClients(ctx).btw}
+        t={defaultTranslate}
+      />
+    )
+
     let disposeRightWing: () => void
     if (typeof ctx.inject === 'function') {
       const scope = ctx.inject(['sidebarRightTabs', 'sidebarRight'], child => {
@@ -1528,6 +1677,7 @@ export function apply(ctx: ClientContextLike): void {
             onCardModeChange: mode => {
               layoutStore.setRightbarCardMode(mode)
             },
+            renderSideQuestionSlot: renderWingSideQuestionSlot,
           })
           return () => ctrl.dispose()
         }, 'apsis-ui-shell: right wing apsis-context tab')
@@ -1547,6 +1697,7 @@ export function apply(ctx: ClientContextLike): void {
         onCardModeChange: mode => {
           layoutStore.setRightbarCardMode(mode)
         },
+        renderSideQuestionSlot: renderWingSideQuestionSlot,
       })
       disposeRightWing = () => rightWingController.dispose()
     }
@@ -1555,7 +1706,94 @@ export function apply(ctx: ClientContextLike): void {
       resolveT,
     })
 
+    // Step 5B: Reactive service readiness listener + Desktop notification click-ack + Browser fallback + Global presence-return
+    const serviceReadyListeners = new Set<() => void>()
+    const subscribeServiceReady = (listener: () => void): (() => void) => {
+      serviceReadyListeners.add(listener)
+      return () => {
+        serviceReadyListeners.delete(listener)
+      }
+    }
+    const notifyServiceReady = (): void => {
+      for (const listener of [...serviceReadyListeners]) {
+        try {
+          listener()
+        } catch {
+          // Listener isolation.
+        }
+      }
+    }
+    let disposeServiceReadyEvent: (() => void) | undefined
+    try {
+      const onFn = ctx.on
+      if (typeof onFn === 'function') {
+        disposeServiceReadyEvent = onFn.call(ctx, 'internal/service' as never, (() => {
+          notifyServiceReady()
+        }) as never)
+      }
+    } catch {
+      disposeServiceReadyEvent = undefined
+    }
+
+    const canOpenHostSession = (): boolean => {
+      const uiWorkspace = safeGetService<{ readonly openSession?: unknown }>('uiWorkspace')
+      return typeof uiWorkspace?.openSession === 'function'
+    }
+
+    const handleNotificationNavigateSession = async (target: {
+      readonly sessionId: string
+    }): Promise<boolean> => {
+      const trimmed = target.sessionId.trim()
+      if (!trimmed || !canOpenHostSession()) return false
+      try {
+        await openHomeSession(trimmed)
+        void readApsisClients(ctx).triggers?.markSessionRead?.(trimmed)
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const hasDesktopBridge =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { apsisDesktop?: unknown }).apsisDesktop)
+
+    const disposeDesktopNotificationNav = attachDesktopNotificationNavigation({
+      canNavigate: canOpenHostSession,
+      subscribeReady: subscribeServiceReady,
+      onNavigateSession: handleNotificationNavigateSession,
+    })
+
+    let boundBrowserTriggersStore: HostObservable<ApsisTriggersSnapshotLike | null> | undefined
+    let disposeCurrentBrowserFallback: () => void = () => {}
+    const rebindBrowserNotificationFallback = (): void => {
+      const nextStore = readApsisClients(ctx).triggers?.store
+      if (nextStore === boundBrowserTriggersStore) return
+      disposeCurrentBrowserFallback()
+      boundBrowserTriggersStore = nextStore
+      disposeCurrentBrowserFallback = attachBrowserNotificationFallback({
+        triggersStore: nextStore,
+        hasDesktopBridge,
+        onNavigateSession: target => {
+          void handleNotificationNavigateSession(target)
+        },
+      })
+    }
+    rebindBrowserNotificationFallback()
+    const disposeBrowserFallbackRebind = subscribeServiceReady(rebindBrowserNotificationFallback)
+
+    const disposePresenceReturn = attachPresenceReturnTracker({
+      getReportFn: () => readApsisClients(ctx).triggers?.reportUserPresenceReturn,
+      subscribeServiceReady,
+    })
+
     return () => {
+      disposePresenceReturn()
+      disposeBrowserFallbackRebind()
+      disposeCurrentBrowserFallback()
+      disposeDesktopNotificationNav()
+      disposeServiceReadyEvent?.()
+      serviceReadyListeners.clear()
       disposePrismSlots()
       disposeRightWing()
       disposeHeroFrame()
@@ -1583,6 +1821,7 @@ export function apply(ctx: ClientContextLike): void {
       liveMemoryPageAdapter.dispose()
       memoryDeepLink.clear()
       settingsAdapter.dispose()
+      settingsDeepLink.clear()
       weatherClient.dispose()
       appearanceStore.dispose()
       heroNavigationBridge.dispose()
@@ -1612,7 +1851,9 @@ export function apply(ctx: ClientContextLike): void {
     }
 
     const disposeChatSlots = registerBatch1ChatSlots(ctx, resolveChatT)
+    const disposeStep5bSlots = registerStep5bChatSlots(ctx, resolveChatT)
     return () => {
+      disposeStep5bSlots()
       disposeChatSlots()
       cleanupMetalFxStyleResidue()
     }

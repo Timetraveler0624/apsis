@@ -45,6 +45,18 @@ const PACKAGES: readonly ApsisPackageContract[] = [
     expectedNs: 'apsis.groupChat',
     minFieldCount: 6,
   },
+  {
+    dirName: 'triggers',
+    pkgName: '@apsis-ai/triggers',
+    expectedNs: 'apsis.triggers',
+    minFieldCount: 4,
+  },
+  {
+    dirName: 'btw',
+    pkgName: '@apsis-ai/btw',
+    expectedNs: 'apsis.btw',
+    minFieldCount: 2,
+  },
 ] as const
 
 interface SchemaNodeLike {
@@ -271,7 +283,7 @@ function loadClientBundleAndCaptureLocales(clientBundlePath: string): CapturedCl
 }
 
 describe('Cross-Package Bilingual i18n Contract (C-P2-01)', () => {
-  it('registers every Config apsisUi.i18nKey (label + hint) in both zh and en across all 5 packages', async () => {
+  it('registers every Config apsisUi.i18nKey (label + hint) in both zh and en across all 7 packages', async () => {
     let totalUiFieldsVerified = 0
 
     for (const pkg of PACKAGES) {
@@ -372,6 +384,6 @@ describe('Cross-Package Bilingual i18n Contract (C-P2-01)', () => {
       totalUiFieldsVerified += uiFields.length
     }
 
-    expect(totalUiFieldsVerified).toBe(61)
+    expect(totalUiFieldsVerified).toBe(67)
   })
 })

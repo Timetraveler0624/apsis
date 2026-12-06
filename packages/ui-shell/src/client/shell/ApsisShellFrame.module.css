@@ -852,6 +852,23 @@
     pointer-events: auto;
   }
 
+  .sideQuestionOverlayHost {
+    position: absolute;
+    right: var(--apsis-space-4);
+    top: calc(var(--apsis-head-h) + var(--apsis-space-2));
+    bottom: var(--apsis-space-6);
+    max-width: calc(100% - var(--apsis-space-8));
+    z-index: var(--apsis-z-panel-float);
+    pointer-events: none;
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-end;
+  }
+
+  .sideQuestionOverlayHost > * {
+    pointer-events: auto;
+  }
+
   /* ── v0.3 Posture: page (centered wide crystal glass shell revealing window scenery around) ── */
   .mainPagePosture {
     align-items: center;

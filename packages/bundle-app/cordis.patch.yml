@@ -82,6 +82,12 @@
     - id: apsis-group-chat
       name: '@apsis-ai/group-chat'
 
+    - id: apsis-triggers
+      name: '@apsis-ai/triggers'
+
+    - id: apsis-btw
+      name: '@apsis-ai/btw'
+
     - id: dsh-market
       name: 'dshmarket'
 

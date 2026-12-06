@@ -200,13 +200,15 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + group-chat + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + group-chat + triggers + btw + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
         expect(getService('apsisMemory')).toBeDefined()
         expect(getService('apsisAgentProfile')).toBeDefined()
         expect(getService('apsisWebProviders')).toBeDefined()
         expect(getService('apsisGroupChat')).toBeDefined()
+        expect(getService('apsisTriggers')).toBeDefined()
+        expect(getService('apsisBtw')).toBeDefined()
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
 
@@ -347,7 +349,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           expect(found?.broken).toBeUndefined()
         }
 
-        // Verify core-infra, memory, agent-profile, web-providers & group-chat snapshot endpoints enforce authentication (unauthenticated -> 401/403)
+        // Verify core-infra, memory, agent-profile, web-providers, group-chat, triggers & btw snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthSnapshot.status)
         const unauthMemSnapshot = await fetch(`${host.url}api/apsis/memory/snapshot`, { redirect: 'manual' })
@@ -358,6 +360,75 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect([401, 403]).toContain(unauthWebSnapshot.status)
         const unauthGroupSnapshot = await fetch(`${host.url}api/apsis/groups/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthGroupSnapshot.status)
+        const unauthTriggersSnapshot = await fetch(`${host.url}api/apsis/triggers/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthTriggersSnapshot.status)
+        const unauthBtwSnapshot = await fetch(`${host.url}api/apsis/btw/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthBtwSnapshot.status)
+
+        // Verify loopback trigger webhook rejects invalid token with 401
+        const badWebhookRes = await fetch(`${host.url}api/apsis/triggers/hooks/invalid-hook-probe`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-apsis-hook-token': 'tr_invalid_probe_token',
+          },
+          body: '{}',
+        })
+        expect(badWebhookRes.status).toBe(401)
+
+        // Obtain authenticated session cookie via one-time entryUrl and verify live triggers + btw snapshots/actions
+        const loginRes = await fetch(host.entryUrl, { redirect: 'manual' })
+        const rawCookies =
+          typeof loginRes.headers.getSetCookie === 'function'
+            ? loginRes.headers.getSetCookie()
+            : [loginRes.headers.get('set-cookie') ?? ''].filter(Boolean)
+        const authCookie = rawCookies
+          .map(c => c.split(';')[0]?.trim() ?? '')
+          .filter(Boolean)
+          .join('; ')
+        expect(authCookie.length, 'expected authenticated session cookie from entryUrl').toBeGreaterThan(0)
+
+        const authTriggersRes = await fetch(`${host.url}api/apsis/triggers/snapshot`, {
+          headers: { cookie: authCookie },
+        })
+        expect(authTriggersRes.status).toBe(200)
+        const triggersSnap = (await authTriggersRes.json()) as {
+          globalPaused: boolean
+          maxConcurrency: number
+          registeredChannels: Array<{ id: string }>
+          rules: unknown[]
+        }
+        expect(triggersSnap.globalPaused).toBe(false)
+        expect(triggersSnap.maxConcurrency).toBe(3)
+        expect(triggersSnap.registeredChannels.map(c => c.id)).toEqual(
+          expect.arrayContaining(['session', 'home-away', 'desktop-os']),
+        )
+
+        const pauseActionRes = await fetch(`${host.url}api/apsis/triggers/actions`, {
+          method: 'POST',
+          headers: { cookie: authCookie, 'content-type': 'application/json' },
+          body: JSON.stringify({ action: 'setGlobalPaused', paused: true }),
+        })
+        expect(pauseActionRes.status).toBe(200)
+        const pauseBody = (await pauseActionRes.json()) as {
+          ok: boolean
+          snapshot: { globalPaused: boolean }
+        }
+        expect(pauseBody.ok).toBe(true)
+        expect(pauseBody.snapshot.globalPaused).toBe(true)
+
+        const authBtwRes = await fetch(`${host.url}api/apsis/btw/snapshot`, {
+          headers: { cookie: authCookie },
+        })
+        expect(authBtwRes.status).toBe(200)
+        const btwSnap = (await authBtwRes.json()) as {
+          revision: number
+          branches: unknown[]
+          hiddenSessionIds: unknown[]
+        }
+        expect(typeof btwSnap.revision).toBe('number')
+        expect(Array.isArray(btwSnap.branches)).toBe(true)
+        expect(Array.isArray(btwSnap.hiddenSessionIds)).toBe(true)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

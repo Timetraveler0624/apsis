@@ -13,6 +13,7 @@ import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
   normalizeApsisSessionId,
   type ApsisAgentProfileSnapshotLike,
+  type ApsisBtwSnapshotLike,
   type ApsisDeleteSessionPreviewLike,
   type ApsisDeleteSessionResultLike,
   type ApsisMemorySnapshotLike,
@@ -82,6 +83,7 @@ export interface ApsisSessionDrawerProps {
   ) => Promise<ApsisDeleteSessionResultLike | void>
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+  readonly btwSnapshot?: ApsisBtwSnapshotLike | null
   /** Current clock epoch in ms for deterministic time bucketing (`today / yesterday / earlier`). */
   readonly nowMs?: number
   /** Portal delete confirmation dialog to `document.body` (default `true`). */
@@ -225,6 +227,7 @@ export function ApsisSessionDrawer({
   deleteSession,
   memorySnapshot,
   agentsSnapshot,
+  btwSnapshot,
   nowMs,
   portalDialog = true,
   t: providedT,
@@ -307,8 +310,9 @@ export function ApsisSessionDrawer({
         archivedMode: 'exclude',
         memorySnapshot,
         agentsSnapshot,
+        btwSnapshot,
       }),
-    [sessions, filterScope, query, memorySnapshot, agentsSnapshot],
+    [sessions, filterScope, query, memorySnapshot, agentsSnapshot, btwSnapshot],
   )
 
   const archivedSessions = useMemo(
@@ -319,8 +323,9 @@ export function ApsisSessionDrawer({
         archivedMode: 'only',
         memorySnapshot,
         agentsSnapshot,
+        btwSnapshot,
       }),
-    [sessions, filterScope, query, memorySnapshot, agentsSnapshot],
+    [sessions, filterScope, query, memorySnapshot, agentsSnapshot, btwSnapshot],
   )
 
   const inspectedArchivedSession = useMemo(() => {
@@ -778,6 +783,7 @@ export function ApsisSessionDrawer({
                         data-active={isActive ? 'true' : 'false'}
                         data-running={session.running ? 'true' : 'false'}
                         data-pinned={session.pinned ? 'true' : 'false'}
+                        data-trigger-unread={session.hasUnreadTrigger ? 'true' : undefined}
                       >
                         {isRenaming ? (
                           <div className={css.renameRow}>
@@ -822,19 +828,36 @@ export function ApsisSessionDrawer({
                                 className={cx(
                                   css.statusDot,
                                   session.running && css.statusDotRunning,
+                                  !session.running &&
+                                    session.hasUnreadTrigger &&
+                                    css.statusDotTriggerUnread,
                                 )}
+                                data-apsis-trigger-unread-dot={
+                                  !session.running && session.hasUnreadTrigger ? 'true' : undefined
+                                }
+                                title={
+                                  !session.running && session.hasUnreadTrigger
+                                    ? t('drawer.unreadTriggerAria')
+                                    : undefined
+                                }
                                 aria-hidden="true"
                               />
                               <span className={css.rowMain}>
                                 <span className={css.rowTitle}>{titleText}</span>
                                 {(session.isFork ||
                                   isTaskLike ||
+                                  session.isTriggerSession ||
                                   session.running ||
                                   session.pinned) && (
                                   <span className={css.rowMeta}>
                                     {session.running && (
                                       <span className={cx(css.badge, css.badgeRunning)}>
                                         {t('drawer.badge.running')}
+                                      </span>
+                                    )}
+                                    {session.isTriggerSession && (
+                                      <span className={cx(css.badge, css.badgeTrigger)}>
+                                        {t('drawer.badge.trigger')}
                                       </span>
                                     )}
                                     {session.isFork && (

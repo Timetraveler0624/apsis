@@ -4,6 +4,9 @@ import {
   type ApsisMemorySnapshotLike,
   type ApsisModelRouteConfigLike,
   type ApsisModelSlotViewLike,
+  type ApsisTriggerRuleDraftInput,
+  type ApsisTriggerRuleViewLike,
+  type ApsisTriggersSnapshotLike,
   type ApsisUsageRecordLike,
   type ApsisWebProvidersSnapshotLike,
   type ApsisWebRouteResolutionLike,
@@ -65,6 +68,7 @@ import type {
   SettingsShortcutCatalogRow,
   SettingsShortcutEditResult,
   SettingsTranscriptViewMode,
+  SettingsTriggersState,
   SettingsUiModeState,
   SettingsUsageRecordsPage,
   SettingsWebFormValues,
@@ -649,6 +653,7 @@ export interface LiveSettingsAdapterOptions {
   readonly desktopBridge?: ApsisDesktopBridgeLike | null
   readonly openClassicSettings?: () => void
   readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
+  readonly openSession?: (sessionId: string) => void
 }
 
 function softService<T>(
@@ -1638,12 +1643,54 @@ export function createLiveSettingsAdapter(
     cleanups.push(coreInfraForm.subscribe(syncCoreInfra))
   }
 
+  // -- Section 8 (Step 5B): Triggers & Schedules ----------------------------
+
+  const buildTriggersState = (
+    statusOverride?: SettingsTriggersState['status'],
+    busy = false,
+    error: string | null = null,
+  ): SettingsTriggersState => {
+    const clients = getApsisClients()
+    const triggersClient = clients.triggers
+    const snap = triggersClient?.store.getSnapshot() ?? null
+    const agents = clients.agentProfile?.store.getSnapshot()?.profiles ?? []
+    const available = Boolean(triggersClient)
+    return {
+      status: statusOverride ?? (available ? (snap ? 'ready' : 'idle') : 'ready'),
+      available,
+      busy,
+      error,
+      snapshot: snap,
+      agents,
+    }
+  }
+
+  const triggersBox = createBox<SettingsTriggersState>(buildTriggersState())
+  const syncTriggers = (): void => {
+    if (disposed) return
+    const prev = triggersBox.get()
+    const clients = getApsisClients()
+    const snap = clients.triggers?.store.getSnapshot() ?? null
+    const agents = clients.agentProfile?.store.getSnapshot()?.profiles ?? []
+    const available = Boolean(clients.triggers)
+    triggersBox.set({
+      status: snap ? 'ready' : prev.status === 'loading' ? 'loading' : available ? prev.status : 'ready',
+      available,
+      busy: prev.busy,
+      error: prev.error,
+      snapshot: snap,
+      agents,
+    })
+  }
+
   // Dynamic Cordis service rebinding so hot-reloading backend Apsis plugins rebinds live snapshots cleanly.
   type DynamicSubEntry = { readonly client: unknown; readonly unsub: () => void }
-  const dynamicClientSubs: Partial<Record<'webProviders' | 'memory' | 'coreInfra', DynamicSubEntry>> = {}
+  const dynamicClientSubs: Partial<
+    Record<'webProviders' | 'memory' | 'coreInfra' | 'triggers' | 'agentProfile', DynamicSubEntry>
+  > = {}
 
   const bindClientStore = (
-    key: 'webProviders' | 'memory' | 'coreInfra',
+    key: 'webProviders' | 'memory' | 'coreInfra' | 'triggers' | 'agentProfile',
     nextClient: { readonly store: { subscribe(listener: () => void): () => void } } | undefined,
     syncFn: () => void,
   ): void => {
@@ -1664,6 +1711,8 @@ export function createLiveSettingsAdapter(
     bindClientStore('webProviders', clients.webProviders, syncWeb)
     bindClientStore('memory', clients.memory, syncMemory)
     bindClientStore('coreInfra', clients.coreInfra, syncCoreInfra)
+    bindClientStore('triggers', clients.triggers, syncTriggers)
+    bindClientStore('agentProfile', clients.agentProfile, syncTriggers)
   }
 
   rebindApsisClients()
@@ -2122,6 +2171,116 @@ export function createLiveSettingsAdapter(
       },
     },
 
+    triggers: {
+      state: triggersBox.observable,
+      async refresh() {
+        rebindApsisClients()
+        const client = getApsisClients().triggers
+        if (!client) {
+          syncTriggers()
+          return
+        }
+        triggersBox.update(prev => ({ ...prev, status: 'loading', error: null }))
+        try {
+          await client.refresh?.()
+          if (!disposed) {
+            triggersBox.set(buildTriggersState('ready', false, null))
+          }
+        } catch (err) {
+          if (!disposed) {
+            triggersBox.set(
+              buildTriggersState('error', false, err instanceof Error ? err.message : String(err)),
+            )
+          }
+        }
+      },
+      async setGlobalPaused(paused) {
+        const client = getApsisClients().triggers
+        if (!client?.setGlobalPaused) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.setGlobalPaused(paused)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async setMaxConcurrency(maxConcurrency) {
+        const client = getApsisClients().triggers
+        if (!client?.setMaxConcurrency) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.setMaxConcurrency(maxConcurrency)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async createRule(rule: ApsisTriggerRuleDraftInput) {
+        const client = getApsisClients().triggers
+        if (!client?.createRule) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.createRule(rule)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async updateRule(ruleId, patch) {
+        const client = getApsisClients().triggers
+        if (!client?.updateRule) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.updateRule(ruleId, patch)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async toggleRule(ruleId, enabled) {
+        const client = getApsisClients().triggers
+        if (!client?.toggleRule) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.toggleRule(ruleId, enabled)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async deleteRule(ruleId) {
+        const client = getApsisClients().triggers
+        if (!client?.deleteRule) throw new Error('Triggers service unavailable')
+        triggersBox.update(prev => ({ ...prev, busy: true, error: null }))
+        try {
+          await client.deleteRule(ruleId)
+          syncTriggers()
+        } finally {
+          if (!disposed) triggersBox.update(prev => ({ ...prev, busy: false }))
+        }
+      },
+      async runNow(ruleId) {
+        const client = getApsisClients().triggers
+        if (!client?.runNow) throw new Error('Triggers service unavailable')
+        await client.runNow(ruleId)
+        syncTriggers()
+      },
+      async revealWebhookToken(ruleId) {
+        const client = getApsisClients().triggers
+        if (!client?.revealWebhookToken) throw new Error('Triggers service unavailable')
+        const res = await client.revealWebhookToken(ruleId)
+        return res.token
+      },
+      async rotateWebhookToken(ruleId) {
+        const client = getApsisClients().triggers
+        if (!client?.rotateWebhookToken) throw new Error('Triggers service unavailable')
+        const res = await client.rotateWebhookToken(ruleId)
+        syncTriggers()
+        return res.token
+      },
+    },
+
     budget: {
       state: budgetBox.observable,
       async refresh() {
@@ -2287,6 +2446,7 @@ export function createLiveSettingsAdapter(
     },
 
     ...(options.openMemoryPage ? { openMemoryPage: options.openMemoryPage } : {}),
+    ...(options.openSession ? { openSession: options.openSession } : {}),
 
     dispose() {
       if (disposed) return
@@ -2313,6 +2473,7 @@ export function createLiveSettingsAdapter(
       modelsBox.clear()
       webBox.clear()
       memoryBox.clear()
+      triggersBox.clear()
       budgetBox.clear()
       hotkeysBox.clear()
       pluginsBox.clear()
@@ -2330,6 +2491,7 @@ export interface MockSettingsAdapterOptions {
   readonly initialLocale?: 'zh' | 'en'
   readonly nowMs?: number
   readonly openMemoryPage?: (target?: SettingsMemoryPageJumpTarget) => void
+  readonly openSession?: (sessionId: string) => void
 }
 
 function buildMockUsageRecords(baseNowMs: number): readonly ApsisUsageRecordLike[] {
@@ -3278,6 +3440,125 @@ export function createMockSettingsAdapter(
     },
   })
 
+  const mockTriggerAgents = [
+    { agentId: 'default', displayName: 'Default Assistant' },
+    { agentId: 'nova', displayName: 'Nova' },
+  ]
+  let mockWebhookToken = 'apsis_hook_demo_token_01'
+  let mockTriggerRev = 1
+  const initialMockTriggersSnapshot: ApsisTriggersSnapshotLike = {
+    revision: mockTriggerRev,
+    globalPaused: false,
+    maxConcurrency: 3,
+    runningCount: 0,
+    runningRuleIds: [],
+    runningAgentIds: [],
+    runningSessionIds: [],
+    unreadSessionIds: ['sess_trig_hb_1'],
+    registeredChannels: [
+      { id: 'session', label: 'Session', available: true },
+      { id: 'home-away', label: 'Home Away', available: true },
+      { id: 'desktop-os', label: 'Desktop OS', available: !isBrowser },
+    ],
+    rules: [
+      {
+        id: 'trig_hb_1',
+        name: 'Morning workspace heartbeat',
+        description: 'Checks open workspace notes on a natural interval.',
+        enabled: true,
+        kind: 'heartbeat',
+        agentId: 'default',
+        mode: 'chat',
+        memoryMode: 'write',
+        contextMode: 'continuous',
+        prompt: 'Check recent workspace context and leave a brief note if helpful.',
+        channels: ['session', 'home-away'],
+        heartbeat: {
+          minIntervalMs: 45 * 60_000,
+          maxIntervalMs: 120 * 60_000,
+          currentIntervalMs: 75 * 60_000,
+          avoidRecentChatMs: 15 * 60_000,
+        },
+        policy: { mode: 'convenient' },
+        sessionId: 'sess_trig_hb_1',
+        hasUnread: true,
+        unreadCount: 1,
+        running: false,
+        nextRunAt: nowMs + 42 * 60_000,
+        lastRunAt: nowMs - 33 * 60_000,
+        lastOutcome: 'completed',
+        lastSummary: 'Reviewed 2 open items and queued a brief reminder.',
+        runsToday: 2,
+        createdAt: nowMs - 86_400_000 * 3,
+        updatedAt: nowMs - 33 * 60_000,
+      },
+      {
+        id: 'trig_hook_1',
+        name: 'Local CI webhook',
+        description: 'Receives loopback notifications from local build scripts.',
+        enabled: true,
+        kind: 'webhook',
+        agentId: 'nova',
+        mode: 'task',
+        memoryMode: 'readonly',
+        contextMode: 'stateless',
+        prompt: 'Inspect the local CI webhook payload and summarize failures.',
+        channels: ['session', 'desktop-os'],
+        webhook: {
+          hookId: 'ci-local-01',
+          endpointPath: '/api/apsis/triggers/hooks/ci-local-01',
+          tokenPreview: 'apsis_••••_01',
+        },
+        policy: { mode: 'strict' },
+        sessionId: 'sess_trig_hook_1',
+        hasUnread: false,
+        unreadCount: 0,
+        running: false,
+        lastRunAt: nowMs - 2 * 3_600_000,
+        lastOutcome: 'silent',
+        runsToday: 1,
+        createdAt: nowMs - 86_400_000,
+        updatedAt: nowMs - 2 * 3_600_000,
+      },
+    ],
+    recentRuns: [
+      {
+        runId: 'run_mock_1',
+        ruleId: 'trig_hb_1',
+        ruleName: 'Morning workspace heartbeat',
+        agentId: 'default',
+        sessionId: 'sess_trig_hb_1',
+        kind: 'heartbeat',
+        startedAt: nowMs - 33 * 60_000,
+        finishedAt: nowMs - 32 * 60_000,
+        outcome: 'completed',
+        summary: 'Reviewed 2 open items and queued a brief reminder.',
+      },
+    ],
+    awayDeliveries: [],
+    nativeSchedules: [
+      {
+        id: 'dsh_sched_1',
+        label: 'Daily status digest',
+        cron: '0 9 * * *',
+        nextRunAt: nowMs + 6 * 3_600_000,
+        enabled: true,
+        sessionId: 'sess_native_1',
+        source: 'dsh-schedule',
+      },
+    ],
+    recentDesktopNotifications: [],
+  }
+
+  const mockTriggersBox = createBox<SettingsTriggersState>({
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    available: true,
+    busy: false,
+    error: isError ? 'Triggers service unreachable' : null,
+    snapshot: isLoading ? null : initialMockTriggersSnapshot,
+    agents: mockTriggerAgents,
+  })
+
   return {
     appearance: {
       appearanceStore,
@@ -3717,6 +3998,246 @@ export function createMockSettingsAdapter(
       },
     },
 
+    triggers: {
+      state: mockTriggersBox.observable,
+      async refresh() {
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          error: null,
+          snapshot: prev.snapshot ?? initialMockTriggersSnapshot,
+        }))
+      },
+      async setGlobalPaused(paused) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? { ...prev.snapshot, revision: mockTriggerRev, globalPaused: paused }
+            : prev.snapshot,
+        }))
+      },
+      async setMaxConcurrency(maxConcurrency) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? { ...prev.snapshot, revision: mockTriggerRev, maxConcurrency }
+            : prev.snapshot,
+        }))
+      },
+      async createRule(rule: ApsisTriggerRuleDraftInput) {
+        mockTriggerRev += 1
+        const id = `trig_mock_${String(mockTriggerRev)}`
+        const created: ApsisTriggerRuleViewLike = {
+          id,
+          name: rule.name,
+          ...(rule.description ? { description: rule.description } : {}),
+          enabled: rule.enabled ?? true,
+          kind: rule.kind,
+          agentId: rule.agentId,
+          mode: rule.mode,
+          memoryMode: rule.memoryMode,
+          ...(rule.cwd ? { cwd: rule.cwd } : {}),
+          contextMode: rule.contextMode,
+          prompt: rule.prompt,
+          channels: [...rule.channels],
+          ...(rule.schedule ? { schedule: rule.schedule } : {}),
+          ...(rule.heartbeat
+            ? {
+                heartbeat: {
+                  ...rule.heartbeat,
+                  currentIntervalMs:
+                    rule.heartbeat.currentIntervalMs ?? rule.heartbeat.minIntervalMs,
+                },
+              }
+            : {}),
+          ...(rule.scriptProbe ? { scriptProbe: rule.scriptProbe } : {}),
+          ...(rule.fileWatch ? { fileWatch: rule.fileWatch } : {}),
+          ...(rule.kind === 'webhook'
+            ? {
+                webhook: {
+                  hookId: `hook_${id}`,
+                  endpointPath: `/api/apsis/triggers/hooks/hook_${id}`,
+                  tokenPreview: 'apsis_••••_new',
+                },
+              }
+            : {}),
+          ...(rule.presenceReturn ? { presenceReturn: rule.presenceReturn } : {}),
+          ...(rule.quietHours ? { quietHours: rule.quietHours } : {}),
+          ...(rule.dailyBudget ? { dailyBudget: rule.dailyBudget } : {}),
+          ...(rule.cooldownMs !== undefined ? { cooldownMs: rule.cooldownMs } : {}),
+          policy: rule.policy ?? { mode: 'convenient' },
+          hasUnread: false,
+          unreadCount: 0,
+          running: false,
+          runsToday: 0,
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        }
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: [created, ...prev.snapshot.rules],
+              }
+            : prev.snapshot,
+        }))
+      },
+      async updateRule(ruleId, patch) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: prev.snapshot.rules.map(rule => {
+                  if (rule.id !== ruleId) return rule
+                  const next: Record<string, unknown> = { ...rule, updatedAt: nowMs }
+                  if (patch.name !== undefined) next.name = patch.name
+                  if (patch.description === null) delete next.description
+                  else if (patch.description !== undefined) next.description = patch.description
+                  if (patch.enabled !== undefined) next.enabled = patch.enabled
+                  if (patch.agentId !== undefined) next.agentId = patch.agentId
+                  if (patch.mode !== undefined) next.mode = patch.mode
+                  if (patch.customPresetId === null) delete next.customPresetId
+                  else if (patch.customPresetId !== undefined) next.customPresetId = patch.customPresetId
+                  if (patch.memoryMode !== undefined) next.memoryMode = patch.memoryMode
+                  if (patch.cwd === null) delete next.cwd
+                  else if (patch.cwd !== undefined) next.cwd = patch.cwd
+                  if (patch.contextMode !== undefined) next.contextMode = patch.contextMode
+                  if (patch.statelessRecentSummaryCount !== undefined) {
+                    next.statelessRecentSummaryCount = patch.statelessRecentSummaryCount
+                  }
+                  if (patch.prompt !== undefined) next.prompt = patch.prompt
+                  if (patch.channels !== undefined) next.channels = [...patch.channels]
+                  if (patch.schedule === null) delete next.schedule
+                  else if (patch.schedule !== undefined) next.schedule = { ...patch.schedule }
+                  if (patch.heartbeat === null) delete next.heartbeat
+                  else if (patch.heartbeat !== undefined) {
+                    const mergedMin = patch.heartbeat.minIntervalMs ?? rule.heartbeat?.minIntervalMs ?? 2_700_000
+                    const mergedMax = patch.heartbeat.maxIntervalMs ?? rule.heartbeat?.maxIntervalMs ?? 7_200_000
+                    next.heartbeat = {
+                      ...rule.heartbeat,
+                      ...patch.heartbeat,
+                      minIntervalMs: mergedMin,
+                      maxIntervalMs: mergedMax,
+                      currentIntervalMs:
+                        patch.heartbeat.currentIntervalMs ??
+                        rule.heartbeat?.currentIntervalMs ??
+                        mergedMin,
+                    }
+                  }
+                  if (patch.scriptProbe === null) delete next.scriptProbe
+                  else if (patch.scriptProbe !== undefined) {
+                    next.scriptProbe = { ...rule.scriptProbe, ...patch.scriptProbe }
+                  }
+                  if (patch.fileWatch === null) delete next.fileWatch
+                  else if (patch.fileWatch !== undefined) {
+                    next.fileWatch = { ...rule.fileWatch, ...patch.fileWatch }
+                  }
+                  if (patch.presenceReturn === null) delete next.presenceReturn
+                  else if (patch.presenceReturn !== undefined) {
+                    next.presenceReturn = { ...rule.presenceReturn, ...patch.presenceReturn }
+                  }
+                  if (patch.quietHours === null) delete next.quietHours
+                  else if (patch.quietHours !== undefined) next.quietHours = { ...patch.quietHours }
+                  if (patch.dailyBudget === null) delete next.dailyBudget
+                  else if (patch.dailyBudget !== undefined) next.dailyBudget = { ...patch.dailyBudget }
+                  if (patch.cooldownMs === null) delete next.cooldownMs
+                  else if (patch.cooldownMs !== undefined) next.cooldownMs = patch.cooldownMs
+                  if (patch.policy !== undefined) {
+                    next.policy = { ...rule.policy, ...patch.policy }
+                  }
+                  return next as unknown as ApsisTriggerRuleViewLike
+                }),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async toggleRule(ruleId, enabled) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: prev.snapshot.rules.map(rule =>
+                  rule.id === ruleId ? { ...rule, enabled, updatedAt: nowMs } : rule,
+                ),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async deleteRule(ruleId) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: prev.snapshot.rules.filter(rule => rule.id !== ruleId),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async runNow(ruleId) {
+        mockTriggerRev += 1
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: prev.snapshot.rules.map(rule =>
+                  rule.id === ruleId
+                    ? {
+                        ...rule,
+                        lastRunAt: nowMs,
+                        lastOutcome: 'completed' as const,
+                        runsToday: rule.runsToday + 1,
+                      }
+                    : rule,
+                ),
+              }
+            : prev.snapshot,
+        }))
+      },
+      async revealWebhookToken() {
+        return mockWebhookToken
+      },
+      async rotateWebhookToken(ruleId) {
+        mockTriggerRev += 1
+        mockWebhookToken = `apsis_hook_rotated_${String(mockTriggerRev)}`
+        mockTriggersBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? {
+                ...prev.snapshot,
+                revision: mockTriggerRev,
+                rules: prev.snapshot.rules.map(rule =>
+                  rule.id === ruleId && rule.webhook
+                    ? {
+                        ...rule,
+                        webhook: {
+                          ...rule.webhook,
+                          tokenPreview: `apsis_••••_${String(mockTriggerRev)}`,
+                        },
+                      }
+                    : rule,
+                ),
+              }
+            : prev.snapshot,
+        }))
+        return mockWebhookToken
+      },
+    },
+
     plugins: {
       state: pluginsBox.observable,
       async load() {
@@ -3779,6 +4300,7 @@ export function createMockSettingsAdapter(
     },
 
     openMemoryPage: options.openMemoryPage ?? (() => {}),
+    openSession: options.openSession ?? (() => {}),
 
     dispose() {
       if (disposed) return
@@ -3792,6 +4314,7 @@ export function createMockSettingsAdapter(
       modelsBox.clear()
       webBox.clear()
       memoryBox.clear()
+      mockTriggersBox.clear()
       budgetBox.clear()
       hotkeysBox.clear()
       pluginsBox.clear()

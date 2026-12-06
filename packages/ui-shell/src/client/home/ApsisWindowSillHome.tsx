@@ -27,6 +27,7 @@ import {
   type ApsisServiceLookupLike,
   type ApsisSessionMemoryMode,
   type ApsisSessionModeKind,
+  type ApsisTriggersSnapshotLike,
   type HostObservable,
   type ResolvedSessionMemoryView,
 } from '../chat/apsis-stores.js'
@@ -77,6 +78,7 @@ export interface AwaySummaryItem {
 
 export interface DeriveAwaySummaryOptions {
   readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
+  readonly triggersSnapshot?: ApsisTriggersSnapshotLike | null
   readonly nowMs?: number
   /** Only include finished background tasks (and completed dreaming when explicitly provided) at or after this epoch ms. Defaults to `nowMs - 24h` for finished tasks. */
   readonly awaySince?: number
@@ -113,6 +115,8 @@ export interface ApsisWindowSillHomeProps {
   readonly coreInfraSnapshot?: ApsisCoreInfraSnapshotLike | null
   /** Optional Lounge group-chat snapshot used to detect shared group rooms in "Who's Home" popovers. */
   readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+  /** Optional `@apsis-ai/triggers` snapshot used to surface `home-away` deliveries in "While You Were Away". */
+  readonly triggersSnapshot?: ApsisTriggersSnapshotLike | null
   /** Optional away-boundary epoch ms for filtering completed background items. */
   readonly awaySince?: number
   /** Optional pre-derived away summary items. */
@@ -470,6 +474,47 @@ export function deriveAwaySummaryItems(
           ...(typeof task.errorMessage === 'string' && task.errorMessage.trim().length > 0
             ? { detail: task.errorMessage.trim() }
             : {}),
+        },
+      })
+    }
+  }
+
+  const triggerDeliveries = options?.triggersSnapshot?.awayDeliveries
+  if (Array.isArray(triggerDeliveries)) {
+    const seenIds = new Set<string>()
+    for (const delivery of triggerDeliveries) {
+      if (!delivery || typeof delivery !== 'object') continue
+      const ts =
+        typeof delivery.timestamp === 'number' &&
+        Number.isFinite(delivery.timestamp) &&
+        delivery.timestamp > 0
+          ? delivery.timestamp
+          : undefined
+      if (ts === undefined || ts < taskAwaySince) continue
+      const text = typeof delivery.text === 'string' ? delivery.text.trim() : ''
+      if (!text) continue
+      const dedupeKey = `trigger:${delivery.id}`
+      if (seenIds.has(dedupeKey)) continue
+      seenIds.add(dedupeKey)
+      const agentId = typeof delivery.agentId === 'string' ? delivery.agentId.trim() : ''
+      const agentName = agentId ? agentNames?.get(agentId) : undefined
+      const sessionId =
+        typeof delivery.sessionId === 'string' && delivery.sessionId.trim().length > 0
+          ? delivery.sessionId.trim()
+          : undefined
+      items.push({
+        order: seq++,
+        item: {
+          id: dedupeKey,
+          kind: delivery.kind === 'solo' ? 'solo' : 'task',
+          agentId,
+          ...(agentName ? { agentName } : {}),
+          text,
+          timestamp: ts,
+          ...(sessionId ? { sessionId } : {}),
+          ...(typeof delivery.ruleName === 'string' && delivery.ruleName.trim().length > 0
+            ? { detail: delivery.ruleName.trim() }
+            : { detail: text }),
         },
       })
     }
@@ -966,6 +1011,7 @@ export function ApsisWindowSillHome({
   memorySnapshot,
   coreInfraSnapshot,
   groupChatSnapshot,
+  triggersSnapshot,
   awaySince,
   awayItems: providedAwayItems,
   hideAwayWhenEmpty,
@@ -1043,10 +1089,20 @@ export function ApsisWindowSillHome({
       providedAwayItems ??
       deriveAwaySummaryItems(memorySnapshot, t, agentNameMap, {
         coreInfraSnapshot,
+        triggersSnapshot,
         nowMs,
         ...(awaySince !== undefined ? { awaySince } : {}),
       }),
-    [providedAwayItems, memorySnapshot, coreInfraSnapshot, awaySince, t, agentNameMap, nowMs],
+    [
+      providedAwayItems,
+      memorySnapshot,
+      coreInfraSnapshot,
+      triggersSnapshot,
+      awaySince,
+      t,
+      agentNameMap,
+      nowMs,
+    ],
   )
 
   const [activeAwayDetail, setActiveAwayDetail] = useState<AwaySummaryItem | null>(null)
@@ -1066,7 +1122,7 @@ export function ApsisWindowSillHome({
         }
       }
 
-      if (item.kind === 'task' && item.sessionId && onOpenSession) {
+      if (item.sessionId && onOpenSession) {
         setActiveAwayDetail(null)
         void onOpenSession(item.sessionId)
         return
@@ -1543,6 +1599,8 @@ export function createApsisHeroFrameSlot(
   deps: HeroFrameSlotFactoryDeps,
 ): (props: HeroFrameSlotRuntimeProps) => ReactNode {
   const useGroupChatHook = deps.hooks.useGroupChat
+  const useTriggersHook = deps.hooks.useTriggers
+  const useBtwHook = deps.hooks.useBtw
 
   function ApsisHeroFrameWelcome({
     sessionId,
@@ -1560,6 +1618,8 @@ export function createApsisHeroFrameSlot(
     const memorySnapshot = deps.hooks.useMemory()
     const coreInfraSnapshot = deps.hooks.useCoreInfra()
     const groupChatSnapshot = useGroupChatHook ? useGroupChatHook() : null
+    const triggersSnapshot = useTriggersHook ? useTriggersHook() : null
+    const btwSnapshot = useBtwHook ? useBtwHook() : null
     const [bindingPending, setBindingPending] = useState(false)
 
     // Subscribe to DSH global `useSessions` (available on every root-scoped slot) or `ctx.sessions.list`
@@ -1620,14 +1680,16 @@ export function createApsisHeroFrameSlot(
       getCtxWorkspacesSnapshot,
     )
 
-    // Track persisted away boundary (updated when window hides or user leaves Home).
+    // Track persisted away boundary (updated when window hides or user leaves Home)
+    // and report optional presence-return duration to `@apsis-ai/triggers`.
     const [liveAwaySince, setLiveAwaySince] = useState<number>(
       () => deps.awaySince ?? readPersistedAwaySince(Date.now()),
     )
     useEffect(() => {
       if (deps.awaySince !== undefined) return
       const handleVisibilityChange = () => {
-        if (typeof document !== 'undefined' && document.hidden) {
+        if (typeof document === 'undefined') return
+        if (document.hidden) {
           const mark = Date.now()
           writePersistedAwaySince(mark)
           setLiveAwaySince(mark)
@@ -1696,6 +1758,8 @@ export function createApsisHeroFrameSlot(
         activeSessionId: resolvedSessionId,
         agentsSnapshot,
         groupChatSnapshot,
+        triggersSnapshot,
+        btwSnapshot,
       })
     }, [
       agentsSnapshot,
@@ -1705,6 +1769,8 @@ export function createApsisHeroFrameSlot(
       memorySnapshot,
       coreInfraSnapshot,
       groupChatSnapshot,
+      triggersSnapshot,
+      btwSnapshot,
       resolvedSessionId,
     ])
 
@@ -1750,6 +1816,7 @@ export function createApsisHeroFrameSlot(
           memorySnapshot={memorySnapshot}
           coreInfraSnapshot={coreInfraSnapshot}
           groupChatSnapshot={groupChatSnapshot}
+          triggersSnapshot={triggersSnapshot}
           awaySince={deps.awaySince ?? liveAwaySince}
           environmentStore={deps.environmentStore}
           greetingOverride={activeHomeGreeting}

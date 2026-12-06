@@ -1389,6 +1389,336 @@ export interface ApsisGroupChatClientLike {
   ): () => void
 }
 
+// -- @apsis-ai/triggers -----------------------------------------------------
+
+export const APSIS_TRIGGERS_SNAPSHOT_ENDPOINT = '/api/apsis/triggers/snapshot'
+export const APSIS_TRIGGERS_ACTIONS_ENDPOINT = '/api/apsis/triggers/actions'
+
+export type ApsisTriggerKind =
+  | 'schedule'
+  | 'heartbeat'
+  | 'script_probe'
+  | 'file_watch'
+  | 'webhook'
+  | 'presence_return'
+
+export type ApsisTriggerContextMode = 'continuous' | 'stateless'
+
+export type ApsisTriggerChannelId = 'session' | 'home-away' | 'desktop-os' | (string & {})
+
+export type ApsisTriggerRunOutcome =
+  | 'running'
+  | 'completed'
+  | 'silent'
+  | 'failed'
+  | 'skipped'
+  | 'probe_noop'
+
+export interface ApsisTriggerPolicyLike {
+  readonly mode: 'convenient' | 'strict' | 'custom'
+  readonly allowTools?: readonly string[]
+  readonly denyTools?: readonly string[]
+  readonly allowReadPaths?: readonly string[]
+  readonly allowWritePaths?: readonly string[]
+  readonly denyPaths?: readonly string[]
+  readonly allowCommands?: readonly string[]
+  readonly denyCommands?: readonly string[]
+  readonly notes?: string
+}
+
+export interface ApsisTriggerRuleViewLike {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly enabled: boolean
+  readonly kind: ApsisTriggerKind
+  readonly agentId: string
+  readonly mode: 'chat' | 'task' | 'creator' | 'custom'
+  readonly customPresetId?: string
+  readonly memoryMode: ApsisSessionMemoryMode
+  readonly cwd?: string
+  readonly contextMode: ApsisTriggerContextMode
+  readonly statelessRecentSummaryCount?: number
+  readonly prompt: string
+  readonly channels: readonly ApsisTriggerChannelId[]
+  readonly schedule?: {
+    readonly cron?: string
+    readonly intervalMs?: number
+    readonly timezone?: string
+  }
+  readonly heartbeat?: {
+    readonly minIntervalMs: number
+    readonly maxIntervalMs: number
+    readonly currentIntervalMs: number
+    readonly avoidRecentChatMs?: number
+  }
+  readonly scriptProbe?: {
+    readonly runtime: 'node' | 'python'
+    readonly scriptPath: string
+    readonly intervalMs: number
+    readonly timeoutMs?: number
+    readonly hasStateFile?: boolean
+  }
+  readonly fileWatch?: {
+    readonly watchPaths: readonly string[]
+    readonly ignorePatterns?: readonly string[]
+    readonly debounceMs?: number
+    readonly outputDirExclude?: readonly string[]
+  }
+  readonly webhook?: {
+    readonly hookId: string
+    readonly endpointPath: string
+    readonly tokenPreview: string
+  }
+  readonly presenceReturn?: {
+    readonly minAwayMs: number
+    readonly cooldownMs: number
+  }
+  readonly quietHours?: {
+    readonly enabled: boolean
+    readonly start: string
+    readonly end: string
+  }
+  readonly dailyBudget?: {
+    readonly enabled: boolean
+    readonly maxRunsPerDay: number
+  }
+  readonly cooldownMs?: number
+  readonly policy: ApsisTriggerPolicyLike
+  readonly sessionId?: string
+  readonly hasUnread: boolean
+  readonly unreadCount: number
+  readonly running: boolean
+  readonly nextRunAt?: number
+  readonly lastRunAt?: number
+  readonly lastOutcome?: ApsisTriggerRunOutcome
+  readonly lastSummary?: string
+  readonly lastError?: string
+  readonly runsToday: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface ApsisTriggerRunLogEntryLike {
+  readonly runId: string
+  readonly ruleId: string
+  readonly ruleName: string
+  readonly agentId: string
+  readonly sessionId?: string
+  readonly kind: ApsisTriggerKind
+  readonly startedAt: number
+  readonly finishedAt?: number
+  readonly outcome: ApsisTriggerRunOutcome
+  readonly summary?: string
+  readonly error?: string
+  readonly probeTriggered?: boolean
+  readonly silent?: boolean
+}
+
+export interface ApsisTriggerAwayDeliveryItemLike {
+  readonly id: string
+  readonly ruleId: string
+  readonly ruleName: string
+  readonly agentId: string
+  readonly sessionId: string
+  readonly kind: 'solo' | 'task'
+  readonly text: string
+  readonly timestamp: number
+}
+
+export interface ApsisNativeScheduleSummaryLike {
+  readonly id: string
+  readonly label?: string
+  readonly cron?: string
+  readonly nextRunAt?: number
+  readonly enabled: boolean
+  readonly sessionId?: string
+  readonly source: 'dsh-schedule'
+}
+
+export interface ApsisTriggerDesktopNotificationLike {
+  readonly id: string
+  readonly ruleId: string
+  readonly sessionId: string
+  readonly agentId?: string
+  readonly title: string
+  readonly body: string
+  readonly timestamp: number
+}
+
+export interface ApsisTriggersSnapshotLike {
+  readonly revision: number
+  readonly globalPaused: boolean
+  readonly maxConcurrency: number
+  readonly runningCount: number
+  readonly runningRuleIds: readonly string[]
+  readonly runningAgentIds: readonly string[]
+  readonly runningSessionIds: readonly string[]
+  readonly unreadSessionIds: readonly string[]
+  readonly registeredChannels: readonly {
+    readonly id: string
+    readonly label: string
+    readonly available: boolean
+  }[]
+  readonly rules: readonly ApsisTriggerRuleViewLike[]
+  readonly recentRuns: readonly ApsisTriggerRunLogEntryLike[]
+  readonly awayDeliveries: readonly ApsisTriggerAwayDeliveryItemLike[]
+  readonly nativeSchedules: readonly ApsisNativeScheduleSummaryLike[]
+  readonly recentDesktopNotifications: readonly ApsisTriggerDesktopNotificationLike[]
+}
+
+export interface ApsisTriggerRuleDraftInput {
+  readonly name: string
+  readonly description?: string
+  readonly enabled?: boolean
+  readonly kind: ApsisTriggerKind
+  readonly agentId: string
+  readonly mode: 'chat' | 'task' | 'creator' | 'custom'
+  readonly customPresetId?: string
+  readonly memoryMode: ApsisSessionMemoryMode
+  readonly cwd?: string
+  readonly contextMode: ApsisTriggerContextMode
+  readonly statelessRecentSummaryCount?: number
+  readonly prompt: string
+  readonly channels: readonly ApsisTriggerChannelId[]
+  readonly schedule?: ApsisTriggerRuleViewLike['schedule']
+  readonly heartbeat?: {
+    readonly minIntervalMs: number
+    readonly maxIntervalMs: number
+    readonly currentIntervalMs?: number
+    readonly avoidRecentChatMs?: number
+  }
+  readonly scriptProbe?: Omit<NonNullable<ApsisTriggerRuleViewLike['scriptProbe']>, 'hasStateFile'>
+  readonly fileWatch?: ApsisTriggerRuleViewLike['fileWatch']
+  readonly presenceReturn?: ApsisTriggerRuleViewLike['presenceReturn']
+  readonly quietHours?: ApsisTriggerRuleViewLike['quietHours']
+  readonly dailyBudget?: ApsisTriggerRuleViewLike['dailyBudget']
+  readonly cooldownMs?: number
+  readonly policy?: ApsisTriggerPolicyLike
+}
+
+export interface ApsisTriggerRulePatchInput {
+  readonly name?: string
+  readonly description?: string | null
+  readonly enabled?: boolean
+  readonly agentId?: string
+  readonly mode?: 'chat' | 'task' | 'creator' | 'custom'
+  readonly customPresetId?: string | null
+  readonly memoryMode?: ApsisSessionMemoryMode
+  readonly cwd?: string | null
+  readonly contextMode?: ApsisTriggerContextMode
+  readonly statelessRecentSummaryCount?: number
+  readonly prompt?: string
+  readonly channels?: readonly ApsisTriggerChannelId[]
+  readonly schedule?: ApsisTriggerRuleViewLike['schedule'] | null
+  readonly heartbeat?: {
+    readonly minIntervalMs?: number
+    readonly maxIntervalMs?: number
+    readonly currentIntervalMs?: number
+    readonly avoidRecentChatMs?: number
+  } | null
+  readonly scriptProbe?: Partial<Omit<NonNullable<ApsisTriggerRuleViewLike['scriptProbe']>, 'hasStateFile'>> | null
+  readonly fileWatch?: Partial<NonNullable<ApsisTriggerRuleViewLike['fileWatch']>> | null
+  readonly presenceReturn?: Partial<NonNullable<ApsisTriggerRuleViewLike['presenceReturn']>> | null
+  readonly quietHours?: ApsisTriggerRuleViewLike['quietHours'] | null
+  readonly dailyBudget?: ApsisTriggerRuleViewLike['dailyBudget'] | null
+  readonly cooldownMs?: number | null
+  readonly policy?: Partial<ApsisTriggerPolicyLike>
+}
+
+export interface ApsisTriggersClientLike {
+  readonly store: HostObservable<ApsisTriggersSnapshotLike | null>
+  refresh?(): Promise<void>
+  invokeAction?<R = unknown>(request: Readonly<Record<string, unknown>>): Promise<R>
+  setGlobalPaused?(paused: boolean): Promise<ApsisTriggersSnapshotLike | void>
+  setMaxConcurrency?(maxConcurrency: number): Promise<ApsisTriggersSnapshotLike | void>
+  createRule?(rule: ApsisTriggerRuleDraftInput): Promise<ApsisTriggerRuleViewLike | ApsisTriggersSnapshotLike | void>
+  updateRule?(
+    ruleId: string,
+    patch: ApsisTriggerRulePatchInput,
+  ): Promise<ApsisTriggerRuleViewLike | ApsisTriggersSnapshotLike | void>
+  toggleRule?(ruleId: string, enabled: boolean): Promise<ApsisTriggersSnapshotLike | void>
+  deleteRule?(ruleId: string): Promise<ApsisTriggersSnapshotLike | void>
+  runNow?(ruleId: string): Promise<unknown>
+  rotateWebhookToken?(ruleId: string): Promise<{ readonly token: string; readonly snapshot?: ApsisTriggersSnapshotLike }>
+  revealWebhookToken?(ruleId: string): Promise<{ readonly token: string }>
+  markSessionRead?(sessionId: string): Promise<void>
+  reportUserPresenceReturn?(awayMs: number): Promise<void>
+}
+
+// -- @apsis-ai/btw ----------------------------------------------------------
+
+export const APSIS_BTW_SNAPSHOT_ENDPOINT = '/api/apsis/btw/snapshot'
+export const APSIS_BTW_MESSAGES_ENDPOINT = '/api/apsis/btw/messages'
+export const APSIS_BTW_ACTIONS_ENDPOINT = '/api/apsis/btw/actions'
+
+export interface ApsisBtwMessageItemLike {
+  readonly id: string
+  readonly seq: number
+  readonly role: 'user' | 'assistant' | 'tool'
+  readonly text: string
+  readonly reasoning?: string
+  readonly toolName?: string
+  readonly toolStatus?: 'running' | 'done' | 'error'
+  readonly timestamp?: number
+}
+
+export interface ApsisBtwBranchViewLike {
+  readonly sessionId: string
+  readonly parentSessionId: string
+  readonly agentId?: string
+  readonly title: string
+  readonly firstQuestion: string
+  readonly memoryMode: 'readonly' | 'incognito'
+  readonly promoted: boolean
+  readonly promotedAt?: number
+  readonly forkedAtSeq: number
+  readonly inheritedEventCount: number
+  readonly running: boolean
+  readonly messageCount: number
+  readonly lastAssistantPreview?: string
+  readonly streamRevision: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface ApsisBtwSnapshotLike {
+  readonly revision: number
+  readonly branches: readonly ApsisBtwBranchViewLike[]
+  readonly branchesByParent: Readonly<Record<string, readonly ApsisBtwBranchViewLike[]>>
+  readonly hiddenSessionIds: readonly string[]
+}
+
+export interface ApsisBtwMessagesResultLike {
+  readonly sessionId: string
+  readonly running: boolean
+  readonly memoryMode: 'readonly' | 'incognito'
+  readonly streamRevision: number
+  readonly items: readonly ApsisBtwMessageItemLike[]
+}
+
+export interface ApsisBtwClientLike {
+  readonly store: HostObservable<ApsisBtwSnapshotLike | null>
+  refresh?(): Promise<void>
+  create(
+    parentSessionId: string,
+    question: string,
+  ): Promise<{ readonly branch: ApsisBtwBranchViewLike; readonly snapshot?: ApsisBtwSnapshotLike }>
+  followup(
+    sessionId: string,
+    text: string,
+  ): Promise<{ readonly branch?: ApsisBtwBranchViewLike; readonly snapshot?: ApsisBtwSnapshotLike }>
+  cancel(sessionId: string): Promise<{ readonly snapshot?: ApsisBtwSnapshotLike } | void>
+  promote(
+    sessionId: string,
+  ): Promise<{ readonly branch?: ApsisBtwBranchViewLike; readonly snapshot?: ApsisBtwSnapshotLike }>
+  deleteBranch(sessionId: string): Promise<{ readonly snapshot?: ApsisBtwSnapshotLike } | void>
+  getMessages(
+    sessionId: string,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<ApsisBtwMessagesResultLike>
+}
+
 // -- Client lookup bundle ---------------------------------------------------
 
 export interface ApsisServiceLookupLike {
@@ -1401,6 +1731,8 @@ export interface ApsisClientsBundle {
   readonly agentProfile?: ApsisAgentProfileClientLike
   readonly webProviders?: ApsisWebProvidersClientLike
   readonly groupChat?: ApsisGroupChatClientLike
+  readonly triggers?: ApsisTriggersClientLike
+  readonly btw?: ApsisBtwClientLike
 }
 
 // ---------------------------------------------------------------------------
@@ -1905,12 +2237,478 @@ export function isMemorySessionModeLockedError(err: unknown): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// SSE-backed HTTP clients for @apsis-ai/triggers & @apsis-ai/btw
+// ---------------------------------------------------------------------------
+
+export interface HttpApsisTopicClientOptions {
+  readonly fetchImpl?: typeof fetch
+}
+
+function readSnapshotRevision(snapshot: unknown): number | null {
+  if (!snapshot || typeof snapshot !== 'object') return null
+  const rev = (snapshot as { readonly revision?: unknown }).revision
+  return typeof rev === 'number' && Number.isFinite(rev) ? rev : null
+}
+
+function createMergedTopicStore<T>(
+  upstream: HostObservable<T | null> | undefined,
+): {
+  readonly store: HostObservable<T | null>
+  readonly adoptSnapshot: (snapshot: T | null | undefined) => void
+} {
+  let overrideSnapshot: T | null | undefined = undefined
+  let lastUpstream: T | null | undefined = upstream ? upstream.getSnapshot() : undefined
+  const listeners = new Set<() => void>()
+  let upstreamUnsub: (() => void) | null = null
+
+  const emit = (): void => {
+    for (const listener of [...listeners]) {
+      listener()
+    }
+  }
+
+  const reconcileUpstream = (next: T | null): boolean => {
+    if (Object.is(next, lastUpstream)) return false
+    lastUpstream = next
+    if (next === null) {
+      // Explicit SSE reconnect/reset clears the monotonic override baseline.
+      overrideSnapshot = undefined
+      return true
+    }
+    if (overrideSnapshot !== undefined) {
+      const nextRev = readSnapshotRevision(next)
+      const overrideRev = readSnapshotRevision(overrideSnapshot)
+      if (nextRev !== null && overrideRev !== null && nextRev < overrideRev) {
+        // Ignore stale in-flight SSE frame older than an already-adopted snapshot.
+        return false
+      }
+      overrideSnapshot = undefined
+    }
+    return true
+  }
+
+  const ensureUpstreamSubscription = (): void => {
+    if (!upstream || upstreamUnsub || listeners.size === 0) return
+    upstreamUnsub = upstream.subscribe(() => {
+      const next = upstream.getSnapshot()
+      if (reconcileUpstream(next)) {
+        emit()
+      }
+    })
+  }
+
+  const releaseUpstreamIfIdle = (): void => {
+    if (listeners.size === 0 && upstreamUnsub) {
+      upstreamUnsub()
+      upstreamUnsub = null
+    }
+  }
+
+  const getSnapshot = (): T | null => {
+    const live = upstream ? upstream.getSnapshot() : null
+    reconcileUpstream(live)
+    if (overrideSnapshot !== undefined) {
+      return overrideSnapshot
+    }
+    return live ?? null
+  }
+
+  return {
+    store: {
+      getSnapshot,
+      subscribe(listener: () => void) {
+        listeners.add(listener)
+        ensureUpstreamSubscription()
+        return () => {
+          listeners.delete(listener)
+          releaseUpstreamIfIdle()
+        }
+      },
+    },
+    adoptSnapshot(snapshot: T | null | undefined) {
+      if (snapshot === undefined) return
+      const live = upstream ? upstream.getSnapshot() : null
+      reconcileUpstream(live)
+      if (snapshot !== null) {
+        const incomingRev = readSnapshotRevision(snapshot)
+        const currentEffective = overrideSnapshot !== undefined ? overrideSnapshot : live
+        const currentRev = readSnapshotRevision(currentEffective)
+        if (incomingRev !== null && currentRev !== null && incomingRev < currentRev) {
+          // Never let an older out-of-order HTTP action response regress newer state.
+          return
+        }
+      }
+      lastUpstream = live
+      overrideSnapshot = snapshot
+      emit()
+    },
+  }
+}
+
+async function postApsisActionJson<R = Record<string, unknown>>(
+  endpoint: string,
+  payload: Readonly<Record<string, unknown>>,
+  fetchImpl?: typeof fetch,
+  signal?: AbortSignal,
+): Promise<R> {
+  const fetcher = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
+  if (!fetcher) {
+    throw new Error(`Fetch unavailable for ${endpoint}`)
+  }
+  const response = await fetcher(endpoint, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    ...(signal ? { signal } : {}),
+  })
+  let body: Record<string, unknown> | null = null
+  try {
+    const parsed = (await response.json()) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      body = parsed as Record<string, unknown>
+    }
+  } catch {
+    body = null
+  }
+  if (!response.ok || body?.ok === false) {
+    const errObj =
+      body?.error && typeof body.error === 'object'
+        ? (body.error as { readonly code?: string; readonly message?: string })
+        : undefined
+    const msg =
+      typeof body?.error === 'string'
+        ? body.error
+        : typeof errObj?.message === 'string'
+          ? errObj.message
+          : typeof body?.message === 'string'
+            ? body.message
+            : `HTTP ${response.status}`
+    const error = new Error(msg) as Error & { status?: number; code?: string }
+    error.status = response.status
+    const topCode =
+      typeof body?.code === 'string' && body.code.trim().length > 0 ? body.code.trim() : undefined
+    const nestedCode =
+      typeof errObj?.code === 'string' && errObj.code.trim().length > 0
+        ? errObj.code.trim()
+        : undefined
+    const resolvedCode = topCode ?? nestedCode
+    if (resolvedCode) error.code = resolvedCode
+    throw error
+  }
+  return (body ?? {}) as R
+}
+
+async function fetchApsisSnapshotJson<T>(
+  endpoint: string,
+  fetchImpl?: typeof fetch,
+): Promise<T | null> {
+  const fetcher = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
+  if (!fetcher) return null
+  try {
+    const response = await fetcher(endpoint, {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+    if (!response.ok) return null
+    const parsed = (await response.json()) as unknown
+    if (!parsed || typeof parsed !== 'object') return null
+    const rec = parsed as Record<string, unknown>
+    if (rec.ok === true && rec.snapshot && typeof rec.snapshot === 'object') {
+      return rec.snapshot as T
+    }
+    return parsed as T
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Builds an SSE-backed HTTP client for `@apsis-ai/triggers` over `coreInfra.topicStore('triggers')`
+ * and `POST /api/apsis/triggers/actions`.
+ */
+export function createHttpTriggersClient(
+  coreInfra?: ApsisCoreInfraClientLike,
+  options: HttpApsisTopicClientOptions = {},
+): ApsisTriggersClientLike {
+  const upstream =
+    typeof coreInfra?.topicStore === 'function'
+      ? coreInfra.topicStore<ApsisTriggersSnapshotLike>('triggers', APSIS_TRIGGERS_SNAPSHOT_ENDPOINT)
+      : undefined
+  const merged = createMergedTopicStore<ApsisTriggersSnapshotLike>(upstream)
+
+  const invokeAction = async <R = Record<string, unknown>>(
+    request: Readonly<Record<string, unknown>>,
+  ): Promise<R> => {
+    const res = await postApsisActionJson<Record<string, unknown>>(
+      APSIS_TRIGGERS_ACTIONS_ENDPOINT,
+      request,
+      options.fetchImpl,
+    )
+    if (res.snapshot && typeof res.snapshot === 'object') {
+      merged.adoptSnapshot(res.snapshot as ApsisTriggersSnapshotLike)
+    }
+    return res as R
+  }
+
+  return {
+    store: merged.store,
+    async refresh() {
+      if (typeof coreInfra?.refresh === 'function') {
+        try {
+          await coreInfra.refresh('triggers')
+          return
+        } catch {
+          // Fall back to direct snapshot GET when refresh topic fails.
+        }
+      }
+      const next = await fetchApsisSnapshotJson<ApsisTriggersSnapshotLike>(
+        APSIS_TRIGGERS_SNAPSHOT_ENDPOINT,
+        options.fetchImpl,
+      )
+      if (next) merged.adoptSnapshot(next)
+    },
+    invokeAction,
+    async setGlobalPaused(paused: boolean) {
+      const res = await invokeAction<{ readonly snapshot?: ApsisTriggersSnapshotLike }>({
+        action: 'setGlobalPaused',
+        paused,
+      })
+      return res.snapshot
+    },
+    async setMaxConcurrency(maxConcurrency: number) {
+      const res = await invokeAction<{ readonly snapshot?: ApsisTriggersSnapshotLike }>({
+        action: 'setMaxConcurrency',
+        maxConcurrency,
+      })
+      return res.snapshot
+    },
+    async createRule(rule: ApsisTriggerRuleDraftInput) {
+      const res = await invokeAction<{
+        readonly rule?: ApsisTriggerRuleViewLike
+        readonly snapshot?: ApsisTriggersSnapshotLike
+      }>({
+        action: 'createRule',
+        rule,
+      })
+      return res.rule ?? res.snapshot
+    },
+    async updateRule(ruleId: string, patch: ApsisTriggerRulePatchInput) {
+      const res = await invokeAction<{
+        readonly rule?: ApsisTriggerRuleViewLike
+        readonly snapshot?: ApsisTriggersSnapshotLike
+      }>({
+        action: 'updateRule',
+        ruleId,
+        patch,
+      })
+      return res.rule ?? res.snapshot
+    },
+    async toggleRule(ruleId: string, enabled: boolean) {
+      const res = await invokeAction<{ readonly snapshot?: ApsisTriggersSnapshotLike }>({
+        action: 'toggleRule',
+        ruleId,
+        enabled,
+      })
+      return res.snapshot
+    },
+    async deleteRule(ruleId: string) {
+      const res = await invokeAction<{ readonly snapshot?: ApsisTriggersSnapshotLike }>({
+        action: 'deleteRule',
+        ruleId,
+      })
+      return res.snapshot
+    },
+    async runNow(ruleId: string) {
+      return invokeAction({ action: 'runNow', ruleId })
+    },
+    async rotateWebhookToken(ruleId: string) {
+      return invokeAction<{
+        readonly token: string
+        readonly snapshot?: ApsisTriggersSnapshotLike
+      }>({
+        action: 'rotateWebhookToken',
+        ruleId,
+      })
+    },
+    async revealWebhookToken(ruleId: string) {
+      return invokeAction<{ readonly token: string }>({
+        action: 'revealWebhookToken',
+        ruleId,
+      })
+    },
+    async markSessionRead(sessionId: string) {
+      const clean = sessionId.trim()
+      if (!clean) return
+      try {
+        await invokeAction({ action: 'markSessionRead', sessionId: clean })
+      } catch {
+        // Non-fatal: unread state clears on next snapshot reconciliation.
+      }
+    },
+    async reportUserPresenceReturn(awayMs: number) {
+      if (!Number.isFinite(awayMs) || awayMs <= 0) return
+      try {
+        await invokeAction({ action: 'reportUserPresenceReturn', awayMs: Math.floor(awayMs) })
+      } catch {
+        // Presence return reporting is strictly best-effort.
+      }
+    },
+  }
+}
+
+/**
+ * Builds an SSE-backed HTTP client for `@apsis-ai/btw` over `coreInfra.topicStore('btw')`,
+ * `GET /api/apsis/btw/messages`, and `POST /api/apsis/btw/actions`.
+ */
+export function createHttpBtwClient(
+  coreInfra?: ApsisCoreInfraClientLike,
+  options: HttpApsisTopicClientOptions = {},
+): ApsisBtwClientLike {
+  const upstream =
+    typeof coreInfra?.topicStore === 'function'
+      ? coreInfra.topicStore<ApsisBtwSnapshotLike>('btw', APSIS_BTW_SNAPSHOT_ENDPOINT)
+      : undefined
+  const merged = createMergedTopicStore<ApsisBtwSnapshotLike>(upstream)
+
+  const invokeAction = async <R = Record<string, unknown>>(
+    request: Readonly<Record<string, unknown>>,
+    signal?: AbortSignal,
+  ): Promise<R> => {
+    const res = await postApsisActionJson<Record<string, unknown>>(
+      APSIS_BTW_ACTIONS_ENDPOINT,
+      request,
+      options.fetchImpl,
+      signal,
+    )
+    if (res.snapshot && typeof res.snapshot === 'object') {
+      merged.adoptSnapshot(res.snapshot as ApsisBtwSnapshotLike)
+    }
+    return res as R
+  }
+
+  return {
+    store: merged.store,
+    async refresh() {
+      if (typeof coreInfra?.refresh === 'function') {
+        try {
+          await coreInfra.refresh('btw')
+          return
+        } catch {
+          // Fall back to direct GET snapshot.
+        }
+      }
+      const next = await fetchApsisSnapshotJson<ApsisBtwSnapshotLike>(
+        APSIS_BTW_SNAPSHOT_ENDPOINT,
+        options.fetchImpl,
+      )
+      if (next) merged.adoptSnapshot(next)
+    },
+    async create(parentSessionId: string, question: string) {
+      return invokeAction<{
+        readonly branch: ApsisBtwBranchViewLike
+        readonly snapshot?: ApsisBtwSnapshotLike
+      }>({
+        action: 'create',
+        parentSessionId,
+        question,
+      })
+    },
+    async followup(sessionId: string, text: string) {
+      return invokeAction<{
+        readonly branch?: ApsisBtwBranchViewLike
+        readonly snapshot?: ApsisBtwSnapshotLike
+      }>({
+        action: 'followup',
+        sessionId,
+        text,
+      })
+    },
+    async cancel(sessionId: string) {
+      return invokeAction<{ readonly snapshot?: ApsisBtwSnapshotLike }>({
+        action: 'cancel',
+        sessionId,
+      })
+    },
+    async promote(sessionId: string) {
+      return invokeAction<{
+        readonly branch?: ApsisBtwBranchViewLike
+        readonly snapshot?: ApsisBtwSnapshotLike
+      }>({
+        action: 'promote',
+        sessionId,
+      })
+    },
+    async deleteBranch(sessionId: string) {
+      return invokeAction<{ readonly snapshot?: ApsisBtwSnapshotLike }>({
+        action: 'delete',
+        sessionId,
+      })
+    },
+    async getMessages(
+      sessionId: string,
+      reqOptions?: { readonly signal?: AbortSignal },
+    ): Promise<ApsisBtwMessagesResultLike> {
+      const signal = reqOptions?.signal
+      const fetcher =
+        options.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
+      if (fetcher) {
+        try {
+          const url = `${APSIS_BTW_MESSAGES_ENDPOINT}?sessionId=${encodeURIComponent(sessionId)}`
+          const response = await fetcher(url, {
+            method: 'GET',
+            credentials: 'same-origin',
+            ...(signal ? { signal } : {}),
+          })
+          if (response.ok) {
+            const parsed = (await response.json()) as Record<string, unknown>
+            if (parsed && Array.isArray(parsed.items)) {
+              return {
+                sessionId: typeof parsed.sessionId === 'string' ? parsed.sessionId : sessionId,
+                running: Boolean(parsed.running),
+                memoryMode: parsed.memoryMode === 'incognito' ? 'incognito' : 'readonly',
+                streamRevision:
+                  typeof parsed.streamRevision === 'number' ? parsed.streamRevision : 0,
+                items: parsed.items as readonly ApsisBtwMessageItemLike[],
+              }
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted) throw err
+          // Fall through to POST action `getMessages` fallback.
+        }
+      }
+      const res = await invokeAction<ApsisBtwMessagesResultLike>(
+        {
+          action: 'getMessages',
+          sessionId,
+        },
+        signal,
+      )
+      return {
+        sessionId: typeof res.sessionId === 'string' ? res.sessionId : sessionId,
+        running: Boolean(res.running),
+        memoryMode: res.memoryMode === 'incognito' ? 'incognito' : 'readonly',
+        streamRevision: typeof res.streamRevision === 'number' ? res.streamRevision : 0,
+        items: Array.isArray(res.items) ? res.items : [],
+      }
+    },
+  }
+}
+
+const synthesizedTriggersClientCache = new WeakMap<ApsisCoreInfraClientLike, ApsisTriggersClientLike>()
+const synthesizedBtwClientCache = new WeakMap<ApsisCoreInfraClientLike, ApsisBtwClientLike>()
+
+// ---------------------------------------------------------------------------
 // Safe runtime service extractor & React subscription helpers
 // ---------------------------------------------------------------------------
 
 /**
- * Safely reads the 4 optional Apsis backend client services from a Cordis context
+ * Safely reads the optional Apsis backend client services from a Cordis context
  * via `ctx.get?.(...)`, degrading to `undefined` for any missing/disabled plugin.
+ * For `@apsis-ai/triggers` and `@apsis-ai/btw`, prefers explicit client services
+ * (`apsisTriggersClient` / `apsisBtwClient`) and falls back seamlessly to
+ * `coreInfra.topicStore(...)` + REST actions when `coreInfra` exposes `topicStore`.
  */
 export function readApsisClients(ctx: ApsisServiceLookupLike | null | undefined): ApsisClientsBundle {
   if (!ctx || typeof ctx.get !== 'function') {
@@ -1934,12 +2732,34 @@ export function readApsisClients(ctx: ApsisServiceLookupLike | null | undefined)
   const webProviders = readService<ApsisWebProvidersClientLike>('apsisWebProvidersClient')
   const groupChat = readService<ApsisGroupChatClientLike>('apsisGroupChatClient')
 
+  let triggers = readService<ApsisTriggersClientLike>('apsisTriggersClient')
+  if (!triggers && coreInfra && typeof coreInfra.topicStore === 'function') {
+    let cached = synthesizedTriggersClientCache.get(coreInfra)
+    if (!cached) {
+      cached = createHttpTriggersClient(coreInfra)
+      synthesizedTriggersClientCache.set(coreInfra, cached)
+    }
+    triggers = cached
+  }
+
+  let btw = readService<ApsisBtwClientLike>('apsisBtwClient')
+  if (!btw && coreInfra && typeof coreInfra.topicStore === 'function') {
+    let cached = synthesizedBtwClientCache.get(coreInfra)
+    if (!cached) {
+      cached = createHttpBtwClient(coreInfra)
+      synthesizedBtwClientCache.set(coreInfra, cached)
+    }
+    btw = cached
+  }
+
   return {
     ...(coreInfra ? { coreInfra } : {}),
     ...(memory ? { memory } : {}),
     ...(agentProfile ? { agentProfile } : {}),
     ...(webProviders ? { webProviders } : {}),
     ...(groupChat ? { groupChat } : {}),
+    ...(triggers ? { triggers } : {}),
+    ...(btw ? { btw } : {}),
   }
 }
 
@@ -2069,6 +2889,14 @@ export interface ApsisStoreHooks {
     selector?: (snapshot: ApsisGroupChatSnapshotLike | null) => R,
     isEqual?: (a: R, b: R) => boolean,
   ): R
+  useTriggers?<R = ApsisTriggersSnapshotLike | null>(
+    selector?: (snapshot: ApsisTriggersSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
+  useBtw?<R = ApsisBtwSnapshotLike | null>(
+    selector?: (snapshot: ApsisBtwSnapshotLike | null) => R,
+    isEqual?: (a: R, b: R) => boolean,
+  ): R
 }
 
 function createSliceHook<S>(getStore: () => HostObservable<S | null> | undefined) {
@@ -2104,6 +2932,8 @@ export function createApsisStoreHooks(
     useAgents: createSliceHook(() => resolveClients().agentProfile?.store),
     useWeb: createSliceHook(() => resolveClients().webProviders?.store),
     useGroupChat: createSliceHook(() => resolveClients().groupChat?.store),
+    useTriggers: createSliceHook(() => resolveClients().triggers?.store),
+    useBtw: createSliceHook(() => resolveClients().btw?.store),
   }
 }
 
@@ -2261,4 +3091,109 @@ export function resetSessionMemorySyncForTest(): void {
   if (hadState) {
     emitSessionMemorySync()
   }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-slot `/btw` floating glass card UI state (composer <-> wing <-> overlay)
+// ---------------------------------------------------------------------------
+
+export interface BtwCardUiState {
+  readonly open: boolean
+  readonly activeBranchSessionId: string | null
+}
+
+const DEFAULT_BTW_CARD_UI_STATE: BtwCardUiState = Object.freeze({
+  open: false,
+  activeBranchSessionId: null,
+})
+
+const btwCardUiByParent = new Map<string, BtwCardUiState>()
+const btwCardUiListeners = new Set<() => void>()
+
+function emitBtwCardUi(): void {
+  for (const listener of [...btwCardUiListeners]) {
+    listener()
+  }
+}
+
+export function getBtwCardUiState(parentSessionId: string | undefined | null): BtwCardUiState {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return DEFAULT_BTW_CARD_UI_STATE
+  return btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+}
+
+export function openBtwCard(
+  parentSessionId: string | undefined | null,
+  branchSessionId?: string | null,
+): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  const nextBranch =
+    typeof branchSessionId === 'string' && branchSessionId.trim().length > 0
+      ? branchSessionId.trim()
+      : prev.activeBranchSessionId
+  if (prev.open && prev.activeBranchSessionId === nextBranch) return
+  btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: nextBranch }))
+  emitBtwCardUi()
+}
+
+export function closeBtwCard(parentSessionId: string | undefined | null): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const prev = btwCardUiByParent.get(key)
+  if (!prev || !prev.open) return
+  btwCardUiByParent.set(
+    key,
+    Object.freeze({ open: false, activeBranchSessionId: prev.activeBranchSessionId }),
+  )
+  emitBtwCardUi()
+}
+
+export function selectBtwBranch(
+  parentSessionId: string | undefined | null,
+  branchSessionId: string | null,
+): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  const nextBranch =
+    typeof branchSessionId === 'string' && branchSessionId.trim().length > 0
+      ? branchSessionId.trim()
+      : null
+  if (prev.activeBranchSessionId === nextBranch) return
+  btwCardUiByParent.set(key, Object.freeze({ open: prev.open, activeBranchSessionId: nextBranch }))
+  emitBtwCardUi()
+}
+
+export function subscribeBtwCardUi(listener: () => void): () => void {
+  btwCardUiListeners.add(listener)
+  return () => {
+    btwCardUiListeners.delete(listener)
+  }
+}
+
+export function resetBtwCardUiForTest(): void {
+  if (btwCardUiByParent.size === 0) return
+  btwCardUiByParent.clear()
+  emitBtwCardUi()
+}
+
+/**
+ * Looks up unpromoted `/btw` branches attached to `parentSessionId`, defending against `^s_` prefix variance.
+ */
+export function getBtwBranchesForParent(
+  snapshot: ApsisBtwSnapshotLike | null | undefined,
+  parentSessionId: string | undefined | null,
+): readonly ApsisBtwBranchViewLike[] {
+  if (!snapshot || !parentSessionId) return []
+  const direct = lookupBySessionId(snapshot.branchesByParent, parentSessionId)
+  if (Array.isArray(direct) && direct.length > 0) {
+    return direct.filter(branch => !branch.promoted)
+  }
+  const targetNorm = normalizeApsisSessionId(parentSessionId)
+  if (!targetNorm || !Array.isArray(snapshot.branches)) return []
+  return snapshot.branches.filter(
+    branch => !branch.promoted && normalizeApsisSessionId(branch.parentSessionId) === targetNorm,
+  )
 }

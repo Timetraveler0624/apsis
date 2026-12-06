@@ -1,12 +1,18 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import type { HostObservable } from '../../chat/apsis-stores.js'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
-import type { ApsisSettingsAdapter, SettingsSectionId } from '../types.js'
+import type {
+  ApsisSettingsAdapter,
+  SettingsDeepLinkEnvelope,
+  SettingsSectionId,
+} from '../types.js'
 import { AppearanceSection } from './AppearanceSection.js'
 import { BudgetLedgerSection } from './BudgetLedgerSection.js'
 import { HotkeysDesktopSection } from './HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
 import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
+import { TriggersSection } from './TriggersSection.js'
 import {
   ApsisPageCloseButton,
   usePageEscapeToClose,
@@ -19,11 +25,17 @@ export interface ApsisSettingsPageProps {
   readonly adapter: ApsisSettingsAdapter
   readonly defaultSection?: SettingsSectionId
   readonly activeSection?: SettingsSectionId
+  readonly deepLink?: HostObservable<SettingsDeepLinkEnvelope | null>
+  readonly onConsumeDeepLink?: (seq: number) => void
   readonly onSectionChange?: (section: SettingsSectionId) => void
   readonly onClose?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
 }
+
+const NOOP_UNSUB = (): void => {}
+const NOOP_SUB = (): (() => void) => NOOP_UNSUB
+const NULL_DEEP_LINK = (): SettingsDeepLinkEnvelope | null => null
 
 interface NavSectionItem {
   readonly id: SettingsSectionId
@@ -35,6 +47,7 @@ const NAV_ITEMS: readonly NavSectionItem[] = [
   { id: 'models', labelKey: 'settings.nav.models' },
   { id: 'web', labelKey: 'settings.nav.web' },
   { id: 'memory', labelKey: 'settings.nav.memory' },
+  { id: 'triggers', labelKey: 'settings.nav.triggers' },
   { id: 'budget', labelKey: 'settings.nav.budget' },
   { id: 'hotkeys', labelKey: 'settings.nav.hotkeys' },
   { id: 'plugins', labelKey: 'settings.nav.plugins' },
@@ -81,6 +94,13 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
           <path d="M5.5 6.5h5M5.5 9.5h3.5" />
         </svg>
       )
+    case 'triggers':
+      return (
+        <svg {...shared}>
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5v3.2l2.1 1.3" />
+        </svg>
+      )
     case 'budget':
       return (
         <svg {...shared}>
@@ -108,14 +128,51 @@ export function ApsisSettingsPage({
   adapter,
   defaultSection = 'appearance',
   activeSection: controlledSection,
+  deepLink,
+  onConsumeDeepLink,
   onSectionChange,
   onClose,
   t: explicitT,
   className,
 }: ApsisSettingsPageProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
-  const [internalSection, setInternalSection] = useState<SettingsSectionId>(defaultSection)
+  const subscribeDeepLink = useCallback(
+    (listener: () => void) => (deepLink ? deepLink.subscribe(listener) : NOOP_SUB()),
+    [deepLink],
+  )
+  const getDeepLinkSnap = useCallback(
+    () => (deepLink ? deepLink.getSnapshot() : NULL_DEEP_LINK()),
+    [deepLink],
+  )
+  const deepLinkSnap = useSyncExternalStore(subscribeDeepLink, getDeepLinkSnap, getDeepLinkSnap)
+
+  const [internalSection, setInternalSection] = useState<SettingsSectionId>(
+    () => deepLinkSnap?.target.section ?? defaultSection,
+  )
+  const [triggersAgentFilter, setTriggersAgentFilter] = useState<string | null>(
+    () => deepLinkSnap?.target.agentId ?? null,
+  )
+  const lastDeepLinkSeqRef = useRef<number>(deepLinkSnap ? deepLinkSnap.seq : -1)
+  const lastConsumedSeqRef = useRef<number>(-1)
   const detailRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!deepLinkSnap) return
+    if (deepLinkSnap.seq !== lastDeepLinkSeqRef.current) {
+      lastDeepLinkSeqRef.current = deepLinkSnap.seq
+      if (deepLinkSnap.target.section && controlledSection === undefined) {
+        setInternalSection(deepLinkSnap.target.section)
+      }
+      if (deepLinkSnap.target.section) {
+        onSectionChange?.(deepLinkSnap.target.section)
+      }
+      setTriggersAgentFilter(deepLinkSnap.target.agentId ?? null)
+    }
+    if (deepLinkSnap.seq !== lastConsumedSeqRef.current) {
+      lastConsumedSeqRef.current = deepLinkSnap.seq
+      onConsumeDeepLink?.(deepLinkSnap.seq)
+    }
+  }, [deepLinkSnap, controlledSection, onSectionChange, onConsumeDeepLink])
 
   const currentSection = controlledSection ?? internalSection
 
@@ -144,6 +201,15 @@ export function ApsisSettingsPage({
         return <WebSearchSection adapter={adapter} t={t} />
       case 'memory':
         return <MemoryDefaultsSection adapter={adapter} t={t} />
+      case 'triggers':
+        return (
+          <TriggersSection
+            adapter={adapter}
+            t={t}
+            initialAgentFilter={triggersAgentFilter}
+            onClearAgentFilter={() => setTriggersAgentFilter(null)}
+          />
+        )
       case 'budget':
         return <BudgetLedgerSection adapter={adapter} t={t} />
       case 'hotkeys':

@@ -767,6 +767,11 @@
   --apsis-lounge-help-btn:           18px;
   --apsis-lounge-quote-border-w:     2px;
   --apsis-lounge-md-list-indent:     20px;
+
+  /* ── 第 5B 批 定时触发与 /btw 旁路追问浮卡 ── */
+  --apsis-btw-card-w:                384px;
+  --apsis-btw-card-max-h:            min(64vh, 540px);
+  --apsis-trigger-divider-max-w:     440px;
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

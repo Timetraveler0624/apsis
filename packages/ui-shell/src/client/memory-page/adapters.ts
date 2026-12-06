@@ -360,6 +360,8 @@ export function createLiveMemoryPageAdapter(
       customBundleBackups: agentsSnapshot?.customBundleBackups ?? [],
       lastMemoryError: memorySnapshot?.lastError ?? null,
       lastAgentsError: agentsSnapshot?.lastError ?? null,
+      triggersAvailable: Boolean(clients.triggers),
+      triggersSnapshot: clients.triggers?.store.getSnapshot() ?? null,
     }
   }
 
@@ -446,7 +448,7 @@ export function createLiveMemoryPageAdapter(
   // Dynamic Cordis service rebinding (handles hot-reloads & late plugin mounting cleanly).
   type DynamicSubEntry = { readonly target: unknown; readonly unsub: () => void }
   const dynamicSubs: Partial<
-    Record<'memory' | 'agentProfile' | 'memoryForm' | 'locale', DynamicSubEntry>
+    Record<'memory' | 'agentProfile' | 'triggers' | 'memoryForm' | 'locale', DynamicSubEntry>
   > = {}
 
   let lastRemoteRef: unknown = softService(ctx, 'remote')
@@ -489,6 +491,12 @@ export function createLiveMemoryPageAdapter(
       'agentProfile',
       clients.agentProfile,
       clients.agentProfile ? () => clients.agentProfile!.store.subscribe(syncState) : undefined,
+      syncState,
+    )
+    bindSub(
+      'triggers',
+      clients.triggers,
+      clients.triggers ? () => clients.triggers!.store.subscribe(syncState) : undefined,
       syncState,
     )
     const memForm = getMemoryForm()
@@ -1285,6 +1293,17 @@ export function createLiveMemoryPageAdapter(
         throw new Error('Agent profile client does not support rollbackCustomBundle')
       },
     },
+
+    async toggleTriggerRule(ruleId: string, enabled: boolean): Promise<void> {
+      const triggersClient = getClients().triggers
+      if (!triggersClient?.toggleRule) {
+        throw new Error('Triggers client is unavailable')
+      }
+      await triggersClient.toggleRule(ruleId, enabled)
+      syncState()
+    },
+
+    ...(options.openTriggersSettings ? { openTriggersSettings: options.openTriggersSettings } : {}),
 
     dispose() {
       if (disposed) return
@@ -2298,6 +2317,55 @@ export function createMockMemoryPageAdapter(
         },
       ]
   let activeUserPersonaId: string | null = isEmpty ? null : 'architect'
+  let mockTriggersSnapshot: import('../chat/apsis-stores.js').ApsisTriggersSnapshotLike = {
+    revision: 1,
+    globalPaused: false,
+    maxConcurrency: 3,
+    runningCount: 0,
+    runningRuleIds: [],
+    runningAgentIds: [],
+    runningSessionIds: [],
+    unreadSessionIds: [],
+    registeredChannels: [
+      { id: 'session', label: 'Session', available: true },
+      { id: 'home-away', label: 'Home Away', available: true },
+    ],
+    rules: isEmpty
+      ? []
+      : [
+          {
+            id: 'trig_profile_hb_1',
+            name: 'Autonomous workspace heartbeat',
+            enabled: true,
+            kind: 'heartbeat',
+            agentId: 'default',
+            mode: 'chat',
+            memoryMode: 'write',
+            contextMode: 'continuous',
+            prompt: 'Periodic autonomous workspace check-in.',
+            channels: ['session', 'home-away'],
+            heartbeat: {
+              minIntervalMs: 45 * 60_000,
+              maxIntervalMs: 120 * 60_000,
+              currentIntervalMs: 60 * 60_000,
+            },
+            policy: { mode: 'convenient' },
+            hasUnread: false,
+            unreadCount: 0,
+            running: false,
+            nextRunAt: nowMs + 35 * 60_000,
+            lastRunAt: nowMs - 25 * 60_000,
+            lastOutcome: 'completed',
+            runsToday: 1,
+            createdAt: nowMs - 86_400_000,
+            updatedAt: nowMs - 25 * 60_000,
+          },
+        ],
+    recentRuns: [],
+    awayDeliveries: [],
+    nativeSchedules: [],
+    recentDesktopNotifications: [],
+  }
 
   const exportedBundles = new Map<
     string,
@@ -2439,6 +2507,8 @@ export function createMockMemoryPageAdapter(
       customBundleBackups: agentsSnapshot.customBundleBackups ?? [],
       lastMemoryError,
       lastAgentsError,
+      triggersAvailable: true,
+      triggersSnapshot: mockTriggersSnapshot,
     }
   }
 
@@ -4046,6 +4116,19 @@ export function createMockMemoryPageAdapter(
         return found
       },
     },
+
+    async toggleTriggerRule(ruleId: string, enabled: boolean): Promise<void> {
+      mockTriggersSnapshot = {
+        ...mockTriggersSnapshot,
+        revision: mockTriggersSnapshot.revision + 1,
+        rules: mockTriggersSnapshot.rules.map(rule =>
+          rule.id === ruleId ? { ...rule, enabled } : rule,
+        ),
+      }
+      emitState()
+    },
+
+    ...(options.openTriggersSettings ? { openTriggersSettings: options.openTriggersSettings } : {}),
 
     dispose() {
       if (disposed) return

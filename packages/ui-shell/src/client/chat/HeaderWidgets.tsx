@@ -19,10 +19,12 @@ import {
 } from '../i18n.js'
 import {
   beginSessionMemorySwitch,
+  getBtwBranchesForParent,
   getSessionMemoryError,
   hasExplicitSessionMemoryMode,
   hasPendingSessionMemorySwitch,
   isMemorySessionModeLockedError,
+  openBtwCard,
   resolveBackgroundActivityView,
   resolveSessionAgentView,
   resolveSessionMemoryView,
@@ -940,6 +942,9 @@ export function createApsisHeaderMemorySlot(
 export interface ApsisHeaderStatusUtilitiesProps {
   readonly web: ResolvedWebStatusView
   readonly background: ResolvedBackgroundActivityView
+  readonly btwBranchCount?: number
+  readonly btwRunning?: boolean
+  readonly onOpenBtwCard?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -947,6 +952,9 @@ export interface ApsisHeaderStatusUtilitiesProps {
 export function ApsisHeaderStatusUtilities({
   web,
   background,
+  btwBranchCount = 0,
+  btwRunning = false,
+  onOpenBtwCard,
   t: providedT,
   className,
 }: ApsisHeaderStatusUtilitiesProps): ReactNode {
@@ -960,12 +968,13 @@ export function ApsisHeaderStatusUtilities({
 
   const showWeb = web.hasSnapshot
   const showBg = background.isActive
+  const showBtw = btwBranchCount > 0 && Boolean(onOpenBtwCard)
 
   const handleClose = useCallback(() => {
     setOpenPanel(null)
   }, [])
 
-  if (!showWeb && !showBg) {
+  if (!showWeb && !showBg && !showBtw) {
     return null
   }
 
@@ -996,6 +1005,28 @@ export function ApsisHeaderStatusUtilities({
       className={className ? `${styles.utilitiesGroup} ${className}` : styles.utilitiesGroup}
       data-apsis-header-utilities="true"
     >
+      {showBtw && (
+        <button
+          type="button"
+          className={btwRunning ? `${styles.utilBtn} ${styles.utilBtnActive}` : styles.utilBtn}
+          data-apsis-btw-header-pill="true"
+          data-running={btwRunning ? 'true' : 'false'}
+          aria-label={t('btw.header.pillAria', { count: btwBranchCount })}
+          title={t('btw.header.pillAria', { count: btwBranchCount })}
+          onClick={onOpenBtwCard}
+        >
+          <span
+            className={
+              btwRunning
+                ? `${styles.statusDot} ${styles.statusDotPulse}`
+                : `${styles.statusDot} ${styles.statusDotReady}`
+            }
+            aria-hidden="true"
+          />
+          <span>{t('btw.header.pillLabel', { count: btwBranchCount })}</span>
+        </button>
+      )}
+
       {showBg && (
         <>
           <button
@@ -1109,6 +1140,7 @@ export function createApsisHeaderUtilitiesSlot(
     const coreInfraSnapshot = deps.hooks.useCoreInfra()
     const memorySnapshot = deps.hooks.useMemory()
     const agentsSnapshot = deps.hooks.useAgents()
+    const btwSnapshot = deps.hooks.useBtw?.() ?? null
 
     const agentId = useMemo(
       () =>
@@ -1121,13 +1153,32 @@ export function createApsisHeaderUtilitiesSlot(
       [sessionId, sessionBlank, agentsSnapshot, memorySnapshot],
     )
 
+    const btwBranches = useMemo(
+      () => (sessionBlank ? [] : getBtwBranchesForParent(btwSnapshot, sessionId)),
+      [btwSnapshot, sessionId, sessionBlank],
+    )
+    const btwRunning = useMemo(() => btwBranches.some(b => b.running), [btwBranches])
+    const handleOpenBtw = useCallback(() => {
+      if (!sessionId) return
+      openBtwCard(sessionId, btwBranches[0]?.sessionId)
+    }, [sessionId, btwBranches])
+
     const web = useMemo(() => resolveWebStatusView(webSnapshot), [webSnapshot])
     const background = useMemo(
       () => resolveBackgroundActivityView(coreInfraSnapshot, memorySnapshot, agentId),
       [coreInfraSnapshot, memorySnapshot, agentId],
     )
 
-    return <ApsisHeaderStatusUtilities web={web} background={background} t={t} />
+    return (
+      <ApsisHeaderStatusUtilities
+        web={web}
+        background={background}
+        btwBranchCount={btwBranches.length}
+        btwRunning={btwRunning}
+        onOpenBtwCard={btwBranches.length > 0 ? handleOpenBtw : undefined}
+        t={t}
+      />
+    )
   }
 
   return function ApsisHeaderUtilitiesSlot(props: SessionSlotRuntimeProps): ReactNode {

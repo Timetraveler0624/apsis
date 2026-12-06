@@ -229,6 +229,8 @@ export interface ApsisShellViewProps {
   readonly bottomAuraContent?: ReactNode
   /** Optional reading-edge outline slot mounted inside the focus main stage. */
   readonly edgeOutlineContent?: ReactNode
+  /** Optional translucent glass `/btw` side-question floating card mounted inside the focus main stage. */
+  readonly sideQuestionOverlayContent?: ReactNode
   readonly t?: ShellTranslate
 }
 
@@ -297,6 +299,7 @@ export function ApsisShellView({
   homeOverlaySlot,
   bottomAuraContent,
   edgeOutlineContent,
+  sideQuestionOverlayContent,
   t = createShellTranslator(),
 }: ApsisShellViewProps): ReactNode {
   const { rightbarMode, isDrawer, sidebarCollapsed, leadingMounted } = geometry
@@ -896,6 +899,14 @@ export function ApsisShellView({
               effectivePosture === 'focus' && (
                 <div className={css.edgeOutlineHost} data-apsis-slot="edge-outline">
                   {edgeOutlineContent}
+                </div>
+              )}
+
+            {sideQuestionOverlayContent !== undefined &&
+              sideQuestionOverlayContent !== null &&
+              effectivePosture === 'focus' && (
+                <div className={css.sideQuestionOverlayHost} data-apsis-slot="btw-overlay">
+                  {sideQuestionOverlayContent}
                 </div>
               )}
 

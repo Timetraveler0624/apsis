@@ -502,6 +502,30 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
     expect(cssText).toContain(
       ".app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'] .main",
     )
+    // W-13b: synchronized .main opacity fade across fullscreen enter/exit phases
+    expect(cssText).toContain(
+      ".app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='from'] .main",
+    )
+    expect(cssText).toContain(
+      ".app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='to'] .main",
+    )
+    expect(cssText).toContain(
+      ".app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='from'] .main",
+    )
+    expect(cssText).toContain(
+      ".app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main",
+    )
+    // W-13b: margin transitions strictly scoped to entering/exiting states (never resting docked / rightbarCardWrap)
+    expect(cssText).toContain('.panelBackdropDockedEntering')
+    expect(cssText).toContain('.rightbarDockedEntering')
+    expect(cssText).toContain('.panelBackdropFsExitToDocked')
+    expect(cssText).not.toMatch(/\.app\[data-apsis-animating\]:not\(\[data-apsis-dragging\]\)\s*\.panelBackdropDocked\s*\{/u)
+    expect(cssText).not.toMatch(/\.app\[data-apsis-animating\]:not\(\[data-apsis-dragging\]\)\s*\.rightbarDocked\s*,/u)
+    const cardWrapMatch = /\.rightbarCardWrap\s*\{([^}]*)\}/u.exec(cssText)
+    expect(cardWrapMatch).not.toBeNull()
+    expect(cardWrapMatch?.[1]).not.toMatch(/\btransition\s*:/u)
+    const fsActiveMatch = /\.fsTransitionActive\s*\{([^}]*)\}/u.exec(cssText)
+    expect(fsActiveMatch?.[1]).toContain('box-shadow var(--apsis-dur-slow) var(--apsis-ease-out)')
     // .rightbarFsTransition MUST remain free of transform / backdrop-filter / z-index so [data-dockkit-float] never clips
     const fsHostMatch = /\.rightbarFsTransition\s*\{([^}]*)\}/u.exec(cssText)
     expect(fsHostMatch).not.toBeNull()
@@ -788,10 +812,11 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       const roomEl = container.findByAttr('data-apsis-room')!
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
 
-      // docked -> fullscreen: holds col 3 at 324px & stamps suppress-room-transition
+      // docked -> fullscreen: holds col 3 at 324px & stamps suppress-room-transition + phase on root .app
       dockedStore.openRightbar(false, true)
       renderStore(dockedStore)
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-enter')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
       expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
       expect(backdropEl.style.width).toBe('312px')
@@ -801,6 +826,7 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
         flushRaf()
       })
       expect(backdropEl.style.width).toBe('1504px')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('to')
 
       const dockedEnterKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
       const dockedEnterProps = dockedEnterKey
@@ -816,21 +842,133 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
         })
       })
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBeNull()
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBeNull()
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 0px')
 
       // fullscreen -> docked: snaps col 3 immediately to 324px behind full-width panel on Frame 0
       dockedStore.openRightbar(true, false)
       renderStore(dockedStore)
       expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBe('fullscreen-exit')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('from')
       expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
       expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 324px')
       expect(backdropEl.style.width).toBe('1504px')
+      expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
 
       act(() => {
         flushRaf()
         flushRaf()
       })
       expect(backdropEl.style.width).toBe('312px')
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBe('to')
+
+      // Finish fullscreen-exit -> docked MUST NOT stamp docked-entering (zero 0 -> 12px margin jump!)
+      const dockedExitKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const dockedExitProps = dockedExitKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[dockedExitKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        dockedExitProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'width',
+        })
+      })
+      expect(appEl.getAttribute('data-apsis-rightbar-transition')).toBeNull()
+      expect(appEl.getAttribute('data-apsis-rightbar-transition-phase')).toBeNull()
+      expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
+
+      // 3) Collapsed -> docked DOES stamp docked-entering and clears it on margin-right transitionend
+      const freshDockedStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })
+      renderStore(freshDockedStore)
+      freshDockedStore.openRightbar(true, false)
+      renderStore(freshDockedStore)
+      expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBe('true')
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBe('true')
+
+      const dockedOpenKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const dockedOpenProps = dockedOpenKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[dockedOpenKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        dockedOpenProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'margin-right',
+        })
+      })
+      expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
+
+      // 4) W-12 guard: floating-card liveCardRectRef ignores degenerate < 40px backdrop height
+      const cardStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })
+      cardStore.openRightbar(true, false)
+      const renderCardStore = () => {
+        act(() => {
+          root.render(
+            createElement(ApsisShellView, {
+              geometry: resolveShellGeometry(cardStore.getState()),
+              drawerOpen: false,
+              animateLayout: true,
+              rightbarCardMode: 'floating-card',
+              sidebarContent: createElement('div', null, 'SIDE'),
+              mainContent: createElement('div', null, 'MAIN'),
+              rightbarContent: createElement('div', null, 'RIGHT'),
+              t: createShellTranslator('zh'),
+            }),
+          )
+        })
+      }
+      const roomRect = { left: 0, top: 0, width: 1800, height: 900, right: 1800, bottom: 900 }
+      let mockBackdropHeight = 12
+      roomEl.getBoundingClientRect = () => roomRect
+      backdropEl.getBoundingClientRect = () => ({
+        left: 1476,
+        top: 60,
+        width: 312,
+        height: mockBackdropHeight,
+        right: 1788,
+        bottom: 60 + mockBackdropHeight,
+      })
+
+      renderCardStore()
+      // Entering fullscreen after degenerate 12px measurement must NOT lock top/bottom to degenerate card rect
+      cardStore.openRightbar(false, true)
+      renderCardStore()
+      expect(backdropEl.style.top).toBeUndefined()
+      expect(backdropEl.style.bottom).toBeUndefined()
+
+      // Returning to floating-card with healthy 240px height captures liveCardRectRef cleanly
+      cardStore.openRightbar(true, false)
+      mockBackdropHeight = 240
+      renderCardStore()
+      // Clear exit transition so layout measurement runs
+      act(() => {
+        flushRaf()
+        flushRaf()
+      })
+      const cardExitKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const cardExitProps = cardExitKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[cardExitKey] as {
+            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+          })
+        : undefined
+      act(() => {
+        cardExitProps?.onTransitionEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+          propertyName: 'width',
+        })
+      })
+      cardStore.openRightbar(false, true)
+      renderCardStore()
+      expect(backdropEl.style.top).toBe('60px')
+      expect(backdropEl.style.bottom).toBe('600px')
 
       act(() => {
         root.unmount()

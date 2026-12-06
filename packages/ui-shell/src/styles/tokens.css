@@ -328,6 +328,12 @@
   --apsis-chip-gap:               6px;
   --apsis-jump-latest-size:       32px;
   --apsis-composer-ring-pad:      10px;
+  --apsis-composer-seat-fade-h:   var(--apsis-space-4);
+  --apsis-composer-seat-veil:     radial-gradient(62% 85% at 50% 100%, color-mix(in srgb, var(--apsis-p-warm) 14%, transparent), transparent 74%),
+                                  linear-gradient(180deg, transparent 0, var(--apsis-canvas) var(--apsis-composer-seat-fade-h), var(--apsis-canvas) 100%);
+  --apsis-composer-seat-veil-dim: radial-gradient(62% 85% at 50% 100%, color-mix(in srgb, var(--apsis-p-warm) 5%, transparent), transparent 74%),
+                                  linear-gradient(180deg, transparent 0, var(--apsis-canvas) var(--apsis-composer-seat-fade-h), var(--apsis-canvas) 100%);
+  --apsis-composer-seat-veil-mask: linear-gradient(90deg, transparent 0, var(--apsis-canvas) var(--apsis-gutter-min), var(--apsis-canvas) calc(100% - var(--apsis-gutter-min)), transparent 100%);
 
   /* ── 状态、链接、焦点（待样张）──────────────────────────── */
   --apsis-success:           var(--apsis-p-success);

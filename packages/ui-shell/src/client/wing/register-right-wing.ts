@@ -25,6 +25,7 @@ import {
 } from '../chat/apsis-stores.js'
 import {
   readPersistedRightbarWidth,
+  resolveShellGeometry,
   type ApsisLayoutStore,
   type HostObservable,
   type StorageLike,
@@ -307,18 +308,20 @@ export interface ResolveWingCardModeInput {
   readonly hasManualWidth?: boolean
   readonly manualModeOverride?: WingCardMode | null
   readonly isFullscreen?: boolean
+  readonly isFloatingOverlay?: boolean
 }
 
 /**
  * Resolves whether the outer shell should present the right wing as a content-fitted
  * `'floating-card'` or a full-height `'docked-wing'`:
  * - Heavy engineering tabs (`terminal`, `files`, `browser`, `changes-review`, `diff`,
- *   `documentpreview`, `guide`, etc.) or fullscreen mode ALWAYS resolve to `'docked-wing'`.
+ *   `documentpreview`, `guide`, etc.), fullscreen mode, or narrow-screen floating overlays
+ *   ALWAYS resolve to `'docked-wing'`.
  * - When `apsis-context` is active: respects explicit user toggle (`manualModeOverride`),
  *   otherwise expands to `'docked-wing'` when manually drag-widened, else `'floating-card'`.
  */
 export function resolveWingCardMode(input: ResolveWingCardModeInput): WingCardMode {
-  if (input.isFullscreen) {
+  if (input.isFullscreen || input.isFloatingOverlay) {
     return 'docked-wing'
   }
 
@@ -592,6 +595,9 @@ export function selectHostSession(ctx: RightWingContextLike, targetSessionId: st
 // Connected DSH `sidebar.right.pane.tab` slot component factory
 // ---------------------------------------------------------------------------
 
+const NOOP_SUBSCRIBE = (): (() => void) => () => {}
+const GET_NULL_LAYOUT_STATE = (): null => null
+
 interface InternalCardModeStore {
   readonly observable: HostObservable<WingCardMode>
   get(): WingCardMode
@@ -656,6 +662,13 @@ function createApsisContextTabSlot(deps: {
       deps.cardModeStore.observable.getSnapshot,
     )
 
+    const layoutStore = deps.options.layoutStore
+    const layoutState = useSyncExternalStore(
+      layoutStore ? layoutStore.state.subscribe : NOOP_SUBSCRIBE,
+      layoutStore ? layoutStore.state.getSnapshot : GET_NULL_LAYOUT_STATE,
+      layoutStore ? layoutStore.state.getSnapshot : GET_NULL_LAYOUT_STATE,
+    )
+
     // Keep card mode synced whenever tab visibility/focus or sidebar expansion changes in this pane.
     const tabVisible = tabInfo?.tab?.visible
     const tabKind = tabInfo?.tab?.kind
@@ -664,6 +677,14 @@ function createApsisContextTabSlot(deps: {
     useEffect(() => {
       deps.cardModeStore.sync()
     }, [tabVisible, tabKind, sidebarExpanded, sidebarFullscreen])
+
+    const isTabFullscreen = Boolean(sidebarFullscreen)
+    const canTogglePresentationMode = layoutState
+      ? !isTabFullscreen && resolveShellGeometry(layoutState).rightbarMode === 'docked'
+      : !isTabFullscreen
+    const effectivePresentationMode: WingCardMode = canTogglePresentationMode
+      ? presentationMode
+      : 'docked-wing'
 
     const resolvedAgent = useMemo(
       () =>
@@ -920,17 +941,6 @@ function createApsisContextTabSlot(deps: {
       deps.cardModeStore.toggleManual()
     }, [])
 
-    const handleClose = useCallback(() => {
-      const svc = resolveSidebarRightService(deps.ctx)
-      if (svc && typeof svc.toggleExpanded === 'function') {
-        if (svc.isExpanded === undefined || svc.isExpanded()) {
-          svc.toggleExpanded()
-          return
-        }
-      }
-      tabInfo?.tab?.actions?.close?.()
-    }, [tabInfo])
-
     const handleOpenFileDiff = useCallback(
       (file: WingChangedFileItem) => {
         if (deps.options.onOpenFileDiff) {
@@ -984,10 +994,11 @@ function createApsisContextTabSlot(deps: {
     return createElement(ApsisConversationWing, {
       data,
       sessionId,
-      presentationMode,
-      onTogglePresentationMode: handleTogglePresentationMode,
+      presentationMode: effectivePresentationMode,
+      ...(canTogglePresentationMode
+        ? { onTogglePresentationMode: handleTogglePresentationMode }
+        : {}),
       onOpenTools: handleOpenTools,
-      onClose: handleClose,
       ...(canForget ? { onForgetMemory: handleForgetMemory } : {}),
       memoryLoading,
       memoryError,
@@ -1064,6 +1075,13 @@ export function createRightWingController(
   const getIsFullscreen = (): boolean =>
     Boolean(options.layoutStore?.getState().rightbarFullscreen)
 
+  const getIsFloatingOverlay = (): boolean => {
+    if (!options.layoutStore) return false
+    const layoutState = options.layoutStore.getState()
+    if (layoutState.rightbarFullscreen) return false
+    return layoutState.appWidth < breakpoint
+  }
+
   let manualModeOverride: WingCardMode | null = null
   let currentCardMode: WingCardMode = 'floating-card'
   let hasReportedMode = false
@@ -1132,6 +1150,7 @@ export function createRightWingController(
       hasManualWidth: getHasManualWidth(),
       manualModeOverride,
       isFullscreen: getIsFullscreen(),
+      isFloatingOverlay: getIsFloatingOverlay(),
     })
     emitModeChange(nextMode)
     return nextMode

@@ -21,7 +21,9 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 
 /* 2a. Native ConversationMainPanel root & active sticky composer seat (`ConversationRoot.module.css:1-8, 514-550`,
  *     `ConversationMainPanel.tsx:38`, `ConversationContent.tsx:185`):
- *     make transparent so Apsis `.far` scenery shows behind the reading column and footer without an opaque strip. */
+ *     keep `[data-composer-seat]` transparent so `.far` scenery survives outside the reading column while projecting
+ *     a reading-column bottom veil (`::before`) that softly fades scrolled chat messages over `--apsis-composer-seat-fade-h`
+ *     (leaving DSH's back-to-bottom button uncovered) and stays solid behind the translucent composer & bottom status dock. */
 [data-apsis-root-shell] [data-slot='main'] > [data-phase],
 [data-apsis-root-shell] [data-apsis-slot='main'] > [data-phase],
 [data-apsis-root-shell] [data-apsis-slot='main'] [data-slot='main.conversation'] > [data-phase] {
@@ -30,6 +32,25 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 
 [data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat] {
   background: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]::before {
+  content: '';
+  position: absolute;
+  top: calc(var(--apsis-composer-seat-fade-h) * -1);
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-far-scrim-extra)));
+  background: var(--apsis-composer-seat-veil);
+  -webkit-mask-image: var(--apsis-composer-seat-veil-mask);
+  mask-image: var(--apsis-composer-seat-veil-mask);
+  z-index: -1;
+  pointer-events: none;
+}
+
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]:has([data-apsis-beam-active='true'])::before {
+  background: var(--apsis-composer-seat-veil-dim);
 }
 
 /* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
@@ -840,4 +861,39 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
   --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
   box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+}
+
+/* 26. Wide-screen rightbar fit-content floating card (`[data-apsis-rightbar-card-wrap='floating-card']`):
+ *     restores `[data-sidebar-right-panel]` into normal document flow and lets docked inner layout wrappers shrink-wrap
+ *     naturally up to `--apsis-wing-float-max-h` with `min-height: 0` while keeping `[data-dockkit-float]` viewport-fixed
+ *     (`ui-sidebar-right/src/client/shell/SidebarRight.module.css:31-48, 166-198`,
+ *     `ui-dockkit/src/components/dockkit.module.css:127-168, 211-218, 610-620`, `TabLayout.tsx:82-109`). */
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  width: 100% !important;
+  height: auto;
+  max-height: var(--apsis-wing-float-max-h);
+  min-height: 0;
+}
+
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] > div,
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] [data-dockkit-surface],
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] div:has(> [data-dockkit-host='dock']),
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-host='dock'],
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) {
+  height: auto;
+  max-height: var(--apsis-wing-float-max-h);
+  min-height: 0;
+}
+
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body],
+[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body] > [data-sidebar-right-tab] {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  height: auto;
+  min-height: 0;
 }

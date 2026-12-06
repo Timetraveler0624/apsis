@@ -1179,6 +1179,13 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         manualModeOverride: 'floating-card',
       }),
     ).toBe('floating-card')
+    expect(
+      resolveWingCardMode({
+        activeTabKind: APSIS_CONTEXT_TAB_KIND,
+        hasManualWidth: false,
+        isFloatingOverlay: true,
+      }),
+    ).toBe('docked-wing')
   })
 
   it('registers tab definition & keyed slot strictly under definition.id, handles >=1600 vs <1600 auto-open, card mode switches & idempotent dispose', () => {
@@ -2158,5 +2165,120 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     disposeCloseOnly()
     expect(closeOnlySpy).toHaveBeenCalledWith('tab_only_1')
     expect(closeOnlyTabs).toHaveLength(0)
+  })
+
+  it('W-12 & W-13a: omits duplicate close button inside DSH slot and gates presentation-mode toggle strictly to wide docked mode', async () => {
+    const mountedStore = createMutableStore<string | undefined>('s_w12')
+    const layoutStore = createApsisLayoutStore({ initialWidth: 1920, storage: createMemoryStorage() })
+    layoutStore.openRightbar(true, false)
+
+    let registeredSlotComponent: ((props: ApsisContextTabSlotRuntimeProps) => unknown) | null = null
+    const ctx: RightWingContextLike = {
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: {
+        mounted: mountedStore,
+        openTab: () => {},
+        active: () => ({ id: 'tab_ctx', kind: APSIS_CONTEXT_TAB_KIND }),
+        isExpanded: () => true,
+        toggleExpanded: () => {},
+      },
+      slots: {
+        register(_opts, component) {
+          registeredSlotComponent = component as unknown as (
+            props: ApsisContextTabSlotRuntimeProps,
+          ) => unknown
+          return () => {}
+        },
+      },
+    }
+
+    const controller = createRightWingController(ctx, {
+      resolveT: () => tZh,
+      layoutStore,
+      getViewportWidth: () => layoutStore.getState().appWidth,
+      storage: createMemoryStorage(),
+    })
+
+    try {
+      await withReactDom(async ({ container, root }) => {
+        const SlotComponent = registeredSlotComponent as (
+          props: ApsisContextTabSlotRuntimeProps,
+        ) => ReturnType<typeof createElement>
+
+        const renderSlot = (fullscreenTab = false) => {
+          act(() => {
+            root.render(
+              createElement(SlotComponent, {
+                sessionId: 's_w12',
+                useTabInfo: () => ({
+                  sidebar: { expanded: true, fullscreen: fullscreenTab },
+                  panel: { id: 'pane1', isFloating: false },
+                  tab: {
+                    id: 'tab_ctx',
+                    kind: APSIS_CONTEXT_TAB_KIND,
+                    visible: true,
+                    actions: { openTab: () => {}, close: () => {} },
+                  },
+                }),
+              }),
+            )
+          })
+        }
+
+        // 1. Wide docked (>= 1600): W-13a omits duplicate close button, W-12 shows toggle-mode button
+        renderSlot(false)
+        expect(container.querySelector('[data-wing-action="close"]')).toBeNull()
+        const toggleBtn = container.querySelector('[data-wing-action="toggle-mode"]')
+        expect(toggleBtn).not.toBeNull()
+        expect(
+          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
+        ).toBe('floating-card')
+
+        // Clicking toggle switches floating-card <-> docked-wing
+        act(() => {
+          toggleBtn?.click()
+        })
+        expect(controller.getCardMode()).toBe('docked-wing')
+        expect(
+          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
+        ).toBe('docked-wing')
+
+        act(() => {
+          container.querySelector('[data-wing-action="toggle-mode"]')?.click()
+        })
+        expect(controller.getCardMode()).toBe('floating-card')
+
+        // 2. Fullscreen via layoutStore: toggle-mode hides reactively & card mode forces docked-wing
+        act(() => {
+          layoutStore.openRightbar(false, true)
+        })
+        expect(controller.getCardMode()).toBe('docked-wing')
+        expect(container.querySelector('[data-wing-action="toggle-mode"]')).toBeNull()
+        expect(
+          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
+        ).toBe('docked-wing')
+
+        // 3. Narrow float overlay (< 1600): toggle-mode hides reactively & syncCardMode resolves docked-wing
+        act(() => {
+          layoutStore.setAppWidth(1360)
+          layoutStore.openRightbar(true, false)
+        })
+        expect(controller.getCardMode()).toBe('docked-wing')
+        expect(container.querySelector('[data-wing-action="toggle-mode"]')).toBeNull()
+        expect(
+          container.querySelector('[data-apsis-conversation-wing="true"]')?.getAttribute('data-presentation-mode'),
+        ).toBe('docked-wing')
+
+        // 4. Widening back to >= 1600 docked: toggle-mode reappears reactively
+        act(() => {
+          layoutStore.setAppWidth(1800)
+        })
+        expect(controller.getCardMode()).toBe('floating-card')
+        expect(container.querySelector('[data-wing-action="toggle-mode"]')).not.toBeNull()
+        expect(container.querySelector('[data-wing-action="close"]')).toBeNull()
+      })
+    } finally {
+      controller.dispose()
+    }
   })
 })

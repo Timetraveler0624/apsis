@@ -439,7 +439,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(28)
+    expect(inventoryRows.length).toBe(29)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -642,5 +642,105 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'line-height': 'var(--apsis-leading-body)',
       color: 'var(--apsis-text-faint)',
     })
+  })
+
+  it('implements W-12 floating-card flow restoration (Rule 26) and W-14 active composer-seat reading veil (Rule 2a)', () => {
+    const findRule = (selector: string): ParsedCssRule | undefined =>
+      rules.find(rule => rule.selectors.includes(selector))
+
+    const getDeclMap = (selector: string): Record<string, string> => {
+      const rule = findRule(selector)
+      expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
+      return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
+    }
+
+    // W-14 (Rule 2a): [data-composer-seat] remains transparent while ::before projects active-only bottom veil
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]"),
+    ).toMatchObject({ background: 'transparent' })
+
+    const veilDecls = getDeclMap(
+      "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]::before",
+    )
+    expect(veilDecls).toMatchObject({
+      position: 'absolute',
+      top: 'calc(var(--apsis-composer-seat-fade-h) * -1)',
+      bottom: '0',
+      left: '50%',
+      transform: 'translateX(-50%)',
+      width: 'min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-far-scrim-extra)))',
+      background: 'var(--apsis-composer-seat-veil)',
+      '-webkit-mask-image': 'var(--apsis-composer-seat-veil-mask)',
+      'mask-image': 'var(--apsis-composer-seat-veil-mask)',
+      'z-index': '-1',
+      'pointer-events': 'none',
+    })
+
+    // Streaming border-beam dim variant
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]:has([data-apsis-beam-active='true'])::before",
+      ),
+    ).toMatchObject({
+      background: 'var(--apsis-composer-seat-veil-dim)',
+    })
+
+    // Hero phase MUST NOT receive the composer-seat veil
+    const heroVeilRules = rules.filter(rule =>
+      rule.selectors.some(sel => sel.includes("[data-phase='hero']") && sel.includes('[data-composer-seat]::before')),
+    )
+    expect(heroVeilRules).toEqual([])
+
+    // W-12 (Rule 26): floating-card restores normal flow for [data-sidebar-right-panel] & docked inner wrappers
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel]"),
+    ).toMatchObject({
+      position: 'relative',
+      top: 'auto',
+      right: 'auto',
+      bottom: 'auto',
+      width: '100% !important',
+      height: 'auto',
+      'max-height': 'var(--apsis-wing-float-max-h)',
+      'min-height': '0',
+    })
+
+    for (const innerSelector of [
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] > div",
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] [data-dockkit-surface]",
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-sidebar-right-panel] div:has(> [data-dockkit-host='dock'])",
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-host='dock']",
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float])",
+    ]) {
+      expect(getDeclMap(innerSelector)).toMatchObject({
+        height: 'auto',
+        'max-height': 'var(--apsis-wing-float-max-h)',
+        'min-height': '0',
+      })
+    }
+
+    for (const bodySelector of [
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body]",
+      "[data-apsis-root-shell] [data-apsis-rightbar-card-wrap='floating-card'] [data-dockkit-pane]:not([data-dockkit-float]) > [data-dockkit-pane-body] > [data-sidebar-right-tab]",
+    ]) {
+      expect(getDeclMap(bodySelector)).toMatchObject({
+        display: 'flex',
+        'flex-direction': 'column',
+        flex: '0 1 auto',
+        height: 'auto',
+        'min-height': '0',
+      })
+    }
+
+    // Detached [data-dockkit-float] windows must NEVER be overridden by floating-card flow rules
+    const floatingWindowOverrides = rules.filter(rule =>
+      rule.selectors.some(
+        sel =>
+          sel.includes("[data-apsis-rightbar-card-wrap='floating-card']") &&
+          sel.includes('[data-dockkit-float]') &&
+          !sel.includes(':not([data-dockkit-float])'),
+      ),
+    )
+    expect(floatingWindowOverrides).toEqual([])
   })
 })

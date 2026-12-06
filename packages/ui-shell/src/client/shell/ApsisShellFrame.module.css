@@ -262,6 +262,7 @@
   }
 
   .app[data-apsis-rightbar-mode='fullscreen'] .main {
+    opacity: 0;
     visibility: hidden;
     pointer-events: none;
   }
@@ -269,6 +270,33 @@
   .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'] .main {
     visibility: visible;
     pointer-events: none;
+  }
+
+  .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='from'] .main {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: none;
+    transition: none;
+  }
+
+  .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='to'] .main {
+    opacity: 0;
+    visibility: visible;
+    pointer-events: none;
+    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
+  .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='from'] .main {
+    opacity: 0;
+    visibility: visible;
+    pointer-events: none;
+    transition: none;
+  }
+
+  .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
   .leading {
@@ -320,7 +348,7 @@
     visibility: hidden;
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDocked {
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDockedEntering {
     transition:
       margin var(--apsis-dur-slow) var(--apsis-ease-out),
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -370,6 +398,10 @@
     opacity: 1;
     visibility: visible;
     transition: none;
+  }
+
+  .panelBackdropFsExitToDocked {
+    box-shadow: var(--apsis-glass-elevation);
   }
 
   .panelBackdropCollapsed {
@@ -458,7 +490,7 @@
     pointer-events: auto;
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDocked,
+  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedEntering,
   .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting {
     transition: margin var(--apsis-dur-slow) var(--apsis-ease-out);
   }
@@ -535,7 +567,8 @@
     transition:
       width var(--apsis-dur-slow) var(--apsis-ease-out),
       top var(--apsis-dur-slow) var(--apsis-ease-out),
-      bottom var(--apsis-dur-slow) var(--apsis-ease-out);
+      bottom var(--apsis-dur-slow) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
   /* ── Rightbar left-edge 8px drag handle (shows 2px --apsis-line-3 on hover/drag) ── */
@@ -927,9 +960,6 @@
     margin: var(--apsis-head-h) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
     max-height: var(--apsis-wing-float-max-h);
     display: grid;
-    transition:
-      margin var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      max-height var(--apsis-dur-spring-smooth) var(--apsis-ease-out);
   }
 
   .panelBackdropDockedCard {
@@ -988,15 +1018,17 @@
     .app[data-apsis-animating] .farScrim,
     .app[data-apsis-animating] .side,
     .app[data-apsis-animating] .side.sideCollapsed,
-    .app[data-apsis-animating] .panelBackdropDocked,
+    .app[data-apsis-animating] .panelBackdropDockedEntering,
     .app[data-apsis-animating] .panelBackdropDockedExiting,
-    .app[data-apsis-animating] .rightbarDocked,
+    .app[data-apsis-animating] .rightbarDockedEntering,
     .app[data-apsis-animating] .rightbarDockedExiting,
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-host='dock']),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-empty]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
     .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .app[data-apsis-animating] .dragHandle,
+    .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='to'] .main,
+    .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main,
     .fsTransitionActive,
     .rightbarCardWrap,
     .homeOverlayHost {

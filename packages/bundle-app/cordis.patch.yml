@@ -88,6 +88,9 @@
     - id: apsis-btw
       name: '@apsis-ai/btw'
 
+    - id: apsis-browser
+      name: '@apsis-ai/browser'
+
     - id: dsh-market
       name: 'dshmarket'
 

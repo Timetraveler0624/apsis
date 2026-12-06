@@ -117,19 +117,21 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const apsisTaskPluginIds = extractPresetPluginIds(apsisTaskYaml).slice(1)
     const upstreamStandardIds = extractPresetPluginIds(upstreamStandardYaml).slice(1)
     expect(apsisPluginIds).toEqual(upstreamStandardIds)
-    expect(apsisTaskPluginIds).toEqual(upstreamStandardIds)
+    expect(apsisTaskPluginIds).toContain('tool-apsis-browser')
+    expect(apsisTaskPluginIds.filter(id => id !== 'tool-apsis-browser')).toEqual(upstreamStandardIds)
 
     const apsisCreatorPluginIds = extractPresetPluginIds(apsisCreatorYaml).slice(1)
     const upstreamCordisIds = extractPresetPluginIds(upstreamCordisYaml).slice(1)
     expect(apsisCreatorPluginIds).toEqual(upstreamCordisIds)
 
-    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/plan plugins
+    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/plan/browser plugins
     const chatPluginIds = extractPresetPluginIds(apsisChatYaml).slice(1)
     expect(chatPluginIds).not.toContain('tool-bash')
     expect(chatPluginIds).not.toContain('tool-pwsh')
     expect(chatPluginIds).not.toContain('tool-fs')
     expect(chatPluginIds).not.toContain('plan-mode')
     expect(chatPluginIds).not.toContain('tool-subagent')
+    expect(chatPluginIds).not.toContain('tool-apsis-browser')
     expect(chatPluginIds).toContain('tool-web')
     expect(chatPluginIds).toContain('apsis-chat-skills')
 
@@ -200,7 +202,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const getService = (key: string): unknown =>
           (host.ctx as unknown as { get(k: string): unknown }).get(key)
 
-        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + group-chat + triggers + btw + DSH ctx.web + WebServer must all be mounted
+        // Core Apsis runtime + core-infra + memory + agent-profile + web-providers + group-chat + triggers + btw + browser + DSH ctx.web + WebServer must all be mounted
         expect(getService('apsisRuntime')).toBeDefined()
         expect(getService('apsisCoreInfra')).toBeDefined()
         expect(getService('apsisMemory')).toBeDefined()
@@ -209,6 +211,12 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(getService('apsisGroupChat')).toBeDefined()
         expect(getService('apsisTriggers')).toBeDefined()
         expect(getService('apsisBtw')).toBeDefined()
+        const browserSvc = getService('apsisBrowser') as
+          | { getSnapshot(): { status: string; tabs: unknown[] } }
+          | undefined
+        expect(browserSvc).toBeDefined()
+        expect(browserSvc?.getSnapshot().status).toBe('idle')
+        expect(browserSvc?.getSnapshot().tabs).toEqual([])
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
 
@@ -364,6 +372,8 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect([401, 403]).toContain(unauthTriggersSnapshot.status)
         const unauthBtwSnapshot = await fetch(`${host.url}api/apsis/btw/snapshot`, { redirect: 'manual' })
         expect([401, 403]).toContain(unauthBtwSnapshot.status)
+        const unauthBrowserSnapshot = await fetch(`${host.url}api/apsis/browser/snapshot`, { redirect: 'manual' })
+        expect([401, 403]).toContain(unauthBrowserSnapshot.status)
 
         // Verify loopback trigger webhook rejects invalid token with 401
         const badWebhookRes = await fetch(`${host.url}api/apsis/triggers/hooks/invalid-hook-probe`, {
@@ -429,6 +439,19 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(typeof btwSnap.revision).toBe('number')
         expect(Array.isArray(btwSnap.branches)).toBe(true)
         expect(Array.isArray(btwSnap.hiddenSessionIds)).toBe(true)
+
+        const authBrowserRes = await fetch(`${host.url}api/apsis/browser/snapshot`, {
+          headers: { cookie: authCookie },
+        })
+        expect(authBrowserRes.status).toBe(200)
+        const browserSnap = (await authBrowserRes.json()) as {
+          status: string
+          tabs: unknown[]
+          pausedForHuman: boolean
+        }
+        expect(browserSnap.status).toBe('idle')
+        expect(browserSnap.tabs).toEqual([])
+        expect(browserSnap.pausedForHuman).toBe(false)
 
         // Verify local loopback HTTP server responds
         const response = await fetch(host.url, { redirect: 'manual' })

@@ -32,6 +32,7 @@
   },
   "dependencies": {
     "@apsis-ai/agent-profile": "workspace:*",
+    "@apsis-ai/browser": "workspace:*",
     "@apsis-ai/btw": "workspace:*",
     "@apsis-ai/core-infra": "workspace:*",
     "@apsis-ai/group-chat": "workspace:*",

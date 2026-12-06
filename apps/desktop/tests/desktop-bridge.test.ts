@@ -4,17 +4,27 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   computeNextZoomFactor,
+  createActiveNotificationTracker,
   createDesktopDirectoryPicker,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
+  createDesktopNavigationBridge,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
+  DESKTOP_APP_USER_MODEL_ID,
+  DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_NAVIGATE_SESSION_CHANNEL,
+  DESKTOP_NOTIFY_IPC_TYPE,
+  DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   DESKTOP_PREFS_FILENAME,
   getDesktopPrefsPath,
   isTrustedMainFrameIpcSender,
+  MAX_DESKTOP_NOTIFICATION_BODY_LENGTH,
+  MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH,
   MAX_DESKTOP_ZOOM_FACTOR,
   MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
   MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH,
@@ -22,6 +32,7 @@ import {
   migrateLegacyDesktopPrefsIfNeeded,
   MIN_DESKTOP_ZOOM_FACTOR,
   normalizeAndValidateAccelerator,
+  normalizeDesktopNotificationMessage,
   normalizePickDirectoryOptions,
   readDesktopPrefs,
   resolveDesktopUserDataTarget,
@@ -952,5 +963,171 @@ describe('W-11 desktop zoom keyboard shortcuts & step clamping', () => {
     expect(
       resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal' }, 'win32'),
     ).toBeNull()
+  })
+})
+
+describe('Step 5B desktop OS notification IPC normalizer & pending navigation bridge', () => {
+  it('validates, strips control chars, and bounds host desktop-notify payloads safely', () => {
+    expect(DESKTOP_APP_USER_MODEL_ID).toBe('ai.apsis.desktop')
+    expect(DESKTOP_NOTIFY_IPC_TYPE).toBe('apsis:desktop:notify')
+    expect(DESKTOP_NAVIGATE_SESSION_CHANNEL).toBe('apsis:desktop:navigate-session')
+    expect(DESKTOP_CONSUME_NAV_CHANNEL).toBe('apsis:desktop:consume-pending-navigation')
+    expect(DESKTOP_PEEK_NAV_CHANNEL).toBe('apsis:desktop:peek-pending-navigation')
+    expect(DESKTOP_ACK_NAV_CHANNEL).toBe('apsis:desktop:ack-pending-navigation')
+
+    expect(normalizeDesktopNotificationMessage(null)).toBeNull()
+    expect(normalizeDesktopNotificationMessage({ type: 'other', title: 'Hi', sessionId: 's1' })).toBeNull()
+    expect(
+      normalizeDesktopNotificationMessage({ type: DESKTOP_NOTIFY_IPC_TYPE, title: '   ', sessionId: 's1' }),
+    ).toBeNull()
+    expect(
+      normalizeDesktopNotificationMessage({ type: DESKTOP_NOTIFY_IPC_TYPE, title: 'Hi', sessionId: '' }),
+    ).toBeNull()
+
+    const valid = normalizeDesktopNotificationMessage({
+      type: DESKTOP_NOTIFY_IPC_TYPE,
+      id: 'notif-1',
+      title: '  Heartbeat\u0007 Ready  ',
+      body: 'Found 2 new PRs\u0000',
+      sessionId: 'session-trig-1',
+      agentId: 'liora',
+    })
+    expect(valid).toEqual({
+      id: 'notif-1',
+      title: 'Heartbeat Ready',
+      body: 'Found 2 new PRs',
+      sessionId: 'session-trig-1',
+      agentId: 'liora',
+    })
+
+    // Truncates oversized title/body and supplies deterministic id fallback
+    const oversized = normalizeDesktopNotificationMessage({
+      type: DESKTOP_NOTIFY_IPC_TYPE,
+      title: 'T'.repeat(MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH + 20),
+      body: 'B'.repeat(MAX_DESKTOP_NOTIFICATION_BODY_LENGTH + 30),
+      sessionId: 'session-long',
+    })
+    expect(oversized?.id).toBe('notif:session-long')
+    expect(oversized?.title.length).toBe(MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH)
+    expect(oversized?.body.length).toBe(MAX_DESKTOP_NOTIFICATION_BODY_LENGTH)
+    expect(oversized?.agentId).toBeUndefined()
+  })
+
+  it('retains pending navigation across pre-mount, live clicks, reloads, and crashes until explicit ackPending(id) or consumePending()', () => {
+    const delivered: Array<{ id: string; sessionId: string; agentId?: string }> = []
+    let windowAvailable = true
+    let throwOnSend = false
+    const bridge = createDesktopNavigationBridge({
+      sendToRenderer: (payload) => {
+        if (throwOnSend) throw new Error('webContents destroyed mid-send')
+        if (!windowAvailable) return false
+        delivered.push(payload)
+        return true
+      },
+    })
+
+    // Click before renderer mounts -> buffered (not dropped!)
+    expect(bridge.dispatch({ id: 'n1', sessionId: 's-1', agentId: 'a1' })).toBe(false)
+    expect(delivered).toHaveLength(0)
+    // Pure diagnostic peek does NOT clear pending and does NOT mark renderer ready
+    expect(bridge.peekPending()).toEqual({ id: 'n1', sessionId: 's-1', agentId: 'a1' })
+    expect(bridge.dispatch({ id: 'n1b', sessionId: 's-1b', agentId: 'a1' })).toBe(false)
+    expect(delivered).toHaveLength(0)
+
+    // Renderer mounts and calls `peekPending({ markReady: true })`: reads without clearing AND marks ready
+    expect(bridge.peekPending({ markReady: true })).toEqual({ id: 'n1b', sessionId: 's-1b', agentId: 'a1' })
+    // Mismatched / blank ack IDs return false and preserve pending
+    expect(bridge.ackPending('wrong-id')).toBe(false)
+    expect(bridge.ackPending('   ')).toBe(false)
+    expect(bridge.peekPending()).toEqual({ id: 'n1b', sessionId: 's-1b', agentId: 'a1' })
+    // Matching ack clears pending and returns true; second ack returns false
+    expect(bridge.ackPending('n1b')).toBe(true)
+    expect(bridge.peekPending()).toBeNull()
+    expect(bridge.ackPending('n1b')).toBe(false)
+
+    // Click after mount -> delivered live AND retained in pending until explicit ackPending(id)
+    expect(bridge.dispatch({ id: 'n2', sessionId: 's-2' })).toBe(true)
+    expect(delivered).toEqual([{ id: 'n2', sessionId: 's-2' }])
+    expect(bridge.peekPending()).toEqual({ id: 'n2', sessionId: 's-2' })
+
+    // Newer live click overwrites pending; stale ack for 'n2' MUST NOT wipe 'n3'
+    expect(bridge.dispatch({ id: 'n3', sessionId: 's-3', agentId: 'a3' })).toBe(true)
+    expect(bridge.ackPending('n2')).toBe(false)
+    expect(bridge.peekPending()).toEqual({ id: 'n3', sessionId: 's-3', agentId: 'a3' })
+    expect(bridge.ackPending('n3')).toBe(true)
+    expect(bridge.peekPending()).toBeNull()
+
+    // Window unavailable or throwing sendToRenderer still retains pending safely
+    windowAvailable = false
+    expect(bridge.dispatch({ id: 'n4', sessionId: 's-4' })).toBe(false)
+    expect(bridge.peekPending()).toEqual({ id: 'n4', sessionId: 's-4' })
+    windowAvailable = true
+    throwOnSend = true
+    expect(bridge.dispatch({ id: 'n5', sessionId: 's-5' })).toBe(false)
+    expect(bridge.peekPending()).toEqual({ id: 'n5', sessionId: 's-5' })
+    throwOnSend = false
+
+    // Legacy consumePending() atomically pops pending and keeps renderer ready
+    expect(bridge.consumePending()).toEqual({ id: 'n5', sessionId: 's-5' })
+    expect(bridge.consumePending()).toBeNull()
+
+    // Top-level navigation reload / render-process-gone resets readiness; clear() empties buffer on shutdown
+    bridge.markRendererUnready()
+    expect(bridge.dispatch({ id: 'n6', sessionId: 's-6' })).toBe(false)
+    expect(bridge.peekPending()).toEqual({ id: 'n6', sessionId: 's-6' })
+    bridge.clear()
+    expect(bridge.peekPending()).toBeNull()
+  })
+
+  it('bounds active OS notifications with FIFO cap, TTL expiry, individual delete, and shutdown close', () => {
+    let clock = 1_000_000
+    const closed: string[] = []
+    const makeNotif = (id: string, throwOnClose = false) => ({
+      id,
+      close() {
+        if (throwOnClose) throw new Error('already closed')
+        closed.push(id)
+      },
+    })
+
+    const tracker = createActiveNotificationTracker<ReturnType<typeof makeNotif>>({
+      maxEntries: 2,
+      ttlMs: 5_000,
+      now: () => clock,
+    })
+
+    const n1 = makeNotif('n1')
+    const n2 = makeNotif('n2', true)
+    const n3 = makeNotif('n3')
+    const n4 = makeNotif('n4')
+
+    tracker.add(n1)
+    clock += 1_000
+    tracker.add(n2)
+    expect(tracker.size()).toBe(2)
+
+    // FIFO eviction when maxEntries exceeded (simulating Action Center notifications that never emit 'close')
+    clock += 1_000
+    tracker.add(n3)
+    expect(tracker.size()).toBe(2)
+    expect(tracker.has(n1)).toBe(false)
+    expect(tracker.has(n2)).toBe(true)
+    expect(tracker.has(n3)).toBe(true)
+
+    // Individual deletion (e.g. on 'close', 'failed', or 'click')
+    expect(tracker.delete(n3)).toBe(true)
+    expect(tracker.size()).toBe(1)
+
+    // TTL pruning evicts expired entries before adding new ones
+    clock += 10_000
+    expect(tracker.prune()).toBe(1)
+    expect(tracker.size()).toBe(0)
+
+    // Shutdown clear(true) closes all live notifications tolerating errors
+    tracker.add(n2)
+    tracker.add(n4)
+    tracker.clear(true)
+    expect(tracker.size()).toBe(0)
+    expect(closed).toEqual(['n4'])
   })
 })

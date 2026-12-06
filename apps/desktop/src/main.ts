@@ -12,24 +12,33 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  Notification,
   session,
   shell,
   Tray,
 } from 'electron'
 import {
   computeNextZoomFactor,
+  createActiveNotificationTracker,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
+  createDesktopNavigationBridge,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
+  DESKTOP_APP_USER_MODEL_ID,
+  DESKTOP_CONSUME_NAV_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
+  DESKTOP_NAVIGATE_SESSION_CHANNEL,
+  DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   isTrustedMainFrameIpcSender,
   migrateLegacyDesktopPrefsIfNeeded,
+  normalizeDesktopNotificationMessage,
   resolveDesktopUserDataTarget,
   resolveZoomActionFromInput,
 } from './desktop-bridge.js'
@@ -37,9 +46,14 @@ import { createApsisOrbitIconPng } from './icon.js'
 
 export {
   DEFAULT_DESKTOP_HOTKEY,
+  DESKTOP_ACK_NAV_CHANNEL,
+  DESKTOP_APP_USER_MODEL_ID,
+  DESKTOP_CONSUME_NAV_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
+  DESKTOP_NAVIGATE_SESSION_CHANNEL,
+  DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
 } from './desktop-bridge.js'
 
@@ -124,6 +138,9 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
 const flags = parseDesktopFlags(process.argv.slice(2))
 
 app.setName(DESKTOP_APP_NAME)
+if (process.platform === 'win32') {
+  app.setAppUserModelId(DESKTOP_APP_USER_MODEL_ID)
+}
 const appDataDir = app.getPath('appData')
 const userDataTarget = resolveDesktopUserDataTarget({
   mode: flags.mode,
@@ -366,6 +383,65 @@ async function bootstrapDesktop(): Promise<void> {
 
   let hostOrigin = new URL(hostInfo.url).origin
 
+  const activeNotifications = createActiveNotificationTracker<Notification>()
+  const navigationBridge = createDesktopNavigationBridge({
+    sendToRenderer: (payload) => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        mainWindow.webContents.isDestroyed() ||
+        mainWindow.webContents.isCrashed()
+      ) {
+        return false
+      }
+      try {
+        mainWindow.webContents.send(DESKTOP_NAVIGATE_SESSION_CHANNEL, payload)
+        return true
+      } catch {
+        return false
+      }
+    },
+  })
+
+  const attachHostNotificationMonitor = (handle: ManagedHostHandle): void => {
+    handle.child.on('message', (rawMessage: unknown) => {
+      if (isQuitting || flags.smoke) return
+      const payload = normalizeDesktopNotificationMessage(rawMessage)
+      if (!payload || !Notification.isSupported()) return
+      let created: Notification | null = null
+      try {
+        const notification = new Notification({
+          title: payload.title,
+          body: payload.body,
+          icon: iconImage,
+        })
+        created = notification
+        activeNotifications.add(notification)
+        notification.once('close', () => {
+          activeNotifications.delete(notification)
+        })
+        notification.once('failed', () => {
+          activeNotifications.delete(notification)
+        })
+        notification.once('click', () => {
+          activeNotifications.delete(notification)
+          showAndFocusWindow()
+          navigationBridge.dispatch({
+            id: payload.id,
+            sessionId: payload.sessionId,
+            ...(payload.agentId ? { agentId: payload.agentId } : {}),
+          })
+        })
+        notification.show()
+      } catch (err) {
+        if (created) {
+          activeNotifications.delete(created)
+        }
+        console.warn('[apsis-desktop] Failed to display OS notification:', err)
+      }
+    })
+  }
+
   const attachUnexpectedExitMonitor = (handle: ManagedHostHandle): void => {
     handle.child.once('exit', (code, signal) => {
       if (isQuitting || handle.isShuttingDown() || flags.smoke) return
@@ -385,6 +461,7 @@ async function bootstrapDesktop(): Promise<void> {
             currentHost = spawnManagedHost(flags)
             hostInfo = await currentHost.ready
             hostOrigin = new URL(hostInfo.url).origin
+            attachHostNotificationMonitor(currentHost)
             attachUnexpectedExitMonitor(currentHost)
             if (mainWindow && !mainWindow.isDestroyed()) {
               await mainWindow.loadURL(hostInfo.entryUrl)
@@ -402,6 +479,7 @@ async function bootstrapDesktop(): Promise<void> {
     })
   }
 
+  attachHostNotificationMonitor(currentHost)
   attachUnexpectedExitMonitor(currentHost)
 
   mainWindow = new BrowserWindow({
@@ -533,6 +611,43 @@ async function bootstrapDesktop(): Promise<void> {
     directoryPickerHandler.handle(event, rawOptions),
   )
 
+  ipcMain.handle(DESKTOP_CONSUME_NAV_CHANNEL, (event) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return navigationBridge.consumePending()
+  })
+
+  ipcMain.handle(DESKTOP_PEEK_NAV_CHANNEL, (event) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return navigationBridge.peekPending({ markReady: true })
+  })
+
+  ipcMain.handle(DESKTOP_ACK_NAV_CHANNEL, (event, id: unknown) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    if (typeof id !== 'string') return false
+    return navigationBridge.ackPending(id)
+  })
+
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      navigationBridge.markRendererUnready()
+    }
+  })
+
+  mainWindow.webContents.on('render-process-gone', () => {
+    navigationBridge.markRendererUnready()
+  })
+
+  mainWindow.on('closed', () => {
+    mainWindow = null
+    navigationBridge.markRendererUnready()
+  })
+
   // External popup windows open in system default browser instead of hijacking the app window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
@@ -599,6 +714,11 @@ async function bootstrapDesktop(): Promise<void> {
     ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_PEEK_NAV_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_ACK_NAV_CHANNEL)
+    activeNotifications.clear(true)
+    navigationBridge.clear()
     session.defaultSession.setPermissionCheckHandler(null)
     session.defaultSession.setPermissionRequestHandler(null)
     globalShortcut.unregisterAll()
@@ -665,12 +785,28 @@ async function bootstrapDesktop(): Promise<void> {
       if (!api || typeof api.getGlobalHotkey !== 'function') return { exposed: false };
       const initial = await api.getGlobalHotkey();
       const invalidRes = await api.setGlobalHotkey('');
+      const peekedNav = typeof api.peekPendingNavigation === 'function'
+        ? await api.peekPendingNavigation()
+        : undefined;
+      const ackMissing = typeof api.ackPendingNavigation === 'function'
+        ? await api.ackPendingNavigation('nonexistent-id')
+        : undefined;
+      const pendingNav = typeof api.consumePendingNavigation === 'function'
+        ? await api.consumePendingNavigation()
+        : undefined;
       return {
         exposed: true,
         platform: api.platform,
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
         hasPickDirectory: typeof api.pickDirectory === 'function',
+        hasOnNavigateSession: typeof api.onNavigateSession === 'function',
+        hasConsumePendingNavigation: typeof api.consumePendingNavigation === 'function',
+        hasPeekPendingNavigation: typeof api.peekPendingNavigation === 'function',
+        hasAckPendingNavigation: typeof api.ackPendingNavigation === 'function',
+        initialPeekPendingNavigation: peekedNav,
+        ackNonexistentReturnsFalse: ackMissing === false,
+        initialPendingNavigation: pendingNav,
       };
     })()`)) as {
       exposed: boolean
@@ -678,6 +814,13 @@ async function bootstrapDesktop(): Promise<void> {
       initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
       invalidRejected?: boolean
       hasPickDirectory?: boolean
+      hasOnNavigateSession?: boolean
+      hasConsumePendingNavigation?: boolean
+      hasPeekPendingNavigation?: boolean
+      hasAckPendingNavigation?: boolean
+      initialPeekPendingNavigation?: unknown
+      ackNonexistentReturnsFalse?: boolean
+      initialPendingNavigation?: unknown
     }
 
     process.stdout.write(

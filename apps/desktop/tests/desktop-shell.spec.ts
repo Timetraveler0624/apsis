@@ -67,6 +67,13 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
             initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
             invalidRejected?: boolean
             hasPickDirectory?: boolean
+            hasOnNavigateSession?: boolean
+            hasConsumePendingNavigation?: boolean
+            hasPeekPendingNavigation?: boolean
+            hasAckPendingNavigation?: boolean
+            initialPeekPendingNavigation?: unknown
+            ackNonexistentReturnsFalse?: boolean
+            initialPendingNavigation?: unknown
           }
         }>((resolve, reject) => {
           const child = spawn(
@@ -128,6 +135,13 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
         expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)
         expect(result.apsisDesktopProbe?.hasPickDirectory).toBe(true)
+        expect(result.apsisDesktopProbe?.hasOnNavigateSession).toBe(true)
+        expect(result.apsisDesktopProbe?.hasConsumePendingNavigation).toBe(true)
+        expect(result.apsisDesktopProbe?.hasPeekPendingNavigation).toBe(true)
+        expect(result.apsisDesktopProbe?.hasAckPendingNavigation).toBe(true)
+        expect(result.apsisDesktopProbe?.initialPeekPendingNavigation).toBeNull()
+        expect(result.apsisDesktopProbe?.ackNonexistentReturnsFalse).toBe(true)
+        expect(result.apsisDesktopProbe?.initialPendingNavigation).toBeNull()
 
         // Allow brief OS handle teardown and assert zero zombie Host process remains
         await new Promise(r => setTimeout(r, 250))

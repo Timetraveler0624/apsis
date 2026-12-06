@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 export const DESKTOP_APP_NAME = 'Apsis'
+export const DESKTOP_APP_USER_MODEL_ID = 'ai.apsis.desktop'
 export const LEGACY_ELECTRON_DIR_NAME = 'Electron'
 
 export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
@@ -25,6 +26,20 @@ export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 export const DESKTOP_HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 export const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+export const DESKTOP_NOTIFY_IPC_TYPE = 'apsis:desktop:notify'
+export const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
+export const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
+export const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
+export const DESKTOP_ACK_NAV_CHANNEL = 'apsis:desktop:ack-pending-navigation'
+
+export const DEFAULT_MAX_ACTIVE_NOTIFICATIONS = 32
+export const DEFAULT_ACTIVE_NOTIFICATION_TTL_MS = 15 * 60_000
+
+export const MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH = 160
+export const MAX_DESKTOP_NOTIFICATION_BODY_LENGTH = 400
+export const MAX_DESKTOP_NOTIFICATION_ID_LENGTH = 128
+export const MAX_DESKTOP_SESSION_ID_LENGTH = 160
+export const MAX_DESKTOP_AGENT_ID_LENGTH = 80
 
 export const MAX_PICK_DIRECTORY_TITLE_LENGTH = 120
 export const MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH = 48
@@ -1032,4 +1047,236 @@ export function computeNextZoomFactor(
   const delta = action === 'in' ? DESKTOP_ZOOM_STEP : -DESKTOP_ZOOM_STEP
   const rounded = Math.round((base + delta) * 10) / 10
   return Math.min(MAX_DESKTOP_ZOOM_FACTOR, Math.max(MIN_DESKTOP_ZOOM_FACTOR, rounded))
+}
+
+export interface DesktopNotificationPayload {
+  readonly id: string
+  readonly title: string
+  readonly body: string
+  readonly sessionId: string
+  readonly agentId?: string
+}
+
+export interface DesktopNavigateSessionPayload {
+  readonly id: string
+  readonly sessionId: string
+  readonly agentId?: string
+}
+
+function sanitizeBoundedNotificationText(raw: unknown, maxLength: number): string {
+  if (typeof raw !== 'string') return ''
+  const cleaned = raw.replace(CONTROL_CHAR_GLOBAL_RE, '').trim()
+  if (cleaned.length <= maxLength) return cleaned
+  return `${cleaned.slice(0, Math.max(1, maxLength - 1))}…`
+}
+
+/**
+ * Validate and sanitize an IPC message sent from the managed Node Host worker
+ * (`{ type: 'apsis:desktop:notify', id, title, body, sessionId, agentId? }`)
+ * before displaying a native OS Notification.
+ */
+export function normalizeDesktopNotificationMessage(
+  raw: unknown,
+): DesktopNotificationPayload | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  if (record.type !== DESKTOP_NOTIFY_IPC_TYPE) return null
+
+  const title = sanitizeBoundedNotificationText(record.title, MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH)
+  const sessionId = sanitizeBoundedNotificationText(
+    record.sessionId,
+    MAX_DESKTOP_SESSION_ID_LENGTH,
+  )
+  if (title.length === 0 || sessionId.length === 0) return null
+
+  const body = sanitizeBoundedNotificationText(record.body, MAX_DESKTOP_NOTIFICATION_BODY_LENGTH)
+  const rawId = sanitizeBoundedNotificationText(record.id, MAX_DESKTOP_NOTIFICATION_ID_LENGTH)
+  const id = rawId.length > 0 ? rawId : `notif:${sessionId}`
+  const agentId = sanitizeBoundedNotificationText(record.agentId, MAX_DESKTOP_AGENT_ID_LENGTH)
+
+  return {
+    id,
+    title,
+    body,
+    sessionId,
+    ...(agentId.length > 0 ? { agentId } : {}),
+  }
+}
+
+export interface DesktopNavigationBridge {
+  /**
+   * Store the latest click target as pending and, if the renderer has mounted,
+   * also push it live over IPC. Pending state is retained until the renderer
+   * explicitly calls `ackPending(id)` (or legacy `consumePending()`).
+   */
+  dispatch(payload: DesktopNavigateSessionPayload): boolean
+  /** Mark renderer ready and atomically pop any buffered navigation target (legacy helper). */
+  consumePending(): DesktopNavigateSessionPayload | null
+  /**
+   * Read the currently pending navigation target without clearing it.
+   * Passing `{ markReady: true }` (used by the renderer IPC handler on mount)
+   * also marks the renderer ready for live `dispatch()` pushes.
+   */
+  peekPending(options?: { readonly markReady?: boolean }): DesktopNavigateSessionPayload | null
+  /**
+   * Clear the pending navigation target ONLY when `pending.id === id`.
+   * Returns `true` if the matching pending target was acknowledged and cleared.
+   */
+  ackPending(id: string): boolean
+  /** Mark renderer ready to receive live IPC pushes. */
+  markRendererReady(): void
+  /** Reset readiness across top-level page reloads or renderer crashes so clicks are never lost. */
+  markRendererUnready(): void
+  /** Clear buffered navigation target and readiness state on shutdown. */
+  clear(): void
+}
+
+/**
+ * Zero-race bridge between Electron native notification clicks and the
+ * renderer navigation listener:
+ * - Always stores the latest click target in `pending` until explicitly
+ *   acknowledged via `ackPending(id)` (or legacy `consumePending()`).
+ * - If the renderer is ready, also pushes the click live via `sendToRenderer`.
+ * - Survives pre-mount clicks, top-level reloads, renderer crashes, and slow
+ *   session-list hydration without dropping or prematurely clearing targets.
+ */
+export function createDesktopNavigationBridge(options: {
+  readonly sendToRenderer: (payload: DesktopNavigateSessionPayload) => boolean
+}): DesktopNavigationBridge {
+  let rendererReady = false
+  let pending: DesktopNavigateSessionPayload | null = null
+
+  return {
+    dispatch(payload: DesktopNavigateSessionPayload): boolean {
+      const normalized: DesktopNavigateSessionPayload = {
+        id: payload.id,
+        sessionId: payload.sessionId,
+        ...(payload.agentId ? { agentId: payload.agentId } : {}),
+      }
+      pending = normalized
+      if (rendererReady) {
+        try {
+          return Boolean(options.sendToRenderer(normalized))
+        } catch {
+          return false
+        }
+      }
+      return false
+    },
+    consumePending(): DesktopNavigateSessionPayload | null {
+      rendererReady = true
+      const current = pending
+      pending = null
+      return current
+    },
+    peekPending(peekOptions?: { readonly markReady?: boolean }): DesktopNavigateSessionPayload | null {
+      if (peekOptions?.markReady === true) {
+        rendererReady = true
+      }
+      return pending
+    },
+    ackPending(id: string): boolean {
+      if (typeof id !== 'string') return false
+      const normalizedId = id.trim()
+      if (normalizedId.length === 0) return false
+      if (pending !== null && pending.id === normalizedId) {
+        pending = null
+        return true
+      }
+      return false
+    },
+    markRendererReady(): void {
+      rendererReady = true
+    },
+    markRendererUnready(): void {
+      rendererReady = false
+    },
+    clear(): void {
+      rendererReady = false
+      pending = null
+    },
+  }
+}
+
+export interface ClosableNotificationLike {
+  close(): void
+}
+
+export interface ActiveNotificationTrackerOptions {
+  readonly maxEntries?: number
+  readonly ttlMs?: number
+  readonly now?: () => number
+}
+
+export interface ActiveNotificationTracker<T extends ClosableNotificationLike> {
+  add(notification: T): void
+  delete(notification: T): boolean
+  has(notification: T): boolean
+  prune(): number
+  clear(closeAll?: boolean): void
+  size(): number
+}
+
+/**
+ * Bounded retention tracker for active Electron OS `Notification` instances.
+ * Prevents premature GC while visible, yet guarantees stale/missed `'close'`
+ * events (e.g. Windows Action Center toasts) cannot leak unbounded references
+ * by enforcing both a TTL and FIFO entry cap.
+ */
+export function createActiveNotificationTracker<T extends ClosableNotificationLike>(
+  options?: ActiveNotificationTrackerOptions,
+): ActiveNotificationTracker<T> {
+  const maxEntries = Math.max(1, Math.floor(options?.maxEntries ?? DEFAULT_MAX_ACTIVE_NOTIFICATIONS))
+  const ttlMs = Math.max(1, Math.floor(options?.ttlMs ?? DEFAULT_ACTIVE_NOTIFICATION_TTL_MS))
+  const now = options?.now ?? (() => Date.now())
+  const entries = new Map<T, number>()
+
+  const prune = (): number => {
+    const cutoff = now() - ttlMs
+    let removed = 0
+    for (const [item, createdAt] of entries) {
+      if (createdAt <= cutoff) {
+        entries.delete(item)
+        removed += 1
+      }
+    }
+    return removed
+  }
+
+  return {
+    add(notification: T): void {
+      prune()
+      if (entries.has(notification)) {
+        entries.delete(notification)
+      }
+      while (entries.size >= maxEntries) {
+        const oldestKey = entries.keys().next().value
+        if (oldestKey === undefined) break
+        entries.delete(oldestKey)
+      }
+      entries.set(notification, now())
+    },
+    delete(notification: T): boolean {
+      return entries.delete(notification)
+    },
+    has(notification: T): boolean {
+      return entries.has(notification)
+    },
+    prune,
+    clear(closeAll = false): void {
+      if (closeAll) {
+        for (const notification of entries.keys()) {
+          try {
+            notification.close()
+          } catch {
+            // Ignore OS notification teardown errors
+          }
+        }
+      }
+      entries.clear()
+    },
+    size(): number {
+      return entries.size
+    },
+  }
 }

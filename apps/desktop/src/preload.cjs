@@ -7,6 +7,10 @@ const HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 const HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 const HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
+const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
+const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
+const DESKTOP_ACK_NAV_CHANNEL = 'apsis:desktop:ack-pending-navigation'
 const VALID_SOURCES = new Set(['light', 'dark', 'system'])
 
 contextBridge.exposeInMainWorld(
@@ -17,6 +21,19 @@ contextBridge.exposeInMainWorld(
     setGlobalHotkey: (next) => ipcRenderer.invoke(HOTKEY_SET_CHANNEL, next),
     resetGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_RESET_CHANNEL),
     pickDirectory: (options) => ipcRenderer.invoke(DESKTOP_PICK_DIRECTORY_CHANNEL, options),
+    onNavigateSession: (callback) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event, payload) => {
+        callback(payload)
+      }
+      ipcRenderer.on(DESKTOP_NAVIGATE_SESSION_CHANNEL, listener)
+      return () => {
+        ipcRenderer.removeListener(DESKTOP_NAVIGATE_SESSION_CHANNEL, listener)
+      }
+    },
+    consumePendingNavigation: () => ipcRenderer.invoke(DESKTOP_CONSUME_NAV_CHANNEL),
+    peekPendingNavigation: () => ipcRenderer.invoke(DESKTOP_PEEK_NAV_CHANNEL),
+    ackPendingNavigation: (id) => ipcRenderer.invoke(DESKTOP_ACK_NAV_CHANNEL, id),
   }),
 )
 

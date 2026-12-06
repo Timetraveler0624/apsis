@@ -1,0 +1,903 @@
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type WheelEvent,
+} from 'react'
+import { mountApsisStyles } from 'virtual:apsis-styles'
+import {
+  BROWSER_API_PATHS,
+  type BrowserFrameEvent,
+  type BrowserPublicSnapshot,
+  type BrowserRunMode,
+  type BrowserStatus,
+  type BrowserUiActionRequest,
+  type BrowserUiActionResponse,
+} from '../types.js'
+import { createBrowserTranslator, type BrowserTranslator } from './i18n.js'
+import styles from './BrowserPreviewTab.module.css'
+
+// ---------------------------------------------------------------------------
+// Lazy refcounted stylesheet lifecycle (0 <style> nodes until tab renders)
+// ---------------------------------------------------------------------------
+
+let activeStyleRefCount = 0
+let activeStyleDisposer: (() => void) | null = null
+
+/**
+ * Lazily mount `@apsis-ai/browser` client styles when the first `<BrowserPreviewTab>`
+ * mounts (`0 -> 1`) and remove them when the last instance unmounts (`1 -> 0`).
+ */
+export function acquireBrowserPreviewStyles(): () => void {
+  activeStyleRefCount += 1
+  if (activeStyleRefCount === 1) {
+    activeStyleDisposer = mountApsisStyles()
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activeStyleRefCount = Math.max(0, activeStyleRefCount - 1)
+    if (activeStyleRefCount === 0 && activeStyleDisposer) {
+      const dispose = activeStyleDisposer
+      activeStyleDisposer = null
+      dispose()
+    }
+  }
+}
+
+/** Force-remove any currently mounted browser preview stylesheet on plugin teardown. */
+export function forceReleaseBrowserPreviewStyles(): void {
+  activeStyleRefCount = 0
+  if (activeStyleDisposer) {
+    const dispose = activeStyleDisposer
+    activeStyleDisposer = null
+    dispose()
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers (exported for deterministic unit testing)
+// ---------------------------------------------------------------------------
+
+export interface RectLike {
+  readonly left: number
+  readonly top: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface ScaledPoint {
+  readonly x: number
+  readonly y: number
+}
+
+/**
+ * Map a DOM pointer coordinate inside a proportionally rendered preview image
+ * back onto the browser viewport's exact CSS pixel coordinate space.
+ */
+export function scaleCanvasPointerCoords(input: {
+  readonly clientX: number
+  readonly clientY: number
+  readonly rect: RectLike
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+}): ScaledPoint | null {
+  const { clientX, clientY, rect, viewportWidth, viewportHeight } = input
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0
+  ) {
+    return null
+  }
+  const relX = (clientX - rect.left) / rect.width
+  const relY = (clientY - rect.top) / rect.height
+  const clampedX = Math.min(1, Math.max(0, relX))
+  const clampedY = Math.min(1, Math.max(0, relY))
+  return {
+    x: Math.round(clampedX * viewportWidth),
+    y: Math.round(clampedY * viewportHeight),
+  }
+}
+
+/** Normalize user-typed address bar input into a valid URL string. */
+export function normalizeInputUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (trimmed === 'about:blank') return trimmed
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed
+  return `https://${trimmed}`
+}
+
+export type ParsedBrowserSsePayload =
+  | { readonly type: 'snapshot'; readonly data: BrowserPublicSnapshot }
+  | { readonly type: 'frame'; readonly data: BrowserFrameEvent }
+
+/** Parse a raw SSE event safely without throwing on malformed chunks. */
+export function parseBrowserSseEvent(
+  eventType: string,
+  rawData: string,
+): ParsedBrowserSsePayload | null {
+  if (typeof rawData !== 'string' || rawData.trim().length === 0) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawData)
+  } catch {
+    return null
+  }
+  if (!parsed || typeof parsed !== 'object') return null
+  const record = parsed as Record<string, unknown>
+
+  if (eventType === 'snapshot') {
+    if (typeof record.status === 'string') {
+      return { type: 'snapshot', data: parsed as BrowserPublicSnapshot }
+    }
+    return null
+  }
+  if (eventType === 'frame') {
+    if (typeof record.seq === 'number' && typeof record.data === 'string') {
+      return { type: 'frame', data: parsed as BrowserFrameEvent }
+    }
+    return null
+  }
+
+  // Fallback for default `message` envelopes wrapping `{ type, data }`
+  if (record.type === 'snapshot' && record.data && typeof record.data === 'object') {
+    const inner = record.data as Record<string, unknown>
+    if (typeof inner.status === 'string') {
+      return { type: 'snapshot', data: record.data as BrowserPublicSnapshot }
+    }
+  }
+  if (record.type === 'frame' && record.data && typeof record.data === 'object') {
+    const inner = record.data as Record<string, unknown>
+    if (typeof inner.seq === 'number' && typeof inner.data === 'string') {
+      return { type: 'frame', data: record.data as BrowserFrameEvent }
+    }
+  }
+  return null
+}
+
+export type StreamConnectionState = 'connecting' | 'connected' | 'disconnected'
+
+export interface BrowserPreviewState {
+  readonly snapshot: BrowserPublicSnapshot | null
+  readonly frame: BrowserFrameEvent | null
+  readonly streamState: StreamConnectionState
+  readonly error: string | null
+}
+
+export const INITIAL_BROWSER_PREVIEW_STATE: BrowserPreviewState = {
+  snapshot: null,
+  frame: null,
+  streamState: 'connecting',
+  error: null,
+}
+
+export type BrowserPreviewReducerEvent =
+  | { readonly type: 'snapshot'; readonly snapshot: BrowserPublicSnapshot }
+  | { readonly type: 'frame'; readonly frame: BrowserFrameEvent }
+  | { readonly type: 'actionResponse'; readonly response: BrowserUiActionResponse }
+  | { readonly type: 'streamState'; readonly state: StreamConnectionState }
+  | { readonly type: 'error'; readonly message: string | null }
+
+/** Pure state transition for SSE updates and HTTP action responses. */
+export function reduceBrowserPreviewState(
+  prev: BrowserPreviewState,
+  event: BrowserPreviewReducerEvent,
+): BrowserPreviewState {
+  switch (event.type) {
+    case 'snapshot': {
+      const clearFrame = event.snapshot.status === 'idle'
+      return {
+        ...prev,
+        snapshot: event.snapshot,
+        frame: clearFrame ? null : prev.frame,
+        error: event.snapshot.error ?? null,
+      }
+    }
+    case 'frame': {
+      if (prev.frame && event.frame.seq < prev.frame.seq) {
+        return prev
+      }
+      return {
+        ...prev,
+        frame: event.frame,
+      }
+    }
+    case 'actionResponse': {
+      const nextSnap = event.response.snapshot ?? prev.snapshot
+      const clearFrame = nextSnap?.status === 'idle'
+      return {
+        ...prev,
+        snapshot: nextSnap,
+        frame: clearFrame ? null : prev.frame,
+        error: event.response.ok ? (nextSnap?.error ?? null) : (event.response.error ?? prev.error),
+      }
+    }
+    case 'streamState': {
+      if (prev.streamState === event.state) return prev
+      return {
+        ...prev,
+        streamState: event.state,
+      }
+    }
+    case 'error': {
+      if (prev.error === event.message) return prev
+      return {
+        ...prev,
+        error: event.message,
+      }
+    }
+  }
+}
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
+
+async function readJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    return (await res.json()) as T
+  } catch {
+    return null
+  }
+}
+
+export async function fetchBrowserSnapshot(
+  options?: { readonly fetchFn?: FetchLike; readonly signal?: AbortSignal },
+): Promise<{ readonly ok: boolean; readonly snapshot?: BrowserPublicSnapshot; readonly error?: string }> {
+  const fetcher = options?.fetchFn ?? globalThis.fetch
+  if (typeof fetcher !== 'function') {
+    return { ok: false, error: 'fetch unavailable' }
+  }
+  try {
+    const res = await fetcher(BROWSER_API_PATHS.snapshot, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+      ...(options?.signal ? { signal: options.signal } : {}),
+    })
+    const body = await readJsonSafe<BrowserPublicSnapshot & { error?: string }>(res)
+    if (!res.ok) {
+      return { ok: false, error: body?.error ?? `HTTP ${String(res.status)}` }
+    }
+    if (!body || typeof body.status !== 'string') {
+      return { ok: false, error: 'Invalid snapshot payload' }
+    }
+    return { ok: true, snapshot: body }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { ok: false }
+    }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+export async function postBrowserAction(
+  request: BrowserUiActionRequest,
+  options?: { readonly fetchFn?: FetchLike; readonly signal?: AbortSignal },
+): Promise<BrowserUiActionResponse> {
+  const fetcher = options?.fetchFn ?? globalThis.fetch
+  if (typeof fetcher !== 'function') {
+    return { ok: false, error: 'fetch unavailable' }
+  }
+  try {
+    const res = await fetcher(BROWSER_API_PATHS.actions, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify(request),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    })
+    const body = await readJsonSafe<BrowserUiActionResponse>(res)
+    if (!res.ok) {
+      return {
+        ok: false,
+        ...(body?.snapshot ? { snapshot: body.snapshot } : {}),
+        error: body?.error ?? `HTTP ${String(res.status)}`,
+      }
+    }
+    if (!body || typeof body.ok !== 'boolean') {
+      return { ok: false, error: 'Invalid action response' }
+    }
+    return body
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Key classification for live canvas keyboard forwarding
+// ---------------------------------------------------------------------------
+
+const FORWARDED_SPECIAL_KEYS = new Set<string>([
+  'Enter',
+  'Backspace',
+  'Tab',
+  'Escape',
+  'Delete',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+])
+
+function modeLabel(mode: BrowserRunMode, t: BrowserTranslator): string {
+  switch (mode) {
+    case 'headless':
+      return t('mode.headless')
+    case 'visible':
+      return t('mode.visible')
+    case 'remote_cdp':
+      return t('mode.remote_cdp')
+  }
+}
+
+function statusLabel(status: BrowserStatus, t: BrowserTranslator): string {
+  switch (status) {
+    case 'idle':
+      return t('status.idle')
+    case 'starting':
+      return t('status.starting')
+    case 'running':
+      return t('status.running')
+    case 'paused_for_human':
+      return t('status.paused_for_human')
+    case 'error':
+      return t('status.error')
+  }
+}
+
+function cx(...names: ReadonlyArray<string | false | null | undefined>): string {
+  return names.filter(Boolean).join(' ')
+}
+
+function statusPillClass(status: BrowserStatus): string {
+  switch (status) {
+    case 'running':
+      return cx(styles.statusPill, styles.statusRunning)
+    case 'paused_for_human':
+      return cx(styles.statusPill, styles.statusPaused)
+    case 'error':
+      return cx(styles.statusPill, styles.statusError)
+    default:
+      return cx(styles.statusPill)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Component
+// ---------------------------------------------------------------------------
+
+export interface BrowserPreviewTabProps {
+  readonly t?: BrowserTranslator
+  readonly fetchFn?: FetchLike
+}
+
+export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
+  const t = props.t ?? createBrowserTranslator(undefined, 'zh')
+  const fetchFn = props.fetchFn
+
+  const [state, setState] = useState<BrowserPreviewState>(INITIAL_BROWSER_PREVIEW_STATE)
+  const [urlDraft, setUrlDraft] = useState('')
+  const [editingUrl, setEditingUrl] = useState(false)
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [cdpProbe, setCdpProbe] = useState<{
+    readonly status: 'idle' | 'testing' | 'ok' | 'error'
+    readonly message: string
+  }>({ status: 'idle', message: '' })
+
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const imgRef = useRef<HTMLImageElement | null>(null)
+  const wheelBufferRef = useRef<{ x: number; y: number; dx: number; dy: number } | null>(null)
+  const wheelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const snapshot = state.snapshot
+  const snapshotUrl = snapshot?.url ?? ''
+
+  // Lazily mount preview stylesheet strictly while at least one tab instance is mounted
+  useEffect(() => acquireBrowserPreviewStyles(), [])
+
+  // Keep address bar in sync with active page URL unless user is typing
+  useEffect(() => {
+    if (!editingUrl) {
+      setUrlDraft(snapshotUrl)
+    }
+  }, [snapshotUrl, editingUrl])
+
+  // Initial snapshot fetch + live SSE stream subscription (closes immediately on unmount!)
+  useEffect(() => {
+    let active = true
+    const abortCtrl = new AbortController()
+
+    void fetchBrowserSnapshot({ fetchFn, signal: abortCtrl.signal }).then(res => {
+      if (!active) return
+      if (res.ok && res.snapshot) {
+        setState(prev => reduceBrowserPreviewState(prev, { type: 'snapshot', snapshot: res.snapshot! }))
+      } else if (res.error) {
+        setState(prev =>
+          reduceBrowserPreviewState(prev, {
+            type: 'error',
+            message: res.error ?? t('error.networkFailed'),
+          }),
+        )
+      }
+    })
+
+    let es: EventSource | null = null
+    if (typeof EventSource === 'function') {
+      try {
+        es = new EventSource(BROWSER_API_PATHS.stream, { withCredentials: true })
+        es.onopen = () => {
+          if (!active) return
+          setState(prev => reduceBrowserPreviewState(prev, { type: 'streamState', state: 'connected' }))
+        }
+        es.onerror = () => {
+          if (!active) return
+          setState(prev => reduceBrowserPreviewState(prev, { type: 'streamState', state: 'disconnected' }))
+        }
+        const handleTypedEvent = (eventType: string) => (ev: Event) => {
+          if (!active) return
+          const data = (ev as MessageEvent<string>).data
+          const parsed = parseBrowserSseEvent(eventType, data)
+          if (!parsed) return
+          if (parsed.type === 'snapshot') {
+            setState(prev => reduceBrowserPreviewState(prev, { type: 'snapshot', snapshot: parsed.data }))
+          } else {
+            setState(prev => reduceBrowserPreviewState(prev, { type: 'frame', frame: parsed.data }))
+          }
+        }
+        es.addEventListener('snapshot', handleTypedEvent('snapshot'))
+        es.addEventListener('frame', handleTypedEvent('frame'))
+        es.onmessage = handleTypedEvent('message')
+      } catch {
+        setState(prev => reduceBrowserPreviewState(prev, { type: 'streamState', state: 'disconnected' }))
+      }
+    }
+
+    return () => {
+      active = false
+      abortCtrl.abort()
+      if (wheelTimerRef.current !== null) {
+        clearTimeout(wheelTimerRef.current)
+        wheelTimerRef.current = null
+      }
+      if (es) {
+        es.close()
+        es = null
+      }
+    }
+  }, [fetchFn])
+
+  const runAction = async (
+    request: BrowserUiActionRequest,
+    options?: { readonly silentBusy?: boolean },
+  ): Promise<BrowserUiActionResponse> => {
+    if (!options?.silentBusy) {
+      setBusyAction(request.action)
+    }
+    try {
+      const response = await postBrowserAction(request, { fetchFn })
+      setState(prev => reduceBrowserPreviewState(prev, { type: 'actionResponse', response }))
+      return response
+    } finally {
+      if (!options?.silentBusy) {
+        setBusyAction(current => (current === request.action ? null : current))
+      }
+    }
+  }
+
+  const handleNavigateSubmit = (ev: FormEvent) => {
+    ev.preventDefault()
+    const normalized = normalizeInputUrl(urlDraft)
+    if (!normalized) return
+    setEditingUrl(false)
+    setUrlDraft(normalized)
+    void runAction({ action: 'navigate', url: normalized })
+  }
+
+  const handleTestRemoteCdp = async () => {
+    setCdpProbe({ status: 'testing', message: t('cdpTest.testing') })
+    const response = await runAction({ action: 'testRemoteCdp' })
+    if (response.ok) {
+      const detail = response.detail ?? {}
+      const browserText = typeof detail.browser === 'string' ? detail.browser : ''
+      const summary = response.summary || browserText
+      setCdpProbe({
+        status: 'ok',
+        message: summary ? `${t('cdpTest.ok')}: ${summary}` : t('cdpTest.ok'),
+      })
+    } else {
+      setCdpProbe({
+        status: 'error',
+        message: response.error ? `${t('cdpTest.failed')}: ${response.error}` : t('cdpTest.failed'),
+      })
+    }
+  }
+
+  const resolveViewportSize = () => ({
+    width: state.frame?.width ?? snapshot?.viewport.width ?? 1280,
+    height: state.frame?.height ?? snapshot?.viewport.height ?? 800,
+  })
+
+  const handleImageMouseDown = (ev: MouseEvent<HTMLImageElement>) => {
+    if (!imgRef.current) return
+    ev.preventDefault()
+    stageRef.current?.focus()
+    const vp = resolveViewportSize()
+    const pt = scaleCanvasPointerCoords({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      rect: imgRef.current.getBoundingClientRect(),
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    })
+    if (!pt) return
+    const button = ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left'
+    void runAction({ action: 'clickAt', x: pt.x, y: pt.y, button }, { silentBusy: true })
+  }
+
+  const handleImageWheel = (ev: WheelEvent<HTMLImageElement>) => {
+    if (!imgRef.current) return
+    const vp = resolveViewportSize()
+    const pt = scaleCanvasPointerCoords({
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      rect: imgRef.current.getBoundingClientRect(),
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    })
+    if (!pt) return
+    const existing = wheelBufferRef.current
+    wheelBufferRef.current = {
+      x: pt.x,
+      y: pt.y,
+      dx: (existing?.dx ?? 0) + ev.deltaX,
+      dy: (existing?.dy ?? 0) + ev.deltaY,
+    }
+    if (wheelTimerRef.current === null) {
+      wheelTimerRef.current = setTimeout(() => {
+        wheelTimerRef.current = null
+        const pending = wheelBufferRef.current
+        wheelBufferRef.current = null
+        if (!pending) return
+        void runAction(
+          {
+            action: 'scroll',
+            x: pending.x,
+            y: pending.y,
+            deltaX: Math.round(pending.dx),
+            deltaY: Math.round(pending.dy),
+          },
+          { silentBusy: true },
+        )
+      }, 60)
+    }
+  }
+
+  const handleStageKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+    if (ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta') {
+      return
+    }
+    // Preserve native paste shortcut so `onPaste` forwards clipboard text cleanly
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+      return
+    }
+    if (FORWARDED_SPECIAL_KEYS.has(ev.key)) {
+      ev.preventDefault()
+      void runAction({ action: 'keyPress', key: ev.key }, { silentBusy: true })
+      return
+    }
+    if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.length === 1) {
+      ev.preventDefault()
+      void runAction({ action: 'typeText', text: ev.key }, { silentBusy: true })
+    }
+  }
+
+  const handleStagePaste = (ev: ClipboardEvent<HTMLDivElement>) => {
+    const pasted = ev.clipboardData?.getData('text')
+    if (!pasted) return
+    ev.preventDefault()
+    void runAction({ action: 'typeText', text: pasted }, { silentBusy: true })
+  }
+
+  const isIdle = !snapshot || snapshot.status === 'idle'
+  const isDisabled = snapshot !== null && snapshot.enabled === false
+  const isBusy = busyAction !== null
+
+  // ── Idle view ──
+  if (isIdle) {
+    return (
+      <div className={styles.root} data-apsis-browser-preview="idle">
+        <div className={styles.idleWrap}>
+          <div className={styles.idleCard}>
+            <div className={styles.idleHeader}>
+              <h3 className={styles.idleTitle}>{t('empty.title')}</h3>
+              <span className={styles.statusPill}>
+                <span className={styles.statusDot} />
+                {t('status.idle')}
+              </span>
+            </div>
+
+            <p className={styles.idleDesc}>
+              {isDisabled ? t('empty.disabled') : t('empty.description')}
+            </p>
+
+            <form className={styles.idleForm} onSubmit={handleNavigateSubmit}>
+              <input
+                type="text"
+                className={styles.urlInput}
+                value={urlDraft}
+                disabled={isDisabled || isBusy}
+                onFocus={() => setEditingUrl(true)}
+                onBlur={() => setEditingUrl(false)}
+                onChange={e => setUrlDraft(e.target.value)}
+                placeholder={t('actions.urlPlaceholder')}
+                aria-label={t('actions.urlPlaceholder')}
+              />
+              <button
+                type="submit"
+                className={`${styles.btn} ${styles.btnPrimary}`}
+                disabled={isDisabled || isBusy || urlDraft.trim().length === 0}
+              >
+                {t('actions.openUrl')}
+              </button>
+            </form>
+
+            {snapshot?.customCdpConfigured && (
+              <div className={styles.idleFooterActions}>
+                <button
+                  type="button"
+                  className={styles.btn}
+                  disabled={isBusy || cdpProbe.status === 'testing'}
+                  onClick={() => void handleTestRemoteCdp()}
+                >
+                  {t('actions.testRemoteCdp')}
+                </button>
+              </div>
+            )}
+
+            {cdpProbe.status !== 'idle' && (
+              <div
+                className={`${styles.noticeBanner} ${
+                  cdpProbe.status === 'error' ? styles.noticeError : styles.noticeOk
+                }`}
+                style={{ margin: 0 }}
+              >
+                {cdpProbe.message}
+              </div>
+            )}
+
+            {state.error && (
+              <div className={`${styles.noticeBanner} ${styles.noticeError}`} style={{ margin: 0 }}>
+                {state.error}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ── Active view ──
+  const tabs = snapshot.tabs
+  const frameSrc = state.frame ? `data:${state.frame.mime};base64,${state.frame.data}` : null
+
+  return (
+    <div
+      className={styles.root}
+      data-apsis-browser-preview={snapshot.status}
+      data-apsis-browser-mode={snapshot.mode}
+    >
+      {/* Top status & action bar */}
+      <div className={styles.topBar}>
+        <div className={styles.badges}>
+          <span className={styles.modeBadge}>{modeLabel(snapshot.mode, t)}</span>
+          <span className={statusPillClass(snapshot.status)}>
+            <span className={styles.statusDot} />
+            {statusLabel(snapshot.status, t)}
+          </span>
+        </div>
+
+        <div className={styles.actionsRow}>
+          {snapshot.mode !== 'visible' && (
+            <button
+              type="button"
+              className={styles.btn}
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'popOutVisible' })}
+            >
+              {snapshot.mode === 'remote_cdp' ? t('actions.focusRemote') : t('actions.popOutVisible')}
+            </button>
+          )}
+
+          {snapshot.pausedForHuman ? (
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnPrimary}`}
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'handback' })}
+            >
+              {t('actions.handback')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.btn}
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'handoff', reason: 'user' })}
+            >
+              {t('actions.handoff')}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnDanger}`}
+            disabled={isBusy}
+            onClick={() => void runAction({ action: 'close' })}
+          >
+            {t('actions.closeBrowser')}
+          </button>
+        </div>
+      </div>
+
+      {/* Compact browser tabs strip */}
+      <div className={styles.tabStrip} role="tablist">
+        {tabs.map(tab => (
+          <div
+            key={tab.id}
+            className={tab.active ? `${styles.tabChip} ${styles.tabChipActive}` : styles.tabChip}
+            role="tab"
+            aria-selected={tab.active}
+          >
+            <button
+              type="button"
+              className={styles.tabSelectBtn}
+              title={tab.title || tab.url || t('tab.untitled')}
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'selectTab', tabId: tab.id })}
+            >
+              {tab.title || tab.url || t('tab.untitled')}
+            </button>
+            <button
+              type="button"
+              className={styles.tabCloseBtn}
+              aria-label={t('actions.closeTab')}
+              title={t('actions.closeTab')}
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'closeTab', tabId: tab.id })}
+            >
+              ×
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className={styles.tabAddBtn}
+          aria-label={t('actions.newTab')}
+          title={t('actions.newTab')}
+          disabled={isBusy}
+          onClick={() => void runAction({ action: 'newTab' })}
+        >
+          +
+        </button>
+      </div>
+
+      {/* Editable URL bar */}
+      <form className={styles.addressBar} onSubmit={handleNavigateSubmit}>
+        <input
+          type="text"
+          className={styles.urlInput}
+          value={urlDraft}
+          disabled={isBusy}
+          onFocus={() => setEditingUrl(true)}
+          onBlur={() => setEditingUrl(false)}
+          onChange={e => setUrlDraft(e.target.value)}
+          placeholder={t('actions.urlPlaceholder')}
+          aria-label={t('actions.urlPlaceholder')}
+        />
+        <button
+          type="submit"
+          className={styles.btn}
+          disabled={isBusy || urlDraft.trim().length === 0}
+        >
+          {t('actions.navigate')}
+        </button>
+      </form>
+
+      {/* Human handoff banner */}
+      {snapshot.pausedForHuman && (
+        <div className={styles.handoffBanner} role="status">
+          <div className={styles.handoffText}>
+            <span className={styles.handoffTitle}>{t('handoff.bannerTitle')}</span>
+            <span className={styles.handoffBody}>
+              {snapshot.pauseReason === 'visible_window'
+                ? t('handoff.reasonVisible')
+                : t('handoff.bannerBody')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnPrimary}`}
+            disabled={isBusy}
+            onClick={() => void runAction({ action: 'handback' })}
+          >
+            {t('actions.finishHandback')}
+          </button>
+        </div>
+      )}
+
+      {/* Error notice */}
+      {state.error && (
+        <div className={`${styles.noticeBanner} ${styles.noticeError}`} role="alert">
+          {state.error}
+        </div>
+      )}
+
+      {/* Interactive live screencast viewport */}
+      <div className={styles.stageWrap}>
+        <div
+          ref={stageRef}
+          tabIndex={0}
+          role="region"
+          aria-label={t('canvas.ariaLabel')}
+          className={
+            snapshot.pausedForHuman
+              ? `${styles.viewportStage} ${styles.viewportStagePaused}`
+              : styles.viewportStage
+          }
+          onKeyDown={handleStageKeyDown}
+          onPaste={handleStagePaste}
+          onContextMenu={e => {
+            if (frameSrc) e.preventDefault()
+          }}
+        >
+          {frameSrc ? (
+            <img
+              ref={imgRef}
+              src={frameSrc}
+              alt={snapshot.title || snapshot.url || t('tab.title')}
+              className={styles.frameImage}
+              draggable={false}
+              onMouseDown={handleImageMouseDown}
+              onWheel={handleImageWheel}
+            />
+          ) : (
+            <div className={styles.stagePlaceholder}>
+              {snapshot.status === 'starting' ? t('empty.starting') : t('empty.waitingFrame')}
+            </div>
+          )}
+        </div>
+
+        <div className={styles.stageFooter}>
+          <span className={styles.stageFooterText}>
+            {state.streamState === 'disconnected'
+              ? t('canvas.disconnected')
+              : t('canvas.interactionHint')}
+          </span>
+          <span>
+            {String(snapshot.viewport.width)}×{String(snapshot.viewport.height)}
+          </span>
+        </div>
+      </div>
+    </div>
+  )
+}

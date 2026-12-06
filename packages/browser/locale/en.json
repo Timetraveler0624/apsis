@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Standalone Browser",
+    "description": "Lazy-launch standalone CDP browser plugin with headless automation, idle auto-shutdown, right-sidebar live preview, and one-click human takeover."
+  }
+}

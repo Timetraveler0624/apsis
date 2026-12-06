@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -50,6 +50,9 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           port: number
           homeDir: string
           agentsHomeDir: string
+          appName?: string
+          userDataDir?: string
+          zoomFactor?: number
           trayActive: boolean
           pageTitle: string
           preloadErrors: string[]
@@ -107,6 +110,9 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         })
 
         expect(result.port).toBeGreaterThan(0)
+        expect(result.appName).toBe('Apsis')
+        expect(result.userDataDir).toBe(resolve(userDataDir))
+        expect(result.zoomFactor).toBe(1)
         expect(result.trayActive).toBe(true)
         expect(result.hostPid).toBeGreaterThan(0)
         expect(result.agentsHomeDir).toBe(join(result.homeDir, '.agents'))

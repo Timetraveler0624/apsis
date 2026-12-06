@@ -1,8 +1,25 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+export const DESKTOP_APP_NAME = 'Apsis'
+export const LEGACY_ELECTRON_DIR_NAME = 'Electron'
 
 export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
 export const DESKTOP_PREFS_FILENAME = 'desktop-prefs.json'
+
+export const DEFAULT_DESKTOP_ZOOM_FACTOR = 1.0
+export const MIN_DESKTOP_ZOOM_FACTOR = 0.5
+export const MAX_DESKTOP_ZOOM_FACTOR = 2.0
+export const DESKTOP_ZOOM_STEP = 0.1
 
 export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
@@ -220,21 +237,24 @@ export function getDesktopPrefsPath(userDataDir: string): string {
   return join(userDataDir, DESKTOP_PREFS_FILENAME)
 }
 
+function extractDesktopPrefsFromObject(obj: Record<string, unknown>): DesktopPrefs {
+  if (obj.globalHotkey === null) {
+    return { globalHotkey: null }
+  }
+  if (typeof obj.globalHotkey === 'string') {
+    const trimmed = obj.globalHotkey.trim()
+    return trimmed.length > 0 ? { globalHotkey: trimmed } : {}
+  }
+  return {}
+}
+
 export function readDesktopPrefs(userDataDir: string): DesktopPrefs {
   const filePath = getDesktopPrefsPath(userDataDir)
   if (!existsSync(filePath)) return {}
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const obj = parsed as Record<string, unknown>
-    if (obj.globalHotkey === null) {
-      return { globalHotkey: null }
-    }
-    if (typeof obj.globalHotkey === 'string') {
-      const trimmed = obj.globalHotkey.trim()
-      return trimmed.length > 0 ? { globalHotkey: trimmed } : {}
-    }
-    return {}
+    return extractDesktopPrefsFromObject(parsed as Record<string, unknown>)
   } catch {
     return {}
   }
@@ -788,4 +808,228 @@ export function createDesktopDirectoryPickerIpcHandler(
     handle,
     isBusy: picker.isBusy,
   }
+}
+
+export type DesktopRunMode = 'dev' | 'clean' | 'custom'
+export type DesktopZoomAction = 'in' | 'out' | 'reset'
+
+export interface ResolveDesktopUserDataTargetInput {
+  readonly mode: DesktopRunMode
+  readonly smoke: boolean
+  readonly explicitUserDataDir?: string | undefined
+  readonly appDataDir: string
+  readonly appName?: string
+  readonly tempRootDir?: string
+  readonly createEphemeralDir?: (prefix: string) => string
+}
+
+export interface DesktopUserDataTarget {
+  readonly userDataDir: string
+  readonly source: 'explicit' | 'apsis' | 'ephemeral'
+  readonly isEphemeral: boolean
+  readonly shouldMigrateLegacyPrefs: boolean
+}
+
+/**
+ * Resolve an isolated `userData` directory for Apsis Desktop so dev/runtime
+ * sessions never share Electron's generic `%APPDATA%/Electron` profile (and any
+ * stale Chromium `Preferences` / `per_host_zoom_levels` stored there).
+ */
+export function resolveDesktopUserDataTarget(
+  input: ResolveDesktopUserDataTargetInput,
+): DesktopUserDataTarget {
+  const explicitTrimmed =
+    typeof input.explicitUserDataDir === 'string' ? input.explicitUserDataDir.trim() : ''
+  if (explicitTrimmed.length > 0) {
+    return {
+      userDataDir: resolve(explicitTrimmed),
+      source: 'explicit',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: false,
+    }
+  }
+
+  if (input.mode === 'clean' || input.smoke) {
+    const prefix = join(input.tempRootDir ?? tmpdir(), 'apsis-desktop-clean-userdata-')
+    const ephemeralDir = input.createEphemeralDir
+      ? input.createEphemeralDir(prefix)
+      : mkdtempSync(prefix)
+    return {
+      userDataDir: resolve(ephemeralDir),
+      source: 'ephemeral',
+      isEphemeral: true,
+      shouldMigrateLegacyPrefs: false,
+    }
+  }
+
+  const appName = input.appName?.trim() || DESKTOP_APP_NAME
+  return {
+    userDataDir: resolve(input.appDataDir, appName),
+    source: 'apsis',
+    isEphemeral: false,
+    shouldMigrateLegacyPrefs: true,
+  }
+}
+
+export interface MigrateLegacyDesktopPrefsInput {
+  readonly appDataDir: string
+  readonly targetUserDataDir: string
+  readonly legacyDirName?: string
+  readonly platform?: NodeJS.Platform
+}
+
+export type LegacyDesktopPrefsMigrationReason =
+  | 'migrated'
+  | 'same-dir'
+  | 'target-exists'
+  | 'legacy-missing'
+  | 'read-failed'
+  | 'invalid-legacy-prefs'
+  | 'write-failed'
+
+export interface LegacyDesktopPrefsMigrationResult {
+  readonly migrated: boolean
+  readonly reason: LegacyDesktopPrefsMigrationReason
+  readonly sourcePath: string
+  readonly targetPath: string
+}
+
+/**
+ * One-time safe migration from legacy `%APPDATA%/Electron/desktop-prefs.json`
+ * into Apsis's dedicated `userData` directory. Copies ONLY validated
+ * `desktop-prefs.json` fields and NEVER touches Chromium `Preferences` or
+ * stale zoom-level state.
+ */
+export function migrateLegacyDesktopPrefsIfNeeded(
+  input: MigrateLegacyDesktopPrefsInput,
+): LegacyDesktopPrefsMigrationResult {
+  const legacyDir = resolve(input.appDataDir, input.legacyDirName ?? LEGACY_ELECTRON_DIR_NAME)
+  const targetDir = resolve(input.targetUserDataDir)
+  const sourcePath = getDesktopPrefsPath(legacyDir)
+  const targetPath = getDesktopPrefsPath(targetDir)
+  const platform = input.platform ?? process.platform
+
+  const isSameDir =
+    platform === 'win32'
+      ? legacyDir.toLowerCase() === targetDir.toLowerCase()
+      : legacyDir === targetDir
+  if (isSameDir) {
+    return { migrated: false, reason: 'same-dir', sourcePath, targetPath }
+  }
+
+  if (existsSync(targetPath)) {
+    return { migrated: false, reason: 'target-exists', sourcePath, targetPath }
+  }
+
+  if (!existsSync(sourcePath)) {
+    return { migrated: false, reason: 'legacy-missing', sourcePath, targetPath }
+  }
+
+  let raw: string
+  try {
+    raw = readFileSync(sourcePath, 'utf8')
+  } catch {
+    return { migrated: false, reason: 'read-failed', sourcePath, targetPath }
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw) as unknown
+  } catch {
+    return { migrated: false, reason: 'invalid-legacy-prefs', sourcePath, targetPath }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { migrated: false, reason: 'invalid-legacy-prefs', sourcePath, targetPath }
+  }
+
+  const sanitizedPrefs = extractDesktopPrefsFromObject(parsed as Record<string, unknown>)
+  try {
+    writeDesktopPrefsAtomic(targetDir, sanitizedPrefs)
+  } catch {
+    return { migrated: false, reason: 'write-failed', sourcePath, targetPath }
+  }
+
+  return { migrated: true, reason: 'migrated', sourcePath, targetPath }
+}
+
+export interface DesktopKeyboardInputLike {
+  readonly type?: string
+  readonly key?: string
+  readonly code?: string
+  readonly control?: boolean
+  readonly meta?: boolean
+  readonly alt?: boolean
+  readonly shift?: boolean
+}
+
+/**
+ * Map an Electron `before-input-event` keyboard payload to a standard zoom
+ * action (`Ctrl/Cmd` + `=`/`+`/`numadd`, `-`/`numsub`, `0`/`num0`, ignoring `Alt`).
+ */
+export function resolveZoomActionFromInput(
+  input: DesktopKeyboardInputLike,
+  platform: NodeJS.Platform = process.platform,
+): DesktopZoomAction | null {
+  if (input.type !== 'keyDown') return null
+  if (input.alt) return null
+
+  const hasPrimaryModifier =
+    platform === 'darwin'
+      ? Boolean(input.meta) && !input.control
+      : Boolean(input.control) && !input.meta
+  if (!hasPrimaryModifier) return null
+
+  const key = typeof input.key === 'string' ? input.key : ''
+  const keyLower = key.toLowerCase()
+  const code = typeof input.code === 'string' ? input.code : ''
+
+  if (
+    key === '=' ||
+    key === '+' ||
+    keyLower === 'numadd' ||
+    code === 'Equal' ||
+    code === 'NumpadAdd'
+  ) {
+    return 'in'
+  }
+
+  if (
+    key === '-' ||
+    key === '_' ||
+    keyLower === 'numsub' ||
+    code === 'Minus' ||
+    code === 'NumpadSubtract'
+  ) {
+    return 'out'
+  }
+
+  if (
+    key === '0' ||
+    keyLower === 'num0' ||
+    (!input.shift && (code === 'Digit0' || code === 'Numpad0'))
+  ) {
+    return 'reset'
+  }
+
+  return null
+}
+
+/**
+ * Compute the next webContents zoom factor in 0.1 increments clamped to
+ * `[0.5, 2.0]`, with `'reset'` returning `1.0`.
+ */
+export function computeNextZoomFactor(
+  currentFactor: number,
+  action: DesktopZoomAction,
+): number {
+  if (action === 'reset') {
+    return DEFAULT_DESKTOP_ZOOM_FACTOR
+  }
+  const base =
+    Number.isFinite(currentFactor) && currentFactor > 0
+      ? currentFactor
+      : DEFAULT_DESKTOP_ZOOM_FACTOR
+  const delta = action === 'in' ? DESKTOP_ZOOM_STEP : -DESKTOP_ZOOM_STEP
+  const rounded = Math.round((base + delta) * 10) / 10
+  return Math.min(MAX_DESKTOP_ZOOM_FACTOR, Math.max(MIN_DESKTOP_ZOOM_FACTOR, rounded))
 }

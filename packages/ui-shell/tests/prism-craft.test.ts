@@ -2003,7 +2003,7 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
     })
   })
 
-  it('H7: hides regenerate button on tool turns (projection or ChatSnapshot) while keeping < 1/2 > pager, and displays neutral bilingual notice on 409 APSIS_REGENERATE_TOOL_TURN_FORBIDDEN', async () => {
+  it('H7: renders muted aria-disabled regenerate button with bilingual explanation tooltip on tool turns while keeping < 1/2 > pager, and displays neutral notice on 409 APSIS_REGENERATE_TOOL_TURN_FORBIDDEN', async () => {
     expect(
       isRegenerateToolTurnForbiddenError({
         status: 409,
@@ -2031,12 +2031,13 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
     }
     expect(hasToolStepsInLastTurn(toolChatSnap)).toBe(true)
 
-    await withTestDom(async ({ doc }) => {
+    await withTestDom(async ({ doc, createFakeEvent }) => {
       const container = doc.createElement('div')
       doc.body.appendChild(container)
       const root = createRoot(container as unknown as Element)
 
-      // Case 1: lastTurnHasTools via projection (with archived version) -> button hidden, < 2/2 > pager kept
+      // Case 1: lastTurnHasTools via projection (with archived version) -> button stays visible with
+      // `aria-disabled="true"` + `data-disabled-reason="tools"`, click is no-op, hover/focus shows tooltip, < 2/2 > pager kept
       const plainChatSnap = {
         timeline: { turnOrder: [1, 2] },
         locations: { getTurn: (turn: number) => (turn === 2 ? ['tail_2'] : ['tail_1']) },
@@ -2064,6 +2065,15 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
           },
         }),
         resolveT: () => tZh,
+      })
+      const RegenSlotEn = createApsisRegenerateActionSlot({
+        getClients: () => ({
+          agentProfile: {
+            store: createStaticStore(null),
+            regenerateLastTurn: regenSpy,
+          },
+        }),
+        resolveT: () => tEn,
       })
 
       await act(async () => {
@@ -2093,13 +2103,40 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
         await Promise.resolve()
       })
 
-      expect(container.querySelector('[data-apsis-regenerate-btn="true"]')).toBeNull()
+      const blockedBtn1 = container.querySelector('[data-apsis-regenerate-btn="true"]')!
+      expect(blockedBtn1).not.toBeNull()
+      expect(blockedBtn1.getAttribute('aria-disabled')).toBe('true')
+      expect(blockedBtn1.getAttribute('data-disabled-reason')).toBe('tools')
+      expect((blockedBtn1 as unknown as { disabled?: boolean }).disabled).not.toBe(true)
       expect(container.querySelector('[data-apsis-version-pager="true"]')?.textContent).toContain('2/2')
 
-      // Case 2: ChatSnapshot tool-call turn with zero prior versions -> renders null cleanly
+      // Clicking aria-disabled tool-blocked button MUST be a clean no-op
+      act(() => {
+        blockedBtn1.click()
+      })
+      expect(regenSpy).not.toHaveBeenCalled()
+
+      // Hovering reveals zh explanation capsule tooltip
+      act(() => {
+        blockedBtn1.dispatchEvent(
+          createFakeEvent('pointerover', { bubbles: true, pointerType: 'mouse', relatedTarget: null }),
+        )
+      })
+      const zhBlockedTooltip = doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')!
+      expect(zhBlockedTooltip).not.toBeNull()
+      expect(zhBlockedTooltip.getAttribute('role')).toBe('tooltip')
+      expect(zhBlockedTooltip.textContent).toBe(tZh('chat.message.regenerateToolTurnDisabled'))
+      act(() => {
+        blockedBtn1.dispatchEvent(
+          createFakeEvent('pointerout', { bubbles: true, pointerType: 'mouse', relatedTarget: null }),
+        )
+      })
+      expect(doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')).toBeNull()
+
+      // Case 2: ChatSnapshot tool-call turn with zero prior versions -> stays visible muted with English tooltip on focus
       await act(async () => {
         root.render(
-          createElement(RegenSlotZh, {
+          createElement(RegenSlotEn, {
             sessionId: 's_h7_2',
             messageId: 'msg_tool_2',
             useSession: makeSelectorHook({ running: false }),
@@ -2109,7 +2146,23 @@ describe('4. ApsisRegenerateAction: last-turn guard, regenerateLastTurn & < 1/2 
         )
         await Promise.resolve()
       })
-      expect(container.querySelector('[data-apsis-regenerate-action="true"]')).toBeNull()
+      const blockedBtn2 = container.querySelector('[data-apsis-regenerate-btn="true"]')!
+      expect(blockedBtn2).not.toBeNull()
+      expect(blockedBtn2.getAttribute('aria-disabled')).toBe('true')
+      expect(blockedBtn2.getAttribute('data-disabled-reason')).toBe('tools')
+      act(() => {
+        blockedBtn2.click()
+      })
+      expect(regenSpy).not.toHaveBeenCalled()
+      act(() => {
+        blockedBtn2.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+      })
+      const enBlockedTooltip = doc.body.querySelector('[data-apsis-regenerate-tooltip="true"]')!
+      expect(enBlockedTooltip).not.toBeNull()
+      expect(enBlockedTooltip.textContent).toBe(tEn('chat.message.regenerateToolTurnDisabled'))
+      act(() => {
+        blockedBtn2.dispatchEvent(createFakeEvent('focusout', { bubbles: true }))
+      })
 
       // Case 3: Backend rejects with 409 APSIS_REGENERATE_TOOL_TURN_FORBIDDEN -> clear bilingual alert
       await act(async () => {

@@ -32,7 +32,7 @@
       opacity var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .regenBtn:hover:not(:disabled) {
+  .regenBtn:hover:not(:disabled):not([aria-disabled='true']) {
     background: var(--apsis-hover);
     color: var(--apsis-text);
   }
@@ -40,6 +40,12 @@
   .regenBtn:disabled {
     opacity: var(--apsis-disabled-opacity);
     cursor: default;
+  }
+
+  .regenBtnToolBlocked,
+  .regenBtn[aria-disabled='true'] {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
   }
 
   .regenBtn:focus-visible,

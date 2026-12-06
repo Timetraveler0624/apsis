@@ -450,11 +450,7 @@ export function isRegenerateToolTurnForbiddenError(err: unknown): boolean {
 }
 
 function formatToolTurnForbiddenNotice(t: ShellTranslate): string {
-  // Infer active language cleanly from translator without touching i18n.ts outside prism domain.
-  const isEnglish = t('chat.message.regenerate') === 'Regenerate'
-  return isEnglish
-    ? 'This turn invoked tools and cannot be regenerated in place'
-    : '本轮包含工具调用，暂不支持原地重新生成'
+  return t('chat.message.regenerateToolTurnDisabled')
 }
 
 const useIsomorphicLayoutEffect = typeof document !== 'undefined' ? useLayoutEffect : useEffect
@@ -477,7 +473,7 @@ export interface ApsisRegenerateActionProps {
   readonly isSupersededTurn?: boolean
   /** Hides trigger while streaming (unless an active regenerate request is settling). */
   readonly running?: boolean
-  /** True when the last turn invoked tools (H7: hides/disables regenerate action). */
+  /** True when the last turn invoked tools (H7: renders muted `aria-disabled` button with explanatory tooltip). */
   readonly hasTools?: boolean
   /** Superseded DSH turn numbers whose old flow rows should receive `data-apsis-superseded-turn="true"` (H5). */
   readonly supersededTurns?: readonly number[]
@@ -499,8 +495,9 @@ export interface ApsisRegenerateActionProps {
  * - H5: Stamps `data-apsis-superseded-turn="true"` onto replaced assistant/process/tail
  *   chat rows so old replies never duplicate alongside the latest reply, and removes 100%
  *   of stamped attributes on unmount/cleanup.
- * - H7: Hides the regenerate button when `hasTools` is true (preserving `< 1/2 >` if
- *   archived versions exist) and renders a neutral bilingual notice on 409
+ * - H7: Renders the regenerate button muted with `aria-disabled="true"` and an explanatory
+ *   hover/focus capsule tooltip when `hasTools` is true (preserving `< 1/2 >` if archived
+ *   versions exist), and renders a neutral bilingual notice on 409
  *   `APSIS_REGENERATE_TOOL_TURN_FORBIDDEN`.
  */
 export function ApsisRegenerateAction({
@@ -609,7 +606,9 @@ export function ApsisRegenerateAction({
   const previewedVersion =
     effectiveIndex < versions.length ? (versions[effectiveIndex] ?? null) : null
   const hasPreview = previewedVersion !== null
-  const isBtnDisabled = regenerating || running || !onRegenerate
+  const isToolBlocked = hasTools
+  const isNativeDisabled = !isToolBlocked && (regenerating || running || !onRegenerate)
+  const canShowTooltip = !running && !regenerating && (isToolBlocked || Boolean(onRegenerate))
 
   useEffect(() => {
     onPreviewVersionChange?.(previewedVersion)
@@ -639,13 +638,13 @@ export function ApsisRegenerateAction({
   }, [hasPreview, isLastTurn, running, regenerating])
 
   useEffect(() => {
-    if (isBtnDisabled || hasTools) {
+    if (!canShowTooltip) {
       setTooltipPos(null)
     }
-  }, [isBtnDisabled, hasTools])
+  }, [canShowTooltip])
 
   const showTooltip = useCallback(() => {
-    if (isBtnDisabled) return
+    if (!canShowTooltip) return
     const rect = btnRef.current?.getBoundingClientRect()
     const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 0
     const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 0
@@ -657,7 +656,7 @@ export function ApsisRegenerateAction({
       ? Math.max(8, (rect?.top ?? 0) - 8)
       : (rect?.bottom ?? 0) + 8
     setTooltipPos({ left, top, side })
-  }, [isBtnDisabled])
+  }, [canShowTooltip])
 
   const hideTooltip = useCallback(() => {
     setTooltipPos(null)
@@ -740,11 +739,8 @@ export function ApsisRegenerateAction({
   if (!isLastTurn) return null
   if (running && !regenerating) return null
 
-  const showRegenerateButton = !hasTools
+  const showRegenerateButton = true
   const showPager = totalVersions > 1
-  if (!showRegenerateButton && !showPager && !errorState) {
-    return null
-  }
 
   const rootClass = className ? `${styles.root} ${className}` : styles.root
   const currentHuman = effectiveIndex + 1
@@ -752,9 +748,11 @@ export function ApsisRegenerateAction({
     current: currentHuman,
     total: totalVersions,
   })
-  const regenLabel = regenerating
-    ? t('chat.message.regenerating')
-    : t('chat.message.regenerate')
+  const regenLabel = isToolBlocked
+    ? t('chat.message.regenerateToolTurnDisabled')
+    : regenerating
+      ? t('chat.message.regenerating')
+      : t('chat.message.regenerate')
 
   const resolveThemeAttr = (): string | undefined => {
     if (!rootRef.current || typeof rootRef.current.closest !== 'function') return undefined
@@ -766,7 +764,7 @@ export function ApsisRegenerateAction({
   }
 
   const tooltipNode =
-    tooltipPos && showRegenerateButton && !isBtnDisabled ? (
+    tooltipPos && showRegenerateButton && canShowTooltip ? (
       <span
         role="tooltip"
         className={styles.regenTooltip}
@@ -819,11 +817,15 @@ export function ApsisRegenerateAction({
         <button
           ref={btnRef}
           type="button"
-          className={styles.regenBtn}
+          className={
+            isToolBlocked ? `${styles.regenBtn} ${styles.regenBtnToolBlocked}` : styles.regenBtn
+          }
           data-apsis-regenerate-btn="true"
+          data-disabled-reason={isToolBlocked ? 'tools' : undefined}
           aria-label={regenLabel}
+          aria-disabled={isToolBlocked ? 'true' : undefined}
           aria-busy={regenerating}
-          disabled={isBtnDisabled}
+          disabled={isNativeDisabled}
           onPointerDown={event => {
             touchPointerRef.current = event.pointerType === 'touch'
           }}
@@ -846,7 +848,11 @@ export function ApsisRegenerateAction({
             touchPointerRef.current = false
             hideTooltip()
           }}
-          onClick={() => {
+          onClick={event => {
+            if (isToolBlocked) {
+              event.preventDefault()
+              return
+            }
             hideTooltip()
             void handleRegenerate()
           }}

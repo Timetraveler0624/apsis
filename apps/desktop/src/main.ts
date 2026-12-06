@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -17,15 +17,21 @@ import {
   Tray,
 } from 'electron'
 import {
+  computeNextZoomFactor,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
+  DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DESKTOP_APP_NAME,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   isTrustedMainFrameIpcSender,
+  migrateLegacyDesktopPrefsIfNeeded,
+  resolveDesktopUserDataTarget,
+  resolveZoomActionFromInput,
 } from './desktop-bridge.js'
 import { createApsisOrbitIconPng } from './icon.js'
 
@@ -117,11 +123,32 @@ function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
 
 const flags = parseDesktopFlags(process.argv.slice(2))
 
-const customUserDataDir = flags.userDataDir ?? process.env.APSIS_USER_DATA_DIR
-if (customUserDataDir !== undefined) {
-  mkdirSync(customUserDataDir, { recursive: true })
-  app.setPath('userData', resolve(customUserDataDir))
+app.setName(DESKTOP_APP_NAME)
+const appDataDir = app.getPath('appData')
+const userDataTarget = resolveDesktopUserDataTarget({
+  mode: flags.mode,
+  smoke: flags.smoke,
+  explicitUserDataDir: flags.userDataDir ?? process.env.APSIS_USER_DATA_DIR,
+  appDataDir,
+})
+mkdirSync(userDataTarget.userDataDir, { recursive: true })
+app.setPath('userData', userDataTarget.userDataDir)
+if (userDataTarget.shouldMigrateLegacyPrefs) {
+  migrateLegacyDesktopPrefsIfNeeded({
+    appDataDir,
+    targetUserDataDir: userDataTarget.userDataDir,
+  })
 }
+
+function cleanupEphemeralUserDataDir(): void {
+  if (!userDataTarget.isEphemeral) return
+  try {
+    rmSync(userDataTarget.userDataDir, { recursive: true, force: true })
+  } catch {
+    // Ignore transient OS locks on Chromium profile files during shutdown
+  }
+}
+
 if (flags.smoke) {
   app.disableHardwareAcceleration()
 }
@@ -332,6 +359,7 @@ async function bootstrapDesktop(): Promise<void> {
   } catch (error) {
     console.error('[apsis-desktop] Failed to start managed Host:', error)
     await currentHost.shutdown()
+    cleanupEphemeralUserDataDir()
     app.exit(1)
     return
   }
@@ -391,7 +419,19 @@ async function bootstrapDesktop(): Promise<void> {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      zoomFactor: DEFAULT_DESKTOP_ZOOM_FACTOR,
     },
+  })
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    const action = resolveZoomActionFromInput(input)
+    if (!action || !mainWindow || mainWindow.isDestroyed()) return
+    event.preventDefault()
+    const nextZoomFactor = computeNextZoomFactor(
+      mainWindow.webContents.getZoomFactor(),
+      action,
+    )
+    mainWindow.webContents.setZoomFactor(nextZoomFactor)
   })
 
   const preloadErrors: string[] = []
@@ -565,6 +605,7 @@ async function bootstrapDesktop(): Promise<void> {
     tray?.destroy()
     tray = null
     await currentHost.shutdown()
+    cleanupEphemeralUserDataDir()
   }
 
   app.on('before-quit', (event) => {
@@ -646,6 +687,9 @@ async function bootstrapDesktop(): Promise<void> {
           port: hostInfo.port,
           homeDir: hostInfo.homeDir,
           agentsHomeDir: hostInfo.agentsHomeDir,
+          appName: app.getName(),
+          userDataDir: app.getPath('userData'),
+          zoomFactor: mainWindow.webContents.getZoomFactor(),
           trayActive: tray !== null,
           registeredHotkey,
           pageTitle,

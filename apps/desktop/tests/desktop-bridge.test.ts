@@ -1,23 +1,32 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  computeNextZoomFactor,
   createDesktopDirectoryPicker,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createLocalFontsPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
+  DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DESKTOP_APP_NAME,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_PREFS_FILENAME,
   getDesktopPrefsPath,
   isTrustedMainFrameIpcSender,
+  MAX_DESKTOP_ZOOM_FACTOR,
   MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
   MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH,
   MAX_PICK_DIRECTORY_TITLE_LENGTH,
+  migrateLegacyDesktopPrefsIfNeeded,
+  MIN_DESKTOP_ZOOM_FACTOR,
   normalizeAndValidateAccelerator,
   normalizePickDirectoryOptions,
   readDesktopPrefs,
+  resolveDesktopUserDataTarget,
   resolveInitialDesktopHotkey,
+  resolveZoomActionFromInput,
   writeDesktopPrefsAtomic,
   type GlobalShortcutRegistrarLike,
   type OpenDirectoryDialogOptions,
@@ -654,5 +663,294 @@ describe('apps/desktop native folder picker IPC helpers', () => {
       path: 'D:\\workspace\\picked',
     })
     expect(showOpenDialog).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('W-11 isolated userData resolution & one-time safe legacy prefs migration', () => {
+  it('resolves dedicated appData/Apsis for dev/custom, isolated temp dir for clean/smoke, and respects explicit overrides', () => {
+    const appDataDir = makeTempDir('apsis-appdata-')
+    const tempRootDir = makeTempDir('apsis-tmp-root-')
+    const explicitDir = join(tempRootDir, 'explicit-profile')
+
+    // Explicit --user-data-dir / APSIS_USER_DATA_DIR always takes precedence with no migration
+    for (const mode of ['dev', 'custom', 'clean'] as const) {
+      const explicitTarget = resolveDesktopUserDataTarget({
+        mode,
+        smoke: mode === 'clean',
+        explicitUserDataDir: explicitDir,
+        appDataDir,
+        tempRootDir,
+      })
+      expect(explicitTarget).toEqual({
+        userDataDir: resolve(explicitDir),
+        source: 'explicit',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: false,
+      })
+    }
+
+    // dev & custom without explicit override -> appData/Apsis + eligible for one-time migration
+    for (const mode of ['dev', 'custom'] as const) {
+      const target = resolveDesktopUserDataTarget({
+        mode,
+        smoke: false,
+        explicitUserDataDir: '   ',
+        appDataDir,
+        tempRootDir,
+      })
+      expect(target).toEqual({
+        userDataDir: resolve(appDataDir, DESKTOP_APP_NAME),
+        source: 'apsis',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: true,
+      })
+    }
+
+    // clean mode without explicit override -> isolated ephemeral temp dir, never migrates
+    const cleanTarget = resolveDesktopUserDataTarget({
+      mode: 'clean',
+      smoke: false,
+      appDataDir,
+      tempRootDir,
+    })
+    expect(cleanTarget.source).toBe('ephemeral')
+    expect(cleanTarget.isEphemeral).toBe(true)
+    expect(cleanTarget.shouldMigrateLegacyPrefs).toBe(false)
+    expect(existsSync(cleanTarget.userDataDir)).toBe(true)
+    expect(cleanTarget.userDataDir).not.toBe(resolve(appDataDir, DESKTOP_APP_NAME))
+    expect(cleanTarget.userDataDir).not.toBe(resolve(appDataDir, 'Electron'))
+
+    // smoke flag even in dev mode -> isolated ephemeral temp dir, never migrates
+    const smokeTarget = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: true,
+      appDataDir,
+      tempRootDir,
+    })
+    expect(smokeTarget.source).toBe('ephemeral')
+    expect(smokeTarget.isEphemeral).toBe(true)
+    expect(smokeTarget.shouldMigrateLegacyPrefs).toBe(false)
+    expect(existsSync(smokeTarget.userDataDir)).toBe(true)
+    expect(smokeTarget.userDataDir).not.toBe(cleanTarget.userDataDir)
+  })
+
+  it('migrates ONLY desktop-prefs.json from legacy Electron dir and never copies Chromium Preferences or zoom state', () => {
+    const appDataDir = makeTempDir('apsis-migrate-appdata-')
+    const legacyDir = join(appDataDir, 'Electron')
+    const targetDir = join(appDataDir, DESKTOP_APP_NAME)
+    mkdirSync(legacyDir, { recursive: true })
+
+    // Populate legacy Electron dir with both desktop-prefs.json and stale Chromium Preferences
+    writeFileSync(
+      join(legacyDir, DESKTOP_PREFS_FILENAME),
+      JSON.stringify({ globalHotkey: 'Ctrl+Alt+A', extraIgnored: true }, null, 2),
+      'utf8',
+    )
+    writeFileSync(
+      join(legacyDir, 'Preferences'),
+      JSON.stringify({
+        partition: { per_host_zoom_levels: { '127.0.0.1': -0.8272 } },
+      }),
+      'utf8',
+    )
+    writeFileSync(join(legacyDir, 'Local State'), '{"stale":true}', 'utf8')
+
+    const first = migrateLegacyDesktopPrefsIfNeeded({
+      appDataDir,
+      targetUserDataDir: targetDir,
+    })
+    expect(first.migrated).toBe(true)
+    expect(first.reason).toBe('migrated')
+    expect(readDesktopPrefs(targetDir)).toEqual({ globalHotkey: 'Ctrl+Alt+A' })
+
+    // ONLY desktop-prefs.json exists in the new Apsis userData directory
+    expect(readdirSync(targetDir)).toEqual([DESKTOP_PREFS_FILENAME])
+    expect(existsSync(join(targetDir, 'Preferences'))).toBe(false)
+    expect(existsSync(join(targetDir, 'Local State'))).toBe(false)
+
+    // Subsequent call is a clean no-op and never overwrites updated Apsis prefs
+    writeDesktopPrefsAtomic(targetDir, { globalHotkey: 'Alt+Shift+Z' })
+    const second = migrateLegacyDesktopPrefsIfNeeded({
+      appDataDir,
+      targetUserDataDir: targetDir,
+    })
+    expect(second.migrated).toBe(false)
+    expect(second.reason).toBe('target-exists')
+    expect(readDesktopPrefs(targetDir)).toEqual({ globalHotkey: 'Alt+Shift+Z' })
+  })
+
+  it('handles explicit null globalHotkey, missing legacy prefs, corrupt legacy JSON, and same-dir guards safely', () => {
+    const appDataDir = makeTempDir('apsis-migrate-edge-')
+    const legacyDir = join(appDataDir, 'Electron')
+    const targetDir = join(appDataDir, DESKTOP_APP_NAME)
+    mkdirSync(legacyDir, { recursive: true })
+
+    // Same-dir guard (including Windows case-insensitivity)
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({
+        appDataDir,
+        targetUserDataDir: join(appDataDir, 'electron'),
+        platform: 'win32',
+      }),
+    ).toMatchObject({ migrated: false, reason: 'same-dir' })
+
+    // Missing legacy desktop-prefs.json (even when Preferences exists) -> no-op
+    writeFileSync(join(legacyDir, 'Preferences'), '{"zoom":-0.8}', 'utf8')
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: false, reason: 'legacy-missing' })
+    expect(existsSync(getDesktopPrefsPath(targetDir))).toBe(false)
+
+    // Corrupt legacy JSON -> skipped without writing corrupt target
+    writeFileSync(join(legacyDir, DESKTOP_PREFS_FILENAME), '{not-valid-json', 'utf8')
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: false, reason: 'invalid-legacy-prefs' })
+    expect(existsSync(getDesktopPrefsPath(targetDir))).toBe(false)
+
+    // Non-object JSON -> skipped
+    writeFileSync(join(legacyDir, DESKTOP_PREFS_FILENAME), '["array"]', 'utf8')
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: false, reason: 'invalid-legacy-prefs' })
+
+    // Explicitly disabled hotkey (`globalHotkey: null`) migrates faithfully
+    writeFileSync(
+      join(legacyDir, DESKTOP_PREFS_FILENAME),
+      JSON.stringify({ globalHotkey: null }),
+      'utf8',
+    )
+    expect(
+      migrateLegacyDesktopPrefsIfNeeded({ appDataDir, targetUserDataDir: targetDir }),
+    ).toMatchObject({ migrated: true, reason: 'migrated' })
+    expect(readDesktopPrefs(targetDir)).toEqual({ globalHotkey: null })
+  })
+})
+
+describe('W-11 desktop zoom keyboard shortcuts & step clamping', () => {
+  it('computes exact 0.1 zoom steps clamped to [0.5, 2.0] and resets cleanly to 1.0', () => {
+    expect(DEFAULT_DESKTOP_ZOOM_FACTOR).toBe(1.0)
+    expect(MIN_DESKTOP_ZOOM_FACTOR).toBe(0.5)
+    expect(MAX_DESKTOP_ZOOM_FACTOR).toBe(2.0)
+
+    let zoom = DEFAULT_DESKTOP_ZOOM_FACTOR
+    const expectedUp = [1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0, 2.0]
+    for (const expected of expectedUp) {
+      zoom = computeNextZoomFactor(zoom, 'in')
+      expect(zoom).toBe(expected)
+    }
+
+    expect(computeNextZoomFactor(zoom, 'reset')).toBe(1.0)
+
+    zoom = 1.0
+    const expectedDown = [0.9, 0.8, 0.7, 0.6, 0.5, 0.5]
+    for (const expected of expectedDown) {
+      zoom = computeNextZoomFactor(zoom, 'out')
+      expect(zoom).toBe(expected)
+    }
+
+    // Recovers cleanly from non-finite or non-positive zoom inputs
+    expect(computeNextZoomFactor(Number.NaN, 'in')).toBe(1.1)
+    expect(computeNextZoomFactor(0, 'out')).toBe(0.9)
+    expect(computeNextZoomFactor(-1, 'reset')).toBe(1.0)
+  })
+
+  it('maps Ctrl/Cmd + = / + / numadd / - / numsub / 0 / num0 while ignoring Alt, keyUp, and Shift+0', () => {
+    // Windows / Linux Ctrl shortcuts
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal', control: true }, 'win32'),
+    ).toBe('in')
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: '+', code: 'Equal', control: true, shift: true },
+        'win32',
+      ),
+    ).toBe('in')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '+', code: 'NumpadAdd', control: true }, 'linux'),
+    ).toBe('in')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: 'numadd', control: true }, 'win32'),
+    ).toBe('in')
+    // Active IME (e.g. Chinese Pinyin) may report key: 'Process' with physical code 'Equal'
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: 'Process', code: 'Equal', control: true },
+        'win32',
+      ),
+    ).toBe('in')
+
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '-', code: 'Minus', control: true }, 'win32'),
+    ).toBe('out')
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: '_', code: 'Minus', control: true, shift: true },
+        'win32',
+      ),
+    ).toBe('out')
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: '-', code: 'NumpadSubtract', control: true },
+        'linux',
+      ),
+    ).toBe('out')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: 'numsub', control: true }, 'win32'),
+    ).toBe('out')
+
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '0', code: 'Digit0', control: true }, 'win32'),
+    ).toBe('reset')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '0', code: 'Numpad0', control: true }, 'win32'),
+    ).toBe('reset')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: 'num0', control: true }, 'win32'),
+    ).toBe('reset')
+
+    // macOS Cmd shortcuts
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal', meta: true }, 'darwin'),
+    ).toBe('in')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '-', code: 'Minus', meta: true }, 'darwin'),
+    ).toBe('out')
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '0', code: 'Digit0', meta: true }, 'darwin'),
+    ).toBe('reset')
+    // Wrong OS primary modifier is ignored
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal', control: true }, 'darwin'),
+    ).toBeNull()
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal', meta: true }, 'win32'),
+    ).toBeNull()
+
+    // Alt modifier, keyUp, Shift+0, and plain keys are ignored
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: '=', code: 'Equal', control: true, alt: true },
+        'win32',
+      ),
+    ).toBeNull()
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: '0', code: 'Digit0', meta: true, alt: true },
+        'darwin',
+      ),
+    ).toBeNull()
+    expect(
+      resolveZoomActionFromInput({ type: 'keyUp', key: '=', code: 'Equal', control: true }, 'win32'),
+    ).toBeNull()
+    expect(
+      resolveZoomActionFromInput(
+        { type: 'keyDown', key: ')', code: 'Digit0', control: true, shift: true },
+        'win32',
+      ),
+    ).toBeNull()
+    expect(
+      resolveZoomActionFromInput({ type: 'keyDown', key: '=', code: 'Equal' }, 'win32'),
+    ).toBeNull()
   })
 })

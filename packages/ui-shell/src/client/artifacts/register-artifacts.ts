@@ -139,7 +139,7 @@ export interface ArtifactsControllerHandle {
       readonly meta?: string
       readonly origin?: 'chat' | 'document'
     },
-  ) => void
+  ) => boolean
   readonly dispose: () => void
 }
 
@@ -330,7 +330,7 @@ export function createArtifactsController(
       readonly meta?: string
       readonly origin?: 'chat' | 'document'
     },
-  ): void => {
+  ): boolean => {
     const sr = liveSidebarRight ?? resolveSidebarRight(ctx)
     const resolvedSessionId = sessionId ?? sr?.mounted?.getSnapshot?.()
     const sessionKey = normalizeArtifactSessionKey(resolvedSessionId)
@@ -348,10 +348,13 @@ export function createArtifactsController(
         sr.openTab(APSIS_ARTIFACT_TAB_KIND, {
           params: { fingerprint: fp },
         })
+        return true
       } catch {
-        // Host rightbar may not yet be mounted for blank sessions.
+        // Host rightbar may not yet be mounted/adopted for the newly opened session.
+        return false
       }
     }
+    return false
   }
 
   // 1. Register `conversation.chat.markdown.fence` HOC layers

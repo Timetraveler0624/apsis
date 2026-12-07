@@ -916,6 +916,34 @@
     padding-left: calc(var(--apsis-frame-gap) + var(--apsis-rail-w) + var(--apsis-space-4));
   }
 
+  /* ── Step 5D Posture: atlas (true full-bleed 3D cosmos bleeding behind floating crystal glass rail & drawer) ── */
+  .app[data-apsis-posture='atlas'] {
+    overflow: clip;
+  }
+
+  .app[data-apsis-posture='atlas'] .far {
+    visibility: hidden;
+  }
+
+  .app[data-apsis-posture='atlas'] .main,
+  .app[data-apsis-posture='atlas'][data-apsis-rightbar-mode] .main {
+    grid-column: 1 / -1;
+    padding-left: 0;
+    overflow: clip;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .app[data-apsis-posture='atlas'] .rightbarCardWrap,
+  .app[data-apsis-posture='atlas'] .rightbarHost,
+  .app[data-apsis-posture='atlas'] .panelBackdrop,
+  .app[data-apsis-posture='atlas'] .dragHandle {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
   .pageShell {
     width: min(
       calc(100% - var(--apsis-space-6)),

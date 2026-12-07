@@ -46,6 +46,7 @@ import { ApsisThemePresenter, type ThemeSnapshotLike } from './theme/theme-prese
 import { ApsisMetalContextKeeper, cleanupMetalFxStyleResidue } from './fx/index.js'
 import {
   createApsisStoreHooks,
+  normalizeApsisSessionId,
   readApsisClients,
   readLiveSessionBlank,
   registerBatch1ChatSlots,
@@ -53,7 +54,6 @@ import {
   type ApsisTriggersSnapshotLike,
 } from './chat/index.js'
 import {
-  ApsisAtlasPlaceholder,
   ApsisRainGlassCanvas,
   ApsisWindowEnvironmentPopover,
   createApsisHeroFrameSlot,
@@ -62,6 +62,7 @@ import {
   type AwayMemoryPanelTarget,
   type WindowEnvironmentStore,
 } from './home/index.js'
+import { ApsisStarAtlas3D, type AtlasMoonItem } from './atlas/index.js'
 import type { NavigationSessionItem } from './navigation/index.js'
 import {
   ApsisBtwFloatingOverlay,
@@ -69,7 +70,7 @@ import {
   createRightWingController,
 } from './wing/index.js'
 import { registerBatch2PrismSlots } from './prism/index.js'
-import { registerArtifacts } from './artifacts/index.js'
+import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
 import {
   AppearanceProvider,
   ApsisSettingsPage,
@@ -142,6 +143,7 @@ export * from './prism/index.js'
 export * from './settings/index.js'
 export * from './memory-page/index.js'
 export * from './lounge/index.js'
+export * from './atlas/index.js'
 export * from './shell/desktop-notifications.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -196,6 +198,7 @@ interface StoredSlotEntryLike {
 }
 
 interface SidebarRightControllerLike {
+  readonly mounted?: HostObservable<string | undefined>
   isExpanded(): boolean
   toggleExpanded(): void
   commandTarget(element?: Element | null): unknown
@@ -431,6 +434,7 @@ interface ConnectedShellBodyProps {
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
   readonly onOpenSession?: (sessionId: string) => void | Promise<void>
+  readonly onOpenArtifactInFocus?: (sessionId: string, moon: AtlasMoonItem) => void
   readonly t: ShellTranslate
 }
 
@@ -446,6 +450,7 @@ function ConnectedApsisShellBody({
   appearanceStore,
   onOpenLoungeRoom,
   onOpenSession,
+  onOpenArtifactInFocus,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -587,6 +592,7 @@ function ConnectedApsisShellBody({
   useEffect(() => {
     if (typeof window === 'undefined') return
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (layoutStore.getState().posture === 'atlas') return
       const action = resolveRightbarEscapeAction(
         event,
         rightbarRef.current,
@@ -748,10 +754,6 @@ function ConnectedApsisShellBody({
     layoutStore.setFloatingDrawerOpen(false)
   }, [layoutStore])
 
-  const handleBackFromAtlas = useCallback(() => {
-    layoutStore.setPosture('focus')
-  }, [layoutStore])
-
   const spatialBridge = useSpatialShellBridge({
     ctx,
     layoutStore,
@@ -829,8 +831,34 @@ function ConnectedApsisShellBody({
   )
 
   const effectiveMainContent =
-    layoutState.posture === 'atlas' ? (
-      <ApsisAtlasPlaceholder onReturnToWorkspace={handleBackFromAtlas} t={t} />
+    layoutState.posture === 'atlas' && activePanelId === null ? (
+      <ApsisStarAtlas3D
+        ctx={ctx}
+        sessions={spatialBridge.atlasBridge.sessions}
+        characters={spatialBridge.atlasBridge.characters}
+        workspaces={spatialBridge.atlasBridge.workspaces}
+        archivedSessionIds={spatialBridge.atlasBridge.archivedSessionIds}
+        catalogReady={spatialBridge.atlasBridge.catalogReady}
+        agentsSnapshot={spatialBridge.atlasBridge.agentsSnapshot}
+        memorySnapshot={spatialBridge.atlasBridge.memorySnapshot}
+        groupChatSnapshot={spatialBridge.atlasBridge.groupChatSnapshot}
+        triggersSnapshot={spatialBridge.atlasBridge.triggersSnapshot}
+        btwSnapshot={spatialBridge.atlasBridge.btwSnapshot}
+        hostSessionRunningById={spatialBridge.atlasBridge.hostSessionRunningById}
+        drawerPinned={layoutState.drawerPinned && !geometry.isDrawer}
+        hoveredDrawerSessionId={spatialBridge.atlasBridge.hoveredDrawerSessionId}
+        navigationCommand={spatialBridge.atlasBridge.navigationCommand}
+        onCollapseUnpinnedDrawer={handleCloseFloatingDrawer}
+        onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
+        onOpenArtifactInFocus={onOpenArtifactInFocus}
+        onArchiveSession={spatialBridge.atlasBridge.onArchiveSession}
+        onUnarchiveSession={spatialBridge.atlasBridge.onUnarchiveSession}
+        onRestoreAndOpenSession={spatialBridge.atlasBridge.onRestoreAndOpenSession}
+        loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
+        previewDeleteSession={spatialBridge.atlasBridge.previewDeleteSession}
+        deleteSession={spatialBridge.atlasBridge.deleteSession}
+        t={t}
+      />
     ) : (
       mainContent
     )
@@ -1368,6 +1396,93 @@ export function apply(ctx: ClientContextLike): void {
     })
     const heroNavigationBridge = createHeroNavigationBridge()
 
+    let artifactsControllerRef: ArtifactsControllerHandle | null = null
+    let artifactOpenSeq = 0
+    let cancelPendingArtifactOpen: (() => void) | null = null
+    const openArtifactInFocus = (sessionId: string, moon: AtlasMoonItem): void => {
+      const trimmed = sessionId.trim()
+      if (!trimmed) return
+      const targetNorm = normalizeApsisSessionId(trimmed)
+      const entry = moon.artifactEntry
+      const kind = moon.artifactKind ?? entry?.kind
+      const code = entry?.code ?? moon.snippet ?? ''
+      const lang =
+        moon.artifactLang ?? entry?.lang ?? (kind === 'mermaid' ? 'mermaid' : 'html')
+
+      cancelPendingArtifactOpen?.()
+      cancelPendingArtifactOpen = null
+      const mySeq = ++artifactOpenSeq
+
+      let openResult: void | Promise<void>
+      try {
+        openResult = openHomeSession(trimmed)
+      } catch {
+        return
+      }
+      if (!kind || !code.trim()) return
+
+      const payload = {
+        kind,
+        lang,
+        code,
+        ...(entry?.meta ? { meta: entry.meta } : {}),
+        origin: 'chat' as const,
+      }
+
+      const scheduleAdoptedOpen = (): void => {
+        if (artifactOpenSeq !== mySeq) return
+        const sr = getSidebarRight()
+        const matchesMounted = (): boolean => {
+          const mounted = sr?.mounted?.getSnapshot?.()
+          if (!mounted) return false
+          return mounted === trimmed || normalizeApsisSessionId(mounted) === targetNorm
+        }
+        const tryOpen = (): boolean => {
+          if (artifactOpenSeq !== mySeq || !artifactsControllerRef) return true
+          if (sr?.mounted && !matchesMounted()) return false
+          return artifactsControllerRef.openInCanvas(trimmed, payload)
+        }
+
+        if (tryOpen()) return
+        if (!sr?.mounted) return
+
+        let unsubMounted: (() => void) | null = null
+        let pollTimer: ReturnType<typeof setInterval> | null = null
+        let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+        const cleanup = (): void => {
+          unsubMounted?.()
+          unsubMounted = null
+          if (pollTimer !== null) {
+            clearInterval(pollTimer)
+            pollTimer = null
+          }
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer)
+            timeoutTimer = null
+          }
+          if (cancelPendingArtifactOpen === cleanup) {
+            cancelPendingArtifactOpen = null
+          }
+        }
+        cancelPendingArtifactOpen = cleanup
+
+        const attempt = (): void => {
+          if (tryOpen()) cleanup()
+        }
+        unsubMounted = sr.mounted.subscribe(attempt)
+        pollTimer = setInterval(attempt, 40)
+        timeoutTimer = setTimeout(cleanup, 2500)
+      }
+
+      if (openResult && typeof (openResult as Promise<void>).then === 'function') {
+        void (openResult as Promise<void>).then(scheduleAdoptedOpen, () => {
+          // Do not open an artifact into the wrong session when navigation rejects.
+        })
+      } else {
+        scheduleAdoptedOpen()
+      }
+    }
+
     const ApsisRootShell = (props: RootShellProps): ReactNode => {
       const t = resolveT(props.t)
       return (
@@ -1387,6 +1502,7 @@ export function apply(ctx: ClientContextLike): void {
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
                 onOpenSession={openHomeSession}
+                onOpenArtifactInFocus={openArtifactInFocus}
                 t={t}
               />
             </WindowEnvironmentProvider>
@@ -1707,9 +1823,14 @@ export function apply(ctx: ClientContextLike): void {
       resolveT,
     })
 
-    const disposeArtifacts = registerArtifacts(ctx, {
+    const artifactsController = createArtifactsController(ctx, {
       resolveT,
     })
+    artifactsControllerRef = artifactsController
+    const disposeArtifacts = (): void => {
+      artifactsControllerRef = null
+      artifactsController.dispose()
+    }
 
     // Step 5B: Reactive service readiness listener + Desktop notification click-ack + Browser fallback + Global presence-return
     const serviceReadyListeners = new Set<() => void>()
@@ -1800,6 +1921,9 @@ export function apply(ctx: ClientContextLike): void {
       disposeServiceReadyEvent?.()
       serviceReadyListeners.clear()
       disposeArtifacts()
+      cancelPendingArtifactOpen?.()
+      cancelPendingArtifactOpen = null
+      artifactOpenSeq += 1
       disposePrismSlots()
       disposeRightWing()
       disposeHeroFrame()

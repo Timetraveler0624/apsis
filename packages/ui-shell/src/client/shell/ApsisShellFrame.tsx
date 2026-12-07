@@ -475,7 +475,11 @@ export function ApsisShellView({
     !isDockedFloatingCard &&
     (enteringDockedEnter || dockedEnterActive)
 
-  const effectiveDockedTrackW = activeFsTransition?.holdDockedTrackW ?? geometry.dockedTrackW
+  const isAtlasPosture = effectivePosture === 'atlas'
+  const effectiveRightbarMode: RightbarMode = isAtlasPosture ? 'collapsed' : rightbarMode
+  const effectiveDockedTrackW = isAtlasPosture
+    ? 0
+    : activeFsTransition?.holdDockedTrackW ?? geometry.dockedTrackW
   const scrimCenterX =
     activeFsTransition?.holdDockedTrackW !== null &&
     activeFsTransition?.holdDockedTrackW !== undefined
@@ -759,11 +763,11 @@ export function ApsisShellView({
       data-apsis-sidebar-collapsed={sidebarCollapsed ? 'true' : undefined}
       data-apsis-sidebar-drawer={isDrawer ? 'true' : undefined}
       data-apsis-drawer-open={isDrawer && drawerOpen ? 'true' : undefined}
-      data-apsis-rightbar-mode={rightbarMode}
-      data-apsis-rightbar-transition={rightbarTransitionAttr}
-      data-apsis-rightbar-transition-phase={activeFsTransition?.phase}
+      data-apsis-rightbar-mode={effectiveRightbarMode}
+      data-apsis-rightbar-transition={isAtlasPosture ? undefined : rightbarTransitionAttr}
+      data-apsis-rightbar-transition-phase={isAtlasPosture ? undefined : activeFsTransition?.phase}
       data-apsis-suppress-room-transition={
-        activeFsTransition?.suppressRoomTransition ? 'true' : undefined
+        !isAtlasPosture && activeFsTransition?.suppressRoomTransition ? 'true' : undefined
       }
       data-apsis-has-rightbar={
         rightbarContent !== undefined && rightbarContent !== null ? 'true' : undefined
@@ -921,8 +925,11 @@ export function ApsisShellView({
               effectivePosture === 'page' && css.mainPagePosture,
             )}
             data-apsis-slot="main"
-            aria-hidden={rightbarMode === 'fullscreen' || undefined}
-            {...inertProp((!isSpatialRail && isDrawer && drawerOpen) || rightbarMode === 'fullscreen')}
+            aria-hidden={(!isAtlasPosture && rightbarMode === 'fullscreen') || undefined}
+            {...inertProp(
+              (!isSpatialRail && isDrawer && drawerOpen) ||
+                (!isAtlasPosture && rightbarMode === 'fullscreen'),
+            )}
           >
             {(leadingMounted || (isSpatialRail && sidebarCollapsed)) && (
               <div
@@ -1087,7 +1094,8 @@ export function ApsisShellView({
               data-apsis-rightbar-docked-entering={isDockedEntering ? 'true' : undefined}
               data-apsis-rightbar-transition={rightbarTransitionAttr}
               style={rightbarHostStyle}
-              {...inertProp(!isSpatialRail && isDrawer && drawerOpen)}
+              aria-hidden={isAtlasPosture || undefined}
+              {...inertProp(isAtlasPosture || (!isSpatialRail && isDrawer && drawerOpen))}
             >
               <div
                 className={cx(css.rightbarInner, useCardWrap && css.rightbarInnerCard)}
@@ -1098,7 +1106,8 @@ export function ApsisShellView({
             </aside>
           </div>
 
-          {(rightbarMode === 'docked' || rightbarMode === 'float') &&
+          {!isAtlasPosture &&
+            (rightbarMode === 'docked' || rightbarMode === 'float') &&
             activeFsTransition === null &&
             onRightbarResizeStart &&
             onRightbarResizeDelta &&

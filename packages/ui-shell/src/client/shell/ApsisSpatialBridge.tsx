@@ -14,8 +14,19 @@ import {
   normalizeApsisSessionId,
   readApsisClients,
   resolveSessionAgentView,
+  type ApsisAgentProfileSnapshotLike,
+  type ApsisBtwSnapshotLike,
+  type ApsisDeleteSessionPreviewLike,
+  type ApsisDeleteSessionResultLike,
+  type ApsisGroupChatSnapshotLike,
+  type ApsisMemorySnapshotLike,
   type ApsisServiceLookupLike,
+  type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
+import type {
+  AtlasNavigationCommand,
+  AtlasWorkspaceDescriptor,
+} from '../atlas/index.js'
 import type { ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import {
@@ -25,6 +36,7 @@ import {
   extractArchivedMessagesFromRecords,
   type ArchivedSessionHistoryPage,
   type LeftRailActiveId,
+  type NavigationCharacterItem,
   type NavigationSessionItem,
   type SessionDrawerScope,
 } from '../navigation/index.js'
@@ -71,6 +83,7 @@ interface HostSessionSummaryLike {
 interface HostSessionListStateLike {
   readonly ids?: readonly string[]
   readonly byId?: Readonly<Record<string, HostSessionSummaryLike | undefined>>
+  readonly phase?: string
 }
 
 interface HostSessionsServiceLike {
@@ -128,6 +141,7 @@ interface HostWorkspaceSnapshotLike {
   readonly items?: readonly HostWorkspaceItemLike[]
   readonly archivedSessionIds?: readonly string[]
   readonly pinnedSessionIds?: readonly string[]
+  readonly phase?: string
 }
 
 interface HostWorkspacesServiceLike {
@@ -481,6 +495,48 @@ export interface UseSpatialShellBridgeOptions {
   readonly t: ShellTranslate
 }
 
+export interface SpatialAtlasCatalogReadiness {
+  readonly sessionsReady: boolean
+  readonly workspacesReady: boolean
+  readonly groupChatReady: boolean
+}
+
+export interface SpatialAtlasBridgeData {
+  readonly sessions: readonly NavigationSessionItem[]
+  readonly characters: readonly NavigationCharacterItem[]
+  readonly workspaces: readonly AtlasWorkspaceDescriptor[]
+  readonly archivedSessionIds: ReadonlySet<string>
+  readonly catalogReady: SpatialAtlasCatalogReadiness
+  readonly agentsSnapshot: ApsisAgentProfileSnapshotLike | null
+  readonly memorySnapshot: ApsisMemorySnapshotLike | null
+  readonly groupChatSnapshot: ApsisGroupChatSnapshotLike | null
+  readonly triggersSnapshot: ApsisTriggersSnapshotLike | null
+  readonly btwSnapshot: ApsisBtwSnapshotLike | null
+  readonly hostSessionRunningById: ReadonlyMap<string, boolean>
+  readonly hoveredDrawerSessionId: string | null
+  readonly navigationCommand: AtlasNavigationCommand | null
+  readonly onOpenSessionFocus: (sessionId: string, isGroup: boolean) => void
+  readonly onArchiveSession: (sessionId: string) => Promise<void>
+  readonly onUnarchiveSession: (sessionId: string) => Promise<void>
+  readonly onRestoreAndOpenSession: (sessionId: string) => Promise<void>
+  readonly loadArchivedHistory: (
+    sessionId: string,
+    options?: { readonly beforeSeq?: number },
+  ) => Promise<ArchivedSessionHistoryPage>
+  readonly previewDeleteSession: (
+    sessionId: string,
+    agentId?: string,
+  ) => Promise<ApsisDeleteSessionPreviewLike>
+  readonly deleteSession: (
+    sessionId: string,
+    options?: {
+      readonly agentId?: string
+      readonly forbidLive?: boolean
+      readonly activeSessionId?: string
+    },
+  ) => Promise<ApsisDeleteSessionResultLike | void>
+}
+
 export interface SpatialShellBridgeResult {
   readonly railContent: ReactNode
   readonly sessionDrawerContent: ReactNode
@@ -492,6 +548,8 @@ export interface SpatialShellBridgeResult {
   readonly navigationSessionsStore: HostObservable<readonly NavigationSessionItem[]>
   /** Opens a specific Lounge room (delegating to `onOpenLoungeRoom` when provided, else selecting `'apsis-lounge'`). */
   readonly openLoungeRoom: (sessionId: string) => void
+  /** Live Star Atlas 3D data & bidirectional navigation bridge. */
+  readonly atlasBridge: SpatialAtlasBridgeData
 }
 
 /**
@@ -544,6 +602,16 @@ export function useSpatialShellBridge({
   // Decoupled from `activeRailId`: hovering character B previews B in the drawer ONLY,
   // never mutating `activeRailId` so clicking B reliably switches to B's latest session.
   const [drawerCharacterId, setDrawerCharacterId] = useState<string | null>(null)
+  const [hoveredDrawerSessionId, setHoveredDrawerSessionId] = useState<string | null>(null)
+  const [atlasNavCommand, setAtlasNavCommand] = useState<AtlasNavigationCommand | null>(null)
+  const atlasNavSeqRef = useRef(0)
+
+  useEffect(() => {
+    if (posture !== 'atlas') {
+      setHoveredDrawerSessionId(null)
+      setAtlasNavCommand(null)
+    }
+  }, [posture])
 
   const newSessionSeqRef = useRef(0)
   const pendingBlankCleanupRef = useRef<(() => void) | null>(null)
@@ -769,14 +837,15 @@ export function useSpatialShellBridge({
     return found?.displayName ?? activeSessionAgent.displayName ?? t('chat.agent.fallbackName')
   }, [characters, drawerEffectiveCharacterId, activeSessionAgent.displayName, t])
 
-  // Sync top-level posture cleanly with host main panel / blank session phase (unless explicitly in atlas)
+  // Sync top-level posture cleanly with host main panel / blank session phase.
+  // Selecting an explicit host panel (e.g. Plugin Manager) must exit `'atlas'` into `'page'`.
   useEffect(() => {
     const current = layoutStore.getState().posture
-    if (current === 'atlas') return
     if (activePanelId !== null) {
       if (current !== 'page') layoutStore.setPosture('page')
       return
     }
+    if (current === 'atlas') return
     if (activeSessionBlank) {
       if (current !== 'home') layoutStore.setPosture('home')
       return
@@ -970,8 +1039,13 @@ export function useSpatialShellBridge({
   const handleSelectAtlas = useCallback(() => {
     layout.selectPanel(null)
     layoutStore.setFloatingDrawerOpen(false)
+    if (posture === 'atlas') {
+      atlasNavSeqRef.current += 1
+      setAtlasNavCommand({ seq: atlasNavSeqRef.current, kind: 'fly-galaxy' })
+      return
+    }
     layoutStore.setPosture('atlas')
-  }, [layout, layoutStore])
+  }, [layout, layoutStore, posture])
 
   const handleSelectLounge = useCallback(() => {
     if (!effectiveDrawerPinnedInFlow) {
@@ -1001,6 +1075,21 @@ export function useSpatialShellBridge({
 
   const handleSelectCharacter = useCallback(
     (agentId: string, latestSessionId: string | null) => {
+      if (posture === 'atlas') {
+        setDrawerCharacterId(agentId)
+        setDrawerScope('character')
+        if (!effectiveDrawerPinnedInFlow) {
+          layoutStore.setFloatingDrawerOpen(false)
+        }
+        atlasNavSeqRef.current += 1
+        setAtlasNavCommand({
+          seq: atlasNavSeqRef.current,
+          kind: 'fly-system',
+          targetId: agentId,
+        })
+        return
+      }
+
       const isAlreadyFocused =
         posture === 'focus' &&
         activePanelId === null &&
@@ -1101,9 +1190,9 @@ export function useSpatialShellBridge({
     }
   }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layoutStore])
 
-  const handleSelectSession = useCallback(
-    (sessionId: string) => {
-      if (isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot)) {
+  const handleOpenSessionFocus = useCallback(
+    (sessionId: string, isGroup = false) => {
+      if (isGroup || isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot)) {
         openLoungeRoom(sessionId)
         return
       }
@@ -1124,6 +1213,33 @@ export function useSpatialShellBridge({
       layoutStore,
       getClients,
       uiWorkspaceService,
+    ],
+  )
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      if (posture === 'atlas') {
+        if (!effectiveDrawerPinnedInFlow) {
+          layoutStore.setFloatingDrawerOpen(false)
+        }
+        void getClients().triggers?.markSessionRead?.(sessionId)
+        atlasNavSeqRef.current += 1
+        setAtlasNavCommand({
+          seq: atlasNavSeqRef.current,
+          kind: 'fly-planet',
+          targetId: sessionId,
+          openWindow: true,
+        })
+        return
+      }
+      handleOpenSessionFocus(sessionId, false)
+    },
+    [
+      posture,
+      effectiveDrawerPinnedInFlow,
+      layoutStore,
+      getClients,
+      handleOpenSessionFocus,
     ],
   )
 
@@ -1214,9 +1330,9 @@ export function useSpatialShellBridge({
   const handleRestoreAndOpenSession = useCallback(
     async (sessionId: string) => {
       await handleUnarchiveSession(sessionId)
-      handleSelectSession(sessionId)
+      handleOpenSessionFocus(sessionId, false)
     },
-    [handleUnarchiveSession, handleSelectSession],
+    [handleUnarchiveSession, handleOpenSessionFocus],
   )
 
   const handleLoadArchivedHistory = useCallback(
@@ -1524,6 +1640,7 @@ export function useSpatialShellBridge({
         onTogglePin={next => layoutStore.setDrawerPinned(next)}
         onNewSession={handleNewSession}
         onSelectSession={handleSelectSession}
+        onHoverSession={posture === 'atlas' ? setHoveredDrawerSessionId : undefined}
         onRenameSession={handleRenameSession}
         onTogglePinSession={handleTogglePinSession}
         onForkSession={handleForkSession}
@@ -1550,6 +1667,7 @@ export function useSpatialShellBridge({
       layoutStore,
       handleNewSession,
       handleSelectSession,
+      posture,
       handleRenameSession,
       handleTogglePinSession,
       handleForkSession,
@@ -1591,6 +1709,113 @@ export function useSpatialShellBridge({
     [posture, outlineItems, scrollContainerEl, resolveOutlineTurnElement, t],
   )
 
+  const hostSessionRunningById = useMemo<ReadonlyMap<string, boolean>>(() => {
+    const map = new Map<string, boolean>()
+    const byId = sessionsState?.byId
+    if (!byId) return map
+    for (const session of Object.values(byId)) {
+      if (!session?.id) continue
+      const running = Boolean(session.running)
+      map.set(session.id, running)
+      const norm = normalizeApsisSessionId(session.id)
+      if (norm) map.set(norm, running)
+    }
+    return map
+  }, [sessionsState])
+
+  const atlasWorkspaces = useMemo<readonly AtlasWorkspaceDescriptor[]>(() => {
+    const items = workspacesState?.items ?? []
+    return items.map(ws => ({
+      workspaceId: ws.workspaceId,
+      title: ws.title,
+      path: ws.path,
+    }))
+  }, [workspacesState])
+
+  const atlasArchivedSessionIds = useMemo<ReadonlySet<string>>(() => {
+    const set = new Set<string>()
+    for (const id of workspacesState?.archivedSessionIds ?? []) {
+      set.add(id)
+      const norm = normalizeApsisSessionId(id)
+      if (norm) set.add(norm)
+    }
+    return set
+  }, [workspacesState])
+
+  const hasGroupChatClient = Boolean(getClients().groupChat)
+  const atlasCatalogReady = useMemo<SpatialAtlasCatalogReadiness>(() => {
+    const sessionsReady = !sessionsService?.list
+      ? true
+      : sessionsState !== undefined &&
+        (typeof sessionsState.phase === 'string'
+          ? sessionsState.phase === 'ready'
+          : sessionsState.byId !== undefined)
+    const workspacesReady = !workspacesService?.list
+      ? true
+      : workspacesState !== undefined &&
+        (typeof workspacesState.phase === 'string' ? workspacesState.phase === 'ready' : true)
+    const groupChatReady = !hasGroupChatClient ? true : groupChatSnapshot !== null
+    return {
+      sessionsReady,
+      workspacesReady,
+      groupChatReady,
+    }
+  }, [
+    sessionsService?.list,
+    sessionsState,
+    workspacesService?.list,
+    workspacesState,
+    hasGroupChatClient,
+    groupChatSnapshot,
+  ])
+
+  const atlasBridge = useMemo<SpatialAtlasBridgeData>(
+    () => ({
+      sessions: navigationSessions,
+      characters,
+      workspaces: atlasWorkspaces,
+      archivedSessionIds: atlasArchivedSessionIds,
+      catalogReady: atlasCatalogReady,
+      agentsSnapshot,
+      memorySnapshot,
+      groupChatSnapshot,
+      triggersSnapshot,
+      btwSnapshot,
+      hostSessionRunningById,
+      hoveredDrawerSessionId,
+      navigationCommand: atlasNavCommand,
+      onOpenSessionFocus: handleOpenSessionFocus,
+      onArchiveSession: handleArchiveSession,
+      onUnarchiveSession: handleUnarchiveSession,
+      onRestoreAndOpenSession: handleRestoreAndOpenSession,
+      loadArchivedHistory: handleLoadArchivedHistory,
+      previewDeleteSession: handlePreviewDeleteSession,
+      deleteSession: handleDeleteSession,
+    }),
+    [
+      navigationSessions,
+      characters,
+      atlasWorkspaces,
+      atlasArchivedSessionIds,
+      atlasCatalogReady,
+      agentsSnapshot,
+      memorySnapshot,
+      groupChatSnapshot,
+      triggersSnapshot,
+      btwSnapshot,
+      hostSessionRunningById,
+      hoveredDrawerSessionId,
+      atlasNavCommand,
+      handleOpenSessionFocus,
+      handleArchiveSession,
+      handleUnarchiveSession,
+      handleRestoreAndOpenSession,
+      handleLoadArchivedHistory,
+      handlePreviewDeleteSession,
+      handleDeleteSession,
+    ],
+  )
+
   return {
     railContent,
     sessionDrawerContent,
@@ -1601,5 +1826,6 @@ export function useSpatialShellBridge({
     getNavigationSessions,
     navigationSessionsStore,
     openLoungeRoom,
+    atlasBridge,
   }
 }

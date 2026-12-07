@@ -56,6 +56,8 @@ export interface ApsisSessionDrawerProps {
   readonly onTogglePin?: (nextPinned: boolean) => void
   readonly onNewSession?: (agentId?: string | null) => void
   readonly onSelectSession?: (sessionId: string) => void
+  /** Optional hover callback for cross-highlighting sessions in Star Atlas 3D view. */
+  readonly onHoverSession?: (sessionId: string | null) => void
   readonly onRenameSession?: (sessionId: string, nextTitle: string) => void | Promise<void>
   readonly onTogglePinSession?: (sessionId: string, pinned: boolean) => void | Promise<void>
   readonly onForkSession?: (sessionId: string) => void | Promise<void>
@@ -215,6 +217,7 @@ export function ApsisSessionDrawer({
   onTogglePin,
   onNewSession,
   onSelectSession,
+  onHoverSession,
   onRenameSession,
   onTogglePinSession,
   onForkSession,
@@ -784,6 +787,8 @@ export function ApsisSessionDrawer({
                         data-running={session.running ? 'true' : 'false'}
                         data-pinned={session.pinned ? 'true' : 'false'}
                         data-trigger-unread={session.hasUnreadTrigger ? 'true' : undefined}
+                        onPointerEnter={onHoverSession ? () => onHoverSession(session.id) : undefined}
+                        onPointerLeave={onHoverSession ? () => onHoverSession(null) : undefined}
                       >
                         {isRenaming ? (
                           <div className={css.renameRow}>
@@ -1012,6 +1017,8 @@ export function ApsisSessionDrawer({
                           data-archived="true"
                           data-active="false"
                           data-running={session.running ? 'true' : 'false'}
+                          onPointerEnter={onHoverSession ? () => onHoverSession(session.id) : undefined}
+                          onPointerLeave={onHoverSession ? () => onHoverSession(null) : undefined}
                         >
                           <button
                             type="button"

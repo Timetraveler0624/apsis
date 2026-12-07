@@ -1,0 +1,549 @@
+@layer apsis-base {
+  .floatWin {
+    position: absolute;
+    pointer-events: auto;
+    border-radius: var(--apsis-radius-lg);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--apsis-atlas-win-fill);
+    -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
+    backdrop-filter: var(--apsis-atlas-win-filter);
+    box-shadow: var(--apsis-atlas-win-shadow);
+    transition:
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-base) var(--apsis-ease-out);
+    will-change: transform, left, top, width, height;
+  }
+
+  .floatWin::before,
+  .floatWin::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+  }
+
+  .floatWin::before {
+    z-index: 0;
+    background: var(--apsis-glass-sheen);
+  }
+
+  .floatWin::after {
+    z-index: 2;
+    padding: 1px;
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  .focused {
+    box-shadow: var(--apsis-atlas-win-shadow-focused);
+  }
+
+  .focused::after {
+    background: var(--apsis-glass-edge-input);
+  }
+
+  .animatingLayout {
+    transition:
+      left var(--apsis-dur-slow) var(--apsis-ease-out),
+      top var(--apsis-dur-slow) var(--apsis-ease-out),
+      width var(--apsis-dur-slow) var(--apsis-ease-out),
+      height var(--apsis-dur-slow) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .spawning {
+    animation: apsisAtlasWinSpawn var(--apsis-dur-base) var(--apsis-ease-out) both;
+  }
+
+  @keyframes apsisAtlasWinSpawn {
+    from {
+      opacity: 0;
+      transform: scale(0.94) translateY(var(--apsis-space-2));
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  .head {
+    position: relative;
+    z-index: 1;
+    flex: 0 0 var(--apsis-atlas-win-head-h);
+    height: var(--apsis-atlas-win-head-h);
+    padding: var(--apsis-atlas-win-head-pad);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    border-bottom: 1px solid var(--apsis-line-1);
+    cursor: move;
+  }
+
+  .titleWrap {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .dot {
+    width: var(--apsis-atlas-dot-md);
+    height: var(--apsis-atlas-dot-md);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+  }
+
+  .title {
+    font-size: var(--apsis-type-sm);
+    font-weight: 500;
+    color: var(--apsis-text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .partnerBadge {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    padding: var(--apsis-atlas-badge-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .livePill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-warm);
+    padding: var(--apsis-atlas-badge-pad);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-atlas-warm-pill-bg);
+    flex: 0 0 auto;
+  }
+
+  .liveDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    animation: apsisAtlasPulse var(--apsis-dur-ambient) var(--apsis-ease-out) infinite;
+  }
+
+  @keyframes apsisAtlasPulse {
+    0%,
+    100% {
+      opacity: 0.4;
+    }
+    50% {
+      opacity: 1;
+    }
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: 0 0 auto;
+  }
+
+  .iconBtn {
+    width: var(--apsis-atlas-win-btn);
+    height: var(--apsis-atlas-win-btn);
+    border-radius: var(--apsis-radius-sm);
+    border: none;
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .iconBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .focusBtn:hover {
+    color: var(--apsis-warm);
+  }
+
+  .iconSvg {
+    width: var(--apsis-atlas-icon-sm);
+    height: var(--apsis-atlas-icon-sm);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .iconFill {
+    fill: currentColor;
+    stroke: none;
+  }
+
+  .body {
+    position: relative;
+    z-index: 1;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: var(--apsis-atlas-win-body-pad);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    user-select: text;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .loadOlderRow {
+    display: flex;
+    justify-content: center;
+  }
+
+  .loadOlderBtn {
+    border: none;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    padding: var(--apsis-pill-pad);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .loadOlderBtn:hover:not(:disabled) {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text);
+  }
+
+  .errorBanner {
+    padding: var(--apsis-atlas-notice-pad);
+    border-radius: var(--apsis-radius-sm);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-danger);
+    background: var(--apsis-atlas-danger-tint);
+    box-shadow: inset 0 0 0 1px var(--apsis-atlas-danger-ring);
+  }
+
+  .emptyState {
+    margin: auto 0;
+    text-align: center;
+    font-size: var(--apsis-type-sm);
+    color: var(--apsis-text-faint);
+    padding: var(--apsis-space-4);
+  }
+
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .msgUser {
+    align-items: flex-end;
+  }
+
+  .msgUser .msgText {
+    max-width: 86%;
+    color: var(--apsis-text-dim);
+    text-align: left;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-body);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .msgAssistant .msgSender {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .senderDot {
+    width: var(--apsis-atlas-dot-sm);
+    height: var(--apsis-atlas-dot-sm);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+  }
+
+  .msgAssistant .msgText {
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-body);
+    color: var(--apsis-text);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .reasoningBox {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    padding: var(--apsis-atlas-reasoning-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    border-left: 2px solid var(--apsis-line-2);
+    max-height: var(--apsis-atlas-reasoning-max-h);
+    overflow-y: auto;
+    white-space: pre-wrap;
+  }
+
+  .toolStrip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--apsis-space-1);
+  }
+
+  .toolChip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-atlas-badge-pad);
+    border-radius: var(--apsis-radius-xs);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
+  }
+
+  .toolChipError {
+    color: var(--apsis-danger);
+    box-shadow: inset 0 0 0 1px var(--apsis-atlas-danger-ring);
+  }
+
+  .caret {
+    display: inline-block;
+    width: var(--apsis-caret-w);
+    height: var(--apsis-type-sm);
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    background: var(--apsis-warm);
+    animation: apsisAtlasCaret var(--apsis-dur-slow) steps(2) infinite;
+  }
+
+  @keyframes apsisAtlasCaret {
+    0%,
+    49% {
+      opacity: 1;
+    }
+    50%,
+    100% {
+      opacity: 0.15;
+    }
+  }
+
+  .moonsStrip {
+    position: relative;
+    z-index: 1;
+    padding: var(--apsis-atlas-moons-pad);
+    border-top: 1px solid var(--apsis-line-1);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .moonChip {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-atlas-chip-pad);
+    border-radius: var(--apsis-radius-sm);
+    border: none;
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .moonChip:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .moonDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+  }
+
+  .moonName {
+    max-width: var(--apsis-atlas-moon-chip-max-w);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .foot {
+    position: relative;
+    z-index: 1;
+    flex: 0 0 auto;
+    padding: var(--apsis-atlas-win-foot-pad);
+    border-top: 1px solid var(--apsis-line-1);
+  }
+
+  .compose {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-atlas-compose-pad);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
+    transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .compose:focus-within {
+    box-shadow: inset 0 0 0 1px var(--apsis-atlas-warm-ring);
+  }
+
+  .input {
+    flex: 1 1 auto;
+    min-width: 0;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--apsis-text);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    padding: var(--apsis-space-1) 0;
+  }
+
+  .input::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .sendBtn {
+    width: var(--apsis-atlas-send-btn);
+    height: var(--apsis-atlas-send-btn);
+    border-radius: var(--apsis-radius-sm);
+    border: none;
+    cursor: pointer;
+    flex: 0 0 auto;
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+    display: grid;
+    place-items: center;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .sendBtn:hover:not(:disabled) {
+    background: var(--apsis-warm);
+    color: var(--apsis-on-warm);
+  }
+
+  .sendBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .stopBtn {
+    background: var(--apsis-atlas-warm-pill-bg);
+    color: var(--apsis-warm);
+  }
+
+  /* 8-direction resize handles */
+  .rz {
+    position: absolute;
+    z-index: 5;
+  }
+
+  .rzN {
+    top: 0;
+    left: var(--apsis-atlas-rz-corner);
+    right: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-edge);
+    cursor: ns-resize;
+  }
+
+  .rzS {
+    bottom: 0;
+    left: var(--apsis-atlas-rz-corner);
+    right: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-edge);
+    cursor: ns-resize;
+  }
+
+  .rzE {
+    right: 0;
+    top: var(--apsis-atlas-rz-corner);
+    bottom: var(--apsis-atlas-rz-corner);
+    width: var(--apsis-atlas-rz-edge);
+    cursor: ew-resize;
+  }
+
+  .rzW {
+    left: 0;
+    top: var(--apsis-atlas-rz-corner);
+    bottom: var(--apsis-atlas-rz-corner);
+    width: var(--apsis-atlas-rz-edge);
+    cursor: ew-resize;
+  }
+
+  .rzNe {
+    top: 0;
+    right: 0;
+    width: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-corner);
+    cursor: nesw-resize;
+  }
+
+  .rzNw {
+    top: 0;
+    left: 0;
+    width: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-corner);
+    cursor: nwse-resize;
+  }
+
+  .rzSe {
+    bottom: 0;
+    right: 0;
+    width: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-corner);
+    cursor: nwse-resize;
+  }
+
+  .rzSw {
+    bottom: 0;
+    left: 0;
+    width: var(--apsis-atlas-rz-corner);
+    height: var(--apsis-atlas-rz-corner);
+    cursor: nesw-resize;
+  }
+}

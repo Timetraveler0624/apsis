@@ -264,6 +264,11 @@ export function ApsisLeftRail({
           lastPointerPosRef.current = { x: event.clientX, y: event.clientY }
         }
       }}
+      onPointerLeave={event => {
+        if (event.pointerType === 'mouse') {
+          lastPointerPosRef.current = null
+        }
+      }}
     >
       <div
         ref={indicatorRef}
@@ -294,7 +299,7 @@ export function ApsisLeftRail({
         data-apsis-rail-id="atlas"
         aria-label={t('rail.atlas')}
         aria-current={activeId === 'atlas' ? 'page' : undefined}
-        title={t('rail.atlasSoon')}
+        title={t('rail.atlas')}
         onClick={onSelectAtlas}
       >
         {ATLAS_ICON}

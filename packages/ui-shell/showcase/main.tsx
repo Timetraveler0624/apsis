@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client'
 import { Batch4Showcase } from './Batch4Showcase.tsx'
 import { Batch5Showcase } from './Batch5Showcase.tsx'
 import { Batch6Showcase } from './Batch6Showcase.tsx'
+import { StarAtlasShowcase } from './StarAtlasShowcase.tsx'
 import { ShowcaseApp } from './ShowcaseApp.tsx'
 
 const container = document.getElementById('root')
@@ -24,6 +25,7 @@ const BATCH_LINKS: readonly { readonly id: string | null; readonly label: string
   { id: '4', label: 'B4' },
   { id: '5', label: 'B5' },
   { id: '6', label: 'B6' },
+  { id: 'atlas', label: '5D' },
 ]
 
 const PILL_WRAP_STYLE: CSSProperties = {
@@ -46,7 +48,9 @@ const PILL_WRAP_STYLE: CSSProperties = {
 function BatchSelectorPill({ currentBatch }: { readonly currentBatch: string | null }): ReactNode {
   if (hideBatchPill) return null
   const normalized =
-    currentBatch === '4' || currentBatch === '5' || currentBatch === '6' ? currentBatch : null
+    currentBatch === '4' || currentBatch === '5' || currentBatch === '6' || currentBatch === 'atlas'
+      ? currentBatch
+      : null
 
   return (
     <nav aria-label="Showcase batch selector" style={PILL_WRAP_STYLE} data-apsis-batch-pill="true">
@@ -80,7 +84,9 @@ function BatchSelectorPill({ currentBatch }: { readonly currentBatch: string | n
 
 createRoot(container).render(
   <StrictMode>
-    {batchParam === '6' ? (
+    {batchParam === 'atlas' ? (
+      <StarAtlasShowcase />
+    ) : batchParam === '6' ? (
       <Batch6Showcase />
     ) : batchParam === '5' ? (
       <Batch5Showcase />

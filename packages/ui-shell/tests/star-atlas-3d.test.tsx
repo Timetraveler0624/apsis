@@ -8,23 +8,28 @@ import {
   ATLAS_TAB_WINDOWS_STORAGE_KEY,
   ATLAS_UNASSIGNED_WORKSPACE_ID,
   ApsisAtlasDeleteModal,
+  ApsisAtlasFloatingWindow,
   ApsisAtlasInspector,
   ApsisStarAtlas3D,
   MAX_DIRECT_MOONS,
   MAX_INNER_PLANETS,
+  ORBIT_BASES,
   assignSystemOrbits,
   buildAtlasSceneFramePlanFull,
   buildAtlasUniverseModel,
   buildSessionOrbitMoons,
   closeAtlasWindow,
+  computeAtlasFlipTransform,
   computeCameraBasis,
   computeGalaxyCam,
   computePlanetFramedTarget,
   createAtlasCosmosRenderer,
+  createAtlasMinimizeBridge,
   createInitialWindowsLayout,
   cssColorToRgb01,
   extractLiveMessagesFromEventEntries,
   extractSessionMoonsFromEvents,
+  formatAtlasFlipCssTransform,
   formatCanvasRgba,
   hitTest3D,
   loadAtlasPreferences,
@@ -33,8 +38,11 @@ import {
   minimizeAtlasWindow,
   openOrFocusAtlasWindow,
   placeStarSystemsIn3D,
+  readAtlasWorkspaceFileBlobUrl,
+  readAtlasWorkspaceFileText,
   renderAtlasFallback2D,
   resolveAtlasSkyPalette,
+  resolveTargetAtlasWindowGeometry,
   resolveWheelTierTransition,
   rgb01ToHex,
   saveAtlasPreferences,
@@ -47,6 +55,8 @@ import {
   type AtlasNavigationCommand,
   type AtlasSessionNode,
 } from '../src/client/atlas/index.js'
+import { createApsisHeaderUtilitiesSlot } from '../src/client/chat/HeaderWidgets.js'
+import { LoungeHeader } from '../src/client/lounge/components/LoungeHeader.js'
 import {
   APSIS_SHELL_EN,
   APSIS_SHELL_ZH,
@@ -463,6 +473,13 @@ function createInteractiveDom() {
         HTMLCanvasElement: FakeElement,
         Node: FakeNode,
         location: { href: this.baseURI },
+        getSelection: () => ({
+          anchorNode: null,
+          anchorOffset: 0,
+          focusNode: null,
+          focusOffset: 0,
+          rangeCount: 0,
+        }),
         getComputedStyle: () => ({
           getPropertyValue: () => '',
         }),
@@ -1945,15 +1962,15 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
     })
 
     const winEl = dom!.container.querySelector('[data-apsis-atlas-window="s-draft"]')!
-    const inputBefore = winEl.querySelector('input')!
+    const inputBefore = winEl.querySelector('[data-atlas-composer-input="true"]')!
     // While retain.ready is still pending, canSend MUST be false
     expect(inputBefore.disabled).toBe(true)
 
-    // Resolve binding -> input becomes enabled
+    // Resolve binding -> textarea becomes enabled
     await act(async () => {
       resolveReady?.(liveBinding)
     })
-    expect(winEl.querySelector('input')!.disabled).toBe(false)
+    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.disabled).toBe(false)
 
     // Type draft into floating composer (notify React 19 _valueTracker cleanly)
     const setReactInputValue = (el: unknown, val: string) => {
@@ -1975,9 +1992,9 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
       fake.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
     }
     await act(async () => {
-      setReactInputValue(winEl.querySelector('input'), 'Keep this draft safe')
+      setReactInputValue(winEl.querySelector('[data-atlas-composer-input="true"]'), 'Keep this draft safe')
     })
-    expect(winEl.querySelector('input')!.value).toBe('Keep this draft safe')
+    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
 
     // First send fails (`ok: false`) -> draft MUST be preserved!
     const sendBtn = winEl.querySelector('[aria-label="发送消息"]')!
@@ -1986,7 +2003,7 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
       sendBtn.click()
     })
     expect(promptSpy).toHaveBeenCalledTimes(1)
-    expect(winEl.querySelector('input')!.value).toBe('Keep this draft safe')
+    expect(winEl.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
     expect(winEl.textContent).toContain('Temporary failure')
 
     // Minimize and restore from dock -> draft MUST still be preserved!
@@ -2001,14 +2018,14 @@ describe('Step 5D Star Atlas 3D — UI components, multi-session retain/release 
       dockPill.click()
     })
     const restoredWin = dom!.container.querySelector('[data-apsis-atlas-window="s-draft"]')!
-    expect(restoredWin.querySelector('input')!.value).toBe('Keep this draft safe')
+    expect(restoredWin.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('Keep this draft safe')
 
     // Second send succeeds (`ok: true`) -> draft clears cleanly
     await act(async () => {
       restoredWin.querySelector('[aria-label="发送消息"]')!.click()
     })
     expect(promptSpy).toHaveBeenCalledTimes(2)
-    expect(restoredWin.querySelector('input')!.value).toBe('')
+    expect(restoredWin.querySelector('[data-atlas-composer-input="true"]')!.value).toBe('')
   })
 
   it('P1-7: keeps <main> visible and interactive when entering atlas posture while rightbarMode is fullscreen', async () => {
@@ -2274,6 +2291,863 @@ describe('Step 5D Star Atlas 3D — Codex P2 pure logic regression checks', () =
     expect(fillRect).toHaveBeenCalledTimes(1)
     expect(arc.mock.calls.length).toBeGreaterThanOrEqual(2) // at least 1 dust + 1 body
     expect(fill.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(renderer.captureDataUrl(frameInput)).toBeNull()
     renderer.dispose()
+  })
+})
+
+describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window, compact composer & perf', () => {
+  let dom: ReturnType<typeof createInteractiveDom> | null = null
+  let root: Root | null = null
+
+  beforeEach(() => {
+    dom = createInteractiveDom()
+    root = createRoot(dom.container as unknown as Element)
+  })
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root!.unmount()
+      })
+      root = null
+    }
+    dom?.cleanup()
+    dom = null
+  })
+
+  it('#1 Top-right minimize-to-Atlas button renders for active single chat & Lounge, hides on blank Home, and fires bridge', async () => {
+    const bridge = createAtlasMinimizeBridge()
+    const handler = vi.fn()
+    const unsubscribe = bridge.subscribe(handler)
+
+    const HeaderSlot = createApsisHeaderUtilitiesSlot({
+      hooks: {
+        useWeb: () => null,
+        useCoreInfra: () => null,
+        useMemory: () => null,
+        useAgents: () => null,
+      },
+      resolveT: () => createShellTranslator('zh'),
+      onMinimizeToAtlas: sessionId => bridge.requestMinimize({ sessionId, isGroup: false }),
+    })
+
+    // Blank session -> button MUST NOT render
+    await act(async () => {
+      root!.render(
+        createElement(HeaderSlot, {
+          sessionId: 's-blank',
+          useSession: <T,>(sel: (s: { blank?: boolean } | null) => T) => sel({ blank: true }),
+        } as never),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-minimize-to-atlas="true"]')).toBeNull()
+
+    // Active non-blank session -> renders top-right minimize-to-Atlas button and fires bridge
+    await act(async () => {
+      root!.render(
+        createElement(HeaderSlot, {
+          sessionId: 's-active',
+          useSession: <T,>(sel: (s: { blank?: boolean } | null) => T) => sel({ blank: false }),
+        } as never),
+      )
+    })
+    const chatMinBtn = dom!.container.querySelector('[data-apsis-minimize-to-atlas="true"]')
+    expect(chatMinBtn).not.toBeNull()
+    await act(async () => {
+      chatMinBtn!.click()
+    })
+    expect(handler).toHaveBeenCalledWith({ sessionId: 's-active', isGroup: false })
+
+    // LoungeHeader -> renders top-right minimize-to-Atlas button and invokes callback
+    const loungeMin = vi.fn()
+    await act(async () => {
+      root!.render(
+        createElement(LoungeHeader, {
+          room: {
+            sessionId: 'grp-1',
+            title: 'Design Lounge',
+            topic: 'Star Atlas Review',
+            members: [],
+            routingMode: 'mention_and_judge',
+            maxRelayHops: 4,
+            memoryMode: 'readonly',
+            updatedAt: Date.now(),
+            relay: {
+              phase: 'idle',
+              remainingRelayHops: 4,
+              thinkingAgentId: null,
+              activeTurnId: null,
+              queuedAgentIds: [],
+            },
+          } as never,
+          drawerOpen: false,
+          onToggleDrawer: vi.fn(),
+          onMinimizeToAtlas: loungeMin,
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    const loungeBtn = dom!.container.querySelector('[data-testid="lounge-minimize-to-atlas-btn"]')
+    expect(loungeBtn).not.toBeNull()
+    expect(loungeBtn?.getAttribute('data-apsis-minimize-to-atlas')).toBe('true')
+    await act(async () => {
+      loungeBtn!.click()
+    })
+    expect(loungeMin).toHaveBeenCalledTimes(1)
+    unsubscribe()
+  })
+
+  it('#2 Bidirectional GPU FLIP zoom transform math, target window resolution, and ApsisShellView expand/shrink overlays', async () => {
+    const tf = computeAtlasFlipTransform(
+      { left: 820, top: 100, width: 420, height: 520 },
+      { left: 0, top: 0, width: 1440, height: 900 },
+    )
+    expect(tf.scaleX).toBeCloseTo(420 / 1440, 3)
+    expect(tf.scaleY).toBeCloseTo(520 / 900, 3)
+    expect(tf.translateX).toBeCloseTo(820 + 210 - 720, 1)
+    expect(tf.translateY).toBeCloseTo(100 + 260 - 450, 1)
+    expect(formatAtlasFlipCssTransform(tf)).toContain('translate3d(')
+
+    const targetGeom = resolveTargetAtlasWindowGeometry(
+      createInitialWindowsLayout(),
+      's-new',
+      TEST_VIEWPORT,
+    )
+    expect(targetGeom.w).toBeGreaterThanOrEqual(340)
+    expect(targetGeom.h).toBeGreaterThanOrEqual(300)
+    expect(targetGeom.x + targetGeom.w).toBeLessThanOrEqual(TEST_VIEWPORT.width)
+
+    const store = createApsisLayoutStore({ spatialRailEnabled: true })
+    store.setAppWidth(1440)
+    const geometry = resolveShellGeometry(store.getState())
+
+    // Expand transition -> mounts cosmos backdrop image
+    await act(async () => {
+      root!.render(
+        createElement(ApsisShellView, {
+          geometry,
+          posture: 'focus',
+          drawerOpen: false,
+          railContent: createElement('div'),
+          mainContent: createElement('div'),
+          rightbarContent: createElement('div'),
+          atlasTransition: {
+            seq: 1,
+            direction: 'expand',
+            sessionId: 's-1',
+            isGroup: false,
+            sourceRect: { left: 820, top: 100, width: 420, height: 520 },
+            targetRect: { left: 0, top: 0, width: 1440, height: 900 },
+            backdropDataUrl: 'data:image/jpeg;base64,AAAA',
+            title: 'Session Alpha',
+            accentColor: '#88C0D0',
+          },
+          onAtlasTransitionComplete: vi.fn(),
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-zoom-backdrop="true"]')).not.toBeNull()
+
+    // Shrink transition -> mounts floating glass shrink ghost
+    await act(async () => {
+      root!.render(
+        createElement(ApsisShellView, {
+          geometry,
+          posture: 'atlas',
+          drawerOpen: false,
+          railContent: createElement('div'),
+          mainContent: createElement('div'),
+          rightbarContent: createElement('div'),
+          atlasTransition: {
+            seq: 2,
+            direction: 'shrink',
+            sessionId: 's-1',
+            isGroup: false,
+            sourceRect: { left: 0, top: 0, width: 1440, height: 900 },
+            targetRect: { left: 820, top: 100, width: 420, height: 520 },
+            title: 'Session Alpha',
+            accentColor: '#88C0D0',
+          },
+          onAtlasTransitionComplete: vi.fn(),
+        }),
+      )
+    })
+    const ghost = dom!.container.querySelector('[data-apsis-atlas-shrink-ghost="true"]')
+    expect(ghost).not.toBeNull()
+    expect(ghost?.textContent).toContain('Session Alpha')
+  })
+
+  it('#3 Draggable, 8-dir resizable ApsisAtlasInspector renders strict inline sandbox preview, source toggle, cluster back & workspace code read', async () => {
+    const htmlMoon: AtlasMoonItem = {
+      id: 'm-html',
+      sessionId: 's-1',
+      type: 'artifact',
+      name: 'Cosmos Widget',
+      detail: 'HTML preview',
+      artifactKind: 'html',
+      artifactLang: 'html',
+      artifactEntry: {
+        id: 'art-1',
+        fingerprint: 'fp-art-1',
+        kind: 'html',
+        lang: 'html',
+        code: '<section><h1>Hello Atlas</h1></section>',
+        title: 'Cosmos Widget',
+        origin: 'chat',
+        updatedAt: Date.now(),
+      },
+    }
+    const clusterMoon: AtlasMoonItem = {
+      id: 'm-cluster',
+      sessionId: 's-1',
+      type: 'cluster',
+      name: '+2 deliverables',
+      detail: 'Cluster',
+      isCluster: true,
+      items: [htmlMoon],
+    }
+    const sessionNode: AtlasSessionNode = {
+      id: 's-1',
+      title: 'Session 1',
+      partnerId: 'agent-alpha',
+      partnerName: 'Alpha',
+      partnerColor: '#88C0D0',
+      workspaceId: 'ws-1',
+      workspaceName: 'Apsis',
+      cwd: null,
+      updatedAt: Date.now(),
+      updatedMinutes: 1,
+      pinned: false,
+      streaming: false,
+      archived: false,
+      blank: false,
+      isFork: false,
+      isGroup: false,
+      isTrigger: false,
+      hasUnreadTrigger: false,
+      preview: '',
+      moons: [htmlMoon],
+    }
+
+    const onBackToCluster = vi.fn()
+    const onOpenArtifactInFocus = vi.fn()
+
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasInspector, {
+          inspector: { kind: 'moon', sessionId: 's-1', moon: htmlMoon, fromCluster: clusterMoon },
+          session: sessionNode,
+          drawerPinned: false,
+          geometry: { x: 100, y: 90, w: 540, h: 480, z: 40 },
+          focused: true,
+          onBackToCluster,
+          onSelectClusterItem: vi.fn(),
+          onOpenSessionWindow: vi.fn(),
+          onOpenArtifactInFocus,
+          onClose: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+
+    // Strict inline sandbox security invariant: sandbox="allow-scripts", NEVER allow-same-origin
+    const iframe = dom!.container.querySelector('[data-apsis-atlas-inline-iframe="true"]')
+    expect(iframe).not.toBeNull()
+    expect(iframe?.getAttribute('sandbox')).toBe('allow-scripts')
+    expect(iframe?.getAttribute('sandbox')).not.toContain('allow-same-origin')
+
+    // All 8 resize handles present
+    expect(dom!.container.querySelectorAll('[data-atlas-inspector-resize]').length).toBe(8)
+
+    // External HTTPS defaults to off, toggles on per-artifact
+    const extBtn = dom!.container.querySelector('[data-atlas-inspector-external]')!
+    expect(extBtn.getAttribute('data-atlas-inspector-external')).toBe('off')
+    await act(async () => {
+      extBtn.click()
+    })
+    expect(
+      dom!.container
+        .querySelector('[data-atlas-inspector-external]')
+        ?.getAttribute('data-atlas-inspector-external'),
+    ).toBe('on')
+
+    // Toggle Preview -> Source view
+    await act(async () => {
+      dom!.container.querySelector('[data-atlas-inspector-mode="source"]')!.click()
+    })
+    expect(dom!.container.querySelector('[data-atlas-inspector-source="true"]')?.textContent).toContain(
+      'Hello Atlas',
+    )
+
+    // Back-to-cluster button works
+    await act(async () => {
+      dom!.container.querySelector('[data-atlas-inspector-act="back-cluster"]')!.click()
+    })
+    expect(onBackToCluster).toHaveBeenCalledWith(clusterMoon, sessionNode)
+
+    // Secondary top-right expand-to-focus button works
+    await act(async () => {
+      dom!.container.querySelector('[data-atlas-inspector-act="open-focus"]')!.click()
+    })
+    expect(onOpenArtifactInFocus).toHaveBeenCalledTimes(1)
+
+    // Workspace code file moon loads full text via remote.workspaceFiles.read
+    const readSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      value: { text: 'export const ORBIT = 42\n', truncated: false },
+    })
+    const codeMoon: AtlasMoonItem = {
+      id: 'm-code',
+      sessionId: 's-1',
+      type: 'code',
+      name: 'orbit.ts',
+      detail: '+10 / -2',
+      filePath: 'src/orbit.ts',
+      addedLines: 10,
+      deletedLines: 2,
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasInspector, {
+          ctx: { get: (k: string) => (k === 'remote.workspaceFiles' ? { read: readSpy } : undefined) },
+          inspector: { kind: 'moon', sessionId: 's-1', moon: codeMoon },
+          session: sessionNode,
+          drawerPinned: false,
+          onSelectClusterItem: vi.fn(),
+          onOpenSessionWindow: vi.fn(),
+          onClose: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(readSpy).toHaveBeenCalledWith(
+      's-1',
+      'src/orbit.ts',
+      { offset: 1, limit: 450 },
+      expect.anything(),
+    )
+    expect(dom!.container.querySelector('[data-atlas-inspector-code="true"]')?.textContent).toContain(
+      'export const ORBIT = 42',
+    )
+  })
+
+  it('#5 Floating window renders safe Markdown, live model switcher, context ring breakdown, slash menu & Shift+Enter/IME guards', async () => {
+    const promptSpy = vi.fn().mockResolvedValue({ ok: true })
+    const selectModelSpy = vi.fn().mockResolvedValue({ ok: true })
+
+    const liveBinding = {
+      sessionId: 's-rich',
+      session: {
+        getSnapshot: () => ({ running: false, loadingOlder: false }),
+        subscribe: () => () => {},
+        prompt: promptSpy,
+        cancel: vi.fn(),
+        projections: {
+          faceOf: (name: string) => {
+            if (name === 'contextPressure') {
+              return {
+                getSnapshot: () => ({ projectedTokens: 32000, contextWindow: 128000 }),
+                subscribe: () => () => {},
+              }
+            }
+            if (name === 'contextBreakdown') {
+              return {
+                getSnapshot: () => ({
+                  systemTokens: 4000,
+                  toolsTokens: 6000,
+                  messageTokens: 22000,
+                  contextWindow: 128000,
+                }),
+                subscribe: () => () => {},
+              }
+            }
+            return undefined
+          },
+        },
+      },
+      eventSource: {
+        getSnapshot: () => ({
+          entries: [
+            {
+              type: 'durable',
+              event: {
+                seq: 1,
+                type: 'assistant/message',
+                data: {
+                  message: {
+                    content: [
+                      {
+                        type: 'text',
+                        text: '## Heading\n\nCheck `inlineCode` and [bad](javascript:alert(1))\n\n```ts\nconst x = 1\n```',
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+          hasMore: false,
+        }),
+        subscribe: () => () => {},
+      },
+    }
+
+    const mockCtx = {
+      get: (name: string) => {
+        if (name === 'sessions') {
+          return {
+            retain: () => ({ sessionId: 's-rich', binding: liveBinding, release: vi.fn() }),
+          }
+        }
+        if (name === 'modelDirectories') {
+          return {
+            directoryFor: () => ({
+              store: {
+                getSnapshot: () => ({
+                  status: 'ready',
+                  current: { provider: 'deepseek', model: 'deepseek-chat' },
+                  groups: [
+                    {
+                      id: 'deepseek',
+                      name: 'DeepSeek',
+                      models: [
+                        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                      ],
+                    },
+                  ],
+                }),
+                subscribe: () => () => {},
+              },
+              load: vi.fn(),
+              select: selectModelSpy,
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+
+    const richSession: AtlasSessionNode = {
+      id: 's-rich',
+      title: 'Rich Composer Session',
+      partnerId: 'agent-alpha',
+      partnerName: 'Alpha',
+      partnerColor: '#88C0D0',
+      workspaceId: 'ws-1',
+      workspaceName: 'Apsis Core',
+      cwd: null,
+      updatedAt: Date.now(),
+      updatedMinutes: 1,
+      pinned: false,
+      streaming: false,
+      archived: false,
+      blank: false,
+      isFork: false,
+      isGroup: false,
+      isTrigger: false,
+      hasUnreadTrigger: false,
+      preview: '',
+      moons: [],
+    }
+
+    let draftValue = 'Hello'
+    const renderWin = async () => {
+      await act(async () => {
+        root!.render(
+          createElement(ApsisAtlasFloatingWindow, {
+            ctx: mockCtx,
+            win: { sessionId: 's-rich', x: 80, y: 80, w: 420, h: 460, z: 30, minimized: false },
+            session: richSession,
+            focused: true,
+            draft: draftValue,
+            onDraftChange: (_sid, v) => {
+              draftValue = v
+            },
+            onFocus: vi.fn(),
+            onUpdateGeometry: vi.fn(),
+            onLocatePlanet: vi.fn(),
+            onMaximizeFocus: vi.fn(),
+            onMinimize: vi.fn(),
+            onClose: vi.fn(),
+            onSelectMoon: vi.fn(),
+            onMoonsHydrated: vi.fn(),
+            t: createShellTranslator('zh'),
+          }),
+        )
+      })
+    }
+    await renderWin()
+
+    // Safe Markdown rendering: heading, code block, and XSS javascript: URL neutralized
+    const mdWrap = dom!.container.querySelector('[data-atlas-md="true"]')
+    expect(mdWrap).not.toBeNull()
+    expect(mdWrap?.querySelector('pre')).not.toBeNull()
+    expect(mdWrap?.querySelector('a')).toBeNull()
+
+    // Live model selector renders current model & switches model on click
+    const modelBtn = dom!.container.querySelector('[data-atlas-composer-model="true"]')!
+    expect(modelBtn.textContent).toContain('DeepSeek Chat')
+    await act(async () => {
+      modelBtn.click()
+    })
+    const modelMenu = dom!.container.querySelector('[data-atlas-composer-menu="model"]')!
+    const modelItems = modelMenu.querySelectorAll('button')
+    expect(modelItems.length).toBe(2)
+    await act(async () => {
+      modelItems[1]!.click()
+    })
+    expect(selectModelSpy).toHaveBeenCalledWith({
+      provider: 'deepseek',
+      model: 'deepseek-reasoner',
+    })
+
+    // Live Context Occupancy mini-ring renders 25% and opens breakdown popover
+    const ctxBtn = dom!.container.querySelector('[data-atlas-composer-context="true"]')!
+    expect(ctxBtn.textContent).toContain('25%')
+    await act(async () => {
+      ctxBtn.click()
+    })
+    const ctxPop = dom!.container.querySelector('[data-atlas-composer-menu="context"]')
+    expect(ctxPop?.textContent).toContain('32K')
+    expect(ctxPop?.textContent).toContain('128K')
+
+    // Quick slash menu inserts /compact into draft
+    await act(async () => {
+      dom!.container.querySelector('[data-atlas-composer-quick="true"]')!.click()
+    })
+    const quickMenu = dom!.container.querySelector('[data-atlas-composer-menu="quick"]')!
+    const quickItems = quickMenu.querySelectorAll('button')
+    expect(quickItems.length).toBe(3)
+    await act(async () => {
+      quickItems[1]!.click()
+    })
+    expect(draftValue).toContain('/compact')
+
+    // Shift+Enter & CJK IME composing guards MUST NOT submit
+    const ta = dom!.container.querySelector('[data-atlas-composer-input="true"]')!
+    await act(async () => {
+      ta.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }), {
+          shiftKey: true,
+        }),
+      )
+      ta.dispatchEvent(
+        Object.assign(createFakeEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter' }), {
+          isComposing: true,
+          keyCode: 229,
+        }),
+      )
+    })
+    expect(promptSpy).not.toHaveBeenCalled()
+
+    // #4 Performance math invariant: ORBIT_BASES precomputed table is orthonormal across all planes
+    expect(ORBIT_BASES.length).toBeGreaterThanOrEqual(4)
+    for (const b of ORBIT_BASES) {
+      const dot = b.u[0] * b.v[0] + b.u[1] * b.v[1] + b.u[2] * b.v[2]
+      expect(Math.abs(dot)).toBeLessThan(1e-6)
+    }
+  })
+
+  it('Codex P1-1..P1-4 & P2 regressions: cold-session retain order, /btw & /compact isolation, readBytes value.data, eof truncation, group memoryMode & deferred fly-planet', async () => {
+    // P1-1: Cold session — directoryFor MUST NOT be called before sessions.retain resolves, and throwing retain cleans up memory subscription
+    const memUnsub = vi.fn()
+    const dirForSpy = vi.fn()
+    const throwingCtx = {
+      get: (name: string) => {
+        if (name === 'sessions') {
+          return {
+            retain: () => {
+              throw new Error('Cold retain rejected')
+            },
+          }
+        }
+        if (name === 'modelDirectories') return { directoryFor: dirForSpy }
+        if (name === 'apsisMemoryClient') {
+          return {
+            store: {
+              getSnapshot: () => ({ defaultSessionMemoryMode: 'write' }),
+              subscribe: () => memUnsub,
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    const baseSession: AtlasSessionNode = {
+      id: 's-cold',
+      title: 'Cold Session',
+      partnerId: 'agent-alpha',
+      partnerName: 'Alpha',
+      partnerColor: '#88C0D0',
+      workspaceId: 'ws-1',
+      workspaceName: 'Apsis',
+      cwd: null,
+      updatedAt: Date.now(),
+      updatedMinutes: 1,
+      pinned: false,
+      streaming: false,
+      archived: false,
+      blank: false,
+      isFork: false,
+      isGroup: false,
+      isTrigger: false,
+      hasUnreadTrigger: false,
+      preview: '',
+      moons: [],
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasFloatingWindow, {
+          ctx: throwingCtx,
+          win: { sessionId: 's-cold', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
+          session: baseSession,
+          focused: true,
+          onFocus: vi.fn(),
+          onUpdateGeometry: vi.fn(),
+          onLocatePlanet: vi.fn(),
+          onMaximizeFocus: vi.fn(),
+          onMinimize: vi.fn(),
+          onClose: vi.fn(),
+          onSelectMoon: vi.fn(),
+          onMoonsHydrated: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dirForSpy).not.toHaveBeenCalled()
+    expect(memUnsub).toHaveBeenCalledTimes(1)
+
+    // P1-3: `/btw` and `/compact` execute via btwClient & remote.commands, NEVER leaking to face.prompt
+    const promptSpy = vi.fn().mockResolvedValue({ ok: true })
+    const btwCreateSpy = vi.fn().mockResolvedValue({ branch: { sessionId: 'btw-1' } })
+    const cmdExecSpy = vi.fn().mockResolvedValue({ ok: true, value: { result: { kind: 'ok' } } })
+    const cmdCtx = {
+      get: (name: string) => {
+        if (name === 'sessions') {
+          return {
+            retain: () => ({
+              sessionId: 's-cmd',
+              binding: {
+                sessionId: 's-cmd',
+                session: {
+                  getSnapshot: () => ({ running: false, loadingOlder: false }),
+                  subscribe: () => () => {},
+                  prompt: promptSpy,
+                },
+                eventSource: {
+                  getSnapshot: () => ({ entries: [], hasMore: false }),
+                  subscribe: () => () => {},
+                },
+              },
+              release: vi.fn(),
+            }),
+          }
+        }
+        if (name === 'apsisBtwClient') {
+          return {
+            store: { getSnapshot: () => null, subscribe: () => () => {} },
+            create: btwCreateSpy,
+          }
+        }
+        if (name === 'remote.commands') return { execute: cmdExecSpy }
+        return undefined
+      },
+    }
+    const renderCmdWin = async (draftVal: string) => {
+      await act(async () => {
+        root!.render(
+          createElement(ApsisAtlasFloatingWindow, {
+            ctx: cmdCtx,
+            win: { sessionId: 's-cmd', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
+            session: { ...baseSession, id: 's-cmd' },
+            focused: true,
+            draft: draftVal,
+            onDraftChange: vi.fn(),
+            onFocus: vi.fn(),
+            onUpdateGeometry: vi.fn(),
+            onLocatePlanet: vi.fn(),
+            onMaximizeFocus: vi.fn(),
+            onMinimize: vi.fn(),
+            onClose: vi.fn(),
+            onSelectMoon: vi.fn(),
+            onMoonsHydrated: vi.fn(),
+            t: createShellTranslator('zh'),
+          }),
+        )
+      })
+    }
+    await renderCmdWin('/btw quick side question')
+    await act(async () => {
+      dom!.container.querySelector('[aria-label="发送消息"]')!.click()
+    })
+    expect(btwCreateSpy).toHaveBeenCalledWith('s-cmd', 'quick side question')
+    expect(promptSpy).not.toHaveBeenCalled()
+
+    await renderCmdWin('/compact')
+    await act(async () => {
+      dom!.container.querySelector('[aria-label="发送消息"]')!.click()
+    })
+    expect(cmdExecSpy).toHaveBeenCalledWith('s-cmd', '/compact', [])
+    expect(promptSpy).not.toHaveBeenCalled()
+
+    // P1-4 & P2-6: readBytes reads `value.data` (not numeric `value.bytes`!) & readText honors `eof: false` + preserves empty file
+    let capturedBlob: Blob | null = null
+    const origCreateObjectURL = URL.createObjectURL
+    URL.createObjectURL = ((b: Blob) => {
+      capturedBlob = b
+      return 'blob:mock-bytes'
+    }) as typeof URL.createObjectURL
+    try {
+      const wfService = {
+        readBytes: vi.fn().mockResolvedValue({
+          ok: true,
+          value: { bytes: 3, data: new Uint8Array([7, 8, 9]), eof: true },
+        }),
+        read: vi
+          .fn()
+          .mockResolvedValueOnce({
+            ok: true,
+            value: { text: 'line1\nline2', lines: 2, eof: false },
+          })
+          .mockResolvedValueOnce({
+            ok: true,
+            value: { text: '', lines: 0, eof: true },
+          }),
+      }
+      const wfCtx = {
+        get: (name: string) => (name === 'remote.workspaceFiles' ? wfService : undefined),
+      }
+      const blobUrl = await readAtlasWorkspaceFileBlobUrl(wfCtx, 's-1', 'pic.png', 'image/png')
+      expect(blobUrl).toBe('blob:mock-bytes')
+      expect(capturedBlob).not.toBeNull()
+      const arr = new Uint8Array(await capturedBlob!.arrayBuffer())
+      expect([...arr]).toEqual([7, 8, 9])
+
+      const partial = await readAtlasWorkspaceFileText(wfCtx, 's-1', 'big.ts')
+      expect(partial).toEqual({ text: 'line1\nline2', truncated: true })
+      const empty = await readAtlasWorkspaceFileText(wfCtx, 's-1', 'empty.ts')
+      expect(empty).toEqual({ text: '', truncated: false })
+    } finally {
+      URL.createObjectURL = origCreateObjectURL
+    }
+
+    // P2-5: Group floating window displays room's `incognito` memory mode, never single-chat default `write`
+    const groupMemCtx = {
+      get: (name: string) => {
+        if (name === 'apsisGroupChatClient') {
+          return {
+            store: {
+              getSnapshot: () => ({
+                groups: [{ sessionId: 'grp-inc', memoryMode: 'incognito' }],
+              }),
+              subscribe: () => () => {},
+            },
+            getMessages: vi.fn().mockResolvedValue({ messages: [], hasMore: false }),
+            sendMessage: vi.fn().mockResolvedValue({}),
+          }
+        }
+        if (name === 'apsisMemoryClient') {
+          return {
+            store: {
+              getSnapshot: () => ({ defaultSessionMemoryMode: 'write', sessionModes: {} }),
+              subscribe: () => () => {},
+            },
+          }
+        }
+        return undefined
+      },
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasFloatingWindow, {
+          ctx: groupMemCtx,
+          win: { sessionId: 'grp-inc', x: 80, y: 80, w: 420, h: 440, z: 20, minimized: false },
+          session: { ...baseSession, id: 'grp-inc', isGroup: true },
+          focused: true,
+          onFocus: vi.fn(),
+          onUpdateGeometry: vi.fn(),
+          onLocatePlanet: vi.fn(),
+          onMaximizeFocus: vi.fn(),
+          onMinimize: vi.fn(),
+          onClose: vi.fn(),
+          onSelectMoon: vi.fn(),
+          onMoonsHydrated: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dom!.container.textContent).toContain('记忆 · 关闭')
+    expect(dom!.container.textContent).not.toContain('记忆 · 开启')
+
+    // P2-1 & P2-4: External https:// image URL requires opt-in & group inspector hides Focus Canvas action
+    const extImgMoon: AtlasMoonItem = {
+      id: 'm-ext-img',
+      sessionId: 'grp-inc',
+      type: 'image',
+      name: 'remote.png',
+      detail: 'Remote image',
+      thumbnailUrl: 'https://cdn.example.com/pic.png',
+      artifactEntry: {
+        id: 'art-g',
+        fingerprint: 'fp-g',
+        kind: 'html',
+        lang: 'html',
+        code: '',
+        title: 'remote.png',
+        origin: 'chat',
+        updatedAt: Date.now(),
+      },
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisAtlasInspector, {
+          inspector: { kind: 'moon', sessionId: 'grp-inc', moon: extImgMoon },
+          session: { ...baseSession, id: 'grp-inc', isGroup: true },
+          drawerPinned: false,
+          onSelectClusterItem: vi.fn(),
+          onOpenSessionWindow: vi.fn(),
+          onOpenArtifactInFocus: vi.fn(),
+          onClose: vi.fn(),
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('img')).toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-inspector-external-media="true"]')).not.toBeNull()
+    expect(dom!.container.querySelector('[data-atlas-inspector-act="open-focus"]')).toBeNull()
+
+    // P2-9: Deferred `fly-planet` waits when catalog is loading and executes once session arrives
+    const navCmd: AtlasNavigationCommand = {
+      seq: 99,
+      kind: 'fly-planet',
+      targetId: 's-late',
+      openWindow: true,
+    }
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: [],
+          characters: [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')],
+          catalogReady: { sessionsReady: false, workspacesReady: true, groupChatReady: true },
+          navigationCommand: navCmd,
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-late"]')).toBeNull()
+    await act(async () => {
+      root!.render(
+        createElement(ApsisStarAtlas3D, {
+          sessions: [makeSession('s-late', { title: 'Late Arriving Session' })],
+          characters: [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')],
+          catalogReady: { sessionsReady: true, workspacesReady: true, groupChatReady: true },
+          navigationCommand: navCmd,
+          t: createShellTranslator('zh'),
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-late"]')).not.toBeNull()
   })
 })

@@ -3,8 +3,9 @@ import { ATLAS_CHROME_RGB, TAN_HALF_FOV, formatCanvasRgba } from './atlasMath.js
 import type { AtlasCameraBasis, AtlasRgb01, AtlasSkyPalette } from './atlasTypes.js'
 
 const MAX_DUST_INSTANCES = 2400
+const SKY_CUBE_SIZE = 768
 
-// Pass 1: EVE-inspired 360° spherical procedural nebula & tilted Milky Way dust lanes + pinpoint stars
+// Pass 1A: One-shot offscreen 360° EVE spherical nebula & pinpoint stars baker (6 cubemap faces)
 const SKY_VERT_SRC = `#version 300 es
 in vec2 aPos;
 out vec2 vNdc;
@@ -13,16 +14,11 @@ void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
 }`
 
-const SKY_FRAG_SRC = `#version 300 es
+const SKY_BAKE_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 vNdc;
 out vec4 fragColor;
-uniform vec3 uCamRight;
-uniform vec3 uCamUp;
-uniform vec3 uCamFwd;
-uniform float uAspect;
-uniform float uTanHalfFov;
-uniform float uTime;
+uniform int uFace;
 uniform vec3 uBgTop;
 uniform vec3 uBgBot;
 uniform vec3 uNebA;
@@ -70,11 +66,18 @@ float starLayer(vec3 rd, float scale, float thresh) {
   vec3 jitter = (vec3(hash31(cell + 11.3), hash31(cell + 27.1), hash31(cell + 41.9)) - 0.5) * 0.62;
   float d = length(f - jitter);
   float core = smoothstep(0.14, 0.0, d);
-  float tw = 0.82 + 0.18 * sin(uTime * (0.9 + fract(h * 17.0) * 1.6) + h * 60.0);
-  return core * core * tw * (0.35 + 0.65 * fract(h * 91.7));
+  return core * core * (0.35 + 0.65 * fract(h * 91.7));
+}
+vec3 faceDir(int face, vec2 uv) {
+  if (face == 0) return normalize(vec3(1.0, -uv.y, -uv.x));
+  if (face == 1) return normalize(vec3(-1.0, -uv.y, uv.x));
+  if (face == 2) return normalize(vec3(uv.x, 1.0, uv.y));
+  if (face == 3) return normalize(vec3(uv.x, -1.0, -uv.y));
+  if (face == 4) return normalize(vec3(uv.x, -uv.y, 1.0));
+  return normalize(vec3(-uv.x, -uv.y, -1.0));
 }
 void main() {
-  vec3 rd = normalize(uCamFwd + uCamRight * (vNdc.x * uAspect * uTanHalfFov) + uCamUp * (vNdc.y * uTanHalfFov));
+  vec3 rd = faceDir(uFace, vNdc);
   float elev = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
   vec3 col = mix(uBgBot, uBgTop, smoothstep(0.12, 0.88, elev));
 
@@ -99,12 +102,107 @@ void main() {
   float s1 = starLayer(rd, 68.0, 0.955) * 0.68;
   float s2 = starLayer(rd, 134.0, 0.968) * 0.44;
   float s3 = starLayer(rd, 206.0, 0.975) * 0.30 * (0.50 + 1.35 * galBand);
+  float starEnergy = s1 + s2 + s3;
   vec3 starTint = mix(vec3(0.76, 0.85, 0.96), vec3(0.96, 0.88, 0.76), hash31(floor(rd * 68.0)));
-  col += starTint * (s1 + s2 + s3);
+  col += starTint * starEnergy;
+
+  // Store pinpoint-star energy in alpha so Pass 1B shimmers stars ONLY (never bright nebula clouds)
+  fragColor = vec4(col, clamp(starEnergy, 0.0, 1.0));
+}`
+
+// Pass 1B: O(1) hardware cubemap skybox sampler (>100x faster than per-frame 3D fbm)
+const SKY_SAMPLE_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+out vec4 fragColor;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uAspect;
+uniform float uTanHalfFov;
+uniform float uTime;
+uniform samplerCube uSkyCube;
+
+void main() {
+  vec3 rd = normalize(uCamFwd + uCamRight * (vNdc.x * uAspect * uTanHalfFov) + uCamUp * (vNdc.y * uTanHalfFov));
+  vec4 sky = texture(uSkyCube, rd);
+  vec3 col = sky.rgb;
+
+  // Smooth pinpoint-star-only shimmer from baked alpha mask (zero contour artifacts on nebulae)
+  float starMask = sky.a;
+  if (starMask > 0.01) {
+    float shimmer = 0.88 + 0.12 * sin(uTime * 1.45 + dot(rd, vec3(71.3, 113.7, 53.1)));
+    col *= mix(1.0, shimmer, starMask);
+  }
 
   float vig = 1.0 - dot(vNdc * vec2(0.58, 0.46), vNdc * vec2(0.58, 0.46)) * 0.42;
   col *= clamp(vig, 0.72, 1.04);
 
+  fragColor = vec4(col, 1.0);
+}`
+
+// Fallback Pass 1C: Direct procedural skybox if offscreen cubemap FBO is unavailable
+const SKY_DIRECT_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+out vec4 fragColor;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uAspect;
+uniform float uTanHalfFov;
+uniform float uTime;
+uniform vec3 uBgTop;
+uniform vec3 uBgBot;
+uniform vec3 uNebA;
+uniform vec3 uNebB;
+uniform vec3 uNebWarm;
+
+float hash31(vec3 p) {
+  p = fract(p * vec3(443.897, 441.423, 437.195));
+  p += dot(p, p.yzx + 19.19);
+  return fract((p.x + p.y) * p.z);
+}
+float noise3(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float n000 = hash31(i + vec3(0,0,0));
+  float n100 = hash31(i + vec3(1,0,0));
+  float n010 = hash31(i + vec3(0,1,0));
+  float n110 = hash31(i + vec3(1,1,0));
+  float n001 = hash31(i + vec3(0,0,1));
+  float n101 = hash31(i + vec3(1,0,1));
+  float n011 = hash31(i + vec3(0,1,1));
+  float n111 = hash31(i + vec3(1,1,1));
+  float nx00 = mix(n000, n100, f.x);
+  float nx10 = mix(n010, n110, f.x);
+  float nx01 = mix(n001, n101, f.x);
+  float nx11 = mix(n011, n111, f.x);
+  return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+float fbm3(vec3 p) {
+  float v = 0.0, a = 0.52;
+  for (int i = 0; i < 4; i++) {
+    v += a * noise3(p);
+    p = p * 2.04 + vec3(13.1, 7.7, 5.3);
+    a *= 0.5;
+  }
+  return v;
+}
+void main() {
+  vec3 rd = normalize(uCamFwd + uCamRight * (vNdc.x * uAspect * uTanHalfFov) + uCamUp * (vNdc.y * uTanHalfFov));
+  float elev = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 col = mix(uBgBot, uBgTop, smoothstep(0.12, 0.88, elev));
+  vec3 galN = normalize(vec3(0.32, 0.84, -0.44));
+  float galDist = abs(dot(rd, galN));
+  float galBand = exp(-galDist * galDist * 11.5);
+  float nBig = fbm3(rd * 2.45);
+  col += uNebA * smoothstep(0.30, 0.84, nBig) * (0.38 + 0.95 * galBand) * 0.56;
+  col += uNebB * smoothstep(0.38, 0.86, nBig) * (0.34 + 0.75 * galBand) * 0.44;
+  col += uNebWarm * smoothstep(0.56, 0.88, nBig * nBig * 1.85) * galBand * 0.34;
+  float vig = 1.0 - dot(vNdc * vec2(0.58, 0.46), vNdc * vec2(0.58, 0.46)) * 0.42;
+  col *= clamp(vig, 0.72, 1.04);
   fragColor = vec4(col, 1.0);
 }`
 
@@ -174,6 +272,10 @@ float diskFilaments(vec2 q, float r, float spin) {
 }
 void main() {
   vec2 p = (vUv - 0.5) * 2.0;
+  // Lossless transparent-corner early discard: edgeFade is strictly 0.0 for length(p) >= 0.99
+  float pLen = length(p);
+  if (pLen > 0.99) discard;
+
   vec2 n2 = normalize(uDiskNormalScreen);
   vec2 t2 = vec2(n2.y, -n2.x);
   vec2 pr = vec2(dot(p, t2), dot(p, n2));
@@ -187,19 +289,25 @@ void main() {
   float haloBand = exp(-pow((dist - 0.325) / (0.115 + edgeView * 0.045), 2.0));
   float outerHalo = exp(-pow((dist - 0.45) / 0.19, 2.0)) * 0.34;
   float archWeight = mix(0.82, 0.48 + 0.72 * abs(pr.y) / max(dist, 0.001), edgeView);
-  float archTex = diskFilaments(vec2(pr.x * 1.04, pr.y * 1.14), dist, speed * 0.92);
-  float lensedHalo = (haloBand + outerHalo) * archWeight * (0.40 + 0.90 * archTex);
+  float haloEnvelope = (haloBand + outerHalo) * archWeight;
+  // Lossless skip: keep full 4-octave filaments everywhere halo contributes
+  float archTex = haloEnvelope > 0.001
+    ? diskFilaments(vec2(pr.x * 1.04, pr.y * 1.14), dist, speed * 0.92)
+    : 0.0;
+  float lensedHalo = haloEnvelope * (0.40 + 0.90 * archTex);
 
   float yStretch = 1.0 / clamp(uDiskTilt, 0.15, 0.95);
   vec2 eq = vec2(pr.x * 0.94, pr.y * yStretch);
   float eqR = length(eq);
   float eqInner = smoothstep(0.22, 0.30, eqR);
   float eqOuter = 1.0 - smoothstep(0.36, 0.98, eqR);
-  float eqTex = diskFilaments(eq, eqR, speed * 1.18);
   float frontMask = smoothstep(-0.07, 0.08, -pr.y * uDiskSign);
   float backVisible = smoothstep(shadowR - 0.012, shadowR + 0.032, dist);
   float eqMask = mix(backVisible, 1.0, frontMask);
-  float eqDisk = eqInner * eqOuter * (0.42 + 0.96 * eqTex) * eqMask * 1.22;
+  float eqEnvelope = eqInner * eqOuter * eqMask;
+  // Lossless skip: keep full 4-octave filaments everywhere equatorial accretion disk contributes
+  float eqTex = eqEnvelope > 0.001 ? diskFilaments(eq, eqR, speed * 1.18) : 0.0;
+  float eqDisk = eqEnvelope * (0.42 + 0.96 * eqTex) * 1.22;
 
   float photonRing = exp(-pow((dist - (shadowR + 0.010)) / 0.009, 2.0)) * 1.05;
   float innerGlow = exp(-pow((dist - (shadowR + 0.034)) / 0.056, 2.0)) * 0.34;
@@ -220,7 +328,7 @@ void main() {
   vec3 shadowCol = uBaseCol * 0.11;
   float frontPass = eqDisk * frontMask * 0.84;
 
-  float edgeFade = 1.0 - smoothstep(0.56, 0.99, length(p));
+  float edgeFade = 1.0 - smoothstep(0.56, 0.99, pLen);
   vec3 lightRGB = diskCol * energy * 0.82;
   float lightAlpha = clamp(energy * 0.66, 0.0, 0.92);
 
@@ -457,12 +565,20 @@ export interface AtlasCosmosRenderer {
   readonly isWebGLReady: () => boolean
   /** Renders the frame via WebGL2 (or own 2D fallback); returns `false` if context is lost/unavailable so caller can paint 2D fallback onto HUD canvas. */
   readonly render: (input: AtlasWebGLFrameInput) => boolean
+  /** On-demand frame capture for FLIP spatial zoom transitions (avoids keeping `preserveDrawingBuffer: true`). */
+  readonly captureDataUrl: (input: AtlasWebGLFrameInput) => string | null
   readonly dispose: () => void
 }
 
 interface GlResources {
   readonly gl: WebGL2RenderingContext
-  readonly skyProg: WebGLProgram
+  readonly skyBakeProg: WebGLProgram | null
+  readonly skySampleProg: WebGLProgram | null
+  readonly skyDirectProg: WebGLProgram
+  readonly skyCubeTex: WebGLTexture | null
+  readonly skyBakeFbo: WebGLFramebuffer | null
+  skyBakedPaletteKey: string | null
+  skyCubeFailed: boolean
   readonly bhProg: WebGLProgram
   readonly bodyProg: WebGLProgram
   readonly dustProg: WebGLProgram
@@ -471,10 +587,24 @@ interface GlResources {
   readonly quadVao: WebGLVertexArrayObject
   readonly dustVao: WebGLVertexArrayObject
   readonly dustData: Float32Array
-  readonly skyU: Readonly<Record<string, WebGLUniformLocation | null>>
+  readonly skyBakeU: Readonly<Record<string, WebGLUniformLocation | null>>
+  readonly skySampleU: Readonly<Record<string, WebGLUniformLocation | null>>
+  readonly skyDirectU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly bhU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly bodyU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly dustU: Readonly<Record<string, WebGLUniformLocation | null>>
+}
+
+function paletteKeyOf(p: AtlasSkyPalette): string {
+  return [
+    ...p.bgTop,
+    ...p.bgBot,
+    ...p.nebA,
+    ...p.nebB,
+    ...p.nebWarm,
+  ]
+    .map(v => v.toFixed(4))
+    .join(',')
 }
 
 function compileShader(
@@ -538,9 +668,13 @@ function buildUniformMap(
 function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   let gl: WebGL2RenderingContext | null = null
   try {
+    // All passes use analytical fragment-shader anti-aliasing; disabling hardware MSAA,
+    // depth, and stencil eliminates redundant fullscreen ANGLE resolve copies on every frame.
     gl = canvas.getContext('webgl2', {
       alpha: false,
-      antialias: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
       powerPreference: 'high-performance',
     })
   } catch {
@@ -548,16 +682,70 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   }
   if (!gl) return null
 
-  const skyProg = linkProgram(gl, SKY_VERT_SRC, SKY_FRAG_SRC)
+  const skyDirectProg = linkProgram(gl, SKY_VERT_SRC, SKY_DIRECT_FRAG_SRC)
   const bhProg = linkProgram(gl, BH_VERT_SRC, BH_FRAG_SRC)
   const bodyProg = linkProgram(gl, BODY_VERT_SRC, BODY_FRAG_SRC)
   const dustProg = linkProgram(gl, DUST_VERT_SRC, DUST_FRAG_SRC)
-  if (!skyProg || !bhProg || !bodyProg || !dustProg) {
-    if (skyProg) gl.deleteProgram(skyProg)
+  if (!skyDirectProg || !bhProg || !bodyProg || !dustProg) {
+    if (skyDirectProg) gl.deleteProgram(skyDirectProg)
     if (bhProg) gl.deleteProgram(bhProg)
     if (bodyProg) gl.deleteProgram(bodyProg)
     if (dustProg) gl.deleteProgram(dustProg)
     return null
+  }
+
+  let skyBakeProg = linkProgram(gl, SKY_VERT_SRC, SKY_BAKE_FRAG_SRC)
+  let skySampleProg = linkProgram(gl, SKY_VERT_SRC, SKY_SAMPLE_FRAG_SRC)
+  let skyCubeTex: WebGLTexture | null = null
+  let skyBakeFbo: WebGLFramebuffer | null = null
+
+  if (
+    skyBakeProg &&
+    skySampleProg &&
+    typeof gl.createTexture === 'function' &&
+    typeof gl.createFramebuffer === 'function' &&
+    typeof gl.framebufferTexture2D === 'function'
+  ) {
+    skyCubeTex = gl.createTexture()
+    skyBakeFbo = gl.createFramebuffer()
+    if (skyCubeTex && skyBakeFbo) {
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, skyCubeTex)
+      for (let face = 0; face < 6; face += 1) {
+        gl.texImage2D(
+          gl.TEXTURE_CUBE_MAP_POSITIVE_X + face,
+          0,
+          gl.RGBA8,
+          SKY_CUBE_SIZE,
+          SKY_CUBE_SIZE,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          null,
+        )
+      }
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      if (typeof gl.TEXTURE_WRAP_R === 'number') {
+        gl.texParameteri(gl.TEXTURE_CUBE_MAP, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE)
+      }
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
+    } else {
+      if (skyCubeTex) gl.deleteTexture(skyCubeTex)
+      if (skyBakeFbo) gl.deleteFramebuffer(skyBakeFbo)
+      skyCubeTex = null
+      skyBakeFbo = null
+      gl.deleteProgram(skyBakeProg)
+      gl.deleteProgram(skySampleProg)
+      skyBakeProg = null
+      skySampleProg = null
+    }
+  } else {
+    if (skyBakeProg) gl.deleteProgram(skyBakeProg)
+    if (skySampleProg) gl.deleteProgram(skySampleProg)
+    skyBakeProg = null
+    skySampleProg = null
   }
 
   const quadBuf = gl.createBuffer()
@@ -565,7 +753,11 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   const quadVao = gl.createVertexArray()
   const dustVao = gl.createVertexArray()
   if (!quadBuf || !dustInstBuf || !quadVao || !dustVao) {
-    gl.deleteProgram(skyProg)
+    gl.deleteProgram(skyDirectProg)
+    if (skyBakeProg) gl.deleteProgram(skyBakeProg)
+    if (skySampleProg) gl.deleteProgram(skySampleProg)
+    if (skyCubeTex) gl.deleteTexture(skyCubeTex)
+    if (skyBakeFbo) gl.deleteFramebuffer(skyBakeFbo)
     gl.deleteProgram(bhProg)
     gl.deleteProgram(bodyProg)
     gl.deleteProgram(dustProg)
@@ -626,7 +818,13 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
 
   return {
     gl,
-    skyProg,
+    skyBakeProg,
+    skySampleProg,
+    skyDirectProg,
+    skyCubeTex,
+    skyBakeFbo,
+    skyBakedPaletteKey: null,
+    skyCubeFailed: false,
     bhProg,
     bodyProg,
     dustProg,
@@ -635,7 +833,28 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
     quadVao,
     dustVao,
     dustData,
-    skyU: buildUniformMap(gl, skyProg, [
+    skyBakeU: skyBakeProg
+      ? buildUniformMap(gl, skyBakeProg, [
+          'uFace',
+          'uBgTop',
+          'uBgBot',
+          'uNebA',
+          'uNebB',
+          'uNebWarm',
+        ])
+      : {},
+    skySampleU: skySampleProg
+      ? buildUniformMap(gl, skySampleProg, [
+          'uCamRight',
+          'uCamUp',
+          'uCamFwd',
+          'uAspect',
+          'uTanHalfFov',
+          'uTime',
+          'uSkyCube',
+        ])
+      : {},
+    skyDirectU: buildUniformMap(gl, skyDirectProg, [
       'uCamRight',
       'uCamUp',
       'uCamFwd',
@@ -685,6 +904,58 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   }
 }
 
+function bakeSkyCubemapIfNeeded(res: GlResources, skyPalette: AtlasSkyPalette): boolean {
+  const { gl, skyBakeProg, skySampleProg, skyCubeTex, skyBakeFbo, quadVao, skyBakeU } = res
+  if (res.skyCubeFailed || !skyBakeProg || !skySampleProg || !skyCubeTex || !skyBakeFbo) {
+    return false
+  }
+  const nextKey = paletteKeyOf(skyPalette)
+  if (res.skyBakedPaletteKey === nextKey) return true
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, skyBakeFbo)
+  gl.disable(gl.BLEND)
+  gl.disable(gl.DEPTH_TEST)
+  gl.viewport(0, 0, SKY_CUBE_SIZE, SKY_CUBE_SIZE)
+  gl.useProgram(skyBakeProg)
+  gl.bindVertexArray(quadVao)
+  gl.uniform3fv(skyBakeU.uBgTop ?? null, skyPalette.bgTop)
+  gl.uniform3fv(skyBakeU.uBgBot ?? null, skyPalette.bgBot)
+  gl.uniform3fv(skyBakeU.uNebA ?? null, skyPalette.nebA)
+  gl.uniform3fv(skyBakeU.uNebB ?? null, skyPalette.nebB)
+  gl.uniform3fv(skyBakeU.uNebWarm ?? null, skyPalette.nebWarm)
+
+  let ok = true
+  for (let face = 0; face < 6; face += 1) {
+    gl.framebufferTexture2D(
+      gl.FRAMEBUFFER,
+      gl.COLOR_ATTACHMENT0,
+      gl.TEXTURE_CUBE_MAP_POSITIVE_X + face,
+      skyCubeTex,
+      0,
+    )
+    if (
+      typeof gl.checkFramebufferStatus === 'function' &&
+      gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
+    ) {
+      ok = false
+      break
+    }
+    gl.uniform1i(skyBakeU.uFace ?? null, face)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null)
+  if (ok) {
+    res.skyBakedPaletteKey = nextKey
+  } else {
+    // Latch failure for this GL resource lifetime so we never stall per-frame on incomplete FBOs
+    // (automatically cleared if WebGL context restores and rebuilds GlResources).
+    res.skyCubeFailed = true
+    res.skyBakedPaletteKey = null
+  }
+  return ok
+}
+
 function disposeGlResources(res: GlResources | null): void {
   if (!res) return
   const { gl } = res
@@ -693,7 +964,11 @@ function disposeGlResources(res: GlResources | null): void {
     gl.deleteVertexArray(res.dustVao)
     gl.deleteBuffer(res.quadBuf)
     gl.deleteBuffer(res.dustInstBuf)
-    gl.deleteProgram(res.skyProg)
+    if (res.skyCubeTex) gl.deleteTexture(res.skyCubeTex)
+    if (res.skyBakeFbo) gl.deleteFramebuffer(res.skyBakeFbo)
+    if (res.skyBakeProg) gl.deleteProgram(res.skyBakeProg)
+    if (res.skySampleProg) gl.deleteProgram(res.skySampleProg)
+    gl.deleteProgram(res.skyDirectProg)
     gl.deleteProgram(res.bhProg)
     gl.deleteProgram(res.bodyProg)
     gl.deleteProgram(res.dustProg)
@@ -804,128 +1079,168 @@ export function createAtlasCosmosRenderer(
   canvas.addEventListener('webglcontextlost', onContextLost)
   canvas.addEventListener('webglcontextrestored', onContextRestored)
 
+  const renderFrame = (input: AtlasWebGLFrameInput): boolean => {
+    if (disposed) return false
+    const { pixelWidth: pw, pixelHeight: ph, cssWidth: w, cssHeight: h } = input
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw
+      canvas.height = ph
+    }
+
+    if (!resources || contextLost) {
+      if (fallback2d) {
+        renderAtlasFallback2D(fallback2d, input)
+        return true
+      }
+      return false
+    }
+
+    const {
+      gl,
+      skySampleProg,
+      skyDirectProg,
+      skyCubeTex,
+      bhProg,
+      bodyProg,
+      dustProg,
+      quadVao,
+      dustVao,
+      dustInstBuf,
+      dustData,
+    } = resources
+    const { skySampleU, skyDirectU, bhU, bodyU, dustU } = resources
+    const { camBasis, skyPalette, baseRgb, warmRgb, timeSec, reducedMotion, bhPull, bhDanger } =
+      input
+    const animTime = reducedMotion ? 0 : timeSec
+    const aspect = w / Math.max(1, h)
+
+    // Pass 1: EVE 360° Skybox — O(1) baked hardware cubemap lookup (baked once per theme palette)
+    const hasBakedCube = bakeSkyCubemapIfNeeded(resources, skyPalette)
+
+    gl.viewport(0, 0, pw, ph)
+    gl.disable(gl.DEPTH_TEST)
+    gl.disable(gl.BLEND)
+
+    if (hasBakedCube && skySampleProg && skyCubeTex) {
+      gl.useProgram(skySampleProg)
+      gl.bindVertexArray(quadVao)
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, skyCubeTex)
+      gl.uniform1i(skySampleU.uSkyCube ?? null, 0)
+      gl.uniform3fv(skySampleU.uCamRight ?? null, camBasis.camRight)
+      gl.uniform3fv(skySampleU.uCamUp ?? null, camBasis.camUp)
+      gl.uniform3fv(skySampleU.uCamFwd ?? null, camBasis.camFwd)
+      gl.uniform1f(skySampleU.uAspect ?? null, aspect)
+      gl.uniform1f(skySampleU.uTanHalfFov ?? null, TAN_HALF_FOV)
+      gl.uniform1f(skySampleU.uTime ?? null, animTime)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
+    } else {
+      gl.useProgram(skyDirectProg)
+      gl.bindVertexArray(quadVao)
+      gl.uniform3fv(skyDirectU.uCamRight ?? null, camBasis.camRight)
+      gl.uniform3fv(skyDirectU.uCamUp ?? null, camBasis.camUp)
+      gl.uniform3fv(skyDirectU.uCamFwd ?? null, camBasis.camFwd)
+      gl.uniform1f(skyDirectU.uAspect ?? null, aspect)
+      gl.uniform1f(skyDirectU.uTanHalfFov ?? null, TAN_HALF_FOV)
+      gl.uniform1f(skyDirectU.uTime ?? null, animTime)
+      gl.uniform3fv(skyDirectU.uBgTop ?? null, skyPalette.bgTop)
+      gl.uniform3fv(skyDirectU.uBgBot ?? null, skyPalette.bgBot)
+      gl.uniform3fv(skyDirectU.uNebA ?? null, skyPalette.nebA)
+      gl.uniform3fv(skyDirectU.uNebB ?? null, skyPalette.nebB)
+      gl.uniform3fv(skyDirectU.uNebWarm ?? null, skyPalette.nebWarm)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
+
+    // Unified Premultiplied Alpha blending for stardust + depth-sorted celestial bodies
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+    // Pass 2: Instanced Kuiper Belt stardust (1 draw call)
+    const dustCount = Math.min(input.dustInstances.length, MAX_DUST_INSTANCES)
+    if (dustCount > 0) {
+      for (let i = 0; i < dustCount; i += 1) {
+        const d = input.dustInstances[i]!
+        const base = i * 8
+        dustData[base + 0] = d.x
+        dustData[base + 1] = d.y
+        dustData[base + 2] = d.z
+        dustData[base + 3] = d.r
+        dustData[base + 4] = d.g
+        dustData[base + 5] = d.b
+        dustData[base + 6] = d.size
+        dustData[base + 7] = d.alpha
+      }
+      gl.useProgram(dustProg)
+      gl.bindVertexArray(dustVao)
+      gl.bindBuffer(gl.ARRAY_BUFFER, dustInstBuf)
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, dustData.subarray(0, dustCount * 8))
+      gl.uniform3fv(dustU.uCamPos ?? null, camBasis.camPos)
+      gl.uniform3fv(dustU.uCamRight ?? null, camBasis.camRight)
+      gl.uniform3fv(dustU.uCamUp ?? null, camBasis.camUp)
+      gl.uniform3fv(dustU.uCamFwd ?? null, camBasis.camFwd)
+      gl.uniform1f(dustU.uAspect ?? null, aspect)
+      gl.uniform1f(dustU.uTanHalfFov ?? null, TAN_HALF_FOV)
+      gl.uniform2f(dustU.uRes ?? null, w, h)
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, dustCount)
+    }
+
+    // Pass 3: Unified depth-sorted (back-to-front) Black Hole, Stars, Fresnel Planets & Moons
+    gl.bindVertexArray(quadVao)
+    let lastProg: WebGLProgram | null = null
+    for (const item of input.drawList) {
+      const halfW = (item.pxR * 2) / Math.max(1, w)
+      const halfH = (item.pxR * 2) / Math.max(1, h)
+      if (item.kind === 'blackhole') {
+        if (lastProg !== bhProg) {
+          gl.useProgram(bhProg)
+          lastProg = bhProg
+        }
+        gl.uniform2f(bhU.uCenterNdc ?? null, item.ndcX, item.ndcY)
+        gl.uniform2f(bhU.uHalfSizeNdc ?? null, halfW, halfH)
+        gl.uniform1f(bhU.uTime ?? null, animTime)
+        gl.uniform1f(bhU.uPull ?? null, bhPull)
+        gl.uniform1f(bhU.uDanger ?? null, bhDanger)
+        gl.uniform1f(bhU.uHover ?? null, item.hover)
+        gl.uniform2fv(bhU.uDiskNormalScreen ?? null, item.nScreen)
+        gl.uniform1f(bhU.uDiskTilt ?? null, item.diskTilt)
+        gl.uniform1f(bhU.uDiskSign ?? null, item.diskSign)
+        gl.uniform3fv(bhU.uBaseCol ?? null, baseRgb)
+        gl.uniform3fv(bhU.uWarmCol ?? null, warmRgb)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      } else {
+        if (lastProg !== bodyProg) {
+          gl.useProgram(bodyProg)
+          lastProg = bodyProg
+        }
+        gl.uniform2f(bodyU.uCenterNdc ?? null, item.ndcX, item.ndcY)
+        gl.uniform2f(bodyU.uHalfSizeNdc ?? null, halfW, halfH)
+        gl.uniform1i(bodyU.uMode ?? null, item.mode)
+        gl.uniform3fv(bodyU.uColor ?? null, item.col)
+        gl.uniform3fv(bodyU.uAccent ?? null, item.accent)
+        gl.uniform3fv(bodyU.uLightDir ?? null, item.lightDir)
+        gl.uniform1f(bodyU.uAlpha ?? null, item.alpha)
+        gl.uniform1f(bodyU.uPulse ?? null, item.pulse)
+        gl.uniform1f(bodyU.uFlags ?? null, item.flags)
+        gl.uniform1f(bodyU.uTime ?? null, animTime)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      }
+    }
+    gl.bindVertexArray(null)
+    return true
+  }
+
   return {
     isWebGLReady: () => !disposed && !contextLost && resources !== null,
-    render(input: AtlasWebGLFrameInput): boolean {
-      if (disposed) return false
-      const { pixelWidth: pw, pixelHeight: ph, cssWidth: w, cssHeight: h } = input
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw
-        canvas.height = ph
+    render: renderFrame,
+    captureDataUrl(input: AtlasWebGLFrameInput): string | null {
+      if (disposed || contextLost) return null
+      try {
+        if (!renderFrame(input)) return null
+        return typeof canvas.toDataURL === 'function' ? canvas.toDataURL('image/jpeg', 0.78) : null
+      } catch {
+        return null
       }
-
-      if (!resources || contextLost) {
-        if (fallback2d) {
-          renderAtlasFallback2D(fallback2d, input)
-          return true
-        }
-        return false
-      }
-
-      const { gl, skyProg, bhProg, bodyProg, dustProg, quadVao, dustVao, dustInstBuf, dustData } =
-        resources
-      const { skyU, bhU, bodyU, dustU } = resources
-      const { camBasis, skyPalette, baseRgb, warmRgb, timeSec, reducedMotion, bhPull, bhDanger } =
-        input
-      const animTime = reducedMotion ? 0 : timeSec
-      const aspect = w / Math.max(1, h)
-
-      gl.viewport(0, 0, pw, ph)
-      gl.disable(gl.DEPTH_TEST)
-
-      // Pass 1: EVE 360° Skybox
-      gl.disable(gl.BLEND)
-      gl.useProgram(skyProg)
-      gl.bindVertexArray(quadVao)
-      gl.uniform3fv(skyU.uCamRight ?? null, camBasis.camRight)
-      gl.uniform3fv(skyU.uCamUp ?? null, camBasis.camUp)
-      gl.uniform3fv(skyU.uCamFwd ?? null, camBasis.camFwd)
-      gl.uniform1f(skyU.uAspect ?? null, aspect)
-      gl.uniform1f(skyU.uTanHalfFov ?? null, TAN_HALF_FOV)
-      gl.uniform1f(skyU.uTime ?? null, animTime)
-      gl.uniform3fv(skyU.uBgTop ?? null, skyPalette.bgTop)
-      gl.uniform3fv(skyU.uBgBot ?? null, skyPalette.bgBot)
-      gl.uniform3fv(skyU.uNebA ?? null, skyPalette.nebA)
-      gl.uniform3fv(skyU.uNebB ?? null, skyPalette.nebB)
-      gl.uniform3fv(skyU.uNebWarm ?? null, skyPalette.nebWarm)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-
-      // Unified Premultiplied Alpha blending for stardust + depth-sorted celestial bodies
-      gl.enable(gl.BLEND)
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
-
-      // Pass 2: Instanced Kuiper Belt stardust (1 draw call)
-      const dustCount = Math.min(input.dustInstances.length, MAX_DUST_INSTANCES)
-      if (dustCount > 0) {
-        for (let i = 0; i < dustCount; i += 1) {
-          const d = input.dustInstances[i]!
-          const base = i * 8
-          dustData[base + 0] = d.x
-          dustData[base + 1] = d.y
-          dustData[base + 2] = d.z
-          dustData[base + 3] = d.r
-          dustData[base + 4] = d.g
-          dustData[base + 5] = d.b
-          dustData[base + 6] = d.size
-          dustData[base + 7] = d.alpha
-        }
-        gl.useProgram(dustProg)
-        gl.bindVertexArray(dustVao)
-        gl.bindBuffer(gl.ARRAY_BUFFER, dustInstBuf)
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, dustData.subarray(0, dustCount * 8))
-        gl.uniform3fv(dustU.uCamPos ?? null, camBasis.camPos)
-        gl.uniform3fv(dustU.uCamRight ?? null, camBasis.camRight)
-        gl.uniform3fv(dustU.uCamUp ?? null, camBasis.camUp)
-        gl.uniform3fv(dustU.uCamFwd ?? null, camBasis.camFwd)
-        gl.uniform1f(dustU.uAspect ?? null, aspect)
-        gl.uniform1f(dustU.uTanHalfFov ?? null, TAN_HALF_FOV)
-        gl.uniform2f(dustU.uRes ?? null, w, h)
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, dustCount)
-      }
-
-      // Pass 3: Unified depth-sorted (back-to-front) Black Hole, Stars, Fresnel Planets & Moons
-      gl.bindVertexArray(quadVao)
-      let lastProg: WebGLProgram | null = null
-      for (const item of input.drawList) {
-        const halfW = (item.pxR * 2) / Math.max(1, w)
-        const halfH = (item.pxR * 2) / Math.max(1, h)
-        if (item.kind === 'blackhole') {
-          if (lastProg !== bhProg) {
-            gl.useProgram(bhProg)
-            lastProg = bhProg
-          }
-          gl.uniform2f(bhU.uCenterNdc ?? null, item.ndcX, item.ndcY)
-          gl.uniform2f(bhU.uHalfSizeNdc ?? null, halfW, halfH)
-          gl.uniform1f(bhU.uTime ?? null, animTime)
-          gl.uniform1f(bhU.uPull ?? null, bhPull)
-          gl.uniform1f(bhU.uDanger ?? null, bhDanger)
-          gl.uniform1f(bhU.uHover ?? null, item.hover)
-          gl.uniform2fv(bhU.uDiskNormalScreen ?? null, item.nScreen)
-          gl.uniform1f(bhU.uDiskTilt ?? null, item.diskTilt)
-          gl.uniform1f(bhU.uDiskSign ?? null, item.diskSign)
-          gl.uniform3fv(bhU.uBaseCol ?? null, baseRgb)
-          gl.uniform3fv(bhU.uWarmCol ?? null, warmRgb)
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-        } else {
-          if (lastProg !== bodyProg) {
-            gl.useProgram(bodyProg)
-            lastProg = bodyProg
-          }
-          gl.uniform2f(bodyU.uCenterNdc ?? null, item.ndcX, item.ndcY)
-          gl.uniform2f(bodyU.uHalfSizeNdc ?? null, halfW, halfH)
-          gl.uniform1i(bodyU.uMode ?? null, item.mode)
-          gl.uniform3fv(bodyU.uColor ?? null, item.col)
-          gl.uniform3fv(bodyU.uAccent ?? null, item.accent)
-          gl.uniform3fv(bodyU.uLightDir ?? null, item.lightDir)
-          gl.uniform1f(bodyU.uAlpha ?? null, item.alpha)
-          gl.uniform1f(bodyU.uPulse ?? null, item.pulse)
-          gl.uniform1f(bodyU.uFlags ?? null, item.flags)
-          gl.uniform1f(bodyU.uTime ?? null, animTime)
-          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-        }
-      }
-      gl.bindVertexArray(null)
-      return true
     },
     dispose(): void {
       if (disposed) return

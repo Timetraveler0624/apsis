@@ -13,7 +13,10 @@
     transition:
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
       opacity var(--apsis-dur-base) var(--apsis-ease-out);
-    will-change: transform, left, top, width, height;
+  }
+
+  .interacting {
+    will-change: left, top, width, height;
   }
 
   .floatWin::before,
@@ -53,6 +56,7 @@
   }
 
   .animatingLayout {
+    will-change: left, top, width, height;
     transition:
       left var(--apsis-dur-slow) var(--apsis-ease-out),
       top var(--apsis-dur-slow) var(--apsis-ease-out),
@@ -298,6 +302,136 @@
     overflow-wrap: anywhere;
   }
 
+  /* ── Compact Safe Markdown inside Floating Windows ── */
+  .msgMarkdownWrap {
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-body);
+    color: var(--apsis-text);
+    overflow-wrap: anywhere;
+  }
+
+  .mdRoot {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+  }
+
+  .mdP {
+    margin: 0;
+  }
+
+  .mdHeading {
+    margin: var(--apsis-space-1) 0 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-strong);
+    color: var(--apsis-text-strong);
+    line-height: var(--apsis-leading-tight);
+  }
+
+  .mdQuote {
+    margin: 0;
+    padding: var(--apsis-space-1) var(--apsis-space-3);
+    border-left: 2px solid var(--apsis-line-2);
+    color: var(--apsis-text-dim);
+    background: var(--apsis-fill-1);
+    border-radius: 0 var(--apsis-radius-xs) var(--apsis-radius-xs) 0;
+  }
+
+  .mdList {
+    margin: 0;
+    padding-left: var(--apsis-space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .mdListItem {
+    margin: 0;
+  }
+
+  .mdHr {
+    border: none;
+    border-top: 1px solid var(--apsis-line-1);
+    margin: var(--apsis-space-1) 0;
+  }
+
+  .mdInlineCode {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    padding: 1px var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-code-fill);
+    color: var(--apsis-text-strong);
+  }
+
+  .mdLink {
+    color: var(--apsis-link);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .mdMention {
+    display: inline-block;
+    padding: 0 var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-lounge-mention-pill-fill);
+    color: var(--apsis-lounge-mention-pill-ink);
+  }
+
+  .mdMentionAll {
+    background: var(--apsis-lounge-mention-all-fill);
+    color: var(--apsis-lounge-mention-all-ink);
+  }
+
+  .mdCodeBlock {
+    border-radius: var(--apsis-radius-sm);
+    overflow: hidden;
+    border: 1px solid var(--apsis-line-1);
+    background: var(--apsis-code-block-fill);
+  }
+
+  .mdCodeHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-bottom: 1px solid var(--apsis-line-1);
+    background: var(--apsis-fill-1);
+  }
+
+  .mdCodeLang {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    text-transform: lowercase;
+  }
+
+  .mdCodeCopyBtn {
+    border: none;
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    cursor: pointer;
+    padding: 1px var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+  }
+
+  .mdCodeCopyBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .mdCodeContent {
+    margin: 0;
+    padding: var(--apsis-atlas-code-pad);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    overflow-x: auto;
+  }
+
   .reasoningBox {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
@@ -408,7 +542,7 @@
 
   .foot {
     position: relative;
-    z-index: 1;
+    z-index: 2;
     flex: 0 0 auto;
     padding: var(--apsis-atlas-win-foot-pad);
     border-top: 1px solid var(--apsis-line-1);
@@ -416,8 +550,8 @@
 
   .compose {
     display: flex;
-    align-items: center;
-    gap: var(--apsis-space-2);
+    flex-direction: column;
+    gap: var(--apsis-space-1);
     padding: var(--apsis-atlas-compose-pad);
     border-radius: var(--apsis-radius-md);
     background: var(--apsis-fill-1);
@@ -425,25 +559,414 @@
     transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .compose:focus-within {
+  .compose:focus-within,
+  .composeDropActive {
     box-shadow: inset 0 0 0 1px var(--apsis-atlas-warm-ring);
   }
 
-  .input {
-    flex: 1 1 auto;
-    min-width: 0;
+  .attachStrip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--apsis-space-1);
+    padding-bottom: var(--apsis-space-1);
+  }
+
+  .attachItem {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    padding: 2px var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-1);
+    max-width: var(--apsis-atlas-moon-chip-max-w);
+  }
+
+  .attachItemError {
+    box-shadow: inset 0 0 0 1px var(--apsis-atlas-danger-ring);
+    color: var(--apsis-danger);
+  }
+
+  .attachThumb {
+    width: var(--apsis-atlas-attach-thumb);
+    height: var(--apsis-atlas-attach-thumb);
+    object-fit: cover;
+    border-radius: var(--apsis-radius-xs);
+    display: block;
+  }
+
+  .attachName {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .attachStatus {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+  }
+
+  .attachRemove {
+    border: none;
+    background: transparent;
+    color: var(--apsis-text-faint);
+    cursor: pointer;
+    font-size: var(--apsis-type-xs);
+    line-height: 1;
+    padding: 0 2px;
+    border-radius: var(--apsis-radius-xs);
+  }
+
+  .attachRemove:hover {
+    color: var(--apsis-text-strong);
+    background: var(--apsis-hover);
+  }
+
+  .textarea {
+    width: 100%;
+    min-height: var(--apsis-atlas-tool-btn);
+    max-height: var(--apsis-atlas-compose-max-h);
+    resize: none;
     border: none;
     outline: none;
     background: transparent;
     color: var(--apsis-text);
     font-family: inherit;
     font-size: var(--apsis-type-sm);
-    line-height: var(--apsis-leading-ui);
-    padding: var(--apsis-space-1) 0;
+    line-height: var(--apsis-leading-body);
+    padding: 0;
+    overflow-y: auto;
+    scrollbar-width: thin;
   }
 
-  .input::placeholder {
+  .textarea::placeholder {
     color: var(--apsis-text-faint);
+  }
+
+  .composeBar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-1);
+    min-height: var(--apsis-atlas-send-btn);
+  }
+
+  .composeLeft,
+  .composeRight {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .hiddenFileInput {
+    display: none;
+  }
+
+  .toolIconBtn,
+  .toolTextBtn {
+    width: var(--apsis-atlas-tool-btn);
+    height: var(--apsis-atlas-tool-btn);
+    border-radius: var(--apsis-radius-sm);
+    border: none;
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    font-weight: 500;
+    flex: 0 0 auto;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .toolIconBtn:hover:not(:disabled),
+  .toolTextBtn:hover:not(:disabled),
+  .toolBtnActive {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .toolIconBtn:disabled,
+  .toolTextBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .metaBadge {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    padding: 0 var(--apsis-space-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: var(--apsis-atlas-model-max-w);
+  }
+
+  .modelPill {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: var(--apsis-atlas-tool-btn);
+    max-width: var(--apsis-atlas-model-max-w);
+    padding: 0 var(--apsis-space-2);
+    border: none;
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .modelPill:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .modelPillReadonly {
+    cursor: default;
+  }
+
+  .modelLabel {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tinySvg {
+    width: var(--apsis-atlas-icon-sm);
+    height: var(--apsis-atlas-icon-sm);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: 0 0 auto;
+  }
+
+  .ctxBtn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    height: var(--apsis-atlas-tool-btn);
+    padding: 0 var(--apsis-space-1);
+    border: none;
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    cursor: pointer;
+    flex: 0 0 auto;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .ctxBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .ctxBtnWarn {
+    color: var(--apsis-warm);
+  }
+
+  .ctxRingSvg {
+    width: var(--apsis-atlas-icon-sm);
+    height: var(--apsis-atlas-icon-sm);
+    flex: 0 0 auto;
+  }
+
+  .ctxRingTrack {
+    fill: none;
+    stroke: var(--apsis-line-2);
+    stroke-width: 1.8;
+  }
+
+  .ctxRingFill {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+  }
+
+  .ctxPct {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ── Upward Composer Popovers (Model / Context / Quick) ── */
+  .composerPopover {
+    position: absolute;
+    bottom: calc(100% + var(--apsis-space-1));
+    z-index: 8;
+    width: var(--apsis-atlas-popover-w-sm);
+    max-height: var(--apsis-atlas-popover-max-h);
+    overflow-y: auto;
+    padding: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-atlas-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+    backdrop-filter: var(--apsis-atlas-popover-filter);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    border: 1px solid var(--apsis-line-2);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .popoverLeft {
+    left: var(--apsis-space-2);
+  }
+
+  .popoverRight {
+    right: var(--apsis-space-2);
+  }
+
+  .popHead {
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+  }
+
+  .popGroup {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .popGroupLabel {
+    padding: var(--apsis-space-1) var(--apsis-space-2) 2px;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    font-weight: 500;
+  }
+
+  .popItem {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    text-align: left;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+  }
+
+  .popItem:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .popItemSelected {
+    background: var(--apsis-selected);
+    color: var(--apsis-warm);
+    font-weight: 500;
+  }
+
+  .popItemRow {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .dotSm {
+    width: var(--apsis-atlas-dot-sm);
+    height: var(--apsis-atlas-dot-sm);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+  }
+
+  .popItemTitle {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .popCode {
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-strong);
+  }
+
+  .popSub {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ctxPopHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-strong);
+  }
+
+  .ctxFigures {
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-muted);
+  }
+
+  .ctxBarTrack {
+    height: var(--apsis-vial-bar-h);
+    margin: 2px var(--apsis-space-2) var(--apsis-space-1);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+    overflow: hidden;
+  }
+
+  .ctxBarFill {
+    height: 100%;
+    border-radius: inherit;
+    background: var(--apsis-link);
+  }
+
+  .ctxBarWarn {
+    background: var(--apsis-warm);
+  }
+
+  .ctxBreakdown {
+    margin: 0;
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ctxRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .ctxRow dd {
+    margin: 0;
+    font-family: var(--apsis-font-mono);
+    color: var(--apsis-text-dim);
   }
 
   .sendBtn {

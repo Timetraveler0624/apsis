@@ -23,9 +23,17 @@ import {
   type ApsisServiceLookupLike,
   type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
-import type {
-  AtlasNavigationCommand,
-  AtlasWorkspaceDescriptor,
+import {
+  atlasWindowGeometryToZoomRect,
+  loadAtlasPreferences,
+  resolveTargetAtlasWindowGeometry,
+  type AtlasFocusTransitionHint,
+  type AtlasMinimizeBridge,
+  type AtlasNavigationCommand,
+  type AtlasSpatialTransitionState,
+  type AtlasWorkspaceDescriptor,
+  type AtlasZoomRect,
+  type MinimizeToAtlasRequest,
 } from '../atlas/index.js'
 import type { ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
@@ -492,6 +500,8 @@ export interface UseSpatialShellBridgeOptions {
   readonly appearanceStore?: ApsisAppearanceStore
   /** Optional Lounge room deep-link handler invoked when a shared group session is clicked. */
   readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
+  /** Optional minimize-to-Atlas bridge shared with single-chat and Lounge fullscreen headers. */
+  readonly atlasMinimizeBridge?: AtlasMinimizeBridge
   readonly t: ShellTranslate
 }
 
@@ -515,7 +525,17 @@ export interface SpatialAtlasBridgeData {
   readonly hostSessionRunningById: ReadonlyMap<string, boolean>
   readonly hoveredDrawerSessionId: string | null
   readonly navigationCommand: AtlasNavigationCommand | null
-  readonly onOpenSessionFocus: (sessionId: string, isGroup: boolean) => void
+  readonly onOpenSessionFocus: (
+    sessionId: string,
+    isGroup: boolean,
+    hint?: AtlasFocusTransitionHint,
+  ) => void
+  readonly onBeginExpandTransition: (
+    sessionId: string,
+    isGroup: boolean,
+    hint?: AtlasFocusTransitionHint,
+  ) => void
+  readonly onMinimizeToAtlas: (req: MinimizeToAtlasRequest) => void
   readonly onArchiveSession: (sessionId: string) => Promise<void>
   readonly onUnarchiveSession: (sessionId: string) => Promise<void>
   readonly onRestoreAndOpenSession: (sessionId: string) => Promise<void>
@@ -550,6 +570,9 @@ export interface SpatialShellBridgeResult {
   readonly openLoungeRoom: (sessionId: string) => void
   /** Live Star Atlas 3D data & bidirectional navigation bridge. */
   readonly atlasBridge: SpatialAtlasBridgeData
+  /** Active bidirectional FLIP spatial zoom transition between Star Atlas and Focus/Lounge. */
+  readonly atlasTransition: AtlasSpatialTransitionState | null
+  readonly clearAtlasTransition: (seq: number) => void
 }
 
 /**
@@ -570,6 +593,7 @@ export function useSpatialShellBridge({
   hasSlotError,
   appearanceStore,
   onOpenLoungeRoom,
+  atlasMinimizeBridge,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -604,7 +628,30 @@ export function useSpatialShellBridge({
   const [drawerCharacterId, setDrawerCharacterId] = useState<string | null>(null)
   const [hoveredDrawerSessionId, setHoveredDrawerSessionId] = useState<string | null>(null)
   const [atlasNavCommand, setAtlasNavCommand] = useState<AtlasNavigationCommand | null>(null)
+  const [atlasTransition, setAtlasTransition] = useState<AtlasSpatialTransitionState | null>(null)
   const atlasNavSeqRef = useRef(0)
+  const atlasTransitionSeqRef = useRef(0)
+
+  const clearAtlasTransition = useCallback((seq: number) => {
+    setAtlasTransition(prev => (prev && prev.seq === seq ? null : prev))
+  }, [])
+
+  const measureShellMainRect = useCallback((): AtlasZoomRect => {
+    const shellEl = shellRef.current
+    const mainEl = shellEl?.querySelector<HTMLElement>('[data-apsis-slot="main"]') ?? shellEl
+    const rect = mainEl?.getBoundingClientRect()
+    if (rect && rect.width > 10 && rect.height > 10) {
+      return {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      }
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1360 : 1360
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 860 : 860
+    return { left: 0, top: 0, width: vw, height: vh }
+  }, [shellRef])
 
   useEffect(() => {
     if (posture !== 'atlas') {
@@ -1190,9 +1237,34 @@ export function useSpatialShellBridge({
     }
   }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layoutStore])
 
+  const beginExpandTransition = useCallback(
+    (sessionId: string, isGroup: boolean, hint?: AtlasFocusTransitionHint) => {
+      if (!hint?.sourceRect) return
+      const targetRect = measureShellMainRect()
+      atlasTransitionSeqRef.current += 1
+      setAtlasTransition({
+        seq: atlasTransitionSeqRef.current,
+        direction: 'expand',
+        sessionId,
+        isGroup,
+        sourceRect: hint.sourceRect,
+        targetRect,
+        ...(hint.backdropDataUrl ? { backdropDataUrl: hint.backdropDataUrl } : {}),
+        ...(hint.title ? { title: hint.title } : {}),
+        ...(hint.accentColor ? { accentColor: hint.accentColor } : {}),
+      })
+    },
+    [measureShellMainRect],
+  )
+
   const handleOpenSessionFocus = useCallback(
-    (sessionId: string, isGroup = false) => {
-      if (isGroup || isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot)) {
+    (sessionId: string, isGroup = false, hint?: AtlasFocusTransitionHint) => {
+      const effectiveGroup =
+        isGroup || isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot)
+      if (hint?.sourceRect) {
+        beginExpandTransition(sessionId, effectiveGroup, hint)
+      }
+      if (effectiveGroup) {
         openLoungeRoom(sessionId)
         return
       }
@@ -1207,6 +1279,7 @@ export function useSpatialShellBridge({
     [
       groupChatSnapshot,
       memorySnapshot,
+      beginExpandTransition,
       openLoungeRoom,
       effectiveDrawerPinnedInFlow,
       layout,
@@ -1215,6 +1288,100 @@ export function useSpatialShellBridge({
       uiWorkspaceService,
     ],
   )
+
+  const handleMinimizeToAtlas = useCallback(
+    (req: MinimizeToAtlasRequest) => {
+      const trimmedId = req.sessionId.trim()
+      if (!trimmedId) return
+      const shellRect = shellRef.current?.getBoundingClientRect()
+      const stageOffset = {
+        left: Math.round(shellRect?.left ?? 0),
+        top: Math.round(shellRect?.top ?? 0),
+      }
+      const stageW = Math.max(
+        360,
+        Math.round(shellRect?.width || (typeof window !== 'undefined' ? window.innerWidth : 1360)),
+      )
+      const stageH = Math.max(
+        320,
+        Math.round(shellRect?.height || (typeof window !== 'undefined' ? window.innerHeight : 860)),
+      )
+      const sourceRect = measureShellMainRect()
+      const savedPrefs = loadAtlasPreferences()
+      const targetGeom = resolveTargetAtlasWindowGeometry(
+        {
+          windows: savedPrefs.windows,
+          focusedSessionId: savedPrefs.focusedSessionId,
+          zCounter: savedPrefs.zCounter,
+          isTiled: savedPrefs.isTiled,
+          preTileSnapshot: savedPrefs.preTileSnapshot,
+        },
+        trimmedId,
+        {
+          width: stageW,
+          height: stageH,
+          leftInsetPx: effectiveDrawerPinnedInFlow ? 376 : 82,
+        },
+        { alignRight: true },
+      )
+      const targetRect = atlasWindowGeometryToZoomRect(targetGeom, stageOffset)
+
+      // Resolve display title/color for the subtle shrink glass card
+      const norm = normalizeApsisSessionId(trimmedId)
+      const navMatch = navigationSessionsRef.current.find(
+        s => s.id === trimmedId || normalizeApsisSessionId(s.id) === norm,
+      )
+      const groupMatch = (groupChatSnapshot?.groups ?? []).find(
+        g => g?.sessionId === trimmedId || normalizeApsisSessionId(g?.sessionId) === norm,
+      )
+      const title = req.title ?? navMatch?.title ?? groupMatch?.title ?? t('drawer.untitled')
+      const charMatch = navMatch?.agentId
+        ? characters.find(c => c.agentId === navMatch.agentId)
+        : undefined
+      const accentColor = req.accentColor ?? charMatch?.accentColor
+
+      atlasTransitionSeqRef.current += 1
+      setAtlasTransition({
+        seq: atlasTransitionSeqRef.current,
+        direction: 'shrink',
+        sessionId: trimmedId,
+        isGroup: req.isGroup,
+        sourceRect,
+        targetRect,
+        title,
+        ...(accentColor ? { accentColor } : {}),
+      })
+
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      layout.selectPanel(null)
+      layoutStore.setPosture('atlas')
+      atlasNavSeqRef.current += 1
+      setAtlasNavCommand({
+        seq: atlasNavSeqRef.current,
+        kind: 'fly-planet',
+        targetId: trimmedId,
+        openWindow: true,
+        skipSpawnAnim: true,
+      })
+    },
+    [
+      shellRef,
+      measureShellMainRect,
+      effectiveDrawerPinnedInFlow,
+      groupChatSnapshot,
+      characters,
+      layout,
+      layoutStore,
+      t,
+    ],
+  )
+
+  useEffect(() => {
+    if (!atlasMinimizeBridge) return
+    return atlasMinimizeBridge.subscribe(handleMinimizeToAtlas)
+  }, [atlasMinimizeBridge, handleMinimizeToAtlas])
 
   const handleSelectSession = useCallback(
     (sessionId: string) => {
@@ -1785,6 +1952,8 @@ export function useSpatialShellBridge({
       hoveredDrawerSessionId,
       navigationCommand: atlasNavCommand,
       onOpenSessionFocus: handleOpenSessionFocus,
+      onBeginExpandTransition: beginExpandTransition,
+      onMinimizeToAtlas: handleMinimizeToAtlas,
       onArchiveSession: handleArchiveSession,
       onUnarchiveSession: handleUnarchiveSession,
       onRestoreAndOpenSession: handleRestoreAndOpenSession,
@@ -1807,6 +1976,8 @@ export function useSpatialShellBridge({
       hoveredDrawerSessionId,
       atlasNavCommand,
       handleOpenSessionFocus,
+      beginExpandTransition,
+      handleMinimizeToAtlas,
       handleArchiveSession,
       handleUnarchiveSession,
       handleRestoreAndOpenSession,
@@ -1827,5 +1998,7 @@ export function useSpatialShellBridge({
     navigationSessionsStore,
     openLoungeRoom,
     atlasBridge,
+    atlasTransition,
+    clearAtlasTransition,
   }
 }

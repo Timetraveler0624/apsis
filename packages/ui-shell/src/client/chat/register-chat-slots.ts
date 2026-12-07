@@ -274,10 +274,18 @@ export const BATCH1_CHAT_SLOT_NAMES = Object.freeze([
 export function registerBatch1ChatSlots(
   ctx: Batch1ChatSlotContextLike,
   resolveT: ResolveShellTranslate,
+  options?: {
+    readonly onMinimizeToAtlas?: (sessionId: string) => void
+  },
 ): () => void {
   const getClients = () => readApsisClients(ctx)
   const hooks = createApsisStoreHooks(getClients)
-  const headerDeps: HeaderSlotFactoryDeps = { hooks, getClients, resolveT }
+  const headerDeps: HeaderSlotFactoryDeps = {
+    hooks,
+    getClients,
+    resolveT,
+    ...(options?.onMinimizeToAtlas ? { onMinimizeToAtlas: options.onMinimizeToAtlas } : {}),
+  }
 
   const ApsisHeaderAgentSlot = createApsisHeaderAgentSlot(headerDeps)
   const ApsisHeaderMemorySlot = createApsisHeaderMemorySlot(headerDeps)

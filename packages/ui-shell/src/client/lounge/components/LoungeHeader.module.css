@@ -156,4 +156,38 @@
     background: var(--apsis-line-2);
     flex: none;
   }
+
+  .atlasMinimizeBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: var(--apsis-settings-btn-h);
+    height: var(--apsis-settings-btn-h);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    flex: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .atlasMinimizeBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-warm);
+  }
+
+  .atlasMinimizeBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .atlasIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    display: block;
+  }
 }

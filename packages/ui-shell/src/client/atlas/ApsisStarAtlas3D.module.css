@@ -46,13 +46,13 @@
     cursor: grabbing;
   }
 
-  /* ── Crystal glass surface helper ── */
+  /* ── Crystal glass surface helper (lightweight frosted blur over live WebGL canvas) ── */
   .glass {
     position: relative;
     isolation: isolate;
-    background: var(--apsis-glass-fill);
-    -webkit-backdrop-filter: var(--apsis-glass-filter);
-    backdrop-filter: var(--apsis-glass-filter);
+    background: var(--apsis-atlas-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
+    backdrop-filter: var(--apsis-atlas-popover-filter);
     box-shadow: var(--apsis-glass-elevation);
   }
 
@@ -473,14 +473,17 @@
     overflow: hidden;
   }
 
-  /* ── Hover Body Tooltip ── */
+  /* ── Hover Body Tooltip (GPU transform-positioned via ref, zero mousemove re-renders) ── */
   .bodyTooltip {
     position: absolute;
+    left: 0;
+    top: 0;
     z-index: calc(var(--apsis-z-panel-float) + 3);
     pointer-events: none;
     width: var(--apsis-atlas-tooltip-w);
     padding: var(--apsis-atlas-tooltip-pad);
     border-radius: var(--apsis-radius-md);
+    will-change: transform;
   }
 
   .btTop {

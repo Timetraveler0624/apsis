@@ -241,6 +241,49 @@ export interface AtlasLiveMessageItem {
   readonly tools?: readonly AtlasLiveToolCallSummary[]
 }
 
+export interface AtlasModelOption {
+  readonly provider: string
+  readonly providerName: string
+  readonly model: string
+  readonly label: string
+}
+
+export interface AtlasModelSelectionInfo {
+  readonly current: {
+    readonly provider: string
+    readonly model: string
+    readonly label: string
+    readonly reasoningEffort?: string
+  } | null
+  readonly options: readonly AtlasModelOption[]
+  readonly status: 'idle' | 'loading' | 'ready' | 'selecting' | 'error'
+  readonly canSwitch: boolean
+}
+
+export interface AtlasContextUsageInfo {
+  readonly percent: number
+  readonly usedTokens: number
+  readonly contextWindow: number
+  readonly systemTokens?: number
+  readonly toolsTokens?: number
+  readonly messageTokens?: number
+}
+
+export interface AtlasPendingAttachment {
+  readonly id: string
+  readonly kind: 'image' | 'file'
+  readonly name: string
+  readonly mimeType: string
+  readonly sizeBytes: number
+  readonly file?: File
+  readonly previewUrl?: string
+  readonly dataUrl?: string
+  readonly dataBase64?: string
+  readonly receiptId?: string
+  readonly status: 'uploading' | 'ready' | 'error'
+  readonly error?: string
+}
+
 export interface AtlasSessionLiveSnapshot {
   readonly sessionId: string
   readonly loading: boolean
@@ -251,6 +294,9 @@ export interface AtlasSessionLiveSnapshot {
   readonly moons: readonly AtlasMoonItem[]
   readonly error: string | null
   readonly canSend: boolean
+  readonly modelInfo: AtlasModelSelectionInfo
+  readonly contextUsage: AtlasContextUsageInfo | null
+  readonly memoryMode: 'write' | 'readonly' | 'incognito' | null
 }
 
 export type AtlasInspectorState =
@@ -259,6 +305,7 @@ export type AtlasInspectorState =
       readonly kind: 'moon'
       readonly sessionId: string
       readonly moon: AtlasMoonItem
+      readonly fromCluster?: AtlasMoonItem
     }
   | {
       readonly kind: 'cluster'
@@ -283,4 +330,5 @@ export interface AtlasNavigationCommand {
   readonly kind: 'fly-galaxy' | 'fly-system' | 'fly-planet' | 'hover-session' | 'fly-blackhole'
   readonly targetId?: string | null
   readonly openWindow?: boolean
+  readonly skipSpawnAnim?: boolean
 }

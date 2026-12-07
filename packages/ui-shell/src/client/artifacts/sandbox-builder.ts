@@ -4,6 +4,7 @@ import type { ArtifactKind, ArtifactRuntimeBundle, ArtifactThemePalette } from '
 const SCRIPT_CLOSE_RE = /<\/(script)/gi
 const HTML_COMMENT_OPEN_RE = /<!--/g
 const BASE_TAG_RE = /<base\b[^>]*>/gi
+const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*(['"]?)refresh\1[^>]*>/gi
 const LEADING_BOM_WS_RE = /^\uFEFF?\s*/
 const LEADING_DOCTYPE_RE = /^<!doctype\b[^>]*>\s*/i
 const FULL_DOC_HINT_RE = /(?:^<!doctype\b|<html\b|<head\b)/i
@@ -144,7 +145,7 @@ function buildHtmlSandboxDoc(
   cspMeta: string,
   palette: ArtifactThemePalette,
 ): string {
-  const withoutBase = code.replace(BASE_TAG_RE, '')
+  const withoutBase = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
   let remainder = withoutBase.replace(LEADING_BOM_WS_RE, '')
   while (LEADING_DOCTYPE_RE.test(remainder)) {
     remainder = remainder.replace(LEADING_DOCTYPE_RE, '')
@@ -177,7 +178,7 @@ function buildSvgSandboxDoc(
   cspMeta: string,
   palette: ArtifactThemePalette,
 ): string {
-  const sanitizedSvg = code.replace(BASE_TAG_RE, '')
+  const sanitizedSvg = code.replace(BASE_TAG_RE, '').replace(META_REFRESH_RE, '')
   return [
     '<!DOCTYPE html>',
     '<html lang="en">',

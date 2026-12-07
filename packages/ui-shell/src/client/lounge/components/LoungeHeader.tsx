@@ -14,14 +14,31 @@ export interface LoungeHeaderProps {
   readonly compacting?: boolean
   readonly onToggleDrawer: () => void
   readonly onRequestCompact?: () => void
+  readonly onMinimizeToAtlas?: () => void
   readonly onClose?: () => void
   readonly t: ShellTranslate
 }
+
+const MINIMIZE_TO_ATLAS_ICON = (
+  <svg
+    className={css.atlasIcon}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
+  </svg>
+)
 
 export function LoungeHeader({
   room,
   drawerOpen,
   onToggleDrawer,
+  onMinimizeToAtlas,
   onClose,
   t,
 }: LoungeHeaderProps): ReactNode {
@@ -122,6 +139,20 @@ export function LoungeHeader({
         >
           {t('lounge.header.settingsTrigger')}
         </SettingsButton>
+
+        {onMinimizeToAtlas && (
+          <button
+            type="button"
+            className={css.atlasMinimizeBtn}
+            aria-label={t('atlas.window.minimizeToAtlas')}
+            title={t('atlas.window.minimizeToAtlas')}
+            data-apsis-minimize-to-atlas="true"
+            data-testid="lounge-minimize-to-atlas-btn"
+            onClick={onMinimizeToAtlas}
+          >
+            {MINIMIZE_TO_ATLAS_ICON}
+          </button>
+        )}
 
         {onClose && (
           <>

@@ -62,11 +62,34 @@ export function clampWindowGeometry(
   }
 }
 
-export function openOrFocusAtlasWindow(
+export function resolveTargetAtlasWindowGeometry(
   prev: AtlasWindowsLayoutState,
   sessionId: string,
   viewport: AtlasViewportBounds,
   options?: { readonly alignRight?: boolean },
+): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
+  const existing = prev.windows.find(w => w.sessionId === sessionId)
+  if (existing) {
+    return clampWindowGeometry(existing, viewport)
+  }
+  const visibleWins = prev.windows.filter(w => !w.minimized)
+  const w = Math.min(486, Math.max(360, Math.round(viewport.width * 0.36)))
+  const h = Math.min(548, Math.max(400, Math.round(viewport.height * 0.64)))
+  const offset = (visibleWins.length % 4) * 26
+  const minX = Math.max(82, viewport.leftInsetPx + 4)
+  const rawX = options?.alignRight
+    ? viewport.width - w - 26 - offset * 0.6
+    : viewport.width * 0.44 + offset
+  const x = clamp(Math.round(rawX), minX, Math.max(minX, Math.round(viewport.width - w - 16)))
+  const y = clamp(Math.round(72 + offset), 68, Math.max(68, Math.round(viewport.height - h - 54)))
+  return { x, y, w, h }
+}
+
+export function openOrFocusAtlasWindow(
+  prev: AtlasWindowsLayoutState,
+  sessionId: string,
+  viewport: AtlasViewportBounds,
+  options?: { readonly alignRight?: boolean; readonly skipSpawnAnim?: boolean },
 ): { readonly state: AtlasWindowsLayoutState; readonly autoMinimizedId: string | null } {
   const existing = prev.windows.find(w => w.sessionId === sessionId)
   const nextZ = prev.zCounter + 1
@@ -81,9 +104,17 @@ export function openOrFocusAtlasWindow(
         if (oldest) autoMinimizedId = oldest.sessionId
       }
     }
+    const clampedGeom = clampWindowGeometry(existing, viewport)
     const nextWindows = prev.windows.map(w => {
       if (w.sessionId === sessionId) {
-        return { ...w, minimized: false, z: nextZ, animateLayout: false, justSpawned: false }
+        return {
+          ...w,
+          ...clampedGeom,
+          minimized: false,
+          z: nextZ,
+          animateLayout: false,
+          justSpawned: false,
+        }
       }
       if (autoMinimizedId && w.sessionId === autoMinimizedId) {
         return { ...w, minimized: true, animateLayout: false }
@@ -126,7 +157,7 @@ export function openOrFocusAtlasWindow(
     h,
     z: nextZ,
     minimized: false,
-    justSpawned: true,
+    justSpawned: options?.skipSpawnAnim !== true,
     animateLayout: false,
   }
 

@@ -1,9 +1,15 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   ApsisStarAtlas3D,
+  atlasWindowGeometryToZoomRect,
+  resolveTargetAtlasWindowGeometry,
+  type AtlasFocusTransitionHint,
   type AtlasNavigationCommand,
+  type AtlasSpatialTransitionState,
   type AtlasWorkspaceDescriptor,
+  createInitialWindowsLayout,
 } from '../src/client/atlas/index.js'
+import { ApsisHeaderStatusUtilities } from '../src/client/chat/HeaderWidgets.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import {
   ApsisLeftRail,
@@ -352,7 +358,7 @@ function makeShowcaseEvents(sessionId: string) {
                   '',
                   '```mermaid title="Star Atlas 3D LOD Flow"\ngraph LR\n  Galaxy --> System\n  System --> Planet\n  Planet --> Moons\n```',
                   '',
-                  '```html title="Orbital Telemetry Card"\n<section><h3>Atlas Orbit Telemetry</h3><p>60fps WebGL2 + Fresnel Glass Planets</p></section>\n```',
+                  '```html title="Orbital Telemetry Card"\n<section style="font-family:system-ui,sans-serif;padding:18px;background:#1d222c;color:#e6ebf2;border-radius:12px;border:1px solid rgba(136,192,208,0.28)"><h3 style="margin:0 0 8px;color:#88c0d0">Atlas Orbit Telemetry</h3><p style="margin:0 0 12px;font-size:13px;opacity:.85">Cubemap Skybox + Full 4-Octave Black Hole Lensing</p><div style="display:flex;gap:12px"><div style="flex:1;padding:10px;border-radius:8px;background:rgba(136,192,208,0.12)"><div style="font-size:11px;opacity:.7">SKY PASS</div><div style="font-size:18px;font-weight:600;color:#88c0d0">Cubemap</div></div><div style="flex:1;padding:10px;border-radius:8px;background:rgba(200,168,130,0.12)"><div style="font-size:11px;opacity:.7">BLACK HOLE</div><div style="font-size:18px;font-weight:600;color:#d6b78e">4-Octave</div></div></div></section>\n```',
                 ].join('\n'),
               },
             ],
@@ -407,6 +413,10 @@ export function StarAtlasShowcase(): ReactNode {
   const t = useMemo(() => createShellTranslator(lang), [lang])
 
   const [sessions, setSessions] = useState<NavigationSessionItem[]>(() => buildShowcaseSessions())
+  const [posture, setPosture] = useState<'atlas' | 'focus'>('atlas')
+  const [activeFocusSessionId, setActiveFocusSessionId] = useState<string | null>(null)
+  const [atlasTransition, setAtlasTransition] = useState<AtlasSpatialTransitionState | null>(null)
+  const transitionSeqRef = useRef(0)
   const [drawerPinned, setDrawerPinned] = useState(false)
   const [floatingDrawerOpen, setFloatingDrawerOpen] = useState(false)
   const [hoveredDrawerSessionId, setHoveredDrawerSessionId] = useState<string | null>(null)
@@ -416,14 +426,16 @@ export function StarAtlasShowcase(): ReactNode {
   const layoutStore = useMemo(() => {
     const store = createApsisLayoutStore({ spatialRailEnabled: true })
     store.setAppWidth(typeof window !== 'undefined' ? window.innerWidth : 1440)
-    store.setPosture('atlas')
+    store.setPosture(posture)
     return store
-  }, [])
+  }, [posture])
 
   const geometry = useMemo(() => resolveShellGeometry(layoutStore.getState()), [layoutStore])
 
   const sessionEventsMapRef = useRef<Map<string, ReturnType<typeof makeShowcaseEvents>>>(new Map())
   const listenersBySessionRef = useRef<Map<string, Set<() => void>>>(new Map())
+  const selectedModelBySessionRef = useRef<Map<string, { provider: string; model: string }>>(new Map())
+  const modelListenersBySessionRef = useRef<Map<string, Set<() => void>>>(new Map())
 
   const mockCtx = useMemo(() => {
     const getOrCreateEvents = (sid: string) => {
@@ -441,6 +453,28 @@ export function StarAtlasShowcase(): ReactNode {
       session: {
         getSnapshot: () => ({ running: false, loadingOlder: false }),
         subscribe: () => () => {},
+        projections: {
+          faceOf: (name: string) => {
+            if (name === 'contextPressure') {
+              return {
+                getSnapshot: () => ({ projectedTokens: 43520, contextWindow: 128000 }),
+                subscribe: () => () => {},
+              }
+            }
+            if (name === 'contextBreakdown') {
+              return {
+                getSnapshot: () => ({
+                  systemTokens: 5200,
+                  toolsTokens: 8320,
+                  messageTokens: 30000,
+                  contextWindow: 128000,
+                }),
+                subscribe: () => () => {},
+              }
+            }
+            return undefined
+          },
+        },
         prompt: async (blocks: readonly { readonly text?: string }[]) => {
           const text = blocks.map(b => b.text ?? '').join('\n').trim()
           if (!text) return { ok: true }
@@ -495,6 +529,65 @@ export function StarAtlasShowcase(): ReactNode {
               sessionId: sid,
               binding: makeBinding(sid),
               release: () => {},
+            }),
+          }
+        }
+        if (name === 'modelDirectories') {
+          return {
+            directoryFor: (sid: string) => ({
+              store: {
+                getSnapshot: () => ({
+                  status: 'ready',
+                  current: selectedModelBySessionRef.current.get(sid) ?? {
+                    provider: 'gemini',
+                    model: 'gemini-3-pro',
+                  },
+                  groups: [
+                    {
+                      id: 'gemini',
+                      name: 'Gemini',
+                      models: [
+                        { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+                        { id: 'gemini-3-flash', name: 'Gemini 3 Flash' },
+                      ],
+                    },
+                    {
+                      id: 'deepseek',
+                      name: 'DeepSeek',
+                      models: [
+                        { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+                        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+                      ],
+                    },
+                  ],
+                }),
+                subscribe: (fn: () => void) => {
+                  let set = modelListenersBySessionRef.current.get(sid)
+                  if (!set) {
+                    set = new Set()
+                    modelListenersBySessionRef.current.set(sid, set)
+                  }
+                  set.add(fn)
+                  return () => set?.delete(fn)
+                },
+              },
+              load: async () => {},
+              select: async (sel: { provider: string; model: string }) => {
+                selectedModelBySessionRef.current.set(sid, sel)
+                for (const fn of [...(modelListenersBySessionRef.current.get(sid) ?? [])]) fn()
+                return { ok: true }
+              },
+            }),
+          }
+        }
+        if (name === 'remote.workspaceFiles') {
+          return {
+            read: async (_sid: string, path: string) => ({
+              ok: true,
+              value: {
+                text: `// Preview of ${path}\nexport const ATLAS_CUBEMAP_FACE_SIZE = 768\nexport const BLACK_HOLE_FILAMENT_OCTAVES = 4\n`,
+                truncated: false,
+              },
             }),
           }
         }
@@ -596,43 +689,169 @@ export function StarAtlasShowcase(): ReactNode {
     [sessions, drawerPinned, handleArchiveSession, handleUnarchiveSession, t],
   )
 
+  const handleOpenSessionFocus = useCallback(
+    (sessionId: string, isGroup: boolean, hint?: AtlasFocusTransitionHint) => {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1440
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+      const targetRect = { left: 74, top: 0, width: Math.max(320, vw - 74), height: vh }
+      const sourceRect =
+        hint?.sourceRect ??
+        atlasWindowGeometryToZoomRect(
+          resolveTargetAtlasWindowGeometry(createInitialWindowsLayout(), sessionId, {
+            width: vw,
+            height: vh,
+            leftInsetPx: 74,
+          }),
+        )
+      transitionSeqRef.current += 1
+      setAtlasTransition({
+        seq: transitionSeqRef.current,
+        direction: 'expand',
+        sessionId,
+        isGroup,
+        sourceRect,
+        targetRect,
+        backdropDataUrl: hint?.backdropDataUrl ?? null,
+        title: hint?.title,
+        accentColor: hint?.accentColor,
+      })
+      setActiveFocusSessionId(sessionId)
+      setPosture('focus')
+    },
+    [],
+  )
+
+  const handleMinimizeToAtlas = useCallback(() => {
+    const sid = activeFocusSessionId ?? 'atlas-s1'
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 900
+    const sourceRect = { left: 74, top: 0, width: Math.max(320, vw - 74), height: vh }
+    const targetRect = atlasWindowGeometryToZoomRect(
+      resolveTargetAtlasWindowGeometry(createInitialWindowsLayout(), sid, {
+        width: vw,
+        height: vh,
+        leftInsetPx: 74,
+      }),
+    )
+    const s = sessions.find(item => item.id === sid)
+    transitionSeqRef.current += 1
+    setAtlasTransition({
+      seq: transitionSeqRef.current,
+      direction: 'shrink',
+      sessionId: sid,
+      isGroup: false,
+      sourceRect,
+      targetRect,
+      title: s?.title,
+    })
+    setPosture('atlas')
+    navSeqRef.current += 1
+    setNavCommand({
+      seq: navSeqRef.current,
+      kind: 'fly-planet',
+      targetId: sid,
+      openWindow: true,
+      skipSpawnAnim: true,
+    })
+  }, [activeFocusSessionId, sessions])
+
+  const activeFocusSession = useMemo(
+    () => sessions.find(s => s.id === activeFocusSessionId) ?? sessions[0] ?? null,
+    [sessions, activeFocusSessionId],
+  )
+
   return (
     <ApsisShellView
       geometry={geometry}
       theme={theme}
-      posture="atlas"
+      posture={posture}
       drawerOpen={false}
       railContent={railContent}
       sessionDrawerContent={sessionDrawerContent}
       drawerPinned={drawerPinned}
       floatingDrawerOpen={floatingDrawerOpen}
       onCloseFloatingDrawer={() => setFloatingDrawerOpen(false)}
+      atlasTransition={atlasTransition}
+      onAtlasTransitionComplete={seq =>
+        setAtlasTransition(prev => (prev && prev.seq === seq ? null : prev))
+      }
       mainContent={
-        <ApsisStarAtlas3D
-          ctx={mockCtx}
-          sessions={sessions}
-          characters={SHOWCASE_CHARACTERS}
-          workspaces={SHOWCASE_WORKSPACES}
-          groupChatSnapshot={groupChatSnapshot}
-          drawerPinned={drawerPinned}
-          hoveredDrawerSessionId={hoveredDrawerSessionId}
-          navigationCommand={navCommand}
-          themeOverride={theme}
-          onCollapseUnpinnedDrawer={() => setFloatingDrawerOpen(false)}
-          onArchiveSession={handleArchiveSession}
-          onUnarchiveSession={handleUnarchiveSession}
-          onRestoreAndOpenSession={handleUnarchiveSession}
-          loadArchivedHistory={loadArchivedHistory}
-          previewDeleteSession={async sessionId => ({
-            sessionId,
-            agentId: 'nova',
-            cascadedSessionIds: [sessionId],
-            affectedAgentIds: ['nova'],
-            isLive: false,
-          })}
-          deleteSession={handleDeleteSession}
-          t={t}
-        />
+        posture === 'focus' && activeFocusSession ? (
+          <div
+            data-showcase-focus-view={activeFocusSession.id}
+            style={{
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              background: 'var(--apsis-bg)',
+              color: 'var(--apsis-text)',
+              padding: 'var(--apsis-space-4)',
+            }}
+          >
+            <header
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                paddingBottom: 'var(--apsis-space-3)',
+                borderBottom: 'var(--apsis-line-width) solid var(--apsis-line-1)',
+              }}
+            >
+              <strong style={{ fontSize: 'var(--apsis-type-base)' }}>
+                {activeFocusSession.title}
+              </strong>
+              <ApsisHeaderStatusUtilities
+                web={{
+                  hasSnapshot: true,
+                  status: 'ready',
+                  resolvedProviderId: 'gemini',
+                  readyCount: 1,
+                  enableWebSearch: true,
+                  fetchHealthy: true,
+                }}
+                background={{
+                  isActive: false,
+                  state: 'idle',
+                  runningCount: 0,
+                  queuedCount: 0,
+                  runningTaskLabels: [],
+                }}
+                onMinimizeToAtlas={handleMinimizeToAtlas}
+                t={t}
+              />
+            </header>
+            <div style={{ paddingTop: 'var(--apsis-space-5)', opacity: 0.78 }}>
+              {t('atlas.window.maximizeFocus')} — {activeFocusSession.title}
+            </div>
+          </div>
+        ) : (
+          <ApsisStarAtlas3D
+            ctx={mockCtx}
+            sessions={sessions}
+            characters={SHOWCASE_CHARACTERS}
+            workspaces={SHOWCASE_WORKSPACES}
+            groupChatSnapshot={groupChatSnapshot}
+            drawerPinned={drawerPinned}
+            hoveredDrawerSessionId={hoveredDrawerSessionId}
+            navigationCommand={navCommand}
+            themeOverride={theme}
+            onCollapseUnpinnedDrawer={() => setFloatingDrawerOpen(false)}
+            onOpenSessionFocus={handleOpenSessionFocus}
+            onArchiveSession={handleArchiveSession}
+            onUnarchiveSession={handleUnarchiveSession}
+            onRestoreAndOpenSession={handleUnarchiveSession}
+            loadArchivedHistory={loadArchivedHistory}
+            previewDeleteSession={async sessionId => ({
+              sessionId,
+              agentId: 'nova',
+              cascadedSessionIds: [sessionId],
+              affectedAgentIds: ['nova'],
+              isLive: false,
+            })}
+            deleteSession={handleDeleteSession}
+            t={t}
+          />
+        )
       }
       t={t}
     />

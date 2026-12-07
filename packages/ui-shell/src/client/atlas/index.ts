@@ -11,6 +11,7 @@ export {
   MAX_DIRECT_MOONS,
   MAX_INNER_PLANETS,
   MOON_KIND_RGB,
+  ORBIT_BASES,
   ORBIT_DEFS,
   TAN_HALF_FOV,
   add3,
@@ -35,6 +36,7 @@ export * from './atlasDataAdapter.js'
 export * from './atlasCameraAndOrbits.js'
 export * from './atlasWebGLRenderer.js'
 export * from './atlasWindowLayout.js'
+export * from './atlasZoomTransition.js'
 export * from './atlasSessionBridge.js'
 export { ApsisAtlasFloatingWindow } from './ApsisAtlasFloatingWindow.js'
 export type { ApsisAtlasFloatingWindowProps } from './ApsisAtlasFloatingWindow.js'

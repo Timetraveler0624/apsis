@@ -15,6 +15,7 @@ import {
   KUIPER_RADIAL_SPAN,
   MAX_INNER_PLANETS,
   MOON_KIND_RGB,
+  ORBIT_BASES,
   ORBIT_DEFS,
   TAN_HALF_FOV,
   add3,
@@ -282,7 +283,7 @@ export function assignSystemOrbits(
 
     ringBuckets.forEach((bucket, rIdx) => {
       const def = ORBIT_DEFS[rIdx]!
-      const basis = orbitBasis(def.inc, def.node)
+      const basis = ORBIT_BASES[rIdx] ?? orbitBasis(def.inc, def.node)
       bucket.forEach((s, idx) => {
         liveIds.add(s.id)
         const angle0 = (idx / Math.max(1, bucket.length)) * Math.PI * 2 + rIdx * 0.92
@@ -1075,6 +1076,27 @@ export interface RenderHud2DInput {
  * Kuiper belt indicator, moon orbits + collision-free labels, distant singularity micro-reticles,
  * trigger beacon rings, and drag-to-archive gravitational filament.
  */
+const TEXT_WIDTH_CACHE_BY_CTX = new WeakMap<CanvasRenderingContext2D, Map<string, number>>()
+const MAX_TEXT_WIDTH_CACHE_ENTRIES = 512
+
+function measureTextCached(ctx: CanvasRenderingContext2D, font: string, text: string): number {
+  let cache = TEXT_WIDTH_CACHE_BY_CTX.get(ctx)
+  if (!cache) {
+    cache = new Map<string, number>()
+    TEXT_WIDTH_CACHE_BY_CTX.set(ctx, cache)
+  }
+  const key = `${font}\u0000${text}`
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  ctx.font = font
+  const width = ctx.measureText(text).width
+  if (cache.size >= MAX_TEXT_WIDTH_CACHE_ENTRIES) {
+    cache.clear()
+  }
+  cache.set(key, width)
+  return width
+}
+
 function formatCanvasFont(
   weight: number,
   size: number,
@@ -1086,6 +1108,13 @@ function formatCanvasFont(
       : 'Inter, system-ui, sans-serif'
   return `${weight} ${size}px ${stack}`
 }
+
+const FONT_LABEL_11 = formatCanvasFont(400, 11, 'sans')
+const FONT_LABEL_10_5 = formatCanvasFont(400, 10.5, 'sans')
+const FONT_LABEL_11_5 = formatCanvasFont(400, 11.5, 'sans')
+const FONT_LABEL_12_5_MED = formatCanvasFont(500, 12.5, 'sans')
+const FONT_LABEL_13_MED = formatCanvasFont(500, 13, 'sans')
+const FONT_MONO_11 = formatCanvasFont(400, 11, 'mono')
 
 export function renderAtlasHud2D(input: RenderHud2DInput): void {
   const {
@@ -1224,7 +1253,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     if (sys && !sys.isBlackHole) {
       const orbitAlpha = tier === 'planet' ? 0.36 : 0.92
       ORBIT_DEFS.forEach((def, idx) => {
-        const basis = orbitBasis(def.inc, def.node)
+        const basis = ORBIT_BASES[idx] ?? orbitBasis(def.inc, def.node)
         ctx.beginPath()
         let started = false
         for (let i = 0; i <= 88; i += 1) {
@@ -1283,8 +1312,8 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
           const kpPt = project3D([sys.pos[0], sys.pos[1] - 1.2, sys.pos[2] + 25.5], camBasis, w, h)
           if (kpPt.visible) {
             const kTag = labels.kuiperBeltTag(kuiperCount)
-            ctx.font = formatCanvasFont(400, 11, 'sans')
-            const kw = ctx.measureText(kTag).width
+            ctx.font = FONT_LABEL_11
+            const kw = measureTextCached(ctx, FONT_LABEL_11, kTag)
             ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.56)
             ctx.fillText(kTag, kpPt.x - kw * 0.5, kpPt.y + 4)
           }
@@ -1355,9 +1384,9 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.stroke()
         ctx.setLineDash([])
 
-        ctx.font = formatCanvasFont(400, 11, 'sans')
+        ctx.font = FONT_LABEL_11
         const shortName = m.name.length > 18 ? `${m.name.slice(0, 17)}…` : m.name
-        const tw = ctx.measureText(shortName).width
+        const tw = measureTextCached(ctx, FONT_LABEL_11, shortName)
         const candidates: readonly [number, number][] = [
           [pr.x + 17, pr.y + 4],
           [pr.x - tw - 17, pr.y + 4],
@@ -1399,8 +1428,8 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     if (tier === 'galaxy') {
       const label = sys.name
       const sub = sys.isBlackHole ? labels.archivedSub(count) : labels.sessionSub(count)
-      ctx.font = formatCanvasFont(500, 13, 'sans')
-      const tw = ctx.measureText(label).width
+      ctx.font = FONT_LABEL_13_MED
+      const tw = measureTextCached(ctx, FONT_LABEL_13_MED, label)
       const ly = pr.y + (sys.isBlackHole ? Math.max(46, lastPxR * 0.72) : 28)
       const lx = pr.x - tw * 0.5
       ctx.fillStyle = isHov
@@ -1408,16 +1437,16 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.90)
       ctx.fillText(label, lx, ly)
 
-      ctx.font = formatCanvasFont(400, 11, 'mono')
-      const sw = ctx.measureText(sub).width
+      ctx.font = FONT_MONO_11
+      const sw = measureTextCached(ctx, FONT_MONO_11, sub)
       ctx.fillStyle = sys.isBlackHole
         ? formatCanvasRgba(warmRgb, 0.76)
         : formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.68)
       ctx.fillText(sub, pr.x - sw * 0.5, ly + 15)
     } else if (!isFocusedSys) {
       const tag = sys.isBlackHole ? `◎ ${sys.name}` : `✦ ${sys.name}`
-      ctx.font = formatCanvasFont(400, 10.5, 'sans')
-      const tw = ctx.measureText(tag).width
+      ctx.font = FONT_LABEL_10_5
+      const tw = measureTextCached(ctx, FONT_LABEL_10_5, tag)
       const lx = pr.x + 11
       const ly = pr.y + 3
       ctx.strokeStyle = isHov
@@ -1438,11 +1467,11 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.fillText(tag, lx, ly)
       }
     } else if (tier === 'system') {
-      ctx.font = formatCanvasFont(500, 12.5, 'sans')
+      ctx.font = FONT_LABEL_12_5_MED
       const tag = sys.isBlackHole
         ? labels.systemCenterArchived(sys.name, count)
         : labels.systemCenterSessions(sys.name, count)
-      const tw = ctx.measureText(tag).width
+      const tw = measureTextCached(ctx, FONT_LABEL_12_5_MED, tag)
       const yOff = sys.isBlackHole ? clamp(lastPxR * 0.54, 78, 148) : 34
       const lx = pr.x - tw * 0.5
       const ly = pr.y + yOff
@@ -1485,10 +1514,9 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     if (tier === 'planet' && !isFocused && !isHov) continue
 
     const label = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
-    ctx.font = isFocused
-      ? formatCanvasFont(500, 13, 'sans')
-      : formatCanvasFont(400, 11.5, 'sans')
-    const tw = ctx.measureText(label).width
+    const planetFont = isFocused ? FONT_LABEL_13_MED : FONT_LABEL_11_5
+    ctx.font = planetFont
+    const tw = measureTextCached(ctx, planetFont, label)
     const lx = isFocused ? pr.x - tw * 0.5 : pr.x + clamp(pxR * 0.48, 10, 22)
     const ly = isFocused ? pr.y + clamp(pxR * 0.56, 26, 58) : pr.y + 4
     if (isFocused || isHov || (qActive && matched) || canPlaceLabel(lx, ly - 11, tw, 14)) {
@@ -1507,8 +1535,8 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   // 7. Matched/hovered Kuiper Belt labels
   for (const k of plan.kuiperLabels) {
     const label = k.s.title.length > 16 ? `${k.s.title.slice(0, 15)}…` : k.s.title
-    ctx.font = formatCanvasFont(400, 11, 'sans')
-    const tw = ctx.measureText(label).width
+    ctx.font = FONT_LABEL_11
+    const tw = measureTextCached(ctx, FONT_LABEL_11, label)
     if (canPlaceLabel(k.pr.x + 9, k.pr.y - 8, tw, 13)) {
       ctx.fillStyle = k.matched
         ? formatCanvasRgba(warmRgb, 0.95)
@@ -1521,8 +1549,8 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   for (const a of plan.archivedProj) {
     const isHov = hovered?.kind === 'planet' && hovered.id === a.s.id
     const label = a.s.title.length > 15 ? `${a.s.title.slice(0, 14)}…` : a.s.title
-    ctx.font = formatCanvasFont(400, 11.5, 'sans')
-    const tw = ctx.measureText(label).width
+    ctx.font = FONT_LABEL_11_5
+    const tw = measureTextCached(ctx, FONT_LABEL_11_5, label)
     const lx = a.pr.x + 12
     const ly = a.pr.y + 4
     if (isHov || canPlaceLabel(lx, ly - 10, tw, 13)) {

@@ -673,6 +673,19 @@ async function bootstrapDesktop(): Promise<void> {
     }
   })
 
+  // Guard child iframe navigations (e.g. offline sandboxed srcDoc artifacts attempting self-navigation)
+  mainWindow.webContents.on('will-frame-navigate', (event) => {
+    if (event.isMainFrame) return
+    const url = event.url
+    if (url === 'about:srcdoc' || url === 'about:blank') return
+    try {
+      if (new URL(url).origin === hostOrigin) return
+    } catch {
+      // Fall through and block malformed URLs
+    }
+    event.preventDefault()
+  })
+
   // H10 Lifecycle Rule: closing the window hides to tray; full quit terminates everything cleanly
   mainWindow.on('close', (event) => {
     if (!isQuitting && !flags.quitOnClose && !flags.smoke) {

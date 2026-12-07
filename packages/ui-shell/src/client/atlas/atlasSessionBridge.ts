@@ -1,18 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  lookupBySessionId,
   normalizeApsisSessionId,
+  openBtwCard,
   readApsisClients,
+  type ApsisGroupAttachmentInputLike,
   type ApsisGroupChatClientLike,
   type ApsisGroupRoomStreamEventLike,
   type ApsisGroupTimelineMessageLike,
   type ApsisServiceLookupLike,
 } from '../chat/apsis-stores.js'
+import { prepareLoungeAttachments } from '../lounge/adapters.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import { extractSessionMoonsFromEvents } from './atlasDataAdapter.js'
 import type {
+  AtlasContextUsageInfo,
   AtlasLiveMessageItem,
   AtlasLiveToolCallSummary,
+  AtlasModelOption,
+  AtlasModelSelectionInfo,
   AtlasMoonItem,
+  AtlasPendingAttachment,
   AtlasSessionLiveSnapshot,
 } from './atlasTypes.js'
 
@@ -20,14 +28,79 @@ import type {
 // Defensive DSH Session Controller & Remote interfaces (zero hard coupling)
 // ---------------------------------------------------------------------------
 
+type HostPromptContentBlock =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'file'; readonly receiptId: string }
+  | { readonly type: 'image'; readonly mediaType: string; readonly data: string }
+
+interface HostProjectionFaceLike {
+  faceOf?(key: string): HostObservable<unknown> | undefined
+}
+
 interface HostSessionFaceLike extends HostObservable<{ readonly running?: boolean; readonly loadingOlder?: boolean }> {
   readonly sessionId?: string
+  readonly projections?: HostProjectionFaceLike
   prompt?(
-    content: readonly { readonly type: 'text'; readonly text: string }[],
+    content: readonly HostPromptContentBlock[],
     mode: 'queue' | 'steer',
   ): Promise<{ readonly ok?: boolean; readonly error?: { readonly message?: string } }>
   cancel?(): Promise<unknown>
   loadOlder?(): Promise<void>
+}
+
+interface HostModelDirectoryLike {
+  readonly store: HostObservable<{
+    readonly current?: {
+      readonly provider: string
+      readonly model: string
+      readonly reasoningEffort?: string
+    } | null
+    readonly groups?: readonly {
+      readonly id: string
+      readonly name?: string
+      readonly models?: readonly {
+        readonly id: string
+        readonly name?: string
+      }[]
+    }[]
+    readonly status?: 'idle' | 'loading' | 'ready' | 'selecting' | 'error'
+  }>
+  load?(): Promise<unknown>
+  select?(selection: {
+    readonly provider: string
+    readonly model: string
+    readonly reasoningEffort?: string
+  }): Promise<{ readonly ok?: boolean; readonly error?: { readonly message?: string } }>
+}
+
+interface HostModelDirectoriesServiceLike {
+  directoryFor?(sessionId: string): HostModelDirectoryLike | undefined
+}
+
+interface HostFileUploadServiceLike {
+  upload?(
+    sessionId: string,
+    file: File,
+    name?: string,
+    signal?: AbortSignal,
+    onProgress?: (p: { readonly loaded: number; readonly total?: number }) => void,
+  ): Promise<{
+    readonly ok?: boolean
+    readonly value?: { readonly receiptId: string }
+    readonly error?: { readonly message?: string }
+  }>
+  uploadImage?(
+    sessionId: string,
+    file: File,
+    mediaType: string,
+    name?: string,
+    signal?: AbortSignal,
+    onProgress?: (p: { readonly loaded: number; readonly total?: number }) => void,
+  ): Promise<{
+    readonly ok?: boolean
+    readonly value?: { readonly receiptId: string }
+    readonly error?: { readonly message?: string }
+  }>
 }
 
 interface HostSessionEventWindowLike {
@@ -486,9 +559,113 @@ export interface UseAtlasLiveSessionOptions {
 
 export interface AtlasLiveSessionHandle {
   readonly snapshot: AtlasSessionLiveSnapshot
-  readonly sendMessage: (text: string) => Promise<boolean>
+  readonly sendMessage: (
+    text: string,
+    options?: {
+      readonly mode?: 'queue' | 'steer'
+      readonly attachments?: readonly AtlasPendingAttachment[]
+    },
+  ) => Promise<boolean>
+  readonly uploadAttachmentFile: (
+    file: File,
+    options?: { readonly signal?: AbortSignal; readonly existingCount?: number },
+  ) => Promise<AtlasPendingAttachment>
+  readonly selectModel: (provider: string, model: string) => Promise<boolean>
   readonly cancelRun: () => Promise<void>
   readonly loadOlder: () => Promise<void>
+}
+
+const EMPTY_MODEL_INFO: AtlasModelSelectionInfo = Object.freeze({
+  current: null,
+  options: [],
+  status: 'idle',
+  canSwitch: false,
+})
+
+function extractContextUsageFromProjections(
+  pressureRaw: unknown,
+  breakdownRaw: unknown,
+): AtlasContextUsageInfo | null {
+  if (!pressureRaw || typeof pressureRaw !== 'object') return null
+  const p = pressureRaw as {
+    readonly projectedTokens?: unknown
+    readonly pressureTokens?: unknown
+    readonly contextWindow?: unknown
+  }
+  const used =
+    typeof p.projectedTokens === 'number' && Number.isFinite(p.projectedTokens)
+      ? p.projectedTokens
+      : typeof p.pressureTokens === 'number' && Number.isFinite(p.pressureTokens)
+        ? p.pressureTokens
+        : undefined
+  const win =
+    typeof p.contextWindow === 'number' && Number.isFinite(p.contextWindow) && p.contextWindow > 0
+      ? p.contextWindow
+      : undefined
+  if (used === undefined || win === undefined) return null
+  const bd =
+    breakdownRaw && typeof breakdownRaw === 'object'
+      ? (breakdownRaw as {
+          readonly systemTokens?: unknown
+          readonly toolsTokens?: unknown
+          readonly messageTokens?: unknown
+        })
+      : null
+  return {
+    percent: Math.min(100, Math.max(0, Math.round((used / win) * 100))),
+    usedTokens: Math.max(0, Math.round(used)),
+    contextWindow: Math.round(win),
+    ...(typeof bd?.systemTokens === 'number' ? { systemTokens: Math.round(bd.systemTokens) } : {}),
+    ...(typeof bd?.toolsTokens === 'number' ? { toolsTokens: Math.round(bd.toolsTokens) } : {}),
+    ...(typeof bd?.messageTokens === 'number' ? { messageTokens: Math.round(bd.messageTokens) } : {}),
+  }
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') {
+      reject(new Error('FileReader unavailable'))
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'))
+    reader.readAsDataURL(file)
+  })
+}
+
+function resolveMemoryModeForSession(
+  ctx: ApsisServiceLookupLike | undefined,
+  sessionId: string,
+  isGroup: boolean,
+): 'write' | 'readonly' | 'incognito' | null {
+  const clients = readApsisClients(ctx)
+  const memSnap = clients.memory?.store?.getSnapshot?.()
+  const norm = normalizeApsisSessionId(sessionId)
+
+  if (isGroup) {
+    const groupSnap = clients.groupChat?.store?.getSnapshot?.()
+    const room = groupSnap?.groups?.find(
+      g =>
+        g.sessionId === sessionId ||
+        (norm !== '' && normalizeApsisSessionId(g.sessionId) === norm),
+    )
+    if (room?.memoryMode === 'incognito' || room?.memoryMode === 'readonly') {
+      return room.memoryMode
+    }
+    const memMode = lookupBySessionId(memSnap?.sessionModes, sessionId)
+    if (memMode === 'incognito' || memMode === 'readonly') {
+      return memMode
+    }
+    // Lounge group rooms default to readonly, never single-chat write mode
+    return groupSnap || memSnap ? 'readonly' : null
+  }
+
+  if (!memSnap) return null
+  const raw =
+    lookupBySessionId(memSnap.sessionModes, sessionId) ?? memSnap.defaultSessionMemoryMode
+  if (raw === 'write' || raw === 'readonly' || raw === 'incognito') return raw
+  return null
 }
 
 function toLiveGroupMessage(m: ApsisGroupTimelineMessageLike): AtlasLiveMessageItem {
@@ -547,9 +724,15 @@ export function useAtlasLiveSession({
   const [running, setRunning] = useState<boolean>(hostRunning)
   const [error, setError] = useState<string | null>(null)
   const [canSend, setCanSend] = useState<boolean>(false)
+  const [modelInfo, setModelInfo] = useState<AtlasModelSelectionInfo>(EMPTY_MODEL_INFO)
+  const [contextUsage, setContextUsage] = useState<AtlasContextUsageInfo | null>(null)
+  const [memoryMode, setMemoryMode] = useState<'write' | 'readonly' | 'incognito' | null>(() =>
+    resolveMemoryModeForSession(ctx, sessionId, isGroup),
+  )
 
   const sessionFaceRef = useRef<HostSessionFaceLike | null>(null)
   const groupClientRef = useRef<ApsisGroupChatClientLike | null>(null)
+  const modelDirRef = useRef<HostModelDirectoryLike | null>(null)
   const onMoonsRef = useRef(onMoonsHydrated)
   onMoonsRef.current = onMoonsHydrated
   const placeholdersRef = useRef(placeholders)
@@ -567,8 +750,12 @@ export function useAtlasLiveSession({
     setHasMore(false)
     setCanSend(false)
     setLoading(true)
+    setModelInfo(EMPTY_MODEL_INFO)
+    setContextUsage(null)
+    setMemoryMode(resolveMemoryModeForSession(ctx, sessionId, isGroup))
     sessionFaceRef.current = null
     groupClientRef.current = null
+    modelDirRef.current = null
 
     if (!enabled || isArchived) {
       setLoading(false)
@@ -580,7 +767,8 @@ export function useAtlasLiveSession({
 
     // Branch A: Lounge multi-partner room via `apsisGroupChatClient`
     if (isGroup) {
-      const groupClient = readApsisClients(ctx).groupChat
+      const clients = readApsisClients(ctx)
+      const groupClient = clients.groupChat
       groupClientRef.current = groupClient ?? null
       setCanSend(Boolean(groupClient && typeof groupClient.sendMessage === 'function'))
       if (!groupClient) {
@@ -589,6 +777,20 @@ export function useAtlasLiveSession({
           disposed = true
         }
       }
+
+      const syncGroupMemoryMode = (): void => {
+        if (!disposed) {
+          setMemoryMode(resolveMemoryModeForSession(ctx, sessionId, true))
+        }
+      }
+      const unsubGroupStore =
+        typeof groupClient.store?.subscribe === 'function'
+          ? groupClient.store.subscribe(syncGroupMemoryMode)
+          : undefined
+      const unsubGroupMemStore =
+        typeof clients.memory?.store?.subscribe === 'function'
+          ? clients.memory.store.subscribe(syncGroupMemoryMode)
+          : undefined
 
       const liveDrafts = new Map<string, { speakerName: string; speakerColor?: string; text: string; reasoning: string }>()
       let settledMessages: AtlasLiveMessageItem[] = []
@@ -712,6 +914,8 @@ export function useAtlasLiveSession({
       return () => {
         disposed = true
         unsubStream?.()
+        unsubGroupStore?.()
+        unsubGroupMemStore?.()
         groupClientRef.current = null
       }
     }
@@ -736,7 +940,107 @@ export function useAtlasLiveSession({
     let ref: HostSessionReferenceLike | null = null
     let unsubEvents: (() => void) | undefined
     let unsubSession: (() => void) | undefined
+    let unsubPressure: (() => void) | undefined
+    let unsubBreakdown: (() => void) | undefined
+    let unsubModelProj: (() => void) | undefined
+    let unsubModelDir: (() => void) | undefined
+    let unsubMemory: (() => void) | undefined
     const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+
+    const cleanup = (): void => {
+      disposed = true
+      abortCtrl?.abort()
+      unsubEvents?.()
+      unsubEvents = undefined
+      unsubSession?.()
+      unsubSession = undefined
+      unsubPressure?.()
+      unsubPressure = undefined
+      unsubBreakdown?.()
+      unsubBreakdown = undefined
+      unsubModelProj?.()
+      unsubModelProj = undefined
+      unsubModelDir?.()
+      unsubModelDir = undefined
+      unsubMemory?.()
+      unsubMemory = undefined
+      sessionFaceRef.current = null
+      modelDirRef.current = null
+      if (ref) {
+        const toRelease = ref
+        ref = null
+        try {
+          toRelease.release()
+        } catch {
+          // Already released
+        }
+      }
+    }
+
+    const memStore = readApsisClients(ctx).memory?.store
+    if (memStore && typeof memStore.subscribe === 'function') {
+      unsubMemory = memStore.subscribe(() => {
+        if (!disposed) setMemoryMode(resolveMemoryModeForSession(ctx, sessionId, false))
+      })
+    }
+
+    const modelDirsSvc = resolveHostService<HostModelDirectoriesServiceLike>(ctx, 'modelDirectories')
+    const syncModelDir = (dir: HostModelDirectoryLike): void => {
+      if (disposed) return
+      const snap = dir.store.getSnapshot()
+      const options: AtlasModelOption[] = []
+      for (const grp of snap.groups ?? []) {
+        const providerName = grp.name?.trim() || grp.id
+        for (const m of grp.models ?? []) {
+          options.push({
+            provider: grp.id,
+            providerName,
+            model: m.id,
+            label: m.name?.trim() || m.id,
+          })
+        }
+      }
+      const cur = snap.current
+      const curMatch = cur
+        ? options.find(o => o.provider === cur.provider && o.model === cur.model)
+        : undefined
+      setModelInfo({
+        current: cur
+          ? {
+              provider: cur.provider,
+              model: cur.model,
+              label: curMatch?.label ?? cur.model,
+              ...(cur.reasoningEffort ? { reasoningEffort: cur.reasoningEffort } : {}),
+            }
+          : null,
+        options,
+        status: snap.status ?? 'ready',
+        canSwitch: typeof dir.select === 'function' && options.length > 0,
+      })
+    }
+
+    // Bind `modelDirectories.directoryFor(sessionId)` ONLY AFTER `sessions.retain()` resolves a binding
+    // (DSH throws synchronously when `directoryFor()` is called on an unretained cold session).
+    const bindModelDirectoryAfterRetain = (): void => {
+      if (disposed || modelDirRef.current || !modelDirsSvc || typeof modelDirsSvc.directoryFor !== 'function') {
+        return
+      }
+      try {
+        const modelDir = modelDirsSvc.directoryFor(sessionId)
+        if (modelDir && modelDir.store) {
+          modelDirRef.current = modelDir
+          syncModelDir(modelDir)
+          unsubModelDir = modelDir.store.subscribe(() => syncModelDir(modelDir))
+          if (typeof modelDir.load === 'function') {
+            void Promise.resolve(modelDir.load()).catch(() => {
+              // Non-fatal: catalog may already be loading or offline
+            })
+          }
+        }
+      } catch {
+        // Non-fatal: session may lack model directory scope (falls back to read-only projection below)
+      }
+    }
 
     try {
       ref = sessionsSvc.retain(sessionId, {
@@ -744,12 +1048,11 @@ export function useAtlasLiveSession({
         ...(abortCtrl ? { signal: abortCtrl.signal } : {}),
       })
     } catch (err) {
+      cleanup()
       setError(err instanceof Error ? err.message : String(err))
       setLoading(false)
       setCanSend(false)
-      return () => {
-        disposed = true
-      }
+      return cleanup
     }
 
     const syncFromBinding = (binding: HostSessionBindingLike): void => {
@@ -777,6 +1080,7 @@ export function useAtlasLiveSession({
 
     const attachBinding = (binding: HostSessionBindingLike): void => {
       if (disposed) return
+      bindModelDirectoryAfterRetain()
       syncFromBinding(binding)
       setLoading(false)
       if (binding.eventSource && typeof binding.eventSource.subscribe === 'function') {
@@ -793,6 +1097,59 @@ export function useAtlasLiveSession({
             setLoadingOlder(Boolean(snap.loadingOlder))
           }
         })
+      }
+
+      // Context occupancy (`contextPressure` + `contextBreakdown`) & fallback read-only `modelSelection`
+      const projections = binding.session?.projections
+      if (projections && typeof projections.faceOf === 'function') {
+        const pressureFace = projections.faceOf('contextPressure')
+        const breakdownFace = projections.faceOf('contextBreakdown')
+        const syncContext = (): void => {
+          if (disposed) return
+          setContextUsage(
+            extractContextUsageFromProjections(
+              pressureFace?.getSnapshot?.(),
+              breakdownFace?.getSnapshot?.(),
+            ),
+          )
+        }
+        syncContext()
+        if (pressureFace && typeof pressureFace.subscribe === 'function') {
+          unsubPressure = pressureFace.subscribe(syncContext)
+        }
+        if (breakdownFace && typeof breakdownFace.subscribe === 'function') {
+          unsubBreakdown = breakdownFace.subscribe(syncContext)
+        }
+
+        if (!modelDirRef.current) {
+          const modelProjFace = projections.faceOf('modelSelection')
+          const syncModelFallback = (): void => {
+            if (disposed || modelDirRef.current) return
+            const raw = modelProjFace?.getSnapshot?.() as
+              | {
+                  readonly next?: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
+                  readonly lastUsed?: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
+                }
+              | undefined
+            const sel = raw?.next ?? raw?.lastUsed
+            if (!sel) return
+            setModelInfo({
+              current: {
+                provider: sel.provider,
+                model: sel.model,
+                label: sel.model,
+                ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+              },
+              options: [],
+              status: 'ready',
+              canSwitch: false,
+            })
+          }
+          syncModelFallback()
+          if (modelProjFace && typeof modelProjFace.subscribe === 'function') {
+            unsubModelProj = modelProjFace.subscribe(syncModelFallback)
+          }
+        }
       }
     }
 
@@ -811,40 +1168,336 @@ export function useAtlasLiveSession({
       setLoading(false)
     }
 
-    return () => {
-      disposed = true
-      abortCtrl?.abort()
-      unsubEvents?.()
-      unsubSession?.()
-      sessionFaceRef.current = null
-      try {
-        ref?.release()
-      } catch {
-        // Already released
-      }
-    }
+    return cleanup
   }, [ctx, sessionId, isGroup, isArchived, enabled])
 
-  const sendMessage = useCallback(
-    async (rawText: string): Promise<boolean> => {
-      const trimmed = rawText.trim()
-      if (!trimmed || !enabled || isArchived) return false
+  const uploadAttachmentFile = useCallback(
+    async (
+      file: File,
+      options?: { readonly signal?: AbortSignal; readonly existingCount?: number },
+    ): Promise<AtlasPendingAttachment> => {
+      const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      const mimeType = file.type || 'application/octet-stream'
+      const isImage = mimeType.toLowerCase().startsWith('image/')
+      const signal = options?.signal
+
+      // Lounge rooms reuse exact Lounge attachment validation + Base64 encoding (max 4, size & magic-byte checks)
+      if (isGroup) {
+        try {
+          const prep = await prepareLoungeAttachments([file], options?.existingCount ?? 0)
+          const accepted = prep.accepted[0]
+          if (accepted) {
+            return {
+              id,
+              kind: accepted.kind,
+              name: accepted.name,
+              mimeType: accepted.mimeType,
+              sizeBytes: accepted.sizeBytes,
+              file,
+              ...(accepted.previewUrl ? { previewUrl: accepted.previewUrl } : {}),
+              dataBase64: accepted.dataBase64,
+              status: 'ready',
+            }
+          }
+          const errCode = prep.errors[0]?.code ?? 'read_failed'
+          return {
+            id,
+            kind: isImage ? 'image' : 'file',
+            name: file.name || 'file',
+            mimeType,
+            sizeBytes: file.size,
+            file,
+            status: 'error',
+            error: errCode,
+          }
+        } catch (err) {
+          return {
+            id,
+            kind: isImage ? 'image' : 'file',
+            name: file.name || 'file',
+            mimeType,
+            sizeBytes: file.size,
+            file,
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          }
+        }
+      }
+
+      const previewUrl =
+        isImage && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : undefined
+      const revokeIfAborted = (): void => {
+        if (
+          previewUrl &&
+          typeof URL !== 'undefined' &&
+          typeof URL.revokeObjectURL === 'function'
+        ) {
+          URL.revokeObjectURL(previewUrl)
+        }
+      }
+
+      // Standard DSH session: upload via `ctx.fileUpload` when available, else inline image fallback
+      const fileUploadSvc = resolveHostService<HostFileUploadServiceLike>(ctx, 'fileUpload')
+      if (fileUploadSvc) {
+        try {
+          const res =
+            isImage && typeof fileUploadSvc.uploadImage === 'function'
+              ? await fileUploadSvc.uploadImage(sessionId, file, mimeType, file.name || undefined, signal)
+              : typeof fileUploadSvc.upload === 'function'
+                ? await fileUploadSvc.upload(sessionId, file, file.name || undefined, signal)
+                : null
+          if (signal?.aborted) {
+            revokeIfAborted()
+            return {
+              id,
+              kind: isImage ? 'image' : 'file',
+              name: file.name || 'file',
+              mimeType,
+              sizeBytes: file.size,
+              status: 'error',
+              error: 'Cancelled',
+            }
+          }
+          if (res?.ok && res.value?.receiptId) {
+            return {
+              id,
+              kind: isImage ? 'image' : 'file',
+              name: file.name || (isImage ? 'image.png' : 'file'),
+              mimeType,
+              sizeBytes: file.size,
+              file,
+              ...(previewUrl ? { previewUrl } : {}),
+              receiptId: res.value.receiptId,
+              status: 'ready',
+            }
+          }
+          if (res && res.ok === false) {
+            return {
+              id,
+              kind: isImage ? 'image' : 'file',
+              name: file.name || 'file',
+              mimeType,
+              sizeBytes: file.size,
+              file,
+              ...(previewUrl ? { previewUrl } : {}),
+              status: 'error',
+              error: res.error?.message || 'Upload failed',
+            }
+          }
+        } catch (err) {
+          if (signal?.aborted) {
+            revokeIfAborted()
+          }
+          return {
+            id,
+            kind: isImage ? 'image' : 'file',
+            name: file.name || 'file',
+            mimeType,
+            sizeBytes: file.size,
+            file,
+            ...(!signal?.aborted && previewUrl ? { previewUrl } : {}),
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          }
+        }
+      }
+
+      if (isImage) {
+        try {
+          const dataUrl = await readFileAsDataUrl(file)
+          if (signal?.aborted) {
+            revokeIfAborted()
+            return {
+              id,
+              kind: 'image',
+              name: file.name || 'image.png',
+              mimeType,
+              sizeBytes: file.size,
+              status: 'error',
+              error: 'Cancelled',
+            }
+          }
+          return {
+            id,
+            kind: 'image',
+            name: file.name || 'image.png',
+            mimeType,
+            sizeBytes: file.size,
+            file,
+            ...(previewUrl ? { previewUrl } : {}),
+            dataUrl,
+            status: 'ready',
+          }
+        } catch (err) {
+          if (signal?.aborted) revokeIfAborted()
+          return {
+            id,
+            kind: 'image',
+            name: file.name || 'image.png',
+            mimeType,
+            sizeBytes: file.size,
+            file,
+            ...(!signal?.aborted && previewUrl ? { previewUrl } : {}),
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          }
+        }
+      }
+
+      revokeIfAborted()
+      return {
+        id,
+        kind: 'file',
+        name: file.name || 'file',
+        mimeType,
+        sizeBytes: file.size,
+        file,
+        status: 'error',
+        error: 'File upload service unavailable',
+      }
+    },
+    [ctx, isGroup, sessionId],
+  )
+
+  const selectModel = useCallback(
+    async (provider: string, model: string): Promise<boolean> => {
+      const dir = modelDirRef.current
+      if (!dir || typeof dir.select !== 'function') return false
       setError(null)
+      try {
+        const res = await dir.select({ provider, model })
+        if (res && res.ok === false) {
+          setError(res.error?.message || 'Model switch failed')
+          return false
+        }
+        return true
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        return false
+      }
+    },
+    [],
+  )
+
+  const sendMessage = useCallback(
+    async (
+      rawText: string,
+      options?: {
+        readonly mode?: 'queue' | 'steer'
+        readonly attachments?: readonly AtlasPendingAttachment[]
+      },
+    ): Promise<boolean> => {
+      const trimmed = rawText.trim()
+      const readyAttachments = (options?.attachments ?? []).filter(a => a.status === 'ready')
+      if ((!trimmed && readyAttachments.length === 0) || !enabled || isArchived) return false
+      setError(null)
+
       if (isGroup) {
         const client = groupClientRef.current
         if (!client || typeof client.sendMessage !== 'function') return false
         try {
-          await client.sendMessage({ sessionId, text: trimmed })
+          const groupAttachments: ApsisGroupAttachmentInputLike[] = readyAttachments
+            .filter(a => Boolean(a.dataBase64))
+            .map(a => ({
+              kind: a.kind,
+              name: a.name,
+              mimeType: a.mimeType,
+              dataBase64: a.dataBase64!,
+            }))
+          if (!trimmed && groupAttachments.length === 0) return false
+          await client.sendMessage({
+            sessionId,
+            ...(trimmed ? { text: trimmed } : {}),
+            ...(groupAttachments.length > 0 ? { attachments: groupAttachments } : {}),
+          })
           return true
         } catch (err) {
           setError(err instanceof Error ? err.message : String(err))
           return false
         }
       }
+
+      // Single-chat slash command interception: NEVER leak `/btw`, `/compact`, or `/model` into parent `face.prompt()`
+      if (trimmed.startsWith('/')) {
+        const btwMatch = /^\/btw(?:\s+([\s\S]*))?$/iu.exec(trimmed)
+        if (btwMatch) {
+          const question = (btwMatch[1] ?? '').trim()
+          if (!question) {
+            setError('Enter a question after /btw')
+            return false
+          }
+          const btwClient = readApsisClients(ctx).btw
+          if (!btwClient || typeof btwClient.create !== 'function') {
+            setError('Side-question service unavailable')
+            return false
+          }
+          try {
+            const created = await btwClient.create(sessionId, question)
+            openBtwCard(sessionId, created?.branch?.sessionId)
+            return true
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err))
+            return false
+          }
+        }
+
+        if (/^\/model(?:\s|$)/iu.test(trimmed)) {
+          setError('Use the model picker below to switch models')
+          return false
+        }
+
+        const remoteCommands = resolveRemoteCommands(ctx)
+        if (remoteCommands && typeof remoteCommands.execute === 'function') {
+          try {
+            const cmdAttachments = readyAttachments
+              .filter(a => Boolean(a.receiptId))
+              .map(a => ({ type: 'file' as const, receiptId: a.receiptId! }))
+            const cmdRes = await remoteCommands.execute(sessionId, trimmed, cmdAttachments)
+            if (!cmdRes || cmdRes.ok === false) {
+              setError(cmdRes?.error?.message || 'Command failed')
+              return false
+            }
+            if (cmdRes.value === undefined) {
+              setError(`Unknown or malformed command: ${trimmed}`)
+              return false
+            }
+            if (cmdRes.value.result?.kind === 'error') {
+              setError(cmdRes.value.result.text || 'Command failed')
+              return false
+            }
+            return true
+          } catch (err) {
+            setError(err instanceof Error ? err.message : String(err))
+            return false
+          }
+        }
+
+        if (/^\/compact(?:\s|$)/iu.test(trimmed)) {
+          setError('Command execution service unavailable')
+          return false
+        }
+      }
+
       const face = sessionFaceRef.current
       if (!face || typeof face.prompt !== 'function') return false
       try {
-        const res = await face.prompt([{ type: 'text', text: trimmed }], 'queue')
+        const blocks: HostPromptContentBlock[] = []
+        for (const att of readyAttachments) {
+          if (att.receiptId) {
+            blocks.push({ type: 'file', receiptId: att.receiptId })
+          } else if (att.kind === 'image' && att.dataUrl) {
+            const commaIdx = att.dataUrl.indexOf(',')
+            const base64 = commaIdx >= 0 ? att.dataUrl.slice(commaIdx + 1) : att.dataUrl
+            blocks.push({ type: 'image', mediaType: att.mimeType, data: base64 })
+          }
+        }
+        if (trimmed) {
+          blocks.push({ type: 'text', text: trimmed })
+        }
+        if (blocks.length === 0) return false
+        const res = await face.prompt(blocks, options?.mode ?? 'queue')
         if (res && res.ok === false) {
           setError(res.error?.message || 'Send failed')
           return false
@@ -855,7 +1508,7 @@ export function useAtlasLiveSession({
         return false
       }
     },
-    [enabled, isArchived, isGroup, sessionId],
+    [ctx, enabled, isArchived, isGroup, sessionId],
   )
 
   const cancelRun = useCallback(async () => {
@@ -888,10 +1541,176 @@ export function useAtlasLiveSession({
       moons,
       error,
       canSend,
+      modelInfo,
+      contextUsage,
+      memoryMode,
     },
     sendMessage,
+    uploadAttachmentFile,
+    selectModel,
     cancelRun,
     loadOlder,
+  }
+}
+
+interface HostRemoteCommandsLike {
+  execute?(
+    sessionId: string,
+    line: string,
+    attachments?: readonly { readonly type: 'file'; readonly receiptId: string }[],
+  ): Promise<{
+    readonly ok?: boolean
+    readonly error?: { readonly message?: string }
+    readonly value?: {
+      readonly result?: { readonly kind?: string; readonly text?: string }
+    }
+  }>
+}
+
+function resolveRemoteCommands(
+  ctx: ApsisServiceLookupLike | undefined,
+): HostRemoteCommandsLike | undefined {
+  const direct = resolveHostService<HostRemoteCommandsLike>(ctx, 'remote.commands')
+  if (direct && typeof direct.execute === 'function') return direct
+  const remoteSvc = resolveHostService<{ readonly commands?: HostRemoteCommandsLike }>(ctx, 'remote')
+  if (remoteSvc) {
+    try {
+      const sub = remoteSvc.commands
+      if (sub && typeof sub.execute === 'function') return sub
+    } catch {
+      // Cordis 4 uninjected proxy guard
+    }
+  }
+  return undefined
+}
+
+interface HostRemoteWorkspaceFilesLike {
+  read?(
+    sessionId: string,
+    path: string,
+    range: { readonly offset?: number; readonly limit?: number },
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly ok?: boolean
+    readonly value?: {
+      readonly text?: string
+      readonly content?: string
+      readonly lines?: number | readonly string[]
+      readonly eof?: boolean
+      readonly truncated?: boolean
+      readonly totalLines?: number
+    }
+  }>
+  readBytes?(
+    sessionId: string,
+    path: string,
+    options?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly ok?: boolean
+    readonly value?: {
+      /** Total file byte size (number in DSH `WorkspaceFileBytes`, NOT raw bytes). */
+      readonly bytes?: number
+      /** Raw binary payload (`Uint8Array` or `ArrayBuffer`). */
+      readonly data?: Uint8Array | ArrayBuffer
+      readonly mimeType?: string
+    }
+  }>
+}
+
+function resolveRemoteWorkspaceFiles(
+  ctx: ApsisServiceLookupLike | undefined,
+): HostRemoteWorkspaceFilesLike | undefined {
+  const direct = resolveHostService<HostRemoteWorkspaceFilesLike>(ctx, 'remote.workspaceFiles')
+  if (direct && (typeof direct.read === 'function' || typeof direct.readBytes === 'function')) {
+    return direct
+  }
+  const remoteSvc = resolveHostService<{ readonly workspaceFiles?: HostRemoteWorkspaceFilesLike }>(
+    ctx,
+    'remote',
+  )
+  if (remoteSvc) {
+    try {
+      const sub = remoteSvc.workspaceFiles
+      if (sub && (typeof sub.read === 'function' || typeof sub.readBytes === 'function')) {
+        return sub
+      }
+    } catch {
+      // Cordis 4 uninjected proxy guard
+    }
+  }
+  return undefined
+}
+
+export interface AtlasWorkspaceTextPreviewResult {
+  readonly text: string
+  readonly truncated: boolean
+}
+
+/**
+ * Reads workspace file text for code/document moons via DSH `remote.workspaceFiles.read`
+ * (honors `eof === false` truncation and preserves valid empty files cleanly).
+ */
+export async function readAtlasWorkspaceFileText(
+  ctx: ApsisServiceLookupLike | undefined,
+  sessionId: string,
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<AtlasWorkspaceTextPreviewResult | null> {
+  const wf = resolveRemoteWorkspaceFiles(ctx)
+  if (!wf || typeof wf.read !== 'function') return null
+  try {
+    const res = await wf.read(sessionId, filePath, { offset: 1, limit: 450 }, signal)
+    if (!res || res.ok === false || !res.value) return null
+    const val = res.value
+    let text: string | null = null
+    if (typeof val.text === 'string') {
+      text = val.text
+    } else if (typeof val.content === 'string') {
+      text = val.content
+    } else if (Array.isArray(val.lines)) {
+      text = val.lines.join('\n')
+    }
+    if (text === null) return null
+    return {
+      text,
+      truncated: val.eof === false || Boolean(val.truncated),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Reads raw workspace bytes (`value.data`) for image/video moons lacking a local preview URL.
+ */
+export async function readAtlasWorkspaceFileBlobUrl(
+  ctx: ApsisServiceLookupLike | undefined,
+  sessionId: string,
+  filePath: string,
+  fallbackMime: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  const wf = resolveRemoteWorkspaceFiles(ctx)
+  if (
+    !wf ||
+    typeof wf.readBytes !== 'function' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return null
+  }
+  try {
+    const res = await wf.readBytes(sessionId, filePath, {}, signal)
+    if (!res || res.ok === false || !res.value) return null
+    // DSH `WorkspaceFileBytes`: `value.data` is the `Uint8Array` payload; `value.bytes` is file size (number)!
+    const raw = res.value.data
+    if (!(raw instanceof Uint8Array) && !(raw instanceof ArrayBuffer)) return null
+    const arr = raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(raw)
+    const blob = new Blob([arr], { type: res.value.mimeType || fallbackMime })
+    return URL.createObjectURL(blob)
+  } catch {
+    return null
   }
 }
 

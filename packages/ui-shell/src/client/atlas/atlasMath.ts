@@ -16,6 +16,10 @@ export const ORBIT_DEFS: readonly AtlasOrbitDef[] = Object.freeze([
   { id: 'outer', radius: 18.0, inc: -0.11, node: 5.15, speed: 0.0060 },
 ])
 
+export const ORBIT_BASES: readonly AtlasOrbitBasis[] = Object.freeze(
+  ORBIT_DEFS.map(def => orbitBasis(def.inc, def.node)),
+)
+
 export const INNER_ORBIT_CAPS: readonly number[] = Object.freeze([4, 6, 7, 7])
 export const MAX_INNER_PLANETS = 24
 export const KUIPER_INNER_RADIUS = 21.6
@@ -116,12 +120,19 @@ export function hashString32(input: string): number {
 export const BH_NORMAL: AtlasVec3 = normalize3([0.20, 0.94, 0.27])
 export const BH_BASIS: AtlasOrbitBasis = makeOrthonormalBasis(BH_NORMAL)
 
+const CSS_RGB_CACHE = new Map<string, AtlasRgb01>()
+const MAX_CSS_RGB_CACHE_ENTRIES = 256
+
 /**
  * Parses a hex (`#rgb` / `#rrggbb`) or CSS `rgb(...)` / `rgba(...)` string into normalized `[0..1]` RGB.
  */
 export function cssColorToRgb01(raw: string | null | undefined, fallback: AtlasRgb01 = [0.78, 0.84, 0.90]): AtlasRgb01 {
   if (!raw || typeof raw !== 'string') return fallback
   const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  const cached = CSS_RGB_CACHE.get(trimmed)
+  if (cached) return cached
+  let parsed: AtlasRgb01 | null = null
   if (trimmed.startsWith('#')) {
     const hex = trimmed.slice(1)
     if (hex.length === 3) {
@@ -129,29 +140,34 @@ export function cssColorToRgb01(raw: string | null | undefined, fallback: AtlasR
       const g = Number.parseInt(hex[1]! + hex[1]!, 16)
       const b = Number.parseInt(hex[2]! + hex[2]!, 16)
       if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-        return [r / 255, g / 255, b / 255]
+        parsed = [r / 255, g / 255, b / 255]
       }
     } else if (hex.length === 6 || hex.length === 8) {
       const r = Number.parseInt(hex.slice(0, 2), 16)
       const g = Number.parseInt(hex.slice(2, 4), 16)
       const b = Number.parseInt(hex.slice(4, 6), 16)
       if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-        return [r / 255, g / 255, b / 255]
+        parsed = [r / 255, g / 255, b / 255]
       }
     }
-    return fallback
-  }
-  const numMatches = trimmed.match(/[\d.]+/g)
-  if (numMatches && numMatches.length >= 3) {
-    const r = Number.parseFloat(numMatches[0]!)
-    const g = Number.parseFloat(numMatches[1]!)
-    const b = Number.parseFloat(numMatches[2]!)
-    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
-      const scale = r > 1 || g > 1 || b > 1 ? 255 : 1
-      return [clamp(r / scale, 0, 1), clamp(g / scale, 0, 1), clamp(b / scale, 0, 1)]
+  } else {
+    const numMatches = trimmed.match(/[\d.]+/g)
+    if (numMatches && numMatches.length >= 3) {
+      const r = Number.parseFloat(numMatches[0]!)
+      const g = Number.parseFloat(numMatches[1]!)
+      const b = Number.parseFloat(numMatches[2]!)
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        const scale = r > 1 || g > 1 || b > 1 ? 255 : 1
+        parsed = [clamp(r / scale, 0, 1), clamp(g / scale, 0, 1), clamp(b / scale, 0, 1)]
+      }
     }
   }
-  return fallback
+  if (!parsed) return fallback
+  if (CSS_RGB_CACHE.size >= MAX_CSS_RGB_CACHE_ENTRIES) {
+    CSS_RGB_CACHE.clear()
+  }
+  CSS_RGB_CACHE.set(trimmed, parsed)
+  return parsed
 }
 
 export function rgb01ToHex(rgb: AtlasRgb01): string {

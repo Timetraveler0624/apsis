@@ -24,6 +24,7 @@ import {
   hasExplicitSessionMemoryMode,
   hasPendingSessionMemorySwitch,
   isMemorySessionModeLockedError,
+  normalizeApsisSessionId,
   openBtwCard,
   resolveBackgroundActivityView,
   resolveSessionAgentView,
@@ -136,6 +137,21 @@ const GLOBE_ICON = (
     <circle cx="8" cy="8" r="5.75" />
     <path d="M2.5 8h11" />
     <path d="M8 2.25c1.65 1.55 2.5 3.55 2.5 5.75s-.85 4.2-2.5 5.75c-1.65-1.55-2.5-3.55-2.5-5.75s.85-4.2 2.5-5.75Z" />
+  </svg>
+)
+
+const MINIMIZE_TO_ATLAS_ICON = (
+  <svg
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.75"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.smallIcon}
+    aria-hidden="true"
+  >
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
   </svg>
 )
 
@@ -595,6 +611,7 @@ export interface HeaderSlotFactoryDeps {
   readonly hooks: ApsisStoreHooks
   readonly getClients: () => ApsisClientsBundle
   readonly resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate
+  readonly onMinimizeToAtlas?: (sessionId: string) => void
 }
 
 export function createApsisHeaderAgentSlot(
@@ -945,6 +962,7 @@ export interface ApsisHeaderStatusUtilitiesProps {
   readonly btwBranchCount?: number
   readonly btwRunning?: boolean
   readonly onOpenBtwCard?: () => void
+  readonly onMinimizeToAtlas?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -955,6 +973,7 @@ export function ApsisHeaderStatusUtilities({
   btwBranchCount = 0,
   btwRunning = false,
   onOpenBtwCard,
+  onMinimizeToAtlas,
   t: providedT,
   className,
 }: ApsisHeaderStatusUtilitiesProps): ReactNode {
@@ -969,12 +988,13 @@ export function ApsisHeaderStatusUtilities({
   const showWeb = web.hasSnapshot
   const showBg = background.isActive
   const showBtw = btwBranchCount > 0 && Boolean(onOpenBtwCard)
+  const showMinimizeAtlas = Boolean(onMinimizeToAtlas)
 
   const handleClose = useCallback(() => {
     setOpenPanel(null)
   }, [])
 
-  if (!showWeb && !showBg && !showBtw) {
+  if (!showWeb && !showBg && !showBtw && !showMinimizeAtlas) {
     return null
   }
 
@@ -1124,6 +1144,19 @@ export function ApsisHeaderStatusUtilities({
           </AnchoredPortalPopover>
         </>
       )}
+
+      {showMinimizeAtlas && onMinimizeToAtlas && (
+        <button
+          type="button"
+          className={`${styles.utilBtn} ${styles.atlasMinimizeBtn}`}
+          data-apsis-minimize-to-atlas="true"
+          aria-label={t('atlas.window.minimizeToAtlas')}
+          title={t('atlas.window.minimizeToAtlas')}
+          onClick={onMinimizeToAtlas}
+        >
+          {MINIMIZE_TO_ATLAS_ICON}
+        </button>
+      )}
     </div>
   )
 }
@@ -1169,6 +1202,38 @@ export function createApsisHeaderUtilitiesSlot(
       [coreInfraSnapshot, memorySnapshot, agentId],
     )
 
+    const isHiddenBtwSession = useMemo(() => {
+      if (!sessionId || !btwSnapshot) return false
+      const norm = normalizeApsisSessionId(sessionId)
+      for (const hiddenId of btwSnapshot.hiddenSessionIds ?? []) {
+        if (
+          hiddenId === sessionId ||
+          (norm !== '' && normalizeApsisSessionId(hiddenId) === norm)
+        ) {
+          return true
+        }
+      }
+      for (const branch of btwSnapshot.branches ?? []) {
+        if (
+          !branch.promoted &&
+          (branch.sessionId === sessionId ||
+            (norm !== '' && normalizeApsisSessionId(branch.sessionId) === norm))
+        ) {
+          return true
+        }
+      }
+      return false
+    }, [btwSnapshot, sessionId])
+
+    const canMinimizeToAtlas = Boolean(
+      sessionId && !sessionBlank && !isHiddenBtwSession && deps.onMinimizeToAtlas,
+    )
+
+    const handleMinimizeToAtlas = useCallback(() => {
+      if (!canMinimizeToAtlas || !sessionId || !deps.onMinimizeToAtlas) return
+      deps.onMinimizeToAtlas(sessionId)
+    }, [canMinimizeToAtlas, sessionId])
+
     return (
       <ApsisHeaderStatusUtilities
         web={web}
@@ -1176,6 +1241,7 @@ export function createApsisHeaderUtilitiesSlot(
         btwBranchCount={btwBranches.length}
         btwRunning={btwRunning}
         onOpenBtwCard={btwBranches.length > 0 ? handleOpenBtw : undefined}
+        onMinimizeToAtlas={canMinimizeToAtlas ? handleMinimizeToAtlas : undefined}
         t={t}
       />
     )

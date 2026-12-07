@@ -922,7 +922,7 @@
   }
 
   .app[data-apsis-posture='atlas'] .far {
-    visibility: hidden;
+    display: none;
   }
 
   .app[data-apsis-posture='atlas'] .main,
@@ -942,6 +942,118 @@
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
+  }
+
+  /* ── Step 5D-Polish: Bidirectional GPU FLIP Zoom Transitions (Atlas <-> Focus/Lounge) ── */
+  .mainAtlasZooming {
+    transform-origin: center center;
+    will-change: transform, opacity;
+  }
+
+  .mainAtlasZoomActive {
+    transition:
+      transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      opacity var(--apsis-dur-base) var(--apsis-ease-out),
+      border-radius var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease);
+  }
+
+  .atlasZoomBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-far);
+    pointer-events: none;
+    overflow: hidden;
+    background: var(--apsis-canvas);
+    opacity: 0.94;
+    transform: scale(1);
+    will-change: transform, opacity;
+    transition:
+      transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      opacity var(--apsis-atlas-zoom-dur) var(--apsis-ease-out);
+  }
+
+  .atlasZoomBackdropExit {
+    opacity: 0;
+    transform: scale(1.06);
+  }
+
+  .atlasZoomBackdropImg {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .atlasShrinkGhost {
+    position: fixed;
+    z-index: calc(var(--apsis-z-panel-float) + 4);
+    pointer-events: none;
+    overflow: hidden;
+    transform-origin: center center;
+    will-change: transform, opacity, border-radius;
+    background: var(--apsis-atlas-win-fill);
+    -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
+    backdrop-filter: var(--apsis-atlas-win-filter);
+    box-shadow: var(--apsis-atlas-win-shadow-focused);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .atlasShrinkGhostActive {
+    transition:
+      transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      border-radius var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      opacity calc(var(--apsis-atlas-zoom-dur) * 0.52) var(--apsis-ease-out)
+        calc(var(--apsis-atlas-zoom-dur) * 0.48);
+  }
+
+  .atlasShrinkGhostHead {
+    height: var(--apsis-atlas-win-head-h);
+    padding: var(--apsis-atlas-win-head-pad);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .atlasShrinkGhostDot {
+    width: var(--apsis-atlas-dot-md);
+    height: var(--apsis-atlas-dot-md);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
+  .atlasShrinkGhostTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .atlasShrinkGhostBody {
+    padding: var(--apsis-space-5);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    opacity: 0.45;
+  }
+
+  .atlasShrinkGhostLine,
+  .atlasShrinkGhostLineShort {
+    height: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-fill-2);
+  }
+
+  .atlasShrinkGhostLine {
+    width: 68%;
+  }
+
+  .atlasShrinkGhostLineShort {
+    width: 44%;
   }
 
   .pageShell {
@@ -1059,7 +1171,10 @@
     .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main,
     .fsTransitionActive,
     .rightbarCardWrap,
-    .homeOverlayHost {
+    .homeOverlayHost,
+    .mainAtlasZoomActive,
+    .atlasZoomBackdrop,
+    .atlasShrinkGhostActive {
       transition: none;
     }
 

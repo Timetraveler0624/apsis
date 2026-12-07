@@ -227,6 +227,20 @@
     color: var(--apsis-text-dim);
   }
 
+  .atlasMinimizeBtn {
+    color: var(--apsis-text-muted);
+    padding: var(--apsis-space-1);
+  }
+
+  .atlasMinimizeBtn .smallIcon {
+    color: currentColor;
+  }
+
+  .atlasMinimizeBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-warm);
+  }
+
   .statusDot {
     width: var(--apsis-step-dot);
     height: var(--apsis-step-dot);

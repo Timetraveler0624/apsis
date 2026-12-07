@@ -811,8 +811,8 @@
   --apsis-artifact-save-input-w:     196px;
 
   /* ── 第 5D 批 真三维实时星图视图、黑洞归档星系、卫星预览与多会话浮窗 ── */
-  --apsis-atlas-win-fill:            color-mix(in srgb, var(--apsis-surface-1) 74%, var(--apsis-p-shade) 26%);
-  --apsis-atlas-win-filter:          blur(24px) saturate(1.22);
+  --apsis-atlas-win-fill:            color-mix(in srgb, var(--apsis-surface-1) 80%, var(--apsis-p-shade) 20%);
+  --apsis-atlas-win-filter:          blur(12px) saturate(1.18);
   --apsis-atlas-win-shadow:          0 14px 36px color-mix(in srgb, var(--apsis-p-shade) 42%, transparent);
   --apsis-atlas-win-shadow-focused:  0 18px 46px color-mix(in srgb, var(--apsis-p-shade) 56%, transparent), 0 0 0 1px color-mix(in srgb, var(--apsis-warm) 36%, transparent);
   --apsis-atlas-win-head-h:          40px;
@@ -820,8 +820,14 @@
   --apsis-atlas-win-btn:             24px;
   --apsis-atlas-win-body-pad:        12px 14px;
   --apsis-atlas-win-foot-pad:        8px 10px;
-  --apsis-atlas-compose-pad:         6px 10px;
-  --apsis-atlas-send-btn:            30px;
+  --apsis-atlas-compose-pad:         7px 9px 6px;
+  --apsis-atlas-compose-max-h:       112px;
+  --apsis-atlas-send-btn:            26px;
+  --apsis-atlas-tool-btn:            24px;
+  --apsis-atlas-attach-thumb:        40px;
+  --apsis-atlas-model-max-w:         132px;
+  --apsis-atlas-popover-w-sm:        224px;
+  --apsis-atlas-popover-max-h:       220px;
   --apsis-atlas-moons-pad:           6px 10px;
   --apsis-atlas-chip-pad:            2px 7px;
   --apsis-atlas-chip-lg-pad:         3px 8px;
@@ -830,8 +836,8 @@
   --apsis-atlas-reasoning-max-h:     96px;
   --apsis-atlas-rz-edge:             6px;
   --apsis-atlas-rz-corner:           12px;
-  --apsis-atlas-popover-fill:        color-mix(in srgb, var(--apsis-surface-1) 82%, var(--apsis-p-shade) 18%);
-  --apsis-atlas-popover-filter:      blur(22px) saturate(1.2);
+  --apsis-atlas-popover-fill:        color-mix(in srgb, var(--apsis-surface-1) 86%, var(--apsis-p-shade) 14%);
+  --apsis-atlas-popover-filter:      blur(12px) saturate(1.16);
   --apsis-atlas-dot-sm:              6px;
   --apsis-atlas-dot-md:              8px;
   --apsis-atlas-icon-sm:             13px;
@@ -859,14 +865,16 @@
   --apsis-atlas-hint-bg:             color-mix(in srgb, var(--apsis-surface-1) 66%, transparent);
   --apsis-atlas-tooltip-w:           256px;
   --apsis-atlas-tooltip-pad:         9px 11px;
-  --apsis-atlas-inspector-w:         364px;
-  --apsis-atlas-inspector-max-h:     min(58vh, 460px);
+  --apsis-atlas-inspector-w:         480px;
+  --apsis-atlas-inspector-max-h:     min(74vh, 620px);
   --apsis-atlas-inspector-bottom:    calc(var(--apsis-frame-gap) + var(--apsis-space-6) + 20px);
-  --apsis-atlas-insp-head-pad:       10px 12px;
+  --apsis-atlas-insp-head-pad:       0 10px 0 12px;
   --apsis-atlas-insp-body-pad:       10px 12px;
   --apsis-atlas-insp-foot-pad:       8px 12px;
-  --apsis-atlas-thumb-max-h:         156px;
-  --apsis-atlas-code-pad:            8px 10px;
+  --apsis-atlas-insp-toolbar-pad:    6px 10px;
+  --apsis-atlas-insp-iframe-min-h:   260px;
+  --apsis-atlas-thumb-max-h:         320px;
+  --apsis-atlas-code-pad:            10px 12px;
   --apsis-atlas-modal-scrim:         color-mix(in srgb, var(--apsis-p-shade) 58%, transparent);
   --apsis-atlas-modal-w:             min(420px, calc(100vw - 32px));
   --apsis-atlas-modal-pad:           18px 20px;
@@ -880,6 +888,8 @@
   --apsis-atlas-portal-glow:         0 0 28px color-mix(in srgb, var(--apsis-warm) 32%, transparent);
   --apsis-atlas-toast-bottom:        calc(var(--apsis-frame-gap) + 46px);
   --apsis-atlas-toast-pad:           6px 13px;
+  --apsis-atlas-zoom-dur:            340ms;
+  --apsis-atlas-zoom-ease:           cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。
@@ -898,6 +908,7 @@
     --apsis-aura-dur:           0ms;
     --apsis-beam-fade-in:       0ms;
     --apsis-beam-fade-out:      0ms;
+    --apsis-atlas-zoom-dur:     0ms;
   }
 }
 

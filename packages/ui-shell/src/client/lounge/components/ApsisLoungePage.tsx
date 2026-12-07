@@ -77,6 +77,7 @@ export interface ApsisLoungePageProps {
     | null
   readonly onConsumeDeepLink?: (seq: number) => void
   readonly onOpenUserPersonas?: () => void
+  readonly onMinimizeToAtlas?: (sessionId: string) => void
   readonly onClose?: () => void
   readonly initialDrawerOpen?: boolean
   readonly initialCreateMode?: boolean
@@ -91,6 +92,7 @@ export function ApsisLoungePage({
   deepLink,
   onConsumeDeepLink,
   onOpenUserPersonas,
+  onMinimizeToAtlas,
   onClose,
   initialDrawerOpen = false,
   initialCreateMode = false,
@@ -604,6 +606,9 @@ export function ApsisLoungePage({
               room={activeRoom}
               drawerOpen={drawerOpen}
               onToggleDrawer={() => setDrawerOpen(prev => !prev)}
+              onMinimizeToAtlas={
+                onMinimizeToAtlas ? () => onMinimizeToAtlas(activeRoom.sessionId) : undefined
+              }
               onClose={onClose}
               t={t}
             />

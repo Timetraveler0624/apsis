@@ -129,6 +129,25 @@
     }
   }
 
+  /* ── Electron frameless translucent top drag band (W-04: inactive in Web & fullscreen) ── */
+  .titlebarDragBand {
+    display: none;
+  }
+
+  .app[data-apsis-desktop-frameless='true'] .titlebarDragBand,
+  :global(html[data-apsis-desktop-titlebar='overlay']:not([data-apsis-desktop-fullscreen='true'])) .titlebarDragBand,
+  :global(html[data-apsis-desktop-titlebar='inset']:not([data-apsis-desktop-fullscreen='true'])) .titlebarDragBand {
+    display: block;
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--apsis-titlebar-h);
+    z-index: calc(var(--apsis-z-drawer) + 2);
+    background: transparent;
+    -webkit-app-region: drag;
+  }
+
   /* ── Main shell grid: row 1 = .room (3 cols), row 2 = shell.bottom ── */
   .shellGrid {
     position: absolute;
@@ -159,7 +178,7 @@
     grid-row: 1;
     min-width: 0;
     min-height: 0;
-    margin: var(--apsis-frame-gap) 0 var(--apsis-frame-gap) var(--apsis-frame-gap);
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) 0 var(--apsis-frame-gap) var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
     opacity: 1;
     visibility: visible;
@@ -182,7 +201,7 @@
   }
 
   .sideCollapsed {
-    margin: var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) 0 var(--apsis-frame-gap);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -221,7 +240,7 @@
   .sideDrawer {
     position: absolute;
     grid-area: auto;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     bottom: var(--apsis-frame-gap);
     left: var(--apsis-frame-gap);
     margin: 0;
@@ -258,6 +277,8 @@
     flex-direction: column;
     min-width: 0;
     min-height: 0;
+    padding-top: var(--apsis-titlebar-h);
+    box-sizing: border-box;
     overflow: hidden;
   }
 
@@ -301,7 +322,7 @@
 
   .leading {
     position: absolute;
-    top: calc((var(--apsis-head-h) - var(--apsis-icon-btn)) / 2);
+    top: calc(var(--apsis-titlebar-h) + (var(--apsis-head-h) - var(--apsis-icon-btn)) / 2);
     left: calc(var(--apsis-frame-gap) + var(--apsis-space-2));
     z-index: var(--apsis-z-sticky);
     display: flex;
@@ -330,7 +351,7 @@
     grid-row: 1;
     min-width: 0;
     min-height: 0;
-    margin: var(--apsis-frame-gap) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
     z-index: var(--apsis-z-far);
     opacity: 1;
     visibility: visible;
@@ -338,7 +359,7 @@
 
   .panelBackdropDockedExiting {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
@@ -354,7 +375,7 @@
 
   .panelBackdropFloat {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
@@ -370,7 +391,7 @@
 
   .panelBackdropFullscreen {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
@@ -381,7 +402,7 @@
 
   .panelBackdropFsTransition {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
@@ -401,7 +422,7 @@
     grid-row: 1;
     min-width: 0;
     min-height: 0;
-    margin: var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) 0 var(--apsis-frame-gap);
     z-index: var(--apsis-z-far);
     opacity: 0;
     visibility: hidden;
@@ -409,7 +430,7 @@
 
   .panelBackdropExiting {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     z-index: var(--apsis-z-panel-float);
@@ -449,7 +470,7 @@
     grid-row: 1;
     position: relative;
     width: 0;
-    margin: var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) 0 var(--apsis-frame-gap);
     overflow: visible;
     pointer-events: none;
   }
@@ -462,7 +483,7 @@
     grid-column: 3;
     grid-row: 1;
     position: relative;
-    margin: var(--apsis-frame-gap) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top)) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
     border-radius: var(--apsis-radius-lg);
     overflow: clip;
     --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
@@ -483,7 +504,7 @@
 
   .rightbarDockedExiting {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
@@ -506,7 +527,7 @@
 
   .rightbarFloat {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
@@ -524,7 +545,7 @@
 
   .rightbarFloatExiting {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
@@ -547,7 +568,7 @@
 
   .rightbarFullscreen {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
@@ -557,7 +578,7 @@
 
   .rightbarFsTransition {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     right: var(--apsis-frame-gap);
     bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
@@ -577,7 +598,7 @@
   /* ── Rightbar left-edge 8px drag handle (shows 2px --apsis-line-3 on hover/drag) ── */
   .dragHandle {
     position: absolute;
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     bottom: var(--apsis-frame-gap);
     width: var(--apsis-space-2);
     margin-right: calc(var(--apsis-space-1) * -1);
@@ -745,7 +766,7 @@
 
   .homeOverlayHost {
     position: absolute;
-    top: calc((var(--apsis-head-h) - var(--apsis-home-env-trigger-h)) / 2);
+    top: calc(var(--apsis-titlebar-h) + (var(--apsis-head-h) - var(--apsis-home-env-trigger-h)) / 2);
     right: var(--apsis-frame-gap);
     z-index: var(--apsis-z-sticky);
     pointer-events: none;
@@ -782,7 +803,7 @@
   .railHost {
     position: absolute;
     left: var(--apsis-frame-gap);
-    top: 50%;
+    top: calc(50% + var(--apsis-titlebar-h) / 2);
     transform: translateY(-50%);
     z-index: calc(var(--apsis-z-drawer) + 1);
     display: flex;
@@ -827,8 +848,12 @@
   }
 
   .sessionDrawerFloat {
-    top: 50%;
-    max-height: min(68vh, var(--apsis-drawer-max-h));
+    top: calc(50% + var(--apsis-titlebar-h) / 2);
+    max-height: min(
+      68vh,
+      calc(100% - var(--apsis-titlebar-h) - var(--apsis-frame-gap) * 2),
+      var(--apsis-drawer-max-h)
+    );
     background: var(--apsis-gooey-popover-fill);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     transform: translate(calc(var(--apsis-space-3) * -1), -50%) scale(0.985);
@@ -846,7 +871,7 @@
   }
 
   .sessionDrawerPinned {
-    top: var(--apsis-frame-gap);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     bottom: var(--apsis-frame-gap);
     max-height: none;
     transform: translate(0, 0) scale(1);
@@ -880,7 +905,7 @@
   .edgeOutlineHost {
     position: absolute;
     left: var(--apsis-space-4);
-    top: var(--apsis-head-h);
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-head-h));
     bottom: var(--apsis-space-8);
     z-index: var(--apsis-z-sticky);
     pointer-events: none;
@@ -895,7 +920,7 @@
   .sideQuestionOverlayHost {
     position: absolute;
     right: var(--apsis-space-4);
-    top: calc(var(--apsis-head-h) + var(--apsis-space-2));
+    top: calc(var(--apsis-titlebar-h) + var(--apsis-head-h) + var(--apsis-space-2));
     bottom: var(--apsis-space-6);
     max-width: calc(100% - var(--apsis-space-8));
     z-index: var(--apsis-z-panel-float);
@@ -913,7 +938,7 @@
   .mainPagePosture {
     align-items: center;
     justify-content: center;
-    padding-top: var(--apsis-space-6);
+    padding-top: calc(var(--apsis-titlebar-h) + var(--apsis-page-pad-top));
     padding-right: var(--apsis-space-6);
     padding-bottom: var(--apsis-space-6);
     padding-left: var(--apsis-space-6);
@@ -1128,7 +1153,10 @@
 
   .mainConversationLayerHidden {
     position: absolute;
-    inset: 0;
+    top: var(--apsis-titlebar-h);
+    right: 0;
+    bottom: 0;
+    left: 0;
     visibility: hidden;
     opacity: 0;
     pointer-events: none;
@@ -1193,7 +1221,7 @@
     position: relative;
     min-width: 0;
     min-height: 0;
-    margin: var(--apsis-head-h) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
+    margin: calc(var(--apsis-titlebar-h) + var(--apsis-head-h)) var(--apsis-frame-gap) var(--apsis-frame-gap) 0;
     max-height: var(--apsis-wing-float-max-h);
     display: grid;
   }

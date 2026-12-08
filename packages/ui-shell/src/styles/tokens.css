@@ -462,9 +462,18 @@
   --apsis-row-pad:           6px 10px;
   --apsis-row-gap:           10px;
 
-  /* 会话标题栏 */
+  /* 会话标题栏与 Electron 无边框沉浸顶栏安全区（W-04） */
   --apsis-head-h:            60px;
+  --apsis-head-h-desktop:    48px;
   --apsis-head-pad-x:        28px;
+  --apsis-titlebar-h:        0px;      /* 浏览器与全屏态恒为 0；桌面无边框窗口态切为 36px */
+  --apsis-titlebar-height-desktop: 36px;
+  --apsis-frame-gap-top:     var(--apsis-frame-gap);
+  --apsis-frame-gap-top-desktop: var(--apsis-space-1);
+  --apsis-page-pad-top:      var(--apsis-space-6);
+  --apsis-page-pad-top-desktop: var(--apsis-space-2);
+  --apsis-atlas-hud-top:     var(--apsis-space-4);
+  --apsis-atlas-hud-top-desktop: calc(var(--apsis-titlebar-height-desktop) + var(--apsis-space-2));
 
   /* 消息（探针 05 C 角色卡片） */
   --apsis-msg-gap:           24px;     /* 消息之间 */
@@ -923,6 +932,23 @@
   --apsis-atlas-toast-pad:           6px 13px;
   --apsis-atlas-zoom-dur:            340ms;
   --apsis-atlas-zoom-ease:           cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Electron 无边框沉浸顶栏（W-04）：仅在桌面无边框非全屏下激活 36px 顶部透明安全带，
+ * 浏览器端与全屏态自动归零；远景/雨窗/3D 星图仍全屏顶满 y=0，所有交互层自然避开系统按钮与 macOS 交通灯。 */
+:root[data-apsis-desktop-titlebar='overlay']:not([data-apsis-desktop-fullscreen='true']),
+:root[data-apsis-desktop-titlebar='inset']:not([data-apsis-desktop-fullscreen='true']),
+:root[data-apsis-desktop-titlebar='overlay']:not([data-apsis-desktop-fullscreen='true']) [data-apsis-theme],
+:root[data-apsis-desktop-titlebar='inset']:not([data-apsis-desktop-fullscreen='true']) [data-apsis-theme] {
+  --apsis-titlebar-h:                var(--apsis-titlebar-height-desktop);
+  --apsis-head-h:                    var(--apsis-head-h-desktop);
+  --apsis-frame-gap-top:             var(--apsis-frame-gap-top-desktop);
+  --apsis-page-pad-top:              var(--apsis-page-pad-top-desktop);
+  --apsis-atlas-hud-top:             var(--apsis-atlas-hud-top-desktop);
+  --apsis-settings-page-max-h:       calc(100vh - var(--apsis-space-12) - var(--apsis-titlebar-h));
+  --dsh-frame-top-clearance:         var(--apsis-titlebar-h);
+  --dsh-frame-overlay-top:           calc(var(--apsis-titlebar-h) + var(--apsis-space-3));
+  --dsh-dockkit-float-top:           var(--apsis-titlebar-h);
 }
 
 /* 减弱动效：位移和缩放类过渡直接到位，淡入淡出保留得很短；环境动效停在静止帧。

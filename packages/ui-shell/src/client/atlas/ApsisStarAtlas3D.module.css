@@ -97,7 +97,7 @@
   /* ── Top HUD capsule bar ── */
   .hudTop {
     position: absolute;
-    top: var(--apsis-space-4);
+    top: var(--apsis-atlas-hud-top);
     left: var(--apsis-atlas-hud-left);
     right: var(--apsis-space-4);
     z-index: calc(var(--apsis-z-panel-float) + 2);

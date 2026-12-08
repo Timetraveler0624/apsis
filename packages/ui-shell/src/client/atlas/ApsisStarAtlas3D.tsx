@@ -962,12 +962,34 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   }, [universe, moonsByNormId, hudLabels.clusterName])
 
   const getViewportBounds = useCallback((): AtlasViewportBounds => {
+    let topInsetPx = 0
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const target = stageRef.current ?? document.documentElement
+      if (target) {
+        try {
+          const style = window.getComputedStyle(target)
+          const rawTitlebar = Number.parseFloat(style.getPropertyValue('--apsis-titlebar-h'))
+          if (Number.isFinite(rawTitlebar) && rawTitlebar > 0) {
+            const rawHudTop = Number.parseFloat(style.getPropertyValue('--apsis-atlas-hud-top'))
+            const rawBaseGap = Number.parseFloat(style.getPropertyValue('--apsis-space-4'))
+            const baseGap = Number.isFinite(rawBaseGap) && rawBaseGap >= 0 ? rawBaseGap : 16
+            topInsetPx =
+              Number.isFinite(rawHudTop) && rawHudTop > baseGap
+                ? Math.round(rawHudTop - baseGap)
+                : Math.round(rawTitlebar)
+          }
+        } catch {
+          topInsetPx = 0
+        }
+      }
+    }
     const cached = stageSizeRef.current
     if (cached && cached.width > 1 && cached.height > 1) {
       return {
         width: Math.max(360, Math.round(cached.width)),
         height: Math.max(320, Math.round(cached.height)),
         leftInsetPx: drawerPinned ? 376 : 82,
+        topInsetPx,
       }
     }
     const stageEl = stageRef.current
@@ -979,6 +1001,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         width: Math.max(360, Math.round(layoutW)),
         height: Math.max(320, Math.round(layoutH)),
         leftInsetPx: drawerPinned ? 376 : 82,
+        topInsetPx,
       }
     }
     const rect = stageEl?.getBoundingClientRect()
@@ -988,6 +1011,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       width: Math.max(360, Math.round(rect && rect.width > 1 ? rect.width : winW)),
       height: Math.max(320, Math.round(rect && rect.height > 1 ? rect.height : winH)),
       leftInsetPx: drawerPinned ? 376 : 82,
+      topInsetPx,
     }
   }, [drawerPinned])
 
@@ -1080,15 +1104,17 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       setWindowsState(prev => {
         const nextZ = prev.zCounter + 1
         setInspectorGeom(cur => {
+          const topInset = Math.max(0, Math.round(vp.topInsetPx ?? 0))
           const minX = Math.max(74, vp.leftInsetPx)
+          const minY = 60 + topInset
           const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, Math.round(vp.width - minX - 20))
-          const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110))
+          const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110 - topInset))
           if (inspectorUserMovedRef.current) {
             const w = clamp(cur.w, ATLAS_MIN_INSPECTOR_W, maxW)
             const h = clamp(cur.h, ATLAS_MIN_INSPECTOR_H, maxH)
             return {
               x: clamp(cur.x, minX, Math.max(minX, vp.width - 140)),
-              y: clamp(cur.y, 60, Math.max(60, vp.height - 80)),
+              y: clamp(cur.y, minY, Math.max(minY, vp.height - 80)),
               w,
               h,
               z: nextZ,
@@ -1103,7 +1129,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
               ? Math.max(minX + 12, Math.round(vp.width * 0.5 - w * 0.5 - 36))
               : Math.round(vp.width - w - 28)
           const x = clamp(rawX, minX, Math.max(minX, vp.width - w - 18))
-          const y = clamp(Math.round(76), 62, Math.max(62, vp.height - h - 56))
+          const defaultMinY = 62 + topInset
+          const y = clamp(Math.round(76 + topInset), defaultMinY, Math.max(defaultMinY, vp.height - h - 56))
           return { x, y, w, h, z: nextZ }
         })
         return { ...prev, zCounter: nextZ }
@@ -1116,14 +1143,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     (next: Partial<Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'>>) => {
       inspectorUserMovedRef.current = true
       const vp = getViewportBounds()
+      const topInset = Math.max(0, Math.round(vp.topInsetPx ?? 0))
       const minX = Math.max(74, vp.leftInsetPx)
+      const minY = 60 + topInset
       const maxW = Math.max(ATLAS_MIN_INSPECTOR_W, Math.round(vp.width - minX - 20))
-      const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110))
+      const maxH = Math.max(ATLAS_MIN_INSPECTOR_H, Math.round(vp.height - 110 - topInset))
       setInspectorGeom(prev => {
         const w = clamp(Math.round(next.w ?? prev.w), ATLAS_MIN_INSPECTOR_W, maxW)
         const h = clamp(Math.round(next.h ?? prev.h), ATLAS_MIN_INSPECTOR_H, maxH)
         const x = clamp(Math.round(next.x ?? prev.x), minX, Math.max(minX, vp.width - 120))
-        const y = clamp(Math.round(next.y ?? prev.y), 60, Math.max(60, vp.height - 68))
+        const y = clamp(Math.round(next.y ?? prev.y), minY, Math.max(minY, vp.height - 68))
         return { ...prev, x, y, w, h }
       })
     },

@@ -19,20 +19,25 @@ import {
   Tray,
 } from 'electron'
 import {
+  buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
   createDesktopSaveTextFileIpcHandler,
+  createDesktopTitleBarOverlayIpcHandler,
   createDesktopWriteClipboardIpcHandler,
   createTrustedOriginPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
+  DEFAULT_DESKTOP_WINDOW_BG_COLOR,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
+  DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
@@ -40,10 +45,12 @@ import {
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   isTrustedMainFrameIpcSender,
   migrateLegacyDesktopPrefsIfNeeded,
   normalizeDesktopNotificationMessage,
+  resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
   resolveZoomActionFromInput,
 } from './desktop-bridge.js'
@@ -51,9 +58,12 @@ import { createApsisOrbitIconPng } from './icon.js'
 
 export {
   DEFAULT_DESKTOP_HOTKEY,
+  DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
+  DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_HOTKEY_GET_CHANNEL,
   DESKTOP_HOTKEY_RESET_CHANNEL,
   DESKTOP_HOTKEY_SET_CHANNEL,
@@ -61,6 +71,7 @@ export {
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
 } from './desktop-bridge.js'
 
@@ -489,6 +500,9 @@ async function bootstrapDesktop(): Promise<void> {
   attachHostNotificationMonitor(currentHost)
   attachUnexpectedExitMonitor(currentHost)
 
+  const titlebarDescriptor = resolveDesktopTitlebarMode(process.platform)
+  const windowChromeOptions = buildDesktopWindowChromeOptions(process.platform)
+
   mainWindow = new BrowserWindow({
     title: 'Apsis · 星回',
     width: 1360,
@@ -496,9 +510,10 @@ async function bootstrapDesktop(): Promise<void> {
     minWidth: 960,
     minHeight: 620,
     show: !flags.smoke,
-    backgroundColor: '#2E3440',
+    backgroundColor: DEFAULT_DESKTOP_WINDOW_BG_COLOR,
     icon: iconImage,
     autoHideMenuBar: true,
+    ...windowChromeOptions,
     webPreferences: {
       preload: resolvePreloadPath(),
       contextIsolation: true,
@@ -546,6 +561,70 @@ async function bootstrapDesktop(): Promise<void> {
     nativeTheme.themeSource = rawSource as typeof nativeTheme.themeSource
   }
   ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
+
+  const titlebarOverlayController = createDesktopTitleBarOverlayIpcHandler({
+    platform: process.platform,
+    isTrustedSender: (event) =>
+      isTrustedMainFrameSender(event as Electron.IpcMainEvent),
+    isWindowAvailable: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+    setTitleBarOverlay: (overlayOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      mainWindow.setTitleBarOverlay(overlayOptions)
+    },
+    setBackgroundColor: (bgColor) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return
+      mainWindow.setBackgroundColor(bgColor)
+    },
+    ...(windowChromeOptions.titleBarOverlay
+      ? { initialOverlay: windowChromeOptions.titleBarOverlay }
+      : {}),
+    initialBackgroundColor: DEFAULT_DESKTOP_WINDOW_BG_COLOR,
+  })
+  const handleTitleBarOverlaySet = (event: Electron.IpcMainEvent, rawPayload: unknown): void => {
+    titlebarOverlayController.handle(event, rawPayload)
+  }
+  ipcMain.on(DESKTOP_TITLEBAR_OVERLAY_CHANNEL, handleTitleBarOverlaySet)
+
+  let htmlFullscreen = false
+  const isMainWindowFullscreen = (): boolean => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false
+    return Boolean(mainWindow.isFullScreen() || htmlFullscreen)
+  }
+  const broadcastFullscreenState = (): void => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      mainWindow.webContents.isDestroyed() ||
+      mainWindow.webContents.isCrashed()
+    ) {
+      return
+    }
+    try {
+      mainWindow.webContents.send(DESKTOP_FULLSCREEN_CHANGE_CHANNEL, isMainWindowFullscreen())
+    } catch {
+      // Ignore transient renderer teardown races
+    }
+  }
+  mainWindow.on('enter-full-screen', () => {
+    broadcastFullscreenState()
+  })
+  mainWindow.on('leave-full-screen', () => {
+    broadcastFullscreenState()
+  })
+  mainWindow.on('enter-html-full-screen', () => {
+    htmlFullscreen = true
+    broadcastFullscreenState()
+  })
+  mainWindow.on('leave-html-full-screen', () => {
+    htmlFullscreen = false
+    broadcastFullscreenState()
+  })
+  ipcMain.handle(DESKTOP_FULLSCREEN_GET_CHANNEL, (event) => {
+    if (!isTrustedMainFrameSender(event)) {
+      throw new Error('Unauthorized IPC sender')
+    }
+    return isMainWindowFullscreen()
+  })
 
   // Grant ONLY `local-fonts` and `clipboard-sanitized-write` from our exact trusted local `hostOrigin`
   // so `window.queryLocalFonts()` in Settings and `navigator.clipboard.write()` (Copy Session as Markdown) work cleanly.
@@ -781,6 +860,8 @@ async function bootstrapDesktop(): Promise<void> {
     cleanedUp = true
     isQuitting = true
     ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
+    ipcMain.removeListener(DESKTOP_TITLEBAR_OVERLAY_CHANNEL, handleTitleBarOverlaySet)
+    ipcMain.removeHandler(DESKTOP_FULLSCREEN_GET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_GET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
@@ -829,6 +910,40 @@ async function bootstrapDesktop(): Promise<void> {
     const hasDataPlatformAttr = Boolean(
       await mainWindow.webContents.executeJavaScript("document.documentElement.hasAttribute('data-platform')"),
     )
+    const desktopTitlebarAttr = (await mainWindow.webContents.executeJavaScript(
+      "document.documentElement.getAttribute('data-apsis-desktop-titlebar')",
+    )) as string | null
+
+    // Exercise preload -> IPC -> setTitleBarOverlay / setBackgroundColor allowlist roundtrip
+    const waitForOverlayState = async (
+      predicate: (state: ReturnType<typeof titlebarOverlayController.getState>) => boolean,
+      timeoutMs = 1500,
+    ): Promise<boolean> => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (predicate(titlebarOverlayController.getState())) return true
+        await new Promise(r => setTimeout(r, 25))
+      }
+      return predicate(titlebarOverlayController.getState())
+    }
+
+    await mainWindow.webContents.executeJavaScript(
+      "window.apsisDesktop && window.apsisDesktop.setTitleBarOverlay({ color: '#00000000', symbolColor: '#ecebe6', backgroundColor: '#11203a' })",
+    )
+    const titlebarOverlayUpdated = await waitForOverlayState(
+      state =>
+        state.backgroundColor === '#11203a' &&
+        (titlebarDescriptor.mode !== 'overlay' || state.overlay.symbolColor === '#ecebe6'),
+    )
+    await mainWindow.webContents.executeJavaScript(
+      "window.apsisDesktop && window.apsisDesktop.setTitleBarOverlay({ color: 'javascript:alert(1)', symbolColor: 'not-a-color', backgroundColor: '#11203a88' })",
+    )
+    await new Promise(r => setTimeout(r, 60))
+    const postInvalidOverlay = titlebarOverlayController.getState()
+    const titlebarOverlayRejectedInvalid =
+      postInvalidOverlay.backgroundColor !== '#11203a88' &&
+      postInvalidOverlay.overlay.color !== 'javascript:alert(1)' &&
+      postInvalidOverlay.overlay.symbolColor !== 'not-a-color'
 
     // Exercise preload MutationObserver -> IPC -> nativeTheme.themeSource allowlist roundtrip
     await mainWindow.webContents.executeJavaScript(
@@ -882,9 +997,17 @@ async function bootstrapDesktop(): Promise<void> {
       const pendingNav = typeof api.consumePendingNavigation === 'function'
         ? await api.consumePendingNavigation()
         : undefined;
+      const initialFullscreen = typeof api.isFullscreen === 'function'
+        ? await api.isFullscreen()
+        : undefined;
       return {
         exposed: true,
         platform: api.platform,
+        titlebar: api.titlebar,
+        hasSetTitleBarOverlay: typeof api.setTitleBarOverlay === 'function',
+        hasIsFullscreen: typeof api.isFullscreen === 'function',
+        hasOnFullscreenChange: typeof api.onFullscreenChange === 'function',
+        initialFullscreen,
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
         hasPickDirectory: typeof api.pickDirectory === 'function',
@@ -904,6 +1027,11 @@ async function bootstrapDesktop(): Promise<void> {
     })()`)) as {
       exposed: boolean
       platform?: string
+      titlebar?: { mode: string; height: number }
+      hasSetTitleBarOverlay?: boolean
+      hasIsFullscreen?: boolean
+      hasOnFullscreenChange?: boolean
+      initialFullscreen?: boolean
       initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
       invalidRejected?: boolean
       hasPickDirectory?: boolean
@@ -936,6 +1064,11 @@ async function bootstrapDesktop(): Promise<void> {
           pageTitle,
           preloadErrors,
           hasDataPlatformAttr,
+          desktopTitlebarAttr,
+          titlebarMode: titlebarDescriptor.mode,
+          titlebarHeight: titlebarDescriptor.height,
+          titlebarOverlayUpdated,
+          titlebarOverlayRejectedInvalid,
           nativeThemeMirroredDark,
           nativeThemeMirroredLight,
           nativeThemeRejectedInvalid,

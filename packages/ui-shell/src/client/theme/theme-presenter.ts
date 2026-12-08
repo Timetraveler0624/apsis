@@ -22,6 +22,7 @@
 export const DARK_ATTRIBUTE = 'data-ds-dark-theme'
 export const THEME_SOURCE_ATTRIBUTE = 'data-ds-theme-source'
 export const APSIS_THEME_ATTRIBUTE = 'data-apsis-theme'
+export const DESKTOP_CHROME_SYNC_EVENT = 'apsis:shell-chrome-sync'
 
 export type FontRole = 'text' | 'code' | 'terminal'
 
@@ -62,6 +63,19 @@ function isTransparentColor(value: string): boolean {
 
 function isStyleNode(node: Node | null | undefined): boolean {
   return node != null && node.nodeName.toUpperCase() === 'STYLE'
+}
+
+function notifyDesktopChromeSync(doc: Document | undefined): void {
+  const win = doc?.defaultView ?? (typeof window !== 'undefined' ? window : undefined)
+  if (!win || typeof win.dispatchEvent !== 'function') return
+  try {
+    const EventCtor = (win as unknown as { Event?: typeof Event }).Event ?? globalThis.Event
+    if (typeof EventCtor === 'function') {
+      win.dispatchEvent(new EventCtor(DESKTOP_CHROME_SYNC_EVENT))
+    }
+  } catch {
+    // Ignore environments without Event constructor
+  }
 }
 
 export class ApsisThemePresenter {
@@ -239,6 +253,7 @@ export class ApsisThemePresenter {
     if (!this.themeColorMeta.isConnected) {
       head.append(this.themeColorMeta)
     }
+    notifyDesktopChromeSync(this.doc)
   }
 
   /**
@@ -287,5 +302,6 @@ export class ApsisThemePresenter {
     }
 
     this.themeColorMeta?.remove()
+    notifyDesktopChromeSync(this.doc)
   }
 }

@@ -22,6 +22,19 @@ export const MIN_DESKTOP_ZOOM_FACTOR = 0.5
 export const MAX_DESKTOP_ZOOM_FACTOR = 2.0
 export const DESKTOP_ZOOM_STEP = 0.1
 
+export const DEFAULT_DESKTOP_TITLEBAR_HEIGHT = 36
+export const MIN_DESKTOP_TITLEBAR_HEIGHT = 24
+export const MAX_DESKTOP_TITLEBAR_HEIGHT = 64
+export const DEFAULT_TITLEBAR_OVERLAY_COLOR = '#00000000'
+export const DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR = '#d4d3ce'
+export const DEFAULT_TITLEBAR_OVERLAY_LIGHT_SYMBOL_COLOR = '#1f2328'
+export const DEFAULT_DESKTOP_WINDOW_BG_COLOR = '#2e3440'
+export const DEFAULT_MACOS_TRAFFIC_LIGHT_POSITION = Object.freeze({ x: 14, y: 12 })
+
+export const DESKTOP_TITLEBAR_OVERLAY_CHANNEL = 'apsis:desktop:titlebar-overlay-set'
+export const DESKTOP_FULLSCREEN_GET_CHANNEL = 'apsis:desktop:fullscreen:get'
+export const DESKTOP_FULLSCREEN_CHANGE_CHANNEL = 'apsis:desktop:fullscreen:change'
+
 export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 export const DESKTOP_HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
@@ -1562,5 +1575,251 @@ export function createActiveNotificationTracker<T extends ClosableNotificationLi
     size(): number {
       return entries.size
     },
+  }
+}
+
+export type DesktopTitlebarMode = 'overlay' | 'inset' | 'native'
+
+export interface DesktopTitlebarDescriptor {
+  readonly mode: DesktopTitlebarMode
+  readonly height: number
+}
+
+export interface DesktopTitleBarOverlayOptions {
+  readonly color: string
+  readonly symbolColor: string
+  readonly height: number
+}
+
+export interface DesktopWindowChromeOptions {
+  readonly titleBarStyle?: 'hidden' | 'hiddenInset'
+  readonly titleBarOverlay?: DesktopTitleBarOverlayOptions
+  readonly trafficLightPosition?: { readonly x: number; readonly y: number }
+}
+
+export interface DesktopTitleBarOverlayUpdate {
+  readonly color?: string
+  readonly symbolColor?: string
+  readonly backgroundColor?: string
+  readonly height?: number
+}
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
+const OPAQUE_HEX6_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+
+/**
+ * Resolve the frameless titlebar presentation mode for a given OS platform.
+ * Windows & Linux use Chromium Window Controls Overlay (`overlay`);
+ * macOS uses inset traffic lights (`inset`).
+ */
+export function resolveDesktopTitlebarMode(
+  platform: NodeJS.Platform = process.platform,
+): DesktopTitlebarDescriptor {
+  if (platform === 'win32' || platform === 'linux') {
+    return { mode: 'overlay', height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT }
+  }
+  if (platform === 'darwin') {
+    return { mode: 'inset', height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT }
+  }
+  return { mode: 'native', height: 0 }
+}
+
+/**
+ * Build cross-platform `BrowserWindow` frameless chrome options (`W-04`):
+ * - Windows / Linux: `titleBarStyle: 'hidden'` + transparent `titleBarOverlay`
+ *   so Apsis rain glass, 3D cosmos, and dark themes bleed cleanly to `y = 0`.
+ * - macOS: `titleBarStyle: 'hiddenInset'` with centered `trafficLightPosition`
+ *   inside the 36px translucent top drag band.
+ */
+export function buildDesktopWindowChromeOptions(
+  platform: NodeJS.Platform = process.platform,
+  overrides?: {
+    readonly color?: string
+    readonly symbolColor?: string
+    readonly height?: number
+  },
+): DesktopWindowChromeOptions {
+  const descriptor = resolveDesktopTitlebarMode(platform)
+  if (descriptor.mode === 'overlay') {
+    const height =
+      typeof overrides?.height === 'number' &&
+      Number.isInteger(overrides.height) &&
+      overrides.height >= MIN_DESKTOP_TITLEBAR_HEIGHT &&
+      overrides.height <= MAX_DESKTOP_TITLEBAR_HEIGHT
+        ? overrides.height
+        : descriptor.height
+    const color =
+      typeof overrides?.color === 'string' && HEX_COLOR_RE.test(overrides.color.trim())
+        ? overrides.color.trim().toLowerCase()
+        : DEFAULT_TITLEBAR_OVERLAY_COLOR
+    const symbolColor =
+      typeof overrides?.symbolColor === 'string' && HEX_COLOR_RE.test(overrides.symbolColor.trim())
+        ? overrides.symbolColor.trim().toLowerCase()
+        : DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR
+    return {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color,
+        symbolColor,
+        height,
+      },
+    }
+  }
+  if (descriptor.mode === 'inset') {
+    return {
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { ...DEFAULT_MACOS_TRAFFIC_LIGHT_POSITION },
+    }
+  }
+  return {}
+}
+
+/**
+ * Validate and normalize an untrusted IPC payload for dynamic titlebar overlay
+ * and native window background updates. Accepts strictly hex color values and
+ * bounded integer heights.
+ */
+export function normalizeTitleBarOverlayUpdate(raw: unknown): DesktopTitleBarOverlayUpdate | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+
+  let color: string | undefined
+  if (typeof record.color === 'string') {
+    const trimmed = record.color.trim()
+    if (HEX_COLOR_RE.test(trimmed)) {
+      color = trimmed.toLowerCase()
+    }
+  }
+
+  let symbolColor: string | undefined
+  if (typeof record.symbolColor === 'string') {
+    const trimmed = record.symbolColor.trim()
+    if (HEX_COLOR_RE.test(trimmed)) {
+      symbolColor = trimmed.toLowerCase()
+    }
+  }
+
+  let backgroundColor: string | undefined
+  if (typeof record.backgroundColor === 'string') {
+    const trimmed = record.backgroundColor.trim()
+    if (OPAQUE_HEX6_COLOR_RE.test(trimmed)) {
+      backgroundColor = trimmed.toLowerCase()
+    }
+  }
+
+  let height: number | undefined
+  if (
+    typeof record.height === 'number' &&
+    Number.isInteger(record.height) &&
+    record.height >= MIN_DESKTOP_TITLEBAR_HEIGHT &&
+    record.height <= MAX_DESKTOP_TITLEBAR_HEIGHT
+  ) {
+    height = record.height
+  }
+
+  if (
+    color === undefined &&
+    symbolColor === undefined &&
+    backgroundColor === undefined &&
+    height === undefined
+  ) {
+    return null
+  }
+
+  return {
+    ...(color !== undefined ? { color } : {}),
+    ...(symbolColor !== undefined ? { symbolColor } : {}),
+    ...(backgroundColor !== undefined ? { backgroundColor } : {}),
+    ...(height !== undefined ? { height } : {}),
+  }
+}
+
+export interface CreateDesktopTitleBarOverlayIpcHandlerOptions {
+  readonly platform?: NodeJS.Platform
+  readonly isTrustedSender: (event: unknown) => boolean
+  readonly isWindowAvailable: () => boolean
+  readonly setTitleBarOverlay: (options: DesktopTitleBarOverlayOptions) => void
+  readonly setBackgroundColor?: (color: string) => void
+  readonly initialOverlay?: Partial<DesktopTitleBarOverlayOptions>
+  readonly initialBackgroundColor?: string
+}
+
+export interface DesktopTitleBarOverlayController {
+  readonly handle: (event: unknown, rawPayload: unknown) => boolean
+  readonly getState: () => {
+    readonly overlay: DesktopTitleBarOverlayOptions
+    readonly backgroundColor: string
+  }
+}
+
+/**
+ * Trusted mainFrame IPC handler for dynamic `setTitleBarOverlay` & window
+ * background synchronization across Apsis's 10 dark themes and Native DSH
+ * light/dark fallback (`W-04`).
+ */
+export function createDesktopTitleBarOverlayIpcHandler(
+  options: CreateDesktopTitleBarOverlayIpcHandlerOptions,
+): DesktopTitleBarOverlayController {
+  const platform = options.platform ?? process.platform
+  const supportsOverlay = resolveDesktopTitlebarMode(platform).mode === 'overlay'
+  let currentOverlay: DesktopTitleBarOverlayOptions = {
+    color: options.initialOverlay?.color ?? DEFAULT_TITLEBAR_OVERLAY_COLOR,
+    symbolColor: options.initialOverlay?.symbolColor ?? DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR,
+    height: options.initialOverlay?.height ?? DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+  }
+  let currentBackgroundColor = options.initialBackgroundColor ?? DEFAULT_DESKTOP_WINDOW_BG_COLOR
+
+  const handle = (event: unknown, rawPayload: unknown): boolean => {
+    if (!options.isTrustedSender(event)) return false
+    if (!options.isWindowAvailable()) return false
+    const parsed = normalizeTitleBarOverlayUpdate(rawPayload)
+    if (!parsed) return false
+
+    let applied = false
+
+    if (supportsOverlay) {
+      const nextOverlay: DesktopTitleBarOverlayOptions = {
+        color: parsed.color ?? currentOverlay.color,
+        symbolColor: parsed.symbolColor ?? currentOverlay.symbolColor,
+        height: parsed.height ?? currentOverlay.height,
+      }
+      if (
+        nextOverlay.color !== currentOverlay.color ||
+        nextOverlay.symbolColor !== currentOverlay.symbolColor ||
+        nextOverlay.height !== currentOverlay.height
+      ) {
+        try {
+          options.setTitleBarOverlay(nextOverlay)
+          currentOverlay = nextOverlay
+          applied = true
+        } catch {
+          // Ignore unsupported OS/WM titlebar overlay mutations
+        }
+      }
+    }
+
+    if (
+      parsed.backgroundColor !== undefined &&
+      parsed.backgroundColor !== currentBackgroundColor &&
+      options.setBackgroundColor
+    ) {
+      try {
+        options.setBackgroundColor(parsed.backgroundColor)
+        currentBackgroundColor = parsed.backgroundColor
+        applied = true
+      } catch {
+        // Ignore transient window teardown errors
+      }
+    }
+
+    return applied
+  }
+
+  return {
+    handle,
+    getState: () => ({
+      overlay: { ...currentOverlay },
+      backgroundColor: currentBackgroundColor,
+    }),
   }
 }

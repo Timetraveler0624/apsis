@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
   createDesktopDirectoryPicker,
@@ -10,21 +11,30 @@ import {
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
   createDesktopSaveTextFileIpcHandler,
+  createDesktopTitleBarOverlayIpcHandler,
   createDesktopWriteClipboardIpcHandler,
   createLocalFontsPermissionHandlers,
   createTrustedOriginPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
+  DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+  DEFAULT_DESKTOP_WINDOW_BG_COLOR,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DEFAULT_MACOS_TRAFFIC_LIGHT_POSITION,
+  DEFAULT_TITLEBAR_OVERLAY_COLOR,
+  DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
+  DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
   DESKTOP_NOTIFY_IPC_TYPE,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   DESKTOP_PREFS_FILENAME,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   getDesktopPrefsPath,
   isTrustedMainFrameIpcSender,
@@ -42,7 +52,9 @@ import {
   normalizeDesktopNotificationMessage,
   normalizePickDirectoryOptions,
   normalizeSaveTextFileOptions,
+  normalizeTitleBarOverlayUpdate,
   readDesktopPrefs,
+  resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
   resolveInitialDesktopHotkey,
   resolveZoomActionFromInput,
@@ -1263,5 +1275,145 @@ describe('apps/desktop native saveTextFile & writeClipboardText IPC helpers (W-1
     expect(handle('trusted', 'x'.repeat(MAX_CLIPBOARD_WRITE_BYTES + 1))).toMatchObject({ ok: false })
     expect(handle('trusted', '# Markdown')).toEqual({ ok: true })
     expect(writes).toEqual(['# Markdown'])
+  })
+})
+
+describe('W-04 frameless immersive titlebar chrome & dynamic overlay sync', () => {
+  it('resolves cross-platform titlebar mode and BrowserWindow chrome options cleanly', () => {
+    expect(DESKTOP_TITLEBAR_OVERLAY_CHANNEL).toBe('apsis:desktop:titlebar-overlay-set')
+    expect(DESKTOP_FULLSCREEN_GET_CHANNEL).toBe('apsis:desktop:fullscreen:get')
+    expect(DESKTOP_FULLSCREEN_CHANGE_CHANNEL).toBe('apsis:desktop:fullscreen:change')
+
+    expect(resolveDesktopTitlebarMode('win32')).toEqual({
+      mode: 'overlay',
+      height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+    })
+    expect(resolveDesktopTitlebarMode('linux')).toEqual({
+      mode: 'overlay',
+      height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+    })
+    expect(resolveDesktopTitlebarMode('darwin')).toEqual({
+      mode: 'inset',
+      height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+    })
+    expect(resolveDesktopTitlebarMode('freebsd')).toEqual({
+      mode: 'native',
+      height: 0,
+    })
+
+    expect(buildDesktopWindowChromeOptions('win32')).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: DEFAULT_TITLEBAR_OVERLAY_COLOR,
+        symbolColor: DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR,
+        height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+      },
+    })
+    expect(buildDesktopWindowChromeOptions('linux', { symbolColor: '#ECEBE6', height: 40 })).toEqual({
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: DEFAULT_TITLEBAR_OVERLAY_COLOR,
+        symbolColor: '#ecebe6',
+        height: 40,
+      },
+    })
+    expect(buildDesktopWindowChromeOptions('darwin')).toEqual({
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: DEFAULT_MACOS_TRAFFIC_LIGHT_POSITION,
+    })
+    expect(buildDesktopWindowChromeOptions('freebsd')).toEqual({})
+  })
+
+  it('validates and normalizes titleBarOverlay IPC payloads while rejecting malformed values', () => {
+    expect(normalizeTitleBarOverlayUpdate(null)).toBeNull()
+    expect(normalizeTitleBarOverlayUpdate([])).toBeNull()
+    expect(normalizeTitleBarOverlayUpdate({})).toBeNull()
+    expect(
+      normalizeTitleBarOverlayUpdate({
+        color: 'javascript:alert(1)',
+        symbolColor: 'rgb(255, 0, 0)',
+        backgroundColor: '#2e344088',
+        height: 12,
+      }),
+    ).toBeNull()
+    expect(
+      normalizeTitleBarOverlayUpdate({
+        color: ' #00000000 ',
+        symbolColor: '#D4D3CE',
+        backgroundColor: '#11203A',
+        height: 36,
+      }),
+    ).toEqual({
+      color: '#00000000',
+      symbolColor: '#d4d3ce',
+      backgroundColor: '#11203a',
+      height: 36,
+    })
+    // Rejects out-of-range height and alpha backgroundColor while keeping valid fields
+    expect(
+      normalizeTitleBarOverlayUpdate({
+        symbolColor: '#1f2328',
+        backgroundColor: '#fff',
+        height: 999,
+      }),
+    ).toEqual({
+      symbolColor: '#1f2328',
+    })
+  })
+
+  it('enforces trusted sender, deduplicates updates, and gates setTitleBarOverlay by platform', () => {
+    const overlayCalls: Array<{ color: string; symbolColor: string; height: number }> = []
+    const bgCalls: string[] = []
+    let winAlive = true
+
+    const winCtrl = createDesktopTitleBarOverlayIpcHandler({
+      platform: 'win32',
+      isTrustedSender: event => event === 'trusted',
+      isWindowAvailable: () => winAlive,
+      setTitleBarOverlay: opts => overlayCalls.push(opts),
+      setBackgroundColor: bg => bgCalls.push(bg),
+    })
+
+    expect(winCtrl.handle('evil', { symbolColor: '#ffffff' })).toBe(false)
+    expect(overlayCalls).toHaveLength(0)
+
+    expect(winCtrl.handle('trusted', { symbolColor: '#ecebe6', backgroundColor: '#11203a' })).toBe(true)
+    expect(overlayCalls).toEqual([
+      { color: DEFAULT_TITLEBAR_OVERLAY_COLOR, symbolColor: '#ecebe6', height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT },
+    ])
+    expect(bgCalls).toEqual(['#11203a'])
+
+    // Exact duplicate payload is ignored without touching native window APIs again
+    expect(winCtrl.handle('trusted', { symbolColor: '#ecebe6', backgroundColor: '#11203a' })).toBe(false)
+    expect(overlayCalls).toHaveLength(1)
+    expect(bgCalls).toHaveLength(1)
+
+    // Destroyed window blocks updates safely
+    winAlive = false
+    expect(winCtrl.handle('trusted', { symbolColor: '#1f2328' })).toBe(false)
+    expect(winCtrl.getState()).toEqual({
+      overlay: {
+        color: DEFAULT_TITLEBAR_OVERLAY_COLOR,
+        symbolColor: '#ecebe6',
+        height: DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+      },
+      backgroundColor: '#11203a',
+    })
+
+    // macOS never calls setTitleBarOverlay, but still syncs window backgroundColor
+    const macOverlayCalls: unknown[] = []
+    const macBgCalls: string[] = []
+    const macCtrl = createDesktopTitleBarOverlayIpcHandler({
+      platform: 'darwin',
+      isTrustedSender: () => true,
+      isWindowAvailable: () => true,
+      setTitleBarOverlay: opts => macOverlayCalls.push(opts),
+      setBackgroundColor: bg => macBgCalls.push(bg),
+    })
+    expect(macCtrl.handle('trusted', { symbolColor: '#1f2328', backgroundColor: '#1a1920' })).toBe(true)
+    expect(macOverlayCalls).toHaveLength(0)
+    expect(macBgCalls).toEqual(['#1a1920'])
+    expect(macCtrl.getState().backgroundColor).toBe('#1a1920')
+    expect(DEFAULT_DESKTOP_WINDOW_BG_COLOR).toBe('#2e3440')
   })
 })

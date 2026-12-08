@@ -38,6 +38,13 @@ export interface AtlasViewportBounds {
   readonly width: number
   readonly height: number
   readonly leftInsetPx: number
+  /** Extra top clearance (px) beneath an Electron frameless translucent drag band (`W-04`). */
+  readonly topInsetPx?: number
+}
+
+function resolveAtlasTopInsetPx(viewport: AtlasViewportBounds): number {
+  const raw = viewport.topInsetPx
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
 }
 
 export function getAtlasWindowId(
@@ -213,13 +220,14 @@ export function clampWindowGeometry(
   rect: AtlasWindowGeometry,
   viewport: AtlasViewportBounds,
 ): AtlasWindowGeometry {
+  const topInset = resolveAtlasTopInsetPx(viewport)
   const maxW = Math.max(ATLAS_MIN_WINDOW_W, Math.round(viewport.width - viewport.leftInsetPx - 20))
-  const maxH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110))
+  const maxH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110 - topInset))
   const w = clamp(Math.round(rect.w), ATLAS_MIN_WINDOW_W, maxW)
   const h = clamp(Math.round(rect.h), ATLAS_MIN_WINDOW_H, maxH)
   const minX = Math.max(74, viewport.leftInsetPx)
   const maxX = Math.max(minX, Math.round(viewport.width - 120))
-  const minY = 60
+  const minY = 60 + topInset
   const maxY = Math.max(minY, Math.round(viewport.height - 68))
   return {
     x: clamp(Math.round(rect.x), minX, maxX),
@@ -235,6 +243,8 @@ export function computeDefaultAtlasWindowGeometry(
   viewport: AtlasViewportBounds,
   options?: { readonly alignRight?: boolean },
 ): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
+  const topInset = resolveAtlasTopInsetPx(viewport)
+  const defaultTopY = ATLAS_DEFAULT_WIN_TOP_Y + topInset
   const minX = Math.max(82, viewport.leftInsetPx + 4)
   const availW = Math.max(
     ATLAS_MIN_WINDOW_W,
@@ -254,10 +264,10 @@ export function computeDefaultAtlasWindowGeometry(
     maxAllowedW,
   )
 
-  const maxClampH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110))
+  const maxClampH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110 - topInset))
   const safeAvailH = Math.max(
     ATLAS_MIN_WINDOW_H,
-    Math.round(viewport.height - ATLAS_DEFAULT_WIN_TOP_Y - ATLAS_DEFAULT_WIN_BOTTOM_GAP),
+    Math.round(viewport.height - defaultTopY - ATLAS_DEFAULT_WIN_BOTTOM_GAP),
   )
   const h = clamp(Math.min(ATLAS_DEFAULT_WIN_MAX_H, safeAvailH), ATLAS_MIN_WINDOW_H, maxClampH)
 
@@ -270,8 +280,8 @@ export function computeDefaultAtlasWindowGeometry(
     : viewport.width * 0.44 + offsetX
   const x = clamp(Math.round(rawX), minX, maxX)
 
-  const maxY = Math.max(ATLAS_DEFAULT_WIN_TOP_Y, Math.round(viewport.height - h - 48))
-  const y = clamp(Math.round(ATLAS_DEFAULT_WIN_TOP_Y + offsetY), ATLAS_DEFAULT_WIN_TOP_Y, maxY)
+  const maxY = Math.max(defaultTopY, Math.round(viewport.height - h - 48))
+  const y = clamp(Math.round(defaultTopY + offsetY), defaultTopY, maxY)
   return { x, y, w, h }
 }
 
@@ -700,9 +710,11 @@ export function detachAtlasWindowTab(
     Math.max(74, viewport.leftInsetPx),
     Math.round(viewport.width - desiredW - ATLAS_DEFAULT_WIN_RIGHT_GAP),
   )
+  const topInset = resolveAtlasTopInsetPx(viewport)
+  const minSafeY = 60 + topInset
   const safeX = clamp(Math.round(targetRect.x), Math.max(74, viewport.leftInsetPx), maxSafeX)
-  const maxSafeY = Math.max(60, Math.round(viewport.height - minComfortH - bottomSafeMargin))
-  const safeY = clamp(Math.round(targetRect.y), 60, maxSafeY)
+  const maxSafeY = Math.max(minSafeY, Math.round(viewport.height - minComfortH - bottomSafeMargin))
+  const safeY = clamp(Math.round(targetRect.y), minSafeY, maxSafeY)
   const availHFromY = Math.max(
     ATLAS_MIN_WINDOW_H,
     Math.round(viewport.height - safeY - bottomSafeMargin),
@@ -1116,7 +1128,7 @@ export function toggleTileAtlasWindows(
 
   const leftPad = Math.max(86, viewport.leftInsetPx + 4)
   const rightPad = 20
-  const topPad = 70
+  const topPad = 70 + resolveAtlasTopInsetPx(viewport)
   const bottomPad = 62
   const gap = 14
   const availW = Math.max(ATLAS_MIN_WINDOW_W, viewport.width - leftPad - rightPad)

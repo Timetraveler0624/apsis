@@ -57,6 +57,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           pageTitle: string
           preloadErrors: string[]
           hasDataPlatformAttr: boolean
+          desktopTitlebarAttr?: string | null
+          titlebarMode?: string
+          titlebarHeight?: number
+          titlebarOverlayUpdated?: boolean
+          titlebarOverlayRejectedInvalid?: boolean
           nativeThemeMirroredDark: boolean
           nativeThemeMirroredLight: boolean
           nativeThemeRejectedInvalid: boolean
@@ -64,6 +69,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           apsisDesktopProbe?: {
             exposed: boolean
             platform?: string
+            titlebar?: { mode: string; height: number }
+            hasSetTitleBarOverlay?: boolean
+            hasIsFullscreen?: boolean
+            hasOnFullscreenChange?: boolean
+            initialFullscreen?: boolean
             initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
             invalidRejected?: boolean
             hasPickDirectory?: boolean
@@ -130,12 +140,33 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.agentsHomeDir).toBe(join(result.homeDir, '.agents'))
         expect(result.preloadErrors).toEqual([])
         expect(result.hasDataPlatformAttr).toBe(false)
+        const expectedTitlebarMode =
+          process.platform === 'win32' || process.platform === 'linux'
+            ? 'overlay'
+            : process.platform === 'darwin'
+              ? 'inset'
+              : 'native'
+        expect(result.titlebarMode).toBe(expectedTitlebarMode)
+        expect(result.titlebarHeight).toBe(expectedTitlebarMode === 'native' ? 0 : 36)
+        expect(result.desktopTitlebarAttr).toBe(
+          expectedTitlebarMode === 'native' ? null : expectedTitlebarMode,
+        )
+        expect(result.titlebarOverlayUpdated).toBe(true)
+        expect(result.titlebarOverlayRejectedInvalid).toBe(true)
         expect(result.nativeThemeMirroredDark).toBe(true)
         expect(result.nativeThemeMirroredLight).toBe(true)
         expect(result.nativeThemeRejectedInvalid).toBe(true)
         expect(result.nativeThemeMirroredSystem).toBe(true)
         expect(result.apsisDesktopProbe?.exposed).toBe(true)
         expect(result.apsisDesktopProbe?.platform).toBe(process.platform)
+        expect(result.apsisDesktopProbe?.titlebar).toEqual({
+          mode: expectedTitlebarMode,
+          height: expectedTitlebarMode === 'native' ? 0 : 36,
+        })
+        expect(result.apsisDesktopProbe?.hasSetTitleBarOverlay).toBe(true)
+        expect(result.apsisDesktopProbe?.hasIsFullscreen).toBe(true)
+        expect(result.apsisDesktopProbe?.hasOnFullscreenChange).toBe(true)
+        expect(result.apsisDesktopProbe?.initialFullscreen).toBe(false)
         expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+S')
         expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
         expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)

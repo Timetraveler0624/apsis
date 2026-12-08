@@ -1018,3 +1018,36 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
   outline-offset: var(--apsis-focus-ring-offset);
 }
+
+/* 29. W-04 Electron frameless immersive titlebar header ergonomics:
+ *     tightens conversation header vertical padding directly beneath the 36px translucent drag band,
+ *     extends window drag across empty header whitespace, and explicitly marks every interactive header
+ *     control as `no-drag` (strictly gated on desktop frameless non-fullscreen; zero browser/native impact). */
+[data-apsis-root-shell][data-apsis-desktop-frameless='true'] [data-slot='main.conversation'] header[data-window-drag] {
+  min-height: var(--apsis-head-h-desktop);
+  padding-top: var(--apsis-space-1);
+  padding-bottom: var(--apsis-space-2);
+  -webkit-app-region: drag;
+}
+
+[data-apsis-root-shell][data-apsis-desktop-frameless='true'] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
+  padding-top: var(--apsis-space-1);
+  padding-bottom: 0;
+}
+
+[data-apsis-root-shell][data-apsis-desktop-frameless='true'] [data-slot='main.conversation'] header[data-window-drag] :is(
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role='button'],
+  [role='tab'],
+  [role='menuitem'],
+  [tabindex],
+  [data-conversation-header-leading],
+  [data-conversation-header-corner],
+  [data-apsis-renamable-title='true']
+) {
+  -webkit-app-region: no-drag;
+}

@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
+import { DESKTOP_CHROME_SYNC_EVENT } from '../theme/theme-presenter.js'
 import {
   computeAtlasFlipTransform,
   formatAtlasFlipCssTransform,
@@ -57,6 +58,70 @@ function parseCssDurationMs(raw: string | null | undefined, fallbackMs: number):
   }
   const n = Number.parseFloat(trimmed)
   return Number.isFinite(n) && n >= 0 ? n : fallbackMs
+}
+
+function readDesktopPanelTopInsetPx(el: HTMLElement | null, fallbackGapPx: number): number {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
+    return fallbackGapPx
+  }
+  const target = el ?? document.documentElement
+  if (!target) return fallbackGapPx
+  try {
+    const style = window.getComputedStyle(target)
+    const rawTitlebar = Number.parseFloat(style.getPropertyValue('--apsis-titlebar-h'))
+    const rawGapTop = Number.parseFloat(style.getPropertyValue('--apsis-frame-gap-top'))
+    const titlebarPx = Number.isFinite(rawTitlebar) && rawTitlebar >= 0 ? rawTitlebar : 0
+    const gapTopPx = Number.isFinite(rawGapTop) && rawGapTop >= 0 ? rawGapTop : fallbackGapPx
+    return titlebarPx + gapTopPx
+  } catch {
+    return fallbackGapPx
+  }
+}
+
+function dispatchDesktopChromeSync(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  try {
+    if (typeof Event === 'function') {
+      window.dispatchEvent(new Event(DESKTOP_CHROME_SYNC_EVENT))
+    }
+  } catch {
+    // Ignore environments without Event constructor
+  }
+}
+
+export function isDesktopFramelessTitlebarActive(doc?: Document | null): boolean {
+  const targetDoc = doc ?? (typeof document !== 'undefined' ? document : null)
+  const root = targetDoc?.documentElement
+  if (!root || typeof root.getAttribute !== 'function') return false
+  const mode = root.getAttribute('data-apsis-desktop-titlebar')
+  if (mode !== 'overlay' && mode !== 'inset') return false
+  return root.getAttribute('data-apsis-desktop-fullscreen') !== 'true'
+}
+
+function useDesktopFramelessTitlebar(): boolean {
+  const [active, setActive] = useState<boolean>(() => isDesktopFramelessTitlebarActive())
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const root = document.documentElement
+    if (!root) return
+    const sync = (): void => {
+      const next = isDesktopFramelessTitlebarActive(document)
+      setActive(prev => (prev === next ? prev : next))
+    }
+    sync()
+    if (typeof MutationObserver !== 'function') return
+    const observer = new MutationObserver(sync)
+    observer.observe(root, {
+      attributes: true,
+      attributeFilter: ['data-apsis-desktop-titlebar', 'data-apsis-desktop-fullscreen'],
+    })
+    return () => {
+      observer.disconnect()
+    }
+  }, [])
+
+  return active
 }
 
 function readAtlasZoomMotionSpec(el: HTMLElement | null): {
@@ -374,6 +439,7 @@ export function ApsisShellView({
 }: ApsisShellViewProps): ReactNode {
   const { rightbarMode, isDrawer, sidebarCollapsed, leadingMounted } = geometry
   const motionLevel = useEffectiveMotionLevel()
+  const desktopFrameless = useDesktopFramelessTitlebar()
 
   const effectivePosture: ShellPosture = posture ?? geometry.posture ?? 'focus'
   const isSpatialRail = railContent !== undefined || sessionDrawerContent !== undefined
@@ -726,8 +792,9 @@ export function ApsisShellView({
     const savedCard = liveCardRectRef.current
     const useFromCardRect = isFsEnter && prevGeo.isFloatingCard && savedCard !== null
     const useToCardRect = isFsExit && isDockedFloatingCard && savedCard !== null
-    const fromTopPx = useFromCardRect ? savedCard.top : useToCardRect ? metrics.frameGap : null
-    const toTopPx = useFromCardRect ? metrics.frameGap : useToCardRect ? savedCard.top : null
+    const fullscreenTopPx = readDesktopPanelTopInsetPx(roomRef.current, metrics.frameGap)
+    const fromTopPx = useFromCardRect ? savedCard.top : useToCardRect ? fullscreenTopPx : null
+    const toTopPx = useFromCardRect ? fullscreenTopPx : useToCardRect ? savedCard.top : null
     const fromBottomPx = useFromCardRect
       ? savedCard.bottom
       : useToCardRect
@@ -820,8 +887,9 @@ export function ApsisShellView({
       const roomRect = roomEl.getBoundingClientRect()
       const backdropRect = backdropEl.getBoundingClientRect()
       if (roomRect.height <= 0 || backdropRect.height < MIN_VALID_CARD_HEIGHT_PX) return
+      const minTopInsetPx = readDesktopPanelTopInsetPx(roomEl, metrics.frameGap)
       liveCardRectRef.current = {
-        top: Math.max(metrics.frameGap, Math.round(backdropRect.top - roomRect.top)),
+        top: Math.max(minTopInsetPx, Math.round(backdropRect.top - roomRect.top)),
         bottom: Math.max(metrics.frameGap, Math.round(roomRect.bottom - backdropRect.bottom)),
       }
     }
@@ -1240,6 +1308,13 @@ export function ApsisShellView({
     }
   })()
 
+  useEffect(() => {
+    dispatchDesktopChromeSync()
+    return () => {
+      dispatchDesktopChromeSync()
+    }
+  }, [theme])
+
   const mainHiddenForAtlas = hasAtlasLayer && isAtlasPosture
 
   return (
@@ -1248,6 +1323,7 @@ export function ApsisShellView({
       className={css.app}
       data-apsis-root-shell="active"
       data-apsis-theme={theme}
+      data-apsis-desktop-frameless={desktopFrameless ? 'true' : undefined}
       data-apsis-posture={effectivePosture}
       data-apsis-spatial-rail={isSpatialRail ? 'true' : undefined}
       data-apsis-drawer-pinned={effectiveDrawerPinnedInFlow ? 'true' : undefined}
@@ -1278,6 +1354,13 @@ export function ApsisShellView({
         } as CSSProperties
       }
     >
+      {/* 0. Electron frameless translucent top drag band (W-04; display:none in browser & fullscreen) */}
+      <div
+        className={css.titlebarDragBand}
+        data-apsis-desktop-drag-bar="true"
+        aria-hidden="true"
+      />
+
       {/* 1. Static GPU-isolated far-ground layer */}
       <div className={css.far} aria-hidden="true" data-apsis-far="true">
         <div className={css.farBg} />

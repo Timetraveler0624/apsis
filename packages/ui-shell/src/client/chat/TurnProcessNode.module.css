@@ -12,6 +12,20 @@
     user-select: none;
   }
 
+  .liveRowTail {
+    margin-top: var(--apsis-space-1);
+  }
+
+  .tailAnchor {
+    display: none;
+  }
+
+  .tailPortalHost {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+  }
+
   .liveLabel {
     color: var(--apsis-text-dim);
     font-weight: var(--apsis-weight-regular);

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -79,6 +80,9 @@ import {
   shouldRedirectStartupToHome,
   type ApsisAppearanceStore,
 } from '../settings/index.js'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const HOME_TRANSITION_TIMEOUT_MS = 1800
 
 // ---------------------------------------------------------------------------
 // Defensive DSH runtime host interfaces (zero hard coupling)
@@ -901,7 +905,28 @@ export function useSpatialShellBridge({
   activeSessionIdRef.current = activeSessionId
   const prevFocusedSessionIdRef = useRef<string | null>(null)
   const activeSessionBlank = Boolean(activeHostSession?.blank)
+  const activeSessionBlankRef = useRef<boolean>(activeSessionBlank)
+  activeSessionBlankRef.current = activeSessionBlank
   const activeSessionRunning = Boolean(activeHostSession?.running)
+
+  const homeTransitionSeqRef = useRef(0)
+  const pendingHomeTransitionRef = useRef<{
+    readonly seq: number
+    readonly timer: ReturnType<typeof setTimeout> | null
+  } | null>(null)
+
+  const cancelPendingHomeTransition = useCallback(() => {
+    homeTransitionSeqRef.current += 1
+    const pending = pendingHomeTransitionRef.current
+    if (pending) {
+      if (pending.timer !== null) {
+        clearTimeout(pending.timer)
+      }
+      pendingHomeTransitionRef.current = null
+    }
+  }, [])
+
+  useEffect(() => cancelPendingHomeTransition, [cancelPendingHomeTransition])
 
   const activeSessionAgent = useMemo(
     () =>
@@ -968,9 +993,27 @@ export function useSpatialShellBridge({
     return found?.displayName ?? activeSessionAgent.displayName ?? t('chat.agent.fallbackName')
   }, [characters, drawerEffectiveCharacterId, activeSessionAgent.displayName, t])
 
-  // Sync top-level posture cleanly with host main panel / blank session phase.
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+
+  // Sync top-level posture cleanly BEFORE paint with host main panel / blank session phase.
   // Selecting an explicit host panel (e.g. Plugin Manager) must exit `'atlas'` into `'page'`.
-  useEffect(() => {
+  // When an atomic Home transition (W-28) was requested from an active non-blank session, commit
+  // both `selectPanel(null)` and `posture='home'` in the exact frame the blank session takes over
+  // so old chat prose never flashes on top of the Rain Window background.
+  useIsomorphicLayoutEffect(() => {
+    const pendingHome = pendingHomeTransitionRef.current
+    if (pendingHome && (activeSessionBlank || activeSessionId === null)) {
+      cancelPendingHomeTransition()
+      if (activePanelId !== null) {
+        layoutRef.current.selectPanel(null)
+      }
+      if (layoutStore.getState().posture !== 'home') {
+        layoutStore.setPosture('home')
+      }
+      return
+    }
+
     const current = layoutStore.getState().posture
     if (activePanelId !== null) {
       if (current !== 'page') layoutStore.setPosture('page')
@@ -1028,9 +1071,15 @@ export function useSpatialShellBridge({
     const shouldGoHome = shouldRedirectStartupToHome(landing)
     if (!shouldGoHome) return
     if (!activeSessionBlank && activePanelId === null) {
-      layout.selectPanel(null)
       layoutStore.setFloatingDrawerOpen(false)
-      layoutStore.setPosture('home')
+      cancelPendingHomeTransition()
+      const seq = homeTransitionSeqRef.current
+      const timer = setTimeout(() => {
+        if (pendingHomeTransitionRef.current?.seq === seq) {
+          pendingHomeTransitionRef.current = null
+        }
+      }, HOME_TRANSITION_TIMEOUT_MS)
+      pendingHomeTransitionRef.current = { seq, timer }
       void uiWorkspaceService.startSession()
     }
   }, [
@@ -1039,7 +1088,7 @@ export function useSpatialShellBridge({
     activeHostSession,
     activeSessionBlank,
     activePanelId,
-    layout,
+    cancelPendingHomeTransition,
     layoutStore,
   ])
 
@@ -1141,8 +1190,75 @@ export function useSpatialShellBridge({
     [getClients, uiWorkspaceService, sessionsService],
   )
 
+  const requestAtomicHomeTransition = useCallback(
+    (options?: {
+      readonly agentId?: string | null
+      readonly collapseDrawer?: boolean
+    }) => {
+      if (options?.collapseDrawer !== false) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+
+      const hasActiveNonBlank =
+        activeSessionIdRef.current !== null && !activeSessionBlankRef.current
+      const canStartSession = typeof uiWorkspaceService?.startSession === 'function'
+
+      // Already on a blank session (or no active non-blank session / no host startSession):
+      // commit immediately in a single frame with zero async wait.
+      if (!hasActiveNonBlank || !canStartSession) {
+        cancelPendingHomeTransition()
+        layout.selectPanel(null)
+        layoutStore.setPosture('home')
+        if (options?.agentId !== undefined) {
+          void startBlankSessionForAgent(options.agentId)
+        } else if (!activeSessionBlankRef.current && canStartSession) {
+          void uiWorkspaceService.startSession?.()
+        }
+        return
+      }
+
+      // W-28: Active non-blank session is still mounted in `main`. Keep current posture & scrim
+      // stable during the brief blank-session RPC so old chat prose never flashes on top of the
+      // Rain Window background, then commit `selectPanel(null)` + `posture='home'` atomically
+      // in `useIsomorphicLayoutEffect` the instant the blank session takes over `mainView`.
+      cancelPendingHomeTransition()
+      const seq = homeTransitionSeqRef.current
+      const timer = setTimeout(() => {
+        if (pendingHomeTransitionRef.current?.seq === seq) {
+          pendingHomeTransitionRef.current = null
+        }
+      }, HOME_TRANSITION_TIMEOUT_MS)
+      pendingHomeTransitionRef.current = { seq, timer }
+
+      if (options?.agentId !== undefined) {
+        void startBlankSessionForAgent(options.agentId).catch(() => {
+          if (pendingHomeTransitionRef.current?.seq === seq) {
+            cancelPendingHomeTransition()
+          }
+        })
+      } else {
+        const res = uiWorkspaceService.startSession?.()
+        if (res && typeof (res as Promise<unknown>).catch === 'function') {
+          void (res as Promise<unknown>).catch(() => {
+            if (pendingHomeTransitionRef.current?.seq === seq) {
+              cancelPendingHomeTransition()
+            }
+          })
+        }
+      }
+    },
+    [
+      cancelPendingHomeTransition,
+      layout,
+      layoutStore,
+      startBlankSessionForAgent,
+      uiWorkspaceService,
+    ],
+  )
+
   const trySelectRegisteredPanel = useCallback(
     (candidates: readonly string[]): boolean => {
+      cancelPendingHomeTransition()
       const entries = ctx?.slots?.entries?.('main') ?? []
       const keys = new Set(entries.map(entry => entry.options.key).filter(Boolean))
       for (const candidate of candidates) {
@@ -1155,19 +1271,15 @@ export function useSpatialShellBridge({
       }
       return false
     },
-    [ctx, layout, layoutStore],
+    [cancelPendingHomeTransition, ctx, layout, layoutStore],
   )
 
   const handleSelectHome = useCallback(() => {
-    layout.selectPanel(null)
-    layoutStore.setFloatingDrawerOpen(false)
-    layoutStore.setPosture('home')
-    if (!activeSessionBlank) {
-      void uiWorkspaceService?.startSession?.()
-    }
-  }, [activeSessionBlank, layout, layoutStore, uiWorkspaceService])
+    requestAtomicHomeTransition({ collapseDrawer: true })
+  }, [requestAtomicHomeTransition])
 
   const handleSelectAtlas = useCallback(() => {
+    cancelPendingHomeTransition()
     layout.selectPanel(null)
     layoutStore.setFloatingDrawerOpen(false)
     if (posture === 'atlas') {
@@ -1176,7 +1288,7 @@ export function useSpatialShellBridge({
       return
     }
     layoutStore.setPosture('atlas')
-  }, [layout, layoutStore, posture])
+  }, [cancelPendingHomeTransition, layout, layoutStore, posture])
 
   const handleSelectLounge = useCallback(() => {
     if (!effectiveDrawerPinnedInFlow) {
@@ -1239,9 +1351,9 @@ export function useSpatialShellBridge({
         return
       }
 
-      layout.selectPanel(null)
-
       if (isAlreadyFocused) {
+        cancelPendingHomeTransition()
+        layout.selectPanel(null)
         if (!effectiveDrawerPinnedInFlow) {
           layoutStore.setFloatingDrawerOpen(!floatingDrawerOpen)
         }
@@ -1252,14 +1364,18 @@ export function useSpatialShellBridge({
         layoutStore.setFloatingDrawerOpen(false)
       }
       if (latestSessionId && typeof uiWorkspaceService?.openSession === 'function') {
+        cancelPendingHomeTransition()
+        layout.selectPanel(null)
         layoutStore.setPosture('focus')
         void uiWorkspaceService.openSession(latestSessionId)
         return
       }
 
-      // No existing session for this character yet -> open unified window-sill home with character bound.
-      layoutStore.setPosture('home')
-      void startBlankSessionForAgent(agentId)
+      // No existing session for this character yet -> open unified window-sill home with character bound atomically.
+      requestAtomicHomeTransition({
+        agentId,
+        collapseDrawer: !effectiveDrawerPinnedInFlow,
+      })
     },
     [
       posture,
@@ -1274,7 +1390,8 @@ export function useSpatialShellBridge({
       layout,
       layoutStore,
       uiWorkspaceService,
-      startBlankSessionForAgent,
+      cancelPendingHomeTransition,
+      requestAtomicHomeTransition,
     ],
   )
 
@@ -1357,12 +1474,13 @@ export function useSpatialShellBridge({
   }, [effectiveDrawerPinnedInFlow, floatingDrawerOpen, layoutStore])
 
   const handleCloseWorkshopPage = useCallback(() => {
+    cancelPendingHomeTransition()
     layoutStore.setFloatingDrawerOpen(false)
+    const targetPosture =
+      activeSessionIdRef.current && !activeSessionBlankRef.current ? 'focus' : 'home'
+    layoutStore.setPosture(targetPosture)
     layout.selectPanel(null)
-    if (!activeSessionIdRef.current && !activeSessionBlank) {
-      layoutStore.setPosture('home')
-    }
-  }, [layout, layoutStore, activeSessionBlank])
+  }, [cancelPendingHomeTransition, layout, layoutStore])
 
   const beginExpandTransition = useCallback(
     (sessionId: string, isGroup: boolean, hint?: AtlasFocusTransitionHint) => {
@@ -1395,6 +1513,7 @@ export function useSpatialShellBridge({
         openLoungeRoom(sessionId)
         return
       }
+      cancelPendingHomeTransition()
       layout.selectPanel(null)
       layoutStore.setPosture('focus')
       if (!effectiveDrawerPinnedInFlow) {
@@ -1409,6 +1528,7 @@ export function useSpatialShellBridge({
       beginExpandTransition,
       openLoungeRoom,
       effectiveDrawerPinnedInFlow,
+      cancelPendingHomeTransition,
       layout,
       layoutStore,
       getClients,
@@ -1480,6 +1600,7 @@ export function useSpatialShellBridge({
         ...(accentColor ? { accentColor } : {}),
       })
 
+      cancelPendingHomeTransition()
       if (!effectiveDrawerPinnedInFlow) {
         layoutStore.setFloatingDrawerOpen(false)
       }
@@ -1540,14 +1661,12 @@ export function useSpatialShellBridge({
 
   const handleNewSession = useCallback(
     (agentId?: string | null) => {
-      layout.selectPanel(null)
-      layoutStore.setPosture('home')
-      if (!effectiveDrawerPinnedInFlow) {
-        layoutStore.setFloatingDrawerOpen(false)
-      }
-      void startBlankSessionForAgent(agentId)
+      requestAtomicHomeTransition({
+        agentId: agentId ?? null,
+        collapseDrawer: !effectiveDrawerPinnedInFlow,
+      })
     },
-    [effectiveDrawerPinnedInFlow, layout, layoutStore, startBlankSessionForAgent],
+    [effectiveDrawerPinnedInFlow, requestAtomicHomeTransition],
   )
 
   const handleRenameSession = useCallback(

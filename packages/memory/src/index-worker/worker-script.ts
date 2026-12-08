@@ -164,11 +164,20 @@ export type IndexWorkerRequest =
       readonly id: number
       readonly type: 'close'
     }
+  | {
+      readonly id: number
+      readonly type: 'retire'
+    }
 
-export type IndexWorkerPushEvent = {
-  readonly event: 'embedding_status'
-  readonly status: MemoryEmbeddingRuntimeStatus
-}
+export type IndexWorkerPushEvent =
+  | {
+      readonly event: 'embedding_status'
+      readonly status: MemoryEmbeddingRuntimeStatus
+    }
+  | {
+      readonly event: 'native_busy'
+      readonly busy: boolean
+    }
 
 export type IndexWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly data: unknown }
@@ -251,10 +260,33 @@ function bootIndexWorker(init: WorkerInitData): void {
   mkdirSync(init.modelsCacheDir, { recursive: true })
   const db = new DatabaseSync(init.sqliteFilePath)
   let dbClosed = false
+  let retired = false
+  let retireQueued = false
+  let warmupTimer: ReturnType<typeof setTimeout> | null = null
   let pushStatusFn: (() => void) | undefined
-  const embedEngine = new WorkerEmbeddingEngine(init.modelsCacheDir, () => {
-    pushStatusFn?.()
-  })
+  let onLocalReadyFn: (() => void) | undefined
+  const postNativeBusy = (busy: boolean): void => {
+    try {
+      parentPort?.postMessage({
+        event: 'native_busy',
+        busy,
+      } satisfies IndexWorkerPushEvent)
+    } catch {
+      // Ignore postMessage failure during shutdown
+    }
+  }
+  const embedEngine = new WorkerEmbeddingEngine(
+    init.modelsCacheDir,
+    () => {
+      pushStatusFn?.()
+    },
+    busy => {
+      postNativeBusy(busy)
+    },
+    () => {
+      onLocalReadyFn?.()
+    },
+  )
   let embeddingConfig = normalizeEmbeddingConfig(
     init.initialEmbeddingConfig ?? DEFAULT_MEMORY_EMBEDDING_CONFIG,
   )
@@ -1006,8 +1038,8 @@ function bootIndexWorker(init: WorkerInitData): void {
         await syncEmbeddings(64, true).catch(() => undefined)
         allCached = ensureInMemoryVectorCache(modelKey)
       } else {
-        // Non-blocking retry/backfill when initial background download had previously failed or recently completed
-        void syncEmbeddings(24, false).catch(() => undefined)
+        // Non-blocking retry/backfill serialized on rpcQueue so SQLite transactions never overlap
+        scheduleQueuedEmbeddingBackfill()
       }
     }
 
@@ -1307,8 +1339,55 @@ function bootIndexWorker(init: WorkerInitData): void {
   }
 
   let rpcQueue: Promise<void> = Promise.resolve()
+  let backfillQueued = false
+
+  const closeWorkerResources = async (): Promise<void> => {
+    if (warmupTimer !== null) {
+      clearTimeout(warmupTimer)
+      warmupTimer = null
+    }
+    retired = true
+    if (!dbClosed) {
+      dbClosed = true
+      try {
+        db.close()
+      } catch {
+        // Ignore already-closed SQLite handle
+      }
+    }
+    await embedEngine.dispose().catch(() => {})
+  }
+
+  const scheduleQueuedEmbeddingBackfill = (): void => {
+    if (backfillQueued || dbClosed || retired) return
+    backfillQueued = true
+    rpcQueue = rpcQueue
+      .then(async () => {
+        backfillQueued = false
+        if (dbClosed || retired) return
+        await syncEmbeddings(24, false).catch(() => undefined)
+      })
+      .catch(() => {
+        backfillQueued = false
+      })
+  }
+
+  onLocalReadyFn = () => {
+    scheduleQueuedEmbeddingBackfill()
+  }
+
+  // Silently pre-warm cached local ONNX runtime shortly after worker boot (zero network when absent)
+  warmupTimer = setTimeout(() => {
+    warmupTimer = null
+    if (dbClosed || retired) return
+    embedEngine.warmupIfCached(embeddingConfig)
+  }, 150)
+  warmupTimer.unref?.()
 
   const handleSingleMessage = async (msg: IndexWorkerRequest): Promise<unknown> => {
+    if (dbClosed && msg.type !== 'close' && msg.type !== 'retire') {
+      throw new Error('Memory index worker is closing')
+    }
     switch (msg.type) {
       case 'sync_files': {
         if (msg.simulateWriteBlockMs && msg.simulateWriteBlockMs > 0) {
@@ -1332,6 +1411,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         embeddingConfig = normalizeEmbeddingConfig(msg.config)
         markVectorCacheDirty()
         pushStatusFn?.()
+        embedEngine.warmupIfCached(embeddingConfig)
         return { modelKey: computeEmbeddingModelKey(embeddingConfig) }
       }
       case 'sync_embeddings': {
@@ -1454,15 +1534,35 @@ function bootIndexWorker(init: WorkerInitData): void {
         }
         return out
       }
-      case 'close': {
-        dbClosed = true
-        db.close()
+      case 'close':
+      case 'retire': {
+        await closeWorkerResources()
         return true
       }
     }
   }
 
   parentPort?.on('message', (msg: IndexWorkerRequest) => {
+    if (msg.type === 'retire') {
+      retired = true
+      if (warmupTimer !== null) {
+        clearTimeout(warmupTimer)
+        warmupTimer = null
+      }
+      if (!retireQueued) {
+        retireQueued = true
+        rpcQueue = rpcQueue
+          .then(async () => {
+            await closeWorkerResources()
+            parentPort?.close()
+          })
+          .catch(() => {
+            parentPort?.close()
+          })
+      }
+      return
+    }
+
     rpcQueue = rpcQueue
       .then(async () => {
         try {
@@ -1474,6 +1574,10 @@ function bootIndexWorker(init: WorkerInitData): void {
             ok: false,
             error: err instanceof Error ? err.message : String(err),
           } satisfies IndexWorkerResponse)
+        } finally {
+          if (msg.type === 'close') {
+            parentPort?.close()
+          }
         }
       })
       .catch(() => {})

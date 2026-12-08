@@ -71,13 +71,37 @@ interface ResolvedGooeySurface {
   readonly shadow: string | undefined
 }
 
-function readGooeySurfaceTokens(host: Element | null): ResolvedGooeySurface {
+let cachedGlobalGooeyKey = ''
+let cachedGlobalGooeySurface: ResolvedGooeySurface | null = null
+
+function getGlobalThemeCacheKey(): string {
+  if (typeof document === 'undefined') return ''
+  const root = document.documentElement
+  if (!root) return ''
+  return `${root.getAttribute('data-apsis-theme') ?? ''}|${root.className ?? ''}|${root.getAttribute('style') ?? ''}`
+}
+
+function hasScopedThemeOverride(host: Element | null): boolean {
+  if (!host || typeof host.closest !== 'function' || typeof document === 'undefined') return false
+  const themeEl = host.closest('[data-apsis-theme]')
+  return Boolean(themeEl && themeEl !== document.documentElement && themeEl !== document.body)
+}
+
+function readGooeySurfaceTokens(
+  host: Element | null,
+  forceRefresh = false,
+): ResolvedGooeySurface {
   if (
     typeof document === 'undefined' ||
     typeof window === 'undefined' ||
     typeof window.getComputedStyle !== 'function'
   ) {
     return { fill: 'currentColor', shadow: undefined }
+  }
+  const scoped = hasScopedThemeOverride(host)
+  const cacheKey = scoped ? '' : getGlobalThemeCacheKey()
+  if (!scoped && !forceRefresh && cachedGlobalGooeySurface && cacheKey === cachedGlobalGooeyKey) {
+    return cachedGlobalGooeySurface
   }
   const parent = host ?? document.documentElement
   const probe = document.createElement('span')
@@ -89,10 +113,15 @@ function readGooeySurfaceTokens(host: Element | null): ResolvedGooeySurface {
   const fill = cs.color || 'currentColor'
   const rawShadow = cs.boxShadow
   probe.remove()
-  return {
+  const resolved: ResolvedGooeySurface = {
     fill,
     shadow: rawShadow && rawShadow !== 'none' ? rawShadow : undefined,
   }
+  if (!scoped) {
+    cachedGlobalGooeyKey = cacheKey
+    cachedGlobalGooeySurface = resolved
+  }
+  return resolved
 }
 
 export function ApsisAttachMenu({
@@ -140,20 +169,23 @@ export function ApsisAttachMenu({
     }
   }, [direction, isOpen, setOpen])
 
-  // Resolve SVG-safe concrete color & shadow from tokens.css (zero nested backdrop-filter / color-mix bleed).
-  const [surface, setSurface] = useState<ResolvedGooeySurface>(() => ({
-    fill: 'currentColor',
-    shadow: undefined,
-  }))
+  // Resolve SVG-safe concrete color & shadow from tokens.css (cached by theme to avoid forced
+  // style-recalc probes on every composer mount while still respecting scoped Showcase themes).
+  const [surface, setSurface] = useState<ResolvedGooeySurface>(() => {
+    if (cachedGlobalGooeySurface && getGlobalThemeCacheKey() === cachedGlobalGooeyKey) {
+      return cachedGlobalGooeySurface
+    }
+    return { fill: 'currentColor', shadow: undefined }
+  })
 
   useEffect(() => {
-    const sync = () => {
-      const next = readGooeySurfaceTokens(wrapRef.current)
+    const sync = (forceRefresh = false) => {
+      const next = readGooeySurfaceTokens(wrapRef.current, forceRefresh)
       setSurface((prev) => (prev.fill === next.fill && prev.shadow === next.shadow ? prev : next))
     }
-    sync()
+    sync(false)
     if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return
-    const observer = new MutationObserver(sync)
+    const observer = new MutationObserver(() => sync(true))
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['data-apsis-theme', 'class', 'style'],

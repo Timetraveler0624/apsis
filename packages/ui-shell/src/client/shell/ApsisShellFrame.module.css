@@ -739,6 +739,10 @@
     overflow: hidden;
   }
 
+  .homeBgHostHidden {
+    display: none;
+  }
+
   .homeOverlayHost {
     position: absolute;
     top: calc((var(--apsis-head-h) - var(--apsis-home-env-trigger-h)) / 2);
@@ -1110,7 +1114,35 @@
     width: 44%;
   }
 
+  .mainConversationLayer {
+    position: relative;
+    flex: 1 1 auto;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .mainConversationLayerHidden {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    z-index: -1;
+  }
+
+  .mainWithFloatingRail .mainConversationLayerHidden {
+    left: calc(var(--apsis-frame-gap) + var(--apsis-rail-w) + var(--apsis-space-2));
+    width: auto;
+  }
+
   .pageShell {
+    position: relative;
+    z-index: var(--apsis-z-room);
     width: min(
       calc(100% - var(--apsis-space-6)),
       var(--apsis-settings-page-max-w)

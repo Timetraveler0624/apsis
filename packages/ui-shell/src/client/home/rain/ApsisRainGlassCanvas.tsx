@@ -9,7 +9,7 @@
  * - Falls back cleanly to hiding the host so the underlying CSS `.far` layer remains visible
  *   whenever WebGL2 is unavailable, initialization fails, or context loss is unrecovered.
  */
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { usePrefersReducedMotion } from '../../fx/reduced-motion.js'
 import { useEffectiveMotionLevel } from '../../motion/springEngine.js'
 import { DEFAULT_BACKDROP_BASE_URL } from './backdrop.js'
@@ -57,11 +57,14 @@ export interface ApsisRainGlassCanvasProps {
   readonly seed?: number
   /** Selector for the greeting clean-zone element (defaults to `[data-apsis-home-greeting="true"]`). */
   readonly cleanZoneSelector?: string
+  /** When false, hibernates at 0fps (pauses rAF, video, and clock sync) while keeping WebGL2 shaders/FBOs warm. Defaults to true. */
+  readonly active?: boolean
   readonly onPerfSample?: (perf: RainPerfSnapshot) => void
   readonly onStatusChange?: (status: RainControllerStatus) => void
   readonly className?: string
 }
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 const CLOCK_SYNC_INTERVAL_MS = 30_000
 
 function cx(...values: readonly (string | false | null | undefined)[]): string {
@@ -88,6 +91,7 @@ export function ApsisRainGlassCanvas({
   boostBg = true,
   seed,
   cleanZoneSelector,
+  active = true,
   onPerfSample,
   onStatusChange,
   className,
@@ -127,16 +131,18 @@ export function ApsisRainGlassCanvas({
   const resolvedCeiling =
     ceilingOverride ?? envState.settings.dayLuminanceCeiling
 
-  // Keep store clock & shuffle dwell timers synchronized while mounted
-  // (visibilitychange pause/resume is owned directly by WindowEnvironmentStore)
+  // Keep store clock & shuffle dwell timers synchronized ONLY while active
+  // (hibernated rain canvas keeps zero background timers; resuming syncs immediately).
   useEffect(() => {
+    if (!active) return
+    store.syncClock()
     const timer = setInterval(() => {
       store.syncClock()
     }, CLOCK_SYNC_INTERVAL_MS)
     return () => {
       clearInterval(timer)
     }
-  }, [store])
+  }, [store, active])
 
   // StrictMode-safe imperative <canvas> mount & zero-leak teardown
   useEffect(() => {
@@ -171,6 +177,7 @@ export function ApsisRainGlassCanvas({
         boostBg,
         seed,
         cleanZoneSelector,
+        active,
         onPerfSample: (perf) => {
           onPerfSampleRef.current?.(perf)
         },
@@ -205,6 +212,11 @@ export function ApsisRainGlassCanvas({
     // all runtime settings update smoothly via updateConfig below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store, seed, cleanZoneSelector, remountKey])
+
+  // Synchronize 0fps hibernation / instant resume synchronously before paint
+  useIsomorphicLayoutEffect(() => {
+    controllerRef.current?.setActive(active)
+  }, [active])
 
   // Synchronize live settings & accessibility state without tearing down WebGL2 context
   useEffect(() => {
@@ -247,14 +259,15 @@ export function ApsisRainGlassCanvas({
     boostBg,
   ])
 
-  const hideCanvas = !webglReady || Boolean(status?.contextLost)
+  const hideCanvas = !webglReady || Boolean(status?.contextLost) || !active
 
   return (
     <div
       ref={hostRef}
       className={cx(css.host, hideCanvas && css.hostHidden, className)}
       data-apsis-rain-canvas="true"
-      data-webgl-available={hideCanvas ? 'false' : 'true'}
+      data-rain-active={active ? 'true' : 'false'}
+      data-webgl-available={!webglReady || Boolean(status?.contextLost) ? 'false' : 'true'}
       data-rain-enabled={resolvedRainEnabled ? 'true' : 'false'}
       data-backdrop-source={status?.resolvedBackdrop ?? resolvedSource}
       data-time-of-day={resolvedTime}

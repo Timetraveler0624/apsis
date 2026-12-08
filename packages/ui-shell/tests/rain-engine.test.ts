@@ -382,6 +382,7 @@ function createMockWebGL2Tracker(
   let queryResultsAvailable = false
   let queryResultNs = 4_200_000
   let queriesCreated = 0
+  let loseContextCount = 0
 
   const maxTextureSize = options.maxTextureSize ?? 4096
 
@@ -440,7 +441,11 @@ function createMockWebGL2Tracker(
         return { UNMASKED_RENDERER_WEBGL: 0x9246 }
       }
       if (name === 'WEBGL_lose_context') {
-        return { loseContext: () => {} }
+        return {
+          loseContext: () => {
+            loseContextCount++
+          },
+        }
       }
       if (name === 'EXT_disjoint_timer_query_webgl2' && options.enableTimerExt) {
         return {
@@ -670,6 +675,7 @@ function createMockWebGL2Tracker(
     getDefaultFramebufferDraws: () => defaultFramebufferDraws,
     getOffscreenDraws: () => offscreenDraws,
     getQueriesCreated: () => queriesCreated,
+    getLoseContextCount: () => loseContextCount,
     setFramebufferComplete: (ok: boolean) => {
       framebufferComplete = ok
     },
@@ -1334,6 +1340,123 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
     } finally {
       stepSpy.mockRestore()
       renderFrameSpy.mockRestore()
+      globalThis.ResizeObserver = prevResizeObserver
+      vi.useRealTimers()
+    }
+  })
+
+  it('W-27: hibernates at 0fps without losing WebGL2 context, resumes without re-running 400-step warmup, flushes deferred theme/time updates, and releases cleanly on destroy', () => {
+    vi.useFakeTimers()
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCancelRaf = globalThis.cancelAnimationFrame
+    const prevResizeObserver = globalThis.ResizeObserver
+
+    let nextRafId = 1
+    const scheduledRafs = new Map<number, FrameRequestCallback>()
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      scheduledRafs.set(id, cb)
+      return id
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      scheduledRafs.delete(id)
+    }) as typeof cancelAnimationFrame
+
+    const resizeObservers: Array<{ trigger: () => void }> = []
+    class FakeResizeObserver {
+      private readonly cb: ResizeObserverCallback
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb
+        resizeObservers.push({
+          trigger: () => this.cb([], this as unknown as ResizeObserver),
+        })
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver
+
+    const stepSpy = vi.spyOn(RainSimulation.prototype, 'step')
+    const renderFrameSpy = vi.spyOn(RainRenderer.prototype, 'renderFrame')
+
+    try {
+      const tracker = createMockWebGL2Tracker('NVIDIA GeForce RTX 4070', 1360, 860)
+      let hostVisible = true
+      const hostEl = {
+        getBoundingClientRect: () =>
+          hostVisible
+            ? { width: 1360, height: 860, left: 0, top: 0, right: 1360, bottom: 860 }
+            : { width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 },
+      } as unknown as HTMLElement
+
+      const controller = new RainEngineController(tracker.canvas, {
+        hostEl,
+        backdropSource: 'procedural',
+        qualityPreference: 'high',
+        weatherKind: 'rain',
+        rainEnabled: true,
+        seed: 2026,
+      })
+
+      // Cold mount runs 400-step warmup once and schedules rAF
+      expect(stepSpy).toHaveBeenCalledTimes(400)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(1)
+      expect(scheduledRafs.size).toBe(1)
+      expect(controller.getStatus().active).toBe(true)
+      const initialProgramCount = tracker.livePrograms.size
+      expect(initialProgramCount).toBeGreaterThan(0)
+
+      // Enter hibernation (leaving Home -> Settings / Focus / Atlas)
+      hostVisible = false
+      controller.setActive(false)
+      expect(controller.getStatus().active).toBe(false)
+      expect(scheduledRafs.size).toBe(0) // strict 0fps: rAF cancelled
+      expect(tracker.getLoseContextCount()).toBe(0) // WebGL2 context stays warm
+      expect(tracker.livePrograms.size).toBe(initialProgramCount)
+
+      // Spurious display:none ResizeObserver callback while hibernated MUST NOT rebuild or warmup
+      resizeObservers[0]!.trigger()
+      vi.advanceTimersByTime(200)
+      expect(stepSpy).toHaveBeenCalledTimes(400)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(1)
+
+      // Resume Home with unchanged viewport -> ZERO warmup steps, ZERO shader rebuilds, immediate rAF resume
+      hostVisible = true
+      controller.setActive(true)
+      expect(controller.getStatus().active).toBe(true)
+      expect(stepSpy).toHaveBeenCalledTimes(400)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(1)
+      expect(scheduledRafs.size).toBe(1)
+      expect(tracker.livePrograms.size).toBe(initialProgramCount)
+
+      // Hibernate again, mutate timeOfDay in Settings while hibernated -> deferred until resume
+      hostVisible = false
+      controller.setActive(false)
+      controller.updateConfig({ timeOfDay: 'day' })
+      expect(scheduledRafs.size).toBe(0)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(1) // no wasted draw while hidden
+
+      // Resume flushes the deferred backdrop change in 1 lightweight frame (still ZERO 400-step warmup)
+      hostVisible = true
+      controller.setActive(true)
+      expect(stepSpy).toHaveBeenCalledTimes(400)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(2)
+      expect(scheduledRafs.size).toBe(1)
+
+      // Real unmount / plugin hot-disable still releases all GL resources & calls loseContext()
+      controller.destroy()
+      expect(scheduledRafs.size).toBe(0)
+      expect(tracker.livePrograms.size).toBe(0)
+      expect(tracker.liveFramebuffers.size).toBe(0)
+      expect(tracker.liveTextures.size).toBe(0)
+      expect(tracker.getLoseContextCount()).toBe(1)
+      expect(tracker.getDoubleDeletes()).toBe(0)
+    } finally {
+      stepSpy.mockRestore()
+      renderFrameSpy.mockRestore()
+      globalThis.requestAnimationFrame = prevRaf
+      globalThis.cancelAnimationFrame = prevCancelRaf
       globalThis.ResizeObserver = prevResizeObserver
       vi.useRealTimers()
     }

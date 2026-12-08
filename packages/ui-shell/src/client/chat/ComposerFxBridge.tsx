@@ -311,9 +311,10 @@ export function createApsisInputAttachSlot(
       cardEl.setAttribute('data-apsis-attach-active', 'true')
       syncAvailability(cardEl)
 
-      const syncHeroAndBelowHeight = (): void => {
+      let belowRafId: number | null = null
+
+      const measureBelowHeightNow = (): void => {
         const hero = isHeroComposer(cardEl)
-        setIsHero(prev => (prev === hero ? prev : hero))
         if (
           hero &&
           typeof window !== 'undefined' &&
@@ -336,6 +337,38 @@ export function createApsisInputAttachSlot(
         } else if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
           cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
         }
+      }
+
+      const scheduleBelowHeight = (): void => {
+        if (typeof requestAnimationFrame !== 'function') {
+          measureBelowHeightNow()
+          return
+        }
+        if (belowRafId !== null) return
+        belowRafId = requestAnimationFrame(() => {
+          belowRafId = null
+          measureBelowHeightNow()
+        })
+      }
+
+      const cancelBelowRaf = (): void => {
+        if (belowRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(belowRafId)
+        }
+        belowRafId = null
+      }
+
+      const syncHeroAndBelowHeight = (): void => {
+        const hero = isHeroComposer(cardEl)
+        setIsHero(prev => (prev === hero ? prev : hero))
+        if (!hero) {
+          cancelBelowRaf()
+          if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
+            cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
+          }
+          return
+        }
+        scheduleBelowHeight()
       }
 
       syncHeroAndBelowHeight()
@@ -400,6 +433,10 @@ export function createApsisInputAttachSlot(
       }
 
       return () => {
+        if (belowRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(belowRafId)
+          belowRafId = null
+        }
         observer?.disconnect()
         phaseObserver?.disconnect()
         resizeObserver?.disconnect()

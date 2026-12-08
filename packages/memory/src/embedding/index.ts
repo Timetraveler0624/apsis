@@ -13,6 +13,7 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { MemoryEmbeddingConfig } from '../types.js'
 
@@ -421,6 +422,7 @@ async function downloadFileStreamingWithResume(
 interface LoadedOnnxRuntime {
   readonly modelId: string
   readonly encodeOne: (text: string) => Promise<Float32Array>
+  readonly release: () => Promise<void>
 }
 
 interface DownloadBackoffEntry {
@@ -433,8 +435,10 @@ interface DownloadBackoffEntry {
  * Worker-resident Dual-Mode Embedding Engine:
  * - Lazily loads `onnxruntime-node` + `@huggingface/tokenizers` strictly inside `worker_thread`
  *   so Host main thread pays zero memory/CPU overhead;
- * - Never blocks foreground `800ms` recall if the local 129MB ONNX model is not downloaded yet
- *   (warms up asynchronously while FTS5 serves immediately);
+ * - Never blocks foreground `800ms` recall if the local ONNX model is not yet downloaded OR not yet
+ *   loaded into memory (warms up asynchronously while FTS5 serves immediately);
+ * - Tracks in-flight native `onnxruntime-node` C++ calls (`InferenceSession.create` / `run` / `release`)
+ *   so the parent thread never invokes `worker.terminate()` mid-N-API work (preventing Windows `0xC0000409`);
  * - Streaming `.part` + `Range` resume, cross-worker `.download.lock` single-flight, HTML proxy
  *   interception guard, and exponential retry backoff (`CR-P2-11`).
  */
@@ -445,12 +449,85 @@ export class WorkerEmbeddingEngine {
   private downloadedBytes = 0
   private totalBytes = 0
   private lastStatusEmitAt = 0
+  private nativeBusyCount = 0
+  private disposed = false
+  private readonly nativeIdleWaiters: Array<() => void> = []
   private readonly backoffByKey = new Map<string, DownloadBackoffEntry>()
 
   constructor(
     private readonly modelsCacheRootDir: string,
     private readonly onStatusChange?: () => void,
+    private readonly onNativeBusyChange?: (busy: boolean) => void,
+    private readonly onLocalReady?: () => void,
   ) {}
+
+  get hasInFlightNativeWork(): boolean {
+    return this.nativeBusyCount > 0
+  }
+
+  private beginNativeOp(): void {
+    this.nativeBusyCount += 1
+    if (this.nativeBusyCount === 1) {
+      try {
+        this.onNativeBusyChange?.(true)
+      } catch {
+        // Isolate callback error
+      }
+    }
+  }
+
+  private endNativeOp(): void {
+    this.nativeBusyCount = Math.max(0, this.nativeBusyCount - 1)
+    if (this.nativeBusyCount === 0) {
+      try {
+        this.onNativeBusyChange?.(false)
+      } catch {
+        // Isolate callback error
+      }
+      while (this.nativeIdleWaiters.length > 0) {
+        const resolve = this.nativeIdleWaiters.shift()
+        resolve?.()
+      }
+    }
+  }
+
+  private waitForNativeIdle(): Promise<void> {
+    if (this.nativeBusyCount === 0) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      this.nativeIdleWaiters.push(resolve)
+    })
+  }
+
+  /**
+   * Kick off non-blocking background ONNX initialization ONLY when the local model files are
+   * already cached on disk (zero network I/O when absent).
+   */
+  warmupIfCached(rawConfig: MemoryEmbeddingConfig): void {
+    if (this.disposed) return
+    const cfg = normalizeEmbeddingConfig(rawConfig)
+    if (cfg.mode !== 'local') return
+    if (this.loadedLocal && this.loadedLocal.modelId === cfg.localModel) return
+    if (!areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)) return
+    void this.ensureLocalLoaded(cfg, false).catch(() => null)
+  }
+
+  /**
+   * Wait for any in-flight native ONNX `create`/`run` operation to settle and release the session
+   * cleanly so the worker thread can exit with code 0 without risking Windows `0xC0000409`.
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true
+    const pendingLoad = this.loadingPromise
+    if (pendingLoad) {
+      await pendingLoad.catch(() => null)
+    }
+    await this.waitForNativeIdle()
+    const current = this.loadedLocal
+    this.loadedLocal = null
+    if (current) {
+      await current.release().catch(() => {})
+    }
+  }
 
   private emitStatusChanged(throttled = false): void {
     if (!this.onStatusChange) return
@@ -606,14 +683,18 @@ export class WorkerEmbeddingEngine {
     cfg: MemoryEmbeddingConfig,
     allowDownloadWait: boolean,
   ): Promise<LoadedOnnxRuntime | null> {
+    if (this.disposed) return null
     const key = computeEmbeddingModelKey(cfg)
     if (this.loadedLocal && this.loadedLocal.modelId === cfg.localModel) {
       return this.loadedLocal
     }
 
     const alreadyCached = areLocalModelFilesCached(this.modelsCacheRootDir, cfg.localModel)
-    if (!alreadyCached && !allowDownloadWait) {
-      if (this.isInBackoffWindow(key, cfg.localModel, false)) {
+    if (!allowDownloadWait) {
+      // Never block the 800ms foreground recall hot path — neither on network downloads NOR on cold
+      // ONNX tokenizer/session initialization (~600-1400ms on first load). Kick off background warmup
+      // and return null immediately so FTS5 serves in <5ms while ONNX finishes warming up.
+      if (!alreadyCached && this.isInBackoffWindow(key, cfg.localModel, false)) {
         return null
       }
       if (!this.loadingPromise || this.loadingModelKey !== key) {
@@ -730,27 +811,59 @@ export class WorkerEmbeddingEngine {
       }
     }
 
-    const ort = await import('onnxruntime-node')
-    const { Tokenizer } = await import('@huggingface/tokenizers')
+    if (this.disposed) return null
 
-    const tokenizerJson = JSON.parse(readFileSync(join(modelDir, 'tokenizer.json'), 'utf8')) as Record<
-      string,
-      unknown
-    >
-    const tokenizerCfg = JSON.parse(
-      readFileSync(join(modelDir, 'tokenizer_config.json'), 'utf8'),
-    ) as Record<string, unknown>
-    const tokenizer = new Tokenizer(tokenizerJson, tokenizerCfg)
+    // Mark native init busy BEFORE loading tokenizer / ONNX so parent never races worker.terminate()
+    this.beginNativeOp()
+    let tokenizer: InstanceType<(typeof import('@huggingface/tokenizers'))['Tokenizer']>
+    let ort: typeof import('onnxruntime-node')
+    let session: import('onnxruntime-node').InferenceSession
+    try {
+      const [tokenizerRaw, tokenizerCfgRaw] = await Promise.all([
+        readFile(join(modelDir, 'tokenizer.json'), 'utf8'),
+        readFile(join(modelDir, 'tokenizer_config.json'), 'utf8'),
+      ])
+      if (this.disposed) return null
 
-    const session = await ort.InferenceSession.create(join(modelDir, 'onnx/model_quantized.onnx'), {
-      executionProviders: ['cpu'],
-      intraOpNumThreads: 2,
-    })
+      const { Tokenizer } = await import('@huggingface/tokenizers')
+      const tokenizerJson = JSON.parse(tokenizerRaw) as Record<string, unknown>
+      const tokenizerCfg = JSON.parse(tokenizerCfgRaw) as Record<string, unknown>
+      tokenizer = new Tokenizer(tokenizerJson, tokenizerCfg)
+      if (this.disposed) return null
+
+      ort = await import('onnxruntime-node')
+      session = await ort.InferenceSession.create(join(modelDir, 'onnx/model_quantized.onnx'), {
+        executionProviders: ['cpu'],
+        intraOpNumThreads: 2,
+      })
+    } finally {
+      this.endNativeOp()
+    }
+
+    let released = false
+    const release = async (): Promise<void> => {
+      if (released) return
+      released = true
+      this.beginNativeOp()
+      try {
+        await session.release?.()
+      } finally {
+        this.endNativeOp()
+      }
+    }
+
+    if (this.disposed) {
+      await release().catch(() => {})
+      return null
+    }
 
     const hasTokenTypeIds = session.inputNames.includes('token_type_ids')
     const primaryOutName = session.outputNames[0]!
 
     const encodeOne = async (text: string): Promise<Float32Array> => {
+      if (this.disposed || released) {
+        throw new Error('ONNX runtime has been released')
+      }
       const enc = tokenizer.encode(text, { return_token_type_ids: true })
       const seqLen = Math.max(1, Math.min(enc.ids.length, 256))
       const ids = BigInt64Array.from(enc.ids.slice(0, seqLen).map(BigInt))
@@ -767,7 +880,13 @@ export class WorkerEmbeddingEngine {
         feeds.token_type_ids = new ort.Tensor('int64', typeIds, [1, seqLen])
       }
 
-      const output = await session.run(feeds)
+      this.beginNativeOp()
+      let output: import('onnxruntime-node').InferenceSession.OnnxValueMapType
+      try {
+        output = await session.run(feeds)
+      } finally {
+        this.endNativeOp()
+      }
       const lastHidden = output[primaryOutName]
       if (!lastHidden) {
         throw new Error(`Missing ONNX output "${primaryOutName}"`)
@@ -795,11 +914,21 @@ export class WorkerEmbeddingEngine {
       return l2NormalizeInPlace(pooled)
     }
 
+    const prevLoaded = this.loadedLocal
     const loaded: LoadedOnnxRuntime = {
       modelId: cfg.localModel,
       encodeOne,
+      release,
     }
     this.loadedLocal = loaded
+    if (prevLoaded && prevLoaded !== loaded) {
+      void prevLoaded.release().catch(() => {})
+    }
+    try {
+      this.onLocalReady?.()
+    } catch {
+      // Isolate callback error
+    }
     return loaded
   }
 

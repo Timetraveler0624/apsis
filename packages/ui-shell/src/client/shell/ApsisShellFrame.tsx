@@ -268,14 +268,18 @@ export interface ApsisShellViewProps {
   /** Wide-screen rightbar card presentation (`floating-card` default vs full-height `docked-wing`). */
   readonly rightbarCardMode?: RightbarCardMode
   readonly mainContent?: ReactNode
+  /** Optional active full-page panel rendered inside `.pageShell` when `posture === 'page'` while keeping `mainContent` (conversation) mounted & hidden underneath so closing full-page panels reveals the conversation on frame 0 without remounting Lexical/MetalFx/Gooey. */
+  readonly pageContent?: ReactNode
   /** Optional lightweight `.pageShell` top chrome header (sibling switcher pills + `×` close button for host/extension full-page panels). */
   readonly pageChromeHeader?: ReactNode
   readonly rightbarContent?: ReactNode
   readonly bottomContent?: ReactNode
   readonly leadingContent?: ReactNode
   readonly overlayContent?: ReactNode
-  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` ONLY in home posture (Batch 3 rain canvas seam). */
+  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` in home posture (Batch 3 rain canvas seam). */
   readonly homeBackgroundSlot?: ReactNode
+  /** When true, keeps `homeBackgroundSlot` mounted & hidden (`display: none`) across non-home postures so the WebGL2 rain canvas hibernates at 0fps instead of cold-rebuilding on every Home return. */
+  readonly homeBackgroundKeepAlive?: boolean
   /** Optional discreet top-right home overlay (e.g. Window Environment Popover), mounted ONLY in home posture. */
   readonly homeOverlaySlot?: ReactNode
   /** Optional bottom-edge ambient aura slot (non-toast tri-state feedback). */
@@ -351,12 +355,14 @@ export function ApsisShellView({
   onCloseFloatingDrawer,
   rightbarCardMode,
   mainContent,
+  pageContent,
   pageChromeHeader,
   rightbarContent,
   bottomContent,
   leadingContent,
   overlayContent,
   homeBackgroundSlot,
+  homeBackgroundKeepAlive = false,
   homeOverlaySlot,
   bottomAuraContent,
   edgeOutlineContent,
@@ -1304,11 +1310,20 @@ export function ApsisShellView({
         <div className={css.farGrain} />
       </div>
 
-      {/* Batch 3 full-bleed background slot (e.g. WebGL2 rain glass canvas — strictly mounted on home posture) */}
-      {effectivePosture === 'home' &&
+      {/* Batch 3 full-bleed background slot (WebGL2 rain glass canvas — visible on home posture; hibernated at 0fps via display:none when keep-alive is enabled) */}
+      {(effectivePosture === 'home' || homeBackgroundKeepAlive) &&
         homeBackgroundSlot !== undefined &&
         homeBackgroundSlot !== null && (
-          <div className={css.homeBgHost} data-apsis-slot="home-background" aria-hidden="true">
+          <div
+            className={cx(
+              css.homeBgHost,
+              effectivePosture !== 'home' && css.homeBgHostHidden,
+            )}
+            data-apsis-slot="home-background"
+            data-apsis-home-bg-state={effectivePosture === 'home' ? 'active' : 'hibernated'}
+            hidden={effectivePosture !== 'home'}
+            aria-hidden="true"
+          >
             {homeBackgroundSlot}
           </div>
         )}
@@ -1474,7 +1489,37 @@ export function ApsisShellView({
                 </div>
               )}
 
-            {effectivePosture === 'page' ? (
+            {pageContent !== undefined ? (
+              <>
+                <div
+                  className={cx(
+                    css.mainConversationLayer,
+                    effectivePosture === 'page' && css.mainConversationLayerHidden,
+                  )}
+                  data-apsis-main-conversation-layer="true"
+                  aria-hidden={effectivePosture === 'page' || undefined}
+                  {...inertProp(effectivePosture === 'page')}
+                >
+                  {mainContent}
+                </div>
+                {effectivePosture === 'page' && pageContent !== null && (
+                  <div className={cx(css.pageShell, css.glass)} data-apsis-page-shell="true">
+                    <div className={css.pageShellViewport}>
+                      {pageChromeHeader ? (
+                        <>
+                          {pageChromeHeader}
+                          <div className={css.pageShellBody} data-apsis-page-shell-body="true">
+                            {pageContent}
+                          </div>
+                        </>
+                      ) : (
+                        pageContent
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : effectivePosture === 'page' ? (
               <div className={cx(css.pageShell, css.glass)} data-apsis-page-shell="true">
                 <div className={css.pageShellViewport}>
                   {pageChromeHeader ? (

@@ -40,6 +40,8 @@ const RUN_COMMAND_TOOL_NAMES = new Set([
   'execute_command',
   'terminal',
   'powershell',
+  'pwsh',
+  'cmd',
 ])
 
 function normalizeToken(value: string | null | undefined): string {

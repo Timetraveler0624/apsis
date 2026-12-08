@@ -663,8 +663,23 @@ describe('ApsisAttachMenu closed vs open ARIA menu roles', () => {
       observe() {}
       disconnect() {}
     }
-    g.requestAnimationFrame = () => 1
-    g.cancelAnimationFrame = () => {}
+    let nextRafId = 1
+    const rafCallbacks = new Map<number, FrameRequestCallback>()
+    g.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafCallbacks.set(id, cb)
+      return id
+    }
+    g.cancelAnimationFrame = (id: number) => {
+      rafCallbacks.delete(id)
+    }
+    const flushRaf = () => {
+      const pending = [...rafCallbacks.entries()]
+      rafCallbacks.clear()
+      for (const [, cb] of pending) {
+        cb(16)
+      }
+    }
     g.window = win
     g.document = doc
     g.MutationObserver = FakeMutationObserver
@@ -732,11 +747,14 @@ describe('ApsisAttachMenu closed vs open ARIA menu roles', () => {
       act(() => {
         root.render(createElement(AttachSlot, {}))
       })
+      act(() => {
+        flushRaf()
+      })
 
       const menuEl = findMenu(slotHost)!
       expect(menuEl).not.toBeNull()
       expect(menuEl.getAttribute('data-apsis-attach-direction')).toBe('down')
-      // 900 - 500 - 16 = 384px
+      // 900 - 500 - 16 = 384px (published on rAF to avoid forced sync reflow on mount)
       expect(cssProps.get('--apsis-composer-below-h')).toBe('384px')
       const stageBefore = menuEl.childNodes[0]?.childNodes[0] ?? null
 

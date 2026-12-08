@@ -1320,7 +1320,9 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     const clientEntrySource = readFileSync(resolve(pkgRoot, 'src/client/index.tsx'), 'utf8')
     expect(clientEntrySource).toContain('const windowEnvironmentStore = createWindowEnvironmentStore()')
     expect(clientEntrySource).toContain('<WindowEnvironmentProvider store={windowEnvironmentStore}>')
-    expect(clientEntrySource).toContain('<ApsisRainGlassCanvas environmentStore={environmentStore} />')
+    expect(clientEntrySource).toContain(
+      '<ApsisRainGlassCanvas environmentStore={environmentStore} active={isHomePosture} />',
+    )
     expect(clientEntrySource).toContain(
       '<ApsisWindowEnvironmentPopover environmentStore={environmentStore} t={t} />',
     )

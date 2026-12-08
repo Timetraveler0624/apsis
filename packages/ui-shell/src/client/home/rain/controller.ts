@@ -67,6 +67,8 @@ export interface RainEngineControllerConfig {
   readonly boostBg?: boolean
   readonly seed?: number
   readonly cleanZoneSelector?: string
+  /** When false, controller hibernates at 0fps (pauses rAF, video, and observers while keeping WebGL2 shaders/FBOs warm). Defaults to true. */
+  readonly active?: boolean
   readonly onPerfSample?: (perf: RainPerfSnapshot) => void
   readonly onStatusChange?: (status: RainControllerStatus) => void
   readonly onVisibilityChange?: (hidden: boolean) => void
@@ -81,6 +83,7 @@ export interface RainControllerStatus {
   readonly resolvedBackdrop: BackdropSourceKind
   readonly rainEnabled: boolean
   readonly contextLost: boolean
+  readonly active: boolean
 }
 
 const WEATHER_DYNAMIC_KEYS = [
@@ -133,6 +136,13 @@ export class RainEngineController {
   private qualityReason = 'auto-high'
   private benchDowngradedTier: RainQualityTier | null = null
   private contextLost = false
+  private active = true
+  private dirtyResizeWhileHibernated = false
+  private dirtyThemeWhileHibernated = false
+  private dirtyQualityWhileHibernated = false
+  private dirtyRainWarmupWhileHibernated = false
+  private dirtyBackdropBakeWhileHibernated = false
+  private dirtyBackdropCrossFadeWhileHibernated = false
 
   private toggles: RainRenderToggles
   private readonly params: MutableRainSimParams
@@ -220,6 +230,7 @@ export class RainEngineController {
     this.dayLuminanceCeiling = config.dayLuminanceCeiling ?? 0.62
     this.prefersReducedMotion = Boolean(config.prefersReducedMotion)
     this.motionLevel = config.motionLevel ?? 'standard'
+    this.active = config.active ?? true
 
     this.toggles = {
       weather: true,
@@ -254,10 +265,11 @@ export class RainEngineController {
     // Bind DOM event handlers
     this.handleVisibilityChange = () => {
       if (this.destroyed) return
-      const hidden = typeof document !== 'undefined' && document.hidden
-      this.renderer.backdrop.setHidden(hidden)
-      this.onVisibilityChange?.(hidden)
-      if (hidden) {
+      const docHidden = typeof document !== 'undefined' && document.hidden
+      const effectivelyHidden = !this.active || docHidden
+      this.renderer.backdrop.setHidden(effectivelyHidden)
+      this.onVisibilityChange?.(docHidden)
+      if (effectivelyHidden) {
         this.stopLoop()
       } else {
         this.lastTs = 0
@@ -271,7 +283,14 @@ export class RainEngineController {
     }
 
     this.handleMouseMove = (ev: MouseEvent) => {
-      if (this.destroyed || !this.toggles.parallax || this.isStaticMode()) return
+      if (
+        this.destroyed ||
+        !this.active ||
+        !this.toggles.parallax ||
+        this.isStaticMode()
+      ) {
+        return
+      }
       const rect = (this.hostEl ?? this.canvas).getBoundingClientRect()
       const w = Math.max(1, rect.width || window.innerWidth)
       const h = Math.max(1, rect.height || window.innerHeight)
@@ -311,6 +330,11 @@ export class RainEngineController {
         tokens: initTokens,
         onAsyncBackdropReady: () => {
           if (this.destroyed || this.contextLost) return
+          if (!this.active) {
+            this.dirtyBackdropBakeWhileHibernated = true
+            this.emitStatus()
+            return
+          }
           this.renderer.backdrop.beginCrossFade(
             this.isStaticMode() ? 0 : 0.9,
             this.buildBackdropScene(),
@@ -332,7 +356,9 @@ export class RainEngineController {
       this.initBatteryMonitor()
       this.emitStatus()
 
-      if (typeof document !== 'undefined' && document.hidden) {
+      const initiallyHidden =
+        !this.active || (typeof document !== 'undefined' && document.hidden)
+      if (initiallyHidden) {
         this.renderer.backdrop.setHidden(true)
       } else if (!this.isStaticMode()) {
         this.resetAutoBench(this.qualityPreference === 'auto')
@@ -437,6 +463,10 @@ export class RainEngineController {
 
   private handleThemeMutation(): void {
     if (this.destroyed || this.contextLost) return
+    if (!this.active) {
+      this.dirtyThemeWhileHibernated = true
+      return
+    }
     const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
     this.renderer.setTokens(tokens, this.toggles.boostBg)
     this.sim.setLayoutMetrics(
@@ -453,12 +483,20 @@ export class RainEngineController {
 
   private scheduleResize(): void {
     if (this.destroyed) return
+    if (!this.active) {
+      this.dirtyResizeWhileHibernated = true
+      return
+    }
     if (this.resizeTimer !== null) {
       clearTimeout(this.resizeTimer)
     }
     this.resizeTimer = setTimeout(() => {
       this.resizeTimer = null
       if (this.destroyed || this.contextLost) return
+      if (!this.active) {
+        this.dirtyResizeWhileHibernated = true
+        return
+      }
       try {
         this.rebuildForViewportAndQuality(false)
         this.emitStatus()
@@ -554,6 +592,12 @@ export class RainEngineController {
     this.qualityReason = next.reason
 
     if (!changed || !rebuildIfChanged) return
+
+    if (!this.active) {
+      this.dirtyQualityWhileHibernated = true
+      this.emitStatus()
+      return
+    }
 
     this.stopLoop()
     this.rebuildForViewportAndQuality()
@@ -793,8 +837,135 @@ export class RainEngineController {
     }
   }
 
+  /**
+   * Switches between live rendering (`true`) and 0fps hibernation (`false`).
+   * Hibernation keeps the WebGL2 context, compiled shader programs, FBOs, and warmed droplets
+   * alive so returning to Home resumes on frame 0 without cold-boot warmup stalls, while halting
+   * rAF, video decoding, mouse parallax, resize timers, and background baking.
+   */
+  setActive(nextActive: boolean): void {
+    if (this.destroyed || nextActive === this.active) return
+
+    if (!nextActive) {
+      this.active = false
+      this.stopLoop()
+      if (this.resizeTimer !== null) {
+        clearTimeout(this.resizeTimer)
+        this.resizeTimer = null
+      }
+      this.renderer.backdrop.setHidden(true)
+      this.emitStatus()
+      return
+    }
+
+    this.active = true
+    const docHidden = typeof document !== 'undefined' && document.hidden
+    this.renderer.backdrop.setHidden(docHidden)
+
+    if (this.contextLost) {
+      this.emitStatus()
+      return
+    }
+
+    const needQuality = this.dirtyQualityWhileHibernated
+    const needResize = this.dirtyResizeWhileHibernated
+    const needTheme = this.dirtyThemeWhileHibernated
+    const needWarmup = this.dirtyRainWarmupWhileHibernated
+    let needBake = this.dirtyBackdropBakeWhileHibernated
+    const needCrossFade = this.dirtyBackdropCrossFadeWhileHibernated
+
+    this.dirtyQualityWhileHibernated = false
+    this.dirtyResizeWhileHibernated = false
+    this.dirtyThemeWhileHibernated = false
+    this.dirtyRainWarmupWhileHibernated = false
+    this.dirtyBackdropBakeWhileHibernated = false
+    this.dirtyBackdropCrossFadeWhileHibernated = false
+
+    let didRebuildOrWarmup = false
+
+    if (needQuality) {
+      const target = this.computeTargetQuality()
+      this.quality = target.tier
+      this.qualityReason = target.reason
+      if (this.quality !== this.lastAppliedQuality) {
+        try {
+          this.rebuildForViewportAndQuality(true)
+          didRebuildOrWarmup = true
+        } catch {
+          // Keep existing valid FBOs intact if rebuild fails transiently.
+        }
+      }
+    }
+
+    if (!didRebuildOrWarmup && needResize) {
+      const { cssW, cssH } = this.measureViewport()
+      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+      if (
+        cssW !== this.lastAppliedCssW ||
+        cssH !== this.lastAppliedCssH ||
+        dpr !== this.lastAppliedDpr ||
+        this.quality !== this.lastAppliedQuality
+      ) {
+        try {
+          this.rebuildForViewportAndQuality(false)
+          didRebuildOrWarmup = true
+        } catch {
+          // Keep previous valid FBOs intact if an extreme resize fails FBO validation.
+        }
+      }
+    }
+
+    if (!didRebuildOrWarmup && needWarmup) {
+      this.warmupAndRenderOnce()
+      didRebuildOrWarmup = true
+    }
+
+    if (!didRebuildOrWarmup) {
+      if (needTheme) {
+        const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+        this.renderer.setTokens(tokens, this.toggles.boostBg)
+        this.sim.setLayoutMetrics(
+          tokens.readColW,
+          this.densityScaleForTier(),
+          this.measureCleanZone(),
+        )
+        needBake = true
+      }
+
+      if (needCrossFade) {
+        this.renderer.backdrop.beginCrossFade(0, this.buildBackdropScene())
+      } else if (needBake) {
+        this.renderer.backdrop.bake(this.buildBackdropScene())
+      }
+
+      if (needTheme || needBake || needCrossFade) {
+        this.renderer.renderFrame(
+          this.sim,
+          this.computeEffectiveParams(),
+          this.toggles,
+          0,
+          this.mouseSmooth,
+          false,
+          this.buildBackdropScene(),
+        )
+      }
+    }
+
+    if (!docHidden && !this.isStaticMode()) {
+      this.lastTs = 0
+      this.lastRenderedTs = 0
+      this.frameAccum = 0
+      this.startLoop()
+    }
+    this.emitStatus()
+  }
+
   updateConfig(patch: Partial<RainEngineControllerConfig>): void {
     if (this.destroyed) return
+
+    if (patch.active === false && this.active) {
+      this.setActive(false)
+    }
 
     let backdropChanged = false
     let gradingChanged = false
@@ -933,7 +1104,11 @@ export class RainEngineController {
       if (immediate) {
         this.clearMix =
           this.weatherKind === 'clear' || !this.rainEnabled ? 1.0 : 0.0
-        this.warmupAndRenderOnce()
+        if (this.active) {
+          this.warmupAndRenderOnce()
+        } else {
+          this.dirtyRainWarmupWhileHibernated = true
+        }
       } else if (
         this.weatherKind === 'rain' &&
         this.rainEnabled &&
@@ -956,35 +1131,60 @@ export class RainEngineController {
         this.sim.reset(this.sim.seed)
         this.renderer.clearPersistentLayers()
         this.clearClearedWater = true
-        this.renderer.backdrop.beginCrossFade(
-          this.isStaticMode() ? 0 : 0.85,
-          this.buildBackdropScene(),
-        )
+        if (this.active) {
+          this.renderer.backdrop.beginCrossFade(
+            this.isStaticMode() ? 0 : 0.85,
+            this.buildBackdropScene(),
+          )
+        } else {
+          this.dirtyBackdropCrossFadeWhileHibernated = true
+        }
       } else {
         this.clearMix = this.weatherKind === 'clear' ? 1.0 : 0.0
         this.clearClearedWater = this.weatherKind === 'clear'
         if (this.weatherKind === 'rain') {
           this.weatherEngine.setWeatherKind('rain', this.isStaticMode())
-          this.warmupAndRenderOnce()
-        } else {
+          if (this.active) {
+            this.warmupAndRenderOnce()
+          } else {
+            this.dirtyRainWarmupWhileHibernated = true
+          }
+        } else if (this.active) {
           this.renderer.backdrop.beginCrossFade(
             this.isStaticMode() ? 0 : 0.85,
             this.buildBackdropScene(),
           )
+        } else {
+          this.dirtyBackdropCrossFadeWhileHibernated = true
         }
       }
     }
 
     if (timeChanged || backdropChanged) {
-      this.renderer.backdrop.beginCrossFade(
-        this.isStaticMode() ? 0 : ENV_CROSSFADE_SEC,
-        this.buildBackdropScene(),
-      )
+      if (this.active) {
+        this.renderer.backdrop.beginCrossFade(
+          this.isStaticMode() ? 0 : ENV_CROSSFADE_SEC,
+          this.buildBackdropScene(),
+        )
+      } else {
+        this.dirtyBackdropCrossFadeWhileHibernated = true
+      }
     } else if (gradingChanged) {
-      this.renderer.backdrop.bake(this.buildBackdropScene())
+      if (this.active) {
+        this.renderer.backdrop.bake(this.buildBackdropScene())
+      } else {
+        this.dirtyBackdropBakeWhileHibernated = true
+      }
     }
 
-    this.renderOnceIfStatic()
+    if (patch.active === true && !this.active) {
+      this.setActive(true)
+      return
+    }
+
+    if (this.active) {
+      this.renderOnceIfStatic()
+    }
     this.emitStatus()
   }
 
@@ -1001,6 +1201,7 @@ export class RainEngineController {
     if (
       this.destroyed ||
       this.contextLost ||
+      !this.active ||
       this.rafId !== 0 ||
       this.isStaticMode() ||
       (typeof document !== 'undefined' && document.hidden)
@@ -1018,6 +1219,7 @@ export class RainEngineController {
     if (
       this.destroyed ||
       this.contextLost ||
+      !this.active ||
       this.isStaticMode() ||
       (typeof document !== 'undefined' && document.hidden)
     ) {
@@ -1229,6 +1431,7 @@ export class RainEngineController {
       resolvedBackdrop: this.renderer.backdrop.resolvedKind,
       rainEnabled: this.rainEnabled,
       contextLost: this.contextLost,
+      active: this.active,
     }
   }
 

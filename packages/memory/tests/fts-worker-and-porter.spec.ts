@@ -1,8 +1,15 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  areLocalModelFilesCached,
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  DEFAULT_MEMORY_EMBEDDING_CONFIG,
+  resolveLocalModelDir,
+  WorkerEmbeddingEngine,
+} from '../src/embedding/index.js'
 import {
   AmbiguousBundleAgentError,
   appendAtomicItems,
@@ -395,6 +402,118 @@ describe('Externalized worker_thread SQLite FTS5, Concept-Unit Chinese Recall & 
       expect((await worker.getStats()).activeItemCount).toBe(0)
     } finally {
       await worker.dispose()
+    }
+  })
+
+  it('never blocks foreground allowDownloadWait=false recall on cold cached local ONNX load and survives mid-ONNX-create timeout/dispose without 0xC0000409', async () => {
+    // 1. Portable unit guard: even when cached local ONNX files exist on disk, `allowDownloadWait: false`
+    // must return null immediately instead of blocking foreground 800ms recall on tokenizer/ORT cold init.
+    const synthCache = makeTempDir()
+    const synthModelId = 'synthetic/cold-cached-guard'
+    const synthModelDir = resolveLocalModelDir(synthCache, synthModelId)
+    mkdirSync(join(synthModelDir, 'onnx'), { recursive: true })
+    writeFileSync(join(synthModelDir, 'tokenizer.json'), '{}', 'utf8')
+    writeFileSync(join(synthModelDir, 'tokenizer_config.json'), '{}', 'utf8')
+    writeFileSync(join(synthModelDir, 'onnx', 'model_quantized.onnx'), Buffer.alloc(128))
+
+    const engine = new WorkerEmbeddingEngine(synthCache)
+    const t0 = performance.now()
+    const nonBlockingRes = await engine.embedBatch(
+      ['星回冷启动保护'],
+      { ...DEFAULT_MEMORY_EMBEDDING_CONFIG, mode: 'local', localModel: synthModelId },
+      { allowDownloadWait: false },
+    )
+    const elapsedNonBlocking = performance.now() - t0
+    expect(nonBlockingRes).toBeNull()
+    expect(elapsedNonBlocking).toBeLessThan(200)
+    await engine.dispose()
+
+    // 2. Real cached-ONNX end-to-end guard (runs whenever Apsis/refs/models-cache is present locally)
+    const localRefsModelsCache = resolve(
+      dirname(fileURLToPath(import.meta.url)),
+      '../../../../refs/models-cache',
+    )
+    if (!areLocalModelFilesCached(localRefsModelsCache, DEFAULT_LOCAL_EMBEDDING_MODEL)) {
+      return
+    }
+
+    const sandbox = makeTempDir()
+    const sampleFiles = [
+      {
+        relPath: 'items/facts_and_prefs.md',
+        sha256: 'sha-onnx-cold-1',
+        scope: 'agent' as const,
+        category: 'facts_and_prefs' as const,
+        items: [
+          {
+            id: 'm_onnx_cold1',
+            text: '团子正在和洛洛一起打磨基于 DSH 的开源项目 Apsis 星回。',
+            src: ['s_cold#t1'],
+            since: '2026-12-08',
+          },
+          {
+            id: 'm_onnx_cold2',
+            text: '家里有一只纯白英短猫，平时喜欢晒太阳打盹。',
+            src: ['s_cold#t2'],
+            since: '2026-12-08',
+          },
+        ],
+      },
+    ]
+
+    const coldClient = new MemoryIndexWorkerClient('liora', join(sandbox, 'cold.sqlite'), {
+      modelsCacheDir: localRefsModelsCache,
+      embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
+    })
+    try {
+      await coldClient.syncFiles(sampleFiles, true)
+      const coldRecall = await coldClient.searchHybrid({
+        query: 'Apsis 星回项目进展',
+        allowDownloadWait: false,
+        timeoutMs: 800,
+      })
+      expect(coldRecall.timedOut).toBe(false)
+      expect(coldRecall.hits.map(h => h.itemId)).toContain('m_onnx_cold1')
+
+      // Wait briefly for background warmup + queued backfill, then confirm warm hybrid vector recall works
+      await new Promise(r => setTimeout(r, 1_500))
+      const warmRecall = await coldClient.searchHybrid({
+        query: '家里的白色小猫咪近况',
+        allowDownloadWait: false,
+        timeoutMs: 800,
+      })
+      expect(warmRecall.timedOut).toBe(false)
+      expect(warmRecall.diagnostics?.vectorReady).toBe(true)
+      expect(warmRecall.hits.map(h => h.itemId)).toContain('m_onnx_cold2')
+    } finally {
+      await coldClient.dispose()
+    }
+
+    // 3. Force a read timeout right inside InferenceSession.create() + recover + wipe + dispose cleanly
+    const crashGuardClient = new MemoryIndexWorkerClient('liora', join(sandbox, 'crash-guard.sqlite'), {
+      modelsCacheDir: localRefsModelsCache,
+      embeddingConfig: { mode: 'local', localModel: DEFAULT_LOCAL_EMBEDDING_MODEL },
+    })
+    try {
+      await crashGuardClient.syncFiles(sampleFiles, true)
+      const timedOutMidCreate = await crashGuardClient.searchHybrid({
+        query: '星回项目架构',
+        allowDownloadWait: true,
+        timeoutMs: 140,
+      })
+      expect(timedOutMidCreate.timedOut).toBe(true)
+
+      const recovered = await crashGuardClient.searchHybrid({
+        query: '星回项目',
+        allowDownloadWait: false,
+        timeoutMs: 800,
+      })
+      expect(recovered.timedOut).toBe(false)
+      expect(recovered.hits.map(h => h.itemId)).toContain('m_onnx_cold1')
+
+      await crashGuardClient.resetAndWipeSqliteIndex()
+    } finally {
+      await crashGuardClient.dispose()
     }
   })
 })

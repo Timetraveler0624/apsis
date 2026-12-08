@@ -329,11 +329,35 @@
   --apsis-jump-latest-size:       32px;
   --apsis-composer-ring-pad:      10px;
   --apsis-composer-seat-fade-h:   var(--apsis-space-4);
-  --apsis-composer-seat-veil:     radial-gradient(62% 85% at 50% 100%, color-mix(in srgb, var(--apsis-p-warm) 14%, transparent), transparent 74%),
-                                  linear-gradient(180deg, transparent 0, var(--apsis-canvas) var(--apsis-composer-seat-fade-h), var(--apsis-canvas) 100%);
-  --apsis-composer-seat-veil-dim: radial-gradient(62% 85% at 50% 100%, color-mix(in srgb, var(--apsis-p-warm) 5%, transparent), transparent 74%),
-                                  linear-gradient(180deg, transparent 0, var(--apsis-canvas) var(--apsis-composer-seat-fade-h), var(--apsis-canvas) 100%);
-  --apsis-composer-seat-veil-mask: linear-gradient(90deg, transparent 0, var(--apsis-canvas) var(--apsis-gutter-min), var(--apsis-canvas) calc(100% - var(--apsis-gutter-min)), transparent 100%);
+  --apsis-composer-seat-base:     color-mix(in srgb, var(--apsis-p-base) 74%, var(--apsis-p-base-bottom));
+  --apsis-composer-seat-base-bottom: color-mix(in srgb, var(--apsis-p-base) 62%, var(--apsis-p-base-bottom));
+  --apsis-composer-seat-veil:     linear-gradient(
+                                    180deg,
+                                    transparent 0px,
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 16%, transparent) calc(var(--apsis-composer-seat-fade-h) * 0.45),
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 54%, transparent) var(--apsis-composer-seat-fade-h),
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 90%, transparent) calc(var(--apsis-composer-seat-fade-h) * 1.55),
+                                    var(--apsis-composer-seat-base) calc(var(--apsis-composer-seat-fade-h) * 2),
+                                    var(--apsis-composer-seat-base-bottom) 100%
+                                  );
+  --apsis-composer-seat-veil-mask: linear-gradient(
+                                    90deg,
+                                    transparent 0%,
+                                    color-mix(in srgb, var(--apsis-canvas) 35%, transparent) var(--apsis-space-3),
+                                    var(--apsis-canvas) var(--apsis-space-6),
+                                    var(--apsis-canvas) calc(100% - var(--apsis-space-6)),
+                                    color-mix(in srgb, var(--apsis-canvas) 35%, transparent) calc(100% - var(--apsis-space-3)),
+                                    transparent 100%
+                                  );
+  --apsis-composer-seat-pool-h:   280px;
+  --apsis-composer-seat-pool:     radial-gradient(
+                                    50% 82% at 50% 100%,
+                                    color-mix(in srgb, var(--apsis-p-warm) 22%, transparent) 0%,
+                                    color-mix(in srgb, var(--apsis-p-warm) 13%, transparent) 26%,
+                                    color-mix(in srgb, var(--apsis-p-warm) 5%, transparent) 52%,
+                                    color-mix(in srgb, var(--apsis-p-warm) 1.5%, transparent) 74%,
+                                    transparent 92%
+                                  );
 
   /* ── 状态、链接、焦点（待样张）──────────────────────────── */
   --apsis-success:           var(--apsis-p-success);

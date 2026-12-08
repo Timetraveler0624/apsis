@@ -347,9 +347,21 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
     }
 
-    // Shared DOM contracts with chat-components
+    // Shared DOM contracts with chat-components (W-23: tail-anchored live orb host & native whale mutex)
     expect(
-      getDeclMap("[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]"),
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true'])",
+      ),
+    ).toMatchObject({ display: 'none' })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-turn-running='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true'])",
+      ),
+    ).toMatchObject({ display: 'none' })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-running][data-apsis-tail-orb-host='true'] > :not([data-apsis-tail-orb-portal='true'])",
+      ),
     ).toMatchObject({ display: 'none' })
     expect(getDeclMap("[data-apsis-root-shell] [data-apsis-native-send-hidden='true']")).toMatchObject({
       display: 'none',
@@ -654,7 +666,9 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
     }
 
-    // W-14 (Rule 2a): [data-composer-seat] remains transparent while ::before projects active-only bottom veil
+    // W-14 + W-22 (Rule 2a): [data-composer-seat] remains transparent while ::before projects
+    // the seamless floor-matched prose veil (z-index: -2) and ::after projects the unbroken
+    // warm champagne pool above the veil (z-index: -1), eliminating any visible rectangular border.
     expect(
       getDeclMap("[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]"),
     ).toMatchObject({ background: 'transparent' })
@@ -668,21 +682,37 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       bottom: '0',
       left: '50%',
       transform: 'translateX(-50%)',
-      width: 'min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-far-scrim-extra)))',
+      width: 'min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-space-12)))',
       background: 'var(--apsis-composer-seat-veil)',
       '-webkit-mask-image': 'var(--apsis-composer-seat-veil-mask)',
       'mask-image': 'var(--apsis-composer-seat-veil-mask)',
+      'z-index': '-2',
+      'pointer-events': 'none',
+    })
+
+    // Unbroken champagne warm pool layered above the prose veil and below the glass composer card
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]::after",
+      ),
+    ).toMatchObject({
+      position: 'absolute',
+      bottom: '0',
+      left: '50%',
+      width: 'min(var(--apsis-warm-pool-w), 100%)',
+      height: 'var(--apsis-composer-seat-pool-h)',
+      background: 'var(--apsis-composer-seat-pool)',
       'z-index': '-1',
       'pointer-events': 'none',
     })
 
-    // Streaming border-beam dim variant
+    // Streaming border-beam dim variant on the warm pool
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]:has([data-apsis-beam-active='true'])::before",
+        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]:has([data-apsis-beam-active='true'])::after",
       ),
     ).toMatchObject({
-      background: 'var(--apsis-composer-seat-veil-dim)',
+      opacity: 'var(--apsis-beam-pool-dim)',
     })
 
     // Hero phase MUST NOT receive the composer-seat veil

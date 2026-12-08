@@ -470,6 +470,39 @@ interface ConnectedShellBodyProps {
   readonly t: ShellTranslate
 }
 
+function resolveReturnPostureFromHost(ctx: ClientContextLike): 'home' | 'focus' {
+  try {
+    const sessionsSvc = ctx.get?.('sessions') as
+      | {
+          readonly list?: {
+            getSnapshot?(): {
+              readonly byId?: Readonly<
+                Record<
+                  string,
+                  | {
+                      readonly id?: string
+                      readonly blank?: boolean
+                      readonly retainedBy?: Readonly<{ readonly mainView?: number }>
+                    }
+                  | undefined
+                >
+              >
+            }
+          }
+        }
+      | undefined
+    const byId = sessionsSvc?.list?.getSnapshot?.()?.byId
+    if (!byId) return 'home'
+    const current = Object.values(byId).find(
+      session => (session?.retainedBy?.mainView ?? 0) > 0,
+    )
+    if (!current || !current.id || current.blank) return 'home'
+    return readLiveSessionBlank(ctx, current.id) ? 'home' : 'focus'
+  } catch {
+    return 'home'
+  }
+}
+
 function ConnectedApsisShellBody({
   ctx,
   rootProps,
@@ -663,11 +696,17 @@ function ConnectedApsisShellBody({
   const activePanelId = rootProps.usePanelInfo
     ? rootProps.usePanelInfo(info => info.activePanelId)
     : layoutState.panelInfo.activePanelId
-  const activeMainKey = activePanelId ?? 'conversation'
 
-  const mainCrash =
+  const conversationCrash =
     slotCrashes.main &&
-    (slotCrashes.main.entryKey === undefined || slotCrashes.main.entryKey === activeMainKey)
+    (slotCrashes.main.entryKey === undefined || slotCrashes.main.entryKey === 'conversation')
+      ? slotCrashes.main
+      : null
+
+  const pageCrash =
+    activePanelId !== null &&
+    slotCrashes.main &&
+    (slotCrashes.main.entryKey === undefined || slotCrashes.main.entryKey === activePanelId)
       ? slotCrashes.main
       : null
 
@@ -700,21 +739,42 @@ function ConnectedApsisShellBody({
     ],
   )
 
+  // W-27: Keep `'conversation'` mounted persistently so opening/closing Settings, Memory,
+  // Lounge, or Workshop never unmounts & cold-rebuilds Lexical, MetalFx, GooeyGroup, or
+  // the conversation transcript (eliminating ~200ms of forced reflow on every panel close).
   const mainContent = useMemo(
     () => (
       <SlotErrorBoundary
         slotName="main"
-        pluginId={supervisor.getOccupantPluginId('main', activeMainKey)}
-        externalCrash={mainCrash}
+        pluginId={supervisor.getOccupantPluginId('main', 'conversation')}
+        externalCrash={conversationCrash}
         onReload={() => supervisor.reloadSlot('main')}
         t={t}
       >
         {rootProps.renderSlot(INTERNAL_HOST_SLOTS.main, {
-          entryKey: activeMainKey,
+          entryKey: 'conversation',
         })}
       </SlotErrorBoundary>
     ),
-    [rootProps.renderSlot, activeMainKey, mainCrash, supervisor, t],
+    [rootProps.renderSlot, conversationCrash, supervisor, t],
+  )
+
+  const pageContent = useMemo(
+    () =>
+      activePanelId !== null ? (
+        <SlotErrorBoundary
+          slotName="main"
+          pluginId={supervisor.getOccupantPluginId('main', activePanelId)}
+          externalCrash={pageCrash}
+          onReload={() => supervisor.reloadSlot('main')}
+          t={t}
+        >
+          {rootProps.renderSlot(INTERNAL_HOST_SLOTS.main, {
+            entryKey: activePanelId,
+          })}
+        </SlotErrorBoundary>
+      ) : null,
+    [rootProps.renderSlot, activePanelId, pageCrash, supervisor, t],
   )
 
   const rightbarContent = useMemo(
@@ -833,10 +893,20 @@ function ConnectedApsisShellBody({
     return sessionActionsBridge.connect(spatialBridge.sessionActionHandlers)
   }, [sessionActionsBridge, spatialBridge.sessionActionHandlers])
 
+  // Lazy-mount WebGL2 rain glass on first Home posture visit and keep shaders/FBOs/warmed
+  // droplets hibernated at 0fps when leaving Home so closing full-page panels or returning
+  // to Home resumes on frame 0 without a ~400-500ms cold WebGL2 rebuild + 400-step warmup.
   const isHomePosture = layoutState.posture === 'home'
+  const [rainHasMounted, setRainHasMounted] = useState(isHomePosture)
+  if (isHomePosture && !rainHasMounted) {
+    setRainHasMounted(true)
+  }
   const homeBackgroundSlot = useMemo(
-    () => (isHomePosture ? <ApsisRainGlassCanvas environmentStore={environmentStore} /> : null),
-    [isHomePosture, environmentStore],
+    () =>
+      rainHasMounted ? (
+        <ApsisRainGlassCanvas environmentStore={environmentStore} active={isHomePosture} />
+      ) : null,
+    [rainHasMounted, isHomePosture, environmentStore],
   )
   const homeOverlaySlot = useMemo(
     () =>
@@ -998,6 +1068,7 @@ function ConnectedApsisShellBody({
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
         rightbarCardMode={layoutState.rightbarCardMode}
         mainContent={mainContent}
+        pageContent={pageContent}
         pageChromeHeader={spatialBridge.pageChromeHeader}
         atlasContent={atlasContent}
         rightbarContent={rightbarContent}
@@ -1005,6 +1076,7 @@ function ConnectedApsisShellBody({
         leadingContent={leadingContent}
         overlayContent={overlayContent}
         homeBackgroundSlot={homeBackgroundSlot}
+        homeBackgroundKeepAlive={rainHasMounted}
         homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}
@@ -1690,6 +1762,7 @@ export function apply(ctx: ClientContextLike): void {
     const closeSettingsPanel = (): void => {
       settingsDeepLink.clearPending()
       layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture(resolveReturnPostureFromHost(ctx))
       layout.selectPanel(null)
     }
     const ApsisSettingsMainPanel = (props: {
@@ -1722,6 +1795,7 @@ export function apply(ctx: ClientContextLike): void {
     const closeMemoryPanel = (): void => {
       memoryDeepLink.clearPending()
       layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture(resolveReturnPostureFromHost(ctx))
       layout.selectPanel(null)
     }
     const ApsisMemoryMainPanel = (props: {
@@ -1754,6 +1828,7 @@ export function apply(ctx: ClientContextLike): void {
     const closeLoungePanel = (): void => {
       loungeDeepLink.clearPending()
       layoutStore.setFloatingDrawerOpen(false)
+      layoutStore.setPosture(resolveReturnPostureFromHost(ctx))
       layout.selectPanel(null)
     }
     const openUserPersonasFromLounge = (): void => {

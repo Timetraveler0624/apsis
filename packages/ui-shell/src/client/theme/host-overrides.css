@@ -21,9 +21,12 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 
 /* 2a. Native ConversationMainPanel root & active sticky composer seat (`ConversationRoot.module.css:1-8, 514-550`,
  *     `ConversationMainPanel.tsx:38`, `ConversationContent.tsx:185`):
- *     keep `[data-composer-seat]` transparent so `.far` scenery survives outside the reading column while projecting
- *     a reading-column bottom veil (`::before`) that softly fades scrolled chat messages over `--apsis-composer-seat-fade-h`
- *     (leaving DSH's back-to-bottom button uncovered) and stays solid behind the translucent composer & bottom status dock. */
+ *     W-14 + W-22: keep `[data-composer-seat]` transparent so `.far` scenery survives outside the reading column.
+ *     - `::before` (`z-index: -2`) blocks scrolled chat prose strictly behind the reading column (`+ --apsis-space-12`
+ *       for soft 24px horizontal feathering) using the exact floor-matched `.farBg + .farScrim` tone and a 32px
+ *       smoothstep vertical ramp starting `-16px` above the seat (leaving DSH's back-to-bottom button uncovered).
+ *     - `::after` (`z-index: -1`) projects the unbroken warm champagne pool ABOVE the prose veil and BELOW the glass
+ *       composer card so no rectangular outline or punched glow hole ever appears around the composer. */
 [data-apsis-root-shell] [data-slot='main'] > [data-phase],
 [data-apsis-root-shell] [data-apsis-slot='main'] > [data-phase],
 [data-apsis-root-shell] [data-apsis-slot='main'] [data-slot='main.conversation'] > [data-phase] {
@@ -41,16 +44,31 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   bottom: 0;
   left: 50%;
   transform: translateX(-50%);
-  width: min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-far-scrim-extra)));
+  width: min(100%, calc(var(--dsh-chat-content-width) + var(--apsis-space-12)));
   background: var(--apsis-composer-seat-veil);
   -webkit-mask-image: var(--apsis-composer-seat-veil-mask);
   mask-image: var(--apsis-composer-seat-veil-mask);
-  z-index: -1;
+  z-index: -2;
   pointer-events: none;
 }
 
-[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]:has([data-apsis-beam-active='true'])::before {
-  background: var(--apsis-composer-seat-veil-dim);
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: min(var(--apsis-warm-pool-w), 100%);
+  height: var(--apsis-composer-seat-pool-h);
+  transform: translateX(-50%);
+  background: var(--apsis-composer-seat-pool);
+  z-index: -1;
+  pointer-events: none;
+  transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]:has([data-apsis-beam-active='true'])::after {
+  opacity: var(--apsis-beam-pool-dim);
+  transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
 }
 
 /* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
@@ -446,10 +464,26 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   border-top-color: var(--apsis-line-1);
 }
 
-/* 14. Live `ApsisThinkingOrb` vs native running whale mutual exclusion & restrained Nord fallback
- *     (`ui-chat/src/client/chat/ChatFlow.tsx:96-97`, `RunningStatus.tsx:37-46`, `ChatView.module.css:218-264`). */
-[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running] {
+/* 14. Live `ApsisThinkingOrb` tail-anchored host vs native running whale mutual exclusion & restrained Nord fallback
+ *     (`ui-chat/src/client/chat/ChatFlow.tsx:96-97`, `RunningStatus.tsx:37-46`, `ChatView.module.css:218-264`).
+ *     W-23: when `ApsisTurnProcessSlot` portals the live orb into `[data-chat-running][data-apsis-tail-orb-host='true']`,
+ *     keep the tail slot visible right below the newest running tool row while hiding DSH's native whale/shimmer children
+ *     and collapsing the empty top `turn-process` placeholder. During streaming prose (when `ApsisBorderBeam` owns motion)
+ *     or inline fallback, hide `[data-chat-running]` so the native whale never reappears. */
+[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true']),
+[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-turn-running='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true']) {
   display: none;
+}
+
+[data-apsis-root-shell] [data-chat-running][data-apsis-tail-orb-host='true'] > :not([data-apsis-tail-orb-portal='true']) {
+  display: none;
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process']:has([data-apsis-turn-running='true']):not(:has([data-apsis-live-orb='true'])) {
+  height: 0;
+  margin: 0;
+  padding: 0;
+  --dsh-chat-flow-gap: 0;
 }
 
 [data-apsis-root-shell] [data-chat-running] {
@@ -486,6 +520,12 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:has([data-apsis-beam-active='true'])::before {
   opacity: var(--apsis-beam-pool-dim);
   transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+}
+
+/* W-22: Suppress the underlying warm-pool layer when the active `[data-composer-seat]::after`
+ * owns the continuous champagne pool above the prose veil (prevents double-tint & punched rectangle). */
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay])):has([data-composer-seat])::before {
+  opacity: 0;
 }
 
 [data-apsis-root-shell] [data-composer-card] {
@@ -668,6 +708,8 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-composer-dock]:not(:empty) {
+  position: relative;
+  z-index: var(--apsis-z-room);
   gap: var(--apsis-space-3);
   padding: var(--apsis-space-2) 0 var(--apsis-space-3);
   color: var(--apsis-text-faint);

@@ -93,9 +93,21 @@ function spawnIndexWorker(initData: WorkerInitData): Worker {
   })
 }
 
+interface ManagedWorkerState {
+  nativeBusy: boolean
+  exited: boolean
+  readonly exitPromise: Promise<number>
+  readonly onNativeIdleCallbacks: Set<() => void>
+}
+
+const NATIVE_IDLE_DRAIN_MAX_MS = 15_000
+const GRACEFUL_EXIT_WAIT_MS = 500
+
 export class MemoryIndexWorkerClient {
   private worker: Worker | null = null
   private pendingTermination: Promise<unknown> | null = null
+  private readonly workerStates = new WeakMap<Worker, ManagedWorkerState>()
+  private readonly retiringWorkers = new Set<Promise<void>>()
   private nextReqId = 1
   private readonly pending = new Map<number, PendingRpc>()
   private activeWriteCount = 0
@@ -137,9 +149,35 @@ export class MemoryIndexWorkerClient {
       initialEmbeddingConfig: this.embeddingConfig,
     })
 
+    let resolveExit!: (code: number) => void
+    const exitPromise = new Promise<number>(resolve => {
+      resolveExit = resolve
+    })
+    const state: ManagedWorkerState = {
+      nativeBusy: false,
+      exited: false,
+      exitPromise,
+      onNativeIdleCallbacks: new Set(),
+    }
+    this.workerStates.set(w, state)
+
+    const notifyNativeIdle = (): void => {
+      if (state.onNativeIdleCallbacks.size === 0) return
+      const cbs = [...state.onNativeIdleCallbacks]
+      state.onNativeIdleCallbacks.clear()
+      for (const cb of cbs) cb()
+    }
+
     w.on('message', (msg: IndexWorkerResponse) => {
       if ('event' in msg) {
-        if (msg.event === 'embedding_status') {
+        if (msg.event === 'native_busy') {
+          state.nativeBusy = msg.busy
+          if (!msg.busy) {
+            notifyNativeIdle()
+          }
+          return
+        }
+        if (msg.event === 'embedding_status' && this.worker === w) {
           this.onEmbeddingStatus?.(msg.status)
         }
         return
@@ -163,6 +201,10 @@ export class MemoryIndexWorkerClient {
     })
 
     w.on('exit', code => {
+      state.exited = true
+      state.nativeBusy = false
+      notifyNativeIdle()
+      resolveExit(code)
       if (this.worker !== w) return
       if (code !== 0 && !this.disposed) {
         this.failAllPending(
@@ -174,6 +216,99 @@ export class MemoryIndexWorkerClient {
 
     this.worker = w
     return w
+  }
+
+  private waitForWorkerExit(state: ManagedWorkerState, timeoutMs: number): Promise<boolean> {
+    if (state.exited) return Promise.resolve(true)
+    return new Promise<boolean>(resolve => {
+      let settled = false
+      const done = (exited: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve(exited)
+      }
+      const timer = setTimeout(() => done(state.exited), timeoutMs)
+      timer.unref?.()
+      void state.exitPromise.then(() => done(true))
+    })
+  }
+
+  private waitForNativeIdleOrExit(state: ManagedWorkerState, maxWaitMs: number): Promise<void> {
+    if (state.exited || !state.nativeBusy) return Promise.resolve()
+    return new Promise<void>(resolve => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        state.onNativeIdleCallbacks.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, maxWaitMs)
+      timer.unref?.()
+      state.onNativeIdleCallbacks.add(done)
+      void state.exitPromise.then(done)
+    })
+  }
+
+  /**
+   * Retire a worker without ever calling `worker.terminate()` while native `onnxruntime-node`
+   * C++ work (`InferenceSession.create` / `run` / `release`) is in flight — avoiding Windows
+   * `0xC0000409` (`3221226505`) CRT `__fastfail` crashes that otherwise abort the entire Host.
+   */
+  private retireWorkerSafely(
+    w: Worker,
+    options: { readonly sendCloseFirst: boolean; readonly gracefulWaitMs?: number },
+  ): { readonly promise: Promise<void>; readonly deferredForNative: boolean } {
+    const state = this.workerStates.get(w)
+    if (!state || state.exited) {
+      return { promise: Promise.resolve(), deferredForNative: false }
+    }
+
+    const deferredForNative = state.nativeBusy
+    const run = (async (): Promise<void> => {
+      const waitMs = options.gracefulWaitMs ?? GRACEFUL_EXIT_WAIT_MS
+      if (options.sendCloseFirst) {
+        try {
+          w.postMessage({ id: this.nextReqId++, type: 'close' })
+        } catch {
+          // Worker channel may already be closing
+        }
+        if (state.nativeBusy) {
+          await this.waitForNativeIdleOrExit(state, NATIVE_IDLE_DRAIN_MAX_MS)
+        }
+        const exitedCleanly = await this.waitForWorkerExit(state, waitMs)
+        if (!exitedCleanly && !state.exited && !state.nativeBusy) {
+          await w.terminate().catch(() => {})
+        }
+        return
+      }
+
+      // Read circuit-breaker reset path:
+      if (state.nativeBusy) {
+        try {
+          w.postMessage({ id: this.nextReqId++, type: 'retire' })
+        } catch {
+          // Ignore channel error
+        }
+        await this.waitForNativeIdleOrExit(state, NATIVE_IDLE_DRAIN_MAX_MS)
+        const exitedCleanly = await this.waitForWorkerExit(state, waitMs)
+        if (!exitedCleanly && !state.exited && !state.nativeBusy) {
+          await w.terminate().catch(() => {})
+        }
+        return
+      }
+
+      // Pure JS wedge with zero native ONNX work in flight: immediate hard terminate is safe
+      await w.terminate().catch(() => {})
+    })()
+
+    this.retiringWorkers.add(run)
+    void run.finally(() => {
+      this.retiringWorkers.delete(run)
+    })
+    return { promise: run, deferredForNative }
   }
 
   private failAllPending(err: Error): void {
@@ -599,7 +734,8 @@ export class MemoryIndexWorkerClient {
             `[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`,
           ),
         )
-        this.pendingTermination = staleWorker.terminate()
+        const retired = this.retireWorkerSafely(staleWorker, { sendCloseFirst: false })
+        this.pendingTermination = retired.deferredForNative ? null : retired.promise
       }
       return {
         hits: [],
@@ -656,7 +792,8 @@ export class MemoryIndexWorkerClient {
             `[apsis-memory] Index worker for "${this.agentId}" reset after read circuit-breaker timeout.`,
           ),
         )
-        this.pendingTermination = staleWorker.terminate()
+        const retired = this.retireWorkerSafely(staleWorker, { sendCloseFirst: false })
+        this.pendingTermination = retired.deferredForNative ? null : retired.promise
       }
       return {
         hits: [],
@@ -676,26 +813,12 @@ export class MemoryIndexWorkerClient {
     if (this.disposed) return
     const w = this.worker
     this.worker = null
+    this.failAllPending(new Error('Index worker reset for SQLite wipe'))
     if (w) {
-      try {
-        await new Promise<void>(resolve => {
-          const id = this.nextReqId++
-          const timer = setTimeout(() => {
-            this.pending.delete(id)
-            resolve()
-          }, 500)
-          timer.unref?.()
-          this.pending.set(id, {
-            resolve: () => resolve(),
-            reject: () => resolve(),
-            timer,
-          })
-          w.postMessage({ id, type: 'close' })
-        })
-      } finally {
-        this.failAllPending(new Error('Index worker reset for SQLite wipe'))
-        await w.terminate()
-      }
+      await this.retireWorkerSafely(w, { sendCloseFirst: true }).promise
+    }
+    if (this.retiringWorkers.size > 0) {
+      await Promise.allSettled([...this.retiringWorkers])
     }
 
     for (const suffix of ['', '-wal', '-shm']) {
@@ -708,26 +831,12 @@ export class MemoryIndexWorkerClient {
     this.disposed = true
     const w = this.worker
     this.worker = null
-    if (!w) return
-
-    try {
-      await new Promise<void>(resolve => {
-        const id = this.nextReqId++
-        const timer = setTimeout(() => {
-          this.pending.delete(id)
-          resolve()
-        }, 500)
-        timer.unref?.()
-        this.pending.set(id, {
-          resolve: () => resolve(),
-          reject: () => resolve(),
-          timer,
-        })
-        w.postMessage({ id, type: 'close' })
-      })
-    } finally {
-      this.failAllPending(new Error('Index worker disposed'))
-      await w.terminate()
+    this.failAllPending(new Error('Index worker disposed'))
+    if (w) {
+      await this.retireWorkerSafely(w, { sendCloseFirst: true }).promise
+    }
+    if (this.retiringWorkers.size > 0) {
+      await Promise.allSettled([...this.retiringWorkers])
     }
   }
 }

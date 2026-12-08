@@ -1,4 +1,13 @@
-import { memo, type ReactNode, useMemo } from 'react'
+import {
+  memo,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { createPortal } from 'react-dom'
 import { ApsisThinkingOrb, type ApsisOrbState } from '../fx/index.js'
 import {
   createShellTranslator,
@@ -8,6 +17,8 @@ import {
 } from '../i18n.js'
 import { buildProcessSummary, classifyProcessStep } from './process-model.js'
 import styles from './TurnProcessNode.module.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 // ---------------------------------------------------------------------------
 // Shared §5 live turn-phase detector (reused by ComposerFxBridge for exact mutex)
@@ -210,6 +221,8 @@ export interface ApsisTurnProcessViewProps {
   readonly durationMs?: number | null
   readonly outcome?: 'completed' | 'stopped' | 'failed'
   readonly turn?: number
+  /** Visual placement of the Stage 1 live orb (`'inline'` default vs `'tail'` anchored below active steps). */
+  readonly placement?: 'inline' | 'tail'
   /** Whether the settled process steps are currently expanded. */
   readonly open?: boolean
   /** Whether clicking the settled summary toggles expansion. */
@@ -235,6 +248,7 @@ export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
   durationMs = null,
   outcome = 'completed',
   turn,
+  placement = 'inline',
   open = false,
   canToggle = true,
   onToggle,
@@ -253,11 +267,19 @@ export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
       return null
     }
     const liveLabel = activeStepLabel ?? t('chat.process.step.thinkingRunning')
+    const liveClassName = [
+      styles.liveRow,
+      placement === 'tail' ? styles.liveRowTail : '',
+      className ?? '',
+    ]
+      .filter(Boolean)
+      .join(' ')
     return (
       <div
-        className={className ? `${styles.liveRow} ${className}` : styles.liveRow}
+        className={liveClassName}
         data-apsis-turn-process="live"
         data-apsis-live-orb="true"
+        data-apsis-live-orb-placement={placement}
         data-turn-process={turn}
         role="status"
         aria-live="polite"
@@ -406,11 +428,93 @@ export function createApsisTurnProcessSlot(
         ? useChat(snapshot => deriveLiveTurnPhase(snapshot, shouldInspectLive, targetTurn))
         : deriveLiveTurnPhase(undefined, shouldInspectLive, targetTurn)
 
+    const anchorRef = useRef<HTMLSpanElement | null>(null)
+    const [tailPortalHost, setTailPortalHost] = useState<HTMLSpanElement | null>(null)
+    const shouldMountTailOrb = !isClosed && sessionRunning && !livePhase.isStreamingProse
+
+    // W-23: Anchor the live Apsis thinking orb at DSH's tail `[data-chat-running]` slot
+    // so long multi-step tool chains keep the orbital indicator visible right below the
+    // newest active step instead of scrolling out of view above the step list.
+    useIsomorphicLayoutEffect(() => {
+      if (!shouldMountTailOrb || typeof document === 'undefined') {
+        setTailPortalHost(null)
+        return
+      }
+      const anchorEl = anchorRef.current
+      if (!anchorEl || typeof anchorEl.closest !== 'function') {
+        setTailPortalHost(null)
+        return
+      }
+      const flowEl = anchorEl.closest<HTMLElement>('[data-chat-flow]')
+      if (!flowEl || typeof flowEl.querySelector !== 'function') {
+        setTailPortalHost(null)
+        return
+      }
+
+      let boundRunningEl: HTMLElement | null = null
+      let portalHost: HTMLSpanElement | null = null
+
+      const detachTailHost = (): void => {
+        if (portalHost) {
+          portalHost.remove()
+          portalHost = null
+        }
+        if (boundRunningEl) {
+          boundRunningEl.removeAttribute('data-apsis-tail-orb-host')
+          boundRunningEl = null
+        }
+        setTailPortalHost(null)
+      }
+
+      const syncTailHost = (): void => {
+        const runningEl = flowEl.querySelector<HTMLElement>(
+          '[data-chat-running]:not([data-holding])',
+        )
+        if (!runningEl) {
+          if (boundRunningEl || portalHost) {
+            detachTailHost()
+          }
+          return
+        }
+        if (runningEl === boundRunningEl && portalHost && portalHost.isConnected) {
+          return
+        }
+        detachTailHost()
+        boundRunningEl = runningEl
+        boundRunningEl.setAttribute('data-apsis-tail-orb-host', 'true')
+        portalHost = document.createElement('span')
+        portalHost.className = styles.tailPortalHost ?? ''
+        portalHost.setAttribute('data-apsis-tail-orb-portal', 'true')
+        boundRunningEl.appendChild(portalHost)
+        setTailPortalHost(portalHost)
+      }
+
+      syncTailHost()
+
+      let observer: MutationObserver | null = null
+      if (typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          syncTailHost()
+        })
+        observer.observe(flowEl, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-holding'],
+        })
+      }
+
+      return () => {
+        observer?.disconnect()
+        detachTailHost()
+      }
+    }, [shouldMountTailOrb])
+
     if (!isClosed) {
       if (!sessionRunning) {
         return null
       }
-      return (
+      const liveView = (
         <ApsisTurnProcessView
           status="running"
           isStreamingProse={livePhase.isStreamingProse}
@@ -421,8 +525,23 @@ export function createApsisTurnProcessSlot(
               : t('chat.process.step.thinkingRunning')
           }
           turn={targetTurn}
+          placement={tailPortalHost ? 'tail' : 'inline'}
           t={t}
         />
+      )
+      return (
+        <>
+          <span
+            ref={anchorRef}
+            className={styles.tailAnchor}
+            data-apsis-turn-running="true"
+            data-apsis-streaming-prose={livePhase.isStreamingProse ? 'true' : 'false'}
+            aria-hidden="true"
+          />
+          {tailPortalHost && typeof document !== 'undefined'
+            ? createPortal(liveView, tailPortalHost)
+            : liveView}
+        </>
       )
     }
 

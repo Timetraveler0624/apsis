@@ -193,7 +193,27 @@ export interface AtlasDraggingPlanetState {
   readonly isArchived: boolean
   screenX: number
   screenY: number
-  pullState: 'none' | 'horizon' | 'singularity'
+  /** Initial pointer-to-planet-center offset eased smoothly to zero during drag. */
+  offsetX?: number
+  offsetY?: number
+  pullState: 'none' | 'horizon' | 'singularity' | 'escape'
+}
+
+export interface AtlasPlanetSnapBackState {
+  readonly id: string
+  readonly isArchived: boolean
+  readonly mode: 'return' | 'capture' | 'escape'
+  /** Current animated screen position in CSS pixels. */
+  x: number
+  y: number
+  /** Screen-space velocity (CSS px / s) for damped spring return or radial escape launch. */
+  vx: number
+  vy: number
+  /** Target sink coordinates (CSS px) for `capture` or Black Hole center for `escape`. */
+  sinkX: number
+  sinkY: number
+  /** Elapsed time in seconds since release. */
+  elapsed: number
 }
 
 export interface AtlasWindowGeometry {

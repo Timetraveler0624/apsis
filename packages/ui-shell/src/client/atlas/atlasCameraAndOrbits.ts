@@ -41,6 +41,7 @@ import type {
   AtlasDraggingPlanetState,
   AtlasHitTarget,
   AtlasLens,
+  AtlasPlanetSnapBackState,
   AtlasProjectedPoint,
   AtlasRgb01,
   AtlasSessionNode,
@@ -63,12 +64,16 @@ export interface AtlasDrawItemBody {
   readonly alpha: number
   readonly pulse: number
   readonly flags: number
+  /** Optional tidal elongation vector in screen-up coordinates (length = stretch amount, non-zero only while pulled by a Black Hole). */
+  readonly stretch?: readonly [number, number]
 }
 
 export const ATLAS_BH_QUAD_RS = 14.8
 export const ATLAS_BH_DISK_OUTER_RS = 11.0
 export const ATLAS_BH_SYSTEM_RS = 0.80
 export const ATLAS_BH_GALAXY_RS = 1.32
+export const ATLAS_PLANET_CAPTURE_DUR = 0.25
+export const ATLAS_PLANET_ESCAPE_DUR = 0.28
 
 export interface AtlasDrawItemBlackHole {
   readonly kind: 'blackhole'
@@ -82,10 +87,311 @@ export interface AtlasDrawItemBlackHole {
   readonly worldRs: number
   /** Screen-radius adaptive geodesic raymarch step budget for 60/144fps LOD. */
   readonly maxSteps: number
+  /** Optional custom right-handed local frame (defaults to shared `BH_LOCAL_X/Y/Z`). */
+  readonly localBasis?: {
+    readonly x: AtlasVec3
+    readonly y: AtlasVec3
+    readonly z: AtlasVec3
+  }
+  /** Optional pull/danger/opacity overrides (used by the bottom-right physical Black Hole portal). */
+  readonly pullOverride?: number
+  readonly dangerOverride?: number
+  readonly opacity?: number
   readonly nScreen: readonly [number, number]
   readonly diskTilt: number
   readonly diskSign: number
   readonly hover: number
+}
+
+export interface AtlasEdgePortalGeometry {
+  readonly x: number
+  readonly y: number
+  readonly basePxR: number
+  readonly horizonRadius: number
+  readonly singularityRadius: number
+}
+
+/**
+ * Single source of truth for the on-demand bottom-right physical Black Hole portal
+ * center and capture radii (aligned 1:1 with `--apsis-atlas-portal-offset` / `size`).
+ */
+export function computeEdgePortalGeometry(
+  viewportW: number,
+  viewportH: number,
+): AtlasEdgePortalGeometry {
+  const inset = clamp(Math.min(viewportW, viewportH) * 0.22, 92, 130)
+  const scale = inset / 130
+  return {
+    x: viewportW - inset,
+    y: viewportH - inset,
+    basePxR: 134 * scale,
+    horizonRadius: 112 * scale,
+    singularityRadius: 42 * scale,
+  }
+}
+
+export interface AtlasPlanetDragPullResult {
+  readonly pullState: 'none' | 'horizon' | 'singularity' | 'escape'
+  readonly sinkX: number
+  readonly sinkY: number
+  readonly distToSink: number
+  readonly horizonRadius: number
+  readonly singularityRadius: number
+  /** Outer escape boundary horizontal/vertical semi-axes (CSS px) when dragging an archived planet inside `ATLAS_BLACKHOLE_ID`, or `null` otherwise. */
+  readonly escapeRx: number | null
+  readonly escapeRy: number | null
+  /** Continuous gravitational pull intensity `[0..1]` driving tidal stretch, lighting, and scale tightening. */
+  readonly pullProgress: number
+}
+
+/**
+ * Resolves archive (`horizon`), delete (`singularity`), and Black Hole restore (`escape`) zones
+ * against either the central physical Black Hole (inside `ATLAS_BLACKHOLE_ID`) or the bottom-right
+ * physical Black Hole portal (in any regular star system).
+ */
+export function resolvePlanetDragPullState(input: {
+  readonly dragX: number
+  readonly dragY: number
+  readonly activeSystemId: string | null
+  readonly viewportW: number
+  readonly viewportH: number
+  readonly bhScreenPos?: AtlasProjectedPoint | null
+  readonly bhPxR?: number
+  readonly isArchived?: boolean
+}): AtlasPlanetDragPullResult {
+  const {
+    dragX,
+    dragY,
+    activeSystemId,
+    viewportW,
+    viewportH,
+    bhScreenPos,
+    bhPxR,
+    isArchived = false,
+  } = input
+  let sinkX: number
+  let sinkY: number
+  let horizonRadius: number
+  let singularityRadius: number
+  let escapeRx: number | null = null
+  let escapeRy: number | null = null
+
+  if (activeSystemId === ATLAS_BLACKHOLE_ID) {
+    if (bhScreenPos?.visible) {
+      sinkX = bhScreenPos.x
+      sinkY = bhScreenPos.y
+      const r = bhPxR ?? 180
+      singularityRadius = clamp(r * 0.24, 34, 72)
+      horizonRadius = clamp(r * 0.66, 94, 168)
+      if (isArchived) {
+        const maxRy = viewportH * 0.43
+        const minRy = Math.min(Math.max(horizonRadius + 46, 188), maxRy)
+        escapeRy = clamp(Math.max(r * 1.08, viewportH * 0.36), minRy, Math.max(minRy, maxRy))
+        const maxRx = viewportW * 0.44
+        const minRx = Math.min(escapeRy, maxRx)
+        // Wide ellipse encloses both inclined archived orbit rings (r = 15.8) so planets at the east/west apex never false-trigger on grab
+        escapeRx = clamp(Math.max(r * 1.52, viewportW * 0.34), minRx, Math.max(minRx, maxRx))
+      }
+    } else {
+      sinkX = viewportW * 0.5
+      sinkY = viewportH * 0.5
+      singularityRadius = 0
+      horizonRadius = 0
+      if (isArchived) {
+        escapeRx = viewportW * 0.40
+        escapeRy = viewportH * 0.38
+      }
+    }
+  } else {
+    const portal = computeEdgePortalGeometry(viewportW, viewportH)
+    sinkX = portal.x
+    sinkY = portal.y
+    singularityRadius = portal.singularityRadius
+    horizonRadius = portal.horizonRadius
+  }
+
+  const dx = dragX - sinkX
+  const dy = dragY - sinkY
+  const distToSink = Math.hypot(dx, dy)
+  const escapedBoundary =
+    escapeRx !== null &&
+    escapeRy !== null &&
+    escapeRx > 1 &&
+    escapeRy > 1 &&
+    Math.hypot(dx / escapeRx, dy / escapeRy) > 1.0
+
+  const pullState: 'none' | 'horizon' | 'singularity' | 'escape' =
+    singularityRadius > 0 && distToSink < singularityRadius
+      ? 'singularity'
+      : escapedBoundary
+        ? 'escape'
+        : horizonRadius > 0 && distToSink < horizonRadius
+          ? 'horizon'
+          : 'none'
+  const outerInfluence = horizonRadius * 1.48
+  const pullProgress =
+    pullState === 'escape' || horizonRadius <= 0
+      ? 0
+      : clamp(
+          1 - (distToSink - singularityRadius) / Math.max(1, outerInfluence - singularityRadius),
+          0,
+          1,
+        )
+
+  return {
+    pullState,
+    sinkX,
+    sinkY,
+    distToSink,
+    horizonRadius,
+    singularityRadius,
+    escapeRx,
+    escapeRy,
+    pullProgress,
+  }
+}
+
+/**
+ * Constructs a localized physical Schwarzschild Black Hole draw item anchored to the
+ * bottom-right corner using the active camera's perspective rays so the live `uSkyCube`
+ * seamlessly gravitationally lenses the actual background cosmos behind the corner.
+ */
+export function computeEdgePortalDrawItem(input: {
+  readonly camBasis: AtlasCameraBasis
+  readonly viewportW: number
+  readonly viewportH: number
+  readonly reveal: number
+  readonly pull: number
+  readonly danger: number
+}): AtlasDrawItemBlackHole {
+  const { camBasis, viewportW, viewportH, reveal, pull, danger } = input
+  const portal = computeEdgePortalGeometry(viewportW, viewportH)
+  const ndcX = (portal.x / Math.max(1, viewportW)) * 2 - 1
+  const ndcY = 1 - (portal.y / Math.max(1, viewportH)) * 2
+  const aspect = viewportW / Math.max(1, viewportH)
+
+  // Non-normalized ray along main camera frustum so `camFwd` projection equals `1` (exact screen lock)
+  const rayVec = add3(
+    add3(camBasis.camFwd, scale3(camBasis.camRight, ndcX * aspect * TAN_HALF_FOV)),
+    scale3(camBasis.camUp, ndcY * TAN_HALF_FOV),
+  )
+  const secTheta = len3(rayVec)
+  const viewFwd = scale3(rayVec, 1 / Math.max(secTheta, 1e-4))
+  const viewBack = scale3(viewFwd, -1)
+
+  // Right-handed screen-aligned basis `(vRight, vUp, viewBack)` with `cross(vRight, vUp) === viewBack`
+  const vRight = normalize3(cross3(viewFwd, camBasis.camUp))
+  const vUp = normalize3(cross3(vRight, viewFwd))
+
+  // Subtle -9° roll angling the approaching bright Doppler wing toward the starfield, +12° Gargantua tilt
+  const roll = -0.16
+  const cr = Math.cos(roll)
+  const sr = Math.sin(roll)
+  const rX = add3(scale3(vRight, cr), scale3(vUp, sr))
+  const rY = add3(scale3(vRight, -sr), scale3(vUp, cr))
+
+  const tilt = 0.21
+  const ct = Math.cos(tilt)
+  const st = Math.sin(tilt)
+  const localX: AtlasVec3 = rX
+  const localY: AtlasVec3 = add3(scale3(rY, ct), scale3(viewBack, st))
+  const localZ: AtlasVec3 = add3(scale3(viewBack, ct), scale3(rY, -st))
+
+  const smoothReveal = clamp(reveal, 0, 1)
+  const easedScale = 0.62 + 0.38 * (1 - (1 - smoothReveal) * (1 - smoothReveal))
+  const reactiveScale = 1 + clamp(pull, 0, 1) * 0.08 + clamp(danger, 0, 1) * 0.07
+  const pxR = portal.basePxR * easedScale * reactiveScale
+
+  const virtualDist = 28.0
+  const worldPos = add3(camBasis.camPos, scale3(rayVec, virtualDist))
+  const pxPerUnit = (viewportH * 0.5) / (TAN_HALF_FOV * virtualDist)
+  const worldRs = pxR / Math.max(ATLAS_BH_QUAD_RS * pxPerUnit * secTheta * 1.08, 1e-4)
+
+  const nScrX = dot3(localY, camBasis.camRight)
+  const nScrY = dot3(localY, camBasis.camUp)
+  const nLen = Math.hypot(nScrX, nScrY) || 1
+
+  return {
+    kind: 'blackhole',
+    vz: 0.02,
+    ndcX,
+    ndcY,
+    pxR,
+    worldPos,
+    worldRs,
+    maxSteps: 112,
+    localBasis: { x: localX, y: localY, z: localZ },
+    pullOverride: clamp(pull, 0, 1),
+    dangerOverride: clamp(danger, 0, 1),
+    opacity: smoothReveal,
+    nScreen: [nScrX / nLen, nScrY / nLen],
+    diskTilt: Math.sin(tilt),
+    diskSign: 1.0,
+    hover: clamp(pull, 0, 1) * 0.65,
+  }
+}
+
+/**
+ * Advances a released planet's smooth damped-spring return (~300ms) or archive capture spiral (~250ms).
+ * Returns `null` once settled so the planet hands control back to its live 3D orbital projection.
+ */
+export function stepPlanetSnapBack(input: {
+  readonly snap: AtlasPlanetSnapBackState
+  readonly dt: number
+  readonly targetX: number
+  readonly targetY: number
+  readonly reducedMotion: boolean
+}): AtlasPlanetSnapBackState | null {
+  const { snap, dt, targetX, targetY, reducedMotion } = input
+  if (reducedMotion || dt <= 0) {
+    return reducedMotion ? null : snap
+  }
+  const safeDt = Math.min(dt, 0.05)
+  snap.elapsed += safeDt
+
+  if (snap.mode === 'capture') {
+    if (snap.elapsed >= ATLAS_PLANET_CAPTURE_DUR) return null
+    const remain = Math.max(0.016, ATLAS_PLANET_CAPTURE_DUR - snap.elapsed)
+    const pullAlpha = 1 - Math.exp(-(safeDt / remain) * 3.4)
+    const dx = snap.sinkX - snap.x
+    const dy = snap.sinkY - snap.y
+    // Gentle prograde spiral curl as the planet plunges toward the singularity
+    const curl = safeDt * 2.6
+    snap.x += dx * pullAlpha - dy * curl * 0.22
+    snap.y += dy * pullAlpha + dx * curl * 0.22
+    return snap
+  }
+
+  if (snap.mode === 'escape') {
+    if (snap.elapsed >= ATLAS_PLANET_ESCAPE_DUR) return null
+    const accel = 1 + safeDt * 5.2
+    snap.vx *= accel
+    snap.vy *= accel
+    snap.x += snap.vx * safeDt
+    snap.y += snap.vy * safeDt
+    return snap
+  }
+
+  // Damped harmonic spring (ζ ≈ 0.81): crisp ~300ms return with subtle organic settle
+  const subSteps = 2
+  const h = safeDt / subSteps
+  const stiffness = 340
+  const damping = 30
+  for (let i = 0; i < subSteps; i += 1) {
+    const ax = (targetX - snap.x) * stiffness - snap.vx * damping
+    const ay = (targetY - snap.y) * stiffness - snap.vy * damping
+    snap.vx += ax * h
+    snap.vy += ay * h
+    snap.x += snap.vx * h
+    snap.y += snap.vy * h
+  }
+
+  const dist = Math.hypot(targetX - snap.x, targetY - snap.y)
+  const speed = Math.hypot(snap.vx, snap.vy)
+  if (snap.elapsed >= 0.48 || (dist < 0.75 && speed < 18)) {
+    return null
+  }
+  return snap
 }
 
 export interface AtlasBlackHoleFrameParams {
@@ -164,6 +470,29 @@ export interface AtlasDustInstance {
   readonly alpha: number
 }
 
+export interface AtlasDraggedPlanetAnchor {
+  readonly id: string
+  readonly isArchived: boolean
+  readonly homeX: number
+  readonly homeY: number
+  readonly homeVisible: boolean
+  readonly homePxR: number
+  readonly drawX: number
+  readonly drawY: number
+  readonly drawPxR: number
+  readonly sinkX: number
+  readonly sinkY: number
+  readonly escapeRx: number | null
+  readonly escapeRy: number | null
+  readonly escapeTargetName?: string
+  readonly escapeTargetRgb?: AtlasRgb01
+  readonly pullState: 'none' | 'horizon' | 'singularity' | 'escape'
+  readonly pullProgress: number
+  readonly mode: 'drag' | 'return' | 'capture' | 'escape'
+  readonly captureT: number
+  readonly escapeT: number
+}
+
 export interface AtlasSceneFramePlan {
   readonly drawList: AtlasDrawItem[]
   readonly dustInstances: AtlasDustInstance[]
@@ -172,6 +501,7 @@ export interface AtlasSceneFramePlan {
   readonly sysPxRadiusMap: ReadonlyMap<string, number>
   readonly sysSessionCounts: ReadonlyMap<string, number>
   readonly sysMatchCounts: ReadonlyMap<string, number>
+  readonly draggedPlanetAnchor: AtlasDraggedPlanetAnchor | null
   readonly activePlanetsProj: readonly {
     readonly s: AtlasSessionNode
     readonly c: AtlasBodyOrbitState
@@ -207,6 +537,10 @@ export interface AtlasHudLabels {
   readonly systemCenterSessions: (name: string, count: number) => string
   readonly kuiperBeltTag: (count: number) => string
   readonly clusterName: (count: number) => { readonly name: string; readonly detail: string }
+  readonly releaseDelete?: string
+  readonly escapeHint?: string
+  readonly releaseRestore?: (systemName: string) => string
+  readonly releaseRestoreFallback?: string
 }
 
 export function computeCameraBasis(cam: AtlasCameraState): AtlasCameraBasis {
@@ -521,11 +855,13 @@ export interface StepPhysicsInput {
   readonly lens: AtlasLens
   readonly bodyPosCache: Map<string, AtlasBodyOrbitState>
   readonly tier: AtlasTier
+  readonly activeSystemId?: string | null
   readonly activePlanetId: string | null
   readonly hasOpenWindow: boolean
   readonly hoveredKind: AtlasHitTarget['kind'] | null
   readonly inspectingMoon: boolean
   readonly draggingPlanet: AtlasDraggingPlanetState | null
+  readonly planetSnapBack?: AtlasPlanetSnapBackState | null
   readonly pointerActive: boolean
   readonly cam: AtlasCameraState
   readonly targetCam: AtlasCameraState
@@ -537,6 +873,9 @@ export interface StepPhysicsInput {
     bhPull: number
     bhDanger: number
     morphFlash: number
+    portalReveal?: number
+    portalPull?: number
+    portalDanger?: number
   }
 }
 
@@ -632,15 +971,52 @@ export function stepAtlasPhysics(input: StepPhysicsInput): AtlasCameraBasis {
   cam.pitch = lerp(cam.pitch, targetCam.pitch, camEase)
   cam.dist = lerp(cam.dist, targetCam.dist, camEase)
 
+  // Gently decay initial grab offset so dragged sphere centers naturally under cursor without snapping
+  if (input.draggingPlanet) {
+    const offEase = reducedMotion ? 1.0 : 1 - Math.exp(-dt * 18.0)
+    if (input.draggingPlanet.offsetX !== undefined) {
+      input.draggingPlanet.offsetX = lerp(input.draggingPlanet.offsetX, 0, offEase)
+      if (Math.abs(input.draggingPlanet.offsetX) < 0.05) input.draggingPlanet.offsetX = 0
+    }
+    if (input.draggingPlanet.offsetY !== undefined) {
+      input.draggingPlanet.offsetY = lerp(input.draggingPlanet.offsetY, 0, offEase)
+      if (Math.abs(input.draggingPlanet.offsetY) < 0.05) input.draggingPlanet.offsetY = 0
+    }
+  }
+
+  const inBhSys = input.activeSystemId === ATLAS_BLACKHOLE_ID
+  const useCentralBhPull = input.activeSystemId === undefined || inBhSys
   const pullTarget =
-    input.draggingPlanet?.pullState === 'horizon'
+    useCentralBhPull && input.draggingPlanet?.pullState === 'horizon'
       ? 0.85
-      : input.draggingPlanet?.pullState === 'singularity'
+      : useCentralBhPull && input.draggingPlanet?.pullState === 'singularity'
         ? 1.0
         : 0.0
-  const dangerTarget = input.draggingPlanet?.pullState === 'singularity' ? 1.0 : 0.0
+  const dangerTarget =
+    useCentralBhPull && input.draggingPlanet?.pullState === 'singularity' ? 1.0 : 0.0
   state.bhPull = lerp(state.bhPull, pullTarget, ease)
   state.bhDanger = lerp(state.bhDanger, dangerTarget, ease)
+
+  // Localized bottom-right physical Black Hole portal reveal & gravity feedback (active outside BH system)
+  const capturingInCorner = !inBhSys && input.planetSnapBack?.mode === 'capture'
+  const portalTarget = (!inBhSys && input.draggingPlanet !== null) || capturingInCorner ? 1.0 : 0.0
+  const portalPullTarget = capturingInCorner
+    ? 0.92
+    : !inBhSys && input.draggingPlanet?.pullState === 'horizon'
+      ? 0.88
+      : !inBhSys && input.draggingPlanet?.pullState === 'singularity'
+        ? 1.0
+        : 0.0
+  const portalDangerTarget =
+    !inBhSys && input.draggingPlanet?.pullState === 'singularity' ? 1.0 : 0.0
+  const portalEase = reducedMotion
+    ? 1.0
+    : 1 - Math.exp(-dt * (portalTarget > 0.5 ? 14.0 : 11.0))
+  const nextReveal = lerp(state.portalReveal ?? 0, portalTarget, portalEase)
+  state.portalReveal = nextReveal < 0.004 && portalTarget === 0 ? 0 : nextReveal
+  state.portalPull = lerp(state.portalPull ?? 0, portalPullTarget, reducedMotion ? 1.0 : ease)
+  state.portalDanger = lerp(state.portalDanger ?? 0, portalDangerTarget, reducedMotion ? 1.0 : ease)
+
   state.morphFlash = Math.max(0, state.morphFlash - dt * 1.1)
 
   return computeCameraBasis(cam)
@@ -665,6 +1041,11 @@ export interface BuildScenePlanInput {
   readonly timeSec: number
   readonly reducedMotion?: boolean
   readonly warmRgb: AtlasRgb01
+  readonly draggingPlanet?: AtlasDraggingPlanetState | null
+  readonly planetSnapBack?: AtlasPlanetSnapBackState | null
+  readonly portalReveal?: number
+  readonly portalPull?: number
+  readonly portalDanger?: number
 }
 
 export interface BuildScenePlanFullInput extends BuildScenePlanInput {
@@ -698,6 +1079,11 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     moonClock,
     warmRgb,
     searchIndex,
+    draggingPlanet = null,
+    planetSnapBack = null,
+    portalReveal = 0,
+    portalPull = 0,
+    portalDanger = 0,
   } = input
 
   const systems = getActiveStarSystems(universe, lens)
@@ -714,6 +1100,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
   const sysDistMap = new Map<string, number>()
   const sysSessionCounts = resolvedIndex.sysSessionCounts
   const sysMatchCounts = resolvedIndex.sysMatchCounts
+  let draggedPlanetAnchor: AtlasDraggedPlanetAnchor | null = null
 
   // 1. Star Systems & Black Hole
   for (const sys of systems) {
@@ -825,6 +1212,371 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     }
   }
 
+  // Shared helper resolving lifted 3D sphere drag / spring snap-back / archive capture visuals
+  const bhSysProj = sysProjMap.get(ATLAS_BLACKHOLE_ID) ?? null
+  const bhSysPxR = sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID)
+  const activeSnap =
+    planetSnapBack && (!draggingPlanet || draggingPlanet.id !== planetSnapBack.id)
+      ? planetSnapBack
+      : null
+
+  const applyPlanetDragOverride = (params: {
+    readonly id: string
+    readonly isArchived: boolean
+    readonly homePr: AtlasProjectedPoint
+    readonly origPxR: number
+    readonly origCol: AtlasRgb01
+    readonly vividCol?: AtlasRgb01
+    readonly escapeTargetName?: string
+    readonly escapeTargetRgb?: AtlasRgb01
+    readonly origAccent: AtlasRgb01
+    readonly origLightDir: AtlasVec3
+    readonly origAlpha: number
+    readonly origPulse: number
+  }): {
+    readonly active: boolean
+    readonly pr: AtlasProjectedPoint
+    readonly vz: number
+    readonly pxR: number
+    readonly col: AtlasRgb01
+    readonly accent: AtlasRgb01
+    readonly lightDir: AtlasVec3
+    readonly alpha: number
+    readonly pulse: number
+    readonly stretch?: readonly [number, number]
+  } => {
+    const isDrag = draggingPlanet !== null && draggingPlanet.id === params.id
+    const isSnap =
+      activeSnap !== null &&
+      activeSnap.id === params.id &&
+      (params.isArchived || activeSnap.mode !== 'escape')
+    if (!isDrag && !isSnap) {
+      return {
+        active: false,
+        pr: params.homePr,
+        vz: params.homePr.vz,
+        pxR: params.origPxR,
+        col: params.origCol,
+        accent: params.origAccent,
+        lightDir: params.origLightDir,
+        alpha: params.origAlpha,
+        pulse: params.origPulse,
+      }
+    }
+
+    const safeW = Math.max(1, viewportW)
+    const safeH = Math.max(1, viewportH)
+    const vividCol = params.vividCol ?? params.origCol
+    const escapeAccent = params.escapeTargetRgb ?? vividCol
+
+    if (isDrag && draggingPlanet) {
+      const baseX = draggingPlanet.screenX + (draggingPlanet.offsetX ?? 0)
+      const baseY = draggingPlanet.screenY + (draggingPlanet.offsetY ?? 0)
+      const pullRes = resolvePlanetDragPullState({
+        dragX: baseX,
+        dragY: baseY,
+        activeSystemId,
+        viewportW,
+        viewportH,
+        bhScreenPos: bhSysProj,
+        bhPxR: bhSysPxR,
+        isArchived: params.isArchived,
+      })
+      const isDanger = draggingPlanet.pullState === 'singularity'
+      const isHorizon = draggingPlanet.pullState === 'horizon'
+      const isEscape = draggingPlanet.pullState === 'escape'
+      const jitterAmp = isDanger && !reducedMotion ? 1.15 : 0
+      const drawX = baseX + (jitterAmp > 0 ? Math.sin(timeSec * 52) * jitterAmp : 0)
+      const drawY = baseY + (jitterAmp > 0 ? Math.cos(timeSec * 61) * jitterAmp : 0)
+      const drawNdcX = (drawX / safeW) * 2 - 1
+      const drawNdcY = 1 - (drawY / safeH) * 2
+
+      const liftedPxR = clamp(Math.max(params.origPxR * 1.14, 24), 24, 96)
+      const tighten = isDanger ? 0.76 : isHorizon ? 0.89 : isEscape ? 1.08 : 1.0
+      const drawPxR = isEscape
+        ? liftedPxR * tighten
+        : liftedPxR * lerp(1.0, tighten, pullRes.pullProgress)
+
+      // Shift Fresnel rim & specular lighting toward the Black Hole's glowing accretion disk
+      const toSinkX = pullRes.sinkX - drawX
+      const toSinkYUp = -(pullRes.sinkY - drawY)
+      const toSinkLen = Math.hypot(toSinkX, toSinkYUp)
+      const lightWeight = isEscape ? 0 : clamp(pullRes.pullProgress * 1.12, 0, 0.92)
+      let lightDir = isEscape ? ([-0.25, 0.38, 0.89] as AtlasVec3) : params.origLightDir
+      if (toSinkLen > 2 && lightWeight > 0.02) {
+        const sinkLight = normalize3([toSinkX, toSinkYUp, 68])
+        lightDir = normalize3([
+          lerp(params.origLightDir[0], sinkLight[0], lightWeight),
+          lerp(params.origLightDir[1], sinkLight[1], lightWeight),
+          lerp(params.origLightDir[2], sinkLight[2], lightWeight),
+        ])
+      }
+
+      // Volume-preserving tidal elongation toward the Black Hole inside gravitational influence
+      let stretch: readonly [number, number] | undefined
+      if (!isEscape && toSinkLen > 3 && pullRes.pullProgress > 0.08) {
+        const stretchAmt = isDanger
+          ? lerp(0.16, 0.26, pullRes.pullProgress)
+          : lerp(0.0, 0.16, pullRes.pullProgress)
+        stretch = [(toSinkX / toSinkLen) * stretchAmt, (toSinkYUp / toSinkLen) * stretchAmt]
+      }
+
+      const dangerRed = ATLAS_CHROME_RGB.dangerRed
+      let col: AtlasRgb01 = params.origCol
+      if (isDanger) {
+        col = [
+          lerp(params.origCol[0], dangerRed[0], 0.54),
+          lerp(params.origCol[1], dangerRed[1], 0.54),
+          lerp(params.origCol[2], dangerRed[2], 0.54),
+        ]
+      } else if (isEscape) {
+        // Reawaken archived planet back to its full vivid partner color once outside escape boundary
+        col = vividCol
+      } else if (params.isArchived && pullRes.escapeRx !== null && pullRes.escapeRy !== null) {
+        // Gradually re-infuse vivid color as the archived planet nears the elliptical escape boundary
+        const boundaryNorm = Math.hypot(
+          (drawX - pullRes.sinkX) / Math.max(1, pullRes.escapeRx),
+          (drawY - pullRes.sinkY) / Math.max(1, pullRes.escapeRy),
+        )
+        const approach = clamp((boundaryNorm - 0.45) / 0.55, 0, 1)
+        const wake = approach * 0.42
+        col = [
+          lerp(params.origCol[0], vividCol[0], wake),
+          lerp(params.origCol[1], vividCol[1], wake),
+          lerp(params.origCol[2], vividCol[2], wake),
+        ]
+      }
+      const accent: AtlasRgb01 = isDanger ? dangerRed : isEscape ? escapeAccent : warmRgb
+      const pulse = Math.max(
+        params.origPulse,
+        isDanger ? 1.25 : isEscape ? 1.18 : isHorizon ? 1.0 : 0.72,
+      )
+
+      draggedPlanetAnchor = {
+        id: params.id,
+        isArchived: params.isArchived,
+        homeX: params.homePr.x,
+        homeY: params.homePr.y,
+        homeVisible: params.homePr.visible && params.homePr.onScreen,
+        homePxR: params.origPxR,
+        drawX,
+        drawY,
+        drawPxR,
+        sinkX: pullRes.sinkX,
+        sinkY: pullRes.sinkY,
+        escapeRx: pullRes.escapeRx,
+        escapeRy: pullRes.escapeRy,
+        ...(params.escapeTargetName ? { escapeTargetName: params.escapeTargetName } : {}),
+        ...(params.escapeTargetRgb ? { escapeTargetRgb: params.escapeTargetRgb } : {}),
+        pullState: draggingPlanet.pullState,
+        pullProgress: pullRes.pullProgress,
+        mode: 'drag',
+        captureT: 0,
+        escapeT: 0,
+      }
+
+      return {
+        active: true,
+        pr: {
+          visible: true,
+          onScreen: true,
+          x: drawX,
+          y: drawY,
+          ndcX: drawNdcX,
+          ndcY: drawNdcY,
+          vz: 0.01,
+          pxPerUnit: params.homePr.pxPerUnit,
+        },
+        vz: 0.01,
+        pxR: drawPxR,
+        col,
+        accent,
+        lightDir,
+        alpha: Math.max(params.origAlpha, 0.96),
+        pulse,
+        ...(stretch ? { stretch } : {}),
+      }
+    }
+
+    // Active snap-back (`return` spring, `capture` archive plunge, or `escape` restore launch)
+    const snap = activeSnap!
+    const drawX = snap.x
+    const drawY = snap.y
+    const drawNdcX = (drawX / safeW) * 2 - 1
+    const drawNdcY = 1 - (drawY / safeH) * 2
+
+    if (snap.mode === 'escape') {
+      const t = clamp(snap.elapsed / ATLAS_PLANET_ESCAPE_DUR, 0, 1)
+      const fadeStart = clamp((t - 0.34) / 0.66, 0, 1)
+      const fadeAlpha = 1 - fadeStart * fadeStart * (3 - 2 * fadeStart)
+      const basePxR = clamp(Math.max(params.origPxR * 1.16, 26), 26, 92)
+      const drawPxR = basePxR * (1 - 0.28 * t)
+      const speedLen = Math.hypot(snap.vx, snap.vy)
+      const stretchAmt = 0.22 * (1 - t * 0.4)
+      const stretch: readonly [number, number] | undefined =
+        speedLen > 4
+          ? [(snap.vx / speedLen) * stretchAmt, (-snap.vy / speedLen) * stretchAmt]
+          : undefined
+
+      draggedPlanetAnchor = {
+        id: params.id,
+        isArchived: params.isArchived,
+        homeX: params.homePr.x,
+        homeY: params.homePr.y,
+        homeVisible: params.homePr.visible && params.homePr.onScreen,
+        homePxR: params.origPxR,
+        drawX,
+        drawY,
+        drawPxR,
+        sinkX: snap.sinkX,
+        sinkY: snap.sinkY,
+        escapeRx: null,
+        escapeRy: null,
+        ...(params.escapeTargetName ? { escapeTargetName: params.escapeTargetName } : {}),
+        ...(params.escapeTargetRgb ? { escapeTargetRgb: params.escapeTargetRgb } : {}),
+        pullState: 'escape',
+        pullProgress: 0,
+        mode: 'escape',
+        captureT: 0,
+        escapeT: t,
+      }
+
+      return {
+        active: true,
+        pr: {
+          visible: true,
+          onScreen: true,
+          x: drawX,
+          y: drawY,
+          ndcX: drawNdcX,
+          ndcY: drawNdcY,
+          vz: 0.012,
+          pxPerUnit: params.homePr.pxPerUnit,
+        },
+        vz: 0.012,
+        pxR: drawPxR,
+        col: vividCol,
+        accent: escapeAccent,
+        lightDir: [-0.25, 0.38, 0.89],
+        alpha: Math.max(params.origAlpha, 0.98) * fadeAlpha,
+        pulse: 1.2 * (1 - t * 0.35),
+        ...(stretch ? { stretch } : {}),
+      }
+    }
+
+    if (snap.mode === 'capture') {
+      const t = clamp(snap.elapsed / ATLAS_PLANET_CAPTURE_DUR, 0, 1)
+      const fadeStart = clamp((t - 0.42) / 0.58, 0, 1)
+      const fadeAlpha = 1 - fadeStart * fadeStart * (3 - 2 * fadeStart)
+      const basePxR = clamp(Math.max(params.origPxR * 1.05, 22), 22, 86)
+      const drawPxR = Math.max(5, basePxR * (1 - 0.82 * t * t))
+      const toSinkX = snap.sinkX - drawX
+      const toSinkYUp = -(snap.sinkY - drawY)
+      const toSinkLen = Math.hypot(toSinkX, toSinkYUp)
+      const stretchAmt = 0.28 * (1 - t * 0.35)
+      const stretch: readonly [number, number] | undefined =
+        toSinkLen > 2
+          ? [(toSinkX / toSinkLen) * stretchAmt, (toSinkYUp / toSinkLen) * stretchAmt]
+          : undefined
+
+      draggedPlanetAnchor = {
+        id: params.id,
+        isArchived: params.isArchived,
+        homeX: params.homePr.x,
+        homeY: params.homePr.y,
+        homeVisible: params.homePr.visible && params.homePr.onScreen,
+        homePxR: params.origPxR,
+        drawX,
+        drawY,
+        drawPxR,
+        sinkX: snap.sinkX,
+        sinkY: snap.sinkY,
+        escapeRx: null,
+        escapeRy: null,
+        pullState: 'horizon',
+        pullProgress: 1 - t,
+        mode: 'capture',
+        captureT: t,
+        escapeT: 0,
+      }
+
+      return {
+        active: true,
+        pr: {
+          visible: true,
+          onScreen: true,
+          x: drawX,
+          y: drawY,
+          ndcX: drawNdcX,
+          ndcY: drawNdcY,
+          vz: 0.012,
+          pxPerUnit: params.homePr.pxPerUnit,
+        },
+        vz: 0.012,
+        pxR: drawPxR,
+        col: [
+          lerp(params.origCol[0], warmRgb[0], 0.35 + t * 0.4),
+          lerp(params.origCol[1], warmRgb[1], 0.35 + t * 0.4),
+          lerp(params.origCol[2], warmRgb[2], 0.35 + t * 0.4),
+        ],
+        accent: warmRgb,
+        lightDir: params.origLightDir,
+        alpha: Math.max(params.origAlpha, 0.96) * fadeAlpha,
+        pulse: Math.max(params.origPulse, 1.05 * (1 - t * 0.4)),
+        ...(stretch ? { stretch } : {}),
+      }
+    }
+
+    // Damped spring return to live orbital anchor
+    const homeDist = params.homePr.visible
+      ? Math.hypot(drawX - params.homePr.x, drawY - params.homePr.y)
+      : 0
+    const liftFactor = clamp(homeDist / 90, 0, 1)
+    const drawPxR = lerp(params.origPxR, clamp(Math.max(params.origPxR * 1.12, 22), 22, 92), liftFactor)
+
+    draggedPlanetAnchor = {
+      id: params.id,
+      isArchived: params.isArchived,
+      homeX: params.homePr.x,
+      homeY: params.homePr.y,
+      homeVisible: params.homePr.visible && params.homePr.onScreen,
+      homePxR: params.origPxR,
+      drawX,
+      drawY,
+      drawPxR,
+      sinkX: params.homePr.x,
+      sinkY: params.homePr.y,
+      escapeRx: null,
+      escapeRy: null,
+      pullState: 'none',
+      pullProgress: 0,
+      mode: 'return',
+      captureT: 0,
+      escapeT: 0,
+    }
+
+    return {
+      active: true,
+      pr: {
+        visible: true,
+        onScreen: true,
+        x: drawX,
+        y: drawY,
+        ndcX: drawNdcX,
+        ndcY: drawNdcY,
+        vz: 0.015,
+        pxPerUnit: params.homePr.pxPerUnit,
+      },
+      vz: 0.015,
+      pxR: drawPxR,
+      col: params.origCol,
+      accent: params.origAccent,
+      lightDir: params.origLightDir,
+      alpha: Math.max(params.origAlpha, 0.94),
+      pulse: Math.max(params.origPulse, 0.55 * liftFactor),
+    }
+  }
+
   // 2. Active Planets, Instanced Kuiper Belt & Artifact Moons
   const activePlanetsProj: Array<{
     readonly s: AtlasSessionNode
@@ -854,17 +1606,20 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     if (!sys) continue
     const isInActiveSys = activeSystemId === c.sysId
     const matched = qActive ? (matchedSessionIds?.has(s.id) ?? false) : true
+    const isDragOrSnap =
+      (draggingPlanet !== null && draggingPlanet.id === s.id) ||
+      (activeSnap !== null && activeSnap.id === s.id && activeSnap.mode !== 'escape')
 
     const sysDist = sysDistMap.get(sys.id) ?? len3(sub3(camBasis.camPos, sys.pos))
     const sysReveal = isInActiveSys ? 1.0 : clamp((128 - sysDist) / 68, 0, 1)
-    if (sysReveal <= 0.02 && !(qActive && matched)) continue
+    if (!isDragOrSnap && sysReveal <= 0.02 && !(qActive && matched)) continue
 
     const pr = project3D([c.x, c.y, c.z], camBasis, viewportW, viewportH)
-    if (!pr.visible || !pr.onScreen) continue
+    if (!isDragOrSnap && (!pr.visible || !pr.onScreen)) continue
 
     const colRgb = cssColorToRgb01(s.partnerColor)
 
-    if (c.ringType === 'kuiper') {
+    if (c.ringType === 'kuiper' && !isDragOrSnap) {
       const withinDepth = c.kuiperAgeNorm <= 0.18 + depthNorm * 0.86
       let alpha = sysReveal * (withinDepth ? 0.48 - c.kuiperAgeNorm * 0.24 : 0.11)
       let pSize = c.size * (withinDepth ? 1.25 : 0.82)
@@ -933,36 +1688,58 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const dim = qActive && !matched ? 0.22 : 1.0
 
     const worldRadius = c.size * (isFocusedPlanet ? 1.18 : 1.0)
-    const pxR = clamp(worldRadius * 2.38 * pr.pxPerUnit, 11, isFocusedPlanet ? 112 : 44)
+    const basePxR = clamp(worldRadius * 2.38 * pr.pxPerUnit, 11, isFocusedPlanet ? 112 : 44)
+    const dragVis = applyPlanetDragOverride({
+      id: s.id,
+      isArchived: false,
+      homePr: pr,
+      origPxR: basePxR,
+      origCol: colRgb,
+      origAccent: warmRgb,
+      origLightDir: lightView,
+      origAlpha: sysReveal * dim,
+      origPulse: pulse,
+    })
+
     drawList.push({
       kind: 'body',
       mode: 1,
-      vz: pr.vz,
-      ndcX: pr.ndcX,
-      ndcY: pr.ndcY,
-      pxR,
-      col: colRgb,
-      accent: warmRgb,
-      lightDir: lightView,
-      alpha: sysReveal * dim,
-      pulse,
+      vz: dragVis.vz,
+      ndcX: dragVis.pr.ndcX,
+      ndcY: dragVis.pr.ndcY,
+      pxR: dragVis.pxR,
+      col: dragVis.col,
+      accent: dragVis.accent,
+      lightDir: dragVis.lightDir,
+      alpha: dragVis.alpha,
+      pulse: dragVis.pulse,
       flags: s.pinned || hasOpenWin ? 0.6 : 0.0,
+      ...(dragVis.stretch ? { stretch: dragVis.stretch } : {}),
     })
     hitTargets.push({
       kind: 'planet',
       id: s.id,
-      x: pr.x,
-      y: pr.y,
-      r: clamp(pxR * 0.44, 11, 46),
-      vz: pr.vz,
+      x: dragVis.pr.x,
+      y: dragVis.pr.y,
+      r: clamp(dragVis.pxR * 0.44, 11, 46),
+      vz: dragVis.vz,
       data: s,
-      isKuiper: false,
+      isKuiper: c.ringType === 'kuiper',
       isArchived: false,
     })
-    activePlanetsProj.push({ s, c, pr, pxR, matched, sysReveal, hasOpenWin })
+    activePlanetsProj.push({
+      s,
+      c,
+      pr: dragVis.pr,
+      pxR: dragVis.pxR,
+      matched,
+      sysReveal: dragVis.active ? Math.max(sysReveal, 0.96) : sysReveal,
+      hasOpenWin,
+    })
 
     if (isFocusedPlanet || (isInActiveSys && pr.vz < 18)) {
-      const moonReveal = isFocusedPlanet ? 1.0 : clamp((18 - pr.vz) / 8, 0, 1)
+      const moonRevealBase = isFocusedPlanet ? 1.0 : clamp((18 - pr.vz) / 8, 0, 1)
+      const moonReveal = dragVis.active ? moonRevealBase * 0.32 : moonRevealBase
       for (const m of c.moons) {
         const mAng = m.angle0 + moonClock * m.speed
         const mPos = orbitPoint([c.x, c.y, c.z], m.basis, m.radius, mAng)
@@ -1025,39 +1802,87 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     for (const s of universe.archivedSessions) {
       const c = bodyPosCache.get(s.id)
       if (!c) continue
+      const isDragOrSnap =
+        (draggingPlanet !== null && draggingPlanet.id === s.id) ||
+        (activeSnap !== null && activeSnap.id === s.id)
       const pr = project3D([c.x, c.y, c.z], camBasis, viewportW, viewportH)
-      if (!pr.visible || !pr.onScreen) continue
+      if (!isDragOrSnap && (!pr.visible || !pr.onScreen)) continue
       const colRgb = cssColorToRgb01(s.partnerColor)
       const isSel = activePlanetId === s.id
       const isHov = hovered?.kind === 'planet' && hovered.id === s.id
-      const pxR = clamp(c.size * 2.2 * pr.pxPerUnit, 10, isSel ? 76 : 34)
+      const basePxR = clamp(c.size * 2.2 * pr.pxPerUnit, 10, isSel ? 76 : 34)
+      const baseArchivedCol: AtlasRgb01 = [
+        colRgb[0] * 0.72 + 0.14,
+        colRgb[1] * 0.74 + 0.14,
+        colRgb[2] * 0.78 + 0.14,
+      ]
+      let escapeTargetName: string | undefined
+      let escapeTargetRgb: AtlasRgb01 | undefined
+      if (isDragOrSnap) {
+        const homeSysId = getSessionSystemId(universe, lens, { ...s, archived: false })
+        const homeSys = getStarSystemById(universe, lens, homeSysId)
+        if (homeSys && !homeSys.isBlackHole) {
+          escapeTargetName = homeSys.name
+          escapeTargetRgb = cssColorToRgb01(homeSys.color, colRgb)
+        }
+      }
+      const dragVis = applyPlanetDragOverride({
+        id: s.id,
+        isArchived: true,
+        homePr: pr,
+        origPxR: basePxR,
+        origCol: baseArchivedCol,
+        vividCol: colRgb,
+        ...(escapeTargetName ? { escapeTargetName } : {}),
+        ...(escapeTargetRgb ? { escapeTargetRgb } : {}),
+        origAccent: warmRgb,
+        origLightDir: [-0.35, 0.35, 0.85],
+        origAlpha: bhReveal * 0.9,
+        origPulse: isHov || isSel ? 0.85 : 0.1,
+      })
+
       drawList.push({
         kind: 'body',
         mode: 1,
-        vz: pr.vz,
-        ndcX: pr.ndcX,
-        ndcY: pr.ndcY,
-        pxR,
-        col: [colRgb[0] * 0.72 + 0.14, colRgb[1] * 0.74 + 0.14, colRgb[2] * 0.78 + 0.14],
-        accent: warmRgb,
-        lightDir: [-0.35, 0.35, 0.85],
-        alpha: bhReveal * 0.9,
-        pulse: isHov || isSel ? 0.85 : 0.1,
+        vz: dragVis.vz,
+        ndcX: dragVis.pr.ndcX,
+        ndcY: dragVis.pr.ndcY,
+        pxR: dragVis.pxR,
+        col: dragVis.col,
+        accent: dragVis.accent,
+        lightDir: dragVis.lightDir,
+        alpha: dragVis.alpha,
+        pulse: dragVis.pulse,
         flags: 0.0,
+        ...(dragVis.stretch ? { stretch: dragVis.stretch } : {}),
       })
       hitTargets.push({
         kind: 'planet',
         id: s.id,
-        x: pr.x,
-        y: pr.y,
-        r: clamp(pxR * 0.48, 12, 38),
-        vz: pr.vz,
+        x: dragVis.pr.x,
+        y: dragVis.pr.y,
+        r: clamp(dragVis.pxR * 0.48, 12, 38),
+        vz: dragVis.vz,
         data: s,
         isKuiper: false,
         isArchived: true,
       })
-      archivedProj.push({ s, c, pr, pxR })
+      archivedProj.push({ s, c, pr: dragVis.pr, pxR: dragVis.pxR })
     }
+  }
+
+  // 4. On-Demand Localized Bottom-Right Physical Black Hole Portal (zero extra WebGL contexts)
+  if (portalReveal > 0.004 && activeSystemId !== ATLAS_BLACKHOLE_ID) {
+    drawList.push(
+      computeEdgePortalDrawItem({
+        camBasis,
+        viewportW,
+        viewportH,
+        reveal: portalReveal,
+        pull: portalPull,
+        danger: portalDanger,
+      }),
+    )
   }
 
   // Sort back-to-front by view depth vz for seamless Premultiplied Alpha occlusion
@@ -1071,6 +1896,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     sysPxRadiusMap,
     sysSessionCounts,
     sysMatchCounts,
+    draggedPlanetAnchor,
     activePlanetsProj,
     kuiperLabels,
     activeMoonsProj,
@@ -1787,6 +2613,28 @@ const FONT_LABEL_12_5_MED = formatCanvasFont(500, 12.5, 'sans')
 const FONT_LABEL_13_MED = formatCanvasFont(500, 13, 'sans')
 const FONT_MONO_11 = formatCanvasFont(400, 11, 'mono')
 
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number,
+): void {
+  const r = Math.min(radius, width * 0.5, height * 0.5)
+  ctx.beginPath()
+  ctx.moveTo(x + r, y)
+  ctx.lineTo(x + width - r, y)
+  ctx.quadraticCurveTo(x + width, y, x + width, y + r)
+  ctx.lineTo(x + width, y + height - r)
+  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height)
+  ctx.lineTo(x + r, y + height)
+  ctx.quadraticCurveTo(x, y + height, x, y + height - r)
+  ctx.lineTo(x, y + r)
+  ctx.quadraticCurveTo(x, y, x + r, y)
+  if (typeof ctx.closePath === 'function') ctx.closePath()
+}
+
 export function renderAtlasHud2D(input: RenderHud2DInput): void {
   const {
     ctx,
@@ -2063,17 +2911,23 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   }
 
   // 6. Active Planet labels & trigger pulse rings
+  const activeAnchor = plan.draggedPlanetAnchor
   for (const item of plan.activePlanetsProj) {
     const { s, pr, pxR, matched, sysReveal, hasOpenWin } = item
     const isFocused = activePlanetId === s.id
     const isHov = hovered?.kind === 'planet' && hovered.id === s.id
+    const isThisAnchored = activeAnchor !== null && activeAnchor.id === s.id
+    if (isThisAnchored && activeAnchor.mode === 'capture') continue
+    const hideLabelInGravity =
+      isThisAnchored && activeAnchor.mode === 'drag' && activeAnchor.pullState !== 'none'
+    const dragLabelFade = hideLabelInGravity ? 0.0 : 1.0
 
     if (s.isTrigger) {
       const tr = clamp(pxR * 0.62, 10, 26)
       const ang = reducedMotion ? 0.85 : timeSec * 1.4
       ctx.beginPath()
       ctx.ellipse(pr.x, pr.y, tr, tr * 0.45, -0.45, 0, Math.PI * 2)
-      ctx.strokeStyle = formatCanvasRgba(warmRgb, 0.42 * sysReveal)
+      ctx.strokeStyle = formatCanvasRgba(warmRgb, 0.42 * sysReveal * dragLabelFade)
       ctx.lineWidth = 1
       ctx.stroke()
       const bx =
@@ -2086,11 +2940,12 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         Math.sin(ang) * tr * 0.45 * Math.cos(-0.45)
       ctx.beginPath()
       ctx.arc(bx, by, 2.2, 0, Math.PI * 2)
-      ctx.fillStyle = formatCanvasRgba(warmRgb, 0.96)
+      ctx.fillStyle = formatCanvasRgba(warmRgb, 0.96 * dragLabelFade)
       ctx.fill()
     }
 
-    if (tier === 'planet' && !isFocused && !isHov) continue
+    if (hideLabelInGravity) continue
+    if (tier === 'planet' && !isFocused && !isHov && !isThisAnchored) continue
 
     const label = s.title.length > 14 ? `${s.title.slice(0, 13)}…` : s.title
     const planetFont = isFocused ? FONT_LABEL_13_MED : FONT_LABEL_11_5
@@ -2098,14 +2953,20 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     const tw = measureTextCached(ctx, planetFont, label)
     const lx = isFocused ? pr.x - tw * 0.5 : pr.x + clamp(pxR * 0.48, 10, 22)
     const ly = isFocused ? pr.y + clamp(pxR * 0.56, 26, 58) : pr.y + 4
-    if (isFocused || isHov || (qActive && matched) || canPlaceLabel(lx, ly - 11, tw, 14)) {
+    if (
+      isFocused ||
+      isHov ||
+      isThisAnchored ||
+      (qActive && matched) ||
+      canPlaceLabel(lx, ly - 11, tw, 14)
+    ) {
       ctx.fillStyle =
-        isFocused || isHov || (qActive && matched)
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
+        isFocused || isHov || isThisAnchored || (qActive && matched)
+          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96 * dragLabelFade)
           : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78 * sysReveal)
       ctx.fillText(label, lx, ly)
       if (hasOpenWin && !isFocused) {
-        ctx.fillStyle = formatCanvasRgba(warmRgb, 0.82)
+        ctx.fillStyle = formatCanvasRgba(warmRgb, 0.82 * dragLabelFade)
         ctx.fillRect(lx - 8, ly - 7, 4, 4)
       }
     }
@@ -2127,57 +2988,323 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
   // 8. Archived planets in Black Hole Star System
   for (const a of plan.archivedProj) {
     const isHov = hovered?.kind === 'planet' && hovered.id === a.s.id
+    const isThisAnchored = activeAnchor !== null && activeAnchor.id === a.s.id
+    if (
+      isThisAnchored &&
+      (activeAnchor.mode === 'escape' ||
+        (activeAnchor.mode === 'drag' && activeAnchor.pullState !== 'none'))
+    ) {
+      continue
+    }
     const label = a.s.title.length > 15 ? `${a.s.title.slice(0, 14)}…` : a.s.title
     ctx.font = FONT_LABEL_11_5
     const tw = measureTextCached(ctx, FONT_LABEL_11_5, label)
-    const lx = a.pr.x + 12
+    const lx = a.pr.x + clamp(a.pxR * 0.46, 12, 22)
     const ly = a.pr.y + 4
-    if (isHov || canPlaceLabel(lx, ly - 10, tw, 13)) {
-      ctx.fillStyle = isHov
-        ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
-        : formatCanvasRgba(warmRgb, 0.78)
+    if (isHov || isThisAnchored || canPlaceLabel(lx, ly - 10, tw, 13)) {
+      ctx.fillStyle =
+        isHov || isThisAnchored
+          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
+          : formatCanvasRgba(warmRgb, 0.78)
       ctx.fillText(label, lx, ly)
     }
   }
 
-  // 9. Gravitational filament when dragging a planet toward archive/delete
-  if (draggingPlanet) {
-    const inBhSys = activeSystemId === ATLAS_BLACKHOLE_ID
-    const bhPr = plan.sysProjMap.get(ATLAS_BLACKHOLE_ID)
-    const sinkX = inBhSys && bhPr?.visible ? bhPr.x : w - 36
-    const sinkY = inBhSys && bhPr?.visible ? bhPr.y : h - 36
-    const isDanger = draggingPlanet.pullState === 'singularity'
-    const isPull = draggingPlanet.pullState === 'horizon' || isDanger
+  // 9. Orbital home anchor, Black Hole escape boundary, elastic tether & tidal/escape filaments
+  if (activeAnchor) {
+    const {
+      isArchived,
+      homeX,
+      homeY,
+      homeVisible,
+      homePxR,
+      drawX,
+      drawY,
+      drawPxR,
+      sinkX,
+      sinkY,
+      escapeRx,
+      escapeRy,
+      escapeTargetName,
+      escapeTargetRgb,
+      pullState,
+      pullProgress,
+      mode,
+      captureT,
+      escapeT,
+    } = activeAnchor
+    const homeDist = homeVisible ? Math.hypot(drawX - homeX, drawY - homeY) : 0
+    const canDash = typeof ctx.setLineDash === 'function'
+    const isEscaping = pullState === 'escape'
+    const restoreRgb = escapeTargetRgb ?? ATLAS_CHROME_RGB.iceLine
 
+    // On-demand elliptical Black Hole gravity escape boundary enclosing both archived orbit rings
+    if (
+      isArchived &&
+      mode === 'drag' &&
+      escapeRx !== null &&
+      escapeRy !== null &&
+      escapeRx > 40 &&
+      escapeRy > 40
+    ) {
+      // Parametric angle on the ellipse facing the dragged planet
+      const ellipAng = Math.atan2(
+        (drawY - sinkY) / escapeRy,
+        (drawX - sinkX) / escapeRx,
+      )
+
+      ctx.beginPath()
+      ctx.ellipse(sinkX, sinkY, escapeRx, escapeRy, 0, 0, Math.PI * 2)
+      ctx.strokeStyle = isEscaping
+        ? formatCanvasRgba(restoreRgb, 0.44)
+        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.22)
+      ctx.lineWidth = isEscaping ? 1.25 : 1.05
+      if (canDash) ctx.setLineDash([5, 6])
+      ctx.stroke()
+      if (canDash) ctx.setLineDash([])
+
+      // Highlighted exit arc on the ellipse facing the dragged planet
+      const arcSpan = isEscaping ? 0.50 : 0.34
+      ctx.beginPath()
+      ctx.ellipse(sinkX, sinkY, escapeRx, escapeRy, 0, ellipAng - arcSpan, ellipAng + arcSpan)
+      ctx.strokeStyle = isEscaping
+        ? formatCanvasRgba(restoreRgb, 0.88)
+        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.44)
+      ctx.lineWidth = isEscaping ? 2.0 : 1.3
+      ctx.stroke()
+
+      // Subtle outward ripple arc once crossed into escape territory
+      if (isEscaping) {
+        ctx.beginPath()
+        ctx.ellipse(
+          sinkX,
+          sinkY,
+          escapeRx + 7,
+          escapeRy + 7,
+          0,
+          ellipAng - 0.38,
+          ellipAng + 0.38,
+        )
+        ctx.strokeStyle = formatCanvasRgba(restoreRgb, 0.36)
+        ctx.lineWidth = 1.0
+        ctx.stroke()
+      }
+
+      // Restrained escape guidance caption beneath the escape boundary in neutral drag state
+      if (pullState === 'none' && labels.escapeHint) {
+        const hint = labels.escapeHint
+        ctx.font = FONT_LABEL_11
+        const tw = measureTextCached(ctx, FONT_LABEL_11, hint)
+        const hintY = clamp(sinkY + escapeRy + 20, 40, h - 22)
+        const hintX = clamp(sinkX - tw * 0.5, 16, Math.max(16, w - tw - 16))
+        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.72)
+        ctx.fillText(hint, hintX, hintY)
+      }
+    }
+
+    // Subtle dashed orbital anchor + receding tether so user sees where the planet springs back
+    if ((mode === 'drag' || mode === 'return') && homeVisible && homeDist > 8) {
+      const anchorR = clamp(homePxR * 0.42, 7, 16)
+      const distFade = clamp((homeDist - 8) / 28, 0, 1)
+      // Tether gently dissolves as Black Hole gravity takes over OR once the planet escapes the gravity well
+      const tetherAlpha =
+        isEscaping
+          ? 0
+          : distFade * (mode === 'drag' ? lerp(0.38, 0.06, pullProgress) : 0.30)
+      const anchorAlpha =
+        distFade * (mode === 'drag' ? (isEscaping ? 0.22 : lerp(0.56, 0.24, pullProgress)) : 0.42)
+      const anchorRgb =
+        pullState === 'singularity'
+          ? ATLAS_CHROME_RGB.dangerRed
+          : isEscaping
+            ? restoreRgb
+            : ATLAS_CHROME_RGB.iceLine
+
+      ctx.beginPath()
+      ctx.arc(homeX, homeY, anchorR, 0, Math.PI * 2)
+      ctx.strokeStyle = formatCanvasRgba(anchorRgb, anchorAlpha)
+      ctx.lineWidth = 1.1
+      if (canDash) ctx.setLineDash([3, 3.5])
+      ctx.stroke()
+      if (canDash) ctx.setLineDash([])
+
+      ctx.beginPath()
+      ctx.arc(homeX, homeY, 2.0, 0, Math.PI * 2)
+      ctx.fillStyle = formatCanvasRgba(anchorRgb, anchorAlpha * 1.1)
+      ctx.fill()
+
+      const ux = (drawX - homeX) / homeDist
+      const uy = (drawY - homeY) / homeDist
+      const startX = homeX + ux * (anchorR + 3)
+      const startY = homeY + uy * (anchorR + 3)
+      const endGap = Math.max(10, drawPxR * 0.46)
+      if (homeDist > anchorR + endGap + 6 && tetherAlpha > 0.015) {
+        const endX = drawX - ux * endGap
+        const endY = drawY - uy * endGap
+        ctx.beginPath()
+        ctx.moveTo(startX, startY)
+        ctx.lineTo(endX, endY)
+        ctx.strokeStyle = formatCanvasRgba(anchorRgb, tetherAlpha)
+        ctx.lineWidth = 1.0
+        if (canDash) ctx.setLineDash([2.5, 4.5])
+        ctx.stroke()
+        if (canDash) ctx.setLineDash([])
+      }
+    }
+
+    // Escape trail + floating restore capsule once archived planet crosses outside the escape ring
+    if (isArchived && (isEscaping || mode === 'escape')) {
+      const dxOut = drawX - sinkX
+      const dyOut = drawY - sinkY
+      const distOut = Math.hypot(dxOut, dyOut)
+      if (distOut > 24) {
+        const ux = dxOut / distOut
+        const uy = dyOut / distOut
+        let tailBaseR = Math.max(24, distOut - 86)
+        if (mode === 'escape') {
+          tailBaseR = Math.max(24, distOut - 132)
+        } else if (escapeRx !== null && escapeRy !== null) {
+          const crossNorm = Math.hypot(dxOut / escapeRx, dyOut / escapeRy)
+          const boundaryDist = crossNorm > 1e-3 ? distOut / crossNorm : distOut - 72
+          tailBaseR = Math.max(24, boundaryDist - 14)
+        }
+        const tailX = sinkX + ux * tailBaseR
+        const tailY = sinkY + uy * tailBaseR
+        const trailFade = mode === 'escape' ? clamp(1 - escapeT * 0.85, 0.08, 1) : 1.0
+        const trailGrad = ctx.createLinearGradient(drawX, drawY, tailX, tailY)
+        trailGrad.addColorStop(0, formatCanvasRgba(restoreRgb, 0.86 * trailFade))
+        trailGrad.addColorStop(0.55, formatCanvasRgba(restoreRgb, 0.36 * trailFade))
+        trailGrad.addColorStop(1, formatCanvasRgba(restoreRgb, 0.0))
+        ctx.beginPath()
+        ctx.moveTo(drawX, drawY)
+        ctx.lineTo(tailX, tailY)
+        ctx.strokeStyle = trailGrad
+        ctx.lineWidth = mode === 'escape' ? 2.4 : 1.8
+        ctx.stroke()
+      }
+
+      if (mode === 'drag') {
+        const restoreText =
+          escapeTargetName && labels.releaseRestore
+            ? labels.releaseRestore(escapeTargetName)
+            : labels.releaseRestoreFallback
+        if (restoreText) {
+          ctx.font = FONT_LABEL_11_5
+          const tw = measureTextCached(ctx, FONT_LABEL_11_5, restoreText)
+          const padX = 10
+          const dotGap = 11
+          const pillW = tw + padX * 2 + dotGap
+          const pillH = 24
+          const preferAbove = drawY - drawPxR * 0.56 - pillH - 12 > 54
+          const pillY = preferAbove
+            ? drawY - drawPxR * 0.56 - pillH - 12
+            : Math.min(h - pillH - 14, drawY + drawPxR * 0.56 + 12)
+          const pillX = clamp(drawX - pillW * 0.5, 16, Math.max(16, w - pillW - 16))
+
+          drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH * 0.5)
+          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.86)
+          ctx.fill()
+          ctx.strokeStyle = formatCanvasRgba(restoreRgb, 0.62)
+          ctx.lineWidth = 1
+          ctx.stroke()
+
+          ctx.beginPath()
+          ctx.arc(pillX + padX + 3, pillY + pillH * 0.5, 3, 0, Math.PI * 2)
+          ctx.fillStyle = formatCanvasRgba(restoreRgb, 0.96)
+          ctx.fill()
+
+          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
+          ctx.fillText(restoreText, pillX + padX + dotGap, pillY + 16)
+        }
+      }
+    }
+
+    // Curved dual-strand tidal accretion stream when pulled into horizon/singularity or plunging on archive
+    const isDanger = pullState === 'singularity'
+    const isPull = pullState === 'horizon' || isDanger || mode === 'capture'
     if (isPull) {
-      const mx = (draggingPlanet.screenX + sinkX) * 0.5 + (sinkY - draggingPlanet.screenY) * 0.12
-      const my = (draggingPlanet.screenY + sinkY) * 0.5 - (sinkX - draggingPlanet.screenX) * 0.12
+      const fadeCapture = mode === 'capture' ? clamp(1 - captureT * 0.85, 0.1, 1) : 1.0
+      const dxS = sinkX - drawX
+      const dyS = sinkY - drawY
+      const distS = Math.hypot(dxS, dyS)
+      if (distS > 8) {
+        const strandRgb = isDanger ? ATLAS_CHROME_RGB.dangerRed : warmRgb
+        const mx1 = (drawX + sinkX) * 0.5 + dyS * 0.18
+        const my1 = (drawY + sinkY) * 0.5 - dxS * 0.18
+        const grad1 = ctx.createLinearGradient(drawX, drawY, sinkX, sinkY)
+        grad1.addColorStop(0, formatCanvasRgba(strandRgb, (isDanger ? 0.92 : 0.88) * fadeCapture))
+        grad1.addColorStop(0.58, formatCanvasRgba(strandRgb, (isDanger ? 0.54 : 0.46) * fadeCapture))
+        grad1.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.05))
+        ctx.beginPath()
+        ctx.moveTo(drawX, drawY)
+        ctx.quadraticCurveTo(mx1, my1, sinkX, sinkY)
+        ctx.strokeStyle = grad1
+        ctx.lineWidth = isDanger ? 2.4 : 1.85
+        ctx.stroke()
+
+        // Secondary delicate tidal filament curving gently on the opposing flank
+        const mx2 = (drawX + sinkX) * 0.5 - dyS * 0.12
+        const my2 = (drawY + sinkY) * 0.5 + dxS * 0.12
+        const grad2 = ctx.createLinearGradient(drawX, drawY, sinkX, sinkY)
+        grad2.addColorStop(0, formatCanvasRgba(strandRgb, (isDanger ? 0.50 : 0.44) * fadeCapture))
+        grad2.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.02))
+        ctx.beginPath()
+        ctx.moveTo(drawX, drawY)
+        ctx.quadraticCurveTo(mx2, my2, sinkX, sinkY)
+        ctx.strokeStyle = grad2
+        ctx.lineWidth = 1.1
+        ctx.stroke()
+      }
+
+      // Inside Black Hole star system, surface a restrained delete hint under the singularity
+      if (
+        activeSystemId === ATLAS_BLACKHOLE_ID &&
+        mode === 'drag' &&
+        isDanger &&
+        labels.releaseDelete
+      ) {
+        const hint = labels.releaseDelete
+        ctx.font = FONT_LABEL_11_5
+        const tw = measureTextCached(ctx, FONT_LABEL_11_5, hint)
+        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.92)
+        ctx.fillText(hint, sinkX - tw * 0.5, sinkY + clamp((plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID) ?? 140) * 0.44, 58, 102))
+      }
+    }
+  } else if (draggingPlanet) {
+    // Fallback when `renderAtlasHud2D` is invoked standalone with an older/minimal plan
+    const pullRes = resolvePlanetDragPullState({
+      dragX: draggingPlanet.screenX,
+      dragY: draggingPlanet.screenY,
+      activeSystemId,
+      viewportW: w,
+      viewportH: h,
+      bhScreenPos: plan.sysProjMap.get(ATLAS_BLACKHOLE_ID),
+      bhPxR: plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID),
+    })
+    const isDanger = draggingPlanet.pullState === 'singularity'
+    if (draggingPlanet.pullState === 'horizon' || isDanger) {
+      const mx = (draggingPlanet.screenX + pullRes.sinkX) * 0.5 + (pullRes.sinkY - draggingPlanet.screenY) * 0.14
+      const my = (draggingPlanet.screenY + pullRes.sinkY) * 0.5 - (pullRes.sinkX - draggingPlanet.screenX) * 0.14
       const grad = ctx.createLinearGradient(
         draggingPlanet.screenX,
         draggingPlanet.screenY,
-        sinkX,
-        sinkY,
+        pullRes.sinkX,
+        pullRes.sinkY,
       )
       grad.addColorStop(
         0,
         isDanger
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.88)
-          : formatCanvasRgba(warmRgb, 0.85),
+          ? formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.86)
+          : formatCanvasRgba(warmRgb, 0.78),
       )
-      grad.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.08))
+      grad.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.05))
       ctx.beginPath()
       ctx.moveTo(draggingPlanet.screenX, draggingPlanet.screenY)
-      ctx.quadraticCurveTo(mx, my, sinkX, sinkY)
+      ctx.quadraticCurveTo(mx, my, pullRes.sinkX, pullRes.sinkY)
       ctx.strokeStyle = grad
-      ctx.lineWidth = isDanger ? 2.6 : 1.9
+      ctx.lineWidth = isDanger ? 2.2 : 1.65
       ctx.stroke()
     }
-    ctx.beginPath()
-    ctx.arc(draggingPlanet.screenX, draggingPlanet.screenY, 8, 0, Math.PI * 2)
-    ctx.fillStyle = isDanger
-      ? formatCanvasRgba(ATLAS_CHROME_RGB.dangerRed, 0.92)
-      : formatCanvasRgba(warmRgb, 0.94)
-    ctx.fill()
   }
 
   ctx.restore()

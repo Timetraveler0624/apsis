@@ -266,6 +266,7 @@ uniform float uUseSkyCube;
 uniform samplerCube uSkyCube;
 uniform vec3 uBaseCol;
 uniform vec3 uWarmCol;
+uniform float uOpacity;
 
 const float RIN = 3.0;       // ISCO: 3 Schwarzschild radii (Rs = 1)
 const float ROUT = 11.0;     // Outer accretion disk radius (Rs)
@@ -530,6 +531,10 @@ void main() {
     outPremul = max(outPremul + dither * outAlpha, vec3(0.0));
   }
 
+  float finalOpacity = clamp(uOpacity, 0.0, 1.0);
+  outPremul *= finalOpacity;
+  outAlpha *= finalOpacity;
+
   if (outAlpha <= 0.001) discard;
   fragColor = vec4(outPremul, clamp(outAlpha, 0.0, 1.0));
 }`
@@ -557,11 +562,12 @@ uniform float uAlpha;
 uniform float uPulse;
 uniform float uFlags;
 uniform float uTime;
+uniform vec2 uStretch;
 
 void main() {
   vec2 p = vLocal;
   float r = length(p);
-  if (r > 1.0) discard;
+  if (uMode != 1 && r > 1.0) discard;
 
   if (uMode == 0) {
     float core = exp(-r * r * 30.0);
@@ -588,6 +594,17 @@ void main() {
   }
 
   if (uMode == 1) {
+    float stretchAmt = length(uStretch);
+    if (stretchAmt > 0.001) {
+      vec2 sDir = uStretch / stretchAmt;
+      vec2 sPerp = vec2(-sDir.y, sDir.x);
+      float along = dot(p, sDir) / (1.0 + stretchAmt);
+      float across = dot(p, sPerp) * (1.0 + stretchAmt * 0.48);
+      p = sDir * along + sPerp * across;
+      r = length(p);
+    }
+    if (r > 1.0) discard;
+
     float bodyR = 0.42;
     vec2 sp = p / bodyR;
     float sr2 = dot(sp, sp);
@@ -1256,6 +1273,7 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
       'uSkyCube',
       'uBaseCol',
       'uWarmCol',
+      'uOpacity',
     ]),
     bodyU: buildUniformMap(gl, bodyProg, [
       'uCenterNdc',
@@ -1268,6 +1286,7 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
       'uPulse',
       'uFlags',
       'uTime',
+      'uStretch',
     ]),
     dustU: buildUniformMap(gl, dustProg, [
       'uCamPos',
@@ -1407,16 +1426,20 @@ export function renderAtlasFallback2D(
     const sy = (0.5 - item.ndcY * 0.5) * h
     if (item.kind === 'blackhole') {
       const r = Math.max(12, item.pxR * 0.45)
+      const op = item.opacity ?? 1
+      const danger = item.dangerOverride ?? input.bhDanger
+      const diskCol: readonly [number, number, number] =
+        danger > 0.35 ? ATLAS_CHROME_RGB.dangerRed : warmRgb
       ctx.beginPath()
       ctx.ellipse(sx, sy, r * 1.9, Math.max(4, r * item.diskTilt * 0.9), 0, 0, Math.PI * 2)
-      ctx.strokeStyle = formatCanvasRgba(warmRgb, 0.55)
+      ctx.strokeStyle = formatCanvasRgba(diskCol, 0.55 * op)
       ctx.lineWidth = 2.4
       ctx.stroke()
       ctx.beginPath()
       ctx.arc(sx, sy, r * 0.55, 0, Math.PI * 2)
-      ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.96)
+      ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.96 * op)
       ctx.fill()
-      ctx.strokeStyle = formatCanvasRgba(warmRgb, 0.72)
+      ctx.strokeStyle = formatCanvasRgba(diskCol, 0.72 * op)
       ctx.lineWidth = 1.2
       ctx.stroke()
     } else {
@@ -1637,17 +1660,18 @@ export function createAtlasCosmosRenderer(
         gl.uniform1f(bhU.uTanHalfFov ?? null, TAN_HALF_FOV)
         gl.uniform3fv(bhU.uBhPos ?? null, item.worldPos)
         gl.uniform1f(bhU.uBhRs ?? null, item.worldRs)
-        gl.uniform3fv(bhU.uBhX ?? null, BH_LOCAL_X)
-        gl.uniform3fv(bhU.uBhY ?? null, BH_LOCAL_Y)
-        gl.uniform3fv(bhU.uBhZ ?? null, BH_LOCAL_Z)
+        gl.uniform3fv(bhU.uBhX ?? null, item.localBasis ? item.localBasis.x : BH_LOCAL_X)
+        gl.uniform3fv(bhU.uBhY ?? null, item.localBasis ? item.localBasis.y : BH_LOCAL_Y)
+        gl.uniform3fv(bhU.uBhZ ?? null, item.localBasis ? item.localBasis.z : BH_LOCAL_Z)
         gl.uniform1f(bhU.uTime ?? null, animTime)
-        gl.uniform1f(bhU.uPull ?? null, bhPull)
-        gl.uniform1f(bhU.uDanger ?? null, bhDanger)
+        gl.uniform1f(bhU.uPull ?? null, item.pullOverride ?? bhPull)
+        gl.uniform1f(bhU.uDanger ?? null, item.dangerOverride ?? bhDanger)
         gl.uniform1f(bhU.uHover ?? null, item.hover)
         gl.uniform1f(bhU.uSteps ?? null, item.maxSteps)
         gl.uniform1f(bhU.uUseSkyCube ?? null, canLensSky ? 1.0 : 0.0)
         gl.uniform3fv(bhU.uBaseCol ?? null, baseRgb)
         gl.uniform3fv(bhU.uWarmCol ?? null, warmRgb)
+        gl.uniform1f(bhU.uOpacity ?? null, item.opacity ?? 1.0)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
         if (canLensSky) {
           gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
@@ -1667,6 +1691,7 @@ export function createAtlasCosmosRenderer(
         gl.uniform1f(bodyU.uPulse ?? null, item.pulse)
         gl.uniform1f(bodyU.uFlags ?? null, item.flags)
         gl.uniform1f(bodyU.uTime ?? null, animTime)
+        gl.uniform2f(bodyU.uStretch ?? null, item.stretch?.[0] ?? 0.0, item.stretch?.[1] ?? 0.0)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       }
     }

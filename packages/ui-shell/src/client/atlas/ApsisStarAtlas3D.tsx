@@ -52,9 +52,11 @@ import {
   hitTest3D,
   project3D,
   renderAtlasHud2D,
+  resolvePlanetDragPullState,
   resolveWheelTierTransition,
   stepAtlasPhysics,
   stepBackAtlasTier,
+  stepPlanetSnapBack,
   syncBodyOrbitMoons,
   type AtlasHudLabels,
   type AtlasSearchIndex,
@@ -91,6 +93,7 @@ import type {
   AtlasMoonItem,
   AtlasNavigationCommand,
   AtlasPendingAttachment,
+  AtlasPlanetSnapBackState,
   AtlasSessionNode,
   AtlasTier,
   AtlasWindowGeometry,
@@ -747,6 +750,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     moonRate: 1.0,
     bhPull: 0,
     bhDanger: 0,
+    portalReveal: 0,
+    portalPull: 0,
+    portalDanger: 0,
     morphFlash: 0,
     timeSec: 0,
     lastFrameMs: 0,
@@ -755,6 +761,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const hoveredRef = useRef<AtlasHitTarget | null>(null)
   const pointerDownRef = useRef<PointerDragState | null>(null)
   const draggingPlanetRef = useRef<AtlasDraggingPlanetState | null>(null)
+  const planetSnapBackRef = useRef<AtlasPlanetSnapBackState | null>(null)
+  const lastBhPxRRef = useRef(180)
+  const [webglReady, setWebglReady] = useState(false)
   const pageVisibleRef = useRef<boolean>(typeof document !== 'undefined' ? !document.hidden : true)
   const requestRenderRef = useRef<() => void>(() => {})
   const cancelFrameRef = useRef<() => void>(() => {})
@@ -818,6 +827,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         name: t('atlas.moon.clusterName', { count }),
         detail: t('atlas.moon.clusterDetail', { count }),
       }),
+      releaseDelete: t('atlas.portal.releaseDelete'),
+      escapeHint: t('atlas.portal.escapeHint'),
+      releaseRestore: system => t('atlas.portal.releaseRestore', { system }),
+      releaseRestoreFallback: t('atlas.portal.releaseRestoreFallback'),
     }),
     [t],
   )
@@ -1356,10 +1369,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   )
 
   const handleRestoreArchived = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string, options?: { readonly stayInCurrentSystem?: boolean }) => {
       const seq = ++restoreSeqRef.current
       const s = sessionByIdMap.get(sessionId)
-      await onUnarchiveSession?.(sessionId)
+      try {
+        await onUnarchiveSession?.(sessionId)
+      } catch {
+        showToast(t('drawer.archived.actionFailed'))
+        return
+      }
       if (!mountedRef.current || restoreSeqRef.current !== seq) return
       setInspector(prev => (prev && prev.sessionId === sessionId ? null : prev))
       if (s) {
@@ -1369,8 +1387,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           { ...s, archived: false },
         )
         if (
-          stateRef.current.activePlanetId === sessionId ||
-          stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID
+          !options?.stayInCurrentSystem &&
+          (stateRef.current.activePlanetId === sessionId ||
+            stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID)
         ) {
           flyToSystem(targetSysId, { silent: true })
         }
@@ -1631,17 +1650,37 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         lens: st.lens,
         bodyPosCache: bodyPosCacheRef.current,
         tier: st.tier,
+        activeSystemId: st.activeSystemId,
         activePlanetId: st.activePlanetId,
         hasOpenWindow: st.hasOpenWindow,
         hoveredKind: hoveredRef.current?.kind ?? null,
         inspectingMoon: st.inspector?.kind === 'moon',
         draggingPlanet: draggingPlanetRef.current,
+        planetSnapBack: planetSnapBackRef.current,
         pointerActive: pointerDownRef.current !== null,
         cam: camRef.current,
         targetCam: targetCamRef.current,
         state: phys,
       })
       camBasisRef.current = camBasis
+
+      // Advance released planet's damped spring return or archive capture plunge against live orbital projection
+      if (planetSnapBackRef.current) {
+        const snap = planetSnapBackRef.current
+        const body = bodyPosCacheRef.current.get(snap.id)
+        if (!body) {
+          planetSnapBackRef.current = null
+        } else {
+          const homePr = project3D([body.x, body.y, body.z], camBasis, w, h)
+          planetSnapBackRef.current = stepPlanetSnapBack({
+            snap,
+            dt,
+            targetX: homePr.visible ? homePr.x : snap.x,
+            targetY: homePr.visible ? homePr.y : snap.y,
+            reducedMotion: st.reducedMotion,
+          })
+        }
+      }
 
       if (cachedThemeId !== st.themeId) {
         cachedThemeId = st.themeId
@@ -1683,7 +1722,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         moonClock: phys.moonClock,
         warmRgb,
         reducedMotion: st.reducedMotion,
+        draggingPlanet: draggingPlanetRef.current,
+        planetSnapBack: planetSnapBackRef.current,
+        portalReveal: phys.portalReveal,
+        portalPull: phys.portalPull,
+        portalDanger: phys.portalDanger,
       })
+      const bhPxRNow = plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID)
+      if (bhPxRNow !== undefined) {
+        lastBhPxRRef.current = bhPxRNow
+      }
 
       let orbitSegBuf = orbitSegmentsBufRef.current
       if (!orbitSegBuf) {
@@ -1881,10 +1929,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
     const renderer = createAtlasCosmosRenderer(glCanvas, {
       onContextStateChange: () => {
+        setWebglReady(renderer.isWebGLReady())
         scheduleFrame()
       },
     })
     rendererRef.current = renderer
+    setWebglReady(renderer.isWebGLReady())
     const hudCtx = hudCanvas.getContext('2d')
 
     const onVisChange = (): void => {
@@ -1984,6 +2034,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       hoveredRef.current = null
       pointerDownRef.current = null
       draggingPlanetRef.current = null
+      planetSnapBackRef.current = null
+      physicsRef.current.portalReveal = 0
+      physicsRef.current.portalPull = 0
+      physicsRef.current.portalDanger = 0
       setTooltipHit(null)
       setWinMgrOpen(false)
       setPortalState({ visible: false, pull: 'none' })
@@ -2215,11 +2269,14 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         setTooltipHit(prev => (prev === null ? prev : null))
         if (pd.mode === 'maybe-planet-drag' && pd.hit && pd.hit.kind === 'planet') {
           pd.mode = 'drag-planet'
+          planetSnapBackRef.current = null
           draggingPlanetRef.current = {
             id: pd.hit.id,
             isArchived: pd.hit.isArchived,
             screenX: sx,
             screenY: sy,
+            offsetX: pd.hit.x - pd.x,
+            offsetY: pd.hit.y - pd.y,
             pullState: 'none',
           }
           setCursorModeIfChanged('drag')
@@ -2244,25 +2301,42 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         const moveY = scale3(camBasisRef.current.camUp, dy * panScale)
         targetCamRef.current.target = add3(pd.startTarget, add3(moveX, moveY))
       } else if (pd.mode === 'drag-planet' && draggingPlanetRef.current) {
-        draggingPlanetRef.current.screenX = sx
-        draggingPlanetRef.current.screenY = sy
-        if (stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID) {
-          const bhPr = project3D(
-            stateRef.current.universe.blackHoleSystem.pos,
-            camBasisRef.current,
-            rect.width,
-            rect.height,
-          )
-          const distToBh = bhPr.visible ? Math.hypot(sx - bhPr.x, sy - bhPr.y) : 999
-          draggingPlanetRef.current.pullState =
-            distToBh < 62 ? 'singularity' : distToBh < 130 ? 'horizon' : 'none'
-        } else {
-          const distToCorner = Math.hypot(sx - (rect.width - 20), sy - (rect.height - 20))
-          const nextPull: 'none' | 'horizon' | 'singularity' =
-            distToCorner < 96 ? 'singularity' : distToCorner < 185 ? 'horizon' : 'none'
-          draggingPlanetRef.current.pullState = nextPull
+        const dp = draggingPlanetRef.current
+        dp.screenX = sx
+        dp.screenY = sy
+        const dragX = sx + (dp.offsetX ?? 0)
+        const dragY = sy + (dp.offsetY ?? 0)
+        const bhPr =
+          stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID
+            ? project3D(
+                stateRef.current.universe.blackHoleSystem.pos,
+                camBasisRef.current,
+                rect.width,
+                rect.height,
+              )
+            : null
+        const pullRes = resolvePlanetDragPullState({
+          dragX,
+          dragY,
+          activeSystemId: stateRef.current.activeSystemId,
+          viewportW: rect.width,
+          viewportH: rect.height,
+          bhScreenPos: bhPr,
+          bhPxR: lastBhPxRRef.current,
+          isArchived: dp.isArchived,
+        })
+        dp.pullState = pullRes.pullState
+        if (stateRef.current.activeSystemId !== ATLAS_BLACKHOLE_ID) {
+          const portalPull: 'none' | 'horizon' | 'singularity' =
+            pullRes.pullState === 'singularity'
+              ? 'singularity'
+              : pullRes.pullState === 'horizon'
+                ? 'horizon'
+                : 'none'
           setPortalState(prev =>
-            prev.visible && prev.pull === nextPull ? prev : { visible: true, pull: nextPull },
+            prev.visible && prev.pull === portalPull
+              ? prev
+              : { visible: true, pull: portalPull },
           )
         }
       }
@@ -2290,17 +2364,89 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
       if (pd.mode === 'drag-planet' && draggingPlanetRef.current) {
         const dp = draggingPlanetRef.current
+        const releaseX = dp.screenX + (dp.offsetX ?? 0)
+        const releaseY = dp.screenY + (dp.offsetY ?? 0)
+        const bhPr =
+          stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID
+            ? project3D(
+                stateRef.current.universe.blackHoleSystem.pos,
+                camBasisRef.current,
+                rect.width,
+                rect.height,
+              )
+            : null
+        const pullRes = resolvePlanetDragPullState({
+          dragX: releaseX,
+          dragY: releaseY,
+          activeSystemId: stateRef.current.activeSystemId,
+          viewportW: rect.width,
+          viewportH: rect.height,
+          bhScreenPos: bhPr,
+          bhPxR: lastBhPxRRef.current,
+          isArchived: dp.isArchived,
+        })
+        const finalPull = pullRes.pullState
         draggingPlanetRef.current = null
         pointerDownRef.current = null
-        if (dp.pullState === 'horizon' && !dp.isArchived) {
+
+        if (finalPull === 'horizon' && !dp.isArchived) {
+          if (!stateRef.current.reducedMotion) {
+            planetSnapBackRef.current = {
+              id: dp.id,
+              isArchived: false,
+              mode: 'capture',
+              x: releaseX,
+              y: releaseY,
+              vx: 0,
+              vy: 0,
+              sinkX: pullRes.sinkX,
+              sinkY: pullRes.sinkY,
+              elapsed: 0,
+            }
+          }
           void handleArchive(dp.id)
-        } else if (dp.pullState === 'singularity') {
-          const s = sessionByIdMap.get(dp.id)
-          if (s) {
-            if (s.isGroup) {
-              showToast(t('atlas.delete.groupUnsupported'))
-            } else {
-              setDeleteTarget(s)
+        } else if (finalPull === 'escape' && dp.isArchived) {
+          if (!stateRef.current.reducedMotion) {
+            const outDx = releaseX - pullRes.sinkX
+            const outDy = releaseY - pullRes.sinkY
+            const outLen = Math.hypot(outDx, outDy) || 1
+            planetSnapBackRef.current = {
+              id: dp.id,
+              isArchived: true,
+              mode: 'escape',
+              x: releaseX,
+              y: releaseY,
+              vx: (outDx / outLen) * 520,
+              vy: (outDy / outLen) * 520,
+              sinkX: pullRes.sinkX,
+              sinkY: pullRes.sinkY,
+              elapsed: 0,
+            }
+          }
+          void handleRestoreArchived(dp.id, { stayInCurrentSystem: true })
+        } else {
+          if (!stateRef.current.reducedMotion) {
+            planetSnapBackRef.current = {
+              id: dp.id,
+              isArchived: dp.isArchived,
+              mode: 'return',
+              x: releaseX,
+              y: releaseY,
+              vx: 0,
+              vy: 0,
+              sinkX: pullRes.sinkX,
+              sinkY: pullRes.sinkY,
+              elapsed: 0,
+            }
+          }
+          if (finalPull === 'singularity') {
+            const s = sessionByIdMap.get(dp.id)
+            if (s) {
+              if (s.isGroup) {
+                showToast(t('atlas.delete.groupUnsupported'))
+              } else {
+                setDeleteTarget(s)
+              }
             }
           }
         }
@@ -2336,6 +2482,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     },
     [
       handleArchive,
+      handleRestoreArchived,
       sessionByIdMap,
       stepBackTier,
       flyToSystem,
@@ -2350,6 +2497,21 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const handleCanvasPointerCancel = useCallback((event: ReactPointerEvent<HTMLCanvasElement>) => {
     const pd = pointerDownRef.current
     if (!pd || event.pointerId !== pd.pointerId) return
+    if (pd.mode === 'drag-planet' && draggingPlanetRef.current && !stateRef.current.reducedMotion) {
+      const dp = draggingPlanetRef.current
+      planetSnapBackRef.current = {
+        id: dp.id,
+        isArchived: dp.isArchived,
+        mode: 'return',
+        x: dp.screenX + (dp.offsetX ?? 0),
+        y: dp.screenY + (dp.offsetY ?? 0),
+        vx: 0,
+        vy: 0,
+        sinkX: 0,
+        sinkY: 0,
+        elapsed: 0,
+      }
+    }
     pointerDownRef.current = null
     draggingPlanetRef.current = null
     setCursorModeIfChanged('default')
@@ -2469,15 +2631,17 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         onPointerLeave={handleCanvasPointerLeave}
       />
 
-      {/* 3. On-Demand Edge Event Horizon Portal (shown only while dragging a planet) */}
+      {/* 3. On-Demand Edge Event Horizon Portal (label overlay; physical Black Hole rendered in WebGL2 Pass 3) */}
       <div
         className={cx(
           css.edgePortal,
+          webglReady && css.edgePortalWebgl,
           portalState.visible && css.edgePortalVisible,
           portalState.pull === 'horizon' && css.edgePortalHorizon,
           portalState.pull === 'singularity' && css.edgePortalDanger,
         )}
         data-atlas-edge-portal={portalState.pull}
+        data-atlas-edge-portal-mode={webglReady ? 'webgl' : 'fallback'}
         aria-hidden={!portalState.visible}
       >
         <span className={css.edgePortalLabel}>

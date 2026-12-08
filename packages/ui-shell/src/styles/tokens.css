@@ -880,9 +880,9 @@
   --apsis-atlas-modal-w:             min(420px, calc(100vw - 32px));
   --apsis-atlas-modal-pad:           18px 20px;
   --apsis-atlas-modal-btn-pad:       7px 14px;
-  --apsis-atlas-portal-offset:       26px;
-  --apsis-atlas-portal-size:         116px;
-  --apsis-atlas-portal-label-top:    -24px;
+  --apsis-atlas-portal-offset:       30px;
+  --apsis-atlas-portal-size:         200px;
+  --apsis-atlas-portal-label-top:    -22px;
   --apsis-atlas-portal-bg:           radial-gradient(circle, color-mix(in srgb, var(--apsis-p-shade) 94%, transparent) 0%, color-mix(in srgb, var(--apsis-surface-1) 58%, transparent) 54%, transparent 74%);
   --apsis-atlas-portal-bg-horizon:   radial-gradient(circle, color-mix(in srgb, var(--apsis-p-shade) 96%, transparent) 0%, color-mix(in srgb, var(--apsis-warm) 36%, transparent) 56%, transparent 76%);
   --apsis-atlas-portal-bg-danger:    radial-gradient(circle, color-mix(in srgb, var(--apsis-p-shade) 96%, transparent) 0%, color-mix(in srgb, var(--apsis-danger) 48%, transparent) 58%, transparent 78%);

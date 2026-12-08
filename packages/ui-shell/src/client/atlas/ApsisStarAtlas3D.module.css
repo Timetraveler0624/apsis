@@ -567,7 +567,7 @@
     border-radius: var(--apsis-radius-full);
     pointer-events: none;
     opacity: 0;
-    transform: scale(0.76);
+    transform: scale(0.84);
     background: var(--apsis-atlas-portal-bg);
     box-shadow: var(--apsis-atlas-portal-glow);
     transition:
@@ -581,19 +581,29 @@
   }
 
   .edgePortalHorizon {
-    transform: scale(1.08);
+    transform: scale(1.06);
     background: var(--apsis-atlas-portal-bg-horizon);
   }
 
   .edgePortalDanger {
-    transform: scale(1.13);
+    transform: scale(1.1);
     background: var(--apsis-atlas-portal-bg-danger);
+  }
+
+  /* When WebGL2 renders the live physical Black Hole portal in Pass 3, keep the DOM wrapper chrome-free */
+  .edgePortalWebgl,
+  .edgePortalWebgl.edgePortalHorizon,
+  .edgePortalWebgl.edgePortalDanger {
+    background: none;
+    box-shadow: none;
+    transform: scale(1);
   }
 
   .edgePortalLabel {
     position: absolute;
-    left: var(--apsis-space-6);
+    left: 50%;
     top: var(--apsis-atlas-portal-label-top);
+    transform: translateX(-50%);
     padding: var(--apsis-atlas-chip-lg-pad);
     border-radius: var(--apsis-radius-full);
     white-space: nowrap;
@@ -601,6 +611,9 @@
     color: var(--apsis-text);
     background: var(--apsis-atlas-popover-fill);
     border: 1px solid var(--apsis-line-2);
+    transition:
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      border-color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .edgePortalHorizon .edgePortalLabel {

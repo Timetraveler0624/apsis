@@ -12,6 +12,8 @@ import {
   ATLAS_MAX_ORBIT_SEGMENTS,
   ATLAS_ORBIT_SEGMENT_STRIDE,
   ATLAS_ORBIT_VIEWPORT_PAD,
+  ATLAS_PLANET_CAPTURE_DUR,
+  ATLAS_PLANET_ESCAPE_DUR,
   ATLAS_TAB_WINDOWS_STORAGE_KEY,
   ATLAS_UNASSIGNED_WORKSPACE_ID,
   ApsisAtlasDeleteModal,
@@ -35,8 +37,12 @@ import {
   computeBlackHoleFrameParams,
   computeCameraBasis,
   computeDefaultAtlasWindowGeometry,
+  computeEdgePortalDrawItem,
+  computeEdgePortalGeometry,
   computeGalaxyCam,
   computePlanetFramedTarget,
+  cross3,
+  dot3,
   createAtlasCosmosRenderer,
   createAtlasMinimizeBridge,
   createInitialWindowsLayout,
@@ -59,18 +65,22 @@ import {
   renderAtlasFallback2D,
   renderAtlasHud2D,
   resolveAtlasSkyPalette,
+  resolvePlanetDragPullState,
   resolveTargetAtlasWindowGeometry,
   resolveWheelTierTransition,
   rgb01ToHex,
   saveAtlasPreferences,
   stepAtlasPhysics,
   stepBackAtlasTier,
+  stepPlanetSnapBack,
   syncBodyOrbitMoons,
   toggleTileAtlasWindows,
   updateAtlasWindowGeometry,
   type AtlasBodyOrbitState,
+  type AtlasDraggingPlanetState,
   type AtlasMoonItem,
   type AtlasNavigationCommand,
+  type AtlasPlanetSnapBackState,
   type AtlasSessionNode,
 } from '../src/client/atlas/index.js'
 import { createApsisHeaderUtilitiesSlot } from '../src/client/chat/HeaderWidgets.js'
@@ -4034,6 +4044,7 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       scale: vi.fn(),
       clearRect: vi.fn(),
       beginPath: vi.fn(),
+      closePath: vi.fn(),
       moveTo: vi.fn(),
       lineTo: vi.fn(),
       closePath: vi.fn(),
@@ -5015,5 +5026,722 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     expect(rendererSrc).toContain('1.5 * h2 / (r2 * r2 * r)')
     expect(rendererSrc).toContain('R_BOUND')
     expect(rendererSrc).toContain('texture(uSkyCube, rdLens)')
+  })
+
+  it('Step 5D-V2 Round 2: lifted 3D planet follows cursor with tidal stretch, springs back on release, and renders a localized WebGL2 corner Black Hole portal', () => {
+    const W = 1280
+    const H = 720
+    const portal = computeEdgePortalGeometry(W, H)
+    expect(portal.x).toBe(W - 130)
+    expect(portal.y).toBe(H - 130)
+    expect(portal.singularityRadius).toBeLessThan(portal.horizonRadius)
+
+    // 1. Unified capture-zone math for regular systems (corner portal) & inside Black Hole system
+    const freeRes = resolvePlanetDragPullState({
+      dragX: W * 0.5,
+      dragY: H * 0.5,
+      activeSystemId: 'agent-alpha',
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(freeRes.pullState).toBe('none')
+    expect(freeRes.pullProgress).toBe(0)
+
+    const horizonRes = resolvePlanetDragPullState({
+      dragX: portal.x - 65,
+      dragY: portal.y - 25,
+      activeSystemId: 'agent-alpha',
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(horizonRes.pullState).toBe('horizon')
+    expect(horizonRes.pullProgress).toBeGreaterThan(0.5)
+
+    const singRes = resolvePlanetDragPullState({
+      dragX: portal.x - 12,
+      dragY: portal.y + 8,
+      activeSystemId: 'agent-alpha',
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(singRes.pullState).toBe('singularity')
+    expect(singRes.pullProgress).toBe(1)
+
+    const bhSysRes = resolvePlanetDragPullState({
+      dragX: 650,
+      dragY: 365,
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      viewportW: W,
+      viewportH: H,
+      bhScreenPos: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 36, pxPerUnit: 20 },
+      bhPxR: 180,
+    })
+    expect(bhSysRes.pullState).toBe('singularity')
+    expect(bhSysRes.sinkX).toBe(640)
+
+    // 2. Build universe with 26 active sessions (spilling 2 into Kuiper Belt) + 1 archived
+    const sessions: NavigationSessionItem[] = [
+      ...Array.from({ length: MAX_INNER_PLANETS + 2 }, (_, idx) =>
+        makeSession(`s-drag-${idx}`, {
+          title: `Session ${idx}`,
+          updatedAt: new Date(Date.now() - idx * 60_000).toISOString(),
+          agentId: 'agent-alpha',
+        }),
+      ),
+      makeSession('s-arch-drag', { title: 'Archived Drag', archived: true, agentId: 'agent-alpha' }),
+    ]
+    const u = buildAtlasUniverseModel({
+      sessions,
+      characters: [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')],
+      labels: makeTestUniverseLabels(),
+    })
+    const bm = new Map<string, AtlasBodyOrbitState>()
+    assignSystemOrbits(u, 'partner', bm, true)
+    const alphaSys = u.partnerSystems.find(s => s.id === 'agent-alpha')!
+    const cam = {
+      target: [alphaSys.pos[0], alphaSys.pos[1], alphaSys.pos[2]] as [number, number, number],
+      yaw: 0.45,
+      pitch: 0.42,
+      dist: 42,
+    }
+    const targetCam = { target: [...cam.target] as [number, number, number], yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist }
+
+    // 3. stepAtlasPhysics eases grab offset -> 0, opens corner portal (without bleeding into central bhPull), and closes smoothly
+    const dragging: AtlasDraggingPlanetState = {
+      id: 's-drag-0',
+      isArchived: false,
+      screenX: portal.x - 62,
+      screenY: portal.y - 30,
+      offsetX: 18,
+      offsetY: -12,
+      pullState: 'horizon',
+    }
+    const phys = {
+      orbitClock: 0,
+      orbitRate: 1,
+      moonClock: 0,
+      moonRate: 1,
+      bhPull: 0,
+      bhDanger: 0,
+      portalReveal: 0,
+      portalPull: 0,
+      portalDanger: 0,
+      morphFlash: 0,
+    }
+    const origBody = bm.get('s-drag-0')!
+    const origOrbitPos = [origBody.x, origBody.y, origBody.z] as const
+    let camBasis = computeCameraBasis(cam)
+    for (let i = 0; i < 20; i += 1) {
+      camBasis = stepAtlasPhysics({
+        dt: 0.016,
+        reducedMotion: false,
+        universe: u,
+        lens: 'partner',
+        bodyPosCache: bm,
+        tier: 'system',
+        activeSystemId: alphaSys.id,
+        activePlanetId: null,
+        hasOpenWindow: false,
+        hoveredKind: null,
+        inspectingMoon: false,
+        draggingPlanet: dragging,
+        pointerActive: true,
+        cam,
+        targetCam,
+        state: phys,
+      })
+    }
+    expect(Math.abs(dragging.offsetX ?? 0)).toBeLessThan(0.2)
+    expect(Math.abs(dragging.offsetY ?? 0)).toBeLessThan(0.2)
+    expect(phys.portalReveal).toBeGreaterThan(0.95)
+    expect(phys.portalPull).toBeGreaterThan(0.65)
+    expect(phys.bhPull).toBe(0) // Corner drag never bleeds pull into distant central Black Hole
+    // Dragging never pulls orbital coordinates off the star's real 3D orbital ring (only subtle hover-brake coast)
+    const distFromStar = Math.hypot(
+      origBody.x - alphaSys.pos[0],
+      origBody.y - alphaSys.pos[1],
+      origBody.z - alphaSys.pos[2],
+    )
+    expect(distFromStar).toBeCloseTo(origBody.radius, 3)
+    expect(
+      Math.hypot(
+        origBody.x - origOrbitPos[0],
+        origBody.y - origOrbitPos[1],
+        origBody.z - origOrbitPos[2],
+      ),
+    ).toBeLessThan(0.05)
+
+    // 4. Scene plan elevates dragged planet above corner portal (0.01 < 0.02), applies tidal stretch, and emits right-handed corner BH
+    const plan = buildAtlasSceneFramePlanFull({
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      camBasis,
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 100,
+      timeSec: 2.0,
+      moonClock: 0,
+      warmRgb: [0.824, 0.773, 0.675],
+      draggingPlanet: dragging,
+      portalReveal: phys.portalReveal,
+      portalPull: phys.portalPull,
+      portalDanger: phys.portalDanger,
+    })
+    expect(plan.draggedPlanetAnchor).not.toBeNull()
+    expect(plan.draggedPlanetAnchor?.id).toBe('s-drag-0')
+    expect(plan.draggedPlanetAnchor?.mode).toBe('drag')
+    expect(plan.draggedPlanetAnchor?.pullState).toBe('horizon')
+
+    const draggedBodyItem = plan.drawList.find(
+      item => item.kind === 'body' && item.mode === 1 && item.vz === 0.01,
+    )
+    const portalBhItem = plan.drawList.find(
+      item => item.kind === 'blackhole' && item.opacity !== undefined,
+    )
+    expect(draggedBodyItem).toBeDefined()
+    expect(portalBhItem).toBeDefined()
+    // Sorted back-to-front: dragged planet (vz = 0.01) draws AFTER corner portal (vz = 0.02)
+    expect(plan.drawList.indexOf(draggedBodyItem!)).toBeGreaterThan(plan.drawList.indexOf(portalBhItem!))
+    if (draggedBodyItem?.kind === 'body') {
+      expect(draggedBodyItem.stretch).toBeDefined()
+      expect(Math.hypot(draggedBodyItem.stretch![0], draggedBodyItem.stretch![1])).toBeGreaterThan(0.05)
+    }
+    if (portalBhItem?.kind === 'blackhole') {
+      expect(portalBhItem.localBasis).toBeDefined()
+      const { x, y, z } = portalBhItem.localBasis!
+      // Verify orthonormal right-handed local frame (det === +1)
+      expect(Math.abs(dot3(x, y))).toBeLessThan(1e-5)
+      expect(Math.abs(dot3(y, z))).toBeLessThan(1e-5)
+      expect(dot3(cross3(x, y), z)).toBeCloseTo(1, 5)
+    }
+
+    // Also verify corner portal draw item standalone helper
+    const standalonePortal = computeEdgePortalDrawItem({
+      camBasis,
+      viewportW: W,
+      viewportH: H,
+      reveal: 1,
+      pull: 1,
+      danger: 1,
+    })
+    expect(standalonePortal.pullOverride).toBe(1)
+    expect(standalonePortal.dangerOverride).toBe(1)
+    expect(standalonePortal.opacity).toBe(1)
+
+    // 5. Dragging a Kuiper Belt session promotes it out of dustInstances into a full 3D sphere
+    const kuiperSession = u.activeSessions.find(s => bm.get(s.id)?.ringType === 'kuiper')!
+    expect(kuiperSession).toBeDefined()
+    const kuiperDragPlan = buildAtlasSceneFramePlanFull({
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      camBasis,
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 100,
+      timeSec: 2.0,
+      moonClock: 0,
+      warmRgb: [0.824, 0.773, 0.675],
+      draggingPlanet: {
+        id: kuiperSession.id,
+        isArchived: false,
+        screenX: 700,
+        screenY: 420,
+        pullState: 'none',
+      },
+      portalReveal: 1,
+      portalPull: 0,
+      portalDanger: 0,
+    })
+    expect(kuiperDragPlan.draggedPlanetAnchor?.id).toBe(kuiperSession.id)
+    expect(
+      kuiperDragPlan.drawList.some(item => item.kind === 'body' && item.mode === 1 && item.vz === 0.01),
+    ).toBe(true)
+    expect(kuiperDragPlan.dustInstances.length).toBe(1) // Only the non-dragged Kuiper session remains dust
+
+    // 6. Damped spring snap-back converges smoothly within ~300-450ms; capture plunge ends at ATLAS_PLANET_CAPTURE_DUR
+    let snap: AtlasPlanetSnapBackState | null = {
+      id: 's-drag-0',
+      isArchived: false,
+      mode: 'return',
+      x: 920,
+      y: 540,
+      vx: 0,
+      vy: 0,
+      sinkX: portal.x,
+      sinkY: portal.y,
+      elapsed: 0,
+    }
+    let frames = 0
+    while (snap && frames < 40) {
+      snap = stepPlanetSnapBack({ snap, dt: 0.016, targetX: 640, targetY: 360, reducedMotion: false })
+      frames += 1
+    }
+    expect(snap).toBeNull()
+    expect(frames).toBeGreaterThan(8)
+    expect(frames).toBeLessThanOrEqual(32)
+
+    // Reduced-motion settles immediately
+    const instantSnap = stepPlanetSnapBack({
+      snap: {
+        id: 's-drag-0',
+        isArchived: false,
+        mode: 'return',
+        x: 920,
+        y: 540,
+        vx: 0,
+        vy: 0,
+        sinkX: portal.x,
+        sinkY: portal.y,
+        elapsed: 0,
+      },
+      dt: 0.016,
+      targetX: 640,
+      targetY: 360,
+      reducedMotion: true,
+    })
+    expect(instantSnap).toBeNull()
+
+    // Archive capture plunge finishes cleanly at ATLAS_PLANET_CAPTURE_DUR
+    let captureSnap: AtlasPlanetSnapBackState | null = {
+      id: 's-drag-0',
+      isArchived: false,
+      mode: 'capture',
+      x: portal.x - 60,
+      y: portal.y - 30,
+      vx: 0,
+      vy: 0,
+      sinkX: portal.x,
+      sinkY: portal.y,
+      elapsed: 0,
+    }
+    for (let i = 0; i < 20 && captureSnap; i += 1) {
+      captureSnap = stepPlanetSnapBack({
+        snap: captureSnap,
+        dt: ATLAS_PLANET_CAPTURE_DUR / 10,
+        targetX: 640,
+        targetY: 360,
+        reducedMotion: false,
+      })
+    }
+    expect(captureSnap).toBeNull()
+
+    // 7. WebGL2 binds uOpacity (for corner portal) and uStretch (for tidally elongated dragged sphere)
+    const setUniforms = new Set<string>()
+    const fakeGl = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      TEXTURE_CUBE_MAP: 0x8513,
+      TEXTURE_CUBE_MAP_POSITIVE_X: 0x8515,
+      RGBA8: 0x8058,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      LINEAR: 0x2601,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      TEXTURE_WRAP_R: 0x8072,
+      CLAMP_TO_EDGE: 0x812f,
+      FRAMEBUFFER: 0x8d40,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      FRAMEBUFFER_COMPLETE: 0x8cd5,
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      DYNAMIC_DRAW: 0x88e8,
+      STREAM_DRAW: 0x88e0,
+      FLOAT: 0x1406,
+      DEPTH_TEST: 0x0b71,
+      BLEND: 0x0be2,
+      ONE: 1,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      TEXTURE0: 0x84c0,
+      TRIANGLE_STRIP: 5,
+      createShader: () => ({}),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: () => true,
+      deleteShader: vi.fn(),
+      createProgram: () => ({}),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: () => true,
+      deleteProgram: vi.fn(),
+      getUniformLocation: (_prog: unknown, name: string) => ({ name }),
+      getAttribLocation: () => 0,
+      createTexture: () => ({}),
+      bindTexture: vi.fn(),
+      texImage2D: vi.fn(),
+      texParameteri: vi.fn(),
+      deleteTexture: vi.fn(),
+      createFramebuffer: () => ({}),
+      bindFramebuffer: vi.fn(),
+      framebufferTexture2D: vi.fn(),
+      checkFramebufferStatus: () => 0x8cd5,
+      deleteFramebuffer: vi.fn(),
+      createBuffer: () => ({}),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      bufferSubData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      createVertexArray: () => ({}),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      vertexAttribDivisor: vi.fn(),
+      viewport: vi.fn(),
+      disable: vi.fn(),
+      enable: vi.fn(),
+      blendFunc: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      uniform1i: (loc: { name: string } | null) => {
+        if (loc) setUniforms.add(loc.name)
+      },
+      uniform1f: (loc: { name: string } | null) => {
+        if (loc) setUniforms.add(loc.name)
+      },
+      uniform2f: (loc: { name: string } | null) => {
+        if (loc) setUniforms.add(loc.name)
+      },
+      uniform3fv: (loc: { name: string } | null) => {
+        if (loc) setUniforms.add(loc.name)
+      },
+      drawArrays: vi.fn(),
+      drawArraysInstanced: vi.fn(),
+    }
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: (kind: string) => (kind === 'webgl2' ? fakeGl : null),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLCanvasElement
+    const renderer = createAtlasCosmosRenderer(fakeCanvas)
+    expect(
+      renderer.render({
+        pixelWidth: W,
+        pixelHeight: H,
+        cssWidth: W,
+        cssHeight: H,
+        camBasis,
+        skyPalette: resolveAtlasSkyPalette('nord'),
+        baseRgb: [0.18, 0.204, 0.251],
+        warmRgb: [0.824, 0.773, 0.675],
+        timeSec: 2.0,
+        reducedMotion: false,
+        bhPull: 0,
+        bhDanger: 0,
+        drawList: plan.drawList,
+        dustInstances: plan.dustInstances,
+      }),
+    ).toBe(true)
+    expect(setUniforms.has('uOpacity')).toBe(true)
+    expect(setUniforms.has('uStretch')).toBe(true)
+    renderer.dispose()
+
+    // 8. HUD 2D draws orbital anchor + dual tidal filaments without the legacy 8px cursor dot
+    const arcRadii: number[] = []
+    const quadCurves: number[] = []
+    const mockHudCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      clearRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: (cx: number) => {
+        quadCurves.push(cx)
+      },
+      arc: (_x: number, _y: number, r: number) => {
+        arcRadii.push(r)
+      },
+      ellipse: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: () => ({ width: 64 }),
+      createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      createRadialGradient: () => ({ addColorStop: vi.fn() }),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      font: '',
+    } as unknown as CanvasRenderingContext2D
+
+    renderAtlasHud2D({
+      ctx: mockHudCtx,
+      dpr: 1,
+      viewportW: W,
+      viewportH: H,
+      plan,
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      cam,
+      camBasis,
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      hovered: null,
+      draggingPlanet: dragging,
+      searchQuery: '',
+      morphFlash: 0,
+      timeSec: 2.0,
+      warmRgb: [0.824, 0.773, 0.675],
+      skipOrbitRings: true,
+      labels: {
+        archivedSub: c => `${c}`,
+        sessionSub: c => `${c}`,
+        systemCenterArchived: n => n,
+        systemCenterSessions: n => n,
+        kuiperBeltTag: c => `${c}`,
+        clusterName: c => ({ name: `${c}`, detail: '' }),
+        releaseDelete: 'Release to delete',
+      },
+    })
+    // Dual tidal filaments rendered (2 quadratic curves)
+    expect(quadCurves.length).toBeGreaterThanOrEqual(2)
+    // Legacy fixed 8px cursor dot is gone (anchor uses homePxR*0.42 + 2px center pip)
+    expect(arcRadii).toContain(2.0)
+    expect(arcRadii).not.toContain(8)
+
+    // Fallback 2D renders opacity-aware portal cleanly
+    renderAtlasFallback2D(
+      mockHudCtx,
+      {
+        pixelWidth: W,
+        pixelHeight: H,
+        cssWidth: W,
+        cssHeight: H,
+        camBasis,
+        skyPalette: resolveAtlasSkyPalette('nord'),
+        baseRgb: [0.18, 0.204, 0.251],
+        warmRgb: [0.824, 0.773, 0.675],
+        timeSec: 2.0,
+        reducedMotion: false,
+        bhPull: 0,
+        bhDanger: 0,
+        drawList: plan.drawList,
+        dustInstances: plan.dustInstances,
+      },
+      1,
+    )
+
+    // 9. Black Hole drag-out escape-to-restore: elliptical escape boundary encloses archived orbits,
+    // reawakens vivid partner color, renders restore capsule, and launches radial escape flight on release
+    const bhCam = {
+      target: [...u.blackHoleSystem.pos] as [number, number, number],
+      yaw: 0.40,
+      pitch: 0.52,
+      dist: 36,
+    }
+    const bhCamBasis = computeCameraBasis(bhCam)
+    const bhScreenPos = {
+      visible: true,
+      onScreen: true,
+      x: W * 0.5,
+      y: H * 0.5,
+      ndcX: 0,
+      ndcY: 0,
+      vz: 36,
+      pxPerUnit: 23.5,
+    }
+    const insideBhEscape = resolvePlanetDragPullState({
+      dragX: W * 0.5 + 320,
+      dragY: H * 0.5,
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      viewportW: W,
+      viewportH: H,
+      bhScreenPos,
+      bhPxR: 260,
+      isArchived: true,
+    })
+    expect(insideBhEscape.escapeRx).not.toBeNull()
+    expect(insideBhEscape.escapeRy).not.toBeNull()
+    expect(insideBhEscape.escapeRx!).toBeGreaterThan(insideBhEscape.escapeRy!)
+    expect(insideBhEscape.pullState).toBe('none')
+
+    const outsideBhEscape = resolvePlanetDragPullState({
+      dragX: W * 0.5 + insideBhEscape.escapeRx! + 36,
+      dragY: H * 0.5 - 40,
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      viewportW: W,
+      viewportH: H,
+      bhScreenPos,
+      bhPxR: 260,
+      isArchived: true,
+    })
+    expect(outsideBhEscape.pullState).toBe('escape')
+    expect(outsideBhEscape.pullProgress).toBe(0)
+
+    // Non-archived planets never trigger escape even far from center
+    const nonArchivedFar = resolvePlanetDragPullState({
+      dragX: 20,
+      dragY: 20,
+      activeSystemId: alphaSys.id,
+      viewportW: W,
+      viewportH: H,
+      isArchived: false,
+    })
+    expect(nonArchivedFar.pullState).toBe('none')
+    expect(nonArchivedFar.escapeRx).toBeNull()
+
+    const escapePlan = buildAtlasSceneFramePlanFull({
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      camBasis: bhCamBasis,
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 48,
+      timeSec: 2.0,
+      moonClock: 0,
+      warmRgb: [0.824, 0.773, 0.675],
+      draggingPlanet: {
+        id: 's-arch-drag',
+        isArchived: true,
+        screenX: W * 0.5 + 480,
+        screenY: H * 0.5 - 120,
+        pullState: 'escape',
+      },
+    })
+    expect(escapePlan.draggedPlanetAnchor?.pullState).toBe('escape')
+    expect(escapePlan.draggedPlanetAnchor?.escapeTargetName).toBe('Alpha')
+    expect(escapePlan.draggedPlanetAnchor?.escapeRx).toBeGreaterThan(300)
+    // Archived planet dragged past escape boundary reawakens to vivid partner color without inward tidal stretch
+    const escapedBody = escapePlan.drawList.find(
+      item => item.kind === 'body' && item.mode === 1 && item.vz === 0.01,
+    )
+    expect(escapedBody).toBeDefined()
+    if (escapedBody?.kind === 'body') {
+      expect(escapedBody.col).toEqual(cssColorToRgb01('#88C0D0'))
+      expect(escapedBody.stretch).toBeUndefined()
+    }
+    // No corner portal spawns inside Black Hole star system
+    expect(escapePlan.drawList.some(item => item.kind === 'blackhole' && item.opacity !== undefined)).toBe(false)
+
+    // HUD 2D draws elliptical escape boundary and restore capsule label
+    const fillTexts: string[] = []
+    const ellipseCalls: number[] = []
+    const escapeHudCtx = {
+      ...mockHudCtx,
+      ellipse: (_x: number, _y: number, rx: number) => {
+        ellipseCalls.push(rx)
+      },
+      fillText: (text: string) => {
+        fillTexts.push(text)
+      },
+    } as unknown as CanvasRenderingContext2D
+    renderAtlasHud2D({
+      ctx: escapeHudCtx,
+      dpr: 1,
+      viewportW: W,
+      viewportH: H,
+      plan: escapePlan,
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      cam: bhCam,
+      camBasis: bhCamBasis,
+      tier: 'system',
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      activePlanetId: null,
+      hovered: null,
+      draggingPlanet: {
+        id: 's-arch-drag',
+        isArchived: true,
+        screenX: W * 0.5 + 480,
+        screenY: H * 0.5 - 120,
+        pullState: 'escape',
+      },
+      searchQuery: '',
+      morphFlash: 0,
+      timeSec: 2.0,
+      warmRgb: [0.824, 0.773, 0.675],
+      skipOrbitRings: true,
+      labels: {
+        archivedSub: c => `${c}`,
+        sessionSub: c => `${c}`,
+        systemCenterArchived: n => n,
+        systemCenterSessions: n => n,
+        kuiperBeltTag: c => `${c}`,
+        clusterName: c => ({ name: `${c}`, detail: '' }),
+        releaseDelete: 'Release to delete',
+        escapeHint: 'Drag past ring to restore',
+        releaseRestore: sys => `Release to restore to "${sys}"`,
+        releaseRestoreFallback: 'Release to restore',
+      },
+    })
+    expect(ellipseCalls.length).toBeGreaterThanOrEqual(3)
+    expect(fillTexts).toContain('Release to restore to "Alpha"')
+
+    // Radial escape launch accelerates outward and finishes cleanly at ATLAS_PLANET_ESCAPE_DUR
+    let escapeSnap: AtlasPlanetSnapBackState | null = {
+      id: 's-arch-drag',
+      isArchived: true,
+      mode: 'escape',
+      x: W * 0.5 + 480,
+      y: H * 0.5 - 120,
+      vx: 500,
+      vy: -125,
+      sinkX: W * 0.5,
+      sinkY: H * 0.5,
+      elapsed: 0,
+    }
+    const startX = escapeSnap.x
+    for (let i = 0; i < 6 && escapeSnap; i += 1) {
+      escapeSnap = stepPlanetSnapBack({
+        snap: escapeSnap,
+        dt: 0.016,
+        targetX: W * 0.5,
+        targetY: H * 0.5,
+        reducedMotion: false,
+      })
+    }
+    expect(escapeSnap).not.toBeNull()
+    expect(escapeSnap!.x).toBeGreaterThan(startX + 45)
+    for (let i = 0; i < 20 && escapeSnap; i += 1) {
+      escapeSnap = stepPlanetSnapBack({
+        snap: escapeSnap,
+        dt: 0.016,
+        targetX: W * 0.5,
+        targetY: H * 0.5,
+        reducedMotion: false,
+      })
+    }
+    expect(escapeSnap).toBeNull()
   })
 })

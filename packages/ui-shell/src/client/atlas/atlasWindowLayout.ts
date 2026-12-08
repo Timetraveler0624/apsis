@@ -11,6 +11,12 @@ import type {
 export const ATLAS_MAX_OPEN_WINDOWS = 6
 export const ATLAS_MIN_WINDOW_W = 320
 export const ATLAS_MIN_WINDOW_H = 280
+export const ATLAS_DEFAULT_WIN_TOP_Y = 66
+export const ATLAS_DEFAULT_WIN_BOTTOM_GAP = 58
+export const ATLAS_DEFAULT_WIN_RIGHT_GAP = 16
+export const ATLAS_DEFAULT_WIN_WIDTH_RATIO = 0.30
+export const ATLAS_DEFAULT_WIN_MAX_W = 840
+export const ATLAS_DEFAULT_WIN_MAX_H = 1440
 export const ATLAS_PERSIST_STORAGE_KEY = 'apsis.ui-shell.atlas3d.v1'
 export const ATLAS_TAB_WINDOWS_STORAGE_KEY = 'apsis.ui-shell.atlas3d.windows.v1'
 
@@ -62,6 +68,51 @@ export function clampWindowGeometry(
   }
 }
 
+export function computeDefaultAtlasWindowGeometry(
+  visibleWindowCount: number,
+  viewport: AtlasViewportBounds,
+  options?: { readonly alignRight?: boolean },
+): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
+  const minX = Math.max(82, viewport.leftInsetPx + 4)
+  const availW = Math.max(
+    ATLAS_MIN_WINDOW_W,
+    Math.round(viewport.width - minX - ATLAS_DEFAULT_WIN_RIGHT_GAP),
+  )
+  const maxClampW = Math.max(
+    ATLAS_MIN_WINDOW_W,
+    Math.round(viewport.width - viewport.leftInsetPx - 20),
+  )
+  const maxAllowedW = Math.max(ATLAS_MIN_WINDOW_W, Math.min(availW, maxClampW))
+  const idealW = Math.max(360, Math.round(viewport.width * ATLAS_DEFAULT_WIN_WIDTH_RATIO))
+  // Keep comfortable room for the left-framed planet & moons when a pinned drawer narrows the stage
+  const cosmosFriendlyMaxW = Math.max(Math.min(380, availW), Math.round(availW * 0.64))
+  const w = clamp(
+    Math.min(ATLAS_DEFAULT_WIN_MAX_W, idealW, cosmosFriendlyMaxW),
+    ATLAS_MIN_WINDOW_W,
+    maxAllowedW,
+  )
+
+  const maxClampH = Math.max(ATLAS_MIN_WINDOW_H, Math.round(viewport.height - 110))
+  const safeAvailH = Math.max(
+    ATLAS_MIN_WINDOW_H,
+    Math.round(viewport.height - ATLAS_DEFAULT_WIN_TOP_Y - ATLAS_DEFAULT_WIN_BOTTOM_GAP),
+  )
+  const h = clamp(Math.min(ATLAS_DEFAULT_WIN_MAX_H, safeAvailH), ATLAS_MIN_WINDOW_H, maxClampH)
+
+  const cascadeIdx = visibleWindowCount % 4
+  const offsetX = cascadeIdx * 28
+  const offsetY = cascadeIdx * 20
+  const maxX = Math.max(minX, Math.round(viewport.width - w - ATLAS_DEFAULT_WIN_RIGHT_GAP))
+  const rawX = options?.alignRight
+    ? viewport.width - w - ATLAS_DEFAULT_WIN_RIGHT_GAP - offsetX
+    : viewport.width * 0.44 + offsetX
+  const x = clamp(Math.round(rawX), minX, maxX)
+
+  const maxY = Math.max(ATLAS_DEFAULT_WIN_TOP_Y, Math.round(viewport.height - h - 48))
+  const y = clamp(Math.round(ATLAS_DEFAULT_WIN_TOP_Y + offsetY), ATLAS_DEFAULT_WIN_TOP_Y, maxY)
+  return { x, y, w, h }
+}
+
 export function resolveTargetAtlasWindowGeometry(
   prev: AtlasWindowsLayoutState,
   sessionId: string,
@@ -73,16 +124,7 @@ export function resolveTargetAtlasWindowGeometry(
     return clampWindowGeometry(existing, viewport)
   }
   const visibleWins = prev.windows.filter(w => !w.minimized)
-  const w = Math.min(486, Math.max(360, Math.round(viewport.width * 0.36)))
-  const h = Math.min(548, Math.max(400, Math.round(viewport.height * 0.64)))
-  const offset = (visibleWins.length % 4) * 26
-  const minX = Math.max(82, viewport.leftInsetPx + 4)
-  const rawX = options?.alignRight
-    ? viewport.width - w - 26 - offset * 0.6
-    : viewport.width * 0.44 + offset
-  const x = clamp(Math.round(rawX), minX, Math.max(minX, Math.round(viewport.width - w - 16)))
-  const y = clamp(Math.round(72 + offset), 68, Math.max(68, Math.round(viewport.height - h - 54)))
-  return { x, y, w, h }
+  return computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
 }
 
 export function openOrFocusAtlasWindow(
@@ -139,15 +181,7 @@ export function openOrFocusAtlasWindow(
     if (oldest) autoMinimizedId = oldest.sessionId
   }
 
-  const w = Math.min(486, Math.max(360, Math.round(viewport.width * 0.36)))
-  const h = Math.min(548, Math.max(400, Math.round(viewport.height * 0.64)))
-  const offset = (visibleWins.length % 4) * 26
-  const minX = Math.max(82, viewport.leftInsetPx + 4)
-  const rawX = options?.alignRight
-    ? viewport.width - w - 26 - offset * 0.6
-    : viewport.width * 0.44 + offset
-  const x = clamp(Math.round(rawX), minX, Math.max(minX, Math.round(viewport.width - w - 16)))
-  const y = clamp(Math.round(72 + offset), 68, Math.max(68, Math.round(viewport.height - h - 54)))
+  const { x, y, w, h } = computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
 
   const spawned: AtlasFloatingWindowState = {
     sessionId,

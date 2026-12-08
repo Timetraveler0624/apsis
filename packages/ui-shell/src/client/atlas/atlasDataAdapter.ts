@@ -158,6 +158,22 @@ export function placeStarSystemsIn3D(
 const VIDEO_EXT_RE = /\.(?:mp4|webm|mov|mkv|avi|m4v|ogv)$/i
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|avif|ico)$/i
 
+function takeFirstLines(text: string, maxLines: number): string {
+  if (!text || maxLines <= 0) return ''
+  let newlines = 0
+  let pos = 0
+  while (newlines < maxLines) {
+    const idx = text.indexOf('\n', pos)
+    if (idx === -1) return text
+    newlines += 1
+    if (newlines === maxLines) {
+      return text.slice(0, idx)
+    }
+    pos = idx + 1
+  }
+  return text
+}
+
 function isUnpreviewableOrBinary(item: AtlasMoonItem): boolean {
   return Boolean(item.binary || item.oversized)
 }
@@ -234,6 +250,9 @@ export function extractSessionMoonsFromEvents(input: {
         })
 
   const moons: AtlasMoonItem[] = []
+  if (effectiveEvents.length === 0 && !input.timeline && !input.summariesBySeq) {
+    return moons
+  }
   const seenKeys = new Set<string>()
 
   // 1. Session Artifacts (fenced HTML / SVG / Mermaid / React / substantial Markdown)
@@ -245,7 +264,7 @@ export function extractSessionMoonsFromEvents(input: {
     const key = `artifact:${group.groupKey}`
     if (seenKeys.has(key)) continue
     seenKeys.add(key)
-    const snippetLines = entry.code.split('\n').slice(0, 14).join('\n')
+    const snippetLines = takeFirstLines(entry.code, 14)
     moons.push({
       id: `moon-art-${entry.id}`,
       sessionId,

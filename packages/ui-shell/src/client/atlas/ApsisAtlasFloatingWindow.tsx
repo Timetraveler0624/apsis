@@ -13,10 +13,26 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react'
+import { ArtifactCardBlock } from '../artifacts/ArtifactCardBlock.js'
+import { MermaidInlineBlock } from '../artifacts/MermaidInlineBlock.js'
+import {
+  classifyArtifactFence,
+  countLines,
+  deriveArtifactFilename,
+  deriveArtifactTitle,
+  fnv1a32Hex,
+} from '../artifacts/scanner.js'
+import type { ArtifactEntry, ArtifactKind } from '../artifacts/types.js'
 import type { ApsisServiceLookupLike } from '../chat/apsis-stores.js'
+import {
+  buildProcessSummary,
+  classifyProcessStep,
+  type ProcessStepLike,
+} from '../chat/process-model.js'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
   LoungeMarkdown,
+  type LoungeCodeBlockRenderContext,
   type LoungeMarkdownClassNames,
   type LoungeMentionTarget,
 } from '../lounge/markdown.js'
@@ -25,6 +41,8 @@ import { MOON_KIND_RGB, rgb01ToHex } from './atlasMath.js'
 import { useAtlasLiveSession } from './atlasSessionBridge.js'
 import type {
   AtlasFloatingWindowState,
+  AtlasLiveMessageItem,
+  AtlasLiveToolCallSummary,
   AtlasMoonItem,
   AtlasPendingAttachment,
   AtlasSessionNode,
@@ -90,6 +108,10 @@ const MARKDOWN_CLASSNAMES: LoungeMarkdownClassNames = {
   list: css.mdList,
   listItem: css.mdListItem,
   hr: css.mdHr,
+  tableWrap: css.mdTableWrap,
+  table: css.mdTable,
+  th: css.mdTh,
+  td: css.mdTd,
   inlineCode: css.mdInlineCode,
   link: css.mdLink,
   mention: css.mdMention,
@@ -135,6 +157,12 @@ const ATTACH_ICON = (
 const CHEVRON_ICON = (
   <svg viewBox="0 0 16 16" className={css.tinySvg} aria-hidden="true">
     <path d="m4.5 6.25 3.5 3.5 3.5-3.5" />
+  </svg>
+)
+
+const PROCESS_CHEVRON_ICON = (
+  <svg viewBox="0 0 16 16" className={css.processChevron} aria-hidden="true">
+    <path d="m6 4 4 4-4 4" />
   </svg>
 )
 
@@ -200,6 +228,447 @@ export function revokeAtlasAttachmentUrls(items: readonly AtlasPendingAttachment
   }
 }
 
+export interface AtlasProcessStepGroupItem {
+  readonly id: string
+  readonly reasoning?: string
+  readonly tools?: readonly AtlasLiveToolCallSummary[]
+  readonly streaming?: boolean
+  readonly interrupted?: boolean
+}
+
+export type AtlasFloatingGroupedEntry =
+  | {
+      readonly kind: 'user'
+      readonly id: string
+      readonly msg: AtlasLiveMessageItem
+    }
+  | {
+      readonly kind: 'assistant'
+      readonly id: string
+      readonly primaryMsg: AtlasLiveMessageItem
+      readonly processSteps: readonly AtlasProcessStepGroupItem[]
+      readonly senderName?: string
+      readonly senderColor?: string
+      readonly streaming: boolean
+      readonly interrupted: boolean
+    }
+
+/**
+ * Merges consecutive intermediate reasoning/tool-only assistant steps (from the same sender)
+ * onto the top of the following prose reply so multi-step agent turns collapse into one
+ * clean expandable process summary aligned with main-chat `TurnProcessNode`.
+ */
+export function groupAtlasFloatingMessages(
+  messages: readonly AtlasLiveMessageItem[],
+): readonly AtlasFloatingGroupedEntry[] {
+  if (messages.length === 0) return []
+  const result: AtlasFloatingGroupedEntry[] = []
+
+  let pending: {
+    readonly senderKey: string
+    readonly senderName?: string
+    readonly senderColor?: string
+    readonly steps: AtlasProcessStepGroupItem[]
+    lastMsg: AtlasLiveMessageItem
+  } | null = null
+
+  const flushPending = (): void => {
+    if (!pending) return
+    const cur = pending
+    pending = null
+    const streaming = cur.steps.some(s => s.streaming) || Boolean(cur.lastMsg.streaming)
+    const interrupted = cur.steps.some(s => s.interrupted) || Boolean(cur.lastMsg.interrupted)
+    result.push({
+      kind: 'assistant',
+      id: cur.steps[0]?.id ?? cur.lastMsg.id,
+      primaryMsg: cur.lastMsg,
+      processSteps: cur.steps,
+      ...(cur.senderName ? { senderName: cur.senderName } : {}),
+      ...(cur.senderColor ? { senderColor: cur.senderColor } : {}),
+      streaming,
+      interrupted,
+    })
+  }
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      flushPending()
+      result.push({ kind: 'user', id: msg.id, msg })
+      continue
+    }
+
+    const senderKey = msg.senderName ?? ''
+    if (pending && pending.senderKey !== senderKey) {
+      flushPending()
+    }
+
+    const hasText = msg.text.trim().length > 0
+    const trimmedReasoning = msg.reasoning?.trim() ?? ''
+    const hasReasoning = trimmedReasoning.length > 0
+    const hasTools = Boolean(msg.tools && msg.tools.length > 0)
+    const step: AtlasProcessStepGroupItem | null =
+      hasReasoning || hasTools
+        ? {
+            id: msg.id,
+            ...(hasReasoning ? { reasoning: trimmedReasoning } : {}),
+            ...(hasTools ? { tools: msg.tools } : {}),
+            ...(msg.streaming ? { streaming: true } : {}),
+            ...(msg.interrupted ? { interrupted: true } : {}),
+          }
+        : null
+
+    if (!hasText && step !== null) {
+      if (!pending) {
+        pending = {
+          senderKey,
+          ...(msg.senderName ? { senderName: msg.senderName } : {}),
+          ...(msg.senderColor ? { senderColor: msg.senderColor } : {}),
+          steps: [step],
+          lastMsg: msg,
+        }
+      } else {
+        pending.steps.push(step)
+        pending.lastMsg = msg
+      }
+      continue
+    }
+
+    const combinedSteps: AtlasProcessStepGroupItem[] = pending ? [...pending.steps] : []
+    const stableId = pending?.steps[0]?.id ?? msg.id
+    const senderName = msg.senderName ?? pending?.senderName
+    const senderColor = msg.senderColor ?? pending?.senderColor
+    const anyInterrupted =
+      Boolean(msg.interrupted) || Boolean(pending?.steps.some(s => s.interrupted))
+    pending = null
+    if (step) {
+      combinedSteps.push(step)
+    }
+
+    result.push({
+      kind: 'assistant',
+      id: stableId,
+      primaryMsg: msg,
+      processSteps: combinedSteps,
+      ...(senderName ? { senderName } : {}),
+      ...(senderColor ? { senderColor } : {}),
+      streaming: Boolean(msg.streaming),
+      interrupted: anyInterrupted,
+    })
+  }
+
+  flushPending()
+  return result
+}
+
+function resolveAtlasSyntheticMoon(
+  sessionId: string,
+  params: {
+    readonly kind: ArtifactKind
+    readonly lang: string
+    readonly code: string
+    readonly meta?: string
+  },
+): AtlasMoonItem {
+  const normalizedLang = (params.lang || params.kind).trim().toLowerCase()
+  const { title, semanticKey } = deriveArtifactTitle(params.kind, params.code, params.meta, 1)
+  const filename = deriveArtifactFilename(params.kind, normalizedLang, title, params.meta)
+  const lineCount = countLines(params.code)
+  const fp = fnv1a32Hex(`${params.kind}:${normalizedLang}:${params.code}`)
+  const groupKey = semanticKey ? `${params.kind}:${semanticKey}` : `${params.kind}:inline:${fp}`
+  const entryId = `art-inline-${fp}`
+  const entry: ArtifactEntry = {
+    id: entryId,
+    groupKey,
+    version: 1,
+    totalVersions: 1,
+    kind: params.kind,
+    lang: normalizedLang,
+    title,
+    filename,
+    code: params.code,
+    ...(params.meta ? { meta: params.meta } : {}),
+    lineCount,
+    sourceIndex: 0,
+  }
+  return {
+    id: `moon-art-${entryId}`,
+    sessionId,
+    type: 'artifact',
+    name: title,
+    detail: `${params.kind.toUpperCase()} · v1 · ${String(lineCount)} lines`,
+    snippet: params.code.slice(0, 600),
+    artifactKind: params.kind,
+    artifactLang: normalizedLang,
+    artifactEntry: entry,
+  }
+}
+
+interface AtlasTurnProcessSectionProps {
+  readonly processSteps: readonly AtlasProcessStepGroupItem[]
+  readonly hasAnswerStarted: boolean
+  readonly streaming: boolean
+  readonly interrupted: boolean
+  readonly t: ShellTranslate
+}
+
+const AtlasTurnProcessSection = memo(function AtlasTurnProcessSection({
+  processSteps,
+  hasAnswerStarted,
+  streaming,
+  interrupted,
+  t,
+}: AtlasTurnProcessSectionProps): ReactNode {
+  const [expanded, setExpanded] = useState(false)
+
+  const summaryData = useMemo(() => {
+    const allTools: AtlasLiveToolCallSummary[] = []
+    let hasReasoning = false
+    for (const step of processSteps) {
+      if (step.reasoning) hasReasoning = true
+      if (step.tools) {
+        for (const tool of step.tools) allTools.push(tool)
+      }
+    }
+    const hasRunningTool = allTools.some(tool => tool.status === 'running')
+    const latestRunningTool = hasRunningTool
+      ? [...allTools].reverse().find(tool => tool.status === 'running')
+      : undefined
+    const hasErrorTool = allTools.some(tool => tool.status === 'error')
+    const lang: 'zh' | 'en' = t('chat.process.step.thinkingDone') === 'Thought' ? 'en' : 'zh'
+
+    const stepsForSummary: ProcessStepLike[] | number =
+      allTools.length > 0
+        ? allTools.length + (hasReasoning ? 1 : 0)
+        : hasReasoning
+          ? [{ kind: 'reasoning' }]
+          : 0
+
+    const outcome: 'completed' | 'stopped' | 'failed' =
+      interrupted && !hasAnswerStarted
+        ? 'stopped'
+        : hasErrorTool && !hasAnswerStarted
+          ? 'failed'
+          : 'completed'
+
+    const summaryLabel =
+      buildProcessSummary({
+        steps: stepsForSummary,
+        t,
+        lang,
+        outcome,
+      }) || t('chat.process.summary.thoughtOnly')
+
+    const liveLabel = latestRunningTool
+      ? `${t(classifyProcessStep('tool-call', latestRunningTool.name).runningLabelKey)} · ${latestRunningTool.name}`
+      : t('chat.process.step.thinkingRunning')
+
+    return {
+      summaryLabel,
+      liveLabel,
+      outcome,
+      hasErrorTool,
+      hasRunningTool,
+    }
+  }, [processSteps, hasAnswerStarted, interrupted, t])
+
+  if (processSteps.length === 0) return null
+
+  const isLiveStage = (streaming || summaryData.hasRunningTool) && !hasAnswerStarted
+  const toggleAriaLabel = expanded
+    ? t('chat.process.toggle.collapse')
+    : t('chat.process.toggle.expand')
+
+  return (
+    <div
+      className={css.processWrap}
+      data-atlas-process="true"
+      data-atlas-process-stage={isLiveStage ? 'live' : 'settled'}
+      data-open={expanded ? 'true' : 'false'}
+    >
+      <button
+        type="button"
+        className={cx(
+          css.processSummaryBtn,
+          isLiveStage && css.processSummaryLive,
+          summaryData.outcome === 'failed' && css.processSummaryFailed,
+        )}
+        data-atlas-process-toggle="true"
+        data-open={expanded ? 'true' : 'false'}
+        aria-expanded={expanded}
+        aria-label={`${isLiveStage ? summaryData.liveLabel : summaryData.summaryLabel} · ${toggleAriaLabel}`}
+        onClick={() => setExpanded(prev => !prev)}
+      >
+        {isLiveStage && <span className={css.liveDot} aria-hidden="true" />}
+        {!isLiveStage && summaryData.hasErrorTool && summaryData.outcome === 'completed' && (
+          <span className={css.processErrorDot} aria-hidden="true" />
+        )}
+        <span className={css.processSummaryText}>
+          {isLiveStage ? summaryData.liveLabel : summaryData.summaryLabel}
+        </span>
+        {PROCESS_CHEVRON_ICON}
+      </button>
+
+      {expanded && (
+        <div className={css.processTimeline} data-atlas-process-timeline="true">
+          {processSteps.map(step => (
+            <div key={step.id} className={css.processStep}>
+              {step.tools && step.tools.length > 0 && (
+                <div className={css.toolStrip}>
+                  {step.tools.map(tool => (
+                    <span
+                      key={tool.id}
+                      className={cx(
+                        css.toolChip,
+                        tool.status === 'error' && css.toolChipError,
+                      )}
+                      data-atlas-tool-status={tool.status}
+                    >
+                      {tool.status === 'running' ? (
+                        <span className={css.liveDot} aria-hidden="true" />
+                      ) : tool.status === 'error' ? (
+                        <span className={css.processErrorDot} aria-hidden="true" />
+                      ) : (
+                        <span className={css.processDoneDot} aria-hidden="true" />
+                      )}
+                      <span>{tool.name}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {step.reasoning && (
+                <div className={css.processReasoning} data-atlas-process-reasoning="true">
+                  {step.reasoning}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+})
+
+interface AtlasFloatingMessageRowProps {
+  readonly entry: AtlasFloatingGroupedEntry
+  readonly defaultPartnerName: string
+  readonly defaultPartnerColor: string
+  readonly mentionTargets?: readonly LoungeMentionTarget[]
+  readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode | undefined
+  readonly t: ShellTranslate
+}
+
+function areProcessStepListsEqual(
+  a: readonly AtlasProcessStepGroupItem[],
+  b: readonly AtlasProcessStepGroupItem[],
+): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const sa = a[i]!
+    const sb = b[i]!
+    if (
+      sa.id !== sb.id ||
+      sa.reasoning !== sb.reasoning ||
+      sa.tools !== sb.tools ||
+      sa.streaming !== sb.streaming ||
+      sa.interrupted !== sb.interrupted
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+function areAtlasMessageRowPropsEqual(
+  prev: AtlasFloatingMessageRowProps,
+  next: AtlasFloatingMessageRowProps,
+): boolean {
+  if (
+    prev.defaultPartnerName !== next.defaultPartnerName ||
+    prev.defaultPartnerColor !== next.defaultPartnerColor ||
+    prev.mentionTargets !== next.mentionTargets ||
+    prev.renderCodeBlock !== next.renderCodeBlock ||
+    prev.t !== next.t
+  ) {
+    return false
+  }
+  if (prev.entry === next.entry) return true
+  if (prev.entry.kind !== next.entry.kind || prev.entry.id !== next.entry.id) return false
+  if (prev.entry.kind === 'user' && next.entry.kind === 'user') {
+    return prev.entry.msg === next.entry.msg
+  }
+  if (prev.entry.kind === 'assistant' && next.entry.kind === 'assistant') {
+    return (
+      prev.entry.primaryMsg === next.entry.primaryMsg &&
+      prev.entry.senderName === next.entry.senderName &&
+      prev.entry.senderColor === next.entry.senderColor &&
+      prev.entry.streaming === next.entry.streaming &&
+      prev.entry.interrupted === next.entry.interrupted &&
+      areProcessStepListsEqual(prev.entry.processSteps, next.entry.processSteps)
+    )
+  }
+  return false
+}
+
+const AtlasFloatingMessageRow = memo(function AtlasFloatingMessageRow({
+  entry,
+  defaultPartnerName,
+  defaultPartnerColor,
+  mentionTargets,
+  renderCodeBlock,
+  t,
+}: AtlasFloatingMessageRowProps): ReactNode {
+  if (entry.kind === 'user') {
+    return (
+      <div className={cx(css.msg, css.msgUser)}>
+        <div className={css.msgText}>{entry.msg.text}</div>
+      </div>
+    )
+  }
+
+  const msg = entry.primaryMsg
+  const senderName = entry.senderName ?? defaultPartnerName
+  const senderColor = entry.senderColor ?? defaultPartnerColor
+  const hasAnswerStarted = msg.text.trim().length > 0
+
+  return (
+    <div className={cx(css.msg, css.msgAssistant)}>
+      <div className={css.msgSender}>
+        <span
+          className={css.senderDot}
+          style={{ backgroundColor: senderColor }}
+          aria-hidden="true"
+        />
+        <span>{senderName}</span>
+      </div>
+      {entry.processSteps.length > 0 && (
+        <AtlasTurnProcessSection
+          processSteps={entry.processSteps}
+          hasAnswerStarted={hasAnswerStarted}
+          streaming={entry.streaming}
+          interrupted={entry.interrupted}
+          t={t}
+        />
+      )}
+      {(hasAnswerStarted || entry.streaming) && (
+        <div className={css.msgMarkdownWrap} data-atlas-md="true">
+          {msg.text && (
+            <LoungeMarkdown
+              text={msg.text}
+              mentions={mentionTargets}
+              streaming={entry.streaming}
+              renderCodeBlock={renderCodeBlock}
+              classNames={MARKDOWN_CLASSNAMES}
+              t={t}
+            />
+          )}
+          {entry.streaming && <span className={css.caret} aria-hidden="true" />}
+        </div>
+      )}
+    </div>
+  )
+}, areAtlasMessageRowPropsEqual)
+
 export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   ctx,
   win,
@@ -260,6 +729,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   const maxAttachments = session.isGroup ? LOUNGE_MAX_ATTACHMENTS : MAX_ATLAS_ATTACHMENTS
   const sectionRef = useRef<HTMLElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
+  const moonsStripRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const footerRef = useRef<HTMLDivElement | null>(null)
@@ -319,7 +789,14 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     [t],
   )
 
-  const live = useAtlasLiveSession({
+  const {
+    snapshot,
+    sendMessage,
+    uploadAttachmentFile,
+    selectModel,
+    cancelRun,
+    loadOlder,
+  } = useAtlasLiveSession({
     ctx,
     sessionId: session.id,
     isGroup: session.isGroup,
@@ -329,9 +806,108 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     placeholders,
     onMoonsHydrated,
   })
-
-  const { snapshot } = live
   const activeMoons = snapshot.moons.length > 0 ? snapshot.moons : session.moons
+  const hasMoons = activeMoons.length > 0
+
+  const activeMoonsRef = useRef(activeMoons)
+  activeMoonsRef.current = activeMoons
+  const sessionRef = useRef(session)
+  sessionRef.current = session
+  const onSelectMoonRef = useRef(onSelectMoon)
+  onSelectMoonRef.current = onSelectMoon
+
+  const openInlineArtifact = useCallback(
+    (params: {
+      readonly kind: ArtifactKind
+      readonly lang: string
+      readonly code: string
+      readonly meta?: string
+    }) => {
+      const moons = activeMoonsRef.current
+      const trimmedCode = params.code.trim()
+      const matched =
+        moons.find(
+          m => m.artifactEntry?.kind === params.kind && m.artifactEntry.code === params.code,
+        ) ??
+        moons.find(
+          m =>
+            m.artifactKind === params.kind &&
+            m.artifactEntry !== undefined &&
+            m.artifactEntry.code.trim() === trimmedCode,
+        )
+      const targetMoon = matched ?? resolveAtlasSyntheticMoon(sessionRef.current.id, params)
+      onSelectMoonRef.current(targetMoon, sessionRef.current)
+    },
+    [],
+  )
+
+  const renderMarkdownCodeBlock = useCallback(
+    (blockCtx: LoungeCodeBlockRenderContext): ReactNode | undefined => {
+      const kind = classifyArtifactFence(blockCtx.language, blockCtx.code, blockCtx.meta)
+      if (!kind) return undefined
+      const normalizedLang = (blockCtx.language || kind).trim().toLowerCase()
+      const handleOpen = (): void => {
+        openInlineArtifact({
+          kind,
+          lang: normalizedLang,
+          code: blockCtx.code,
+          ...(blockCtx.meta ? { meta: blockCtx.meta } : {}),
+        })
+      }
+      if (kind === 'mermaid') {
+        return (
+          <MermaidInlineBlock
+            code={blockCtx.code}
+            {...(blockCtx.meta ? { meta: blockCtx.meta } : {})}
+            streaming={blockCtx.streaming}
+            t={t}
+            onOpenInCanvas={handleOpen}
+          >
+            {blockCtx.defaultNode}
+          </MermaidInlineBlock>
+        )
+      }
+      return (
+        <ArtifactCardBlock
+          lang={normalizedLang}
+          code={blockCtx.code}
+          {...(blockCtx.meta ? { meta: blockCtx.meta } : {})}
+          streaming={blockCtx.streaming}
+          t={t}
+          onOpenInCanvas={handleOpen}
+        >
+          {blockCtx.defaultNode}
+        </ArtifactCardBlock>
+      )
+    },
+    [openInlineArtifact, t],
+  )
+
+  const groupedMessages = useMemo(
+    () => groupAtlasFloatingMessages(snapshot.messages),
+    [snapshot.messages],
+  )
+
+  // Map vertical mouse-wheel scrolling over the single-row artifact strip to smooth horizontal scroll
+  useEffect(() => {
+    const el = moonsStripRef.current
+    if (!el || !hasMoons) return
+    const onWheel = (event: WheelEvent): void => {
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      const maxScrollLeft = el.scrollWidth - el.clientWidth
+      if (maxScrollLeft <= 0) return
+      event.preventDefault()
+      const deltaPx =
+        event.deltaMode === 1
+          ? event.deltaY * 24
+          : event.deltaMode === 2
+            ? event.deltaY * el.clientWidth
+            : event.deltaY
+      el.scrollLeft = Math.max(0, Math.min(maxScrollLeft, el.scrollLeft + deltaPx))
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [hasMoons])
 
   const handleBodyScroll = useCallback(() => {
     const el = bodyRef.current
@@ -359,29 +935,62 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       const startY = event.clientY
       const originX = winRef.current.x
       const originY = winRef.current.y
+      let lastDx = 0
+      let lastDy = 0
+      let moved = false
+      let rafId: number | null = null
+
+      const applyDragTransform = (): void => {
+        rafId = null
+        const el = sectionRef.current
+        if (el) {
+          el.style.transform = `translate3d(${Math.round(lastDx)}px, ${Math.round(lastDy)}px, 0)`
+        }
+      }
 
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
-        onUpdateGeometry(session.id, {
-          x: originX + (moveEv.clientX - startX),
-          y: originY + (moveEv.clientY - startY),
-        })
+        lastDx = moveEv.clientX - startX
+        lastDy = moveEv.clientY - startY
+        moved = true
+        if (typeof requestAnimationFrame === 'function') {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(applyDragTransform)
+          }
+        } else {
+          applyDragTransform()
+        }
       }
-      const cleanup = (): void => {
+      const cleanup = (commitPosition: boolean): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        const el = sectionRef.current
+        if (el) {
+          el.style.transform = ''
+        }
         setInteracting(false)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cleanup) {
+        if (activeGestureCleanupRef.current === cancelCleanup) {
           activeGestureCleanupRef.current = null
         }
+        if (commitPosition && moved) {
+          onUpdateGeometry(session.id, {
+            x: originX + lastDx,
+            y: originY + lastDy,
+          })
+        }
       }
+      const cancelCleanup = (): void => cleanup(false)
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup()
+        cleanup(true)
       }
       setInteracting(true)
-      activeGestureCleanupRef.current = cleanup
+      activeGestureCleanupRef.current = cancelCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -404,6 +1013,16 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       const oy = winRef.current.y
       const ow = winRef.current.w
       const oh = winRef.current.h
+      let pendingRect: { x: number; y: number; w: number; h: number } | null = null
+      let rafId: number | null = null
+
+      const flushResize = (): void => {
+        rafId = null
+        if (!pendingRect) return
+        const next = pendingRect
+        pendingRect = null
+        onUpdateGeometry(session.id, next)
+      }
 
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
@@ -423,23 +1042,40 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
           nh = Math.max(ATLAS_MIN_WINDOW_H, oh - dy)
           ny = oy + (oh - nh)
         }
-        onUpdateGeometry(session.id, { x: nx, y: ny, w: nw, h: nh })
+        pendingRect = { x: nx, y: ny, w: nw, h: nh }
+        if (typeof requestAnimationFrame === 'function') {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(flushResize)
+          }
+        } else {
+          flushResize()
+        }
       }
-      const cleanup = (): void => {
+      const cleanup = (flushFinal: boolean): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        if (flushFinal && pendingRect) {
+          flushResize()
+        } else {
+          pendingRect = null
+        }
         setInteracting(false)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cleanup) {
+        if (activeGestureCleanupRef.current === cancelCleanup) {
           activeGestureCleanupRef.current = null
         }
       }
+      const cancelCleanup = (): void => cleanup(false)
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup()
+        cleanup(true)
       }
       setInteracting(true)
-      activeGestureCleanupRef.current = cleanup
+      activeGestureCleanupRef.current = cancelCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -473,7 +1109,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
           const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
           if (ctrl) uploadControllersRef.current.set(tempId, ctrl)
           try {
-            const settled = await live.uploadAttachmentFile(file, {
+            const settled = await uploadAttachmentFile(file, {
               ...(ctrl ? { signal: ctrl.signal } : {}),
               existingCount: currentCount + idx,
             })
@@ -496,7 +1132,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         }),
       )
     },
-    [live, snapshot.canSend, maxAttachments, updateAttachments],
+    [uploadAttachmentFile, snapshot.canSend, maxAttachments, updateAttachments],
   )
 
   const handleFileChange = useCallback(
@@ -600,7 +1236,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     const currentAttachments = readyAttachments
     const submittedIds = new Set(currentAttachments.map(a => a.id))
     try {
-      const accepted = await live.sendMessage(trimmed, {
+      const accepted = await sendMessage(trimmed, {
         mode: 'queue',
         attachments: currentAttachments,
       })
@@ -628,7 +1264,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     snapshot.modelInfo.canSwitch,
     hasUploadingAttachment,
     session.isGroup,
-    live,
+    sendMessage,
     updateDraft,
     updateAttachments,
   ])
@@ -668,12 +1304,12 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       setSwitchingModel(true)
       setOpenMenu(null)
       try {
-        await live.selectModel(provider, model)
+        await selectModel(provider, model)
       } finally {
         if (mountedRef.current) setSwitchingModel(false)
       }
     },
-    [live, switchingModel],
+    [selectModel, switchingModel],
   )
 
   const showStop = snapshot.running && !hasPayload
@@ -821,7 +1457,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
               type="button"
               className={css.loadOlderBtn}
               disabled={snapshot.loadingOlder}
-              onClick={() => void live.loadOlder()}
+              onClick={() => void loadOlder()}
             >
               {snapshot.loadingOlder
                 ? t('drawer.archived.loadingOlder')
@@ -840,70 +1476,25 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
           <p className={css.emptyState} aria-busy="true">
             {t('chat.loading.session')}
           </p>
-        ) : snapshot.messages.length === 0 ? (
+        ) : groupedMessages.length === 0 ? (
           <p className={css.emptyState}>{t('atlas.window.emptyMessages')}</p>
         ) : (
-          snapshot.messages.map(msg => {
-            if (msg.role === 'user') {
-              return (
-                <div key={msg.id} className={cx(css.msg, css.msgUser)}>
-                  <div className={css.msgText}>{msg.text}</div>
-                </div>
-              )
-            }
-            const senderName = msg.senderName ?? session.partnerName
-            const senderColor = msg.senderColor ?? session.partnerColor
-            return (
-              <div key={msg.id} className={cx(css.msg, css.msgAssistant)}>
-                <div className={css.msgSender}>
-                  <span
-                    className={css.senderDot}
-                    style={{ backgroundColor: senderColor }}
-                    aria-hidden="true"
-                  />
-                  <span>{senderName}</span>
-                </div>
-                {msg.tools && msg.tools.length > 0 && (
-                  <div className={css.toolStrip}>
-                    {msg.tools.map(tool => (
-                      <span
-                        key={tool.id}
-                        className={cx(
-                          css.toolChip,
-                          tool.status === 'error' && css.toolChipError,
-                        )}
-                      >
-                        {tool.status === 'running' && (
-                          <span className={css.liveDot} aria-hidden="true" />
-                        )}
-                        <span>{tool.name}</span>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {msg.reasoning && (
-                  <div className={css.reasoningBox}>{msg.reasoning}</div>
-                )}
-                <div className={css.msgMarkdownWrap} data-atlas-md="true">
-                  {msg.text && (
-                    <LoungeMarkdown
-                      text={msg.text}
-                      mentions={session.isGroup ? mentionTargets : undefined}
-                      streaming={Boolean(msg.streaming)}
-                      classNames={MARKDOWN_CLASSNAMES}
-                      t={t}
-                    />
-                  )}
-                  {msg.streaming && <span className={css.caret} aria-hidden="true" />}
-                </div>
-              </div>
-            )
-          })
+          groupedMessages.map(entry => (
+            <AtlasFloatingMessageRow
+              key={entry.id}
+              entry={entry}
+              defaultPartnerName={session.partnerName}
+              defaultPartnerColor={session.partnerColor}
+              mentionTargets={session.isGroup ? mentionTargets : undefined}
+              renderCodeBlock={renderMarkdownCodeBlock}
+              t={t}
+            />
+          ))
         )}
       </div>
 
       {activeMoons.length > 0 && (
-        <div className={css.moonsStrip} data-atlas-win-moons="true">
+        <div ref={moonsStripRef} className={css.moonsStrip} data-atlas-win-moons="true">
           {activeMoons.slice(0, 8).map(moon => {
             const dotColor = rgb01ToHex(MOON_KIND_RGB[moon.type] ?? MOON_KIND_RGB.code)
             return (
@@ -1274,7 +1865,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
                   className={cx(css.sendBtn, css.stopBtn)}
                   title={t('chat.composer.stop')}
                   aria-label={t('chat.composer.stop')}
-                  onClick={() => void live.cancelRun()}
+                  onClick={() => void cancelRun()}
                 >
                   {STOP_ICON}
                 </button>

@@ -1524,3 +1524,388 @@ describe('ApsisMetalSend unified liquid-metal stop mode proximity flow & glow', 
     }
   })
 })
+
+describe('ApsisMetalSend Star Atlas expand transform & stale geometry protection (Step 3/6)', () => {
+  it('detects scale-distorted slots and stale MetalFx circle geometry without false positives on layout-less or HiDPI elements', async () => {
+    const mod = await import('../src/client/fx/ApsisMetalSend.js')
+
+    // Layout-less DOM (happy-dom / minimal test DOM) must never false-positive
+    expect(
+      mod.isMetalSlotScaleDistorted({
+        offsetWidth: 0,
+        offsetHeight: 0,
+        getBoundingClientRect: () => ({ width: 0, height: 0 }),
+      } as unknown as HTMLElement),
+    ).toBe(false)
+
+    // Untransformed 34x34 slot -> not distorted
+    expect(
+      mod.isMetalSlotScaleDistorted({
+        offsetWidth: 34,
+        offsetHeight: 34,
+        getBoundingClientRect: () => ({ width: 34, height: 34 }),
+      } as unknown as HTMLElement),
+    ).toBe(false)
+
+    // Sub-pixel rounding tolerance (e.g. 125%/150% Windows DPI) -> not distorted
+    expect(
+      mod.isMetalSlotScaleDistorted({
+        offsetWidth: 34,
+        offsetHeight: 34,
+        getBoundingClientRect: () => ({ width: 33.6, height: 34.4 }),
+      } as unknown as HTMLElement),
+    ).toBe(false)
+
+    // Non-uniform FLIP scale(0.32, 0.65) -> distorted!
+    expect(
+      mod.isMetalSlotScaleDistorted({
+        offsetWidth: 34,
+        offsetHeight: 34,
+        getBoundingClientRect: () => ({ width: 10.9, height: 22.1 }),
+      } as unknown as HTMLElement),
+    ).toBe(true)
+
+    // Stale MetalFx geometry: squished 4px borderRadius & 8x18 backing canvas on 34x34 slot
+    const prevWin = (globalThis as Record<string, unknown>).window
+    ;(globalThis as Record<string, unknown>).window = { devicePixelRatio: 1 }
+    try {
+      const makeSlot = (borderRadius: string, canvasW: number, canvasH: number) =>
+        ({
+          offsetWidth: 34,
+          offsetHeight: 34,
+          querySelector: (sel: string) =>
+            sel === '.metal-fx-root'
+              ? {
+                  style: { borderRadius },
+                  querySelector: (childSel: string) =>
+                    childSel === 'canvas.metal-fx-canvas' ? { width: canvasW, height: canvasH } : null,
+                }
+              : null,
+        }) as unknown as HTMLElement
+
+      expect(mod.isMetalFxGeometryStale(makeSlot('17px', 34, 34))).toBe(false)
+      expect(mod.isMetalFxGeometryStale(makeSlot('4px', 34, 34))).toBe(true)
+      expect(mod.isMetalFxGeometryStale(makeSlot('17px', 8, 18))).toBe(true)
+
+      ;(globalThis as Record<string, unknown>).window = { devicePixelRatio: 2 }
+      expect(mod.isMetalFxGeometryStale(makeSlot('17px', 68, 68))).toBe(false)
+      expect(mod.isMetalFxGeometryStale(makeSlot('17px', 16, 36))).toBe(true)
+    } finally {
+      if (prevWin === undefined) delete (globalThis as Record<string, unknown>).window
+      else (globalThis as Record<string, unknown>).window = prevWin
+    }
+  })
+
+  it('defers MetalFx mount during Star Atlas expand FLIP and mounts crisp circle once expand settles, and self-heals mid-animation corruption', async () => {
+    const { doc, win, FakeElement } = createMinimalDom()
+    const g = globalThis as Record<string, unknown>
+    const saved = {
+      window: g.window,
+      document: g.document,
+      MutationObserver: g.MutationObserver,
+      ResizeObserver: g.ResizeObserver,
+      requestAnimationFrame: g.requestAnimationFrame,
+      cancelAnimationFrame: g.cancelAnimationFrame,
+      IS_REACT_ACT_ENVIRONMENT: g.IS_REACT_ACT_ENVIRONMENT,
+    }
+
+    const mutationEntries: Array<{
+      target: unknown
+      cb: () => void
+      disconnected: boolean
+    }> = []
+    class FakeMutationObserver {
+      private cb: () => void
+      private records: Array<{ target: unknown; cb: () => void; disconnected: boolean }> = []
+      constructor(cb: () => void) {
+        this.cb = cb
+      }
+      observe(target: unknown) {
+        const rec = { target, cb: this.cb, disconnected: false }
+        this.records.push(rec)
+        mutationEntries.push(rec)
+      }
+      disconnect() {
+        for (const rec of this.records) rec.disconnected = true
+        this.records = []
+      }
+    }
+
+    const rafQueue = new Map<number, () => void>()
+    let rafSeq = 1
+    const flushNextRaf = () => {
+      const entries = [...rafQueue.entries()]
+      rafQueue.clear()
+      for (const [, fn] of entries) fn()
+    }
+
+    let simulatedScaleX = 0.28
+    let simulatedScaleY = 0.56
+    let simulatedBorderRadius = '17px'
+    let simulatedCanvasW = 34
+    let simulatedCanvasH = 34
+
+    // Enhance FakeElement with layout size, scaled rect, closest, and querySelector
+    const enhanceElement = (el: InstanceType<typeof FakeElement>) => {
+      const ext = el as InstanceType<typeof FakeElement> & {
+        offsetWidth: number
+        offsetHeight: number
+        width: number
+        height: number
+        closest: (sel: string) => unknown
+        querySelector: (sel: string) => unknown
+      }
+      ext.offsetWidth = 34
+      ext.offsetHeight = 34
+      ext.width = 0
+      ext.height = 0
+      ext.getBoundingClientRect = () => ({
+        left: 0,
+        top: 0,
+        width: 34 * simulatedScaleX,
+        height: 34 * simulatedScaleY,
+        right: 34 * simulatedScaleX,
+        bottom: 34 * simulatedScaleY,
+      })
+      ext.closest = function (sel: string) {
+        const selectors = sel.split(',').map((s) => s.trim())
+        let cur: unknown = this
+        while (cur && typeof cur === 'object') {
+          const node = cur as InstanceType<typeof FakeElement>
+          for (const s of selectors) {
+            if (
+              s === '[data-apsis-atlas-transition="expand"]' &&
+              node.getAttribute?.('data-apsis-atlas-transition') === 'expand'
+            ) {
+              return cur
+            }
+            if (
+              s === '[data-apsis-atlas-transition]' &&
+              node.getAttribute?.('data-apsis-atlas-transition') !== null
+            ) {
+              return cur
+            }
+            if (
+              s === '[data-apsis-root-shell]' &&
+              node.getAttribute?.('data-apsis-root-shell') !== null
+            ) {
+              return cur
+            }
+          }
+          cur = node.parentNode
+        }
+        return null
+      }
+      ext.querySelector = function (sel: string): unknown {
+        const matches = (node: InstanceType<typeof FakeElement>): boolean => {
+          if (sel === '[data-apsis-metal-primary="true"]') {
+            return node.getAttribute('data-apsis-metal-primary') === 'true'
+          }
+          if (sel === '.metal-fx-root') return node.className.split(/\s+/).includes('metal-fx-root')
+          if (sel === 'canvas.metal-fx-canvas') {
+            return node.tagName === 'CANVAS' && node.className.split(/\s+/).includes('metal-fx-canvas')
+          }
+          return false
+        }
+        const walk = (node: { childNodes?: unknown[] }): unknown => {
+          for (const child of node.childNodes ?? []) {
+            if (child instanceof FakeElement) {
+              if (matches(child)) return child
+              const nested = walk(child)
+              if (nested) return nested
+            }
+          }
+          return null
+        }
+        return walk(this)
+      }
+      return ext
+    }
+
+    const origCreate = doc.createElement.bind(doc)
+    doc.createElement = (tag: string) => enhanceElement(origCreate(tag))
+    const origQueryDoc = doc.querySelector.bind(doc)
+    doc.querySelector = ((sel: string) => {
+      if (sel === '[data-apsis-atlas-transition="expand"]') {
+        const walk = (node: { childNodes?: unknown[] }): InstanceType<typeof FakeElement> | null => {
+          for (const child of node.childNodes ?? []) {
+            if (child instanceof FakeElement) {
+              if (child.getAttribute('data-apsis-atlas-transition') === 'expand') return child
+              const nested = walk(child)
+              if (nested) return nested
+            }
+          }
+          return null
+        }
+        return walk(doc.body)
+      }
+      return origQueryDoc()
+    }) as typeof doc.querySelector
+
+    ;(win as Record<string, unknown>).devicePixelRatio = 1
+    g.window = win
+    g.document = doc
+    g.MutationObserver = FakeMutationObserver
+    g.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    }
+    g.requestAnimationFrame = (fn: () => void) => {
+      const id = ++rafSeq
+      rafQueue.set(id, fn)
+      return id
+    }
+    g.cancelAnimationFrame = (id: number) => {
+      rafQueue.delete(id)
+    }
+    g.IS_REACT_ACT_ENVIRONMENT = true
+
+    const mountedShellRects: Array<{ width: number; height: number }> = []
+    let metalRootElRef: (InstanceType<typeof FakeElement> & { style: Record<string, string> }) | null =
+      null
+    let metalCanvasElRef: (InstanceType<typeof FakeElement> & { width: number; height: number }) | null =
+      null
+
+    vi.resetModules()
+    vi.doMock('metal-fx', () => ({
+      isMetalFxSupported: () => true,
+      MetalFx: function MockGeometryMetalFx(props: {
+        readonly disableGlow?: boolean
+        readonly children?: ReactNode
+        readonly [key: string]: unknown
+      }) {
+        useLayoutEffect(() => {
+          if (props.disableGlow) return
+          const w = Math.round(34 * simulatedScaleX)
+          const h = Math.round(34 * simulatedScaleY)
+          mountedShellRects.push({ width: w, height: h })
+          if (metalRootElRef) {
+            metalRootElRef.style.borderRadius = simulatedBorderRadius
+            metalRootElRef.style.visibility = 'hidden'
+          }
+          if (metalCanvasElRef) {
+            metalCanvasElRef.width = simulatedCanvasW
+            metalCanvasElRef.height = simulatedCanvasH
+          }
+        }, [props.disableGlow])
+        return createElement(
+          'div',
+          {
+            className: 'metal-fx-root',
+            'data-apsis-metal-primary': props['data-apsis-metal-primary'],
+            ref: (el: unknown) => {
+              if (!props.disableGlow) {
+                metalRootElRef = el as typeof metalRootElRef
+              }
+            },
+          },
+          createElement('canvas', {
+            className: 'metal-fx-canvas',
+            ref: (el: unknown) => {
+              if (!props.disableGlow) {
+                metalCanvasElRef = el as typeof metalCanvasElRef
+              }
+            },
+          }),
+          props.children,
+        )
+      },
+    }))
+
+    const shellEl = doc.createElement('div')
+    shellEl.setAttribute('data-apsis-root-shell', 'active')
+    shellEl.setAttribute('data-apsis-atlas-transition', 'expand')
+    const mountEl = doc.createElement('div')
+    shellEl.appendChild(mountEl)
+    doc.body.appendChild(shellEl)
+    const root = createRoot(mountEl as unknown as Element)
+
+    const collectElements = () => {
+      const list: Array<InstanceType<typeof FakeElement>> = []
+      const walk = (node: { childNodes?: unknown[] }) => {
+        if (node instanceof FakeElement) list.push(node)
+        for (const child of node.childNodes ?? []) walk(child as { childNodes?: unknown[] })
+      }
+      walk(mountEl)
+      return list
+    }
+
+    try {
+      const mod = await import('../src/client/fx/ApsisMetalSend.js')
+
+      // 1) Mount while Star Atlas expand FLIP is active & scaled (0.28x, 0.56y):
+      //    MetalFx must NOT mount with distorted rect; circular fallback button renders instead.
+      act(() => {
+        root.render(createElement(mod.ApsisMetalSend, { canSend: false, running: false }))
+      })
+      expect(mountedShellRects).toHaveLength(0)
+      const duringExpandEls = collectElements()
+      const slot = duringExpandEls.find((el) => el.getAttribute('data-apsis-metal-send') === 'true')
+      expect(slot?.getAttribute('data-apsis-metal-deferred')).toBe('true')
+      expect(duringExpandEls.filter((el) => el.tagName === 'BUTTON')).toHaveLength(1)
+
+      // 2) Expand FLIP finishes: attribute clears & geometry returns to 1:1 (34x34)
+      simulatedScaleX = 1
+      simulatedScaleY = 1
+      simulatedBorderRadius = '17px'
+      simulatedCanvasW = 34
+      simulatedCanvasH = 34
+      shellEl.removeAttribute('data-apsis-atlas-transition')
+      act(() => {
+        for (const entry of [...mutationEntries]) {
+          if (!entry.disconnected && entry.target === shellEl) entry.cb()
+        }
+      })
+
+      expect(mountedShellRects).toEqual([{ width: 34, height: 34 }])
+      const afterExpandEls = collectElements()
+      expect(slot?.getAttribute('data-apsis-metal-deferred')).toBeNull()
+      // Underlay bridges the gap while MetalFx waits for first WebGL copy, still exposing exactly 1 <button>
+      expect(afterExpandEls.some((el) => el.getAttribute('data-apsis-metal-underlay') === 'true')).toBe(
+        true,
+      )
+      expect(afterExpandEls.filter((el) => el.tagName === 'BUTTON')).toHaveLength(1)
+
+      // 3) Simulate mid-animation ResizeObserver corruption on an already-mounted MetalFx:
+      //    borderRadius shrunk to 4px and backing canvas squished to 8x18, then expand finishes.
+      shellEl.setAttribute('data-apsis-atlas-transition', 'expand')
+      if (metalRootElRef) metalRootElRef.style.borderRadius = '4px'
+      if (metalCanvasElRef) {
+        metalCanvasElRef.width = 8
+        metalCanvasElRef.height = 18
+      }
+      simulatedBorderRadius = '17px'
+      simulatedCanvasW = 34
+      simulatedCanvasH = 34
+      shellEl.removeAttribute('data-apsis-atlas-transition')
+
+      act(() => {
+        for (const entry of [...mutationEntries]) {
+          if (!entry.disconnected && entry.target === shellEl) entry.cb()
+        }
+        flushNextRaf()
+        flushNextRaf()
+      })
+
+      // Self-healed with a fresh 34x34 MetalFx mount
+      expect(mountedShellRects).toEqual([
+        { width: 34, height: 34 },
+        { width: 34, height: 34 },
+      ])
+      expect(metalRootElRef?.style.borderRadius).toBe('17px')
+      expect(metalCanvasElRef?.width).toBe(34)
+      expect(metalCanvasElRef?.height).toBe(34)
+
+      act(() => {
+        root.unmount()
+      })
+    } finally {
+      vi.doUnmock('metal-fx')
+      vi.resetModules()
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete g[k]
+        else g[k] = v
+      }
+    }
+  })
+})

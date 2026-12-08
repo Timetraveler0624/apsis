@@ -1,4 +1,9 @@
-import type { AtlasDrawItem, AtlasDustInstance } from './atlasCameraAndOrbits.js'
+import {
+  ATLAS_MAX_ORBIT_SEGMENTS,
+  ATLAS_ORBIT_SEGMENT_STRIDE,
+  type AtlasDrawItem,
+  type AtlasDustInstance,
+} from './atlasCameraAndOrbits.js'
 import { ATLAS_CHROME_RGB, TAN_HALF_FOV, formatCanvasRgba } from './atlasMath.js'
 import type { AtlasCameraBasis, AtlasRgb01, AtlasSkyPalette } from './atlasTypes.js'
 
@@ -544,6 +549,72 @@ void main() {
   fragColor = vec4(vCol * g * vAlpha, g * vAlpha * 0.25);
 }`
 
+// Pass 1.5: Instanced GPU analytical-AA 3D orbital rings (solid & dashed, zero Canvas 2D stroke overhead)
+const ORBIT_VERT_SRC = `#version 300 es
+in vec2 aCorner;
+in vec2 aP0;
+in vec2 aP1;
+in vec4 aColor;
+in vec4 aStyle;
+out float vPerp;
+out float vHalfW;
+out float vDashPos;
+out float vDashOn;
+out float vDashPeriod;
+out vec4 vColor;
+uniform vec2 uRes;
+uniform float uPxCss;
+void main() {
+  vec2 dir = aP1 - aP0;
+  float segLen = length(dir);
+  if (segLen < 0.05 || aColor.a <= 0.001) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
+  vec2 u = dir / segLen;
+  vec2 n = vec2(-u.y, u.x);
+  float halfW = aStyle.x * 0.5;
+  float halfQuad = halfW + max(0.75, uPxCss);
+  float along = (aCorner.x * 0.5 + 0.5) * segLen;
+  float perp = aCorner.y * halfQuad;
+  vec2 cssPos = aP0 + u * along + n * perp;
+  vec2 ndc = vec2((cssPos.x / uRes.x) * 2.0 - 1.0, 1.0 - (cssPos.y / uRes.y) * 2.0);
+  vPerp = perp;
+  vHalfW = halfW;
+  vDashPos = aStyle.w + along;
+  vDashOn = aStyle.y;
+  vDashPeriod = aStyle.z;
+  vColor = aColor;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}`
+
+const ORBIT_FRAG_SRC = `#version 300 es
+precision highp float;
+in float vPerp;
+in float vHalfW;
+in float vDashPos;
+in float vDashOn;
+in float vDashPeriod;
+in vec4 vColor;
+out vec4 fragColor;
+uniform float uPxCss;
+void main() {
+  float px = max(uPxCss, 0.5);
+  float cov = clamp((vHalfW + 0.5 * px - abs(vPerp)) / px, 0.0, 1.0);
+  if (cov <= 0.001) discard;
+  float dashCov = 1.0;
+  if (vDashPeriod > 0.5) {
+    float halfDash = vDashOn * 0.5;
+    float shifted = vDashPos - halfDash + vDashPeriod * 0.5;
+    float distCenter = abs(mod(shifted, vDashPeriod) - vDashPeriod * 0.5);
+    dashCov = clamp((halfDash + 0.5 * px - distCenter) / px, 0.0, 1.0);
+    if (dashCov <= 0.001) discard;
+  }
+  float outA = vColor.a * cov * dashCov;
+  if (outA <= 0.001) discard;
+  fragColor = vec4(vColor.rgb * outA, outA);
+}`
+
 export interface AtlasWebGLFrameInput {
   readonly pixelWidth: number
   readonly pixelHeight: number
@@ -559,10 +630,16 @@ export interface AtlasWebGLFrameInput {
   readonly bhDanger: number
   readonly drawList: readonly AtlasDrawItem[]
   readonly dustInstances: readonly AtlasDustInstance[]
+  readonly orbitSegments?: Float32Array
+  readonly orbitSegmentCount?: number
+  /** When `false`, reuses the previously uploaded GPU orbit VBO without calling `bufferSubData`. */
+  readonly orbitSegmentsDirty?: boolean
 }
 
 export interface AtlasCosmosRenderer {
   readonly isWebGLReady: () => boolean
+  /** True when the GPU instanced orbit-ring pass is active (caller can skip Canvas 2D orbit stroking). */
+  readonly hasOrbitPass: () => boolean
   /** Renders the frame via WebGL2 (or own 2D fallback); returns `false` if context is lost/unavailable so caller can paint 2D fallback onto HUD canvas. */
   readonly render: (input: AtlasWebGLFrameInput) => boolean
   /** On-demand frame capture for FLIP spatial zoom transitions (avoids keeping `preserveDrawingBuffer: true`). */
@@ -574,25 +651,61 @@ interface GlResources {
   readonly gl: WebGL2RenderingContext
   readonly skyBakeProg: WebGLProgram | null
   readonly skySampleProg: WebGLProgram | null
-  readonly skyDirectProg: WebGLProgram
+  skyDirectProg: WebGLProgram | null
+  skyDirectFailed: boolean
   readonly skyCubeTex: WebGLTexture | null
   readonly skyBakeFbo: WebGLFramebuffer | null
   skyBakedPaletteKey: string | null
   skyCubeFailed: boolean
+  readonly orbitProg: WebGLProgram | null
   readonly bhProg: WebGLProgram
   readonly bodyProg: WebGLProgram
   readonly dustProg: WebGLProgram
   readonly quadBuf: WebGLBuffer
   readonly dustInstBuf: WebGLBuffer
+  readonly orbitInstBuf: WebGLBuffer | null
+  readonly dustInstBufBytes: number
+  readonly orbitInstBufBytes: number
+  readonly streamUsage: number
+  orbitUploadedOnce: boolean
   readonly quadVao: WebGLVertexArrayObject
   readonly dustVao: WebGLVertexArrayObject
+  readonly orbitVao: WebGLVertexArrayObject | null
   readonly dustData: Float32Array
   readonly skyBakeU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly skySampleU: Readonly<Record<string, WebGLUniformLocation | null>>
-  readonly skyDirectU: Readonly<Record<string, WebGLUniformLocation | null>>
+  skyDirectU: Readonly<Record<string, WebGLUniformLocation | null>>
+  readonly orbitU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly bhU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly bodyU: Readonly<Record<string, WebGLUniformLocation | null>>
   readonly dustU: Readonly<Record<string, WebGLUniformLocation | null>>
+}
+
+const SKY_DIRECT_UNIFORM_NAMES = [
+  'uCamRight',
+  'uCamUp',
+  'uCamFwd',
+  'uAspect',
+  'uTanHalfFov',
+  'uTime',
+  'uBgTop',
+  'uBgBot',
+  'uNebA',
+  'uNebB',
+  'uNebWarm',
+] as const
+
+function ensureSkyDirectProgram(res: GlResources): WebGLProgram | null {
+  if (res.skyDirectProg) return res.skyDirectProg
+  if (res.skyDirectFailed) return null
+  const prog = linkProgram(res.gl, SKY_VERT_SRC, SKY_DIRECT_FRAG_SRC)
+  if (!prog) {
+    res.skyDirectFailed = true
+    return null
+  }
+  res.skyDirectProg = prog
+  res.skyDirectU = buildUniformMap(res.gl, prog, SKY_DIRECT_UNIFORM_NAMES)
+  return prog
 }
 
 function paletteKeyOf(p: AtlasSkyPalette): string {
@@ -682,17 +795,16 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   }
   if (!gl) return null
 
-  const skyDirectProg = linkProgram(gl, SKY_VERT_SRC, SKY_DIRECT_FRAG_SRC)
   const bhProg = linkProgram(gl, BH_VERT_SRC, BH_FRAG_SRC)
   const bodyProg = linkProgram(gl, BODY_VERT_SRC, BODY_FRAG_SRC)
   const dustProg = linkProgram(gl, DUST_VERT_SRC, DUST_FRAG_SRC)
-  if (!skyDirectProg || !bhProg || !bodyProg || !dustProg) {
-    if (skyDirectProg) gl.deleteProgram(skyDirectProg)
+  if (!bhProg || !bodyProg || !dustProg) {
     if (bhProg) gl.deleteProgram(bhProg)
     if (bodyProg) gl.deleteProgram(bodyProg)
     if (dustProg) gl.deleteProgram(dustProg)
     return null
   }
+  let orbitProg = linkProgram(gl, ORBIT_VERT_SRC, ORBIT_FRAG_SRC)
 
   let skyBakeProg = linkProgram(gl, SKY_VERT_SRC, SKY_BAKE_FRAG_SRC)
   let skySampleProg = linkProgram(gl, SKY_VERT_SRC, SKY_SAMPLE_FRAG_SRC)
@@ -748,16 +860,32 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
     skySampleProg = null
   }
 
+  // Defer compiling the heavy procedural `skyDirectProg` fallback unless cubemap baking is unavailable
+  let skyDirectProg: WebGLProgram | null = null
+  let skyDirectU: Readonly<Record<string, WebGLUniformLocation | null>> = {}
+  if (!skyBakeProg || !skySampleProg || !skyCubeTex || !skyBakeFbo) {
+    skyDirectProg = linkProgram(gl, SKY_VERT_SRC, SKY_DIRECT_FRAG_SRC)
+    if (!skyDirectProg) {
+      if (orbitProg) gl.deleteProgram(orbitProg)
+      gl.deleteProgram(bhProg)
+      gl.deleteProgram(bodyProg)
+      gl.deleteProgram(dustProg)
+      return null
+    }
+    skyDirectU = buildUniformMap(gl, skyDirectProg, SKY_DIRECT_UNIFORM_NAMES)
+  }
+
   const quadBuf = gl.createBuffer()
   const dustInstBuf = gl.createBuffer()
   const quadVao = gl.createVertexArray()
   const dustVao = gl.createVertexArray()
   if (!quadBuf || !dustInstBuf || !quadVao || !dustVao) {
-    gl.deleteProgram(skyDirectProg)
+    if (skyDirectProg) gl.deleteProgram(skyDirectProg)
     if (skyBakeProg) gl.deleteProgram(skyBakeProg)
     if (skySampleProg) gl.deleteProgram(skySampleProg)
     if (skyCubeTex) gl.deleteTexture(skyCubeTex)
     if (skyBakeFbo) gl.deleteFramebuffer(skyBakeFbo)
+    if (orbitProg) gl.deleteProgram(orbitProg)
     gl.deleteProgram(bhProg)
     gl.deleteProgram(bodyProg)
     gl.deleteProgram(dustProg)
@@ -768,10 +896,28 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
     return null
   }
 
+  let orbitInstBuf: WebGLBuffer | null = null
+  let orbitVao: WebGLVertexArrayObject | null = null
+  if (orbitProg) {
+    orbitInstBuf = gl.createBuffer()
+    orbitVao = gl.createVertexArray()
+    if (!orbitInstBuf || !orbitVao) {
+      if (orbitInstBuf) gl.deleteBuffer(orbitInstBuf)
+      if (orbitVao) gl.deleteVertexArray(orbitVao)
+      gl.deleteProgram(orbitProg)
+      orbitInstBuf = null
+      orbitVao = null
+      orbitProg = null
+    }
+  }
+
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
 
   const dustData = new Float32Array(MAX_DUST_INSTANCES * 8)
+  const dustInstBufBytes = dustData.byteLength
+  const orbitInstBufBytes = ATLAS_MAX_ORBIT_SEGMENTS * ATLAS_ORBIT_SEGMENT_STRIDE * 4
+  const streamUsage = gl.STREAM_DRAW ?? gl.DYNAMIC_DRAW
 
   gl.bindVertexArray(dustVao)
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
@@ -782,7 +928,7 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   }
 
   gl.bindBuffer(gl.ARRAY_BUFFER, dustInstBuf)
-  gl.bufferData(gl.ARRAY_BUFFER, dustData.byteLength, gl.DYNAMIC_DRAW)
+  gl.bufferData(gl.ARRAY_BUFFER, dustInstBufBytes, streamUsage)
   const stride = 8 * 4
   const locDPos = gl.getAttribLocation(dustProg, 'aPos')
   const locDCol = gl.getAttribLocation(dustProg, 'aCol')
@@ -816,22 +962,68 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
   gl.bindVertexArray(null)
 
+  if (orbitProg && orbitVao && orbitInstBuf) {
+    gl.bindVertexArray(orbitVao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf)
+    const locOCorner = gl.getAttribLocation(orbitProg, 'aCorner')
+    if (locOCorner >= 0) {
+      gl.enableVertexAttribArray(locOCorner)
+      gl.vertexAttribPointer(locOCorner, 2, gl.FLOAT, false, 0, 0)
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, orbitInstBuf)
+    gl.bufferData(gl.ARRAY_BUFFER, orbitInstBufBytes, streamUsage)
+    const orbitStrideBytes = ATLAS_ORBIT_SEGMENT_STRIDE * 4
+    const locOP0 = gl.getAttribLocation(orbitProg, 'aP0')
+    const locOP1 = gl.getAttribLocation(orbitProg, 'aP1')
+    const locOCol = gl.getAttribLocation(orbitProg, 'aColor')
+    const locOStyle = gl.getAttribLocation(orbitProg, 'aStyle')
+    if (locOP0 >= 0) {
+      gl.enableVertexAttribArray(locOP0)
+      gl.vertexAttribPointer(locOP0, 2, gl.FLOAT, false, orbitStrideBytes, 0)
+      gl.vertexAttribDivisor(locOP0, 1)
+    }
+    if (locOP1 >= 0) {
+      gl.enableVertexAttribArray(locOP1)
+      gl.vertexAttribPointer(locOP1, 2, gl.FLOAT, false, orbitStrideBytes, 8)
+      gl.vertexAttribDivisor(locOP1, 1)
+    }
+    if (locOCol >= 0) {
+      gl.enableVertexAttribArray(locOCol)
+      gl.vertexAttribPointer(locOCol, 4, gl.FLOAT, false, orbitStrideBytes, 16)
+      gl.vertexAttribDivisor(locOCol, 1)
+    }
+    if (locOStyle >= 0) {
+      gl.enableVertexAttribArray(locOStyle)
+      gl.vertexAttribPointer(locOStyle, 4, gl.FLOAT, false, orbitStrideBytes, 32)
+      gl.vertexAttribDivisor(locOStyle, 1)
+    }
+    gl.bindVertexArray(null)
+  }
+
   return {
     gl,
     skyBakeProg,
     skySampleProg,
     skyDirectProg,
+    skyDirectFailed: false,
     skyCubeTex,
     skyBakeFbo,
     skyBakedPaletteKey: null,
     skyCubeFailed: false,
+    orbitProg,
     bhProg,
     bodyProg,
     dustProg,
     quadBuf,
     dustInstBuf,
+    orbitInstBuf,
+    dustInstBufBytes,
+    orbitInstBufBytes,
+    streamUsage,
+    orbitUploadedOnce: false,
     quadVao,
     dustVao,
+    orbitVao,
     dustData,
     skyBakeU: skyBakeProg
       ? buildUniformMap(gl, skyBakeProg, [
@@ -854,19 +1046,8 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
           'uSkyCube',
         ])
       : {},
-    skyDirectU: buildUniformMap(gl, skyDirectProg, [
-      'uCamRight',
-      'uCamUp',
-      'uCamFwd',
-      'uAspect',
-      'uTanHalfFov',
-      'uTime',
-      'uBgTop',
-      'uBgBot',
-      'uNebA',
-      'uNebB',
-      'uNebWarm',
-    ]),
+    skyDirectU,
+    orbitU: orbitProg ? buildUniformMap(gl, orbitProg, ['uRes', 'uPxCss']) : {},
     bhU: buildUniformMap(gl, bhProg, [
       'uCenterNdc',
       'uHalfSizeNdc',
@@ -933,7 +1114,10 @@ function bakeSkyCubemapIfNeeded(res: GlResources, skyPalette: AtlasSkyPalette): 
       skyCubeTex,
       0,
     )
+    // Check completeness once on face 0 (all 6 cubemap faces share identical format & dimensions)
+    // so faces 1..5 stream without 5 redundant synchronous GPU pipeline flushes.
     if (
+      face === 0 &&
       typeof gl.checkFramebufferStatus === 'function' &&
       gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE
     ) {
@@ -962,13 +1146,16 @@ function disposeGlResources(res: GlResources | null): void {
   try {
     gl.deleteVertexArray(res.quadVao)
     gl.deleteVertexArray(res.dustVao)
+    if (res.orbitVao) gl.deleteVertexArray(res.orbitVao)
     gl.deleteBuffer(res.quadBuf)
     gl.deleteBuffer(res.dustInstBuf)
+    if (res.orbitInstBuf) gl.deleteBuffer(res.orbitInstBuf)
     if (res.skyCubeTex) gl.deleteTexture(res.skyCubeTex)
     if (res.skyBakeFbo) gl.deleteFramebuffer(res.skyBakeFbo)
     if (res.skyBakeProg) gl.deleteProgram(res.skyBakeProg)
     if (res.skySampleProg) gl.deleteProgram(res.skySampleProg)
-    gl.deleteProgram(res.skyDirectProg)
+    if (res.skyDirectProg) gl.deleteProgram(res.skyDirectProg)
+    if (res.orbitProg) gl.deleteProgram(res.orbitProg)
     gl.deleteProgram(res.bhProg)
     gl.deleteProgram(res.bodyProg)
     gl.deleteProgram(res.dustProg)
@@ -1098,17 +1285,22 @@ export function createAtlasCosmosRenderer(
     const {
       gl,
       skySampleProg,
-      skyDirectProg,
       skyCubeTex,
+      orbitProg,
       bhProg,
       bodyProg,
       dustProg,
       quadVao,
       dustVao,
+      orbitVao,
       dustInstBuf,
+      orbitInstBuf,
+      dustInstBufBytes,
+      orbitInstBufBytes,
+      streamUsage,
       dustData,
     } = resources
-    const { skySampleU, skyDirectU, bhU, bodyU, dustU } = resources
+    const { skySampleU, orbitU, bhU, bodyU, dustU } = resources
     const { camBasis, skyPalette, baseRgb, warmRgb, timeSec, reducedMotion, bhPull, bhDanger } =
       input
     const animTime = reducedMotion ? 0 : timeSec
@@ -1136,25 +1328,61 @@ export function createAtlasCosmosRenderer(
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
       gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
     } else {
-      gl.useProgram(skyDirectProg)
-      gl.bindVertexArray(quadVao)
-      gl.uniform3fv(skyDirectU.uCamRight ?? null, camBasis.camRight)
-      gl.uniform3fv(skyDirectU.uCamUp ?? null, camBasis.camUp)
-      gl.uniform3fv(skyDirectU.uCamFwd ?? null, camBasis.camFwd)
-      gl.uniform1f(skyDirectU.uAspect ?? null, aspect)
-      gl.uniform1f(skyDirectU.uTanHalfFov ?? null, TAN_HALF_FOV)
-      gl.uniform1f(skyDirectU.uTime ?? null, animTime)
-      gl.uniform3fv(skyDirectU.uBgTop ?? null, skyPalette.bgTop)
-      gl.uniform3fv(skyDirectU.uBgBot ?? null, skyPalette.bgBot)
-      gl.uniform3fv(skyDirectU.uNebA ?? null, skyPalette.nebA)
-      gl.uniform3fv(skyDirectU.uNebB ?? null, skyPalette.nebB)
-      gl.uniform3fv(skyDirectU.uNebWarm ?? null, skyPalette.nebWarm)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      const directProg = ensureSkyDirectProgram(resources)
+      if (directProg) {
+        const { skyDirectU } = resources
+        gl.useProgram(directProg)
+        gl.bindVertexArray(quadVao)
+        gl.uniform3fv(skyDirectU.uCamRight ?? null, camBasis.camRight)
+        gl.uniform3fv(skyDirectU.uCamUp ?? null, camBasis.camUp)
+        gl.uniform3fv(skyDirectU.uCamFwd ?? null, camBasis.camFwd)
+        gl.uniform1f(skyDirectU.uAspect ?? null, aspect)
+        gl.uniform1f(skyDirectU.uTanHalfFov ?? null, TAN_HALF_FOV)
+        gl.uniform1f(skyDirectU.uTime ?? null, animTime)
+        gl.uniform3fv(skyDirectU.uBgTop ?? null, skyPalette.bgTop)
+        gl.uniform3fv(skyDirectU.uBgBot ?? null, skyPalette.bgBot)
+        gl.uniform3fv(skyDirectU.uNebA ?? null, skyPalette.nebA)
+        gl.uniform3fv(skyDirectU.uNebB ?? null, skyPalette.nebB)
+        gl.uniform3fv(skyDirectU.uNebWarm ?? null, skyPalette.nebWarm)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      }
     }
 
-    // Unified Premultiplied Alpha blending for stardust + depth-sorted celestial bodies
+    // Unified Premultiplied Alpha blending for orbits, stardust & depth-sorted celestial bodies
     gl.enable(gl.BLEND)
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+
+    // Pass 1.5: Instanced GPU analytical-AA 3D orbital rings (1 single draw call for all solid & dashed orbits)
+    const orbitCount = Math.min(
+      input.orbitSegmentCount ?? 0,
+      ATLAS_MAX_ORBIT_SEGMENTS,
+      Math.floor((input.orbitSegments?.length ?? 0) / ATLAS_ORBIT_SEGMENT_STRIDE),
+    )
+    if (
+      orbitCount > 0 &&
+      input.orbitSegments &&
+      orbitProg &&
+      orbitVao &&
+      orbitInstBuf
+    ) {
+      const pxCss = w / Math.max(1, pw)
+      gl.useProgram(orbitProg)
+      gl.bindVertexArray(orbitVao)
+      if (input.orbitSegmentsDirty !== false || !resources.orbitUploadedOnce) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, orbitInstBuf)
+        // Orphan previous GPU buffer backing store before streaming to prevent ANGLE/D3D11 stalls
+        gl.bufferData(gl.ARRAY_BUFFER, orbitInstBufBytes, streamUsage)
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          0,
+          input.orbitSegments.subarray(0, orbitCount * ATLAS_ORBIT_SEGMENT_STRIDE),
+        )
+        resources.orbitUploadedOnce = true
+      }
+      gl.uniform2f(orbitU.uRes ?? null, w, h)
+      gl.uniform1f(orbitU.uPxCss ?? null, pxCss)
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, orbitCount)
+    }
 
     // Pass 2: Instanced Kuiper Belt stardust (1 draw call)
     const dustCount = Math.min(input.dustInstances.length, MAX_DUST_INSTANCES)
@@ -1174,6 +1402,7 @@ export function createAtlasCosmosRenderer(
       gl.useProgram(dustProg)
       gl.bindVertexArray(dustVao)
       gl.bindBuffer(gl.ARRAY_BUFFER, dustInstBuf)
+      gl.bufferData(gl.ARRAY_BUFFER, dustInstBufBytes, streamUsage)
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, dustData.subarray(0, dustCount * 8))
       gl.uniform3fv(dustU.uCamPos ?? null, camBasis.camPos)
       gl.uniform3fv(dustU.uCamRight ?? null, camBasis.camRight)
@@ -1232,6 +1461,13 @@ export function createAtlasCosmosRenderer(
 
   return {
     isWebGLReady: () => !disposed && !contextLost && resources !== null,
+    hasOrbitPass: () =>
+      !disposed &&
+      !contextLost &&
+      resources !== null &&
+      resources.orbitProg !== null &&
+      resources.orbitVao !== null &&
+      resources.orbitInstBuf !== null,
     render: renderFrame,
     captureDataUrl(input: AtlasWebGLFrameInput): string | null {
       if (disposed || contextLost) return null

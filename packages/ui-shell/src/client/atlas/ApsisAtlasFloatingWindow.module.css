@@ -6,9 +6,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    contain: layout style;
     background: var(--apsis-atlas-win-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
-    backdrop-filter: var(--apsis-atlas-win-filter);
     box-shadow: var(--apsis-atlas-win-shadow);
     transition:
       box-shadow var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -16,7 +15,7 @@
   }
 
   .interacting {
-    will-change: left, top, width, height;
+    will-change: transform;
   }
 
   .floatWin::before,
@@ -208,6 +207,7 @@
     position: relative;
     z-index: 1;
     flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     padding: var(--apsis-atlas-win-body-pad);
     display: flex;
@@ -263,6 +263,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-1);
+    content-visibility: auto;
+    contain-intrinsic-size: auto var(--apsis-atlas-msg-intrinsic-h);
   }
 
   .msgUser {
@@ -314,6 +316,12 @@
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .mdRoot strong {
+    font-weight: var(--apsis-weight-bold);
+    color: var(--apsis-text-strong);
   }
 
   .mdP {
@@ -323,9 +331,14 @@
   .mdHeading {
     margin: var(--apsis-space-1) 0 0;
     font-size: var(--apsis-type-sm);
-    font-weight: var(--apsis-weight-strong);
+    font-weight: var(--apsis-weight-bold);
     color: var(--apsis-text-strong);
     line-height: var(--apsis-leading-tight);
+  }
+
+  .mdRoot h1.mdHeading,
+  .mdRoot h2.mdHeading {
+    font-size: var(--apsis-type-body);
   }
 
   .mdQuote {
@@ -355,12 +368,66 @@
     margin: var(--apsis-space-1) 0;
   }
 
+  .mdTableWrap {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    margin: var(--apsis-space-1) 0;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .mdTable {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-body);
+  }
+
+  .mdTh,
+  .mdTd {
+    padding: var(--apsis-space-2) var(--apsis-space-3) var(--apsis-space-2) 0;
+    text-align: left;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+  }
+
+  .mdTh:last-child,
+  .mdTd:last-child {
+    padding-right: 0;
+  }
+
+  .mdTh {
+    font-weight: var(--apsis-weight-bold);
+    color: var(--apsis-text-strong);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-2);
+    white-space: nowrap;
+  }
+
+  .mdTd {
+    color: var(--apsis-text);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .mdTable tbody tr:last-child .mdTd {
+    border-bottom: none;
+  }
+
+  .mdTd .mdInlineCode,
+  .mdTh .mdInlineCode {
+    display: inline-block;
+    max-width: 100%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .mdInlineCode {
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
     padding: 1px var(--apsis-space-1);
     border-radius: var(--apsis-radius-xs);
     background: var(--apsis-code-fill);
+    border: var(--apsis-line-width) solid var(--apsis-line-1);
     color: var(--apsis-text-strong);
   }
 
@@ -432,17 +499,132 @@
     overflow-x: auto;
   }
 
-  .reasoningBox {
+  /* ── Two-Stage Collapsible Reasoning & Tool Process (aligned with main chat TurnProcessNode) ── */
+  .processWrap {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .processSummaryBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    margin-inline-start: calc(var(--apsis-space-2) * -1);
+    align-self: flex-start;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    padding: var(--apsis-step-row-pad);
+    padding-inline: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-sm);
+    font-family: inherit;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .processSummaryBtn:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-dim);
+  }
+
+  .processSummaryBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .processSummaryLive {
+    color: var(--apsis-text-dim);
+  }
+
+  .processSummaryFailed {
+    color: var(--apsis-danger);
+  }
+
+  .processSummaryText {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .processChevron {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    color: var(--apsis-text-faint);
+    flex: none;
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .processSummaryBtn[data-open='true'] .processChevron {
+    transform: rotate(90deg);
+  }
+
+  .processTimeline {
+    position: relative;
+    padding-left: var(--apsis-step-indent);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-step-gap);
+    min-width: 0;
+  }
+
+  .processTimeline::before {
+    content: '';
+    position: absolute;
+    left: var(--apsis-space-1);
+    top: var(--apsis-space-1);
+    bottom: var(--apsis-space-1);
+    width: var(--apsis-line-width);
+    background: var(--apsis-step-line-color);
+    pointer-events: none;
+  }
+
+  .processStep {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .processReasoning {
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-faint);
-    padding: var(--apsis-atlas-reasoning-pad);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-1);
-    border-left: 2px solid var(--apsis-line-2);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     max-height: var(--apsis-atlas-reasoning-max-h);
     overflow-y: auto;
-    white-space: pre-wrap;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .processDoneDot,
+  .processErrorDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: 0 0 auto;
+  }
+
+  .processDoneDot {
+    background: var(--apsis-text-faint);
+  }
+
+  .processErrorDot {
+    background: var(--apsis-danger);
   }
 
   .toolStrip {
@@ -493,13 +675,21 @@
   .moonsStrip {
     position: relative;
     z-index: 1;
+    flex: 0 0 auto;
     padding: var(--apsis-atlas-moons-pad);
     border-top: 1px solid var(--apsis-line-1);
     display: flex;
+    flex-wrap: nowrap;
     align-items: center;
     gap: var(--apsis-space-1);
     overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
     scrollbar-width: none;
+  }
+
+  .moonsStrip::-webkit-scrollbar {
+    display: none;
   }
 
   .moonChip {
@@ -515,6 +705,8 @@
     color: var(--apsis-text-dim);
     font-family: inherit;
     font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    white-space: nowrap;
     cursor: pointer;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -817,8 +1009,6 @@
     padding: var(--apsis-space-1);
     border-radius: var(--apsis-radius-md);
     background: var(--apsis-atlas-popover-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
-    backdrop-filter: var(--apsis-atlas-popover-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     border: 1px solid var(--apsis-line-2);
     display: flex;

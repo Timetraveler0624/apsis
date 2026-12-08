@@ -6,9 +6,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    contain: layout style;
     background: var(--apsis-atlas-win-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
-    backdrop-filter: var(--apsis-atlas-win-filter);
     box-shadow: var(--apsis-atlas-win-shadow);
     transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
@@ -50,7 +49,7 @@
   }
 
   .interacting {
-    will-change: left, top, width, height;
+    will-change: transform;
   }
 
   .head {

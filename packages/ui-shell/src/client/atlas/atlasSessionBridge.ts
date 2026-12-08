@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   lookupBySessionId,
   normalizeApsisSessionId,
@@ -278,6 +278,7 @@ export function extractLiveMessagesFromEventEntries(
   let messages: AtlasLiveMessageItem[] = []
   const settledTurnSteps = new Set<string>()
   const toolByCallId = new Map<string, AtlasLiveToolCallSummary>()
+  const toolMessageIndexByCallId = new Map<string, number>()
   const pendingTools: AtlasLiveToolCallSummary[] = []
 
   interface LiveAttemptAcc {
@@ -292,6 +293,17 @@ export function extractLiveMessagesFromEventEntries(
   }
   const liveAttempts = new Map<string, LiveAttemptAcc>()
 
+  const rebuildToolMessageIndex = (): void => {
+    toolMessageIndexByCallId.clear()
+    for (let mIdx = 0; mIdx < messages.length; mIdx += 1) {
+      const m = messages[mIdx]!
+      if (!m.tools) continue
+      for (const tool of m.tools) {
+        toolMessageIndexByCallId.set(tool.id, mIdx)
+      }
+    }
+  }
+
   const flushPendingToolsIntoLastAssistant = (): void => {
     if (pendingTools.length === 0) return
     const snapshot = [...pendingTools]
@@ -303,15 +315,22 @@ export function extractLiveMessagesFromEventEntries(
           ...prev,
           tools: [...(prev.tools ?? []), ...snapshot],
         }
+        for (const tool of snapshot) {
+          toolMessageIndexByCallId.set(tool.id, i)
+        }
         return
       }
     }
+    const nextIdx = messages.length
     messages.push({
-      id: `assistant-tools-${String(messages.length)}`,
+      id: `assistant-tools-${String(nextIdx)}`,
       role: 'assistant',
       text: '',
       tools: snapshot,
     })
+    for (const tool of snapshot) {
+      toolMessageIndexByCallId.set(tool.id, nextIdx)
+    }
   }
 
   for (let i = 0; i < entries.length; i += 1) {
@@ -340,6 +359,7 @@ export function extractLiveMessagesFromEventEntries(
         messages = messages.filter(
           m => m.seq === undefined || m.seq < replaceRange.startSeq || m.seq > replaceRange.endSeq,
         )
+        rebuildToolMessageIndex()
       }
     }
 
@@ -415,6 +435,7 @@ export function extractLiveMessagesFromEventEntries(
       const attachedTools = pendingTools.length > 0 ? [...pendingTools] : undefined
       pendingTools.length = 0
       if (!text && !reasoning && (!attachedTools || attachedTools.length === 0)) continue
+      const msgIdx = messages.length
       messages.push({
         id: seq !== undefined ? `assistant-${String(seq)}` : `assistant-idx-${String(i)}`,
         role: 'assistant',
@@ -425,6 +446,11 @@ export function extractLiveMessagesFromEventEntries(
         ...(time !== undefined ? { time } : {}),
         ...(seq !== undefined ? { seq } : {}),
       })
+      if (attachedTools) {
+        for (const tool of attachedTools) {
+          toolMessageIndexByCallId.set(tool.id, msgIdx)
+        }
+      }
       continue
     }
 
@@ -456,15 +482,29 @@ export function extractLiveMessagesFromEventEntries(
           toolByCallId.set(callId, updated)
           const pIdx = pendingTools.findIndex(t => t.id === callId)
           if (pIdx >= 0) pendingTools[pIdx] = updated
-          for (let mIdx = messages.length - 1; mIdx >= 0; mIdx -= 1) {
-            const m = messages[mIdx]!
-            if (!m.tools) continue
-            const tIdx = m.tools.findIndex(t => t.id === callId)
-            if (tIdx >= 0) {
-              const nextTools = [...m.tools]
-              nextTools[tIdx] = updated
-              messages[mIdx] = { ...m, tools: nextTools }
-              break
+          const indexedMsgIdx = toolMessageIndexByCallId.get(callId)
+          if (indexedMsgIdx !== undefined && indexedMsgIdx < messages.length) {
+            const m = messages[indexedMsgIdx]!
+            if (m.tools) {
+              const tIdx = m.tools.findIndex(t => t.id === callId)
+              if (tIdx >= 0) {
+                const nextTools = [...m.tools]
+                nextTools[tIdx] = updated
+                messages[indexedMsgIdx] = { ...m, tools: nextTools }
+              }
+            }
+          } else {
+            for (let mIdx = messages.length - 1; mIdx >= 0; mIdx -= 1) {
+              const m = messages[mIdx]!
+              if (!m.tools) continue
+              const tIdx = m.tools.findIndex(t => t.id === callId)
+              if (tIdx >= 0) {
+                const nextTools = [...m.tools]
+                nextTools[tIdx] = updated
+                messages[mIdx] = { ...m, tools: nextTools }
+                toolMessageIndexByCallId.set(callId, mIdx)
+                break
+              }
             }
           }
         }
@@ -499,23 +539,465 @@ export function extractLiveMessagesFromEventEntries(
   return messages
 }
 
+// ---------------------------------------------------------------------------
+// Shared Cold / Live Revision-Aware Session Event Projection Cache
+// ---------------------------------------------------------------------------
+
+interface DurableSignature {
+  readonly durableCount: number
+  readonly transientCount: number
+  readonly firstDurableRef: unknown
+  readonly lastDurableRef: unknown
+  readonly firstDurableSeq: number | undefined
+  readonly lastDurableSeq: number | undefined
+  readonly replaceCount: number
+}
+
+interface SessionProjectionCacheEntry {
+  readonly entriesRef: readonly unknown[]
+  readonly entriesLen: number
+  readonly lastEntryRef: unknown
+  readonly revision: number | undefined
+  readonly placeholdersKey: string
+  readonly durableSig: DurableSignature
+  readonly settledTurnSteps: ReadonlySet<string>
+  readonly durableMessages: readonly AtlasLiveMessageItem[]
+  readonly messages: readonly AtlasLiveMessageItem[]
+  readonly moons: readonly AtlasMoonItem[]
+  readonly preview: string
+}
+
+const SESSION_PROJECTION_CACHE_LIMIT = 48
+const sessionProjectionCache = new Map<string, SessionProjectionCacheEntry>()
+const activeLiveSessions = new Set<string>()
+
+/** Clears the shared cold/live session projection cache (primarily for deterministic tests). */
+export function clearAtlasSessionProjectionCache(): void {
+  sessionProjectionCache.clear()
+}
+
+function makePlaceholdersKey(
+  placeholders?: { readonly image?: string; readonly attachment?: string },
+): string {
+  return `${placeholders?.image ?? ''}\u0000${placeholders?.attachment ?? ''}`
+}
+
+function readEventSeq(raw: unknown): number | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const rec = raw as { readonly event?: unknown; readonly seq?: unknown }
+  const ev = rec.event && typeof rec.event === 'object' ? (rec.event as { readonly seq?: unknown }) : rec
+  return typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined
+}
+
+function inspectDurableSignature(entries: readonly unknown[]): DurableSignature {
+  let durableCount = 0
+  let transientCount = 0
+  let firstDurableRef: unknown = null
+  let lastDurableRef: unknown = null
+  let firstDurableSeq: number | undefined
+  let lastDurableSeq: number | undefined
+  let replaceCount = 0
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i]
+    if (!raw || typeof raw !== 'object') continue
+    const rec = raw as { readonly type?: unknown; readonly event?: unknown; readonly surfaceOp?: unknown }
+    if (rec.type === 'transient') {
+      transientCount += 1
+      continue
+    }
+    const ev =
+      rec.event && typeof rec.event === 'object'
+        ? (rec.event as { readonly type?: unknown; readonly seq?: unknown; readonly surfaceOp?: unknown })
+        : (rec as { readonly type?: unknown; readonly seq?: unknown; readonly surfaceOp?: unknown })
+    if (ev.type === 'assistant/live-chunk') {
+      transientCount += 1
+      continue
+    }
+    durableCount += 1
+    if (firstDurableRef === null) {
+      firstDurableRef = raw
+      firstDurableSeq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined
+    }
+    lastDurableRef = raw
+    const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined
+    if (seq !== undefined) lastDurableSeq = seq
+    if (parseReplaceRange(ev.surfaceOp) !== null) {
+      replaceCount += 1
+    }
+  }
+
+  return {
+    durableCount,
+    transientCount,
+    firstDurableRef,
+    lastDurableRef,
+    firstDurableSeq,
+    lastDurableSeq,
+    replaceCount,
+  }
+}
+
+function sameDurableByRef(a: DurableSignature, b: DurableSignature): boolean {
+  return (
+    a.durableCount === b.durableCount &&
+    a.replaceCount === b.replaceCount &&
+    a.firstDurableRef === b.firstDurableRef &&
+    a.lastDurableRef === b.lastDurableRef &&
+    a.firstDurableSeq === b.firstDurableSeq &&
+    a.lastDurableSeq === b.lastDurableSeq
+  )
+}
+
+function sameDurableBySeqSpan(a: DurableSignature, b: DurableSignature): boolean {
+  return (
+    a.durableCount > 0 &&
+    a.durableCount === b.durableCount &&
+    a.replaceCount === b.replaceCount &&
+    a.firstDurableSeq !== undefined &&
+    a.lastDurableSeq !== undefined &&
+    a.firstDurableSeq === b.firstDurableSeq &&
+    a.lastDurableSeq === b.lastDurableSeq
+  )
+}
+
+function areToolsShallowEqual(
+  a: readonly AtlasLiveToolCallSummary[] | undefined,
+  b: readonly AtlasLiveToolCallSummary[] | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]!.id !== b[i]!.id || a[i]!.name !== b[i]!.name || a[i]!.status !== b[i]!.status) {
+      return false
+    }
+  }
+  return true
+}
+
+function areMessagesShallowEqual(a: AtlasLiveMessageItem, b: AtlasLiveMessageItem): boolean {
+  return (
+    a.id === b.id &&
+    a.role === b.role &&
+    a.text === b.text &&
+    a.reasoning === b.reasoning &&
+    a.streaming === b.streaming &&
+    a.interrupted === b.interrupted &&
+    a.senderName === b.senderName &&
+    a.senderColor === b.senderColor &&
+    a.seq === b.seq &&
+    a.time === b.time &&
+    areToolsShallowEqual(a.tools, b.tools)
+  )
+}
+
+function stabilizeMessageReferences(
+  prevMessages: readonly AtlasLiveMessageItem[] | undefined,
+  nextMessages: readonly AtlasLiveMessageItem[],
+): readonly AtlasLiveMessageItem[] {
+  if (!prevMessages || prevMessages.length === 0) return nextMessages
+  const prevById = new Map<string, AtlasLiveMessageItem>()
+  for (const m of prevMessages) prevById.set(m.id, m)
+
+  let allSame = prevMessages.length === nextMessages.length
+  const stabilized = new Array<AtlasLiveMessageItem>(nextMessages.length)
+  for (let i = 0; i < nextMessages.length; i += 1) {
+    const nextItem = nextMessages[i]!
+    const prevItem = prevById.get(nextItem.id)
+    if (prevItem && areMessagesShallowEqual(prevItem, nextItem)) {
+      stabilized[i] = prevItem
+      if (allSame && prevMessages[i] !== prevItem) allSame = false
+    } else {
+      stabilized[i] = nextItem
+      allSame = false
+    }
+  }
+  return allSame ? prevMessages : stabilized
+}
+
+function collectSettledTurnSteps(entries: readonly unknown[]): ReadonlySet<string> {
+  const settled = new Set<string>()
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i]
+    if (!raw || typeof raw !== 'object') continue
+    const rec = raw as { readonly type?: unknown; readonly event?: unknown }
+    if (rec.type === 'transient') continue
+    const ev = (rec.event && typeof rec.event === 'object' ? rec.event : raw) as {
+      readonly type?: unknown
+      readonly data?: unknown
+    }
+    if (ev.type !== 'assistant/message' || !ev.data || typeof ev.data !== 'object') continue
+    const data = ev.data as { readonly turn?: unknown; readonly step?: unknown }
+    if (typeof data.turn === 'number' && typeof data.step === 'number') {
+      settled.add(`${String(data.turn)}:${String(data.step)}`)
+    }
+  }
+  return settled
+}
+
+function extractTransientTailMessages(
+  entries: readonly unknown[],
+  settledTurnSteps: ReadonlySet<string>,
+): readonly AtlasLiveMessageItem[] {
+  interface TailAcc {
+    readonly attemptId: string
+    readonly turn?: number
+    readonly step?: number
+    readonly seq?: number
+    readonly time?: number
+    text: string
+    reasoning: string
+    readonly tools: AtlasLiveToolCallSummary[]
+  }
+  const liveAttempts = new Map<string, TailAcc>()
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i]
+    if (!raw || typeof raw !== 'object') continue
+    const rec = raw as { readonly type?: unknown; readonly event?: unknown }
+    const ev = (rec.event && typeof rec.event === 'object' ? rec.event : raw) as {
+      readonly type?: unknown
+      readonly seq?: unknown
+      readonly time?: unknown
+      readonly data?: unknown
+    }
+    if (ev.type !== 'assistant/live-chunk' || !ev.data || typeof ev.data !== 'object') continue
+    const data = ev.data as Record<string, unknown>
+    const chunk =
+      data.chunk && typeof data.chunk === 'object'
+        ? (data.chunk as Record<string, unknown>)
+        : null
+    if (!chunk) continue
+
+    const attemptId =
+      typeof data.attemptId === 'string' && data.attemptId.trim()
+        ? data.attemptId.trim()
+        : `attempt-${String(data.turn ?? 0)}-${String(data.step ?? 0)}`
+    const turn = typeof data.turn === 'number' ? data.turn : undefined
+    const step = typeof data.step === 'number' ? data.step : undefined
+    const seq = typeof ev.seq === 'number' && Number.isFinite(ev.seq) ? ev.seq : undefined
+    const time = typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : undefined
+
+    let acc = liveAttempts.get(attemptId)
+    if (!acc) {
+      acc = { attemptId, turn, step, seq, time, text: '', reasoning: '', tools: [] }
+      liveAttempts.set(attemptId, acc)
+    }
+    if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+      acc.text += chunk.text
+    } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+      acc.reasoning += chunk.text
+    } else if (chunk.type === 'tool-call-delta') {
+      const callId =
+        typeof chunk.id === 'string' && chunk.id ? chunk.id : `live-${String(chunk.index ?? 0)}`
+      const toolName = typeof chunk.name === 'string' && chunk.name ? chunk.name : undefined
+      const existingIdx = acc.tools.findIndex(t => t.id === callId)
+      if (existingIdx < 0 && toolName) {
+        acc.tools.push({ id: callId, name: toolName, status: 'running' })
+      } else if (existingIdx >= 0 && toolName) {
+        acc.tools[existingIdx] = { ...acc.tools[existingIdx]!, name: toolName }
+      }
+    }
+  }
+
+  const out: AtlasLiveMessageItem[] = []
+  for (const acc of liveAttempts.values()) {
+    if (
+      acc.turn !== undefined &&
+      acc.step !== undefined &&
+      settledTurnSteps.has(`${String(acc.turn)}:${String(acc.step)}`)
+    ) {
+      continue
+    }
+    if (!acc.text && !acc.reasoning && acc.tools.length === 0) continue
+    out.push({
+      id: `live-${acc.attemptId}`,
+      role: 'assistant',
+      text: acc.text,
+      ...(acc.reasoning ? { reasoning: acc.reasoning } : {}),
+      ...(acc.tools.length > 0 ? { tools: acc.tools } : {}),
+      streaming: true,
+      ...(acc.time !== undefined ? { time: acc.time } : {}),
+      ...(acc.seq !== undefined ? { seq: acc.seq } : {}),
+    })
+  }
+  return out
+}
+
+function extractPreviewFromMessages(messages: readonly AtlasLiveMessageItem[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const t = messages[i]!.text
+    if (t && t.trim().length > 0) return t.slice(0, 140)
+  }
+  return ''
+}
+
+function setBoundedProjectionCache(key: string, entry: SessionProjectionCacheEntry): void {
+  if (sessionProjectionCache.has(key)) {
+    sessionProjectionCache.delete(key)
+  } else if (sessionProjectionCache.size >= SESSION_PROJECTION_CACHE_LIMIT) {
+    const oldest = sessionProjectionCache.keys().next().value
+    if (oldest !== undefined) sessionProjectionCache.delete(oldest)
+  }
+  sessionProjectionCache.set(key, entry)
+}
+
+export interface ProjectedSessionEventWindow {
+  readonly messages: readonly AtlasLiveMessageItem[]
+  readonly moons: readonly AtlasMoonItem[]
+  readonly preview: string
+  readonly durableChanged: boolean
+  readonly cacheHit: boolean
+}
+
+/**
+ * Revision-aware, cold/live-shared projection of a DSH `SessionEventWindow`:
+ * - Identical `entries` ref or identical `(revision, length)` returns in O(1) with 0 scans.
+ * - Pure streaming (`assistant/live-chunk`) updates reuse cached `moons` and settled message refs
+ *   without re-scanning 38+ historical artifacts.
+ * - Cold (`remote.session.page`) and live (`retain`) snapshots covering the same durable seq span
+ *   share `moons` so opening a floating window never re-scans immediately after hover/click hydration.
+ */
+export function projectAtlasSessionEventWindow(input: {
+  readonly sessionId: string
+  readonly eventSourceSnapshot: HostSessionEventWindowLike | undefined
+  readonly placeholders?: { readonly image?: string; readonly attachment?: string }
+  readonly prevMessages?: readonly AtlasLiveMessageItem[]
+}): ProjectedSessionEventWindow {
+  const { sessionId, eventSourceSnapshot, placeholders, prevMessages } = input
+  const entries = Array.isArray(eventSourceSnapshot?.entries) ? eventSourceSnapshot.entries : []
+  const revision =
+    typeof eventSourceSnapshot?.revision === 'number' && Number.isFinite(eventSourceSnapshot.revision)
+      ? eventSourceSnapshot.revision
+      : undefined
+  const normKey = normalizeApsisSessionId(sessionId) || sessionId
+  const placeholdersKey = makePlaceholdersKey(placeholders)
+  const cached = sessionProjectionCache.get(normKey)
+
+  const lastEntryRef = entries.length > 0 ? entries[entries.length - 1] : null
+
+  // Fast path 1: exact array reference (with length + tail guard against in-place mutation) or exact (revision, length) hit
+  if (
+    cached &&
+    cached.placeholdersKey === placeholdersKey &&
+    ((cached.entriesRef === entries &&
+      cached.entriesLen === entries.length &&
+      cached.lastEntryRef === lastEntryRef) ||
+      (revision !== undefined &&
+        cached.revision === revision &&
+        cached.entriesLen === entries.length &&
+        readEventSeq(lastEntryRef) === readEventSeq(cached.lastEntryRef)))
+  ) {
+    return {
+      messages: cached.messages,
+      moons: cached.moons,
+      preview: cached.preview,
+      durableChanged: false,
+      cacheHit: true,
+    }
+  }
+
+  const durableSig = inspectDurableSignature(entries)
+
+  // Fast path 2: durable history is untouched (only trailing transient live-chunk deltas changed)
+  if (
+    cached &&
+    cached.placeholdersKey === placeholdersKey &&
+    sameDurableByRef(cached.durableSig, durableSig)
+  ) {
+    const tail =
+      durableSig.transientCount > 0
+        ? extractTransientTailMessages(entries, cached.settledTurnSteps)
+        : []
+    const combined =
+      tail.length === 0 ? cached.durableMessages : [...cached.durableMessages, ...tail]
+    const messages = stabilizeMessageReferences(prevMessages ?? cached.messages, combined)
+    const nextEntry: SessionProjectionCacheEntry = {
+      ...cached,
+      entriesRef: entries,
+      entriesLen: entries.length,
+      lastEntryRef,
+      revision,
+      durableSig,
+      messages,
+    }
+    setBoundedProjectionCache(normKey, nextEntry)
+    return {
+      messages,
+      moons: cached.moons,
+      preview: cached.preview,
+      durableChanged: false,
+      cacheHit: true,
+    }
+  }
+
+  // Slow path: durable history changed (or first projection for this session).
+  // Reuse cached moons when cold RPC and live binding cover the identical durable seq span.
+  const reuseMoons =
+    cached !== undefined &&
+    (sameDurableByRef(cached.durableSig, durableSig) ||
+      sameDurableBySeqSpan(cached.durableSig, durableSig))
+
+  const moons = reuseMoons
+    ? cached.moons
+    : extractSessionMoonsFromEvents({ sessionId, eventSourceSnapshot: { entries } })
+
+  const rawMessages = extractLiveMessagesFromEventEntries(entries, placeholders)
+  const settledTurnSteps = collectSettledTurnSteps(entries)
+  const durableOnly = rawMessages.filter(m => !m.streaming)
+  const durableMessages = stabilizeMessageReferences(
+    cached?.durableMessages ?? prevMessages,
+    durableOnly,
+  )
+  const liveTail = rawMessages.filter(m => m.streaming)
+  const combined = liveTail.length === 0 ? durableMessages : [...durableMessages, ...liveTail]
+  const messages = stabilizeMessageReferences(prevMessages ?? cached?.messages, combined)
+  const preview = extractPreviewFromMessages(durableMessages) || extractPreviewFromMessages(messages)
+
+  setBoundedProjectionCache(normKey, {
+    entriesRef: entries,
+    entriesLen: entries.length,
+    lastEntryRef,
+    revision,
+    placeholdersKey,
+    durableSig,
+    settledTurnSteps,
+    durableMessages,
+    messages,
+    moons,
+    preview,
+  })
+
+  return {
+    messages,
+    moons,
+    preview,
+    durableChanged: true,
+    cacheHit: reuseMoons,
+  }
+}
+
 /**
  * Lazily hydrates a session's real Artifact Moons and short preview snippet:
- * 1. If already retained in `ctx.sessions`, reads `binding.eventSource` synchronously (0 RPC).
- * 2. Otherwise performs a cold `remote.session.page` fetch (never activating archived sessions).
+ * 1. If already retained in `ctx.sessions`, reads `binding.eventSource` synchronously (0 RPC)
+ *    through the shared revision-aware projection cache.
+ * 2. Otherwise performs a cold `remote.session.page` fetch (never activating archived sessions)
+ *    and seeds the shared cache so immediately opening the floating window avoids a second scan.
  */
 export async function hydrateAtlasSessionMoonsCold(
   ctx: ApsisServiceLookupLike | undefined,
   sessionId: string,
 ): Promise<{ readonly moons: readonly AtlasMoonItem[]; readonly preview: string } | null> {
+  const norm = normalizeApsisSessionId(sessionId) || sessionId
   const sessionsSvc = resolveHostService<HostSessionsControllerLike>(ctx, 'sessions')
   const existingBinding = sessionsSvc?.binding?.(sessionId)
   if (existingBinding?.eventSource) {
     const snap = existingBinding.eventSource.getSnapshot()
-    const moons = extractSessionMoonsFromEvents({ sessionId, eventSourceSnapshot: snap })
-    const msgs = extractLiveMessagesFromEventEntries(snap?.entries)
-    const lastText = [...msgs].reverse().find(m => m.text.trim().length > 0)?.text ?? ''
-    return { moons, preview: lastText.slice(0, 140) }
+    const projected = projectAtlasSessionEventWindow({
+      sessionId,
+      eventSourceSnapshot: snap,
+    })
+    return { moons: projected.moons, preview: projected.preview }
   }
 
   const remoteSession = resolveRemoteSession(ctx)
@@ -528,15 +1010,21 @@ export async function hydrateAtlasSessionMoonsCold(
       maxMessages: 60,
     })
     if (raw && typeof raw === 'object' && 'ok' in raw && raw.ok === false) return null
+    // If a live floating window already retained this session while the cold RPC was in flight,
+    // prefer the live cache so stale cold pages never overwrite live state.
+    if (activeLiveSessions.has(norm)) {
+      const liveCached = sessionProjectionCache.get(norm)
+      if (liveCached) {
+        return { moons: liveCached.moons, preview: liveCached.preview }
+      }
+    }
     const payload = raw && typeof raw === 'object' && 'value' in raw && raw.value ? raw.value : raw
     const records = Array.isArray(payload?.records) ? payload.records : []
-    const moons = extractSessionMoonsFromEvents({
+    const projected = projectAtlasSessionEventWindow({
       sessionId,
       eventSourceSnapshot: { entries: records },
     })
-    const msgs = extractLiveMessagesFromEventEntries(records)
-    const lastText = [...msgs].reverse().find(m => m.text.trim().length > 0)?.text ?? ''
-    return { moons, preview: lastText.slice(0, 140) }
+    return { moons: projected.moons, preview: projected.preview }
   } catch {
     return null
   }
@@ -796,8 +1284,17 @@ export function useAtlasLiveSession({
       let settledMessages: AtlasLiveMessageItem[] = []
       let fetchSeq = 0
       let hasLoadedInitial = false
+      let draftFlushRaf: number | null = null
+
+      const cancelDraftFlush = (): void => {
+        if (draftFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(draftFlushRaf)
+        }
+        draftFlushRaf = null
+      }
 
       const publishMerged = (): void => {
+        cancelDraftFlush()
         if (disposed) return
         const draftItems: AtlasLiveMessageItem[] = [...liveDrafts.entries()].map(([id, d]) => ({
           id: `lounge-draft-${id}`,
@@ -808,7 +1305,23 @@ export function useAtlasLiveSession({
           ...(d.speakerColor ? { senderColor: d.speakerColor } : {}),
           streaming: true,
         }))
-        setMessages([...settledMessages, ...draftItems])
+        setMessages(prev =>
+          stabilizeMessageReferences(prev, [...settledMessages, ...draftItems]),
+        )
+      }
+
+      const scheduleDraftPublish = (): void => {
+        if (disposed) return
+        if (typeof requestAnimationFrame === 'function') {
+          if (draftFlushRaf === null) {
+            draftFlushRaf = requestAnimationFrame(() => {
+              draftFlushRaf = null
+              publishMerged()
+            })
+          }
+        } else {
+          publishMerged()
+        }
       }
 
       const emitGroupPreview = (): void => {
@@ -868,7 +1381,7 @@ export function useAtlasLiveSession({
             if (event.deltaText) prev.text += event.deltaText
             liveDrafts.set(key, prev)
             setRunning(true)
-            publishMerged()
+            scheduleDraftPublish()
           } else if (event.type === 'stream_end') {
             const key = event.attemptId || event.agentId
             if (key) liveDrafts.delete(key)
@@ -913,6 +1426,7 @@ export function useAtlasLiveSession({
 
       return () => {
         disposed = true
+        cancelDraftFlush()
         unsubStream?.()
         unsubGroupStore?.()
         unsubGroupMemStore?.()
@@ -937,6 +1451,9 @@ export function useAtlasLiveSession({
       }
     }
 
+    const normSessionId = normalizeApsisSessionId(sessionId) || sessionId
+    activeLiveSessions.add(normSessionId)
+
     let ref: HostSessionReferenceLike | null = null
     let unsubEvents: (() => void) | undefined
     let unsubSession: (() => void) | undefined
@@ -949,6 +1466,7 @@ export function useAtlasLiveSession({
 
     const cleanup = (): void => {
       disposed = true
+      activeLiveSessions.delete(normSessionId)
       abortCtrl?.abort()
       unsubEvents?.()
       unsubEvents = undefined
@@ -1055,6 +1573,9 @@ export function useAtlasLiveSession({
       return cleanup
     }
 
+    let didEmitInitialMoons = false
+    let latestMessages: readonly AtlasLiveMessageItem[] = []
+
     const syncFromBinding = (binding: HostSessionBindingLike): void => {
       if (disposed) return
       sessionFaceRef.current = binding.session ?? null
@@ -1062,19 +1583,29 @@ export function useAtlasLiveSession({
 
       const evSnap = binding.eventSource?.getSnapshot()
       if (evSnap) {
-        const nextMsgs = extractLiveMessagesFromEventEntries(evSnap.entries, placeholdersRef.current)
-        const nextMoons = extractSessionMoonsFromEvents({ sessionId, eventSourceSnapshot: evSnap })
-        setMessages(nextMsgs)
-        setMoons(nextMoons)
-        setHasMore(Boolean(evSnap.hasMore))
-        const lastText = [...nextMsgs].reverse().find(m => m.text.trim().length > 0)?.text ?? ''
-        onMoonsRef.current?.(sessionId, nextMoons, lastText.slice(0, 140))
+        const projected = projectAtlasSessionEventWindow({
+          sessionId,
+          eventSourceSnapshot: evSnap,
+          placeholders: placeholdersRef.current,
+          prevMessages: latestMessages,
+        })
+        latestMessages = projected.messages
+        setMessages(prev => (prev === projected.messages ? prev : projected.messages))
+        setMoons(prev => (prev === projected.moons ? prev : projected.moons))
+        const nextHasMore = Boolean(evSnap.hasMore)
+        setHasMore(prev => (prev === nextHasMore ? prev : nextHasMore))
+        if (!didEmitInitialMoons || projected.durableChanged) {
+          didEmitInitialMoons = true
+          onMoonsRef.current?.(sessionId, projected.moons, projected.preview)
+        }
       }
 
       const sessSnap = binding.session?.getSnapshot?.()
       if (sessSnap) {
-        setRunning(Boolean(sessSnap.running))
-        setLoadingOlder(Boolean(sessSnap.loadingOlder))
+        const nextRunning = Boolean(sessSnap.running)
+        const nextLoadingOlder = Boolean(sessSnap.loadingOlder)
+        setRunning(prev => (prev === nextRunning ? prev : nextRunning))
+        setLoadingOlder(prev => (prev === nextLoadingOlder ? prev : nextLoadingOlder))
       }
     }
 
@@ -1106,12 +1637,26 @@ export function useAtlasLiveSession({
         const breakdownFace = projections.faceOf('contextBreakdown')
         const syncContext = (): void => {
           if (disposed) return
-          setContextUsage(
-            extractContextUsageFromProjections(
-              pressureFace?.getSnapshot?.(),
-              breakdownFace?.getSnapshot?.(),
-            ),
+          const nextCtx = extractContextUsageFromProjections(
+            pressureFace?.getSnapshot?.(),
+            breakdownFace?.getSnapshot?.(),
           )
+          setContextUsage(prev => {
+            if (prev === nextCtx) return prev
+            if (
+              prev &&
+              nextCtx &&
+              prev.percent === nextCtx.percent &&
+              prev.usedTokens === nextCtx.usedTokens &&
+              prev.contextWindow === nextCtx.contextWindow &&
+              prev.systemTokens === nextCtx.systemTokens &&
+              prev.toolsTokens === nextCtx.toolsTokens &&
+              prev.messageTokens === nextCtx.messageTokens
+            ) {
+              return prev
+            }
+            return nextCtx
+          })
         }
         syncContext()
         if (pressureFace && typeof pressureFace.subscribe === 'function') {
@@ -1530,13 +2075,14 @@ export function useAtlasLiveSession({
     }
   }, [isGroup, loadingOlder])
 
-  return {
-    snapshot: {
+  const effectiveRunning = running || hostRunning
+  const snapshot = useMemo<AtlasSessionLiveSnapshot>(
+    () => ({
       sessionId,
       loading,
       loadingOlder,
       hasMore,
-      running: running || hostRunning,
+      running: effectiveRunning,
       messages,
       moons,
       error,
@@ -1544,13 +2090,34 @@ export function useAtlasLiveSession({
       modelInfo,
       contextUsage,
       memoryMode,
-    },
-    sendMessage,
-    uploadAttachmentFile,
-    selectModel,
-    cancelRun,
-    loadOlder,
-  }
+    }),
+    [
+      sessionId,
+      loading,
+      loadingOlder,
+      hasMore,
+      effectiveRunning,
+      messages,
+      moons,
+      error,
+      canSend,
+      modelInfo,
+      contextUsage,
+      memoryMode,
+    ],
+  )
+
+  return useMemo<AtlasLiveSessionHandle>(
+    () => ({
+      snapshot,
+      sendMessage,
+      uploadAttachmentFile,
+      selectModel,
+      cancelRun,
+      loadOlder,
+    }),
+    [snapshot, sendMessage, uploadAttachmentFile, selectModel, cancelRun, loadOlder],
+  )
 }
 
 interface HostRemoteCommandsLike {

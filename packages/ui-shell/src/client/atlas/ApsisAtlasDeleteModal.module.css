@@ -17,8 +17,6 @@
     padding: var(--apsis-atlas-modal-pad);
     border-radius: var(--apsis-radius-lg);
     background: var(--apsis-atlas-popover-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
-    backdrop-filter: var(--apsis-atlas-popover-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
   }
 

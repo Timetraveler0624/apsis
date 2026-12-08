@@ -10,6 +10,14 @@
     background: var(--apsis-canvas);
   }
 
+  /* During expand transition, hide floating windows/tooltips/toasts so the live 3D cosmos recedes cleanly without double-vision ghosting while retain hands off to mainView. */
+  .stageBackdrop .floatingLayer,
+  .stageBackdrop .bodyTooltip,
+  .stageBackdrop .softToast {
+    opacity: 0;
+    pointer-events: none;
+  }
+
   .glCanvas,
   .hudCanvas {
     position: absolute;
@@ -46,13 +54,11 @@
     cursor: grabbing;
   }
 
-  /* ── Crystal glass surface helper (lightweight frosted blur over live WebGL canvas) ── */
+  /* ── Opaque crystal-edge surface helper (opaque fill avoids redundant GPU backdrop-filter passes over live WebGL) ── */
   .glass {
     position: relative;
     isolation: isolate;
     background: var(--apsis-atlas-popover-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
-    backdrop-filter: var(--apsis-atlas-popover-filter);
     box-shadow: var(--apsis-glass-elevation);
   }
 
@@ -85,8 +91,6 @@
 
   .popoverSurface {
     background: var(--apsis-atlas-popover-fill);
-    -webkit-backdrop-filter: var(--apsis-atlas-popover-filter);
-    backdrop-filter: var(--apsis-atlas-popover-filter);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
   }
 
@@ -408,7 +412,15 @@
     color: var(--apsis-text-muted);
   }
 
+  .scaleChip {
+    contain: layout style;
+  }
+
   .zoomVal {
+    display: inline-block;
+    min-width: 6.2ch;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
     color: var(--apsis-text-dim);

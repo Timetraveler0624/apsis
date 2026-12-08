@@ -374,6 +374,64 @@ describe('Lounge markdown parser, URL sanitization & @mention highlighting', () 
     expect(html).toContain('data-apsis-lounge-mention="all"')
     expect(html).toContain('data-mention-kind="all"')
   })
+
+  it('parseMarkdownBlocks & LoungeMarkdown render GFM tables with alignment, inline code pipes, meta, and custom codeBlock hook', () => {
+    const tZh = createShellTranslator('zh')
+    const sample = [
+      '1. 会话注入的运行时元信息',
+      '| 项 | 值 | 状态 |',
+      '|:---|---:|:---:|',
+      '| 工作目录 | `C:\\Users\\PC\\a|b` | **就绪** |',
+      '| 链接 | [示例](https://example.com) \\| [禁](javascript:alert(1)) | OK |',
+      '',
+      '```svg title="Star Badge"',
+      '<svg viewBox="0 0 10 10"></svg>',
+      '```',
+    ].join('\n')
+
+    const blocks = parseMarkdownBlocks(sample)
+    expect(blocks.map(b => b.type)).toEqual(['list', 'table', 'code'])
+    const tableBlock = blocks[1]!
+    expect(tableBlock.type).toBe('table')
+    if (tableBlock.type === 'table') {
+      expect(tableBlock.headers).toEqual(['项', '值', '状态'])
+      expect(tableBlock.alignments).toEqual(['left', 'right', 'center'])
+      expect(tableBlock.rows).toEqual([
+        ['工作目录', '`C:\\Users\\PC\\a|b`', '**就绪**'],
+        ['链接', '[示例](https://example.com) | [禁](javascript:alert(1))', 'OK'],
+      ])
+    }
+    const codeBlock = blocks[2]!
+    expect(codeBlock).toEqual({
+      type: 'code',
+      language: 'svg',
+      meta: 'title="Star Badge"',
+      code: '<svg viewBox="0 0 10 10"></svg>',
+    })
+
+    const html = renderToStaticMarkup(
+      createElement(LoungeMarkdown, {
+        text: sample,
+        t: tZh,
+        renderCodeBlock: ctx =>
+          ctx.language === 'svg'
+            ? createElement('div', {
+                'data-custom-svg-card': ctx.meta ?? '',
+              })
+            : undefined,
+      }),
+    )
+    expect(html).toContain('data-apsis-lounge-table="true"')
+    expect(html).toContain('<table')
+    expect(html).toContain('<thead>')
+    expect(html).toContain('<tbody>')
+    expect(html).toContain('text-align:right')
+    expect(html).toContain('text-align:center')
+    expect(html).toContain('C:\\Users\\PC\\a|b')
+    expect(html).toContain('https://example.com')
+    expect(html).not.toContain('javascript:')
+    expect(html).toContain('data-custom-svg-card="title=&quot;Star Badge&quot;"')
+  })
 })
 
 // ---------------------------------------------------------------------------

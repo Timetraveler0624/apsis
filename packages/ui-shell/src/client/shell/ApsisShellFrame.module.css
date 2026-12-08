@@ -925,14 +925,23 @@
     display: none;
   }
 
-  .app[data-apsis-posture='atlas'] .main,
-  .app[data-apsis-posture='atlas'][data-apsis-rightbar-mode] .main {
+  /* Legacy single-slot fallback when `atlasContent` is not mounted separately */
+  .app[data-apsis-posture='atlas']:not([data-apsis-has-atlas-layer='true']) .main,
+  .app[data-apsis-posture='atlas'][data-apsis-rightbar-mode]:not([data-apsis-has-atlas-layer='true']) .main {
     grid-column: 1 / -1;
     padding-left: 0;
     overflow: clip;
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+  }
+
+  /* Persistent dual-layer mode: keep `.main` mounted at its Focus geometry so Expand never cold-remounts the conversation tree */
+  .app[data-apsis-posture='atlas'][data-apsis-has-atlas-layer='true'] .main,
+  .app[data-apsis-posture='atlas'][data-apsis-rightbar-mode][data-apsis-has-atlas-layer='true'] .main {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
 
   .app[data-apsis-posture='atlas'] .rightbarCardWrap,
@@ -944,10 +953,51 @@
     pointer-events: none;
   }
 
+  /* Persistent 3D Star Atlas keep-alive layer (sits strictly below rail & session drawer, above/below main per state) */
+  .atlasLayer {
+    position: absolute;
+    inset: 0;
+    overflow: clip;
+    isolation: isolate;
+    transform-origin: center center;
+  }
+
+  .atlasLayerActive {
+    z-index: var(--apsis-z-panel-float);
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  .atlasLayerBackdrop {
+    z-index: var(--apsis-z-far);
+    opacity: 0.96;
+    visibility: visible;
+    pointer-events: none;
+    will-change: transform, opacity;
+    transition:
+      transform var(--apsis-atlas-zoom-dur) var(--apsis-atlas-zoom-ease),
+      opacity var(--apsis-atlas-zoom-dur) var(--apsis-ease-out);
+  }
+
+  .atlasLayerBackdropExit {
+    opacity: 0;
+    transform: scale(1.055);
+  }
+
+  .atlasLayerHidden {
+    display: none;
+    pointer-events: none;
+  }
+
   /* ── Step 5D-Polish: Bidirectional GPU FLIP Zoom Transitions (Atlas <-> Focus/Lounge) ── */
   .mainAtlasZooming {
     transform-origin: center center;
     will-change: transform, opacity;
+  }
+
+  .mainAtlasExpandAbove {
+    z-index: calc(var(--apsis-z-room) + 1);
   }
 
   .mainAtlasZoomActive {
@@ -989,8 +1039,9 @@
     z-index: calc(var(--apsis-z-panel-float) + 4);
     pointer-events: none;
     overflow: hidden;
+    border-radius: var(--apsis-radius-lg);
     transform-origin: center center;
-    will-change: transform, opacity, border-radius;
+    will-change: transform, opacity;
     background: var(--apsis-atlas-win-fill);
     -webkit-backdrop-filter: var(--apsis-atlas-win-filter);
     backdrop-filter: var(--apsis-atlas-win-filter);
@@ -1173,6 +1224,7 @@
     .rightbarCardWrap,
     .homeOverlayHost,
     .mainAtlasZoomActive,
+    .atlasLayerBackdrop,
     .atlasZoomBackdrop,
     .atlasShrinkGhostActive {
       transition: none;

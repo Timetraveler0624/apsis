@@ -819,6 +819,7 @@
   --apsis-atlas-win-head-pad:        0 10px 0 12px;
   --apsis-atlas-win-btn:             24px;
   --apsis-atlas-win-body-pad:        12px 14px;
+  --apsis-atlas-msg-intrinsic-h:     72px;
   --apsis-atlas-win-foot-pad:        8px 10px;
   --apsis-atlas-compose-pad:         7px 9px 6px;
   --apsis-atlas-compose-max-h:       112px;
@@ -833,7 +834,7 @@
   --apsis-atlas-chip-lg-pad:         3px 8px;
   --apsis-atlas-moon-chip-max-w:     136px;
   --apsis-atlas-reasoning-pad:       6px 9px;
-  --apsis-atlas-reasoning-max-h:     96px;
+  --apsis-atlas-reasoning-max-h:     180px;
   --apsis-atlas-rz-edge:             6px;
   --apsis-atlas-rz-corner:           12px;
   --apsis-atlas-popover-fill:        color-mix(in srgb, var(--apsis-surface-1) 86%, var(--apsis-p-shade) 14%);

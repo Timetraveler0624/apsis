@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -29,6 +30,10 @@ export interface LoungeMarkdownClassNames {
   readonly list?: string
   readonly listItem?: string
   readonly hr?: string
+  readonly tableWrap?: string
+  readonly table?: string
+  readonly th?: string
+  readonly td?: string
   readonly inlineCode?: string
   readonly link?: string
   readonly mention?: string
@@ -40,22 +45,41 @@ export interface LoungeMarkdownClassNames {
   readonly codeContent?: string
 }
 
+export interface LoungeCodeBlockRenderContext {
+  readonly language: string
+  readonly meta?: string
+  readonly code: string
+  readonly streaming: boolean
+  readonly index: number
+  readonly defaultNode: ReactNode
+}
+
 export interface LoungeMarkdownProps {
   readonly text: string
   readonly mentions?: readonly LoungeMentionTarget[]
   /** When `true`, fenced code blocks emit `data-streaming="true"` so `attachLongCodeFoldManager` waits until completion. */
   readonly streaming?: boolean
+  /** Optional hook to replace or wrap specific fenced code blocks (e.g. Artifact cards / Mermaid). Return `undefined` to use the default code block. */
+  readonly renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode | undefined
   readonly className?: string
   readonly classNames?: LoungeMarkdownClassNames
   readonly t?: ShellTranslate
 }
 
+export type MarkdownTableAlignment = 'left' | 'center' | 'right' | null
+
 export type MarkdownBlock =
   | { readonly type: 'heading'; readonly level: 1 | 2 | 3 | 4; readonly text: string }
   | { readonly type: 'paragraph'; readonly text: string }
-  | { readonly type: 'code'; readonly language: string; readonly code: string }
+  | { readonly type: 'code'; readonly language: string; readonly meta?: string; readonly code: string }
   | { readonly type: 'blockquote'; readonly blocks: readonly MarkdownBlock[] }
   | { readonly type: 'list'; readonly ordered: boolean; readonly start: number; readonly items: readonly string[] }
+  | {
+      readonly type: 'table'
+      readonly headers: readonly string[]
+      readonly alignments: readonly MarkdownTableAlignment[]
+      readonly rows: readonly (readonly string[])[]
+    }
   | { readonly type: 'hr' }
 
 export type MentionTokenSegment =
@@ -244,16 +268,89 @@ const HR_RE = /^[ \t]{0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/
 const BLOCKQUOTE_RE = /^[ \t]{0,3}>[ \t]?(.*)$/
 const UNORDERED_LIST_RE = /^[ \t]{0,3}[-*+][ \t]+(.*)$/
 const ORDERED_LIST_RE = /^[ \t]{0,3}(\d{1,6})[.)][ \t]+(.*)$/
+const TABLE_ALIGN_CELL_RE = /^:?-{1,}:?$/
 
-function isBlockStarter(line: string): boolean {
-  return (
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim()
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1)
+
+  const cells: string[] = []
+  let current = ''
+  let codeTicks = 0
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!
+    if (ch === '`') {
+      let run = 1
+      while (i + run < trimmed.length && trimmed[i + run] === '`') run += 1
+      if (codeTicks === 0) codeTicks = run
+      else if (codeTicks === run) codeTicks = 0
+      current += trimmed.slice(i, i + run)
+      i += run - 1
+      continue
+    }
+    if (codeTicks === 0 && ch === '\\' && trimmed[i + 1] === '|') {
+      current += '|'
+      i += 1
+      continue
+    }
+    if (codeTicks === 0 && ch === '|') {
+      cells.push(current.trim())
+      current = ''
+      continue
+    }
+    current += ch
+  }
+  cells.push(current.trim())
+  return cells
+}
+
+function parseTableSeparator(
+  headerLine: string,
+  separatorLine: string,
+): { readonly headers: string[]; readonly alignments: MarkdownTableAlignment[] } | null {
+  if (!headerLine.includes('|')) return null
+  if (!separatorLine.includes('-')) return null
+  const headers = splitTableRow(headerLine)
+  if (headers.length === 0) return null
+  const sepCells = splitTableRow(separatorLine)
+  if (sepCells.length !== headers.length) return null
+  // Require an explicit pipe on single-column tables so `a | b` followed by `---` (hr) never misfires.
+  if (sepCells.length === 1 && !separatorLine.includes('|')) return null
+
+  const alignments: MarkdownTableAlignment[] = []
+  for (const cell of sepCells) {
+    if (!TABLE_ALIGN_CELL_RE.test(cell)) return null
+    const left = cell.startsWith(':')
+    const right = cell.endsWith(':')
+    if (left && right) alignments.push('center')
+    else if (right) alignments.push('right')
+    else if (left) alignments.push('left')
+    else alignments.push(null)
+  }
+  return { headers, alignments }
+}
+
+function isTableBlockStart(lines: readonly string[], index: number): boolean {
+  if (index + 1 >= lines.length) return false
+  return parseTableSeparator(lines[index] ?? '', lines[index + 1] ?? '') !== null
+}
+
+function isBlockStarter(line: string, lines?: readonly string[], index?: number): boolean {
+  if (
     FENCE_OPEN_RE.test(line) ||
     HEADING_RE.test(line) ||
     HR_RE.test(line) ||
     BLOCKQUOTE_RE.test(line) ||
     UNORDERED_LIST_RE.test(line) ||
     ORDERED_LIST_RE.test(line)
-  )
+  ) {
+    return true
+  }
+  if (lines !== undefined && index !== undefined && isTableBlockStart(lines, index)) {
+    return true
+  }
+  return false
 }
 
 /**
@@ -280,7 +377,10 @@ export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
       const fenceChars = fenceMatch[1]!
       const fenceChar = fenceChars[0]!
       const fenceLen = fenceChars.length
-      const language = (fenceMatch[2] ?? '').trim().split(/\s+/)[0] ?? ''
+      const infoRaw = (fenceMatch[2] ?? '').trim()
+      const wsIdx = infoRaw.search(/\s/)
+      const language = wsIdx === -1 ? infoRaw : infoRaw.slice(0, wsIdx)
+      const meta = wsIdx === -1 ? '' : infoRaw.slice(wsIdx + 1).trim()
       const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${String(fenceLen)},}[ \\t]*$`)
       const codeLines: string[] = []
       i += 1
@@ -296,6 +396,7 @@ export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
       blocks.push({
         type: 'code',
         language,
+        ...(meta ? { meta } : {}),
         code: codeLines.join('\n'),
       })
       continue
@@ -335,6 +436,43 @@ export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
         blocks: parseMarkdownBlocks(quoteLines.join('\n')),
       })
       continue
+    }
+
+    // 4.5. GFM Table
+    if (i + 1 < lines.length) {
+      const tableHead = parseTableSeparator(line, lines[i + 1] ?? '')
+      if (tableHead) {
+        i += 2
+        const colCount = tableHead.headers.length
+        const rows: string[][] = []
+        while (i < lines.length) {
+          const rowLine = lines[i] ?? ''
+          if (
+            rowLine.trim().length === 0 ||
+            !rowLine.includes('|') ||
+            FENCE_OPEN_RE.test(rowLine) ||
+            HEADING_RE.test(rowLine) ||
+            HR_RE.test(rowLine) ||
+            BLOCKQUOTE_RE.test(rowLine)
+          ) {
+            break
+          }
+          const rawCells = splitTableRow(rowLine)
+          const normalized = new Array<string>(colCount)
+          for (let c = 0; c < colCount; c += 1) {
+            normalized[c] = rawCells[c] ?? ''
+          }
+          rows.push(normalized)
+          i += 1
+        }
+        blocks.push({
+          type: 'table',
+          headers: tableHead.headers,
+          alignments: tableHead.alignments,
+          rows,
+        })
+        continue
+      }
     }
 
     // 5. Unordered list
@@ -393,7 +531,7 @@ export function parseMarkdownBlocks(source: string): readonly MarkdownBlock[] {
     i += 1
     while (i < lines.length) {
       const cur = lines[i] ?? ''
-      if (cur.trim().length === 0 || isBlockStarter(cur)) break
+      if (cur.trim().length === 0 || isBlockStarter(cur, lines, i)) break
       paraLines.push(cur)
       i += 1
     }
@@ -758,7 +896,17 @@ interface LoungeCodeBlockProps {
   readonly t: ShellTranslate
 }
 
-function LoungeCodeBlock({
+function countCodeLinesFast(code: string): number {
+  const end = code.endsWith('\n') ? code.length - 1 : code.length
+  if (end <= 0) return 0
+  let lines = 1
+  for (let i = 0; i < end; i += 1) {
+    if (code.charCodeAt(i) === 10) lines += 1
+  }
+  return lines
+}
+
+const LoungeCodeBlock = memo(function LoungeCodeBlock({
   language,
   code,
   streaming,
@@ -803,6 +951,7 @@ function LoungeCodeBlock({
   }, [code])
 
   const langLabel = language.trim() || t('lounge.stream.codeBlockLanguageFallback')
+  const lineCount = useMemo(() => countCodeLinesFast(code), [code])
 
   return (
     <div
@@ -810,6 +959,7 @@ function LoungeCodeBlock({
       data-apsis-lounge-code-block="true"
       data-language={langLabel}
       data-streaming={streaming ? 'true' : 'false'}
+      data-apsis-code-lines-hint={String(lineCount)}
     >
       <div className={classNames?.codeHeader} data-code-block-banner="true">
         <span className={classNames?.codeLang}>{langLabel}</span>
@@ -830,7 +980,7 @@ function LoungeCodeBlock({
       </div>
     </div>
   )
-}
+})
 
 // ---------------------------------------------------------------------------
 // Main Renderer Component
@@ -842,7 +992,10 @@ function renderBlocks(
   streaming: boolean,
   t: ShellTranslate,
   keyPrefix: string,
+  renderCodeBlock?: (ctx: LoungeCodeBlockRenderContext) => ReactNode | undefined,
+  codeCounter?: { value: number },
 ): ReactNode[] {
+  const counter = codeCounter ?? { value: 0 }
   return blocks.map((block, index) => {
     const key = `${keyPrefix}-${String(index)}`
     switch (block.type) {
@@ -882,10 +1035,11 @@ function renderBlocks(
             {renderInlineNodes(block.text, inlineCtx, `${key}-p`)}
           </p>
         )
-      case 'code':
-        return (
+      case 'code': {
+        const codeIndex = counter.value
+        counter.value += 1
+        const defaultNode = (
           <LoungeCodeBlock
-            key={key}
             language={block.language}
             code={block.code}
             streaming={streaming}
@@ -893,10 +1047,33 @@ function renderBlocks(
             t={t}
           />
         )
+        if (renderCodeBlock) {
+          const custom = renderCodeBlock({
+            language: block.language,
+            ...(block.meta ? { meta: block.meta } : {}),
+            code: block.code,
+            streaming,
+            index: codeIndex,
+            defaultNode,
+          })
+          if (custom !== undefined) {
+            return <Fragment key={key}>{custom}</Fragment>
+          }
+        }
+        return <Fragment key={key}>{defaultNode}</Fragment>
+      }
       case 'blockquote':
         return (
           <blockquote key={key} className={inlineCtx.classNames?.blockquote}>
-            {renderBlocks(block.blocks, inlineCtx, streaming, t, `${key}-q`)}
+            {renderBlocks(
+              block.blocks,
+              inlineCtx,
+              streaming,
+              t,
+              `${key}-q`,
+              renderCodeBlock,
+              counter,
+            )}
           </blockquote>
         )
       case 'list': {
@@ -915,6 +1092,55 @@ function renderBlocks(
           </ListTag>
         )
       }
+      case 'table':
+        return (
+          <div
+            key={key}
+            className={inlineCtx.classNames?.tableWrap}
+            data-apsis-lounge-table="true"
+          >
+            <table className={inlineCtx.classNames?.table}>
+              <thead>
+                <tr>
+                  {block.headers.map((headerText, colIdx) => {
+                    const align = block.alignments[colIdx] ?? null
+                    return (
+                      <th
+                        key={`${key}-th${String(colIdx)}`}
+                        className={inlineCtx.classNames?.th}
+                        style={align ? { textAlign: align } : undefined}
+                      >
+                        {renderInlineNodes(headerText, inlineCtx, `${key}-th${String(colIdx)}`)}
+                      </th>
+                    )
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rowIdx) => (
+                  <tr key={`${key}-tr${String(rowIdx)}`}>
+                    {row.map((cellText, colIdx) => {
+                      const align = block.alignments[colIdx] ?? null
+                      return (
+                        <td
+                          key={`${key}-td${String(rowIdx)}-${String(colIdx)}`}
+                          className={inlineCtx.classNames?.td}
+                          style={align ? { textAlign: align } : undefined}
+                        >
+                          {renderInlineNodes(
+                            cellText,
+                            inlineCtx,
+                            `${key}-td${String(rowIdx)}-${String(colIdx)}`,
+                          )}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
       case 'hr':
         return <hr key={key} className={inlineCtx.classNames?.hr} />
     }
@@ -922,15 +1148,16 @@ function renderBlocks(
 }
 
 /**
- * Lightweight, zero-XSS React Markdown renderer for Lounge group-chat messages.
+ * Lightweight, zero-XSS React Markdown renderer for Lounge group-chat & Star Atlas floating windows.
  * Never uses `dangerouslySetInnerHTML` or raw HTML execution, restricts links strictly to
- * `http(s)://`, highlights `@mention` tokens (including `@all` / `@全体`), and emits
+ * `http(s)://`, supports GFM tables, highlights `@mention` tokens (including `@all` / `@全体`), and emits
  * `.md-code-block` + `[data-code-block-content]` compatible with shell-wide `attachLongCodeFoldManager`.
  */
-export function LoungeMarkdown({
+export const LoungeMarkdown = memo(function LoungeMarkdown({
   text,
   mentions,
   streaming = false,
+  renderCodeBlock,
   className,
   classNames,
   t: providedT,
@@ -943,6 +1170,10 @@ export function LoungeMarkdown({
     () => ({ mentions, classNames }),
     [mentions, classNames],
   )
+  const renderedBlocks = useMemo(
+    () => renderBlocks(blocks, inlineCtx, streaming, t, 'md', renderCodeBlock),
+    [blocks, inlineCtx, streaming, t, renderCodeBlock],
+  )
 
   return (
     <div
@@ -950,7 +1181,7 @@ export function LoungeMarkdown({
       data-apsis-lounge-markdown="true"
       data-streaming={streaming ? 'true' : 'false'}
     >
-      {renderBlocks(blocks, inlineCtx, streaming, t, 'md')}
+      {renderedBlocks}
     </div>
   )
-}
+})

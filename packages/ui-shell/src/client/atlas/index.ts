@@ -38,11 +38,19 @@ export * from './atlasWebGLRenderer.js'
 export * from './atlasWindowLayout.js'
 export * from './atlasZoomTransition.js'
 export * from './atlasSessionBridge.js'
-export { ApsisAtlasFloatingWindow } from './ApsisAtlasFloatingWindow.js'
-export type { ApsisAtlasFloatingWindowProps } from './ApsisAtlasFloatingWindow.js'
+export { ApsisAtlasFloatingWindow, groupAtlasFloatingMessages } from './ApsisAtlasFloatingWindow.js'
+export type {
+  ApsisAtlasFloatingWindowProps,
+  AtlasFloatingGroupedEntry,
+  AtlasProcessStepGroupItem,
+} from './ApsisAtlasFloatingWindow.js'
 export { ApsisAtlasInspector } from './ApsisAtlasInspector.js'
 export type { ApsisAtlasInspectorProps } from './ApsisAtlasInspector.js'
 export { ApsisAtlasDeleteModal } from './ApsisAtlasDeleteModal.js'
 export type { ApsisAtlasDeleteModalProps } from './ApsisAtlasDeleteModal.js'
 export { ApsisStarAtlas3D } from './ApsisStarAtlas3D.js'
-export type { ApsisStarAtlas3DProps, AtlasCatalogReadiness } from './ApsisStarAtlas3D.js'
+export type {
+  ApsisStarAtlas3DProps,
+  AtlasActivityMode,
+  AtlasCatalogReadiness,
+} from './ApsisStarAtlas3D.js'

@@ -6,9 +6,12 @@ export const LONG_CODE_FOLD_MIN_LINES = 48
 
 const CODE_BLOCK_SELECTOR = '.md-code-block'
 const CODE_CONTENT_SELECTOR = '[data-code-block-content]'
+const CODE_LINES_HINT_ATTR = 'data-apsis-code-lines-hint'
 const STREAMING_ANCESTOR_SELECTOR =
   '[data-streaming="true"], [data-chat-running], [aria-busy="true"]'
 const SCROLL_CONTAINER_SELECTOR = '[data-conversation-scroll]'
+const OWN_FOLD_ANCESTOR_SELECTOR =
+  '[data-apsis-code-fold-bar], [data-apsis-code-fold-fade]'
 
 export interface ScrollCompensationInput {
   readonly beforeScrollTop: number
@@ -60,11 +63,30 @@ export function computeFoldScrollTopCompensation(input: ScrollCompensationInput)
   return Math.max(0, beforeScrollTop + heightDelta)
 }
 
+function countLinesNoSplit(raw: string): number {
+  const end = raw.endsWith('\n') ? raw.length - 1 : raw.length
+  if (end <= 0) return 0
+  let count = 1
+  for (let i = 0; i < end; i += 1) {
+    if (raw.charCodeAt(i) === 10) count += 1
+  }
+  return count
+}
+
 /**
- * Counts source lines inside a `.md-code-block`, preferring Shiki/CodeBlock `.line` spans
- * and falling back to `<pre>` text newline counting (trimming one trailing newline).
+ * Counts source lines inside a `.md-code-block`, preferring an explicit O(1)
+ * `data-apsis-code-lines-hint` attribute, then Shiki/CodeBlock `.line` spans,
+ * and falling back to zero-allocation newline counting (trimming one trailing newline).
  */
 export function countCodeBlockLines(blockEl: Element): number {
+  const hintRaw = blockEl.getAttribute(CODE_LINES_HINT_ATTR)
+  if (hintRaw !== null && hintRaw.length > 0) {
+    const parsed = Number.parseInt(hintRaw, 10)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+
   const codeEl = blockEl.querySelector('pre code') ?? blockEl.querySelector('pre')
   if (!codeEl) return 0
 
@@ -75,9 +97,27 @@ export function countCodeBlockLines(blockEl: Element): number {
 
   const raw = codeEl.textContent ?? ''
   if (raw.length === 0) return 0
-  const normalized = raw.endsWith('\n') ? raw.slice(0, -1) : raw
-  if (normalized.length === 0) return 0
-  return normalized.split('\n').length
+  return countLinesNoSplit(raw)
+}
+
+function isOwnFoldNode(node: Node): boolean {
+  if (node.nodeType !== 1) return false
+  const el = node as Element
+  if (
+    el.hasAttribute('data-apsis-code-fold-bar') ||
+    el.hasAttribute('data-apsis-code-fold-fade') ||
+    el.hasAttribute('data-apsis-code-fold-toggle')
+  ) {
+    return true
+  }
+  return typeof el.closest === 'function' && el.closest(OWN_FOLD_ANCESTOR_SELECTOR) !== null
+}
+
+function isElementCodeBlock(el: Element): boolean {
+  if (typeof el.matches === 'function') {
+    return el.matches(CODE_BLOCK_SELECTOR)
+  }
+  return el.classList ? el.classList.contains('md-code-block') : false
 }
 
 /**
@@ -238,81 +278,153 @@ export function attachLongCodeFoldManager(
     record.blockEl.removeAttribute('data-apsis-code-lines')
   }
 
-  const scan = (): number => {
-    if (disposed || typeof document === 'undefined') return 0
-
-    // Clean up detached records first.
+  const pruneDetachedRecords = (): void => {
     for (const [blockEl] of [...records]) {
       if (!blockEl.isConnected || !rootContainer.contains(blockEl)) {
         unmountRecord(blockEl)
       }
     }
+  }
 
-    const candidates = Array.from(rootContainer.querySelectorAll<HTMLElement>(CODE_BLOCK_SELECTOR))
-    for (const blockEl of candidates) {
-      if (isCodeBlockStreaming(blockEl)) {
-        if (records.has(blockEl)) {
-          unmountRecord(blockEl)
+  const enhanceBlock = (blockEl: HTMLElement): void => {
+    if (!blockEl.isConnected || !rootContainer.contains(blockEl)) {
+      if (records.has(blockEl)) {
+        unmountRecord(blockEl)
+      }
+      return
+    }
+
+    if (isCodeBlockStreaming(blockEl)) {
+      if (records.has(blockEl)) {
+        unmountRecord(blockEl)
+      }
+      return
+    }
+
+    const lines = countCodeBlockLines(blockEl)
+    if (lines < minLines) {
+      if (records.has(blockEl)) {
+        unmountRecord(blockEl)
+      }
+      return
+    }
+
+    const existing = records.get(blockEl)
+    if (existing) {
+      if (existing.lineCount !== lines) {
+        existing.lineCount = lines
+        applyRecordVisualState(existing)
+      }
+      return
+    }
+
+    const contentEl =
+      blockEl.querySelector<HTMLElement>(CODE_CONTENT_SELECTOR) ??
+      blockEl.querySelector<HTMLElement>('pre')
+    if (!contentEl) return
+
+    const barEl = document.createElement('div')
+    barEl.className = styles.codeFoldBar ?? ''
+    barEl.setAttribute('data-apsis-code-fold-bar', 'true')
+
+    const btnEl = document.createElement('button')
+    btnEl.type = 'button'
+    btnEl.className = styles.codeFoldBtn ?? ''
+    btnEl.setAttribute('data-apsis-code-fold-toggle', 'true')
+
+    const fadeEl = document.createElement('div')
+    fadeEl.className = styles.codeFadeMask ?? ''
+    fadeEl.setAttribute('data-apsis-code-fold-fade', 'true')
+    fadeEl.setAttribute('aria-hidden', 'true')
+
+    const record: MountedFoldRecord = {
+      blockEl,
+      contentEl,
+      barEl,
+      btnEl,
+      fadeEl,
+      lineCount: lines,
+      folded: defaultFolded,
+      onClick: () => {
+        toggleRecordWithCompensation(record, !record.folded)
+      },
+    }
+
+    btnEl.addEventListener('click', record.onClick)
+    barEl.appendChild(btnEl)
+    blockEl.setAttribute('data-apsis-code-fold-enhanced', 'true')
+    blockEl.appendChild(barEl)
+
+    records.set(blockEl, record)
+    applyRecordVisualState(record)
+  }
+
+  let flushRafId: number | null = null
+  const pendingBlocks = new Set<HTMLElement>()
+  const pendingContainers = new Set<Element>()
+  let pendingPrune = false
+
+  const clearPendingQueue = (): void => {
+    if (flushRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(flushRafId)
+    }
+    flushRafId = null
+    pendingBlocks.clear()
+    pendingContainers.clear()
+    pendingPrune = false
+  }
+
+  const flushIncremental = (): void => {
+    flushRafId = null
+    if (disposed || typeof document === 'undefined') {
+      pendingBlocks.clear()
+      pendingContainers.clear()
+      pendingPrune = false
+      return
+    }
+    if (pendingPrune) {
+      pendingPrune = false
+      pruneDetachedRecords()
+    }
+    if (pendingContainers.size > 0) {
+      const containers = [...pendingContainers]
+      pendingContainers.clear()
+      for (const container of containers) {
+        if (!container.isConnected || !rootContainer.contains(container)) continue
+        const found = container.querySelectorAll<HTMLElement>(CODE_BLOCK_SELECTOR)
+        for (let i = 0; i < found.length; i += 1) {
+          pendingBlocks.add(found[i]!)
         }
-        continue
       }
-
-      const lines = countCodeBlockLines(blockEl)
-      if (lines < minLines) {
-        if (records.has(blockEl)) {
-          unmountRecord(blockEl)
-        }
-        continue
+    }
+    if (pendingBlocks.size > 0) {
+      const blocks = [...pendingBlocks]
+      pendingBlocks.clear()
+      for (const blockEl of blocks) {
+        enhanceBlock(blockEl)
       }
+    }
+  }
 
-      const existing = records.get(blockEl)
-      if (existing) {
-        if (existing.lineCount !== lines) {
-          existing.lineCount = lines
-          applyRecordVisualState(existing)
-        }
-        continue
+  const scheduleIncrementalFlush = (): void => {
+    if (disposed) return
+    if (typeof requestAnimationFrame === 'function') {
+      if (flushRafId === null) {
+        flushRafId = requestAnimationFrame(flushIncremental)
       }
+    } else {
+      flushIncremental()
+    }
+  }
 
-      const contentEl =
-        blockEl.querySelector<HTMLElement>(CODE_CONTENT_SELECTOR) ??
-        blockEl.querySelector<HTMLElement>('pre')
-      if (!contentEl) continue
+  const scan = (): number => {
+    if (disposed || typeof document === 'undefined') return 0
+    clearPendingQueue()
+    pruneDetachedRecords()
 
-      const barEl = document.createElement('div')
-      barEl.className = styles.codeFoldBar ?? ''
-      barEl.setAttribute('data-apsis-code-fold-bar', 'true')
-
-      const btnEl = document.createElement('button')
-      btnEl.type = 'button'
-      btnEl.className = styles.codeFoldBtn ?? ''
-      btnEl.setAttribute('data-apsis-code-fold-toggle', 'true')
-
-      const fadeEl = document.createElement('div')
-      fadeEl.className = styles.codeFadeMask ?? ''
-      fadeEl.setAttribute('data-apsis-code-fold-fade', 'true')
-      fadeEl.setAttribute('aria-hidden', 'true')
-
-      const record: MountedFoldRecord = {
-        blockEl,
-        contentEl,
-        barEl,
-        btnEl,
-        fadeEl,
-        lineCount: lines,
-        folded: defaultFolded,
-        onClick: () => {
-          toggleRecordWithCompensation(record, !record.folded)
-        },
-      }
-
-      btnEl.addEventListener('click', record.onClick)
-      barEl.appendChild(btnEl)
-      blockEl.setAttribute('data-apsis-code-fold-enhanced', 'true')
-      blockEl.appendChild(barEl)
-
-      records.set(blockEl, record)
-      applyRecordVisualState(record)
+    const candidates = rootContainer.querySelectorAll<HTMLElement>(CODE_BLOCK_SELECTOR)
+    for (let i = 0; i < candidates.length; i += 1) {
+      enhanceBlock(candidates[i]!)
     }
 
     return records.size
@@ -320,9 +432,102 @@ export function attachLongCodeFoldManager(
 
   let observer: MutationObserver | null = null
   if (typeof MutationObserver !== 'undefined') {
-    observer = new MutationObserver(() => {
-      if (!disposed) {
-        scan()
+    observer = new MutationObserver(mutations => {
+      if (disposed) return
+      let hasWork = false
+
+      for (let i = 0; i < mutations.length; i += 1) {
+        const m = mutations[i]!
+        if (m.type === 'attributes') {
+          const target = m.target
+          if (target.nodeType !== 1) continue
+          const targetEl = target as Element
+          if (isOwnFoldNode(targetEl)) continue
+          const hostBlock =
+            typeof targetEl.closest === 'function'
+              ? targetEl.closest<HTMLElement>(CODE_BLOCK_SELECTOR)
+              : isElementCodeBlock(targetEl)
+                ? (targetEl as HTMLElement)
+                : null
+          if (hostBlock) {
+            pendingBlocks.add(hostBlock)
+            hasWork = true
+          } else if (
+            typeof targetEl.querySelector === 'function' &&
+            targetEl.querySelector(CODE_BLOCK_SELECTOR) !== null
+          ) {
+            pendingContainers.add(targetEl)
+            hasWork = true
+          }
+          continue
+        }
+
+        if (m.type === 'childList') {
+          // Ignore pure self-injected fold bar/fade mutations
+          let hasNonOwnMutation = false
+          for (let a = 0; a < m.addedNodes.length; a += 1) {
+            if (!isOwnFoldNode(m.addedNodes[a]!)) {
+              hasNonOwnMutation = true
+              break
+            }
+          }
+          if (!hasNonOwnMutation) {
+            for (let r = 0; r < m.removedNodes.length; r += 1) {
+              if (!isOwnFoldNode(m.removedNodes[r]!)) {
+                hasNonOwnMutation = true
+                break
+              }
+            }
+          }
+          if (!hasNonOwnMutation) continue
+
+          const target = m.target
+          const targetEl = target.nodeType === 1 ? (target as Element) : target.parentElement
+          const hostBlock =
+            targetEl && typeof targetEl.closest === 'function'
+              ? targetEl.closest<HTMLElement>(CODE_BLOCK_SELECTOR)
+              : null
+          if (hostBlock) {
+            pendingBlocks.add(hostBlock)
+            hasWork = true
+            continue
+          }
+
+          // Inspect only newly added Element subtrees; ignore Text-only updates (e.g. telemetry readouts)
+          for (let a = 0; a < m.addedNodes.length; a += 1) {
+            const added = m.addedNodes[a]!
+            if (added.nodeType !== 1 || isOwnFoldNode(added)) continue
+            const el = added as Element
+            if (isElementCodeBlock(el)) {
+              pendingBlocks.add(el as HTMLElement)
+              hasWork = true
+            } else if (
+              el.childNodes.length > 0 &&
+              typeof el.querySelectorAll === 'function'
+            ) {
+              const nested = el.querySelectorAll<HTMLElement>(CODE_BLOCK_SELECTOR)
+              for (let n = 0; n < nested.length; n += 1) {
+                pendingBlocks.add(nested[n]!)
+                hasWork = true
+              }
+            }
+          }
+
+          if (records.size > 0 && !pendingPrune) {
+            for (let r = 0; r < m.removedNodes.length; r += 1) {
+              const removed = m.removedNodes[r]!
+              if (removed.nodeType === 1 && !isOwnFoldNode(removed)) {
+                pendingPrune = true
+                hasWork = true
+                break
+              }
+            }
+          }
+        }
+      }
+
+      if (hasWork) {
+        scheduleIncrementalFlush()
       }
     })
     observer.observe(rootContainer, {
@@ -345,6 +550,7 @@ export function attachLongCodeFoldManager(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    clearPendingQueue()
     observer?.disconnect()
     observer = null
     for (const [blockEl] of [...records]) {

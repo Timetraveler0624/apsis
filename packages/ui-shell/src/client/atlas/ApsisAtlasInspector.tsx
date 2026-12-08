@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -189,7 +190,7 @@ type SaveBannerState =
   | null
   | { readonly tone: 'success' | 'info' | 'error'; readonly message: string }
 
-export function ApsisAtlasInspector({
+export const ApsisAtlasInspector = memo(function ApsisAtlasInspector({
   ctx,
   inspector,
   session,
@@ -528,29 +529,62 @@ export function ApsisAtlasInspector({
       const startY = event.clientY
       const ox = geomRef.current.x
       const oy = geomRef.current.y
+      let lastDx = 0
+      let lastDy = 0
+      let moved = false
+      let rafId: number | null = null
+
+      const applyDragTransform = (): void => {
+        rafId = null
+        const el = cardRef.current
+        if (el) {
+          el.style.transform = `translate3d(${Math.round(lastDx)}px, ${Math.round(lastDy)}px, 0)`
+        }
+      }
 
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
-        updateGeom({
-          x: ox + (moveEv.clientX - startX),
-          y: oy + (moveEv.clientY - startY),
-        })
+        lastDx = moveEv.clientX - startX
+        lastDy = moveEv.clientY - startY
+        moved = true
+        if (typeof requestAnimationFrame === 'function') {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(applyDragTransform)
+          }
+        } else {
+          applyDragTransform()
+        }
       }
-      const cleanup = (): void => {
+      const cleanup = (commitPosition: boolean): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        const el = cardRef.current
+        if (el) {
+          el.style.transform = ''
+        }
         setInteracting(false)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cleanup) {
+        if (activeGestureCleanupRef.current === cancelCleanup) {
           activeGestureCleanupRef.current = null
         }
+        if (commitPosition && moved) {
+          updateGeom({
+            x: ox + lastDx,
+            y: oy + lastDy,
+          })
+        }
       }
+      const cancelCleanup = (): void => cleanup(false)
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup()
+        cleanup(true)
       }
       setInteracting(true)
-      activeGestureCleanupRef.current = cleanup
+      activeGestureCleanupRef.current = cancelCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -573,6 +607,16 @@ export function ApsisAtlasInspector({
       const oy = geomRef.current.y
       const ow = geomRef.current.w
       const oh = geomRef.current.h
+      let pendingRect: { x: number; y: number; w: number; h: number } | null = null
+      let rafId: number | null = null
+
+      const flushResize = (): void => {
+        rafId = null
+        if (!pendingRect) return
+        const next = pendingRect
+        pendingRect = null
+        updateGeom(next)
+      }
 
       const onMove = (moveEv: PointerEvent): void => {
         if (moveEv.pointerId !== pointerId) return
@@ -592,23 +636,40 @@ export function ApsisAtlasInspector({
           nh = Math.max(ATLAS_MIN_INSPECTOR_H, oh - dy)
           ny = oy + (oh - nh)
         }
-        updateGeom({ x: nx, y: ny, w: nw, h: nh })
+        pendingRect = { x: nx, y: ny, w: nw, h: nh }
+        if (typeof requestAnimationFrame === 'function') {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(flushResize)
+          }
+        } else {
+          flushResize()
+        }
       }
-      const cleanup = (): void => {
+      const cleanup = (flushFinal: boolean): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        if (flushFinal && pendingRect) {
+          flushResize()
+        } else {
+          pendingRect = null
+        }
         setInteracting(false)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
         window.removeEventListener('pointercancel', onUp)
-        if (activeGestureCleanupRef.current === cleanup) {
+        if (activeGestureCleanupRef.current === cancelCleanup) {
           activeGestureCleanupRef.current = null
         }
       }
+      const cancelCleanup = (): void => cleanup(false)
       const onUp = (upEv: PointerEvent): void => {
         if (upEv.pointerId !== pointerId) return
-        cleanup()
+        cleanup(true)
       }
       setInteracting(true)
-      activeGestureCleanupRef.current = cleanup
+      activeGestureCleanupRef.current = cancelCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
@@ -1395,4 +1456,4 @@ export function ApsisAtlasInspector({
       ))}
     </aside>
   )
-}
+})

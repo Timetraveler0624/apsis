@@ -377,6 +377,69 @@ export function assignSystemOrbits(
   }
 }
 
+/**
+ * Incrementally updates orbiting Artifact Moons on existing planet entries in `bodyPosCache`
+ * without re-sorting star systems or reassigning planet orbits.
+ */
+export function syncBodyOrbitMoons(
+  universe: AtlasUniverseModel,
+  bodyPosCache: Map<string, AtlasBodyOrbitState>,
+  clusterLabelFn?: (count: number) => { readonly name: string; readonly detail: string },
+  prevRawMoonsById?: Map<string, readonly AtlasSessionNode['moons'][number][]>,
+): number {
+  let updated = 0
+  const updateOne = (s: AtlasSessionNode): void => {
+    const body = bodyPosCache.get(s.id)
+    if (!body) return
+    if (prevRawMoonsById && prevRawMoonsById.get(s.id) === s.moons) return
+    prevRawMoonsById?.set(s.id, s.moons)
+    body.moons = buildSessionOrbitMoons(s.id, s.moons, clusterLabelFn)
+    updated += 1
+  }
+  for (const s of universe.activeSessions) updateOne(s)
+  for (const s of universe.archivedSessions) updateOne(s)
+  return updated
+}
+
+export interface AtlasSearchIndex {
+  readonly queryActive: boolean
+  readonly matchedSessionIds: ReadonlySet<string> | null
+  readonly sysSessionCounts: ReadonlyMap<string, number>
+  readonly sysMatchCounts: ReadonlyMap<string, number>
+}
+
+/**
+ * Precomputes per-system session counts and fuzzy search matches whenever `universe`, `lens`,
+ * or `searchQuery` changes so the 60fps scene frame planner performs O(1) lookups instead of
+ * running `matchesAtlasSearch` twice per session every frame.
+ */
+export function buildAtlasSearchIndex(
+  universe: AtlasUniverseModel,
+  lens: AtlasLens,
+  searchQuery: string,
+): AtlasSearchIndex {
+  const qActive = searchQuery.trim().length > 0
+  const sysSessionCounts = new Map<string, number>()
+  const sysMatchCounts = new Map<string, number>()
+  const matchedSessionIds = qActive ? new Set<string>() : null
+
+  for (const s of universe.activeSessions) {
+    const sid = getSessionSystemId(universe, lens, s)
+    sysSessionCounts.set(sid, (sysSessionCounts.get(sid) ?? 0) + 1)
+    if (qActive && matchesAtlasSearch(s, searchQuery)) {
+      matchedSessionIds!.add(s.id)
+      sysMatchCounts.set(sid, (sysMatchCounts.get(sid) ?? 0) + 1)
+    }
+  }
+
+  return {
+    queryActive: qActive,
+    matchedSessionIds,
+    sysSessionCounts,
+    sysMatchCounts,
+  }
+}
+
 export interface StepPhysicsInput {
   readonly dt: number
   readonly reducedMotion: boolean
@@ -431,12 +494,15 @@ export function stepAtlasPhysics(input: StepPhysicsInput): AtlasCameraBasis {
   state.moonClock += dt * state.moonRate
 
   const morphSpeed = reducedMotion ? 1.0 : 1 - Math.exp(-dt * 5.2)
-  const systemsMap = new Map(getActiveStarSystems(universe, lens).map(s => [s.id, s]))
+  const systemsMap = lens === 'partner' ? universe.partnerMap : universe.workspaceMap
 
   for (const s of universe.activeSessions) {
     const c = bodyPosCache.get(s.id)
     if (!c) continue
-    const sys = systemsMap.get(c.sysId)
+    const sys =
+      c.sysId === ATLAS_BLACKHOLE_ID
+        ? universe.blackHoleSystem
+        : systemsMap.get(c.sysId)
     if (!sys) continue
     const ang = c.angle0 + state.orbitClock * c.speed
     let tx: number
@@ -529,6 +595,8 @@ export interface BuildScenePlanInput {
 
 export interface BuildScenePlanFullInput extends BuildScenePlanInput {
   readonly moonClock: number
+  /** Optional precomputed search/count index from `buildAtlasSearchIndex` to avoid per-frame fuzzy scans. */
+  readonly searchIndex?: AtlasSearchIndex
 }
 
 /**
@@ -555,10 +623,13 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     reducedMotion = false,
     moonClock,
     warmRgb,
+    searchIndex,
   } = input
 
   const systems = getActiveStarSystems(universe, lens)
-  const qActive = searchQuery.trim().length > 0
+  const resolvedIndex = searchIndex ?? buildAtlasSearchIndex(universe, lens, searchQuery)
+  const qActive = resolvedIndex.queryActive
+  const matchedSessionIds = resolvedIndex.matchedSessionIds
   const depthNorm = clamp(kuiperDepth / 100, 0, 1)
 
   const drawList: AtlasDrawItem[] = []
@@ -566,25 +637,19 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
   const hitTargets: AtlasHitTarget[] = []
   const sysProjMap = new Map<string, AtlasProjectedPoint>()
   const sysPxRadiusMap = new Map<string, number>()
-  const sysSessionCounts = new Map<string, number>()
-  const sysMatchCounts = new Map<string, number>()
-
-  for (const s of universe.activeSessions) {
-    const sid = getSessionSystemId(universe, lens, s)
-    sysSessionCounts.set(sid, (sysSessionCounts.get(sid) ?? 0) + 1)
-    if (qActive && matchesAtlasSearch(s, searchQuery)) {
-      sysMatchCounts.set(sid, (sysMatchCounts.get(sid) ?? 0) + 1)
-    }
-  }
+  const sysDistMap = new Map<string, number>()
+  const sysSessionCounts = resolvedIndex.sysSessionCounts
+  const sysMatchCounts = resolvedIndex.sysMatchCounts
 
   // 1. Star Systems & Black Hole
   for (const sys of systems) {
+    const distCam = len3(sub3(camBasis.camPos, sys.pos))
+    sysDistMap.set(sys.id, distCam)
     const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
     sysProjMap.set(sys.id, pr)
     if (!pr.visible || !pr.onScreen) continue
 
     const isFocusedSys = activeSystemId === sys.id
-    const distCam = len3(sub3(camBasis.camPos, sys.pos))
     const count = sys.isBlackHole
       ? universe.archivedSessions.length
       : (sysSessionCounts.get(sys.id) ?? 0)
@@ -705,9 +770,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const sys = getStarSystemById(universe, lens, c.sysId)
     if (!sys) continue
     const isInActiveSys = activeSystemId === c.sysId
-    const matched = matchesAtlasSearch(s, searchQuery)
+    const matched = qActive ? (matchedSessionIds?.has(s.id) ?? false) : true
 
-    const sysDist = len3(sub3(camBasis.camPos, sys.pos))
+    const sysDist = sysDistMap.get(sys.id) ?? len3(sub3(camBasis.camPos, sys.pos))
     const sysReveal = isInActiveSys ? 1.0 : clamp((128 - sysDist) / 68, 0, 1)
     if (sysReveal <= 0.02 && !(qActive && matched)) continue
 
@@ -861,7 +926,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
   }
 
   // 3. Black Hole Archived Planets (depth-sorted in the same unified pass for front/back occlusion!)
-  const bhDist = len3(sub3(camBasis.camPos, universe.blackHoleSystem.pos))
+  const bhDist =
+    sysDistMap.get(universe.blackHoleSystem.id) ??
+    len3(sub3(camBasis.camPos, universe.blackHoleSystem.pos))
   const bhReveal =
     activeSystemId === ATLAS_BLACKHOLE_ID ? 1.0 : clamp((115 - bhDist) / 60, 0, 1)
   const archivedProj: Array<{
@@ -1045,6 +1112,522 @@ export function stepBackAtlasTier(tier: AtlasTier): AtlasTier {
   return 'galaxy'
 }
 
+export const ATLAS_ORBIT_SEGMENT_STRIDE = 12
+export const ATLAS_MAX_ORBIT_SEGMENTS = 2048
+export const ATLAS_ORBIT_Z_NEAR = 0.35
+export const ATLAS_ORBIT_VIEWPORT_PAD = 24
+
+const UNIT_CIRCLE_CACHE = new Map<number, Float32Array>()
+
+function getUnitCircleTable(steps: number): Float32Array {
+  let table = UNIT_CIRCLE_CACHE.get(steps)
+  if (!table) {
+    table = new Float32Array((steps + 1) * 2)
+    for (let i = 0; i <= steps; i += 1) {
+      const a = (i / steps) * Math.PI * 2
+      table[i * 2] = Math.cos(a)
+      table[i * 2 + 1] = Math.sin(a)
+    }
+    UNIT_CIRCLE_CACHE.set(steps, table)
+  }
+  return table
+}
+
+export interface ClippedSegment2DScratch {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+  tMin: number
+  tMax: number
+}
+
+/**
+ * Zero-allocation Liang-Barsky 2D segment clipper against `[minX, maxX] x [minY, maxY]`.
+ * Guarantees emitted screen coordinates stay strictly within the expanded viewport bounds so
+ * neither WebGL2 nor Canvas 2D (`SkDashPathEffect`) ever receives exploding off-screen paths.
+ */
+export function clipSegment2D(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+  out: ClippedSegment2DScratch,
+): boolean {
+  const dx = x1 - x0
+  const dy = y1 - y0
+  let t0 = 0
+  let t1 = 1
+
+  // Left: x >= minX  => -dx * t <= x0 - minX
+  if (dx === 0) {
+    if (x0 < minX || x0 > maxX) return false
+  } else {
+    let r = (minX - x0) / dx
+    if (dx > 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+    // Right: x <= maxX
+    r = (maxX - x0) / dx
+    if (dx < 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+  }
+
+  // Top & Bottom
+  if (dy === 0) {
+    if (y0 < minY || y0 > maxY) return false
+  } else {
+    let r = (minY - y0) / dy
+    if (dy > 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+    r = (maxY - y0) / dy
+    if (dy < 0) {
+      if (r > t1) return false
+      if (r > t0) t0 = r
+    } else {
+      if (r < t0) return false
+      if (r < t1) t1 = r
+    }
+  }
+
+  if (t0 > t1) return false
+  out.x0 = x0 + dx * t0
+  out.y0 = y0 + dy * t0
+  out.x1 = x0 + dx * t1
+  out.y1 = y0 + dy * t1
+  out.tMin = t0
+  out.tMax = t1
+  return true
+}
+
+const CLIP_SCRATCH: ClippedSegment2DScratch = {
+  x0: 0,
+  y0: 0,
+  x1: 0,
+  y1: 0,
+  tMin: 0,
+  tMax: 1,
+}
+
+const HUD_ORBIT_FALLBACK_BUF = new Float32Array(
+  ATLAS_MAX_ORBIT_SEGMENTS * ATLAS_ORBIT_SEGMENT_STRIDE,
+)
+
+export interface BuildOrbitSegmentsInput {
+  readonly viewportW: number
+  readonly viewportH: number
+  readonly plan: AtlasSceneFramePlan
+  readonly universe: AtlasUniverseModel
+  readonly lens: AtlasLens
+  readonly bodyPosCache: ReadonlyMap<string, AtlasBodyOrbitState>
+  readonly cam: AtlasCameraState
+  readonly camBasis: AtlasCameraBasis
+  readonly tier: AtlasTier
+  readonly activeSystemId: string | null
+  readonly activePlanetId: string | null
+  readonly hovered: AtlasHitTarget | null
+  readonly warmRgb: AtlasRgb01
+}
+
+/**
+ * Projects, 3D-near-plane-clips (`zNear = 0.35`), and 2D-viewport-clips all active 3D orbital
+ * rings directly into a pre-allocated flat `Float32Array` (stride = 12 floats:
+ * `[x0, y0, x1, y1, r, g, b, a, lineWidth, dashOn, dashPeriod, dashStart]`) with zero
+ * per-vertex heap allocations or `Math.cos`/`Math.sin` calls.
+ */
+export function buildAtlasOrbitSegments(
+  input: BuildOrbitSegmentsInput,
+  out: Float32Array,
+): number {
+  const {
+    viewportW: w,
+    viewportH: h,
+    plan,
+    universe,
+    lens,
+    bodyPosCache,
+    cam,
+    camBasis,
+    tier,
+    activeSystemId,
+    activePlanetId,
+    hovered,
+    warmRgb,
+  } = input
+
+  const maxSegments = Math.floor(out.length / ATLAS_ORBIT_SEGMENT_STRIDE)
+  if (maxSegments <= 0 || w <= 0 || h <= 0) return 0
+
+  const aspect = w / Math.max(1, h)
+  const invFov = 1 / TAN_HALF_FOV
+  const projXScale = (invFov / aspect) * (w * 0.5)
+  const projYScale = invFov * (h * 0.5)
+  const halfW = w * 0.5
+  const halfH = h * 0.5
+
+  const camPx = camBasis.camPos[0]
+  const camPy = camBasis.camPos[1]
+  const camPz = camBasis.camPos[2]
+  const rightX = camBasis.camRight[0]
+  const rightY = camBasis.camRight[1]
+  const rightZ = camBasis.camRight[2]
+  const upX = camBasis.camUp[0]
+  const upY = camBasis.camUp[1]
+  const upZ = camBasis.camUp[2]
+  const fwdX = camBasis.camFwd[0]
+  const fwdY = camBasis.camFwd[1]
+  const fwdZ = camBasis.camFwd[2]
+
+  const minX = -ATLAS_ORBIT_VIEWPORT_PAD
+  const minY = -ATLAS_ORBIT_VIEWPORT_PAD
+  const maxX = w + ATLAS_ORBIT_VIEWPORT_PAD
+  const maxY = h + ATLAS_ORBIT_VIEWPORT_PAD
+
+  let count = 0
+
+  const appendRing = (
+    cx: number,
+    cy: number,
+    cz: number,
+    ux: number,
+    uy: number,
+    uz: number,
+    vxBasis: number,
+    vyBasis: number,
+    vzBasis: number,
+    radius: number,
+    steps: number,
+    rgb: AtlasRgb01,
+    alpha: number,
+    lineWidth: number,
+    dashOn: number,
+    dashPeriod: number,
+  ): void => {
+    if (alpha <= 0.002 || count >= maxSegments) return
+    const trig = getUnitCircleTable(steps)
+    const r = rgb[0]
+    const g = rgb[1]
+    const b = rgb[2]
+
+    // First sample point (i = 0) in camera view space
+    let ca = trig[0]!
+    let sa = trig[1]!
+    let dx = cx + (ux * ca + vxBasis * sa) * radius - camPx
+    let dy = cy + (uy * ca + vyBasis * sa) * radius - camPy
+    let dz = cz + (uz * ca + vzBasis * sa) * radius - camPz
+    let prevVx = dx * rightX + dy * rightY + dz * rightZ
+    let prevVy = dx * upX + dy * upY + dz * upZ
+    let prevVz = dx * fwdX + dy * fwdY + dz * fwdZ
+
+    let dashAcc = 0
+
+    for (let i = 1; i <= steps; i += 1) {
+      ca = trig[i * 2]!
+      sa = trig[i * 2 + 1]!
+      dx = cx + (ux * ca + vxBasis * sa) * radius - camPx
+      dy = cy + (uy * ca + vyBasis * sa) * radius - camPy
+      dz = cz + (uz * ca + vzBasis * sa) * radius - camPz
+      const curVx = dx * rightX + dy * rightY + dz * rightZ
+      const curVy = dx * upX + dy * upY + dz * upZ
+      const curVz = dx * fwdX + dy * fwdY + dz * fwdZ
+
+      let ax = prevVx
+      let ay = prevVy
+      let az = prevVz
+      let bx = curVx
+      let by = curVy
+      let bz = curVz
+
+      prevVx = curVx
+      prevVy = curVy
+      prevVz = curVz
+
+      // 3D near-plane frustum clipping (`z >= ATLAS_ORBIT_Z_NEAR`)
+      if (az <= ATLAS_ORBIT_Z_NEAR && bz <= ATLAS_ORBIT_Z_NEAR) {
+        dashAcc = 0
+        continue
+      }
+      if (az <= ATLAS_ORBIT_Z_NEAR) {
+        const t = (ATLAS_ORBIT_Z_NEAR - az) / (bz - az)
+        ax = ax + (bx - ax) * t
+        ay = ay + (by - ay) * t
+        az = ATLAS_ORBIT_Z_NEAR
+      } else if (bz <= ATLAS_ORBIT_Z_NEAR) {
+        const t = (ATLAS_ORBIT_Z_NEAR - az) / (bz - az)
+        bx = ax + (bx - ax) * t
+        by = ay + (by - ay) * t
+        bz = ATLAS_ORBIT_Z_NEAR
+      }
+
+      const sx0 = (ax / az) * projXScale + halfW
+      const sy0 = halfH - (ay / az) * projYScale
+      const sx1 = (bx / bz) * projXScale + halfW
+      const sy1 = halfH - (by / bz) * projYScale
+
+      const rawLen = dashPeriod > 0.5 ? Math.hypot(sx1 - sx0, sy1 - sy0) : 0
+
+      if (clipSegment2D(sx0, sy0, sx1, sy1, minX, minY, maxX, maxY, CLIP_SCRATCH)) {
+        const clDx = CLIP_SCRATCH.x1 - CLIP_SCRATCH.x0
+        const clDy = CLIP_SCRATCH.y1 - CLIP_SCRATCH.y0
+        if (clDx * clDx + clDy * clDy >= 0.01 && count < maxSegments) {
+          const base = count * ATLAS_ORBIT_SEGMENT_STRIDE
+          out[base + 0] = CLIP_SCRATCH.x0
+          out[base + 1] = CLIP_SCRATCH.y0
+          out[base + 2] = CLIP_SCRATCH.x1
+          out[base + 3] = CLIP_SCRATCH.y1
+          out[base + 4] = r
+          out[base + 5] = g
+          out[base + 6] = b
+          out[base + 7] = alpha
+          out[base + 8] = lineWidth
+          out[base + 9] = dashOn
+          out[base + 10] = dashPeriod
+          out[base + 11] =
+            dashPeriod > 0.5 ? (dashAcc + CLIP_SCRATCH.tMin * rawLen) % dashPeriod : 0
+          count += 1
+        }
+      }
+
+      if (dashPeriod > 0.5) {
+        dashAcc = (dashAcc + rawLen) % dashPeriod
+      }
+    }
+  }
+
+  // 1. Galaxy ecliptic reference rings (flat XZ plane at y = 0, z = -32)
+  if (tier === 'galaxy' || cam.dist > 140) {
+    const galAlpha = tier === 'galaxy' ? 1.0 : clamp((cam.dist - 140) / 140, 0, 1)
+    for (const rr of [110, 205]) {
+      appendRing(
+        0,
+        0,
+        -32,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        rr,
+        96,
+        ATLAS_CHROME_RGB.iceLine,
+        0.068 * galAlpha,
+        1.0,
+        0,
+        0,
+      )
+    }
+  }
+
+  // 2. Active star system 3D inclined planetary rings + Kuiper boundary OR Black Hole twin rings
+  if (activeSystemId) {
+    const sys = getStarSystemById(universe, lens, activeSystemId)
+    if (sys && !sys.isBlackHole) {
+      const orbitAlpha = tier === 'planet' ? 0.36 : 0.92
+      ORBIT_DEFS.forEach((def, idx) => {
+        const basis = ORBIT_BASES[idx] ?? orbitBasis(def.inc, def.node)
+        const isInner = idx === 0
+        appendRing(
+          sys.pos[0],
+          sys.pos[1],
+          sys.pos[2],
+          basis.u[0],
+          basis.u[1],
+          basis.u[2],
+          basis.v[0],
+          basis.v[1],
+          basis.v[2],
+          def.radius,
+          88,
+          isInner ? warmRgb : ATLAS_CHROME_RGB.iceLine,
+          (isInner ? 0.22 : 0.15 - idx * 0.02) * orbitAlpha,
+          isInner ? 1.15 : 1.0,
+          0,
+          0,
+        )
+      })
+
+      const totalInSys = plan.sysSessionCounts.get(sys.id) ?? 0
+      const kuiperCount = Math.max(0, totalInSys - MAX_INNER_PLANETS)
+      if (kuiperCount > 0) {
+        appendRing(
+          sys.pos[0],
+          sys.pos[1] - 0.6,
+          sys.pos[2],
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          21.5,
+          96,
+          ATLAS_CHROME_RGB.iceLine,
+          0.10 * orbitAlpha,
+          1.0,
+          2,
+          8,
+        )
+      }
+    } else if (sys?.isBlackHole) {
+      const bhPos = universe.blackHoleSystem.pos
+      for (const r of [11.4, 15.8]) {
+        appendRing(
+          bhPos[0],
+          bhPos[1],
+          bhPos[2],
+          BH_BASIS.u[0],
+          BH_BASIS.u[1],
+          BH_BASIS.u[2],
+          BH_BASIS.v[0],
+          BH_BASIS.v[1],
+          BH_BASIS.v[2],
+          r,
+          84,
+          warmRgb,
+          0.17,
+          1.0,
+          0,
+          0,
+        )
+      }
+    }
+  }
+
+  // 3. Level 3 Moon orbits around focused planet (drawn directly from `pc.moons` so orbits never
+  //    pop out when a moon dot momentarily passes off-screen during close zoom)
+  if (activePlanetId) {
+    const pc = bodyPosCache.get(activePlanetId)
+    if (pc && pc.moons.length > 0) {
+      for (const m of pc.moons) {
+        const isHov = hovered?.kind === 'moon' && hovered.id === m.id
+        appendRing(
+          pc.x,
+          pc.y,
+          pc.z,
+          m.basis.u[0],
+          m.basis.u[1],
+          m.basis.u[2],
+          m.basis.v[0],
+          m.basis.v[1],
+          m.basis.v[2],
+          m.radius,
+          64,
+          m.isCluster ? ATLAS_CHROME_RGB.iceLine : warmRgb,
+          m.isCluster ? (isHov ? 0.38 : 0.16) : isHov ? 0.44 : 0.18,
+          isHov ? 1.25 : 0.9,
+          m.isCluster ? 3 : 0,
+          m.isCluster ? 7 : 0,
+        )
+      }
+    }
+  }
+
+  return count
+}
+
+function drawClippedOrbitSegments2D(
+  ctx: CanvasRenderingContext2D,
+  segments: Float32Array,
+  segmentCount: number,
+): void {
+  if (segmentCount <= 0) return
+  let batchOpen = false
+  let curR = -1
+  let curG = -1
+  let curB = -1
+  let curA = -1
+  let curLw = -1
+  let curDashOn = -1
+  let curDashPeriod = -1
+  let lastX = Number.NaN
+  let lastY = Number.NaN
+
+  const flush = (): void => {
+    if (!batchOpen) return
+    ctx.stroke()
+    batchOpen = false
+    lastX = Number.NaN
+    lastY = Number.NaN
+  }
+
+  for (let i = 0; i < segmentCount; i += 1) {
+    const base = i * ATLAS_ORBIT_SEGMENT_STRIDE
+    const x0 = segments[base + 0]!
+    const y0 = segments[base + 1]!
+    const x1 = segments[base + 2]!
+    const y1 = segments[base + 3]!
+    const r = segments[base + 4]!
+    const g = segments[base + 5]!
+    const b = segments[base + 6]!
+    const a = segments[base + 7]!
+    const lw = segments[base + 8]!
+    const dashOn = segments[base + 9]!
+    const dashPeriod = segments[base + 10]!
+
+    if (
+      !batchOpen ||
+      r !== curR ||
+      g !== curG ||
+      b !== curB ||
+      a !== curA ||
+      lw !== curLw ||
+      dashOn !== curDashOn ||
+      dashPeriod !== curDashPeriod
+    ) {
+      flush()
+      curR = r
+      curG = g
+      curB = b
+      curA = a
+      curLw = lw
+      curDashOn = dashOn
+      curDashPeriod = dashPeriod
+      ctx.beginPath()
+      ctx.strokeStyle = formatCanvasRgba([r, g, b], a)
+      ctx.lineWidth = lw
+      if (typeof ctx.setLineDash === 'function') {
+        if (dashPeriod > 0.5) {
+          ctx.setLineDash([dashOn, Math.max(1, dashPeriod - dashOn)])
+        } else {
+          ctx.setLineDash([])
+        }
+      }
+      batchOpen = true
+    }
+
+    if (Math.abs(x0 - lastX) > 0.05 || Math.abs(y0 - lastY) > 0.05) {
+      ctx.moveTo(x0, y0)
+    }
+    ctx.lineTo(x1, y1)
+    lastX = x1
+    lastY = y1
+  }
+
+  flush()
+  if (typeof ctx.setLineDash === 'function') {
+    ctx.setLineDash([])
+  }
+}
+
 export interface RenderHud2DInput {
   readonly ctx: CanvasRenderingContext2D
   readonly dpr: number
@@ -1066,6 +1649,11 @@ export interface RenderHud2DInput {
   readonly timeSec: number
   readonly reducedMotion?: boolean
   readonly skipClear?: boolean
+  /** When `true`, WebGL2 already rendered all 3D orbital rings in GPU Pass 1.5; Canvas 2D skips stroking them. */
+  readonly skipOrbitRings?: boolean
+  /** Optional pre-built clipped orbit segments shared with WebGL2 (used when `skipOrbitRings` is `false`). */
+  readonly orbitSegments?: Float32Array
+  readonly orbitSegmentCount?: number
   readonly warmRgb: AtlasRgb01
   readonly labels: AtlasHudLabels
 }
@@ -1138,6 +1726,9 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     timeSec,
     reducedMotion = false,
     skipClear = false,
+    skipOrbitRings = false,
+    orbitSegments,
+    orbitSegmentCount,
     warmRgb,
     labels,
   } = input
@@ -1151,6 +1742,33 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     ctx.clearRect(0, 0, w, h)
   }
 
+  // 0. Fallback 2D clipped 3D orbital rings (only when WebGL2 GPU orbit pass is inactive)
+  if (!skipOrbitRings) {
+    const segBuf = orbitSegments ?? HUD_ORBIT_FALLBACK_BUF
+    const segCount =
+      orbitSegments !== undefined && orbitSegmentCount !== undefined
+        ? orbitSegmentCount
+        : buildAtlasOrbitSegments(
+            {
+              viewportW: w,
+              viewportH: h,
+              plan,
+              universe,
+              lens,
+              bodyPosCache,
+              cam,
+              camBasis,
+              tier,
+              activeSystemId,
+              activePlanetId,
+              hovered,
+              warmRgb,
+            },
+            segBuf,
+          )
+    drawClippedOrbitSegments2D(ctx, segBuf, segCount)
+  }
+
   const occupiedBoxes: Array<{ readonly x: number; readonly y: number; readonly w: number; readonly h: number }> = []
   const canPlaceLabel = (x: number, y: number, lw: number, lh: number): boolean => {
     for (const b of occupiedBoxes) {
@@ -1162,49 +1780,36 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     return true
   }
 
-  // 1. Galaxy ecliptic reference rings + vertical altitude drop-lines (Homeworld / EVE spatial anchor)
+  // 1. Galaxy vertical altitude drop-lines (Homeworld / EVE spatial anchor, viewport-clipped)
   if (tier === 'galaxy' || cam.dist > 140) {
     const galAlpha = tier === 'galaxy' ? 1.0 : clamp((cam.dist - 140) / 140, 0, 1)
-    for (const rr of [110, 205]) {
-      ctx.beginPath()
-      let started = false
-      for (let i = 0; i <= 96; i += 1) {
-        const a = (i / 96) * Math.PI * 2
-        const pt = project3D([Math.cos(a) * rr, 0, Math.sin(a) * rr - 32], camBasis, w, h)
-        if (!pt.visible) {
-          started = false
-          continue
-        }
-        if (!started) {
-          ctx.moveTo(pt.x, pt.y)
-          started = true
-        } else {
-          ctx.lineTo(pt.x, pt.y)
-        }
-      }
-      ctx.strokeStyle = formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.068 * galAlpha)
-      ctx.lineWidth = 1
-      ctx.stroke()
-    }
+    const minX = -ATLAS_ORBIT_VIEWPORT_PAD
+    const minY = -ATLAS_ORBIT_VIEWPORT_PAD
+    const maxX = w + ATLAS_ORBIT_VIEWPORT_PAD
+    const maxY = h + ATLAS_ORBIT_VIEWPORT_PAD
 
     for (const sys of systems) {
       const pTop = plan.sysProjMap.get(sys.id)
       const pFoot = project3D([sys.pos[0], 0, sys.pos[2]], camBasis, w, h)
       if (!pTop?.visible || !pFoot.visible) continue
-      ctx.beginPath()
-      ctx.moveTo(pTop.x, pTop.y)
-      ctx.lineTo(pFoot.x, pFoot.y)
-      ctx.strokeStyle = sys.isBlackHole
-        ? formatCanvasRgba(warmRgb, 0.18 * galAlpha)
-        : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.14 * galAlpha)
-      ctx.lineWidth = 1
-      ctx.setLineDash([2, 3])
-      ctx.stroke()
-      ctx.setLineDash([])
-      ctx.beginPath()
-      ctx.arc(pFoot.x, pFoot.y, 2.2, 0, Math.PI * 2)
-      ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.28 * galAlpha)
-      ctx.fill()
+      if (clipSegment2D(pTop.x, pTop.y, pFoot.x, pFoot.y, minX, minY, maxX, maxY, CLIP_SCRATCH)) {
+        ctx.beginPath()
+        ctx.moveTo(CLIP_SCRATCH.x0, CLIP_SCRATCH.y0)
+        ctx.lineTo(CLIP_SCRATCH.x1, CLIP_SCRATCH.y1)
+        ctx.strokeStyle = sys.isBlackHole
+          ? formatCanvasRgba(warmRgb, 0.18 * galAlpha)
+          : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.14 * galAlpha)
+        ctx.lineWidth = 1
+        ctx.setLineDash([2, 3])
+        ctx.stroke()
+        ctx.setLineDash([])
+      }
+      if (pFoot.onScreen) {
+        ctx.beginPath()
+        ctx.arc(pFoot.x, pFoot.y, 2.2, 0, Math.PI * 2)
+        ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.28 * galAlpha)
+        ctx.fill()
+      }
     }
   }
 
@@ -1217,7 +1822,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         : null
   if (bridgeSysId && bridgeSysId !== ATLAS_BLACKHOLE_ID && tier === 'galaxy') {
     const p0 = plan.sysProjMap.get(bridgeSysId)
-    if (p0?.visible) {
+    if (p0?.visible && p0.onScreen) {
       const myKeys = new Set(
         universe.activeSessions
           .filter(s => getSessionSystemId(universe, lens, s) === bridgeSysId)
@@ -1232,7 +1837,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       }
       for (const rid of relatedIds) {
         const p1 = plan.sysProjMap.get(rid)
-        if (!p1?.visible) continue
+        if (!p1?.visible || !p1.onScreen) continue
         const midX = (p0.x + p1.x) * 0.5
         const midY = (p0.y + p1.y) * 0.5 - 26
         ctx.beginPath()
@@ -1247,166 +1852,57 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     }
   }
 
-  // 3. 3D inclined orbital rings + Kuiper belt boundary / Black Hole accretion twin rings
-  if (activeSystemId) {
+  // 3. Kuiper belt caption tag in system view (orbital rings themselves rendered by GPU Pass 1.5 or Step 0)
+  if (activeSystemId && tier === 'system') {
     const sys = getStarSystemById(universe, lens, activeSystemId)
     if (sys && !sys.isBlackHole) {
-      const orbitAlpha = tier === 'planet' ? 0.36 : 0.92
-      ORBIT_DEFS.forEach((def, idx) => {
-        const basis = ORBIT_BASES[idx] ?? orbitBasis(def.inc, def.node)
-        ctx.beginPath()
-        let started = false
-        for (let i = 0; i <= 88; i += 1) {
-          const a = (i / 88) * Math.PI * 2
-          const pt = project3D(orbitPoint(sys.pos, basis, def.radius, a), camBasis, w, h)
-          if (!pt.visible) {
-            started = false
-            continue
-          }
-          if (!started) {
-            ctx.moveTo(pt.x, pt.y)
-            started = true
-          } else {
-            ctx.lineTo(pt.x, pt.y)
-          }
-        }
-        const isInner = idx === 0
-        ctx.strokeStyle = isInner
-          ? formatCanvasRgba(warmRgb, 0.22 * orbitAlpha)
-          : formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, (0.15 - idx * 0.02) * orbitAlpha)
-        ctx.lineWidth = isInner ? 1.15 : 1.0
-        ctx.stroke()
-      })
-
       const totalInSys = plan.sysSessionCounts.get(sys.id) ?? 0
       const kuiperCount = Math.max(0, totalInSys - MAX_INNER_PLANETS)
       if (kuiperCount > 0) {
-        ctx.beginPath()
-        let started = false
-        for (let i = 0; i <= 96; i += 1) {
-          const a = (i / 96) * Math.PI * 2
-          const pt = project3D(
-            [sys.pos[0] + Math.cos(a) * 21.5, sys.pos[1] - 0.6, sys.pos[2] + Math.sin(a) * 21.5],
-            camBasis,
-            w,
-            h,
-          )
-          if (!pt.visible) {
-            started = false
-            continue
-          }
-          if (!started) {
-            ctx.moveTo(pt.x, pt.y)
-            started = true
-          } else {
-            ctx.lineTo(pt.x, pt.y)
-          }
+        const kpPt = project3D([sys.pos[0], sys.pos[1] - 1.2, sys.pos[2] + 25.5], camBasis, w, h)
+        if (kpPt.visible && kpPt.onScreen) {
+          const kTag = labels.kuiperBeltTag(kuiperCount)
+          ctx.font = FONT_LABEL_11
+          const kw = measureTextCached(ctx, FONT_LABEL_11, kTag)
+          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.56)
+          ctx.fillText(kTag, kpPt.x - kw * 0.5, kpPt.y + 4)
         }
-        ctx.strokeStyle = formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, 0.10 * orbitAlpha)
-        ctx.setLineDash([2, 6])
-        ctx.lineWidth = 1
-        ctx.stroke()
-        ctx.setLineDash([])
-
-        if (tier === 'system') {
-          const kpPt = project3D([sys.pos[0], sys.pos[1] - 1.2, sys.pos[2] + 25.5], camBasis, w, h)
-          if (kpPt.visible) {
-            const kTag = labels.kuiperBeltTag(kuiperCount)
-            ctx.font = FONT_LABEL_11
-            const kw = measureTextCached(ctx, FONT_LABEL_11, kTag)
-            ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.mutedText, 0.56)
-            ctx.fillText(kTag, kpPt.x - kw * 0.5, kpPt.y + 4)
-          }
-        }
-      }
-    } else if (sys?.isBlackHole) {
-      for (const r of [11.4, 15.8]) {
-        ctx.beginPath()
-        let started = false
-        for (let i = 0; i <= 84; i += 1) {
-          const a = (i / 84) * Math.PI * 2
-          const pt = project3D(
-            orbitPoint(universe.blackHoleSystem.pos, BH_BASIS, r, a),
-            camBasis,
-            w,
-            h,
-          )
-          if (!pt.visible) {
-            started = false
-            continue
-          }
-          if (!started) {
-            ctx.moveTo(pt.x, pt.y)
-            started = true
-          } else {
-            ctx.lineTo(pt.x, pt.y)
-          }
-        }
-        ctx.strokeStyle = formatCanvasRgba(warmRgb, 0.17)
-        ctx.lineWidth = 1
-        ctx.stroke()
       }
     }
   }
 
-  // 4. Level 3 Moon orbits + collision-free moon labels
+  // 4. Level 3 collision-free moon labels (moon orbit rings rendered by GPU Pass 1.5 or Step 0)
   if (plan.activeMoonsProj.length > 0 && activePlanetId) {
-    const pc = bodyPosCache.get(activePlanetId)
-    if (pc) {
-      for (const item of plan.activeMoonsProj) {
-        occupiedBoxes.push({ x: item.pr.x - 10, y: item.pr.y - 10, w: 20, h: 20 })
+    for (const item of plan.activeMoonsProj) {
+      if (item.m.sessionId !== activePlanetId) continue
+      occupiedBoxes.push({ x: item.pr.x - 10, y: item.pr.y - 10, w: 20, h: 20 })
+    }
+    for (const item of plan.activeMoonsProj) {
+      if (item.m.sessionId !== activePlanetId) continue
+      const { m, pr, reveal } = item
+      const isHov = hovered?.kind === 'moon' && hovered.id === m.id
+      ctx.font = FONT_LABEL_11
+      const shortName = m.name.length > 18 ? `${m.name.slice(0, 17)}…` : m.name
+      const tw = measureTextCached(ctx, FONT_LABEL_11, shortName)
+      const candidates: readonly [number, number][] = [
+        [pr.x + 17, pr.y + 4],
+        [pr.x - tw - 17, pr.y + 4],
+        [pr.x - tw * 0.5, pr.y - 16],
+        [pr.x - tw * 0.5, pr.y + 24],
+      ]
+      let placed: readonly [number, number] | null = null
+      for (const [cx, cy] of candidates) {
+        if (canPlaceLabel(cx, cy - 10, tw, 13)) {
+          placed = [cx, cy]
+          break
+        }
       }
-      const pCenter: AtlasVec3 = [pc.x, pc.y, pc.z]
-      for (const item of plan.activeMoonsProj) {
-        const { m, pr, reveal } = item
-        ctx.beginPath()
-        let started = false
-        for (let i = 0; i <= 56; i += 1) {
-          const a = (i / 56) * Math.PI * 2
-          const pt = project3D(orbitPoint(pCenter, m.basis, m.radius, a), camBasis, w, h)
-          if (!pt.visible) {
-            started = false
-            continue
-          }
-          if (!started) {
-            ctx.moveTo(pt.x, pt.y)
-            started = true
-          } else {
-            ctx.lineTo(pt.x, pt.y)
-          }
-        }
-        const isHov = hovered?.kind === 'moon' && hovered.id === m.id
-        ctx.strokeStyle = m.isCluster
-          ? formatCanvasRgba(ATLAS_CHROME_RGB.iceLine, (isHov ? 0.38 : 0.16) * reveal)
-          : formatCanvasRgba(warmRgb, (isHov ? 0.44 : 0.18) * reveal)
-        ctx.lineWidth = isHov ? 1.25 : 0.9
-        if (m.isCluster) ctx.setLineDash([3, 4])
-        ctx.stroke()
-        ctx.setLineDash([])
-
-        ctx.font = FONT_LABEL_11
-        const shortName = m.name.length > 18 ? `${m.name.slice(0, 17)}…` : m.name
-        const tw = measureTextCached(ctx, FONT_LABEL_11, shortName)
-        const candidates: readonly [number, number][] = [
-          [pr.x + 17, pr.y + 4],
-          [pr.x - tw - 17, pr.y + 4],
-          [pr.x - tw * 0.5, pr.y - 16],
-          [pr.x - tw * 0.5, pr.y + 24],
-        ]
-        let placed: readonly [number, number] | null = null
-        for (const [cx, cy] of candidates) {
-          if (canPlaceLabel(cx, cy - 10, tw, 13)) {
-            placed = [cx, cy]
-            break
-          }
-        }
-        if (isHov || placed) {
-          const [lx, ly] = placed ?? candidates[0]!
-          ctx.fillStyle = isHov
-            ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
-            : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78 * reveal)
-          ctx.fillText(shortName, lx, ly)
-        }
+      if (isHov || placed) {
+        const [lx, ly] = placed ?? candidates[0]!
+        ctx.fillStyle = isHov
+          ? formatCanvasRgba(ATLAS_CHROME_RGB.brightText, 0.96)
+          : formatCanvasRgba(ATLAS_CHROME_RGB.labelText, 0.78 * reveal)
+        ctx.fillText(shortName, lx, ly)
       }
     }
   }

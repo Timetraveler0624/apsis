@@ -65,6 +65,7 @@ import {
 import {
   ApsisStarAtlas3D,
   createAtlasMinimizeBridge,
+  type AtlasActivityMode,
   type AtlasFocusTransitionHint,
   type AtlasMinimizeBridge,
   type AtlasMoonItem,
@@ -844,57 +845,83 @@ function ConnectedApsisShellBody({
     ],
   )
 
-  const effectiveMainContent =
-    layoutState.posture === 'atlas' && activePanelId === null ? (
-      <ApsisStarAtlas3D
-        ctx={ctx}
-        sessions={spatialBridge.atlasBridge.sessions}
-        characters={spatialBridge.atlasBridge.characters}
-        workspaces={spatialBridge.atlasBridge.workspaces}
-        archivedSessionIds={spatialBridge.atlasBridge.archivedSessionIds}
-        catalogReady={spatialBridge.atlasBridge.catalogReady}
-        agentsSnapshot={spatialBridge.atlasBridge.agentsSnapshot}
-        memorySnapshot={spatialBridge.atlasBridge.memorySnapshot}
-        groupChatSnapshot={spatialBridge.atlasBridge.groupChatSnapshot}
-        triggersSnapshot={spatialBridge.atlasBridge.triggersSnapshot}
-        btwSnapshot={spatialBridge.atlasBridge.btwSnapshot}
-        hostSessionRunningById={spatialBridge.atlasBridge.hostSessionRunningById}
-        drawerPinned={layoutState.drawerPinned && !geometry.isDrawer}
-        hoveredDrawerSessionId={spatialBridge.atlasBridge.hoveredDrawerSessionId}
-        navigationCommand={spatialBridge.atlasBridge.navigationCommand}
-        onCollapseUnpinnedDrawer={handleCloseFloatingDrawer}
-        onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
-        onOpenArtifactInFocus={
-          onOpenArtifactInFocus
-            ? (sid, moon, hint) => {
-                // Lounge group rooms use inline preview only (no right-side Focus Canvas tab)
-                if (
-                  isSharedGroupSessionId(
-                    sid,
-                    spatialBridge.atlasBridge.groupChatSnapshot,
-                    spatialBridge.atlasBridge.memorySnapshot,
-                  )
-                ) {
-                  return
-                }
-                if (hint?.sourceRect) {
-                  spatialBridge.atlasBridge.onBeginExpandTransition(sid, false, hint)
-                }
-                onOpenArtifactInFocus(sid, moon, hint)
-              }
-            : undefined
-        }
-        onArchiveSession={spatialBridge.atlasBridge.onArchiveSession}
-        onUnarchiveSession={spatialBridge.atlasBridge.onUnarchiveSession}
-        onRestoreAndOpenSession={spatialBridge.atlasBridge.onRestoreAndOpenSession}
-        loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
-        previewDeleteSession={spatialBridge.atlasBridge.previewDeleteSession}
-        deleteSession={spatialBridge.atlasBridge.deleteSession}
-        t={t}
-      />
-    ) : (
-      mainContent
-    )
+  // Lazy-mount 3D Star Atlas on first visit and keep WebGL2 + baked cubemap warm at 0fps
+  // when inactive so Expand & Shrink transitions start on frame 0 without cold-boot stalls.
+  const isAtlasActive = layoutState.posture === 'atlas' && activePanelId === null
+  const [atlasHasMounted, setAtlasHasMounted] = useState(isAtlasActive)
+  if (isAtlasActive && !atlasHasMounted) {
+    setAtlasHasMounted(true)
+  }
+  const atlasActivityMode: AtlasActivityMode = isAtlasActive
+    ? 'active'
+    : spatialBridge.atlasTransition?.direction === 'expand'
+      ? 'backdrop'
+      : 'hibernated'
+
+  const atlasBridgeSnapshotsRef = useRef({
+    groupChatSnapshot: spatialBridge.atlasBridge.groupChatSnapshot,
+    memorySnapshot: spatialBridge.atlasBridge.memorySnapshot,
+    onBeginExpandTransition: spatialBridge.atlasBridge.onBeginExpandTransition,
+  })
+  atlasBridgeSnapshotsRef.current = {
+    groupChatSnapshot: spatialBridge.atlasBridge.groupChatSnapshot,
+    memorySnapshot: spatialBridge.atlasBridge.memorySnapshot,
+    onBeginExpandTransition: spatialBridge.atlasBridge.onBeginExpandTransition,
+  }
+
+  const handleAtlasOpenArtifactInFocus = useMemo(
+    () =>
+      onOpenArtifactInFocus
+        ? (
+            sid: string,
+            moon: AtlasMoonItem,
+            hint?: AtlasFocusTransitionHint,
+          ) => {
+            const latest = atlasBridgeSnapshotsRef.current
+            // Lounge group rooms use inline preview only (no right-side Focus Canvas tab)
+            if (isSharedGroupSessionId(sid, latest.groupChatSnapshot, latest.memorySnapshot)) {
+              return
+            }
+            if (hint?.sourceRect) {
+              latest.onBeginExpandTransition(sid, false, hint)
+            }
+            onOpenArtifactInFocus(sid, moon, hint)
+          }
+        : undefined,
+    [onOpenArtifactInFocus],
+  )
+
+  const atlasContent = atlasHasMounted ? (
+    <ApsisStarAtlas3D
+      ctx={ctx}
+      sessions={spatialBridge.atlasBridge.sessions}
+      characters={spatialBridge.atlasBridge.characters}
+      workspaces={spatialBridge.atlasBridge.workspaces}
+      archivedSessionIds={spatialBridge.atlasBridge.archivedSessionIds}
+      catalogReady={spatialBridge.atlasBridge.catalogReady}
+      agentsSnapshot={spatialBridge.atlasBridge.agentsSnapshot}
+      memorySnapshot={spatialBridge.atlasBridge.memorySnapshot}
+      groupChatSnapshot={spatialBridge.atlasBridge.groupChatSnapshot}
+      triggersSnapshot={spatialBridge.atlasBridge.triggersSnapshot}
+      btwSnapshot={spatialBridge.atlasBridge.btwSnapshot}
+      hostSessionRunningById={spatialBridge.atlasBridge.hostSessionRunningById}
+      drawerPinned={layoutState.drawerPinned && !geometry.isDrawer}
+      hoveredDrawerSessionId={spatialBridge.atlasBridge.hoveredDrawerSessionId}
+      navigationCommand={spatialBridge.atlasBridge.navigationCommand}
+      activityMode={atlasActivityMode}
+      captureBackdropOnExpand={false}
+      onCollapseUnpinnedDrawer={handleCloseFloatingDrawer}
+      onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
+      onOpenArtifactInFocus={handleAtlasOpenArtifactInFocus}
+      onArchiveSession={spatialBridge.atlasBridge.onArchiveSession}
+      onUnarchiveSession={spatialBridge.atlasBridge.onUnarchiveSession}
+      onRestoreAndOpenSession={spatialBridge.atlasBridge.onRestoreAndOpenSession}
+      loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
+      previewDeleteSession={spatialBridge.atlasBridge.previewDeleteSession}
+      deleteSession={spatialBridge.atlasBridge.deleteSession}
+      t={t}
+    />
+  ) : undefined
 
   return (
     <>
@@ -925,7 +952,8 @@ function ConnectedApsisShellBody({
         floatingDrawerOpen={layoutState.floatingDrawerOpen}
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
         rightbarCardMode={layoutState.rightbarCardMode}
-        mainContent={effectiveMainContent}
+        mainContent={mainContent}
+        atlasContent={atlasContent}
         rightbarContent={rightbarContent}
         bottomContent={bottomContent}
         leadingContent={leadingContent}

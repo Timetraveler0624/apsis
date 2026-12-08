@@ -1,6 +1,8 @@
 import {
+  memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -38,8 +40,12 @@ import {
   ATLAS_MIN_INSPECTOR_W,
 } from './ApsisAtlasInspector.js'
 import {
+  ATLAS_MAX_ORBIT_SEGMENTS,
+  ATLAS_ORBIT_SEGMENT_STRIDE,
   assignSystemOrbits,
+  buildAtlasOrbitSegments,
   buildAtlasSceneFramePlanFull,
+  buildAtlasSearchIndex,
   computeCameraBasis,
   computeGalaxyCam,
   computePlanetFramedTarget,
@@ -49,7 +55,9 @@ import {
   resolveWheelTierTransition,
   stepAtlasPhysics,
   stepBackAtlasTier,
+  syncBodyOrbitMoons,
   type AtlasHudLabels,
+  type AtlasSearchIndex,
 } from './atlasCameraAndOrbits.js'
 import {
   ATLAS_BLACKHOLE_ID,
@@ -115,6 +123,11 @@ import {
 } from './atlasWindowLayout.js'
 import css from './ApsisStarAtlas3D.module.css'
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const EMPTY_ATTACHMENTS: readonly AtlasPendingAttachment[] = Object.freeze([])
+
+export type AtlasActivityMode = 'active' | 'backdrop' | 'hibernated'
+
 export interface AtlasCatalogReadiness {
   readonly sessionsReady: boolean
   readonly workspacesReady: boolean
@@ -138,6 +151,16 @@ export interface ApsisStarAtlas3DProps {
   readonly hoveredDrawerSessionId?: string | null
   readonly navigationCommand?: AtlasNavigationCommand | null
   readonly themeOverride?: string
+  /**
+   * Persistent keep-alive lifecycle mode when hosted in an always-mounted shell layer.
+   * Defaults to `'active'` for standalone usage and tests.
+   */
+  readonly activityMode?: AtlasActivityMode
+  /**
+   * Legacy fallback: synchronously read back a JPEG snapshot on expand when no live Atlas
+   * backdrop layer is kept mounted. Defaults to `false` to avoid 150-350ms GPU readback stalls.
+   */
+  readonly captureBackdropOnExpand?: boolean
   readonly onCollapseUnpinnedDrawer?: () => void
   readonly onOpenSessionFocus?: (
     sessionId: string,
@@ -258,7 +281,7 @@ interface PointerDragState {
   readonly pointerId: number
 }
 
-export function ApsisStarAtlas3D({
+export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   ctx,
   sessions,
   characters,
@@ -275,6 +298,8 @@ export function ApsisStarAtlas3D({
   hoveredDrawerSessionId = null,
   navigationCommand = null,
   themeOverride,
+  activityMode = 'active',
+  captureBackdropOnExpand = false,
   onCollapseUnpinnedDrawer,
   onOpenSessionFocus,
   onOpenArtifactInFocus,
@@ -363,7 +388,7 @@ export function ApsisStarAtlas3D({
       updater: (prev: readonly AtlasPendingAttachment[]) => readonly AtlasPendingAttachment[],
     ) => {
       setAttachmentsBySession(prev => {
-        const cur = prev[sessionId] ?? []
+        const cur = prev[sessionId] ?? EMPTY_ATTACHMENTS
         const updated = updater(cur)
         if (updated === cur) return prev
         if (updated.length === 0) {
@@ -419,7 +444,15 @@ export function ApsisStarAtlas3D({
   const tooltipElRef = useRef<HTMLDivElement | null>(null)
   const tooltipPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 })
   const stageSizeRef = useRef<{ width: number; height: number } | null>(null)
+  const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
+    null,
+  )
   const lastZoomTextRef = useRef<string>('')
+  const lastZoomWriteMsRef = useRef<number>(0)
+  const lastZoomTierRef = useRef<AtlasTier>('galaxy')
+  const orbitSegmentsBufRef = useRef<Float32Array | null>(null)
+  const inspectorGeomRef = useRef(inspectorGeom)
+  inspectorGeomRef.current = inspectorGeom
   const cursorModeRef = useRef<'default' | 'hover' | 'orbit' | 'pan' | 'drag'>('default')
   const lastGlInputRef = useRef<AtlasWebGLFrameInput | null>(null)
   const rendererRef = useRef<AtlasCosmosRenderer | null>(null)
@@ -485,7 +518,9 @@ export function ApsisStarAtlas3D({
     [t],
   )
 
-  const universe = useMemo(
+  // Structural universe model (excludes hydrated moons & previews so single-session hydration
+  // never rebuilds all session nodes or re-runs full galaxy orbit sorting/assignment).
+  const baseUniverse = useMemo(
     () =>
       buildAtlasUniverseModel({
         sessions,
@@ -497,8 +532,6 @@ export function ApsisStarAtlas3D({
         groupChatSnapshot,
         triggersSnapshot,
         btwSnapshot,
-        moonsBySessionId: moonsByNormId,
-        previewBySessionId: previewByNormId,
         hostSessionRunningById,
         labels: universeLabels,
       }),
@@ -512,11 +545,86 @@ export function ApsisStarAtlas3D({
       groupChatSnapshot,
       triggersSnapshot,
       btwSnapshot,
-      moonsByNormId,
-      previewByNormId,
       hostSessionRunningById,
       universeLabels,
     ],
+  )
+
+  // Structural-sharing overlay: only sessions whose hydrated `moons` or `preview` actually changed
+  // receive a new `AtlasSessionNode` reference; all other floating windows preserve `memo` identity.
+  const prevEnrichedNodesRef = useRef<
+    Map<string, { readonly base: AtlasSessionNode; readonly node: AtlasSessionNode }>
+  >(new Map())
+  const universe = useMemo(() => {
+    if (moonsByNormId.size === 0 && previewByNormId.size === 0) {
+      prevEnrichedNodesRef.current.clear()
+      return baseUniverse
+    }
+    const prevCache = prevEnrichedNodesRef.current
+    const nextCache = new Map<
+      string,
+      { readonly base: AtlasSessionNode; readonly node: AtlasSessionNode }
+    >()
+    const enrichList = (list: readonly AtlasSessionNode[]): readonly AtlasSessionNode[] => {
+      let changed = false
+      const out = new Array<AtlasSessionNode>(list.length)
+      for (let i = 0; i < list.length; i += 1) {
+        const baseNode = list[i]!
+        const norm = normalizeApsisSessionId(baseNode.id) || baseNode.id
+        const nextMoons = moonsByNormId.get(norm) ?? baseNode.moons
+        const hydratedPreview = previewByNormId.get(norm)
+        const nextPreview =
+          hydratedPreview && hydratedPreview.length > 0 ? hydratedPreview : baseNode.preview
+
+        const prevEntry = prevCache.get(baseNode.id)
+        if (
+          prevEntry &&
+          prevEntry.base === baseNode &&
+          prevEntry.node.moons === nextMoons &&
+          prevEntry.node.preview === nextPreview
+        ) {
+          out[i] = prevEntry.node
+          nextCache.set(baseNode.id, prevEntry)
+          if (prevEntry.node !== baseNode) changed = true
+          continue
+        }
+
+        if (nextMoons === baseNode.moons && nextPreview === baseNode.preview) {
+          out[i] = baseNode
+          nextCache.set(baseNode.id, { base: baseNode, node: baseNode })
+        } else {
+          const enriched: AtlasSessionNode = {
+            ...baseNode,
+            moons: nextMoons,
+            preview: nextPreview,
+          }
+          out[i] = enriched
+          nextCache.set(baseNode.id, { base: baseNode, node: enriched })
+          changed = true
+        }
+      }
+      return changed ? out : list
+    }
+
+    const activeSessions = enrichList(baseUniverse.activeSessions)
+    const archivedSessions = enrichList(baseUniverse.archivedSessions)
+    prevEnrichedNodesRef.current = nextCache
+    if (
+      activeSessions === baseUniverse.activeSessions &&
+      archivedSessions === baseUniverse.archivedSessions
+    ) {
+      return baseUniverse
+    }
+    return {
+      ...baseUniverse,
+      activeSessions,
+      archivedSessions,
+    }
+  }, [baseUniverse, moonsByNormId, previewByNormId])
+
+  const searchIndex = useMemo<AtlasSearchIndex>(
+    () => buildAtlasSearchIndex(universe, lens, searchQuery),
+    [universe, lens, searchQuery],
   )
 
   const sessionByIdMap = useMemo(() => {
@@ -649,6 +757,8 @@ export function ApsisStarAtlas3D({
   const draggingPlanetRef = useRef<AtlasDraggingPlanetState | null>(null)
   const pageVisibleRef = useRef<boolean>(typeof document !== 'undefined' ? !document.hidden : true)
   const requestRenderRef = useRef<() => void>(() => {})
+  const cancelFrameRef = useRef<() => void>(() => {})
+  const syncAndRenderNowRef = useRef<() => void>(() => {})
   const restoreSeqRef = useRef(0)
   const pendingNavRafRef = useRef<number | null>(null)
 
@@ -662,10 +772,12 @@ export function ApsisStarAtlas3D({
     activeMoonId,
     inspector,
     searchQuery,
+    searchIndex,
     kuiperDepth,
     reducedMotion,
     themeId,
     hoveredDrawerSessionId,
+    activityMode,
     openWindowIds: new Set<string>(),
     hasOpenWindow: false,
   })
@@ -683,10 +795,12 @@ export function ApsisStarAtlas3D({
     activeMoonId,
     inspector,
     searchQuery,
+    searchIndex,
     kuiperDepth,
     reducedMotion,
     themeId,
     hoveredDrawerSessionId,
+    activityMode,
     openWindowIds,
     hasOpenWindow: openWindowIds.size > 0,
   }
@@ -710,18 +824,37 @@ export function ApsisStarAtlas3D({
   const hudLabelsRef = useRef(hudLabels)
   hudLabelsRef.current = hudLabels
 
-  // Assign / smoothly morph 3D orbits whenever universe or lens updates
+  // Assign / smoothly morph 3D orbits ONLY on structural universe or lens changes
   const firstAssignDoneRef = useRef(false)
+  const syncedRawMoonsByIdRef = useRef<Map<string, readonly AtlasMoonItem[]>>(new Map())
   useEffect(() => {
     assignSystemOrbits(
-      universe,
+      stateRef.current.universe,
       lens,
       bodyPosCacheRef.current,
       !firstAssignDoneRef.current,
       hudLabels.clusterName,
     )
+    syncedRawMoonsByIdRef.current.clear()
+    for (const s of stateRef.current.universe.activeSessions) {
+      syncedRawMoonsByIdRef.current.set(s.id, s.moons)
+    }
+    for (const s of stateRef.current.universe.archivedSessions) {
+      syncedRawMoonsByIdRef.current.set(s.id, s.moons)
+    }
     firstAssignDoneRef.current = true
-  }, [universe, lens, hudLabels.clusterName])
+  }, [baseUniverse, lens, hudLabels.clusterName])
+
+  // Incrementally patch single-planet orbiting moons when hydration updates `moonsByNormId`
+  useEffect(() => {
+    if (!firstAssignDoneRef.current) return
+    syncBodyOrbitMoons(
+      universe,
+      bodyPosCacheRef.current,
+      hudLabels.clusterName,
+      syncedRawMoonsByIdRef.current,
+    )
+  }, [universe, moonsByNormId, hudLabels.clusterName])
 
   const getViewportBounds = useCallback((): AtlasViewportBounds => {
     const cached = stageSizeRef.current
@@ -1254,8 +1387,15 @@ export function ApsisStarAtlas3D({
 
   const captureAtlasExpandHint = useCallback(
     (session: AtlasSessionNode | undefined, fallbackRect?: AtlasZoomRect): AtlasFocusTransitionHint => {
+      // Flush latest window layout synchronously so an immediate Shrink back lands on the exact rect.
+      saveAtlasPreferences(latestPrefsRef.current)
       let backdropDataUrl: string | null = null
-      if (!stateRef.current.reducedMotion && rendererRef.current && lastGlInputRef.current) {
+      if (
+        captureBackdropOnExpand &&
+        !stateRef.current.reducedMotion &&
+        rendererRef.current &&
+        lastGlInputRef.current
+      ) {
         backdropDataUrl = rendererRef.current.captureDataUrl(lastGlInputRef.current)
       }
       return {
@@ -1265,7 +1405,7 @@ export function ApsisStarAtlas3D({
         ...(session?.partnerColor ? { accentColor: session.partnerColor } : {}),
       }
     },
-    [],
+    [captureBackdropOnExpand],
   )
 
   const handleMaximizeFocusWithZoom = useCallback(
@@ -1283,6 +1423,59 @@ export function ApsisStarAtlas3D({
     },
     [sessionByIdMap, onOpenSessionFocus, captureAtlasExpandHint],
   )
+
+  const windowsByIdRef = useRef<ReadonlyMap<string, AtlasFloatingWindowState>>(new Map())
+  windowsByIdRef.current = useMemo(() => {
+    const map = new Map<string, AtlasFloatingWindowState>()
+    for (const w of windowsState.windows) map.set(w.sessionId, w)
+    return map
+  }, [windowsState.windows])
+
+  // Stable floating-window callbacks so `memo(ApsisAtlasFloatingWindow)` skips full chat re-renders on zoom tier transitions
+  const handleFocusWindow = useCallback((sid: string) => {
+    setInspectorFocused(false)
+    setWindowsState(prev => focusAtlasWindow(prev, sid))
+  }, [])
+
+  const handleUpdateWindowGeometry = useCallback(
+    (sid: string, nextRect: Partial<Pick<AtlasFloatingWindowState, 'x' | 'y' | 'w' | 'h'>>) => {
+      setWindowsState(prev => updateAtlasWindowGeometry(prev, sid, nextRect, getViewportBounds()))
+    },
+    [getViewportBounds],
+  )
+
+  const handleLocateWindowPlanet = useCallback(
+    (sid: string) => {
+      flyToPlanet(sid, { openWindow: false })
+      showToast(t('atlas.toast.locatedPlanet'))
+    },
+    [flyToPlanet, showToast, t],
+  )
+
+  const handleMaximizeWindowFocus = useCallback(
+    (sid: string, isGroup: boolean, domRect?: AtlasZoomRect) => {
+      const win = windowsByIdRef.current.get(sid)
+      if (!win) {
+        const session = sessionByIdMap.get(sid)
+        onOpenSessionFocus?.(sid, isGroup, captureAtlasExpandHint(session, domRect))
+        return
+      }
+      handleMaximizeFocusWithZoom(sid, isGroup, win, domRect)
+    },
+    [sessionByIdMap, onOpenSessionFocus, captureAtlasExpandHint, handleMaximizeFocusWithZoom],
+  )
+
+  const handleMinimizeWindow = useCallback((sid: string) => {
+    setWindowsState(prev => minimizeAtlasWindow(prev, sid))
+  }, [])
+
+  const handleCloseWindow = useCallback(
+    (sid: string) => {
+      setWindowsState(prev => closeAtlasWindow(prev, sid))
+      clearSessionDraft(sid)
+    },
+    [clearSessionDraft],
+  )
   const handleSelectMoon = useCallback(
     (moon: AtlasMoonItem, session: AtlasSessionNode) => {
       setActiveMoonId(moon.id)
@@ -1294,6 +1487,79 @@ export function ApsisStarAtlas3D({
     },
     [openInspectorAtSmartRect],
   )
+
+  const handleInspectorBackToCluster = useCallback(
+    (clusterMoon: AtlasMoonItem, session: AtlasSessionNode) => {
+      setActiveMoonId(clusterMoon.id)
+      openInspectorAtSmartRect({
+        kind: 'cluster',
+        sessionId: session.id,
+        moon: clusterMoon,
+      })
+    },
+    [openInspectorAtSmartRect],
+  )
+
+  const handleInspectorSelectClusterItem = useCallback(
+    (moon: AtlasMoonItem, session: AtlasSessionNode, parentCluster?: AtlasMoonItem) => {
+      setActiveMoonId(moon.id)
+      openInspectorAtSmartRect({
+        kind: 'moon',
+        sessionId: session.id,
+        moon,
+        ...(parentCluster ? { fromCluster: parentCluster } : {}),
+      })
+    },
+    [openInspectorAtSmartRect],
+  )
+
+  const handleInspectorOpenSessionWindow = useCallback(
+    (sid: string) => {
+      const s = sessionByIdMap.get(sid)
+      if (!s || s.archived) return
+      openWindow(sid, { alignRight: true })
+    },
+    [sessionByIdMap, openWindow],
+  )
+
+  const handleInspectorOpenArtifactInFocus = useMemo(
+    () =>
+      onOpenArtifactInFocus
+        ? (sid: string, moon: AtlasMoonItem, domRect?: AtlasZoomRect) => {
+            const s = sessionByIdMap.get(sid)
+            if (!s || s.archived) return
+            const stageRect = stageRef.current?.getBoundingClientRect()
+            const sourceRect =
+              domRect && domRect.width > 10 && domRect.height > 10
+                ? domRect
+                : atlasWindowGeometryToZoomRect(inspectorGeomRef.current, {
+                    left: stageRect?.left ?? 0,
+                    top: stageRect?.top ?? 0,
+                  })
+            onOpenArtifactInFocus(sid, moon, captureAtlasExpandHint(s, sourceRect))
+          }
+        : undefined,
+    [onOpenArtifactInFocus, sessionByIdMap, captureAtlasExpandHint],
+  )
+
+  const handleInspectorRequestDeleteSession = useCallback(
+    (s: AtlasSessionNode) => {
+      if (s.isGroup) {
+        showToast(t('atlas.delete.groupUnsupported'))
+        return
+      }
+      setInspector(null)
+      setInspectorFocused(false)
+      setDeleteTarget(s)
+    },
+    [showToast, t],
+  )
+
+  const handleInspectorClose = useCallback(() => {
+    setInspector(null)
+    setInspectorFocused(false)
+    setActiveMoonId(null)
+  }, [])
 
   // ── WebGL2 + 2D HUD Animation Loop (Strict 0fps hidden pause & reduced-motion on-demand) ──
   useEffect(() => {
@@ -1314,10 +1580,16 @@ export function ApsisStarAtlas3D({
     let cachedThemeId: string | null = null
     let cachedWarmRgb = ATLAS_CHROME_RGB.warmGold
     let cachedBaseRgb: readonly [number, number, number] = [0.18, 0.204, 0.251]
+    let lastOrbitCount = 0
+    let lastOrbitKey = ''
+    let lastOrbitCam = new Float64Array(13)
+    let hasLastOrbit = false
 
     const tick = (now: number): void => {
       rafId = null
-      if (disposed || !pageVisibleRef.current) return
+      if (disposed || !pageVisibleRef.current || stateRef.current.activityMode === 'hibernated') {
+        return
+      }
 
       const st = stateRef.current
       const phys = physicsRef.current
@@ -1405,12 +1677,85 @@ export function ApsisStarAtlas3D({
         hoveredDrawerId: st.hoveredDrawerSessionId,
         openWindowSessionIds: st.openWindowIds,
         searchQuery: st.searchQuery,
+        searchIndex: st.searchIndex,
         kuiperDepth: st.kuiperDepth,
         timeSec: phys.timeSec,
         moonClock: phys.moonClock,
         warmRgb,
         reducedMotion: st.reducedMotion,
       })
+
+      let orbitSegBuf = orbitSegmentsBufRef.current
+      if (!orbitSegBuf) {
+        orbitSegBuf = new Float32Array(ATLAS_MAX_ORBIT_SEGMENTS * ATLAS_ORBIT_SEGMENT_STRIDE)
+        orbitSegmentsBufRef.current = orbitSegBuf
+      }
+
+      // Skip recomputing & re-uploading orbital segments on stationary frames (e.g. hover brake or settled planet window)
+      const focusBody = st.activePlanetId ? bodyPosCacheRef.current.get(st.activePlanetId) : undefined
+      const focusMoonsLen = focusBody?.moons.length ?? 0
+      const focusFirstMoonId = focusMoonsLen > 0 ? focusBody!.moons[0]!.id : ''
+      const hoveredKey = hitIdentityKey(hoveredRef.current)
+      const orbitStateKey = `${w}x${h}|${st.tier}|${st.lens}|${st.activeSystemId ?? ''}|${st.activePlanetId ?? ''}|${hoveredKey}|${st.themeId}|${focusMoonsLen}|${focusFirstMoonId}|${plan.activeMoonsProj.length}`
+      const focusX = focusBody?.x ?? 0
+      const focusY = focusBody?.y ?? 0
+      const focusZ = focusBody?.z ?? 0
+      const orbitGeomStable =
+        hasLastOrbit &&
+        lastOrbitKey === orbitStateKey &&
+        Math.abs(lastOrbitCam[0]! - camBasis.camPos[0]) < 1e-5 &&
+        Math.abs(lastOrbitCam[1]! - camBasis.camPos[1]) < 1e-5 &&
+        Math.abs(lastOrbitCam[2]! - camBasis.camPos[2]) < 1e-5 &&
+        Math.abs(lastOrbitCam[3]! - camBasis.camFwd[0]) < 1e-6 &&
+        Math.abs(lastOrbitCam[4]! - camBasis.camFwd[1]) < 1e-6 &&
+        Math.abs(lastOrbitCam[5]! - camBasis.camFwd[2]) < 1e-6 &&
+        Math.abs(lastOrbitCam[6]! - camBasis.camRight[0]) < 1e-6 &&
+        Math.abs(lastOrbitCam[7]! - camBasis.camRight[1]) < 1e-6 &&
+        Math.abs(lastOrbitCam[8]! - camBasis.camRight[2]) < 1e-6 &&
+        Math.abs(lastOrbitCam[9]! - camRef.current.dist) < 1e-4 &&
+        Math.abs(lastOrbitCam[10]! - focusX) < 1e-5 &&
+        Math.abs(lastOrbitCam[11]! - focusY) < 1e-5 &&
+        Math.abs(lastOrbitCam[12]! - focusZ) < 1e-5
+
+      let orbitSegmentCount = lastOrbitCount
+      let orbitSegmentsDirty = false
+      if (!orbitGeomStable) {
+        orbitSegmentCount = buildAtlasOrbitSegments(
+          {
+            viewportW: w,
+            viewportH: h,
+            plan,
+            universe: st.universe,
+            lens: st.lens,
+            bodyPosCache: bodyPosCacheRef.current,
+            cam: camRef.current,
+            camBasis,
+            tier: st.tier,
+            activeSystemId: st.activeSystemId,
+            activePlanetId: st.activePlanetId,
+            hovered: hoveredRef.current,
+            warmRgb,
+          },
+          orbitSegBuf,
+        )
+        lastOrbitCount = orbitSegmentCount
+        lastOrbitKey = orbitStateKey
+        lastOrbitCam[0] = camBasis.camPos[0]
+        lastOrbitCam[1] = camBasis.camPos[1]
+        lastOrbitCam[2] = camBasis.camPos[2]
+        lastOrbitCam[3] = camBasis.camFwd[0]
+        lastOrbitCam[4] = camBasis.camFwd[1]
+        lastOrbitCam[5] = camBasis.camFwd[2]
+        lastOrbitCam[6] = camBasis.camRight[0]
+        lastOrbitCam[7] = camBasis.camRight[1]
+        lastOrbitCam[8] = camBasis.camRight[2]
+        lastOrbitCam[9] = camRef.current.dist
+        lastOrbitCam[10] = focusX
+        lastOrbitCam[11] = focusY
+        lastOrbitCam[12] = focusZ
+        hasLastOrbit = true
+        orbitSegmentsDirty = true
+      }
 
       const glInput: AtlasWebGLFrameInput = {
         pixelWidth: glPw,
@@ -1427,6 +1772,9 @@ export function ApsisStarAtlas3D({
         bhDanger: phys.bhDanger,
         drawList: plan.drawList,
         dustInstances: plan.dustInstances,
+        orbitSegments: orbitSegBuf,
+        orbitSegmentCount,
+        orbitSegmentsDirty,
       }
       lastGlInputRef.current = glInput
       const glDrawn = renderer.render(glInput)
@@ -1461,29 +1809,57 @@ export function ApsisStarAtlas3D({
           warmRgb,
           labels: hudLabelsRef.current,
           skipClear: !glDrawn,
+          skipOrbitRings: glDrawn && renderer.hasOrbitPass(),
+          orbitSegments: orbitSegBuf,
+          orbitSegmentCount,
           reducedMotion: st.reducedMotion,
         })
       }
 
       hitTargetsRef.current = plan.hitTargets
 
-      // Update distance telemetry via ref only when string changes (0 React re-renders, 0 redundant DOM writes)
+      // Update distance telemetry via ref (throttled ~12 Hz during active zoom to avoid per-frame
+      // DOM style/paint/backdrop-filter invalidation; flushed immediately on settle or tier switch).
       if (zoomReadoutRef.current) {
         const d = camRef.current.dist
-        const nextZoomText =
-          st.tier === 'galaxy'
-            ? `${Math.round(d)} ly`
-            : st.tier === 'system'
-              ? `${d.toFixed(1)} AU`
-              : `${d.toFixed(1)} Gm`
-        if (lastZoomTextRef.current !== nextZoomText) {
-          lastZoomTextRef.current = nextZoomText
-          zoomReadoutRef.current.textContent = nextZoomText
+        const distSettled = Math.abs(d - targetCamRef.current.dist) <= 0.04
+        const tierChanged = lastZoomTierRef.current !== st.tier
+        if (
+          st.reducedMotion ||
+          distSettled ||
+          tierChanged ||
+          now - lastZoomWriteMsRef.current >= 80
+        ) {
+          const nextZoomText =
+            st.tier === 'galaxy'
+              ? `${Math.round(d)} ly`
+              : st.tier === 'system'
+                ? `${d.toFixed(1)} AU`
+                : `${d.toFixed(1)} Gm`
+          if (lastZoomTextRef.current !== nextZoomText) {
+            lastZoomTextRef.current = nextZoomText
+            // Mutate the existing Text node's `.data` (`characterData`) instead of reassigning
+            // `textContent` (`childList`), avoiding unnecessary shell-wide MutationObserver wakeups.
+            const readoutEl = zoomReadoutRef.current
+            const firstNode = readoutEl.firstChild
+            if (firstNode && firstNode.nodeType === 3) {
+              ;(firstNode as Text).data = nextZoomText
+            } else {
+              readoutEl.textContent = nextZoomText
+            }
+            lastZoomWriteMsRef.current = now
+          }
+          lastZoomTierRef.current = st.tier
         }
       }
 
       // In reduced-motion mode, stay strictly on-demand (zero idle loop)
-      if (!st.reducedMotion && pageVisibleRef.current && !disposed) {
+      if (
+        !st.reducedMotion &&
+        pageVisibleRef.current &&
+        st.activityMode !== 'hibernated' &&
+        !disposed
+      ) {
         scheduleFrame()
       }
     }
@@ -1492,6 +1868,7 @@ export function ApsisStarAtlas3D({
       if (
         disposed ||
         !pageVisibleRef.current ||
+        stateRef.current.activityMode === 'hibernated' ||
         rafId !== null ||
         typeof requestAnimationFrame !== 'function'
       ) {
@@ -1500,6 +1877,7 @@ export function ApsisStarAtlas3D({
       rafId = requestAnimationFrame(tick)
     }
     requestRenderRef.current = scheduleFrame
+    cancelFrameRef.current = cancelFrame
 
     const renderer = createAtlasCosmosRenderer(glCanvas, {
       onContextStateChange: () => {
@@ -1521,6 +1899,7 @@ export function ApsisStarAtlas3D({
     document.addEventListener('visibilitychange', onVisChange)
 
     const syncStageSize = (): void => {
+      canvasRectRef.current = null
       const el = stageRef.current
       if (!el) return
       const lw = el.clientWidth || el.offsetWidth
@@ -1535,10 +1914,28 @@ export function ApsisStarAtlas3D({
       }
     }
     syncStageSize()
+    const invalidateCanvasRect = (): void => {
+      canvasRectRef.current = null
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', invalidateCanvasRect)
+    }
+
+    syncAndRenderNowRef.current = () => {
+      if (disposed || !pageVisibleRef.current || stateRef.current.activityMode === 'hibernated') {
+        return
+      }
+      syncStageSize()
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      physicsRef.current.lastFrameMs = now
+      cancelFrame()
+      tick(now)
+    }
 
     let resizeObserver: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined' && stageRef.current) {
       resizeObserver = new ResizeObserver(entries => {
+        canvasRectRef.current = null
         const entry = entries[0]
         if (entry && entry.contentRect.width > 0 && entry.contentRect.height > 0) {
           stageSizeRef.current = {
@@ -1548,23 +1945,59 @@ export function ApsisStarAtlas3D({
         } else {
           syncStageSize()
         }
-        scheduleFrame()
+        if (stateRef.current.activityMode !== 'hibernated') {
+          scheduleFrame()
+        }
       })
       resizeObserver.observe(stageRef.current)
     }
 
-    scheduleFrame()
+    if (stateRef.current.activityMode !== 'hibernated') {
+      scheduleFrame()
+    }
 
     return () => {
       disposed = true
       requestRenderRef.current = () => {}
+      cancelFrameRef.current = () => {}
+      syncAndRenderNowRef.current = () => {}
       document.removeEventListener('visibilitychange', onVisChange)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', invalidateCanvasRect)
+      }
       resizeObserver?.disconnect()
       cancelFrame()
       renderer.dispose()
       rendererRef.current = null
     }
   }, [])
+
+  // Keep-alive lifecycle transitions: strict 0fps hibernate when hidden & synchronous frame-0 wake on return
+  const prevActivityModeRef = useRef<AtlasActivityMode>(activityMode)
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevActivityModeRef.current
+    prevActivityModeRef.current = activityMode
+    if (prev === activityMode) return
+
+    if (prev === 'active') {
+      saveAtlasPreferences(latestPrefsRef.current)
+      hoveredRef.current = null
+      pointerDownRef.current = null
+      draggingPlanetRef.current = null
+      setTooltipHit(null)
+      setWinMgrOpen(false)
+      setPortalState({ visible: false, pull: 'none' })
+      setCursorModeIfChanged('default')
+    }
+
+    if (activityMode === 'hibernated') {
+      cancelFrameRef.current()
+    } else if (prev === 'hibernated') {
+      syncAndRenderNowRef.current()
+    } else {
+      requestRenderRef.current()
+    }
+  }, [activityMode, setCursorModeIfChanged])
 
   // Request a fresh on-demand frame whenever reactive Atlas state changes (essential in reduced-motion)
   useEffect(() => {
@@ -1592,8 +2025,15 @@ export function ApsisStarAtlas3D({
     if (!canvas) return
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault()
+      if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return
       const direction: 'in' | 'out' = event.deltaY > 0 ? 'out' : 'in'
-      const factor = direction === 'out' ? 1.12 : 0.89
+      const deltaPx =
+        event.deltaMode === 1
+          ? event.deltaY * 32
+          : event.deltaMode === 2
+            ? event.deltaY * 320
+            : event.deltaY
+      const factor = Math.exp(clamp(deltaPx, -240, 240) * 0.00113)
       const nextDist = clamp(targetCamRef.current.dist * factor, 4.4, 620)
       targetCamRef.current.dist = nextDist
 
@@ -1628,6 +2068,7 @@ export function ApsisStarAtlas3D({
 
   // ── Global Keyboard Shortcuts inside Atlas (`/`, `0`, `Escape`) ──
   useEffect(() => {
+    if (activityMode !== 'active') return
     const onKeyDown = (event: KeyboardEvent): void => {
       const target = event.target as HTMLElement | null
       const inEditable =
@@ -1656,7 +2097,24 @@ export function ApsisStarAtlas3D({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [deleteTarget, winMgrOpen, flyToGalaxy, stepBackTier])
+  }, [activityMode, deleteTarget, winMgrOpen, flyToGalaxy, stepBackTier])
+
+  // Invalidate cached canvas rect whenever layout-shifting shell props change
+  useEffect(() => {
+    canvasRectRef.current = null
+  }, [drawerPinned, activityMode])
+
+  const readCanvasRect = useCallback((canvas: HTMLCanvasElement, forceFresh = false) => {
+    if (!forceFresh && canvasRectRef.current && canvasRectRef.current.width > 0) {
+      return canvasRectRef.current
+    }
+    const r = canvas.getBoundingClientRect()
+    const cached = { left: r.left, top: r.top, width: r.width, height: r.height }
+    if (cached.width > 0 && cached.height > 0) {
+      canvasRectRef.current = cached
+    }
+    return cached
+  }, [])
 
   // ── Pointer Gesture Handlers on 2D HUD Canvas ──
   const handleCanvasPointerDown = useCallback((event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -1664,7 +2122,7 @@ export function ApsisStarAtlas3D({
     setWinMgrOpen(false)
     const canvas = hudCanvasRef.current
     if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
+    const rect = readCanvasRect(canvas, true)
     const sx = event.clientX - rect.left
     const sy = event.clientY - rect.top
     const hit = hitTest3D(hitTargetsRef.current, sx, sy)
@@ -1709,13 +2167,13 @@ export function ApsisStarAtlas3D({
       }
       requestRenderRef.current()
     }
-  }, [])
+  }, [readCanvasRect])
 
   const handleCanvasPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLCanvasElement>) => {
       const canvas = hudCanvasRef.current
       if (!canvas) return
-      const rect = canvas.getBoundingClientRect()
+      const rect = readCanvasRect(canvas, false)
       const sx = event.clientX - rect.left
       const sy = event.clientY - rect.top
 
@@ -1810,7 +2268,7 @@ export function ApsisStarAtlas3D({
       }
       requestRenderRef.current()
     },
-    [triggerColdMoonHydration, setCursorModeIfChanged],
+    [readCanvasRect, triggerColdMoonHydration, setCursorModeIfChanged],
   )
 
   const handleCanvasPointerUp = useCallback(
@@ -1915,6 +2373,24 @@ export function ApsisStarAtlas3D({
     () => windowsState.windows.filter(w => !w.minimized),
     [windowsState.windows],
   )
+  const mentionTargetsByWindowId = useMemo(() => {
+    const map = new Map<string, readonly LoungeMentionTarget[]>()
+    for (const win of visibleWindows) {
+      const s = sessionByIdMap.get(win.sessionId)
+      if (!s || !s.isGroup) continue
+      if (s.participants && s.participants.length > 0) {
+        const list: LoungeMentionTarget[] = []
+        for (const id of s.participants) {
+          const target = mentionTargetById.get(id)
+          if (target) list.push(target)
+        }
+        map.set(win.sessionId, list)
+      } else {
+        map.set(win.sessionId, allMentionTargets)
+      }
+    }
+    return map
+  }, [visibleWindows, sessionByIdMap, mentionTargetById, allMentionTargets])
   const minimizedWindows = useMemo(
     () => windowsState.windows.filter(w => w.minimized),
     [windowsState.windows],
@@ -1957,8 +2433,14 @@ export function ApsisStarAtlas3D({
   return (
     <section
       ref={stageRef}
-      className={cx(css.stage, drawerPinned && css.drawerPinned, className)}
+      className={cx(
+        css.stage,
+        drawerPinned && css.drawerPinned,
+        activityMode === 'backdrop' && css.stageBackdrop,
+        className,
+      )}
       data-apsis-star-atlas="true"
+      data-atlas-activity={activityMode}
       data-atlas-tier={tier}
       data-atlas-lens={lens}
       data-atlas-tiled={windowsState.isTiled ? 'true' : 'false'}
@@ -2277,131 +2759,67 @@ export function ApsisStarAtlas3D({
       </div>
 
       {/* 6. Multi-Session & Inline Artifact Preview Frosted Crystal-Glass Floating Windows Layer */}
-      <div className={css.floatingLayer} data-atlas-floating-layer="true">
-        {visibleWindows.map(win => {
-          const s = sessionByIdMap.get(win.sessionId)
-          if (!s || s.archived) return null
-          const readyForSession = s.isGroup
-            ? effectiveCatalogReady.groupChatReady && effectiveCatalogReady.workspacesReady
-            : effectiveCatalogReady.sessionsReady && effectiveCatalogReady.workspacesReady
-          if (!readyForSession) return null
-          const windowMentionTargets = s.isGroup
-            ? s.participants && s.participants.length > 0
-              ? s.participants
-                  .map(id => mentionTargetById.get(id))
-                  .filter((item): item is LoungeMentionTarget => Boolean(item))
-              : allMentionTargets
-            : undefined
-          return (
-            <ApsisAtlasFloatingWindow
-              key={win.sessionId}
-              ctx={ctx}
-              win={win}
-              session={s}
-              focused={windowsState.focusedSessionId === win.sessionId && !inspectorFocused}
-              enabled={readyForSession && !s.archived}
-              draft={draftsBySession[win.sessionId] ?? ''}
-              attachments={attachmentsBySession[win.sessionId] ?? []}
-              mentionTargets={windowMentionTargets}
-              onDraftChange={handleWindowDraftChange}
-              onAttachmentsChange={handleWindowAttachmentsChange}
-              onFocus={sid => {
-                setInspectorFocused(false)
-                setWindowsState(prev => focusAtlasWindow(prev, sid))
-              }}
-              onUpdateGeometry={(sid, nextRect) =>
-                setWindowsState(prev =>
-                  updateAtlasWindowGeometry(prev, sid, nextRect, getViewportBounds()),
-                )
-              }
-              onLocatePlanet={sid => {
-                flyToPlanet(sid, { openWindow: false })
-                showToast(t('atlas.toast.locatedPlanet'))
-              }}
-              onMaximizeFocus={(sid, isGroup, domRect) =>
-                handleMaximizeFocusWithZoom(sid, isGroup, win, domRect)
-              }
-              onMinimize={sid => setWindowsState(prev => minimizeAtlasWindow(prev, sid))}
-              onClose={sid => {
-                setWindowsState(prev => closeAtlasWindow(prev, sid))
-                clearSessionDraft(sid)
-              }}
-              onSelectMoon={handleSelectMoon}
-              onMoonsHydrated={handleMoonsHydrated}
-              t={t}
-            />
-          )
-        })}
-
-        {/* Draggable, Resizable, Inline-Preview Artifact / Cluster / Archive Floating Window */}
-        <ApsisAtlasInspector
-          ctx={ctx}
-          inspector={inspector}
-          session={inspectorSession}
-          drawerPinned={drawerPinned}
-          geometry={inspectorGeom}
-          focused={inspectorFocused}
-          onFocus={focusInspectorWindow}
-          onUpdateGeometry={handleUpdateInspectorGeometry}
-          onBackToCluster={(clusterMoon, session) => {
-            setActiveMoonId(clusterMoon.id)
-            openInspectorAtSmartRect({
-              kind: 'cluster',
-              sessionId: session.id,
-              moon: clusterMoon,
-            })
-          }}
-          loadArchivedHistory={loadArchivedHistory}
-          onSelectClusterItem={(moon, session, parentCluster) => {
-            setActiveMoonId(moon.id)
-            openInspectorAtSmartRect({
-              kind: 'moon',
-              sessionId: session.id,
-              moon,
-              ...(parentCluster ? { fromCluster: parentCluster } : {}),
-            })
-          }}
-          onOpenSessionWindow={sid => {
-            const s = sessionByIdMap.get(sid)
-            if (!s || s.archived) return
-            openWindow(sid, { alignRight: true })
-          }}
-          onOpenArtifactInFocus={
-            onOpenArtifactInFocus
-              ? (sid, moon, domRect) => {
-                  const s = sessionByIdMap.get(sid)
-                  if (!s || s.archived) return
-                  const stageRect = stageRef.current?.getBoundingClientRect()
-                  const sourceRect =
-                    domRect && domRect.width > 10 && domRect.height > 10
-                      ? domRect
-                      : atlasWindowGeometryToZoomRect(inspectorGeom, {
-                          left: stageRect?.left ?? 0,
-                          top: stageRect?.top ?? 0,
-                        })
-                  onOpenArtifactInFocus(sid, moon, captureAtlasExpandHint(s, sourceRect))
-                }
+      {activityMode !== 'hibernated' && (
+        <div className={css.floatingLayer} data-atlas-floating-layer="true">
+          {visibleWindows.map(win => {
+            const s = sessionByIdMap.get(win.sessionId)
+            if (!s || s.archived) return null
+            const readyForSession = s.isGroup
+              ? effectiveCatalogReady.groupChatReady && effectiveCatalogReady.workspacesReady
+              : effectiveCatalogReady.sessionsReady && effectiveCatalogReady.workspacesReady
+            if (!readyForSession) return null
+            const windowMentionTargets = s.isGroup
+              ? mentionTargetsByWindowId.get(win.sessionId)
               : undefined
-          }
-          onRestoreArchived={handleRestoreArchived}
-          onRestoreAndOpenArchived={onRestoreAndOpenSession}
-          onRequestDeleteSession={s => {
-            if (s.isGroup) {
-              showToast(t('atlas.delete.groupUnsupported'))
-              return
-            }
-            setInspector(null)
-            setInspectorFocused(false)
-            setDeleteTarget(s)
-          }}
-          onClose={() => {
-            setInspector(null)
-            setInspectorFocused(false)
-            setActiveMoonId(null)
-          }}
-          t={t}
-        />
-      </div>
+            return (
+              <ApsisAtlasFloatingWindow
+                key={win.sessionId}
+                ctx={ctx}
+                win={win}
+                session={s}
+                focused={windowsState.focusedSessionId === win.sessionId && !inspectorFocused}
+                enabled={readyForSession && !s.archived}
+                draft={draftsBySession[win.sessionId] ?? ''}
+                attachments={attachmentsBySession[win.sessionId] ?? EMPTY_ATTACHMENTS}
+                mentionTargets={windowMentionTargets}
+                onDraftChange={handleWindowDraftChange}
+                onAttachmentsChange={handleWindowAttachmentsChange}
+                onFocus={handleFocusWindow}
+                onUpdateGeometry={handleUpdateWindowGeometry}
+                onLocatePlanet={handleLocateWindowPlanet}
+                onMaximizeFocus={handleMaximizeWindowFocus}
+                onMinimize={handleMinimizeWindow}
+                onClose={handleCloseWindow}
+                onSelectMoon={handleSelectMoon}
+                onMoonsHydrated={handleMoonsHydrated}
+                t={t}
+              />
+            )
+          })}
+
+          {/* Draggable, Resizable, Inline-Preview Artifact / Cluster / Archive Floating Window */}
+          <ApsisAtlasInspector
+            ctx={ctx}
+            inspector={inspector}
+            session={inspectorSession}
+            drawerPinned={drawerPinned}
+            geometry={inspectorGeom}
+            focused={inspectorFocused}
+            onFocus={focusInspectorWindow}
+            onUpdateGeometry={handleUpdateInspectorGeometry}
+            onBackToCluster={handleInspectorBackToCluster}
+            loadArchivedHistory={loadArchivedHistory}
+            onSelectClusterItem={handleInspectorSelectClusterItem}
+            onOpenSessionWindow={handleInspectorOpenSessionWindow}
+            onOpenArtifactInFocus={handleInspectorOpenArtifactInFocus}
+            onRestoreArchived={handleRestoreArchived}
+            onRestoreAndOpenArchived={onRestoreAndOpenSession}
+            onRequestDeleteSession={handleInspectorRequestDeleteSession}
+            onClose={handleInspectorClose}
+            t={t}
+          />
+        </div>
+      )}
 
       {/* 7. Restrained Hover Body Tooltip (ref-positioned translate3d, zero mousemove re-renders) */}
       {tooltipHit && (
@@ -2583,4 +3001,4 @@ export function ApsisStarAtlas3D({
       )}
     </section>
   )
-}
+})

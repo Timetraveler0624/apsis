@@ -63,8 +63,21 @@ export function parseFenceMeta(meta?: string): ParsedFenceMeta {
 }
 
 export function countLines(code: string): number {
-  if (code.length === 0) return 0
-  return code.replace(/\r\n?/g, '\n').split('\n').length
+  const len = code.length
+  if (len === 0) return 0
+  let count = 1
+  for (let i = 0; i < len; i += 1) {
+    const ch = code.charCodeAt(i)
+    if (ch === 10) {
+      count += 1
+    } else if (ch === 13) {
+      count += 1
+      if (i + 1 < len && code.charCodeAt(i + 1) === 10) {
+        i += 1
+      }
+    }
+  }
+  return count
 }
 
 /**
@@ -232,12 +245,24 @@ export function deriveArtifactFilename(
   return `artifacts/${sanitizeSlug(title)}.${ext}`
 }
 
-/**
- * CommonMark-compatible fenced block extractor handling both ```` ``` ```` and `~~~`
- * fences of arbitrary backtick/tilde counts (preserving nested shorter fences).
- */
-export function extractFencedBlocksFromMarkdown(markdown: string): ParsedFenceBlock[] {
+const FENCED_BLOCKS_CACHE_LIMIT = 256
+const fencedBlocksCache = new Map<string, readonly ParsedFenceBlock[]>()
+
+function extractFencedBlocksCached(markdown: string): readonly ParsedFenceBlock[] {
   if (!markdown || markdown.length === 0) return []
+  // Fast reject when no fence delimiter exists anywhere in the text
+  if (markdown.indexOf('```') === -1 && markdown.indexOf('~~~') === -1) {
+    return []
+  }
+
+  const useCache = markdown.length >= 64
+  if (useCache) {
+    const hit = fencedBlocksCache.get(markdown)
+    if (hit !== undefined) {
+      return hit
+    }
+  }
+
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n')
   const blocks: ParsedFenceBlock[] = []
   let i = 0
@@ -277,7 +302,26 @@ export function extractFencedBlocksFromMarkdown(markdown: string): ParsedFenceBl
     }
   }
 
+  if (useCache) {
+    if (fencedBlocksCache.size >= FENCED_BLOCKS_CACHE_LIMIT) {
+      const oldestKey = fencedBlocksCache.keys().next().value
+      if (oldestKey !== undefined) {
+        fencedBlocksCache.delete(oldestKey)
+      }
+    }
+    fencedBlocksCache.set(markdown, blocks)
+  }
+
   return blocks
+}
+
+/**
+ * CommonMark-compatible fenced block extractor handling both ```` ``` ```` and `~~~`
+ * fences of arbitrary backtick/tilde counts (preserving nested shorter fences).
+ */
+export function extractFencedBlocksFromMarkdown(markdown: string): ParsedFenceBlock[] {
+  const cached = extractFencedBlocksCached(markdown)
+  return cached.length === 0 ? [] : cached.slice()
 }
 
 function collectTextFromBlocks(blocks: unknown, out: string[]): void {
@@ -421,7 +465,7 @@ export function scanArtifactsFromSources(
   const hasHistoryTexts = markdownTexts.some((text) => text.trim().length > 0)
 
   for (const text of markdownTexts) {
-    for (const fence of extractFencedBlocksFromMarkdown(text)) {
+    for (const fence of extractFencedBlocksCached(text)) {
       const kind = classifyArtifactFence(fence.lang, fence.code, fence.meta)
       if (!kind) continue
       const fp = buildArtifactFingerprint(kind, fence.lang, fence.code, fence.meta)

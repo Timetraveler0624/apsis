@@ -36,6 +36,47 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 
 /** Minimum valid measured card height (px) before caching `liveCardRectRef` for fullscreen transitions. */
 const MIN_VALID_CARD_HEIGHT_PX = 40
+const DEFAULT_ATLAS_ZOOM_DUR_MS = 340
+const DEFAULT_ATLAS_ZOOM_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)'
+
+function supportsWebAnimations(): boolean {
+  return typeof Element !== 'undefined' && typeof Element.prototype?.animate === 'function'
+}
+
+function parseCssDurationMs(raw: string | null | undefined, fallbackMs: number): number {
+  if (!raw) return fallbackMs
+  const trimmed = raw.trim()
+  if (!trimmed) return fallbackMs
+  if (trimmed.endsWith('ms')) {
+    const n = Number.parseFloat(trimmed.slice(0, -2))
+    return Number.isFinite(n) && n >= 0 ? n : fallbackMs
+  }
+  if (trimmed.endsWith('s')) {
+    const n = Number.parseFloat(trimmed.slice(0, -1))
+    return Number.isFinite(n) && n >= 0 ? n * 1000 : fallbackMs
+  }
+  const n = Number.parseFloat(trimmed)
+  return Number.isFinite(n) && n >= 0 ? n : fallbackMs
+}
+
+function readAtlasZoomMotionSpec(el: HTMLElement | null): {
+  readonly durationMs: number
+  readonly easing: string
+} {
+  if (typeof window === 'undefined' || !el || typeof window.getComputedStyle !== 'function') {
+    return {
+      durationMs: DEFAULT_ATLAS_ZOOM_DUR_MS,
+      easing: DEFAULT_ATLAS_ZOOM_EASE,
+    }
+  }
+  const style = window.getComputedStyle(el)
+  const durationMs = parseCssDurationMs(
+    style.getPropertyValue('--apsis-atlas-zoom-dur'),
+    DEFAULT_ATLAS_ZOOM_DUR_MS,
+  )
+  const easing = style.getPropertyValue('--apsis-atlas-zoom-ease').trim() || DEFAULT_ATLAS_ZOOM_EASE
+  return { durationMs, easing }
+}
 
 function cx(...values: readonly (string | false | null | undefined)[]): string {
   return values.filter((value): value is string => Boolean(value)).join(' ')
@@ -241,6 +282,8 @@ export interface ApsisShellViewProps {
   readonly edgeOutlineContent?: ReactNode
   /** Optional translucent glass `/btw` side-question floating card mounted inside the focus main stage. */
   readonly sideQuestionOverlayContent?: ReactNode
+  /** Optional persistent 3D Star Atlas layer (lazy-mounted & hibernated at 0fps when inactive so Atlas <-> Focus transitions start instantaneously without WebGL cold-boot or main-tree remount). */
+  readonly atlasContent?: ReactNode
   /** Optional bidirectional GPU FLIP spatial zoom transition between Star Atlas and Focus/Lounge. */
   readonly atlasTransition?: AtlasSpatialTransitionState | null
   readonly onAtlasTransitionComplete?: (seq: number) => void
@@ -313,6 +356,7 @@ export function ApsisShellView({
   bottomAuraContent,
   edgeOutlineContent,
   sideQuestionOverlayContent,
+  atlasContent,
   atlasTransition = null,
   onAtlasTransitionComplete,
   t = createShellTranslator(),
@@ -383,14 +427,17 @@ export function ApsisShellView({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches)
 
-  // Bidirectional GPU FLIP zoom transition (Atlas floating window <-> Fullscreen Focus / Lounge)
+  // Bidirectional GPU FLIP zoom transition (Atlas floating window <-> Fullscreen Focus / Lounge).
+  // Uses single-frame synchronous Web Animations API in `useIsomorphicLayoutEffect` so the GPU
+  // compositor begins interpolating on frame 0 (zero forced reflow re-render, zero double-rAF wait),
+  // with a clean CSS transition fallback for environments without `Element.prototype.animate`.
   const mainSlotRef = useRef<HTMLElement | null>(null)
+  const atlasLayerRef = useRef<HTMLDivElement | null>(null)
+  const expandBackdropRef = useRef<HTMLDivElement | null>(null)
   const shrinkGhostRef = useRef<HTMLDivElement | null>(null)
+  const hasAtlasLayer = atlasContent !== undefined && atlasContent !== null
+  const waapiSupported = supportsWebAnimations()
   const [atlasZoomPhase, setAtlasZoomPhase] = useState<'from' | 'to'>('from')
-  const [measuredExpandTargetRect, setMeasuredExpandTargetRect] = useState<{
-    readonly seq: number
-    readonly rect: AtlasZoomRect
-  } | null>(null)
   const prevAtlasZoomSeqRef = useRef<number>(-1)
   const onAtlasTransitionCompleteRef = useRef(onAtlasTransitionComplete)
   onAtlasTransitionCompleteRef.current = onAtlasTransitionComplete
@@ -398,8 +445,8 @@ export function ApsisShellView({
   // Invalidate any stale transition immediately if user rapidly navigated to an incompatible posture
   const transitionMatchesPosture =
     atlasTransition !== null &&
-    ((atlasTransition.direction === 'expand' && posture !== 'atlas') ||
-      (atlasTransition.direction === 'shrink' && posture === 'atlas'))
+    ((atlasTransition.direction === 'expand' && effectivePosture !== 'atlas') ||
+      (atlasTransition.direction === 'shrink' && effectivePosture === 'atlas'))
 
   const activeAtlasTransition: AtlasSpatialTransitionState | null =
     atlasTransition !== null && transitionMatchesPosture && !prefersReducedMotion
@@ -416,7 +463,6 @@ export function ApsisShellView({
     if (atlasTransition === null) {
       prevAtlasZoomSeqRef.current = -1
       setAtlasZoomPhase('from')
-      setMeasuredExpandTargetRect(null)
       return
     }
     if (prefersReducedMotion || !transitionMatchesPosture) {
@@ -426,38 +472,148 @@ export function ApsisShellView({
     }
     if (prevAtlasZoomSeqRef.current !== atlasTransition.seq) {
       prevAtlasZoomSeqRef.current = atlasTransition.seq
-      setAtlasZoomPhase('from')
-      if (atlasTransition.direction === 'expand' && mainSlotRef.current) {
-        // Measure post-switch layout geometry (untouched by FLIP transform) so pinned drawers & docked rightbar match accurately
-        const el = mainSlotRef.current
-        const w = el.offsetWidth || el.clientWidth
-        const h = el.offsetHeight || el.clientHeight
-        if (w > 10 && h > 10) {
-          const prevTf = el.style.transform
-          el.style.transform = 'none'
-          const r = el.getBoundingClientRect()
-          el.style.transform = prevTf
-          setMeasuredExpandTargetRect({
-            seq: atlasTransition.seq,
-            rect: {
-              left: Math.round(r.left),
-              top: Math.round(r.top),
-              width: Math.round(w),
-              height: Math.round(h),
-            },
-          })
-        }
-      } else {
-        setMeasuredExpandTargetRect(null)
+      if (!waapiSupported) {
+        setAtlasZoomPhase('from')
       }
     }
-  }, [atlasTransition, prefersReducedMotion, transitionMatchesPosture])
+  }, [atlasTransition, prefersReducedMotion, transitionMatchesPosture, waapiSupported])
 
+  // Frame-0 synchronous WAAPI launcher (real Chromium/Electron): starts GPU animations before first paint
+  useIsomorphicLayoutEffect(() => {
+    if (activeAtlasTransition === null || !waapiSupported) return
+    const seq = activeAtlasTransition.seq
+    const animations: Animation[] = []
+    let completeTimer: ReturnType<typeof setTimeout> | null = null
+    let finished = false
+
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      if (completeTimer !== null) {
+        clearTimeout(completeTimer)
+        completeTimer = null
+      }
+      onAtlasTransitionCompleteRef.current?.(seq)
+    }
+
+    const specEl =
+      activeAtlasTransition.direction === 'shrink'
+        ? (shrinkGhostRef.current ?? atlasLayerRef.current ?? mainSlotRef.current)
+        : (mainSlotRef.current ?? atlasLayerRef.current)
+    const { durationMs, easing } = readAtlasZoomMotionSpec(specEl)
+    if (durationMs <= 0) {
+      finish()
+      return
+    }
+
+    let primaryAnim: Animation | null = null
+
+    if (activeAtlasTransition.direction === 'expand') {
+      const mainEl = mainSlotRef.current
+      if (mainEl && typeof mainEl.animate === 'function') {
+        const measured = mainEl.getBoundingClientRect()
+        const targetRect: AtlasZoomRect =
+          measured && measured.width > 10 && measured.height > 10
+            ? {
+                left: Math.round(measured.left),
+                top: Math.round(measured.top),
+                width: Math.round(measured.width),
+                height: Math.round(measured.height),
+              }
+            : activeAtlasTransition.targetRect
+        const flip = computeAtlasFlipTransform(activeAtlasTransition.sourceRect, targetRect)
+        const fromTf = formatAtlasFlipCssTransform(flip)
+        primaryAnim = mainEl.animate(
+          [
+            { transform: fromTf, opacity: 0.9 },
+            { transform: 'translate3d(0, 0, 0) scale(1, 1)', opacity: 1 },
+          ],
+          { duration: durationMs, easing, fill: 'both' },
+        )
+        animations.push(primaryAnim)
+      }
+
+      const backdropEl = hasAtlasLayer ? atlasLayerRef.current : expandBackdropRef.current
+      if (backdropEl && typeof backdropEl.animate === 'function') {
+        const bgAnim = backdropEl.animate(
+          [
+            { transform: 'scale(1)', opacity: 0.96 },
+            { transform: 'scale(1.055)', opacity: 0 },
+          ],
+          { duration: durationMs, easing, fill: 'both' },
+        )
+        animations.push(bgAnim)
+        if (!primaryAnim) primaryAnim = bgAnim
+      }
+    } else {
+      const ghostEl = shrinkGhostRef.current
+      if (ghostEl && typeof ghostEl.animate === 'function') {
+        const flip = computeAtlasFlipTransform(
+          activeAtlasTransition.sourceRect,
+          activeAtlasTransition.targetRect,
+        )
+        const fromTf = formatAtlasFlipCssTransform(flip)
+        primaryAnim = ghostEl.animate(
+          [
+            { transform: fromTf },
+            { transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+          ],
+          { duration: durationMs, easing, fill: 'both' },
+        )
+        animations.push(primaryAnim)
+        const fadeDelay = Math.round(durationMs * 0.48)
+        const fadeDur = Math.max(1, durationMs - fadeDelay)
+        animations.push(
+          ghostEl.animate(
+            [{ opacity: 0.94 }, { opacity: 0 }],
+            { duration: fadeDur, delay: fadeDelay, easing, fill: 'both' },
+          ),
+        )
+      }
+
+      const stageEl = hasAtlasLayer ? atlasLayerRef.current : mainSlotRef.current
+      if (stageEl && typeof stageEl.animate === 'function') {
+        const stageAnim = stageEl.animate(
+          [
+            { transform: 'scale(1.045)', opacity: 0.38 },
+            { transform: 'scale(1)', opacity: 1 },
+          ],
+          { duration: durationMs, easing, fill: 'both' },
+        )
+        animations.push(stageAnim)
+        if (!primaryAnim) primaryAnim = stageAnim
+      }
+    }
+
+    if (!primaryAnim) {
+      finish()
+      return
+    }
+
+    primaryAnim.onfinish = finish
+    completeTimer = setTimeout(finish, durationMs + 90)
+
+    return () => {
+      if (completeTimer !== null) {
+        clearTimeout(completeTimer)
+        completeTimer = null
+      }
+      for (const anim of animations) {
+        anim.onfinish = null
+        try {
+          anim.cancel()
+        } catch {
+          // Ignore if animation was already cleaned up
+        }
+      }
+    }
+  }, [activeAtlasTransition, hasAtlasLayer, waapiSupported])
+
+  // CSS fallback transition driver for environments without Web Animations API (e.g. happy-dom tests)
   useEffect(() => {
-    if (activeAtlasTransition === null) return
+    if (activeAtlasTransition === null || waapiSupported) return
     const seq = activeAtlasTransition.seq
     let raf1: number | null = null
-    let raf2: number | null = null
     let stepTimer: ReturnType<typeof setTimeout> | null = null
     let completeTimer: ReturnType<typeof setTimeout> | null = null
     let finished = false
@@ -490,11 +646,8 @@ export function ApsisShellView({
     if (typeof requestAnimationFrame === 'function') {
       raf1 = requestAnimationFrame(() => {
         raf1 = null
-        raf2 = requestAnimationFrame(() => {
-          raf2 = null
-          setAtlasZoomPhase('to')
-          startFinishFallback()
-        })
+        setAtlasZoomPhase('to')
+        startFinishFallback()
       })
     } else {
       stepTimer = setTimeout(() => {
@@ -507,11 +660,10 @@ export function ApsisShellView({
     return () => {
       animEl?.removeEventListener('transitionend', onTransitionEnd)
       if (raf1 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
-      if (raf2 !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
       if (stepTimer !== null) clearTimeout(stepTimer)
       if (completeTimer !== null) clearTimeout(completeTimer)
     }
-  }, [activeAtlasTransition])
+  }, [activeAtlasTransition, waapiSupported])
 
   const prevGeo = prevRightbarGeoRef.current
   const prevMode = prevGeo.mode
@@ -894,17 +1046,24 @@ export function ApsisShellView({
   const sessionDrawerVisible = effectiveDrawerPinnedInFlow || effectiveFloatingDrawerOpen
   const sessionDrawerHidden = isSpatialRail && !sessionDrawerVisible
 
+  const atlasLayerState: 'active' | 'backdrop' | 'hidden' = !hasAtlasLayer
+    ? 'hidden'
+    : isAtlasPosture
+      ? 'active'
+      : activeAtlasTransition?.direction === 'expand'
+        ? 'backdrop'
+        : 'hidden'
+
   const atlasMainStyle: CSSProperties | undefined = (() => {
     if (!activeAtlasTransition) return undefined
     if (activeAtlasTransition.direction === 'expand') {
+      if (waapiSupported) {
+        return { overflow: 'hidden' }
+      }
       if (effectiveAtlasZoomPhase === 'from') {
-        const effectiveTargetRect =
-          measuredExpandTargetRect && measuredExpandTargetRect.seq === activeAtlasTransition.seq
-            ? measuredExpandTargetRect.rect
-            : activeAtlasTransition.targetRect
         const flip = computeAtlasFlipTransform(
           activeAtlasTransition.sourceRect,
-          effectiveTargetRect,
+          activeAtlasTransition.targetRect,
         )
         return {
           transform: formatAtlasFlipCssTransform(flip),
@@ -920,17 +1079,35 @@ export function ApsisShellView({
         overflow: 'hidden',
       }
     }
-    // Shrink direction: Atlas stage pulls gently back into place as fullscreen shrinks into its window
+    // Shrink direction: when no separate `atlasContent` layer is provided, animate `.main` directly (fallback)
+    if (hasAtlasLayer || waapiSupported) return undefined
     if (effectiveAtlasZoomPhase === 'from') {
       return {
         transform: 'scale(1.045)',
-        opacity: 0.34,
+        opacity: 0.38,
       }
     }
     return {
       transform: 'scale(1)',
       opacity: 1,
     }
+  })()
+
+  const atlasLayerFallbackStyle: CSSProperties | undefined = (() => {
+    if (!hasAtlasLayer || waapiSupported || !activeAtlasTransition) return undefined
+    if (activeAtlasTransition.direction === 'shrink' && atlasLayerState === 'active') {
+      if (effectiveAtlasZoomPhase === 'from') {
+        return {
+          transform: 'scale(1.045)',
+          opacity: 0.38,
+        }
+      }
+      return {
+        transform: 'scale(1)',
+        opacity: 1,
+      }
+    }
+    return undefined
   })()
 
   const atlasShrinkGhostStyle: CSSProperties | undefined = (() => {
@@ -941,6 +1118,9 @@ export function ApsisShellView({
       top: `${dest.top}px`,
       width: `${dest.width}px`,
       height: `${dest.height}px`,
+    }
+    if (waapiSupported) {
+      return base
     }
     if (effectiveAtlasZoomPhase === 'from') {
       const flip = computeAtlasFlipTransform(activeAtlasTransition.sourceRect, dest)
@@ -958,6 +1138,8 @@ export function ApsisShellView({
       opacity: 0,
     }
   })()
+
+  const mainHiddenForAtlas = hasAtlasLayer && isAtlasPosture
 
   return (
     <div
@@ -984,9 +1166,10 @@ export function ApsisShellView({
       data-apsis-rightbar-card-mode={effectiveRightbarCardMode}
       data-apsis-dragging={dragging ? 'true' : undefined}
       data-apsis-animating={animateLayout ? 'true' : undefined}
+      data-apsis-has-atlas-layer={hasAtlasLayer ? 'true' : undefined}
       data-apsis-atlas-transition={activeAtlasTransition?.direction}
       data-apsis-atlas-transition-phase={
-        activeAtlasTransition ? effectiveAtlasZoomPhase : undefined
+        activeAtlasTransition ? (waapiSupported ? 'waapi' : effectiveAtlasZoomPhase) : undefined
       }
       style={
         {
@@ -1137,16 +1320,26 @@ export function ApsisShellView({
               css.main,
               isSpatialRail && !effectiveDrawerPinnedInFlow && css.mainWithFloatingRail,
               effectivePosture === 'page' && css.mainPagePosture,
-              activeAtlasTransition !== null && css.mainAtlasZooming,
               activeAtlasTransition !== null &&
+                (activeAtlasTransition.direction === 'expand' || !hasAtlasLayer) &&
+                css.mainAtlasZooming,
+              activeAtlasTransition?.direction === 'expand' &&
+                hasAtlasLayer &&
+                css.mainAtlasExpandAbove,
+              !waapiSupported &&
+                activeAtlasTransition !== null &&
+                (activeAtlasTransition.direction === 'expand' || !hasAtlasLayer) &&
                 effectiveAtlasZoomPhase === 'to' &&
                 css.mainAtlasZoomActive,
             )}
             style={atlasMainStyle}
             data-apsis-slot="main"
-            aria-hidden={(!isAtlasPosture && rightbarMode === 'fullscreen') || undefined}
+            aria-hidden={
+              mainHiddenForAtlas || (!isAtlasPosture && rightbarMode === 'fullscreen') || undefined
+            }
             {...inertProp(
-              (!isSpatialRail && isDrawer && drawerOpen) ||
+              mainHiddenForAtlas ||
+                (!isSpatialRail && isDrawer && drawerOpen) ||
                 (!isAtlasPosture && rightbarMode === 'fullscreen'),
             )}
           >
@@ -1193,6 +1386,38 @@ export function ApsisShellView({
               mainContent
             )}
           </main>
+
+          {hasAtlasLayer && (
+            <div
+              ref={atlasLayerRef}
+              className={cx(
+                css.atlasLayer,
+                atlasLayerState === 'active' && css.atlasLayerActive,
+                atlasLayerState === 'backdrop' && css.atlasLayerBackdrop,
+                atlasLayerState === 'hidden' && css.atlasLayerHidden,
+                !waapiSupported &&
+                  atlasLayerState === 'backdrop' &&
+                  effectiveAtlasZoomPhase === 'to' &&
+                  css.atlasLayerBackdropExit,
+                activeAtlasTransition?.direction === 'shrink' &&
+                  atlasLayerState === 'active' &&
+                  css.mainAtlasZooming,
+                !waapiSupported &&
+                  activeAtlasTransition?.direction === 'shrink' &&
+                  atlasLayerState === 'active' &&
+                  effectiveAtlasZoomPhase === 'to' &&
+                  css.mainAtlasZoomActive,
+              )}
+              style={atlasLayerFallbackStyle}
+              data-apsis-slot="atlas"
+              data-apsis-atlas-layer-state={atlasLayerState}
+              data-apsis-atlas-zoom-backdrop={atlasLayerState === 'backdrop' ? 'true' : undefined}
+              aria-hidden={atlasLayerState !== 'active' || undefined}
+              {...inertProp(atlasLayerState !== 'active')}
+            >
+              {atlasContent}
+            </div>
+          )}
 
           <div
             className={useCardWrap ? css.rightbarCardWrap : css.rightbarPassThrough}
@@ -1350,12 +1575,13 @@ export function ApsisShellView({
         </div>
       </div>
 
-      {/* Atlas FLIP expand backdrop (captured cosmos frame zooms & fades softly beneath expanding session) */}
-      {activeAtlasTransition?.direction === 'expand' && (
+      {/* Legacy fallback expand backdrop when Atlas is not hosted in a persistent `atlasContent` layer */}
+      {!hasAtlasLayer && activeAtlasTransition?.direction === 'expand' && (
         <div
+          ref={expandBackdropRef}
           className={cx(
             css.atlasZoomBackdrop,
-            effectiveAtlasZoomPhase === 'to' && css.atlasZoomBackdropExit,
+            !waapiSupported && effectiveAtlasZoomPhase === 'to' && css.atlasZoomBackdropExit,
           )}
           data-apsis-atlas-zoom-backdrop="true"
           aria-hidden="true"
@@ -1376,7 +1602,7 @@ export function ApsisShellView({
           ref={shrinkGhostRef}
           className={cx(
             css.atlasShrinkGhost,
-            effectiveAtlasZoomPhase === 'to' && css.atlasShrinkGhostActive,
+            !waapiSupported && effectiveAtlasZoomPhase === 'to' && css.atlasShrinkGhostActive,
           )}
           style={atlasShrinkGhostStyle}
           data-apsis-atlas-shrink-ghost="true"

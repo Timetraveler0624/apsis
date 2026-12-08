@@ -2594,6 +2594,125 @@ describe('5b. long-code-fold.ts: >=48-line manual sticky folding, scroll compens
       expect(longBlock.block.hasAttribute('data-apsis-code-folded')).toBe(false)
     })
   })
+
+  it('ignores telemetry text/tooltip mutations without full-shell rescans and reads O(1) line hints incrementally', () => {
+    withTestDom(({ doc }) => {
+      const shell = doc.createElement('div')
+      doc.body.appendChild(shell)
+
+      const existingBlock = doc.createElement('div')
+      existingBlock.className = 'md-code-block'
+      existingBlock.setAttribute('data-apsis-code-lines-hint', '64')
+      const content = doc.createElement('div')
+      content.setAttribute('data-code-block-content', '')
+      const pre = doc.createElement('pre')
+      const code = doc.createElement('code')
+      code.textContent = 'short fallback text'
+      pre.appendChild(code)
+      content.appendChild(pre)
+      existingBlock.appendChild(content)
+      shell.appendChild(existingBlock)
+
+      // O(1) hint beats scanning textContent
+      expect(countCodeBlockLines(existingBlock as unknown as Element)).toBe(64)
+
+      const origMO = globalThis.MutationObserver
+      const origRaf = globalThis.requestAnimationFrame
+      let observerCb: ((records: MutationRecord[]) => void) | null = null
+      class FakeMutationObserver {
+        constructor(cb: (records: MutationRecord[]) => void) {
+          observerCb = cb
+        }
+        observe() {}
+        disconnect() {
+          observerCb = null
+        }
+        takeRecords() {
+          return []
+        }
+      }
+      globalThis.MutationObserver = FakeMutationObserver as unknown as typeof MutationObserver
+      globalThis.requestAnimationFrame = undefined as unknown as typeof requestAnimationFrame
+
+      try {
+        const manager = attachLongCodeFoldManager(shell as unknown as Element, { t: tZh })
+        expect(manager.getMountedCount()).toBe(1)
+
+        const shellQsaSpy = vi.spyOn(shell, 'querySelectorAll')
+        const readoutSpan = doc.createElement('span')
+        const readoutText = doc.createTextNode('388 ly')
+        readoutSpan.appendChild(readoutText)
+        shell.appendChild(readoutSpan)
+
+        // 1. Telemetry childList Text replacement must trigger ZERO full-shell scans
+        observerCb?.([
+          {
+            type: 'childList',
+            target: readoutSpan as unknown as Node,
+            addedNodes: [readoutText] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+          } as unknown as MutationRecord,
+        ])
+        expect(shellQsaSpy).not.toHaveBeenCalled()
+
+        // 2. Non-code tooltip mount must NOT trigger full-shell scan
+        const tooltip = doc.createElement('div')
+        const tipTitle = doc.createElement('span')
+        tipTitle.textContent = 'Planet Tooltip'
+        tooltip.appendChild(tipTitle)
+        shell.appendChild(tooltip)
+        observerCb?.([
+          {
+            type: 'childList',
+            target: shell as unknown as Node,
+            addedNodes: [tooltip] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+          } as unknown as MutationRecord,
+        ])
+        expect(shellQsaSpy).not.toHaveBeenCalled()
+
+        // 3. Own injected fold bar mutation is ignored cleanly
+        const ownBar = existingBlock.querySelector('[data-apsis-code-fold-bar="true"]')!
+        observerCb?.([
+          {
+            type: 'childList',
+            target: existingBlock as unknown as Node,
+            addedNodes: [ownBar] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+          } as unknown as MutationRecord,
+        ])
+        expect(shellQsaSpy).not.toHaveBeenCalled()
+
+        // 4. Newly inserted floating window containing a >=48-line block is enhanced incrementally
+        const floatWin = doc.createElement('section')
+        const newBlock = doc.createElement('div')
+        newBlock.className = 'md-code-block'
+        newBlock.setAttribute('data-apsis-code-lines-hint', '92')
+        const newContent = doc.createElement('div')
+        newContent.setAttribute('data-code-block-content', '')
+        newContent.appendChild(doc.createElement('pre'))
+        newBlock.appendChild(newContent)
+        floatWin.appendChild(newBlock)
+        shell.appendChild(floatWin)
+        observerCb?.([
+          {
+            type: 'childList',
+            target: shell as unknown as Node,
+            addedNodes: [floatWin] as unknown as NodeList,
+            removedNodes: [] as unknown as NodeList,
+          } as unknown as MutationRecord,
+        ])
+        expect(shellQsaSpy).not.toHaveBeenCalled()
+        expect(manager.getMountedCount()).toBe(2)
+        expect(newBlock.getAttribute('data-apsis-code-lines')).toBe('92')
+
+        manager.dispose()
+      } finally {
+        globalThis.MutationObserver = origMO
+        globalThis.requestAnimationFrame = origRaf
+      }
+    })
+  })
 })
 
 describe('5c. ApsisEdgeOutline: >=3 turns visibility, Alt+ArrowUp/Down guards & 720ms sonar pulse', () => {

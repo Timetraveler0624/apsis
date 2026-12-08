@@ -7,6 +7,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -220,6 +221,111 @@ const RETRY_GLYPH = (
   </svg>
 )
 
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+const METAL_SCALE_TOLERANCE_PX = 1.25
+const METAL_RADIUS_TOLERANCE_PX = 1.5
+const MAX_METAL_RECOVERY_ATTEMPTS = 3
+const MAX_VERIFY_DISTORTED_RETRIES = 8
+const METAL_DEFER_STATIC_SCALE_TIMEOUT_MS = 1200
+const METAL_DEFER_TRANSITION_TIMEOUT_MS = 2000
+const METAL_UNDERLAY_RETIRE_AFTER_VISIBLE_MS = 180
+const METAL_UNDERLAY_FALLBACK_RETIRE_MS = 360
+
+function readPositiveLayoutSize(
+  el: HTMLElement,
+): { readonly width: number; readonly height: number } | null {
+  const width = el.offsetWidth
+  const height = el.offsetHeight
+  if (typeof width !== 'number' || typeof height !== 'number' || width <= 0 || height <= 0) {
+    return null
+  }
+  return { width, height }
+}
+
+function hasActiveAtlasExpandAncestor(el: HTMLElement | null): boolean {
+  if (!el || typeof el.closest !== 'function') return false
+  return el.closest('[data-apsis-atlas-transition="expand"]') !== null
+}
+
+/**
+ * Returns true when an ancestor CSS/WAAPI `transform: scale(...)` is distorting `el`'s visual
+ * `getBoundingClientRect()` away from its untransformed CSS layout box (`offsetWidth × offsetHeight`).
+ * Returns false in layout-less test DOMs where `offsetWidth` is 0 or undefined.
+ */
+export function isMetalSlotScaleDistorted(el: HTMLElement | null): boolean {
+  if (!el || typeof el.getBoundingClientRect !== 'function') return false
+  const layout = readPositiveLayoutSize(el)
+  if (!layout) return false
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return true
+  return (
+    Math.abs(rect.width - layout.width) > METAL_SCALE_TOLERANCE_PX ||
+    Math.abs(rect.height - layout.height) > METAL_SCALE_TOLERANCE_PX
+  )
+}
+
+function findPrimaryMetalRoot(slotEl: HTMLElement | null): HTMLElement | null {
+  if (!slotEl || typeof slotEl.querySelector !== 'function') return null
+  const marked = slotEl.querySelector<HTMLElement>('[data-apsis-metal-primary="true"]')
+  if (marked) return marked
+  const candidate = slotEl.querySelector<HTMLElement>('.metal-fx-root')
+  if (!candidate) return null
+  if (
+    typeof candidate.closest === 'function' &&
+    candidate.closest('[data-apsis-metal-keeper="true"]') !== null
+  ) {
+    return null
+  }
+  return candidate
+}
+
+/**
+ * Detects whether a mounted `metal-fx` circle instance locked onto stale/distorted geometry
+ * (such as a small cornerRadius or squished backing canvas measured while an ancestor was scaled).
+ */
+export function isMetalFxGeometryStale(slotEl: HTMLElement | null): boolean {
+  if (!slotEl || typeof slotEl.querySelector !== 'function') return false
+  const layout = readPositiveLayoutSize(slotEl)
+  if (!layout) return false
+
+  const rootEl = findPrimaryMetalRoot(slotEl)
+  if (!rootEl) return false
+
+  const expectedRadius = Math.min(layout.width, layout.height) / 2
+  const inlineRadius = Number.parseFloat(rootEl.style?.borderRadius ?? '')
+  if (
+    Number.isFinite(inlineRadius) &&
+    Math.abs(inlineRadius - expectedRadius) > METAL_RADIUS_TOLERANCE_PX
+  ) {
+    return true
+  }
+
+  const canvasEl =
+    typeof rootEl.querySelector === 'function'
+      ? rootEl.querySelector<HTMLCanvasElement>('canvas.metal-fx-canvas')
+      : null
+  if (canvasEl && typeof canvasEl.width === 'number' && typeof canvasEl.height === 'number') {
+    const dpr =
+      typeof window !== 'undefined' &&
+      typeof window.devicePixelRatio === 'number' &&
+      window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1
+    const expectedPxW = Math.max(1, Math.round(layout.width * dpr))
+    const expectedPxH = Math.max(1, Math.round(layout.height * dpr))
+    const pxTolerance = Math.max(2, Math.ceil(dpr * 1.5))
+    if (
+      Math.abs(canvasEl.width - expectedPxW) > pxTolerance ||
+      Math.abs(canvasEl.height - expectedPxH) > pxTolerance
+    ) {
+      return true
+    }
+  }
+
+  return false
+}
+
 export function ApsisMetalSend({
   canSend,
   running,
@@ -251,6 +357,15 @@ export function ApsisMetalSend({
   const [pointerDist, setPointerDist] = useState<number>(Number.POSITIVE_INFINITY)
   const [hasExternalKeeper, setHasExternalKeeper] = useState<boolean>(true)
   const [metalFailed, setMetalFailed] = useState<boolean>(false)
+  const [metalDeferred, setMetalDeferred] = useState<boolean>(() => {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+      return false
+    }
+    return document.querySelector('[data-apsis-atlas-transition="expand"]') !== null
+  })
+  const [metalMountKey, setMetalMountKey] = useState<number>(0)
+  const [underlayVisible, setUnderlayVisible] = useState<boolean>(false)
+  const recoveryCountRef = useRef<number>(0)
   const supported = useMemo(() => (typeof window !== 'undefined' ? isMetalFxSupported() : false), [])
   const handleMetalError = useCallback(() => {
     setMetalFailed(true)
@@ -262,6 +377,287 @@ export function ApsisMetalSend({
     const existing = document.querySelector('[data-apsis-metal-keeper="true"]')
     setHasExternalKeeper(Boolean(existing))
   }, [])
+
+  // Guard against `metal-fx` measuring a transform-scaled `getBoundingClientRect()` (e.g. during
+  // Star Atlas -> Focus FLIP expand animations), which would otherwise lock `.metal-fx-root` onto
+  // a small rectangular borderRadius & squished backing canvas because ResizeObserver ignores transforms.
+  useIsomorphicLayoutEffect(() => {
+    if (!supported || metalFailed) return
+    const el = slotRef.current
+    if (!el) return
+    const distorted = hasActiveAtlasExpandAncestor(el) || isMetalSlotScaleDistorted(el)
+    if (metalDeferred) {
+      if (!distorted) {
+        recoveryCountRef.current = 0
+        setMetalDeferred(false)
+      }
+      return
+    }
+    if (distorted) {
+      setMetalDeferred(true)
+      return
+    }
+    if (isMetalFxGeometryStale(el) && recoveryCountRef.current < MAX_METAL_RECOVERY_ATTEMPTS) {
+      recoveryCountRef.current += 1
+      setUnderlayVisible(true)
+      setMetalMountKey(k => k + 1)
+    } else {
+      recoveryCountRef.current = 0
+    }
+  }, [supported, metalFailed, metalDeferred, metalMountKey])
+
+  // While deferred during an ancestor scale/expand transition, resume <MetalFx> on the exact frame
+  // the transition finishes and the slot returns to untransformed 1:1 geometry.
+  useEffect(() => {
+    if (!supported || metalFailed || !metalDeferred) return
+    if (typeof window === 'undefined') return
+    const el = slotRef.current
+    if (!el) return
+
+    let cancelled = false
+    let rafId = 0
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    let lastRectW = -1
+    let lastRectH = -1
+    let staticFrames = 0
+
+    const tryResume = (): boolean => {
+      if (cancelled) return true
+      const currentEl = slotRef.current
+      if (!currentEl) return true
+      const expanding = hasActiveAtlasExpandAncestor(currentEl)
+      const distorted = isMetalSlotScaleDistorted(currentEl)
+      if (!expanding && !distorted) {
+        recoveryCountRef.current = 0
+        setUnderlayVisible(true)
+        setMetalDeferred(false)
+        setMetalMountKey(k => k + 1)
+        return true
+      }
+      return false
+    }
+
+    const schedulePoll = (): void => {
+      if (cancelled || rafId !== 0 || typeof requestAnimationFrame !== 'function') return
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        if (tryResume()) return
+        const currentEl = slotRef.current
+        if (!currentEl) return
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+        const elapsed = now - startedAt
+        const expanding = hasActiveAtlasExpandAncestor(currentEl)
+        const rect =
+          typeof currentEl.getBoundingClientRect === 'function'
+            ? currentEl.getBoundingClientRect()
+            : { width: 0, height: 0 }
+        if (
+          Math.abs(rect.width - lastRectW) < 0.25 &&
+          Math.abs(rect.height - lastRectH) < 0.25
+        ) {
+          staticFrames += 1
+        } else {
+          lastRectW = rect.width
+          lastRectH = rect.height
+          staticFrames = 0
+        }
+        if (
+          (!expanding && elapsed >= METAL_DEFER_STATIC_SCALE_TIMEOUT_MS && staticFrames >= 6) ||
+          elapsed >= METAL_DEFER_TRANSITION_TIMEOUT_MS
+        ) {
+          return
+        }
+        schedulePoll()
+      })
+    }
+
+    const shellEl =
+      typeof el.closest === 'function'
+        ? el.closest('[data-apsis-atlas-transition], [data-apsis-root-shell]')
+        : null
+    let shellObserver: MutationObserver | null = null
+    if (shellEl && typeof MutationObserver !== 'undefined') {
+      shellObserver = new MutationObserver(() => {
+        if (!tryResume()) {
+          schedulePoll()
+        }
+      })
+      shellObserver.observe(shellEl, {
+        attributes: true,
+        attributeFilter: ['data-apsis-atlas-transition'],
+      })
+    }
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        tryResume()
+      })
+      ro.observe(el)
+    }
+
+    if (!tryResume()) {
+      schedulePoll()
+    }
+
+    return () => {
+      cancelled = true
+      if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      shellObserver?.disconnect()
+      ro?.disconnect()
+    }
+  }, [supported, metalFailed, metalDeferred])
+
+  // Self-heal an already-mounted <MetalFx> instance if an ancestor expand transition or mid-animation
+  // ResizeObserver callback ever corrupted its borderRadius / backing canvas dimensions.
+  useEffect(() => {
+    if (!supported || metalFailed || metalDeferred) return
+    if (typeof window === 'undefined') return
+    const el = slotRef.current
+    if (!el) return
+
+    let cancelled = false
+    let raf1 = 0
+    let raf2 = 0
+    let distortedRetries = 0
+
+    const verifySteadyGeometry = (): void => {
+      if (cancelled) return
+      const currentEl = slotRef.current
+      if (!currentEl) return
+      if (hasActiveAtlasExpandAncestor(currentEl)) return
+      if (isMetalSlotScaleDistorted(currentEl)) {
+        if (
+          distortedRetries < MAX_VERIFY_DISTORTED_RETRIES &&
+          typeof requestAnimationFrame === 'function'
+        ) {
+          distortedRetries += 1
+          raf2 = requestAnimationFrame(() => {
+            raf2 = 0
+            verifySteadyGeometry()
+          })
+        }
+        return
+      }
+      distortedRetries = 0
+      if (
+        isMetalFxGeometryStale(currentEl) &&
+        recoveryCountRef.current < MAX_METAL_RECOVERY_ATTEMPTS
+      ) {
+        recoveryCountRef.current += 1
+        setUnderlayVisible(true)
+        setMetalMountKey(k => k + 1)
+      }
+    }
+
+    const scheduleVerify = (): void => {
+      if (cancelled) return
+      distortedRetries = 0
+      if (typeof requestAnimationFrame !== 'function') {
+        verifySteadyGeometry()
+        return
+      }
+      if (raf1 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
+      if (raf2 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
+      raf1 = requestAnimationFrame(() => {
+        raf1 = 0
+        raf2 = requestAnimationFrame(() => {
+          raf2 = 0
+          verifySteadyGeometry()
+        })
+      })
+    }
+
+    const shellEl =
+      typeof el.closest === 'function'
+        ? el.closest('[data-apsis-atlas-transition], [data-apsis-root-shell]')
+        : null
+    let shellObserver: MutationObserver | null = null
+    if (shellEl && typeof MutationObserver !== 'undefined') {
+      shellObserver = new MutationObserver(() => {
+        const currentEl = slotRef.current
+        if (!currentEl) return
+        if (!hasActiveAtlasExpandAncestor(currentEl)) {
+          scheduleVerify()
+        }
+      })
+      shellObserver.observe(shellEl, {
+        attributes: true,
+        attributeFilter: ['data-apsis-atlas-transition'],
+      })
+    }
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => {
+        scheduleVerify()
+      })
+      ro.observe(el)
+    }
+
+    return () => {
+      cancelled = true
+      if (raf1 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf1)
+      if (raf2 !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf2)
+      shellObserver?.disconnect()
+      ro?.disconnect()
+    }
+  }, [supported, metalFailed, metalDeferred, metalMountKey])
+
+  // Retire the seamless circular underlay once <MetalFx> finishes its first WebGL copy & fade-in.
+  useEffect(() => {
+    if (!underlayVisible || metalDeferred) return
+    let retired = false
+    let retireTimer: ReturnType<typeof setTimeout> | null = null
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+    let styleObserver: MutationObserver | null = null
+
+    const retireNow = (): void => {
+      if (retired) return
+      retired = true
+      if (retireTimer !== null) {
+        clearTimeout(retireTimer)
+        retireTimer = null
+      }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer)
+        fallbackTimer = null
+      }
+      styleObserver?.disconnect()
+      styleObserver = null
+      setUnderlayVisible(false)
+    }
+
+    const scheduleAfterMetalVisible = (): void => {
+      if (retired || retireTimer !== null) return
+      retireTimer = setTimeout(retireNow, METAL_UNDERLAY_RETIRE_AFTER_VISIBLE_MS)
+    }
+
+    const rootEl = findPrimaryMetalRoot(slotRef.current)
+    if (rootEl) {
+      if (rootEl.style?.visibility === 'visible') {
+        scheduleAfterMetalVisible()
+      } else if (typeof MutationObserver !== 'undefined') {
+        styleObserver = new MutationObserver(() => {
+          if (rootEl.style?.visibility === 'visible') {
+            scheduleAfterMetalVisible()
+          }
+        })
+        styleObserver.observe(rootEl, { attributes: true, attributeFilter: ['style'] })
+      }
+    }
+
+    fallbackTimer = setTimeout(retireNow, METAL_UNDERLAY_FALLBACK_RETIRE_MS)
+
+    return () => {
+      retired = true
+      if (retireTimer !== null) clearTimeout(retireTimer)
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer)
+      styleObserver?.disconnect()
+    }
+  }, [underlayVisible, metalMountKey, metalDeferred])
 
   // Track pointer Euclidean distance to button center for proximity-gated glow.
   useEffect(() => {
@@ -364,40 +760,56 @@ export function ApsisMetalSend({
       data-apsis-metal-running={running ? 'true' : 'false'}
       data-apsis-metal-paused={paused ? 'true' : 'false'}
       data-apsis-metal-glow={glowActive ? 'true' : 'false'}
+      data-apsis-metal-deferred={metalDeferred ? 'true' : undefined}
     >
       {!hasExternalKeeper && !metalFailed && <ApsisMetalContextKeeper preset={preset} />}
 
-      {supported && !metalFailed ? (
-        <MetalFxErrorBoundary fallback={fallbackButton} onError={handleMetalError}>
-          <MetalFx
-            variant="circle"
-            preset={preset}
-            theme="dark"
-            strength={strength}
-            paused={paused}
-            innerShadow
-            disableGlow={false}
-            reflectionTargets={reflectionTargets}
-            style={{
-              background: 'var(--apsis-metal-fill)',
-              borderRadius: 'var(--apsis-radius-full)',
-              color: 'var(--apsis-metal-ink)',
-            }}
-          >
-            <button
-              type="button"
-              className={styles.innerBtn}
-              aria-label={actionLabel}
-              title={title ?? actionLabel}
-              aria-busy={ariaBusy || undefined}
-              disabled={buttonDisabled}
-              onMouseDown={onMouseDown}
-              onClick={handleActionClick}
+      {supported && !metalFailed && !metalDeferred ? (
+        <>
+          {underlayVisible && (
+            <span
+              className={
+                buttonDisabled ? `${styles.underlay} ${styles.underlayDisabled}` : styles.underlay
+              }
+              data-apsis-metal-underlay="true"
+              aria-hidden="true"
             >
               {actionGlyph}
-            </button>
-          </MetalFx>
-        </MetalFxErrorBoundary>
+            </span>
+          )}
+          <MetalFxErrorBoundary fallback={fallbackButton} onError={handleMetalError}>
+            <MetalFx
+              key={metalMountKey}
+              data-apsis-metal-primary="true"
+              variant="circle"
+              preset={preset}
+              theme="dark"
+              strength={strength}
+              paused={paused}
+              innerShadow
+              disableGlow={false}
+              reflectionTargets={reflectionTargets}
+              style={{
+                background: 'var(--apsis-metal-fill)',
+                borderRadius: 'var(--apsis-radius-full)',
+                color: 'var(--apsis-metal-ink)',
+              }}
+            >
+              <button
+                type="button"
+                className={styles.innerBtn}
+                aria-label={actionLabel}
+                title={title ?? actionLabel}
+                aria-busy={ariaBusy || undefined}
+                disabled={buttonDisabled}
+                onMouseDown={onMouseDown}
+                onClick={handleActionClick}
+              >
+                {actionGlyph}
+              </button>
+            </MetalFx>
+          </MetalFxErrorBoundary>
+        </>
       ) : (
         fallbackButton
       )}

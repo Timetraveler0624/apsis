@@ -65,16 +65,90 @@ export interface AtlasDrawItemBody {
   readonly flags: number
 }
 
+export const ATLAS_BH_QUAD_RS = 14.8
+export const ATLAS_BH_DISK_OUTER_RS = 11.0
+export const ATLAS_BH_SYSTEM_RS = 0.80
+export const ATLAS_BH_GALAXY_RS = 1.32
+
 export interface AtlasDrawItemBlackHole {
   readonly kind: 'blackhole'
   readonly vz: number
   readonly ndcX: number
   readonly ndcY: number
   readonly pxR: number
+  /** World-space center of the Black Hole (synced with `BH_BASIS` archived orbits). */
+  readonly worldPos: AtlasVec3
+  /** Equivalent Schwarzschild radius (`Rs`) in world units at this framing distance. */
+  readonly worldRs: number
+  /** Screen-radius adaptive geodesic raymarch step budget for 60/144fps LOD. */
+  readonly maxSteps: number
   readonly nScreen: readonly [number, number]
   readonly diskTilt: number
   readonly diskSign: number
   readonly hover: number
+}
+
+export interface AtlasBlackHoleFrameParams {
+  readonly worldRs: number
+  readonly pxR: number
+  readonly maxSteps: number
+  readonly onScreen: boolean
+}
+
+/**
+ * Computes physical Schwarzschild Black Hole framing parameters (`worldRs`, billboard `pxR`,
+ * screen-radius adaptive raymarch step LOD, and large-radius frustum visibility) so the
+ * accretion disk (`ROUT = 11 Rs`) nests cleanly inside archived planet orbits (`r = 11.4`)
+ * in system view while scaling smoothly into a readable landmark in galaxy overview.
+ */
+export function computeBlackHoleFrameParams(input: {
+  readonly pr: AtlasProjectedPoint
+  readonly distCam: number
+  readonly isDistant: boolean
+  readonly viewportW: number
+  readonly viewportH: number
+}): AtlasBlackHoleFrameParams {
+  const { pr, distCam, isDistant, viewportW, viewportH } = input
+  const safePxPerUnit = Math.max(pr.pxPerUnit, 1e-4)
+  const offAxisBoost = 1 + 0.14 * Math.min(1.5, Math.hypot(pr.ndcX, pr.ndcY))
+
+  let worldRs: number
+  let pxR: number
+
+  if (isDistant) {
+    pxR = clamp(5.8 * pr.pxPerUnit, 16, 28)
+    worldRs = pxR / (ATLAS_BH_QUAD_RS * safePxPerUnit)
+  } else {
+    const tFar = clamp((distCam - 68) / 160, 0, 1)
+    const sFar = tFar * tFar * (3 - 2 * tFar)
+    worldRs = lerp(ATLAS_BH_SYSTEM_RS, ATLAS_BH_GALAXY_RS, sFar)
+    const rawPxR = worldRs * ATLAS_BH_QUAD_RS * pr.pxPerUnit * offAxisBoost
+    const maxQuadPx = Math.hypot(viewportW, viewportH) * 0.72
+    pxR = clamp(rawPxR, 26, maxQuadPx)
+    if (rawPxR < 26) {
+      // Keep physical raymarch scale proportional when clamped to minimum readable landmark size
+      worldRs = pxR / (ATLAS_BH_QUAD_RS * safePxPerUnit * offAxisBoost)
+    }
+  }
+
+  let maxSteps: number
+  if (pxR <= 36) {
+    maxSteps = 56
+  } else if (pxR <= 120) {
+    maxSteps = Math.round(lerp(64, 112, (pxR - 36) / 84))
+  } else {
+    maxSteps = Math.round(clamp(112 + (pxR - 120) * 0.20, 112, 188))
+  }
+
+  const pad = pxR + 40
+  const onScreen =
+    pr.visible &&
+    pr.x > -pad &&
+    pr.x < viewportW + pad &&
+    pr.y > -pad &&
+    pr.y < viewportH + pad
+
+  return { worldRs, pxR, maxSteps, onScreen }
 }
 
 export type AtlasDrawItem = AtlasDrawItemBody | AtlasDrawItemBlackHole
@@ -647,7 +721,8 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     sysDistMap.set(sys.id, distCam)
     const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
     sysProjMap.set(sys.id, pr)
-    if (!pr.visible || !pr.onScreen) continue
+    if (!pr.visible) continue
+    if (!sys.isBlackHole && !pr.onScreen) continue
 
     const isFocusedSys = activeSystemId === sys.id
     const count = sys.isBlackHole
@@ -659,15 +734,20 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const isDistant = !isFocusedSys && tier !== 'galaxy'
 
     if (sys.isBlackHole) {
+      const bhParams = computeBlackHoleFrameParams({
+        pr,
+        distCam,
+        isDistant,
+        viewportW,
+        viewportH,
+      })
+      if (!bhParams.onScreen) continue
       const viewDir = normalize3(sub3(camBasis.camPos, sys.pos))
       const sinElev = dot3(viewDir, BH_NORMAL)
       const nScrX = dot3(BH_NORMAL, camBasis.camRight)
       const nScrY = dot3(BH_NORMAL, camBasis.camUp)
       const nLen = Math.hypot(nScrX, nScrY) || 1
-      const bhWorldR = isFocusedSys ? 10.6 : isDistant ? 4.8 : 16.5
-      const pxR = isDistant
-        ? clamp(bhWorldR * pr.pxPerUnit, 14, 24)
-        : clamp(bhWorldR * pr.pxPerUnit, 24, Math.min(viewportW, viewportH) * 0.44)
+      const { pxR, worldRs, maxSteps } = bhParams
       sysPxRadiusMap.set(sys.id, pxR)
       drawList.push({
         kind: 'blackhole',
@@ -675,6 +755,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         ndcX: pr.ndcX,
         ndcY: pr.ndcY,
         pxR,
+        worldPos: sys.pos,
+        worldRs,
+        maxSteps,
         nScreen: [nScrX / nLen, nScrY / nLen],
         diskTilt: clamp(Math.abs(sinElev), 0.15, 0.94),
         diskSign: sinElev >= 0 ? 1.0 : -1.0,
@@ -685,7 +768,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         id: 'blackhole',
         x: pr.x,
         y: pr.y,
-        r: clamp(pxR * 0.46, 16, 118),
+        r: clamp(pxR * 0.44, 16, 118),
         vz: pr.vz,
         data: sys,
         isDistant,

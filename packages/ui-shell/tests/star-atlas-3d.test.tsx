@@ -3,6 +3,9 @@ import { act, createElement, useEffect } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  ATLAS_BH_DISK_OUTER_RS,
+  ATLAS_BH_GALAXY_RS,
+  ATLAS_BH_SYSTEM_RS,
   ATLAS_BLACKHOLE_ID,
   ATLAS_LOUNGE_SYSTEM_ID,
   ATLAS_MAX_OPEN_WINDOWS,
@@ -29,6 +32,7 @@ import {
   clipSegment2D,
   closeAtlasWindow,
   computeAtlasFlipTransform,
+  computeBlackHoleFrameParams,
   computeCameraBasis,
   computeDefaultAtlasWindowGeometry,
   computeGalaxyCam,
@@ -4756,5 +4760,260 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
     // Plain `ts` code fence stays a standard LoungeCodeBlock
     const plainTsBlock = bodyEl.querySelector('[data-apsis-lounge-code-block="true"][data-language="ts"]')
     expect(plainTsBlock).not.toBeNull()
+  })
+
+  it('Step 5D-V2 Round 1: Schwarzschild Black Hole framing nests inside archived orbits, scales LOD cleanly, and binds cubemap lensing uniforms', () => {
+    // 1. Physical sizing & orbit nesting check in Black Hole system view (dist = 36)
+    const sysParams = computeBlackHoleFrameParams({
+      pr: { visible: true, onScreen: true, x: 1280, y: 685, ndcX: 0, ndcY: 0, vz: 36, pxPerUnit: 44.8 },
+      distCam: 36,
+      isDistant: false,
+      viewportW: 2560,
+      viewportH: 1370,
+    })
+    expect(sysParams.worldRs).toBeCloseTo(ATLAS_BH_SYSTEM_RS, 4)
+    expect(sysParams.worldRs * ATLAS_BH_DISK_OUTER_RS).toBeLessThan(11.4) // strictly inside archived inner orbit
+    expect(sysParams.maxSteps).toBeGreaterThanOrEqual(140)
+    expect(sysParams.maxSteps).toBeLessThanOrEqual(188)
+    expect(sysParams.onScreen).toBe(true)
+
+    // 2. Smooth continuous interpolation from galaxy overview -> mid-flight -> system view
+    const midParams = computeBlackHoleFrameParams({
+      pr: { visible: true, onScreen: true, x: 1400, y: 700, ndcX: 0.1, ndcY: 0, vz: 148, pxPerUnit: 10.9 },
+      distCam: 148,
+      isDistant: false,
+      viewportW: 2560,
+      viewportH: 1370,
+    })
+    const galParams = computeBlackHoleFrameParams({
+      pr: { visible: true, onScreen: true, x: 1960, y: 720, ndcX: 0.53, ndcY: -0.05, vz: 340, pxPerUnit: 4.7 },
+      distCam: 340,
+      isDistant: false,
+      viewportW: 2560,
+      viewportH: 1370,
+    })
+    expect(midParams.worldRs).toBeGreaterThan(sysParams.worldRs)
+    expect(midParams.worldRs).toBeLessThan(galParams.worldRs)
+    expect(galParams.worldRs).toBeCloseTo(ATLAS_BH_GALAXY_RS, 3)
+    expect(galParams.maxSteps).toBeLessThan(sysParams.maxSteps)
+
+    // 3. Distant landmark uses lightweight LOD budget (56 steps)
+    const distantParams = computeBlackHoleFrameParams({
+      pr: { visible: true, onScreen: true, x: 1100, y: 400, ndcX: 0.2, ndcY: 0.1, vz: 260, pxPerUnit: 3.2 },
+      distCam: 260,
+      isDistant: true,
+      viewportW: 1440,
+      viewportH: 900,
+    })
+    expect(distantParams.maxSteps).toBe(56)
+    expect(distantParams.pxR).toBeGreaterThanOrEqual(16)
+    expect(distantParams.pxR).toBeLessThanOrEqual(28)
+
+    // 4. Large-radius near-view Black Hole panned off-center beyond -260px stays visible (no pop-out flicker)
+    const pannedOffCenter = computeBlackHoleFrameParams({
+      pr: { visible: true, onScreen: false, x: -310, y: 680, ndcX: -1.24, ndcY: 0, vz: 36, pxPerUnit: 44.8 },
+      distCam: 36,
+      isDistant: false,
+      viewportW: 2560,
+      viewportH: 1370,
+    })
+    expect(pannedOffCenter.pxR).toBeGreaterThan(400)
+    expect(pannedOffCenter.onScreen).toBe(true)
+
+    // 5. Scene planner emits full physical Black Hole draw item & WebGL2 renderer binds geodesic + skybox lensing uniforms
+    const u = buildAtlasUniverseModel({
+      sessions: [makeSession('s-arch-bh', { title: 'Archived Star', archived: true })],
+      characters: [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')],
+      labels: makeTestUniverseLabels(),
+    })
+    const bm = new Map<string, AtlasBodyOrbitState>()
+    assignSystemOrbits(u, 'partner', bm, true)
+    const bhCam = {
+      target: [...u.blackHoleSystem.pos] as [number, number, number],
+      yaw: 0.42,
+      pitch: 0.24,
+      dist: 36,
+    }
+    const camBasis = computeCameraBasis(bhCam)
+    const plan = buildAtlasSceneFramePlanFull({
+      universe: u,
+      lens: 'partner',
+      bodyPosCache: bm,
+      camBasis,
+      viewportW: 1440,
+      viewportH: 900,
+      tier: 'system',
+      activeSystemId: ATLAS_BLACKHOLE_ID,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 48,
+      timeSec: 1.5,
+      moonClock: 0,
+      warmRgb: [0.824, 0.773, 0.675],
+    })
+    const bhItem = plan.drawList.find(item => item.kind === 'blackhole')
+    expect(bhItem).toBeDefined()
+    expect(bhItem?.kind).toBe('blackhole')
+    if (bhItem?.kind === 'blackhole') {
+      expect(bhItem.worldPos).toEqual(u.blackHoleSystem.pos)
+      expect(bhItem.worldRs).toBeCloseTo(ATLAS_BH_SYSTEM_RS, 4)
+      expect(bhItem.maxSteps).toBeGreaterThanOrEqual(112)
+    }
+
+    const uniformLocs = new Map<string, { readonly name: string }>()
+    const setUniformNames = new Set<string>()
+    const bindTextureSpy = vi.fn()
+    const fakeGl = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      TEXTURE_CUBE_MAP: 0x8513,
+      TEXTURE_CUBE_MAP_POSITIVE_X: 0x8515,
+      RGBA8: 0x8058,
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      LINEAR: 0x2601,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      TEXTURE_WRAP_R: 0x8072,
+      CLAMP_TO_EDGE: 0x812f,
+      FRAMEBUFFER: 0x8d40,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      FRAMEBUFFER_COMPLETE: 0x8cd5,
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      DYNAMIC_DRAW: 0x88e8,
+      STREAM_DRAW: 0x88e0,
+      FLOAT: 0x1406,
+      DEPTH_TEST: 0x0b71,
+      BLEND: 0x0be2,
+      ONE: 1,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      TEXTURE0: 0x84c0,
+      TRIANGLE_STRIP: 5,
+      createShader: () => ({}),
+      shaderSource: vi.fn(),
+      compileShader: vi.fn(),
+      getShaderParameter: () => true,
+      deleteShader: vi.fn(),
+      createProgram: () => ({}),
+      attachShader: vi.fn(),
+      linkProgram: vi.fn(),
+      getProgramParameter: () => true,
+      deleteProgram: vi.fn(),
+      getUniformLocation: (_prog: unknown, name: string) => {
+        let loc = uniformLocs.get(name)
+        if (!loc) {
+          loc = { name }
+          uniformLocs.set(name, loc)
+        }
+        return loc
+      },
+      getAttribLocation: () => 0,
+      createTexture: () => ({}),
+      bindTexture: bindTextureSpy,
+      texImage2D: vi.fn(),
+      texParameteri: vi.fn(),
+      deleteTexture: vi.fn(),
+      createFramebuffer: () => ({}),
+      bindFramebuffer: vi.fn(),
+      framebufferTexture2D: vi.fn(),
+      checkFramebufferStatus: () => 0x8cd5,
+      deleteFramebuffer: vi.fn(),
+      createBuffer: () => ({}),
+      bindBuffer: vi.fn(),
+      bufferData: vi.fn(),
+      bufferSubData: vi.fn(),
+      deleteBuffer: vi.fn(),
+      createVertexArray: () => ({}),
+      bindVertexArray: vi.fn(),
+      deleteVertexArray: vi.fn(),
+      enableVertexAttribArray: vi.fn(),
+      vertexAttribPointer: vi.fn(),
+      vertexAttribDivisor: vi.fn(),
+      viewport: vi.fn(),
+      disable: vi.fn(),
+      enable: vi.fn(),
+      blendFunc: vi.fn(),
+      useProgram: vi.fn(),
+      activeTexture: vi.fn(),
+      uniform1i: (loc: { name: string } | null) => {
+        if (loc) setUniformNames.add(loc.name)
+      },
+      uniform1f: (loc: { name: string } | null) => {
+        if (loc) setUniformNames.add(loc.name)
+      },
+      uniform2f: (loc: { name: string } | null) => {
+        if (loc) setUniformNames.add(loc.name)
+      },
+      uniform2fv: (loc: { name: string } | null) => {
+        if (loc) setUniformNames.add(loc.name)
+      },
+      uniform3fv: (loc: { name: string } | null) => {
+        if (loc) setUniformNames.add(loc.name)
+      },
+      drawArrays: vi.fn(),
+      drawArraysInstanced: vi.fn(),
+    }
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: (kind: string) => (kind === 'webgl2' ? fakeGl : null),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as HTMLCanvasElement
+    const renderer = createAtlasCosmosRenderer(fakeCanvas)
+    expect(
+      renderer.render({
+        pixelWidth: 1440,
+        pixelHeight: 900,
+        cssWidth: 1440,
+        cssHeight: 900,
+        camBasis,
+        skyPalette: resolveAtlasSkyPalette('nord'),
+        baseRgb: [0.18, 0.204, 0.251],
+        warmRgb: [0.824, 0.773, 0.675],
+        timeSec: 1.5,
+        reducedMotion: false,
+        bhPull: 0.4,
+        bhDanger: 0.0,
+        drawList: plan.drawList,
+        dustInstances: plan.dustInstances,
+      }),
+    ).toBe(true)
+
+    for (const requiredUniform of [
+      'uCamPos',
+      'uBhPos',
+      'uBhRs',
+      'uBhX',
+      'uBhY',
+      'uBhZ',
+      'uSteps',
+      'uUseSkyCube',
+      'uSkyCube',
+    ]) {
+      expect(setUniformNames.has(requiredUniform)).toBe(true)
+    }
+    // Skybox pass + Black Hole lensing pass both bind & cleanly unbind TEXTURE_CUBE_MAP
+    const unbinds = bindTextureSpy.mock.calls.filter(call => call[1] === null)
+    expect(unbinds.length).toBeGreaterThanOrEqual(2)
+    renderer.dispose()
+
+    // 6. Shader physics contract check
+    const rendererSrc = readFileSync(
+      new URL('../src/client/atlas/atlasWebGLRenderer.ts', import.meta.url),
+      'utf8',
+    )
+    expect(rendererSrc).toContain('1.5 * h2 / (r2 * r2 * r)')
+    expect(rendererSrc).toContain('R_BOUND')
+    expect(rendererSrc).toContain('texture(uSkyCube, rdLens)')
   })
 })

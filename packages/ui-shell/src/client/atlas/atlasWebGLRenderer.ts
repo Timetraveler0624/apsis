@@ -4,11 +4,22 @@ import {
   type AtlasDrawItem,
   type AtlasDustInstance,
 } from './atlasCameraAndOrbits.js'
-import { ATLAS_CHROME_RGB, TAN_HALF_FOV, formatCanvasRgba } from './atlasMath.js'
+import { ATLAS_CHROME_RGB, BH_BASIS, BH_NORMAL, TAN_HALF_FOV, formatCanvasRgba } from './atlasMath.js'
 import type { AtlasCameraBasis, AtlasRgb01, AtlasSkyPalette } from './atlasTypes.js'
 
 const MAX_DUST_INSTANCES = 2400
 const SKY_CUBE_SIZE = 768
+
+// Right-handed orthonormal basis for the Black Hole local accretion-disk frame:
+// X = BH_BASIS.u, Y = BH_NORMAL (disk normal), Z = -BH_BASIS.v  =>  X x Y = Z (det = +1)
+// Synced 1:1 with archived session planet orbits along BH_BASIS.
+const BH_LOCAL_X: readonly [number, number, number] = BH_BASIS.u
+const BH_LOCAL_Y: readonly [number, number, number] = BH_NORMAL
+const BH_LOCAL_Z: readonly [number, number, number] = [
+  -BH_BASIS.v[0],
+  -BH_BASIS.v[1],
+  -BH_BASIS.v[2],
+]
 
 // Pass 1A: One-shot offscreen 360° EVE spherical nebula & pinpoint stars baker (6 cubemap faces)
 const SKY_VERT_SRC = `#version 300 es
@@ -211,142 +222,316 @@ void main() {
   fragColor = vec4(col, 1.0);
 }`
 
-// Pass 2: Seamless 360° view-angle-reactive relativistic Black Hole (continuous rotated Cartesian spirals — zero atan seam)
+// Pass 2: True 3D Schwarzschild geodesic raymarched Black Hole
+// - Exact perspective camera rays matching Pass 1B skybox for mathematically seamless Einstein-ring lensing
+// - Right-handed BH local frame synced 1:1 with archived planet orbits (BH_BASIS)
+// - Bounding-sphere analytic jump + screen-radius adaptive step LOD for locked 60/144fps
+// - Apsis-harmonized Mode C warm champagne-to-amber relativistic accretion disk (luminance Doppler beaming)
 const BH_VERT_SRC = `#version 300 es
 in vec2 aPos;
-out vec2 vUv;
+out vec2 vLocal;
+out vec2 vNdc;
 uniform vec2 uCenterNdc;
 uniform vec2 uHalfSizeNdc;
 void main() {
-  vUv = aPos * 0.5 + 0.5;
-  vec2 pos = uCenterNdc + aPos * uHalfSizeNdc;
-  gl_Position = vec4(pos, 0.0, 1.0);
+  vLocal = aPos;
+  vec2 ndc = uCenterNdc + aPos * uHalfSizeNdc;
+  vNdc = ndc;
+  gl_Position = vec4(ndc, 0.0, 1.0);
 }`
 
 const BH_FRAG_SRC = `#version 300 es
 precision highp float;
-in vec2 vUv;
+in vec2 vLocal;
+in vec2 vNdc;
 out vec4 fragColor;
+
+uniform vec3 uCamPos;
+uniform vec3 uCamRight;
+uniform vec3 uCamUp;
+uniform vec3 uCamFwd;
+uniform float uAspect;
+uniform float uTanHalfFov;
+uniform vec3 uBhPos;
+uniform float uBhRs;
+uniform vec3 uBhX;
+uniform vec3 uBhY;
+uniform vec3 uBhZ;
 uniform float uTime;
 uniform float uPull;
 uniform float uDanger;
 uniform float uHover;
-uniform vec2 uDiskNormalScreen;
-uniform float uDiskTilt;
-uniform float uDiskSign;
+uniform float uSteps;
+uniform float uUseSkyCube;
+uniform samplerCube uSkyCube;
 uniform vec3 uBaseCol;
 uniform vec3 uWarmCol;
 
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+const float RIN = 3.0;       // ISCO: 3 Schwarzschild radii (Rs = 1)
+const float ROUT = 11.0;     // Outer accretion disk radius (Rs)
+const float R_BOUND = 24.0;  // Strong-gravity integration sphere radius (Rs)
+
+float hash13(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
 }
-float noise(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
+
+float noise3(vec3 x) {
+  vec3 i = floor(x);
+  vec3 f = fract(x);
   f = f * f * (3.0 - 2.0 * f);
   return mix(
-    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-    f.y
+    mix(
+      mix(hash13(i), hash13(i + vec3(1.0, 0.0, 0.0)), f.x),
+      mix(hash13(i + vec3(0.0, 1.0, 0.0)), hash13(i + vec3(1.0, 1.0, 0.0)), f.x),
+      f.y
+    ),
+    mix(
+      mix(hash13(i + vec3(0.0, 0.0, 1.0)), hash13(i + vec3(1.0, 0.0, 1.0)), f.x),
+      mix(hash13(i + vec3(0.0, 1.0, 1.0)), hash13(i + vec3(1.0, 1.0, 1.0)), f.x),
+      f.y
+    ),
+    f.z
   );
 }
-float fbm(vec2 p) {
-  float v = 0.0, a = 0.52;
-  mat2 m = mat2(0.82, 0.57, -0.57, 0.82);
+
+float fbm3(vec3 p) {
+  float a = 0.5;
+  float s = 0.0;
   for (int i = 0; i < 4; i++) {
-    v += a * noise(p);
-    p = m * p * 2.04;
+    s += a * noise3(p);
+    p = p * 2.03 + vec3(1.7, 9.2, 3.1);
     a *= 0.5;
   }
-  return v;
+  return s;
 }
-float diskFilaments(vec2 q, float r, float spin) {
-  float twist1 = 3.2 / max(r + 0.14, 0.22) - uTime * spin * 0.68;
-  float c1 = cos(twist1), s1 = sin(twist1);
-  vec2 sp1 = mat2(c1, -s1, s1, c1) * q;
 
-  float twist2 = 5.4 / max(r + 0.18, 0.24) - uTime * spin * 1.05;
-  float c2 = cos(twist2), s2 = sin(twist2);
-  vec2 sp2 = mat2(c2, -s2, s2, c2) * q;
+vec4 evalDisk(vec3 p, vec3 rd, float r, float detailLod, vec3 warmLin) {
+  // Right-handed local frame: X = BH_BASIS.u, Y = BH_NORMAL, Z = -BH_BASIS.v
+  // Matching archived planet prograde rotation: phi = atan(-p.z, p.x), tangent = (p.z, 0, -p.x)
+  float phi = atan(-p.z, p.x);
+  float spinRate = 0.85 + uHover * 0.18 + uPull * 0.48 + uDanger * 0.58;
+  // Pure Keplerian differential shear + gentle logarithmic spiral pitch (zero artificial sine bands)
+  float ang = phi - uTime * spinRate * pow(r, -1.5) + 0.32 * log(max(r, 1.0));
+  vec2 q = vec2(cos(ang), sin(ang));
 
-  float n1 = fbm(sp1 * 5.2 + vec2(r * 3.2, -r * 1.8));
-  float n2 = fbm(sp2 * 9.8 + vec2(-r * 2.4, r * 4.1));
-  float rings = 0.56 + 0.44 * sin(r * 34.0 + n1 * 4.8 - uTime * 0.72);
-  return clamp((n1 * 0.56 + n2 * 0.44) * rings, 0.0, 1.0);
+  float f1 = fbm3(vec3(q * 1.55, r * 1.38));
+  float f2 = detailLod > 0.05 ? fbm3(vec3(q * 3.85, r * 4.40)) : f1;
+  float streak = mix(f1 * 1.10, f1 * 0.68 + f2 * 0.54, 0.30 + 0.70 * detailLod);
+  float dens = clamp(0.10 + pow(clamp(streak, 0.0, 1.5), 1.24) * 1.28, 0.0, 1.70);
+
+  // Peak-normalized thin accretion disk radiative flux (Novikov-Thorne approximation)
+  float x = max(r / RIN, 1.0001);
+  float F = pow(x, -3.0) * (1.0 - inversesqrt(x)) / 0.0567;
+  float innerSoft = smoothstep(RIN * 0.96, RIN * 1.12, r);
+  float outerFade = smoothstep(ROUT, ROUT * 0.54, r);
+  float fade = innerSoft * outerFade;
+
+  // Special + general relativistic Doppler beaming and gravitational redshift
+  float v = min(sqrt(0.5 / max(r - 1.0, 0.2)), 0.92);
+  vec3 tang = normalize(vec3(p.z, 0.0, -p.x));
+  float gam = inversesqrt(max(0.05, 1.0 - v * v));
+  float dop = 1.0 / (gam * max(0.22, 1.0 - dot(tang * v, -rd)));
+  float g = dop * sqrt(max(0.05, 1.0 - 1.0 / r));
+
+  // Apsis-harmonized Mode C palette:
+  // rich dark caramel-amber outer wisps -> warm amber-gold mid disk -> luminous champagne-ivory inner crest
+  vec3 outerBronze = vec3(0.46, 0.19, 0.055);
+  vec3 midAmber = mix(vec3(0.80, 0.43, 0.15), warmLin * 0.88, 0.18);
+  vec3 hotChampagne = mix(warmLin * 1.14, vec3(1.0, 0.90, 0.73), 0.68);
+
+  float s = clamp(pow(F, 0.36), 0.0, 1.0);
+  vec3 pal = mix(outerBronze, midAmber, smoothstep(0.0, 0.42, s));
+  pal = mix(pal, hotChampagne, smoothstep(0.28, 1.0, s));
+
+  // Interactive drag feedback: warm gold boost on archive pull, crimson redshift on danger
+  vec3 pullGold = mix(warmLin * 1.22, vec3(1.0, 0.84, 0.54), 0.54);
+  vec3 dangerCrimson = vec3(0.88, 0.18, 0.21);
+  pal = mix(pal, pullGold, uPull * 0.36);
+  pal = mix(pal, dangerCrimson, uDanger * 0.80);
+
+  float boost = 0.98 + uHover * 0.18 + uPull * 0.32 + uDanger * 0.28;
+  // Mode C: pure relativistic luminance beaming (luminous approaching crest, deep bronze receding wing)
+  float beaming = pow(clamp(g, 0.22, 2.45), 2.85);
+  vec3 emit = pal * F * beaming * dens * 1.08 * boost;
+  float alpha = clamp(F * 1.32 * dens * (0.76 + 0.24 * clamp(g, 0.35, 1.55)), 0.0, 0.95) * fade;
+  return vec4(emit * fade, alpha);
 }
+
 void main() {
-  vec2 p = (vUv - 0.5) * 2.0;
-  // Lossless transparent-corner early discard: edgeFade is strictly 0.0 for length(p) >= 0.99
-  float pLen = length(p);
-  if (pLen > 0.99) discard;
+  float pLen = length(vLocal);
+  vec3 rdWorld = normalize(
+    uCamFwd
+    + uCamRight * (vNdc.x * uAspect * uTanHalfFov)
+    + uCamUp * (vNdc.y * uTanHalfFov)
+  );
+  vec3 relWorld = (uCamPos - uBhPos) / max(uBhRs, 1e-4);
+  vec3 pos = vec3(dot(relWorld, uBhX), dot(relWorld, uBhY), dot(relWorld, uBhZ));
+  vec3 vel = normalize(vec3(dot(rdWorld, uBhX), dot(rdWorld, uBhY), dot(rdWorld, uBhZ)));
 
-  vec2 n2 = normalize(uDiskNormalScreen);
-  vec2 t2 = vec2(n2.y, -n2.x);
-  vec2 pr = vec2(dot(p, t2), dot(p, n2));
+  // Conserved specific angular momentum squared h^2 = |pos x vel|^2 = impact parameter b^2
+  vec3 hv = cross(pos, vel);
+  float h2 = dot(hv, hv);
+  float bRs = sqrt(max(0.0, h2));
+  // Compute screen-space derivative before any non-uniform discard for artifact-free 1px AA
+  float bFw = max(fwidth(bRs), 0.015);
 
-  float dist = length(pr);
-  float shadowR = 0.235;
-  float speed = 0.40 + uPull * 0.85 + uDanger * 0.65 + uHover * 0.22;
-  float boost = 0.94 + uHover * 0.28 + uPull * 0.60 + uDanger * 0.45;
+  if (pLen > 1.0) discard;
 
-  float edgeView = 1.0 - smoothstep(0.16, 0.85, uDiskTilt);
-  float haloBand = exp(-pow((dist - 0.325) / (0.115 + edgeView * 0.045), 2.0));
-  float outerHalo = exp(-pow((dist - 0.45) / 0.19, 2.0)) * 0.34;
-  float archWeight = mix(0.82, 0.48 + 0.72 * abs(pr.y) / max(dist, 0.001), edgeView);
-  float haloEnvelope = (haloBand + outerHalo) * archWeight;
-  // Lossless skip: keep full 4-octave filaments everywhere halo contributes
-  float archTex = haloEnvelope > 0.001
-    ? diskFilaments(vec2(pr.x * 1.04, pr.y * 1.14), dist, speed * 0.92)
-    : 0.0;
-  float lensedHalo = haloEnvelope * (0.40 + 0.90 * archTex);
+  // Analytic jump to strong-gravity bounding sphere (conserves h^2 exactly, skips empty vacuum)
+  float r0 = length(pos);
+  float rStart = min(r0, R_BOUND);
+  float maxEscapeR = max(R_BOUND, r0 + 2.0);
+  if (r0 > R_BOUND) {
+    float tc = -dot(pos, vel);
+    if (h2 >= R_BOUND * R_BOUND || tc <= 0.0) discard;
+    float tEnter = tc - sqrt(max(0.0, R_BOUND * R_BOUND - h2));
+    pos += vel * max(0.0, tEnter);
+    maxEscapeR = R_BOUND + 1.5;
+  }
+  // Exact analytical capture impact parameter for effective potential V(r) = h^2/(2r^2)*(1 - 1/r)
+  float rSafe = max(rStart, 1.5);
+  float bCrit = inversesqrt(2.0 / 13.5 + 1.0 / (rSafe * rSafe * rSafe));
 
-  float yStretch = 1.0 / clamp(uDiskTilt, 0.15, 0.95);
-  vec2 eq = vec2(pr.x * 0.94, pr.y * yStretch);
-  float eqR = length(eq);
-  float eqInner = smoothstep(0.22, 0.30, eqR);
-  float eqOuter = 1.0 - smoothstep(0.36, 0.98, eqR);
-  float frontMask = smoothstep(-0.07, 0.08, -pr.y * uDiskSign);
-  float backVisible = smoothstep(shadowR - 0.012, shadowR + 0.032, dist);
-  float eqMask = mix(backVisible, 1.0, frontMask);
-  float eqEnvelope = eqInner * eqOuter * eqMask;
-  // Lossless skip: keep full 4-octave filaments everywhere equatorial accretion disk contributes
-  float eqTex = eqEnvelope > 0.001 ? diskFilaments(eq, eqR, speed * 1.18) : 0.0;
-  float eqDisk = eqEnvelope * (0.42 + 0.96 * eqTex) * 1.22;
+  vec3 warmLin = pow(clamp(uWarmCol, 0.0, 1.0), vec3(2.2));
+  float detailLod = smoothstep(56.0, 128.0, uSteps);
 
-  float photonRing = exp(-pow((dist - (shadowR + 0.010)) / 0.009, 2.0)) * 1.05;
-  float innerGlow = exp(-pow((dist - (shadowR + 0.034)) / 0.056, 2.0)) * 0.34;
+  vec3 diskLin = vec3(0.0);
+  float diskAlpha = 0.0;
+  bool hole = false;
+  int diskHits = 0;
+  int maxN = int(uSteps);
 
-  float doppler = clamp(0.78 - pr.x * 0.52, 0.40, 1.26);
-  float energy = (lensedHalo * 0.56 + eqDisk + photonRing * 0.88 + innerGlow) * doppler * boost;
+  for (int i = 0; i < 208; i++) {
+    if (i >= maxN) break;
+    float r2 = dot(pos, pos);
+    float r = sqrt(r2);
+    if (r < 1.02) {
+      hole = true;
+      break;
+    }
+    if (r > maxEscapeR && dot(pos, vel) > 0.0) {
+      break;
+    }
+    float dt = clamp(0.044 * r, 0.015, 0.82);
+    // Midpoint (RK2) geodesic step for accurate photon-sphere bending & zero boundary speckle
+    vec3 acc0 = (-1.5 * h2 / (r2 * r2 * r)) * pos;
+    vec3 midPos = pos + (vel + 0.5 * acc0 * dt) * (0.5 * dt);
+    float mr2 = max(dot(midPos, midPos), 0.25);
+    float mr = sqrt(mr2);
+    vec3 accMid = (-1.5 * h2 / (mr2 * mr2 * mr)) * midPos;
+    vec3 nvel = vel + accMid * dt;
+    vec3 npos = pos + (vel + 0.5 * accMid * dt) * dt;
 
-  vec3 coolSilver = vec3(0.78, 0.84, 0.90);
-  vec3 dimSlate = vec3(0.42, 0.49, 0.58);
-  vec3 dangerCol = vec3(0.82, 0.40, 0.44);
+    // Exact single-trigger equatorial plane intersection
+    if ((pos.y > 0.0 && npos.y <= 0.0) || (pos.y < 0.0 && npos.y >= 0.0)) {
+      float denom = pos.y - npos.y;
+      if (abs(denom) > 1e-6) {
+        vec3 hp = mix(pos, npos, pos.y / denom);
+        float rh = length(hp.xz);
+        if (rh > RIN * 0.96 && rh < ROUT) {
+          // Attenuate 3rd+ grazing orbit crossings right on the discrete shadow rim where
+          // the continuous analytical photon ring takes over seamlessly (zero rim speckle)
+          float hitAtten = diskHits >= 2 ? smoothstep(bCrit, bCrit + max(0.12, bFw * 2.2), bRs) : 1.0;
+          if (hitAtten > 0.01) {
+            vec4 d = evalDisk(hp, normalize(nvel), rh, detailLod, warmLin);
+            diskLin += (1.0 - diskAlpha) * d.rgb * hitAtten;
+            diskAlpha += (1.0 - diskAlpha) * d.a * hitAtten;
+            diskHits += 1;
+            if (diskAlpha > 0.992) break;
+          }
+        }
+      }
+    }
+    pos = npos;
+    vel = nvel;
+  }
 
-  float warmMix = clamp((0.34 - pr.x * 0.44) * 0.58 + uPull * 0.38, 0.0, 0.78);
-  vec3 diskCol = mix(dimSlate, coolSilver, clamp(energy * 0.94, 0.0, 1.0));
-  diskCol = mix(diskCol, uWarmCol, warmMix * 0.64);
-  diskCol = mix(diskCol, dangerCol, uDanger * 0.74);
+  float edgeFade = 1.0 - smoothstep(0.84, 0.995, pLen);
 
-  float coreShadow = 1.0 - smoothstep(shadowR - 0.022, shadowR + 0.016, dist);
-  vec3 shadowCol = uBaseCol * 0.11;
-  float frontPass = eqDisk * frontMask * 0.84;
+  // Continuous, analytical higher-order photon ring hugging bCrit (zero discrete pixel speckle at any zoom)
+  float db = bRs - bCrit;
+  float ringWidth = max(0.068, bFw * 1.25);
+  float photonRing = exp(-pow(max(db, 0.0) / ringWidth, 2.0))
+    * smoothstep(-bFw * 0.9, bFw * 0.65, db);
+  float photonHalo = exp(-pow(max(db, 0.0) / max(0.30, bFw * 2.6), 2.0))
+    * smoothstep(-bFw * 0.5, bFw * 1.2, db) * 0.22;
+  float pGlow = (photonRing * 0.78 + photonHalo) * (0.76 + uHover * 0.20 + uPull * 0.34 + uDanger * 0.44);
+  if (pGlow > 0.002) {
+    vec3 ringTint = mix(
+      mix(warmLin * 1.16, vec3(1.0, 0.91, 0.75), 0.62),
+      vec3(0.94, 0.22, 0.24),
+      uDanger * 0.82
+    );
+    diskLin += (1.0 - diskAlpha * 0.72) * ringTint * pGlow;
+    diskAlpha = clamp(diskAlpha + pGlow * 0.56 * (1.0 - diskAlpha), 0.0, 0.99);
+  }
 
-  float edgeFade = 1.0 - smoothstep(0.56, 0.99, pLen);
-  vec3 lightRGB = diskCol * energy * 0.82;
-  float lightAlpha = clamp(energy * 0.66, 0.0, 0.92);
+  // Subtle physical Einstein-ring gravitational lensing strictly inside the strong-field cavity (b < 6.4 Rs)
+  // Using true deflected sky direction without radial reverse-warp avoids any outer bubble silhouette
+  // and keeps background archived orbit rings 100% intact.
+  vec3 lensedSky = uBaseCol * 0.08;
+  float lensAlpha = 0.0;
+  if (!hole && diskAlpha < 0.992 && uUseSkyCube > 0.5 && bRs < 6.4) {
+    vec3 velNorm = normalize(vel);
+    vec3 rdLens = normalize(uBhX * velNorm.x + uBhY * velNorm.y + uBhZ * velNorm.z);
+    float deflect = length(rdLens - rdWorld);
+    float cavityMask = smoothstep(6.4, 2.85, bRs);
+    float deflectMask = smoothstep(0.20, 0.78, deflect);
+    lensAlpha = cavityMask * cavityMask * deflectMask * edgeFade * 0.92;
+    if (lensAlpha > 0.004) {
+      vec4 sky = texture(uSkyCube, rdLens);
+      vec3 sCol = sky.rgb;
+      if (sky.a > 0.01) {
+        float shimmer = 0.88 + 0.12 * sin(uTime * 1.45 + dot(rdLens, vec3(71.3, 113.7, 53.1)));
+        sCol *= mix(1.0, shimmer, sky.a);
+      }
+      // Identical screen-space vignette as Pass 1B for mathematically seamless blend
+      float vig = 1.0 - dot(vNdc * vec2(0.58, 0.46), vNdc * vec2(0.58, 0.46)) * 0.42;
+      lensedSky = sCol * clamp(vig, 0.72, 1.04);
+    }
+  }
 
-  float shadowAlpha = coreShadow * 0.96;
-  float outAlpha = clamp(max(shadowAlpha, lightAlpha) * edgeFade, 0.0, 1.0);
-  vec3 outRGB = mix(lightRGB, shadowCol + diskCol * frontPass * 0.76, coreShadow * 0.92);
+  // Unpremultiplied filmic tone-mapping exclusively on physical disk radiance so faint outer wisps
+  // dissolve smoothly into the sRGB canvas with zero gamma-lifted gray halo
+  float effDiskAlpha = clamp(diskAlpha * edgeFade, 0.0, 1.0);
+  vec3 diskSurfLin = diskLin / max(diskAlpha, 0.025);
+  vec3 diskSurfSrgb = pow(max(1.0 - exp(-diskSurfLin * 1.12), vec3(0.0)), vec3(1.0 / 2.2));
+  vec3 premulDisk = diskSurfSrgb * effDiskAlpha;
 
-  float horizonRing = exp(-pow((dist - 0.74) / 0.014, 2.0)) * (uPull * 0.58 + uDanger * 0.34);
-  vec3 ringCol = mix(uWarmCol, dangerCol, uDanger);
-  outRGB += ringCol * horizonRing;
-  outAlpha = clamp(outAlpha + horizonRing * 0.75, 0.0, 1.0);
+  // Sub-pixel anti-aliased event horizon shadow (matches exact analytical capture radius at any r0)
+  float shadowEdge = hole
+    ? 1.0
+    : smoothstep(bCrit + bFw * 0.75, bCrit - bFw * 0.45, bRs);
+  shadowEdge *= 1.0 - smoothstep(0.88, 0.995, pLen);
 
-  fragColor = vec4(outRGB * outAlpha, outAlpha);
+  vec3 voidCol = uBaseCol * 0.022;
+  float bgOcc = max(shadowEdge, lensAlpha);
+  vec3 bgCol = mix(lensedSky, voidCol, clamp(shadowEdge / max(bgOcc, 1e-4), 0.0, 1.0));
+
+  float outAlpha = 1.0 - (1.0 - effDiskAlpha) * (1.0 - bgOcc);
+  vec3 outPremul = premulDisk + (1.0 - effDiskAlpha) * bgOcc * bgCol;
+
+  // Restrained gravitational capture / singularity feedback hairline while dragging planets
+  if (uPull > 0.01 || uDanger > 0.01) {
+    float capW = max(0.075, bFw * 1.35);
+    float captureRing = exp(-pow((bRs - 11.2) / capW, 2.0)) * (uPull * 0.28 + uDanger * 0.16);
+    float dangerRing = exp(-pow((bRs - (bCrit + 0.16)) / max(0.085, bFw * 1.5), 2.0)) * uDanger * 0.48;
+    float ringEnergy = (captureRing + dangerRing) * edgeFade;
+    vec3 ringCol = mix(uWarmCol, vec3(0.88, 0.34, 0.38), uDanger);
+    outPremul += ringCol * ringEnergy;
+    outAlpha = clamp(outAlpha + ringEnergy * 0.48, 0.0, 1.0);
+  }
+
+  // Subtle 8-bit dither only on visible pixels to keep dark gradients band-free
+  if (outAlpha > 0.01) {
+    float dither = (hash13(vec3(gl_FragCoord.xy, fract(uTime) * 91.0)) - 0.5) / 255.0;
+    outPremul = max(outPremul + dither * outAlpha, vec3(0.0));
+  }
+
+  if (outAlpha <= 0.001) discard;
+  fragColor = vec4(outPremul, clamp(outAlpha, 0.0, 1.0));
 }`
 
 // Pass 3: Unified celestial shader (0 = star singularity, 1 = Fresnel optical glass planet, 2 = artifact moons)
@@ -1051,13 +1236,24 @@ function initGlResources(canvas: HTMLCanvasElement): GlResources | null {
     bhU: buildUniformMap(gl, bhProg, [
       'uCenterNdc',
       'uHalfSizeNdc',
+      'uCamPos',
+      'uCamRight',
+      'uCamUp',
+      'uCamFwd',
+      'uAspect',
+      'uTanHalfFov',
+      'uBhPos',
+      'uBhRs',
+      'uBhX',
+      'uBhY',
+      'uBhZ',
       'uTime',
       'uPull',
       'uDanger',
       'uHover',
-      'uDiskNormalScreen',
-      'uDiskTilt',
-      'uDiskSign',
+      'uSteps',
+      'uUseSkyCube',
+      'uSkyCube',
       'uBaseCol',
       'uWarmCol',
     ]),
@@ -1425,18 +1621,37 @@ export function createAtlasCosmosRenderer(
           gl.useProgram(bhProg)
           lastProg = bhProg
         }
+        const canLensSky = hasBakedCube && skyCubeTex !== null
+        if (canLensSky) {
+          gl.activeTexture(gl.TEXTURE0)
+          gl.bindTexture(gl.TEXTURE_CUBE_MAP, skyCubeTex)
+          gl.uniform1i(bhU.uSkyCube ?? null, 0)
+        }
         gl.uniform2f(bhU.uCenterNdc ?? null, item.ndcX, item.ndcY)
         gl.uniform2f(bhU.uHalfSizeNdc ?? null, halfW, halfH)
+        gl.uniform3fv(bhU.uCamPos ?? null, camBasis.camPos)
+        gl.uniform3fv(bhU.uCamRight ?? null, camBasis.camRight)
+        gl.uniform3fv(bhU.uCamUp ?? null, camBasis.camUp)
+        gl.uniform3fv(bhU.uCamFwd ?? null, camBasis.camFwd)
+        gl.uniform1f(bhU.uAspect ?? null, aspect)
+        gl.uniform1f(bhU.uTanHalfFov ?? null, TAN_HALF_FOV)
+        gl.uniform3fv(bhU.uBhPos ?? null, item.worldPos)
+        gl.uniform1f(bhU.uBhRs ?? null, item.worldRs)
+        gl.uniform3fv(bhU.uBhX ?? null, BH_LOCAL_X)
+        gl.uniform3fv(bhU.uBhY ?? null, BH_LOCAL_Y)
+        gl.uniform3fv(bhU.uBhZ ?? null, BH_LOCAL_Z)
         gl.uniform1f(bhU.uTime ?? null, animTime)
         gl.uniform1f(bhU.uPull ?? null, bhPull)
         gl.uniform1f(bhU.uDanger ?? null, bhDanger)
         gl.uniform1f(bhU.uHover ?? null, item.hover)
-        gl.uniform2fv(bhU.uDiskNormalScreen ?? null, item.nScreen)
-        gl.uniform1f(bhU.uDiskTilt ?? null, item.diskTilt)
-        gl.uniform1f(bhU.uDiskSign ?? null, item.diskSign)
+        gl.uniform1f(bhU.uSteps ?? null, item.maxSteps)
+        gl.uniform1f(bhU.uUseSkyCube ?? null, canLensSky ? 1.0 : 0.0)
         gl.uniform3fv(bhU.uBaseCol ?? null, baseRgb)
         gl.uniform3fv(bhU.uWarmCol ?? null, warmRgb)
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+        if (canLensSky) {
+          gl.bindTexture(gl.TEXTURE_CUBE_MAP, null)
+        }
       } else {
         if (lastProg !== bodyProg) {
           gl.useProgram(bodyProg)

@@ -1069,8 +1069,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       ).length
       targetCamRef.current = {
         target: [sys.pos[0], sys.pos[1], sys.pos[2]],
-        yaw: opts?.yaw ?? (isBh ? 0.42 : targetCamRef.current.yaw),
-        pitch: opts?.pitch ?? (isBh ? 0.24 : 0.46),
+        yaw: opts?.yaw ?? (isBh ? 0.40 : targetCamRef.current.yaw),
+        pitch: opts?.pitch ?? (isBh ? 0.52 : 0.46),
         dist: isBh ? 36 : sysCount > MAX_INNER_PLANETS ? 54 : 44,
       }
       if (!opts?.silent) {

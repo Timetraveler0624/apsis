@@ -117,7 +117,7 @@ export function hashString32(input: string): number {
 }
 
 /** Shared Black Hole accretion disk plane normal (synced between WebGL2 shader and archived planet orbits). */
-export const BH_NORMAL: AtlasVec3 = normalize3([0.20, 0.94, 0.27])
+export const BH_NORMAL: AtlasVec3 = normalize3([0.08, 0.935, -0.345])
 export const BH_BASIS: AtlasOrbitBasis = makeOrthonormalBasis(BH_NORMAL)
 
 const CSS_RGB_CACHE = new Map<string, AtlasRgb01>()

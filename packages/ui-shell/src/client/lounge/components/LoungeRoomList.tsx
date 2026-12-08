@@ -14,6 +14,8 @@ export interface LoungeRoomListProps {
   readonly openingRoomId: string | null
   readonly available: boolean
   readonly refreshing?: boolean
+  /** Normalized Lounge room session IDs currently holding non-empty unsent drafts (`W-10`). */
+  readonly draftRoomIds?: ReadonlySet<string>
   readonly onSelectRoom: (room: LoungeRoomSummary) => void
   readonly onStartCreate: () => void
   readonly onRefresh?: () => void
@@ -32,12 +34,19 @@ function matchesRoomQuery(room: LoungeRoomSummary, query: string): boolean {
   )
 }
 
+const LOUNGE_DRAFT_PENCIL_ICON = (
+  <svg viewBox="0 0 24 24" className={css.draftIconSvg} aria-hidden="true">
+    <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+  </svg>
+)
+
 export function LoungeRoomList({
   rooms,
   activeRoomId,
   createMode,
   openingRoomId,
   available,
+  draftRoomIds,
   onSelectRoom,
   onStartCreate,
   t,
@@ -119,6 +128,11 @@ export function LoungeRoomList({
               const roomNorm = normalizeApsisSessionId(room.sessionId)
               const active = !createMode && Boolean(activeNorm) && roomNorm === activeNorm
               const isOpening = Boolean(openingNorm) && roomNorm === openingNorm
+              const hasDraft = Boolean(
+                draftRoomIds &&
+                  (draftRoomIds.has(room.sessionId) ||
+                    (roomNorm.length > 0 && draftRoomIds.has(roomNorm))),
+              )
               const relayActive = isRoomRelayActive(room.relay)
               const phaseKey = relayActive ? relayPhaseBadgeKey(room.relay.phase) : null
               const displayTitle = room.title.trim() || t('lounge.common.untitledRoom')
@@ -132,6 +146,7 @@ export function LoungeRoomList({
                   data-active={active ? 'true' : 'false'}
                   data-room-state={room.state}
                   data-relay-active={relayActive ? 'true' : 'false'}
+                  data-has-draft={hasDraft ? 'true' : undefined}
                   className={cx(css.roomItem, active && css.roomItemActive)}
                   onClick={() => onSelectRoom(room)}
                 >
@@ -139,12 +154,28 @@ export function LoungeRoomList({
                     <span className={css.roomTitle} title={displayTitle}>
                       {displayTitle}
                     </span>
-                    {relayActive && (
-                      <span
-                        className={css.livePulseDot}
-                        aria-hidden="true"
-                        data-testid={`lounge-room-live-dot-${room.sessionId}`}
-                      />
+                    {(hasDraft || relayActive) && (
+                      <span className={css.roomTopTrailing}>
+                        {hasDraft && (
+                          <span
+                            className={css.draftIndicator}
+                            data-apsis-lounge-draft="true"
+                            data-testid={`lounge-room-draft-${room.sessionId}`}
+                            role="img"
+                            aria-label={t('lounge.sidebar.draftIndicator')}
+                            title={t('lounge.sidebar.draftIndicator')}
+                          >
+                            {LOUNGE_DRAFT_PENCIL_ICON}
+                          </span>
+                        )}
+                        {relayActive && (
+                          <span
+                            className={css.livePulseDot}
+                            aria-hidden="true"
+                            data-testid={`lounge-room-live-dot-${room.sessionId}`}
+                          />
+                        )}
+                      </span>
                     )}
                   </div>
 

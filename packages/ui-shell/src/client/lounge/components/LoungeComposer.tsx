@@ -12,6 +12,10 @@ import {
 import { ApsisBorderBeam } from '../../fx/ApsisBorderBeam.js'
 import { ApsisMetalSend } from '../../fx/ApsisMetalSend.js'
 import type { ShellTranslate } from '../../i18n.js'
+import {
+  getSharedApsisDraftStore,
+  type ApsisDraftStore,
+} from '../../navigation/draft-store.js'
 import { scoreFuzzyMatch } from '../../navigation/session-model.js'
 import { SettingsButton } from '../../settings/components/SettingsControls.js'
 import {
@@ -36,6 +40,7 @@ export interface LoungeComposerProps {
   readonly adapter: LoungeAdapter
   readonly disabled?: boolean
   readonly initialMentionOpen?: boolean
+  readonly draftStore?: ApsisDraftStore
   readonly onSend: (text: string, attachments: readonly LoungeAttachmentDraft[]) => Promise<void>
   readonly onStopRelay: () => Promise<void>
   readonly t: ShellTranslate
@@ -93,11 +98,18 @@ export function LoungeComposer({
   adapter,
   disabled = false,
   initialMentionOpen = false,
+  draftStore: providedDraftStore,
   onSend,
   onStopRelay,
   t,
 }: LoungeComposerProps): ReactNode {
-  const [text, setText] = useState(() => (initialMentionOpen ? '@' : ''))
+  const draftStore = useMemo(
+    () => providedDraftStore ?? getSharedApsisDraftStore(),
+    [providedDraftStore],
+  )
+  const [text, setText] = useState(() =>
+    initialMentionOpen ? '@' : draftStore.getLoungeDraft(room.sessionId),
+  )
   const [attachments, setAttachments] = useState<readonly LoungeAttachmentDraft[]>([])
   const [attachErrors, setAttachErrors] = useState<readonly string[]>([])
   const [submitting, setSubmitting] = useState(false)
@@ -128,12 +140,12 @@ export function LoungeComposer({
     roomGenRef.current += 1
   }
 
-  // Clear local draft & validation notices on room switch while keeping showcase initialMentionOpen intact on initial mount.
+  // Restore persisted room draft & reset transient state on room switch while keeping showcase initialMentionOpen intact on initial mount.
   const prevRoomIdRef = useRef(room.sessionId)
   useEffect(() => {
     if (prevRoomIdRef.current !== room.sessionId) {
       prevRoomIdRef.current = room.sessionId
-      setText('')
+      setText(draftStore.getLoungeDraft(room.sessionId))
       setAttachments([])
       setAttachErrors([])
       setSubmitting(false)
@@ -141,7 +153,16 @@ export function LoungeComposer({
       setMentionDismissed(false)
       setActiveMentionIdx(0)
     }
-  }, [room.sessionId])
+  }, [room.sessionId, draftStore])
+
+  // Stay in sync when another surface (e.g. Star Atlas floating window or another tab) updates this room's draft.
+  useEffect(() => {
+    return draftStore.state.subscribe(() => {
+      if (!mountedRef.current || composingRef.current || initialMentionOpen) return
+      const external = draftStore.getLoungeDraft(currentRoomIdRef.current)
+      setText(prev => (prev === external ? prev : external))
+    })
+  }, [draftStore, initialMentionOpen])
 
   const relayActive = isRoomRelayActive(room.relay)
   // Strict §3/§5 single-protagonist mutex: BorderBeam lights up ONLY during `speaking`.
@@ -244,6 +265,7 @@ export function LoungeComposer({
       const nextText = `${prefix}${inserted}${suffix}`
       const nextCaret = prefix.length + inserted.length
       setText(nextText)
+      draftStore.setLoungeDraft(room.sessionId, nextText)
       setMentionSpan(null)
       setMentionDismissed(false)
       setActiveMentionIdx(0)
@@ -262,7 +284,7 @@ export function LoungeComposer({
         focusCaret()
       }
     },
-    [mentionSpan, text],
+    [mentionSpan, text, draftStore, room.sessionId],
   )
 
   const ingestFiles = useCallback(
@@ -339,6 +361,7 @@ export function LoungeComposer({
     const snapshotAttachments = attachments
     setSubmitting(true)
     setText('')
+    draftStore.clearLoungeDraft(targetRoomId)
     setAttachments([])
     setAttachErrors([])
     setMentionSpan(null)
@@ -347,6 +370,10 @@ export function LoungeComposer({
     try {
       await onSend(snapshotText, snapshotAttachments)
     } catch {
+      // Restore failed draft to its owning room only — never leak into another room after switching.
+      if (snapshotText.length > 0 && draftStore.getLoungeDraft(targetRoomId).length === 0) {
+        draftStore.setLoungeDraft(targetRoomId, snapshotText)
+      }
       if (
         mountedRef.current &&
         currentRoomIdRef.current === targetRoomId &&
@@ -364,7 +391,7 @@ export function LoungeComposer({
         setSubmitting(false)
       }
     }
-  }, [text, attachments, disabled, submitting, room.sessionId, onSend])
+  }, [text, attachments, disabled, submitting, room.sessionId, onSend, draftStore])
 
   const handleStop = useCallback(() => {
     void onStopRelay()
@@ -566,6 +593,7 @@ export function LoungeComposer({
               onChange={event => {
                 const next = event.target.value
                 setText(next)
+                draftStore.setLoungeDraft(room.sessionId, next)
                 if (!composingRef.current) {
                   syncMentionAtCaret(next, event.target.selectionStart)
                 }

@@ -98,7 +98,7 @@ export interface FilterSessionsOptions {
    * - `'only'`: archived sessions only
    */
   readonly archivedMode?: 'exclude' | 'include' | 'only'
-  /** Exclude blank sessions with no messages (default `false`). */
+  /** Exclude blank sessions with no messages (default `true`, matching Home & Star Atlas per W-24). */
   readonly excludeBlank?: boolean
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
@@ -600,7 +600,7 @@ export function filterSessions(
   const query = options.query?.trim() ?? ''
   const archivedMode: 'exclude' | 'include' | 'only' =
     options.archivedMode ?? (options.includeArchived ? 'include' : 'exclude')
-  const excludeBlank = Boolean(options.excludeBlank)
+  const excludeBlank = options.excludeBlank ?? true
   const groupMap = collectGroupSessionMap(options.groupChatSnapshot)
 
   const filtered = sessions.filter(session => {

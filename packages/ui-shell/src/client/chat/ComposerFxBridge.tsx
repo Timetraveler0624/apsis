@@ -25,9 +25,19 @@ import type { ShellTranslate } from '../i18n.js'
 import {
   getSessionMemoryError,
   hasPendingSessionMemorySwitch,
+  normalizeApsisSessionId,
+  readApsisClients,
+  resolveSessionAgentView,
   subscribeSessionMemorySync,
   waitForSessionMemorySwitch,
+  type ApsisServiceLookupLike,
+  type ApsisStoreHooks,
 } from './apsis-stores.js'
+import {
+  buildHomeDraftKey,
+  type ApsisDraftStore,
+} from '../navigation/draft-store.js'
+import type { HostObservable } from '../shell/layout-store.js'
 import { deriveLiveTurnPhase, type LiveChatSnapshotLike } from './TurnProcessNode.js'
 import styles from './ComposerFxBridge.module.css'
 
@@ -144,13 +154,25 @@ export interface InputSlotInputSnapshotLike {
   readonly phase?: string
 }
 
+export interface InputSlotActionsLike {
+  setDraft?(text: string): void
+  persistDraft?(): void
+}
+
 export interface ComposerSlotRuntimeProps {
   readonly sessionId?: string
   readonly useSession?: <R>(selector: (snapshot: InputSlotSessionSnapshotLike | undefined) => R) => R
   readonly useInput?: <R>(selector: (snapshot: InputSlotInputSnapshotLike | undefined) => R) => R
   readonly useChat?: <R>(selector: (snapshot: LiveChatSnapshotLike) => R) => R
   readonly useProjection?: <R = unknown>(key: string, selector?: (value: unknown) => R) => R
+  readonly inputActions?: InputSlotActionsLike
   readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export interface ComposerDraftBridgeDeps {
+  readonly draftStore: ApsisDraftStore
+  readonly ctx?: ApsisServiceLookupLike
+  readonly hooks?: ApsisStoreHooks
 }
 
 // ---------------------------------------------------------------------------
@@ -518,8 +540,272 @@ export function findTrailingSendButton(
   return { trailingRoot, sendBtn }
 }
 
+interface DraftSyncHostSessionsSnapshot {
+  readonly byId?: Readonly<Record<string, { readonly id: string; readonly cwd?: string } | undefined>>
+}
+
+interface DraftSyncHostWorkspacesSnapshot {
+  readonly phase?: string
+  readonly items?: readonly {
+    readonly workspaceId: string
+    readonly path?: string
+    readonly sessionIds?: readonly string[]
+  }[]
+}
+
+const NOOP_DRAFT_UNSUB = (): void => {}
+const NOOP_DRAFT_SUB = (): (() => void) => NOOP_DRAFT_UNSUB
+
+function getHostObservableFromCtx<T>(
+  ctx: ApsisServiceLookupLike | undefined,
+  serviceName: 'sessions' | 'workspaces',
+): HostObservable<T> | undefined {
+  if (!ctx || typeof ctx.get !== 'function') return undefined
+  try {
+    const svc = ctx.get(serviceName) as { readonly list?: HostObservable<T> } | undefined
+    if (
+      svc?.list &&
+      typeof svc.list.getSnapshot === 'function' &&
+      typeof svc.list.subscribe === 'function'
+    ) {
+      return svc.list
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function useOptionalDraftHostObservable<T>(obs: HostObservable<T> | undefined): T | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => (obs ? obs.subscribe(listener) : NOOP_DRAFT_SUB()),
+    [obs],
+  )
+  const getSnapshot = useCallback(() => (obs ? obs.getSnapshot() : undefined), [obs])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+function isComposerBusyPhase(phase: string): boolean {
+  return phase === 'sending' || phase === 'submitting' || phase === 'adjudicating'
+}
+
+interface ApsisComposerDraftSyncProps {
+  readonly sessionId: string | undefined
+  readonly sessionBlank: boolean
+  readonly draft: string
+  readonly attachmentCount: number
+  readonly inputPhase: string
+  readonly setDraft: ((text: string) => void) | undefined
+  readonly draftStore: ApsisDraftStore
+  readonly ctx: ApsisServiceLookupLike | undefined
+  readonly hooks: ApsisStoreHooks | undefined
+}
+
+function ApsisComposerDraftSync({
+  sessionId,
+  sessionBlank,
+  draft,
+  attachmentCount,
+  inputPhase,
+  setDraft,
+  draftStore,
+  ctx,
+  hooks,
+}: ApsisComposerDraftSyncProps): null {
+  const agentsSnapshot = hooks ? hooks.useAgents() : null
+  const memorySnapshot = hooks ? hooks.useMemory() : null
+
+  const sessionsObs = useMemo(
+    () => getHostObservableFromCtx<DraftSyncHostSessionsSnapshot>(ctx, 'sessions'),
+    [ctx],
+  )
+  const workspacesObs = useMemo(
+    () => getHostObservableFromCtx<DraftSyncHostWorkspacesSnapshot>(ctx, 'workspaces'),
+    [ctx],
+  )
+  const sessionsState = useOptionalDraftHostObservable(sessionsObs)
+  const workspacesState = useOptionalDraftHostObservable(workspacesObs)
+
+  const hasAgentClient = Boolean(hooks && readApsisClients(ctx).agentProfile)
+  const agentsReady = !hasAgentClient || agentsSnapshot !== null
+  const workspacesReady =
+    !workspacesObs ||
+    workspacesState === undefined ||
+    workspacesState.phase === 'ready' ||
+    Array.isArray(workspacesState.items)
+
+  const homeKey = useMemo<string | null>(() => {
+    if (!sessionId || !sessionBlank || !agentsReady || !workspacesReady) return null
+    const resolvedAgent = resolveSessionAgentView({
+      sessionId,
+      sessionBlank: true,
+      agentsSnapshot,
+      memorySnapshot,
+    })
+    const agentId =
+      resolvedAgent.agentId ??
+      agentsSnapshot?.activeAgentId ??
+      agentsSnapshot?.defaultAgentId ??
+      'default'
+
+    const sessionNorm = normalizeApsisSessionId(sessionId)
+    let workspaceId: string | null = null
+    if (sessionNorm && Array.isArray(workspacesState?.items)) {
+      for (const ws of workspacesState.items) {
+        if (
+          Array.isArray(ws.sessionIds) &&
+          ws.sessionIds.some(
+            (sid: string) => sid === sessionId || normalizeApsisSessionId(sid) === sessionNorm,
+          )
+        ) {
+          workspaceId = ws.workspaceId
+          break
+        }
+      }
+    }
+
+    let cwd: string | null = null
+    const byId = sessionsState?.byId
+    if (byId) {
+      const direct = byId[sessionId]
+      if (direct?.cwd) {
+        cwd = direct.cwd
+      } else if (sessionNorm) {
+        for (const s of Object.values(byId)) {
+          if (s && normalizeApsisSessionId(s.id) === sessionNorm && s.cwd) {
+            cwd = s.cwd
+            break
+          }
+        }
+      }
+    }
+
+    return buildHomeDraftKey(agentId, { workspaceId, cwd })
+  }, [
+    sessionId,
+    sessionBlank,
+    agentsReady,
+    workspacesReady,
+    agentsSnapshot,
+    memorySnapshot,
+    workspacesState,
+    sessionsState,
+  ])
+
+  const setDraftRef = useRef(setDraft)
+  setDraftRef.current = setDraft
+
+  const activeHomeRef = useRef<{ readonly sessionId: string; readonly homeKey: string } | null>(null)
+  const submittingHomeRef = useRef<{ readonly sessionId: string; readonly homeKey: string } | null>(
+    null,
+  )
+  const suppressEchoRef = useRef<{
+    readonly homeKey: string
+    readonly expectedText: string
+    readonly previousDraft: string
+  } | null>(null)
+
+  useEffect(() => {
+    if (!sessionId) {
+      activeHomeRef.current = null
+      submittingHomeRef.current = null
+      suppressEchoRef.current = null
+      return
+    }
+
+    // 1. Existing non-blank session: report live draft state so drawer pencil updates immediately
+    //    and clear any Home draft that just graduated from this exact sessionId on first turn.
+    if (!sessionBlank) {
+      const normCurrent = normalizeApsisSessionId(sessionId)
+      if (
+        submittingHomeRef.current &&
+        normalizeApsisSessionId(submittingHomeRef.current.sessionId) === normCurrent
+      ) {
+        draftStore.clearHomeDraftByKey(submittingHomeRef.current.homeKey)
+      }
+      if (
+        activeHomeRef.current &&
+        normalizeApsisSessionId(activeHomeRef.current.sessionId) === normCurrent
+      ) {
+        draftStore.clearHomeDraftByKey(activeHomeRef.current.homeKey)
+      }
+      submittingHomeRef.current = null
+      activeHomeRef.current = null
+      suppressEchoRef.current = null
+      draftStore.reportLiveSessionDraft(sessionId, draft, attachmentCount > 0)
+      return
+    }
+
+    // 2. Blank Home new-session state: wait until agent/workspace context is ready.
+    if (!homeKey) return
+
+    if (isComposerBusyPhase(inputPhase)) {
+      submittingHomeRef.current = { sessionId, homeKey }
+      return
+    }
+
+    if (
+      submittingHomeRef.current &&
+      normalizeApsisSessionId(submittingHomeRef.current.sessionId) ===
+        normalizeApsisSessionId(sessionId)
+    ) {
+      const submittedKey = submittingHomeRef.current.homeKey
+      submittingHomeRef.current = null
+      if (draft.trim().length === 0 && attachmentCount === 0) {
+        draftStore.clearHomeDraftByKey(submittedKey)
+      }
+    }
+
+    const prevActive = activeHomeRef.current
+    const contextChanged =
+      !prevActive || prevActive.sessionId !== sessionId || prevActive.homeKey !== homeKey
+
+    if (contextChanged) {
+      activeHomeRef.current = { sessionId, homeKey }
+      const saved = draftStore.getHomeDraftByKey(homeKey)
+      let targetText = ''
+      if (saved !== undefined) {
+        targetText = saved
+      } else if (prevActive === null && !draftStore.hasAnyHomeDraft() && draft.trim().length > 0) {
+        // Adopt legacy DSH blank-session draft on first boot into the active (partner, workspace) slot.
+        draftStore.setHomeDraftByKey(homeKey, draft)
+        targetText = draft
+      }
+
+      if (draft !== targetText && typeof setDraftRef.current === 'function') {
+        suppressEchoRef.current = {
+          homeKey,
+          expectedText: targetText,
+          previousDraft: draft,
+        }
+        setDraftRef.current(targetText)
+      } else {
+        suppressEchoRef.current = null
+      }
+      return
+    }
+
+    const pendingEcho = suppressEchoRef.current
+    if (pendingEcho && pendingEcho.homeKey === homeKey) {
+      if (draft === pendingEcho.expectedText) {
+        suppressEchoRef.current = null
+        return
+      }
+      if (draft === pendingEcho.previousDraft) {
+        return
+      }
+      suppressEchoRef.current = null
+    }
+
+    draftStore.setHomeDraftByKey(homeKey, draft)
+  }, [sessionId, sessionBlank, homeKey, draft, attachmentCount, inputPhase, draftStore])
+
+  return null
+}
+
 export function createApsisComposerFxBridge(
   resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+  draftDeps?: ComposerDraftBridgeDeps,
 ): (props: ComposerSlotRuntimeProps) => ReactNode {
   function ApsisComposerFxBridgeInner(props: ComposerSlotRuntimeProps): ReactNode {
     const t = resolveT(props.t)
@@ -562,6 +848,8 @@ export function createApsisComposerFxBridge(
     // Hook presence is invariant for this keyed inner instance (outer wrapper keys on hook signature).
     const running =
       typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.running)) : false
+    const sessionBlank =
+      typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.blank)) : false
     const draft =
       typeof props.useInput === 'function' ? (props.useInput(s => s?.draft) ?? '') : ''
     const attachmentIds =
@@ -820,6 +1108,19 @@ export function createApsisComposerFxBridge(
       <>
         <span ref={anchorRef} className={styles.anchor} aria-hidden="true" />
         <ApsisMetalContextKeeper />
+        {draftDeps ? (
+          <ApsisComposerDraftSync
+            sessionId={sessionId}
+            sessionBlank={sessionBlank}
+            draft={draft}
+            attachmentCount={attachmentCount}
+            inputPhase={inputPhase}
+            setDraft={props.inputActions?.setDraft}
+            draftStore={draftDeps.draftStore}
+            ctx={draftDeps.ctx}
+            hooks={draftDeps.hooks}
+          />
+        ) : null}
 
         {cardEl && typeof document !== 'undefined'
           ? createPortal(

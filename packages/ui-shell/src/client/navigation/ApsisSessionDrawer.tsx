@@ -101,6 +101,8 @@ export interface ApsisSessionDrawerProps {
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
   readonly btwSnapshot?: ApsisBtwSnapshotLike | null
+  /** Normalized session IDs currently holding non-empty unsent drafts (`W-10`). */
+  readonly draftSessionIds?: ReadonlySet<string>
   /** Current clock epoch in ms for deterministic time bucketing (`today / yesterday / earlier`). */
   readonly nowMs?: number
   /** Portal delete confirmation dialog & context menu to `document.body` (default `true`). */
@@ -170,6 +172,12 @@ const RENAME_ICON = (
   <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
     <path d="M12 20h9" />
     <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+  </svg>
+)
+
+const DRAFT_PENCIL_ICON = (
+  <svg viewBox="0 0 24 24" className={css.draftIconSvg} aria-hidden="true">
+    <path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
   </svg>
 )
 
@@ -290,6 +298,7 @@ export function ApsisSessionDrawer({
   memorySnapshot,
   agentsSnapshot,
   btwSnapshot,
+  draftSessionIds,
   nowMs,
   portalDialog = true,
   t: providedT,
@@ -524,6 +533,7 @@ export function ApsisSessionDrawer({
         scope: filterScope,
         query,
         archivedMode: 'exclude',
+        excludeBlank: true,
         memorySnapshot,
         agentsSnapshot,
         btwSnapshot,
@@ -537,6 +547,7 @@ export function ApsisSessionDrawer({
         scope: filterScope,
         query,
         archivedMode: 'only',
+        excludeBlank: true,
         memorySnapshot,
         agentsSnapshot,
         btwSnapshot,
@@ -1084,11 +1095,16 @@ export function ApsisSessionDrawer({
                   </div>
 
                   {group.sessions.map(session => {
+                    const sessionNorm = normalizeApsisSessionId(session.id)
                     const isActive =
-                      normalizedActiveId.length > 0 &&
-                      normalizeApsisSessionId(session.id) === normalizedActiveId
+                      normalizedActiveId.length > 0 && sessionNorm === normalizedActiveId
                     const isRenaming = renamingId === session.id
                     const isMenuOpen = rowMenu?.sessionId === session.id
+                    const hasDraft = Boolean(
+                      draftSessionIds &&
+                        (draftSessionIds.has(session.id) ||
+                          (sessionNorm.length > 0 && draftSessionIds.has(sessionNorm))),
+                    )
                     const titleText = session.title?.trim() || t('drawer.untitled')
                     const isTaskLike =
                       session.modeKind === 'task' || session.modeKind === 'creator'
@@ -1109,6 +1125,7 @@ export function ApsisSessionDrawer({
                         data-active={isActive ? 'true' : 'false'}
                         data-running={session.running ? 'true' : 'false'}
                         data-pinned={session.pinned ? 'true' : 'false'}
+                        data-has-draft={hasDraft ? 'true' : undefined}
                         data-menu-open={isMenuOpen ? 'true' : undefined}
                         data-trigger-unread={session.hasUnreadTrigger ? 'true' : undefined}
                         onPointerEnter={onHoverSession ? () => onHoverSession(session.id) : undefined}
@@ -1210,21 +1227,36 @@ export function ApsisSessionDrawer({
                               </span>
                             </button>
 
-                            {(shortTime || hasActiveSessionMenuItems) && (
+                            {(hasDraft || shortTime || hasActiveSessionMenuItems) && (
                               <div className={css.rowTrailing}>
-                                {shortTime && (
-                                  <time
-                                    className={css.rowTime}
-                                    data-apsis-row-time="true"
-                                    dateTime={
-                                      typeof ts === 'number' && Number.isFinite(ts)
-                                        ? new Date(ts).toISOString()
-                                        : undefined
-                                    }
-                                    title={fullTime || undefined}
-                                  >
-                                    {shortTime}
-                                  </time>
+                                {(hasDraft || shortTime) && (
+                                  <span className={css.rowQuietMeta}>
+                                    {hasDraft && (
+                                      <span
+                                        className={css.draftIndicator}
+                                        data-apsis-row-draft="true"
+                                        role="img"
+                                        aria-label={t('drawer.draft.indicator')}
+                                        title={t('drawer.draft.indicator')}
+                                      >
+                                        {DRAFT_PENCIL_ICON}
+                                      </span>
+                                    )}
+                                    {shortTime && (
+                                      <time
+                                        className={css.rowTime}
+                                        data-apsis-row-time="true"
+                                        dateTime={
+                                          typeof ts === 'number' && Number.isFinite(ts)
+                                            ? new Date(ts).toISOString()
+                                            : undefined
+                                        }
+                                        title={fullTime || undefined}
+                                      >
+                                        {shortTime}
+                                      </time>
+                                    )}
+                                  </span>
                                 )}
                                 {hasActiveSessionMenuItems && (
                                   <button

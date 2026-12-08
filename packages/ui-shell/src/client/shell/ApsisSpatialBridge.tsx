@@ -49,6 +49,7 @@ import {
   resolveDefaultWorkshopPanelId,
   resolveSessionAgentId,
   useWorkshopPanels,
+  type ApsisDraftStore,
   type ArchivedSessionHistoryPage,
   type LeftRailActiveId,
   type NavigationCharacterItem,
@@ -571,6 +572,8 @@ export interface UseSpatialShellBridgeOptions {
     size?: number,
     fallback?: ReactNode,
   ) => ReactNode
+  /** Shared persistent draft store (`W-10`) powering session drawer pencil indicators & delete cleanup. */
+  readonly draftStore?: ApsisDraftStore
   readonly t: ShellTranslate
 }
 
@@ -668,6 +671,7 @@ export function useSpatialShellBridge({
   onOpenLoungeRoom,
   atlasMinimizeBridge,
   renderWorkshopPanelIcon,
+  draftStore,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -695,6 +699,7 @@ export function useSpatialShellBridge({
   const sessionsState = useOptionalObservable(sessionsService?.list)
   const pendingInteractionsMap = useOptionalObservable(uiSessionService?.pendingInteractions)
   const workspacesState = useOptionalObservable(workspacesService?.list)
+  const draftSnapshot = useOptionalObservable(draftStore?.state)
 
   const [drawerScope, setDrawerScope] = useState<SessionDrawerScope>('character')
   // Decoupled from `activeRailId`: hovering character B previews B in the drawer ONLY,
@@ -1702,6 +1707,12 @@ export function useSpatialShellBridge({
         forbidLive: true,
         ...(initialActiveId ? { activeSessionId: initialActiveId } : {}),
       })
+      if (draftStore) {
+        draftStore.clearSessionDraft(sessionId, { removeStorage: true })
+        for (const cid of result?.cascadedSessionIds ?? []) {
+          draftStore.clearSessionDraft(cid, { removeStorage: true })
+        }
+      }
       try {
         await sessionsService?.refresh?.()
       } catch {
@@ -1722,7 +1733,7 @@ export function useSpatialShellBridge({
       }
       return result
     },
-    [getClients, sessionsService, layout, layoutStore, uiWorkspaceService],
+    [getClients, draftStore, sessionsService, layout, layoutStore, uiWorkspaceService],
   )
 
   // Shared header-menu Rename & cascade-Delete modals (W-20)
@@ -2344,6 +2355,7 @@ export function useSpatialShellBridge({
         memorySnapshot={memorySnapshot}
         agentsSnapshot={agentsSnapshot}
         btwSnapshot={btwSnapshot}
+        draftSessionIds={draftSnapshot?.sessionDraftIds}
         t={t}
       />
     ),
@@ -2371,6 +2383,7 @@ export function useSpatialShellBridge({
       memorySnapshot,
       agentsSnapshot,
       btwSnapshot,
+      draftSnapshot?.sessionDraftIds,
       t,
     ],
   )

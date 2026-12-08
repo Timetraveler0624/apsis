@@ -443,7 +443,7 @@
     background: var(--apsis-fill-2);
   }
 
-  /* ── W-19: Quiet trailing timestamp swapping cleanly in-place to single `⋯` button ── */
+  /* ── W-19 / W-10: Quiet trailing draft indicator + timestamp swapping cleanly in-place to single `⋯` button ── */
   .rowTrailing {
     position: relative;
     display: inline-flex;
@@ -452,6 +452,33 @@
     min-width: var(--apsis-action-btn);
     min-height: var(--apsis-action-btn);
     margin-right: var(--apsis-space-1);
+    flex: none;
+  }
+
+  .rowQuietMeta {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-1);
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .draftIndicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: color-mix(in srgb, var(--apsis-warm) 80%, var(--apsis-text-muted));
+    flex: none;
+  }
+
+  .draftIconSvg {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
     flex: none;
   }
 
@@ -491,6 +518,9 @@
       color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
+  .row:hover .rowQuietMeta,
+  .row:focus-within .rowQuietMeta,
+  .rowMenuOpen .rowQuietMeta,
   .row:hover .rowTime,
   .row:focus-within .rowTime,
   .rowMenuOpen .rowTime {
@@ -528,6 +558,9 @@
       pointer-events: auto;
     }
 
+    .row:hover .rowQuietMeta,
+    .row:focus-within .rowQuietMeta,
+    .rowMenuOpen .rowQuietMeta,
     .row:hover .rowTime,
     .row:focus-within .rowTime,
     .rowMenuOpen .rowTime {
@@ -783,6 +816,7 @@
     .queryInput,
     .groupToggle,
     .row,
+    .rowQuietMeta,
     .rowTime,
     .rowMenuBtn,
     .actBtn,

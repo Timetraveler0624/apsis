@@ -223,6 +223,32 @@
     font-weight: var(--apsis-weight-medium);
   }
 
+  .roomTopTrailing {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex: none;
+  }
+
+  .draftIndicator {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: color-mix(in srgb, var(--apsis-warm) 80%, var(--apsis-text-muted));
+    flex: none;
+  }
+
+  .draftIconSvg {
+    width: var(--apsis-env-chevron);
+    height: var(--apsis-env-chevron);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.85;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+
   .livePulseDot {
     width: var(--apsis-lounge-member-dot);
     height: var(--apsis-lounge-member-dot);

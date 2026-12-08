@@ -50,6 +50,25 @@ export {
   type WorkshopSlotsRegistryLike,
 } from './workshop-panels.js'
 export {
+  APSIS_DRAFTS_STORAGE_KEY,
+  buildHomeDraftKey,
+  createApsisDraftStore,
+  DSH_CONVERSATION_STORAGE_PREFIX,
+  extractDshStoredDraft,
+  getSharedApsisDraftStore,
+  normalizeDraftWorkspaceKey,
+  readDshConversationDraft,
+  removeDshConversationDraft,
+  resetSharedApsisDraftStoreForTests,
+  writeDshConversationDraftText,
+  type ApsisDraftStore,
+  type ApsisDraftStoreSnapshot,
+  type DraftStorageLike,
+  type DraftWindowLike,
+  type DshStoredDraftReading,
+  type HomeDraftWorkspaceContext,
+} from './draft-store.js'
+export {
   ApsisSessionDrawer,
   type ApsisSessionDrawerProps,
   type SessionDrawerScope,

@@ -9,6 +9,10 @@ import {
 } from 'react'
 import { normalizeApsisSessionId } from '../../chat/apsis-stores.js'
 import type { ShellTranslate } from '../../i18n.js'
+import {
+  getSharedApsisDraftStore,
+  type ApsisDraftStore,
+} from '../../navigation/draft-store.js'
 import { MemoryConfirmModal } from '../../memory-page/components/MemoryPageShared.js'
 import {
   ApsisPageCloseButton,
@@ -71,6 +75,7 @@ interface LoungeNotice {
 export interface ApsisLoungePageProps {
   readonly adapter: LoungeAdapter
   readonly t?: ShellTranslate
+  readonly draftStore?: ApsisDraftStore
   readonly deepLink?:
     | HostObservable<LoungeDeepLinkEnvelope | null>
     | LoungeDeepLinkTarget
@@ -89,6 +94,7 @@ export interface ApsisLoungePageProps {
 export function ApsisLoungePage({
   adapter,
   t: explicitT,
+  draftStore: providedDraftStore,
   deepLink,
   onConsumeDeepLink,
   onOpenUserPersonas,
@@ -102,6 +108,15 @@ export function ApsisLoungePage({
 }: ApsisLoungePageProps): ReactNode {
   const snapshot = useLoungeState(adapter)
   const t = useLoungeTranslator(adapter, explicitT)
+  const draftStore = useMemo(
+    () => providedDraftStore ?? getSharedApsisDraftStore(),
+    [providedDraftStore],
+  )
+  const draftSnapshot = useSyncExternalStore(
+    draftStore.state.subscribe,
+    draftStore.state.getSnapshot,
+    draftStore.state.getSnapshot,
+  )
 
   usePageEscapeToClose(onClose)
 
@@ -429,9 +444,11 @@ export function ApsisLoungePage({
     if (!activeRoom || deletingRoom) return
     setDeletingRoom(true)
     setDeleteModalError(null)
+    const deletingSessionId = activeRoom.sessionId
     void adapter
-      .deleteRoom(activeRoom.sessionId)
+      .deleteRoom(deletingSessionId)
       .then(() => {
+        draftStore.clearLoungeDraft(deletingSessionId)
         if (!mountedRef.current) return
         setDeleteModalOpen(false)
         setDrawerOpen(false)
@@ -447,7 +464,7 @@ export function ApsisLoungePage({
           setDeletingRoom(false)
         }
       })
-  }, [activeRoom, adapter, deletingRoom, showNotice, t])
+  }, [activeRoom, adapter, deletingRoom, draftStore, showNotice, t])
 
   const workspaceView: 'unavailable' | 'create' | 'empty' | 'room' = !snapshot.available
     ? 'unavailable'
@@ -511,6 +528,7 @@ export function ApsisLoungePage({
         createMode={createMode}
         openingRoomId={openingRoomId}
         available={snapshot.available}
+        draftRoomIds={draftSnapshot.loungeDraftIds}
         onSelectRoom={room => void activateRoom(room)}
         onStartCreate={handleStartCreate}
         t={t}
@@ -636,6 +654,7 @@ export function ApsisLoungePage({
               adapter={adapter}
               disabled={!snapshot.available}
               initialMentionOpen={initialMentionOpen}
+              draftStore={draftStore}
               onSend={handleSendMessage}
               onStopRelay={handleStopRelay}
               t={t}

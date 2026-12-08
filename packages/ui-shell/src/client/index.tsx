@@ -71,8 +71,10 @@ import {
   type AtlasMoonItem,
 } from './atlas/index.js'
 import {
+  createApsisDraftStore,
   createSessionActionsBridge,
   registerSessionHeaderContextMenu,
+  type ApsisDraftStore,
   type NavigationSessionItem,
   type SessionActionsBridge,
 } from './navigation/index.js'
@@ -464,6 +466,7 @@ interface ConnectedShellBodyProps {
     hint?: AtlasFocusTransitionHint,
   ) => void
   readonly atlasMinimizeBridge?: AtlasMinimizeBridge
+  readonly draftStore?: ApsisDraftStore
   readonly t: ShellTranslate
 }
 
@@ -482,6 +485,7 @@ function ConnectedApsisShellBody({
   onOpenSession,
   onOpenArtifactInFocus,
   atlasMinimizeBridge,
+  draftStore,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -815,6 +819,7 @@ function ConnectedApsisShellBody({
     onOpenLoungeRoom,
     atlasMinimizeBridge,
     renderWorkshopPanelIcon: rootProps.renderFactorySlot ? renderWorkshopPanelIcon : undefined,
+    draftStore,
     t,
   })
 
@@ -958,6 +963,7 @@ function ConnectedApsisShellBody({
       loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
       previewDeleteSession={spatialBridge.atlasBridge.previewDeleteSession}
       deleteSession={spatialBridge.atlasBridge.deleteSession}
+      draftStore={draftStore}
       t={t}
     />
   ) : undefined
@@ -1065,6 +1071,11 @@ export function apply(ctx: ClientContextLike): void {
   // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.
   // Shared minimize-to-Atlas bridge connecting fullscreen single-chat & Lounge headers back to Star Atlas.
   const atlasMinimizeBridge = createAtlasMinimizeBridge()
+  // Shared persistent draft store coordinating single-chat, Home (partner × workspace), Lounge & Star Atlas (`W-10`).
+  const draftStore = createApsisDraftStore()
+  ctx.effect(() => () => {
+    draftStore.dispose()
+  }, 'apsis-ui-shell: persistent draft store')
 
   ctx.effect(() => {
     const layoutStore = createApsisLayoutStore({ spatialRailEnabled: true })
@@ -1613,6 +1624,7 @@ export function apply(ctx: ClientContextLike): void {
                 onOpenSession={openHomeSession}
                 onOpenArtifactInFocus={openArtifactInFocus}
                 atlasMinimizeBridge={atlasMinimizeBridge}
+                draftStore={draftStore}
                 t={t}
               />
             </WindowEnvironmentProvider>
@@ -1759,6 +1771,7 @@ export function apply(ctx: ClientContextLike): void {
       >
         <ApsisLoungePage
           adapter={liveLoungeAdapter}
+          draftStore={draftStore}
           deepLink={loungeDeepLink.observable}
           onConsumeDeepLink={loungeDeepLink.consume}
           onOpenUserPersonas={openUserPersonasFromLounge}
@@ -2104,6 +2117,7 @@ export function apply(ctx: ClientContextLike): void {
     const disposeChatSlots = registerBatch1ChatSlots(ctx, resolveChatT, {
       onMinimizeToAtlas: sessionId =>
         atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: false }),
+      draftStore,
     })
     const disposeStep5bSlots = registerStep5bChatSlots(ctx, resolveChatT)
     return () => {

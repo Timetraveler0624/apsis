@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
@@ -25,6 +26,10 @@ import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import type { LoungeMentionTarget } from '../lounge/markdown.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import type { ArchivedSessionHistoryPage } from '../navigation/ApsisArchivedSessionModal.js'
+import {
+  getSharedApsisDraftStore,
+  type ApsisDraftStore,
+} from '../navigation/draft-store.js'
 import type {
   NavigationCharacterItem,
   NavigationSessionItem,
@@ -219,6 +224,8 @@ export interface ApsisStarAtlas3DProps {
       readonly forbidLive?: boolean
     },
   ) => Promise<ApsisDeleteSessionResultLike | void>
+  /** Shared persistent draft store (`W-10`) syncing Focus single-chat, Lounge rooms, and Atlas floating windows. */
+  readonly draftStore?: ApsisDraftStore
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -338,11 +345,22 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   loadArchivedHistory,
   previewDeleteSession,
   deleteSession,
+  draftStore: providedDraftStore,
   t: providedT,
   className,
 }: ApsisStarAtlas3DProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
+  const draftStore = useMemo(
+    () => providedDraftStore ?? getSharedApsisDraftStore(),
+    [providedDraftStore],
+  )
+  const draftSnapshot = useSyncExternalStore(
+    draftStore.state.subscribe,
+    draftStore.state.getSnapshot,
+    draftStore.state.getSnapshot,
+  )
+  void draftSnapshot.version
   const motionLevel = useEffectiveMotionLevel()
   const reducedMotion = motionLevel === 'off'
 
@@ -390,20 +408,14 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const windowsStateRef = useRef(windowsState)
   windowsStateRef.current = windowsState
   const [tabDragPreview, setTabDragPreview] = useState<AtlasTabDragPreview | null>(null)
-  const [draftsBySession, setDraftsBySession] = useState<Readonly<Record<string, string>>>({})
   const [attachmentsBySession, setAttachmentsBySession] = useState<
     Readonly<Record<string, readonly AtlasPendingAttachment[]>>
   >({})
   const attachmentsBySessionRef = useRef(attachmentsBySession)
   attachmentsBySessionRef.current = attachmentsBySession
+  const sessionIsGroupRef = useRef<ReadonlyMap<string, boolean>>(new Map())
 
-  const clearSessionDraft = useCallback((sessionId: string) => {
-    setDraftsBySession(prev => {
-      if (!(sessionId in prev)) return prev
-      const next = { ...prev }
-      delete next[sessionId]
-      return next
-    })
+  const clearSessionAttachments = useCallback((sessionId: string) => {
     setAttachmentsBySession(prev => {
       const existing = prev[sessionId]
       if (!existing) return prev
@@ -414,9 +426,49 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     })
   }, [])
 
-  const handleWindowDraftChange = useCallback((sessionId: string, value: string) => {
-    setDraftsBySession(prev => (prev[sessionId] === value ? prev : { ...prev, [sessionId]: value }))
-  }, [])
+  const clearSessionDraft = useCallback(
+    (sessionId: string) => {
+      clearSessionAttachments(sessionId)
+      if (sessionIsGroupRef.current.get(sessionId)) {
+        draftStore.clearLoungeDraft(sessionId)
+      } else {
+        draftStore.clearSessionDraft(sessionId, { removeStorage: true })
+      }
+    },
+    [clearSessionAttachments, draftStore],
+  )
+
+  const handleWindowDraftChange = useCallback(
+    (sessionId: string, value: string) => {
+      const isGroup = Boolean(sessionIsGroupRef.current.get(sessionId))
+      if (isGroup) {
+        draftStore.setLoungeDraft(sessionId, value)
+        return
+      }
+      draftStore.setSessionDraft(sessionId, value)
+      // Mirror into any live retained DSH SessionInput shell so Focus composer stays in sync immediately.
+      try {
+        const sessionsSvc = ctx?.get?.('sessions') as
+          | {
+              binding?(id: string): { readonly ctx?: unknown } | undefined
+              scope?(id: string): { get?(name: string): unknown } | undefined
+            }
+          | undefined
+        const binding = sessionsSvc?.binding?.(sessionId)
+        if (binding?.ctx) {
+          const conv =
+            (sessionsSvc?.scope?.(sessionId)?.get?.('conversation') ??
+              ctx?.get?.('conversation')) as
+              | { readonly input?: { for?(actx: unknown): { setDraft?(text: string): void } } }
+              | undefined
+          conv?.input?.for?.(binding.ctx)?.setDraft?.(value)
+        }
+      } catch {
+        // Cold or unmounted session: localStorage mirror already updated by draftStore.setSessionDraft.
+      }
+    },
+    [ctx, draftStore],
+  )
 
   const handleWindowAttachmentsChange = useCallback(
     (
@@ -693,23 +745,18 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     [universe.activeSessions],
   )
 
+  sessionIsGroupRef.current = useMemo(() => {
+    const map = new Map<string, boolean>()
+    for (const s of universe.activeSessions) map.set(s.id, s.isGroup)
+    for (const s of universe.archivedSessions) map.set(s.id, s.isGroup)
+    return map
+  }, [universe.activeSessions, universe.archivedSessions])
+
   // Prune floating windows ONLY after all catalogs are authoritative (handles both
   // populated catalogs and authoritative empty catalogs without cold-start pruning races).
   useEffect(() => {
     if (!allCatalogsReady) return
     setWindowsState(prev => pruneClosedOrMissingWindows(prev, validActiveSessionIds))
-    setDraftsBySession(prev => {
-      let changed = false
-      const next: Record<string, string> = {}
-      for (const [sid, draft] of Object.entries(prev)) {
-        if (validActiveSessionIds.has(sid)) {
-          next[sid] = draft
-        } else {
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
     setAttachmentsBySession(prev => {
       let changed = false
       const next: Record<string, readonly AtlasPendingAttachment[]> = {}
@@ -1402,7 +1449,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       if (!mountedRef.current) return
       setWindowsState(prev => closeAtlasSessionTab(prev, sessionId))
-      clearSessionDraft(sessionId)
+      clearSessionAttachments(sessionId)
       if (stateRef.current.activePlanetId === sessionId) {
         setActivePlanetId(null)
         setTier('system')
@@ -1410,7 +1457,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       if (s) showToast(t('atlas.toast.archived', { title: s.title }))
     },
-    [sessionByIdMap, onArchiveSession, clearSessionDraft, showToast, t],
+    [sessionByIdMap, onArchiveSession, clearSessionAttachments, showToast, t],
   )
 
   const handleRestoreArchived = useCallback(
@@ -1518,9 +1565,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const handleCloseWindowTab = useCallback(
     (windowId: string, sessionId: string) => {
       setWindowsState(prev => closeAtlasWindowTab(prev, windowId, sessionId))
-      clearSessionDraft(sessionId)
+      clearSessionAttachments(sessionId)
     },
-    [clearSessionDraft],
+    [clearSessionAttachments],
   )
 
   const handleReorderWindowTab = useCallback(
@@ -1627,10 +1674,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       const tabIds = closingWin ? getAtlasWindowTabs(closingWin) : [windowId]
       setWindowsState(prev => closeAtlasWindow(prev, windowId))
       for (const sid of tabIds) {
-        clearSessionDraft(sid)
+        clearSessionAttachments(sid)
       }
     },
-    [clearSessionDraft],
+    [clearSessionAttachments],
   )
   const handleSelectMoon = useCallback(
     (moon: AtlasMoonItem, session: AtlasSessionNode) => {
@@ -3062,7 +3109,6 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                   onClick={() => {
                     setWinMgrOpen(false)
                     setWindowsState(prev => closeAllAtlasWindows(prev))
-                    setDraftsBySession({})
                     for (const list of Object.values(attachmentsBySessionRef.current)) {
                       revokeAtlasAttachmentUrls(list)
                     }
@@ -3218,7 +3264,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                 tabs={tabSessions}
                 focused={isFocusedWin}
                 enabled={readyForSession && !s.archived}
-                draft={draftsBySession[s.id] ?? ''}
+                draft={
+                  s.isGroup
+                    ? draftStore.getLoungeDraft(s.id)
+                    : draftStore.getSessionDraftText(s.id)
+                }
                 attachments={attachmentsBySession[s.id] ?? EMPTY_ATTACHMENTS}
                 mentionTargets={windowMentionTargets}
                 mergeDropActive={isMergeTarget}

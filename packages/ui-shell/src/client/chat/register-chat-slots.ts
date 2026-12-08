@@ -10,6 +10,7 @@ import {
   createApsisComposerFxBridge,
   createApsisInputAttachSlot,
 } from './ComposerFxBridge.js'
+import type { ApsisDraftStore } from '../navigation/draft-store.js'
 import {
   createApsisHeaderAgentSlot,
   createApsisHeaderMemorySlot,
@@ -276,6 +277,7 @@ export function registerBatch1ChatSlots(
   resolveT: ResolveShellTranslate,
   options?: {
     readonly onMinimizeToAtlas?: (sessionId: string) => void
+    readonly draftStore?: ApsisDraftStore
   },
 ): () => void {
   const getClients = () => readApsisClients(ctx)
@@ -297,7 +299,12 @@ export function registerBatch1ChatSlots(
   const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT)
   const ApsisContextNodeSlot = createApsisContextNodeSlot(resolveT)
   const ApsisInputAttachSlot = createApsisInputAttachSlot(resolveT)
-  const ApsisComposerFxBridge = createApsisComposerFxBridge(resolveT)
+  const ApsisComposerFxBridge = createApsisComposerFxBridge(
+    resolveT,
+    options?.draftStore
+      ? { draftStore: options.draftStore, ctx, hooks }
+      : undefined,
+  )
 
   const registerLeaf = (
     options: Batch1SlotRegisterOptions,

@@ -37,6 +37,7 @@ import {
   type SessionSlotRuntimeProps,
 } from '../chat/HeaderWidgets.js'
 import { ApsisHeroBrandMark, ApsisHeroMemoryQuickRow } from '../chat/HeroBrand.js'
+import { ApsisHeroBrandCard } from './ApsisHeroBrandCard.js'
 import { AnchoredPrismPopover } from '../prism/prism-popover.js'
 import {
   buildCharacterNavItems,
@@ -1152,6 +1153,7 @@ export function ApsisWindowSillHome({
     showControlBar &&
     (showWorkspacePill || (composerSubTraySlot !== undefined && composerSubTraySlot !== null))
 
+  const activeCharacter = activeAgentId ? characterById.get(activeAgentId) : undefined
   const detailChar = activeAwayDetail ? characterById.get(activeAwayDetail.agentId) : undefined
   const detailRelTime = activeAwayDetail
     ? formatRelativeAwayTime(activeAwayDetail.timestamp, t, nowMs)
@@ -1190,9 +1192,12 @@ export function ApsisWindowSillHome({
       )}
 
       <div className={css.content}>
-        <h1 className={css.greeting} data-apsis-home-greeting="true">
-          {greetingText}
-        </h1>
+        <div className={css.heroHeaderGroup}>
+          <ApsisHeroBrandCard accentColor={activeCharacter?.accentColor} />
+          <h1 className={css.greeting} data-apsis-home-greeting="true">
+            {greetingText}
+          </h1>
+        </div>
 
         {/* "Who's Home" 4-state character micro-glow row + multi-session hover/click popover */}
         {characters.length > 0 && (

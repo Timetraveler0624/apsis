@@ -1,0 +1,207 @@
+@layer apsis-base {
+  /* ── Invisible Clear-Glass 3D Brand Emblem above Home Greeting (W-05) ──
+   * Resting state: completely transparent, zero visible frame or border.
+   * Proximity/hover state: pure clear-glass optical reflections (directional bevel rim,
+   * diagonal dual-band specular sweep, subtle caustic sheen) and damped 3D spring tilt
+   * reveal the rounded-square crystal tile supporting the floating metallic 'a' mark.
+   */
+  .stage {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--apsis-brand-card-size);
+    height: var(--apsis-brand-card-size);
+    perspective: var(--apsis-brand-card-perspective);
+    flex: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-app-region: no-drag;
+  }
+
+  /* No overflow:hidden / backdrop-filter / opacity<1 on .card so preserve-3d never flattens */
+  .card {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--apsis-brand-card-radius);
+    transform-style: preserve-3d;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: default;
+    outline: none;
+    --gx: 50%;
+    --gy: 50%;
+    --gx-opp: 50%;
+    --gy-opp: 50%;
+    --prox: 0;
+    --hover: 0;
+    --sweep-x: 0;
+    --sweep-y: 0;
+    --sweep-angle: 128deg;
+    --sh-x: 0;
+    --sh-y: 0;
+  }
+
+  /* Layer 0: Soft floating ambient shadow behind the invisible glass plane (opacity 0 at rest) */
+  .ambientShadow {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    transform: translateZ(var(--apsis-brand-card-back-z));
+    box-shadow: var(--apsis-brand-card-drop-shadow);
+    opacity: calc(var(--prox) * 0.72);
+  }
+
+  /* Layer 1: Pure clear-glass rounded-square plane (zero blur; strictly clipped by radius) */
+  .glassPlane {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    transform: translateZ(0px);
+    opacity: var(--prox);
+    background:
+      radial-gradient(
+        82% 82% at var(--gx) var(--gy),
+        var(--apsis-brand-card-caustic) 0%,
+        transparent 66%
+      ),
+      linear-gradient(
+        152deg,
+        var(--apsis-brand-card-glass-tint) 0%,
+        transparent 48%,
+        var(--apsis-brand-card-glass-tint-bot) 100%
+      );
+  }
+
+  /* Layer 1b: Dual-band diagonal specular window reflection sweeping smoothly across clear glass */
+  .specularSweep {
+    position: absolute;
+    inset: -70%;
+    pointer-events: none;
+    opacity: calc(0.42 + 0.58 * var(--hover));
+    background-image: linear-gradient(
+      var(--sweep-angle),
+      transparent 0%,
+      transparent 33%,
+      var(--apsis-brand-card-sheen-edge) 39%,
+      var(--apsis-brand-card-sheen-soft) 44.5%,
+      var(--apsis-brand-card-sheen-core) 48.2%,
+      var(--apsis-brand-card-sheen-soft) 51.8%,
+      transparent 55.5%,
+      var(--apsis-brand-card-sheen-core) 57.4%,
+      transparent 59.2%,
+      transparent 100%
+    );
+    transform: translate3d(calc(var(--sweep-x) * 1%), calc(var(--sweep-y) * 1%), 0);
+  }
+
+  /* Layer 2: Directional refractive glass bevel rim — lights up on cursor-facing & opposite corner */
+  .glassRim {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: var(--apsis-brand-card-rim-pad);
+    pointer-events: none;
+    transform: translateZ(1px);
+    opacity: var(--prox);
+    background:
+      radial-gradient(
+        76% 76% at var(--gx) var(--gy),
+        var(--apsis-brand-card-rim-bright) 0%,
+        var(--apsis-brand-card-rim-mid) 30%,
+        transparent 66%
+      ),
+      radial-gradient(
+        68% 68% at var(--gx-opp) var(--gy-opp),
+        var(--apsis-brand-card-rim-warm) 0%,
+        var(--apsis-brand-card-rim-cool) 30%,
+        transparent 62%
+      ),
+      linear-gradient(
+        142deg,
+        var(--apsis-brand-card-rim-ambient) 0%,
+        transparent 42%,
+        var(--apsis-brand-card-rim-ambient) 100%
+      );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    mask-composite: exclude;
+  }
+
+  /* Layer 3: Parallax shadow cast by the elevated metallic 'a' onto the glass surface */
+  .markShadow {
+    position: absolute;
+    width: var(--apsis-brand-card-mark-size);
+    height: var(--apsis-brand-card-mark-size);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    opacity: calc(var(--prox) * 0.34);
+    transform: translate3d(
+      calc(var(--sh-x) * 1px),
+      calc(var(--sh-y) * 1px),
+      var(--apsis-brand-card-shadow-z)
+    );
+  }
+
+  .markShadowImg {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    filter: brightness(0) blur(var(--apsis-brand-card-shadow-blur));
+  }
+
+  /* Layer 4: Elevated metallic Apsis 'a' emblem floating cleanly above the clear-glass tile */
+  .markLayer {
+    position: relative;
+    width: var(--apsis-brand-card-mark-size);
+    height: var(--apsis-brand-card-mark-size);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    transform: translateZ(var(--apsis-brand-card-mark-z));
+  }
+
+  .markImg {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    filter: brightness(calc(1 + var(--prox) * 0.06)) contrast(calc(1 + var(--hover) * 0.04));
+  }
+
+  .markFallback {
+    width: 100%;
+    height: 100%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ambientShadow,
+    .glassPlane,
+    .glassRim,
+    .markShadow {
+      display: none;
+    }
+
+    .card {
+      transform: none;
+    }
+
+    .markLayer {
+      transform: none;
+    }
+  }
+}

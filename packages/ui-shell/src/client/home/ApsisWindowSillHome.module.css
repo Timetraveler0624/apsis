@@ -46,6 +46,13 @@
     gap: var(--apsis-home-airy-gap);
   }
 
+  .heroHeaderGroup {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--apsis-brand-card-hero-gap);
+  }
+
   .greeting {
     margin: 0;
     font-family: var(--apsis-font-display);

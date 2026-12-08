@@ -111,6 +111,7 @@ import {
   type LoungeDeepLinkTarget,
 } from './lounge/index.js'
 import { useSpatialShellBridge } from './shell/ApsisSpatialBridge.js'
+import { mountApsisBrandFavicons } from './shell/brand-favicon.js'
 import {
   attachBrowserNotificationFallback,
   attachDesktopNotificationNavigation,
@@ -159,6 +160,7 @@ export * from './settings/index.js'
 export * from './memory-page/index.js'
 export * from './lounge/index.js'
 export * from './atlas/index.js'
+export { mountApsisBrandFavicons } from './shell/brand-favicon.js'
 export * from './shell/desktop-notifications.js'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -1106,6 +1108,7 @@ export function apply(ctx: ClientContextLike): void {
 
   ctx.effect(() => {
     const disposeStyles = mountApsisStyles()
+    const disposeFavicons = mountApsisBrandFavicons()
     let disposeOverrides = ctx.theme.overrideTokens('apsis-ui-shell', buildApsisThemeOverrides())
     let refreshingOverrides = false
 
@@ -1136,6 +1139,7 @@ export function apply(ctx: ClientContextLike): void {
       offTheme()
       presenter.dispose()
       disposeOverrides()
+      disposeFavicons()
       disposeStyles()
     }
   }, 'apsis-ui-shell: styles and theme takeover')

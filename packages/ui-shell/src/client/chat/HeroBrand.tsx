@@ -1,4 +1,4 @@
-import { type CSSProperties, type ReactNode, useMemo } from 'react'
+import { type CSSProperties, type ReactNode, useId, useMemo } from 'react'
 import {
   createShellTranslator,
   type ApsisShellLocaleKey,
@@ -46,21 +46,101 @@ export interface ApsisHeroBrandMarkProps {
   readonly 'aria-label'?: string
 }
 
-const ORBITAL_APSIS_SVG = (
-  <svg viewBox="0 0 36 36" fill="none" className={styles.brandSvg} aria-hidden="true">
-    <ellipse
-      cx="18"
-      cy="18"
-      rx="14"
-      ry="7.5"
-      transform="rotate(-24 18 18)"
-      strokeWidth="1.5"
-      className={styles.orbitRing}
-    />
-    <circle cx="18" cy="18" r="2.6" className={styles.orbitCore} />
-    <circle cx="29.4" cy="12.9" r="2.7" className={styles.orbitAccent} />
-  </svg>
-)
+function ApsisOrbitalMarkSvg(): ReactNode {
+  const rawId = useId()
+  const uid = `apsis-mark-${rawId.replace(/[^A-Za-z0-9_-]/g, '')}`
+  const tailGradId = `${uid}-tail`
+  const orbGradId = `${uid}-orb`
+
+  return (
+    <svg
+      viewBox="0 0 36 36"
+      fill="none"
+      className={styles.brandSvg}
+      data-apsis-mark="orbital-a"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient
+          id={tailGradId}
+          x1="23.5"
+          y1="18.2"
+          x2="27.0"
+          y2="26.4"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" className={styles.markBodyStop} />
+          <stop offset="46%" className={styles.markBodyStop} />
+          <stop offset="100%" className={styles.markAccentStop} />
+        </linearGradient>
+        <linearGradient
+          id={orbGradId}
+          x1="4.0"
+          y1="26.0"
+          x2="31.8"
+          y2="9.5"
+          gradientUnits="userSpaceOnUse"
+        >
+          <stop offset="0%" className={styles.markBodyStop} stopOpacity={0.78} />
+          <stop offset="56%" className={styles.markBodyStop} stopOpacity={0.92} />
+          <stop offset="100%" className={styles.markAccentStop} />
+        </linearGradient>
+      </defs>
+
+      {/* Scaled optically inside 36x36 so 24px sidebar & 34px hero marks feel balanced beside apsis. */}
+      <g transform="translate(18 18) scale(1.14) translate(-18 -18)">
+        {/* Layer 1: Back orbit segments (upper-right crescent behind 1-2 o'clock shoulder + lower-left return behind 7 o'clock rim) */}
+        <g transform="rotate(-31.8 17.83 17.92)">
+          <path
+            d="M 26.54 14.93 A 15.19 3.65 0 0 1 33.02 17.92 A 15.19 3.65 0 0 1 30.12 20.07"
+            stroke={`url(#${orbGradId})`}
+            strokeWidth="1.62"
+            strokeLinecap="round"
+          />
+          <path
+            d="M 2.64 17.92 A 15.19 3.65 0 0 0 7.86 20.67"
+            className={styles.orbitBackReturn}
+            strokeWidth="1.32"
+            strokeLinecap="round"
+          />
+        </g>
+
+        {/* Layer 2: Circular single-story 'a' bowl with clean optical cutouts at 8 o'clock orbit crossing & lower-right stem overlap */}
+        <path
+          d="M 8.88 18.02 A 7.60 7.60 0 1 1 24.07 17.62"
+          className={styles.letterBowl}
+          strokeWidth="3.40"
+          strokeLinecap="butt"
+        />
+        <path
+          d="M 22.77 21.87 A 7.60 7.60 0 0 1 9.82 21.30"
+          className={styles.letterBowl}
+          strokeWidth="3.40"
+          strokeLinecap="butt"
+        />
+
+        {/* Layer 4: Front orbit sweeping cleanly over 8 o'clock left waist into center hollow before passing behind 1-2 o'clock shoulder */}
+        <g transform="rotate(-31.8 17.83 17.92)">
+          <path
+            d="M 2.64 17.92 A 15.19 3.65 0 0 1 19.94 14.31"
+            stroke={`url(#${orbGradId})`}
+            strokeWidth="1.62"
+            strokeLinecap="round"
+          />
+        </g>
+
+        {/* Layer 3: Sculpted right stem curving seamlessly into luminous warm accent tail */}
+        <path
+          d="M 23.56 14.88 A 7.60 7.60 0 0 1 24.07 17.62 L 24.07 22.84 A 3.44 3.44 0 0 0 26.81 26.21"
+          stroke={`url(#${tailGradId})`}
+          strokeWidth="3.38"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </g>
+    </svg>
+  )
+}
 
 function buildBrandMarkVars(size?: number, accentColor?: string): HeroBrandCssVars | undefined {
   const vars: HeroBrandCssVars = {}
@@ -93,7 +173,7 @@ export function ApsisHeroBrandMark({
       aria-label={ariaLabel}
       aria-hidden={ariaLabel ? undefined : true}
     >
-      {ORBITAL_APSIS_SVG}
+      <ApsisOrbitalMarkSvg />
     </span>
   )
 }
@@ -126,7 +206,7 @@ export function ApsisSidebarBrandMark({
       style={customStyle}
       aria-hidden="true"
     >
-      {ORBITAL_APSIS_SVG}
+      <ApsisOrbitalMarkSvg />
     </span>
   )
 }

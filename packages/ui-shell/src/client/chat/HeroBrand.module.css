@@ -17,18 +17,22 @@
     overflow: visible;
   }
 
-  .orbitRing {
+  .markBodyStop {
+    stop-color: currentColor;
+  }
+
+  .markAccentStop {
+    stop-color: var(--apsis-hero-accent, var(--apsis-warm));
+  }
+
+  .letterBowl {
     stroke: currentColor;
-    opacity: 0.72;
+    opacity: 0.94;
   }
 
-  .orbitCore {
-    fill: currentColor;
-    opacity: 0.92;
-  }
-
-  .orbitAccent {
-    fill: var(--apsis-hero-accent, var(--apsis-warm));
+  .orbitBackReturn {
+    stroke: currentColor;
+    opacity: 0.54;
   }
 
   /* ── Sidebar Brand Wordmark (`apsis.`) ── */

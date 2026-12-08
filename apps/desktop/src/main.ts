@@ -54,7 +54,12 @@ import {
   resolveDesktopUserDataTarget,
   resolveZoomActionFromInput,
 } from './desktop-bridge.js'
-import { createApsisOrbitIconPng } from './icon.js'
+import {
+  loadDesktopIconBundle,
+  resolveDesktopSystemAppearance,
+  type DesktopIconBundle,
+  type DesktopSystemAppearance,
+} from './icon.js'
 
 export {
   DEFAULT_DESKTOP_HOTKEY,
@@ -385,7 +390,34 @@ async function bootstrapDesktop(): Promise<void> {
 
   const localeKey = app.getLocale().toLowerCase().startsWith('zh') ? 'zh' : 'en'
   const strings = i18n[localeKey]
-  const iconImage = nativeImage.createFromBuffer(createApsisOrbitIconPng(32))
+
+  const iconBundleCache = new Map<
+    DesktopSystemAppearance,
+    DesktopIconBundle<Electron.NativeImage>
+  >()
+  const getIconBundleForAppearance = (
+    appearance: DesktopSystemAppearance,
+  ): DesktopIconBundle<Electron.NativeImage> => {
+    const cached = iconBundleCache.get(appearance)
+    if (cached) return cached
+    const loaded = loadDesktopIconBundle(nativeImage, {
+      platform: process.platform,
+      appearance,
+    })
+    iconBundleCache.set(appearance, loaded)
+    return loaded
+  }
+
+  let currentIcons = getIconBundleForAppearance(
+    resolveDesktopSystemAppearance(nativeTheme, process.platform),
+  )
+  if (process.platform === 'darwin' && currentIcons.dockIcon && app.dock) {
+    try {
+      app.dock.setIcon(currentIcons.dockIcon)
+    } catch {
+      // Dock icon override is best-effort on macOS dev launches
+    }
+  }
 
   let currentHost = spawnManagedHost(flags)
   let hostInfo: HostReadyPayload
@@ -431,7 +463,7 @@ async function bootstrapDesktop(): Promise<void> {
         const notification = new Notification({
           title: payload.title,
           body: payload.body,
-          icon: iconImage,
+          icon: currentIcons.notificationIcon,
         })
         created = notification
         activeNotifications.add(notification)
@@ -511,7 +543,7 @@ async function bootstrapDesktop(): Promise<void> {
     minHeight: 620,
     show: !flags.smoke,
     backgroundColor: DEFAULT_DESKTOP_WINDOW_BG_COLOR,
-    icon: iconImage,
+    icon: currentIcons.windowIcon,
     autoHideMenuBar: true,
     ...windowChromeOptions,
     webPreferences: {
@@ -831,7 +863,7 @@ async function bootstrapDesktop(): Promise<void> {
     }
   })
 
-  tray = new Tray(iconImage.resize({ width: 16, height: 16 }))
+  tray = new Tray(currentIcons.trayIcon)
   tray.setToolTip(strings.tooltip)
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -849,6 +881,29 @@ async function bootstrapDesktop(): Promise<void> {
   )
   tray.on('click', () => showAndFocusWindow())
 
+  const handleSystemAppearanceUpdated = (): void => {
+    if (isQuitting) return
+    const nextAppearance = resolveDesktopSystemAppearance(nativeTheme, process.platform)
+    if (nextAppearance === currentIcons.appearance) return
+    const nextIcons = getIconBundleForAppearance(nextAppearance)
+    currentIcons = nextIcons
+    if (process.platform !== 'darwin' && mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.setIcon(nextIcons.windowIcon)
+      } catch {
+        // Ignore transient window teardown errors
+      }
+    }
+    if (tray && !tray.isDestroyed()) {
+      try {
+        tray.setImage(nextIcons.trayIcon)
+      } catch {
+        // Ignore transient tray teardown errors
+      }
+    }
+  }
+  nativeTheme.on('updated', handleSystemAppearanceUpdated)
+
   let registeredHotkey = false
   if (!flags.smoke) {
     registeredHotkey = hotkeyManager.registerInitial()
@@ -859,6 +914,7 @@ async function bootstrapDesktop(): Promise<void> {
     if (cleanedUp) return
     cleanedUp = true
     isQuitting = true
+    nativeTheme.off('updated', handleSystemAppearanceUpdated)
     ipcMain.removeListener(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
     ipcMain.removeListener(DESKTOP_TITLEBAR_OVERLAY_CHANNEL, handleTitleBarOverlaySet)
     ipcMain.removeHandler(DESKTOP_FULLSCREEN_GET_CHANNEL)
@@ -1049,6 +1105,23 @@ async function bootstrapDesktop(): Promise<void> {
       initialPendingNavigation?: unknown
     }
 
+    const oppositeAppearance: DesktopSystemAppearance =
+      currentIcons.appearance === 'dark' ? 'light' : 'dark'
+    const oppositeIcons = getIconBundleForAppearance(oppositeAppearance)
+    const iconTelemetry = {
+      variant: currentIcons.variant,
+      appearance: currentIcons.appearance,
+      usedFallback: currentIcons.usedFallback,
+      windowIconEmpty: currentIcons.windowIcon.isEmpty(),
+      notificationIconEmpty: currentIcons.notificationIcon.isEmpty(),
+      trayIconSize: currentIcons.trayIcon.getSize(),
+      trayScaleFactors: currentIcons.trayIcon.getScaleFactors(),
+      oppositeVariant: oppositeIcons.variant,
+      oppositeUsedFallback: oppositeIcons.usedFallback,
+      oppositeWindowIconEmpty: oppositeIcons.windowIcon.isEmpty(),
+      oppositeTrayIconEmpty: oppositeIcons.trayIcon.isEmpty(),
+    }
+
     process.stdout.write(
       '__APSIS_DESKTOP_SMOKE__' +
         JSON.stringify({
@@ -1060,6 +1133,7 @@ async function bootstrapDesktop(): Promise<void> {
           userDataDir: app.getPath('userData'),
           zoomFactor: mainWindow.webContents.getZoomFactor(),
           trayActive: tray !== null,
+          iconTelemetry,
           registeredHotkey,
           pageTitle,
           preloadErrors,

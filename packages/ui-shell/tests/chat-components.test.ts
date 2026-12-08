@@ -423,15 +423,15 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
     )
     expect(brandHtml).toContain('data-apsis-hero-brand="true"')
     expect(brandHtml).toContain('--apsis-hero-mark-size:34px')
-    expect(brandHtml).toContain('<ellipse')
+    expect(brandHtml).toContain('data-apsis-mark="orbital-a"')
 
-    // Sidebar brand mark (24px orbital emblem, separate data attr so hero selectors never false-match)
+    // Sidebar brand mark (24px orbital 'a' emblem, separate data attr so hero selectors never false-match)
     const SidebarMarkSlot = createApsisSidebarBrandMarkSlot()
     const sidebarMarkHtml = renderToStaticMarkup(createElement(SidebarMarkSlot, {}))
     expect(sidebarMarkHtml).toContain('data-apsis-sidebar-brand-mark="true"')
     expect(sidebarMarkHtml).not.toContain('data-apsis-hero-brand')
     expect(sidebarMarkHtml).toContain('--apsis-hero-mark-size:24px')
-    expect(sidebarMarkHtml).toContain('<ellipse')
+    expect(sidebarMarkHtml).toContain('data-apsis-mark="orbital-a"')
 
     const customSidebarMarkHtml = renderToStaticMarkup(
       createElement(ApsisSidebarBrandMark, { size: 28 }),

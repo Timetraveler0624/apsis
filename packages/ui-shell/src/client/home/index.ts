@@ -22,6 +22,12 @@ export {
   type WindowSillMode,
 } from './ApsisWindowSillHome.js'
 export {
+  ApsisHeroBrandCard,
+  APSIS_HOME_BRAND_MARK_SRC,
+  computeHeroBrandCardPose,
+  type ApsisHeroBrandCardProps,
+} from './ApsisHeroBrandCard.js'
+export {
   ApsisWindowEnvironmentPopover,
   type ApsisWindowEnvironmentPopoverProps,
 } from './ApsisWindowEnvironmentPopover.js'

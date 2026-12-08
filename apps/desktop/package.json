@@ -10,6 +10,7 @@
     "build": "tsc && node -e \"require('node:fs').copyFileSync('src/preload.cjs', 'lib/preload.cjs')\"",
     "dev": "pnpm run build && electron ./lib/main.js --mode dev",
     "dev:clean": "pnpm run build && electron ./lib/main.js --mode clean",
+    "generate:icons": "node ./scripts/generate-icons.mjs",
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "vitest run"
   },

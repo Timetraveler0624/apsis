@@ -54,6 +54,19 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           userDataDir?: string
           zoomFactor?: number
           trayActive: boolean
+          iconTelemetry?: {
+            variant: string
+            appearance: string
+            usedFallback: boolean
+            windowIconEmpty: boolean
+            notificationIconEmpty: boolean
+            trayIconSize: { width: number; height: number }
+            trayScaleFactors: number[]
+            oppositeVariant: string
+            oppositeUsedFallback: boolean
+            oppositeWindowIconEmpty: boolean
+            oppositeTrayIconEmpty: boolean
+          }
           pageTitle: string
           preloadErrors: string[]
           hasDataPlatformAttr: boolean
@@ -136,6 +149,16 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.userDataDir).toBe(resolve(userDataDir))
         expect(result.zoomFactor).toBe(1)
         expect(result.trayActive).toBe(true)
+        expect(result.iconTelemetry?.usedFallback).toBe(false)
+        expect(result.iconTelemetry?.windowIconEmpty).toBe(false)
+        expect(result.iconTelemetry?.notificationIconEmpty).toBe(false)
+        expect(result.iconTelemetry?.trayIconSize).toEqual({ width: 16, height: 16 })
+        expect(result.iconTelemetry?.trayScaleFactors).toEqual(
+          process.platform === 'darwin' ? [1, 2] : [1, 1.5, 2],
+        )
+        expect(result.iconTelemetry?.oppositeUsedFallback).toBe(false)
+        expect(result.iconTelemetry?.oppositeWindowIconEmpty).toBe(false)
+        expect(result.iconTelemetry?.oppositeTrayIconEmpty).toBe(false)
         expect(result.hostPid).toBeGreaterThan(0)
         expect(result.agentsHomeDir).toBe(join(result.homeDir, '.agents'))
         expect(result.preloadErrors).toEqual([])

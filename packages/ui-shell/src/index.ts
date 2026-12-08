@@ -14,6 +14,11 @@ import {
   resolveSessionWorkspaceRoot,
 } from './artifact-save-route.js'
 import { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
+import {
+  APSIS_BRAND_ROUTE_PREFIX,
+  APSIS_FAVICON_ICO_PATH,
+  createApsisBrandResource,
+} from './brand-route.js'
 import { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 import {
   APSIS_SESSION_MARKDOWN_ROUTE_PATH,
@@ -51,6 +56,14 @@ export {
   type SaveArtifactFileResult,
 } from './artifact-save-route.js'
 export { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
+export {
+  APSIS_BRAND_ASSET_ALLOWLIST,
+  APSIS_BRAND_ROUTE_PREFIX,
+  APSIS_FAVICON_ICO_PATH,
+  createApsisBrandResource,
+  type ApsisBrandAssetFilename,
+  type ApsisBrandResourceOptions,
+} from './brand-route.js'
 export { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 export {
   APSIS_SESSION_MARKDOWN_ROUTE_PATH,
@@ -88,6 +101,7 @@ export const name = 'apsis-ui-shell'
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_FONTS_DIR = join(MODULE_DIR, 'fonts')
 const DEFAULT_BACKDROPS_DIR = join(MODULE_DIR, 'backdrops')
+const DEFAULT_BRAND_DIR = join(MODULE_DIR, 'brand')
 const DEFAULT_ARTIFACT_RUNTIMES_DIR = join(MODULE_DIR, 'artifact-runtimes')
 
 interface HostConnectionGate {
@@ -236,6 +250,23 @@ export function apply(ctx: Context, config: Config = {}): void {
         resource: createApsisBackdropsResource(DEFAULT_BACKDROPS_DIR),
       })
     }, 'apsis-ui-shell: backdrops route')
+
+    const brandResource = createApsisBrandResource(DEFAULT_BRAND_DIR)
+    child.effect(() => {
+      return child.webServer.register({
+        kind: 'prefix',
+        path: APSIS_BRAND_ROUTE_PREFIX,
+        resource: brandResource,
+      })
+    }, 'apsis-ui-shell: brand assets route')
+
+    child.effect(() => {
+      return child.webServer.register({
+        kind: 'exact',
+        path: APSIS_FAVICON_ICO_PATH,
+        resource: brandResource,
+      })
+    }, 'apsis-ui-shell: root favicon route')
 
     child.effect(() => {
       return child.webServer.register({

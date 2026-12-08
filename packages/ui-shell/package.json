@@ -25,11 +25,11 @@
     "assets"
   ],
   "scripts": {
-    "build": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && node ./scripts/prepare-artifact-runtimes.mjs && tsc -p tsconfig.node.json && node ../../scripts/normalize-client-banner.mjs",
+    "build": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && node ./scripts/prepare-brand.mjs && node ./scripts/prepare-artifact-runtimes.mjs && tsc -p tsconfig.node.json && node ../../scripts/normalize-client-banner.mjs",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
     "lint:tokens": "node ./scripts/check-tokens.mjs",
-    "showcase": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && vite --config ./showcase/vite.config.ts",
+    "showcase": "node ./scripts/prepare-fonts.mjs && node ./scripts/prepare-backdrops.mjs && node ./scripts/prepare-brand.mjs && vite --config ./showcase/vite.config.ts",
     "capture:batch0": "node ./scripts/capture-batch0.mjs",
     "capture:batch1": "node ./scripts/capture-batch1.mjs",
     "capture:batch2": "node ./scripts/capture-batch2.mjs",

@@ -268,6 +268,8 @@ export interface ApsisShellViewProps {
   /** Wide-screen rightbar card presentation (`floating-card` default vs full-height `docked-wing`). */
   readonly rightbarCardMode?: RightbarCardMode
   readonly mainContent?: ReactNode
+  /** Optional lightweight `.pageShell` top chrome header (sibling switcher pills + `×` close button for host/extension full-page panels). */
+  readonly pageChromeHeader?: ReactNode
   readonly rightbarContent?: ReactNode
   readonly bottomContent?: ReactNode
   readonly leadingContent?: ReactNode
@@ -349,6 +351,7 @@ export function ApsisShellView({
   onCloseFloatingDrawer,
   rightbarCardMode,
   mainContent,
+  pageChromeHeader,
   rightbarContent,
   bottomContent,
   leadingContent,
@@ -1473,7 +1476,18 @@ export function ApsisShellView({
 
             {effectivePosture === 'page' ? (
               <div className={cx(css.pageShell, css.glass)} data-apsis-page-shell="true">
-                <div className={css.pageShellViewport}>{mainContent}</div>
+                <div className={css.pageShellViewport}>
+                  {pageChromeHeader ? (
+                    <>
+                      {pageChromeHeader}
+                      <div className={css.pageShellBody} data-apsis-page-shell-body="true">
+                        {mainContent}
+                      </div>
+                    </>
+                  ) : (
+                    mainContent
+                  )}
+                </div>
               </div>
             ) : (
               mainContent

@@ -1,0 +1,112 @@
+@layer apsis-base {
+  .bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    min-height: var(--apsis-wing-header-h);
+    padding: var(--apsis-space-2) var(--apsis-space-4);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+    background: var(--apsis-fill-1);
+    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  .switcher {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .switcher::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pill {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-pill-pad);
+    min-height: var(--apsis-wing-tab-h);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    white-space: nowrap;
+    flex: none;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .pill:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .pillActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .pillActive:hover {
+    background: var(--apsis-selected-hover);
+  }
+
+  .pill:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .pillIcon {
+    position: relative;
+    width: var(--apsis-plus-icon);
+    height: var(--apsis-plus-icon);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: inherit;
+  }
+
+  .fallbackIcon {
+    width: var(--apsis-plus-icon);
+    height: var(--apsis-plus-icon);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .pillLabel {
+    line-height: var(--apsis-leading-ui);
+  }
+
+  .actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pill {
+      transition: none;
+    }
+  }
+}

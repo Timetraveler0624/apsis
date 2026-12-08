@@ -12,16 +12,18 @@ import {
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
 import { formatSingleAvatarInitial, type NavigationCharacterItem } from './session-model.js'
+import { WorkshopPanelFallbackIcon, type WorkshopPanelItem } from './workshop-panels.js'
 import css from './ApsisLeftRail.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+const WORKSHOP_CLOSE_DELAY_MS = 150
 
-export type LeftRailSystemTarget = 'home' | 'atlas' | 'lounge' | 'memory' | 'settings'
+export type LeftRailSystemTarget = 'home' | 'atlas' | 'lounge' | 'workshop' | 'memory' | 'settings'
 
 export type LeftRailActiveId = LeftRailSystemTarget | `character:${string}`
 
 export interface ApsisLeftRailProps {
-  /** Active rail target (`'home' | 'atlas' | 'lounge' | 'memory' | 'settings' | 'character:<agentId>'`). */
+  /** Active rail target (`'home' | 'atlas' | 'lounge' | 'workshop' | 'memory' | 'settings' | 'character:<agentId>'`). */
   readonly activeId: LeftRailActiveId
   /** Character entries with live 4-state presence (`busy` | `awake` | `solo` | `sleep`). */
   readonly characters: readonly NavigationCharacterItem[]
@@ -29,6 +31,10 @@ export interface ApsisLeftRailProps {
   readonly showLounge?: boolean
   /** Whether the session drawer is currently open (used for `aria-expanded` on active character). */
   readonly drawerOpen?: boolean
+  /** Dynamically projected host/extension full-page panels (`sidebar.panellist`) shown in the Workshop hover card. */
+  readonly workshopPanels?: readonly WorkshopPanelItem[]
+  /** Currently active Workshop full-page panel ID (used for active state inside the hover card). */
+  readonly activeWorkshopPanelId?: string | null
   readonly onSelectHome?: () => void
   readonly onSelectAtlas?: () => void
   /** Clicking a character jumps straight to their latest session (or toggles drawer when already focused). */
@@ -38,6 +44,19 @@ export interface ApsisLeftRailProps {
   /** Triggered on re-clicking the active character (or hover fallback if `onHoverCharacter` is omitted). */
   readonly onRequestOpenDrawer?: (agentId: string) => void
   readonly onSelectLounge?: () => void
+  /** Clicking the Workshop button opens the last-visited (or default) Workshop panel directly. */
+  readonly onSelectWorkshop?: () => void
+  /** Clicking a specific entry inside the Workshop hover card opens that panel. */
+  readonly onSelectWorkshopPanel?: (panelId: string) => void
+  /** Fired when the Workshop hover card opens so the shell can dismiss any unpinned floating session drawer. */
+  readonly onOpenWorkshopHover?: () => void
+  /** Optional native icon renderer backed by DSH's `sidebar.panel.icon` factory slot. */
+  readonly renderWorkshopPanelIcon?: (
+    panelId: string,
+    active: boolean,
+    size?: number,
+    fallback?: ReactNode,
+  ) => ReactNode
   readonly onSelectMemory?: () => void
   readonly onSelectSettings?: () => void
   readonly t?: ShellTranslate
@@ -62,11 +81,18 @@ function avatarGlyph(displayName: string, avatar?: string): string {
   return formatSingleAvatarInitial(displayName, avatar)
 }
 
-const HOME_ORBIT_ICON = (
+const NEW_SESSION_PLUS_ICON = (
   <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
-    <ellipse cx="12" cy="12" rx="9" ry="4.5" transform="rotate(-24 12 12)" />
-    <circle cx="12" cy="12" r="1.8" className={css.iconFill} />
-    <circle cx="17.8" cy="9.2" r="1.5" className={css.iconWarm} />
+    <path d="M12 5v14M5 12h14" />
+  </svg>
+)
+
+const WORKSHOP_ICON = (
+  <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
+    <rect x="4.5" y="4.5" width="6.2" height="6.2" rx="1.6" />
+    <rect x="4.5" y="13.3" width="6.2" height="6.2" rx="1.6" />
+    <rect x="13.3" y="13.3" width="6.2" height="6.2" rx="1.6" />
+    <path d="M16.4 4.2l3.4 3.4-3.4 3.4L13 7.6z" />
   </svg>
 )
 
@@ -124,12 +150,18 @@ export function ApsisLeftRail({
   characters,
   showLounge = true,
   drawerOpen = false,
+  workshopPanels,
+  activeWorkshopPanelId = null,
   onSelectHome,
   onSelectAtlas,
   onSelectCharacter,
   onHoverCharacter,
   onRequestOpenDrawer,
   onSelectLounge,
+  onSelectWorkshop,
+  onSelectWorkshopPanel,
+  onOpenWorkshopHover,
+  renderWorkshopPanelIcon,
   onSelectMemory,
   onSelectSettings,
   t: providedT,
@@ -138,12 +170,85 @@ export function ApsisLeftRail({
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
 
+  const resolvedWorkshopPanels = workshopPanels ?? []
+  const showWorkshop =
+    resolvedWorkshopPanels.length > 0 ||
+    activeId === 'workshop' ||
+    onSelectWorkshop !== undefined ||
+    onSelectWorkshopPanel !== undefined
+
   const navRef = useRef<HTMLElement | null>(null)
   const indicatorRef = useRef<HTMLDivElement | null>(null)
   const buttonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const workshopAnchorRef = useRef<HTMLDivElement | null>(null)
+  const workshopItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const workshopCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevIndicatorLocalRectRef = useRef<FlipRectLike | null>(null)
   const lastPointerPosRef = useRef<{ readonly x: number; readonly y: number } | null>(null)
   const [indicatorTop, setIndicatorTop] = useState<number | null>(null)
+  const [workshopOpen, setWorkshopOpen] = useState(false)
+
+  const clearWorkshopCloseTimer = useCallback(() => {
+    if (workshopCloseTimerRef.current !== null) {
+      clearTimeout(workshopCloseTimerRef.current)
+      workshopCloseTimerRef.current = null
+    }
+  }, [])
+
+  const openWorkshopCard = useCallback(() => {
+    clearWorkshopCloseTimer()
+    if (resolvedWorkshopPanels.length === 0) return
+    setWorkshopOpen(true)
+    onOpenWorkshopHover?.()
+  }, [clearWorkshopCloseTimer, resolvedWorkshopPanels.length, onOpenWorkshopHover])
+
+  const closeWorkshopCardImmediate = useCallback(() => {
+    clearWorkshopCloseTimer()
+    setWorkshopOpen(false)
+  }, [clearWorkshopCloseTimer])
+
+  const scheduleCloseWorkshopCard = useCallback(() => {
+    clearWorkshopCloseTimer()
+    workshopCloseTimerRef.current = setTimeout(() => {
+      workshopCloseTimerRef.current = null
+      setWorkshopOpen(false)
+    }, WORKSHOP_CLOSE_DELAY_MS)
+  }, [clearWorkshopCloseTimer])
+
+  useEffect(() => {
+    return () => {
+      clearWorkshopCloseTimer()
+    }
+  }, [clearWorkshopCloseTimer])
+
+  useEffect(() => {
+    if (resolvedWorkshopPanels.length === 0 && workshopOpen) {
+      closeWorkshopCardImmediate()
+    }
+  }, [resolvedWorkshopPanels.length, workshopOpen, closeWorkshopCardImmediate])
+
+  useEffect(() => {
+    if (!workshopOpen || typeof document === 'undefined') return
+    const handlePointerDownOutside = (event: Event): void => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (workshopAnchorRef.current?.contains(target)) return
+      closeWorkshopCardImmediate()
+    }
+    const handleEscape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      closeWorkshopCardImmediate()
+      buttonRefs.current.get('workshop')?.focus()
+    }
+    document.addEventListener('pointerdown', handlePointerDownOutside, true)
+    document.addEventListener('keydown', handleEscape, true)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDownOutside, true)
+      document.removeEventListener('keydown', handleEscape, true)
+    }
+  }, [workshopOpen, closeWorkshopCardImmediate])
 
   const setButtonRef = useCallback(
     (id: string) => (el: HTMLButtonElement | null) => {
@@ -191,7 +296,7 @@ export function ApsisLeftRail({
     } else if (indicatorEl) {
       indicatorEl.style.transform = ''
     }
-  }, [activeId, characters.length, showLounge])
+  }, [activeId, characters.length, showLounge, showWorkshop])
 
   useEffect(() => {
     return () => {
@@ -205,15 +310,27 @@ export function ApsisLeftRail({
       list.push(`character:${ch.agentId}`)
     }
     if (showLounge) list.push('lounge')
+    if (showWorkshop) list.push('workshop')
     list.push('memory', 'settings')
     return list
-  }, [characters, showLounge])
+  }, [characters, showLounge, showWorkshop])
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
       const target = event.target as HTMLElement | null
       const currentKey = target?.getAttribute('data-apsis-rail-id')
       if (!currentKey) return
+      if (currentKey === 'workshop' && event.key === 'ArrowRight' && resolvedWorkshopPanels.length > 0) {
+        event.preventDefault()
+        openWorkshopCard()
+        const firstId = resolvedWorkshopPanels[0]?.id
+        if (firstId) {
+          queueMicrotask(() => {
+            workshopItemRefs.current.get(firstId)?.focus()
+          })
+        }
+        return
+      }
       const idx = orderedIds.indexOf(currentKey)
       if (idx === -1) return
 
@@ -236,7 +353,41 @@ export function ApsisLeftRail({
         buttonRefs.current.get(nextId)?.focus()
       }
     },
-    [orderedIds],
+    [orderedIds, resolvedWorkshopPanels, openWorkshopCard],
+  )
+
+  const handleWorkshopPopoverKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (resolvedWorkshopPanels.length === 0) return
+      const target = event.target as HTMLElement | null
+      const currentPanelId = target?.getAttribute('data-apsis-workshop-item')
+      const idx = currentPanelId
+        ? resolvedWorkshopPanels.findIndex(panel => panel.id === currentPanelId)
+        : -1
+
+      if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeWorkshopCardImmediate()
+        buttonRefs.current.get('workshop')?.focus()
+        return
+      }
+
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        event.preventDefault()
+        event.stopPropagation()
+        const delta = event.key === 'ArrowDown' ? 1 : -1
+        const nextIdx =
+          idx === -1
+            ? 0
+            : (idx + delta + resolvedWorkshopPanels.length) % resolvedWorkshopPanels.length
+        const nextPanel = resolvedWorkshopPanels[nextIdx]
+        if (nextPanel) {
+          workshopItemRefs.current.get(nextPanel.id)?.focus()
+        }
+      }
+    },
+    [resolvedWorkshopPanels, closeWorkshopCardImmediate],
   )
 
   const handleCharacterClick = useCallback(
@@ -278,18 +429,21 @@ export function ApsisLeftRail({
         style={indicatorTop !== null ? { top: `${indicatorTop}px` } : undefined}
       />
 
-      {/* Top zone: Home & Atlas seam */}
+      {/* Top zone: New Session (+) & Atlas seam */}
       <button
         ref={setButtonRef('home')}
         type="button"
         className={cx(css.railBtn, activeId === 'home' && css.railBtnActive)}
         data-apsis-rail-id="home"
-        aria-label={t('rail.home')}
+        aria-label={t('rail.newSession')}
         aria-current={activeId === 'home' ? 'page' : undefined}
-        title={t('rail.home')}
-        onClick={onSelectHome}
+        title={t('rail.newSession')}
+        onClick={() => {
+          closeWorkshopCardImmediate()
+          onSelectHome?.()
+        }}
       >
-        {HOME_ORBIT_ICON}
+        {NEW_SESSION_PLUS_ICON}
       </button>
 
       <button
@@ -300,7 +454,10 @@ export function ApsisLeftRail({
         aria-label={t('rail.atlas')}
         aria-current={activeId === 'atlas' ? 'page' : undefined}
         title={t('rail.atlas')}
-        onClick={onSelectAtlas}
+        onClick={() => {
+          closeWorkshopCardImmediate()
+          onSelectAtlas?.()
+        }}
       >
         {ATLAS_ICON}
       </button>
@@ -331,9 +488,13 @@ export function ApsisLeftRail({
               aria-current={isActive ? 'page' : undefined}
               aria-expanded={isActive ? drawerOpen : undefined}
               title={fullLabel}
-              onClick={() => handleCharacterClick(char)}
+              onClick={() => {
+                closeWorkshopCardImmediate()
+                handleCharacterClick(char)
+              }}
               onPointerEnter={event => {
                 if (event.pointerType === 'mouse') {
+                  closeWorkshopCardImmediate()
                   const prev = lastPointerPosRef.current
                   const moved =
                     prev === null || prev.x !== event.clientX || prev.y !== event.clientY
@@ -379,7 +540,10 @@ export function ApsisLeftRail({
             aria-label={t('rail.lounge')}
             aria-current={activeId === 'lounge' ? 'page' : undefined}
             title={t('rail.lounge')}
-            onClick={onSelectLounge}
+            onClick={() => {
+              closeWorkshopCardImmediate()
+              onSelectLounge?.()
+            }}
           >
             {LOUNGE_ICON}
           </button>
@@ -388,7 +552,113 @@ export function ApsisLeftRail({
 
       <div className={css.divider} role="separator" aria-orientation="horizontal" />
 
-      {/* Bottom zone: Memory & Profiles + Settings */}
+      {/* Bottom zone: Workshop (dynamic panellist hover card) + Memory & Profiles + Settings */}
+      {showWorkshop && (
+        <div
+          ref={workshopAnchorRef}
+          className={css.workshopAnchor}
+          onPointerEnter={event => {
+            if (event.pointerType === 'mouse') {
+              openWorkshopCard()
+            }
+          }}
+          onPointerLeave={event => {
+            if (event.pointerType === 'mouse') {
+              scheduleCloseWorkshopCard()
+            }
+          }}
+        >
+          <button
+            ref={setButtonRef('workshop')}
+            type="button"
+            className={cx(css.railBtn, activeId === 'workshop' && css.railBtnActive)}
+            data-apsis-rail-id="workshop"
+            aria-label={t('rail.workshop')}
+            aria-current={activeId === 'workshop' ? 'page' : undefined}
+            aria-haspopup={resolvedWorkshopPanels.length > 0 ? 'menu' : undefined}
+            aria-expanded={resolvedWorkshopPanels.length > 0 ? workshopOpen : undefined}
+            title={t('rail.workshop')}
+            onClick={() => {
+              closeWorkshopCardImmediate()
+              if (onSelectWorkshop) {
+                onSelectWorkshop()
+              } else if (resolvedWorkshopPanels[0]) {
+                onSelectWorkshopPanel?.(resolvedWorkshopPanels[0].id)
+              }
+            }}
+          >
+            {WORKSHOP_ICON}
+          </button>
+
+          {resolvedWorkshopPanels.length > 0 && (
+            <div
+              className={cx(
+                css.workshopPopover,
+                css.glass,
+                workshopOpen && css.workshopPopoverOpen,
+              )}
+              role={workshopOpen ? 'menu' : undefined}
+              aria-label={t('rail.workshopMenuLabel')}
+              data-apsis-workshop-popover={workshopOpen ? 'open' : 'closed'}
+              aria-hidden={!workshopOpen || undefined}
+              onKeyDown={handleWorkshopPopoverKeyDown}
+            >
+              <div className={css.workshopHoverBridge} aria-hidden="true" />
+              <div className={css.workshopHeader}>{t('rail.workshop')}</div>
+              <div className={css.workshopList}>
+                {resolvedWorkshopPanels.map(panel => {
+                  const isPanelActive =
+                    activeId === 'workshop' && activeWorkshopPanelId === panel.id
+                  const fallbackIcon = (
+                    <WorkshopPanelFallbackIcon
+                      panelId={panel.id}
+                      className={css.workshopFallbackIcon}
+                    />
+                  )
+                  const renderedIcon =
+                    panel.hasPanellistIcon && renderWorkshopPanelIcon
+                      ? renderWorkshopPanelIcon(panel.id, isPanelActive, 16, fallbackIcon)
+                      : fallbackIcon
+                  return (
+                    <button
+                      key={panel.id}
+                      ref={el => {
+                        if (el) {
+                          workshopItemRefs.current.set(panel.id, el)
+                        } else {
+                          workshopItemRefs.current.delete(panel.id)
+                        }
+                      }}
+                      type="button"
+                      role="menuitem"
+                      tabIndex={workshopOpen ? 0 : -1}
+                      className={cx(
+                        css.workshopItem,
+                        isPanelActive && css.workshopItemActive,
+                      )}
+                      data-apsis-workshop-item={panel.id}
+                      aria-current={isPanelActive ? 'page' : undefined}
+                      onClick={() => {
+                        closeWorkshopCardImmediate()
+                        onSelectWorkshopPanel?.(panel.id)
+                      }}
+                    >
+                      <span className={css.workshopItemIcon} aria-hidden="true">
+                        {renderedIcon ?? fallbackIcon}
+                      </span>
+                      <span className={css.workshopItemLabel}>{panel.label}</span>
+                      {isPanelActive && (
+                        <span className={css.workshopActiveDot} aria-hidden="true" />
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       <button
         ref={setButtonRef('memory')}
         type="button"
@@ -397,7 +667,10 @@ export function ApsisLeftRail({
         aria-label={t('rail.memory')}
         aria-current={activeId === 'memory' ? 'page' : undefined}
         title={t('rail.memory')}
-        onClick={onSelectMemory}
+        onClick={() => {
+          closeWorkshopCardImmediate()
+          onSelectMemory?.()
+        }}
       >
         {MEMORY_ICON}
       </button>
@@ -410,7 +683,10 @@ export function ApsisLeftRail({
         aria-label={t('rail.settings')}
         aria-current={activeId === 'settings' ? 'page' : undefined}
         title={t('rail.settings')}
-        onClick={onSelectSettings}
+        onClick={() => {
+          closeWorkshopCardImmediate()
+          onSelectSettings?.()
+        }}
       >
         {SETTINGS_ICON}
       </button>

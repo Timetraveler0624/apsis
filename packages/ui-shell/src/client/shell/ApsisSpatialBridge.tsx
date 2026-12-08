@@ -42,9 +42,13 @@ import {
   ApsisSessionDeleteModal,
   ApsisSessionDrawer,
   ApsisSessionRenameModal,
+  ApsisWorkshopPageHeader,
   buildCharacterNavItems,
   extractArchivedMessagesFromRecords,
+  isWorkshopHostPanel,
+  resolveDefaultWorkshopPanelId,
   resolveSessionAgentId,
+  useWorkshopPanels,
   type ArchivedSessionHistoryPage,
   type LeftRailActiveId,
   type NavigationCharacterItem,
@@ -52,6 +56,7 @@ import {
   type SessionDeleteModalState,
   type SessionDrawerScope,
   type SessionHeaderActionHandlers,
+  type WorkshopSlotsRegistryLike,
 } from '../navigation/index.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import {
@@ -182,8 +187,9 @@ interface HostLayoutBridgeLike {
 }
 
 export interface SpatialShellContextLike extends ApsisServiceLookupLike {
-  readonly slots?: {
-    entries?(slotName: string): readonly { readonly options: { readonly key?: string } }[]
+  readonly slots?: WorkshopSlotsRegistryLike
+  readonly locale?: {
+    subscribe?(listener: () => void): () => void
   }
 }
 
@@ -558,6 +564,13 @@ export interface UseSpatialShellBridgeOptions {
   readonly onOpenLoungeRoom?: (sessionId: string) => void | Promise<void>
   /** Optional minimize-to-Atlas bridge shared with single-chat and Lounge fullscreen headers. */
   readonly atlasMinimizeBridge?: AtlasMinimizeBridge
+  /** Optional native icon renderer backed by DSH's `sidebar.panel.icon` factory slot for Workshop panels. */
+  readonly renderWorkshopPanelIcon?: (
+    panelId: string,
+    active: boolean,
+    size?: number,
+    fallback?: ReactNode,
+  ) => ReactNode
   readonly t: ShellTranslate
 }
 
@@ -618,6 +631,8 @@ export interface SpatialShellBridgeResult {
   readonly sessionDrawerContent: ReactNode
   readonly sessionActionModalsContent: ReactNode
   readonly sessionActionHandlers: SessionHeaderActionHandlers
+  /** Universal `.pageShell` top switcher & close chrome for host/extension full-page panels (`W-26`). */
+  readonly pageChromeHeader: ReactNode
   readonly bottomAuraContent: ReactNode
   readonly edgeOutlineContent: ReactNode
   readonly activeSessionId: string | null
@@ -652,6 +667,7 @@ export function useSpatialShellBridge({
   appearanceStore,
   onOpenLoungeRoom,
   atlasMinimizeBridge,
+  renderWorkshopPanelIcon,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -1300,6 +1316,49 @@ export function useSpatialShellBridge({
     }
   }, [effectiveDrawerPinnedInFlow, trySelectRegisteredPanel, layoutStore])
 
+  // W-26: Dynamic Workshop (`sidebar.panellist`) projection, last-visited memory, & universal page close
+  const workshopPanels = useWorkshopPanels(ctx, t)
+  const lastWorkshopPanelIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (isWorkshopHostPanel(activePanelId)) {
+      lastWorkshopPanelIdRef.current = activePanelId
+    }
+  }, [activePanelId])
+
+  const handleSelectWorkshopPanel = useCallback(
+    (panelId: string) => {
+      const trimmed = panelId.trim()
+      if (!trimmed) return
+      if (!effectiveDrawerPinnedInFlow) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+      lastWorkshopPanelIdRef.current = trimmed
+      trySelectRegisteredPanel([trimmed])
+    },
+    [effectiveDrawerPinnedInFlow, layoutStore, trySelectRegisteredPanel],
+  )
+
+  const handleSelectWorkshop = useCallback(() => {
+    const targetId = resolveDefaultWorkshopPanelId(workshopPanels, lastWorkshopPanelIdRef.current)
+    if (targetId) {
+      handleSelectWorkshopPanel(targetId)
+    }
+  }, [workshopPanels, handleSelectWorkshopPanel])
+
+  const handleOpenWorkshopHover = useCallback(() => {
+    if (!effectiveDrawerPinnedInFlow && floatingDrawerOpen) {
+      layoutStore.setFloatingDrawerOpen(false)
+    }
+  }, [effectiveDrawerPinnedInFlow, floatingDrawerOpen, layoutStore])
+
+  const handleCloseWorkshopPage = useCallback(() => {
+    layoutStore.setFloatingDrawerOpen(false)
+    layout.selectPanel(null)
+    if (!activeSessionIdRef.current && !activeSessionBlank) {
+      layoutStore.setPosture('home')
+    }
+  }, [layout, layoutStore, activeSessionBlank])
+
   const beginExpandTransition = useCallback(
     (sessionId: string, isGroup: boolean, hint?: AtlasFocusTransitionHint) => {
       if (!hint?.sourceRect) return
@@ -1867,6 +1926,9 @@ export function useSpatialShellBridge({
     if (activePanelId === 'apsis-lounge' || activePanelId === 'lounge' || activePanelId === 'group-chat') {
       return 'lounge'
     }
+    if (isWorkshopHostPanel(activePanelId)) {
+      return 'workshop'
+    }
     if (posture === 'home' || activeSessionBlank) return 'home'
     if (activeCharacterId) return `character:${activeCharacterId}`
     return 'home'
@@ -2191,12 +2253,18 @@ export function useSpatialShellBridge({
         activeId={activeRailId}
         characters={characters}
         drawerOpen={effectiveDrawerPinnedInFlow || floatingDrawerOpen}
+        workshopPanels={workshopPanels}
+        activeWorkshopPanelId={isWorkshopHostPanel(activePanelId) ? activePanelId : null}
         onSelectHome={handleSelectHome}
         onSelectAtlas={handleSelectAtlas}
         onSelectCharacter={handleSelectCharacter}
         onHoverCharacter={handleHoverCharacter}
         onRequestOpenDrawer={handleRequestOpenDrawer}
         onSelectLounge={handleSelectLounge}
+        onSelectWorkshop={workshopPanels.length > 0 ? handleSelectWorkshop : undefined}
+        onSelectWorkshopPanel={workshopPanels.length > 0 ? handleSelectWorkshopPanel : undefined}
+        onOpenWorkshopHover={handleOpenWorkshopHover}
+        renderWorkshopPanelIcon={renderWorkshopPanelIcon}
         onSelectMemory={handleSelectMemory}
         onSelectSettings={handleSelectSettings}
         t={t}
@@ -2207,17 +2275,47 @@ export function useSpatialShellBridge({
       characters,
       effectiveDrawerPinnedInFlow,
       floatingDrawerOpen,
+      workshopPanels,
+      activePanelId,
       handleSelectHome,
       handleSelectAtlas,
       handleSelectCharacter,
       handleHoverCharacter,
       handleRequestOpenDrawer,
       handleSelectLounge,
+      handleSelectWorkshop,
+      handleSelectWorkshopPanel,
+      handleOpenWorkshopHover,
+      renderWorkshopPanelIcon,
       handleSelectMemory,
       handleSelectSettings,
       t,
     ],
   )
+
+  const pageChromeHeader = useMemo<ReactNode>(() => {
+    if (posture !== 'page' || !isWorkshopHostPanel(activePanelId)) {
+      return null
+    }
+    return (
+      <ApsisWorkshopPageHeader
+        panels={workshopPanels}
+        activePanelId={activePanelId}
+        onSelectPanel={handleSelectWorkshopPanel}
+        onClose={handleCloseWorkshopPage}
+        renderPanelIcon={renderWorkshopPanelIcon}
+        t={t}
+      />
+    )
+  }, [
+    posture,
+    activePanelId,
+    workshopPanels,
+    handleSelectWorkshopPanel,
+    handleCloseWorkshopPage,
+    renderWorkshopPanelIcon,
+    t,
+  ])
 
   const sessionDrawerContent = useMemo(
     () => (
@@ -2417,6 +2515,7 @@ export function useSpatialShellBridge({
     sessionDrawerContent,
     sessionActionModalsContent,
     sessionActionHandlers,
+    pageChromeHeader,
     bottomAuraContent,
     edgeOutlineContent,
     activeSessionId,

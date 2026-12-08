@@ -265,6 +265,7 @@ interface ClientContextLike {
   readonly locale: {
     register(namespace: string, dicts: Readonly<Record<string, Readonly<Record<string, string>>>>): () => void
     bind(namespace: string): ShellTranslate
+    subscribe?(listener: () => void): () => void
   }
   readonly shortcuts: {
     register(command: {
@@ -297,8 +298,17 @@ interface RenderSlotFn {
   (name: string, ownerProps?: Record<string, unknown>, options?: { entryKey?: string }): ReactNode
 }
 
+interface RenderFactorySlotFn {
+  (
+    name: string,
+    props?: Record<string, unknown>,
+    options?: { readonly fallback?: ReactNode },
+  ): ReactNode
+}
+
 interface RootShellProps {
   readonly renderSlot: RenderSlotFn
+  readonly renderFactorySlot?: RenderFactorySlotFn
   readonly usePanelInfo?: <R>(selector: (info: PanelInfo) => R) => R
   readonly useSessions?: <R>(selector: (state: SessionsSnapshotLike) => R) => R
   readonly t?: (key: string, params?: Record<string, unknown>) => string
@@ -775,6 +785,22 @@ function ConnectedApsisShellBody({
     layoutStore.setFloatingDrawerOpen(false)
   }, [layoutStore])
 
+  const renderWorkshopPanelIcon = useCallback(
+    (panelId: string, active: boolean, size = 16, fallback?: ReactNode): ReactNode =>
+      rootProps.renderFactorySlot?.(
+        'sidebar.panel.icon',
+        {
+          id: panelId,
+          size,
+          active,
+        },
+        fallback !== undefined ? { fallback } : undefined,
+      ) ??
+      fallback ??
+      null,
+    [rootProps.renderFactorySlot],
+  )
+
   const spatialBridge = useSpatialShellBridge({
     ctx,
     layoutStore,
@@ -788,6 +814,7 @@ function ConnectedApsisShellBody({
     appearanceStore,
     onOpenLoungeRoom,
     atlasMinimizeBridge,
+    renderWorkshopPanelIcon: rootProps.renderFactorySlot ? renderWorkshopPanelIcon : undefined,
     t,
   })
 
@@ -965,6 +992,7 @@ function ConnectedApsisShellBody({
         onCloseFloatingDrawer={handleCloseFloatingDrawer}
         rightbarCardMode={layoutState.rightbarCardMode}
         mainContent={mainContent}
+        pageChromeHeader={spatialBridge.pageChromeHeader}
         atlasContent={atlasContent}
         rightbarContent={rightbarContent}
         bottomContent={bottomContent}

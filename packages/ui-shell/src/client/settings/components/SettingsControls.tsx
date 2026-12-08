@@ -631,7 +631,7 @@ export function ApsisPageCloseButton({
 }
 
 const PAGE_ESCAPE_BLOCKING_OVERLAY_SELECTOR =
-  '[role="dialog"][aria-modal="true"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-apsis-lounge-drawer="true"], [data-apsis-popover], [data-apsis-memory-drawer]'
+  '[role="dialog"][aria-modal="true"], dialog[open], [role="alertdialog"], [role="menu"], [role="listbox"], [data-apsis-lounge-drawer="true"], [data-apsis-popover], [data-apsis-memory-drawer], [data-apsis-workshop-popover="open"]'
 
 const PAGE_ESCAPE_EXTERNAL_SURFACE_SELECTOR =
   '[data-dockkit-float], [data-apsis-slot="rightbar"]'

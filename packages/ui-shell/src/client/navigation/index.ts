@@ -31,6 +31,25 @@ export {
   type LeftRailSystemTarget,
 } from './ApsisLeftRail.js'
 export {
+  ApsisWorkshopPageHeader,
+  type ApsisWorkshopPageHeaderProps,
+} from './ApsisWorkshopPageHeader.js'
+export {
+  APSIS_OWN_PAGE_PANEL_IDS,
+  isApsisOwnPagePanel,
+  isWorkshopHostPanel,
+  readWorkshopPanels,
+  resolveDefaultWorkshopPanelId,
+  resolveWorkshopFallbackLabel,
+  useWorkshopPanels,
+  WorkshopPanelFallbackIcon,
+  type WorkshopContextLike,
+  type WorkshopPanelFallbackIconProps,
+  type WorkshopPanelItem,
+  type WorkshopPanelSlotEntryLike,
+  type WorkshopSlotsRegistryLike,
+} from './workshop-panels.js'
+export {
   ApsisSessionDrawer,
   type ApsisSessionDrawerProps,
   type SessionDrawerScope,

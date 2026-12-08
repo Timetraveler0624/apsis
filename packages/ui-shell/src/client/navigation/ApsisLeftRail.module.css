@@ -232,9 +232,174 @@
     background: var(--apsis-presence-sleep);
   }
 
+  /* ── Workshop anchor & isomorphic crystal-glass hover card (W-26) ── */
+  .workshopAnchor {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .workshopPopover {
+    position: absolute;
+    left: calc(100% + var(--apsis-space-3));
+    bottom: calc(var(--apsis-space-2) * -1);
+    min-width: var(--apsis-popover-min-w);
+    max-width: var(--apsis-popover-w-custom-mode);
+    padding: var(--apsis-popover-pad);
+    border-radius: var(--apsis-radius-popover);
+    background: var(--apsis-gooey-popover-fill);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    z-index: var(--apsis-z-popover);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    box-sizing: border-box;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform-origin: left bottom;
+    transform: translate3d(calc(var(--apsis-space-2) * -1), 0, 0) scale(0.98);
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
+      visibility 0s linear var(--apsis-dur-fast);
+  }
+
+  .workshopPopoverOpen {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
+      visibility 0s linear 0s;
+  }
+
+  /* Invisible hover bridge spanning the gap between the rail button and floating card */
+  .workshopHoverBridge {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc(var(--apsis-space-4) * -1);
+    width: var(--apsis-space-4);
+    pointer-events: none;
+  }
+
+  .workshopPopoverOpen .workshopHoverBridge {
+    pointer-events: auto;
+  }
+
+  .workshopHeader {
+    padding: var(--apsis-space-1) var(--apsis-space-2);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    letter-spacing: var(--apsis-tracking-label);
+    color: var(--apsis-text-faint);
+    white-space: nowrap;
+  }
+
+  .workshopList {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
+  .workshopItem {
+    position: relative;
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-popover-item-pad);
+    border-radius: var(--apsis-radius-sm);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .workshopItem:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .workshopItemActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .workshopItemActive:hover {
+    background: var(--apsis-selected-hover);
+  }
+
+  .workshopItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .workshopItemIcon {
+    position: relative;
+    width: var(--apsis-icon);
+    height: var(--apsis-icon);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    color: inherit;
+  }
+
+  .workshopFallbackIcon {
+    width: var(--apsis-plus-icon);
+    height: var(--apsis-plus-icon);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .workshopItemLabel {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .workshopActiveDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
-    .railBtn {
+    .railBtn,
+    .workshopItem {
       transition: none;
+    }
+
+    .workshopPopover,
+    .workshopPopoverOpen {
+      transform: none;
+      transition:
+        opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+        visibility 0s linear 0s;
     }
   }
 }

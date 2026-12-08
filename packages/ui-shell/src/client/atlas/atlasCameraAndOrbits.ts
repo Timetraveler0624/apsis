@@ -45,6 +45,7 @@ import type {
   AtlasProjectedPoint,
   AtlasRgb01,
   AtlasSessionNode,
+  AtlasStarStyle,
   AtlasStarSystem,
   AtlasTier,
   AtlasUniverseModel,
@@ -66,12 +67,20 @@ export interface AtlasDrawItemBody {
   readonly flags: number
   /** Optional tidal elongation vector in screen-up coordinates (length = stretch amount, non-zero only while pulled by a Black Hole). */
   readonly stretch?: readonly [number, number]
+  /** Optional volumetric star parameters `[volBlend, bodyR, starSeed, detailLod]` (used only for `mode === 0`). */
+  readonly starParams?: readonly [number, number, number, number]
 }
 
 export const ATLAS_BH_QUAD_RS = 14.8
 export const ATLAS_BH_DISK_OUTER_RS = 11.0
 export const ATLAS_BH_SYSTEM_RS = 0.80
 export const ATLAS_BH_GALAXY_RS = 1.32
+/** Real 3D photosphere radius (world units) for a magnified Star System (nested cleanly inside r = 6.8 inner orbit). */
+export const ATLAS_STAR_BODY_WORLD_R = 1.32
+/** Billboard half-extent (world units) for a focused volumetric star, enclosing photosphere + chromosphere + soft corona. */
+export const ATLAS_STAR_QUAD_WORLD_R = 4.50
+/** Default normalized photosphere radius inside the star quad (`bodyR = ATLAS_STAR_BODY_WORLD_R / ATLAS_STAR_QUAD_WORLD_R`). */
+export const ATLAS_STAR_BODY_LOCAL_R = ATLAS_STAR_BODY_WORLD_R / ATLAS_STAR_QUAD_WORLD_R
 export const ATLAS_PLANET_CAPTURE_DUR = 0.25
 export const ATLAS_PLANET_ESCAPE_DUR = 0.28
 
@@ -455,6 +464,112 @@ export function computeBlackHoleFrameParams(input: {
     pr.y < viewportH + pad
 
   return { worldRs, pxR, maxSteps, onScreen }
+}
+
+export interface AtlasStarFrameParams {
+  readonly pxR: number
+  readonly bodyR: number
+  readonly volBlend: number
+  readonly detailLod: number
+  readonly onScreen: boolean
+}
+
+/**
+ * Computes physical volumetric star framing and LOD parameters.
+ * - Distant stars and Galaxy overview keep `volBlend = 0` so faraway stars stay clean, crisp, and spike-lit.
+ * - Focused stars (System / Planet tiers or close wheel zoom) smoothly bloom into true-volume 3D spheres
+ *   with physical world-scale perspective (`ATLAS_STAR_BODY_WORLD_R = 1.42`) nested cleanly inside `r = 6.8`.
+ */
+export function computeStarFrameParams(input: {
+  readonly pr: AtlasProjectedPoint
+  readonly distCam: number
+  readonly isFocusedSys: boolean
+  readonly isDistant: boolean
+  readonly count: number
+  readonly viewportW: number
+  readonly viewportH: number
+  readonly starStyle?: AtlasStarStyle
+}): AtlasStarFrameParams {
+  const {
+    pr,
+    distCam,
+    isFocusedSys,
+    isDistant,
+    count,
+    viewportW,
+    viewportH,
+    starStyle = 'volumetric',
+  } = input
+
+  if (isDistant) {
+    const pxR = clamp(2.6 * pr.pxPerUnit, 9, 18)
+    return {
+      pxR,
+      bodyR: ATLAS_STAR_BODY_LOCAL_R,
+      volBlend: 0,
+      detailLod: 0,
+      onScreen: pr.visible && pr.onScreen,
+    }
+  }
+
+  if (starStyle === 'classic') {
+    const countBoost = 1 + Math.min(0.45, Math.log10(count + 1) * 0.18)
+    const worldR = isFocusedSys ? 4.4 : 9.8 * countBoost
+    const pxR = clamp(worldR * pr.pxPerUnit, isFocusedSys ? 34 : 18, isFocusedSys ? 136 : 64)
+    return {
+      pxR,
+      bodyR: ATLAS_STAR_BODY_LOCAL_R,
+      volBlend: 0,
+      detailLod: 0,
+      onScreen: pr.visible && pr.onScreen,
+    }
+  }
+
+  if (!isFocusedSys) {
+    const countBoost = 1 + Math.min(0.45, Math.log10(count + 1) * 0.18)
+    const pxR = clamp(9.8 * countBoost * pr.pxPerUnit, 18, 64)
+    const distT = clamp((95 - distCam) / 45, 0, 1)
+    const distSmooth = distT * distT * (3 - 2 * distT)
+    const pxSmooth = clamp((pxR - 30) / 28, 0, 1)
+    const volBlend = distSmooth * pxSmooth
+    const bodyPxR = pxR * ATLAS_STAR_BODY_LOCAL_R
+    const detailLod = clamp((bodyPxR - 18) / 52, 0, 1)
+    return {
+      pxR,
+      bodyR: ATLAS_STAR_BODY_LOCAL_R,
+      volBlend,
+      detailLod,
+      onScreen: pr.visible && pr.onScreen,
+    }
+  }
+
+  const rawQuadPx = ATLAS_STAR_QUAD_WORLD_R * pr.pxPerUnit
+  const rawBodyPx = ATLAS_STAR_BODY_WORLD_R * pr.pxPerUnit
+  const maxQuadPx = Math.round(clamp(Math.min(viewportW, viewportH) * 0.64, 180, 560))
+  const pxR = clamp(rawQuadPx, 34, maxQuadPx)
+  // Allow true perspective growth of the photosphere even at ultra-close wheel zoom while reserving >=44% for soft corona falloff
+  const bodyR =
+    rawQuadPx > maxQuadPx
+      ? clamp(rawBodyPx / Math.max(pxR, 1), ATLAS_STAR_BODY_LOCAL_R, 0.56)
+      : ATLAS_STAR_BODY_LOCAL_R
+
+  const tDist = clamp((140 - distCam) / 76, 0, 1)
+  const sDist = tDist * tDist * (3 - 2 * tDist)
+  const tPx = clamp((pxR - 28) / 28, 0, 1)
+  const sPx = tPx * tPx * (3 - 2 * tPx)
+  const volBlend = sDist * sPx
+  const bodyPxR = pxR * bodyR
+  const detailLod = clamp((bodyPxR - 18) / 52, 0, 1)
+
+  const pad = pxR + 40
+  const onScreen =
+    pr.visible &&
+    pr.x > -pad &&
+    pr.x < viewportW + pad &&
+    pr.y > -pad &&
+    pr.y < viewportH + pad
+
+  return { pxR, bodyR, volBlend, detailLod, onScreen }
 }
 
 export type AtlasDrawItem = AtlasDrawItemBody | AtlasDrawItemBlackHole
@@ -1046,6 +1161,7 @@ export interface BuildScenePlanInput {
   readonly portalReveal?: number
   readonly portalPull?: number
   readonly portalDanger?: number
+  readonly starStyle?: AtlasStarStyle
 }
 
 export interface BuildScenePlanFullInput extends BuildScenePlanInput {
@@ -1084,6 +1200,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     portalReveal = 0,
     portalPull = 0,
     portalDanger = 0,
+    starStyle = 'volumetric',
   } = input
 
   const systems = getActiveStarSystems(universe, lens)
@@ -1109,9 +1226,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
     sysProjMap.set(sys.id, pr)
     if (!pr.visible) continue
-    if (!sys.isBlackHole && !pr.onScreen) continue
 
     const isFocusedSys = activeSystemId === sys.id
+    if (!sys.isBlackHole && !isFocusedSys && !pr.onScreen) continue
     const count = sys.isBlackHole
       ? universe.archivedSessions.length
       : (sysSessionCounts.get(sys.id) ?? 0)
@@ -1162,11 +1279,19 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         count,
       })
     } else {
-      const countBoost = 1 + Math.min(0.45, Math.log10(count + 1) * 0.18)
-      const worldR = isFocusedSys ? 4.4 : isDistant ? 2.6 : 9.8 * countBoost
-      const pxR = isDistant
-        ? clamp(worldR * pr.pxPerUnit, 9, 18)
-        : clamp(worldR * pr.pxPerUnit, isFocusedSys ? 34 : 18, isFocusedSys ? 136 : 64)
+      const starFrame = computeStarFrameParams({
+        pr,
+        distCam,
+        isFocusedSys,
+        isDistant,
+        count,
+        viewportW,
+        viewportH,
+        starStyle,
+      })
+      if (!starFrame.onScreen) continue
+      const { pxR, bodyR, volBlend, detailLod } = starFrame
+      const starSeed = (hashString32(sys.id) % 10000) / 100
       sysPxRadiusMap.set(sys.id, pxR)
       const col = cssColorToRgb01(sys.color)
       const pulse =
@@ -1195,13 +1320,18 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         alpha,
         pulse,
         flags: sys.isLounge ? 1.5 : 0.0,
+        starParams: [volBlend, bodyR, starSeed, detailLod],
       })
       hitTargets.push({
         kind: 'system',
         id: sys.id,
         x: pr.x,
         y: pr.y,
-        r: isDistant ? 15 : clamp(pxR * 0.44, 15, 40),
+        r: isDistant
+          ? 15
+          : isFocusedSys && starStyle !== 'classic'
+            ? clamp(pxR * bodyR * 1.18, 18, 120)
+            : clamp(pxR * 0.44, 15, 40),
         vz: pr.vz,
         data: sys,
         count,
@@ -2565,6 +2695,7 @@ export interface RenderHud2DInput {
   readonly orbitSegmentCount?: number
   readonly warmRgb: AtlasRgb01
   readonly labels: AtlasHudLabels
+  readonly starStyle?: AtlasStarStyle
 }
 
 /**
@@ -2899,7 +3030,11 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ? labels.systemCenterArchived(sys.name, count)
         : labels.systemCenterSessions(sys.name, count)
       const tw = measureTextCached(ctx, FONT_LABEL_12_5_MED, tag)
-      const yOff = sys.isBlackHole ? clamp(lastPxR * 0.54, 78, 148) : 34
+      const yOff = sys.isBlackHole
+        ? clamp(lastPxR * 0.54, 78, 148)
+        : input.starStyle === 'classic'
+          ? 34
+          : clamp(lastPxR * ATLAS_STAR_BODY_LOCAL_R + 22, 36, 148)
       const lx = pr.x - tw * 0.5
       const ly = pr.y + yOff
       canPlaceLabel(lx - 6, ly - 14, tw + 12, 18)

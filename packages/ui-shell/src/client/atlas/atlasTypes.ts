@@ -3,6 +3,7 @@ import type { CharacterPresenceState } from '../navigation/session-model.js'
 
 export type AtlasLens = 'partner' | 'workspace'
 export type AtlasTier = 'galaxy' | 'system' | 'planet'
+export type AtlasStarStyle = 'volumetric' | 'classic'
 export type AtlasVec3 = readonly [number, number, number]
 export type AtlasMutableVec3 = [number, number, number]
 export type AtlasRgb01 = readonly [number, number, number]

@@ -3,6 +3,7 @@ import { clamp } from './atlasMath.js'
 import type {
   AtlasFloatingWindowState,
   AtlasLens,
+  AtlasStarStyle,
   AtlasTileSnapshot,
   AtlasWindowGeometry,
   AtlasWindowsLayoutState,
@@ -24,6 +25,7 @@ export interface AtlasPersistedPreferences {
   readonly version: 1
   readonly lens: AtlasLens
   readonly kuiperDepth: number
+  readonly starStyle?: AtlasStarStyle
   readonly windows: readonly AtlasFloatingWindowState[]
   readonly focusedSessionId: string | null
   readonly zCounter: number
@@ -593,6 +595,7 @@ export function loadAtlasPreferences(
     version: 1,
     lens: 'partner',
     kuiperDepth: 48,
+    starStyle: 'volumetric',
     windows: [],
     focusedSessionId: null,
     zCounter: 20,
@@ -602,6 +605,7 @@ export function loadAtlasPreferences(
 
   let lens: AtlasLens = 'partner'
   let kuiperDepth = 48
+  let starStyle: AtlasStarStyle = 'volumetric'
   let legacyParsed: Partial<AtlasPersistedPreferences> | null = null
 
   if (sharedStore) {
@@ -615,6 +619,7 @@ export function loadAtlasPreferences(
             typeof parsed.kuiperDepth === 'number' && Number.isFinite(parsed.kuiperDepth)
               ? clamp(Math.round(parsed.kuiperDepth), 0, 100)
               : 48
+          starStyle = parsed.starStyle === 'classic' ? 'classic' : 'volumetric'
           legacyParsed = parsed
         }
       }
@@ -645,6 +650,7 @@ export function loadAtlasPreferences(
     version: 1,
     lens,
     kuiperDepth,
+    starStyle,
     ...winState,
   }
 }
@@ -680,6 +686,7 @@ export function saveAtlasPreferences(
           version: 1,
           lens: prefs.lens,
           kuiperDepth: prefs.kuiperDepth,
+          starStyle: prefs.starStyle === 'classic' ? 'classic' : 'volumetric',
         }),
       )
     } catch {

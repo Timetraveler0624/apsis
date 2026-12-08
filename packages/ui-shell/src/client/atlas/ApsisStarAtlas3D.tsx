@@ -95,6 +95,7 @@ import type {
   AtlasPendingAttachment,
   AtlasPlanetSnapBackState,
   AtlasSessionNode,
+  AtlasStarStyle,
   AtlasTier,
   AtlasWindowGeometry,
   AtlasWindowsLayoutState,
@@ -128,6 +129,19 @@ import css from './ApsisStarAtlas3D.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 const EMPTY_ATTACHMENTS: readonly AtlasPendingAttachment[] = Object.freeze([])
+
+const STAR_VOLUMETRIC_ICON = (
+  <svg className={css.starStyleIcon} viewBox="0 0 16 16" aria-hidden="true">
+    <circle cx="8" cy="8" r="6.1" fill="none" stroke="currentColor" strokeWidth="1" strokeOpacity="0.4" />
+    <circle cx="8" cy="8" r="3.9" fill="currentColor" fillOpacity="0.9" />
+  </svg>
+)
+
+const STAR_CLASSIC_ICON = (
+  <svg className={css.starStyleIcon} viewBox="0 0 16 16" aria-hidden="true">
+    <circle cx="8" cy="8" r="2.0" fill="currentColor" fillOpacity="0.9" />
+  </svg>
+)
 
 export type AtlasActivityMode = 'active' | 'backdrop' | 'hibernated'
 
@@ -324,6 +338,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
   const [lens, setLens] = useState<AtlasLens>(initialPrefs.lens)
   const [kuiperDepth, setKuiperDepth] = useState<number>(initialPrefs.kuiperDepth)
+  const [starStyle, setStarStyle] = useState<AtlasStarStyle>(
+    initialPrefs.starStyle === 'classic' ? 'classic' : 'volumetric',
+  )
   const [searchQuery, setSearchQuery] = useState<string>('')
   const [tier, setTier] = useState<AtlasTier>('galaxy')
   const [activeSystemId, setActiveSystemId] = useState<string | null>(null)
@@ -697,6 +714,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     version: 1 as const,
     lens,
     kuiperDepth,
+    starStyle,
     windows: windowsState.windows,
     focusedSessionId: windowsState.focusedSessionId,
     zCounter: windowsState.zCounter,
@@ -707,6 +725,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     version: 1 as const,
     lens,
     kuiperDepth,
+    starStyle,
     windows: windowsState.windows,
     focusedSessionId: windowsState.focusedSessionId,
     zCounter: windowsState.zCounter,
@@ -719,7 +738,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       saveAtlasPreferences(latestPrefsRef.current)
     }, 200)
     return () => clearTimeout(timer)
-  }, [lens, kuiperDepth, windowsState])
+  }, [lens, kuiperDepth, starStyle, windowsState])
 
   useEffect(() => {
     return () => {
@@ -783,6 +802,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     searchQuery,
     searchIndex,
     kuiperDepth,
+    starStyle,
     reducedMotion,
     themeId,
     hoveredDrawerSessionId,
@@ -806,6 +826,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     searchQuery,
     searchIndex,
     kuiperDepth,
+    starStyle,
     reducedMotion,
     themeId,
     hoveredDrawerSessionId,
@@ -1718,6 +1739,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         searchQuery: st.searchQuery,
         searchIndex: st.searchIndex,
         kuiperDepth: st.kuiperDepth,
+        starStyle: st.starStyle,
         timeSec: phys.timeSec,
         moonClock: phys.moonClock,
         warmRgb,
@@ -1861,6 +1883,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           orbitSegments: orbitSegBuf,
           orbitSegmentCount,
           reducedMotion: st.reducedMotion,
+          starStyle: st.starStyle,
         })
       }
 
@@ -2066,6 +2089,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     inspector,
     searchQuery,
     kuiperDepth,
+    starStyle,
     reducedMotion,
     themeId,
     hoveredDrawerSessionId,
@@ -2871,6 +2895,42 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       {/* 5. Bottom Spatial Telemetry, Kuiper Belt Depth Slider & Minimized Dock */}
       <div className={css.hudBottom}>
         <div className={css.hudBottomLeft}>
+          <div
+            className={cx(css.starStyleSwitch, css.glass)}
+            role="group"
+            aria-label={t('atlas.starStyle.group')}
+            data-atlas-star-style-switch="true"
+          >
+            <button
+              type="button"
+              className={cx(
+                css.starStyleBtn,
+                starStyle === 'volumetric' && css.starStyleBtnActive,
+              )}
+              aria-label={t('atlas.starStyle.volumetric')}
+              title={t('atlas.starStyle.volumetric')}
+              aria-pressed={starStyle === 'volumetric'}
+              data-atlas-star-style="volumetric"
+              onClick={() => setStarStyle('volumetric')}
+            >
+              {STAR_VOLUMETRIC_ICON}
+            </button>
+            <button
+              type="button"
+              className={cx(
+                css.starStyleBtn,
+                starStyle === 'classic' && css.starStyleBtnActive,
+              )}
+              aria-label={t('atlas.starStyle.classic')}
+              title={t('atlas.starStyle.classic')}
+              aria-pressed={starStyle === 'classic'}
+              data-atlas-star-style="classic"
+              onClick={() => setStarStyle('classic')}
+            >
+              {STAR_CLASSIC_ICON}
+            </button>
+          </div>
+
           <div className={cx(css.scaleChip, css.glass)}>
             <span>{tierLabelText}</span>
             <span ref={zoomReadoutRef} className={css.zoomVal}>

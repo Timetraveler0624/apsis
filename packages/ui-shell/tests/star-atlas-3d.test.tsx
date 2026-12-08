@@ -14,6 +14,9 @@ import {
   ATLAS_ORBIT_VIEWPORT_PAD,
   ATLAS_PLANET_CAPTURE_DUR,
   ATLAS_PLANET_ESCAPE_DUR,
+  ATLAS_STAR_BODY_LOCAL_R,
+  ATLAS_STAR_BODY_WORLD_R,
+  ATLAS_STAR_QUAD_WORLD_R,
   ATLAS_TAB_WINDOWS_STORAGE_KEY,
   ATLAS_UNASSIGNED_WORKSPACE_ID,
   ApsisAtlasDeleteModal,
@@ -41,6 +44,7 @@ import {
   computeEdgePortalGeometry,
   computeGalaxyCam,
   computePlanetFramedTarget,
+  computeStarFrameParams,
   cross3,
   dot3,
   createAtlasCosmosRenderer,
@@ -5743,5 +5747,556 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       })
     }
     expect(escapeSnap).toBeNull()
+  })
+
+  it('renders true-volume dynamic physical stars when magnified while keeping distant galaxy stars clean (Step 5D-V2 Round 3)', () => {
+    const W = 1280
+    const H = 720
+    expect(ATLAS_STAR_BODY_WORLD_R).toBeGreaterThan(1.0)
+    expect(ATLAS_STAR_BODY_WORLD_R).toBeLessThan(2.5)
+    expect(ATLAS_STAR_BODY_LOCAL_R).toBeCloseTo(
+      ATLAS_STAR_BODY_WORLD_R / ATLAS_STAR_QUAD_WORLD_R,
+      5,
+    )
+
+    // 1. Distant stars and Galaxy overview keep volBlend === 0 (zero noisy miniatures)
+    const distant = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 400, y: 300, ndcX: -0.3, ndcY: 0.1, vz: 240, pxPerUnit: 3.5 },
+      distCam: 240,
+      isFocusedSys: false,
+      isDistant: true,
+      count: 6,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(distant.volBlend).toBe(0)
+    expect(distant.pxR).toBeGreaterThanOrEqual(9)
+    expect(distant.pxR).toBeLessThanOrEqual(18)
+
+    const galaxyStar = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 380, pxPerUnit: 2.2 },
+      distCam: 380,
+      isFocusedSys: false,
+      isDistant: false,
+      count: 10,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(galaxyStar.volBlend).toBe(0)
+    expect(galaxyStar.pxR).toBeGreaterThanOrEqual(18)
+    expect(galaxyStar.pxR).toBeLessThanOrEqual(64)
+
+    // 2. Focused System view smoothly expands into a true-volume 3D star and scales continuously past the old 136px cap
+    const sysView = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 44, pxPerUnit: 19.27 },
+      distCam: 44,
+      isFocusedSys: true,
+      isDistant: false,
+      count: 8,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(sysView.volBlend).toBe(1)
+    expect(sysView.bodyR).toBeCloseTo(ATLAS_STAR_BODY_LOCAL_R, 5)
+    expect(sysView.pxR).toBeGreaterThan(70)
+
+    const closeZoom = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 14, pxPerUnit: 60.5 },
+      distCam: 14,
+      isFocusedSys: true,
+      isDistant: false,
+      count: 8,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(closeZoom.pxR).toBeGreaterThan(200)
+    expect(closeZoom.detailLod).toBeGreaterThan(0.8)
+
+    const ultraClose = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 6, pxPerUnit: 141.3 },
+      distCam: 6,
+      isFocusedSys: true,
+      isDistant: false,
+      count: 8,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(ultraClose.bodyR).toBeGreaterThan(ATLAS_STAR_BODY_LOCAL_R)
+    expect(ultraClose.bodyR).toBeLessThanOrEqual(0.56)
+
+    // Off-edge magnified star stays visible while its corona/sphere overlaps viewport (important for Planet view)
+    const edgeStar = computeStarFrameParams({
+      pr: { visible: true, onScreen: false, x: -120, y: 360, ndcX: -1.18, ndcY: 0, vz: 14, pxPerUnit: 60.5 },
+      distCam: 14,
+      isFocusedSys: true,
+      isDistant: false,
+      count: 8,
+      viewportW: W,
+      viewportH: H,
+    })
+    expect(edgeStar.onScreen).toBe(true)
+
+    // 3. Scene frame plan attaches deterministic starParams, preserves galaxy volBlend = 0, and enables Lounge 3D binary star
+    const universe = buildAtlasUniverseModel({
+      sessions: [
+        { id: 's-alpha', title: 'Alpha Session', updatedAt: new Date().toISOString(), agentId: 'alpha' },
+        { id: 's-beta', title: 'Beta Session', updatedAt: new Date().toISOString(), agentId: 'beta' },
+      ],
+      characters: [
+        { agentId: 'alpha', displayName: 'Alpha', accentColor: '#88C0D0', presence: 'awake' },
+        { agentId: 'beta', displayName: 'Beta', accentColor: '#E0C08A', presence: 'awake' },
+      ],
+      groupChatSnapshot: {
+        groups: [{ id: 'g-lounge', name: 'Lounge', members: ['alpha', 'beta'], updatedAt: new Date().toISOString() }],
+      },
+      labels: {
+        defaultPartnerName: 'Assistant',
+        loungeSystemName: 'Lounge',
+        loungeSystemDesc: 'Lounge',
+        unassignedWorkspaceName: 'Daily',
+        unassignedWorkspaceDesc: 'Daily',
+        blackHoleSystemName: 'Black Hole',
+        blackHoleSystemDesc: 'Archive',
+        untitledSession: 'Untitled',
+        workspaceDescFallback: 'Workspace',
+        partnerDescFallback: 'Partner',
+      },
+    })
+    const bodyPosCache = new Map<string, AtlasBodyOrbitState>()
+    assignSystemOrbits(universe, 'partner', bodyPosCache, true)
+
+    const galaxyCam = computeGalaxyCam(W)
+    const galaxyPlan = buildAtlasSceneFramePlanFull({
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      camBasis: computeCameraBasis(galaxyCam),
+      viewportW: W,
+      viewportH: H,
+      tier: 'galaxy',
+      activeSystemId: null,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 50,
+      timeSec: 4.0,
+      moonClock: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+    })
+    const galaxyStars = galaxyPlan.drawList.filter(d => d.kind === 'body' && d.mode === 0)
+    expect(galaxyStars.length).toBeGreaterThanOrEqual(3)
+    for (const st of galaxyStars) {
+      expect(st.kind === 'body' && st.starParams?.[0]).toBe(0)
+    }
+
+    const alphaSys = universe.partnerSystems.find(s => s.id === 'alpha')!
+    const loungeSys = universe.partnerSystems.find(s => s.id === ATLAS_LOUNGE_SYSTEM_ID)!
+    const alphaCam = { target: [...alphaSys.pos] as [number, number, number], yaw: 0.4, pitch: 0.36, dist: 16 }
+    const alphaPlan = buildAtlasSceneFramePlanFull({
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      camBasis: computeCameraBasis(alphaCam),
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 50,
+      timeSec: 4.0,
+      moonClock: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+    })
+    const focusedAlphaBody = alphaPlan.drawList.find(
+      d => d.kind === 'body' && d.mode === 0 && (d.starParams?.[0] ?? 0) > 0.9,
+    )
+    expect(focusedAlphaBody).toBeDefined()
+    expect(focusedAlphaBody?.kind === 'body' && focusedAlphaBody.pxR).toBeGreaterThan(180)
+    const focusedAlphaHit = alphaPlan.hitTargets.find(t => t.kind === 'system' && t.id === alphaSys.id)
+    expect(focusedAlphaHit?.r).toBeGreaterThan(50)
+
+    const loungeCam = { target: [...loungeSys.pos] as [number, number, number], yaw: 0.4, pitch: 0.34, dist: 24 }
+    const loungePlan = buildAtlasSceneFramePlanFull({
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      camBasis: computeCameraBasis(loungeCam),
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: loungeSys.id,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 50,
+      timeSec: 4.0,
+      moonClock: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+    })
+    const loungeStarBody = loungePlan.drawList.find(
+      d => d.kind === 'body' && d.mode === 0 && d.flags === 1.5,
+    )
+    expect(loungeStarBody).toBeDefined()
+    expect(loungeStarBody?.kind === 'body' && loungeStarBody.starParams?.[0]).toBe(1)
+    expect(
+      focusedAlphaBody?.kind === 'body' &&
+        loungeStarBody?.kind === 'body' &&
+        focusedAlphaBody.starParams?.[2] !== loungeStarBody.starParams?.[2],
+    ).toBe(true)
+
+    // 4. WebGL2 binds uCamRight/uCamUp/uCamFwd and uStarParams on bodyProg; 2D fallback & HUD label offset stay clear of sphere
+    const boundUniforms = new Set<string>()
+    const uniformLocMap = new Map<object, string>()
+    const mockGl: Record<string, unknown> = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      ARRAY_BUFFER: 0x8892,
+      STATIC_DRAW: 0x88e4,
+      STREAM_DRAW: 0x88e0,
+      DYNAMIC_DRAW: 0x88e8,
+      FLOAT: 0x1406,
+      TRIANGLE_STRIP: 0x0005,
+      BLEND: 0x0be2,
+      DEPTH_TEST: 0x0b71,
+      ONE: 1,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      createShader: () => ({}),
+      shaderSource: () => {},
+      compileShader: () => {},
+      getShaderParameter: () => true,
+      deleteShader: () => {},
+      createProgram: () => ({}),
+      attachShader: () => {},
+      linkProgram: () => {},
+      getProgramParameter: () => true,
+      deleteProgram: () => {},
+      getUniformLocation: (_prog: unknown, name: string) => {
+        const loc = { name }
+        uniformLocMap.set(loc, name)
+        return loc
+      },
+      getAttribLocation: () => 0,
+      createBuffer: () => ({}),
+      deleteBuffer: () => {},
+      bindBuffer: () => {},
+      bufferData: () => {},
+      bufferSubData: () => {},
+      createVertexArray: () => ({}),
+      deleteVertexArray: () => {},
+      bindVertexArray: () => {},
+      enableVertexAttribArray: () => {},
+      vertexAttribPointer: () => {},
+      vertexAttribDivisor: () => {},
+      viewport: () => {},
+      disable: () => {},
+      enable: () => {},
+      blendFunc: () => {},
+      useProgram: () => {},
+      uniform1i: (loc: object | null) => {
+        if (loc && uniformLocMap.has(loc)) boundUniforms.add(uniformLocMap.get(loc)!)
+      },
+      uniform1f: (loc: object | null) => {
+        if (loc && uniformLocMap.has(loc)) boundUniforms.add(uniformLocMap.get(loc)!)
+      },
+      uniform2f: (loc: object | null) => {
+        if (loc && uniformLocMap.has(loc)) boundUniforms.add(uniformLocMap.get(loc)!)
+      },
+      uniform3fv: (loc: object | null) => {
+        if (loc && uniformLocMap.has(loc)) boundUniforms.add(uniformLocMap.get(loc)!)
+      },
+      uniform4f: (loc: object | null) => {
+        if (loc && uniformLocMap.has(loc)) boundUniforms.add(uniformLocMap.get(loc)!)
+      },
+      drawArrays: () => {},
+      drawArraysInstanced: () => {},
+    }
+    const mockCanvas = {
+      width: 0,
+      height: 0,
+      getContext: (kind: string) => (kind === 'webgl2' ? mockGl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLCanvasElement
+    const renderer = createAtlasCosmosRenderer(mockCanvas)
+    expect(renderer.isWebGLReady()).toBe(true)
+    const rendered = renderer.render({
+      pixelWidth: W,
+      pixelHeight: H,
+      cssWidth: W,
+      cssHeight: H,
+      camBasis: computeCameraBasis(alphaCam),
+      skyPalette: resolveAtlasSkyPalette('nord'),
+      baseRgb: [0.18, 0.204, 0.251],
+      warmRgb: [0.824, 0.773, 0.675],
+      timeSec: 4.0,
+      reducedMotion: false,
+      bhPull: 0,
+      bhDanger: 0,
+      drawList: alphaPlan.drawList,
+      dustInstances: alphaPlan.dustInstances,
+    })
+    expect(rendered).toBe(true)
+    expect(boundUniforms.has('uStarParams')).toBe(true)
+    expect(boundUniforms.has('uCamRight')).toBe(true)
+    expect(boundUniforms.has('uCamUp')).toBe(true)
+    expect(boundUniforms.has('uCamFwd')).toBe(true)
+    renderer.dispose()
+
+    // 2D fallback draws volumetric star gradients cleanly
+    const radGrads: number[] = []
+    const mock2d = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      createLinearGradient: () => ({ addColorStop: vi.fn() }),
+      createRadialGradient: (_x0: number, _y0: number, _r0: number, _x1: number, _y1: number, r1: number) => {
+        radGrads.push(r1)
+        return { addColorStop: vi.fn() }
+      },
+      fillRect: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      ellipse: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D
+    renderAtlasFallback2D(mock2d, {
+      pixelWidth: W,
+      pixelHeight: H,
+      cssWidth: W,
+      cssHeight: H,
+      camBasis: computeCameraBasis(alphaCam),
+      skyPalette: resolveAtlasSkyPalette('nord'),
+      baseRgb: [0.18, 0.204, 0.251],
+      warmRgb: [0.824, 0.773, 0.675],
+      timeSec: 4.0,
+      reducedMotion: false,
+      bhPull: 0,
+      bhDanger: 0,
+      drawList: alphaPlan.drawList,
+      dustInstances: [],
+    })
+    expect(radGrads.length).toBeGreaterThanOrEqual(2)
+
+    // HUD system center label clears the magnified star sphere rather than staying hardcoded at y+34
+    const labelCalls: Array<{ text: string; y: number }> = []
+    const mockHudCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: vi.fn(),
+      clearRect: vi.fn(),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      arc: vi.fn(),
+      ellipse: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: (t: string) => ({ width: t.length * 7 }),
+      fillText: (text: string, _x: number, y: number) => {
+        labelCalls.push({ text, y })
+      },
+      font: '',
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D
+    renderAtlasHud2D({
+      ctx: mockHudCtx,
+      dpr: 1,
+      viewportW: W,
+      viewportH: H,
+      plan: alphaPlan,
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      cam: alphaCam,
+      camBasis: computeCameraBasis(alphaCam),
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      hovered: null,
+      draggingPlanet: null,
+      searchQuery: '',
+      morphFlash: 0,
+      timeSec: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+      skipOrbitRings: true,
+      labels: {
+        archivedSub: c => `${c}`,
+        sessionSub: c => `${c}`,
+        systemCenterArchived: n => n,
+        systemCenterSessions: (n, c) => `${n} · ${c}`,
+        kuiperBeltTag: c => `${c}`,
+        clusterName: c => ({ name: `${c}`, detail: '' }),
+        releaseDelete: 'Delete',
+      },
+    })
+    const sysCenterLabel = labelCalls.find(l => l.text === 'Alpha · 1')
+    expect(sysCenterLabel).toBeDefined()
+    // Star center is at H/2 = 360; at dist=16 the photosphere radius is ~70px, so label sits well below 360+70
+    expect(sysCenterLabel!.y).toBeGreaterThan(H * 0.5 + 75)
+
+    // 5. Classic starStyle restores exact pre-Round-3 glow/spike framing (volBlend = 0, 136px cap, yOff = 34)
+    const classicClose = computeStarFrameParams({
+      pr: { visible: true, onScreen: true, x: 640, y: 360, ndcX: 0, ndcY: 0, vz: 14, pxPerUnit: 60.5 },
+      distCam: 14,
+      isFocusedSys: true,
+      isDistant: false,
+      count: 8,
+      viewportW: W,
+      viewportH: H,
+      starStyle: 'classic',
+    })
+    expect(classicClose.volBlend).toBe(0)
+    expect(classicClose.pxR).toBe(136)
+
+    const classicPlan = buildAtlasSceneFramePlanFull({
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      camBasis: computeCameraBasis(alphaCam),
+      viewportW: W,
+      viewportH: H,
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      activeMoonId: null,
+      hovered: null,
+      hoveredDrawerId: null,
+      openWindowSessionIds: new Set(),
+      searchQuery: '',
+      kuiperDepth: 50,
+      starStyle: 'classic',
+      timeSec: 4.0,
+      moonClock: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+    })
+    const classicAlphaBody = classicPlan.drawList.find(d => d.kind === 'body' && d.mode === 0 && d.pxR > 40)
+    expect(classicAlphaBody?.kind === 'body' && classicAlphaBody.starParams?.[0]).toBe(0)
+    expect(classicAlphaBody?.kind === 'body' && classicAlphaBody.pxR).toBeLessThanOrEqual(136)
+
+    const classicLabelCalls: Array<{ text: string; y: number }> = []
+    renderAtlasHud2D({
+      ctx: {
+        ...mockHudCtx,
+        fillText: (text: string, _x: number, y: number) => {
+          classicLabelCalls.push({ text, y })
+        },
+      } as unknown as CanvasRenderingContext2D,
+      dpr: 1,
+      viewportW: W,
+      viewportH: H,
+      plan: classicPlan,
+      universe,
+      lens: 'partner',
+      bodyPosCache,
+      cam: alphaCam,
+      camBasis: computeCameraBasis(alphaCam),
+      tier: 'system',
+      activeSystemId: alphaSys.id,
+      activePlanetId: null,
+      hovered: null,
+      draggingPlanet: null,
+      searchQuery: '',
+      morphFlash: 0,
+      timeSec: 4.0,
+      warmRgb: [0.824, 0.773, 0.675],
+      skipOrbitRings: true,
+      starStyle: 'classic',
+      labels: {
+        archivedSub: c => `${c}`,
+        sessionSub: c => `${c}`,
+        systemCenterArchived: n => n,
+        systemCenterSessions: (n, c) => `${n} · ${c}`,
+        kuiperBeltTag: c => `${c}`,
+        clusterName: c => ({ name: `${c}`, detail: '' }),
+        releaseDelete: 'Delete',
+      },
+    })
+    const classicCenterLabel = classicLabelCalls.find(l => l.text === 'Alpha · 1')
+    expect(classicCenterLabel).toBeDefined()
+    expect(classicCenterLabel!.y).toBeCloseTo(H * 0.5 + 34, 0)
+
+    // 6. starStyle persists across reload & defaults gracefully for legacy v1 preferences
+    const memMap = new Map<string, string>()
+    const memStore = {
+      getItem: (k: string) => memMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        memMap.set(k, v)
+      },
+    }
+    expect(loadAtlasPreferences(memStore).starStyle).toBe('volumetric')
+    saveAtlasPreferences(
+      {
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'classic',
+        windows: [],
+        focusedSessionId: null,
+        zCounter: 20,
+        isTiled: false,
+        preTileSnapshot: null,
+      },
+      memStore,
+    )
+    expect(loadAtlasPreferences(memStore).starStyle).toBe('classic')
+
+    // 7. Bottom-left icon-only toggle mounts cleanly with zero visible text and flips pressed state
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root: Root = createRoot(host)
+    try {
+      act(() => {
+        root.render(
+          createElement(ApsisStarAtlas3D, {
+            sessions: [
+              { id: 's-alpha', title: 'Alpha Session', updatedAt: new Date().toISOString(), agentId: 'alpha' },
+            ],
+            characters: [{ agentId: 'alpha', displayName: 'Alpha', accentColor: '#88C0D0', presence: 'awake' }],
+          }),
+        )
+      })
+      const switcher = host.querySelector('[data-atlas-star-style-switch="true"]')
+      expect(switcher).not.toBeNull()
+      expect(switcher!.textContent?.trim()).toBe('')
+      const volBtn = switcher!.querySelector('[data-atlas-star-style="volumetric"]') as HTMLButtonElement | null
+      const classicBtn = switcher!.querySelector('[data-atlas-star-style="classic"]') as HTMLButtonElement | null
+      expect(volBtn).not.toBeNull()
+      expect(classicBtn).not.toBeNull()
+      expect(volBtn!.getAttribute('aria-pressed')).toBe('true')
+      expect(classicBtn!.getAttribute('aria-pressed')).toBe('false')
+
+      act(() => {
+        classicBtn!.click()
+      })
+      expect(volBtn!.getAttribute('aria-pressed')).toBe('false')
+      expect(classicBtn!.getAttribute('aria-pressed')).toBe('true')
+    } finally {
+      act(() => {
+        root.unmount()
+      })
+      host.remove()
+    }
   })
 })

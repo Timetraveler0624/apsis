@@ -400,6 +400,54 @@
     flex-wrap: wrap;
   }
 
+  .starStyleSwitch {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--apsis-radius-md);
+    opacity: 0.78;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .starStyleSwitch:hover,
+  .starStyleSwitch:focus-within {
+    opacity: 1;
+  }
+
+  .starStyleBtn {
+    width: var(--apsis-atlas-tool-btn);
+    height: var(--apsis-atlas-count-size);
+    padding: 0;
+    border: none;
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-faint);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .starStyleBtn:hover {
+    color: var(--apsis-text);
+  }
+
+  .starStyleBtnActive {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+  }
+
+  .starStyleIcon {
+    width: var(--apsis-atlas-icon-sm);
+    height: var(--apsis-atlas-icon-sm);
+    display: block;
+    flex: 0 0 auto;
+  }
+
   .scaleChip,
   .depthChip {
     pointer-events: auto;

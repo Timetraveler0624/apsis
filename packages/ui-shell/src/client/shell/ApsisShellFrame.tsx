@@ -294,6 +294,8 @@ interface RightbarExitState {
   readonly kind: 'float' | 'docked' | 'fullscreen'
   readonly width: number
   readonly content: ReactNode
+  readonly cardTopPx?: number | null
+  readonly cardBottomPx?: number | null
 }
 
 interface RightbarFullscreenTransition {
@@ -399,6 +401,8 @@ export function ApsisShellView({
   // strict `collapsed -> float | fullscreen` float-enter replay gating, and right-edge-anchored
   // width/rect transitions (`docked <-> fullscreen`, `float <-> fullscreen`) synchronously on frame 0.
   const roomRef = useRef<HTMLDivElement | null>(null)
+  const railHostRef = useRef<HTMLDivElement | null>(null)
+  const sessionDrawerRef = useRef<HTMLElement | null>(null)
   const backdropRef = useRef<HTMLDivElement | null>(null)
   const liveCardRectRef = useRef<MeasuredCardRect | null>(null)
   const prevRightbarGeoRef = useRef<PrevRightbarGeo>({
@@ -687,6 +691,12 @@ export function ApsisShellView({
             kind: enteringExitKind,
             width: lastRightbarWidthRef.current,
             content: retainedRightbarContentRef.current,
+            ...(enteringExitKind === 'docked' && prevGeo.isFloatingCard && liveCardRectRef.current
+              ? {
+                  cardTopPx: liveCardRectRef.current.top,
+                  cardBottomPx: liveCardRectRef.current.bottom,
+                }
+              : {}),
           }
         : exitState
 
@@ -760,7 +770,6 @@ export function ApsisShellView({
   const enteringDockedEnter =
     prevMode === 'collapsed' &&
     rightbarMode === 'docked' &&
-    !isDockedFloatingCard &&
     animateLayout &&
     !dragging &&
     !prefersReducedMotion
@@ -768,8 +777,12 @@ export function ApsisShellView({
   const isDockedEntering =
     activeFsTransition === null &&
     rightbarMode === 'docked' &&
-    !isDockedFloatingCard &&
     (enteringDockedEnter || dockedEnterActive)
+
+  // W-25: Suppress per-frame `.room` grid-template-columns and `.farScrim` layout transitions
+  // during docked rightbar expand/collapse (matching fullscreen's single-layout-pass GPU glide).
+  const suppressRoomLayoutTransition =
+    Boolean(activeFsTransition?.suppressRoomTransition) || isDockedEntering || exitingDocked
 
   const isAtlasPosture = effectivePosture === 'atlas'
   const effectiveRightbarMode: RightbarMode = isAtlasPosture ? 'collapsed' : rightbarMode
@@ -837,7 +850,13 @@ export function ApsisShellView({
       } else if (prev.mode === 'docked' && animateLayout && !dragging && !prefersReducedMotion) {
         const snapshot = retainedRightbarContentRef.current
         retainedRightbarContentRef.current = null
-        setExitState({ kind: 'docked', width: lastRightbarWidthRef.current, content: snapshot })
+        const savedCard = prev.isFloatingCard ? liveCardRectRef.current : null
+        setExitState({
+          kind: 'docked',
+          width: lastRightbarWidthRef.current,
+          content: snapshot,
+          ...(savedCard ? { cardTopPx: savedCard.top, cardBottomPx: savedCard.bottom } : {}),
+        })
       } else if (prev.mode !== 'collapsed') {
         retainedRightbarContentRef.current = null
       }
@@ -870,7 +889,6 @@ export function ApsisShellView({
     if (
       prev.mode === 'collapsed' &&
       rightbarMode === 'docked' &&
-      !isDockedFloatingCard &&
       animateLayout &&
       !dragging &&
       !prefersReducedMotion
@@ -878,7 +896,6 @@ export function ApsisShellView({
       setDockedEnterActive(true)
     } else if (
       prev.mode !== rightbarMode ||
-      isDockedFloatingCard ||
       dragging ||
       !animateLayout ||
       prefersReducedMotion
@@ -897,7 +914,7 @@ export function ApsisShellView({
 
   useEffect(() => {
     if (exitState === null) return
-    const fallbackMs = exitState.kind === 'docked' ? 480 : 280
+    const fallbackMs = 280
     const timer = setTimeout(() => {
       setExitState(null)
     }, fallbackMs)
@@ -962,11 +979,75 @@ export function ApsisShellView({
     if (!dockedEnterActive) return
     const timer = setTimeout(() => {
       setDockedEnterActive(false)
-    }, 480)
+    }, prefersReducedMotion ? 220 : 420)
     return () => {
       clearTimeout(timer)
     }
-  }, [dockedEnterActive])
+  }, [dockedEnterActive, prefersReducedMotion])
+
+  // W-21: Desktop non-modal floating drawer — never mount a blocking fullscreen mask on >=768px;
+  // outside clicks pass straight through to underlying controls while dismissing the drawer cleanly.
+  useEffect(() => {
+    if (!effectiveFloatingDrawerOpen || isDrawer || !onCloseFloatingDrawer) return
+    if (typeof document === 'undefined') return
+
+    let closedInGesture = false
+
+    const isInsideDrawerEcosystem = (target: EventTarget | null): boolean => {
+      if (!target || typeof target !== 'object') return false
+      const node = target as Node
+      if (railHostRef.current?.contains(node)) return true
+      if (sessionDrawerRef.current?.contains(node)) return true
+      const el =
+        typeof (target as Element).closest === 'function'
+          ? (target as Element)
+          : (node.parentElement ?? null)
+      if (!el || typeof el.closest !== 'function') return false
+      return Boolean(
+        el.closest(
+          '[data-apsis-slot="rail"], [data-apsis-slot="session-drawer"], [data-apsis-drawer-menu="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-archived-modal="true"], [data-apsis-archived-backdrop="true"]',
+        ),
+      )
+    }
+
+    const handleOutsidePress = (event: Event): void => {
+      if (closedInGesture) return
+      if (isInsideDrawerEcosystem(event.target)) return
+      closedInGesture = true
+      onCloseFloatingDrawer()
+    }
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || closedInGesture) return
+      if (
+        document.querySelector(
+          '[data-apsis-drawer-menu="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-archived-modal="true"]',
+        )
+      ) {
+        return
+      }
+      const active = document.activeElement as HTMLElement | null
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.getAttribute('contenteditable') === 'true')
+      ) {
+        return
+      }
+      closedInGesture = true
+      onCloseFloatingDrawer()
+    }
+
+    document.addEventListener('pointerdown', handleOutsidePress, true)
+    document.addEventListener('mousedown', handleOutsidePress, true)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePress, true)
+      document.removeEventListener('mousedown', handleOutsidePress, true)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [effectiveFloatingDrawerOpen, isDrawer, onCloseFloatingDrawer])
 
   const hasDesktopLeadingPair =
     typeof document !== 'undefined' && document.documentElement.hasAttribute('data-platform')
@@ -1013,7 +1094,17 @@ export function ApsisShellView({
           ? { width: `${geometry.rightbarVisibleW}px` }
           : exitingOverlay
             ? { width: `${activeExit.width}px` }
-            : undefined
+            : exitingDocked
+              ? {
+                  width: `${activeExit.width}px`,
+                  ...(activeExit.cardTopPx !== null && activeExit.cardTopPx !== undefined
+                    ? { top: `${activeExit.cardTopPx}px` }
+                    : {}),
+                  ...(activeExit.cardBottomPx !== null && activeExit.cardBottomPx !== undefined
+                    ? { bottom: `${activeExit.cardBottomPx}px` }
+                    : {}),
+                }
+              : undefined
 
   const rightbarBackdropStyle: CSSProperties | undefined = rightbarOverlayStyle
   const rightbarHostStyle: CSSProperties | undefined = rightbarOverlayStyle
@@ -1023,11 +1114,12 @@ export function ApsisShellView({
       ? { width: '100%' }
       : rightbarMode === 'docked'
         ? { width: `${geometry.rightbarVisibleW}px` }
-        : exitingDocked
-          ? { width: `${activeExit.width}px` }
-          : rightbarMode === 'float' || rightbarMode === 'fullscreen' || exitingOverlay
-            ? { width: '100%' }
-            : undefined
+        : rightbarMode === 'float' ||
+            rightbarMode === 'fullscreen' ||
+            exitingOverlay ||
+            exitingDocked
+          ? { width: '100%' }
+          : undefined
 
   const useCardWrap = isDockedFloatingCard && activeFsTransition === null
   const rightbarTransitionAttr =
@@ -1158,7 +1250,7 @@ export function ApsisShellView({
       data-apsis-rightbar-transition={isAtlasPosture ? undefined : rightbarTransitionAttr}
       data-apsis-rightbar-transition-phase={isAtlasPosture ? undefined : activeFsTransition?.phase}
       data-apsis-suppress-room-transition={
-        !isAtlasPosture && activeFsTransition?.suppressRoomTransition ? 'true' : undefined
+        !isAtlasPosture && suppressRoomLayoutTransition ? 'true' : undefined
       }
       data-apsis-has-rightbar={
         rightbarContent !== undefined && rightbarContent !== null ? 'true' : undefined
@@ -1247,16 +1339,16 @@ export function ApsisShellView({
           {isSpatialRail ? (
             <>
               {railContent !== undefined && railContent !== null && (
-                <div className={css.railHost} data-apsis-slot="rail">
+                <div ref={railHostRef} className={css.railHost} data-apsis-slot="rail">
                   {railContent}
                 </div>
               )}
 
-              {effectiveFloatingDrawerOpen && onCloseFloatingDrawer && (
+              {effectiveFloatingDrawerOpen && isDrawer && onCloseFloatingDrawer && (
                 <div
                   className={cx(
                     css.floatingDrawerMask,
-                    isDrawer && css.floatingDrawerMaskDimmed,
+                    css.floatingDrawerMaskDimmed,
                   )}
                   data-apsis-floating-drawer-mask="true"
                   aria-hidden="true"
@@ -1266,6 +1358,7 @@ export function ApsisShellView({
 
               {sessionDrawerContent !== undefined && sessionDrawerContent !== null && (
                 <aside
+                  ref={sessionDrawerRef}
                   className={cx(
                     css.sessionDrawer,
                     css.glass,
@@ -1460,7 +1553,7 @@ export function ApsisShellView({
               aria-hidden="true"
               style={rightbarBackdropStyle}
               onAnimationEnd={
-                exitingOverlay
+                exitingOverlay || exitingDocked
                   ? (event) => {
                       if (event.target === event.currentTarget) setExitState(null)
                     }
@@ -1468,7 +1561,11 @@ export function ApsisShellView({
                     ? (event) => {
                         if (event.target === event.currentTarget) setFloatEnterActive(false)
                       }
-                    : undefined
+                    : isDockedEntering
+                      ? (event) => {
+                          if (event.target === event.currentTarget) setDockedEnterActive(false)
+                        }
+                      : undefined
               }
               onTransitionEnd={
                 activeFsTransition !== null && activeFsTransition.phase === 'to'
@@ -1484,26 +1581,7 @@ export function ApsisShellView({
                         setFsTransition(null)
                       }
                     }
-                  : exitingDocked
-                    ? (event) => {
-                        if (
-                          event.target === event.currentTarget &&
-                          event.propertyName === 'opacity'
-                        ) {
-                          setExitState(null)
-                        }
-                      }
-                    : isDockedEntering
-                      ? (event) => {
-                          if (
-                            event.target === event.currentTarget &&
-                            (event.propertyName === 'margin-right' ||
-                              event.propertyName === 'margin')
-                          ) {
-                            setDockedEnterActive(false)
-                          }
-                        }
-                      : undefined
+                  : undefined
               }
             />
 
@@ -1553,6 +1631,7 @@ export function ApsisShellView({
           {!isAtlasPosture &&
             (rightbarMode === 'docked' || rightbarMode === 'float') &&
             activeFsTransition === null &&
+            !isDockedEntering &&
             onRightbarResizeStart &&
             onRightbarResizeDelta &&
             onRightbarResizeEnd && (

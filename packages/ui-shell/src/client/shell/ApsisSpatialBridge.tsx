@@ -39,14 +39,19 @@ import type { ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import {
   ApsisLeftRail,
+  ApsisSessionDeleteModal,
   ApsisSessionDrawer,
+  ApsisSessionRenameModal,
   buildCharacterNavItems,
   extractArchivedMessagesFromRecords,
+  resolveSessionAgentId,
   type ArchivedSessionHistoryPage,
   type LeftRailActiveId,
   type NavigationCharacterItem,
   type NavigationSessionItem,
+  type SessionDeleteModalState,
   type SessionDrawerScope,
+  type SessionHeaderActionHandlers,
 } from '../navigation/index.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import {
@@ -83,6 +88,7 @@ interface HostSessionSummaryLike {
   readonly running?: boolean
   readonly blank?: boolean
   readonly updatedAt?: number
+  readonly createdAt?: number
   readonly meta?: { readonly isSeeded?: boolean }
   readonly retainedBy?: Readonly<{ readonly mainView?: number }>
   readonly projectionValues?: Readonly<{ readonly agentPreset?: string | null }>
@@ -349,6 +355,56 @@ export function resolveTurnElementFromDom(
   )
 }
 
+/**
+ * Locates the active session's current title element inside DSH's `ConversationSessionHeader`
+ * (`header[data-window-drag] nav`) while strictly ignoring ancestor breadcrumb buttons and
+ * subagent lineage widgets (`W-20`).
+ */
+export function findRenamableHeaderTitleElement(root: ParentNode | null | undefined): HTMLElement | null {
+  if (!root || typeof root.querySelector !== 'function') return null
+  const nav =
+    root.querySelector<HTMLElement>("[data-slot='main.conversation'] header[data-window-drag] nav") ??
+    root.querySelector<HTMLElement>('header[data-window-drag] nav')
+  if (!nav) return null
+
+  const navChildren = Array.from(nav.children)
+  let lastSpan: HTMLElement | null = null
+  for (let i = navChildren.length - 1; i >= 0; i -= 1) {
+    const child = navChildren[i]
+    if (child && child.tagName.toUpperCase() === 'SPAN') {
+      lastSpan = child as HTMLElement
+      break
+    }
+  }
+  if (!lastSpan) return null
+  if (typeof lastSpan.querySelector === 'function' && lastSpan.querySelector('button') !== null) {
+    return null
+  }
+
+  const innerChildren = Array.from(lastSpan.children)
+  const titleCandidates: HTMLElement[] = []
+  let hasNonSlotElementChild = false
+  for (const child of innerChildren) {
+    if (child.hasAttribute('data-slot')) continue
+    hasNonSlotElementChild = true
+    if (child.tagName.toUpperCase() !== 'SPAN') continue
+    const text = (child.textContent ?? '').trim()
+    if (text.length > 0 && text !== '/') {
+      titleCandidates.push(child as HTMLElement)
+    }
+  }
+  if (titleCandidates.length > 0) {
+    return titleCandidates[titleCandidates.length - 1] ?? null
+  }
+  if (!hasNonSlotElementChild) {
+    const ownText = (lastSpan.textContent ?? '').trim()
+    if (ownText.length > 0 && ownText !== '/') {
+      return lastSpan
+    }
+  }
+  return null
+}
+
 function isAssistantProseTextNode(node: Node): node is Text {
   if (node.nodeType !== 3) return false
   const parentEl = node.parentElement
@@ -560,6 +616,8 @@ export interface SpatialAtlasBridgeData {
 export interface SpatialShellBridgeResult {
   readonly railContent: ReactNode
   readonly sessionDrawerContent: ReactNode
+  readonly sessionActionModalsContent: ReactNode
+  readonly sessionActionHandlers: SessionHeaderActionHandlers
   readonly bottomAuraContent: ReactNode
   readonly edgeOutlineContent: ReactNode
   readonly activeSessionId: string | null
@@ -759,7 +817,12 @@ export function useSpatialShellBridge({
         workspaceId: wsInfo?.id ?? null,
         workspaceTitle: wsInfo?.label ?? session.cwd ?? null,
         cwd: session.cwd ?? null,
-        updatedAt: typeof session.updatedAt === 'number' ? session.updatedAt : Date.now(),
+        ...(typeof session.updatedAt === 'number' && Number.isFinite(session.updatedAt)
+          ? { updatedAt: session.updatedAt }
+          : {}),
+        ...(typeof session.createdAt === 'number' && Number.isFinite(session.createdAt)
+          ? { createdAt: session.createdAt }
+          : {}),
         running: Boolean(session.running),
         pinned: pinnedSet.has(cleanId),
         archived: archivedSet.has(cleanId),
@@ -1603,6 +1666,194 @@ export function useSpatialShellBridge({
     [getClients, sessionsService, layout, layoutStore, uiWorkspaceService],
   )
 
+  // Shared header-menu Rename & cascade-Delete modals (W-20)
+  const [headerRenameSession, setHeaderRenameSession] = useState<NavigationSessionItem | null>(null)
+  const [headerDeleteModal, setHeaderDeleteModal] = useState<SessionDeleteModalState | null>(null)
+  const headerDeleteSeqRef = useRef(0)
+
+  const sessionTitleById = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const s of navigationSessions) {
+      const label = s.title?.trim() || t('drawer.untitled')
+      map.set(s.id, label)
+      map.set(normalizeApsisSessionId(s.id), label)
+    }
+    return map
+  }, [navigationSessions, t])
+
+  const openHeaderRenameModal = useCallback((session: NavigationSessionItem) => {
+    setHeaderRenameSession(session)
+  }, [])
+
+  const closeHeaderRenameModal = useCallback(() => {
+    setHeaderRenameSession(null)
+  }, [])
+
+  const submitHeaderRenameModal = useCallback(
+    async (sessionId: string, nextTitle: string) => {
+      await handleRenameSession(sessionId, nextTitle)
+      setHeaderRenameSession(null)
+      const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+        ctx,
+        'contextMenus',
+      )
+      contextMenus?.notify?.(t('header.session.renamed'), true)
+    },
+    [handleRenameSession, ctx, t],
+  )
+
+  const openHeaderDeleteModal = useCallback(
+    (session: NavigationSessionItem) => {
+      if (session.running) {
+        const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+          ctx,
+          'contextMenus',
+        )
+        contextMenus?.notify?.(t('drawer.delete.liveWarning'), false)
+        return
+      }
+      const ownerAgentId =
+        resolveSessionAgentId(session, memorySnapshot, agentsSnapshot) ?? undefined
+      const reqSeq = ++headerDeleteSeqRef.current
+
+      setHeaderDeleteModal({
+        session,
+        agentId: ownerAgentId,
+        phase: 'loading',
+        preview: null,
+        errorMessage: null,
+      })
+
+      void handlePreviewDeleteSession(session.id, ownerAgentId).then(
+        preview => {
+          if (headerDeleteSeqRef.current !== reqSeq) return
+          setHeaderDeleteModal(prev =>
+            prev
+              ? {
+                  ...prev,
+                  phase: 'ready',
+                  preview,
+                  errorMessage: null,
+                }
+              : null,
+          )
+        },
+        () => {
+          if (headerDeleteSeqRef.current !== reqSeq) return
+          setHeaderDeleteModal(prev =>
+            prev
+              ? {
+                  ...prev,
+                  phase: 'error',
+                  preview: null,
+                  errorMessage: t('drawer.delete.failed'),
+                }
+              : null,
+          )
+        },
+      )
+    },
+    [ctx, memorySnapshot, agentsSnapshot, handlePreviewDeleteSession, t],
+  )
+
+  const closeHeaderDeleteModal = useCallback(() => {
+    if (headerDeleteModal?.phase === 'deleting') return
+    headerDeleteSeqRef.current += 1
+    setHeaderDeleteModal(null)
+  }, [headerDeleteModal?.phase])
+
+  const confirmHeaderDeleteModal = useCallback(async () => {
+    if (!headerDeleteModal || headerDeleteModal.phase !== 'ready' || !headerDeleteModal.preview) {
+      return
+    }
+    if (headerDeleteModal.preview.isLive) return
+    const reqSeq = ++headerDeleteSeqRef.current
+    const targetSession = headerDeleteModal.session
+    const resolvedAgentId = headerDeleteModal.preview.agentId || headerDeleteModal.agentId
+
+    setHeaderDeleteModal(prev => (prev ? { ...prev, phase: 'deleting', errorMessage: null } : null))
+    try {
+      await handleDeleteSession(targetSession.id, {
+        ...(resolvedAgentId ? { agentId: resolvedAgentId } : {}),
+        forbidLive: true,
+        ...(activeSessionIdRef.current ? { activeSessionId: activeSessionIdRef.current } : {}),
+      })
+      if (headerDeleteSeqRef.current !== reqSeq) return
+      setHeaderDeleteModal(null)
+    } catch {
+      if (headerDeleteSeqRef.current !== reqSeq) return
+      setHeaderDeleteModal(prev =>
+        prev
+          ? {
+              ...prev,
+              phase: 'ready',
+              errorMessage: t('drawer.delete.failed'),
+            }
+          : null,
+      )
+    }
+  }, [headerDeleteModal, handleDeleteSession, t])
+
+  const resolveShellThemeAttr = (): string | undefined => {
+    const el = shellRef.current
+    if (el && typeof el.getAttribute === 'function') {
+      const direct = el.getAttribute('data-apsis-theme')
+      if (direct) return direct
+    }
+    if (typeof document !== 'undefined') {
+      return document.documentElement?.getAttribute('data-apsis-theme') ?? undefined
+    }
+    return undefined
+  }
+
+  const hasHandoffCapability = Boolean(getClients().agentProfile?.handoffToTask)
+  const sessionActionHandlers = useMemo<SessionHeaderActionHandlers>(
+    () => ({
+      getSessions: getNavigationSessions,
+      sessionsStore: navigationSessionsStore,
+      togglePinSession: handleTogglePinSession,
+      openRenameModal: openHeaderRenameModal,
+      forkSession: handleForkSession,
+      ...(hasHandoffCapability ? { handoffToTask: handleHandoffToTask } : {}),
+      archiveSession: handleArchiveSession,
+      unarchiveSession: handleUnarchiveSession,
+      openDeleteModal: openHeaderDeleteModal,
+    }),
+    [
+      getNavigationSessions,
+      navigationSessionsStore,
+      handleTogglePinSession,
+      openHeaderRenameModal,
+      handleForkSession,
+      hasHandoffCapability,
+      handleHandoffToTask,
+      handleArchiveSession,
+      handleUnarchiveSession,
+      openHeaderDeleteModal,
+    ],
+  )
+
+  const sessionActionModalsContent = (
+    <>
+      <ApsisSessionRenameModal
+        sessionId={headerRenameSession?.id ?? null}
+        initialTitle={headerRenameSession?.title?.trim() ?? ''}
+        onSubmit={submitHeaderRenameModal}
+        onCancel={closeHeaderRenameModal}
+        themeAttr={resolveShellThemeAttr()}
+        t={t}
+      />
+      <ApsisSessionDeleteModal
+        state={headerDeleteModal}
+        sessionTitleById={sessionTitleById}
+        onCancel={closeHeaderDeleteModal}
+        onConfirm={confirmHeaderDeleteModal}
+        themeAttr={resolveShellThemeAttr()}
+        t={t}
+      />
+    </>
+  )
+
   const activeRailId = useMemo<LeftRailActiveId>(() => {
     if (posture === 'atlas') return 'atlas'
     if (activePanelId === 'settings' || activePanelId === 'apsis-settings') return 'settings'
@@ -1620,6 +1871,179 @@ export function useSpatialShellBridge({
     if (activeCharacterId) return `character:${activeCharacterId}`
     return 'home'
   }, [posture, activePanelId, activeSessionBlank, activeCharacterId])
+
+  // W-20: Click (or Enter/Space) the active top-left session title to open the shared rename modal,
+  // strictly guarded against blank sessions, subagent sessions, ancestor crumbs, and zero-residue teardown.
+  const activeHostSessionOrigin = activeHostSession?.origin
+  const activeHostSessionTitle =
+    activeHostSession?.displayTitle?.trim() || activeHostSession?.title?.trim() || ''
+
+  useEffect(() => {
+    const shellEl = shellRef.current
+    if (
+      !shellEl ||
+      posture !== 'focus' ||
+      activePanelId !== null ||
+      !activeSessionId ||
+      activeSessionBlank ||
+      activeHostSessionOrigin === 'subagent'
+    ) {
+      return
+    }
+    const mainEl = shellEl.querySelector<HTMLElement>('[data-apsis-slot="main"]')
+    if (!mainEl) return
+
+    interface BoundTitleHandle {
+      readonly el: HTMLElement
+      readonly prevTitle: string | null
+      readonly prevRole: string | null
+      readonly prevTabIndex: string | null
+      readonly prevAriaLabel: string | null
+      readonly disposeListeners: () => void
+    }
+
+    let bound: BoundTitleHandle | null = null
+    const renameHint = t('header.session.clickToRename')
+
+    const triggerRename = (): void => {
+      const currentId = activeSessionIdRef.current
+      if (!currentId) return
+      const matched =
+        navigationSessionsRef.current.find(
+          item =>
+            item.id === currentId ||
+            normalizeApsisSessionId(item.id) === normalizeApsisSessionId(currentId),
+        ) ?? null
+      const liveText = (bound?.el.textContent ?? '').trim()
+      const session: NavigationSessionItem = matched ?? {
+        id: currentId,
+        title: activeHostSessionTitle || liveText || t('drawer.untitled'),
+      }
+      openHeaderRenameModal(session)
+    }
+
+    const restoreAttr = (el: HTMLElement, name: string, prev: string | null): void => {
+      if (prev === null) {
+        el.removeAttribute(name)
+      } else {
+        el.setAttribute(name, prev)
+      }
+    }
+
+    const detachBound = (): void => {
+      if (!bound) return
+      const current = bound
+      bound = null
+      current.disposeListeners()
+      current.el.removeAttribute('data-apsis-renamable-title')
+      restoreAttr(current.el, 'title', current.prevTitle)
+      restoreAttr(current.el, 'role', current.prevRole)
+      restoreAttr(current.el, 'tabindex', current.prevTabIndex)
+      restoreAttr(current.el, 'aria-label', current.prevAriaLabel)
+    }
+
+    const syncTitleBinding = (): void => {
+      const target = findRenamableHeaderTitleElement(mainEl)
+      if (bound && bound.el === target) {
+        if (bound.el.getAttribute('title') !== renameHint) {
+          bound.el.setAttribute('title', renameHint)
+        }
+        if (bound.el.getAttribute('aria-label') !== renameHint) {
+          bound.el.setAttribute('aria-label', renameHint)
+        }
+        return
+      }
+      detachBound()
+      if (!target) return
+
+      const prevTitle = target.getAttribute('title')
+      const prevRole = target.getAttribute('role')
+      const prevTabIndex = target.getAttribute('tabindex')
+      const prevAriaLabel = target.getAttribute('aria-label')
+
+      target.setAttribute('data-apsis-renamable-title', 'true')
+      target.setAttribute('title', renameHint)
+      target.setAttribute('role', 'button')
+      target.setAttribute('tabindex', '0')
+      target.setAttribute('aria-label', renameHint)
+
+      const onClick = (event: MouseEvent): void => {
+        if (
+          event.defaultPrevented ||
+          event.button !== 0 ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.shiftKey ||
+          event.altKey
+        ) {
+          return
+        }
+        const selectionText =
+          typeof window !== 'undefined' && typeof window.getSelection === 'function'
+            ? (window.getSelection()?.toString() ?? '').trim()
+            : ''
+        if (selectionText.length > 0) return
+        event.preventDefault()
+        event.stopPropagation()
+        triggerRename()
+      }
+
+      const onKeyDown = (event: KeyboardEvent): void => {
+        if (
+          event.defaultPrevented ||
+          event.isComposing ||
+          event.metaKey ||
+          event.ctrlKey ||
+          event.altKey
+        ) {
+          return
+        }
+        if (event.key !== 'Enter' && event.key !== ' ') return
+        event.preventDefault()
+        event.stopPropagation()
+        triggerRename()
+      }
+
+      target.addEventListener('click', onClick)
+      target.addEventListener('keydown', onKeyDown)
+
+      bound = {
+        el: target,
+        prevTitle,
+        prevRole,
+        prevTabIndex,
+        prevAriaLabel,
+        disposeListeners: () => {
+          target.removeEventListener('click', onClick)
+          target.removeEventListener('keydown', onKeyDown)
+        },
+      }
+    }
+
+    syncTitleBinding()
+    let observer: MutationObserver | null = null
+    if (typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver(() => {
+        syncTitleBinding()
+      })
+      observer.observe(mainEl, { childList: true, subtree: true })
+    }
+
+    return () => {
+      observer?.disconnect()
+      detachBound()
+    }
+  }, [
+    shellRef,
+    posture,
+    activePanelId,
+    activeSessionId,
+    activeSessionBlank,
+    activeHostSessionOrigin,
+    activeHostSessionTitle,
+    openHeaderRenameModal,
+    t,
+  ])
 
   // Long code block sticky manual folding manager (zero residue on unmount)
   useEffect(() => {
@@ -1991,6 +2415,8 @@ export function useSpatialShellBridge({
   return {
     railContent,
     sessionDrawerContent,
+    sessionActionModalsContent,
+    sessionActionHandlers,
     bottomAuraContent,
     edgeOutlineContent,
     activeSessionId,

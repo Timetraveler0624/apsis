@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -23,7 +24,9 @@ import {
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
-  createLocalFontsPermissionHandlers,
+  createDesktopSaveTextFileIpcHandler,
+  createDesktopWriteClipboardIpcHandler,
+  createTrustedOriginPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
   DESKTOP_ACK_NAV_CHANNEL,
@@ -36,6 +39,8 @@ import {
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   isTrustedMainFrameIpcSender,
   migrateLegacyDesktopPrefsIfNeeded,
   normalizeDesktopNotificationMessage,
@@ -55,6 +60,8 @@ export {
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
 } from './desktop-bridge.js'
 
 interface DesktopFlags {
@@ -540,8 +547,9 @@ async function bootstrapDesktop(): Promise<void> {
   }
   ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
 
-  // Grant ONLY `local-fonts` from our exact trusted local `hostOrigin` so Chromium `window.queryLocalFonts()` works in Settings
-  const permissionHandlers = createLocalFontsPermissionHandlers({
+  // Grant ONLY `local-fonts` and `clipboard-sanitized-write` from our exact trusted local `hostOrigin`
+  // so `window.queryLocalFonts()` in Settings and `navigator.clipboard.write()` (Copy Session as Markdown) work cleanly.
+  const permissionHandlers = createTrustedOriginPermissionHandlers({
     getHostOrigin: () => hostOrigin,
     getMainWebContents: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null),
   })
@@ -609,6 +617,56 @@ async function bootstrapDesktop(): Promise<void> {
 
   ipcMain.handle(DESKTOP_PICK_DIRECTORY_CHANNEL, (event, rawOptions: unknown) =>
     directoryPickerHandler.handle(event, rawOptions),
+  )
+
+  const saveTextFileHandler = createDesktopSaveTextFileIpcHandler({
+    isTrustedSender: (event) =>
+      isTrustedMainFrameSender(event as Electron.IpcMainInvokeEvent),
+    isWindowAvailable: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+    resolveDefaultDirectory: () => {
+      try {
+        return app.getPath('downloads')
+      } catch {
+        return ''
+      }
+    },
+    showSaveDialog: async (dialogOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        throw new Error('Main window is not available.')
+      }
+      const res = await dialog.showSaveDialog(mainWindow, {
+        defaultPath: dialogOptions.defaultPath,
+        ...(dialogOptions.title !== undefined ? { title: dialogOptions.title } : {}),
+        ...(dialogOptions.filters !== undefined
+          ? {
+              filters: dialogOptions.filters.map(f => ({
+                name: f.name,
+                extensions: [...f.extensions],
+              })),
+            }
+          : {}),
+      })
+      return {
+        canceled: res.canceled,
+        filePath: res.filePath,
+      }
+    },
+  })
+
+  ipcMain.handle(DESKTOP_SAVE_TEXT_FILE_CHANNEL, (event, rawOptions: unknown) =>
+    saveTextFileHandler.handle(event, rawOptions),
+  )
+
+  const writeClipboardTextHandler = createDesktopWriteClipboardIpcHandler({
+    isTrustedSender: (event) =>
+      isTrustedMainFrameSender(event as Electron.IpcMainInvokeEvent),
+    writeText: (text) => {
+      clipboard.writeText(text)
+    },
+  })
+
+  ipcMain.handle(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL, (event, rawText: unknown) =>
+    writeClipboardTextHandler(event, rawText),
   )
 
   ipcMain.handle(DESKTOP_CONSUME_NAV_CHANNEL, (event) => {
@@ -727,6 +785,8 @@ async function bootstrapDesktop(): Promise<void> {
     ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_SAVE_TEXT_FILE_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL)
     ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
     ipcMain.removeHandler(DESKTOP_PEEK_NAV_CHANNEL)
     ipcMain.removeHandler(DESKTOP_ACK_NAV_CHANNEL)
@@ -792,12 +852,27 @@ async function bootstrapDesktop(): Promise<void> {
     )
     const nativeThemeMirroredSystem = await waitForThemeSource('system')
 
-    // Exercise `window.apsisDesktop` preload bridge (platform + IPC getGlobalHotkey + invalid accelerator rejection + pickDirectory presence)
+    // Exercise `window.apsisDesktop` preload bridge + clipboard-sanitized-write permission verification
     const apsisDesktopProbe = (await mainWindow.webContents.executeJavaScript(`(async () => {
       const api = window.apsisDesktop;
       if (!api || typeof api.getGlobalHotkey !== 'function') return { exposed: false };
       const initial = await api.getGlobalHotkey();
       const invalidRes = await api.setGlobalHotkey('');
+      const invalidSaveRes = typeof api.saveTextFile === 'function'
+        ? await api.saveTextFile({ content: 123 })
+        : undefined;
+      const invalidClipRes = typeof api.writeClipboardText === 'function'
+        ? await api.writeClipboardText(123)
+        : undefined;
+      let clipboardWritePermState = 'unknown';
+      try {
+        if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+          const status = await navigator.permissions.query({ name: 'clipboard-write' });
+          clipboardWritePermState = status.state;
+        }
+      } catch (e) {
+        clipboardWritePermState = 'error:' + String(e && e.message ? e.message : e);
+      }
       const peekedNav = typeof api.peekPendingNavigation === 'function'
         ? await api.peekPendingNavigation()
         : undefined;
@@ -813,6 +888,11 @@ async function bootstrapDesktop(): Promise<void> {
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
         hasPickDirectory: typeof api.pickDirectory === 'function',
+        hasSaveTextFile: typeof api.saveTextFile === 'function',
+        hasWriteClipboardText: typeof api.writeClipboardText === 'function',
+        invalidSaveRejected: invalidSaveRes && invalidSaveRes.ok === false,
+        invalidClipRejected: invalidClipRes && invalidClipRes.ok === false,
+        clipboardWritePermState,
         hasOnNavigateSession: typeof api.onNavigateSession === 'function',
         hasConsumePendingNavigation: typeof api.consumePendingNavigation === 'function',
         hasPeekPendingNavigation: typeof api.peekPendingNavigation === 'function',
@@ -827,6 +907,11 @@ async function bootstrapDesktop(): Promise<void> {
       initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
       invalidRejected?: boolean
       hasPickDirectory?: boolean
+      hasSaveTextFile?: boolean
+      hasWriteClipboardText?: boolean
+      invalidSaveRejected?: boolean
+      invalidClipRejected?: boolean
+      clipboardWritePermState?: string
       hasOnNavigateSession?: boolean
       hasConsumePendingNavigation?: boolean
       hasPeekPendingNavigation?: boolean

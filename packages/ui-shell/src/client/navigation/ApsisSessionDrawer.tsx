@@ -1,11 +1,13 @@
 import {
   useCallback,
   useEffect,
-  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react'
 import { createPortal } from 'react-dom'
@@ -20,6 +22,8 @@ import {
 } from '../chat/apsis-stores.js'
 import {
   filterSessions,
+  formatSessionActivityTime,
+  formatSessionFullTimestamp,
   groupSessions,
   resolveSessionAgentId,
   type NavigationSessionItem,
@@ -30,7 +34,18 @@ import {
   ApsisArchivedSessionModal,
   type ArchivedSessionHistoryPage,
 } from './ApsisArchivedSessionModal.js'
+import {
+  ApsisSessionDeleteModal,
+  type SessionDeleteModalState,
+} from './ApsisSessionActionModals.js'
 import css from './ApsisSessionDrawer.module.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+const MENU_VIEWPORT_MARGIN_PX = 8
+const MENU_ESTIMATED_WIDTH_PX = 184
+const MENU_ESTIMATED_HEIGHT_PX = 240
+const LIVE_TIME_REFRESH_MS = 60_000
 
 export type SessionDrawerScope = 'character' | 'all'
 
@@ -88,18 +103,19 @@ export interface ApsisSessionDrawerProps {
   readonly btwSnapshot?: ApsisBtwSnapshotLike | null
   /** Current clock epoch in ms for deterministic time bucketing (`today / yesterday / earlier`). */
   readonly nowMs?: number
-  /** Portal delete confirmation dialog to `document.body` (default `true`). */
+  /** Portal delete confirmation dialog & context menu to `document.body` (default `true`). */
   readonly portalDialog?: boolean
   readonly t?: ShellTranslate
   readonly className?: string
 }
 
-interface DeleteModalState {
-  readonly session: NavigationSessionItem
-  readonly agentId?: string
-  readonly phase: 'loading' | 'ready' | 'deleting' | 'error'
-  readonly preview: ApsisDeleteSessionPreviewLike | null
-  readonly errorMessage: string | null
+interface RowMenuState {
+  readonly sessionId: string
+  readonly archived: boolean
+  readonly anchorX: number
+  readonly anchorY: number
+  readonly alignEnd: boolean
+  readonly triggerEl: HTMLButtonElement | null
 }
 
 function cx(...values: readonly (string | false | null | undefined)[]): string {
@@ -126,6 +142,20 @@ const PLUS_ICON = (
 const PIN_ICON = (
   <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
     <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1V4H8v1a1 1 0 0 1 1 1z" />
+  </svg>
+)
+
+const PIN_SMALL_ICON = (
+  <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
+    <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1V4H8v1a1 1 0 0 1 1 1z" />
+  </svg>
+)
+
+const MORE_ICON = (
+  <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
+    <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
   </svg>
 )
 
@@ -173,6 +203,13 @@ const UNARCHIVE_ICON = (
   </svg>
 )
 
+const INSPECT_ICON = (
+  <svg viewBox="0 0 24 24" className={css.actIconSvg} aria-hidden="true">
+    <path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z" />
+    <circle cx="12" cy="12" r="2.5" />
+  </svg>
+)
+
 const CHEVRON_ICON = (
   <svg viewBox="0 0 24 24" aria-hidden="true">
     <path d="m9 6 6 6-6 6" />
@@ -197,10 +234,32 @@ const CLOSE_ICON = (
   </svg>
 )
 
+function clampMenuCoords(
+  anchorX: number,
+  anchorY: number,
+  alignEnd: boolean,
+  menuW: number,
+  menuH: number,
+): { readonly left: number; readonly top: number } {
+  const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1360
+  const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 860
+  const rawLeft = alignEnd ? anchorX - menuW : anchorX
+  const maxLeft = Math.max(MENU_VIEWPORT_MARGIN_PX, vw - menuW - MENU_VIEWPORT_MARGIN_PX)
+  const left = Math.min(Math.max(MENU_VIEWPORT_MARGIN_PX, rawLeft), maxLeft)
+  const rawTop =
+    anchorY + menuH + MENU_VIEWPORT_MARGIN_PX > vh
+      ? Math.max(MENU_VIEWPORT_MARGIN_PX, anchorY - menuH - 4)
+      : anchorY
+  const maxTop = Math.max(MENU_VIEWPORT_MARGIN_PX, vh - menuH - MENU_VIEWPORT_MARGIN_PX)
+  const top = Math.min(Math.max(MENU_VIEWPORT_MARGIN_PX, rawTop), maxTop)
+  return { left, top }
+}
+
 /**
  * v0.3 Fit-content sliding / full-height pinnable session drawer with `[H24]` fuzzy search,
- * character / overview scope toggle, time / workspace grouping, inline rename, pin, fork,
- * handoff-to-task, archive, and preview-gated cascade deletion.
+ * character / overview scope toggle, time / workspace grouping, quiet last-active timestamps,
+ * unified `⋯` & right-click context menu, inline rename, pin, fork, handoff-to-task, archive,
+ * and preview-gated cascade deletion.
  */
 export function ApsisSessionDrawer({
   sessions,
@@ -240,8 +299,21 @@ export function ApsisSessionDrawer({
   const t = providedT ?? fallbackT
 
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
   const renameInputRef = useRef<HTMLInputElement | null>(null)
-  const dialogTitleId = useId()
+  const menuRef = useRef<HTMLDivElement | null>(null)
+
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => nowMs ?? Date.now())
+  useEffect(() => {
+    if (nowMs !== undefined) return
+    const timer = setInterval(() => {
+      setLiveNowMs(Date.now())
+    }, LIVE_TIME_REFRESH_MS)
+    return () => {
+      clearInterval(timer)
+    }
+  }, [nowMs])
+  const effectiveNowMs = nowMs ?? liveNowMs
 
   const [uncontrolledScope, setUncontrolledScope] = useState<SessionDrawerScope>(
     activeCharacterId ? defaultScope : 'all',
@@ -255,10 +327,14 @@ export function ApsisSessionDrawer({
     readonly reason: 'active' | 'live'
     readonly message: string
   } | null>(null)
-  const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null)
+  const [deleteModal, setDeleteModal] = useState<SessionDeleteModalState | null>(null)
   const deleteRequestSeqRef = useRef(0)
   const [archivedExpanded, setArchivedExpanded] = useState(false)
   const [inspectedArchivedId, setInspectedArchivedId] = useState<string | null>(null)
+  const [rowMenu, setRowMenu] = useState<RowMenuState | null>(null)
+  const [menuCoords, setMenuCoords] = useState<{ readonly left: number; readonly top: number } | null>(
+    null,
+  )
 
   const effectiveScope: SessionDrawerScope =
     controlledScope ?? (activeCharacterId ? uncontrolledScope : 'all')
@@ -285,20 +361,157 @@ export function ApsisSessionDrawer({
     }
   }, [renamingId])
 
-  useEffect(() => {
-    if (!deleteModal || typeof document === 'undefined') return
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && deleteModal.phase !== 'deleting') {
-        event.stopPropagation()
-        deleteRequestSeqRef.current += 1
-        setDeleteModal(null)
+  const closeRowMenu = useCallback((restoreFocus = false) => {
+    setRowMenu(prev => {
+      if (restoreFocus && prev?.triggerEl && typeof prev.triggerEl.focus === 'function') {
+        prev.triggerEl.focus()
       }
+      return null
+    })
+    setMenuCoords(null)
+  }, [])
+
+  const openMenuForSession = useCallback(
+    (
+      session: NavigationSessionItem,
+      anchorX: number,
+      anchorY: number,
+      alignEnd: boolean,
+      triggerEl: HTMLButtonElement | null,
+    ) => {
+      setRowMenu({
+        sessionId: session.id,
+        archived: Boolean(session.archived),
+        anchorX,
+        anchorY,
+        alignEnd,
+        triggerEl,
+      })
+      setMenuCoords(
+        clampMenuCoords(
+          anchorX,
+          anchorY,
+          alignEnd,
+          MENU_ESTIMATED_WIDTH_PX,
+          MENU_ESTIMATED_HEIGHT_PX,
+        ),
+      )
+    },
+    [],
+  )
+
+  const handleToggleRowMenuButton = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>, session: NavigationSessionItem) => {
+      event.stopPropagation()
+      if (rowMenu && rowMenu.sessionId === session.id && rowMenu.triggerEl === event.currentTarget) {
+        closeRowMenu(false)
+        return
+      }
+      const btn = event.currentTarget
+      const rect =
+        typeof btn.getBoundingClientRect === 'function'
+          ? btn.getBoundingClientRect()
+          : { right: 260, bottom: 120 }
+      openMenuForSession(session, rect.right, rect.bottom + 4, true, btn)
+    },
+    [rowMenu, closeRowMenu, openMenuForSession],
+  )
+
+  const handleRowContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>, session: NavigationSessionItem) => {
+      if (renamingId === session.id) return
+      event.preventDefault()
+      event.stopPropagation()
+      const x = typeof event.clientX === 'number' ? event.clientX : 180
+      const y = typeof event.clientY === 'number' ? event.clientY : 120
+      openMenuForSession(session, x, y, false, null)
+    },
+    [renamingId, openMenuForSession],
+  )
+
+  // Refine exact clamped coordinates once the menu DOM has measured dimensions.
+  useIsomorphicLayoutEffect(() => {
+    if (!rowMenu || !menuRef.current) return
+    const el = menuRef.current
+    const rect =
+      typeof el.getBoundingClientRect === 'function'
+        ? el.getBoundingClientRect()
+        : { width: MENU_ESTIMATED_WIDTH_PX, height: MENU_ESTIMATED_HEIGHT_PX }
+    const measuredW = rect.width > 0 ? rect.width : MENU_ESTIMATED_WIDTH_PX
+    const measuredH = rect.height > 0 ? rect.height : MENU_ESTIMATED_HEIGHT_PX
+    const clamped = clampMenuCoords(
+      rowMenu.anchorX,
+      rowMenu.anchorY,
+      rowMenu.alignEnd,
+      measuredW,
+      measuredH,
+    )
+    setMenuCoords(prev =>
+      prev && prev.left === clamped.left && prev.top === clamped.top ? prev : clamped,
+    )
+  }, [rowMenu])
+
+  // Dismiss row menu on outside click, Escape, window resize, or list scroll.
+  useEffect(() => {
+    if (!rowMenu || typeof document === 'undefined') return
+    const onOutsidePress = (event: Event): void => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (menuRef.current?.contains(target)) return
+      if (rowMenu.triggerEl?.contains(target)) return
+      closeRowMenu(false)
     }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeRowMenu(true)
+        return
+      }
+      if (!menuRef.current) return
+      if (
+        event.key !== 'ArrowDown' &&
+        event.key !== 'ArrowUp' &&
+        event.key !== 'Home' &&
+        event.key !== 'End'
+      ) {
+        return
+      }
+      const items = Array.from(
+        menuRef.current.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+      )
+      if (items.length === 0) return
+      event.preventDefault()
+      const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement)
+      let nextIdx = 0
+      if (event.key === 'ArrowDown') {
+        nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length
+      } else if (event.key === 'ArrowUp') {
+        nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1
+      } else if (event.key === 'Home') {
+        nextIdx = 0
+      } else {
+        nextIdx = items.length - 1
+      }
+      items[nextIdx]?.focus()
+    }
+    const onDismissViewport = (): void => {
+      closeRowMenu(false)
+    }
+    const listEl = listRef.current
+    document.addEventListener('pointerdown', onOutsidePress, true)
+    document.addEventListener('mousedown', onOutsidePress, true)
     document.addEventListener('keydown', onKeyDown)
+    window?.addEventListener?.('resize', onDismissViewport)
+    listEl?.addEventListener('scroll', onDismissViewport, { passive: true })
     return () => {
+      document.removeEventListener('pointerdown', onOutsidePress, true)
+      document.removeEventListener('mousedown', onOutsidePress, true)
       document.removeEventListener('keydown', onKeyDown)
+      window?.removeEventListener?.('resize', onDismissViewport)
+      listEl?.removeEventListener('scroll', onDismissViewport)
     }
-  }, [deleteModal])
+  }, [rowMenu, closeRowMenu])
 
   const normalizedActiveId = normalizeApsisSessionId(activeSessionId)
 
@@ -331,6 +544,17 @@ export function ApsisSessionDrawer({
     [sessions, filterScope, query, memorySnapshot, agentsSnapshot, btwSnapshot],
   )
 
+  const menuSession = useMemo(() => {
+    if (!rowMenu) return null
+    return sessions.find(s => s.id === rowMenu.sessionId) ?? null
+  }, [sessions, rowMenu])
+
+  useEffect(() => {
+    if (rowMenu !== null && menuSession === null) {
+      closeRowMenu(false)
+    }
+  }, [rowMenu, menuSession, closeRowMenu])
+
   const inspectedArchivedSession = useMemo(() => {
     if (!inspectedArchivedId) return null
     return (
@@ -350,10 +574,10 @@ export function ApsisSessionDrawer({
   const groups = useMemo(
     () =>
       groupSessions(filteredSessions, effectiveGroupMode, {
-        nowMs,
+        nowMs: effectiveNowMs,
         unassignedLabel: t('drawer.workspace.unassigned'),
       }),
-    [filteredSessions, effectiveGroupMode, nowMs, t],
+    [filteredSessions, effectiveGroupMode, effectiveNowMs, t],
   )
 
   const sessionTitleById = useMemo(() => {
@@ -366,14 +590,11 @@ export function ApsisSessionDrawer({
     return map
   }, [sessions, t])
 
-  const startRename = useCallback(
-    (session: NavigationSessionItem) => {
-      setBlockedNotice(null)
-      setRenamingId(session.id)
-      setRenameDraft(session.title?.trim() ?? '')
-    },
-    [],
-  )
+  const startRename = useCallback((session: NavigationSessionItem) => {
+    setBlockedNotice(null)
+    setRenamingId(session.id)
+    setRenameDraft(session.title?.trim() ?? '')
+  }, [])
 
   const cancelRename = useCallback(() => {
     setRenamingId(null)
@@ -523,107 +744,202 @@ export function ApsisSessionDrawer({
 
   const resolveThemeAttr = (): string | undefined => {
     if (!rootRef.current || typeof rootRef.current.closest !== 'function') return undefined
-    return rootRef.current.closest<HTMLElement>('[data-apsis-theme]')?.getAttribute('data-apsis-theme') ?? undefined
+    return (
+      rootRef.current.closest<HTMLElement>('[data-apsis-theme]')?.getAttribute('data-apsis-theme') ??
+      undefined
+    )
   }
 
-  const deleteDialogNode = deleteModal ? (
-    <div
-      className={css.dialogBackdrop}
-      data-apsis-delete-backdrop="true"
-      data-apsis-theme={resolveThemeAttr()}
-      onClick={event => {
-        if (event.target === event.currentTarget) closeDeleteModal()
-      }}
-    >
+  const hasDeleteHandler = Boolean(previewDeleteSession || deleteSession)
+
+  const hasActiveSessionMenuItems = Boolean(
+    onTogglePinSession ||
+      onRenameSession ||
+      onForkSession ||
+      onHandoffToTask ||
+      onArchiveSession ||
+      hasDeleteHandler,
+  )
+
+  const hasArchivedSessionMenuItems = Boolean(
+    loadArchivedHistory || onRestoreAndOpenSession || onUnarchiveSession || hasDeleteHandler,
+  )
+
+  const renderRowMenu = (): ReactNode => {
+    if (!rowMenu || !menuSession) return null
+    const session = menuSession
+    const isArchived = Boolean(session.archived)
+    const isTaskLike = session.modeKind === 'task' || session.modeKind === 'creator'
+    const canHandoff = !isArchived && !isTaskLike && Boolean(onHandoffToTask)
+    const posStyle: CSSProperties = menuCoords
+      ? { left: `${menuCoords.left}px`, top: `${menuCoords.top}px` }
+      : { left: `${rowMenu.anchorX}px`, top: `${rowMenu.anchorY}px` }
+
+    const runAndClose = (fn: () => void | Promise<void>) => {
+      closeRowMenu(false)
+      void fn()
+    }
+
+    const menuNode = (
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={dialogTitleId}
-        className={css.dialogCard}
-        data-apsis-delete-dialog="true"
-        data-phase={deleteModal.phase}
+        ref={menuRef}
+        role="menu"
+        aria-label={t('drawer.action.menuLabel')}
+        className={css.actionMenu}
+        style={posStyle}
+        data-apsis-drawer-menu="true"
+        data-apsis-drawer-menu-session={session.id}
+        data-apsis-theme={resolveThemeAttr()}
+        onContextMenu={event => event.preventDefault()}
       >
-        <h3 id={dialogTitleId} className={css.dialogTitle}>
-          {t('drawer.delete.title')}
-        </h3>
-
-        <div className={css.dialogTarget}>
-          {deleteModal.session.title?.trim() || t('drawer.untitled')}
-        </div>
-
-        {deleteModal.phase === 'loading' ? (
-          <p className={css.dialogBody} aria-busy="true">
-            {t('drawer.delete.loading')}
-          </p>
-        ) : deleteModal.preview?.isLive ? (
-          <p className={css.dialogWarning} role="alert" data-apsis-delete-live="true">
-            {t('drawer.delete.liveWarning')}
-          </p>
-        ) : deleteModal.preview ? (() => {
-          const targetNorm = normalizeApsisSessionId(deleteModal.session.id)
-          const derivedCascadeIds = deleteModal.preview.cascadedSessionIds.filter(
-            cid => normalizeApsisSessionId(cid) !== targetNorm,
-          )
-          return (
-            <>
-              <p className={css.dialogBody}>
-                {derivedCascadeIds.length > 0
-                  ? t('drawer.delete.summary', {
-                      count: derivedCascadeIds.length,
-                    })
-                  : t('drawer.delete.singleSummary')}
-              </p>
-              {derivedCascadeIds.length > 0 && (
-                <ul className={css.cascadeList} data-apsis-cascade-list="true">
-                  {derivedCascadeIds.map(cid => (
-                    <li key={cid} className={css.cascadeItem}>
-                      {sessionTitleById.get(cid) ??
-                        sessionTitleById.get(normalizeApsisSessionId(cid)) ??
-                        cid}
-                    </li>
-                  ))}
-                </ul>
+        {isArchived ? (
+          <>
+            <button
+              type="button"
+              role="menuitem"
+              className={css.menuItem}
+              data-apsis-row-action="inspect"
+              onClick={() => runAndClose(() => setInspectedArchivedId(session.id))}
+            >
+              {INSPECT_ICON}
+              <span>{t('drawer.action.inspectArchived')}</span>
+            </button>
+            {(onRestoreAndOpenSession || onUnarchiveSession) && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="restore"
+                onClick={() =>
+                  runAndClose(async () => {
+                    if (onRestoreAndOpenSession) {
+                      await onRestoreAndOpenSession(session.id)
+                    } else if (onUnarchiveSession) {
+                      await onUnarchiveSession(session.id)
+                      onSelectSession?.(session.id)
+                    }
+                  })
+                }
+              >
+                {HANDOFF_ICON}
+                <span>{t('drawer.action.restoreAndOpen')}</span>
+              </button>
+            )}
+            {onUnarchiveSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="unarchive"
+                onClick={() => runAndClose(() => onUnarchiveSession(session.id))}
+              >
+                {UNARCHIVE_ICON}
+                <span>{t('drawer.action.unarchive')}</span>
+              </button>
+            )}
+            {hasDeleteHandler && (
+              <>
+                <div className={css.menuDivider} role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={cx(css.menuItem, css.menuItemDanger)}
+                  data-apsis-row-action="delete"
+                  onClick={() => runAndClose(() => requestDelete(session))}
+                >
+                  {DELETE_ICON}
+                  <span>{t('drawer.action.deletePermanent')}</span>
+                </button>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            {onTogglePinSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="pin"
+                onClick={() => runAndClose(() => onTogglePinSession(session.id, !session.pinned))}
+              >
+                {PIN_SMALL_ICON}
+                <span>{session.pinned ? t('drawer.action.unpin') : t('drawer.action.pin')}</span>
+              </button>
+            )}
+            {onRenameSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="rename"
+                onClick={() => runAndClose(() => startRename(session))}
+              >
+                {RENAME_ICON}
+                <span>{t('drawer.action.rename')}</span>
+              </button>
+            )}
+            {onForkSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="fork"
+                onClick={() => runAndClose(() => onForkSession(session.id))}
+              >
+                {FORK_ICON}
+                <span>{t('drawer.action.fork')}</span>
+              </button>
+            )}
+            {canHandoff && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="handoff"
+                onClick={() => runAndClose(() => onHandoffToTask?.(session.id))}
+              >
+                {HANDOFF_ICON}
+                <span>{t('drawer.action.handoffTask')}</span>
+              </button>
+            )}
+            {(onArchiveSession || hasDeleteHandler) &&
+              Boolean(onTogglePinSession || onRenameSession || onForkSession || canHandoff) && (
+                <div className={css.menuDivider} role="separator" />
               )}
-            </>
-          )
-        })() : null}
-
-        {deleteModal.errorMessage && (
-          <p className={css.dialogError} role="alert" data-apsis-delete-error="true">
-            {deleteModal.errorMessage}
-          </p>
+            {onArchiveSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className={css.menuItem}
+                data-apsis-row-action="archive"
+                onClick={() => runAndClose(() => onArchiveSession(session.id))}
+              >
+                {ARCHIVE_ICON}
+                <span>{t('drawer.action.archive')}</span>
+              </button>
+            )}
+            {hasDeleteHandler && (
+              <button
+                type="button"
+                role="menuitem"
+                className={cx(css.menuItem, css.menuItemDanger)}
+                data-apsis-row-action="delete"
+                onClick={() => runAndClose(() => requestDelete(session))}
+              >
+                {DELETE_ICON}
+                <span>{t('drawer.action.delete')}</span>
+              </button>
+            )}
+          </>
         )}
-
-        <div className={css.dialogActions}>
-          <button
-            type="button"
-            className={css.dialogCancelBtn}
-            disabled={deleteModal.phase === 'deleting'}
-            onClick={closeDeleteModal}
-          >
-            {t('drawer.delete.cancel')}
-          </button>
-          <button
-            type="button"
-            className={css.dialogConfirmBtn}
-            data-apsis-delete-confirm="true"
-            disabled={
-              deleteModal.phase !== 'ready' ||
-              !deleteModal.preview ||
-              deleteModal.preview.isLive
-            }
-            onClick={() => {
-              void handleConfirmDelete()
-            }}
-          >
-            {deleteModal.phase === 'deleting'
-              ? t('drawer.delete.deleting')
-              : t('drawer.delete.confirm')}
-          </button>
-        </div>
       </div>
-    </div>
-  ) : null
+    )
+
+    return portalDialog && typeof document !== 'undefined' && document.body
+      ? createPortal(menuNode, document.body)
+      : menuNode
+  }
 
   return (
     <div
@@ -727,7 +1043,7 @@ export function ApsisSessionDrawer({
         </button>
       </div>
 
-      {/* Non-blocking inline feedback when active or live deletion is intercepted */}
+      {/* Non-blocking inline feedback when live deletion is intercepted */}
       {blockedNotice && (
         <div
           className={css.blockedNotice}
@@ -747,7 +1063,7 @@ export function ApsisSessionDrawer({
       )}
 
       {/* Session list */}
-      <div className={css.list} role="list" data-apsis-session-list="true">
+      <div ref={listRef} className={css.list} role="list" data-apsis-session-list="true">
         {groups.length === 0 && archivedSessions.length === 0 ? (
           <div className={css.emptyState} data-apsis-drawer-empty="true">
             {query.trim().length > 0 ? t('drawer.search.empty') : t('drawer.empty')}
@@ -772,23 +1088,36 @@ export function ApsisSessionDrawer({
                       normalizedActiveId.length > 0 &&
                       normalizeApsisSessionId(session.id) === normalizedActiveId
                     const isRenaming = renamingId === session.id
+                    const isMenuOpen = rowMenu?.sessionId === session.id
                     const titleText = session.title?.trim() || t('drawer.untitled')
                     const isTaskLike =
                       session.modeKind === 'task' || session.modeKind === 'creator'
-                    const canHandoff = !isTaskLike && Boolean(onHandoffToTask)
+                    const ts = session.updatedAt ?? session.createdAt
+                    const shortTime = formatSessionActivityTime(ts, effectiveNowMs, t)
+                    const fullTime = formatSessionFullTimestamp(ts)
 
                     return (
                       <div
                         key={session.id}
                         role="listitem"
-                        className={cx(css.row, isActive && css.rowActive)}
+                        className={cx(
+                          css.row,
+                          isActive && css.rowActive,
+                          isMenuOpen && css.rowMenuOpen,
+                        )}
                         data-apsis-session-row={session.id}
                         data-active={isActive ? 'true' : 'false'}
                         data-running={session.running ? 'true' : 'false'}
                         data-pinned={session.pinned ? 'true' : 'false'}
+                        data-menu-open={isMenuOpen ? 'true' : undefined}
                         data-trigger-unread={session.hasUnreadTrigger ? 'true' : undefined}
                         onPointerEnter={onHoverSession ? () => onHoverSession(session.id) : undefined}
                         onPointerLeave={onHoverSession ? () => onHoverSession(null) : undefined}
+                        onContextMenu={
+                          hasActiveSessionMenuItems
+                            ? event => handleRowContextMenu(event, session)
+                            : undefined
+                        }
                       >
                         {isRenaming ? (
                           <div className={css.renameRow}>
@@ -881,96 +1210,38 @@ export function ApsisSessionDrawer({
                               </span>
                             </button>
 
-                            <div className={css.rowActions} role="group" aria-label={titleText}>
-                              {onTogglePinSession && (
-                                <button
-                                  type="button"
-                                  className={cx(css.actBtn, session.pinned && css.actBtnOn)}
-                                  data-apsis-row-action="pin"
-                                  aria-label={
-                                    session.pinned
-                                      ? t('drawer.action.unpin')
-                                      : t('drawer.action.pin')
-                                  }
-                                  title={
-                                    session.pinned
-                                      ? t('drawer.action.unpin')
-                                      : t('drawer.action.pin')
-                                  }
-                                  onClick={() => {
-                                    void onTogglePinSession(session.id, !session.pinned)
-                                  }}
-                                >
-                                  {PIN_ICON}
-                                </button>
-                              )}
-                              {onRenameSession && (
-                                <button
-                                  type="button"
-                                  className={css.actBtn}
-                                  data-apsis-row-action="rename"
-                                  aria-label={t('drawer.action.rename')}
-                                  title={t('drawer.action.rename')}
-                                  onClick={() => startRename(session)}
-                                >
-                                  {RENAME_ICON}
-                                </button>
-                              )}
-                              {onForkSession && (
-                                <button
-                                  type="button"
-                                  className={css.actBtn}
-                                  data-apsis-row-action="fork"
-                                  aria-label={t('drawer.action.fork')}
-                                  title={t('drawer.action.fork')}
-                                  onClick={() => {
-                                    void onForkSession(session.id)
-                                  }}
-                                >
-                                  {FORK_ICON}
-                                </button>
-                              )}
-                              {canHandoff && (
-                                <button
-                                  type="button"
-                                  className={css.actBtn}
-                                  data-apsis-row-action="handoff"
-                                  aria-label={t('drawer.action.handoffTask')}
-                                  title={t('drawer.action.handoffTask')}
-                                  onClick={() => {
-                                    void onHandoffToTask?.(session.id)
-                                  }}
-                                >
-                                  {HANDOFF_ICON}
-                                </button>
-                              )}
-                              {onArchiveSession && (
-                                <button
-                                  type="button"
-                                  className={css.actBtn}
-                                  data-apsis-row-action="archive"
-                                  aria-label={t('drawer.action.archive')}
-                                  title={t('drawer.action.archive')}
-                                  onClick={() => {
-                                    void onArchiveSession(session.id)
-                                  }}
-                                >
-                                  {ARCHIVE_ICON}
-                                </button>
-                              )}
-                              {(previewDeleteSession || deleteSession) && (
-                                <button
-                                  type="button"
-                                  className={cx(css.actBtn, css.actBtnDanger)}
-                                  data-apsis-row-action="delete"
-                                  aria-label={t('drawer.action.delete')}
-                                  title={t('drawer.action.delete')}
-                                  onClick={() => requestDelete(session)}
-                                >
-                                  {DELETE_ICON}
-                                </button>
-                              )}
-                            </div>
+                            {(shortTime || hasActiveSessionMenuItems) && (
+                              <div className={css.rowTrailing}>
+                                {shortTime && (
+                                  <time
+                                    className={css.rowTime}
+                                    data-apsis-row-time="true"
+                                    dateTime={
+                                      typeof ts === 'number' && Number.isFinite(ts)
+                                        ? new Date(ts).toISOString()
+                                        : undefined
+                                    }
+                                    title={fullTime || undefined}
+                                  >
+                                    {shortTime}
+                                  </time>
+                                )}
+                                {hasActiveSessionMenuItems && (
+                                  <button
+                                    type="button"
+                                    className={css.rowMenuBtn}
+                                    data-apsis-row-menu-trigger="true"
+                                    aria-haspopup="menu"
+                                    aria-expanded={isMenuOpen}
+                                    aria-label={t('drawer.action.more')}
+                                    title={t('drawer.action.more')}
+                                    onClick={event => handleToggleRowMenuButton(event, session)}
+                                  >
+                                    {MORE_ICON}
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </>
                         )}
                       </div>
@@ -1008,17 +1279,32 @@ export function ApsisSessionDrawer({
                   <div className={css.archivedList} data-apsis-archived-list="true">
                     {archivedSessions.map(session => {
                       const titleText = session.title?.trim() || t('drawer.untitled')
+                      const isMenuOpen = rowMenu?.sessionId === session.id
+                      const ts = session.updatedAt ?? session.createdAt
+                      const shortTime = formatSessionActivityTime(ts, effectiveNowMs, t)
+                      const fullTime = formatSessionFullTimestamp(ts)
+
                       return (
                         <div
                           key={session.id}
                           role="listitem"
-                          className={cx(css.row, css.rowArchived)}
+                          className={cx(
+                            css.row,
+                            css.rowArchived,
+                            isMenuOpen && css.rowMenuOpen,
+                          )}
                           data-apsis-session-row={session.id}
                           data-archived="true"
                           data-active="false"
                           data-running={session.running ? 'true' : 'false'}
+                          data-menu-open={isMenuOpen ? 'true' : undefined}
                           onPointerEnter={onHoverSession ? () => onHoverSession(session.id) : undefined}
                           onPointerLeave={onHoverSession ? () => onHoverSession(null) : undefined}
+                          onContextMenu={
+                            hasArchivedSessionMenuItems
+                              ? event => handleRowContextMenu(event, session)
+                              : undefined
+                          }
                         >
                           <button
                             type="button"
@@ -1037,34 +1323,38 @@ export function ApsisSessionDrawer({
                             </span>
                           </button>
 
-                          <div className={css.rowActions} role="group" aria-label={titleText}>
-                            {onUnarchiveSession && (
-                              <button
-                                type="button"
-                                className={css.actBtn}
-                                data-apsis-row-action="unarchive"
-                                aria-label={t('drawer.action.unarchive')}
-                                title={t('drawer.action.unarchive')}
-                                onClick={() => {
-                                  void onUnarchiveSession(session.id)
-                                }}
-                              >
-                                {UNARCHIVE_ICON}
-                              </button>
-                            )}
-                            {(previewDeleteSession || deleteSession) && (
-                              <button
-                                type="button"
-                                className={cx(css.actBtn, css.actBtnDanger)}
-                                data-apsis-row-action="delete"
-                                aria-label={t('drawer.action.deletePermanent')}
-                                title={t('drawer.action.deletePermanent')}
-                                onClick={() => requestDelete(session)}
-                              >
-                                {DELETE_ICON}
-                              </button>
-                            )}
-                          </div>
+                          {(shortTime || hasArchivedSessionMenuItems) && (
+                            <div className={css.rowTrailing}>
+                              {shortTime && (
+                                <time
+                                  className={css.rowTime}
+                                  data-apsis-row-time="true"
+                                  dateTime={
+                                    typeof ts === 'number' && Number.isFinite(ts)
+                                      ? new Date(ts).toISOString()
+                                      : undefined
+                                  }
+                                  title={fullTime || undefined}
+                                >
+                                  {shortTime}
+                                </time>
+                              )}
+                              {hasArchivedSessionMenuItems && (
+                                <button
+                                  type="button"
+                                  className={css.rowMenuBtn}
+                                  data-apsis-row-menu-trigger="true"
+                                  aria-haspopup="menu"
+                                  aria-expanded={isMenuOpen}
+                                  aria-label={t('drawer.action.more')}
+                                  title={t('drawer.action.more')}
+                                  onClick={event => handleToggleRowMenuButton(event, session)}
+                                >
+                                  {MORE_ICON}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )
                     })}
@@ -1075,6 +1365,8 @@ export function ApsisSessionDrawer({
           </>
         )}
       </div>
+
+      {renderRowMenu()}
 
       {inspectedArchivedSession && (
         <ApsisArchivedSessionModal
@@ -1091,7 +1383,7 @@ export function ApsisSessionDrawer({
               : undefined)
           }
           onRequestDelete={
-            previewDeleteSession || deleteSession ? session => requestDelete(session) : undefined
+            hasDeleteHandler ? session => requestDelete(session) : undefined
           }
           onClose={() => setInspectedArchivedId(null)}
           themeAttr={resolveThemeAttr()}
@@ -1100,10 +1392,15 @@ export function ApsisSessionDrawer({
         />
       )}
 
-      {deleteDialogNode &&
-        (portalDialog && typeof document !== 'undefined' && document.body
-          ? createPortal(deleteDialogNode, document.body)
-          : deleteDialogNode)}
+      <ApsisSessionDeleteModal
+        state={deleteModal}
+        sessionTitleById={sessionTitleById}
+        onCancel={closeDeleteModal}
+        onConfirm={handleConfirmDelete}
+        themeAttr={resolveThemeAttr()}
+        portalDialog={portalDialog}
+        t={t}
+      />
     </div>
   )
 }

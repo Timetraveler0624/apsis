@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -9,7 +9,10 @@ import {
   createDesktopDirectoryPickerIpcHandler,
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
+  createDesktopSaveTextFileIpcHandler,
+  createDesktopWriteClipboardIpcHandler,
   createLocalFontsPermissionHandlers,
+  createTrustedOriginPermissionHandlers,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
   DESKTOP_ACK_NAV_CHANNEL,
@@ -21,23 +24,29 @@ import {
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
   DESKTOP_PREFS_FILENAME,
+  DESKTOP_SAVE_TEXT_FILE_CHANNEL,
+  DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
   getDesktopPrefsPath,
   isTrustedMainFrameIpcSender,
+  MAX_CLIPBOARD_WRITE_BYTES,
   MAX_DESKTOP_NOTIFICATION_BODY_LENGTH,
   MAX_DESKTOP_NOTIFICATION_TITLE_LENGTH,
   MAX_DESKTOP_ZOOM_FACTOR,
   MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
   MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH,
   MAX_PICK_DIRECTORY_TITLE_LENGTH,
+  MAX_SAVE_TEXT_FILE_BYTES,
   migrateLegacyDesktopPrefsIfNeeded,
   MIN_DESKTOP_ZOOM_FACTOR,
   normalizeAndValidateAccelerator,
   normalizeDesktopNotificationMessage,
   normalizePickDirectoryOptions,
+  normalizeSaveTextFileOptions,
   readDesktopPrefs,
   resolveDesktopUserDataTarget,
   resolveInitialDesktopHotkey,
   resolveZoomActionFromInput,
+  sanitizeSaveDefaultFileName,
   writeDesktopPrefsAtomic,
   type GlobalShortcutRegistrarLike,
   type OpenDirectoryDialogOptions,
@@ -298,15 +307,29 @@ describe('apps/desktop local-fonts permission origin guard', () => {
       getMainWebContents: () => mainWc,
     })
 
-    // Trusted origin + main webContents + local-fonts -> granted
+    // Trusted origin + main webContents + local-fonts or clipboard-sanitized-write -> granted
     expect(permissionCheckHandler(mainWc, 'local-fonts', 'http://127.0.0.1:3180')).toBe(true)
+    expect(
+      permissionCheckHandler(mainWc, 'clipboard-sanitized-write', 'http://127.0.0.1:3180'),
+    ).toBe(true)
+    // clipboard-read MUST remain strictly denied
+    expect(permissionCheckHandler(mainWc, 'clipboard-read', 'http://127.0.0.1:3180')).toBe(false)
     // Null webContents MUST be denied (`P2-8`)
     expect(permissionCheckHandler(null, 'local-fonts', 'http://127.0.0.1:3180')).toBe(false)
+    expect(permissionCheckHandler(null, 'clipboard-sanitized-write', 'http://127.0.0.1:3180')).toBe(
+      false,
+    )
     // Missing/empty requestingOrigin MUST be denied (never fall back to webContents.getURL()) (`P2-8`)
     expect(permissionCheckHandler(mainWc, 'local-fonts', '')).toBe(false)
+    expect(permissionCheckHandler(mainWc, 'clipboard-sanitized-write', '')).toBe(false)
     // Non-mainFrame iframe MUST be denied (`P2-8`)
     expect(
       permissionCheckHandler(mainWc, 'local-fonts', 'http://127.0.0.1:3180', { isMainFrame: false }),
+    ).toBe(false)
+    expect(
+      permissionCheckHandler(mainWc, 'clipboard-sanitized-write', 'http://127.0.0.1:3180', {
+        isMainFrame: false,
+      }),
     ).toBe(false)
 
     const requestResult = (
@@ -326,6 +349,17 @@ describe('apps/desktop local-fonts permission origin guard', () => {
       return granted
     }
     expect(requestResult(mainWc, 'local-fonts', { requestingUrl: 'http://127.0.0.1:3180/settings' })).toBe(true)
+    expect(
+      requestResult(mainWc, 'clipboard-sanitized-write', {
+        requestingUrl: 'http://127.0.0.1:3180/chat',
+      }),
+    ).toBe(true)
+    expect(
+      requestResult(mainWc, 'clipboard-read', {
+        requestingUrl: 'http://127.0.0.1:3180/chat',
+      }),
+    ).toBe(false)
+    expect(createTrustedOriginPermissionHandlers).toBe(createLocalFontsPermissionHandlers)
     // Missing details / missing requestingUrl MUST be denied (never fall back to webContents.getURL()) (`P2-8`)
     expect(requestResult(mainWc, 'local-fonts', undefined)).toBe(false)
     expect(requestResult(mainWc, 'local-fonts', {})).toBe(false)
@@ -1129,5 +1163,105 @@ describe('Step 5B desktop OS notification IPC normalizer & pending navigation br
     tracker.clear(true)
     expect(tracker.size()).toBe(0)
     expect(closed).toEqual(['n4'])
+  })
+})
+
+describe('apps/desktop native saveTextFile & writeClipboardText IPC helpers (W-18)', () => {
+  it('sanitizes save filenames & options and rejects non-string or oversized content', () => {
+    expect(DESKTOP_SAVE_TEXT_FILE_CHANNEL).toBe('apsis:desktop:save-text-file')
+    expect(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL).toBe('apsis:desktop:write-clipboard-text')
+
+    expect(sanitizeSaveDefaultFileName('..\\..\\evil/notes:2026?.md')).toBe('notes_2026_.md')
+    expect(sanitizeSaveDefaultFileName('...   ')).toBe('session.md')
+    expect(normalizeSaveTextFileOptions(null).ok).toBe(false)
+    expect(normalizeSaveTextFileOptions({ content: 123 }).ok).toBe(false)
+    expect(
+      normalizeSaveTextFileOptions({ content: 'a'.repeat(MAX_SAVE_TEXT_FILE_BYTES + 1) }).ok,
+    ).toBe(false)
+
+    const valid = normalizeSaveTextFileOptions({
+      title: '  Export\u0000 Markdown  ',
+      defaultFileName: 'dir/sub/my:chat.md',
+      content: '# Hello\n',
+      filters: [
+        { name: 'Markdown', extensions: ['.MD', 'markdown', '../bad'] },
+        { name: 'Empty', extensions: ['!!!'] },
+      ],
+    })
+    expect(valid.ok).toBe(true)
+    if (valid.ok) {
+      expect(valid.options).toEqual({
+        title: 'Export Markdown',
+        defaultFileName: 'my_chat.md',
+        content: '# Hello\n',
+        filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }],
+      })
+    }
+  })
+
+  it('enforces trusted sender, single-flight guard, cancellation, and atomic UTF-8 write', async () => {
+    const outDir = makeTempDir('apsis-desktop-save-')
+    const targetPath = join(outDir, 'exported-chat.md')
+    let releaseDialog!: (val: { canceled: boolean; filePath?: string }) => void
+
+    const handler = createDesktopSaveTextFileIpcHandler({
+      isTrustedSender: event => event === 'trusted',
+      isWindowAvailable: () => true,
+      resolveDefaultDirectory: () => outDir,
+      showSaveDialog: () =>
+        new Promise(resolve => {
+          releaseDialog = resolve
+        }),
+    })
+
+    // Untrusted sender rejected immediately
+    expect(await handler.handle('evil', { content: '# nope' })).toMatchObject({
+      ok: false,
+      canceled: true,
+      error: 'Untrusted sender',
+    })
+
+    // Single-flight: second concurrent call rejected while dialog is open
+    const firstPromise = handler.handle('trusted', {
+      defaultFileName: 'chat.md',
+      content: '# Title\n\nBody',
+    })
+    expect(handler.isBusy()).toBe(true)
+    expect(await handler.handle('trusted', { content: '# dup' })).toMatchObject({
+      ok: false,
+      canceled: true,
+    })
+
+    releaseDialog({ canceled: false, filePath: targetPath })
+    const saved = await firstPromise
+    expect(handler.isBusy()).toBe(false)
+    expect(saved).toEqual({ ok: true, canceled: false, path: targetPath })
+    expect(readFileSync(targetPath, 'utf8')).toBe('# Title\n\nBody')
+    expect(readdirSync(outDir)).toEqual(['exported-chat.md'])
+
+    // Cancellation resolves cleanly without writing
+    const cancelHandler = createDesktopSaveTextFileIpcHandler({
+      isTrustedSender: () => true,
+      showSaveDialog: async () => ({ canceled: true }),
+    })
+    expect(await cancelHandler.handle('trusted', { content: '# canceled' })).toEqual({
+      ok: true,
+      canceled: true,
+      path: null,
+    })
+  })
+
+  it('validates writeClipboardText IPC sender, type, and size limit', () => {
+    const writes: string[] = []
+    const handle = createDesktopWriteClipboardIpcHandler({
+      isTrustedSender: event => event === 'trusted',
+      writeText: text => writes.push(text),
+    })
+
+    expect(handle('evil', 'hi')).toMatchObject({ ok: false })
+    expect(handle('trusted', 123)).toMatchObject({ ok: false })
+    expect(handle('trusted', 'x'.repeat(MAX_CLIPBOARD_WRITE_BYTES + 1))).toMatchObject({ ok: false })
+    expect(handle('trusted', '# Markdown')).toEqual({ ok: true })
+    expect(writes).toEqual(['# Markdown'])
   })
 })

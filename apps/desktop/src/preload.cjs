@@ -7,6 +7,8 @@ const HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 const HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 const HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+const DESKTOP_SAVE_TEXT_FILE_CHANNEL = 'apsis:desktop:save-text-file'
+const DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL = 'apsis:desktop:write-clipboard-text'
 const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
 const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
 const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
@@ -21,6 +23,8 @@ contextBridge.exposeInMainWorld(
     setGlobalHotkey: (next) => ipcRenderer.invoke(HOTKEY_SET_CHANNEL, next),
     resetGlobalHotkey: () => ipcRenderer.invoke(HOTKEY_RESET_CHANNEL),
     pickDirectory: (options) => ipcRenderer.invoke(DESKTOP_PICK_DIRECTORY_CHANNEL, options),
+    saveTextFile: (options) => ipcRenderer.invoke(DESKTOP_SAVE_TEXT_FILE_CHANNEL, options),
+    writeClipboardText: (text) => ipcRenderer.invoke(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL, text),
     onNavigateSession: (callback) => {
       if (typeof callback !== 'function') return () => {}
       const listener = (_event, payload) => {

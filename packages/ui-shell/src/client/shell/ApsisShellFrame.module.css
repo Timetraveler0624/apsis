@@ -337,29 +337,19 @@
   }
 
   .panelBackdropDockedExiting {
-    position: relative;
-    grid-column: 3;
-    grid-row: 1;
-    min-width: 0;
-    min-height: 0;
-    margin: var(--apsis-frame-gap) 0;
-    z-index: var(--apsis-z-far);
-    opacity: 0;
-    visibility: hidden;
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
+    z-index: var(--apsis-z-panel-float);
+    visibility: visible;
+    will-change: transform, opacity;
+    animation: apsisDockedExit var(--apsis-dur-base) var(--apsis-ease-exit) forwards;
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDockedEntering {
-    transition:
-      margin var(--apsis-dur-slow) var(--apsis-ease-out),
-      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
-      visibility 0s linear 0s;
-  }
-
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .panelBackdropDockedExiting {
-    transition:
-      margin var(--apsis-dur-slow) var(--apsis-ease-out),
-      opacity var(--apsis-dur-slow) var(--apsis-ease-out),
-      visibility 0s linear var(--apsis-dur-slow);
+  .panelBackdropDockedEntering {
+    will-change: transform, opacity;
+    animation: apsisDockedEnter var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
   .panelBackdropFloat {
@@ -374,6 +364,7 @@
   }
 
   .panelBackdropFloatEntering {
+    will-change: transform, opacity;
     animation: apsisFloatEnter var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
@@ -424,6 +415,7 @@
     z-index: var(--apsis-z-panel-float);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
     visibility: visible;
+    will-change: transform, opacity;
     animation: apsisFloatExit var(--apsis-dur-base) var(--apsis-ease-exit) forwards;
   }
 
@@ -446,6 +438,7 @@
 
   .rightbarFloat :global([data-apsis-rightbar-content]),
   .rightbarFloatExiting :global([data-apsis-rightbar-content]),
+  .rightbarDockedExiting :global([data-apsis-rightbar-content]),
   .rightbarFullscreen :global([data-apsis-rightbar-content]),
   .rightbarFsTransition :global([data-apsis-rightbar-content]) {
     z-index: calc(var(--apsis-z-panel-float) + 1);
@@ -475,32 +468,40 @@
     --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
   }
 
+  .rightbarDockedEntering,
+  .rightbarDockedEntering .rightbarInnerCard {
+    overflow: visible;
+  }
+
+  .rightbarDockedEntering :global([data-dockkit-host='dock']),
+  .rightbarDockedEntering :global([data-dockkit-empty]),
+  .rightbarDockedEntering :global([data-apsis-slot-crash]),
+  .rightbarDockedEntering :global([data-apsis-rightbar-content]) {
+    will-change: transform, opacity;
+    animation: apsisDockedEnter var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
   .rightbarDockedExiting {
-    grid-column: 3;
-    grid-row: 1;
-    position: relative;
-    margin: var(--apsis-frame-gap) 0;
+    position: absolute;
+    top: var(--apsis-frame-gap);
+    right: var(--apsis-frame-gap);
+    bottom: var(--apsis-frame-gap);
     border-radius: var(--apsis-radius-lg);
-    overflow: clip;
+    overflow: visible;
     pointer-events: none;
-    --dsh-dockkit-dock-layer: var(--apsis-z-sticky);
+    --dsh-dockkit-dock-layer: calc(var(--apsis-z-panel-float) + 1);
   }
 
   .rightbarDockedExiting :global([data-dockkit-float]) {
     pointer-events: auto;
   }
 
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedEntering,
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting {
-    transition: margin var(--apsis-dur-slow) var(--apsis-ease-out);
-  }
-
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-dockkit-host='dock']),
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-dockkit-empty]),
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-apsis-slot-crash]),
-  .app[data-apsis-animating]:not([data-apsis-dragging]) .rightbarDockedExiting :global([data-apsis-rightbar-content]) {
-    opacity: 0;
-    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
+  .rightbarDockedExiting :global([data-dockkit-host='dock']),
+  .rightbarDockedExiting :global([data-dockkit-empty]),
+  .rightbarDockedExiting :global([data-apsis-slot-crash]),
+  .rightbarDockedExiting :global([data-apsis-rightbar-content]) {
+    will-change: transform, opacity;
+    animation: apsisDockedExit var(--apsis-dur-base) var(--apsis-ease-exit) forwards;
   }
 
   .rightbarFloat {
@@ -517,6 +518,7 @@
   .rightbarFloatEntering :global([data-dockkit-empty]),
   .rightbarFloatEntering :global([data-apsis-slot-crash]),
   .rightbarFloatEntering :global([data-apsis-rightbar-content]) {
+    will-change: transform, opacity;
     animation: apsisFloatEnter var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
@@ -539,6 +541,7 @@
   .rightbarFloatExiting :global([data-dockkit-empty]),
   .rightbarFloatExiting :global([data-apsis-slot-crash]),
   .rightbarFloatExiting :global([data-apsis-rightbar-content]) {
+    will-change: transform, opacity;
     animation: apsisFloatExit var(--apsis-dur-base) var(--apsis-ease-exit) forwards;
   }
 
@@ -1181,25 +1184,47 @@
     overflow: hidden;
   }
 
-  @keyframes apsisFloatEnter {
+  @keyframes apsisDockedEnter {
     from {
       opacity: 0;
-      transform: translateX(var(--apsis-space-4));
+      transform: translate3d(var(--apsis-space-5), 0, 0);
     }
     to {
       opacity: 1;
-      transform: translateX(0);
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  @keyframes apsisDockedExit {
+    from {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+    to {
+      opacity: 0;
+      transform: translate3d(var(--apsis-space-5), 0, 0);
+    }
+  }
+
+  @keyframes apsisFloatEnter {
+    from {
+      opacity: 0;
+      transform: translate3d(var(--apsis-space-4), 0, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
     }
   }
 
   @keyframes apsisFloatExit {
     from {
       opacity: 1;
-      transform: translateX(0);
+      transform: translate3d(0, 0, 0);
     }
     to {
       opacity: 0;
-      transform: translateX(var(--apsis-space-4));
+      transform: translate3d(var(--apsis-space-4), 0, 0);
     }
   }
 
@@ -1209,14 +1234,6 @@
     .app[data-apsis-animating] .farScrim,
     .app[data-apsis-animating] .side,
     .app[data-apsis-animating] .side.sideCollapsed,
-    .app[data-apsis-animating] .panelBackdropDockedEntering,
-    .app[data-apsis-animating] .panelBackdropDockedExiting,
-    .app[data-apsis-animating] .rightbarDockedEntering,
-    .app[data-apsis-animating] .rightbarDockedExiting,
-    .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-host='dock']),
-    .app[data-apsis-animating] .rightbarDockedExiting :global([data-dockkit-empty]),
-    .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-slot-crash]),
-    .app[data-apsis-animating] .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .app[data-apsis-animating] .dragHandle,
     .app[data-apsis-rightbar-mode='fullscreen'][data-apsis-rightbar-transition='fullscreen-enter'][data-apsis-rightbar-transition-phase='to'] .main,
     .app[data-apsis-rightbar-transition='fullscreen-exit'][data-apsis-rightbar-transition-phase='to'] .main,
@@ -1265,6 +1282,11 @@
       transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
     }
 
+    .panelBackdropDockedEntering,
+    .rightbarDockedEntering :global([data-dockkit-host='dock']),
+    .rightbarDockedEntering :global([data-dockkit-empty]),
+    .rightbarDockedEntering :global([data-apsis-slot-crash]),
+    .rightbarDockedEntering :global([data-apsis-rightbar-content]),
     .panelBackdropFloatEntering,
     .rightbarFloatEntering :global([data-dockkit-host='dock']),
     .rightbarFloatEntering :global([data-dockkit-empty]),
@@ -1273,6 +1295,11 @@
       animation: apsisFadeOnlyIn var(--apsis-dur-fast) var(--apsis-ease-out);
     }
 
+    .panelBackdropDockedExiting,
+    .rightbarDockedExiting :global([data-dockkit-host='dock']),
+    .rightbarDockedExiting :global([data-dockkit-empty]),
+    .rightbarDockedExiting :global([data-apsis-slot-crash]),
+    .rightbarDockedExiting :global([data-apsis-rightbar-content]),
     .panelBackdropExiting,
     .rightbarFloatExiting :global([data-dockkit-host='dock']),
     .rightbarFloatExiting :global([data-dockkit-empty]),

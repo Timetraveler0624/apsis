@@ -312,11 +312,16 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
           expect(residue.bodySizeOverride).toBe('')
           expect(residue.codeSizeOverride).toBe('')
 
-          // Weather route unregisters completely -> HTTP 404 after hot-disable
+          // Weather & clean session-markdown routes unregister completely -> HTTP 404 after hot-disable
           const weatherAfterDisable = await context.request.get(
             new URL('/api/apsis/ui-shell/weather', host.url).toString(),
           )
           expect(weatherAfterDisable.status()).toBe(404)
+
+          const sessionMdAfterDisable = await context.request.get(
+            new URL('/api/apsis/ui-shell/session.markdown?sessionId=s_probe', host.url).toString(),
+          )
+          expect(sessionMdAfterDisable.status()).toBe(404)
 
           expect(outboundWeatherUrls).toEqual([])
           expect(consoleErrors).toEqual([])

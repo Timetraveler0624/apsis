@@ -881,29 +881,59 @@ describe('i18n, ErrorBoundary UI & ApsisShellView SSR render', () => {
       expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
       expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
 
-      // 3) Collapsed -> docked DOES stamp docked-entering and clears it on margin-right transitionend
+      // 3) W-25: Collapsed -> docked suppresses per-frame .room grid transition, animates on GPU,
+      //    hides drag handle during entry, and clears docked-entering cleanly on animationend
       const freshDockedStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })
       renderStore(freshDockedStore)
       freshDockedStore.openRightbar(true, false)
       renderStore(freshDockedStore)
       expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBe('true')
       expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBe('true')
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
+      expect(container.findByAttr('data-apsis-resize-handle')).toBeNull()
 
       const dockedOpenKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
       const dockedOpenProps = dockedOpenKey
         ? ((backdropEl as unknown as Record<string, unknown>)[dockedOpenKey] as {
-            onTransitionEnd?: (e: { target: unknown; currentTarget: unknown; propertyName: string }) => void
+            onAnimationEnd?: (e: { target: unknown; currentTarget: unknown }) => void
           })
         : undefined
       act(() => {
-        dockedOpenProps?.onTransitionEnd?.({
+        dockedOpenProps?.onAnimationEnd?.({
           target: backdropEl,
           currentTarget: backdropEl,
-          propertyName: 'margin-right',
         })
       })
       expect(backdropEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
       expect(rightbarEl.getAttribute('data-apsis-rightbar-docked-entering')).toBeNull()
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBeNull()
+      expect(container.findByAttr('data-apsis-resize-handle')).not.toBeNull()
+
+      // 3b) W-25: Docked -> collapsed detaches fixed-width overlay with suppress-room-transition="true"
+      //     and clears cleanly on animationend (zero per-frame .room reflow)
+      freshDockedStore.closeRightbar()
+      renderStore(freshDockedStore)
+      expect(appEl.getAttribute('data-apsis-rightbar-mode')).toBe('collapsed')
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBe('true')
+      expect(roomEl.style.gridTemplateColumns).toBe('272px minmax(0, 1fr) 0px')
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-exiting')).toBe('docked')
+      expect(backdropEl.style.width).toBe('312px')
+      expect(rightbarEl.style.width).toBe('312px')
+
+      const dockedCollapseKey = Object.keys(backdropEl).find(k => k.startsWith('__reactProps$'))
+      const dockedCollapseProps = dockedCollapseKey
+        ? ((backdropEl as unknown as Record<string, unknown>)[dockedCollapseKey] as {
+            onAnimationEnd?: (e: { target: unknown; currentTarget: unknown }) => void
+          })
+        : undefined
+      act(() => {
+        dockedCollapseProps?.onAnimationEnd?.({
+          target: backdropEl,
+          currentTarget: backdropEl,
+        })
+      })
+      expect(rightbarEl.getAttribute('data-apsis-rightbar-exiting')).toBeNull()
+      expect(appEl.getAttribute('data-apsis-suppress-room-transition')).toBeNull()
 
       // 4) W-12 guard: floating-card liveCardRectRef ignores degenerate < 40px backdrop height
       const cardStore = createApsisLayoutStore({ initialWidth: 1800, storage: createMemoryStorage() })

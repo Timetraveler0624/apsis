@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 
 export const DESKTOP_APP_NAME = 'Apsis'
 export const DESKTOP_APP_USER_MODEL_ID = 'ai.apsis.desktop'
@@ -26,6 +26,8 @@ export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 export const DESKTOP_HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 export const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+export const DESKTOP_SAVE_TEXT_FILE_CHANNEL = 'apsis:desktop:save-text-file'
+export const DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL = 'apsis:desktop:write-clipboard-text'
 export const DESKTOP_NOTIFY_IPC_TYPE = 'apsis:desktop:notify'
 export const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
 export const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
@@ -44,6 +46,34 @@ export const MAX_DESKTOP_AGENT_ID_LENGTH = 80
 export const MAX_PICK_DIRECTORY_TITLE_LENGTH = 120
 export const MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH = 48
 export const MAX_PICK_DIRECTORY_DEFAULT_PATH_LENGTH = 1024
+
+export const MAX_SAVE_TEXT_FILE_BYTES = 20 * 1024 * 1024
+export const MAX_SAVE_TEXT_FILENAME_LENGTH = 180
+export const MAX_CLIPBOARD_WRITE_BYTES = 10 * 1024 * 1024
+
+export interface DesktopSaveFileFilter {
+  readonly name: string
+  readonly extensions: readonly string[]
+}
+
+export interface DesktopSaveTextFileOptions {
+  readonly title?: string
+  readonly defaultFileName?: string
+  readonly content: string
+  readonly filters?: readonly DesktopSaveFileFilter[]
+}
+
+export interface DesktopSaveTextFileResult {
+  readonly ok: boolean
+  readonly canceled: boolean
+  readonly path: string | null
+  readonly error?: string
+}
+
+export interface DesktopWriteClipboardTextResult {
+  readonly ok: boolean
+  readonly error?: string
+}
 
 export interface DesktopPickDirectoryOptions {
   readonly title?: string
@@ -520,13 +550,20 @@ export interface PermissionCheckDetailsLike {
   readonly isMainFrame?: boolean
 }
 
+export const TRUSTED_MAIN_FRAME_PERMISSIONS: ReadonlySet<string> = new Set([
+  'local-fonts',
+  'clipboard-sanitized-write',
+])
+
 /**
- * Create strict Electron permission check & request handlers that grant ONLY `'local-fonts'`
- * from the exact trusted local `hostOrigin` AND main `webContents` (and mainFrame when provided).
+ * Create strict Electron permission check & request handlers that grant ONLY
+ * `'local-fonts'` and `'clipboard-sanitized-write'` from the exact trusted local
+ * `hostOrigin` AND main `webContents` (and mainFrame when provided).
  * Never falls back to `webContents.getURL()` when the requesting origin is missing (`P2-8`).
- * All other permissions and origins are denied cleanly.
+ * All other permissions (including `clipboard-read`, `notifications`, `media`, `geolocation`)
+ * and untrusted origins/subframes are denied cleanly.
  */
-export function createLocalFontsPermissionHandlers(options: {
+export function createTrustedOriginPermissionHandlers(options: {
   readonly getHostOrigin: () => string
   readonly getMainWebContents?: () => PermissionWebContentsLike | null
 }) {
@@ -536,7 +573,7 @@ export function createLocalFontsPermissionHandlers(options: {
     explicitOriginOrUrl: string | undefined,
     details?: PermissionCheckDetailsLike,
   ): boolean => {
-    if (permission !== 'local-fonts') return false
+    if (!TRUSTED_MAIN_FRAME_PERMISSIONS.has(permission)) return false
     const hostOrigin = options.getHostOrigin()
     if (!hostOrigin) return false
 
@@ -586,6 +623,9 @@ export function createLocalFontsPermissionHandlers(options: {
     permissionRequestHandler,
   }
 }
+
+/** Backward-compatible alias for `createTrustedOriginPermissionHandlers`. */
+export const createLocalFontsPermissionHandlers = createTrustedOriginPermissionHandlers
 
 export interface MainFrameSenderWindowLike {
   isDestroyed(): boolean
@@ -822,6 +862,250 @@ export function createDesktopDirectoryPickerIpcHandler(
   return {
     handle,
     isBusy: picker.isBusy,
+  }
+}
+
+const INVALID_FILENAME_CHARS_RE = /[<>:"/\\|?*\u0000-\u001f\u007f]/g
+const SAFE_FILTER_EXT_RE = /^[a-zA-Z0-9]{1,12}$/
+
+export function sanitizeSaveDefaultFileName(raw: unknown, fallback = 'session.md'): string {
+  if (typeof raw !== 'string') return fallback
+  const leaf = raw.replace(/\\/g, '/').split('/').pop() ?? ''
+  const cleaned = leaf
+    .replace(INVALID_FILENAME_CHARS_RE, '_')
+    .replace(/^\.+/, '')
+    .trim()
+  if (cleaned.length === 0) return fallback
+  const bounded =
+    cleaned.length > MAX_SAVE_TEXT_FILENAME_LENGTH
+      ? cleaned.slice(0, MAX_SAVE_TEXT_FILENAME_LENGTH).trim()
+      : cleaned
+  return bounded.length > 0 ? bounded : fallback
+}
+
+function normalizeSaveFileFilters(raw: unknown): readonly DesktopSaveFileFilter[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: DesktopSaveFileFilter[] = []
+  for (const entry of raw.slice(0, 6)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const name = sanitizeOptionalDialogText(rec.name, 64)
+    if (!name || !Array.isArray(rec.extensions)) continue
+    const extensions = rec.extensions
+      .filter((ext): ext is string => typeof ext === 'string')
+      .map(ext => ext.trim().replace(/^\.+/, '').toLowerCase())
+      .filter(ext => SAFE_FILTER_EXT_RE.test(ext))
+      .slice(0, 8)
+    if (extensions.length > 0) {
+      out.push({ name, extensions })
+    }
+  }
+  return out.length > 0 ? out : undefined
+}
+
+export function normalizeSaveTextFileOptions(
+  raw: unknown,
+): { readonly ok: true; readonly options: DesktopSaveTextFileOptions } | { readonly ok: false; readonly error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Save options must be an object.' }
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.content !== 'string') {
+    return { ok: false, error: 'File content must be a string.' }
+  }
+  if (Buffer.byteLength(rec.content, 'utf8') > MAX_SAVE_TEXT_FILE_BYTES) {
+    return { ok: false, error: 'File content exceeds size limit.' }
+  }
+  const title = sanitizeOptionalDialogText(rec.title, MAX_PICK_DIRECTORY_TITLE_LENGTH)
+  const defaultFileName = sanitizeSaveDefaultFileName(rec.defaultFileName, 'session.md')
+  const filters = normalizeSaveFileFilters(rec.filters)
+  return {
+    ok: true,
+    options: {
+      ...(title !== undefined ? { title } : {}),
+      defaultFileName,
+      content: rec.content,
+      ...(filters !== undefined ? { filters } : {}),
+    },
+  }
+}
+
+export function writeTextFileAtomic(filePath: string, content: string): void {
+  const dir = dirname(filePath)
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 10)}`
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(tmpPath, content, 'utf8')
+    renameSync(tmpPath, filePath)
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err
+  }
+}
+
+export interface SaveTextDialogOptions {
+  readonly title?: string
+  readonly defaultPath: string
+  readonly filters?: readonly DesktopSaveFileFilter[]
+}
+
+export interface SaveTextDialogReturnValue {
+  readonly canceled: boolean
+  readonly filePath?: string
+}
+
+export interface CreateDesktopSaveTextFileIpcHandlerOptions {
+  readonly isTrustedSender: (event: unknown) => boolean
+  readonly isWindowAvailable?: () => boolean
+  readonly resolveDefaultDirectory?: () => string
+  readonly showSaveDialog: (options: SaveTextDialogOptions) => Promise<SaveTextDialogReturnValue>
+  readonly writeFile?: (filePath: string, content: string) => void
+}
+
+/**
+ * Single-flight native UTF-8 text file save dialog IPC handler (`apsis:desktop:save-text-file`).
+ * Validates trusted mainFrame sender, sanitizes filename/filters, enforces 20 MiB cap,
+ * prevents overlapping OS dialogs, and writes atomically.
+ */
+export function createDesktopSaveTextFileIpcHandler(
+  options: CreateDesktopSaveTextFileIpcHandlerOptions,
+): {
+  readonly handle: (event: unknown, rawOptions?: unknown) => Promise<DesktopSaveTextFileResult>
+  readonly isBusy: () => boolean
+} {
+  let inFlight = false
+  const writeFile = options.writeFile ?? writeTextFileAtomic
+
+  const handle = async (
+    event: unknown,
+    rawOptions?: unknown,
+  ): Promise<DesktopSaveTextFileResult> => {
+    if (!options.isTrustedSender(event)) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Untrusted sender',
+      }
+    }
+    if (options.isWindowAvailable && !options.isWindowAvailable()) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Main window is not available.',
+      }
+    }
+    if (inFlight) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Save dialog is already open.',
+      }
+    }
+
+    const parsed = normalizeSaveTextFileOptions(rawOptions)
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: parsed.error,
+      }
+    }
+
+    const defaultDir = options.resolveDefaultDirectory?.()?.trim() || ''
+    const defaultFileName = parsed.options.defaultFileName ?? 'session.md'
+    const defaultPath = defaultDir.length > 0 ? join(defaultDir, defaultFileName) : defaultFileName
+
+    inFlight = true
+    try {
+      const dialogResult = await options.showSaveDialog({
+        ...(parsed.options.title !== undefined ? { title: parsed.options.title } : {}),
+        defaultPath,
+        ...(parsed.options.filters !== undefined ? { filters: parsed.options.filters } : {}),
+      })
+      const targetPath =
+        !dialogResult.canceled &&
+        typeof dialogResult.filePath === 'string' &&
+        dialogResult.filePath.trim().length > 0
+          ? dialogResult.filePath
+          : null
+
+      if (dialogResult.canceled || targetPath === null) {
+        return {
+          ok: true,
+          canceled: true,
+          path: null,
+        }
+      }
+
+      writeFile(targetPath, parsed.options.content)
+      return {
+        ok: true,
+        canceled: false,
+        path: targetPath,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        canceled: false,
+        path: null,
+        error:
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : String(err || 'Failed to save file.'),
+      }
+    } finally {
+      inFlight = false
+    }
+  }
+
+  return {
+    handle,
+    isBusy: () => inFlight,
+  }
+}
+
+export interface CreateDesktopWriteClipboardIpcHandlerOptions {
+  readonly isTrustedSender: (event: unknown) => boolean
+  readonly writeText: (text: string) => void
+}
+
+/**
+ * Trusted mainFrame IPC fallback for writing plain text to the OS clipboard
+ * (`apsis:desktop:write-clipboard-text`), strictly bounded to 10 MiB.
+ */
+export function createDesktopWriteClipboardIpcHandler(
+  options: CreateDesktopWriteClipboardIpcHandlerOptions,
+): (event: unknown, rawText: unknown) => DesktopWriteClipboardTextResult {
+  return (event: unknown, rawText: unknown): DesktopWriteClipboardTextResult => {
+    if (!options.isTrustedSender(event)) {
+      return { ok: false, error: 'Untrusted sender' }
+    }
+    if (typeof rawText !== 'string') {
+      return { ok: false, error: 'Clipboard text must be a string.' }
+    }
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_CLIPBOARD_WRITE_BYTES) {
+      return { ok: false, error: 'Clipboard text exceeds size limit.' }
+    }
+    try {
+      options.writeText(rawText)
+      return { ok: true }
+    } catch (err) {
+      return {
+        ok: false,
+        error:
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : 'Failed to write clipboard.',
+      }
+    }
   }
 }
 

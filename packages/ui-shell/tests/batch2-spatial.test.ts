@@ -1269,11 +1269,25 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
       })
       expect(onTogglePin).toHaveBeenCalledWith(true)
 
-      // Inline rename on s_beta_1: open -> Esc cancels -> open -> Enter commits
+      const clickRowMenuAction = (rowId: string, actionName: string): void => {
+        act(() => {
+          const row = container.querySelector(`[data-apsis-session-row="${rowId}"]`)!
+          row.querySelector('[data-apsis-row-menu-trigger="true"]')!.click()
+        })
+        const menu = container.querySelector('[data-apsis-drawer-menu="true"]')!
+        expect(menu).not.toBeNull()
+        act(() => {
+          menu.querySelector(`[data-apsis-row-action="${actionName}"]`)!.click()
+        })
+      }
+
+      // W-19: Quiet trailing timestamps render on rows and 6 hover icons are collapsed into single `⋯` menu
       const betaRow = container.querySelector('[data-apsis-session-row="s_beta_1"]')!
-      act(() => {
-        betaRow.querySelector('[data-apsis-row-action="rename"]')!.click()
-      })
+      expect(betaRow.querySelector('[data-apsis-row-time="true"]')).not.toBeNull()
+      expect(betaRow.querySelector('[data-apsis-row-action="rename"]')).toBeNull()
+
+      // Inline rename on s_beta_1: open via `⋯` menu -> Esc cancels -> open -> Enter commits
+      clickRowMenuAction('s_beta_1', 'rename')
       let renameInput = container.querySelector('[data-apsis-rename-input="true"]')!
       expect(renameInput).not.toBeNull()
       act(() => {
@@ -1284,12 +1298,7 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
       expect(container.querySelector('[data-apsis-rename-input="true"]')).toBeNull()
       expect(onRenameSession).not.toHaveBeenCalled()
 
-      act(() => {
-        container
-          .querySelector('[data-apsis-session-row="s_beta_1"]')!
-          .querySelector('[data-apsis-row-action="rename"]')!
-          .click()
-      })
+      clickRowMenuAction('s_beta_1', 'rename')
       renameInput = container.querySelector('[data-apsis-rename-input="true"]')!
       act(() => {
         renameInput.dispatchEvent(
@@ -1298,14 +1307,11 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
       })
       expect(onRenameSession).toHaveBeenCalledWith('s_beta_1', 'Rain Shader Review')
 
-      // Pin, Fork, Handoff, Archive callbacks
-      act(() => {
-        const row = container.querySelector('[data-apsis-session-row="s_beta_1"]')!
-        row.querySelector('[data-apsis-row-action="pin"]')!.click()
-        row.querySelector('[data-apsis-row-action="fork"]')!.click()
-        row.querySelector('[data-apsis-row-action="handoff"]')!.click()
-        row.querySelector('[data-apsis-row-action="archive"]')!.click()
-      })
+      // Pin, Fork, Handoff, Archive callbacks via unified `⋯` menu
+      clickRowMenuAction('s_beta_1', 'pin')
+      clickRowMenuAction('s_beta_1', 'fork')
+      clickRowMenuAction('s_beta_1', 'handoff')
+      clickRowMenuAction('s_beta_1', 'archive')
       expect(onTogglePinSession).toHaveBeenCalledWith('s_beta_1', true)
       expect(onForkSession).toHaveBeenCalledWith('s_beta_1')
       expect(onHandoffToTask).toHaveBeenCalledWith('s_beta_1')
@@ -1319,11 +1325,8 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
         affectedAgentIds: ['agent_a'],
         isLive: false,
       })
+      clickRowMenuAction('s_alpha_1', 'delete')
       await act(async () => {
-        container
-          .querySelector('[data-apsis-session-row="s_alpha_1"]')!
-          .querySelector('[data-apsis-row-action="delete"]')!
-          .click()
         await Promise.resolve()
       })
       expect(container.querySelector('[data-apsis-delete-blocked]')).toBeNull()
@@ -1340,21 +1343,13 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
       expect(deleteSession).not.toHaveBeenCalled()
 
       // Running session delete is strictly intercepted
-      act(() => {
-        container
-          .querySelector('[data-apsis-session-row="s_alpha_2"]')!
-          .querySelector('[data-apsis-row-action="delete"]')!
-          .click()
-      })
+      clickRowMenuAction('s_alpha_2', 'delete')
       expect(container.querySelector('[data-apsis-delete-blocked="live"]')).not.toBeNull()
       expect(deleteSession).not.toHaveBeenCalled()
 
       // Idle non-active session delete triggers previewDeleteSession first, shows cascade preview, then confirms
+      clickRowMenuAction('s_beta_1', 'delete')
       await act(async () => {
-        container
-          .querySelector('[data-apsis-session-row="s_beta_1"]')!
-          .querySelector('[data-apsis-row-action="delete"]')!
-          .click()
         await Promise.resolve()
       })
       expect(previewDeleteSession).toHaveBeenCalledWith('s_beta_1', 'agent_b')
@@ -1382,11 +1377,8 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
         affectedAgentIds: ['agent_b'],
         isLive: true,
       })
+      clickRowMenuAction('s_beta_1', 'delete')
       await act(async () => {
-        container
-          .querySelector('[data-apsis-session-row="s_beta_1"]')!
-          .querySelector('[data-apsis-row-action="delete"]')!
-          .click()
         await Promise.resolve()
       })
       const liveDialog = container.querySelector('[data-apsis-delete-dialog="true"]')!
@@ -3182,10 +3174,16 @@ describe('Round 2 Review Fixes — H6, M6, M12, M13, M16, Low 1 & Low 2', () => 
       expect(openSession).toHaveBeenCalledWith('s_archived_old')
       expect(doc.body.querySelector('[data-apsis-archived-modal="true"]')).toBeNull()
 
-      // W-01: Delete the currently active IDLE session -> preview -> confirm -> refresh + navigate home + startSession
-      await act(async () => {
+      // W-01: Delete the currently active IDLE session via unified `⋯` row menu -> preview -> confirm -> refresh + navigate home + startSession
+      act(() => {
         container
           .querySelector('[data-apsis-session-row="s_active_idle"]')!
+          .querySelector('[data-apsis-row-menu-trigger="true"]')!
+          .click()
+      })
+      await act(async () => {
+        doc.body
+          .querySelector('[data-apsis-drawer-menu="true"]')!
           .querySelector('[data-apsis-row-action="delete"]')!
           .click()
         await Promise.resolve()
@@ -3244,9 +3242,15 @@ describe('Round 2 Review Fixes — H6, M6, M12, M13, M16, Low 1 & Low 2', () => 
           },
         })
       })
-      await act(async () => {
+      act(() => {
         container
           .querySelector('[data-apsis-session-row="s_a"]')!
+          .querySelector('[data-apsis-row-menu-trigger="true"]')!
+          .click()
+      })
+      await act(async () => {
+        doc.body
+          .querySelector('[data-apsis-drawer-menu="true"]')!
           .querySelector('[data-apsis-row-action="delete"]')!
           .click()
         await Promise.resolve()

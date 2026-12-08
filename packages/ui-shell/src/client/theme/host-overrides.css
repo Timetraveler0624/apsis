@@ -90,6 +90,7 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
  *    into Apsis's rightbar frame (leaving sidebar visible). */
 [data-apsis-root-shell] [data-sidebar-right-panel='fullscreen'],
 [data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting='docked'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel] {
   inset: 0 !important;
   width: 100% !important;
@@ -121,6 +122,7 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
  *    instead of being shadowed by upstream `.panel { --dsh-dockkit-dock-layer: 10 }`. */
 [data-apsis-root-shell] [data-apsis-rightbar-surface='float'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-exiting='float'] [data-sidebar-right-panel],
+[data-apsis-root-shell] [data-apsis-rightbar-exiting='docked'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-surface='fullscreen'] [data-sidebar-right-panel],
 [data-apsis-root-shell] [data-apsis-rightbar-transition] [data-sidebar-right-panel] {
@@ -948,4 +950,29 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   border: var(--apsis-line-width) solid var(--apsis-line-2);
   border-radius: var(--apsis-radius-md);
   color: var(--apsis-text-dim);
+}
+
+/* 28. W-20 clickable active session title in `ConversationSessionHeader` (`[data-apsis-renamable-title='true']`):
+ *     keeps resting geometry aligned while offering a quiet hover pill cue and `no-drag` hit area inside
+ *     `header[data-window-drag]` (removed cleanly on hot-disable for zero residue). */
+[data-apsis-root-shell] [data-apsis-renamable-title='true'] {
+  cursor: pointer;
+  border-radius: var(--apsis-radius-sm);
+  padding: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+  margin-left: calc(var(--apsis-space-2) * -1);
+  margin-right: calc(var(--apsis-space-1) * -1);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+  -webkit-app-region: no-drag;
+}
+
+[data-apsis-root-shell] [data-apsis-renamable-title='true']:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-apsis-renamable-title='true']:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
 }

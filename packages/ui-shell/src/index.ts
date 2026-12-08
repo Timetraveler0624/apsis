@@ -16,6 +16,10 @@ import {
 import { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 import { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 import {
+  APSIS_SESSION_MARKDOWN_ROUTE_PATH,
+  mountSessionMarkdownWebRoute,
+} from './session-markdown.js'
+import {
   APSIS_WEATHER_ROUTE_PATH,
   APSIS_WEATHER_STREAM_TOPIC,
   createRealWeatherController,
@@ -48,6 +52,19 @@ export {
 } from './artifact-save-route.js'
 export { APSIS_BACKDROPS_ROUTE_PREFIX, createApsisBackdropsResource } from './backdrops-route.js'
 export { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
+export {
+  APSIS_SESSION_MARKDOWN_ROUTE_PATH,
+  extractBoundAgentIdFromEvents,
+  formatApsisSessionMarkdown,
+  mountSessionMarkdownWebRoute,
+  resolveSessionAssistantName,
+  type FormatApsisSessionMarkdownOptions,
+  type HostAgentProfileLookupLike,
+  type HostSessionMarkdownLookupContextLike,
+  type HostSessionQueryServiceLike,
+  type MountSessionMarkdownWebRouteOptions,
+  type SessionMarkdownLang,
+} from './session-markdown.js'
 export * from './shared/weather-cities.js'
 export * from './weather-route.js'
 
@@ -256,6 +273,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         resolveWorkspaceRoot: (sessionId) => resolveSessionWorkspaceRoot(ctxAny, sessionId),
       })
     }, `apsis-ui-shell: artifact save route (${APSIS_ARTIFACT_SAVE_ROUTE_PATH})`)
+
+    child.effect(() => {
+      return mountSessionMarkdownWebRoute({
+        webServer: child.webServer,
+        rejectUnauthorized,
+        lookupContext: ctxAny,
+      })
+    }, `apsis-ui-shell: session markdown route (${APSIS_SESSION_MARKDOWN_ROUTE_PATH})`)
   })
 
   ctx.effect(() => {

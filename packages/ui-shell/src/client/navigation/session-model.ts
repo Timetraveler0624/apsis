@@ -1,3 +1,4 @@
+import type { ShellTranslate } from '../i18n.js'
 import {
   includesSessionId,
   lookupBySessionId,
@@ -656,6 +657,69 @@ export function resolveTimeBucket(
   if (timestampMs >= startOfToday) return 'today'
   if (timestampMs >= startOfYesterday) return 'yesterday'
   return 'earlier'
+}
+
+function padTwo(value: number): string {
+  return value < 10 ? `0${String(value)}` : String(value)
+}
+
+/**
+ * Formats a session's last-active timestamp for compact drawer row display:
+ * `< 1m` -> "Just now" / "刚刚"
+ * `< 60m` -> "12m ago" / "12 分钟前"
+ * Today -> `HH:MM`
+ * Yesterday -> "Yesterday" / "昨天"
+ * Same calendar year -> `MM-DD`
+ * Earlier year -> `YYYY-MM-DD`
+ */
+export function formatSessionActivityTime(
+  timestampMs: number | undefined,
+  nowMs: number,
+  t: ShellTranslate,
+): string {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return ''
+  }
+
+  const diffMs = nowMs - timestampMs
+  if (diffMs < 60_000) {
+    return t('drawer.time.justNow')
+  }
+  if (diffMs < 60 * 60_000) {
+    return t('drawer.time.minutesAgo', { count: Math.max(1, Math.floor(diffMs / 60_000)) })
+  }
+
+  const nowDate = new Date(nowMs)
+  const targetDate = new Date(timestampMs)
+  const startOfToday = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    nowDate.getDate(),
+  ).getTime()
+  const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000
+
+  if (timestampMs >= startOfToday) {
+    return `${padTwo(targetDate.getHours())}:${padTwo(targetDate.getMinutes())}`
+  }
+  if (timestampMs >= startOfYesterday) {
+    return t('drawer.time.yesterday')
+  }
+  const monthDay = `${padTwo(targetDate.getMonth() + 1)}-${padTwo(targetDate.getDate())}`
+  if (targetDate.getFullYear() === nowDate.getFullYear()) {
+    return monthDay
+  }
+  return `${String(targetDate.getFullYear())}-${monthDay}`
+}
+
+/**
+ * Formats an exact local `YYYY-MM-DD HH:MM` tooltip string for a session timestamp.
+ */
+export function formatSessionFullTimestamp(timestampMs: number | undefined): string {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return ''
+  }
+  const d = new Date(timestampMs)
+  return `${String(d.getFullYear())}-${padTwo(d.getMonth() + 1)}-${padTwo(d.getDate())} ${padTwo(d.getHours())}:${padTwo(d.getMinutes())}`
 }
 
 /**

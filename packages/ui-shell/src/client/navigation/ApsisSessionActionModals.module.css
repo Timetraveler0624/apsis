@@ -1,0 +1,226 @@
+@layer apsis-base {
+  .dialogBackdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--apsis-z-dialog);
+    background: var(--apsis-dialog-backdrop);
+    display: grid;
+    place-items: center;
+    padding: var(--apsis-space-4);
+  }
+
+  .dialogCard {
+    position: relative;
+    isolation: isolate;
+    width: 100%;
+    max-width: var(--apsis-dialog-max-w);
+    padding: var(--apsis-space-5);
+    border-radius: var(--apsis-radius-lg);
+    background: var(--apsis-gooey-popover-fill);
+    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    backdrop-filter: var(--apsis-glass-filter);
+    box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
+    color: var(--apsis-text);
+    font-family: var(--apsis-font-sans);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    box-sizing: border-box;
+  }
+
+  .dialogCard::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    padding: var(--apsis-line-width);
+    background: var(--apsis-glass-edge);
+    -webkit-mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(var(--apsis-canvas) 0 0) content-box,
+      linear-gradient(var(--apsis-canvas) 0 0);
+    mask-composite: exclude;
+  }
+
+  .dialogTitle {
+    margin: 0;
+    font-size: var(--apsis-type-lg);
+    font-weight: var(--apsis-weight-strong);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .dialogTarget {
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    font-size: var(--apsis-type-sm);
+    color: var(--apsis-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dialogBody {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+  }
+
+  .dialogWarning {
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-warn-fill);
+    box-shadow: var(--apsis-warn-ring);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-warn);
+  }
+
+  .dialogError {
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-danger);
+  }
+
+  .cascadeList {
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    list-style: none;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+  }
+
+  .cascadeItem {
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .renameModalInput {
+    width: 100%;
+    height: var(--apsis-drawer-search-h);
+    padding: 0 var(--apsis-space-3);
+    border: 0;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-2);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    caret-color: var(--apsis-caret);
+    font-family: inherit;
+    font-size: var(--apsis-type-md);
+    line-height: var(--apsis-leading-ui);
+    outline: none;
+    box-sizing: border-box;
+    transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .renameModalInput::placeholder {
+    color: var(--apsis-text-faint);
+  }
+
+  .renameModalInput:focus {
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-3);
+  }
+
+  .dialogActions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    margin-top: var(--apsis-space-1);
+  }
+
+  .dialogCancelBtn,
+  .dialogPrimaryBtn,
+  .dialogConfirmBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-pill-pad);
+    border-radius: var(--apsis-radius-sm);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .dialogCancelBtn {
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-dim);
+  }
+
+  .dialogCancelBtn:hover:not(:disabled) {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .dialogPrimaryBtn {
+    background: var(--apsis-selected);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .dialogPrimaryBtn:hover:not(:disabled) {
+    background: var(--apsis-selected-hover);
+  }
+
+  .dialogConfirmBtn {
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+    color: var(--apsis-danger);
+    font-weight: var(--apsis-weight-regular);
+  }
+
+  .dialogConfirmBtn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--apsis-danger) 24%, transparent);
+    color: var(--apsis-text-strong);
+  }
+
+  .dialogCancelBtn:disabled,
+  .dialogPrimaryBtn:disabled,
+  .dialogConfirmBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .dialogCancelBtn:focus-visible,
+  .dialogPrimaryBtn:focus-visible,
+  .dialogConfirmBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .renameModalInput,
+    .dialogCancelBtn,
+    .dialogPrimaryBtn,
+    .dialogConfirmBtn {
+      transition: none;
+    }
+  }
+}

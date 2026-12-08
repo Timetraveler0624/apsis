@@ -67,6 +67,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
             initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
             invalidRejected?: boolean
             hasPickDirectory?: boolean
+            hasSaveTextFile?: boolean
+            hasWriteClipboardText?: boolean
+            invalidSaveRejected?: boolean
+            invalidClipRejected?: boolean
+            clipboardWritePermState?: string
             hasOnNavigateSession?: boolean
             hasConsumePendingNavigation?: boolean
             hasPeekPendingNavigation?: boolean
@@ -135,6 +140,11 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
         expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)
         expect(result.apsisDesktopProbe?.hasPickDirectory).toBe(true)
+        expect(result.apsisDesktopProbe?.hasSaveTextFile).toBe(true)
+        expect(result.apsisDesktopProbe?.hasWriteClipboardText).toBe(true)
+        expect(result.apsisDesktopProbe?.invalidSaveRejected).toBe(true)
+        expect(result.apsisDesktopProbe?.invalidClipRejected).toBe(true)
+        expect(result.apsisDesktopProbe?.clipboardWritePermState).toBe('granted')
         expect(result.apsisDesktopProbe?.hasOnNavigateSession).toBe(true)
         expect(result.apsisDesktopProbe?.hasConsumePendingNavigation).toBe(true)
         expect(result.apsisDesktopProbe?.hasPeekPendingNavigation).toBe(true)

@@ -1306,11 +1306,13 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // Step 5B: `conversation.chat.node[key='turn-trigger']` hairline wake divider (1 registration)
       // Step 5C: Artifacts — 9 fence HOC layers (`mermaid` + 8 artifact card langs), 2 right-sidebar
       //          `apsis-artifact` tab/title slots, & 1 `.md` Mermaid document preview slot (12 registrations)
+      // Step 5E-1: Session header context menu icons (`contextMenu.icon`, 9 registrations incl. clean copy shadow)
       expect(registeredNames).toContain('main')
       expect(registeredNames).toContain('conversation.chat.markdown.fence')
       expect(registeredNames).toContain('sidebar.right.pane.tab.title')
       expect(registeredNames).toContain('sidebar.right.tab.document')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12)
+      expect(registeredNames).toContain('contextMenu.icon')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

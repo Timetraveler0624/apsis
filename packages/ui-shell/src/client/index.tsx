@@ -70,7 +70,12 @@ import {
   type AtlasMinimizeBridge,
   type AtlasMoonItem,
 } from './atlas/index.js'
-import type { NavigationSessionItem } from './navigation/index.js'
+import {
+  createSessionActionsBridge,
+  registerSessionHeaderContextMenu,
+  type NavigationSessionItem,
+  type SessionActionsBridge,
+} from './navigation/index.js'
 import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
   ApsisBtwFloatingOverlay,
@@ -438,6 +443,7 @@ interface ConnectedShellBodyProps {
   readonly supervisor: SlotSupervisor
   readonly getSidebarRight: () => SidebarRightControllerLike | undefined
   readonly navigationBridge?: HeroNavigationBridge
+  readonly sessionActionsBridge?: SessionActionsBridge
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
@@ -459,6 +465,7 @@ function ConnectedApsisShellBody({
   supervisor,
   getSidebarRight,
   navigationBridge,
+  sessionActionsBridge,
   environmentStore,
   appearanceStore,
   onOpenLoungeRoom,
@@ -789,6 +796,11 @@ function ConnectedApsisShellBody({
     return navigationBridge.connect(spatialBridge.navigationSessionsStore)
   }, [navigationBridge, spatialBridge.navigationSessionsStore])
 
+  useEffect(() => {
+    if (!sessionActionsBridge) return
+    return sessionActionsBridge.connect(spatialBridge.sessionActionHandlers)
+  }, [sessionActionsBridge, spatialBridge.sessionActionHandlers])
+
   const isHomePosture = layoutState.posture === 'home'
   const homeBackgroundSlot = useMemo(
     () => (isHomePosture ? <ApsisRainGlassCanvas environmentStore={environmentStore} /> : null),
@@ -967,6 +979,7 @@ function ConnectedApsisShellBody({
         onAtlasTransitionComplete={spatialBridge.clearAtlasTransition}
         t={t}
       />
+      {spatialBridge.sessionActionModalsContent}
     </>
   )
 }
@@ -1461,6 +1474,7 @@ export function apply(ctx: ClientContextLike): void {
       localeObservable: settingsAdapter.appearance.locale,
     })
     const heroNavigationBridge = createHeroNavigationBridge()
+    const sessionActionsBridge = createSessionActionsBridge()
 
     let artifactsControllerRef: ArtifactsControllerHandle | null = null
     let artifactOpenSeq = 0
@@ -1564,6 +1578,7 @@ export function apply(ctx: ClientContextLike): void {
                 supervisor={supervisor}
                 getSidebarRight={getSidebarRight}
                 navigationBridge={heroNavigationBridge}
+                sessionActionsBridge={sessionActionsBridge}
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
@@ -1893,6 +1908,12 @@ export function apply(ctx: ClientContextLike): void {
       resolveT,
     })
 
+    const disposeSessionHeaderMenu = registerSessionHeaderContextMenu(ctx, {
+      bridge: sessionActionsBridge,
+      getTranslate: () => defaultTranslate,
+      getLang: () => (defaultTranslate('drawer.archived.roleUser') === 'You' ? 'en' : 'zh'),
+    })
+
     const artifactsController = createArtifactsController(ctx, {
       resolveT,
     })
@@ -1994,6 +2015,7 @@ export function apply(ctx: ClientContextLike): void {
       cancelPendingArtifactOpen?.()
       cancelPendingArtifactOpen = null
       artifactOpenSeq += 1
+      disposeSessionHeaderMenu()
       disposePrismSlots()
       disposeRightWing()
       disposeHeroFrame()
@@ -2024,6 +2046,7 @@ export function apply(ctx: ClientContextLike): void {
       settingsDeepLink.clear()
       weatherClient.dispose()
       appearanceStore.dispose()
+      sessionActionsBridge.dispose()
       heroNavigationBridge.dispose()
       windowEnvironmentStore.dispose()
     }

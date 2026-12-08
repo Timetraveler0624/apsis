@@ -226,7 +226,14 @@ export interface AtlasWindowGeometry {
 }
 
 export interface AtlasFloatingWindowState extends AtlasWindowGeometry {
+  /** Stable multi-tab floating container identifier (falls back to `sessionId` for v1 compat literals). */
+  readonly id?: string
+  /** Currently active tab session ID (always mirrors `activeSessionId` for backwards compatibility). */
   readonly sessionId: string
+  /** Ordered non-empty list of session IDs hosted as tabs in this floating window. */
+  readonly tabs?: readonly string[]
+  /** Currently active tab session ID inside `tabs` (mirrors `sessionId`). */
+  readonly activeSessionId?: string
   readonly minimized: boolean
   readonly animateLayout?: boolean
   readonly justSpawned?: boolean
@@ -236,10 +243,24 @@ export type AtlasTileSnapshot = Readonly<Record<string, AtlasWindowGeometry>>
 
 export interface AtlasWindowsLayoutState {
   readonly windows: readonly AtlasFloatingWindowState[]
+  readonly focusedWindowId?: string | null
   readonly focusedSessionId: string | null
   readonly zCounter: number
   readonly isTiled: boolean
   readonly preTileSnapshot: AtlasTileSnapshot | null
+}
+
+export interface AtlasTabDragPreview {
+  readonly sourceWindowId: string
+  readonly sessionId: string
+  readonly title: string
+  readonly partnerColor: string
+  readonly tabCount?: number
+  readonly clientX: number
+  readonly clientY: number
+  readonly mode: 'reorder' | 'detach' | 'merge'
+  readonly targetWindowId: string | null
+  readonly insertIndex: number | null
 }
 
 export interface AtlasLiveToolCallSummary {

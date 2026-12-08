@@ -33,6 +33,7 @@ import { ApsisAtlasDeleteModal } from './ApsisAtlasDeleteModal.js'
 import {
   ApsisAtlasFloatingWindow,
   revokeAtlasAttachmentUrls,
+  type AtlasDetachedWindowSpawn,
 } from './ApsisAtlasFloatingWindow.js'
 import {
   ApsisAtlasInspector,
@@ -96,6 +97,7 @@ import type {
   AtlasPlanetSnapBackState,
   AtlasSessionNode,
   AtlasStarStyle,
+  AtlasTabDragPreview,
   AtlasTier,
   AtlasWindowGeometry,
   AtlasWindowsLayoutState,
@@ -113,13 +115,23 @@ import {
 } from './atlasZoomTransition.js'
 import {
   ATLAS_MAX_OPEN_WINDOWS,
+  activateAtlasWindowTab,
   closeAllAtlasWindows,
+  closeAtlasSessionTab,
   closeAtlasWindow,
+  closeAtlasWindowTab,
+  detachAtlasWindowTab,
   focusAtlasWindow,
+  getAtlasWindowActiveSessionId,
+  getAtlasWindowId,
+  getAtlasWindowTabs,
   loadAtlasPreferences,
+  mergeAtlasWindowAllTabs,
+  mergeAtlasWindowTab,
   minimizeAtlasWindow,
   openOrFocusAtlasWindow,
   pruneClosedOrMissingWindows,
+  reorderAtlasWindowTab,
   saveAtlasPreferences,
   toggleTileAtlasWindows,
   updateAtlasWindowGeometry,
@@ -369,11 +381,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
   const [windowsState, setWindowsState] = useState<AtlasWindowsLayoutState>(() => ({
     windows: initialPrefs.windows,
+    focusedWindowId: initialPrefs.focusedWindowId ?? null,
     focusedSessionId: initialPrefs.focusedSessionId,
     zCounter: initialPrefs.zCounter,
     isTiled: initialPrefs.isTiled,
     preTileSnapshot: initialPrefs.preTileSnapshot,
   }))
+  const windowsStateRef = useRef(windowsState)
+  windowsStateRef.current = windowsState
+  const [tabDragPreview, setTabDragPreview] = useState<AtlasTabDragPreview | null>(null)
   const [draftsBySession, setDraftsBySession] = useState<Readonly<Record<string, string>>>({})
   const [attachmentsBySession, setAttachmentsBySession] = useState<
     Readonly<Record<string, readonly AtlasPendingAttachment[]>>
@@ -716,6 +732,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     kuiperDepth,
     starStyle,
     windows: windowsState.windows,
+    focusedWindowId: windowsState.focusedWindowId ?? null,
     focusedSessionId: windowsState.focusedSessionId,
     zCounter: windowsState.zCounter,
     isTiled: windowsState.isTiled,
@@ -727,6 +744,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     kuiperDepth,
     starStyle,
     windows: windowsState.windows,
+    focusedWindowId: windowsState.focusedWindowId ?? null,
     focusedSessionId: windowsState.focusedSessionId,
     zCounter: windowsState.zCounter,
     isTiled: windowsState.isTiled,
@@ -811,10 +829,16 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     hasOpenWindow: false,
   })
 
-  const openWindowIds = useMemo(
-    () => new Set(windowsState.windows.filter(w => !w.minimized).map(w => w.sessionId)),
-    [windowsState.windows],
-  )
+  const openWindowIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const w of windowsState.windows) {
+      if (w.minimized) continue
+      for (const sid of getAtlasWindowTabs(w)) {
+        ids.add(sid)
+      }
+    }
+    return ids
+  }, [windowsState.windows])
   stateRef.current = {
     universe,
     lens,
@@ -1377,7 +1401,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         return
       }
       if (!mountedRef.current) return
-      setWindowsState(prev => closeAtlasWindow(prev, sessionId))
+      setWindowsState(prev => closeAtlasSessionTab(prev, sessionId))
       clearSessionDraft(sessionId)
       if (stateRef.current.activePlanetId === sessionId) {
         setActivePlanetId(null)
@@ -1465,21 +1489,109 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   )
 
   const windowsByIdRef = useRef<ReadonlyMap<string, AtlasFloatingWindowState>>(new Map())
-  windowsByIdRef.current = useMemo(() => {
-    const map = new Map<string, AtlasFloatingWindowState>()
-    for (const w of windowsState.windows) map.set(w.sessionId, w)
-    return map
+  const windowsBySessionRef = useRef<ReadonlyMap<string, AtlasFloatingWindowState>>(new Map())
+  const windowMaps = useMemo(() => {
+    const byId = new Map<string, AtlasFloatingWindowState>()
+    const bySession = new Map<string, AtlasFloatingWindowState>()
+    for (const w of windowsState.windows) {
+      byId.set(getAtlasWindowId(w), w)
+      for (const sid of getAtlasWindowTabs(w)) {
+        bySession.set(sid, w)
+      }
+    }
+    return { byId, bySession }
   }, [windowsState.windows])
+  windowsByIdRef.current = windowMaps.byId
+  windowsBySessionRef.current = windowMaps.bySession
 
   // Stable floating-window callbacks so `memo(ApsisAtlasFloatingWindow)` skips full chat re-renders on zoom tier transitions
-  const handleFocusWindow = useCallback((sid: string) => {
+  const handleFocusWindow = useCallback((windowId: string) => {
     setInspectorFocused(false)
-    setWindowsState(prev => focusAtlasWindow(prev, sid))
+    setWindowsState(prev => focusAtlasWindow(prev, windowId))
   }, [])
 
+  const handleSelectWindowTab = useCallback((windowId: string, sessionId: string) => {
+    setInspectorFocused(false)
+    setWindowsState(prev => activateAtlasWindowTab(prev, windowId, sessionId))
+  }, [])
+
+  const handleCloseWindowTab = useCallback(
+    (windowId: string, sessionId: string) => {
+      setWindowsState(prev => closeAtlasWindowTab(prev, windowId, sessionId))
+      clearSessionDraft(sessionId)
+    },
+    [clearSessionDraft],
+  )
+
+  const handleReorderWindowTab = useCallback(
+    (windowId: string, sessionId: string, targetIndex: number) => {
+      setWindowsState(prev => reorderAtlasWindowTab(prev, windowId, sessionId, targetIndex))
+    },
+    [],
+  )
+
+  const handleDetachWindowTab = useCallback(
+    (
+      sourceWindowId: string,
+      sessionId: string,
+      dropPoint: { readonly clientX: number; readonly clientY: number },
+    ): AtlasDetachedWindowSpawn | null => {
+      const viewport = getViewportBounds()
+      const stageRect = stageRef.current?.getBoundingClientRect()
+      const targetX = dropPoint.clientX - (stageRect?.left ?? 0) - 88
+      const targetY = dropPoint.clientY - (stageRect?.top ?? 0) - 18
+      const res = detachAtlasWindowTab(
+        windowsStateRef.current,
+        sourceWindowId,
+        sessionId,
+        { x: targetX, y: targetY },
+        viewport,
+      )
+      if (!res.newWindowId) return null
+      setInspectorFocused(false)
+      windowsStateRef.current = res.state
+      setWindowsState(res.state)
+      if (res.autoMinimizedId !== null) {
+        showToast(t('atlas.toast.softCapMinimized', { max: ATLAS_MAX_OPEN_WINDOWS }))
+      }
+      const created = res.state.windows.find(w => getAtlasWindowId(w) === res.newWindowId)
+      return created ? { windowId: res.newWindowId, x: created.x, y: created.y } : null
+    },
+    [getViewportBounds, showToast, t],
+  )
+
+  const handleMergeWindowTab = useCallback(
+    (
+      sourceWindowId: string,
+      sessionId: string,
+      targetWindowId: string,
+      insertIndex?: number,
+    ) => {
+      setInspectorFocused(false)
+      setWindowsState(prev =>
+        mergeAtlasWindowTab(prev, sourceWindowId, sessionId, targetWindowId, insertIndex),
+      )
+    },
+    [],
+  )
+
+  const handleMergeWindowAllTabs = useCallback(
+    (
+      sourceWindowId: string,
+      targetWindowId: string,
+      insertIndex?: number,
+    ) => {
+      setInspectorFocused(false)
+      setWindowsState(prev =>
+        mergeAtlasWindowAllTabs(prev, sourceWindowId, targetWindowId, insertIndex),
+      )
+    },
+    [],
+  )
+
   const handleUpdateWindowGeometry = useCallback(
-    (sid: string, nextRect: Partial<Pick<AtlasFloatingWindowState, 'x' | 'y' | 'w' | 'h'>>) => {
-      setWindowsState(prev => updateAtlasWindowGeometry(prev, sid, nextRect, getViewportBounds()))
+    (windowId: string, nextRect: Partial<Pick<AtlasFloatingWindowState, 'x' | 'y' | 'w' | 'h'>>) => {
+      setWindowsState(prev => updateAtlasWindowGeometry(prev, windowId, nextRect, getViewportBounds()))
     },
     [getViewportBounds],
   )
@@ -1494,7 +1606,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
   const handleMaximizeWindowFocus = useCallback(
     (sid: string, isGroup: boolean, domRect?: AtlasZoomRect) => {
-      const win = windowsByIdRef.current.get(sid)
+      const win = windowsBySessionRef.current.get(sid) ?? windowsByIdRef.current.get(sid)
       if (!win) {
         const session = sessionByIdMap.get(sid)
         onOpenSessionFocus?.(sid, isGroup, captureAtlasExpandHint(session, domRect))
@@ -1505,14 +1617,18 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     [sessionByIdMap, onOpenSessionFocus, captureAtlasExpandHint, handleMaximizeFocusWithZoom],
   )
 
-  const handleMinimizeWindow = useCallback((sid: string) => {
-    setWindowsState(prev => minimizeAtlasWindow(prev, sid))
+  const handleMinimizeWindow = useCallback((windowId: string) => {
+    setWindowsState(prev => minimizeAtlasWindow(prev, windowId))
   }, [])
 
   const handleCloseWindow = useCallback(
-    (sid: string) => {
-      setWindowsState(prev => closeAtlasWindow(prev, sid))
-      clearSessionDraft(sid)
+    (windowId: string) => {
+      const closingWin = windowsByIdRef.current.get(windowId)
+      const tabIds = closingWin ? getAtlasWindowTabs(closingWin) : [windowId]
+      setWindowsState(prev => closeAtlasWindow(prev, windowId))
+      for (const sid of tabIds) {
+        clearSessionDraft(sid)
+      }
     },
     [clearSessionDraft],
   )
@@ -2063,6 +2179,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       physicsRef.current.portalDanger = 0
       setTooltipHit(null)
       setWinMgrOpen(false)
+      setTabDragPreview(null)
       setPortalState({ visible: false, pull: 'none' })
       setCursorModeIfChanged('default')
     }
@@ -2559,24 +2676,52 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     () => windowsState.windows.filter(w => !w.minimized),
     [windowsState.windows],
   )
+  const resolvedVisibleWindows = useMemo(() => {
+    const out: {
+      readonly win: AtlasFloatingWindowState
+      readonly windowId: string
+      readonly activeSession: AtlasSessionNode
+      readonly tabSessions: readonly AtlasSessionNode[]
+    }[] = []
+    for (const win of visibleWindows) {
+      const windowId = getAtlasWindowId(win)
+      const tabIds = getAtlasWindowTabs(win)
+      const tabSessions: AtlasSessionNode[] = []
+      for (const sid of tabIds) {
+        const node = sessionByIdMap.get(sid)
+        if (node && !node.archived) tabSessions.push(node)
+      }
+      if (tabSessions.length === 0) continue
+      const activeId = getAtlasWindowActiveSessionId(win)
+      const activeSession = tabSessions.find(node => node.id === activeId) ?? tabSessions[0]!
+      out.push({
+        win,
+        windowId,
+        activeSession,
+        tabSessions,
+      })
+    }
+    return out
+  }, [visibleWindows, sessionByIdMap])
+
   const mentionTargetsByWindowId = useMemo(() => {
     const map = new Map<string, readonly LoungeMentionTarget[]>()
-    for (const win of visibleWindows) {
-      const s = sessionByIdMap.get(win.sessionId)
-      if (!s || !s.isGroup) continue
+    for (const item of resolvedVisibleWindows) {
+      const s = item.activeSession
+      if (!s.isGroup) continue
       if (s.participants && s.participants.length > 0) {
         const list: LoungeMentionTarget[] = []
         for (const id of s.participants) {
           const target = mentionTargetById.get(id)
           if (target) list.push(target)
         }
-        map.set(win.sessionId, list)
+        map.set(item.windowId, list)
       } else {
-        map.set(win.sessionId, allMentionTargets)
+        map.set(item.windowId, allMentionTargets)
       }
     }
     return map
-  }, [visibleWindows, sessionByIdMap, mentionTargetById, allMentionTargets])
+  }, [resolvedVisibleWindows, mentionTargetById, allMentionTargets])
   const minimizedWindows = useMemo(
     () => windowsState.windows.filter(w => w.minimized),
     [windowsState.windows],
@@ -2822,31 +2967,78 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                   <div className={css.popHead}>{t('atlas.windows.emptyHint')}</div>
                 ) : (
                   windowsState.windows.map(w => {
-                    const s = sessionByIdMap.get(w.sessionId)
-                    if (!s) return null
+                    const wid = getAtlasWindowId(w)
+                    const activeSid = getAtlasWindowActiveSessionId(w)
+                    const validTabs = getAtlasWindowTabs(w)
+                      .map(sid => sessionByIdMap.get(sid))
+                      .filter((node): node is AtlasSessionNode => Boolean(node && !node.archived))
+                    if (validTabs.length === 0) return null
+                    if (validTabs.length === 1) {
+                      const s = validTabs[0]!
+                      return (
+                        <button
+                          key={wid}
+                          type="button"
+                          role="menuitem"
+                          className={css.popItem}
+                          onClick={() => {
+                            setWinMgrOpen(false)
+                            openWindow(s.id)
+                          }}
+                        >
+                          <span className={css.popItemLeft}>
+                            <span
+                              className={css.dotSm}
+                              style={{ backgroundColor: s.partnerColor }}
+                              aria-hidden="true"
+                            />
+                            <span className={css.popItemTitle}>{s.title}</span>
+                          </span>
+                          <span className={css.popItemMeta}>
+                            {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
+                          </span>
+                        </button>
+                      )
+                    }
                     return (
-                      <button
-                        key={w.sessionId}
-                        type="button"
-                        role="menuitem"
-                        className={css.popItem}
-                        onClick={() => {
-                          setWinMgrOpen(false)
-                          openWindow(w.sessionId)
-                        }}
-                      >
-                        <span className={css.popItemLeft}>
-                          <span
-                            className={css.dotSm}
-                            style={{ backgroundColor: s.partnerColor }}
-                            aria-hidden="true"
-                          />
-                          <span className={css.popItemTitle}>{s.title}</span>
-                        </span>
-                        <span className={css.popItemMeta}>
-                          {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
-                        </span>
-                      </button>
+                      <div key={wid} className={css.popWinGroup} data-atlas-win-mgr-group={wid}>
+                        <div className={css.popWinGroupHead}>
+                          <span>{t('atlas.window.tabCount', { count: validTabs.length })}</span>
+                          <span>
+                            {w.minimized ? t('atlas.windows.minimized') : t('atlas.windows.visible')}
+                          </span>
+                        </div>
+                        {validTabs.map(tabNode => {
+                          const isTabActive = tabNode.id === activeSid
+                          return (
+                            <button
+                              key={tabNode.id}
+                              type="button"
+                              role="menuitem"
+                              data-atlas-win-mgr-tab={tabNode.id}
+                              className={cx(
+                                css.popItem,
+                                css.popTabItem,
+                                isTabActive && css.popTabItemActive,
+                              )}
+                              onClick={() => {
+                                setWinMgrOpen(false)
+                                openWindow(tabNode.id)
+                              }}
+                            >
+                              <span className={css.popItemLeft}>
+                                <span
+                                  className={css.dotSm}
+                                  style={{ backgroundColor: tabNode.partnerColor }}
+                                  aria-hidden="true"
+                                />
+                                <span className={css.popItemTitle}>{tabNode.title}</span>
+                              </span>
+                              {isTabActive && <span className={css.popActiveDot} aria-hidden="true" />}
+                            </button>
+                          )
+                        })}
+                      </div>
                     )
                   })
                 )}
@@ -2871,6 +3063,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     setWinMgrOpen(false)
                     setWindowsState(prev => closeAllAtlasWindows(prev))
                     setDraftsBySession({})
+                    for (const list of Object.values(attachmentsBySessionRef.current)) {
+                      revokeAtlasAttachmentUrls(list)
+                    }
+                    setAttachmentsBySession({})
                   }}
                 >
                   <span>{t('atlas.windows.closeAll')}</span>
@@ -2960,14 +3156,20 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         {minimizedWindows.length > 0 && (
           <div className={css.miniDockPills} data-atlas-mini-dock="true">
             {minimizedWindows.map(win => {
-              const s = sessionByIdMap.get(win.sessionId)
-              if (!s) return null
+              const wid = getAtlasWindowId(win)
+              const activeSid = getAtlasWindowActiveSessionId(win)
+              const validTabs = getAtlasWindowTabs(win)
+                .map(sid => sessionByIdMap.get(sid))
+                .filter((node): node is AtlasSessionNode => Boolean(node && !node.archived))
+              if (validTabs.length === 0) return null
+              const s = validTabs.find(node => node.id === activeSid) ?? validTabs[0]!
+              const extraCount = validTabs.length - 1
               return (
                 <button
-                  key={win.sessionId}
+                  key={wid}
                   type="button"
                   className={cx(css.dockPill, css.glass)}
-                  onClick={() => openWindow(win.sessionId)}
+                  onClick={() => openWindow(s.id)}
                 >
                   <span
                     className={css.dotSm}
@@ -2975,6 +3177,14 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     aria-hidden="true"
                   />
                   <span>{s.title.length > 14 ? `${s.title.slice(0, 14)}…` : s.title}</span>
+                  {extraCount > 0 && (
+                    <span
+                      className={css.dockTabBadge}
+                      data-atlas-dock-tab-count={validTabs.length}
+                    >
+                      +{extraCount}
+                    </span>
+                  )}
                 </button>
               )
             })}
@@ -2985,30 +3195,44 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       {/* 6. Multi-Session & Inline Artifact Preview Frosted Crystal-Glass Floating Windows Layer */}
       {activityMode !== 'hibernated' && (
         <div className={css.floatingLayer} data-atlas-floating-layer="true">
-          {visibleWindows.map(win => {
-            const s = sessionByIdMap.get(win.sessionId)
-            if (!s || s.archived) return null
+          {resolvedVisibleWindows.map(({ win, windowId, activeSession: s, tabSessions }) => {
             const readyForSession = s.isGroup
               ? effectiveCatalogReady.groupChatReady && effectiveCatalogReady.workspacesReady
               : effectiveCatalogReady.sessionsReady && effectiveCatalogReady.workspacesReady
             if (!readyForSession) return null
             const windowMentionTargets = s.isGroup
-              ? mentionTargetsByWindowId.get(win.sessionId)
+              ? mentionTargetsByWindowId.get(windowId)
               : undefined
+            const isFocusedWin =
+              (windowsState.focusedWindowId
+                ? windowsState.focusedWindowId === windowId
+                : windowsState.focusedSessionId === s.id) && !inspectorFocused
+            const isMergeTarget =
+              tabDragPreview?.mode === 'merge' && tabDragPreview.targetWindowId === windowId
             return (
               <ApsisAtlasFloatingWindow
-                key={win.sessionId}
+                key={windowId}
                 ctx={ctx}
                 win={win}
                 session={s}
-                focused={windowsState.focusedSessionId === win.sessionId && !inspectorFocused}
+                tabs={tabSessions}
+                focused={isFocusedWin}
                 enabled={readyForSession && !s.archived}
-                draft={draftsBySession[win.sessionId] ?? ''}
-                attachments={attachmentsBySession[win.sessionId] ?? EMPTY_ATTACHMENTS}
+                draft={draftsBySession[s.id] ?? ''}
+                attachments={attachmentsBySession[s.id] ?? EMPTY_ATTACHMENTS}
                 mentionTargets={windowMentionTargets}
+                mergeDropActive={isMergeTarget}
+                mergeInsertIndex={isMergeTarget ? tabDragPreview.insertIndex : null}
                 onDraftChange={handleWindowDraftChange}
                 onAttachmentsChange={handleWindowAttachmentsChange}
                 onFocus={handleFocusWindow}
+                onSelectTab={handleSelectWindowTab}
+                onCloseTab={handleCloseWindowTab}
+                onReorderTab={handleReorderWindowTab}
+                onDetachTab={handleDetachWindowTab}
+                onMergeTab={handleMergeWindowTab}
+                onMergeWindow={handleMergeWindowAllTabs}
+                onTabDragChange={setTabDragPreview}
                 onUpdateGeometry={handleUpdateWindowGeometry}
                 onLocatePlanet={handleLocateWindowPlanet}
                 onMaximizeFocus={handleMaximizeWindowFocus}
@@ -3020,6 +3244,41 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
               />
             )
           })}
+
+          {/* Crisp Floating Tab Ghost while tearing out or merging a tab across windows */}
+          {tabDragPreview &&
+            (tabDragPreview.mode === 'detach' || tabDragPreview.mode === 'merge') && (() => {
+              const stageRect = stageRef.current?.getBoundingClientRect()
+              const gx = Math.round(tabDragPreview.clientX - (stageRect?.left ?? 0) + 14)
+              const gy = Math.round(tabDragPreview.clientY - (stageRect?.top ?? 0) + 20)
+              return (
+                <div
+                  className={cx(
+                    css.tabDragGhost,
+                    css.glass,
+                    tabDragPreview.mode === 'merge' && css.tabDragGhostMerge,
+                  )}
+                  style={{ transform: `translate3d(${gx}px, ${gy}px, 0)` }}
+                  data-atlas-tab-drag-ghost={tabDragPreview.mode}
+                  aria-hidden="true"
+                >
+                  <span
+                    className={css.dotSm}
+                    style={{ backgroundColor: tabDragPreview.partnerColor }}
+                  />
+                  <span className={css.tabDragGhostTitle}>{tabDragPreview.title}</span>
+                  <span className={css.tabDragGhostHint}>
+                    {tabDragPreview.mode === 'merge'
+                      ? (tabDragPreview.tabCount ?? 1) > 1
+                        ? t('atlas.window.dragMergeMultiHint', {
+                            count: tabDragPreview.tabCount ?? 1,
+                          })
+                        : t('atlas.window.dragMergeHint')
+                      : t('atlas.window.dragDetachHint')}
+                  </span>
+                </div>
+              )
+            })()}
 
           {/* Draggable, Resizable, Inline-Preview Artifact / Cluster / Archive Floating Window */}
           <ApsisAtlasInspector
@@ -3196,7 +3455,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         deleteSession={deleteSession}
         onArchiveInstead={handleArchive}
         onDeleted={deletedId => {
-          setWindowsState(prev => closeAtlasWindow(prev, deletedId))
+          setWindowsState(prev => closeAtlasSessionTab(prev, deletedId))
           clearSessionDraft(deletedId)
           if (stateRef.current.activePlanetId === deletedId) {
             setActivePlanetId(null)

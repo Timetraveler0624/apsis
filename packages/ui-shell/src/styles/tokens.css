@@ -817,6 +817,14 @@
   --apsis-atlas-win-shadow-focused:  0 18px 46px color-mix(in srgb, var(--apsis-p-shade) 56%, transparent), 0 0 0 1px color-mix(in srgb, var(--apsis-warm) 36%, transparent);
   --apsis-atlas-win-head-h:          40px;
   --apsis-atlas-win-head-pad:        0 10px 0 12px;
+  --apsis-atlas-tab-head-pad:        0 8px 0 6px;
+  --apsis-atlas-tab-h:               28px;
+  --apsis-atlas-tab-min-w:           68px;
+  --apsis-atlas-tab-max-w:           154px;
+  --apsis-atlas-tab-pad:             0 6px 0 8px;
+  --apsis-atlas-tab-close-size:      16px;
+  --apsis-atlas-tab-ghost-max-w:     248px;
+  --apsis-atlas-tab-drop-shadow:     inset 0 0 0 1px color-mix(in srgb, var(--apsis-warm) 68%, transparent), 0 0 18px color-mix(in srgb, var(--apsis-warm) 22%, transparent);
   --apsis-atlas-win-btn:             24px;
   --apsis-atlas-win-body-pad:        12px 14px;
   --apsis-atlas-msg-intrinsic-h:     72px;

@@ -26,6 +26,7 @@ import {
   MAX_DIRECT_MOONS,
   MAX_INNER_PLANETS,
   ORBIT_BASES,
+  activateAtlasWindowTab,
   assignSystemOrbits,
   buildAtlasOrbitSegments,
   buildAtlasSceneFramePlanFull,
@@ -35,7 +36,9 @@ import {
   clampWindowGeometry,
   clearAtlasSessionProjectionCache,
   clipSegment2D,
+  closeAtlasSessionTab,
   closeAtlasWindow,
+  closeAtlasWindowTab,
   computeAtlasFlipTransform,
   computeBlackHoleFrameParams,
   computeCameraBasis,
@@ -46,6 +49,7 @@ import {
   computePlanetFramedTarget,
   computeStarFrameParams,
   cross3,
+  detachAtlasWindowTab,
   dot3,
   createAtlasCosmosRenderer,
   createAtlasMinimizeBridge,
@@ -55,19 +59,26 @@ import {
   extractSessionMoonsFromEvents,
   formatAtlasFlipCssTransform,
   formatCanvasRgba,
+  getAtlasWindowActiveSessionId,
+  getAtlasWindowId,
+  getAtlasWindowTabs,
   groupAtlasFloatingMessages,
   hitTest3D,
   loadAtlasPreferences,
   makeOrthonormalBasis,
   matchesAtlasSearch,
+  mergeAtlasWindowAllTabs,
+  mergeAtlasWindowTab,
   minimizeAtlasWindow,
   openOrFocusAtlasWindow,
   placeStarSystemsIn3D,
   projectAtlasSessionEventWindow,
+  pruneClosedOrMissingWindows,
   readAtlasWorkspaceFileBlobUrl,
   readAtlasWorkspaceFileText,
   renderAtlasFallback2D,
   renderAtlasHud2D,
+  reorderAtlasWindowTab,
   resolveAtlasSkyPalette,
   resolvePlanetDragPullState,
   resolveTargetAtlasWindowGeometry,
@@ -1151,7 +1162,9 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
   it('enforces 6-window soft cap and restores exact pre-tile geometry on second Tile toggle', () => {
     let state = createInitialWindowsLayout()
     for (let i = 1; i <= 7; i += 1) {
-      const opened = openOrFocusAtlasWindow(state, `s-${i}`, TEST_VIEWPORT)
+      const opened = openOrFocusAtlasWindow(state, `s-${i}`, TEST_VIEWPORT, {
+        openInNewWindow: true,
+      })
       state = opened.state
       if (i <= ATLAS_MAX_OPEN_WINDOWS) {
         expect(opened.autoMinimizedId).toBeNull()
@@ -1274,6 +1287,7 @@ describe('Step 5D Star Atlas 3D — floating window layout & toggleable Tile <->
     // 2. Cascade second right-aligned window visibly shifts left without leaving viewport
     const openedSecond = openOrFocusAtlasWindow(opened2k.state, 's-2k-2', vp2k, {
       alignRight: true,
+      openInNewWindow: true,
     })
     const win2kSecond = openedSecond.state.windows.find(w => w.sessionId === 's-2k-2')!
     expect(win2kSecond.x).toBeLessThan(win2k.x)
@@ -2297,7 +2311,9 @@ describe('Step 5D Star Atlas 3D — Codex P2 pure logic regression checks', () =
   it('P2-10 & P2-11: Tile/Restore preserves minimized window snapshot and clamps 6 windows inside narrow pinned-drawer stage', () => {
     let state = createInitialWindowsLayout()
     for (let i = 1; i <= 6; i += 1) {
-      state = openOrFocusAtlasWindow(state, `s-${i}`, TEST_VIEWPORT).state
+      state = openOrFocusAtlasWindow(state, `s-${i}`, TEST_VIEWPORT, {
+        openInNewWindow: true,
+      }).state
     }
     state = updateAtlasWindowGeometry(state, 's-2', { x: 240, y: 160, w: 410, h: 430 }, TEST_VIEWPORT)
     const origS2 = state.windows.find(w => w.sessionId === 's-2')!
@@ -6298,5 +6314,511 @@ describe('Step 5D-Polish — minimize buttons, FLIP zoom, inline artifact window
       })
       host.remove()
     }
+  })
+
+  it('Step 5D-V2 Round 4: multi-tab floating window engine supports default new-tab opening, reorder, detach, merge, FLIP & v1->v2 persistence', () => {
+    // 1. Opening sessions sequentially opens new tabs inside the active visible floating window by default
+    let state = createInitialWindowsLayout()
+    state = openOrFocusAtlasWindow(state, 's-1', TEST_VIEWPORT, { alignRight: true }).state
+    expect(state.windows).toHaveLength(1)
+    const firstWinId = getAtlasWindowId(state.windows[0]!)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-1'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-1')
+
+    // Opening s-2 and s-3 appends tabs to the SAME window instead of spawning duplicate windows
+    state = openOrFocusAtlasWindow(state, 's-2', TEST_VIEWPORT, { alignRight: true }).state
+    state = openOrFocusAtlasWindow(state, 's-3', TEST_VIEWPORT, { alignRight: true }).state
+    expect(state.windows).toHaveLength(1)
+    expect(getAtlasWindowId(state.windows[0]!)).toBe(firstWinId)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-1', 's-2', 's-3'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-3')
+    expect(state.focusedSessionId).toBe('s-3')
+
+    // FLIP target geometry for a brand-new session resolves onto the active host window (where its new tab will land)
+    const flipForNew = resolveTargetAtlasWindowGeometry(state, 's-new', TEST_VIEWPORT, {
+      alignRight: true,
+    })
+    expect(flipForNew).toEqual({
+      x: state.windows[0]!.x,
+      y: state.windows[0]!.y,
+      w: state.windows[0]!.w,
+      h: state.windows[0]!.h,
+    })
+
+    // Re-opening an existing background tab focuses and activates it without duplicating
+    state = openOrFocusAtlasWindow(state, 's-1', TEST_VIEWPORT).state
+    expect(state.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-1', 's-2', 's-3'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-1')
+
+    // 2. Reordering tabs within the same window preserves active tab
+    state = reorderAtlasWindowTab(state, firstWinId, 's-3', 0)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-3', 's-1', 's-2'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-1')
+
+    // 3. Detaching a tab spawns an independent floating window at target coordinates while keeping remaining tabs intact
+    const detached = detachAtlasWindowTab(state, firstWinId, 's-2', { x: 220, y: 140 }, TEST_VIEWPORT)
+    expect(detached.newWindowId).not.toBeNull()
+    expect(detached.autoMinimizedId).toBeNull()
+    state = detached.state
+    expect(state.windows).toHaveLength(2)
+    const srcWin = state.windows.find(w => getAtlasWindowId(w) === firstWinId)!
+    const newWin = state.windows.find(w => getAtlasWindowId(w) === detached.newWindowId)!
+    expect(getAtlasWindowTabs(srcWin)).toEqual(['s-3', 's-1'])
+    expect(getAtlasWindowTabs(newWin)).toEqual(['s-2'])
+    expect(newWin.x).toBe(220)
+    expect(newWin.y).toBe(140)
+    expect(newWin.y + newWin.h).toBeLessThanOrEqual(TEST_VIEWPORT.height - 54)
+    expect(state.focusedWindowId).toBe(detached.newWindowId)
+    expect(state.focusedSessionId).toBe('s-2')
+
+    // Detaching a 1-tab window is a safe no-op (single tab moves the window instead)
+    const noopDetach = detachAtlasWindowTab(
+      state,
+      detached.newWindowId!,
+      's-2',
+      { x: 300, y: 200 },
+      TEST_VIEWPORT,
+    )
+    expect(noopDetach.newWindowId).toBeNull()
+    expect(noopDetach.state).toBe(state)
+
+    // 4. Tile <-> Restore handles multi-tab windows accurately by stable container ID
+    const tiled = toggleTileAtlasWindows(state, TEST_VIEWPORT)
+    expect(tiled.action).toBe('tiled')
+    const restoredTile = toggleTileAtlasWindows(tiled.state, TEST_VIEWPORT)
+    expect(restoredTile.action).toBe('restored')
+    const restoredNew = restoredTile.state.windows.find(
+      w => getAtlasWindowId(w) === detached.newWindowId,
+    )!
+    expect(restoredNew.x).toBe(220)
+    expect(restoredNew.y).toBe(140)
+
+    // 5. Merging a tab from multi-tab source into another window (and merging a 1-tab window removes the empty source)
+    state = mergeAtlasWindowTab(restoredTile.state, firstWinId, 's-3', detached.newWindowId!, 0)
+    expect(state.windows).toHaveLength(2)
+    expect(getAtlasWindowTabs(state.windows.find(w => getAtlasWindowId(w) === firstWinId)!)).toEqual([
+      's-1',
+    ])
+    expect(
+      getAtlasWindowTabs(state.windows.find(w => getAtlasWindowId(w) === detached.newWindowId)!),
+    ).toEqual(['s-3', 's-2'])
+    expect(state.focusedSessionId).toBe('s-3')
+
+    // Merge the last remaining tab of firstWinId into detached.newWindowId -> firstWinId closes cleanly
+    state = mergeAtlasWindowTab(state, firstWinId, 's-1', detached.newWindowId!)
+    expect(state.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-3', 's-2', 's-1'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-1')
+
+    // 5b. Whole-window multi-tab merge combines ALL tabs from a multi-tab window into another multi-tab window in order
+    let twoMulti = openOrFocusAtlasWindow(createInitialWindowsLayout(), 'm-1', TEST_VIEWPORT).state
+    twoMulti = openOrFocusAtlasWindow(twoMulti, 'm-2', TEST_VIEWPORT).state
+    twoMulti = openOrFocusAtlasWindow(twoMulti, 'm-3', TEST_VIEWPORT, { openInNewWindow: true }).state
+    twoMulti = openOrFocusAtlasWindow(twoMulti, 'm-4', TEST_VIEWPORT).state
+    expect(twoMulti.windows).toHaveLength(2)
+    const winAId = getAtlasWindowId(twoMulti.windows[0]!)
+    const winBId = getAtlasWindowId(twoMulti.windows[1]!)
+    const mergedAll = mergeAtlasWindowAllTabs(twoMulti, winBId, winAId, 1)
+    expect(mergedAll.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(mergedAll.windows[0]!)).toEqual(['m-1', 'm-3', 'm-4', 'm-2'])
+    expect(getAtlasWindowActiveSessionId(mergedAll.windows[0]!)).toBe('m-4')
+    expect(mergedAll.focusedWindowId).toBe(winAId)
+    expect(mergedAll.focusedSessionId).toBe('m-4')
+
+    // 6. Closing active tab activates neighbor; archiving/deleting via closeAtlasSessionTab only closes that tab
+    state = activateAtlasWindowTab(state, detached.newWindowId!, 's-2')
+    state = closeAtlasSessionTab(state, 's-2')
+    expect(state.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-3', 's-1'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-1')
+
+    // Prune drops only missing session tabs and keeps surviving tabs
+    state = pruneClosedOrMissingWindows(state, new Set(['s-3']))
+    expect(state.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(state.windows[0]!)).toEqual(['s-3'])
+    expect(getAtlasWindowActiveSessionId(state.windows[0]!)).toBe('s-3')
+
+    // Closing the final tab closes the window completely
+    state = closeAtlasWindowTab(state, detached.newWindowId!, 's-3')
+    expect(state.windows).toHaveLength(0)
+    expect(state.focusedSessionId).toBeNull()
+
+    // 7. Persistence backward compatibility: legacy v1 single-session payload loads cleanly & v2 multi-tab round-trips
+    const mapStore = new Map<string, string>()
+    const memStorage = {
+      getItem: (k: string) => mapStore.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mapStore.set(k, v)
+      },
+      removeItem: (k: string) => {
+        mapStore.delete(k)
+      },
+    }
+    // Seed legacy v1 record without `id`, `tabs`, or `activeSessionId`
+    mapStore.set(
+      ATLAS_TAB_WINDOWS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        windows: [
+          { sessionId: 'legacy-a', x: 120, y: 90, w: 420, h: 500, z: 22, minimized: false },
+          { sessionId: 'legacy-b', x: 560, y: 90, w: 420, h: 500, z: 23, minimized: true },
+        ],
+        focusedSessionId: 'legacy-a',
+        zCounter: 24,
+        isTiled: false,
+        preTileSnapshot: null,
+      }),
+    )
+    const migrated = loadAtlasPreferences(memStorage)
+    expect(migrated.windows).toHaveLength(2)
+    expect(getAtlasWindowTabs(migrated.windows[0]!)).toEqual(['legacy-a'])
+    expect(getAtlasWindowActiveSessionId(migrated.windows[0]!)).toBe('legacy-a')
+    expect(getAtlasWindowTabs(migrated.windows[1]!)).toEqual(['legacy-b'])
+
+    // Round-trip v2 multi-tab payload
+    let multi = openOrFocusAtlasWindow(createInitialWindowsLayout(), 'tab-a', TEST_VIEWPORT).state
+    multi = openOrFocusAtlasWindow(multi, 'tab-b', TEST_VIEWPORT).state
+    saveAtlasPreferences(
+      {
+        version: 1,
+        lens: 'partner',
+        kuiperDepth: 48,
+        starStyle: 'volumetric',
+        windows: multi.windows,
+        focusedWindowId: multi.focusedWindowId,
+        focusedSessionId: multi.focusedSessionId,
+        zCounter: multi.zCounter,
+        isTiled: false,
+        preTileSnapshot: null,
+      },
+      memStorage,
+    )
+    const reloaded = loadAtlasPreferences(memStorage)
+    expect(reloaded.windows).toHaveLength(1)
+    expect(getAtlasWindowTabs(reloaded.windows[0]!)).toEqual(['tab-a', 'tab-b'])
+    expect(getAtlasWindowActiveSessionId(reloaded.windows[0]!)).toBe('tab-b')
+    expect(reloaded.focusedWindowId).toBe(getAtlasWindowId(reloaded.windows[0]!))
+  })
+
+  it('Step 5D-V2 Round 4: browser-style multi-tab floating windows support tab switching, draft preservation, wheel scroll, detach, merge, dock & window manager sync', async () => {
+    const retainedIds: string[] = []
+    const releasedIds: string[] = []
+    const mockCtx = {
+      get: (name: string) => {
+        if (name === 'sessions') {
+          return {
+            retain: (sid: string) => {
+              retainedIds.push(sid)
+              return {
+                sessionId: sid,
+                binding: {
+                  sessionId: sid,
+                  session: {
+                    getSnapshot: () => ({ running: false, loadingOlder: false }),
+                    subscribe: () => () => {},
+                    prompt: vi.fn().mockResolvedValue({ ok: true }),
+                    cancel: vi.fn(),
+                  },
+                  eventSource: {
+                    getSnapshot: () => ({ entries: [], hasMore: false }),
+                    subscribe: () => () => {},
+                  },
+                },
+                release: () => {
+                  releasedIds.push(sid)
+                },
+              }
+            },
+          }
+        }
+        return undefined
+      },
+    }
+
+    const sessions = [
+      makeSession('s-tab-1', { title: 'Orbit Alpha' }),
+      makeSession('s-tab-2', { title: 'Orbit Beta' }),
+      makeSession('s-tab-3', { title: 'Orbit Gamma' }),
+      makeSession('s-tab-4', { title: 'Orbit Delta' }),
+    ]
+    const characters = [makeCharacter('agent-alpha', 'Alpha', '#88C0D0')]
+
+    const renderAtlas = async (nav?: AtlasNavigationCommand) => {
+      await act(async () => {
+        root!.render(
+          createElement(ApsisStarAtlas3D, {
+            ctx: mockCtx,
+            sessions,
+            characters,
+            navigationCommand: nav,
+            t: createShellTranslator('zh'),
+          }),
+        )
+      })
+    }
+
+    const setReactTextareaValue = (el: unknown, val: string) => {
+      const fake = el as {
+        value: string
+        focus(): void
+        _valueTracker?: { setValue(v: string): void }
+        emitPropertyChange(prop: string): void
+        dispatchEvent(e: FakeEvent): boolean
+      }
+      fake.focus()
+      const prev = fake.value
+      const protoSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(fake), 'value')?.set
+      if (protoSetter) protoSetter.call(fake, val)
+      else fake.value = val
+      fake._valueTracker?.setValue(prev)
+      fake.emitPropertyChange('value')
+      fake.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+      fake.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+    }
+
+    // 1. Open s-tab-1, then open s-tab-2 -> both share 1 floating window with 2 tabs; only active tab retains live session
+    await renderAtlas({ seq: 1, kind: 'fly-planet', targetId: 's-tab-1', openWindow: true })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
+    expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(1)
+
+    // Write draft in Tab 1 before opening Tab 2
+    await act(async () => {
+      setReactTextareaValue(
+        dom!.container.querySelector('[data-atlas-composer-input="true"]'),
+        'Draft for Alpha',
+      )
+    })
+
+    await renderAtlas({ seq: 2, kind: 'fly-planet', targetId: 's-tab-2', openWindow: true })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
+    expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(2)
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-2"]')).not.toBeNull()
+    // Switching active tab released inactive s-tab-1's heavy session binding while mounting s-tab-2
+    expect(releasedIds).toContain('s-tab-1')
+    expect(retainedIds).toContain('s-tab-2')
+
+    // Write distinct draft in Tab 2
+    await act(async () => {
+      setReactTextareaValue(
+        dom!.container.querySelector('[data-atlas-composer-input="true"]'),
+        'Draft for Beta',
+      )
+    })
+
+    // 2. Click Tab 1 -> switches back and preserves Draft for Alpha!
+    const tab1El = dom!.container.querySelector('[data-atlas-tab="s-tab-1"]')!
+    await act(async () => {
+      tab1El.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 11,
+          clientX: 100,
+          clientY: 80,
+        }),
+      )
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointerup', { bubbles: true, cancelable: true }), {
+          pointerId: 11,
+          clientX: 100,
+          clientY: 80,
+        }),
+      )
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
+    expect(
+      (dom!.container.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string })
+        .value,
+    ).toBe('Draft for Alpha')
+
+    // 3. Overflowing tab strip supports vertical wheel -> smooth horizontal scroll
+    const tabStrip = dom!.container.querySelector('[data-atlas-tab-strip="true"]') as unknown as {
+      scrollWidth: number
+      clientWidth: number
+      scrollLeft: number
+      dispatchEvent: (ev: FakeEvent) => boolean
+    } | null
+    expect(tabStrip).not.toBeNull()
+    tabStrip!.scrollWidth = 620
+    tabStrip!.clientWidth = 240
+    tabStrip!.scrollLeft = 0
+    const wheelEv = Object.assign(createFakeEvent('wheel', { bubbles: true, cancelable: true }), {
+      deltaY: 96,
+      deltaX: 0,
+      deltaMode: 0,
+    })
+    tabStrip!.dispatchEvent(wheelEv)
+    expect(wheelEv.defaultPrevented).toBe(true)
+    expect(tabStrip!.scrollLeft).toBe(96)
+
+    // 4. Drag Tab 2 past header tear-out threshold -> IMMEDIATELY spawns a real floating window mid-drag & moves with pointer!
+    const tab2El = dom!.container.querySelector('[data-atlas-tab="s-tab-2"]')!
+    await act(async () => {
+      tab2El.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 21,
+          clientX: 260,
+          clientY: 84,
+        }),
+      )
+    })
+    // Crossing threshold spawns the real second floating window right away (before pointerup!)
+    await act(async () => {
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+          pointerId: 21,
+          clientX: 420,
+          clientY: 220,
+        }),
+      )
+    })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(2)
+    expect(dom!.container.querySelector('[data-atlas-tab-drag-ghost]')).toBeNull()
+
+    // Continuing to drag mid-flight moves the freshly spawned real window via GPU translate3d
+    await act(async () => {
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+          pointerId: 21,
+          clientX: 470,
+          clientY: 250,
+        }),
+      )
+    })
+    const liveDetachedWin = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-2"]')!
+    expect(liveDetachedWin.style.transform).toBe('translate3d(50px, 30px, 0)')
+
+    await act(async () => {
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointerup', { bubbles: true, cancelable: true }), {
+          pointerId: 21,
+          clientX: 470,
+          clientY: 250,
+        }),
+      )
+    })
+    expect(liveDetachedWin.style.transform).toBe('')
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(2)
+    const win1 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')!
+    const win2 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-2"]')!
+    expect(
+      (win1.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string }).value,
+    ).toBe('Draft for Alpha')
+    expect(
+      (win2.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string }).value,
+    ).toBe('Draft for Beta')
+
+    // 4b. Open s-tab-3 into focused win2 (now win2 has 2 tabs: s-tab-2, s-tab-3) and focus win1 to open s-tab-4 -> both have 2 tabs!
+    await renderAtlas({ seq: 3, kind: 'fly-planet', targetId: 's-tab-3', openWindow: true })
+    await act(async () => {
+      win1.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 25,
+          clientX: 120,
+          clientY: 120,
+        }),
+      )
+    })
+    await renderAtlas({ seq: 4, kind: 'fly-planet', targetId: 's-tab-4', openWindow: true })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(2)
+    expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(4)
+
+    // 5. Drag non-tab header space of multi-tab win2 (2 tabs) onto win1's header -> merges ALL tabs from win2 into win1 at once!
+    const multiWin1 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-4"]')!
+    const multiWin2 = dom!.container.querySelector('[data-apsis-atlas-window="s-tab-3"]')!
+    const head1 = multiWin1.querySelector('[data-atlas-window-head]') as unknown as {
+      getBoundingClientRect: () => { left: number; top: number; right: number; bottom: number; width: number; height: number }
+    }
+    head1.getBoundingClientRect = () => ({
+      left: 100,
+      top: 66,
+      right: 520,
+      bottom: 106,
+      width: 420,
+      height: 40,
+    })
+    const win2DragSpacer = multiWin2.querySelector('[data-atlas-drag-spacer="true"]')!
+    await act(async () => {
+      win2DragSpacer.dispatchEvent(
+        Object.assign(createFakeEvent('pointerdown', { bubbles: true, cancelable: true }), {
+          button: 0,
+          pointerId: 31,
+          clientX: 460,
+          clientY: 230,
+        }),
+      )
+    })
+    await act(async () => {
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointermove', { bubbles: true, cancelable: true }), {
+          pointerId: 31,
+          clientX: 280,
+          clientY: 86,
+        }),
+      )
+    })
+    const mergeGhost = dom!.container.querySelector('[data-atlas-tab-drag-ghost="merge"]')
+    expect(mergeGhost).not.toBeNull()
+    expect(mergeGhost!.textContent).toContain('2 个标签')
+    expect(multiWin1.querySelector('[data-atlas-merge-target="true"]')).not.toBeNull()
+    expect(multiWin2.getAttribute('data-atlas-merge-source')).toBe('true')
+    await act(async () => {
+      ;(dom!.doc.defaultView as { dispatchEvent: (e: FakeEvent) => boolean }).dispatchEvent(
+        Object.assign(createFakeEvent('pointerup', { bubbles: true, cancelable: true }), {
+          pointerId: 31,
+          clientX: 280,
+          clientY: 86,
+        }),
+      )
+    })
+    // Both multi-tab windows merged into 1 window holding all 4 tabs, activating win2's active tab (s-tab-3)!
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
+    expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(4)
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-3"]')).not.toBeNull()
+
+    // 6. Minimize 4-tab window -> dock shows +3 tab badge; window manager groups all 4 tabs and restores s-tab-1 on click
+    await act(async () => {
+      ;(dom!.container.querySelector('[data-atlas-win-act="minimize"]') as unknown as { click(): void }).click()
+    })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(0)
+    const dockBadge = dom!.container.querySelector('[data-atlas-dock-tab-count="4"]')
+    expect(dockBadge).not.toBeNull()
+    expect(dockBadge!.textContent).toBe('+3')
+
+    await act(async () => {
+      ;(dom!.container.querySelector('[data-atlas-win-mgr="true"]') as unknown as { click(): void }).click()
+    })
+    const mgrGroup = dom!.container.querySelector('[data-atlas-win-mgr-group]')
+    expect(mgrGroup).not.toBeNull()
+    const mgrButtons = mgrGroup!.querySelectorAll('button')
+    expect(mgrButtons.length).toBe(4)
+    const bgTabBtn = mgrGroup!.querySelector('[data-atlas-win-mgr-tab="s-tab-1"]') as unknown as {
+      click(): void
+    } | null
+    expect(bgTabBtn).not.toBeNull()
+    await act(async () => {
+      bgTabBtn!.click()
+    })
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
+    // Draft for Alpha still intact after live-detach + multi-tab whole-window merge + minimize/restore!
+    expect(
+      (dom!.container.querySelector('[data-atlas-composer-input="true"]') as unknown as { value: string })
+        .value,
+    ).toBe('Draft for Alpha')
+
+    // 7. Clicking tab close button closes only that tab while keeping the remaining 3 tabs open
+    const tab2ElForClose = dom!.container.querySelector('[data-atlas-tab="s-tab-2"]')
+    const tab2CloseBtn = tab2ElForClose?.querySelector(
+      '[data-atlas-tab-close="true"]',
+    ) as unknown as { click(): void } | null
+    expect(tab2CloseBtn).not.toBeNull()
+    await act(async () => {
+      tab2CloseBtn!.click()
+    })
+    expect(dom!.container.querySelectorAll('[data-atlas-window-id]').length).toBe(1)
+    expect(dom!.container.querySelectorAll('[data-atlas-tab]').length).toBe(3)
+    expect(dom!.container.querySelector('[data-apsis-atlas-window="s-tab-1"]')).not.toBeNull()
   })
 })

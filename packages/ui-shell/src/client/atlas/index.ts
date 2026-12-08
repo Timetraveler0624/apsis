@@ -41,6 +41,7 @@ export * from './atlasSessionBridge.js'
 export { ApsisAtlasFloatingWindow, groupAtlasFloatingMessages } from './ApsisAtlasFloatingWindow.js'
 export type {
   ApsisAtlasFloatingWindowProps,
+  AtlasDetachedWindowSpawn,
   AtlasFloatingGroupedEntry,
   AtlasProcessStepGroupItem,
 } from './ApsisAtlasFloatingWindow.js'

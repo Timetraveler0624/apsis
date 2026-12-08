@@ -14,7 +14,8 @@
       opacity var(--apsis-dur-base) var(--apsis-ease-out);
   }
 
-  .interacting {
+  .interacting,
+  .floatWin[data-atlas-live-dragging='true'] {
     will-change: transform;
   }
 
@@ -54,6 +55,15 @@
     background: var(--apsis-glass-edge-input);
   }
 
+  .mergeTargetWin {
+    box-shadow: var(--apsis-atlas-win-shadow-focused), var(--apsis-atlas-tab-drop-shadow);
+  }
+
+  .floatWin[data-atlas-merge-source='true'] {
+    opacity: 0.56;
+    pointer-events: none;
+  }
+
   .animatingLayout {
     will-change: left, top, width, height;
     transition:
@@ -84,37 +94,199 @@
     z-index: 1;
     flex: 0 0 var(--apsis-atlas-win-head-h);
     height: var(--apsis-atlas-win-head-h);
-    padding: var(--apsis-atlas-win-head-pad);
+    padding: var(--apsis-atlas-tab-head-pad);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--apsis-space-2);
+    gap: var(--apsis-space-1);
     border-bottom: 1px solid var(--apsis-line-1);
+    cursor: move;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .headTabbed {
+    background: var(--apsis-fill-1);
+  }
+
+  .headMergeTarget {
+    background: var(--apsis-atlas-warm-pill-bg);
+    box-shadow: inset 0 -2px 0 var(--apsis-warm);
+  }
+
+  .tabArea {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    flex: 1 1 auto;
+    height: 100%;
+    gap: var(--apsis-space-1);
+  }
+
+  .tabStrip {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+    max-width: 100%;
+    height: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+
+  .tabStrip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .dragSpacer {
+    flex: 1 1 var(--apsis-space-3);
+    min-width: var(--apsis-space-2);
+    height: 100%;
     cursor: move;
   }
 
-  .titleWrap {
-    display: flex;
+  .tabItem {
+    position: relative;
+    flex: 0 0 auto;
+    height: var(--apsis-atlas-tab-h);
+    min-width: var(--apsis-atlas-tab-min-w);
+    max-width: var(--apsis-atlas-tab-max-w);
+    padding: var(--apsis-atlas-tab-pad);
+    border-radius: var(--apsis-radius-sm);
+    display: inline-flex;
     align-items: center;
-    gap: var(--apsis-space-2);
-    min-width: 0;
-    flex: 1 1 auto;
+    gap: var(--apsis-space-1);
+    color: var(--apsis-text-muted);
+    background: transparent;
+    cursor: pointer;
+    user-select: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
-  .dot {
-    width: var(--apsis-atlas-dot-md);
-    height: var(--apsis-atlas-dot-md);
+  .tabItem:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .tabItem:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .tabItemActive {
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-strong);
+    box-shadow: inset 0 0 0 1px var(--apsis-line-2);
+  }
+
+  .tabItemActive:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .tabItemSingle {
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+    background: transparent;
+    box-shadow: none;
+  }
+
+  .tabItemSingle:hover {
+    background: var(--apsis-hover);
+  }
+
+  .tabItemDragging {
+    opacity: 0.45;
+  }
+
+  .tabInsertBefore::before,
+  .tabInsertAfter::after {
+    content: '';
+    position: absolute;
+    top: var(--apsis-space-1);
+    bottom: var(--apsis-space-1);
+    width: 2px;
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    pointer-events: none;
+  }
+
+  .tabInsertBefore::before {
+    left: -2px;
+  }
+
+  .tabInsertAfter::after {
+    right: -2px;
+  }
+
+  .tabDot {
+    width: var(--apsis-atlas-dot-sm);
+    height: var(--apsis-atlas-dot-sm);
     border-radius: var(--apsis-radius-full);
     flex: 0 0 auto;
   }
 
-  .title {
-    font-size: var(--apsis-type-sm);
+  .tabTitle {
+    font-size: var(--apsis-type-xs);
     font-weight: 500;
-    color: var(--apsis-text-strong);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .tabItemSingle .tabTitle {
+    font-size: var(--apsis-type-sm);
+  }
+
+  .tabCloseBtn {
+    width: var(--apsis-atlas-tab-close-size);
+    height: var(--apsis-atlas-tab-close-size);
+    padding: 0;
+    border: none;
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-faint);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    flex: 0 0 auto;
+    opacity: 0.55;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .tabItem:hover .tabCloseBtn,
+  .tabItemActive .tabCloseBtn,
+  .tabCloseBtn:focus-visible {
+    opacity: 1;
+  }
+
+  .tabCloseBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text-strong);
+  }
+
+  .tabCloseSvg {
+    width: var(--apsis-atlas-icon-sm);
+    height: var(--apsis-atlas-icon-sm);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
 
   .partnerBadge {

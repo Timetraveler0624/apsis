@@ -46,28 +46,63 @@ import type {
   AtlasMoonItem,
   AtlasPendingAttachment,
   AtlasSessionNode,
+  AtlasTabDragPreview,
 } from './atlasTypes.js'
-import { ATLAS_MIN_WINDOW_H, ATLAS_MIN_WINDOW_W } from './atlasWindowLayout.js'
+import {
+  ATLAS_MIN_WINDOW_H,
+  ATLAS_MIN_WINDOW_W,
+  getAtlasWindowId,
+} from './atlasWindowLayout.js'
 import type { AtlasZoomRect } from './atlasZoomTransition.js'
 import css from './ApsisAtlasFloatingWindow.module.css'
+
+export interface AtlasDetachedWindowSpawn {
+  readonly windowId: string
+  readonly x: number
+  readonly y: number
+}
 
 export interface ApsisAtlasFloatingWindowProps {
   readonly ctx: ApsisServiceLookupLike | undefined
   readonly win: AtlasFloatingWindowState
   readonly session: AtlasSessionNode
+  /** All sessions hosted as tabs in this floating window (defaults to `[session]` when omitted). */
+  readonly tabs?: readonly AtlasSessionNode[]
   readonly focused: boolean
   readonly enabled?: boolean
   readonly draft?: string
   readonly attachments?: readonly AtlasPendingAttachment[]
   readonly mentionTargets?: readonly LoungeMentionTarget[]
+  readonly mergeDropActive?: boolean
+  readonly mergeInsertIndex?: number | null
   readonly onDraftChange?: (sessionId: string, value: string) => void
   readonly onAttachmentsChange?: (
     sessionId: string,
     updater: (prev: readonly AtlasPendingAttachment[]) => readonly AtlasPendingAttachment[],
   ) => void
-  readonly onFocus: (sessionId: string) => void
-  readonly onUpdateGeometry: (
+  readonly onFocus: (windowId: string) => void
+  readonly onSelectTab?: (windowId: string, sessionId: string) => void
+  readonly onCloseTab?: (windowId: string, sessionId: string) => void
+  readonly onReorderTab?: (windowId: string, sessionId: string, targetIndex: number) => void
+  readonly onDetachTab?: (
+    sourceWindowId: string,
     sessionId: string,
+    dropPoint: { readonly clientX: number; readonly clientY: number },
+  ) => AtlasDetachedWindowSpawn | null | void
+  readonly onMergeTab?: (
+    sourceWindowId: string,
+    sessionId: string,
+    targetWindowId: string,
+    insertIndex?: number,
+  ) => void
+  readonly onMergeWindow?: (
+    sourceWindowId: string,
+    targetWindowId: string,
+    insertIndex?: number,
+  ) => void
+  readonly onTabDragChange?: (preview: AtlasTabDragPreview | null) => void
+  readonly onUpdateGeometry: (
+    windowId: string,
     next: Partial<Pick<AtlasFloatingWindowState, 'x' | 'y' | 'w' | 'h'>>,
   ) => void
   readonly onLocatePlanet: (sessionId: string) => void
@@ -76,8 +111,8 @@ export interface ApsisAtlasFloatingWindowProps {
     isGroup: boolean,
     sourceRect?: AtlasZoomRect,
   ) => void
-  readonly onMinimize: (sessionId: string) => void
-  readonly onClose: (sessionId: string) => void
+  readonly onMinimize: (windowId: string) => void
+  readonly onClose: (windowId: string) => void
   readonly onSelectMoon: (moon: AtlasMoonItem, session: AtlasSessionNode) => void
   readonly onMoonsHydrated: (
     sessionId: string,
@@ -148,6 +183,12 @@ const CLOSE_ICON = (
   </svg>
 )
 
+const TAB_CLOSE_ICON = (
+  <svg viewBox="0 0 16 16" className={css.tabCloseSvg} aria-hidden="true">
+    <path d="M4.5 4.5 11.5 11.5M11.5 4.5l-7 7" />
+  </svg>
+)
+
 const ATTACH_ICON = (
   <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
     <path d="M12 5v14M5 12h14" />
@@ -180,6 +221,66 @@ const STOP_ICON = (
 
 function cx(...parts: readonly (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(' ')
+}
+
+function hitTestOtherWindowHeaderInLayer(
+  searchRoot: ParentNode | null | undefined,
+  cxPos: number,
+  cyPos: number,
+  excludeWindowId: string,
+): { readonly windowId: string; readonly insertIndex: number } | null {
+  if (!searchRoot || typeof searchRoot.querySelectorAll !== 'function') return null
+  const headers = searchRoot.querySelectorAll('[data-atlas-window-head]')
+  let bestHit: { readonly windowId: string; readonly insertIndex: number; readonly z: number } | null = null
+  for (let i = 0; i < headers.length; i += 1) {
+    const hEl = headers[i] as HTMLElement | undefined
+    if (!hEl) continue
+    const targetWinId = hEl.getAttribute('data-atlas-window-head')
+    if (!targetWinId || targetWinId === excludeWindowId) continue
+    if (typeof hEl.getBoundingClientRect !== 'function') continue
+    const rect = hEl.getBoundingClientRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0 || rect.height > 120) continue
+    if (
+      cxPos >= rect.left - 8 &&
+      cxPos <= rect.right + 8 &&
+      cyPos >= rect.top - 12 &&
+      cyPos <= rect.bottom + 18
+    ) {
+      const parentSec = hEl.closest?.('[data-atlas-window-id]') as HTMLElement | null
+      const zVal = Number(parentSec?.style?.zIndex || '0') || 0
+      if (!bestHit || zVal >= bestHit.z) {
+        const tabEls =
+          typeof hEl.querySelectorAll === 'function'
+            ? hEl.querySelectorAll('[data-atlas-tab]')
+            : []
+        let insertIndex = tabEls.length
+        for (let tIdx = 0; tIdx < tabEls.length; tIdx += 1) {
+          const tEl = tabEls[tIdx] as HTMLElement | undefined
+          if (!tEl || typeof tEl.getBoundingClientRect !== 'function') continue
+          const tRect = tEl.getBoundingClientRect()
+          if (tRect.width > 0 && cxPos < tRect.left + tRect.width * 0.5) {
+            insertIndex = tIdx
+            break
+          }
+        }
+        bestHit = { windowId: targetWinId, insertIndex, z: zVal }
+      }
+    }
+  }
+  return bestHit ? { windowId: bestHit.windowId, insertIndex: bestHit.insertIndex } : null
+}
+
+function findWindowElementById(
+  searchRoot: ParentNode | null | undefined,
+  targetWinId: string,
+): HTMLElement | null {
+  if (!searchRoot || typeof searchRoot.querySelectorAll !== 'function') return null
+  const nodes = searchRoot.querySelectorAll('[data-atlas-window-id]')
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i] as HTMLElement | undefined
+    if (node && node.getAttribute('data-atlas-window-id') === targetWinId) return node
+  }
+  return null
 }
 
 function resizeDirClass(dir: ResizeDir): string {
@@ -673,14 +774,24 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   ctx,
   win,
   session,
+  tabs,
   focused,
   enabled = true,
   draft: controlledDraft,
   attachments: controlledAttachments,
   mentionTargets,
+  mergeDropActive = false,
+  mergeInsertIndex = null,
   onDraftChange,
   onAttachmentsChange,
   onFocus,
+  onSelectTab,
+  onCloseTab,
+  onReorderTab,
+  onDetachTab,
+  onMergeTab,
+  onMergeWindow,
+  onTabDragChange,
   onUpdateGeometry,
   onLocatePlanet,
   onMaximizeFocus,
@@ -692,6 +803,13 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
 }: ApsisAtlasFloatingWindowProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
+
+  const windowId = getAtlasWindowId(win)
+  const effectiveTabs = useMemo<readonly AtlasSessionNode[]>(() => {
+    if (!tabs || tabs.length === 0) return [session]
+    return tabs
+  }, [tabs, session])
+  const isMultiTab = effectiveTabs.length > 1
 
   const [localDraft, setLocalDraft] = useState('')
   const draft = controlledDraft ?? localDraft
@@ -709,6 +827,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   )
   const [sending, setSending] = useState(false)
   const [interacting, setInteracting] = useState(false)
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null)
   const [localAttachments, setLocalAttachments] = useState<readonly AtlasPendingAttachment[]>([])
   const attachments = controlledAttachments ?? localAttachments
   const isControlledAttachments = controlledAttachments !== undefined && onAttachmentsChange !== undefined
@@ -728,6 +847,8 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
 
   const maxAttachments = session.isGroup ? LOUNGE_MAX_ATTACHMENTS : MAX_ATLAS_ATTACHMENTS
   const sectionRef = useRef<HTMLElement | null>(null)
+  const headRef = useRef<HTMLElement | null>(null)
+  const tabStripRef = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const moonsStripRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
@@ -737,11 +858,24 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   const stickToBottomRef = useRef(true)
   const winRef = useRef(win)
   winRef.current = win
+  const windowIdRef = useRef(windowId)
+  windowIdRef.current = windowId
+  const effectiveTabsRef = useRef(effectiveTabs)
+  effectiveTabsRef.current = effectiveTabs
   const attachmentsRef = useRef(attachments)
   attachmentsRef.current = attachments
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map())
   const activeGestureCleanupRef = useRef<(() => void) | null>(null)
   const mountedRef = useRef(true)
+
+  // Reset per-tab transient popover/composer states cleanly when switching active tab
+  useEffect(() => {
+    setOpenMenu(null)
+    setDropActive(false)
+    setSending(false)
+    setSwitchingModel(false)
+    stickToBottomRef.current = true
+  }, [session.id])
 
   useEffect(() => {
     mountedRef.current = true
@@ -909,6 +1043,43 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
     return () => el.removeEventListener('wheel', onWheel)
   }, [hasMoons])
 
+  // Map vertical mouse-wheel scrolling over the overflowing tab strip to smooth horizontal scroll
+  useEffect(() => {
+    const el = tabStripRef.current
+    if (!el) return
+    const onWheel = (event: WheelEvent): void => {
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return
+      const maxScrollLeft = el.scrollWidth - el.clientWidth
+      if (maxScrollLeft <= 0) return
+      event.preventDefault()
+      const deltaPx =
+        event.deltaMode === 1
+          ? event.deltaY * 24
+          : event.deltaMode === 2
+            ? event.deltaY * el.clientWidth
+            : event.deltaY
+      el.scrollLeft = Math.max(0, Math.min(maxScrollLeft, el.scrollLeft + deltaPx))
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [])
+
+  // Keep newly activated tab scrolled cleanly into view inside an overflowing tab strip
+  useEffect(() => {
+    const strip = tabStripRef.current
+    if (!strip || typeof strip.querySelectorAll !== 'function') return
+    const items = strip.querySelectorAll('[data-atlas-tab]')
+    for (let i = 0; i < items.length; i += 1) {
+      const node = items[i] as HTMLElement | undefined
+      if (node && node.getAttribute('data-atlas-tab') === session.id) {
+        if (typeof node.scrollIntoView === 'function') {
+          node.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
+        break
+      }
+    }
+  }, [session.id, effectiveTabs.length])
+
   const handleBodyScroll = useCallback(() => {
     const el = bodyRef.current
     if (!el) return
@@ -923,11 +1094,13 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
   }, [snapshot.messages.length, snapshot.running, session.id])
 
   const handleHeaderPointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
+    (event: ReactPointerEvent<HTMLElement>) => {
       if (event.button !== 0) return
-      if ((event.target as HTMLElement | null)?.closest('button')) return
+      const targetEl = event.target as HTMLElement | null
+      if (targetEl?.closest('button') || targetEl?.closest('[data-atlas-tab]')) return
       event.preventDefault()
-      onFocus(session.id)
+      const activeWinId = windowIdRef.current
+      onFocus(activeWinId)
 
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
@@ -935,9 +1108,15 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       const startY = event.clientY
       const originX = winRef.current.x
       const originY = winRef.current.y
+      const sourceTabCount = effectiveTabsRef.current.length
+      const doc = sectionRef.current?.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+      const searchRoot = sectionRef.current?.parentElement ?? doc?.body ?? doc
       let lastDx = 0
       let lastDy = 0
       let moved = false
+      let mergeTargetWindowId: string | null = null
+      let mergeTargetInsertIdx: number | null = null
+      let wasHoveringMerge = false
       let rafId: number | null = null
 
       const applyDragTransform = (): void => {
@@ -960,8 +1139,45 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         } else {
           applyDragTransform()
         }
+
+        // Allow dragging non-tab header space onto another window's header to merge all tabs at once
+        if (Math.hypot(lastDx, lastDy) > 6 && (onMergeWindow || onMergeTab)) {
+          const otherHit = hitTestOtherWindowHeaderInLayer(
+            searchRoot,
+            moveEv.clientX,
+            moveEv.clientY,
+            activeWinId,
+          )
+          if (otherHit) {
+            mergeTargetWindowId = otherHit.windowId
+            mergeTargetInsertIdx = otherHit.insertIndex
+            wasHoveringMerge = true
+            sectionRef.current?.setAttribute('data-atlas-merge-source', 'true')
+            onTabDragChange?.({
+              sourceWindowId: activeWinId,
+              sessionId: sessionRef.current.id,
+              title: sessionRef.current.title,
+              partnerColor: sessionRef.current.partnerColor,
+              tabCount: sourceTabCount,
+              clientX: moveEv.clientX,
+              clientY: moveEv.clientY,
+              mode: 'merge',
+              targetWindowId: otherHit.windowId,
+              insertIndex: otherHit.insertIndex,
+            })
+            return
+          }
+        }
+        if (wasHoveringMerge) {
+          wasHoveringMerge = false
+          mergeTargetWindowId = null
+          mergeTargetInsertIdx = null
+          sectionRef.current?.removeAttribute('data-atlas-merge-source')
+          onTabDragChange?.(null)
+        }
       }
-      const cleanup = (commitPosition: boolean): void => {
+
+      const cleanup = (commit: boolean): void => {
         if (rafId !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(rafId)
           rafId = null
@@ -969,16 +1185,36 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         const el = sectionRef.current
         if (el) {
           el.style.transform = ''
+          el.removeAttribute('data-atlas-merge-source')
+        }
+        if (wasHoveringMerge) {
+          wasHoveringMerge = false
+          onTabDragChange?.(null)
         }
         setInteracting(false)
         window.removeEventListener('pointermove', onMove)
         window.removeEventListener('pointerup', onUp)
-        window.removeEventListener('pointercancel', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('keydown', onEsc)
         if (activeGestureCleanupRef.current === cancelCleanup) {
           activeGestureCleanupRef.current = null
         }
-        if (commitPosition && moved) {
-          onUpdateGeometry(session.id, {
+        if (!commit) return
+        if (mergeTargetWindowId) {
+          if (onMergeWindow) {
+            onMergeWindow(activeWinId, mergeTargetWindowId, mergeTargetInsertIdx ?? undefined)
+          } else {
+            onMergeTab?.(
+              activeWinId,
+              sessionRef.current.id,
+              mergeTargetWindowId,
+              mergeTargetInsertIdx ?? undefined,
+            )
+          }
+          return
+        }
+        if (moved) {
+          onUpdateGeometry(activeWinId, {
             x: originX + lastDx,
             y: originY + lastDy,
           })
@@ -989,13 +1225,459 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         if (upEv.pointerId !== pointerId) return
         cleanup(true)
       }
+      const onCancel = (cancelEv: PointerEvent): void => {
+        if (cancelEv.pointerId !== pointerId) return
+        cleanup(false)
+      }
+      const onEsc = (keyEv: KeyboardEvent): void => {
+        if (keyEv.key === 'Escape') {
+          keyEv.preventDefault()
+          cleanup(false)
+        }
+      }
       setInteracting(true)
       activeGestureCleanupRef.current = cancelCleanup
       window.addEventListener('pointermove', onMove)
       window.addEventListener('pointerup', onUp)
-      window.addEventListener('pointercancel', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('keydown', onEsc)
     },
-    [onFocus, onUpdateGeometry, session.id],
+    [onFocus, onMergeTab, onMergeWindow, onTabDragChange, onUpdateGeometry],
+  )
+
+  const handleTabPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>, tab: AtlasSessionNode) => {
+      if (event.button === 1) {
+        event.preventDefault()
+        event.stopPropagation()
+        const activeWinId = windowIdRef.current
+        if (onCloseTab) {
+          onCloseTab(activeWinId, tab.id)
+        } else {
+          onClose(activeWinId)
+        }
+        return
+      }
+      if (event.button !== 0) return
+      if ((event.target as HTMLElement | null)?.closest('[data-atlas-tab-close]')) return
+      event.stopPropagation()
+      event.preventDefault()
+
+      const activeWinId = windowIdRef.current
+      onFocus(activeWinId)
+      if (tab.id !== sessionRef.current.id) {
+        onSelectTab?.(activeWinId, tab.id)
+      }
+
+      activeGestureCleanupRef.current?.()
+      const pointerId = event.pointerId
+      const startX = event.clientX
+      const startY = event.clientY
+      const originX = winRef.current.x
+      const originY = winRef.current.y
+      const sourceTabCount = effectiveTabsRef.current.length
+
+      let dragActivated = false
+      let mode: 'idle' | 'reorder' | 'detach' | 'merge' | 'move-single' | 'live-detached' = 'idle'
+      let mergeTargetWindowId: string | null = null
+      let mergeTargetInsertIdx: number | null = null
+      let wasShowingOverlay = false
+      let lastClientX = startX
+      let lastClientY = startY
+      let lastDx = 0
+      let lastDy = 0
+      let rafId: number | null = null
+
+      // When a tab from a multi-tab window crosses the header tear-out threshold, we spawn a real
+      // floating window immediately on the spot and seamlessly hand GPU-composited drag follow to it.
+      let detachedSession: {
+        readonly windowId: string
+        readonly anchorClientX: number
+        readonly anchorClientY: number
+        readonly originX: number
+        readonly originY: number
+        movedAfterDetach: boolean
+        el: HTMLElement | null
+      } | null = null
+
+      const doc = sectionRef.current?.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+      const searchRoot = sectionRef.current?.parentElement ?? doc?.body ?? doc
+
+      const resolveDetachedEl = (): HTMLElement | null => {
+        if (!detachedSession) return null
+        if (detachedSession.el && detachedSession.el.parentNode) {
+          return detachedSession.el
+        }
+        detachedSession.el = findWindowElementById(searchRoot, detachedSession.windowId)
+        return detachedSession.el
+      }
+
+      const tryReorderInSource = (cx: number): void => {
+        if (!onReorderTab || sourceTabCount < 2) return
+        const strip = tabStripRef.current
+        if (!strip || typeof strip.querySelectorAll !== 'function') return
+        const tabEls = strip.querySelectorAll('[data-atlas-tab]')
+        if (tabEls.length < 2) return
+        let targetIdx = tabEls.length - 1
+        let measuredAny = false
+        for (let i = 0; i < tabEls.length; i += 1) {
+          const tEl = tabEls[i] as HTMLElement | undefined
+          if (!tEl || typeof tEl.getBoundingClientRect !== 'function') continue
+          const r = tEl.getBoundingClientRect()
+          if (r.width <= 0) continue
+          measuredAny = true
+          if (cx < r.left + r.width * 0.5) {
+            targetIdx = i
+            break
+          }
+        }
+        if (!measuredAny) return
+        const curIdx = effectiveTabsRef.current.findIndex(item => item.id === tab.id)
+        if (curIdx >= 0 && curIdx !== targetIdx) {
+          onReorderTab(activeWinId, tab.id, targetIdx)
+        }
+      }
+
+      const applyActiveWindowTransform = (): void => {
+        rafId = null
+        if (detachedSession) {
+          const detEl = resolveDetachedEl()
+          if (detEl) {
+            const ddx = lastClientX - detachedSession.anchorClientX
+            const ddy = lastClientY - detachedSession.anchorClientY
+            detEl.style.transform = `translate3d(${Math.round(ddx)}px, ${Math.round(ddy)}px, 0)`
+            detEl.setAttribute('data-atlas-live-dragging', 'true')
+            if (mergeTargetWindowId) {
+              detEl.setAttribute('data-atlas-merge-source', 'true')
+            } else {
+              detEl.removeAttribute('data-atlas-merge-source')
+            }
+          }
+          return
+        }
+        const el = sectionRef.current
+        if (el && (mode === 'move-single' || (sourceTabCount <= 1 && mode === 'merge'))) {
+          el.style.transform = `translate3d(${Math.round(lastDx)}px, ${Math.round(lastDy)}px, 0)`
+        }
+      }
+
+      const scheduleWindowTransform = (): void => {
+        if (typeof requestAnimationFrame === 'function') {
+          if (rafId === null) {
+            rafId = requestAnimationFrame(applyActiveWindowTransform)
+          }
+        } else {
+          applyActiveWindowTransform()
+        }
+      }
+
+      const clearAllTransforms = (): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        const el = sectionRef.current
+        if (el) {
+          el.style.transform = ''
+          el.removeAttribute('data-atlas-merge-source')
+        }
+        const detEl = resolveDetachedEl()
+        if (detEl) {
+          detEl.style.transform = ''
+          detEl.removeAttribute('data-atlas-merge-source')
+          detEl.removeAttribute('data-atlas-live-dragging')
+        }
+      }
+
+      const onMove = (moveEv: PointerEvent): void => {
+        if (moveEv.pointerId !== pointerId) return
+        lastClientX = moveEv.clientX
+        lastClientY = moveEv.clientY
+        lastDx = moveEv.clientX - startX
+        lastDy = moveEv.clientY - startY
+
+        if (!dragActivated) {
+          if (Math.hypot(lastDx, lastDy) <= 6) return
+          dragActivated = true
+          setInteracting(true)
+          if (sourceTabCount > 1) {
+            setDraggingTabId(tab.id)
+          }
+        }
+
+        // Stage B: Already live-detached into a real floating window -> drag that live window directly
+        // and allow merging it into any other floating window (including back into the source window!).
+        if (detachedSession) {
+          detachedSession.movedAfterDetach = true
+          const otherHit =
+            onMergeWindow || onMergeTab
+              ? hitTestOtherWindowHeaderInLayer(
+                  searchRoot,
+                  lastClientX,
+                  lastClientY,
+                  detachedSession.windowId,
+                )
+              : null
+          if (otherHit) {
+            mode = 'merge'
+            mergeTargetWindowId = otherHit.windowId
+            mergeTargetInsertIdx = otherHit.insertIndex
+            wasShowingOverlay = true
+            resolveDetachedEl()?.setAttribute('data-atlas-merge-source', 'true')
+            onTabDragChange?.({
+              sourceWindowId: detachedSession.windowId,
+              sessionId: tab.id,
+              title: tab.title,
+              partnerColor: tab.partnerColor,
+              tabCount: 1,
+              clientX: lastClientX,
+              clientY: lastClientY,
+              mode: 'merge',
+              targetWindowId: otherHit.windowId,
+              insertIndex: otherHit.insertIndex,
+            })
+          } else {
+            mode = 'live-detached'
+            mergeTargetWindowId = null
+            mergeTargetInsertIdx = null
+            resolveDetachedEl()?.removeAttribute('data-atlas-merge-source')
+            if (wasShowingOverlay) {
+              wasShowingOverlay = false
+              onTabDragChange?.(null)
+            }
+          }
+          scheduleWindowTransform()
+          return
+        }
+
+        // Stage A1: Direct hover onto another visible floating window's header -> highlight merge target
+        const otherHit =
+          onMergeWindow || onMergeTab
+            ? hitTestOtherWindowHeaderInLayer(searchRoot, lastClientX, lastClientY, activeWinId)
+            : null
+        if (otherHit) {
+          mode = 'merge'
+          mergeTargetWindowId = otherHit.windowId
+          mergeTargetInsertIdx = otherHit.insertIndex
+          wasShowingOverlay = true
+          if (sourceTabCount <= 1) {
+            sectionRef.current?.setAttribute('data-atlas-merge-source', 'true')
+            scheduleWindowTransform()
+          }
+          onTabDragChange?.({
+            sourceWindowId: activeWinId,
+            sessionId: tab.id,
+            title: tab.title,
+            partnerColor: tab.partnerColor,
+            tabCount: 1,
+            clientX: lastClientX,
+            clientY: lastClientY,
+            mode: 'merge',
+            targetWindowId: otherHit.windowId,
+            insertIndex: otherHit.insertIndex,
+          })
+          return
+        }
+
+        mergeTargetWindowId = null
+        mergeTargetInsertIdx = null
+        sectionRef.current?.removeAttribute('data-atlas-merge-source')
+
+        // Stage A2: Single-tab window dragged outside another header smoothly moves the whole window
+        if (sourceTabCount <= 1) {
+          mode = 'move-single'
+          if (wasShowingOverlay) {
+            wasShowingOverlay = false
+            onTabDragChange?.(null)
+          }
+          scheduleWindowTransform()
+          return
+        }
+
+        // Stage A3: Multi-tab window — stay inside header band to reorder, or tear out to spawn a live window immediately!
+        const hRect =
+          headRef.current && typeof headRef.current.getBoundingClientRect === 'function'
+            ? headRef.current.getBoundingClientRect()
+            : null
+        const hasLayoutRect = Boolean(
+          hRect && hRect.width > 0 && hRect.height > 0 && hRect.height <= 120,
+        )
+        const inSourceBand = hasLayoutRect
+          ? lastClientY >= hRect!.top - 26 &&
+            lastClientY <= hRect!.bottom + 30 &&
+            lastClientX >= hRect!.left - 24 &&
+            lastClientX <= hRect!.right + 24
+          : Math.abs(lastDy) <= 36 && Math.abs(lastDx) <= 180
+
+        if (inSourceBand) {
+          mode = 'reorder'
+          tryReorderInSource(lastClientX)
+          if (wasShowingOverlay) {
+            wasShowingOverlay = false
+            onTabDragChange?.(null)
+          }
+          return
+        }
+
+        // Tear-out crossed! Spawn a real floating window right now and hand drag control over to it
+        const spawned = onDetachTab?.(activeWinId, tab.id, {
+          clientX: lastClientX,
+          clientY: lastClientY,
+        })
+        if (spawned && spawned.windowId) {
+          detachedSession = {
+            windowId: spawned.windowId,
+            anchorClientX: lastClientX,
+            anchorClientY: lastClientY,
+            originX: spawned.x,
+            originY: spawned.y,
+            movedAfterDetach: false,
+            el: null,
+          }
+          mode = 'live-detached'
+          setDraggingTabId(null)
+          if (wasShowingOverlay) {
+            wasShowingOverlay = false
+            onTabDragChange?.(null)
+          }
+          return
+        }
+
+        // Fallback when caller does not return synchronous spawn info: preview ghost until pointerup
+        mode = 'detach'
+        wasShowingOverlay = true
+        onTabDragChange?.({
+          sourceWindowId: activeWinId,
+          sessionId: tab.id,
+          title: tab.title,
+          partnerColor: tab.partnerColor,
+          tabCount: 1,
+          clientX: lastClientX,
+          clientY: lastClientY,
+          mode: 'detach',
+          targetWindowId: null,
+          insertIndex: null,
+        })
+      }
+
+      const cleanup = (commit: boolean): void => {
+        clearAllTransforms()
+        setInteracting(false)
+        setDraggingTabId(null)
+        if (wasShowingOverlay) {
+          wasShowingOverlay = false
+          onTabDragChange?.(null)
+        }
+        window.removeEventListener('pointermove', onMove)
+        window.removeEventListener('pointerup', onUp)
+        window.removeEventListener('pointercancel', onCancel)
+        window.removeEventListener('keydown', onEsc)
+        if (activeGestureCleanupRef.current === cancelCleanup) {
+          activeGestureCleanupRef.current = null
+        }
+
+        if (!commit) {
+          // Cancelling (e.g. Escape) after live-detach merges the newly torn-out window cleanly back to source
+          if (detachedSession) {
+            if (onMergeWindow) {
+              onMergeWindow(detachedSession.windowId, activeWinId)
+            } else {
+              onMergeTab?.(detachedSession.windowId, tab.id, activeWinId)
+            }
+          }
+          return
+        }
+        if (!dragActivated) return
+
+        if (detachedSession) {
+          if (mode === 'merge' && mergeTargetWindowId) {
+            if (onMergeWindow) {
+              onMergeWindow(
+                detachedSession.windowId,
+                mergeTargetWindowId,
+                mergeTargetInsertIdx ?? undefined,
+              )
+            } else {
+              onMergeTab?.(
+                detachedSession.windowId,
+                tab.id,
+                mergeTargetWindowId,
+                mergeTargetInsertIdx ?? undefined,
+              )
+            }
+          } else if (detachedSession.movedAfterDetach) {
+            const ddx = lastClientX - detachedSession.anchorClientX
+            const ddy = lastClientY - detachedSession.anchorClientY
+            onUpdateGeometry(detachedSession.windowId, {
+              x: detachedSession.originX + ddx,
+              y: detachedSession.originY + ddy,
+            })
+          }
+          return
+        }
+
+        if (mode === 'merge' && mergeTargetWindowId) {
+          if (sourceTabCount <= 1 && onMergeWindow) {
+            onMergeWindow(activeWinId, mergeTargetWindowId, mergeTargetInsertIdx ?? undefined)
+          } else {
+            onMergeTab?.(
+              activeWinId,
+              tab.id,
+              mergeTargetWindowId,
+              mergeTargetInsertIdx ?? undefined,
+            )
+          }
+        } else if (mode === 'detach') {
+          onDetachTab?.(activeWinId, tab.id, {
+            clientX: lastClientX,
+            clientY: lastClientY,
+          })
+        } else if (mode === 'move-single') {
+          onUpdateGeometry(activeWinId, {
+            x: originX + lastDx,
+            y: originY + lastDy,
+          })
+        }
+      }
+
+      const cancelCleanup = (): void => cleanup(false)
+      const onUp = (upEv: PointerEvent): void => {
+        if (upEv.pointerId !== pointerId) return
+        lastClientX = upEv.clientX
+        lastClientY = upEv.clientY
+        lastDx = upEv.clientX - startX
+        lastDy = upEv.clientY - startY
+        cleanup(true)
+      }
+      const onCancel = (cancelEv: PointerEvent): void => {
+        if (cancelEv.pointerId !== pointerId) return
+        cleanup(false)
+      }
+      const onEsc = (keyEv: KeyboardEvent): void => {
+        if (keyEv.key === 'Escape') {
+          keyEv.preventDefault()
+          cleanup(false)
+        }
+      }
+
+      activeGestureCleanupRef.current = cancelCleanup
+      window.addEventListener('pointermove', onMove)
+      window.addEventListener('pointerup', onUp)
+      window.addEventListener('pointercancel', onCancel)
+      window.addEventListener('keydown', onEsc)
+    },
+    [
+      onFocus,
+      onSelectTab,
+      onCloseTab,
+      onClose,
+      onReorderTab,
+      onDetachTab,
+      onMergeTab,
+      onMergeWindow,
+      onTabDragChange,
+      onUpdateGeometry,
+    ],
   )
 
   const handleResizePointerDown = useCallback(
@@ -1003,7 +1685,8 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       if (event.button !== 0) return
       event.stopPropagation()
       event.preventDefault()
-      onFocus(session.id)
+      const activeWinId = windowIdRef.current
+      onFocus(activeWinId)
 
       activeGestureCleanupRef.current?.()
       const pointerId = event.pointerId
@@ -1021,7 +1704,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         if (!pendingRect) return
         const next = pendingRect
         pendingRect = null
-        onUpdateGeometry(session.id, next)
+        onUpdateGeometry(activeWinId, next)
       }
 
       const onMove = (moveEv: PointerEvent): void => {
@@ -1080,17 +1763,28 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
       window.addEventListener('pointerup', onUp)
       window.addEventListener('pointercancel', onUp)
     },
-    [onFocus, onUpdateGeometry, session.id],
+    [onFocus, onUpdateGeometry],
   )
 
   // ── Attachment Ingestion (file picker, clipboard paste, drag-drop) ──
   const ingestFiles = useCallback(
     async (files: readonly File[]) => {
       if (files.length === 0 || !snapshot.canSend) return
+      const targetSessionId = session.id
       const currentCount = attachmentsRef.current.length
       const remaining = Math.max(0, maxAttachments - currentCount)
       const slice = files.slice(0, remaining)
       if (slice.length === 0) return
+
+      const applyForTarget = (
+        updater: (prev: readonly AtlasPendingAttachment[]) => readonly AtlasPendingAttachment[],
+      ): void => {
+        if (onAttachmentsChange) {
+          onAttachmentsChange(targetSessionId, updater)
+        } else if (sessionRef.current.id === targetSessionId) {
+          setLocalAttachments(updater)
+        }
+      }
 
       const placeholdersPending: AtlasPendingAttachment[] = slice.map((file, i) => ({
         id: `pending-${Date.now()}-${String(i)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1101,7 +1795,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         file,
         status: 'uploading',
       }))
-      updateAttachments(prev => [...prev, ...placeholdersPending])
+      applyForTarget(prev => [...prev, ...placeholdersPending])
 
       await Promise.all(
         slice.map(async (file, idx) => {
@@ -1114,12 +1808,11 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
               existingCount: currentCount + idx,
             })
             uploadControllersRef.current.delete(tempId)
-            const stillPresent = attachmentsRef.current.some(item => item.id === tempId)
-            if (!mountedRef.current || ctrl?.signal.aborted || !stillPresent) {
+            if (!mountedRef.current || ctrl?.signal.aborted) {
               revokeAtlasAttachmentUrls([settled])
               return
             }
-            updateAttachments(prev => {
+            applyForTarget(prev => {
               if (!prev.some(item => item.id === tempId)) {
                 revokeAtlasAttachmentUrls([settled])
                 return prev
@@ -1132,7 +1825,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         }),
       )
     },
-    [uploadAttachmentFile, snapshot.canSend, maxAttachments, updateAttachments],
+    [uploadAttachmentFile, snapshot.canSend, maxAttachments, onAttachmentsChange, session.id],
   )
 
   const handleFileChange = useCallback(
@@ -1351,32 +2044,124 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
         css.floatWin,
         focused && css.focused,
         interacting && css.interacting,
+        mergeDropActive && css.mergeTargetWin,
         win.animateLayout && css.animatingLayout,
         win.justSpawned && css.spawning,
       )}
       style={winStyle}
       data-apsis-atlas-window={session.id}
+      data-atlas-window-id={windowId}
+      data-atlas-tab-count={effectiveTabs.length}
       data-focused={focused ? 'true' : 'false'}
       aria-label={session.title}
-      onPointerDown={() => onFocus(session.id)}
+      onPointerDown={() => onFocus(windowId)}
     >
-      <header className={css.head} onPointerDown={handleHeaderPointerDown}>
-        <div className={css.titleWrap}>
-          <span
-            className={css.dot}
-            style={{ backgroundColor: session.partnerColor }}
-            aria-hidden="true"
-          />
-          <span className={css.title} title={session.title}>
-            {session.title}
-          </span>
-          <span className={css.partnerBadge}>{session.partnerName}</span>
-          {snapshot.running && (
-            <span className={css.livePill} role="status">
-              <span className={css.liveDot} aria-hidden="true" />
-              {t('atlas.window.streaming')}
-            </span>
-          )}
+      <header
+        ref={headRef}
+        className={cx(
+          css.head,
+          isMultiTab && css.headTabbed,
+          mergeDropActive && css.headMergeTarget,
+        )}
+        data-atlas-window-head={windowId}
+        data-atlas-merge-target={mergeDropActive ? 'true' : 'false'}
+        onPointerDown={handleHeaderPointerDown}
+      >
+        <div className={css.tabArea}>
+          <div
+            ref={tabStripRef}
+            className={css.tabStrip}
+            role="tablist"
+            aria-label={t('atlas.window.tabList')}
+            data-atlas-tab-strip="true"
+          >
+            {effectiveTabs.map((tab, idx) => {
+              const isActive = tab.id === session.id
+              const isTabRunning = isActive ? snapshot.running : tab.streaming
+              const isDraggingThis = draggingTabId === tab.id
+              const showInsertBefore = mergeDropActive && mergeInsertIndex === idx
+              const showInsertAfter =
+                mergeDropActive &&
+                idx === effectiveTabs.length - 1 &&
+                (mergeInsertIndex === null ||
+                  mergeInsertIndex === undefined ||
+                  mergeInsertIndex >= effectiveTabs.length)
+              return (
+                <div
+                  key={tab.id}
+                  role="tab"
+                  tabIndex={isActive ? 0 : -1}
+                  aria-selected={isActive}
+                  className={cx(
+                    css.tabItem,
+                    isActive && css.tabItemActive,
+                    !isMultiTab && css.tabItemSingle,
+                    isDraggingThis && css.tabItemDragging,
+                    showInsertBefore && css.tabInsertBefore,
+                    showInsertAfter && css.tabInsertAfter,
+                  )}
+                  data-atlas-tab={tab.id}
+                  data-active={isActive ? 'true' : 'false'}
+                  title={`${tab.title} · ${tab.partnerName}`}
+                  onPointerDown={ev => handleTabPointerDown(ev, tab)}
+                  onAuxClick={ev => {
+                    if (ev.button === 1) {
+                      ev.preventDefault()
+                      ev.stopPropagation()
+                      if (onCloseTab) {
+                        onCloseTab(windowId, tab.id)
+                      } else {
+                        onClose(windowId)
+                      }
+                    }
+                  }}
+                  onKeyDown={ev => {
+                    if (ev.key === 'Enter' || ev.key === ' ') {
+                      ev.preventDefault()
+                      onFocus(windowId)
+                      onSelectTab?.(windowId, tab.id)
+                    }
+                  }}
+                >
+                  {isTabRunning ? (
+                    <span className={css.liveDot} aria-hidden="true" />
+                  ) : (
+                    <span
+                      className={css.tabDot}
+                      style={{ backgroundColor: tab.partnerColor }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className={css.tabTitle}>{tab.title}</span>
+                  {!isMultiTab && (
+                    <span className={css.partnerBadge}>{tab.partnerName}</span>
+                  )}
+                  {!isMultiTab && snapshot.running && (
+                    <span className={css.livePill} role="status">
+                      {t('atlas.window.streaming')}
+                    </span>
+                  )}
+                  {isMultiTab && (
+                    <button
+                      type="button"
+                      className={css.tabCloseBtn}
+                      data-atlas-tab-close="true"
+                      aria-label={t('atlas.window.closeTab', { title: tab.title })}
+                      title={t('atlas.window.closeTab', { title: tab.title })}
+                      onPointerDown={ev => ev.stopPropagation()}
+                      onClick={ev => {
+                        ev.stopPropagation()
+                        onCloseTab?.(windowId, tab.id)
+                      }}
+                    >
+                      {TAB_CLOSE_ICON}
+                    </button>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <div className={css.dragSpacer} data-atlas-drag-spacer="true" aria-hidden="true" />
         </div>
 
         <div className={css.actions}>
@@ -1424,7 +2209,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
             aria-label={t('atlas.window.minimize')}
             onClick={event => {
               event.stopPropagation()
-              onMinimize(session.id)
+              onMinimize(windowId)
             }}
           >
             {MIN_ICON}
@@ -1437,7 +2222,7 @@ export const ApsisAtlasFloatingWindow = memo(function ApsisAtlasFloatingWindow({
             aria-label={t('atlas.window.close')}
             onClick={event => {
               event.stopPropagation()
-              onClose(session.id)
+              onClose(windowId)
             }}
           >
             {CLOSE_ICON}

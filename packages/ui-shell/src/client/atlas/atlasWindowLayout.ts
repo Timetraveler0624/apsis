@@ -27,6 +27,7 @@ export interface AtlasPersistedPreferences {
   readonly kuiperDepth: number
   readonly starStyle?: AtlasStarStyle
   readonly windows: readonly AtlasFloatingWindowState[]
+  readonly focusedWindowId?: string | null
   readonly focusedSessionId: string | null
   readonly zCounter: number
   readonly isTiled: boolean
@@ -39,9 +40,168 @@ export interface AtlasViewportBounds {
   readonly leftInsetPx: number
 }
 
+export function getAtlasWindowId(
+  win: Pick<AtlasFloatingWindowState, 'id' | 'sessionId'>,
+): string {
+  const id = typeof win.id === 'string' ? win.id.trim() : ''
+  return id || win.sessionId
+}
+
+export function getAtlasWindowTabs(
+  win: Pick<AtlasFloatingWindowState, 'tabs' | 'sessionId' | 'activeSessionId'>,
+): readonly string[] {
+  const seen = new Set<string>()
+  const clean: string[] = []
+  if (Array.isArray(win.tabs)) {
+    for (const raw of win.tabs) {
+      if (typeof raw !== 'string') continue
+      const trimmed = raw.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      clean.push(trimmed)
+    }
+  }
+  const activeCandidate =
+    typeof win.activeSessionId === 'string' && win.activeSessionId.trim()
+      ? win.activeSessionId.trim()
+      : typeof win.sessionId === 'string' && win.sessionId.trim()
+        ? win.sessionId.trim()
+        : ''
+  if (clean.length === 0 && activeCandidate) {
+    clean.push(activeCandidate)
+  } else if (activeCandidate && !seen.has(activeCandidate)) {
+    clean.push(activeCandidate)
+  }
+  return clean
+}
+
+export function getAtlasWindowActiveSessionId(
+  win: Pick<AtlasFloatingWindowState, 'tabs' | 'sessionId' | 'activeSessionId'>,
+): string {
+  const tabs = getAtlasWindowTabs(win)
+  const activeCandidate =
+    typeof win.activeSessionId === 'string' && win.activeSessionId.trim()
+      ? win.activeSessionId.trim()
+      : ''
+  if (activeCandidate && tabs.includes(activeCandidate)) return activeCandidate
+  const sessionCandidate = typeof win.sessionId === 'string' ? win.sessionId.trim() : ''
+  if (sessionCandidate && tabs.includes(sessionCandidate)) return sessionCandidate
+  return tabs[0] ?? sessionCandidate
+}
+
+function normalizeAtlasWindow(win: AtlasFloatingWindowState): AtlasFloatingWindowState {
+  const tabs = getAtlasWindowTabs(win)
+  const activeSessionId = getAtlasWindowActiveSessionId(win)
+  const id = getAtlasWindowId(win)
+  return {
+    ...win,
+    id,
+    tabs,
+    activeSessionId,
+    sessionId: activeSessionId,
+  }
+}
+
+function allocateAtlasWindowId(windows: readonly AtlasFloatingWindowState[]): string {
+  let maxNum = 0
+  const used = new Set<string>()
+  for (const w of windows) {
+    const wid = getAtlasWindowId(w)
+    used.add(wid)
+    const match = /^win-(\d+)$/.exec(wid)
+    if (match) {
+      const n = Number(match[1])
+      if (Number.isFinite(n) && n > maxNum) maxNum = n
+    }
+  }
+  let candidate = `win-${maxNum + 1}`
+  let bump = maxNum + 2
+  while (used.has(candidate)) {
+    candidate = `win-${bump}`
+    bump += 1
+  }
+  return candidate
+}
+
+function findWindowIndexByKey(
+  windows: readonly AtlasFloatingWindowState[],
+  windowIdOrSessionId: string,
+): number {
+  const exactIdIdx = windows.findIndex(w => getAtlasWindowId(w) === windowIdOrSessionId)
+  if (exactIdIdx >= 0) return exactIdIdx
+  const activeIdx = windows.findIndex(
+    w => getAtlasWindowActiveSessionId(w) === windowIdOrSessionId,
+  )
+  if (activeIdx >= 0) return activeIdx
+  return windows.findIndex(w => getAtlasWindowTabs(w).includes(windowIdOrSessionId))
+}
+
+export function findAtlasWindowContainingSession(
+  windows: readonly AtlasFloatingWindowState[],
+  sessionId: string,
+): AtlasFloatingWindowState | null {
+  for (const w of windows) {
+    if (getAtlasWindowTabs(w).includes(sessionId)) return w
+  }
+  return null
+}
+
+function pickTopVisibleWindow(
+  windows: readonly AtlasFloatingWindowState[],
+  preferredWindowId?: string | null,
+  preferredSessionId?: string | null,
+): AtlasFloatingWindowState | null {
+  const visible = windows.filter(w => !w.minimized)
+  if (visible.length === 0) return null
+  if (preferredWindowId) {
+    const byId = visible.find(w => getAtlasWindowId(w) === preferredWindowId)
+    if (byId) return byId
+  }
+  if (preferredSessionId) {
+    const bySess = visible.find(w => getAtlasWindowTabs(w).includes(preferredSessionId))
+    if (bySess) return bySess
+  }
+  return [...visible].sort((a, b) => b.z - a.z)[0] ?? null
+}
+
+function resolveFocusAfterMutation(
+  windows: readonly AtlasFloatingWindowState[],
+  prevFocusedWindowId: string | null | undefined,
+  prevFocusedSessionId: string | null,
+): { readonly focusedWindowId: string | null; readonly focusedSessionId: string | null } {
+  const visible = windows.filter(w => !w.minimized)
+  if (visible.length === 0) {
+    return { focusedWindowId: null, focusedSessionId: null }
+  }
+  if (prevFocusedWindowId) {
+    const sameWin = visible.find(w => getAtlasWindowId(w) === prevFocusedWindowId)
+    if (sameWin) {
+      return {
+        focusedWindowId: getAtlasWindowId(sameWin),
+        focusedSessionId: getAtlasWindowActiveSessionId(sameWin),
+      }
+    }
+  }
+  if (prevFocusedSessionId) {
+    const containing = visible.find(w => getAtlasWindowTabs(w).includes(prevFocusedSessionId))
+    if (containing) {
+      return {
+        focusedWindowId: getAtlasWindowId(containing),
+        focusedSessionId: getAtlasWindowActiveSessionId(containing),
+      }
+    }
+  }
+  const top = [...visible].sort((a, b) => b.z - a.z)[0]!
+  return {
+    focusedWindowId: getAtlasWindowId(top),
+    focusedSessionId: getAtlasWindowActiveSessionId(top),
+  }
+}
+
 export function createInitialWindowsLayout(): AtlasWindowsLayoutState {
   return {
     windows: [],
+    focusedWindowId: null,
     focusedSessionId: null,
     zCounter: 20,
     isTiled: false,
@@ -119,11 +279,19 @@ export function resolveTargetAtlasWindowGeometry(
   prev: AtlasWindowsLayoutState,
   sessionId: string,
   viewport: AtlasViewportBounds,
-  options?: { readonly alignRight?: boolean },
+  options?: { readonly alignRight?: boolean; readonly openInNewWindow?: boolean },
 ): Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'> {
-  const existing = prev.windows.find(w => w.sessionId === sessionId)
+  const existing = findAtlasWindowContainingSession(prev.windows, sessionId)
   if (existing) {
-    return clampWindowGeometry(existing, viewport)
+    const clamped = clampWindowGeometry(existing, viewport)
+    return { x: clamped.x, y: clamped.y, w: clamped.w, h: clamped.h }
+  }
+  if (!options?.openInNewWindow) {
+    const host = pickTopVisibleWindow(prev.windows, prev.focusedWindowId, prev.focusedSessionId)
+    if (host) {
+      const clamped = clampWindowGeometry(host, viewport)
+      return { x: clamped.x, y: clamped.y, w: clamped.w, h: clamped.h }
+    }
   }
   const visibleWins = prev.windows.filter(w => !w.minimized)
   return computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
@@ -133,34 +301,49 @@ export function openOrFocusAtlasWindow(
   prev: AtlasWindowsLayoutState,
   sessionId: string,
   viewport: AtlasViewportBounds,
-  options?: { readonly alignRight?: boolean; readonly skipSpawnAnim?: boolean },
+  options?: {
+    readonly alignRight?: boolean
+    readonly skipSpawnAnim?: boolean
+    readonly openInNewWindow?: boolean
+  },
 ): { readonly state: AtlasWindowsLayoutState; readonly autoMinimizedId: string | null } {
-  const existing = prev.windows.find(w => w.sessionId === sessionId)
+  const existing = findAtlasWindowContainingSession(prev.windows, sessionId)
   const nextZ = prev.zCounter + 1
 
+  // Case 1: Session already lives as a tab inside an existing window (visible or minimized).
   if (existing) {
-    // Restoring an already minimized window while at soft cap auto-minimizes the oldest visible one
+    const existingId = getAtlasWindowId(existing)
+    let autoMinimizedWindowId: string | null = null
     let autoMinimizedId: string | null = null
     if (existing.minimized) {
       const visible = prev.windows.filter(w => !w.minimized)
       if (visible.length >= ATLAS_MAX_OPEN_WINDOWS) {
         const oldest = [...visible].sort((a, b) => a.z - b.z)[0]
-        if (oldest) autoMinimizedId = oldest.sessionId
+        if (oldest) {
+          autoMinimizedWindowId = getAtlasWindowId(oldest)
+          autoMinimizedId = getAtlasWindowActiveSessionId(oldest)
+        }
       }
     }
     const clampedGeom = clampWindowGeometry(existing, viewport)
     const nextWindows = prev.windows.map(w => {
-      if (w.sessionId === sessionId) {
+      const wid = getAtlasWindowId(w)
+      if (wid === existingId) {
+        const tabs = getAtlasWindowTabs(w)
         return {
           ...w,
           ...clampedGeom,
+          id: existingId,
+          tabs,
+          activeSessionId: sessionId,
+          sessionId,
           minimized: false,
           z: nextZ,
           animateLayout: false,
           justSpawned: false,
         }
       }
-      if (autoMinimizedId && w.sessionId === autoMinimizedId) {
+      if (autoMinimizedWindowId && wid === autoMinimizedWindowId) {
         return { ...w, minimized: true, animateLayout: false }
       }
       return w
@@ -169,6 +352,7 @@ export function openOrFocusAtlasWindow(
       state: {
         ...prev,
         windows: nextWindows,
+        focusedWindowId: existingId,
         focusedSessionId: sessionId,
         zCounter: nextZ,
       },
@@ -176,17 +360,59 @@ export function openOrFocusAtlasWindow(
     }
   }
 
+  // Case 2: Browser-style default — append as a new tab inside the focused/topmost visible window.
+  if (!options?.openInNewWindow) {
+    const host = pickTopVisibleWindow(prev.windows, prev.focusedWindowId, prev.focusedSessionId)
+    if (host) {
+      const hostId = getAtlasWindowId(host)
+      const nextWindows = prev.windows.map(w => {
+        const wid = getAtlasWindowId(w)
+        if (wid !== hostId) return { ...w, justSpawned: false }
+        const tabs = getAtlasWindowTabs(w)
+        const nextTabs = tabs.includes(sessionId) ? tabs : [...tabs, sessionId]
+        return {
+          ...w,
+          id: hostId,
+          tabs: nextTabs,
+          activeSessionId: sessionId,
+          sessionId,
+          z: nextZ,
+          justSpawned: false,
+        }
+      })
+      return {
+        state: {
+          ...prev,
+          windows: nextWindows,
+          focusedWindowId: hostId,
+          focusedSessionId: sessionId,
+          zCounter: nextZ,
+        },
+        autoMinimizedId: null,
+      }
+    }
+  }
+
+  // Case 3: No visible floating window exists (or explicit `openInNewWindow`) -> spawn a new window.
   const visibleWins = prev.windows.filter(w => !w.minimized)
+  let autoMinimizedWindowId: string | null = null
   let autoMinimizedId: string | null = null
   if (visibleWins.length >= ATLAS_MAX_OPEN_WINDOWS) {
     const oldest = [...visibleWins].sort((a, b) => a.z - b.z)[0]
-    if (oldest) autoMinimizedId = oldest.sessionId
+    if (oldest) {
+      autoMinimizedWindowId = getAtlasWindowId(oldest)
+      autoMinimizedId = getAtlasWindowActiveSessionId(oldest)
+    }
   }
 
   const { x, y, w, h } = computeDefaultAtlasWindowGeometry(visibleWins.length, viewport, options)
+  const newWinId = allocateAtlasWindowId(prev.windows)
 
   const spawned: AtlasFloatingWindowState = {
+    id: newWinId,
     sessionId,
+    tabs: [sessionId],
+    activeSessionId: sessionId,
     x,
     y,
     w,
@@ -197,16 +423,18 @@ export function openOrFocusAtlasWindow(
     animateLayout: false,
   }
 
-  const updatedPrev = prev.windows.map(win =>
-    autoMinimizedId && win.sessionId === autoMinimizedId
+  const updatedPrev = prev.windows.map(win => {
+    const wid = getAtlasWindowId(win)
+    return autoMinimizedWindowId && wid === autoMinimizedWindowId
       ? { ...win, minimized: true, animateLayout: false }
-      : { ...win, justSpawned: false },
-  )
+      : { ...win, justSpawned: false }
+  })
 
   return {
     state: {
       ...prev,
       windows: [...updatedPrev, spawned],
+      focusedWindowId: newWinId,
       focusedSessionId: sessionId,
       zCounter: nextZ,
       // Opening a brand-new window clears tiled state so the user can re-tile cleanly
@@ -219,38 +447,504 @@ export function openOrFocusAtlasWindow(
 
 export function focusAtlasWindow(
   prev: AtlasWindowsLayoutState,
-  sessionId: string,
+  windowIdOrSessionId: string,
 ): AtlasWindowsLayoutState {
-  const target = prev.windows.find(w => w.sessionId === sessionId)
-  if (!target) return prev
-  if (prev.focusedSessionId === sessionId && target.z === prev.zCounter) return prev
+  const idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0) return prev
+  const target = prev.windows[idx]!
+  const targetId = getAtlasWindowId(target)
+  const targetActive = getAtlasWindowActiveSessionId(target)
+  if (
+    prev.focusedWindowId === targetId &&
+    prev.focusedSessionId === targetActive &&
+    target.z === prev.zCounter
+  ) {
+    return prev
+  }
   const nextZ = prev.zCounter + 1
   return {
     ...prev,
     zCounter: nextZ,
-    focusedSessionId: sessionId,
-    windows: prev.windows.map(w =>
-      w.sessionId === sessionId ? { ...w, z: nextZ, justSpawned: false } : w,
+    focusedWindowId: targetId,
+    focusedSessionId: targetActive,
+    windows: prev.windows.map((w, i) =>
+      i === idx
+        ? {
+            ...w,
+            id: targetId,
+            activeSessionId: targetActive,
+            sessionId: targetActive,
+            z: nextZ,
+            justSpawned: false,
+          }
+        : w,
     ),
+  }
+}
+
+export function activateAtlasWindowTab(
+  prev: AtlasWindowsLayoutState,
+  windowIdOrSessionId: string,
+  sessionId: string,
+): AtlasWindowsLayoutState {
+  const idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0) return prev
+  const target = prev.windows[idx]!
+  const tabs = getAtlasWindowTabs(target)
+  if (!tabs.includes(sessionId)) return prev
+  const targetId = getAtlasWindowId(target)
+  const currentActive = getAtlasWindowActiveSessionId(target)
+  if (
+    currentActive === sessionId &&
+    !target.minimized &&
+    prev.focusedWindowId === targetId &&
+    prev.focusedSessionId === sessionId &&
+    target.z === prev.zCounter
+  ) {
+    return prev
+  }
+  const nextZ = prev.zCounter + 1
+  return {
+    ...prev,
+    zCounter: nextZ,
+    focusedWindowId: targetId,
+    focusedSessionId: sessionId,
+    windows: prev.windows.map((w, i) =>
+      i === idx
+        ? {
+            ...w,
+            id: targetId,
+            tabs,
+            activeSessionId: sessionId,
+            sessionId,
+            minimized: false,
+            z: nextZ,
+            justSpawned: false,
+          }
+        : w,
+    ),
+  }
+}
+
+export function closeAtlasWindowTab(
+  prev: AtlasWindowsLayoutState,
+  windowIdOrSessionId: string,
+  sessionId: string,
+): AtlasWindowsLayoutState {
+  let idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0 || !getAtlasWindowTabs(prev.windows[idx]!).includes(sessionId)) {
+    idx = prev.windows.findIndex(w => getAtlasWindowTabs(w).includes(sessionId))
+  }
+  if (idx < 0) return prev
+
+  const target = prev.windows[idx]!
+  const targetId = getAtlasWindowId(target)
+  const tabs = getAtlasWindowTabs(target)
+  const tabIdx = tabs.indexOf(sessionId)
+  if (tabIdx < 0) return prev
+
+  if (tabs.length <= 1) {
+    return closeAtlasWindow(prev, targetId)
+  }
+
+  const remainingTabs = tabs.filter(sid => sid !== sessionId)
+  const currentActive = getAtlasWindowActiveSessionId(target)
+  const nextActive =
+    currentActive === sessionId
+      ? (remainingTabs[Math.min(tabIdx, remainingTabs.length - 1)] ?? remainingTabs[0]!)
+      : currentActive
+
+  const nextWindows = prev.windows.map((w, i) =>
+    i === idx
+      ? {
+          ...w,
+          id: targetId,
+          tabs: remainingTabs,
+          activeSessionId: nextActive,
+          sessionId: nextActive,
+          justSpawned: false,
+        }
+      : w,
+  )
+
+  const focus =
+    prev.focusedWindowId === targetId || prev.focusedSessionId === sessionId
+      ? {
+          focusedWindowId: target.minimized
+            ? resolveFocusAfterMutation(nextWindows, null, null).focusedWindowId
+            : targetId,
+          focusedSessionId: target.minimized
+            ? resolveFocusAfterMutation(nextWindows, null, null).focusedSessionId
+            : nextActive,
+        }
+      : {
+          focusedWindowId: prev.focusedWindowId ?? null,
+          focusedSessionId: prev.focusedSessionId,
+        }
+
+  return {
+    ...prev,
+    windows: nextWindows,
+    focusedWindowId: focus.focusedWindowId,
+    focusedSessionId: focus.focusedSessionId,
+  }
+}
+
+export function closeAtlasSessionTab(
+  prev: AtlasWindowsLayoutState,
+  sessionId: string,
+): AtlasWindowsLayoutState {
+  const host = findAtlasWindowContainingSession(prev.windows, sessionId)
+  if (!host) return prev
+  return closeAtlasWindowTab(prev, getAtlasWindowId(host), sessionId)
+}
+
+export function reorderAtlasWindowTab(
+  prev: AtlasWindowsLayoutState,
+  windowIdOrSessionId: string,
+  sessionId: string,
+  targetIndex: number,
+): AtlasWindowsLayoutState {
+  const idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0) return prev
+  const target = prev.windows[idx]!
+  const tabs = getAtlasWindowTabs(target)
+  const fromIdx = tabs.indexOf(sessionId)
+  if (fromIdx < 0 || tabs.length < 2) return prev
+  const clampedTarget = clamp(Math.round(targetIndex), 0, tabs.length - 1)
+  if (fromIdx === clampedTarget) return prev
+
+  const reordered = [...tabs]
+  reordered.splice(fromIdx, 1)
+  reordered.splice(clampedTarget, 0, sessionId)
+  const targetId = getAtlasWindowId(target)
+  const activeSessionId = getAtlasWindowActiveSessionId(target)
+
+  return {
+    ...prev,
+    windows: prev.windows.map((w, i) =>
+      i === idx
+        ? {
+            ...w,
+            id: targetId,
+            tabs: reordered,
+            activeSessionId,
+            sessionId: activeSessionId,
+          }
+        : w,
+    ),
+  }
+}
+
+export function detachAtlasWindowTab(
+  prev: AtlasWindowsLayoutState,
+  sourceWindowIdOrSessionId: string,
+  sessionId: string,
+  targetRect: {
+    readonly x: number
+    readonly y: number
+    readonly w?: number
+    readonly h?: number
+  },
+  viewport: AtlasViewportBounds,
+): {
+  readonly state: AtlasWindowsLayoutState
+  readonly newWindowId: string | null
+  readonly autoMinimizedId: string | null
+} {
+  let srcIdx = findWindowIndexByKey(prev.windows, sourceWindowIdOrSessionId)
+  if (srcIdx < 0 || !getAtlasWindowTabs(prev.windows[srcIdx]!).includes(sessionId)) {
+    srcIdx = prev.windows.findIndex(w => getAtlasWindowTabs(w).includes(sessionId))
+  }
+  if (srcIdx < 0) {
+    return { state: prev, newWindowId: null, autoMinimizedId: null }
+  }
+
+  const srcWin = prev.windows[srcIdx]!
+  const srcId = getAtlasWindowId(srcWin)
+  const srcTabs = getAtlasWindowTabs(srcWin)
+  const tabIdx = srcTabs.indexOf(sessionId)
+  // Detaching only applies when source window holds at least 2 tabs.
+  if (tabIdx < 0 || srcTabs.length < 2) {
+    return { state: prev, newWindowId: null, autoMinimizedId: null }
+  }
+
+  const remainingTabs = srcTabs.filter(sid => sid !== sessionId)
+  const currentSrcActive = getAtlasWindowActiveSessionId(srcWin)
+  const nextSrcActive =
+    currentSrcActive === sessionId
+      ? (remainingTabs[Math.min(tabIdx, remainingTabs.length - 1)] ?? remainingTabs[0]!)
+      : currentSrcActive
+
+  const visibleWins = prev.windows.filter(w => !w.minimized)
+  let autoMinimizedWindowId: string | null = null
+  let autoMinimizedId: string | null = null
+  if (visibleWins.length >= ATLAS_MAX_OPEN_WINDOWS) {
+    const candidates = visibleWins.filter(w => getAtlasWindowId(w) !== srcId)
+    const oldest = [...(candidates.length > 0 ? candidates : visibleWins)].sort(
+      (a, b) => a.z - b.z,
+    )[0]
+    if (oldest) {
+      autoMinimizedWindowId = getAtlasWindowId(oldest)
+      autoMinimizedId = getAtlasWindowActiveSessionId(oldest)
+    }
+  }
+
+  const nextZ = prev.zCounter + 1
+  const newWindowId = allocateAtlasWindowId(prev.windows)
+  const desiredW = targetRect.w ?? srcWin.w
+  const desiredH = targetRect.h ?? srcWin.h
+  const bottomSafeMargin = 54
+  const minComfortH = Math.min(desiredH, Math.max(ATLAS_MIN_WINDOW_H, 420))
+  const maxSafeX = Math.max(
+    Math.max(74, viewport.leftInsetPx),
+    Math.round(viewport.width - desiredW - ATLAS_DEFAULT_WIN_RIGHT_GAP),
+  )
+  const safeX = clamp(Math.round(targetRect.x), Math.max(74, viewport.leftInsetPx), maxSafeX)
+  const maxSafeY = Math.max(60, Math.round(viewport.height - minComfortH - bottomSafeMargin))
+  const safeY = clamp(Math.round(targetRect.y), 60, maxSafeY)
+  const availHFromY = Math.max(
+    ATLAS_MIN_WINDOW_H,
+    Math.round(viewport.height - safeY - bottomSafeMargin),
+  )
+  const safeH = Math.min(desiredH, availHFromY)
+  const clamped = clampWindowGeometry(
+    {
+      x: safeX,
+      y: safeY,
+      w: desiredW,
+      h: safeH,
+      z: nextZ,
+    },
+    viewport,
+  )
+
+  const detachedWindow: AtlasFloatingWindowState = {
+    id: newWindowId,
+    sessionId,
+    tabs: [sessionId],
+    activeSessionId: sessionId,
+    x: clamped.x,
+    y: clamped.y,
+    w: clamped.w,
+    h: clamped.h,
+    z: nextZ,
+    minimized: false,
+    animateLayout: false,
+    justSpawned: false,
+  }
+
+  const nextWindows = prev.windows.map((w, i) => {
+    const wid = getAtlasWindowId(w)
+    const isAutoMin = autoMinimizedWindowId !== null && wid === autoMinimizedWindowId
+    if (i === srcIdx) {
+      return {
+        ...w,
+        id: srcId,
+        tabs: remainingTabs,
+        activeSessionId: nextSrcActive,
+        sessionId: nextSrcActive,
+        minimized: isAutoMin ? true : w.minimized,
+        animateLayout: false,
+        justSpawned: false,
+      }
+    }
+    if (isAutoMin) {
+      return { ...w, minimized: true, animateLayout: false, justSpawned: false }
+    }
+    return { ...w, justSpawned: false }
+  })
+
+  return {
+    state: {
+      ...prev,
+      windows: [...nextWindows, detachedWindow],
+      focusedWindowId: newWindowId,
+      focusedSessionId: sessionId,
+      zCounter: nextZ,
+      isTiled: false,
+      preTileSnapshot: null,
+    },
+    newWindowId,
+    autoMinimizedId,
+  }
+}
+
+export function mergeAtlasWindowTab(
+  prev: AtlasWindowsLayoutState,
+  sourceWindowIdOrSessionId: string,
+  sessionId: string,
+  targetWindowIdOrSessionId: string,
+  insertIndex?: number,
+): AtlasWindowsLayoutState {
+  let srcIdx = findWindowIndexByKey(prev.windows, sourceWindowIdOrSessionId)
+  if (srcIdx < 0 || !getAtlasWindowTabs(prev.windows[srcIdx]!).includes(sessionId)) {
+    srcIdx = prev.windows.findIndex(w => getAtlasWindowTabs(w).includes(sessionId))
+  }
+  const dstIdx = findWindowIndexByKey(prev.windows, targetWindowIdOrSessionId)
+  if (srcIdx < 0 || dstIdx < 0 || srcIdx === dstIdx) return prev
+
+  const srcWin = prev.windows[srcIdx]!
+  const dstWin = prev.windows[dstIdx]!
+  const srcId = getAtlasWindowId(srcWin)
+  const dstId = getAtlasWindowId(dstWin)
+  if (srcId === dstId) return prev
+
+  const srcTabs = getAtlasWindowTabs(srcWin)
+  const tabIdx = srcTabs.indexOf(sessionId)
+  if (tabIdx < 0) return prev
+
+  const remainingSrcTabs = srcTabs.filter(sid => sid !== sessionId)
+  const srcWillClose = remainingSrcTabs.length === 0
+  const currentSrcActive = getAtlasWindowActiveSessionId(srcWin)
+  const nextSrcActive =
+    currentSrcActive === sessionId
+      ? (remainingSrcTabs[Math.min(tabIdx, remainingSrcTabs.length - 1)] ??
+        remainingSrcTabs[0] ??
+        '')
+      : currentSrcActive
+
+  const dstTabs = getAtlasWindowTabs(dstWin).filter(sid => sid !== sessionId)
+  const safeInsertIdx =
+    insertIndex !== undefined && Number.isFinite(insertIndex)
+      ? clamp(Math.round(insertIndex), 0, dstTabs.length)
+      : dstTabs.length
+  const nextDstTabs = [...dstTabs]
+  nextDstTabs.splice(safeInsertIdx, 0, sessionId)
+
+  const nextZ = prev.zCounter + 1
+  const nextWindows: AtlasFloatingWindowState[] = []
+  for (let i = 0; i < prev.windows.length; i += 1) {
+    const w = prev.windows[i]!
+    if (i === srcIdx) {
+      if (srcWillClose) continue
+      nextWindows.push({
+        ...w,
+        id: srcId,
+        tabs: remainingSrcTabs,
+        activeSessionId: nextSrcActive,
+        sessionId: nextSrcActive,
+        justSpawned: false,
+      })
+      continue
+    }
+    if (i === dstIdx) {
+      nextWindows.push({
+        ...w,
+        id: dstId,
+        tabs: nextDstTabs,
+        activeSessionId: sessionId,
+        sessionId,
+        minimized: false,
+        z: nextZ,
+        justSpawned: false,
+      })
+      continue
+    }
+    nextWindows.push({ ...w, justSpawned: false })
+  }
+
+  return {
+    ...prev,
+    windows: nextWindows,
+    focusedWindowId: dstId,
+    focusedSessionId: sessionId,
+    zCounter: nextZ,
+    isTiled: srcWillClose ? false : prev.isTiled,
+    preTileSnapshot: srcWillClose ? null : prev.preTileSnapshot,
+  }
+}
+
+/**
+ * Merges every tab of `sourceWindowIdOrSessionId` (in order) into `targetWindowIdOrSessionId`
+ * at `insertIndex`, activating the source window's active tab and closing the now-empty source.
+ */
+export function mergeAtlasWindowAllTabs(
+  prev: AtlasWindowsLayoutState,
+  sourceWindowIdOrSessionId: string,
+  targetWindowIdOrSessionId: string,
+  insertIndex?: number,
+): AtlasWindowsLayoutState {
+  const srcIdx = findWindowIndexByKey(prev.windows, sourceWindowIdOrSessionId)
+  const dstIdx = findWindowIndexByKey(prev.windows, targetWindowIdOrSessionId)
+  if (srcIdx < 0 || dstIdx < 0 || srcIdx === dstIdx) return prev
+
+  const srcWin = prev.windows[srcIdx]!
+  const dstWin = prev.windows[dstIdx]!
+  const srcId = getAtlasWindowId(srcWin)
+  const dstId = getAtlasWindowId(dstWin)
+  if (srcId === dstId) return prev
+
+  const srcTabs = getAtlasWindowTabs(srcWin)
+  if (srcTabs.length === 0) return prev
+  const srcActive = getAtlasWindowActiveSessionId(srcWin)
+  const srcSet = new Set(srcTabs)
+  const dstBaseTabs = getAtlasWindowTabs(dstWin).filter(sid => !srcSet.has(sid))
+  const safeInsertIdx =
+    insertIndex !== undefined && Number.isFinite(insertIndex)
+      ? clamp(Math.round(insertIndex), 0, dstBaseTabs.length)
+      : dstBaseTabs.length
+  const nextDstTabs = [...dstBaseTabs]
+  nextDstTabs.splice(safeInsertIdx, 0, ...srcTabs)
+
+  const nextZ = prev.zCounter + 1
+  const nextWindows: AtlasFloatingWindowState[] = []
+  for (let i = 0; i < prev.windows.length; i += 1) {
+    const w = prev.windows[i]!
+    if (i === srcIdx) continue
+    if (i === dstIdx) {
+      nextWindows.push({
+        ...w,
+        id: dstId,
+        tabs: nextDstTabs,
+        activeSessionId: srcActive,
+        sessionId: srcActive,
+        minimized: false,
+        z: nextZ,
+        justSpawned: false,
+      })
+      continue
+    }
+    nextWindows.push({ ...w, justSpawned: false })
+  }
+
+  return {
+    ...prev,
+    windows: nextWindows,
+    focusedWindowId: dstId,
+    focusedSessionId: srcActive,
+    zCounter: nextZ,
+    isTiled: false,
+    preTileSnapshot: null,
   }
 }
 
 export function minimizeAtlasWindow(
   prev: AtlasWindowsLayoutState,
-  sessionId: string,
+  windowIdOrSessionId: string,
 ): AtlasWindowsLayoutState {
-  const nextWindows = prev.windows.map(w =>
-    w.sessionId === sessionId ? { ...w, minimized: true, animateLayout: false } : w,
+  const idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0) return prev
+  const target = prev.windows[idx]!
+  const targetId = getAtlasWindowId(target)
+  const nextWindows = prev.windows.map((w, i) =>
+    i === idx ? { ...w, id: targetId, minimized: true, animateLayout: false } : w,
   )
   const hasVisible = nextWindows.some(w => !w.minimized)
-  const nextFocused =
-    prev.focusedSessionId === sessionId
-      ? ([...nextWindows].filter(w => !w.minimized).sort((a, b) => b.z - a.z)[0]?.sessionId ?? null)
-      : prev.focusedSessionId
+  const wasFocused =
+    prev.focusedWindowId === targetId ||
+    (prev.focusedSessionId !== null && getAtlasWindowTabs(target).includes(prev.focusedSessionId))
+  const focus = wasFocused
+    ? resolveFocusAfterMutation(nextWindows, null, null)
+    : {
+        focusedWindowId: prev.focusedWindowId ?? null,
+        focusedSessionId: prev.focusedSessionId,
+      }
   return {
     ...prev,
     windows: nextWindows,
-    focusedSessionId: nextFocused,
+    focusedWindowId: focus.focusedWindowId,
+    focusedSessionId: focus.focusedSessionId,
     isTiled: hasVisible ? prev.isTiled : false,
     preTileSnapshot: hasVisible ? prev.preTileSnapshot : null,
   }
@@ -258,18 +952,28 @@ export function minimizeAtlasWindow(
 
 export function closeAtlasWindow(
   prev: AtlasWindowsLayoutState,
-  sessionId: string,
+  windowIdOrSessionId: string,
 ): AtlasWindowsLayoutState {
-  const nextWindows = prev.windows.filter(w => w.sessionId !== sessionId)
+  const idx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (idx < 0) return prev
+  const target = prev.windows[idx]!
+  const targetId = getAtlasWindowId(target)
+  const nextWindows = prev.windows.filter((_, i) => i !== idx)
   const hasVisible = nextWindows.some(w => !w.minimized)
-  const nextFocused =
-    prev.focusedSessionId === sessionId
-      ? ([...nextWindows].filter(w => !w.minimized).sort((a, b) => b.z - a.z)[0]?.sessionId ?? null)
-      : prev.focusedSessionId
+  const wasFocused =
+    prev.focusedWindowId === targetId ||
+    (prev.focusedSessionId !== null && getAtlasWindowTabs(target).includes(prev.focusedSessionId))
+  const focus = wasFocused
+    ? resolveFocusAfterMutation(nextWindows, null, null)
+    : {
+        focusedWindowId: prev.focusedWindowId ?? null,
+        focusedSessionId: prev.focusedSessionId,
+      }
   return {
     ...prev,
     windows: nextWindows,
-    focusedSessionId: nextFocused,
+    focusedWindowId: focus.focusedWindowId,
+    focusedSessionId: focus.focusedSessionId,
     isTiled: hasVisible ? prev.isTiled : false,
     preTileSnapshot: hasVisible ? prev.preTileSnapshot : null,
   }
@@ -280,6 +984,7 @@ export function closeAllAtlasWindows(prev: AtlasWindowsLayoutState): AtlasWindow
   return {
     ...prev,
     windows: [],
+    focusedWindowId: null,
     focusedSessionId: null,
     isTiled: false,
     preTileSnapshot: null,
@@ -297,13 +1002,15 @@ export function clearTiledState(prev: AtlasWindowsLayoutState): AtlasWindowsLayo
 
 export function updateAtlasWindowGeometry(
   prev: AtlasWindowsLayoutState,
-  sessionId: string,
+  windowIdOrSessionId: string,
   nextRect: Partial<Pick<AtlasWindowGeometry, 'x' | 'y' | 'w' | 'h'>>,
   viewport: AtlasViewportBounds,
 ): AtlasWindowsLayoutState {
+  const targetIdx = findWindowIndexByKey(prev.windows, windowIdOrSessionId)
+  if (targetIdx < 0) return prev
   let changed = false
-  const nextWindows = prev.windows.map(win => {
-    if (win.sessionId !== sessionId) return win
+  const nextWindows = prev.windows.map((win, idx) => {
+    if (idx !== targetIdx) return win
     const clamped = clampWindowGeometry(
       {
         x: nextRect.x ?? win.x,
@@ -368,7 +1075,8 @@ export function toggleTileAtlasWindows(
     const snap = prev.preTileSnapshot
     let maxRestoredZ = prev.zCounter
     const restoredWindows = prev.windows.map(win => {
-      const saved = snap[win.sessionId]
+      const wid = getAtlasWindowId(win)
+      const saved = snap[wid] ?? snap[win.sessionId]
       if (!saved) return win
       if (saved.z > maxRestoredZ) maxRestoredZ = saved.z
       return {
@@ -391,7 +1099,8 @@ export function toggleTileAtlasWindows(
       state: {
         ...prev,
         windows: restoredWindows,
-        focusedSessionId: topVisible?.sessionId ?? null,
+        focusedWindowId: topVisible ? getAtlasWindowId(topVisible) : null,
+        focusedSessionId: topVisible ? getAtlasWindowActiveSessionId(topVisible) : null,
         zCounter: maxRestoredZ,
         isTiled: false,
         preTileSnapshot: null,
@@ -399,10 +1108,10 @@ export function toggleTileAtlasWindows(
     }
   }
 
-  // Snapshot pre-tile layout and compute tidy reachable grid
+  // Snapshot pre-tile layout keyed by stable window container ID and compute tidy reachable grid
   const snapshot: Record<string, AtlasWindowGeometry> = {}
   for (const win of openWins) {
-    snapshot[win.sessionId] = { x: win.x, y: win.y, w: win.w, h: win.h, z: win.z }
+    snapshot[getAtlasWindowId(win)] = { x: win.x, y: win.y, w: win.w, h: win.h, z: win.z }
   }
 
   const leftPad = Math.max(86, viewport.leftInsetPx + 4)
@@ -424,7 +1133,10 @@ export function toggleTileAtlasWindows(
     Math.floor((availH - gap * (effectiveRows - 1)) / effectiveRows),
   )
 
-  const posById = new Map<string, { readonly x: number; readonly y: number; readonly w: number; readonly h: number }>()
+  const posById = new Map<
+    string,
+    { readonly x: number; readonly y: number; readonly w: number; readonly h: number }
+  >()
   const visibleSlots = cols * effectiveRows
   openWins.forEach((win, i) => {
     const slot = i % visibleSlots
@@ -433,11 +1145,17 @@ export function toggleTileAtlasWindows(
     const r = Math.floor(slot / cols)
     const rawX = leftPad + c * (cellW + gap) + overflowLayer * 22
     const rawY = topPad + r * (cellH + gap) + overflowLayer * 28
-    const clampedW = Math.min(cellW, Math.max(ATLAS_MIN_WINDOW_W, viewport.width - leftPad - rightPad))
-    const clampedH = Math.min(cellH, Math.max(ATLAS_MIN_WINDOW_H, viewport.height - topPad - bottomPad))
+    const clampedW = Math.min(
+      cellW,
+      Math.max(ATLAS_MIN_WINDOW_W, viewport.width - leftPad - rightPad),
+    )
+    const clampedH = Math.min(
+      cellH,
+      Math.max(ATLAS_MIN_WINDOW_H, viewport.height - topPad - bottomPad),
+    )
     const maxX = Math.max(leftPad, viewport.width - clampedW - 12)
     const maxY = Math.max(topPad, viewport.height - Math.min(clampedH, 120) - bottomPad)
-    posById.set(win.sessionId, {
+    posById.set(getAtlasWindowId(win), {
       x: clamp(Math.round(rawX), leftPad, maxX),
       y: clamp(Math.round(rawY), topPad, maxY),
       w: clampedW,
@@ -446,7 +1164,7 @@ export function toggleTileAtlasWindows(
   })
 
   const tiledWindows = prev.windows.map(win => {
-    const nextPos = posById.get(win.sessionId)
+    const nextPos = posById.get(getAtlasWindowId(win))
     if (!nextPos) return win
     return {
       ...win,
@@ -472,17 +1190,46 @@ export function pruneClosedOrMissingWindows(
   prev: AtlasWindowsLayoutState,
   validActiveSessionIds: ReadonlySet<string>,
 ): AtlasWindowsLayoutState {
-  const filtered = prev.windows.filter(w => validActiveSessionIds.has(w.sessionId))
-  if (filtered.length === prev.windows.length) return prev
-  const hasVisible = filtered.some(w => !w.minimized)
-  const nextFocused =
+  let changed = false
+  const nextWindows: AtlasFloatingWindowState[] = []
+
+  for (const win of prev.windows) {
+    const tabs = getAtlasWindowTabs(win)
+    const validTabs = tabs.filter(sid => validActiveSessionIds.has(sid))
+    if (validTabs.length === 0) {
+      changed = true
+      continue
+    }
+    const curActive = getAtlasWindowActiveSessionId(win)
+    const nextActive = validTabs.includes(curActive) ? curActive : validTabs[0]!
+    if (validTabs.length !== tabs.length || nextActive !== curActive) {
+      changed = true
+      nextWindows.push({
+        ...win,
+        id: getAtlasWindowId(win),
+        tabs: validTabs,
+        activeSessionId: nextActive,
+        sessionId: nextActive,
+      })
+    } else {
+      nextWindows.push(win)
+    }
+  }
+
+  if (!changed) return prev
+  const hasVisible = nextWindows.some(w => !w.minimized)
+  const focus = resolveFocusAfterMutation(
+    nextWindows,
+    prev.focusedWindowId,
     prev.focusedSessionId && validActiveSessionIds.has(prev.focusedSessionId)
       ? prev.focusedSessionId
-      : ([...filtered].filter(w => !w.minimized).sort((a, b) => b.z - a.z)[0]?.sessionId ?? null)
+      : null,
+  )
   return {
     ...prev,
-    windows: filtered,
-    focusedSessionId: nextFocused,
+    windows: nextWindows,
+    focusedWindowId: focus.focusedWindowId,
+    focusedSessionId: focus.focusedSessionId,
     isTiled: hasVisible ? prev.isTiled : false,
     preTileSnapshot: hasVisible ? prev.preTileSnapshot : null,
   }
@@ -508,18 +1255,20 @@ function parseSavedWindowsPayload(
   parsed: Partial<AtlasPersistedPreferences> | null,
 ): {
   readonly windows: readonly AtlasFloatingWindowState[]
+  readonly focusedWindowId: string | null
   readonly focusedSessionId: string | null
   readonly zCounter: number
   readonly isTiled: boolean
   readonly preTileSnapshot: AtlasTileSnapshot | null
 } {
   const windows: AtlasFloatingWindowState[] = []
+  const seenSessions = new Set<string>()
+  const usedWindowIds = new Set<string>()
+
   if (parsed && Array.isArray(parsed.windows)) {
     for (const rawWin of parsed.windows) {
       if (!rawWin || typeof rawWin !== 'object') continue
       if (
-        typeof rawWin.sessionId !== 'string' ||
-        !rawWin.sessionId.trim() ||
         typeof rawWin.x !== 'number' ||
         typeof rawWin.y !== 'number' ||
         typeof rawWin.w !== 'number' ||
@@ -527,22 +1276,63 @@ function parseSavedWindowsPayload(
       ) {
         continue
       }
-      windows.push({
-        sessionId: rawWin.sessionId,
-        x: Math.round(rawWin.x),
-        y: Math.round(rawWin.y),
-        w: Math.max(ATLAS_MIN_WINDOW_W, Math.round(rawWin.w)),
-        h: Math.max(ATLAS_MIN_WINDOW_H, Math.round(rawWin.h)),
-        z: typeof rawWin.z === 'number' && Number.isFinite(rawWin.z) ? Math.round(rawWin.z) : 20,
-        minimized: Boolean(rawWin.minimized),
-      })
+
+      // Accept both v2 multi-tab (`tabs`, `activeSessionId`, `id`) and legacy v1 (`sessionId`) records.
+      const rawTabs: string[] = []
+      if (Array.isArray(rawWin.tabs)) {
+        for (const item of rawWin.tabs) {
+          if (typeof item !== 'string') continue
+          const sid = item.trim()
+          if (!sid || seenSessions.has(sid)) continue
+          seenSessions.add(sid)
+          rawTabs.push(sid)
+        }
+      }
+      const fallbackSid =
+        typeof rawWin.activeSessionId === 'string' && rawWin.activeSessionId.trim()
+          ? rawWin.activeSessionId.trim()
+          : typeof rawWin.sessionId === 'string' && rawWin.sessionId.trim()
+            ? rawWin.sessionId.trim()
+            : ''
+      if (rawTabs.length === 0) {
+        if (!fallbackSid || seenSessions.has(fallbackSid)) continue
+        seenSessions.add(fallbackSid)
+        rawTabs.push(fallbackSid)
+      }
+
+      const activeSessionId =
+        fallbackSid && rawTabs.includes(fallbackSid) ? fallbackSid : rawTabs[0]!
+
+      const candidateId =
+        typeof rawWin.id === 'string' && rawWin.id.trim() ? rawWin.id.trim() : ''
+      const resolvedId =
+        candidateId && !usedWindowIds.has(candidateId)
+          ? candidateId
+          : allocateAtlasWindowId(windows)
+      usedWindowIds.add(resolvedId)
+
+      windows.push(
+        normalizeAtlasWindow({
+          id: resolvedId,
+          sessionId: activeSessionId,
+          tabs: rawTabs,
+          activeSessionId,
+          x: Math.round(rawWin.x),
+          y: Math.round(rawWin.y),
+          w: Math.max(ATLAS_MIN_WINDOW_W, Math.round(rawWin.w)),
+          h: Math.max(ATLAS_MIN_WINDOW_H, Math.round(rawWin.h)),
+          z:
+            typeof rawWin.z === 'number' && Number.isFinite(rawWin.z) ? Math.round(rawWin.z) : 20,
+          minimized: Boolean(rawWin.minimized),
+        }),
+      )
     }
   }
 
   let preTileSnapshot: AtlasTileSnapshot | null = null
   if (parsed?.preTileSnapshot && typeof parsed.preTileSnapshot === 'object') {
     const cleanSnap: Record<string, AtlasWindowGeometry> = {}
-    for (const [sid, geom] of Object.entries(parsed.preTileSnapshot)) {
+    for (const [key, geom] of Object.entries(parsed.preTileSnapshot)) {
       if (
         geom &&
         typeof geom === 'object' &&
@@ -552,7 +1342,7 @@ function parseSavedWindowsPayload(
         typeof geom.h === 'number' &&
         typeof geom.z === 'number'
       ) {
-        cleanSnap[sid] = {
+        cleanSnap[key] = {
           x: Math.round(geom.x),
           y: Math.round(geom.y),
           w: Math.max(ATLAS_MIN_WINDOW_W, Math.round(geom.w)),
@@ -564,10 +1354,25 @@ function parseSavedWindowsPayload(
     if (Object.keys(cleanSnap).length > 0) preTileSnapshot = cleanSnap
   }
 
-  const isTiled = Boolean(parsed?.isTiled) && preTileSnapshot !== null && windows.some(w => !w.minimized)
+  const rawFocusedWinId =
+    typeof parsed?.focusedWindowId === 'string' && parsed.focusedWindowId.trim()
+      ? parsed.focusedWindowId.trim()
+      : null
+  const rawFocusedSessionId =
+    typeof parsed?.focusedSessionId === 'string' && parsed.focusedSessionId.trim()
+      ? parsed.focusedSessionId.trim()
+      : null
+  const resolvedFocus =
+    windows.length > 0
+      ? resolveFocusAfterMutation(windows, rawFocusedWinId, rawFocusedSessionId)
+      : { focusedWindowId: null, focusedSessionId: rawFocusedSessionId }
+
+  const isTiled =
+    Boolean(parsed?.isTiled) && preTileSnapshot !== null && windows.some(w => !w.minimized)
   return {
     windows,
-    focusedSessionId: typeof parsed?.focusedSessionId === 'string' ? parsed.focusedSessionId : null,
+    focusedWindowId: resolvedFocus.focusedWindowId,
+    focusedSessionId: resolvedFocus.focusedSessionId,
     zCounter:
       typeof parsed?.zCounter === 'number' && Number.isFinite(parsed.zCounter)
         ? Math.max(20, Math.round(parsed.zCounter))
@@ -597,6 +1402,7 @@ export function loadAtlasPreferences(
     kuiperDepth: 48,
     starStyle: 'volumetric',
     windows: [],
+    focusedWindowId: null,
     focusedSessionId: null,
     zCounter: 20,
     isTiled: false,
@@ -633,8 +1439,10 @@ export function loadAtlasPreferences(
     try {
       const rawTab = winStore.getItem(ATLAS_TAB_WINDOWS_STORAGE_KEY)
       if (rawTab) {
-        const parsed = JSON.parse(rawTab) as Partial<AtlasPersistedPreferences> | null
-        if (parsed && parsed.version === 1) winParsed = parsed
+        const parsed = JSON.parse(rawTab) as (Partial<AtlasPersistedPreferences> & { readonly version?: unknown }) | null
+        if (parsed && (parsed.version === 1 || parsed.version === 2)) {
+          winParsed = parsed
+        }
       }
     } catch {
       // Ignore corrupt tab storage
@@ -668,15 +1476,23 @@ export function saveAtlasPreferences(
         ? storage
         : (defaultTabStorage() ?? sharedStore)
 
-  const cleanWindows = prefs.windows.map(w => ({
-    sessionId: w.sessionId,
-    x: Math.round(w.x),
-    y: Math.round(w.y),
-    w: Math.round(w.w),
-    h: Math.round(w.h),
-    z: Math.round(w.z),
-    minimized: Boolean(w.minimized),
-  }))
+  const cleanWindows = prefs.windows.map(w => {
+    const id = getAtlasWindowId(w)
+    const tabs = getAtlasWindowTabs(w)
+    const activeSessionId = getAtlasWindowActiveSessionId(w)
+    return {
+      id,
+      sessionId: activeSessionId,
+      tabs,
+      activeSessionId,
+      x: Math.round(w.x),
+      y: Math.round(w.y),
+      w: Math.round(w.w),
+      h: Math.round(w.h),
+      z: Math.round(w.z),
+      minimized: Boolean(w.minimized),
+    }
+  })
 
   if (sharedStore) {
     try {
@@ -701,6 +1517,7 @@ export function saveAtlasPreferences(
         JSON.stringify({
           version: 1,
           windows: cleanWindows,
+          focusedWindowId: prefs.focusedWindowId ?? null,
           focusedSessionId: prefs.focusedSessionId,
           zCounter: prefs.zCounter,
           isTiled: prefs.isTiled,

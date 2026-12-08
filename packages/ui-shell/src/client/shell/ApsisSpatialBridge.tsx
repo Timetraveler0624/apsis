@@ -1311,6 +1311,7 @@ export function useSpatialShellBridge({
       const targetGeom = resolveTargetAtlasWindowGeometry(
         {
           windows: savedPrefs.windows,
+          focusedWindowId: savedPrefs.focusedWindowId ?? null,
           focusedSessionId: savedPrefs.focusedSessionId,
           zCounter: savedPrefs.zCounter,
           isTiled: savedPrefs.isTiled,

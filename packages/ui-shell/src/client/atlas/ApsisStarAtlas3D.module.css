@@ -378,6 +378,39 @@
     margin: var(--apsis-space-1) 0;
   }
 
+  .popWinGroup {
+    padding: var(--apsis-space-1) 0;
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    margin-bottom: var(--apsis-space-1);
+  }
+
+  .popWinGroupHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+  }
+
+  .popTabItem {
+    padding-left: var(--apsis-space-3);
+  }
+
+  .popTabItemActive {
+    color: var(--apsis-text-strong);
+    font-weight: 500;
+  }
+
+  .popActiveDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: 0 0 auto;
+  }
+
   /* ── Bottom Telemetry, Kuiper Depth Slider & Minimized Window Dock ── */
   .hudBottom {
     position: absolute;
@@ -524,6 +557,16 @@
     color: var(--apsis-text-strong);
   }
 
+  .dockTabBadge {
+    font-size: var(--apsis-type-xs);
+    font-family: var(--apsis-font-mono);
+    padding: 0 var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-muted);
+    flex: 0 0 auto;
+  }
+
   /* ── Floating Windows Layer ── */
   .floatingLayer {
     position: absolute;
@@ -531,6 +574,46 @@
     z-index: var(--apsis-z-panel-float);
     pointer-events: none;
     overflow: hidden;
+  }
+
+  .tabDragGhost {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: calc(var(--apsis-z-dialog) + 2);
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    max-width: var(--apsis-atlas-tab-ghost-max-w);
+    padding: var(--apsis-atlas-chip-lg-pad);
+    border-radius: var(--apsis-radius-md);
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-strong);
+    will-change: transform;
+  }
+
+  .tabDragGhostMerge {
+    box-shadow: var(--apsis-glass-elevation), var(--apsis-atlas-tab-drop-shadow);
+  }
+
+  .tabDragGhostTitle {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1 1 auto;
+    font-weight: 500;
+  }
+
+  .tabDragGhostHint {
+    flex: 0 0 auto;
+    font-size: var(--apsis-type-xs);
+    padding: var(--apsis-atlas-badge-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-atlas-warm-pill-bg);
+    color: var(--apsis-warm);
+    white-space: nowrap;
   }
 
   /* ── Hover Body Tooltip (GPU transform-positioned via ref, zero mousemove re-renders) ── */

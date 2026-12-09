@@ -49,6 +49,8 @@ const HIGH_TRUST_PRESETS = new Set<string>([
   'auto',
 ])
 
+const WORKSPACE_WRITE_CAUTION_PRESETS = new Set<string>(['workspace-write'])
+
 const PRESET_LOCALE_KEY: Readonly<Record<string, ApsisShellLocaleKey>> = {
   'read-only': 'permission.readOnly',
   'workspace-write': 'permission.workspaceWrite',
@@ -58,14 +60,32 @@ const PRESET_LOCALE_KEY: Readonly<Record<string, ApsisShellLocaleKey>> = {
   auto: 'permission.autoReview',
 }
 
+const PRESET_DESC_LOCALE_KEY: Readonly<Record<string, ApsisShellLocaleKey>> = {
+  'read-only': 'permission.readOnlyDesc',
+  'workspace-write': 'permission.workspaceWriteDesc',
+  'full-access': 'permission.fullAccessDesc',
+  'danger-full-access': 'permission.fullAccessDesc',
+}
+
 /**
- * Matches DSH `PermissionPresetService.Config` defaults (`workspace-write`, `danger-full-access`)
+ * Matches DSH `PermissionPresetService.Config` defaults (`danger-full-access`, `workspace-write`)
  * without fabricating host-unsupported presets like `read-only` or inactive `auto`.
  */
 export const DEFAULT_PERMISSION_PRESETS: readonly PermissionPresetOptionLike[] = Object.freeze([
-  { value: 'workspace-write' },
   { value: 'danger-full-access' },
+  { value: 'workspace-write' },
 ])
+
+/**
+ * Returns true when `presetValue` activates the DSH `workspace-write` sandbox,
+ * which on Windows writes persistent Low Mandatory Level & custom ACL entries
+ * onto the workspace directory and therefore warrants explicit amber highlight
+ * and risk confirmation.
+ */
+export function isWorkspaceWriteCautionPreset(presetValue: string | null | undefined): boolean {
+  if (typeof presetValue !== 'string') return false
+  return WORKSPACE_WRITE_CAUTION_PRESETS.has(presetValue.trim().toLowerCase())
+}
 
 /**
  * Returns true when `presetValue` represents a high-trust permission tier
@@ -86,6 +106,20 @@ export function resolvePermissionPresetLabel(
   const key = PRESET_LOCALE_KEY[option.value.trim().toLowerCase()]
   if (key) return t(key)
   return option.name?.trim() || option.value
+}
+
+/**
+ * Resolves a localized description for a permission preset value, falling back
+ * to the host-supplied description for custom or extension presets.
+ */
+export function resolvePermissionPresetDescription(
+  option: PermissionPresetOptionLike,
+  t: ShellTranslate,
+): string | undefined {
+  const key = PRESET_DESC_LOCALE_KEY[option.value.trim().toLowerCase()]
+  if (key) return t(key)
+  const desc = option.description?.trim()
+  return desc && desc.length > 0 ? desc : undefined
 }
 
 function extractCommandFailureMessage(result: unknown): string | null {
@@ -142,6 +176,23 @@ const SHIELD_ICON = (
   </svg>
 )
 
+const SHIELD_CAUTION_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.shieldIcon}
+    aria-hidden="true"
+  >
+    <path d="M8 2.25 13 4.25v3.8c0 2.95-2.05 5.15-5 5.95-2.95-.8-5-3-5-5.95v-3.8L8 2.25Z" />
+    <path d="M8 5.5v3" />
+    <circle cx="8" cy="10.8" r="0.65" fill="currentColor" stroke="none" />
+  </svg>
+)
+
 const SHIELD_ALERT_ICON = (
   <svg
     viewBox="0 0 16 16"
@@ -193,9 +244,10 @@ export interface ApsisPermissionShieldProps {
  *
  * - Returns `null` in `'chat'` mode or when `currentValue` is unavailable.
  * - Renders strictly the presets advertised by the host catalog (never fabricating
- *   unsupported options like `read-only`), surfaces warm-amber emphasis and a
- *   crystal-glass confirmation modal for high-trust tiers, and never pretends a
- *   switch succeeded before the host accepts and confirms via projection.
+ *   unsupported options like `read-only`), keeps default `danger-full-access` calm,
+ *   surfaces warm-amber emphasis and a crystal-glass risk confirmation modal when
+ *   switching to or running in `workspace-write`, and never pretends a switch
+ *   succeeded before the host accepts and confirms via projection.
  */
 export function ApsisPermissionShield({
   modeKind,
@@ -334,7 +386,7 @@ export function ApsisPermissionShield({
     (option: PermissionPresetOptionLike) => {
       setOpen(false)
       if (option.value === currentValue) return
-      if (isHighTrustPermissionPreset(option.value)) {
+      if (isWorkspaceWriteCautionPreset(option.value)) {
         setConfirmPreset(option)
         return
       }
@@ -343,14 +395,14 @@ export function ApsisPermissionShield({
     [currentValue, submitPreset],
   )
 
-  const handleConfirmHighTrust = useCallback(() => {
+  const handleConfirmCaution = useCallback(() => {
     if (!confirmPreset) return
     const chosen = confirmPreset.value
     setConfirmPreset(null)
     void submitPreset(chosen)
   }, [confirmPreset, submitPreset])
 
-  const handleCancelHighTrust = useCallback(() => {
+  const handleCancelCaution = useCallback(() => {
     setConfirmPreset(null)
     triggerRef.current?.focus()
   }, [])
@@ -376,9 +428,10 @@ export function ApsisPermissionShield({
     selectableOptions.find(opt => opt.value === currentValue) ?? { value: currentValue }
   const currentLabel = resolvePermissionPresetLabel(currentOption, t)
   const highTrust = isHighTrustPermissionPreset(currentValue)
+  const caution = isWorkspaceWriteCautionPreset(currentValue)
   const disabled = locked || submitting
-  const tooltip = highTrust
-    ? `${currentLabel} · ${t('permission.highTrustHint')}`
+  const tooltip = caution
+    ? `${currentLabel} · ${t('permission.workspaceWriteRiskHint')}`
     : `${t('permission.label')} · ${currentLabel}`
 
   const btnClass = className ? `${styles.shieldBtn} ${className}` : styles.shieldBtn
@@ -397,6 +450,7 @@ export function ApsisPermissionShield({
         data-permission-value={currentValue}
         data-pending-preset={pendingPreset ?? undefined}
         data-high-trust={highTrust ? 'true' : 'false'}
+        data-caution={caution ? 'true' : 'false'}
         aria-label={`${t('permission.label')}: ${currentLabel}`}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -406,7 +460,7 @@ export function ApsisPermissionShield({
         disabled={disabled}
         onClick={() => setOpen(v => !v)}
       >
-        {SHIELD_ICON}
+        {caution ? SHIELD_CAUTION_ICON : SHIELD_ICON}
         <span>{currentLabel}</span>
       </button>
 
@@ -452,7 +506,9 @@ export function ApsisPermissionShield({
           selectableOptions.map(option => {
             const selected = option.value === currentValue
             const optionHighTrust = isHighTrustPermissionPreset(option.value)
+            const optionCaution = isWorkspaceWriteCautionPreset(option.value)
             const label = resolvePermissionPresetLabel(option, t)
+            const description = resolvePermissionPresetDescription(option, t)
             return (
               <button
                 key={option.value}
@@ -462,6 +518,7 @@ export function ApsisPermissionShield({
                 data-apsis-permission-option={option.value}
                 data-selected={selected ? 'true' : 'false'}
                 data-high-trust={optionHighTrust ? 'true' : 'false'}
+                data-caution={optionCaution ? 'true' : 'false'}
                 className={styles.menuItem}
                 disabled={disabled}
                 onClick={() => handleChooseOption(option)}
@@ -469,8 +526,8 @@ export function ApsisPermissionShield({
                 <span className={styles.menuDot} aria-hidden="true" />
                 <span className={styles.menuItemBody}>
                   <span className={styles.menuItemTitle}>{label}</span>
-                  {option.description ? (
-                    <span className={styles.menuItemDesc}>{option.description}</span>
+                  {description ? (
+                    <span className={styles.menuItemDesc}>{description}</span>
                   ) : null}
                 </span>
               </button>
@@ -478,9 +535,9 @@ export function ApsisPermissionShield({
           })
         )}
 
-        {highTrust ? (
+        {caution ? (
           <div className={styles.warnHint} data-apsis-permission-warn-hint="true">
-            {t('permission.highTrustHint')}
+            {t('permission.workspaceWriteRiskHint')}
           </div>
         ) : null}
 
@@ -508,7 +565,7 @@ export function ApsisPermissionShield({
               data-apsis-theme={dialogTheme}
               onMouseDown={event => {
                 if (event.target === event.currentTarget) {
-                  handleCancelHighTrust()
+                  handleCancelCaution()
                 }
               }}
             >
@@ -523,17 +580,17 @@ export function ApsisPermissionShield({
               >
                 <h2 id={dialogTitleId} className={styles.dialogTitle}>
                   {SHIELD_ALERT_ICON}
-                  <span>{t('permission.confirmTitle')}</span>
+                  <span>{t('permission.workspaceConfirmTitle')}</span>
                 </h2>
                 <p id={dialogDescId} className={styles.dialogDesc}>
-                  {t('permission.confirmDesc', { name: confirmLabel })}
+                  {t('permission.workspaceConfirmDesc', { name: confirmLabel })}
                 </p>
                 <div className={styles.dialogActions}>
                   <button
                     type="button"
                     className={styles.dialogCancelBtn}
                     data-apsis-permission-cancel="true"
-                    onClick={handleCancelHighTrust}
+                    onClick={handleCancelCaution}
                   >
                     {t('permission.confirmCancel')}
                   </button>
@@ -542,7 +599,7 @@ export function ApsisPermissionShield({
                     className={styles.dialogAcceptBtn}
                     data-apsis-permission-accept="true"
                     disabled={disabled}
-                    onClick={handleConfirmHighTrust}
+                    onClick={handleConfirmCaution}
                   >
                     {t('permission.confirmAccept')}
                   </button>

@@ -220,6 +220,16 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
 
+        // Default execution permission preset must be `danger-full-access` (no silent Windows ACL / Low-IL mutation)
+        const sandboxPolicySvc = getService('sandboxPolicy') as { defaultMode?: string } | undefined
+        const approvalSvc = getService('approval') as { config?: { policy?: string } } | undefined
+        const permissionPresetsSvc = getService('permissionPresets') as
+          | { defaultPreset?: string }
+          | undefined
+        expect(sandboxPolicySvc?.defaultMode).toBe('danger-full-access')
+        expect(approvalSvc?.config?.policy).toBe('never')
+        expect(permissionPresetsSvc?.defaultPreset).toBe('danger-full-access')
+
         // W-08: Verify DSH native feedback & official DeepSeek log/package/telemetry upload plugins are disabled
         for (const forbiddenService of [
           'messageFeedback',

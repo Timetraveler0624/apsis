@@ -26,6 +26,19 @@
   config:
     default: apsis-task
 
+# Default new sessions to `danger-full-access` (zero-restriction) so Windows users do not silently
+# incur upstream DSH `windows-acl` persistent Low Mandatory Level / ACL mutations on everyday
+# folders. Explicit `DSH_PERMISSION_MODE` env overrides and per-session `/permission` switches
+# continue to work unchanged without patching DSH's `permission` preset table.
+- id: sandbox-policy
+  config:
+    mode: !!js process.env.DSH_PERMISSION_MODE ?? 'danger-full-access'
+    workspaceRoot: !!js process.cwd()
+
+- id: approval
+  config:
+    policy: !!js "(process.env.DSH_PERMISSION_MODE ?? 'danger-full-access') === 'danger-full-access' ? 'never' : 'ask'"
+
 # Keep `id: web` and local free `http` web_fetch permanently active, and pin searchProvider to `apsis-auto`
 # to prevent multi-provider WEB_PROVIDER_AMBIGUOUS errors while preserving native Settings picker compatibility.
 - id: web

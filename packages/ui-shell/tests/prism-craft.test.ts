@@ -39,6 +39,7 @@ import {
   isHighTrustPermissionPreset,
   isMessageInLastTurn,
   isRegenerateToolTurnForbiddenError,
+  isWorkspaceWriteCautionPreset,
   LONG_CODE_FOLD_MIN_LINES,
   MIN_EDGE_OUTLINE_TURNS,
   MODEL_EFFORT_STORAGE_KEY,
@@ -1348,46 +1349,62 @@ describe('2. hysteresis-slider.ts & ApsisModelEffortPicker', () => {
 // 3. Mode-Conditional Permission Shield (`ApsisPermissionShield`)
 // ---------------------------------------------------------------------------
 
-describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & confirmation gate', () => {
-  it('returns null in chat mode and renders warm-amber warning state for high-trust presets in task/creator modes', () => {
+describe('3. ApsisPermissionShield: chat-mode hide, calm full-access default & workspace-write caution gate', () => {
+  it('returns null in chat mode, keeps danger-full-access calm, and highlights workspace-write with risk warning', () => {
     expect(isHighTrustPermissionPreset('danger-full-access')).toBe(true)
     expect(isHighTrustPermissionPreset('full-access')).toBe(true)
     expect(isHighTrustPermissionPreset('auto-review')).toBe(true)
     expect(isHighTrustPermissionPreset('auto')).toBe(true)
     expect(isHighTrustPermissionPreset('workspace-write')).toBe(false)
 
+    expect(isWorkspaceWriteCautionPreset('workspace-write')).toBe(true)
+    expect(isWorkspaceWriteCautionPreset('danger-full-access')).toBe(false)
+    expect(isWorkspaceWriteCautionPreset('read-only')).toBe(false)
+
     const chatHtml = renderToStaticMarkup(
       createElement(ApsisPermissionShield, {
         modeKind: 'chat',
-        currentValue: 'workspace-write',
+        currentValue: 'danger-full-access',
         t: tZh,
       }),
     )
     expect(chatHtml).toBe('')
 
-    const taskWarnHtml = renderToStaticMarkup(
+    const taskCalmHtml = renderToStaticMarkup(
       createElement(ApsisPermissionShield, {
         modeKind: 'task',
         currentValue: 'danger-full-access',
         t: tZh,
       }),
     )
+    expect(taskCalmHtml).toContain('data-apsis-permission-shield="true"')
+    expect(taskCalmHtml).toContain('data-caution="false"')
+    expect(taskCalmHtml).toContain(tZh('permission.fullAccess'))
+    expect(taskCalmHtml).not.toContain(tZh('permission.workspaceWriteRiskHint'))
+
+    const taskWarnHtml = renderToStaticMarkup(
+      createElement(ApsisPermissionShield, {
+        modeKind: 'task',
+        currentValue: 'workspace-write',
+        t: tZh,
+      }),
+    )
     expect(taskWarnHtml).toContain('data-apsis-permission-shield="true"')
-    expect(taskWarnHtml).toContain('data-high-trust="true"')
-    expect(taskWarnHtml).toContain(tZh('permission.fullAccess'))
-    expect(taskWarnHtml).toContain(tZh('permission.highTrustHint'))
+    expect(taskWarnHtml).toContain('data-caution="true"')
+    expect(taskWarnHtml).toContain(tZh('permission.workspaceWrite'))
+    expect(taskWarnHtml).toContain(tZh('permission.workspaceWriteRiskHint'))
   })
 
-  it('requires secondary confirmation dialog for high-trust presets and dispatches /permission <preset> on accept', async () => {
+  it('requires risk confirmation dialog when switching to workspace-write and allows direct switch back to danger-full-access', async () => {
     await withTestDom(async ({ doc }) => {
       // M7: Default presets strictly match DSH defaults (no fabricated read-only or inactive auto)
       expect(DEFAULT_PERMISSION_PRESETS.map(p => p.value)).toEqual([
-        'workspace-write',
         'danger-full-access',
+        'workspace-write',
       ])
 
       const projections = makeMutableProjectionHook({
-        permissions: { currentValue: 'workspace-write' },
+        permissions: { currentValue: 'danger-full-access' },
       })
       const runCommand = vi.fn(async (_sessionId: string, cmd: string) => {
         const nextPreset = cmd.replace('/permission ', '').trim()
@@ -1412,9 +1429,9 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
         hooks,
         resolveT: () => tZh,
         getPermissionOptions: () => [
+          { value: 'danger-full-access' },
           { value: 'workspace-write' },
           { value: 'auto' },
-          { value: 'danger-full-access' },
         ],
         runCommand,
       })
@@ -1434,22 +1451,26 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       })
 
       const trigger = container.querySelector('[data-apsis-permission-shield="true"]')!
-      expect(trigger.getAttribute('data-high-trust')).toBe('false')
+      expect(trigger.getAttribute('data-caution')).toBe('false')
 
-      // Open menu: host-unsupported `read-only` is NOT shown; danger-full-access requires confirmation dialog
+      // Open menu: host-unsupported `read-only` is NOT shown; workspace-write shows risk confirmation dialog
       act(() => {
         trigger.click()
       })
       expect(doc.body.querySelector('[data-apsis-permission-option="read-only"]')).toBeNull()
-      const fullAccessOpt = doc.body.querySelector(
-        '[data-apsis-permission-option="danger-full-access"]',
+      const workspaceOpt = doc.body.querySelector(
+        '[data-apsis-permission-option="workspace-write"]',
       )!
+      expect(workspaceOpt.getAttribute('data-caution')).toBe('true')
+      expect(workspaceOpt.textContent).toContain(tZh('permission.workspaceWriteDesc'))
       act(() => {
-        fullAccessOpt.click()
+        workspaceOpt.click()
       })
       const dialog = doc.body.querySelector('[data-apsis-permission-confirm="true"]')
       expect(dialog).not.toBeNull()
       expect(dialog!.getAttribute('role')).toBe('alertdialog')
+      expect(dialog!.textContent).toContain(tZh('permission.workspaceConfirmTitle'))
+      expect(dialog!.textContent).toContain('Low')
       expect(runCommand).toHaveBeenCalledTimes(0)
 
       // Cancel aborts without calling command
@@ -1459,33 +1480,36 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       expect(doc.body.querySelector('[data-apsis-permission-confirm="true"]')).toBeNull()
       expect(runCommand).toHaveBeenCalledTimes(0)
 
-      // Pick auto and confirm -> dispatches /permission auto and confirms via projection
+      // Pick workspace-write and confirm -> dispatches /permission workspace-write and highlights in caution state
       act(() => {
         trigger.click()
       })
       act(() => {
-        doc.body.querySelector('[data-apsis-permission-option="auto"]')!.click()
+        doc.body.querySelector('[data-apsis-permission-option="workspace-write"]')!.click()
       })
       const confirmBtn = doc.body.querySelector('[data-apsis-permission-accept="true"]')!
       await act(async () => {
         confirmBtn.click()
         await Promise.resolve()
       })
-      expect(runCommand).toHaveBeenLastCalledWith('s_perm_1', '/permission auto')
-      expect(trigger.getAttribute('data-high-trust')).toBe('true')
+      expect(runCommand).toHaveBeenLastCalledWith('s_perm_1', '/permission workspace-write')
+      expect(trigger.getAttribute('data-caution')).toBe('true')
       expect(container.querySelector('[data-apsis-permission-error="true"]')).toBeNull()
 
-      // Switch back to non-high-trust workspace-write directly without confirmation modal
+      // Switch back to danger-full-access directly without confirmation modal
       act(() => {
         trigger.click()
       })
+      expect(doc.body.querySelector('[data-apsis-permission-warn-hint="true"]')?.textContent).toBe(
+        tZh('permission.workspaceWriteRiskHint'),
+      )
       await act(async () => {
-        doc.body.querySelector('[data-apsis-permission-option="workspace-write"]')!.click()
+        doc.body.querySelector('[data-apsis-permission-option="danger-full-access"]')!.click()
         await Promise.resolve()
       })
-      expect(runCommand).toHaveBeenLastCalledWith('s_perm_1', '/permission workspace-write')
+      expect(runCommand).toHaveBeenLastCalledWith('s_perm_1', '/permission danger-full-access')
       expect(doc.body.querySelector('[data-apsis-permission-confirm="true"]')).toBeNull()
-      expect(trigger.getAttribute('data-high-trust')).toBe('false')
+      expect(trigger.getAttribute('data-caution')).toBe('false')
 
       // Switching to a chat-mode session hides the slot completely (returns null)
       const chatHooks = createApsisStoreHooks({
@@ -1514,7 +1538,7 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
             sessionId: 's_chat_only',
             useSession: makeSelectorHook({ blank: false, running: false }),
             useProjection: makeProjectionHook({
-              permissions: { currentValue: 'workspace-write' },
+              permissions: { currentValue: 'danger-full-access' },
             }),
           }),
         )
@@ -1551,7 +1575,7 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
         })
 
       const sessionCommandSpy = vi.fn(async (cmd: string) => {
-        if (cmd === '/permission danger-full-access') {
+        if (cmd === '/permission workspace-write') {
           // DSH returns ok:true with inner result.kind === 'error' when rejecting a preset
           return {
             ok: true,
@@ -1592,11 +1616,11 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
 
       // Verify runHostSessionCommand throws on inner result.kind === 'error'
       await expect(
-        runHostSessionCommand(hostCtx, 's_m7', '/permission danger-full-access'),
+        runHostSessionCommand(hostCtx, 's_m7', '/permission workspace-write'),
       ).rejects.toThrow('permission switch denied by policy')
 
       const projections = makeMutableProjectionHook({
-        permissions: { currentValue: 'workspace-write' },
+        permissions: { currentValue: 'danger-full-access' },
       })
       const hooks = createApsisStoreHooks({
         agentProfile: {
@@ -1639,7 +1663,8 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       })
 
       const trigger = container.querySelector('[data-apsis-permission-shield="true"]')!
-      expect(trigger.getAttribute('data-permission-value')).toBe('workspace-write')
+      expect(trigger.getAttribute('data-permission-value')).toBe('danger-full-access')
+      expect(trigger.getAttribute('data-caution')).toBe('false')
 
       // Open popover: dynamically populated from host catalog (strictly workspace-write & danger-full-access, zero read-only)
       await act(async () => {
@@ -1650,9 +1675,9 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       expect(doc.body.querySelector('[data-apsis-permission-option="workspace-write"]')).not.toBeNull()
       expect(doc.body.querySelector('[data-apsis-permission-option="danger-full-access"]')).not.toBeNull()
 
-      // Attempt danger-full-access -> confirm -> host returns result.kind === 'error' -> displays error alert & keeps workspace-write
+      // Attempt workspace-write -> confirm -> host returns result.kind === 'error' -> displays error alert & keeps danger-full-access
       act(() => {
-        doc.body.querySelector('[data-apsis-permission-option="danger-full-access"]')!.click()
+        doc.body.querySelector('[data-apsis-permission-option="workspace-write"]')!.click()
       })
       await act(async () => {
         doc.body.querySelector('[data-apsis-permission-accept="true"]')!.click()
@@ -1661,8 +1686,8 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       const err1 = container.querySelector('[data-apsis-permission-error="true"]')
       expect(err1).not.toBeNull()
       expect(err1!.textContent).toContain('permission switch denied by policy')
-      expect(trigger.getAttribute('data-permission-value')).toBe('workspace-write')
-      expect(trigger.getAttribute('data-high-trust')).toBe('false')
+      expect(trigger.getAttribute('data-permission-value')).toBe('danger-full-access')
+      expect(trigger.getAttribute('data-caution')).toBe('false')
 
       // Host emits `permission-presets/catalog-changed` adding `'auto'` -> catalog refreshes dynamically
       await act(async () => {
@@ -1671,20 +1696,17 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       })
       expect(catalogSpy).toHaveBeenCalledTimes(2)
 
-      // Pick `auto` & confirm -> command returns ok:true, but host projection NEVER updates -> times out & reports error!
+      // Pick `auto` -> command returns ok:true, but host projection NEVER updates -> times out & reports error!
       act(() => {
         trigger.click()
       })
-      act(() => {
-        doc.body.querySelector('[data-apsis-permission-option="auto"]')!.click()
-      })
       await act(async () => {
-        doc.body.querySelector('[data-apsis-permission-accept="true"]')!.click()
+        doc.body.querySelector('[data-apsis-permission-option="auto"]')!.click()
         await Promise.resolve()
       })
-      // Still displays actual host projection (`workspace-write`), NEVER optimistically fakes `auto`!
-      expect(trigger.getAttribute('data-permission-value')).toBe('workspace-write')
-      expect(trigger.getAttribute('data-high-trust')).toBe('false')
+      // Still displays actual host projection (`danger-full-access`), NEVER optimistically fakes `auto`!
+      expect(trigger.getAttribute('data-permission-value')).toBe('danger-full-access')
+      expect(trigger.getAttribute('data-caution')).toBe('false')
 
       await act(async () => {
         vi.advanceTimersByTime(500)
@@ -1693,7 +1715,7 @@ describe('3. ApsisPermissionShield: chat-mode hide, amber high-trust tint & conf
       const err2 = container.querySelector('[data-apsis-permission-error="true"]')
       expect(err2).not.toBeNull()
       expect(err2!.getAttribute('role')).toBe('alert')
-      expect(trigger.getAttribute('data-permission-value')).toBe('workspace-write')
+      expect(trigger.getAttribute('data-permission-value')).toBe('danger-full-access')
 
       controller.dispose()
       act(() => {

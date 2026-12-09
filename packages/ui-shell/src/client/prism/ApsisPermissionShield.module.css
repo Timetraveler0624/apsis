@@ -29,14 +29,14 @@
     color: var(--apsis-text);
   }
 
-  .shieldBtn[data-high-trust='true'] {
+  .shieldBtn[data-caution='true'] {
     background: var(--apsis-shield-warn-fill);
     box-shadow: var(--apsis-shield-warn-ring);
     color: var(--apsis-warn);
   }
 
-  .shieldBtn[data-high-trust='true']:hover:not(:disabled),
-  .shieldBtn[data-high-trust='true'][aria-expanded='true'] {
+  .shieldBtn[data-caution='true']:hover:not(:disabled),
+  .shieldBtn[data-caution='true'][aria-expanded='true'] {
     background: var(--apsis-warn-fill);
     color: var(--apsis-warn);
   }
@@ -59,7 +59,7 @@
   }
 
   .menuPopover {
-    width: var(--apsis-popover-w-vial);
+    width: var(--apsis-popover-w-model);
     gap: 2px;
   }
 
@@ -104,7 +104,7 @@
     color: var(--apsis-text-strong);
   }
 
-  .menuItem[data-high-trust='true'] .menuItemTitle {
+  .menuItem[data-caution='true'] .menuItemTitle {
     color: var(--apsis-warn);
   }
 

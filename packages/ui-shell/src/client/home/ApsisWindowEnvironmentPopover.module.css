@@ -19,6 +19,7 @@
     gap: var(--apsis-chip-gap);
     cursor: pointer;
     user-select: none;
+    -webkit-app-region: no-drag;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
       color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -65,6 +66,7 @@
     box-sizing: border-box;
     font-family: var(--apsis-font-sans);
     color: var(--apsis-text);
+    -webkit-app-region: no-drag;
   }
 
   .header {

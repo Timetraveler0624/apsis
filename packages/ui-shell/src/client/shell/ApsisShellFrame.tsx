@@ -1537,41 +1537,6 @@ export function ApsisShellView({
                 (!isAtlasPosture && rightbarMode === 'fullscreen'),
             )}
           >
-            {(leadingMounted || (isSpatialRail && sidebarCollapsed)) && (
-              <div
-                className={cx(css.leading, isSpatialRail && css.leadingHidden)}
-                data-apsis-slot="shell.leading"
-                aria-hidden={isSpatialRail || undefined}
-                {...inertProp(isSpatialRail || (isDrawer && drawerOpen))}
-              >
-                {leadingContent}
-              </div>
-            )}
-
-            {effectivePosture === 'home' &&
-              homeOverlaySlot !== undefined &&
-              homeOverlaySlot !== null && (
-                <div className={css.homeOverlayHost} data-apsis-slot="home-overlay">
-                  {homeOverlaySlot}
-                </div>
-              )}
-
-            {edgeOutlineContent !== undefined &&
-              edgeOutlineContent !== null &&
-              effectivePosture === 'focus' && (
-                <div className={css.edgeOutlineHost} data-apsis-slot="edge-outline">
-                  {edgeOutlineContent}
-                </div>
-              )}
-
-            {sideQuestionOverlayContent !== undefined &&
-              sideQuestionOverlayContent !== null &&
-              effectivePosture === 'focus' && (
-                <div className={css.sideQuestionOverlayHost} data-apsis-slot="btw-overlay">
-                  {sideQuestionOverlayContent}
-                </div>
-              )}
-
             {pageContent !== undefined ? (
               <>
                 <div
@@ -1620,6 +1585,43 @@ export function ApsisShellView({
             ) : (
               mainContent
             )}
+
+            {/* Electron app-region drag/no-drag resolves overlaps by DOM order, not CSS z-index:
+                keep interactive absolute overlays after mainContent so header[data-window-drag] never swallows clicks. */}
+            {(leadingMounted || (isSpatialRail && sidebarCollapsed)) && (
+              <div
+                className={cx(css.leading, isSpatialRail && css.leadingHidden)}
+                data-apsis-slot="shell.leading"
+                aria-hidden={isSpatialRail || undefined}
+                {...inertProp(isSpatialRail || (isDrawer && drawerOpen))}
+              >
+                {leadingContent}
+              </div>
+            )}
+
+            {effectivePosture === 'home' &&
+              homeOverlaySlot !== undefined &&
+              homeOverlaySlot !== null && (
+                <div className={css.homeOverlayHost} data-apsis-slot="home-overlay">
+                  {homeOverlaySlot}
+                </div>
+              )}
+
+            {edgeOutlineContent !== undefined &&
+              edgeOutlineContent !== null &&
+              effectivePosture === 'focus' && (
+                <div className={css.edgeOutlineHost} data-apsis-slot="edge-outline">
+                  {edgeOutlineContent}
+                </div>
+              )}
+
+            {sideQuestionOverlayContent !== undefined &&
+              sideQuestionOverlayContent !== null &&
+              effectivePosture === 'focus' && (
+                <div className={css.sideQuestionOverlayHost} data-apsis-slot="btw-overlay">
+                  {sideQuestionOverlayContent}
+                </div>
+              )}
           </main>
 
           {hasAtlasLayer && (

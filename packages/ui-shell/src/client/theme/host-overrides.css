@@ -1021,12 +1021,17 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 
 /* 29. W-04 Electron frameless immersive titlebar header ergonomics:
  *     tightens conversation header vertical padding directly beneath the 36px translucent drag band,
- *     extends window drag across empty header whitespace, and explicitly marks every interactive header
- *     control as `no-drag` (strictly gated on desktop frameless non-fullscreen; zero browser/native impact). */
+ *     extends window drag across empty header whitespace on non-home postures (Home already has the
+ *     full-width 36px titlebar drag band and hosts the floating `[⊞ 窗景]` overlay over the header row),
+ *     and explicitly marks every interactive header control as `no-drag` (strictly gated on desktop
+ *     frameless non-fullscreen; zero browser/native impact). */
 [data-apsis-root-shell][data-apsis-desktop-frameless='true'] [data-slot='main.conversation'] header[data-window-drag] {
   min-height: var(--apsis-head-h-desktop);
   padding-top: var(--apsis-space-1);
   padding-bottom: var(--apsis-space-2);
+}
+
+[data-apsis-root-shell][data-apsis-desktop-frameless='true']:not([data-apsis-posture='home']) [data-slot='main.conversation'] header[data-window-drag] {
   -webkit-app-region: drag;
 }
 

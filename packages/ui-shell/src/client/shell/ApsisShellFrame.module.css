@@ -327,6 +327,7 @@
     z-index: var(--apsis-z-sticky);
     display: flex;
     align-items: center;
+    -webkit-app-region: no-drag;
   }
 
   .leadingHidden,
@@ -784,6 +785,7 @@
 
   .homeOverlayHost > * {
     pointer-events: auto;
+    -webkit-app-region: no-drag;
   }
 
   .bottomAuraHost {
@@ -809,6 +811,7 @@
     display: flex;
     align-items: center;
     pointer-events: auto;
+    -webkit-app-region: no-drag;
   }
 
   .floatingDrawerMask {
@@ -863,6 +866,7 @@
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+    -webkit-app-region: no-drag;
     transform: translate(0, -50%) scale(1);
     transition:
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -878,6 +882,7 @@
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
+    -webkit-app-region: no-drag;
     transition:
       top var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
       bottom var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
@@ -932,6 +937,7 @@
 
   .sideQuestionOverlayHost > * {
     pointer-events: auto;
+    -webkit-app-region: no-drag;
   }
 
   /* ── v0.3 Posture: page (centered wide crystal glass shell revealing window scenery around) ── */

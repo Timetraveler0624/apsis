@@ -13,6 +13,7 @@
     font-family: var(--apsis-font-sans);
     display: flex;
     flex-direction: column;
+    -webkit-app-region: no-drag;
     animation: apsisPrismPopoverIn var(--apsis-dur-base) var(--apsis-ease-out) both;
   }
 

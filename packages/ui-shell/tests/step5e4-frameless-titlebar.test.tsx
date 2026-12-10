@@ -119,12 +119,19 @@ describe('Step 5E-4 (W-04): Electron frameless immersive titlebar & safe insets'
         geometry,
         posture: 'home',
         drawerOpen: false,
+        homeOverlaySlot: createElement('button', { type: 'button', 'data-testid': 'home-env-trigger' }, '窗景'),
         mainContent: createElement('div', { 'data-testid': 'main-slot' }, 'Home'),
       }),
     )
 
     expect(html).toContain('data-apsis-desktop-drag-bar="true"')
     expect(html).not.toContain('data-apsis-desktop-frameless="true"')
+    // Electron resolves overlapping drag/no-drag regions by DOM order, not CSS z-index:
+    // home-overlay must come after mainContent in DOM order so header[data-window-drag] never swallows clicks.
+    const mainIdx = html.indexOf('data-testid="main-slot"')
+    const overlayIdx = html.indexOf('data-apsis-slot="home-overlay"')
+    expect(mainIdx).toBeGreaterThan(-1)
+    expect(overlayIdx).toBeGreaterThan(mainIdx)
 
     const fakeDoc = (mode: string | null, fullscreen: string | null) =>
       ({
@@ -192,7 +199,17 @@ describe('Step 5E-4 (W-04): Electron frameless immersive titlebar & safe insets'
     expect(overridesCss).toContain(
       "[data-apsis-root-shell][data-apsis-desktop-frameless='true'] [data-slot='main.conversation'] header[data-window-drag]",
     )
+    expect(overridesCss).toContain(
+      "[data-apsis-root-shell][data-apsis-desktop-frameless='true']:not([data-apsis-posture='home']) [data-slot='main.conversation'] header[data-window-drag]",
+    )
     expect(overridesCss).toContain('-webkit-app-region: no-drag;')
+
+    // Floating overlays over the frameless header drag strip (e.g., Home `窗景` button & popovers) must explicitly opt out of window drag
+    expect(frameCss).toContain('.homeOverlayHost > * {\n    pointer-events: auto;\n    -webkit-app-region: no-drag;')
+    const envPopoverCss = readPkgFile('src/client/home/ApsisWindowEnvironmentPopover.module.css')
+    expect(envPopoverCss).toContain('-webkit-app-region: no-drag;')
+    const prismPopoverCss = readPkgFile('src/client/prism/prism-popover.module.css')
+    expect(prismPopoverCss).toContain('-webkit-app-region: no-drag;')
 
     const atlasCss = readPkgFile('src/client/atlas/ApsisStarAtlas3D.module.css')
     expect(atlasCss).toContain('top: var(--apsis-atlas-hud-top);')

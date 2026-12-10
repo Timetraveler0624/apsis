@@ -480,6 +480,26 @@ export function writePersistedStartupLanding(
 }
 
 /**
+ * Non-mutating check paired with `shouldRedirectStartupToHome` so initial shell
+ * layout posture can start directly on `'home'` on frame 0 without consuming the
+ * one-shot per-tab guard before the session bridge executes.
+ */
+export function peekShouldRedirectStartupToHome(
+  landing: StartupLandingMode,
+  sessionStorageRef?: StorageLike | null,
+): boolean {
+  if (landing !== 'home') return false
+  const target =
+    sessionStorageRef !== undefined ? sessionStorageRef : resolveDefaultSessionStorage()
+  if (!target) return false
+  try {
+    return target.getItem(APSIS_STARTUP_HANDLED_SESSION_KEY) !== '1'
+  } catch {
+    return false
+  }
+}
+
+/**
  * Per-tab once-only startup redirect guard backed by `sessionStorage`.
  * Returns `true` at most once per tab when `landing === 'home'`; subsequent calls
  * (e.g. HMR reloads or re-renders) always return `false` so active sessions are never hijacked.

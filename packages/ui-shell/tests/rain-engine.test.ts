@@ -1868,9 +1868,15 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
           glassClarity: 0.85,
           seed: 2026,
         })
-        // Complete initial rain plate load
+        // Complete initial rain plate load (first reveal uses 0s instant bake so CSS opacity fade-in reveals crisp 4K plate directly,
+        // and FS_BG_BASE stays lazily uncompiled while image mode loads)
+        const programsBeforeProcedural = imgTracker.livePrograms.size
+        expect(imgTracker.bgBaseDraws).toHaveLength(0)
         expect(createdImages).toHaveLength(1)
         createdImages[0]!.onload?.()
+        expect(imgFadeSpy).toHaveBeenCalledTimes(1)
+        expect(imgFadeSpy.mock.calls[0]![0]).toBe(0)
+        expect(imgTracker.livePrograms.size).toBe(programsBeforeProcedural)
         imgFadeSpy.mockClear()
 
         // Switch rain -> clear: while clear plate is still decoding, do NOT start a premature cross-fade
@@ -1884,7 +1890,13 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
         expect(imgFadeSpy).toHaveBeenCalledTimes(1)
         expect(imgFadeSpy.mock.calls[0]![0]).toBeCloseTo(1.6, 2)
 
+        // Switching to Soft Focus (procedural) lazily compiles FS_BG_BASE (+1 program) and frees all cleanly
+        imgCtrl.updateConfig({ backdropSource: 'procedural' })
+        expect(imgTracker.livePrograms.size).toBe(programsBeforeProcedural + 1)
+        expect(imgTracker.bgBaseDraws.length).toBeGreaterThan(0)
+
         imgCtrl.destroy()
+        expect(imgTracker.livePrograms.size).toBe(0)
         expect(imgTracker.liveTextures.size).toBe(0)
         expect(imgTracker.liveFramebuffers.size).toBe(0)
       } finally {

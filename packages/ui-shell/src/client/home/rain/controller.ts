@@ -171,6 +171,7 @@ export class RainEngineController {
   private clearClearedWater = false
   private pendingMicroFlush = false
   private pendingImageCrossFadeSec: number | null = null
+  private hasRevealedInitialImage = false
 
   private readonly mouseTarget = { x: 0, y: 0 }
   private readonly mouseSmooth = { x: 0, y: 0 }
@@ -240,6 +241,7 @@ export class RainEngineController {
     this.weatherKind = config.weatherKind ?? 'rain'
     this.rainEnabled = config.rainEnabled ?? true
     this.backdropSource = config.backdropSource ?? 'image'
+    this.hasRevealedInitialImage = this.backdropSource !== 'image'
     this.backdropPresetId = config.backdropPresetId ?? 'city'
     this.backdropBaseUrl = config.backdropBaseUrl ?? DEFAULT_BACKDROP_BASE_URL
     this.customImageUrl = config.customImageUrl ?? null
@@ -355,7 +357,14 @@ export class RainEngineController {
             this.emitStatus()
             return
           }
-          const fadeSec = this.pendingImageCrossFadeSec ?? 0.9
+          const isInitialReveal =
+            !this.hasRevealedInitialImage && this.backdropSource === 'image'
+          if (isInitialReveal) {
+            this.hasRevealedInitialImage = true
+          }
+          const fadeSec = isInitialReveal
+            ? 0
+            : (this.pendingImageCrossFadeSec ?? 0.9)
           this.pendingImageCrossFadeSec = null
           this.renderer.backdrop.beginCrossFade(
             this.isStaticMode() ? 0 : fadeSec,

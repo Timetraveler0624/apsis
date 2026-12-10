@@ -77,6 +77,7 @@ import {
   type ShellPosture,
 } from './layout-store.js'
 import {
+  peekShouldRedirectStartupToHome,
   shouldRedirectStartupToHome,
   type ApsisAppearanceStore,
 } from '../settings/index.js'
@@ -996,6 +997,23 @@ export function useSpatialShellBridge({
   const layoutRef = useRef(layout)
   layoutRef.current = layout
 
+  const startupHomeHoldRef = useRef<boolean>(
+    Boolean(
+      appearanceStore &&
+        peekShouldRedirectStartupToHome(appearanceStore.getState().startupLanding),
+    ),
+  )
+
+  useEffect(() => {
+    if (!startupHomeHoldRef.current) return
+    const timer = setTimeout(() => {
+      startupHomeHoldRef.current = false
+    }, 2500)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [])
+
   // Sync top-level posture cleanly BEFORE paint with host main panel / blank session phase.
   // Selecting an explicit host panel (e.g. Plugin Manager) must exit `'atlas'` into `'page'`.
   // When an atomic Home transition (W-28) was requested from an active non-blank session, commit
@@ -1005,6 +1023,7 @@ export function useSpatialShellBridge({
     const pendingHome = pendingHomeTransitionRef.current
     if (pendingHome && (activeSessionBlank || activeSessionId === null)) {
       cancelPendingHomeTransition()
+      startupHomeHoldRef.current = false
       if (activePanelId !== null) {
         layoutRef.current.selectPanel(null)
       }
@@ -1016,12 +1035,22 @@ export function useSpatialShellBridge({
 
     const current = layoutStore.getState().posture
     if (activePanelId !== null) {
+      startupHomeHoldRef.current = false
       if (current !== 'page') layoutStore.setPosture('page')
       return
     }
-    if (current === 'atlas') return
+    if (current === 'atlas') {
+      startupHomeHoldRef.current = false
+      return
+    }
     if (activeSessionBlank) {
+      startupHomeHoldRef.current = false
       if (current !== 'home') layoutStore.setPosture('home')
+      return
+    }
+    if (startupHomeHoldRef.current && current === 'home') {
+      // Keep the frame-0 Rain Window steady while the one-shot startup landing redirect
+      // swaps any transiently restored previous non-blank session to a fresh blank session.
       return
     }
     if (activeSessionId && current !== 'focus') {
@@ -1069,7 +1098,17 @@ export function useSpatialShellBridge({
 
     const landing = appearanceStore.getState().startupLanding
     const shouldGoHome = shouldRedirectStartupToHome(landing)
-    if (!shouldGoHome) return
+    if (!shouldGoHome) {
+      startupHomeHoldRef.current = false
+      if (
+        activePanelId === null &&
+        !activeSessionBlank &&
+        layoutStore.getState().posture !== 'focus'
+      ) {
+        layoutStore.setPosture('focus')
+      }
+      return
+    }
     if (!activeSessionBlank && activePanelId === null) {
       layoutStore.setFloatingDrawerOpen(false)
       cancelPendingHomeTransition()
@@ -1077,10 +1116,13 @@ export function useSpatialShellBridge({
       const timer = setTimeout(() => {
         if (pendingHomeTransitionRef.current?.seq === seq) {
           pendingHomeTransitionRef.current = null
+          startupHomeHoldRef.current = false
         }
       }, HOME_TRANSITION_TIMEOUT_MS)
       pendingHomeTransitionRef.current = { seq, timer }
       void uiWorkspaceService.startSession()
+    } else {
+      startupHomeHoldRef.current = false
     }
   }, [
     appearanceStore,

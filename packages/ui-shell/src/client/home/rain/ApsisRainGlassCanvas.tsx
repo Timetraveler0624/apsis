@@ -116,6 +116,9 @@ export function ApsisRainGlassCanvas({
   const [webglReady, setWebglReady] = useState(true)
   const [remountKey, setRemountKey] = useState(0)
   const [status, setStatus] = useState<RainControllerStatus | null>(null)
+  const [hasInitialReveal, setHasInitialReveal] = useState(
+    () => prefersReducedMotion || motionLevel === 'off',
+  )
 
   const resolvedTime = timeOverride ?? envState.resolvedTime
   const resolvedTimePhase: RainTimePhase =
@@ -278,7 +281,37 @@ export function ApsisRainGlassCanvas({
     boostBg,
   ])
 
-  const hideCanvas = !webglReady || Boolean(status?.contextLost) || !active
+  // Gracefully fade the rain glass in once the first real backdrop frame is painted
+  // (waiting briefly for the local 4K WebP plate in image mode so no placeholder flashes,
+  // while keeping subsequent returns from hibernation frame-0 instant).
+  useEffect(() => {
+    if (hasInitialReveal || !active) return
+    if (prefersReducedMotion || motionLevel === 'off') {
+      setHasInitialReveal(true)
+      return
+    }
+    const imageReady =
+      resolvedSource !== 'image' || status?.resolvedBackdrop === 'image'
+    if (imageReady && status !== null) {
+      if (typeof requestAnimationFrame === 'function') {
+        const id = requestAnimationFrame(() => {
+          setHasInitialReveal(true)
+        })
+        return () => cancelAnimationFrame(id)
+      }
+      setHasInitialReveal(true)
+      return
+    }
+    const fallbackTimer = setTimeout(() => {
+      setHasInitialReveal(true)
+    }, 650)
+    return () => {
+      clearTimeout(fallbackTimer)
+    }
+  }, [hasInitialReveal, active, resolvedSource, status, prefersReducedMotion, motionLevel])
+
+  const hideCanvas =
+    !webglReady || Boolean(status?.contextLost) || !active || !hasInitialReveal
 
   return (
     <div

@@ -738,6 +738,12 @@
     opacity: 0;
   }
 
+  /* Never flash transiently restored non-blank chat prose over the Rain Window during cold startup redirect */
+  .app[data-apsis-posture='home'] :global([data-phase='active']) {
+    opacity: 0;
+    pointer-events: none;
+  }
+
   .app[data-apsis-posture='focus'] .farScrim {
     opacity: 1;
   }

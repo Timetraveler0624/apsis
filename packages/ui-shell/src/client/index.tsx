@@ -92,6 +92,8 @@ import {
   createAppearanceStore,
   createLiveSettingsAdapter,
   createWeatherClient,
+  peekShouldRedirectStartupToHome,
+  readPersistedStartupLanding,
   type ApsisAppearanceStore,
   type ApsisThemeMirrorLike,
   type LiveSettingsContextLike,
@@ -1154,7 +1156,18 @@ export function apply(ctx: ClientContextLike): void {
   }, 'apsis-ui-shell: persistent draft store')
 
   ctx.effect(() => {
-    const layoutStore = createApsisLayoutStore({ spatialRailEnabled: true })
+    // Align frame-0 posture with the persisted startup landing preference (`'home'` by default)
+    // so Rain Window mounts & fetches in parallel with DSH session hydration instead of sitting
+    // on the dark Focus chat backdrop until `api/session/create` returns.
+    const initialPosture = peekShouldRedirectStartupToHome(
+      readPersistedStartupLanding(),
+    )
+      ? ('home' as const)
+      : ('focus' as const)
+    const layoutStore = createApsisLayoutStore({
+      spatialRailEnabled: true,
+      initialPosture,
+    })
     const crashStore = createCrashStore()
     let navAbort = new AbortController()
     let reloadingSlot: PublicSlotName | null = null

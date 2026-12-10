@@ -105,6 +105,7 @@ export {
 
 export {
   FS_BG_BASE,
+  FS_BG_PLACEHOLDER,
   FS_BOKEH,
   FS_COMPOSITE,
   FS_CONTRAST_LIFT,

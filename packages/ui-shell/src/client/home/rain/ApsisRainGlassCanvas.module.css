@@ -7,6 +7,8 @@
     overflow: hidden;
     pointer-events: none;
     z-index: var(--apsis-z-far);
+    opacity: 1;
+    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
   }
 
   .hostHidden {
@@ -19,11 +21,10 @@
     height: 100%;
     pointer-events: none;
     opacity: 1;
-    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-in-out);
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .canvas {
+    .host {
       transition: none;
     }
   }

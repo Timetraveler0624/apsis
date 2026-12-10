@@ -37,6 +37,7 @@ import {
   DEFAULT_APSIS_TYPOGRAPHY,
   FONT_MONO_OVERRIDE_VAR,
   FONT_SANS_OVERRIDE_VAR,
+  peekShouldRedirectStartupToHome,
   sanitizeCustomFontFamilyList,
   shouldRedirectStartupToHome,
   type ApsisDesktopBridgeLike,
@@ -394,19 +395,26 @@ describe('startup landing persistence & once-per-tab sessionStorage guard', () =
     expect(store.getState().startupLanding).toBe('last-session')
     store.dispose()
 
-    // Fresh tab with 'home': redirects once, then never again on re-render / HMR
+    // Fresh tab with 'home': peek is non-mutating, redirects once, then never again on re-render / HMR
     const tabA = createMemoryStorage()
+    expect(peekShouldRedirectStartupToHome('home', tabA)).toBe(true)
+    expect(tabA.data.get(APSIS_STARTUP_HANDLED_SESSION_KEY)).toBeUndefined()
     expect(shouldRedirectStartupToHome('home', tabA)).toBe(true)
     expect(tabA.data.get(APSIS_STARTUP_HANDLED_SESSION_KEY)).toBe('1')
+    expect(peekShouldRedirectStartupToHome('home', tabA)).toBe(false)
     expect(shouldRedirectStartupToHome('home', tabA)).toBe(false)
 
-    // Fresh tab with 'last-session': does not redirect, and marks handled so later toggle never hijacks
+    // Fresh tab with 'last-session': peek & redirect stay false, and marks handled so later toggle never hijacks
     const tabB = createMemoryStorage()
+    expect(peekShouldRedirectStartupToHome('last-session', tabB)).toBe(false)
     expect(shouldRedirectStartupToHome('last-session', tabB)).toBe(false)
     expect(tabB.data.get(APSIS_STARTUP_HANDLED_SESSION_KEY)).toBe('1')
+    expect(peekShouldRedirectStartupToHome('home', tabB)).toBe(false)
     expect(shouldRedirectStartupToHome('home', tabB)).toBe(false)
 
     // Restricted/null sessionStorage fails closed safely
+    expect(peekShouldRedirectStartupToHome('home', null)).toBe(false)
+    expect(peekShouldRedirectStartupToHome('home', createThrowingStorage())).toBe(false)
     expect(shouldRedirectStartupToHome('home', null)).toBe(false)
     expect(shouldRedirectStartupToHome('home', createThrowingStorage())).toBe(false)
   })

@@ -16,6 +16,7 @@
 import { clamp01, generateBokehData, generateRefractLights } from './noise.js'
 import {
   FS_BG_BASE,
+  FS_BG_PLACEHOLDER,
   FS_BOKEH,
   FS_CONTRAST_LIFT,
   FS_CROSSFADE,
@@ -317,6 +318,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
   private readonly refractLightsData: readonly RefractLightSpec[]
 
   private progBgBase: WebGLProgram | null = null
+  private progPlaceholder: WebGLProgram | null = null
   private progTonalGrade: WebGLProgram | null = null
   private progBokeh: WebGLProgram | null = null
   private progContrast: WebGLProgram | null = null
@@ -324,6 +326,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
   private progCrossfade: WebGLProgram | null = null
 
   private uBgBase!: Record<string, WebGLUniformLocation | null>
+  private uPlaceholder!: Record<string, WebGLUniformLocation | null>
   private uTonalGrade!: Record<string, WebGLUniformLocation | null>
   private uBokeh!: Record<string, WebGLUniformLocation | null>
   private uContrast!: Record<string, WebGLUniformLocation | null>
@@ -444,35 +447,21 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
   private initPrograms(): void {
     const gl = this.gl
-    this.progBgBase = createProgram(gl, VS_FULLSCREEN, FS_BG_BASE)
+    // Lazy-compile FS_BG_BASE only when Soft Focus (procedural) is actually drawn so cold
+    // startup in default image mode never pays procedural shader HLSL link time on ANGLE/D3D11.
+    this.progBgBase = null
+    this.progPlaceholder = createProgram(gl, VS_FULLSCREEN, FS_BG_PLACEHOLDER)
     this.progTonalGrade = createProgram(gl, VS_FULLSCREEN, FS_TONAL_GRADE)
     this.progBokeh = createProgram(gl, VS_BOKEH, FS_BOKEH)
     this.progContrast = createProgram(gl, VS_FULLSCREEN, FS_CONTRAST_LIFT)
     this.progGauss = createProgram(gl, VS_FULLSCREEN, FS_GAUSSIAN)
     this.progCrossfade = createProgram(gl, VS_FULLSCREEN, FS_CROSSFADE)
 
-    this.uBgBase = queryUniforms(gl, this.progBgBase, [
+    this.uPlaceholder = queryUniforms(gl, this.progPlaceholder, [
       'u_baseTop',
       'u_baseMid',
       'u_baseBot',
-      'u_hazeCol',
-      'u_coolCol',
-      'u_bokeh1',
-      'u_bokeh2',
-      'u_bokeh3',
-      'u_warmCol',
-      'u_scrimAmt',
-      'u_boostOn',
-      'u_refractMode',
       'u_dayMix',
-      'u_dayLumCeil',
-      'u_clearMix',
-      'u_cloudTime',
-      'u_phaseWeights',
-      'u_tintStrength',
-      'u_glassClarity',
-      'u_detailLevel',
-      'u_aspect',
     ] as const)
 
     this.uTonalGrade = queryUniforms(gl, this.progTonalGrade, [
@@ -1231,6 +1220,55 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     return [1 - t, t, 0, 0]
   }
 
+  private ensureProceduralProgram(): WebGLProgram {
+    if (!this.progBgBase) {
+      const gl = this.gl
+      this.progBgBase = createProgram(gl, VS_FULLSCREEN, FS_BG_BASE)
+      this.uBgBase = queryUniforms(gl, this.progBgBase, [
+        'u_baseTop',
+        'u_baseMid',
+        'u_baseBot',
+        'u_hazeCol',
+        'u_coolCol',
+        'u_bokeh1',
+        'u_bokeh2',
+        'u_bokeh3',
+        'u_warmCol',
+        'u_scrimAmt',
+        'u_boostOn',
+        'u_refractMode',
+        'u_dayMix',
+        'u_dayLumCeil',
+        'u_clearMix',
+        'u_cloudTime',
+        'u_phaseWeights',
+        'u_tintStrength',
+        'u_glassClarity',
+        'u_detailLevel',
+        'u_aspect',
+      ] as const)
+    }
+    return this.progBgBase
+  }
+
+  private drawPlaceholderGradient(
+    target: FboTarget,
+    scene: BackdropEnvironmentState,
+  ): void {
+    const gl = this.gl
+    const t = this.tokens
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo)
+    gl.viewport(0, 0, target.w, target.h)
+    gl.disable(gl.BLEND)
+    gl.useProgram(this.progPlaceholder)
+    gl.uniform3f(this.uPlaceholder.u_baseTop!, t.baseTop[0], t.baseTop[1], t.baseTop[2])
+    gl.uniform3f(this.uPlaceholder.u_baseMid!, t.baseMid[0], t.baseMid[1], t.baseMid[2])
+    gl.uniform3f(this.uPlaceholder.u_baseBot!, t.baseBot[0], t.baseBot[1], t.baseBot[2])
+    gl.uniform1f(this.uPlaceholder.u_dayMix!, scene.dayMix)
+    gl.bindVertexArray(this.emptyVao)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+  }
+
   private drawProceduralBaseAndBokeh(
     target: FboTarget,
     sharpMode: boolean,
@@ -1244,12 +1282,13 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     const clarity = clamp01(scene.glassClarity ?? 0.85)
     const effClear = scene.rainEnabled ? scene.clearMix : 1.0
     const phaseWeights = this.resolvePhaseWeights(scene)
+    const prog = this.ensureProceduralProgram()
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo)
     gl.viewport(0, 0, target.w, target.h)
     gl.disable(gl.BLEND)
 
-    gl.useProgram(this.progBgBase)
+    gl.useProgram(prog)
     gl.uniform3f(this.uBgBase.u_baseTop!, t.baseTop[0], t.baseTop[1], t.baseTop[2])
     gl.uniform3f(this.uBgBase.u_baseMid!, t.baseMid[0], t.baseMid[1], t.baseMid[2])
     gl.uniform3f(this.uBgBase.u_baseBot!, t.baseBot[0], t.baseBot[1], t.baseBot[2])
@@ -1466,12 +1505,16 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     const effClear = scene.rainEnabled ? scene.clearMix : 1.0
     const wantRainLayers = scene.rainEnabled && effClear < 0.995
     const wantFoggyLayer = wantRainLayers || clarity < 0.72
+    const waitingForInitialImage =
+      !activeSlot && this.spec.kind === 'image' && this.isSelectedImagePending()
     this.lastDayMix = scene.dayMix
 
     // 1) Refraction backdrop -> local contrast sculpting
     if (wantRainLayers) {
       if (activeSlot) {
         this.drawGradedExternal(refractRaw, activeSlot, true, 0.0, scene)
+      } else if (waitingForInitialImage) {
+        this.drawPlaceholderGradient(refractRaw, scene)
       } else {
         this.drawProceduralBaseAndBokeh(
           refractRaw,
@@ -1549,6 +1592,11 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       if (clearSoftness > 0.01) {
         this.runSeparableBlur(bank.wiped, bank.wiped, clearSoftness, 0.0, scene.dayMix)
       }
+    } else if (waitingForInitialImage) {
+      // Initial 4K WebP plate is still decoding locally (~15-90ms): paint a 2ms theme
+      // gradient placeholder and skip lazy-compiling FS_BG_BASE altogether.
+      this.drawPlaceholderGradient(bank.foggy, scene)
+      this.blendTargets(bank.foggy, bank.foggy, bank.wiped, 0.0)
     } else {
       // Soft Focus (procedural) renders purely as a painterly shallow-DOF light field
       // on lightweight 360p/270p bank.foggy: even at Clear + 100% clarity it maintains a
@@ -1587,7 +1635,9 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         clarity < 0.85 ? 1.0 + ((0.85 - clarity) / 0.85) * 0.38 : 1.0
       const veilAmt =
         Math.min(0.056, 0.04 * Math.min(1.5, blur)) * frostBoost
-      if (!activeSlot) {
+      if (waitingForInitialImage) {
+        // Placeholder gradient is already smooth; no redundant blur passes needed.
+      } else if (!activeSlot) {
         // bank.foggy already carries proceduralWipedRadius; add exact quadrature delta
         // to reach full Rain/frosted softness without redundant passes or ringing.
         const targetFogRadius = blur * 2.72 * frostBoost
@@ -1848,7 +1898,8 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     } else if (
       this._resolvedKind === 'procedural' &&
       !wantFrozen &&
-      !this.fadeActive
+      !this.fadeActive &&
+      !(this.spec.kind === 'image' && this.isSelectedImagePending())
     ) {
       // 2. Smooth featherlight Soft Focus motion cadence (always shaded on 360p/270p):
       // ~30fps during active Rain <-> Clear transitions so sky/clouds match glass drying
@@ -1953,6 +2004,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
     for (const prog of [
       this.progBgBase,
+      this.progPlaceholder,
       this.progTonalGrade,
       this.progBokeh,
       this.progContrast,
@@ -1962,6 +2014,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       if (prog) gl.deleteProgram(prog)
     }
     this.progBgBase = null
+    this.progPlaceholder = null
     this.progTonalGrade = null
     this.progBokeh = null
     this.progContrast = null

@@ -425,9 +425,12 @@ function buildAllowMap(file, source, lineStarts, comments, violations) {
  * with spaces of identical length so character offsets stay exact.
  */
 function stripIgnoredUris(text, { stripAllCssUrls = false } = {}) {
+  const lower = text.toLowerCase();
+  if (!lower.includes('url(') && !lower.includes('data:image/svg+xml')) {
+    return text;
+  }
   let out = '';
   let i = 0;
-  const lower = text.toLowerCase();
 
   while (i < text.length) {
     // Handle `url(...)`

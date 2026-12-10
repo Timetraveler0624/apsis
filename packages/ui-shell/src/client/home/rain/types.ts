@@ -203,6 +203,7 @@ export interface BackdropSourceSpec {
 
 export interface BackdropEnvironmentState {
   readonly dayMix: number
+  readonly timePhase?: RainTimePhase
   readonly clearMix: number
   readonly rainEnabled: boolean
   readonly cloudTime: number

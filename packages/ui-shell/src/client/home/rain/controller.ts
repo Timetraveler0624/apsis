@@ -104,6 +104,7 @@ const DEFAULT_CLEAN_ZONE_SELECTOR = '[data-apsis-home-greeting="true"]'
 const LOW_BATTERY_THRESHOLD = 0.2
 const THEME_CROSSFADE_SEC = 1.8
 const ENV_CROSSFADE_SEC = 2.4
+const WEATHER_IMAGE_CROSSFADE_SEC = 1.6
 
 function computeDayMix(
   timeOfDay: RainTimeOfDay,
@@ -169,6 +170,7 @@ export class RainEngineController {
   private cloudTime = 18.0
   private clearClearedWater = false
   private pendingMicroFlush = false
+  private pendingImageCrossFadeSec: number | null = null
 
   private readonly mouseTarget = { x: 0, y: 0 }
   private readonly mouseSmooth = { x: 0, y: 0 }
@@ -353,8 +355,10 @@ export class RainEngineController {
             this.emitStatus()
             return
           }
+          const fadeSec = this.pendingImageCrossFadeSec ?? 0.9
+          this.pendingImageCrossFadeSec = null
           this.renderer.backdrop.beginCrossFade(
-            this.isStaticMode() ? 0 : 0.9,
+            this.isStaticMode() ? 0 : fadeSec,
             this.buildBackdropScene(),
           )
           this.renderOnceIfStatic()
@@ -668,6 +672,7 @@ export class RainEngineController {
   private buildBackdropScene(): BackdropEnvironmentState {
     return {
       dayMix: this.dayMix,
+      timePhase: this.timePhase,
       clearMix: this.clearMix,
       rainEnabled: this.rainEnabled,
       cloudTime: this.cloudTime,
@@ -954,8 +959,10 @@ export class RainEngineController {
       }
 
       if (needCrossFade) {
+        this.pendingImageCrossFadeSec = null
         this.renderer.backdrop.beginCrossFade(0, this.buildBackdropScene())
       } else if (needBake) {
+        this.pendingImageCrossFadeSec = null
         this.renderer.backdrop.bake(this.buildBackdropScene())
       }
 
@@ -1010,9 +1017,6 @@ export class RainEngineController {
     ) {
       this.weatherKind = patch.weatherKind
       weatherChanged = true
-      if (this.timePhase !== undefined && this.backdropPresetId === 'city') {
-        backdropChanged = true
-      }
     }
     if (
       patch.rainEnabled !== undefined &&
@@ -1121,6 +1125,15 @@ export class RainEngineController {
       }
     }
 
+    if (
+      weatherChanged &&
+      this.backdropSource === 'image' &&
+      this.timePhase !== undefined &&
+      this.backdropPresetId === 'city'
+    ) {
+      backdropChanged = true
+    }
+
     if (timeChanged) {
       this.dayMix = computeDayMix(this.timeOfDay, this.timePhase)
       this.renderer.backdrop.setExpectedDayMix(this.dayMix)
@@ -1197,12 +1210,25 @@ export class RainEngineController {
     }
 
     if (timeChanged || backdropChanged) {
+      const desiredFadeSec =
+        !timeChanged && weatherChanged && this.backdropSource === 'image'
+          ? WEATHER_IMAGE_CROSSFADE_SEC
+          : ENV_CROSSFADE_SEC
       if (this.active) {
-        this.renderer.backdrop.beginCrossFade(
-          this.isStaticMode() ? 0 : ENV_CROSSFADE_SEC,
-          this.buildBackdropScene(),
-        )
+        if (
+          !this.isStaticMode() &&
+          this.renderer.backdrop.isSelectedImagePending()
+        ) {
+          this.pendingImageCrossFadeSec = desiredFadeSec
+        } else {
+          this.pendingImageCrossFadeSec = null
+          this.renderer.backdrop.beginCrossFade(
+            this.isStaticMode() ? 0 : desiredFadeSec,
+            this.buildBackdropScene(),
+          )
+        }
       } else {
+        this.pendingImageCrossFadeSec = null
         this.dirtyBackdropCrossFadeWhileHibernated = true
       }
     } else if (gradingChanged) {

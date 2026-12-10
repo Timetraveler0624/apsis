@@ -126,6 +126,11 @@ function clampDimensionsToMax(
   ]
 }
 
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / Math.max(1e-5, edge1 - edge0))
+  return t * t * (3 - 2 * t)
+}
+
 export function createFboTarget(
   gl: WebGL2RenderingContext,
   w: number,
@@ -426,6 +431,17 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     return false
   }
 
+  /**
+   * Returns true when image mode is selected and the currently requested image slot
+   * is still downloading/decoding asynchronously (while preserving the previous plate).
+   */
+  isSelectedImagePending(): boolean {
+    if (this.spec.kind !== 'image') return false
+    if (this.spec.presetId === 'custom') return this.extCustom.loading
+    if (this.extScene.url !== null) return this.extScene.loading
+    return this.lastDayMix >= 0.5 ? this.extDay.loading : this.extNight.loading
+  }
+
   private initPrograms(): void {
     const gl = this.gl
     this.progBgBase = createProgram(gl, VS_FULLSCREEN, FS_BG_BASE)
@@ -452,6 +468,11 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       'u_dayLumCeil',
       'u_clearMix',
       'u_cloudTime',
+      'u_phaseWeights',
+      'u_tintStrength',
+      'u_glassClarity',
+      'u_detailLevel',
+      'u_aspect',
     ] as const)
 
     this.uTonalGrade = queryUniforms(gl, this.progTonalGrade, [
@@ -731,7 +752,8 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       if (
         wasPreferred &&
         this.spec.kind === 'image' &&
-        this.resolveImageSlot(this.lastDayMix) !== null
+        (this.resolveImageSlot(this.lastDayMix) !== null ||
+          this._resolvedKind === 'image')
       ) {
         this.onAsyncSourceReady?.()
       }
@@ -1185,15 +1207,44 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     return null
   }
 
+  private resolvePhaseWeights(
+    scene: BackdropEnvironmentState,
+  ): readonly [number, number, number, number] {
+    const phase = scene.timePhase ?? this.spec.timePhase
+    if (phase === 'morning') return [1, 0, 0, 0]
+    if (phase === 'noon') return [0, 1, 0, 0]
+    if (phase === 'evening') return [0, 0, 1, 0]
+    if (phase === 'night') return [0, 0, 0, 1]
+
+    const d = clamp01(scene.dayMix)
+    if (d <= 0.08) return [0, 0, 0, 1]
+    if (d >= 0.92) return [0, 1, 0, 0]
+    if (d <= 0.35) {
+      const t = (d - 0.08) / 0.27
+      return [0, 0, t, 1 - t]
+    }
+    if (d <= 0.78) {
+      const t = (d - 0.35) / 0.43
+      return [t, 0, 1 - t, 0]
+    }
+    const t = (d - 0.78) / 0.14
+    return [1 - t, t, 0, 0]
+  }
+
   private drawProceduralBaseAndBokeh(
     target: FboTarget,
     sharpMode: boolean,
     scrimAmt: number,
     bokehBright: number,
     scene: BackdropEnvironmentState,
+    detailLevel: number,
   ): void {
     const gl = this.gl
     const t = this.tokens
+    const clarity = clamp01(scene.glassClarity ?? 0.85)
+    const effClear = scene.rainEnabled ? scene.clearMix : 1.0
+    const phaseWeights = this.resolvePhaseWeights(scene)
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo)
     gl.viewport(0, 0, target.w, target.h)
     gl.disable(gl.BLEND)
@@ -1225,20 +1276,45 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     gl.uniform1f(this.uBgBase.u_refractMode!, sharpMode ? 1.0 : 0.0)
     gl.uniform1f(this.uBgBase.u_dayMix!, scene.dayMix)
     gl.uniform1f(this.uBgBase.u_dayLumCeil!, scene.dayLuminanceCeiling)
-    gl.uniform1f(
-      this.uBgBase.u_clearMix!,
-      scene.rainEnabled ? scene.clearMix : 1.0,
-    )
+    gl.uniform1f(this.uBgBase.u_clearMix!, effClear)
     gl.uniform1f(this.uBgBase.u_cloudTime!, scene.cloudTime)
+    gl.uniform4f(
+      this.uBgBase.u_phaseWeights!,
+      phaseWeights[0],
+      phaseWeights[1],
+      phaseWeights[2],
+      phaseWeights[3],
+    )
+    gl.uniform1f(this.uBgBase.u_tintStrength!, clamp01(scene.themeTintStrength))
+    gl.uniform1f(this.uBgBase.u_glassClarity!, clarity)
+    gl.uniform1f(this.uBgBase.u_detailLevel!, clamp01(detailLevel))
+    gl.uniform1f(
+      this.uBgBase.u_aspect!,
+      target.w / Math.max(1, target.h),
+    )
 
     gl.bindVertexArray(this.emptyVao)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
 
-    const effClear = scene.rainEnabled ? scene.clearMix : 1.0
-    const dayBokehAtten = 1.0 - 0.68 * scene.dayMix
-    const clearBokehAtten = 1.0 - 0.24 * effClear
-    const effBright = bokehBright * dayBokehAtten * clearBokehAtten
-    if (effBright > 0.04) {
+    // Keep lush shallow-DOF bokeh orbs gracefully alive in Soft Focus mode across both
+    // Rain and Clear evening/night skies, blending continuously with zero transition pops.
+    const [wM, wN, wE, wK] = phaseWeights
+    const nocturnalFactor = Math.min(
+      1.0,
+      wK * 1.0 + wE * 0.78 + (wM * 0.24 + wN * 0.16) * (1.0 - effClear * 0.7),
+    )
+    let defocusFactor: number
+    if (sharpMode) {
+      defocusFactor = 1.0
+    } else {
+      const aboveDefault = clamp01((clarity - 0.85) / 0.15)
+      const rainDefocus = 0.88 - 0.24 * aboveDefault
+      const clearDefocus = 0.56 + 0.4 * clamp01((0.9 - clarity) / 0.9)
+      const clearSmooth = smoothstep01(0.15, 0.92, effClear)
+      defocusFactor = rainDefocus + (clearDefocus - rainDefocus) * clearSmooth
+    }
+    const effBright = bokehBright * nocturnalFactor * defocusFactor
+    if (effBright > 0.03) {
       gl.enable(gl.BLEND)
       gl.blendEquation(gl.FUNC_ADD)
       gl.blendFunc(gl.ONE_MINUS_DST_COLOR, gl.ONE)
@@ -1397,7 +1473,14 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       if (activeSlot) {
         this.drawGradedExternal(refractRaw, activeSlot, true, 0.0, scene)
       } else {
-        this.drawProceduralBaseAndBokeh(refractRaw, true, 0.0, refrBright, scene)
+        this.drawProceduralBaseAndBokeh(
+          refractRaw,
+          true,
+          0.0,
+          refrBright,
+          scene,
+          0.0,
+        )
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, bank.refract.fbo)
@@ -1448,46 +1531,103 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       gl.bindTexture(gl.TEXTURE_2D, null)
     }
 
-    // 2) Wiped / Clean graded backdrop
+    // 2) Wiped / Clean graded backdrop + Soft Focus permanent shallow-DOF floor
+    // Keep bank.wiped softness strictly a function of glassClarity (never stepping on
+    // wantRainLayers / effClear) so FS_COMPOSITE's mix(bgFoggy, bgWiped, clearReveal)
+    // glides continuously across the entire Rain <-> Clear transition with zero pops.
+    const blur = Math.max(0.15, scene.bgBlur)
+    let proceduralWipedRadius = 0
+    let proceduralWipedVeil = 0
+
     if (activeSlot) {
+      let clearSoftness = 0
+      if (clarity < 0.985) {
+        const t = clamp01((0.985 - clarity) / (0.985 - 0.7))
+        clearSoftness = blur * 0.42 * Math.pow(t, 1.5)
+      }
       this.drawGradedExternal(bank.wiped, activeSlot, false, scrimAmt, scene)
+      if (clearSoftness > 0.01) {
+        this.runSeparableBlur(bank.wiped, bank.wiped, clearSoftness, 0.0, scene.dayMix)
+      }
     } else {
+      // Soft Focus (procedural) renders purely as a painterly shallow-DOF light field
+      // on lightweight 360p/270p bank.foggy: even at Clear + 100% clarity it maintains a
+      // velvety out-of-focus floor slightly clearer than Rain mist, while keeping glass
+      // clarity (0% -> 100%) and Rain <-> Clear mist evaporation smoothly responsive.
       this.drawProceduralBaseAndBokeh(
-        bank.wiped,
+        bank.foggy,
         false,
         scrimAmt,
         bgBright * 1.1,
         scene,
+        0.0,
       )
-    }
-
-    const blur = Math.max(0.15, scene.bgBlur)
-    let clearSoftness = 0
-    if (wantRainLayers) {
-      const aboveDefault = clamp01((clarity - 0.85) / 0.15)
-      clearSoftness = blur * 0.72 * (1.0 - aboveDefault)
-    } else if (clarity < 0.985) {
-      const t = clamp01((0.985 - clarity) / (0.985 - 0.7))
-      const maxClearSoft = resolved === 'procedural' ? blur * 0.38 : blur * 0.42
-      clearSoftness = maxClearSoft * Math.pow(t, 1.5)
-    }
-    if (clearSoftness > 0.01) {
-      this.runSeparableBlur(bank.wiped, bank.wiped, clearSoftness, 0.0, scene.dayMix)
+      proceduralWipedRadius = blur * (2.08 + 0.52 * Math.pow(1.0 - clarity, 0.72))
+      proceduralWipedVeil = 0.018 * Math.pow(1.0 - clarity, 1.1)
+      this.runSeparableBlur(
+        bank.foggy,
+        bank.foggy,
+        proceduralWipedRadius * 0.62,
+        0.0,
+        scene.dayMix,
+      )
+      this.runSeparableBlur(
+        bank.foggy,
+        bank.foggy,
+        proceduralWipedRadius * 0.785,
+        proceduralWipedVeil,
+        scene.dayMix,
+      )
+      this.blendTargets(bank.foggy, bank.foggy, bank.wiped, 0.0)
     }
 
     // 3) Frosted rain-mist pane backdrop (also powers low-clarity frosted glass in Clear mode)
     if (wantFoggyLayer) {
-      const rainMistBoost =
-        wantRainLayers && clarity < 0.85
-          ? 1.0 + ((0.85 - clarity) / 0.85) * 0.35
-          : 1.0
+      const frostBoost =
+        clarity < 0.85 ? 1.0 + ((0.85 - clarity) / 0.85) * 0.38 : 1.0
       const veilAmt =
-        Math.min(0.048, 0.034 * Math.min(1.5, blur)) * rainMistBoost
-      if (dynamicVideoFrame && scene.qualityTier === 'low') {
+        Math.min(0.056, 0.04 * Math.min(1.5, blur)) * frostBoost
+      if (!activeSlot) {
+        // bank.foggy already carries proceduralWipedRadius; add exact quadrature delta
+        // to reach full Rain/frosted softness without redundant passes or ringing.
+        const targetFogRadius = blur * 2.72 * frostBoost
+        const extraFogRadius = Math.sqrt(
+          Math.max(
+            0.16,
+            targetFogRadius * targetFogRadius -
+              proceduralWipedRadius * proceduralWipedRadius,
+          ),
+        )
+        const extraVeil = Math.max(0, veilAmt - proceduralWipedVeil)
+        if (extraFogRadius > blur * 1.95) {
+          this.runSeparableBlur(
+            bank.foggy,
+            bank.foggy,
+            extraFogRadius * 0.62,
+            0.0,
+            scene.dayMix,
+          )
+          this.runSeparableBlur(
+            bank.foggy,
+            bank.foggy,
+            extraFogRadius * 0.785,
+            extraVeil,
+            scene.dayMix,
+          )
+        } else {
+          this.runSeparableBlur(
+            bank.foggy,
+            bank.foggy,
+            extraFogRadius,
+            extraVeil,
+            scene.dayMix,
+          )
+        }
+      } else if (dynamicVideoFrame && scene.qualityTier === 'low') {
         this.runSeparableBlur(
           bank.wiped,
           bank.foggy,
-          blur * 1.55 * rainMistBoost,
+          blur * 1.72 * frostBoost,
           veilAmt,
           scene.dayMix,
         )
@@ -1495,14 +1635,14 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         this.runSeparableBlur(
           bank.wiped,
           bank.foggy,
-          blur * 1.32 * rainMistBoost,
+          blur * 1.48 * frostBoost,
           0.0,
           scene.dayMix,
         )
         this.runSeparableBlur(
           bank.foggy,
           bank.foggy,
-          blur * 1.78 * rainMistBoost,
+          blur * 1.84 * frostBoost,
           veilAmt,
           scene.dayMix,
         )
@@ -1710,9 +1850,14 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       !wantFrozen &&
       !this.fadeActive
     ) {
-      // 2. Gentle throttled procedural cloud drift (8-10fps at 360p/270p)
+      // 2. Smooth featherlight Soft Focus motion cadence (always shaded on 360p/270p):
+      // ~30fps during active Rain <-> Clear transitions so sky/clouds match glass drying
+      // frame-for-frame, settling to ~25fps in steady state with negligible GPU load.
       this.cloudBakeAccum += dtSec
-      const interval = scene.clearMix > 0.4 || !scene.rainEnabled ? 0.095 : 0.14
+      const effClearNow = scene.rainEnabled ? scene.clearMix : 1.0
+      const weatherTransitioning =
+        scene.rainEnabled && effClearNow > 0.005 && effClearNow < 0.995
+      const interval = weatherTransitioning ? 0.032 : 0.04
       if (this.cloudBakeAccum >= interval) {
         this.cloudBakeAccum = 0
         this.bakeIntoBank(this.activeBank, scene, false)

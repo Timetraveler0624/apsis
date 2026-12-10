@@ -387,6 +387,18 @@ function createMockWebGL2Tracker(
     readonly width: number
     readonly height: number
   }> = []
+  const uniformValues = new Map<string, number[]>()
+  const bgBaseDraws: Array<{
+    readonly w: number
+    readonly h: number
+    readonly detailLevel: number
+    readonly phaseWeights: readonly number[]
+    readonly tintStrength: number
+    readonly glassClarity: number
+    readonly refractMode: number
+  }> = []
+  let currentViewport: readonly [number, number] = [cssW, cssH]
+  let bokehDraws = 0
   let doubleDeletes = 0
   let currentFbo: { id: number } | null = null
   let defaultFramebufferDraws = 0
@@ -522,7 +534,7 @@ function createMockWebGL2Tracker(
       if (!p) return
       if (!livePrograms.delete(p.id)) doubleDeletes++
     },
-    getUniformLocation: () => ({}),
+    getUniformLocation: (_p: unknown, name: string) => ({ name }),
     useProgram: () => {},
 
     createTexture: () => {
@@ -612,7 +624,9 @@ function createMockWebGL2Tracker(
     vertexAttribPointer: () => {},
     vertexAttribDivisor: () => {},
 
-    viewport: () => {},
+    viewport: (_x: number, _y: number, w: number, h: number) => {
+      currentViewport = [w, h]
+    },
     clearColor: () => {},
     clear: () => {},
     disable: () => {},
@@ -621,15 +635,42 @@ function createMockWebGL2Tracker(
     blendFunc: () => {},
     blendFuncSeparate: () => {},
     uniform1i: () => {},
-    uniform1f: () => {},
-    uniform2f: () => {},
-    uniform3f: () => {},
-    uniform4f: () => {},
+    uniform1f: (loc: { name?: string } | null, v: number) => {
+      if (loc?.name) uniformValues.set(loc.name, [v])
+    },
+    uniform2f: (loc: { name?: string } | null, a: number, b: number) => {
+      if (loc?.name) uniformValues.set(loc.name, [a, b])
+    },
+    uniform3f: (loc: { name?: string } | null, a: number, b: number, c: number) => {
+      if (loc?.name) uniformValues.set(loc.name, [a, b, c])
+    },
+    uniform4f: (
+      loc: { name?: string } | null,
+      a: number,
+      b: number,
+      c: number,
+      d: number,
+    ) => {
+      if (loc?.name) uniformValues.set(loc.name, [a, b, c, d])
+    },
     drawArrays: () => {
       if (currentFbo === null) {
         defaultFramebufferDraws++
       } else {
         offscreenDraws++
+        if (uniformValues.has('u_phaseWeights') && uniformValues.has('u_detailLevel')) {
+          bgBaseDraws.push({
+            w: currentViewport[0],
+            h: currentViewport[1],
+            detailLevel: uniformValues.get('u_detailLevel')?.[0] ?? -1,
+            phaseWeights: [...(uniformValues.get('u_phaseWeights') ?? [])],
+            tintStrength: uniformValues.get('u_tintStrength')?.[0] ?? -1,
+            glassClarity: uniformValues.get('u_glassClarity')?.[0] ?? -1,
+            refractMode: uniformValues.get('u_refractMode')?.[0] ?? -1,
+          })
+          uniformValues.delete('u_phaseWeights')
+          uniformValues.delete('u_detailLevel')
+        }
       }
     },
     drawArraysInstanced: () => {
@@ -637,6 +678,7 @@ function createMockWebGL2Tracker(
         defaultFramebufferDraws++
       } else {
         offscreenDraws++
+        bokehDraws++
       }
     },
   } as unknown as WebGL2RenderingContext
@@ -687,6 +729,11 @@ function createMockWebGL2Tracker(
     liveQueries,
     canvasListeners,
     texImage2DCalls,
+    bgBaseDraws,
+    getBokehDraws: () => bokehDraws,
+    resetBokehDraws: () => {
+      bokehDraws = 0
+    },
     getDoubleDeletes: () => doubleDeletes,
     getCurrentFbo: () => currentFbo,
     getDefaultFramebufferDraws: () => defaultFramebufferDraws,
@@ -1621,6 +1668,232 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
       globalThis.cancelAnimationFrame = prevCancelRaf
       globalThis.ResizeObserver = prevResizeObserver
       vi.useRealTimers()
+    }
+  })
+
+  it('W-06 Soft Focus (procedural): wires 4-phase weights, renders permanently on lightweight 360p shallow-DOF floor with alive bokeh, and frees cleanly', () => {
+    const tracker = createMockWebGL2Tracker('NVIDIA GeForce RTX 4080', 2560, 1440)
+    const provider = new UnifiedBackdropProvider(
+      tracker.gl,
+      {} as WebGLVertexArrayObject,
+      {} as WebGLBuffer,
+    )
+    provider.setSourceSpec({ kind: 'procedural', presetId: 'city' })
+    // High-res 1440p wiped vs 360p foggy vs 270p refract
+    provider.resize(640, 360, 480, 270, 2560, 1440, 2560, 1440)
+
+    // 1) Clear + Evening + 100% clarity: stays featherlight 640x360 with detail=0.0 and keeps lush evening bokeh alive
+    tracker.bgBaseDraws.length = 0
+    tracker.resetBokehDraws()
+    provider.bake(
+      makeScene({
+        timePhase: 'evening',
+        dayMix: 0.22,
+        clearMix: 1.0,
+        glassClarity: 1.0,
+        themeTintStrength: 0.5,
+      }),
+    )
+    expect(tracker.bgBaseDraws).toHaveLength(1)
+    expect(tracker.bgBaseDraws[0]!.w).toBe(640)
+    expect(tracker.bgBaseDraws[0]!.h).toBe(360)
+    expect(tracker.bgBaseDraws[0]!.detailLevel).toBe(0.0)
+    expect(tracker.bgBaseDraws[0]!.phaseWeights).toEqual([0, 0, 1, 0])
+    expect(tracker.bgBaseDraws[0]!.tintStrength).toBeCloseTo(0.5, 4)
+    expect(tracker.bgBaseDraws[0]!.glassClarity).toBeCloseTo(1.0, 4)
+    expect(tracker.getBokehDraws()).toBe(1)
+
+    // 2) Rain + Night + 85% default clarity: 270p refract + 360p soft-focus pane, ZERO 1440p shader draws
+    tracker.bgBaseDraws.length = 0
+    tracker.resetBokehDraws()
+    provider.bake(
+      makeScene({
+        timePhase: 'night',
+        dayMix: 0.0,
+        clearMix: 0.0,
+        rainEnabled: true,
+        glassClarity: 0.85,
+      }),
+    )
+    expect(tracker.bgBaseDraws).toHaveLength(2)
+    expect(tracker.bgBaseDraws[0]!.refractMode).toBe(1)
+    expect(tracker.bgBaseDraws[0]!.h).toBe(270)
+    expect(tracker.bgBaseDraws[1]!.refractMode).toBe(0)
+    expect(tracker.bgBaseDraws[1]!.w).toBe(640)
+    expect(tracker.bgBaseDraws[1]!.h).toBe(360)
+    expect(tracker.bgBaseDraws[1]!.detailLevel).toBe(0.0)
+    expect(tracker.bgBaseDraws[1]!.phaseWeights).toEqual([0, 0, 0, 1])
+    expect(tracker.getBokehDraws()).toBeGreaterThan(0)
+
+    // 3) Rain + Morning + 100% clarity: still stays lightweight 640x360 soft-focus floor
+    tracker.bgBaseDraws.length = 0
+    provider.bake(
+      makeScene({
+        timePhase: 'morning',
+        dayMix: 0.72,
+        clearMix: 0.0,
+        rainEnabled: true,
+        glassClarity: 1.0,
+      }),
+    )
+    expect(tracker.bgBaseDraws).toHaveLength(2)
+    expect(tracker.bgBaseDraws[1]!.w).toBe(640)
+    expect(tracker.bgBaseDraws[1]!.h).toBe(360)
+    expect(tracker.bgBaseDraws[1]!.detailLevel).toBe(0.0)
+    expect(tracker.bgBaseDraws[1]!.phaseWeights).toEqual([1, 0, 0, 0])
+
+    // 4) Noon + Clear + Frosted 35% clarity: stays 640x360 with soft frosted bokeh depth
+    tracker.bgBaseDraws.length = 0
+    tracker.resetBokehDraws()
+    provider.bake(
+      makeScene({
+        timePhase: 'noon',
+        dayMix: 1.0,
+        clearMix: 1.0,
+        glassClarity: 0.35,
+      }),
+    )
+    expect(tracker.bgBaseDraws).toHaveLength(1)
+    expect(tracker.bgBaseDraws[0]!.w).toBe(640)
+    expect(tracker.bgBaseDraws[0]!.h).toBe(360)
+    expect(tracker.bgBaseDraws[0]!.phaseWeights).toEqual([0, 1, 0, 0])
+    expect(tracker.getBokehDraws()).toBe(1)
+
+    // Clean disposal -> zero leaked GL resources
+    provider.destroy()
+    expect(tracker.livePrograms.size).toBe(0)
+    expect(tracker.liveFramebuffers.size).toBe(0)
+    expect(tracker.liveTextures.size).toBe(0)
+    expect(tracker.liveBuffers.size).toBe(0)
+    expect(tracker.liveVaos.size).toBe(0)
+    expect(tracker.getDoubleDeletes()).toBe(0)
+  })
+
+  it('keeps Rain <-> Clear transitions continuous across both procedural and image modes without premature crossfades or clarity pops', () => {
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCaf = globalThis.cancelAnimationFrame
+    let rafSeq = 1
+    globalThis.requestAnimationFrame = (() => rafSeq++) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame
+
+    try {
+      // 1) Soft Focus (procedural) mode: weatherKind toggle must NOT start a blocking beginCrossFade,
+      //    and shading stays consistently lightweight 360p across the entire clearMix ramp (0 -> 1.0).
+      const procTracker = createMockWebGL2Tracker('NVIDIA GeForce RTX 4090', 1920, 1080)
+      const crossFadeSpy = vi.spyOn(UnifiedBackdropProvider.prototype, 'beginCrossFade')
+      try {
+        const procCtrl = new RainEngineController(procTracker.canvas, {
+          backdropSource: 'procedural',
+          backdropPresetId: 'city',
+          timePhase: 'noon',
+          timeOfDay: 'day',
+          weatherKind: 'rain',
+          rainEnabled: true,
+          qualityPreference: 'high',
+          glassClarity: 0.85,
+          seed: 2026,
+        })
+        crossFadeSpy.mockClear()
+
+        procCtrl.updateConfig({ weatherKind: 'clear' })
+        procCtrl.updateConfig({ weatherKind: 'rain' })
+        expect(crossFadeSpy).not.toHaveBeenCalled()
+
+        // Uniform lightweight Soft Focus pass across the entire clearMix boundary
+        const provider = new UnifiedBackdropProvider(
+          procTracker.gl,
+          {} as WebGLVertexArrayObject,
+          {} as WebGLBuffer,
+        )
+        provider.setSourceSpec({ kind: 'procedural', presetId: 'city' })
+        provider.resize(640, 360, 480, 270, 1920, 1080, 1920, 1080)
+
+        for (const clearMix of [0.0, 0.04, 0.3, 0.55, 0.99, 1.0]) {
+          procTracker.bgBaseDraws.length = 0
+          provider.bake(
+            makeScene({
+              timePhase: 'noon',
+              dayMix: 1,
+              clearMix,
+              rainEnabled: true,
+              glassClarity: 0.85,
+            }),
+          )
+          const main = procTracker.bgBaseDraws.find((d) => d.refractMode === 0)!
+          expect(main.h).toBe(360)
+          expect(main.detailLevel).toBe(0)
+        }
+
+        provider.destroy()
+        procCtrl.destroy()
+        expect(procTracker.liveTextures.size).toBe(0)
+        expect(procTracker.liveFramebuffers.size).toBe(0)
+      } finally {
+        crossFadeSpy.mockRestore()
+      }
+
+      // 2) Image mode: switching weatherKind defers cross-fade until the new city plate finishes decoding,
+      //    then triggers one clean cross-fade (no premature old->old fade).
+      const imgTracker = createMockWebGL2Tracker('NVIDIA GeForce RTX 4090', 1920, 1080)
+      const createdImages: Array<{
+        src: string
+        naturalWidth: number
+        naturalHeight: number
+        onload: (() => void) | null
+        onerror: (() => void) | null
+      }> = []
+      const prevImage = globalThis.Image
+      class FakeImage {
+        src = ''
+        crossOrigin = ''
+        naturalWidth = 3840
+        naturalHeight = 2160
+        onload: (() => void) | null = null
+        onerror: (() => void) | null = null
+        constructor() {
+          createdImages.push(this)
+        }
+      }
+      globalThis.Image = FakeImage as unknown as typeof Image
+      const imgFadeSpy = vi.spyOn(UnifiedBackdropProvider.prototype, 'beginCrossFade')
+      try {
+        const imgCtrl = new RainEngineController(imgTracker.canvas, {
+          backdropSource: 'image',
+          backdropPresetId: 'city',
+          timePhase: 'noon',
+          timeOfDay: 'day',
+          weatherKind: 'rain',
+          rainEnabled: true,
+          qualityPreference: 'high',
+          glassClarity: 0.85,
+          seed: 2026,
+        })
+        // Complete initial rain plate load
+        expect(createdImages).toHaveLength(1)
+        createdImages[0]!.onload?.()
+        imgFadeSpy.mockClear()
+
+        // Switch rain -> clear: while clear plate is still decoding, do NOT start a premature cross-fade
+        imgCtrl.updateConfig({ weatherKind: 'clear' })
+        expect(createdImages).toHaveLength(2)
+        expect(createdImages[1]!.src).toContain('city-noon-clear.webp')
+        expect(imgFadeSpy).not.toHaveBeenCalled()
+
+        // Once clear plate decodes, start exactly one smooth weather cross-fade (1.6s)
+        createdImages[1]!.onload?.()
+        expect(imgFadeSpy).toHaveBeenCalledTimes(1)
+        expect(imgFadeSpy.mock.calls[0]![0]).toBeCloseTo(1.6, 2)
+
+        imgCtrl.destroy()
+        expect(imgTracker.liveTextures.size).toBe(0)
+        expect(imgTracker.liveFramebuffers.size).toBe(0)
+      } finally {
+        imgFadeSpy.mockRestore()
+        globalThis.Image = prevImage
+      }
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf
+      globalThis.cancelAnimationFrame = prevCaf
     }
   })
 })

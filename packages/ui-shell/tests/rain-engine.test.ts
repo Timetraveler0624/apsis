@@ -757,8 +757,8 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
     // Resize must destroy every single bank cleanly without leaking or double-deleting
     provider.resize(480, 270, 320, 180, 960, 540)
     expect(tracker.getDoubleDeletes()).toBe(0)
-    // 4 external slots + 2 scratch targets (bgRefractRaw, bgTemp) + 3 banks * 3 targets = 15 live textures; 11 live FBOs
-    expect(tracker.liveTextures.size).toBe(15)
+    // 5 external slots + 2 scratch targets (bgRefractRaw, bgTemp) + 3 banks * 3 targets = 16 live textures; 11 live FBOs
+    expect(tracker.liveTextures.size).toBe(16)
     expect(tracker.liveFramebuffers.size).toBe(11)
 
     // Destroy must release 100% of provider-owned WebGL resources
@@ -852,6 +852,112 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
       expect(onReady).toHaveBeenCalledTimes(1)
 
       provider.destroy()
+    } finally {
+      globalThis.Image = prevImage
+    }
+  })
+
+  it('allocates extScene GPU texture and resolves city 4-phase x 2-weather plates to image mode', () => {
+    const tracker = createMockWebGL2Tracker()
+    const onReady = vi.fn()
+    const createdImages: Array<{
+      src: string
+      naturalWidth: number
+      naturalHeight: number
+      onload: (() => void) | null
+      onerror: (() => void) | null
+    }> = []
+
+    const prevImage = globalThis.Image
+    class FakeImage {
+      src = ''
+      crossOrigin = ''
+      naturalWidth = 2560
+      naturalHeight = 1440
+      onload: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor() {
+        createdImages.push(this)
+      }
+    }
+    globalThis.Image = FakeImage as unknown as typeof Image
+
+    try {
+      const provider = new UnifiedBackdropProvider(
+        tracker.gl,
+        {} as WebGLVertexArrayObject,
+        {} as WebGLBuffer,
+        { onAsyncSourceReady: onReady },
+      )
+      provider.resize(640, 360, 480, 270, 1280, 720)
+      provider.setExpectedDayMix(0.22)
+      provider.setSourceSpec({
+        kind: 'image',
+        presetId: 'city',
+        timePhase: 'evening',
+        weatherKind: 'rain',
+      })
+
+      expect(createdImages).toHaveLength(1)
+      expect(createdImages[0]!.src).toBe(
+        `${DEFAULT_BACKDROP_BASE_URL}/city-evening-rain.webp`,
+      )
+
+      createdImages[0]!.onload?.()
+      expect(onReady).toHaveBeenCalledTimes(1)
+
+      const resolved = provider.bake({
+        dayMix: 0.22,
+        clearMix: 0,
+        rainEnabled: true,
+        cloudTime: 0,
+        themeTintStrength: 0.58,
+        dayLuminanceCeiling: 0.62,
+        boostBg: true,
+        bgBlur: 2.0,
+        bokehBrightness: 0.8,
+        refractContrast: 1.2,
+        reducedMotion: false,
+        qualityTier: 'high',
+      })
+      expect(resolved).toBe('image')
+      expect(provider.resolvedKind).toBe('image')
+
+      // Switching phase + weather keeps previous plate ready while loading, then fires onAsyncSourceReady again
+      provider.setExpectedDayMix(1.0)
+      provider.setSourceSpec({
+        kind: 'image',
+        presetId: 'city',
+        timePhase: 'noon',
+        weatherKind: 'clear',
+      })
+      expect(createdImages).toHaveLength(2)
+      expect(createdImages[1]!.src).toBe(
+        `${DEFAULT_BACKDROP_BASE_URL}/city-noon-clear.webp`,
+      )
+      expect(
+        provider.bake({
+          dayMix: 1.0,
+          clearMix: 1,
+          rainEnabled: true,
+          cloudTime: 0,
+          themeTintStrength: 0.58,
+          dayLuminanceCeiling: 0.62,
+          boostBg: true,
+          bgBlur: 2.0,
+          bokehBrightness: 0.8,
+          refractContrast: 1.2,
+          reducedMotion: false,
+          qualityTier: 'high',
+        }),
+      ).toBe('image')
+
+      createdImages[1]!.onload?.()
+      expect(onReady).toHaveBeenCalledTimes(2)
+
+      provider.destroy()
+      expect(tracker.getDoubleDeletes()).toBe(0)
+      expect(tracker.liveTextures.size).toBe(0)
     } finally {
       globalThis.Image = prevImage
     }

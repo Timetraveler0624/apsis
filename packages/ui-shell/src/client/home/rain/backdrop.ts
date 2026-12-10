@@ -401,6 +401,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     this.extVideo = createEmptyTextureSlot()
 
     try {
+      this.extScene.tex = createExternalTexture(gl)
       this.extNight.tex = createExternalTexture(gl)
       this.extDay.tex = createExternalTexture(gl)
       this.extCustom.tex = createExternalTexture(gl)

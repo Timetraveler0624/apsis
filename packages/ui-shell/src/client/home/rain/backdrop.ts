@@ -33,6 +33,8 @@ import type {
   BackdropSourceSpec,
   BackdropTextures,
   BokehLightSpec,
+  RainTimePhase,
+  RainWeatherKind,
   RefractLightSpec,
   ThemeBackdropTokens,
 } from './types.js'
@@ -198,6 +200,24 @@ export function resolveBackdropPresetUrls(
   return { nightUrl: null, dayUrl: null }
 }
 
+/**
+ * Resolves the curated 4-phase x 2-weather plate URL for presets that ship a full
+ * time-and-weather matrix (`city`), returning `null` for 2-plate presets (`harbor`)
+ * or custom uploads so callers fall back cleanly to day/night plates.
+ */
+export function resolveBackdropPresetPlateUrl(
+  presetId: BackdropPresetId,
+  timePhase: RainTimePhase | undefined,
+  weatherKind: RainWeatherKind | undefined,
+  backdropBaseUrl: string = DEFAULT_BACKDROP_BASE_URL,
+): string | null {
+  if (presetId !== 'city' || !timePhase) return null
+  const trimmed = backdropBaseUrl.replace(/\/+$/, '')
+  const prefix = trimmed.length > 0 ? trimmed : DEFAULT_BACKDROP_BASE_URL
+  const weather: RainWeatherKind = weatherKind === 'clear' ? 'clear' : 'rain'
+  return `${prefix}/city-${timePhase}-${weather}.webp`
+}
+
 interface ExternalTextureSlot {
   tex: WebGLTexture | null
   ready: boolean
@@ -345,6 +365,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
   }
   private _resolvedKind: BackdropSourceKind = 'procedural'
 
+  private readonly extScene: ExternalTextureSlot
   private readonly extNight: ExternalTextureSlot
   private readonly extDay: ExternalTextureSlot
   private readonly extCustom: ExternalTextureSlot
@@ -373,6 +394,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     this.bokehData = generateBokehData(11)
     this.refractLightsData = generateRefractLights(11)
 
+    this.extScene = createEmptyTextureSlot()
     this.extNight = createEmptyTextureSlot()
     this.extDay = createEmptyTextureSlot()
     this.extCustom = createEmptyTextureSlot()
@@ -573,6 +595,16 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       this.spec.presetId,
       this.spec.backdropBaseUrl,
     )
+    const hasExplicitDayNight =
+      this.spec.nightImageUrl !== undefined || this.spec.dayImageUrl !== undefined
+    const scenePlateUrl = !hasExplicitDayNight
+      ? resolveBackdropPresetPlateUrl(
+          this.spec.presetId,
+          this.spec.timePhase,
+          this.spec.weatherKind,
+          this.spec.backdropBaseUrl,
+        )
+      : null
     const nightUrl =
       this.spec.nightImageUrl !== undefined
         ? this.spec.nightImageUrl
@@ -586,8 +618,13 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     if (this.spec.kind === 'image') {
       if (this.spec.presetId === 'custom') {
         this.syncImageSlot(this.extCustom, customUrl)
+        this.syncImageSlot(this.extScene, null)
+      } else if (scenePlateUrl !== null) {
+        this.syncImageSlot(this.extCustom, null)
+        this.syncImageSlot(this.extScene, scenePlateUrl, true)
       } else {
         this.syncImageSlot(this.extCustom, null)
+        this.syncImageSlot(this.extScene, null)
         this.syncImageSlot(this.extNight, nightUrl)
         this.syncImageSlot(this.extDay, dayUrl)
       }
@@ -635,7 +672,11 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     slot.allocatedH = 1
   }
 
-  private syncImageSlot(slot: ExternalTextureSlot, url: string | null): void {
+  private syncImageSlot(
+    slot: ExternalTextureSlot,
+    url: string | null,
+    preserveWhileLoading = false,
+  ): void {
     if (slot.url === url) return
     slot.url = url
     slot.loadToken += 1
@@ -650,7 +691,9 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       return
     }
 
-    slot.ready = false
+    if (!preserveWhileLoading) {
+      slot.ready = false
+    }
     slot.loading = true
     const img = new Image()
     if (!isLocalDataOrBlobUrl(url)) {
@@ -684,6 +727,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       if (this.destroyed || slot.loadToken !== token) return
       this.resetSlotTextureToPlaceholder(slot)
       const wasPreferred =
+        slot === this.extScene ||
         (this.lastDayMix >= 0.5 && slot === this.extDay) ||
         (this.lastDayMix < 0.5 && slot === this.extNight)
       if (
@@ -1083,6 +1127,9 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     if (this.spec.presetId === 'custom') {
       if (this.extCustom.ready) return this.extCustom
       return null
+    }
+    if (this.extScene.url !== null) {
+      if (this.extScene.ready) return this.extScene
     }
     if (dayMix >= 0.5) {
       if (this.extDay.ready) return this.extDay
@@ -1662,6 +1709,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     this.prevBank = null
 
     for (const slot of [
+      this.extScene,
       this.extNight,
       this.extDay,
       this.extCustom,

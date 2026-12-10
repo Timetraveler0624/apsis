@@ -818,7 +818,7 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
 
       // Switch Time, Weather, Rain glass toggle, Backdrop source/presets, Quality, Density & Hide-empty
       act(() => {
-        pop.querySelector('[data-apsis-env-time="day"]')!.click()
+        pop.querySelector('[data-apsis-env-time="noon"]')!.click()
         pop.querySelector('[data-apsis-env-weather="real"]')!.click()
         pop.querySelector('[data-apsis-env-rain-toggle="true"]')!.click()
         pop.querySelector('[data-apsis-env-preset="harbor"]')!.click()
@@ -828,7 +828,9 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       })
 
       const s1 = envStore.getState().settings
-      expect(s1.timeMode).toBe('day')
+      expect(s1.timeMode).toBe('noon')
+      expect(envStore.getState().resolvedTimePhase).toBe('noon')
+      expect(envStore.getState().resolvedTime).toBe('day')
       expect(s1.weatherMode).toBe('real')
       expect(s1.rainEnabled).toBe(false)
       expect(s1.backdropPresetId).toBe('harbor')

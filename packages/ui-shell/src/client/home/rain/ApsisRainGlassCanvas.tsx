@@ -27,6 +27,7 @@ import type {
   QualityPreference,
   RainPerfSnapshot,
   RainTimeOfDay,
+  RainTimePhase,
   RainWeatherKind,
   WindowEnvironmentStore,
 } from './types.js'
@@ -41,6 +42,7 @@ export interface ApsisRainGlassCanvasProps {
   readonly backdropBaseUrl?: string
   /** Optional explicit overrides (primarily for Showcase / deterministic testing). */
   readonly timeOfDay?: RainTimeOfDay
+  readonly timePhase?: RainTimePhase
   readonly weatherKind?: RainWeatherKind
   readonly rainEnabled?: boolean
   readonly backdropSource?: BackdropSourceKind
@@ -76,6 +78,7 @@ export function ApsisRainGlassCanvas({
   environmentStore,
   backdropBaseUrl = DEFAULT_BACKDROP_BASE_URL,
   timeOfDay: timeOverride,
+  timePhase: timePhaseOverride,
   weatherKind: weatherOverride,
   rainEnabled: rainEnabledOverride,
   backdropSource: sourceOverride,
@@ -113,6 +116,13 @@ export function ApsisRainGlassCanvas({
   const [status, setStatus] = useState<RainControllerStatus | null>(null)
 
   const resolvedTime = timeOverride ?? envState.resolvedTime
+  const resolvedTimePhase: RainTimePhase =
+    timePhaseOverride ??
+    (timeOverride === 'day'
+      ? 'noon'
+      : timeOverride === 'night'
+        ? 'night'
+        : envState.resolvedTimePhase)
   const resolvedWeather = weatherOverride ?? envState.resolvedWeather
   const resolvedRainEnabled =
     rainEnabledOverride ?? envState.settings.rainEnabled
@@ -159,6 +169,7 @@ export function ApsisRainGlassCanvas({
       controller = new RainEngineController(canvas, {
         hostEl,
         timeOfDay: resolvedTime,
+        timePhase: resolvedTimePhase,
         weatherKind: resolvedWeather,
         rainEnabled: resolvedRainEnabled,
         backdropSource: resolvedSource,
@@ -222,6 +233,7 @@ export function ApsisRainGlassCanvas({
   useEffect(() => {
     controllerRef.current?.updateConfig({
       timeOfDay: resolvedTime,
+      timePhase: resolvedTimePhase,
       weatherKind: resolvedWeather,
       rainEnabled: resolvedRainEnabled,
       backdropSource: resolvedSource,
@@ -241,6 +253,7 @@ export function ApsisRainGlassCanvas({
     })
   }, [
     resolvedTime,
+    resolvedTimePhase,
     resolvedWeather,
     resolvedRainEnabled,
     resolvedSource,
@@ -271,6 +284,7 @@ export function ApsisRainGlassCanvas({
       data-rain-enabled={resolvedRainEnabled ? 'true' : 'false'}
       data-backdrop-source={status?.resolvedBackdrop ?? resolvedSource}
       data-time-of-day={resolvedTime}
+      data-time-phase={resolvedTimePhase}
       data-weather-kind={resolvedWeather}
       data-quality-tier={status?.quality ?? resolvedQuality}
       aria-hidden="true"

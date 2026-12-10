@@ -6,9 +6,18 @@ export type QualityPreference = 'auto' | RainQualityTier
 
 export type RainTimeOfDay = 'night' | 'day'
 
+export type RainTimePhase = 'morning' | 'noon' | 'evening' | 'night'
+
 export type RainWeatherKind = 'rain' | 'clear'
 
-export type WindowTimeMode = 'real' | 'night' | 'day' | 'shuffle'
+export type WindowTimeMode =
+  | 'real'
+  | 'morning'
+  | 'noon'
+  | 'evening'
+  | 'night'
+  | 'day'
+  | 'shuffle'
 
 export type WindowWeatherMode = 'shuffle' | 'rain' | 'clear' | 'real'
 
@@ -183,6 +192,8 @@ export interface BackdropSourceSpec {
   readonly kind: BackdropSourceKind
   readonly presetId: BackdropPresetId
   readonly backdropBaseUrl?: string
+  readonly timePhase?: RainTimePhase
+  readonly weatherKind?: RainWeatherKind
   readonly nightImageUrl?: string | null
   readonly dayImageUrl?: string | null
   readonly customImageUrl?: string | null
@@ -374,6 +385,7 @@ export interface WindowEnvironmentState {
   readonly settings: WindowEnvironmentSettings
   readonly media: WindowEnvironmentCustomMedia
   readonly resolvedTime: RainTimeOfDay
+  readonly resolvedTimePhase: RainTimePhase
   readonly resolvedWeather: RainWeatherKind
   readonly effectiveRainActive: boolean
   readonly realWeatherFeed: RealWeatherFeedSnapshot | null
@@ -381,6 +393,7 @@ export interface WindowEnvironmentState {
   readonly realWeatherFallbackActive: boolean
   readonly hidden: boolean
   readonly timeShuffle: ShuffleAxisState<RainTimeOfDay>
+  readonly timePhaseShuffle: ShuffleAxisState<RainTimePhase>
   readonly weatherShuffle: ShuffleAxisState<RainWeatherKind>
 }
 

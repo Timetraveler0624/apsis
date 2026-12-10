@@ -17,7 +17,15 @@ const libBackdropsDir = join(pkgDir, 'lib', 'backdrops')
 
 const EXPECTED_CURATED_PLATES = [
   'city-day.webp',
+  'city-evening-clear.webp',
+  'city-evening-rain.webp',
+  'city-morning-clear.webp',
+  'city-morning-rain.webp',
+  'city-night-clear.webp',
+  'city-night-rain.webp',
   'city-night.webp',
+  'city-noon-clear.webp',
+  'city-noon-rain.webp',
   'harbor-day.webp',
   'harbor-night.webp',
 ] as const

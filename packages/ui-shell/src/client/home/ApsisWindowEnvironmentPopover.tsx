@@ -36,11 +36,16 @@ export interface ApsisWindowEnvironmentPopoverProps {
   readonly className?: string
 }
 
-const TIME_OPTIONS: readonly { readonly value: WindowTimeMode; readonly key: ApsisShellLocaleKey }[] = [
+const TIME_AUTO_OPTIONS: readonly { readonly value: WindowTimeMode; readonly key: ApsisShellLocaleKey }[] = [
   { value: 'real', key: 'home.env.time.real' },
-  { value: 'night', key: 'home.env.time.night' },
-  { value: 'day', key: 'home.env.time.day' },
   { value: 'shuffle', key: 'home.env.time.shuffle' },
+]
+
+const TIME_PHASE_OPTIONS: readonly { readonly value: WindowTimeMode; readonly key: ApsisShellLocaleKey }[] = [
+  { value: 'morning', key: 'home.env.time.morning' },
+  { value: 'noon', key: 'home.env.time.noon' },
+  { value: 'evening', key: 'home.env.time.evening' },
+  { value: 'night', key: 'home.env.time.night' },
 ]
 
 const WEATHER_OPTIONS: readonly {
@@ -161,7 +166,13 @@ export function ApsisWindowEnvironmentPopover({
   )
 
   const resolvedTimeLabel = t(
-    env.resolvedTime === 'day' ? 'home.env.time.day' : 'home.env.time.night',
+    env.resolvedTimePhase === 'morning'
+      ? 'home.env.time.morning'
+      : env.resolvedTimePhase === 'noon'
+        ? 'home.env.time.noon'
+        : env.resolvedTimePhase === 'evening'
+          ? 'home.env.time.evening'
+          : 'home.env.time.night',
   )
   const resolvedWeatherLabel = t(
     env.resolvedWeather === 'clear' ? 'home.env.weather.clear' : 'home.env.weather.rain',
@@ -225,31 +236,54 @@ export function ApsisWindowEnvironmentPopover({
           </button>
         </div>
 
-        {/* Time axis */}
+        {/* Time axis: Auto modes + 4 curated time phases */}
         <div className={css.section}>
           <span className={css.sectionLabel}>{t('home.env.section.time')}</span>
           <div
-            className={css.segmentGroup}
+            className={css.segmentStack}
             role="radiogroup"
             aria-label={t('home.env.section.time')}
           >
-            {TIME_OPTIONS.map(option => {
-              const selected = settings.timeMode === option.value
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  data-selected={selected ? 'true' : 'false'}
-                  data-apsis-env-time={option.value}
-                  className={css.segmentBtn}
-                  onClick={() => store.setTimeMode(option.value)}
-                >
-                  {t(option.key)}
-                </button>
-              )
-            })}
+            <div className={css.segmentGroup}>
+              {TIME_AUTO_OPTIONS.map(option => {
+                const selected = settings.timeMode === option.value
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-selected={selected ? 'true' : 'false'}
+                    data-apsis-env-time={option.value}
+                    className={css.segmentBtn}
+                    onClick={() => store.setTimeMode(option.value)}
+                  >
+                    {t(option.key)}
+                  </button>
+                )
+              })}
+            </div>
+            <div className={css.segmentGroup}>
+              {TIME_PHASE_OPTIONS.map(option => {
+                const selected =
+                  settings.timeMode === option.value ||
+                  (option.value === 'noon' && settings.timeMode === 'day')
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-selected={selected ? 'true' : 'false'}
+                    data-apsis-env-time={option.value}
+                    className={css.segmentBtn}
+                    onClick={() => store.setTimeMode(option.value)}
+                  >
+                    {t(option.key)}
+                  </button>
+                )
+              })}
+            </div>
           </div>
         </div>
 

@@ -29,6 +29,7 @@ import {
   RainEngineController,
   RainRenderer,
   RainSimulation,
+  resolveBackdropPresetPlateUrl,
   resolveBackdropPresetUrls,
   runPhysicsAudit,
   sampleWeatherCurve,
@@ -304,6 +305,22 @@ describe('rain-engine backdrop presets, token parsing, and SSR safety', () => {
       nightUrl: null,
       dayUrl: null,
     })
+
+    // 8-plate full-cycle city matrix
+    expect(resolveBackdropPresetPlateUrl('city', 'morning', 'clear')).toBe(
+      `${DEFAULT_BACKDROP_BASE_URL}/city-morning-clear.webp`,
+    )
+    expect(resolveBackdropPresetPlateUrl('city', 'noon', 'rain')).toBe(
+      `${DEFAULT_BACKDROP_BASE_URL}/city-noon-rain.webp`,
+    )
+    expect(resolveBackdropPresetPlateUrl('city', 'evening', 'rain', '/custom/')).toBe(
+      '/custom/city-evening-rain.webp',
+    )
+    expect(resolveBackdropPresetPlateUrl('city', 'night', 'clear')).toBe(
+      `${DEFAULT_BACKDROP_BASE_URL}/city-night-clear.webp`,
+    )
+    expect(resolveBackdropPresetPlateUrl('harbor', 'evening', 'rain')).toBeNull()
+    expect(resolveBackdropPresetPlateUrl('city', undefined, 'rain')).toBeNull()
   })
 
   it('parses CSS color tuples cleanly without throwing on malformed input', () => {

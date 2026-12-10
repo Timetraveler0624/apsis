@@ -26,6 +26,7 @@ import type {
   ForegroundDensity,
   QualityPreference,
   RainTimeOfDay,
+  RainTimePhase,
   RainWeatherKind,
   RealWeatherEvaluation,
   RealWeatherFeedSnapshot,
@@ -67,7 +68,15 @@ const EMPTY_CUSTOM_MEDIA: WindowEnvironmentCustomMedia = Object.freeze({
   customVideoName: null,
 })
 
-const TIME_MODES = new Set<WindowTimeMode>(['real', 'night', 'day', 'shuffle'])
+const TIME_MODES = new Set<WindowTimeMode>([
+  'real',
+  'morning',
+  'noon',
+  'evening',
+  'night',
+  'day',
+  'shuffle',
+])
 const WEATHER_MODES = new Set<WindowWeatherMode>([
   'shuffle',
   'rain',
@@ -88,14 +97,20 @@ const QUALITY_TIERS = new Set<QualityPreference>([
 ])
 const DENSITIES = new Set<ForegroundDensity>(['standard', 'airy'])
 
-const TIME_SHUFFLE_ITEMS: readonly RainTimeOfDay[] = Object.freeze([
+const TIME_PHASE_SHUFFLE_ITEMS: readonly RainTimePhase[] = Object.freeze([
+  'morning',
+  'noon',
+  'evening',
   'night',
-  'day',
 ])
 const WEATHER_SHUFFLE_ITEMS: readonly RainWeatherKind[] = Object.freeze([
   'rain',
   'clear',
 ])
+
+function timeOfDayForPhase(phase: RainTimePhase): RainTimeOfDay {
+  return phase === 'morning' || phase === 'noon' ? 'day' : 'night'
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -223,6 +238,22 @@ export function resolveRealTimeOfDay(nowMs: number = Date.now()): RainTimeOfDay 
   const d = new Date(nowMs)
   const hour = Number.isNaN(d.getTime()) ? 21 : d.getHours()
   return hour >= 6 && hour < 18 ? 'day' : 'night'
+}
+
+/**
+ * Resolves local wall-clock 4-phase time slot for full-cycle curated city plates:
+ * - `morning`: 05:00-09:59
+ * - `noon`:    10:00-16:59
+ * - `evening`: 17:00-20:59
+ * - `night`:   21:00-04:59
+ */
+export function resolveRealTimePhase(nowMs: number = Date.now()): RainTimePhase {
+  const d = new Date(nowMs)
+  const hour = Number.isNaN(d.getTime()) ? 22 : d.getHours()
+  if (hour >= 5 && hour < 10) return 'morning'
+  if (hour >= 10 && hour < 17) return 'noon'
+  if (hour >= 17 && hour < 21) return 'evening'
+  return 'night'
 }
 
 /**
@@ -411,11 +442,11 @@ export function createWindowEnvironmentStore(
   let lastClockMs = nowFn()
 
   // Initial time shuffle starts aligned with wall clock; initial weather shuffle ALWAYS starts on 'rain'
-  const initWallTime = resolveRealTimeOfDay(lastClockMs)
-  const timeBag = new NoRepeatShuffleBag<RainTimeOfDay>(
-    TIME_SHUFFLE_ITEMS,
+  const initWallPhase = resolveRealTimePhase(lastClockMs)
+  const timePhaseBag = new NoRepeatShuffleBag<RainTimePhase>(
+    TIME_PHASE_SHUFFLE_ITEMS,
     randFn,
-    initWallTime,
+    initWallPhase,
   )
   const weatherBag = new NoRepeatShuffleBag<RainWeatherKind>(
     WEATHER_SHUFFLE_ITEMS,
@@ -424,8 +455,13 @@ export function createWindowEnvironmentStore(
   )
 
   const initTimeDwell = sampleShuffleDwellMs(randFn)
+  let timePhaseShuffle: ShuffleAxisState<RainTimePhase> = {
+    current: initWallPhase,
+    remainingDwellMs: initTimeDwell,
+    totalDwellMs: initTimeDwell,
+  }
   let timeShuffle: ShuffleAxisState<RainTimeOfDay> = {
-    current: initWallTime,
+    current: timeOfDayForPhase(initWallPhase),
     remainingDwellMs: initTimeDwell,
     totalDwellMs: initTimeDwell,
   }
@@ -442,12 +478,24 @@ export function createWindowEnvironmentStore(
   const buildState = (nowMs: number): WindowEnvironmentState => {
     const realEval = evaluateRealWeatherFeed(realWeatherFeed, nowMs)
 
+    let resolvedTimePhase: RainTimePhase
     let resolvedTime: RainTimeOfDay
-    if (settings.timeMode === 'night' || settings.timeMode === 'day') {
-      resolvedTime = settings.timeMode
+    if (
+      settings.timeMode === 'morning' ||
+      settings.timeMode === 'noon' ||
+      settings.timeMode === 'evening' ||
+      settings.timeMode === 'night'
+    ) {
+      resolvedTimePhase = settings.timeMode
+      resolvedTime = timeOfDayForPhase(resolvedTimePhase)
+    } else if (settings.timeMode === 'day') {
+      resolvedTimePhase = 'noon'
+      resolvedTime = 'day'
     } else if (settings.timeMode === 'shuffle') {
-      resolvedTime = timeShuffle.current
+      resolvedTimePhase = timePhaseShuffle.current
+      resolvedTime = timeOfDayForPhase(resolvedTimePhase)
     } else {
+      resolvedTimePhase = resolveRealTimePhase(nowMs)
       resolvedTime = resolveRealTimeOfDay(nowMs)
     }
 
@@ -473,6 +521,7 @@ export function createWindowEnvironmentStore(
       settings: Object.freeze({ ...settings }),
       media: Object.freeze({ ...media }),
       resolvedTime,
+      resolvedTimePhase,
       resolvedWeather,
       effectiveRainActive,
       realWeatherFeed,
@@ -480,6 +529,7 @@ export function createWindowEnvironmentStore(
       realWeatherFallbackActive,
       hidden,
       timeShuffle: Object.freeze({ ...timeShuffle }),
+      timePhaseShuffle: Object.freeze({ ...timePhaseShuffle }),
       weatherShuffle: Object.freeze({ ...weatherShuffle }),
     })
   }
@@ -523,7 +573,12 @@ export function createWindowEnvironmentStore(
 
     let changed = false
     if (timeShuffleActive) {
-      timeShuffle = advanceAxis(timeShuffle, timeBag, dtMs)
+      timePhaseShuffle = advanceAxis(timePhaseShuffle, timePhaseBag, dtMs)
+      timeShuffle = {
+        current: timeOfDayForPhase(timePhaseShuffle.current),
+        remainingDwellMs: timePhaseShuffle.remainingDwellMs,
+        totalDwellMs: timePhaseShuffle.totalDwellMs,
+      }
       changed = true
     }
     if (weatherShuffleActive) {
@@ -840,6 +895,7 @@ export function createWindowEnvironmentStore(
       const next = buildState(ts)
       const resolvedChanged =
         next.resolvedTime !== currentState.resolvedTime ||
+        next.resolvedTimePhase !== currentState.resolvedTimePhase ||
         next.resolvedWeather !== currentState.resolvedWeather ||
         next.realWeatherEvaluation.available !==
           currentState.realWeatherEvaluation.available ||
@@ -863,6 +919,7 @@ export function createWindowEnvironmentStore(
       const next = buildState(ts)
       const resolvedChanged =
         next.resolvedTime !== currentState.resolvedTime ||
+        next.resolvedTimePhase !== currentState.resolvedTimePhase ||
         next.resolvedWeather !== currentState.resolvedWeather ||
         next.realWeatherEvaluation.available !==
           currentState.realWeatherEvaluation.available ||
@@ -883,8 +940,14 @@ export function createWindowEnvironmentStore(
       lastClockMs = ts
       if (axis === 'time' || axis === 'both') {
         const nextDwell = sampleShuffleDwellMs(randFn)
+        const nextPhase = timePhaseBag.draw()
+        timePhaseShuffle = {
+          current: nextPhase,
+          remainingDwellMs: nextDwell,
+          totalDwellMs: nextDwell,
+        }
         timeShuffle = {
-          current: timeBag.draw(),
+          current: timeOfDayForPhase(nextPhase),
           remainingDwellMs: nextDwell,
           totalDwellMs: nextDwell,
         }

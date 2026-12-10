@@ -146,6 +146,12 @@
     user-select: none;
   }
 
+  .segmentStack {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
   .segmentGroup {
     display: grid;
     grid-auto-flow: column;

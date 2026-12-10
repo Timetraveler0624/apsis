@@ -11,6 +11,7 @@ import {
   REAL_WEATHER_STALE_MS,
   resetDefaultWindowEnvironmentStoreForTest,
   resolveRealTimeOfDay,
+  resolveRealTimePhase,
   SHUFFLE_DWELL_MAX_MS,
   SHUFFLE_DWELL_MIN_MS,
   useWindowEnvironment,
@@ -144,6 +145,17 @@ describe('environment-store defaults, sanitization, and persistence', () => {
     expect(resolveRealTimeOfDay(new Date(2026, 11, 1, 18, 0, 0).getTime())).toBe(
       'night',
     )
+  })
+
+  it('resolves 4-phase local wall-clock slots cleanly (morning / noon / evening / night)', () => {
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 4, 59, 0).getTime())).toBe('night')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 5, 0, 0).getTime())).toBe('morning')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 9, 59, 0).getTime())).toBe('morning')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 10, 0, 0).getTime())).toBe('noon')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 16, 59, 0).getTime())).toBe('noon')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 17, 0, 0).getTime())).toBe('evening')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 20, 59, 0).getTime())).toBe('evening')
+    expect(resolveRealTimePhase(new Date(2026, 11, 1, 21, 0, 0).getTime())).toBe('night')
   })
 })
 

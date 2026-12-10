@@ -33,6 +33,7 @@ import type {
   RainQualityTier,
   RainRenderToggles,
   RainTimeOfDay,
+  RainTimePhase,
   RainWeatherKind,
 } from './types.js'
 import { WeatherEngine } from './weather.js'
@@ -49,6 +50,7 @@ interface NavigatorWithBattery extends Navigator {
 export interface RainEngineControllerConfig {
   readonly hostEl?: HTMLElement | null
   readonly timeOfDay?: RainTimeOfDay
+  readonly timePhase?: RainTimePhase
   readonly weatherKind?: RainWeatherKind
   readonly rainEnabled?: boolean
   readonly backdropSource?: BackdropSourceKind
@@ -102,6 +104,17 @@ const LOW_BATTERY_THRESHOLD = 0.2
 const THEME_CROSSFADE_SEC = 1.8
 const ENV_CROSSFADE_SEC = 2.4
 
+function computeDayMix(
+  timeOfDay: RainTimeOfDay,
+  timePhase: RainTimePhase | undefined,
+): number {
+  if (timePhase === 'night') return 0.0
+  if (timePhase === 'evening') return 0.22
+  if (timePhase === 'morning') return 0.72
+  if (timePhase === 'noon') return 1.0
+  return timeOfDay === 'day' ? 1.0 : 0.0
+}
+
 export class RainEngineController {
   private readonly canvas: HTMLCanvasElement
   private readonly hostEl: HTMLElement | null
@@ -118,6 +131,7 @@ export class RainEngineController {
 
   private seed: number
   private timeOfDay: RainTimeOfDay
+  private timePhase: RainTimePhase | undefined
   private weatherKind: RainWeatherKind
   private rainEnabled: boolean
   private backdropSource: BackdropSourceKind
@@ -218,6 +232,7 @@ export class RainEngineController {
 
     this.seed = config.seed ?? generateStartupSeed()
     this.timeOfDay = config.timeOfDay ?? 'night'
+    this.timePhase = config.timePhase
     this.weatherKind = config.weatherKind ?? 'rain'
     this.rainEnabled = config.rainEnabled ?? true
     this.backdropSource = config.backdropSource ?? 'image'
@@ -241,7 +256,7 @@ export class RainEngineController {
       rainEnabled: this.rainEnabled,
     }
 
-    this.dayMix = this.timeOfDay === 'day' ? 1.0 : 0.0
+    this.dayMix = computeDayMix(this.timeOfDay, this.timePhase)
     this.clearMix = this.weatherKind === 'clear' || !this.rainEnabled ? 1.0 : 0.0
 
     const initTokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
@@ -640,6 +655,8 @@ export class RainEngineController {
       kind: this.backdropSource,
       presetId: this.backdropPresetId,
       backdropBaseUrl: this.backdropBaseUrl,
+      timePhase: this.timePhase,
+      weatherKind: this.weatherKind,
       customImageUrl: this.customImageUrl,
       customVideoUrl: this.customVideoUrl,
     })
@@ -978,12 +995,20 @@ export class RainEngineController {
       this.timeOfDay = patch.timeOfDay
       timeChanged = true
     }
+    if (patch.timePhase !== undefined && patch.timePhase !== this.timePhase) {
+      this.timePhase = patch.timePhase
+      timeChanged = true
+      backdropChanged = true
+    }
     if (
       patch.weatherKind !== undefined &&
       patch.weatherKind !== this.weatherKind
     ) {
       this.weatherKind = patch.weatherKind
       weatherChanged = true
+      if (this.timePhase !== undefined && this.backdropPresetId === 'city') {
+        backdropChanged = true
+      }
     }
     if (
       patch.rainEnabled !== undefined &&
@@ -1086,7 +1111,7 @@ export class RainEngineController {
     }
 
     if (timeChanged) {
-      this.dayMix = this.timeOfDay === 'day' ? 1.0 : 0.0
+      this.dayMix = computeDayMix(this.timeOfDay, this.timePhase)
       this.renderer.backdrop.setExpectedDayMix(this.dayMix)
     }
 

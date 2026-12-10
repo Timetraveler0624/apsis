@@ -278,7 +278,7 @@ vec2 coverUV(vec2 uv) {
 void main() {
   vec2 uv = coverUV(v_uv);
   vec3 src;
-  if (u_refractMode < 0.5) {
+  if (u_refractMode < 0.5 && u_dstSize.y <= 480.0) {
     vec2 tx = 1.15 / max(vec2(64.0), u_dstSize);
     src = texture(u_srcTex, uv).rgb * 0.40
         + texture(u_srcTex, clamp(uv + vec2(tx.x, 0.0), 0.002, 0.998)).rgb * 0.15
@@ -759,6 +759,7 @@ uniform float u_dispersionOn;
 uniform float u_dayMix;
 uniform float u_clearMix;
 uniform float u_rainEnabled;
+uniform float u_glassClarity;
 
 uniform vec3 u_baseTop;
 uniform vec3 u_bokeh1;
@@ -815,18 +816,18 @@ void main() {
   float rainMask = clamp(u_rainEnabled, 0.0, 1.0);
   float effClear = mix(1.0, u_clearMix, rainMask);
 
-  // 1. Glass pane backdrop: clean graded bgWiped when rain disabled or clear; foggy + wiped corridors in rain
+  // 1. Glass pane backdrop: continuous clarity from rain-equivalent frosted glass (0.0)
+  //    to optically invisible crisp glass (1.0), preserving canonical rain mist & trails at 0.85.
   vec3 bgFoggy = texture(u_texBgFoggy, uvBg).rgb;
   vec3 bgWiped = texture(u_texBgWiped, uvBg).rgb;
-  vec3 bg;
-  if (rainMask < 0.005) {
-    bg = bgWiped;
-  } else {
-    float trail = texture(u_trailMask, uvWater).r;
-    float trailVis = smoothstep(0.08, 0.88, trail) * (1.0 - effClear);
-    float clearReveal = clamp(trailVis * 0.32 + effClear * (1.0 - trailVis * 0.32), 0.0, 1.0);
-    bg = mix(bgFoggy, bgWiped, clearReveal);
-  }
+  float clarity = clamp(u_glassClarity, 0.0, 1.0);
+  float clearFogAmt = 1.0 - smoothstep(0.0, 0.72, clarity);
+  float rainClearLift = smoothstep(0.85, 1.0, clarity) * 0.78;
+  float baseReveal = mix(rainClearLift, 1.0 - clearFogAmt, effClear);
+  float trail = (rainMask > 0.005 && effClear < 0.995) ? texture(u_trailMask, uvWater).r : 0.0;
+  float trailVis = smoothstep(0.08, 0.88, trail) * (1.0 - effClear) * rainMask;
+  float clearReveal = clamp(baseReveal + (1.0 - baseReveal) * (trailVis * 0.32), 0.0, 1.0);
+  vec3 bg = mix(bgFoggy, bgWiped, clearReveal);
 
   // Subtle distant outside rain streaks
   float rainStreakMask = (1.0 - smoothstep(0.0, 0.55, effClear)) * rainMask;

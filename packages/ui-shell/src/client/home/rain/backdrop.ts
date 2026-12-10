@@ -187,14 +187,8 @@ export function resolveBackdropPresetUrls(
   const prefix = trimmed.length > 0 ? trimmed : DEFAULT_BACKDROP_BASE_URL
   if (presetId === 'city') {
     return {
-      nightUrl: `${prefix}/city-night.webp`,
-      dayUrl: `${prefix}/city-day.webp`,
-    }
-  }
-  if (presetId === 'harbor') {
-    return {
-      nightUrl: `${prefix}/harbor-night.webp`,
-      dayUrl: `${prefix}/harbor-day.webp`,
+      nightUrl: `${prefix}/city-night-rain.webp`,
+      dayUrl: `${prefix}/city-noon-clear.webp`,
     }
   }
   return { nightUrl: null, dayUrl: null }
@@ -234,6 +228,7 @@ interface BackdropBank {
   foggy: FboTarget
   wiped: FboTarget
   refract: FboTarget
+  hasFoggyLayer: boolean
   hasRainLayers: boolean
 }
 
@@ -337,6 +332,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
   private bgRefractRaw: FboTarget | null = null
   private bgTemp: FboTarget | null = null
+  private wipedTemp: FboTarget | null = null
   private allocatedBanks: BackdropBank[] = []
   private activeBank: BackdropBank | null = null
   private prevBank: BackdropBank | null = null
@@ -657,6 +653,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     if (slot.allocatedW <= 1 && slot.allocatedH <= 1) return
     const gl = this.gl
     gl.bindTexture(gl.TEXTURE_2D, slot.tex)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
@@ -967,6 +964,16 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         slot.allocatedW = uploadW
         slot.allocatedH = uploadH
       }
+      if (!preferSubImage && typeof gl.generateMipmap === 'function') {
+        gl.generateMipmap(gl.TEXTURE_2D)
+        gl.texParameteri(
+          gl.TEXTURE_2D,
+          gl.TEXTURE_MIN_FILTER,
+          gl.LINEAR_MIPMAP_LINEAR,
+        )
+      } else {
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      }
       const err = typeof gl.getError === 'function' ? gl.getError() : noError
       uploadOk = err === noError
     } catch {
@@ -994,8 +1001,10 @@ export class UnifiedBackdropProvider implements BackdropProvider {
   }
 
   private createBankValidated(
-    bgW: number,
-    bgH: number,
+    foggyW: number,
+    foggyH: number,
+    wipedW: number,
+    wipedH: number,
     refW: number,
     refH: number,
     created: FboTarget[],
@@ -1017,9 +1026,10 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       return target
     }
     return {
-      foggy: alloc(bgW, bgH),
-      wiped: alloc(bgW, bgH),
+      foggy: alloc(foggyW, foggyH),
+      wiped: alloc(wipedW, wipedH),
       refract: alloc(refW, refH),
+      hasFoggyLayer: false,
       hasRainLayers: false,
     }
   }
@@ -1031,16 +1041,24 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     refH: number,
     cssW: number,
     cssH: number,
+    wipedW?: number,
+    wipedH?: number,
   ): void {
     const gl = this.gl
     const maxTex = getMaxTextureSize(gl)
     const [clampedBgW, clampedBgH] = clampDimensionsToMax(bgW, bgH, maxTex)
+    const [clampedWipedW, clampedWipedH] = clampDimensionsToMax(
+      wipedW ?? bgW,
+      wipedH ?? bgH,
+      maxTex,
+    )
     const [clampedRefW, clampedRefH] = clampDimensionsToMax(refW, refH, maxTex)
 
     // Allocate and validate the entire new FBO set atomically before replacing old targets.
     const created: FboTarget[] = []
     let nextRefractRaw: FboTarget
     let nextTemp: FboTarget
+    let nextWipedTemp: FboTarget | null = null
     let b0: BackdropBank
     let b1: BackdropBank
     let b2: BackdropBank
@@ -1075,9 +1093,28 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         )
       }
 
+      if (clampedWipedW !== clampedBgW || clampedWipedH !== clampedBgH) {
+        nextWipedTemp = createFboTarget(
+          gl,
+          clampedWipedW,
+          clampedWipedH,
+          gl.RGBA8,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+        )
+        created.push(nextWipedTemp)
+        if (!nextWipedTemp.complete) {
+          throw new Error(
+            `WebGL2 backdrop crisp scratch framebuffer incomplete (${clampedWipedW}x${clampedWipedH})`,
+          )
+        }
+      }
+
       b0 = this.createBankValidated(
         clampedBgW,
         clampedBgH,
+        clampedWipedW,
+        clampedWipedH,
         clampedRefW,
         clampedRefH,
         created,
@@ -1085,6 +1122,8 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       b1 = this.createBankValidated(
         clampedBgW,
         clampedBgH,
+        clampedWipedW,
+        clampedWipedH,
         clampedRefW,
         clampedRefH,
         created,
@@ -1092,6 +1131,8 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       b2 = this.createBankValidated(
         clampedBgW,
         clampedBgH,
+        clampedWipedW,
+        clampedWipedH,
         clampedRefW,
         clampedRefH,
         created,
@@ -1105,6 +1146,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
     destroyFboTarget(gl, this.bgRefractRaw)
     destroyFboTarget(gl, this.bgTemp)
+    destroyFboTarget(gl, this.wipedTemp)
     for (const bank of this.allocatedBanks) {
       this.destroyBank(bank)
     }
@@ -1118,6 +1160,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
     this.bgRefractRaw = nextRefractRaw
     this.bgTemp = nextTemp
+    this.wipedTemp = nextWipedTemp
     this.allocatedBanks = [b0, b1, b2]
     this.activeBank = b0
     this.prevBank = b1
@@ -1268,10 +1311,20 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     veilAmt: number,
     dayMix: number,
   ): void {
-    const tempTarget = this.bgTemp
+    const tempTarget =
+      this.wipedTemp &&
+      dstTarget.w === this.wipedTemp.w &&
+      dstTarget.h === this.wipedTemp.h
+        ? this.wipedTemp
+        : this.bgTemp
     if (!tempTarget) return
     const gl = this.gl
     const t = this.tokens
+    // Normalize blur radius to 360p reference height so softness stays perceptually
+    // consistent across 270p, 360p, 540p, 1080p, 1440p, and 2160p targets.
+    const refScale = Math.max(0.25, dstTarget.h / 360)
+    const stepX = (radiusCss * refScale) / Math.max(1, tempTarget.w)
+    const stepY = (radiusCss * refScale) / Math.max(1, dstTarget.h)
     gl.disable(gl.BLEND)
     gl.useProgram(this.progGauss)
     gl.bindVertexArray(this.emptyVao)
@@ -1281,7 +1334,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     gl.bindFramebuffer(gl.FRAMEBUFFER, tempTarget.fbo)
     gl.viewport(0, 0, tempTarget.w, tempTarget.h)
     gl.bindTexture(gl.TEXTURE_2D, srcTarget.tex)
-    gl.uniform2f(this.uGauss.u_dir!, radiusCss / srcTarget.w, 0.0)
+    gl.uniform2f(this.uGauss.u_dir!, stepX, 0.0)
     gl.uniform3f(this.uGauss.u_veilCol!, t.baseMid[0], t.baseMid[1], t.baseMid[2])
     gl.uniform1f(this.uGauss.u_veilAmt!, 0.0)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
@@ -1289,7 +1342,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     gl.bindFramebuffer(gl.FRAMEBUFFER, dstTarget.fbo)
     gl.viewport(0, 0, dstTarget.w, dstTarget.h)
     gl.bindTexture(gl.TEXTURE_2D, tempTarget.tex)
-    gl.uniform2f(this.uGauss.u_dir!, 0.0, radiusCss / tempTarget.h)
+    gl.uniform2f(this.uGauss.u_dir!, 0.0, stepY)
     const vr = t.baseTop[0] + 0.02 + dayMix * 0.09
     const vg = t.baseTop[1] + 0.026 + dayMix * 0.1
     const vb = t.baseTop[2] + 0.034 + dayMix * 0.11
@@ -1333,8 +1386,10 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     }
     this._resolvedKind = resolved
 
+    const clarity = clamp01(scene.glassClarity ?? 0.85)
     const effClear = scene.rainEnabled ? scene.clearMix : 1.0
     const wantRainLayers = scene.rainEnabled && effClear < 0.995
+    const wantFoggyLayer = wantRainLayers || clarity < 0.72
     this.lastDayMix = scene.dayMix
 
     // 1) Refraction backdrop -> local contrast sculpting
@@ -1407,25 +1462,32 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     }
 
     const blur = Math.max(0.15, scene.bgBlur)
-    const clearSoftness = !scene.rainEnabled
-      ? resolved === 'procedural'
-        ? blur * 0.36
-        : blur * 0.28
-      : effClear > 0.5
-        ? resolved === 'procedural'
-          ? blur * 0.44
-          : blur * 0.58
-        : blur * 0.72
-    this.runSeparableBlur(bank.wiped, bank.wiped, clearSoftness, 0.0, scene.dayMix)
-
-    // 3) Frosted rain-mist pane backdrop (skip extra work when dry or rain disabled)
+    let clearSoftness = 0
     if (wantRainLayers) {
-      const veilAmt = Math.min(0.048, 0.034 * Math.min(1.5, blur))
+      const aboveDefault = clamp01((clarity - 0.85) / 0.15)
+      clearSoftness = blur * 0.72 * (1.0 - aboveDefault)
+    } else if (clarity < 0.985) {
+      const t = clamp01((0.985 - clarity) / (0.985 - 0.7))
+      const maxClearSoft = resolved === 'procedural' ? blur * 0.38 : blur * 0.42
+      clearSoftness = maxClearSoft * Math.pow(t, 1.5)
+    }
+    if (clearSoftness > 0.01) {
+      this.runSeparableBlur(bank.wiped, bank.wiped, clearSoftness, 0.0, scene.dayMix)
+    }
+
+    // 3) Frosted rain-mist pane backdrop (also powers low-clarity frosted glass in Clear mode)
+    if (wantFoggyLayer) {
+      const rainMistBoost =
+        wantRainLayers && clarity < 0.85
+          ? 1.0 + ((0.85 - clarity) / 0.85) * 0.35
+          : 1.0
+      const veilAmt =
+        Math.min(0.048, 0.034 * Math.min(1.5, blur)) * rainMistBoost
       if (dynamicVideoFrame && scene.qualityTier === 'low') {
         this.runSeparableBlur(
           bank.wiped,
           bank.foggy,
-          blur * 1.55,
+          blur * 1.55 * rainMistBoost,
           veilAmt,
           scene.dayMix,
         )
@@ -1433,22 +1495,23 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         this.runSeparableBlur(
           bank.wiped,
           bank.foggy,
-          blur * 1.32,
+          blur * 1.32 * rainMistBoost,
           0.0,
           scene.dayMix,
         )
         this.runSeparableBlur(
           bank.foggy,
           bank.foggy,
-          blur * 1.78,
+          blur * 1.78 * rainMistBoost,
           veilAmt,
           scene.dayMix,
         )
       }
-      bank.hasRainLayers = true
+      bank.hasFoggyLayer = true
     } else {
-      bank.hasRainLayers = false
+      bank.hasFoggyLayer = false
     }
+    bank.hasRainLayers = wantRainLayers
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null)
     gl.bindVertexArray(null)
@@ -1480,7 +1543,11 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 
-  private renderCrossFade(mixFactor: number, rainActive: boolean): void {
+  private renderCrossFade(
+    mixFactor: number,
+    wantFoggy: boolean,
+    wantRefract: boolean,
+  ): void {
     if (!this.prevBank || !this.activeBank || !this.blendBank) return
     const gl = this.gl
     this.blendTargets(
@@ -1489,13 +1556,24 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       this.blendBank.wiped,
       mixFactor,
     )
-    if (rainActive) {
-      const prevFoggy = this.prevBank.hasRainLayers
+    if (wantFoggy) {
+      const prevFoggy = this.prevBank.hasFoggyLayer
         ? this.prevBank.foggy
         : this.prevBank.wiped
-      const activeFoggy = this.activeBank.hasRainLayers
+      const activeFoggy = this.activeBank.hasFoggyLayer
         ? this.activeBank.foggy
         : this.activeBank.wiped
+      this.blendTargets(
+        prevFoggy,
+        activeFoggy,
+        this.blendBank.foggy,
+        mixFactor,
+      )
+      this.blendBank.hasFoggyLayer = true
+    } else {
+      this.blendBank.hasFoggyLayer = false
+    }
+    if (wantRefract) {
       const prevRefract = this.prevBank.hasRainLayers
         ? this.prevBank.refract
         : this.prevBank.wiped
@@ -1503,12 +1581,6 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         ? this.activeBank.refract
         : this.activeBank.wiped
 
-      this.blendTargets(
-        prevFoggy,
-        activeFoggy,
-        this.blendBank.foggy,
-        mixFactor,
-      )
       this.blendTargets(
         prevRefract,
         activeRefract,
@@ -1565,7 +1637,9 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     this.fadeElapsed = 0
     this.fadeDuration = durationSec
     this.fadeActive = true
-    this.renderCrossFade(0, scene.rainEnabled && scene.clearMix < 0.995)
+    const wantRain = scene.rainEnabled && scene.clearMix < 0.995
+    const wantFoggy = wantRain || clamp01(scene.glassClarity ?? 0.85) < 0.72
+    this.renderCrossFade(0, wantFoggy, wantRain)
     return resolved
   }
 
@@ -1595,9 +1669,14 @@ export class UnifiedBackdropProvider implements BackdropProvider {
 
     let updated = false
     const wantRainLayers = scene.rainEnabled && scene.clearMix < 0.995
+    const wantFoggyLayer =
+      wantRainLayers || clamp01(scene.glassClarity ?? 0.85) < 0.72
 
-    // 0. If transitioning from Clear/disabled into Rain and activeBank lacks foggy/refract passes, bake immediately
-    if (wantRainLayers && !this.activeBank.hasRainLayers) {
+    // 0. If transitioning into Rain or low-clarity frosted mode and activeBank lacks required passes, bake immediately
+    if (
+      (wantRainLayers && !this.activeBank.hasRainLayers) ||
+      (wantFoggyLayer && !this.activeBank.hasFoggyLayer)
+    ) {
       this.bakeIntoBank(this.activeBank, scene, false)
       updated = true
     }
@@ -1651,7 +1730,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
         this.fadeElapsed = 0
         this.fadeDuration = 0
       } else {
-        this.renderCrossFade(smoothT, wantRainLayers)
+        this.renderCrossFade(smoothT, wantFoggyLayer, wantRainLayers)
       }
       updated = true
     }
@@ -1686,7 +1765,7 @@ export class UnifiedBackdropProvider implements BackdropProvider {
       this.fadeActive && this.blendBank ? this.blendBank : this.activeBank
     if (!bank) return null
     return {
-      foggy: bank.hasRainLayers ? bank.foggy.tex : bank.wiped.tex,
+      foggy: bank.hasFoggyLayer ? bank.foggy.tex : bank.wiped.tex,
       wiped: bank.wiped.tex,
       refract: bank.hasRainLayers ? bank.refract.tex : bank.wiped.tex,
     }
@@ -1699,12 +1778,14 @@ export class UnifiedBackdropProvider implements BackdropProvider {
     const gl = this.gl
     destroyFboTarget(gl, this.bgRefractRaw)
     destroyFboTarget(gl, this.bgTemp)
+    destroyFboTarget(gl, this.wipedTemp)
     for (const bank of this.allocatedBanks) {
       this.destroyBank(bank)
     }
     this.allocatedBanks = []
     this.bgRefractRaw = null
     this.bgTemp = null
+    this.wipedTemp = null
     this.blendBank = null
     this.activeBank = null
     this.prevBank = null

@@ -52,6 +52,7 @@ export interface ApsisRainGlassCanvasProps {
   readonly qualityTier?: QualityPreference
   readonly themeTintStrength?: number
   readonly dayLuminanceCeiling?: number
+  readonly glassClarity?: number
   readonly parallaxEnabled?: boolean
   readonly streaksEnabled?: boolean
   readonly dispersionEnabled?: boolean
@@ -88,6 +89,7 @@ export function ApsisRainGlassCanvas({
   qualityTier: qualityOverride,
   themeTintStrength: tintOverride,
   dayLuminanceCeiling: ceilingOverride,
+  glassClarity: clarityOverride,
   parallaxEnabled = true,
   streaksEnabled = true,
   dispersionEnabled = true,
@@ -140,6 +142,7 @@ export function ApsisRainGlassCanvas({
   const resolvedTint = tintOverride ?? envState.settings.themeTintStrength
   const resolvedCeiling =
     ceilingOverride ?? envState.settings.dayLuminanceCeiling
+  const resolvedClarity = clarityOverride ?? envState.settings.glassClarity
 
   // Keep store clock & shuffle dwell timers synchronized ONLY while active
   // (hibernated rain canvas keeps zero background timers; resuming syncs immediately).
@@ -180,6 +183,7 @@ export function ApsisRainGlassCanvas({
         qualityPreference: resolvedQuality,
         themeTintStrength: resolvedTint,
         dayLuminanceCeiling: resolvedCeiling,
+        glassClarity: resolvedClarity,
         prefersReducedMotion,
         motionLevel,
         parallaxEnabled,
@@ -244,6 +248,7 @@ export function ApsisRainGlassCanvas({
       qualityPreference: resolvedQuality,
       themeTintStrength: resolvedTint,
       dayLuminanceCeiling: resolvedCeiling,
+      glassClarity: resolvedClarity,
       prefersReducedMotion,
       motionLevel,
       parallaxEnabled,
@@ -264,6 +269,7 @@ export function ApsisRainGlassCanvas({
     resolvedQuality,
     resolvedTint,
     resolvedCeiling,
+    resolvedClarity,
     prefersReducedMotion,
     motionLevel,
     parallaxEnabled,

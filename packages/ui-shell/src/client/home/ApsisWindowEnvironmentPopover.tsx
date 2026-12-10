@@ -17,7 +17,6 @@ import { AnchoredPrismPopover } from '../prism/prism-popover.js'
 import {
   useWindowEnvironment,
   useWindowEnvironmentStore,
-  type BackdropPresetId,
   type BackdropSourceKind,
   type ForegroundDensity,
   type QualityPreference,
@@ -37,8 +36,8 @@ export interface ApsisWindowEnvironmentPopoverProps {
 }
 
 const TIME_AUTO_OPTIONS: readonly { readonly value: WindowTimeMode; readonly key: ApsisShellLocaleKey }[] = [
-  { value: 'real', key: 'home.env.time.real' },
   { value: 'shuffle', key: 'home.env.time.shuffle' },
+  { value: 'real', key: 'home.env.time.real' },
 ]
 
 const TIME_PHASE_OPTIONS: readonly { readonly value: WindowTimeMode; readonly key: ApsisShellLocaleKey }[] = [
@@ -65,14 +64,6 @@ const SOURCE_OPTIONS: readonly {
   { value: 'image', key: 'home.env.source.image' },
   { value: 'procedural', key: 'home.env.source.procedural' },
   { value: 'video', key: 'home.env.source.video' },
-]
-
-const IMAGE_PRESETS: readonly {
-  readonly value: Exclude<BackdropPresetId, 'custom'>
-  readonly key: ApsisShellLocaleKey
-}[] = [
-  { value: 'city', key: 'home.env.preset.city' },
-  { value: 'harbor', key: 'home.env.preset.harbor' },
 ]
 
 const QUALITY_OPTIONS: readonly {
@@ -130,6 +121,7 @@ export function ApsisWindowEnvironmentPopover({
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const imageInputRef = useRef<HTMLInputElement | null>(null)
   const videoInputRef = useRef<HTMLInputElement | null>(null)
+  const clarityInputId = useId()
   const tintInputId = useId()
   const ceilingInputId = useId()
 
@@ -183,9 +175,11 @@ export function ApsisWindowEnvironmentPopover({
       ? t(realWeatherEvaluation.reasonKey)
       : null
 
+  const clarityPercent = Math.round(settings.glassClarity * 100)
   const tintPercent = Math.round(settings.themeTintStrength * 100)
   const ceilingPercent = Math.round(settings.dayLuminanceCeiling * 100)
   const ceilingFillPercent = Math.max(0, Math.min(100, Math.round(((ceilingPercent - 35) / 50) * 100)))
+  const claritySliderStyle = { '--apsis-range-pct': `${clarityPercent}%` } as CSSProperties
   const tintSliderStyle = { '--apsis-range-pct': `${tintPercent}%` } as CSSProperties
   const ceilingSliderStyle = { '--apsis-range-pct': `${ceilingFillPercent}%` } as CSSProperties
 
@@ -321,21 +315,6 @@ export function ApsisWindowEnvironmentPopover({
               {realWeatherHint}
             </p>
           )}
-
-          <div className={css.switchRow}>
-            <span className={css.switchLabel}>{t('home.env.rainLayer')}</span>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={settings.rainEnabled}
-              aria-label={t('home.env.rainLayer')}
-              data-apsis-env-rain-toggle="true"
-              className={css.switchBtn}
-              onClick={() => store.setRainEnabled(!settings.rainEnabled)}
-            >
-              <span className={css.switchThumb} aria-hidden="true" />
-            </button>
-          </div>
         </div>
 
         {/* Backdrop source + curated presets / custom uploads */}
@@ -367,30 +346,6 @@ export function ApsisWindowEnvironmentPopover({
 
           {settings.backdropSource === 'image' && (
             <div className={css.mediaControls} data-apsis-env-image-controls="true">
-              <div
-                className={css.segmentGroup}
-                role="radiogroup"
-                aria-label={t('home.env.source.image')}
-              >
-                {IMAGE_PRESETS.map(preset => {
-                  const selected = settings.backdropPresetId === preset.value
-                  return (
-                    <button
-                      key={preset.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      data-selected={selected ? 'true' : 'false'}
-                      data-apsis-env-preset={preset.value}
-                      className={css.segmentBtn}
-                      onClick={() => store.setBackdropPresetId(preset.value)}
-                    >
-                      {t(preset.key)}
-                    </button>
-                  )
-                })}
-              </div>
-
               <div className={css.mediaActionRow}>
                 <button
                   type="button"
@@ -495,6 +450,32 @@ export function ApsisWindowEnvironmentPopover({
                 </button>
               )
             })}
+          </div>
+
+          <div className={css.sliderBlock}>
+            <div className={css.sliderHeader}>
+              <label htmlFor={clarityInputId} className={css.sliderLabel}>
+                {t('home.env.glassClarity')}
+              </label>
+              <span className={css.sliderValue}>{clarityPercent}%</span>
+            </div>
+            <input
+              id={clarityInputId}
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={clarityPercent}
+              style={claritySliderStyle}
+              className={css.rangeInput}
+              data-apsis-env-clarity="true"
+              onChange={event => {
+                const numeric = Number(event.target.value)
+                if (Number.isFinite(numeric)) {
+                  store.setGlassClarity(numeric / 100)
+                }
+              }}
+            />
           </div>
 
           <div className={css.sliderBlock}>

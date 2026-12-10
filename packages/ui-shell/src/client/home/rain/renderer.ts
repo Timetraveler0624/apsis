@@ -235,6 +235,7 @@ export class RainRenderer {
       'u_dayMix',
       'u_clearMix',
       'u_rainEnabled',
+      'u_glassClarity',
       'u_baseTop',
       'u_bokeh1',
       'u_warmColor',
@@ -335,6 +336,13 @@ export class RainRenderer {
     const isLow = qualityTier === 'low'
     const waterScale = isLow ? 0.35 : 0.75
     const trailScale = isLow ? 0.3 : 0.45
+    const wipedH = isLow
+      ? Math.max(270, Math.min(ph, 540))
+      : Math.max(360, Math.min(ph, 2160))
+    const [wipedW, clampedWipedH] = clampPair(
+      Math.max(64, Math.round(wipedH * aspect)),
+      wipedH,
+    )
     const bgH = isLow ? 270 : 360
     const bgW = Math.max(64, Math.round(bgH * aspect))
     const refH = isLow ? 180 : 270
@@ -394,7 +402,7 @@ export class RainRenderer {
       )
 
       // Backdrop resize is itself atomic: if it throws, old backdrop targets stay intact.
-      this.backdrop.resize(bgW, bgH, refW, refH, cw, ch)
+      this.backdrop.resize(bgW, bgH, refW, refH, cw, ch, wipedW, clampedWipedH)
     } catch (err) {
       for (const target of created) {
         destroyFboTarget(gl, target)
@@ -676,7 +684,10 @@ export class RainRenderer {
     dtSec: number,
     parallaxVec: { readonly x: number; readonly y: number },
     measureGpu: boolean,
-    env: Pick<BackdropEnvironmentState, 'dayMix' | 'clearMix' | 'rainEnabled'>,
+    env: Pick<
+      BackdropEnvironmentState,
+      'dayMix' | 'clearMix' | 'rainEnabled' | 'glassClarity'
+    >,
   ): void {
     if (this.destroyed) return
     const dropTarget = this.dropletsTarget
@@ -809,6 +820,7 @@ export class RainRenderer {
     gl.uniform1f(this.uComposite.u_dayMix!, dayMix)
     gl.uniform1f(this.uComposite.u_clearMix!, clearMix)
     gl.uniform1f(this.uComposite.u_rainEnabled!, rainEnabled ? 1.0 : 0.0)
+    gl.uniform1f(this.uComposite.u_glassClarity!, env.glassClarity ?? 0.85)
     gl.uniform3f(
       this.uComposite.u_baseTop!,
       this.tokens.baseTop[0],

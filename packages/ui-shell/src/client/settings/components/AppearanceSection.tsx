@@ -9,7 +9,6 @@ import {
 } from 'react'
 import type { CuratedWeatherCity } from '../../../shared/weather-cities.js'
 import type {
-  BackdropPresetId,
   BackdropSourceKind,
   ForegroundDensity,
   QualityPreference,
@@ -774,13 +773,15 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
           label={t('home.env.section.time')}
           control={
             <SettingsSegment<WindowTimeMode>
-              value={envState.settings.timeMode}
+              value={envState.settings.timeMode === 'day' ? 'noon' : envState.settings.timeMode}
               ariaLabel={t('home.env.section.time')}
               options={[
-                { value: 'real', label: t('home.env.time.real') },
-                { value: 'night', label: t('home.env.time.night') },
-                { value: 'day', label: t('home.env.time.day') },
                 { value: 'shuffle', label: t('home.env.time.shuffle') },
+                { value: 'morning', label: t('home.env.time.morning') },
+                { value: 'noon', label: t('home.env.time.noon') },
+                { value: 'evening', label: t('home.env.time.evening') },
+                { value: 'night', label: t('home.env.time.night') },
+                { value: 'real', label: t('home.env.time.real') },
               ]}
               onChange={mode => adapter.appearance.windowEnvironmentStore.setTimeMode(mode)}
             />
@@ -991,17 +992,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
         )}
 
         <SettingsRow
-          label={t('home.env.rainLayer')}
-          control={
-            <SettingsToggle
-              checked={envState.settings.rainEnabled}
-              ariaLabel={t('home.env.rainLayer')}
-              onChange={enabled => adapter.appearance.windowEnvironmentStore.setRainEnabled(enabled)}
-            />
-          }
-        />
-
-        <SettingsRow
           label={t('home.env.section.backdrop')}
           control={
             <SettingsSegment<BackdropSourceKind>
@@ -1027,17 +1017,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
             }
             control={
               <div className={css.mediaControls}>
-                <SettingsSegment<BackdropPresetId>
-                  compact
-                  value={envState.settings.backdropPresetId}
-                  options={[
-                    { value: 'city', label: t('home.env.preset.city') },
-                    { value: 'harbor', label: t('home.env.preset.harbor') },
-                  ]}
-                  onChange={preset =>
-                    adapter.appearance.windowEnvironmentStore.setBackdropPresetId(preset)
-                  }
-                />
                 <input
                   ref={imageInputRef}
                   type="file"
@@ -1109,6 +1088,23 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
                 { value: 'static', label: t('home.env.quality.static') },
               ]}
               onChange={tier => adapter.appearance.windowEnvironmentStore.setQualityTier(tier)}
+            />
+          }
+        />
+
+        <SettingsRow
+          label={t('home.env.glassClarity')}
+          control={
+            <SettingsSlider
+              value={Math.round(envState.settings.glassClarity * 100)}
+              min={0}
+              max={100}
+              step={1}
+              displayValue={`${Math.round(envState.settings.glassClarity * 100)}%`}
+              ariaLabel={t('home.env.glassClarity')}
+              onChange={pct =>
+                adapter.appearance.windowEnvironmentStore.setGlassClarity(pct / 100)
+              }
             />
           }
         />

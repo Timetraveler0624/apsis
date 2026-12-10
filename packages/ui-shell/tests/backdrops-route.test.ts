@@ -16,18 +16,14 @@ const pkgDir = resolve(__dirname, '..')
 const libBackdropsDir = join(pkgDir, 'lib', 'backdrops')
 
 const EXPECTED_CURATED_PLATES = [
-  'city-day.webp',
   'city-evening-clear.webp',
   'city-evening-rain.webp',
   'city-morning-clear.webp',
   'city-morning-rain.webp',
   'city-night-clear.webp',
   'city-night-rain.webp',
-  'city-night.webp',
   'city-noon-clear.webp',
   'city-noon-rain.webp',
-  'harbor-day.webp',
-  'harbor-night.webp',
 ] as const
 
 function makeMockRequest(url: string, method = 'GET'): Request {
@@ -244,7 +240,7 @@ describe('createApsisBackdropsResource & Host /apsis-backdrops route', () => {
 })
 
 describe('Generated curated backdrops bundle (lib/backdrops/)', () => {
-  it('contains all 4 curated WebP plates with RIFF/WEBP signatures, manifest, and HTTP 200 serving', async () => {
+  it('contains all 8 curated 4K city WebP plates with RIFF/WEBP signatures, manifest, and HTTP 200 serving', async () => {
     const manifestPath = join(libBackdropsDir, 'manifest.json')
     expect(existsSync(manifestPath), 'run `node ./scripts/prepare-backdrops.mjs` first').toBe(true)
 

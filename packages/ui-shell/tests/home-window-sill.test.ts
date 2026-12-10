@@ -816,15 +816,19 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       expect(pop.querySelector('[data-apsis-env-weather="real"]')!.disabled).toBe(false)
       expect(pop.querySelector('[data-apsis-env-real-weather-hint="true"]')).toBeNull()
 
-      // Switch Time, Weather, Rain glass toggle, Backdrop source/presets, Quality, Density & Hide-empty
+      // Retired standalone rain-layer toggle and harbor preset are removed from the popover
+      expect(pop.querySelector('[data-apsis-env-rain-toggle="true"]')).toBeNull()
+      expect(pop.querySelector('[data-apsis-env-preset="harbor"]')).toBeNull()
+      expect(pop.querySelector('[data-apsis-env-clarity="true"]')).not.toBeNull()
+
+      // Switch Time, Weather, Quality, Density & Hide-empty
       act(() => {
         pop.querySelector('[data-apsis-env-time="noon"]')!.click()
         pop.querySelector('[data-apsis-env-weather="real"]')!.click()
-        pop.querySelector('[data-apsis-env-rain-toggle="true"]')!.click()
-        pop.querySelector('[data-apsis-env-preset="harbor"]')!.click()
         pop.querySelector('[data-apsis-env-quality="low"]')!.click()
         pop.querySelector('[data-apsis-env-density="airy"]')!.click()
         pop.querySelector('[data-apsis-env-hide-empty="true"]')!.click()
+        envStore.setGlassClarity(1)
       })
 
       const s1 = envStore.getState().settings
@@ -832,11 +836,12 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       expect(envStore.getState().resolvedTimePhase).toBe('noon')
       expect(envStore.getState().resolvedTime).toBe('day')
       expect(s1.weatherMode).toBe('real')
-      expect(s1.rainEnabled).toBe(false)
-      expect(s1.backdropPresetId).toBe('harbor')
+      expect(s1.rainEnabled).toBe(true)
+      expect(s1.backdropPresetId).toBe('city')
+      expect(s1.glassClarity).toBe(1)
       expect(s1.qualityTier).toBe('low')
       expect(s1.foregroundDensity).toBe('airy')
-      expect(s1.hideAwayWhenEmpty).toBe(false)
+      expect(s1.hideAwayWhenEmpty).toBe(true)
 
       // Switch to procedural & video modes cleanly
       act(() => {
@@ -872,7 +877,10 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       expect(envStore.getState().settings.timeMode).toBe('real')
       expect(envStore.getState().settings.weatherMode).toBe('shuffle')
       expect(envStore.getState().settings.rainEnabled).toBe(true)
-      expect(envStore.getState().settings.hideAwayWhenEmpty).toBe(true)
+      expect(envStore.getState().settings.glassClarity).toBe(0.85)
+      expect(envStore.getState().settings.themeTintStrength).toBe(0.5)
+      expect(envStore.getState().settings.dayLuminanceCeiling).toBe(0.85)
+      expect(envStore.getState().settings.hideAwayWhenEmpty).toBe(false)
 
       act(() => {
         root.unmount()
@@ -1098,7 +1106,7 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       const onOpenSession = vi.fn()
       const onOpenMemoryPanel = vi.fn(() => false)
 
-      // 1. Empty state hidden completely by default (`hideAwayWhenEmpty: true`)
+      // 1. Empty state visible by default (`hideAwayWhenEmpty: false`)
       act(() => {
         root.render(
           createElement(ApsisWindowSillHome, {
@@ -1108,14 +1116,14 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
           }),
         )
       })
-      expect(container.querySelector('[data-apsis-away-strip="true"]')).toBeNull()
+      expect(container.querySelector('[data-apsis-away-empty="true"]')).not.toBeNull()
 
-      // Flipping store toggles updates empty visibility & foreground density reactively
+      // Flipping store toggles hides empty away strip & updates foreground density reactively
       act(() => {
-        envStore.setHideAwayWhenEmpty(false)
+        envStore.setHideAwayWhenEmpty(true)
         envStore.setForegroundDensity('airy')
       })
-      expect(container.querySelector('[data-apsis-away-empty="true"]')).not.toBeNull()
+      expect(container.querySelector('[data-apsis-away-strip="true"]')).toBeNull()
       expect(
         container.querySelector('[data-apsis-window-sill-home="true"]')?.getAttribute('data-density'),
       ).toBe('airy')
@@ -1714,22 +1722,18 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
         'rainy-tokyo.png',
       )
 
-      // Switch to curated 'city' -> custom filename label MUST vanish immediately
+      // Clear custom image -> falls back to 'city' and hides custom filename caption immediately
       act(() => {
-        pop.querySelector('[data-apsis-env-preset="city"]')!.click()
+        pop.querySelector('[data-apsis-env-clear-image="true"]')!.click()
       })
+      expect(envStore.getState().media.customImageUrl).toBeNull()
       expect(envStore.getState().settings.backdropPresetId).toBe('city')
       expect(pop.querySelector('[data-apsis-env-custom-image-name="true"]')).toBeNull()
 
-      // Switch to curated 'harbor', re-upload custom image, then clear -> falls back to last curated preset ('harbor')
-      act(() => {
-        pop.querySelector('[data-apsis-env-preset="harbor"]')!.click()
-      })
-      expect(envStore.getState().settings.backdropPresetId).toBe('harbor')
-
+      // Re-upload custom image, then clear again -> remains clean with 'city' fallback
       act(() => {
         ;(imgInput as unknown as { files: unknown[] }).files = [
-          { name: 'harbor-custom.webp', type: 'image/webp' },
+          { name: 'city-custom.webp', type: 'image/webp' },
         ]
         imgInput.dispatchEvent({
           type: 'change',
@@ -1746,14 +1750,14 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       })
       expect(envStore.getState().settings.backdropPresetId).toBe('custom')
       expect(pop.querySelector('[data-apsis-env-custom-image-name="true"]')?.textContent).toContain(
-        'harbor-custom.webp',
+        'city-custom.webp',
       )
 
       act(() => {
         pop.querySelector('[data-apsis-env-clear-image="true"]')!.click()
       })
       expect(envStore.getState().media.customImageUrl).toBeNull()
-      expect(envStore.getState().settings.backdropPresetId).toBe('harbor')
+      expect(envStore.getState().settings.backdropPresetId).toBe('city')
       expect(pop.querySelector('[data-apsis-env-custom-image-name="true"]')).toBeNull()
 
       act(() => {

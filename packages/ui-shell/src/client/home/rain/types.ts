@@ -23,7 +23,7 @@ export type WindowWeatherMode = 'shuffle' | 'rain' | 'clear' | 'real'
 
 export type BackdropSourceKind = 'image' | 'procedural' | 'video'
 
-export type BackdropPresetId = 'city' | 'harbor' | 'custom'
+export type BackdropPresetId = 'city' | 'custom'
 
 export type ForegroundDensity = 'standard' | 'airy'
 
@@ -208,6 +208,7 @@ export interface BackdropEnvironmentState {
   readonly cloudTime: number
   readonly themeTintStrength: number
   readonly dayLuminanceCeiling: number
+  readonly glassClarity?: number
   readonly boostBg: boolean
   readonly bgBlur: number
   readonly bokehBrightness: number
@@ -233,6 +234,8 @@ export interface BackdropProvider {
     refH: number,
     cssW: number,
     cssH: number,
+    wipedW?: number,
+    wipedH?: number,
   ): void
   bake(scene: BackdropEnvironmentState): BackdropSourceKind
   update(nowMs: number, dtSec: number, scene: BackdropEnvironmentState): boolean
@@ -364,6 +367,7 @@ export interface WindowEnvironmentSettings {
   readonly qualityTier: QualityPreference
   readonly themeTintStrength: number
   readonly dayLuminanceCeiling: number
+  readonly glassClarity: number
   readonly foregroundDensity: ForegroundDensity
   readonly hideAwayWhenEmpty: boolean
 }
@@ -424,6 +428,7 @@ export interface WindowEnvironmentStore {
   setQualityTier(tier: QualityPreference): void
   setThemeTintStrength(strength: number): void
   setDayLuminanceCeiling(ceiling: number): void
+  setGlassClarity(clarity: number): void
   setForegroundDensity(density: ForegroundDensity): void
   setHideAwayWhenEmpty(hide: boolean): void
   setCustomImage(

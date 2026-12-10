@@ -294,12 +294,12 @@ describe('rain-engine WeatherEngine slew limits and Clear drying', () => {
 describe('rain-engine backdrop presets, token parsing, and SSR safety', () => {
   it('resolves curated built-in backdrop WebP URLs with customizable base path', () => {
     expect(resolveBackdropPresetUrls('city')).toEqual({
-      nightUrl: `${DEFAULT_BACKDROP_BASE_URL}/city-night.webp`,
-      dayUrl: `${DEFAULT_BACKDROP_BASE_URL}/city-day.webp`,
+      nightUrl: `${DEFAULT_BACKDROP_BASE_URL}/city-night-rain.webp`,
+      dayUrl: `${DEFAULT_BACKDROP_BASE_URL}/city-noon-clear.webp`,
     })
-    expect(resolveBackdropPresetUrls('harbor', '/custom-assets/')).toEqual({
-      nightUrl: '/custom-assets/harbor-night.webp',
-      dayUrl: '/custom-assets/harbor-day.webp',
+    expect(resolveBackdropPresetUrls('city', '/custom-assets/')).toEqual({
+      nightUrl: '/custom-assets/city-night-rain.webp',
+      dayUrl: '/custom-assets/city-noon-clear.webp',
     })
     expect(resolveBackdropPresetUrls('custom')).toEqual({
       nightUrl: null,
@@ -319,7 +319,7 @@ describe('rain-engine backdrop presets, token parsing, and SSR safety', () => {
     expect(resolveBackdropPresetPlateUrl('city', 'night', 'clear')).toBe(
       `${DEFAULT_BACKDROP_BASE_URL}/city-night-clear.webp`,
     )
-    expect(resolveBackdropPresetPlateUrl('harbor', 'evening', 'rain')).toBeNull()
+    expect(resolveBackdropPresetPlateUrl('custom', 'evening', 'rain')).toBeNull()
     expect(resolveBackdropPresetPlateUrl('city', undefined, 'rain')).toBeNull()
   })
 
@@ -721,8 +721,9 @@ function makeScene(
     clearMix: 0,
     rainEnabled: true,
     cloudTime: 18,
-    themeTintStrength: 0.58,
-    dayLuminanceCeiling: 0.62,
+    themeTintStrength: 0.5,
+    dayLuminanceCeiling: 0.85,
+    glassClarity: 0.85,
     boostBg: true,
     bgBlur: 1.18,
     bokehBrightness: 1.36,
@@ -803,6 +804,44 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
     provider.destroy()
   })
 
+  it('supports adaptive high-res wiped FBO + continuous glassClarity frosting with zero GPU leaks', () => {
+    const tracker = createMockWebGL2Tracker()
+    const provider = new UnifiedBackdropProvider(
+      tracker.gl,
+      {} as WebGLVertexArrayObject,
+      {} as WebGLBuffer,
+    )
+
+    // Compact 360p foggy + high-res 1440p wiped allocates dedicated wipedTemp (17 textures, 12 FBOs)
+    provider.resize(640, 360, 480, 270, 2560, 1440, 2560, 1440)
+    expect(tracker.liveTextures.size).toBe(17)
+    expect(tracker.liveFramebuffers.size).toBe(12)
+
+    // Clear weather at high clarity (1.0 / 0.85): skips foggy frosted layer cleanly
+    provider.bake(makeScene({ clearMix: 1.0, rainEnabled: true, glassClarity: 1.0 }))
+    const sharpTex = provider.getTextures()!
+    expect(sharpTex.foggy).toBe(sharpTex.wiped)
+    expect(sharpTex.refract).toBe(sharpTex.wiped)
+
+    provider.bake(makeScene({ clearMix: 1.0, rainEnabled: true, glassClarity: 0.85 }))
+    const defaultClearTex = provider.getTextures()!
+    expect(defaultClearTex.foggy).toBe(defaultClearTex.wiped)
+
+    // Clear weather at low clarity (0.0): bakes frosted bgFoggy matching rainy glass while keeping refract skipped
+    provider.bake(makeScene({ clearMix: 1.0, rainEnabled: true, glassClarity: 0.0 }))
+    const frostedClearTex = provider.getTextures()!
+    expect(frostedClearTex.foggy).not.toBe(frostedClearTex.wiped)
+    expect(frostedClearTex.refract).toBe(frostedClearTex.wiped)
+
+    // Cross-fade in frosted clear mode & destroy with zero leaks or double-deletes
+    provider.beginCrossFade(1.2, makeScene({ clearMix: 1.0, dayMix: 1, glassClarity: 0.2 }))
+    provider.update(500, 0.4, makeScene({ clearMix: 1.0, dayMix: 1, glassClarity: 0.2 }))
+    provider.destroy()
+    expect(tracker.getDoubleDeletes()).toBe(0)
+    expect(tracker.liveTextures.size).toBe(0)
+    expect(tracker.liveFramebuffers.size).toBe(0)
+  })
+
   it('fires onAsyncSourceReady only when the active day/night image plate finishes loading', () => {
     const tracker = createMockWebGL2Tracker()
     const onReady = vi.fn()
@@ -840,8 +879,8 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
       provider.setSourceSpec({ kind: 'image', presetId: 'city' })
 
       expect(createdImages).toHaveLength(2)
-      const nightImg = createdImages.find((img) => img.src.includes('city-night'))!
-      const dayImg = createdImages.find((img) => img.src.includes('city-day'))!
+      const nightImg = createdImages.find((img) => img.src.includes('city-night-rain'))!
+      const dayImg = createdImages.find((img) => img.src.includes('city-noon-clear'))!
 
       // Inactive day plate finishes first -> must NOT fire onAsyncSourceReady while night plate is still loading
       dayImg.onload?.()

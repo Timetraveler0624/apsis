@@ -55,10 +55,11 @@ export const DEFAULT_WINDOW_ENVIRONMENT_SETTINGS: WindowEnvironmentSettings =
     backdropSource: 'image',
     backdropPresetId: 'city',
     qualityTier: 'auto',
-    themeTintStrength: 0.58,
-    dayLuminanceCeiling: 0.62,
+    themeTintStrength: 0.5,
+    dayLuminanceCeiling: 0.85,
+    glassClarity: 0.85,
     foregroundDensity: 'standard',
-    hideAwayWhenEmpty: true,
+    hideAwayWhenEmpty: false,
   })
 
 const EMPTY_CUSTOM_MEDIA: WindowEnvironmentCustomMedia = Object.freeze({
@@ -88,7 +89,7 @@ const BACKDROP_SOURCES = new Set<BackdropSourceKind>([
   'procedural',
   'video',
 ])
-const BACKDROP_PRESETS = new Set<BackdropPresetId>(['city', 'harbor', 'custom'])
+const BACKDROP_PRESETS = new Set<BackdropPresetId>(['city', 'custom'])
 const QUALITY_TIERS = new Set<QualityPreference>([
   'auto',
   'high',
@@ -167,6 +168,11 @@ export function sanitizeWindowEnvironmentSettings(
       ? clamp(raw.dayLuminanceCeiling, 0.35, 0.85)
       : base.dayLuminanceCeiling
 
+  const glassClarity =
+    typeof raw.glassClarity === 'number' && Number.isFinite(raw.glassClarity)
+      ? clamp(raw.glassClarity, 0, 1)
+      : base.glassClarity
+
   const foregroundDensity =
     typeof raw.foregroundDensity === 'string' &&
     DENSITIES.has(raw.foregroundDensity as ForegroundDensity)
@@ -187,6 +193,7 @@ export function sanitizeWindowEnvironmentSettings(
     qualityTier,
     themeTintStrength,
     dayLuminanceCeiling,
+    glassClarity,
     foregroundDensity,
     hideAwayWhenEmpty,
   }
@@ -407,6 +414,7 @@ function areSettingsEqual(
     a.qualityTier === b.qualityTier &&
     a.themeTintStrength === b.themeTintStrength &&
     a.dayLuminanceCeiling === b.dayLuminanceCeiling &&
+    a.glassClarity === b.glassClarity &&
     a.foregroundDensity === b.foregroundDensity &&
     a.hideAwayWhenEmpty === b.hideAwayWhenEmpty
   )
@@ -426,11 +434,19 @@ export function createWindowEnvironmentStore(
 
   let settings = readPersistedWindowEnvironmentSettings(storage)
   // Runtime custom image URLs do not survive reloads; normalize stale 'custom' preset back to 'city'.
-  if (settings.backdropPresetId === 'custom') {
-    settings = { ...settings, backdropPresetId: 'city' }
+  // The standalone rain-layer toggle has been unified into the Rain/Clear weather axis, so normalize
+  // legacy persisted `rainEnabled: false` back to `true` on hydration.
+  if (settings.backdropPresetId === 'custom' || !settings.rainEnabled) {
+    settings = {
+      ...settings,
+      backdropPresetId:
+        settings.backdropPresetId === 'custom'
+          ? 'city'
+          : settings.backdropPresetId,
+      rainEnabled: true,
+    }
   }
-  let lastCuratedPresetId: 'city' | 'harbor' =
-    settings.backdropPresetId === 'harbor' ? 'harbor' : 'city'
+  let lastCuratedPresetId: 'city' = 'city'
   let media: WindowEnvironmentCustomMedia = { ...EMPTY_CUSTOM_MEDIA }
   let ownsCustomImageUrl = false
   let ownsCustomVideoUrl = false
@@ -590,11 +606,8 @@ export function createWindowEnvironmentStore(
 
   const commitSettings = (rawNext: WindowEnvironmentSettings): void => {
     let next = rawNext
-    if (
-      next.backdropPresetId === 'city' ||
-      next.backdropPresetId === 'harbor'
-    ) {
-      lastCuratedPresetId = next.backdropPresetId
+    if (next.backdropPresetId === 'city') {
+      lastCuratedPresetId = 'city'
     } else if (
       next.backdropPresetId === 'custom' &&
       media.customImageUrl === null
@@ -839,6 +852,14 @@ export function createWindowEnvironmentStore(
     setDayLuminanceCeiling(ceiling) {
       const next = sanitizeWindowEnvironmentSettings(
         { ...settings, dayLuminanceCeiling: ceiling },
+        settings,
+      )
+      commitSettings(next)
+    },
+
+    setGlassClarity(clarity) {
+      const next = sanitizeWindowEnvironmentSettings(
+        { ...settings, glassClarity: clarity },
         settings,
       )
       commitSettings(next)

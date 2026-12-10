@@ -58,10 +58,11 @@ describe('environment-store defaults, sanitization, and persistence', () => {
     expect(state.settings.backdropSource).toBe('image')
     expect(state.settings.backdropPresetId).toBe('city')
     expect(state.settings.qualityTier).toBe('auto')
-    expect(state.settings.themeTintStrength).toBe(0.58)
-    expect(state.settings.dayLuminanceCeiling).toBe(0.62)
+    expect(state.settings.themeTintStrength).toBe(0.5)
+    expect(state.settings.dayLuminanceCeiling).toBe(0.85)
+    expect(state.settings.glassClarity).toBe(0.85)
     expect(state.settings.foregroundDensity).toBe('standard')
-    expect(state.settings.hideAwayWhenEmpty).toBe(true)
+    expect(state.settings.hideAwayWhenEmpty).toBe(false)
 
     expect(state.resolvedTime).toBe('night')
     expect(state.resolvedWeather).toBe('rain')
@@ -91,12 +92,13 @@ describe('environment-store defaults, sanitization, and persistence', () => {
       weatherMode: 'clear',
       rainEnabled: false,
       backdropSource: 'procedural',
-      backdropPresetId: 'harbor',
+      backdropPresetId: 'harbor' as unknown as 'city',
       qualityTier: 'low',
       themeTintStrength: 1.8, // clamped to 1
       dayLuminanceCeiling: 0.1, // clamped to 0.35
+      glassClarity: -0.4, // clamped to 0
       foregroundDensity: 'airy',
-      hideAwayWhenEmpty: false,
+      hideAwayWhenEmpty: true,
     })
 
     const rawStored = storage.data.get(WINDOW_ENVIRONMENT_STORAGE_KEY)
@@ -109,17 +111,19 @@ describe('environment-store defaults, sanitization, and persistence', () => {
       now: () => new Date(2026, 11, 1, 14, 0, 0).getTime(),
       seed: 100,
     })
+    // Cold reload normalizes retired `rainEnabled: false` back to `true` and legacy `'harbor'` to `'city'`
     expect(storeB.getState().settings).toEqual({
       timeMode: 'night',
       weatherMode: 'clear',
-      rainEnabled: false,
+      rainEnabled: true,
       backdropSource: 'procedural',
-      backdropPresetId: 'harbor',
+      backdropPresetId: 'city',
       qualityTier: 'low',
       themeTintStrength: 1,
       dayLuminanceCeiling: 0.35,
+      glassClarity: 0,
       foregroundDensity: 'airy',
-      hideAwayWhenEmpty: false,
+      hideAwayWhenEmpty: true,
     })
 
     // Corrupt storage falls back cleanly to defaults
@@ -486,19 +490,19 @@ describe('environment-store rainEnabled toggle, custom media revocation, and Rea
       now: () => new Date(2026, 11, 1, 10, 0, 0).getTime(),
       seed: 33,
     })
-    store.setBackdropPresetId('harbor')
+    store.setGlassClarity(0.6)
 
     function Probe() {
       const env = useWindowEnvironment(store)
       return createElement(
         'span',
         null,
-        `${env.resolvedTime}|${env.resolvedWeather}|${env.settings.backdropPresetId}|${env.settings.rainEnabled}`,
+        `${env.resolvedTime}|${env.resolvedWeather}|${env.settings.backdropPresetId}|${env.settings.glassClarity}|${env.settings.rainEnabled}`,
       )
     }
 
     const html = renderToStaticMarkup(createElement(Probe))
-    expect(html).toBe('<span>day|rain|harbor|true</span>')
+    expect(html).toBe('<span>day|rain|city|0.6|true</span>')
     store.dispose()
   })
 
@@ -561,23 +565,23 @@ describe('environment-store rainEnabled toggle, custom media revocation, and Rea
     const storage = createMemoryStorage()
     const storeA = createWindowEnvironmentStore({ storage, seed: 88 })
 
-    // Selecting 'harbor' remembers it as the last valid curated preset
-    storeA.setBackdropPresetId('harbor')
-    expect(storeA.getState().settings.backdropPresetId).toBe('harbor')
+    // Legacy retired preset id ('harbor') falls back cleanly to 'city'
+    storeA.setBackdropPresetId('harbor' as unknown as 'city')
+    expect(storeA.getState().settings.backdropPresetId).toBe('city')
 
-    // Attempting to select 'custom' without a loaded URL normalizes back to last curated preset
+    // Attempting to select 'custom' without a loaded URL normalizes back to 'city'
     storeA.setBackdropPresetId('custom')
-    expect(storeA.getState().settings.backdropPresetId).toBe('harbor')
+    expect(storeA.getState().settings.backdropPresetId).toBe('city')
 
-    // Activating custom image sets 'custom', and clearing falls back to 'harbor'
+    // Activating custom image sets 'custom', and clearing falls back to 'city'
     storeA.setCustomImage('blob:http://localhost/custom-1', 'window.png', {
       activate: true,
     })
     expect(storeA.getState().settings.backdropPresetId).toBe('custom')
     storeA.clearCustomImage()
-    expect(storeA.getState().settings.backdropPresetId).toBe('harbor')
+    expect(storeA.getState().settings.backdropPresetId).toBe('city')
     expect(readPersistedWindowEnvironmentSettings(storage).backdropPresetId).toBe(
-      'harbor',
+      'city',
     )
 
     // Cold reload with persisted 'custom' preset and no runtime URL normalizes back to 'city'
@@ -638,7 +642,7 @@ describe('environment-store rainEnabled toggle, custom media revocation, and Rea
       revokeObjectURL: (url) => revoked.push(url),
       seed: 101,
     })
-    scopedStore.setBackdropPresetId('harbor')
+    scopedStore.setBackdropPresetId('city')
     scopedStore.setCustomImage('blob:http://localhost/scoped-img', 'img.png', {
       activate: true,
     })

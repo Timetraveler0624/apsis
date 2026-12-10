@@ -61,6 +61,7 @@ export interface RainEngineControllerConfig {
   readonly qualityPreference?: QualityPreference
   readonly themeTintStrength?: number
   readonly dayLuminanceCeiling?: number
+  readonly glassClarity?: number
   readonly prefersReducedMotion?: boolean
   readonly motionLevel?: MotionLevel
   readonly parallaxEnabled?: boolean
@@ -142,6 +143,7 @@ export class RainEngineController {
   private qualityPreference: QualityPreference
   private themeTintStrength: number
   private dayLuminanceCeiling: number
+  private glassClarity: number
   private prefersReducedMotion: boolean
   private motionLevel: MotionLevel
   private isLowBattery = false
@@ -241,8 +243,9 @@ export class RainEngineController {
     this.customImageUrl = config.customImageUrl ?? null
     this.customVideoUrl = config.customVideoUrl ?? null
     this.qualityPreference = config.qualityPreference ?? 'auto'
-    this.themeTintStrength = config.themeTintStrength ?? 0.58
-    this.dayLuminanceCeiling = config.dayLuminanceCeiling ?? 0.62
+    this.themeTintStrength = config.themeTintStrength ?? 0.5
+    this.dayLuminanceCeiling = config.dayLuminanceCeiling ?? 0.85
+    this.glassClarity = config.glassClarity ?? 0.85
     this.prefersReducedMotion = Boolean(config.prefersReducedMotion)
     this.motionLevel = config.motionLevel ?? 'standard'
     this.active = config.active ?? true
@@ -670,6 +673,7 @@ export class RainEngineController {
       cloudTime: this.cloudTime,
       themeTintStrength: this.themeTintStrength,
       dayLuminanceCeiling: this.dayLuminanceCeiling,
+      glassClarity: this.glassClarity,
       boostBg: this.toggles.boostBg,
       bgBlur: this.params.bgBlur,
       bokehBrightness: this.params.bokehBrightness,
@@ -1065,6 +1069,13 @@ export class RainEngineController {
       patch.dayLuminanceCeiling !== this.dayLuminanceCeiling
     ) {
       this.dayLuminanceCeiling = patch.dayLuminanceCeiling
+      gradingChanged = true
+    }
+    if (
+      patch.glassClarity !== undefined &&
+      patch.glassClarity !== this.glassClarity
+    ) {
+      this.glassClarity = patch.glassClarity
       gradingChanged = true
     }
     if (

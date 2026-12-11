@@ -87,7 +87,9 @@ function isRuntimeOrToolMetaUserMessage(msg: Message | RequestMessage): boolean 
   return (
     src?.kind === 'runtime-context' ||
     src?.kind === 'tool-registry' ||
-    src?.kind === 'skill-catalog'
+    src?.kind === 'skill-catalog' ||
+    src?.kind === 'apsis:btw-context' ||
+    src?.kind === 'apsis:btw-promoted'
   )
 }
 
@@ -302,18 +304,26 @@ export function buildNeutralCompactionPrompt(
   const wrapSummaryTag = options?.wrapSummaryTag ?? true
   const hideHumanIdentity = options?.hideHumanIdentity === true
   const rosterSummary = participants.length > 0 ? participants.join(', ') : 'the group participants'
+  const sampleNames = participants
+    .slice(0, 3)
+    .map(label => `"${label}"`)
+    .join(', ')
+  const perspectiveRule = hideHumanIdentity
+    ? '- Always write from an objective third-person recorder perspective using explicit participant display names exactly as labeled in the transcript.'
+    : sampleNames
+      ? `- Always write from an objective third-person recorder perspective using explicit participant names exactly as labeled in the transcript (e.g., ${sampleNames}).`
+      : '- Always write from an objective third-person recorder perspective using explicit participant names exactly as labeled in the transcript.'
   const system = [
     'You are a strictly neutral third-party meeting recorder summarizing a multi-participant group chat.',
     `Participants in this conversation: ${rosterSummary}.`,
     'Hard rules:',
-    hideHumanIdentity
-      ? '- Always write from an objective third-person recorder perspective using explicit participant display names exactly as labeled in the transcript.'
-      : '- Always write from an objective third-person recorder perspective using explicit participant names (e.g., "User", "Liora (@liora)", "Clair (@clair)").',
+    perspectiveRule,
     ...(hideHumanIdentity
       ? [
           '- Do NOT identify, label, or speculate which participants are human versus AI; refer to every participant neutrally by display name only.',
         ]
       : []),
+    "- Write the summary in the same language and script as the public transcript (preserving each participant's language in mixed-language conversations). Never translate. Preserve participant names, identifiers, and verbatim quotes.",
     '- NEVER use first-person pronouns ("I", "me", "my", "我", "本人") to speak as any participant or assistant.',
     '- Only record facts, decisions, disagreements, preferences, and open questions that were explicitly stated in the public transcript.',
     '- NEVER invent or reference private memories that do not appear in the transcript.',
@@ -549,11 +559,11 @@ export async function compactGroupSession(
 }
 
 /**
- * Side-channel interceptor for host `llm/stream` calls with `purpose === 'compaction'`
- * targeting a group session: rewrites unfrozen request messages into a leak-free neutral
- * third-party meeting-recorder compaction request.
+ * Build leak-free neutral third-party compaction `system` and `messages` fields for a host
+ * `llm/stream` call (`purpose: 'compaction'`) targeting a group session. Works for both
+ * mutable and frozen `GenerateOptions` objects.
  */
-export function rewriteCompactionStreamOptionsForGroup(
+export function buildRewrittenCompactionStreamFieldsForGroup(
   options: GenerateOptions,
   speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
   participantLabels: readonly string[],
@@ -565,9 +575,9 @@ export function rewriteCompactionStreamOptionsForGroup(
     readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
     readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
   },
-): boolean {
-  if (Object.isFrozen(options) || !Array.isArray(options.messages)) {
-    return false
+): { readonly system: string; readonly messages: RequestMessage[] } | null {
+  if (!Array.isArray(options.messages)) {
+    return null
   }
   const transcript = buildNeutralGroupTranscript(
     options.messages,
@@ -589,12 +599,49 @@ export function rewriteCompactionStreamOptionsForGroup(
     wrapSummaryTag: false,
     ...(opts?.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
   })
-  options.system = neutral.system
-  options.messages = [
-    createUserMessage({
-      content: [{ type: 'text', text: neutral.prompt }],
-      source: { kind: 'user' },
-    }),
-  ]
+  return {
+    system: neutral.system,
+    messages: [
+      createUserMessage({
+        content: [{ type: 'text', text: neutral.prompt }],
+        source: { kind: 'user' },
+      }),
+    ],
+  }
+}
+
+/**
+ * Side-channel interceptor for host `llm/stream` calls with `purpose === 'compaction'`
+ * targeting a group session: rewrites unfrozen request messages into a leak-free neutral
+ * third-party meeting-recorder compaction request.
+ */
+export function rewriteCompactionStreamOptionsForGroup(
+  options: GenerateOptions,
+  speakerByMessageId: ReadonlyMap<string, HistoricalSpeakerAttribution>,
+  participantLabels: readonly string[],
+  humanDisplayName = 'User',
+  opts?: {
+    readonly hideHumanIdentity?: boolean
+    readonly groupId?: string
+    readonly memberDisplayNames?: readonly string[]
+    readonly roster?: readonly Pick<GroupMemberInfo, 'agentId' | 'displayName'>[]
+    readonly humanSpeakerByMessageId?: ReadonlyMap<string, string>
+  },
+): boolean {
+  if (Object.isFrozen(options)) {
+    return false
+  }
+  const rewritten = buildRewrittenCompactionStreamFieldsForGroup(
+    options,
+    speakerByMessageId,
+    participantLabels,
+    humanDisplayName,
+    opts,
+  )
+  if (!rewritten) {
+    return false
+  }
+  options.system = rewritten.system
+  options.messages = rewritten.messages
   return true
 }

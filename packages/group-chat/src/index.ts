@@ -44,6 +44,7 @@ import {
   validateGroupSendAttachments,
 } from './attachments.js'
 import {
+  buildRewrittenCompactionStreamFieldsForGroup,
   compactGroupSession,
   rewriteCompactionStreamOptionsForGroup,
   type CompactGroupSessionResult,
@@ -5149,37 +5150,71 @@ export function apply(ctx: Context, config: Config = {}): void {
   )
 
   // 3. Neutral Compaction Side-Channel Guard for host `purpose: 'compaction'` calls targeting a group session
+  // Fail-closed: supports frozen `GenerateOptions` by cloning & re-dispatching, and never forwards
+  // un-neutralized group history containing private recalls on rewrite failure (`W-15`).
+  const rewrittenGroupCompactionRequests = new WeakSet<object>()
   ctx.on('llm/stream', (options, next) => {
+    if (rewrittenGroupCompactionRequests.has(options)) {
+      return next()
+    }
+    if ((options as { purpose?: string }).purpose !== 'compaction' || !options.sessionId) {
+      return next()
+    }
+    const rec = ensureGroupRecord(String(options.sessionId))
+    if (!rec) {
+      return next()
+    }
     try {
-      if ((options as { purpose?: string }).purpose === 'compaction' && options.sessionId) {
-        const rec = ensureGroupRecord(String(options.sessionId))
-        if (rec) {
-          const effectiveHumanName = resolveEffectiveHumanIdentity(rec).displayName
-          const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
-            rec.memberAgentIds,
-            rec.hideHumanIdentity,
-            rec.groupId,
-            effectiveHumanName,
-          )
-          rewriteCompactionStreamOptionsForGroup(
-            options,
-            rec.speakerByMessageId,
-            participantLabels,
-            effectiveHumanName,
-            {
-              ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
-              groupId: rec.groupId,
-              memberDisplayNames,
-              roster,
-              humanSpeakerByMessageId: rec.humanSpeakerByMessageId,
-            },
-          )
-        }
+      const effectiveHumanName = resolveEffectiveHumanIdentity(rec).displayName
+      const { participantLabels, memberDisplayNames, roster } = buildCompactionParticipants(
+        rec.memberAgentIds,
+        rec.hideHumanIdentity,
+        rec.groupId,
+        effectiveHumanName,
+      )
+      const rewriteOpts = {
+        ...(rec.hideHumanIdentity ? { hideHumanIdentity: true } : {}),
+        groupId: rec.groupId,
+        memberDisplayNames,
+        roster,
+        humanSpeakerByMessageId: rec.humanSpeakerByMessageId,
       }
+      const rewritten = buildRewrittenCompactionStreamFieldsForGroup(
+        options,
+        rec.speakerByMessageId,
+        participantLabels,
+        effectiveHumanName,
+        rewriteOpts,
+      )
+      if (!rewritten) {
+        throw new Error('group-chat compaction guard rejected non-array message payload')
+      }
+      if (!Object.isFrozen(options)) {
+        options.system = rewritten.system
+        options.messages = rewritten.messages
+        return next()
+      }
+      const llmSvc = (
+        ctx as unknown as {
+          get(k: 'llm'): { stream?: (opts: typeof options) => ReturnType<typeof next> } | undefined
+        }
+      ).get('llm')
+      if (!llmSvc || typeof llmSvc.stream !== 'function') {
+        throw new Error('group-chat compaction guard cannot forward frozen options without llm service')
+      }
+      const cloned = {
+        ...options,
+        system: rewritten.system,
+        messages: rewritten.messages,
+      }
+      rewrittenGroupCompactionRequests.add(cloned)
+      return llmSvc.stream(cloned)
     } catch (err) {
       reportError('group-chat:compaction-guard', err)
+      throw err instanceof Error
+        ? err
+        : new Error(`group-chat compaction guard failed closed: ${String(err)}`)
     }
-    return next()
   })
 
   // 4. Register unified SSE `groups` topic on `apsisCoreInfra`

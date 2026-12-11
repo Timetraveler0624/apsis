@@ -41,6 +41,6 @@ $DSH_HOME/
 
 ## 3. Standard Presets & Tool Boundaries
 
-- **`apsis-chat` (Chat Mode)**: Lightweight conversational tools only (`memory_search`, `memory_remember`, `memory_read_origin`, `web_search`, `web_fetch`, `ask_user_question`, `present`). Heavy file/shell/subagent/plan tools are omitted at the preset source to save tokens and guarantee 100% KV Cache stability. Shared `~/.agents/skills` are hidden unless explicitly listed in the Agent's `skillFilter.chatAllowedSkills`.
+- **`apsis-chat` (Chat Mode)**: Lightweight conversational tools only (`memory_search`, `memory_remember`, `memory_read_origin`, `web_search`, `web_fetch`, `ask_user_question`, `trigger_control`). Heavy file/shell/subagent/plan/present tools are omitted at the preset source to save tokens and guarantee 100% KV Cache stability. Shared `~/.agents/skills` are hidden unless explicitly listed in the Agent's `skillFilter.chatAllowedSkills`.
 - **`apsis-task` (Task Mode)**: Full engineering toolset (`tool-fs`, `tool-bash`/`tool-pwsh`, `tool-fs-search`, `plan-mode` via `/plan`, `subagent`, `workflow`, `skill-filesystem` + `tool-skill`, `tool-web`, `present`, `tool-office`).
 - **`apsis-creator` (Creator Mode)**: Full engineering toolset plus `@deepseek-ai/dsh-tool-cordis` (`cordis_inspect_list`, `cordis_inspect_query`), `tool-plugin-manager`, `dsh-doc`, and `apsis-doc`.

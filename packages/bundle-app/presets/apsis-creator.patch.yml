@@ -11,9 +11,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: >-
-                You are a coding agent powered by the {{model}} model.
-                You help the user inspect and customize Apsis and DeepSeek Harness safely via local bundles (load apsis-doc and dsh-doc skills first).
+              prefix: You are a capable, honest AI engineering assistant in Apsis, powered by the {{model}} model.
           - id: agent-instructions
             name: '@deepseek-ai/dsh-agent-instructions'
             config:

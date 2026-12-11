@@ -29,7 +29,7 @@ export const inject = ['tools']
  * Exact Chat Mode (`apsis-chat`) tool allowlist (`A-P2-08`):
  * - Memory tools: `memory_search`, `memory_remember`, `memory_read_origin`
  * - Web tools: `web_search`, `web_fetch`
- * - Conversational UI tools: `ask_user_question`, `present`
+ * - Conversational UI tools: `ask_user_question`
  * - Opt-in allowlisted conversational skills: `skill` (further gated by frozen `chatAllowedSkills`)
  * - Background heartbeat/trigger self-control: `trigger_control` (safe no-op outside trigger-owned sessions)
  */
@@ -40,7 +40,6 @@ export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'web_search',
   'web_fetch',
   'ask_user_question',
-  'present',
   'skill',
   'trigger_control',
 ])

@@ -756,7 +756,14 @@ export function createApsisContextNodeSlot(
   }: ApsisContextNodeSlotProps): ReactNode {
     const t = resolveT(slotT)
     const data = node?.data
-    const isStatelessAnchor = isStatelessTriggerAnchorSource(data?.source)
+    const srcKind =
+      data?.source && typeof data.source === 'object'
+        ? (data.source as { readonly kind?: unknown }).kind
+        : undefined
+    const isSilentInternalNotice =
+      isStatelessTriggerAnchorSource(data?.source) ||
+      srcKind === 'apsis:btw-context' ||
+      srcKind === 'apsis:btw-promoted'
     const triggerWake = useMemo(() => parseApsisTriggerWakeSource(data?.source), [data?.source])
     const triggerWakeFallbackText = useMemo(() => {
       if (!triggerWake || !Array.isArray(data?.content)) return undefined
@@ -774,7 +781,7 @@ export function createApsisContextNodeSlot(
       [recall, data?.content],
     )
 
-    if (isStatelessAnchor) {
+    if (isSilentInternalNotice) {
       return null
     }
 

@@ -103,6 +103,24 @@ describe('Step 5E-1a — W-18 Apsis clean readable Markdown exporter', () => {
         },
       },
       {
+        seq: 3.1,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          source: { kind: 'apsis:btw-context', form: 'notice', summary: 'Side question branch (/btw)' },
+          content: [{ type: 'text', text: '<apsis-btw-branch>MUST NOT APPEAR</apsis-btw-branch>' }],
+        },
+      },
+      {
+        seq: 3.2,
+        type: 'user/message',
+        surfaceOp: 'append',
+        data: {
+          source: { kind: 'apsis:btw-promoted', form: 'notice', summary: 'Promoted to standalone session' },
+          content: [{ type: 'text', text: '<apsis-btw-promoted>MUST NOT APPEAR</apsis-btw-promoted>' }],
+        },
+      },
+      {
         seq: 4,
         type: 'user/message',
         surfaceOp: 'append',

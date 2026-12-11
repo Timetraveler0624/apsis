@@ -132,6 +132,7 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     expect(chatPluginIds).not.toContain('plan-mode')
     expect(chatPluginIds).not.toContain('tool-subagent')
     expect(chatPluginIds).not.toContain('tool-apsis-browser')
+    expect(chatPluginIds).not.toContain('present')
     expect(chatPluginIds).toContain('tool-web')
     expect(chatPluginIds).toContain('apsis-chat-skills')
 
@@ -249,6 +250,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         }
         const loaderEntries = [...loaderSvc.entries()]
         for (const disabledRowId of [
+          'harness-dev-context',
           'ui-message-feedback',
           'message-feedback',
           'command-feedback',
@@ -366,6 +368,56 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           expect(found, `expected preset ${expectedId} to be registered`).toBeDefined()
           expect(found?.broken).toBeUndefined()
         }
+
+        // W-15: Verify real composed system prompts, tools & runtime contexts across apsis-chat, apsis-task, apsis-creator
+        const sessionCtrl = getService('sessionController') as {
+          create(opts: { cwd: string; agentPreset: string }): Promise<{ sessionId: string }>
+          resolveAgent(sessionId: string): Promise<{ agent?: unknown }>
+        }
+        const systemPromptSvc = getService('systemPrompt') as {
+          assemble(ctx: {
+            agent: unknown
+            scope: unknown
+            modelSelection?: { provider: string; model: string }
+          }): Promise<{
+            sections: { name: string; text: string }[]
+            contexts: { name: string; text: string }[]
+            tools: { name: string }[]
+          }>
+        }
+        const assembleForPreset = async (agentPreset: string) => {
+          const created = await sessionCtrl.create({ cwd: host.profileDir, agentPreset })
+          const resolved = await sessionCtrl.resolveAgent(created.sessionId)
+          expect(resolved.agent, `expected composed agent for ${agentPreset}`).toBeDefined()
+          return systemPromptSvc.assemble({
+            agent: resolved.agent,
+            scope: resolved.agent,
+            modelSelection: { provider: 'deepseek', model: 'deepseek-v4.1-flash-max' },
+          })
+        }
+
+        const chatAsm = await assembleForPreset('apsis-chat')
+        const chatJoined = chatAsm.sections.map(s => s.text).join('\n')
+        expect(chatJoined).toContain('<apsis-session-mode mode="chat">')
+        expect(chatJoined).not.toContain('pnpm run dev:web')
+        expect(chatJoined).not.toContain('DeepSeek Harness checkout')
+        expect(chatAsm.sections.some(s => s.name === 'ui:deliverable-file-references')).toBe(false)
+        expect(chatAsm.contexts.some(c => c.name === 'sandbox:policy')).toBe(false)
+        expect(chatAsm.contexts.some(c => c.name === 'approval:policy')).toBe(false)
+        expect(chatAsm.tools.some(t => t.name === 'present')).toBe(false)
+
+        const taskAsm = await assembleForPreset('apsis-task')
+        const taskJoined = taskAsm.sections.map(s => s.text).join('\n')
+        expect(taskJoined).toContain('<apsis-session-mode mode="task">')
+        expect(taskJoined).not.toContain('pnpm run dev:web')
+        expect(taskAsm.sections.some(s => s.name === 'ui:deliverable-file-references')).toBe(true)
+        expect(taskAsm.tools.some(t => t.name === 'present')).toBe(true)
+        expect(taskAsm.tools.some(t => t.name === 'read')).toBe(true)
+
+        const creatorAsm = await assembleForPreset('apsis-creator')
+        const creatorJoined = creatorAsm.sections.map(s => s.text).join('\n')
+        expect(creatorJoined).toContain('<apsis-session-mode mode="creator">')
+        expect(creatorJoined).not.toContain('pnpm run dev:web')
 
         // Verify core-infra, memory, agent-profile, web-providers, group-chat, triggers & btw snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })

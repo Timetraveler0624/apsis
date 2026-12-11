@@ -434,7 +434,9 @@ function buildRecentTranscript(
         kind === 'apsis:memory-recall' ||
         kind === 'runtime-context' ||
         kind === 'tool-registry' ||
-        kind === 'skill-catalog'
+        kind === 'skill-catalog' ||
+        kind === 'apsis:btw-context' ||
+        kind === 'apsis:btw-promoted'
       ) {
         continue
       }

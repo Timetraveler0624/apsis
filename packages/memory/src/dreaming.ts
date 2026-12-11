@@ -200,14 +200,14 @@ ${LANGUAGE_PRESERVATION_RULE}
 
 CORE EXTRACTION & CONSOLIDATION RULES:
 1. ATOMIC SINGLE-FACET ITEMS: Each memory item must be ONE concise, self-contained sentence about ONE subject and ONE facet (e.g. hardware spec, beverage preference, recurring schedule, project rule). Never join unrelated facts into one bullet, and never invent arithmetic.
-2. SELECTIVITY (FUTURE RECALL TEST): Ask "Would this still matter in future sessions?" Skip greetings ("早安", "你好"), acknowledgements ("收到", "好的"), transient debugging scratchpad logs, and generic one-off boilerplate Q&A.
+2. SELECTIVITY (FUTURE RECALL TEST): Ask "Would this still matter in future sessions?" Skip trivial greetings, bare acknowledgements, transient debugging scratchpad logs, and generic one-off boilerplate Q&A.
 3. THREE-WAY ATTRIBUTION & ROUTING:
    - "shared_facts": Objective environment, OS, hardware, toolchain, or shared project facts stated/confirmed by the user.
-   - "facts_and_prefs": Durable user preferences, habits, personal relationships, constraints, or the agent's own stable aesthetic/craft preferences (keep first-person "我..." when about the agent itself).
+   - "facts_and_prefs": Durable user preferences, habits, personal relationships, constraints, or the agent's own stable aesthetic/craft preferences (use first-person perspective in the conversation's language when about the agent itself).
    - "experiences": Meaningful joint milestones, breakthroughs, or solo explorations.
    - "observations": Tentative patterns noticed once ("proof:1") or agent hypotheses needing repeated multi-session confirmation.
    - "passersby": Brief Tier-2 mentions of peripheral acquaintances or their pets.
-4. TEMPORAL RESOLUTION: Resolve relative time words ("昨天", "昨晚", "今天", "下周") into concrete YYYY-MM-DD dates anchored to the provided Session Date.
+4. TEMPORAL RESOLUTION: Resolve relative time expressions (e.g. yesterday, last night, today, next week, in whatever language the conversation uses) into concrete YYYY-MM-DD dates anchored to the provided Session Date.
 5. STATE SUPERSEDING (NO FENCE-SITTING): When a new turn updates, reverses, or replaces an existing item (e.g. upgraded Node version, changed shortcut key, switched preference from light theme to dark theme), emit "supersede_item" citing the old item's exact "oldItemId" and providing the updated "newText" — NEVER leave contradictory old and new facts active side by side!
 6. EVIDENCE PROOF COUNTING: When a turn independently confirms an existing item or observation without changing its meaning, emit "increment_proof" citing its exact "itemId" (do NOT create a duplicate item). If an observation now has strong repeated evidence, set "promoteTo": "facts_and_prefs".
 7. SECONDARY SUMMARY RESTRICTION: Any <secondary-compacted-context> block is read-only background context ONLY. NEVER extract or cite items from <secondary-compacted-context>; every operation MUST cite concrete "turnNumbers" (integers) from <primary-incremental-turns>.
@@ -736,7 +736,9 @@ export function extractAuthenticIncrementalTurns(input: {
           kind === 'runtime-context' ||
           kind === 'tool-registry' ||
           kind === 'apsis:regenerate-sentinel' ||
-          kind === 'apsis:trigger-stateless-anchor'
+          kind === 'apsis:trigger-stateless-anchor' ||
+          kind === 'apsis:btw-context' ||
+          kind === 'apsis:btw-promoted'
         ) {
           continue
         }
@@ -842,7 +844,9 @@ export function extractAuthenticIncrementalTurns(input: {
         k !== 'runtime-context' &&
         k !== 'tool-registry' &&
         k !== 'apsis:trigger-wake' &&
-        k !== 'apsis:trigger-stateless-anchor'
+        k !== 'apsis:trigger-stateless-anchor' &&
+        k !== 'apsis:btw-context' &&
+        k !== 'apsis:btw-promoted'
       ) {
         const cleaned = extractCleanPrimaryTextFromBlocks(m.content, [])
         if (cleaned) sawPrimaryMessage = true
@@ -895,7 +899,9 @@ export function extractAuthenticIncrementalTurns(input: {
         kind === 'apsis:memory-recall' ||
         kind === 'runtime-context' ||
         kind === 'tool-registry' ||
-        kind === 'apsis:trigger-stateless-anchor'
+        kind === 'apsis:trigger-stateless-anchor' ||
+        kind === 'apsis:btw-context' ||
+        kind === 'apsis:btw-promoted'
       ) {
         continue
       }

@@ -126,8 +126,67 @@ export interface FrozenUserPersonaRecord {
   readonly frozenAt: string
 }
 
+export const MODE_GUIDANCE_VERSION = 1
+
+export interface FrozenModeGuidanceRecord {
+  readonly version: number
+  readonly presetId: string | null
+  readonly sha256: string
+  readonly text: string
+  readonly frozenAt: string
+}
+
 const USER_PROFILE_TAG_TEST_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/i
 const USER_PROFILE_TAG_STRIP_RE = /<user-profile\b[^>]*>[\s\S]*?<\/user-profile>/gi
+const MODE_GUIDANCE_TAG_TEST_RE = /<apsis-session-mode\b[^>]*>[\s\S]*?<\/apsis-session-mode>/i
+const MODE_GUIDANCE_TAG_STRIP_RE = /<apsis-session-mode\b[^>]*>[\s\S]*?<\/apsis-session-mode>/gi
+const SUBAGENT_IGNORED_BTW_KINDS: ReadonlySet<string> = new Set([
+  'apsis:btw-context',
+  'apsis:btw-promoted',
+])
+
+const MODE_GUIDANCE_CHAT_TEXT = [
+  '<apsis-session-mode mode="chat">',
+  'You are in Apsis Chat Mode, a lightweight conversational space without local filesystem, terminal, browser, or subagent tools.',
+  "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
+  '- Rely on conversation context, user-supplied snippets or attachments, long-term memory, and web tools when enabled; do not claim to inspect local disk paths, edit workspace files, or run commands.',
+  '- If a request requires workspace file edits, terminal execution, browser automation, or multi-step engineering, help with what you can and let the user know they can open a new Task Mode session or hand off this conversation to Task Mode.',
+  '- Rich client rendering: fenced `mermaid` blocks render inline; self-contained `html`, `svg`, `jsx`/`tsx`, and titled `markdown` blocks can open in an offline preview canvas with no external network/CDN access by default. Use rich previews when the user asks for an artifact or when a diagram/visual materially clarifies the answer — avoid unsolicited visuals in ordinary chat.',
+  '</apsis-session-mode>',
+].join('\n')
+
+const MODE_GUIDANCE_TASK_TEXT = [
+  '<apsis-session-mode mode="task">',
+  'You are in Apsis Task Mode, a full workspace for engineering, research, and creation.',
+  "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
+  '- Verify before acting or claiming: inspect files, state, and command outputs before making edits or reporting results; never fabricate tool outputs or unobserved paths.',
+  "- Background automation & reminders: only create or modify scheduled/background tasks at the user's explicit request (never silently turn a one-time reminder into a recurring job). Use `schedule_*` (when available) for simple session-targeted or one-time (`COUNT=1`) reminders; use `trigger_*` (when available) for dedicated-session automations, autonomous heartbeats, 0-token script probes, file watchers, webhooks, or multi-channel notifications.",
+  "- Rich client rendering: fenced `mermaid` blocks render inline; fenced `html`, `svg`, `jsx`/`tsx`, and titled `markdown` blocks (optionally annotated with `title=\"...\"` or `id=\"...\"` for versioned updates) open in Apsis's sandboxed preview canvas. The preview sandbox blocks external network requests by default, so prefer self-contained code without external CDNs unless external assets are explicitly needed. Use rich previews when requested or when a diagram, UI prototype, or standalone artifact materially helps.",
+  '</apsis-session-mode>',
+].join('\n')
+
+const MODE_GUIDANCE_CREATOR_TEXT = [
+  '<apsis-session-mode mode="creator">',
+  'You are in Apsis Creator Mode for safely inspecting and customizing Apsis (presets, plugins, profiles, and local bundles) using available runtime reflection (`cordis_inspect_*`) and bundle management (`plugin_manager`) tools.',
+  "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
+  '- When available, load the `apsis-doc` and `dsh-doc` skills before proposing or making runtime or bundle changes.',
+  '- Respect active plan-mode and approval rules; keep customizations inside local managed bundles, back up before risky mutations, verify changes after reload, and do not edit upstream core files unless explicitly requested.',
+  "- Only create or modify scheduled/background tasks at the user's explicit request (`schedule_*` for simple/one-time session reminders; `trigger_*` for dedicated-session automations, probes, watchers, webhooks, or heartbeats).",
+  '- Apsis builds on the open-source DeepSeek Harness (DSH) microkernel: refer to this application as Apsis in user-facing responses, while using accurate DSH package and API names at the technical layer.',
+  '</apsis-session-mode>',
+].join('\n')
+
+/**
+ * Render the orthogonal `<apsis-session-mode>` guidance section for built-in Apsis presets.
+ * Returns `""` for unknown or custom user presets so custom presets retain full prompt control.
+ */
+export function renderModeGuidancePrompt(presetId: string | null | undefined): string {
+  if (!presetId) return ''
+  if (presetId === 'apsis-chat') return MODE_GUIDANCE_CHAT_TEXT
+  if (presetId === 'apsis-task' || presetId === 'apsis') return MODE_GUIDANCE_TASK_TEXT
+  if (presetId === 'apsis-creator' || presetId === 'cordis') return MODE_GUIDANCE_CREATOR_TEXT
+  return ''
+}
 
 function escapeUserProfileXmlText(value: string): string {
   return value.replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -142,6 +201,41 @@ export function stripUserProfileBlocks(text: string): string {
   return text
     .replace(USER_PROFILE_TAG_STRIP_RE, '')
     .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Strip any `<apsis-session-mode>...</apsis-session-mode>` XML section from system prompt text
+ * (used for forked subagent isolation `W-15`).
+ */
+export function stripModeGuidanceBlocks(text: string): string {
+  if (!text || !MODE_GUIDANCE_TAG_TEST_RE.test(text)) return text
+  return text
+    .replace(MODE_GUIDANCE_TAG_STRIP_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/**
+ * Strip foreground-only `<user-profile>` and `<apsis-session-mode>` blocks from text
+ * inherited by a forked subagent.
+ */
+export function stripSubagentForegroundBlocks(text: string): string {
+  return stripModeGuidanceBlocks(stripUserProfileBlocks(text))
+}
+
+/**
+ * Remove `present`-tool sentences from upstream `ui:deliverable-file-references` when
+ * `read` is available but `present` is not exposed in the active toolset.
+ */
+export function stripPresentDeliverableGuidance(text: string): string {
+  if (!text) return text
+  return text
+    .replace(/\s*Do not call present [^.]*\./gi, '')
+    .replace(/\s*Use present to publish [^.]*\./gi, '')
+    .replace(/\s*Hosts that support file cards can show the presented file [^.]*\./gi, '')
+    .replace(/\s*Avoid repeating results already shown inline unless the separate card adds useful access\./gi, '')
+    .replace(/[ \t]{2,}/g, ' ')
     .trim()
 }
 
@@ -173,6 +267,7 @@ declare module '@deepseek-ai/dsh-session' {
     }
     'plugin:apsis-agent-profile/frozen-persona': FrozenPersonaRecord
     'plugin:apsis-agent-profile/frozen-user-persona': FrozenUserPersonaRecord
+    'plugin:apsis-agent-profile/frozen-mode-guidance': FrozenModeGuidanceRecord
     'plugin:apsis-agent-profile/task-handoff': TaskHandoffRecord
     'plugin:apsis-agent-profile/turn-versions': TurnVersionRecord
   }
@@ -295,17 +390,25 @@ function isForegroundAgent(agent: Agent | undefined): agent is Agent {
   return Boolean(agent && agent.session?.header?.origin !== 'subagent')
 }
 
-function isGenericBoilerplatePersona(text: string): boolean {
-  const t = text.trim()
-  return (
-    t.startsWith('You are a helpful AI assistant') ||
-    t.startsWith('You are a coding agent') ||
-    t.startsWith('You are a helpful software engineer assistant')
-  )
+const EXACT_APSIS_BOILERPLATE_PREFIXES: ReadonlySet<string> = new Set([
+  'You are a capable, honest AI assistant in Apsis, powered by the {{model}} model.',
+  'You are a capable, honest AI engineering assistant in Apsis, powered by the {{model}} model.',
+  // Legacy Apsis & upstream DSH default prefixes kept for cold-resumed sessions and minimal test stubs
+  'You are a helpful AI assistant powered by the {{model}} model.',
+  'You are a coding agent powered by the {{model}} model.',
+  'You are a helpful software engineer assistant powered by the {{model}} model.',
+  'You are a coding agent powered by the {{model}} model. You help the user inspect and customize Apsis and DeepSeek Harness safely via local bundles (load apsis-doc and dsh-doc skills first).',
+])
+
+function isApsisBoilerplatePersonaPrefix(text: string): boolean {
+  const normalized = text.trim().replace(/\s+/g, ' ')
+  return EXACT_APSIS_BOILERPLATE_PREFIXES.has(normalized)
 }
 
-const CREATOR_CAPABILITY_GUIDANCE =
-  'Active session mode: Apsis Creator Mode. Runtime inspection tools (cordis_inspect_list, cordis_inspect_query) and local bundle hot-reload tools (plugin_manager) are available. Load the apsis-doc and dsh-doc skills first whenever the user asks to inspect or customize Apsis presets, plugins, or profiles.'
+const CHAT_FILTERED_CONTEXT_NAMES: ReadonlySet<string> = new Set([
+  'sandbox:policy',
+  'approval:policy',
+])
 
 export const Config = z.object({
   dshHomeDir: z.string().hidden(),
@@ -452,6 +555,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   const persistedFrozenSessions = new Set<string>()
   const frozenUserPersonaBySession = new Map<string, FrozenUserPersonaRecord>()
   const persistedFrozenUserSessions = new Set<string>()
+  const frozenModeGuidanceBySession = new Map<string, FrozenModeGuidanceRecord>()
+  const persistedFrozenModeGuidanceSessions = new Set<string>()
   const frozenBlockedSkillsBySession = new Map<string, readonly string[]>()
   const warnedOverlapSessions = new Set<string>()
   const startedSessions = new Set<string>()
@@ -684,6 +789,29 @@ export function apply(ctx: Context, config: Config = {}): void {
           frozenAt: typeof data.frozenAt === 'string' ? data.frozenAt : new Date().toISOString(),
         })
         persistedFrozenUserSessions.add(sid)
+      } else if (
+        rec.type === 'plugin:apsis-agent-profile/frozen-mode-guidance' &&
+        rec.data &&
+        typeof (rec.data as { text?: unknown }).text === 'string'
+      ) {
+        const data = rec.data as Partial<FrozenModeGuidanceRecord>
+        const text = data.text as string
+        const presetId =
+          typeof data.presetId === 'string' && data.presetId.trim() ? data.presetId.trim() : null
+        frozenModeGuidanceBySession.set(sid, {
+          version:
+            typeof data.version === 'number' && Number.isFinite(data.version)
+              ? data.version
+              : MODE_GUIDANCE_VERSION,
+          presetId,
+          sha256:
+            typeof data.sha256 === 'string' && data.sha256
+              ? data.sha256
+              : createHash('sha256').update(text).digest('hex'),
+          text,
+          frozenAt: typeof data.frozenAt === 'string' ? data.frozenAt : new Date().toISOString(),
+        })
+        persistedFrozenModeGuidanceSessions.add(sid)
       } else if (
         rec.type === 'plugin:apsis-agent-profile/task-handoff' &&
         rec.data &&
@@ -1049,6 +1177,170 @@ export function apply(ctx: Context, config: Config = {}): void {
     return frozen
   }
 
+  /**
+   * Look up a frozen mode-guidance record on this session or along its `parentSession` fork lineage (`W-15`).
+   * Own-session records always take precedence; ancestor records are inherited when the preset matches.
+   */
+  const findInheritedFrozenModeGuidance = (
+    session: Session,
+    expectedPresetId: string | null,
+  ): FrozenModeGuidanceRecord | undefined => {
+    const visited = new Set<string>()
+    let cur: Session | string | undefined = session
+    let depth = 0
+
+    while (cur !== undefined && visited.size < 16) {
+      const live = lookupLiveSession(cur)
+      if (live) hydrateSessionRecords(live)
+      const sid = (typeof cur === 'string' ? cur : String(cur.id)).trim().replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      const rec = frozenModeGuidanceBySession.get(sid)
+      if (rec) {
+        if (depth === 0 || !expectedPresetId || rec.presetId === expectedPresetId) {
+          return rec
+        }
+      }
+
+      const parentId = live?.header?.parentSession ? String(live.header.parentSession) : undefined
+      cur = parentId
+      depth += 1
+    }
+    return undefined
+  }
+
+  /**
+   * Returns `true` when `session` already has a committed `system/message`, `assistant/message`,
+   * `turn/end`, or Turn > 1 (distinguishing pre-5E-6 legacy sessions that already emitted a system
+   * prompt from brand-new Turn 1 sessions entering their first `system/message`).
+   */
+  const hasPriorSystemOrCompletedHistory = (session: Session): boolean => {
+    const events = readSessionEventsSafe(session)
+    let turnStartCount = 0
+    for (const ev of events) {
+      if (
+        ev.type === 'system/message' ||
+        ev.type === 'assistant/message' ||
+        ev.type === 'turn/end'
+      ) {
+        return true
+      }
+      if (ev.type === 'turn/start') {
+        turnStartCount += 1
+        const turnNum = (ev.data as { turn?: unknown } | undefined)?.turn
+        if (turnStartCount > 1 || (typeof turnNum === 'number' && turnNum > 1)) {
+          return true
+        }
+      }
+    }
+
+    const agentsSvc = getAgentsSvc()
+    if (agentsSvc && typeof agentsSvc.turnBoundaryOf === 'function') {
+      try {
+        const boundary = agentsSvc.turnBoundaryOf(session)
+        if (
+          boundary.lastTurn > 1 ||
+          (boundary.lastTurn >= 1 && boundary.openTurnStartSeq === null)
+        ) {
+          return true
+        }
+      } catch {
+        // Fallback below for lightweight test stubs
+      }
+    }
+
+    if (events.length === 0) {
+      const maybeDerive = session as unknown as { deriveMessages?: () => readonly Message[] }
+      if (typeof maybeDerive.deriveMessages === 'function') {
+        try {
+          const derived = maybeDerive.deriveMessages()
+          if (
+            Array.isArray(derived) &&
+            derived.some(m => m.role === 'system' || m.role === 'assistant')
+          ) {
+            return true
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+
+    return false
+  }
+
+  /**
+   * Returns `true` if `session` or any ancestor along its `parentSession` lineage already committed
+   * a `system/message` / completed turn without recording `frozen-mode-guidance` (`W-15`).
+   */
+  const isLegacyPreFeatureModeGuidanceLineage = (session: Session): boolean => {
+    const visited = new Set<string>()
+    let cur: Session | string | undefined = session
+
+    while (cur !== undefined && visited.size < 16) {
+      const live = lookupLiveSession(cur)
+      if (live) hydrateSessionRecords(live)
+      const sid = (typeof cur === 'string' ? cur : String(cur.id)).trim().replace(/^s_/, '')
+      if (!sid || visited.has(sid)) break
+      visited.add(sid)
+
+      if (frozenModeGuidanceBySession.has(sid)) {
+        return false
+      }
+
+      if (live && hasPriorSystemOrCompletedHistory(live)) {
+        return true
+      }
+
+      const parentId = live?.header?.parentSession ? String(live.header.parentSession) : undefined
+      cur = parentId
+    }
+
+    return false
+  }
+
+  /**
+   * Persist frozen `<apsis-session-mode>` guidance (including explicit `""` for legacy or custom
+   * sessions) on first system-prompt admission so future prompt upgrades or `/btw` forks never
+   * churn Prefix KV Cache (`W-15`).
+   */
+  const ensureSessionModeGuidanceFrozen = (
+    session: Session,
+    liveAgent?: Agent,
+  ): FrozenModeGuidanceRecord | undefined => {
+    if (session.header?.origin === 'subagent' || isSharedGroupSession(session)) {
+      return undefined
+    }
+    hydrateSessionRecords(session)
+    const sid = String(session.id).replace(/^s_/, '')
+    const resolvedPresetId = resolvePresetForSession(session, liveAgent ?? lookupLiveAgent(session))
+
+    let frozen = findInheritedFrozenModeGuidance(session, resolvedPresetId)
+    if (!frozen) {
+      const text = isLegacyPreFeatureModeGuidanceLineage(session)
+        ? ''
+        : renderModeGuidancePrompt(resolvedPresetId)
+      frozen = {
+        version: MODE_GUIDANCE_VERSION,
+        presetId: resolvedPresetId,
+        sha256: createHash('sha256').update(text).digest('hex'),
+        text,
+        frozenAt: new Date().toISOString(),
+      }
+    }
+
+    frozenModeGuidanceBySession.set(sid, frozen)
+    if (!persistedFrozenModeGuidanceSessions.has(sid)) {
+      if (
+        tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/frozen-mode-guidance', frozen)
+      ) {
+        persistedFrozenModeGuidanceSessions.add(sid)
+      }
+    }
+    return frozen
+  }
+
   const warnIfWorkspaceAgentsMdOverlaps = (session: Session, agentId: string): void => {
     const sid = String(session.id).replace(/^s_/, '')
     if (warnedOverlapSessions.has(sid)) return
@@ -1119,6 +1411,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     ensureSessionUserPersonaFrozen(session, {
       ...(options?.legacyIfMissingUserPersona ? { legacyIfMissing: true } : {}),
     })
+    ensureSessionModeGuidanceFrozen(session)
     warnIfWorkspaceAgentsMdOverlaps(session, agentId)
     return frozen
   }
@@ -1190,6 +1483,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const targetPresetId = normalizeModeToPresetId(modeInput)
     const { sid, session, liveAgent } = requireOpenBlankLiveSession(sessionOrId)
 
+    frozenModeGuidanceBySession.delete(sid)
+    persistedFrozenModeGuidanceSessions.delete(sid)
+
     const presetsSvc = getPresetsSvc()
     if (presetsSvc && liveAgent) {
       const committed = await presetsSvc.select(liveAgent, targetPresetId)
@@ -1238,6 +1534,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     persistedFrozenSessions.delete(sid)
     frozenUserPersonaBySession.delete(sid)
     persistedFrozenUserSessions.delete(sid)
+    frozenModeGuidanceBySession.delete(sid)
+    persistedFrozenModeGuidanceSessions.delete(sid)
     frozenBlockedSkillsBySession.delete(sid)
     if (
       tryAppendPluginRecord(session, 'plugin:apsis-agent-profile/binding', {
@@ -2757,41 +3055,124 @@ export function apply(ctx: Context, config: Config = {}): void {
       }),
     )
 
-    // When `apsis:agent-persona` supplies a non-empty identity, strip generic boilerplate `deployment:persona-prefix`
-    // (or convert Creator Mode's prefix into a clean capability note) so the model never gets conflicting identities!
+    // Mount `apsis:mode-guidance` (`order: 200`, `interpolate: false`, foreground non-group only, durably frozen per started session)
+    child.effect(() =>
+      child.systemPrompt.section({
+        name: 'apsis:mode-guidance',
+        order: 200,
+        interpolate: false,
+        text({ agent }) {
+          try {
+            if (!isForegroundAgent(agent)) {
+              return ''
+            }
+            if (isSharedGroupSession(agent.session)) {
+              return ''
+            }
+            if (hasSessionStarted(agent.session)) {
+              const frozen = ensureSessionModeGuidanceFrozen(agent.session, agent)
+              return frozen?.text ?? ''
+            }
+            const resolvedPresetId = resolvePresetForSession(agent.session, agent)
+            const inherited = findInheritedFrozenModeGuidance(agent.session, resolvedPresetId)
+            if (inherited) {
+              return inherited.text
+            }
+            if (isLegacyPreFeatureModeGuidanceLineage(agent.session)) {
+              return ''
+            }
+            return renderModeGuidancePrompt(resolvedPresetId)
+          } catch (err) {
+            reportError('agent-profile:mode-guidance-prompt', err)
+            return ''
+          }
+        },
+      }),
+    )
+
+    // System prompt presentation waterfall (`W-15`):
+    // 1. Filter or trim `ui:deliverable-file-references` according to step-visible `read`/`present` tools.
+    // 2. For foreground `apsis-chat`, omit irrelevant workspace `sandbox:policy` / `approval:policy` contexts.
+    // 3. When `apsis:agent-persona` supplies a custom identity, strip exact Apsis boilerplate `deployment:persona-prefix`
+    //    without touching user-authored deployment prefixes or `complete: true` sections.
     child.on('system-prompt/assemble', async (_assembly, context, next) => {
       const presented = await next()
       try {
-        const agent = (context as { agent?: Agent }).agent
-        if (!isForegroundAgent(agent)) return presented
-        const hasCustomPersona = presented.sections.some(
-          s => s.name === 'apsis:agent-persona' && s.text.trim().length > 0,
-        )
-        if (!hasCustomPersona) return presented
+        const assembleCtx = context as {
+          agent?: Agent
+          scope?: Parameters<Context['tools']['get']>[1]
+          toolSet?: Parameters<Context['tools']['get']>[2]
+        }
+        const agent = assembleCtx.agent
+        const presetId = agent?.session ? resolvePresetForSession(agent.session, agent) : null
+        const isForeground = isForegroundAgent(agent)
+        const isForegroundChat = isForeground && presetId === 'apsis-chat'
 
-        const presetId = resolvePresetForSession(agent.session, agent)
-        const isCreator = presetId === 'apsis-creator' || presetId === 'cordis'
+        const toolsSvc = (
+          ctx as unknown as { get(k: 'tools'): Context['tools'] | undefined }
+        ).get('tools')
+        const toolScope = assembleCtx.scope ?? agent
+        let hasReadTool = true
+        let hasPresentTool = true
+        if (toolsSvc && toolScope !== undefined) {
+          hasReadTool = toolsSvc.get('read', toolScope, assembleCtx.toolSet) !== undefined
+          hasPresentTool = toolsSvc.get('present', toolScope, assembleCtx.toolSet) !== undefined
+        } else if (isForegroundChat) {
+          hasReadTool = false
+          hasPresentTool = false
+        }
 
+        const hasCustomPersona =
+          isForeground &&
+          presented.sections.some(
+            s => s.name === 'apsis:agent-persona' && s.text.trim().length > 0,
+          )
+
+        let sectionsChanged = false
         const nextSections = presented.sections.flatMap(sec => {
-          if (sec.name !== PERSONA_PREFIX_SECTION) return [sec]
-          if (isCreator) {
-            return [
-              {
-                name: sec.name,
-                text: CREATOR_CAPABILITY_GUIDANCE,
-                interpolate: false,
-              },
-            ]
+          if (sec.name === 'ui:deliverable-file-references') {
+            if (!hasReadTool && !hasPresentTool) {
+              sectionsChanged = true
+              return []
+            }
+            if (hasReadTool && !hasPresentTool) {
+              const trimmed = stripPresentDeliverableGuidance(sec.text)
+              if (trimmed !== sec.text) {
+                sectionsChanged = true
+                return trimmed.length > 0 ? [{ ...sec, text: trimmed }] : []
+              }
+            }
+            return [sec]
           }
-          if (isGenericBoilerplatePersona(sec.text)) {
+          if (
+            hasCustomPersona &&
+            sec.name === PERSONA_PREFIX_SECTION &&
+            isApsisBoilerplatePersonaPrefix(sec.text)
+          ) {
+            sectionsChanged = true
             return []
           }
           return [sec]
         })
 
+        let contextsChanged = false
+        const nextContexts = isForegroundChat
+          ? presented.contexts.filter(c => {
+              if (CHAT_FILTERED_CONTEXT_NAMES.has(c.name)) {
+                contextsChanged = true
+                return false
+              }
+              return true
+            })
+          : presented.contexts
+
+        if (!sectionsChanged && !contextsChanged) {
+          return presented
+        }
         return {
           ...presented,
-          sections: nextSections,
+          sections: sectionsChanged ? nextSections : presented.sections,
+          contexts: contextsChanged ? nextContexts : presented.contexts,
         }
       } catch {
         return presented
@@ -2919,6 +3300,8 @@ export function apply(ctx: Context, config: Config = {}): void {
     persistedFrozenSessions.delete(sid)
     frozenUserPersonaBySession.delete(sid)
     persistedFrozenUserSessions.delete(sid)
+    frozenModeGuidanceBySession.delete(sid)
+    persistedFrozenModeGuidanceSessions.delete(sid)
     frozenBlockedSkillsBySession.delete(sid)
     warnedOverlapSessions.delete(sid)
     startedSessions.delete(sid)
@@ -2943,6 +3326,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       startedSessions.add(sid)
       ensureSessionIdentityAndPersonaFrozen(session)
       emitChange()
+    } else if (event.type === 'system/message') {
+      if (!persistedFrozenModeGuidanceSessions.has(sid) && !isSharedGroupSession(session)) {
+        ensureSessionModeGuidanceFrozen(session)
+      }
     } else if (
       event.type === 'agent-preset/selected' ||
       event.type === 'plan/mode'
@@ -2952,8 +3339,9 @@ export function apply(ctx: Context, config: Config = {}): void {
   })
 
   /**
-   * Strip any parent-inherited `<user-profile>...</user-profile>` blocks from surviving
-   * `system/message` surface nodes of a forked subagent session (`P1-10`).
+   * Strip any parent-inherited `<user-profile>...</user-profile>` and
+   * `<apsis-session-mode>...</apsis-session-mode>` blocks from surviving
+   * `system/message` surface nodes of a forked subagent session (`P1-10`, `W-15`).
    * Mutates ONLY the subagent's own cloned/seeded session via native `surfaceOp: 'replace'`,
    * never touching the parent session.
    */
@@ -2988,13 +3376,15 @@ export function apply(ctx: Context, config: Config = {}): void {
       const msg = (ev.data as { readonly message?: Message }).message
       if (!msg || !Array.isArray(msg.content)) continue
       const needsStrip = msg.content.some(
-        b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text),
+        b =>
+          b.type === 'text' &&
+          (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
       )
       if (!needsStrip) continue
 
       const strippedText = msg.content
         .filter((b): b is Extract<(typeof msg.content)[number], { type: 'text' }> => b.type === 'text')
-        .map(b => stripUserProfileBlocks(b.text))
+        .map(b => stripSubagentForegroundBlocks(b.text))
         .filter(t => t.length > 0)
         .join('\n\n')
       const seqBranded = SessionSeq(nodeSeq)
@@ -3019,9 +3409,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     return strippedCount
   }
 
-  // Defense-in-depth `llm/stream` guard for subagents (`P1-10`): strips any inherited
-  // `<user-profile>...</user-profile>` blocks from outgoing subagent system messages / system prompt
-  // even when invoked directly outside `agent/pre-step` or on routes using `in-history` system prompts.
+  // Defense-in-depth `llm/stream` guard for subagents (`P1-10`, `W-15`): strips any inherited
+  // `<user-profile>` / `<apsis-session-mode>` blocks from outgoing subagent system prompts &
+  // system messages, and filters out inherited `/btw` user notices, even when invoked directly
+  // outside `agent/pre-step` or on routes using `in-history` system prompts.
   const sanitizedSubagentStreamRequests = new WeakSet<object>()
   ctx.on('llm/stream', (options, next) => {
     try {
@@ -3036,43 +3427,64 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       const hasSystemTag =
-        typeof options.system === 'string' && USER_PROFILE_TAG_TEST_RE.test(options.system)
-      const hasMessageTag =
+        typeof options.system === 'string' &&
+        (USER_PROFILE_TAG_TEST_RE.test(options.system) ||
+          MODE_GUIDANCE_TAG_TEST_RE.test(options.system))
+      const hasMessageMutation =
         Array.isArray(options.messages) &&
-        options.messages.some(
-          m =>
-            m.role === 'system' &&
-            m.content.some(b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text)),
-        )
-      if (!hasSystemTag && !hasMessageTag) {
+        options.messages.some(m => {
+          if (m.role === 'system') {
+            return m.content.some(
+              b =>
+                b.type === 'text' &&
+                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
+            )
+          }
+          if (m.role === 'user') {
+            const srcKind = (m.source as { kind?: string } | undefined)?.kind
+            return typeof srcKind === 'string' && SUBAGENT_IGNORED_BTW_KINDS.has(srcKind)
+          }
+          return false
+        })
+      if (!hasSystemTag && !hasMessageMutation) {
         return next()
       }
 
       const nextSystem =
         hasSystemTag && typeof options.system === 'string'
-          ? stripUserProfileBlocks(options.system)
+          ? stripSubagentForegroundBlocks(options.system)
           : options.system
-      const nextMessages = hasMessageTag
-        ? options.messages.map(m => {
-            if (m.role !== 'system') return m
+      const nextMessages: GenerateOptions['messages'] = hasMessageMutation
+        ? options.messages.flatMap((m): GenerateOptions['messages'] => {
+            if (m.role === 'user') {
+              const srcKind = (m.source as { kind?: string } | undefined)?.kind
+              if (typeof srcKind === 'string' && SUBAGENT_IGNORED_BTW_KINDS.has(srcKind)) {
+                return []
+              }
+              return [m]
+            }
+            if (m.role !== 'system') return [m]
             const needsStrip = m.content.some(
-              b => b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text),
+              b =>
+                b.type === 'text' &&
+                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text)),
             )
-            if (!needsStrip) return m
+            if (!needsStrip) return [m]
             const nextContent = m.content
               .map(b =>
-                b.type === 'text' && USER_PROFILE_TAG_TEST_RE.test(b.text)
-                  ? { ...b, text: stripUserProfileBlocks(b.text) }
+                b.type === 'text' &&
+                (USER_PROFILE_TAG_TEST_RE.test(b.text) || MODE_GUIDANCE_TAG_TEST_RE.test(b.text))
+                  ? { ...b, text: stripSubagentForegroundBlocks(b.text) }
                   : b,
               )
               .filter(b => b.type !== 'text' || b.text.length > 0)
-            return { ...m, content: nextContent }
+            return [{ ...m, content: nextContent }]
           })
         : options.messages
 
       if (!Object.isFrozen(options)) {
         if (hasSystemTag) options.system = nextSystem
-        if (hasMessageTag) options.messages = nextMessages
+        if (hasMessageMutation) options.messages = nextMessages
         return next()
       }
 
@@ -3085,7 +3497,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const cloned: GenerateOptions = {
           ...options,
           ...(hasSystemTag ? { system: nextSystem } : {}),
-          ...(hasMessageTag ? { messages: nextMessages } : {}),
+          ...(hasMessageMutation ? { messages: nextMessages } : {}),
         }
         sanitizedSubagentStreamRequests.add(cloned)
         return llmSvc.stream(cloned)

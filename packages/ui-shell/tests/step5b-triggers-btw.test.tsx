@@ -2379,6 +2379,21 @@ describe('Step 5B Hardening Regressions', () => {
     )
     expect(anchorHtml).toBe('')
 
+    for (const silentKind of ['apsis:btw-context', 'apsis:btw-promoted'] as const) {
+      const btwNoticeHtml = renderToStaticMarkup(
+        createElement(ContextSlot, {
+          node: {
+            kind: 'context',
+            data: {
+              source: { kind: silentKind, form: 'notice', summary: 'Side branch notice' },
+              content: [{ type: 'text', text: '<apsis-btw-branch>hidden</apsis-btw-branch>' }],
+            },
+          },
+        }),
+      )
+      expect(btwNoticeHtml).toBe('')
+    }
+
     const wakeHtml = renderToStaticMarkup(
       createElement(ContextSlot, {
         node: {

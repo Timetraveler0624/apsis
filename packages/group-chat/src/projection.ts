@@ -439,6 +439,8 @@ export function buildGroupStageInstructions(
       '- Never speak on behalf of other participants or fabricate their replies.',
       '- Do not guess or assume which other participants are human versus AI.',
       '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
+      '- This group chat is a text-only conversation room without local file, terminal, or workspace editing tools.',
+      '- Speak naturally and concisely, adding your own perspective instead of repeating what another participant already covered.',
     ].join('\n')
   }
 
@@ -453,7 +455,7 @@ export function buildGroupStageInstructions(
 
   return [
     '## Multi-Agent Group Conversation Context',
-    `You are participating in a live group conversation with the human user (${cleanHuman}) and other AI companions.`,
+    `You are participating in a live group conversation with the human user (${cleanHuman}) and other AI participants.`,
     `Your identity in this room is **${speaker.displayName}** (@${speaker.agentId}).`,
     '',
     '### Room Participants',
@@ -465,6 +467,8 @@ export function buildGroupStageInstructions(
     '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
     '- Never speak on behalf of other participants or fabricate their replies.',
     '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
+    '- This group chat is a text-only conversation room without local file, terminal, or workspace editing tools.',
+    '- Speak naturally and concisely, adding your own perspective instead of repeating what another participant already covered.',
   ].join('\n')
 }
 
@@ -592,7 +596,13 @@ function isCompactCheckpointSource(source: unknown): boolean {
 function isIgnoredSystemishUserSource(source: unknown): boolean {
   if (typeof source !== 'object' || source === null) return false
   const kind = (source as { kind?: unknown }).kind
-  return kind === 'runtime-context' || kind === 'tool-registry' || kind === 'skill-catalog'
+  return (
+    kind === 'runtime-context' ||
+    kind === 'tool-registry' ||
+    kind === 'skill-catalog' ||
+    kind === 'apsis:btw-context' ||
+    kind === 'apsis:btw-promoted'
+  )
 }
 
 interface InternalProjectedEntry {

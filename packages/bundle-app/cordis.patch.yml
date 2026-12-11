@@ -5,7 +5,7 @@
   config:
     includeHarnessIdentity: false
     personaPrefix: >-
-      You are a helpful AI assistant powered by the {{model}} model.
+      You are a capable, honest AI assistant in Apsis, powered by the {{model}} model.
 
 # Enable lazy FTS session query stored inside the isolated $DSH_HOME/storages directory.
 - id: session-query-sqlite
@@ -45,6 +45,11 @@
   config:
     searchProvider: apsis-auto
     fetchProvider: http
+
+# W-15: Disable upstream DSH repository developer-checkout instructions (`harness-dev-context`,
+# mounted globally in `dsh-web-app`) so Apsis sessions never receive DeepSeek Harness repo/Vite dev paths.
+- id: harness-dev-context
+  disabled: true
 
 # W-08: Disable DSH native message/command feedback surfaces & backends and all official DeepSeek
 # log/inventory/telemetry upload plugins by default. Keep `deepseek-llm-api-extensions` active

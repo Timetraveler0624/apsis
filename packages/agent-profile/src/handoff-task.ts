@@ -114,7 +114,7 @@ export async function summarizeSessionForTaskHandoff(options: {
       slot: 'judge',
       scopeKey: `agent:${options.agentId}`,
       system:
-        'Summarize the key goals, decisions, constraints, and open action items from this conversation so a newly opened Task Mode coding session can immediately execute them. Output concise bullet points in the same language as the conversation (max 250 words).',
+        'Summarize the key goals, decisions, constraints, and open action items from this conversation so a newly opened Task Mode session can immediately continue or execute them. Output concise bullet points in the same language and script as the conversation (never translate; max 250 words).',
       prompt: [
         '<conversation-excerpt>',
         deterministic,

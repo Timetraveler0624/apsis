@@ -2,6 +2,31 @@ export type BtwMemoryMode = 'readonly' | 'incognito'
 
 export const BTW_META_RECORD_TYPE = 'plugin:apsis-btw/meta' as const
 export const BTW_PROMOTED_RECORD_TYPE = 'plugin:apsis-btw/promoted' as const
+export const BTW_CONTEXT_SOURCE_KIND = 'apsis:btw-context' as const
+export const BTW_PROMOTED_SOURCE_KIND = 'apsis:btw-promoted' as const
+
+export interface ApsisBtwContextMessageSource {
+  readonly kind: typeof BTW_CONTEXT_SOURCE_KIND
+  readonly form: 'notice'
+  readonly summary: string
+  readonly parentSessionId: string
+  readonly memoryMode: BtwMemoryMode
+}
+
+export interface ApsisBtwPromotedMessageSource {
+  readonly kind: typeof BTW_PROMOTED_SOURCE_KIND
+  readonly form: 'notice'
+  readonly summary: string
+  readonly parentSessionId: string
+  readonly memoryMode: BtwMemoryMode
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'apsis:btw-context': ApsisBtwContextMessageSource
+    'apsis:btw-promoted': ApsisBtwPromotedMessageSource
+  }
+}
 
 export const BTW_SNAPSHOT_PATH = '/api/apsis/btw/snapshot' as const
 export const BTW_MESSAGES_PATH = '/api/apsis/btw/messages' as const

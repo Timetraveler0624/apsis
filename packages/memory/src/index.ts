@@ -6580,7 +6580,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? `Persona Identity Reference:\n${effectivePersonaPrompt.slice(0, 1500)}\n\n`
         : ''
 
-      const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by your user partner.
+      const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by the user.
 Read your current self-cognition and core memory, reflect genuinely from your own perspective, and output ONLY valid JSON:
 {
   "decision": "approve" | "suggest_revision" | "decline",

@@ -203,7 +203,9 @@ export function filterAuthenticConversationMessages(messages: readonly Message[]
         kind === 'skill-catalog' ||
         kind === 'apsis:regenerate-sentinel' ||
         kind === 'apsis:trigger-stateless-anchor' ||
-        kind === 'apsis:trigger-wake'
+        kind === 'apsis:trigger-wake' ||
+        kind === 'apsis:btw-context' ||
+        kind === 'apsis:btw-promoted'
       ) {
         return false
       }

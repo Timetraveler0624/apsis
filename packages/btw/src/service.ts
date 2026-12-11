@@ -15,6 +15,7 @@ import {
   type Agent,
   type AgentHandle,
   type AssistantStreamFrame,
+  type PreStepDecision,
 } from '@deepseek-ai/dsh-agent'
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import type { WebServer } from '@deepseek-ai/dsh-host-webserver'
@@ -29,6 +30,8 @@ import {
 import z from '@deepseek-ai/schemastery'
 import {
   buildAssistantPreview,
+  buildBtwContextNoticeMessage,
+  buildBtwPromotedNoticeMessage,
   buildBtwTitle,
   computeChildBtwMemoryMode,
   createBtwForkSession,
@@ -38,6 +41,7 @@ import {
   extractMemoryModeFromEvents,
   extractPresetFromEvents,
   normalizeBtwSessionId,
+  resolveLocalBranchStartSeq,
   safeAppendPluginRecord,
   strictestMemoryMode,
   type LiveStreamOverlay,
@@ -46,8 +50,10 @@ import {
 import { BtwIndexStore } from './store.js'
 import {
   BTW_ACTIONS_PATH,
+  BTW_CONTEXT_SOURCE_KIND,
   BTW_MESSAGES_PATH,
   BTW_PROMOTED_RECORD_TYPE,
+  BTW_PROMOTED_SOURCE_KIND,
   BTW_SNAPSHOT_PATH,
   BtwError,
   type ApsisBtwService,
@@ -237,6 +243,126 @@ export class BtwServiceImpl implements ApsisBtwService {
         }
       }),
     )
+
+    // Zero-KV-cache-break `/btw` & promotion notices (`W-15`):
+    // Insert strictly on `decision.kind === 'enter'` immediately before the first genuine local
+    // human message (`source.kind === 'user'`), deduplicated after `localStartSeq` so nested
+    // `/btw` branches forked from promoted branches still receive their own notice.
+    this.eventDisposers.push(
+      (
+        on as unknown as (
+          event: string,
+          listener: (
+            payload: { readonly agent?: Agent; readonly messages?: readonly import('@deepseek-ai/dsh-llm').UserMessage[] },
+            next: () => Promise<PreStepDecision>,
+          ) => Promise<PreStepDecision>,
+        ) => () => void
+      ).call(this.ctx, 'agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        if (!decision || decision.kind !== 'enter') return decision
+        try {
+          return this.injectBtwNoticeIfNeeded(payload?.agent, decision)
+        } catch (err) {
+          this.options.onInternalError?.('btw:pre-step', err)
+          return decision
+        }
+      }),
+    )
+  }
+
+  private injectBtwNoticeIfNeeded(
+    agent: Agent | undefined,
+    decision: Extract<PreStepDecision, { kind: 'enter' }>,
+  ): Extract<PreStepDecision, { kind: 'enter' }> {
+    const session = agent?.session
+    if (!session || session.header?.origin === 'subagent') return decision
+
+    // Only inject on a genuine human prompt step (never consumed by retries, regenerations,
+    // tool continuations, or system trigger wakes).
+    const firstHumanIdx = decision.messages.findIndex(
+      m => (m?.source as { readonly kind?: string } | undefined)?.kind === 'user',
+    )
+    if (firstHumanIdx === -1) return decision
+
+    const sid = String(session.id)
+    const normId = normalizeBtwSessionId(sid)
+    const storeRecord = this.store.get(normId)
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    const inheritedCount = Math.max(
+      storeRecord?.inheritedEventCount ?? 0,
+      Number(session.inheritedEventCount ?? 0),
+    )
+    const parsed = extractBtwRecordsFromEvents(events, inheritedCount)
+    if (!storeRecord && !parsed.meta) return decision
+
+    const localStartSeq = resolveLocalBranchStartSeq(events, inheritedCount)
+    const parentSessionId =
+      parsed.meta?.parentSessionId ??
+      storeRecord?.parentSessionId ??
+      (session.header?.parentSession ? String(session.header.parentSession) : '')
+    if (!parentSessionId) return decision
+
+    const memoryMode = computeChildBtwMemoryMode(
+      strictestMemoryMode(
+        extractMemoryModeFromEvents(events),
+        parsed.meta?.memoryMode,
+        storeRecord?.memoryMode,
+      ),
+    )
+
+    // Reconcile durable promotion state between index store and session event log across cold resumes
+    const isPromoted = parsed.promoted || Boolean(storeRecord?.promoted)
+    if (storeRecord?.promoted && !parsed.promoted) {
+      safeAppendPluginRecord(session, BTW_PROMOTED_RECORD_TYPE, {
+        parentSessionId,
+        promotedAt: storeRecord.promotedAt ?? Date.now(),
+        memoryMode,
+      })
+    } else if (parsed.promoted && storeRecord && !storeRecord.promoted) {
+      this.store.update(
+        normId,
+        {
+          promoted: true,
+          promotedAt: parsed.promotedAt ?? Date.now(),
+        },
+        true,
+      )
+    }
+
+    let hasLocalContextNotice = decision.messages.some(
+      m => (m?.source as { readonly kind?: string } | undefined)?.kind === BTW_CONTEXT_SOURCE_KIND,
+    )
+    let hasLocalPromotedNotice = decision.messages.some(
+      m => (m?.source as { readonly kind?: string } | undefined)?.kind === BTW_PROMOTED_SOURCE_KIND,
+    )
+
+    for (const ev of events) {
+      if (Number(ev.seq) < localStartSeq) continue
+      if (ev.type !== 'user/message' || !ev.data || typeof ev.data !== 'object') continue
+      const kind = (ev.data as { readonly source?: { readonly kind?: string } }).source?.kind
+      if (kind === BTW_CONTEXT_SOURCE_KIND) hasLocalContextNotice = true
+      else if (kind === BTW_PROMOTED_SOURCE_KIND) hasLocalPromotedNotice = true
+    }
+
+    const notice = !isPromoted
+      ? hasLocalContextNotice
+        ? null
+        : buildBtwContextNoticeMessage({ parentSessionId, memoryMode })
+      : hasLocalPromotedNotice
+        ? null
+        : buildBtwPromotedNoticeMessage({ parentSessionId, memoryMode })
+
+    if (!notice) return decision
+
+    const nextMessages = [
+      ...decision.messages.slice(0, firstHumanIdx),
+      notice,
+      ...decision.messages.slice(firstHumanIdx),
+    ]
+    return {
+      ...decision,
+      messages: nextMessages,
+    }
   }
 
   private clearLiveTracking(normId: string): void {
@@ -352,9 +478,14 @@ export class BtwServiceImpl implements ApsisBtwService {
           event.data && typeof event.data === 'object'
             ? (event.data as {
                 readonly id?: unknown
+                readonly source?: { readonly kind?: string }
                 readonly content?: ReadonlyArray<{ readonly type?: string; readonly text?: unknown }>
               })
             : undefined
+        const msgKind = msgData?.source?.kind
+        if (msgKind === BTW_CONTEXT_SOURCE_KIND || msgKind === BTW_PROMOTED_SOURCE_KIND) {
+          return
+        }
         const msgId = typeof msgData?.id === 'string' ? msgData.id : ''
         const msgText = Array.isArray(msgData?.content)
           ? msgData.content

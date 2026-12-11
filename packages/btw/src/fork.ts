@@ -10,7 +10,7 @@ import {
 } from '@deepseek-ai/dsh-agent'
 import type { AgentPresetRegistry } from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { ContentBlock, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type ContentBlock, type ReasoningEffortId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   appendPluginRecord,
   buildForkSeed,
@@ -23,7 +23,9 @@ import {
   type SessionHeader,
 } from '@deepseek-ai/dsh-session'
 import {
+  BTW_CONTEXT_SOURCE_KIND,
   BTW_META_RECORD_TYPE,
+  BTW_PROMOTED_SOURCE_KIND,
   BtwError,
   type BtwMemoryMode,
   type BtwMessageItem,
@@ -48,7 +50,81 @@ const IGNORED_SIDE_BRANCH_USER_KINDS = new Set<string>([
   'apsis:regenerate-sentinel',
   'apsis:trigger-wake',
   'apsis:trigger-stateless-anchor',
+  BTW_CONTEXT_SOURCE_KIND,
+  BTW_PROMOTED_SOURCE_KIND,
 ])
+
+/**
+ * Build the one-time zero-KV-cache-break `<apsis-btw-branch>` notice inserted immediately
+ * before the first genuine human question in a `/btw` side-question branch (`W-15`).
+ */
+export function buildBtwContextNoticeMessage(options: {
+  readonly parentSessionId: string
+  readonly memoryMode: BtwMemoryMode
+}): UserMessage {
+  const memoryRule =
+    options.memoryMode === 'incognito'
+      ? '- In this branch, long-term memory is locked to `incognito`, so memory retrieval and `memory_remember` are disabled and must not be called.'
+      : '- In this branch, long-term memory is locked to `readonly`, so `memory_remember` is unavailable and must not be called.'
+  const text = [
+    `<apsis-btw-branch memory_mode="${options.memoryMode}">`,
+    'You are answering in a parallel `/btw` side-question branch forked from the main conversation above (which may still be running independently).',
+    '- Answer the side question concisely and directly without disturbing the main thread.',
+    '- Unless the user explicitly asks you to perform workspace actions in this branch, do not modify files, run mutating commands, or start background tasks.',
+    memoryRule,
+    '</apsis-btw-branch>',
+  ].join('\n')
+
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: {
+      kind: BTW_CONTEXT_SOURCE_KIND,
+      form: 'notice',
+      summary: 'Side question branch (/btw)',
+      parentSessionId: options.parentSessionId,
+      memoryMode: options.memoryMode,
+    },
+  })
+}
+
+/**
+ * Build the one-time `<apsis-btw-promoted>` notice inserted immediately before the first
+ * genuine human message sent after a `/btw` branch is promoted to an independent session (`W-15`).
+ */
+export function buildBtwPromotedNoticeMessage(options: {
+  readonly parentSessionId: string
+  readonly memoryMode: BtwMemoryMode
+}): UserMessage {
+  const memoryClause =
+    options.memoryMode === 'incognito'
+      ? 'Long-term memory remains locked to `incognito`, so memory retrieval and `memory_remember` remain disabled and must not be called.'
+      : 'Long-term memory remains locked to `readonly`, so `memory_remember` remains unavailable and must not be called.'
+  const text = [
+    `<apsis-btw-promoted memory_mode="${options.memoryMode}">`,
+    `This \`/btw\` branch has been promoted to an independent session. You may now proceed as a normal conversation; any workspace actions remain subject to the active plan mode and approval policy. ${memoryClause}`,
+    '</apsis-btw-promoted>',
+  ].join('\n')
+
+  return createUserMessage({
+    content: [{ type: 'text', text }],
+    source: {
+      kind: BTW_PROMOTED_SOURCE_KIND,
+      form: 'notice',
+      summary: 'Promoted to standalone session',
+      parentSessionId: options.parentSessionId,
+      memoryMode: options.memoryMode,
+    },
+  })
+}
+
+function isSharedGroupParentSnapshot(parent: ForkParentSnapshot): boolean {
+  const origin = (parent.header as { origin?: string } | undefined)?.origin
+  if (origin === 'group-chat' || origin === 'group') return true
+  return parent.events.some(ev => {
+    const rec = pluginRecordOf(ev) as { readonly type?: string } | undefined
+    return rec?.type === 'plugin:apsis-group-chat/session'
+  })
+}
 
 export interface LooseMemoryServiceForBtw {
   getSessionMode?(sessionOrId: Session | string): 'write' | 'readonly' | 'incognito'
@@ -909,6 +985,13 @@ export async function createBtwForkSession(
       400,
       'APSIS_BTW_INVALID_PARENT',
       'Cannot start a /btw side question from a subagent session.',
+    )
+  }
+  if (isSharedGroupParentSnapshot(parent)) {
+    throw new BtwError(
+      400,
+      'APSIS_BTW_INVALID_PARENT',
+      'Cannot start a /btw side question from a shared group chat session.',
     )
   }
 

@@ -47,6 +47,8 @@ export interface ApsisArchivedSessionModalProps {
 const INTERNAL_USER_SOURCE_KINDS = new Set<string>([
   'apsis:memory-recall',
   'apsis:regenerate-sentinel',
+  'apsis:btw-context',
+  'apsis:btw-promoted',
   'compact-checkpoint',
   'runtime-context',
   'tool-registry',

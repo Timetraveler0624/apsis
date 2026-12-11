@@ -20,6 +20,8 @@ const NON_ORDINARY_USER_SOURCE_KINDS = new Set<string>([
   'apsis:task-handoff',
   'apsis:trigger-wake',
   'apsis:trigger-stateless-anchor',
+  'apsis:btw-context',
+  'apsis:btw-promoted',
   REGENERATE_SENTINEL_SOURCE_KIND,
   'skill-catalog',
   'retry',

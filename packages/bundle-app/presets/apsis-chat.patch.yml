@@ -11,7 +11,7 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a helpful AI assistant powered by the {{model}} model.
+              prefix: You are a capable, honest AI assistant in Apsis, powered by the {{model}} model.
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: compaction
@@ -31,7 +31,5 @@
             config:
               fetch: true
               searchTimeoutMs: 60000
-          - id: present
-            name: '@deepseek-ai/dsh-tool-present'
           - id: apsis-chat-skills
             name: '@apsis-ai/agent-profile/chat-skills'

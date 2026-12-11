@@ -6,7 +6,7 @@
   "fields": {
     "defaultSessionMemoryMode": {
       "label": "新建单聊默认记忆模式",
-      "description": "全新非群聊会话在首轮对话前的默认记忆模式（write 读写 / readonly 只读 / incognito 无痕）；群聊会话仍默认保持只读。"
+      "description": "全新非群聊会话在首轮对话前的默认记忆模式（write 开启 / readonly 只读 / incognito 关闭）；群聊会话仍默认保持只读。"
     }
   }
 }

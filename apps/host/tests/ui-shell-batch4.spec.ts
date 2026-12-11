@@ -210,7 +210,7 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
           })
           expect(outboundWeatherUrls).toEqual([])
 
-          // 2. Click left-rail Settings button -> opens full-viewport Settings page in `posture="page"`
+          // 2. Click left-rail Settings button -> opens full-viewport Settings page in `posture="page"` on default `general` section
           const settingsRailBtn = page.locator('[data-apsis-rail-id="settings"]').first()
           await settingsRailBtn.click()
 
@@ -218,10 +218,14 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
             () =>
               document.querySelector('[data-apsis-root-shell="active"]')?.getAttribute('data-apsis-posture') ===
                 'page' &&
-              document.querySelector('[data-apsis-settings-section="appearance"]') !== null,
+              document.querySelector('[data-apsis-settings-section="general"]') !== null,
             undefined,
             { timeout: 10_000 },
           )
+
+          // Navigate to Appearance to exercise 10 Themes & Reference City console
+          await page.locator('[data-apsis-settings-nav-item="appearance"]').first().click()
+          await page.waitForSelector('[data-apsis-settings-section="appearance"]', { timeout: 10_000 })
 
           // Reference city console MUST stay hidden/collapsed by default
           expect(await page.locator('[data-testid="reference-city-console"]').count()).toBe(0)
@@ -267,11 +271,15 @@ describe('Phase 4 Batch 4 — Live Settings Page, Weather Route & Zero-Residue H
 
           // Re-open Settings via left rail and exercise real pointer click across sections
           await page.locator('[data-apsis-rail-id="settings"]').first().click()
-          await page.waitForSelector('[data-apsis-settings-section="appearance"]', { timeout: 10_000 })
+          await page.waitForSelector('[data-apsis-settings-section="general"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="models"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="models"]', { timeout: 10_000 })
+          await page.locator('[data-apsis-settings-nav-item="browser"]').first().click()
+          await page.waitForSelector('[data-apsis-settings-section="browser"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="plugins"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="plugins"]', { timeout: 10_000 })
+          await page.locator('[data-apsis-settings-nav-item="system"]').first().click()
+          await page.waitForSelector('[data-apsis-settings-section="system"]', { timeout: 10_000 })
           await page.locator('[data-apsis-settings-nav-item="appearance"]').first().click()
           await page.waitForSelector('[data-apsis-settings-section="appearance"]', { timeout: 10_000 })
 

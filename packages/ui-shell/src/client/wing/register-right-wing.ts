@@ -221,7 +221,7 @@ export interface RegisterRightWingOptions {
   readonly onSelectSession?: (targetSessionId: string) => void
   /** Reserved Phase 5 `/btw` side-question extension mount point. */
   readonly sideQuestionSlot?: ReactNode
-  readonly renderSideQuestionSlot?: (sessionId: string) => ReactNode
+  readonly renderSideQuestionSlot?: (sessionId: string, t: ShellTranslate) => ReactNode
 }
 
 export interface RightWingControllerHandle {
@@ -985,7 +985,7 @@ function createApsisContextTabSlot(deps: {
     }, [])
 
     const sideQuestionSlot = deps.options.renderSideQuestionSlot
-      ? deps.options.renderSideQuestionSlot(sessionId)
+      ? deps.options.renderSideQuestionSlot(sessionId, t)
       : deps.options.sideQuestionSlot
 
     const memoryClient = getClients().memory

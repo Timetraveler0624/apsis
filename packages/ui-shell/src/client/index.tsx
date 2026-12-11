@@ -1993,11 +1993,11 @@ export function apply(ctx: ClientContextLike): void {
         ? ctx.slots.inject('conversation.hero.frame', registerHeroFrame)
         : registerHeroFrame()
 
-    const renderWingSideQuestionSlot = (sessionId: string): ReactNode => (
+    const renderWingSideQuestionSlot = (sessionId: string, wingT?: ShellTranslate): ReactNode => (
       <ConnectedWingBtwBranchBadge
         parentSessionId={sessionId}
         btwClient={readApsisClients(ctx).btw}
-        t={defaultTranslate}
+        t={wingT ?? defaultTranslate}
       />
     )
 

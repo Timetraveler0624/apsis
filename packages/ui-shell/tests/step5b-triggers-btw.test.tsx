@@ -880,8 +880,14 @@ describe('Step 5B Triggers Settings & Partner Profile Linkage', () => {
         container.querySelector('[data-testid="trigger-webhook-trig_hook_1"]')?.textContent,
       ).toContain('apsis_hook_rotated_')
 
-      // Template quick-start -> pre-fills form -> save creates a new rule
+      // Template quick-start starts collapsed when rules already exist -> expand -> pre-fills form -> save creates a new rule
       const beforeCount = adapter.triggers.state.getSnapshot().snapshot?.rules.length ?? 0
+      const templatesDisclosure = container.querySelector('[data-testid="triggers-templates-disclosure"]')
+      expect(templatesDisclosure).not.toBeNull()
+      expect(templatesDisclosure!.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        templatesDisclosure!.click()
+      })
       const probeTemplateBtn = container.querySelector('[data-testid="triggers-template-probe"]')
       expect(probeTemplateBtn).not.toBeNull()
       act(() => {

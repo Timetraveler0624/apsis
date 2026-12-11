@@ -462,7 +462,7 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     const lifecycleOrder: string[] = []
     const closedTabs: Array<{ sessionId?: string; tabId: string }> = []
     let registeredDef: Record<string, unknown> | undefined
-    let registeredSlotOptions: Record<string, unknown> | undefined
+    const registeredSlots: Array<Record<string, unknown>> = []
     const scopeDisposers: Array<() => void> = []
 
     const sidebarRight = {
@@ -491,7 +491,7 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
 
     const slots = {
       inject(slotName: string, cb: () => () => void) {
-        expect(slotName).toBe('sidebar.right.pane.tab')
+        expect(['sidebar.right.pane.tab', 'sidebar.right.pane.tab.title']).toContain(slotName)
         const undo = cb()
         return () => {
           undo()
@@ -499,7 +499,7 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
         }
       },
       register(opts: Record<string, unknown>) {
-        registeredSlotOptions = opts
+        registeredSlots.push(opts)
         return () => {
           lifecycleOrder.push('unregister:slot')
         }
@@ -543,11 +543,18 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     expect(registeredDef?.priority).toBe('extension')
     expect((registeredDef?.title as () => string)()).toBe(LOCALE_DICTS.zh['tab.title'])
 
-    expect(registeredSlotOptions).toEqual({
-      name: 'sidebar.right.pane.tab',
-      key: APSIS_BROWSER_TAB_ID,
-      locale: LOCALE_NS,
-    })
+    expect(registeredSlots).toEqual([
+      {
+        name: 'sidebar.right.pane.tab',
+        key: APSIS_BROWSER_TAB_ID,
+        locale: LOCALE_NS,
+      },
+      {
+        name: 'sidebar.right.pane.tab.title',
+        key: APSIS_BROWSER_TAB_ID,
+        locale: LOCALE_NS,
+      },
+    ])
 
     // Simulate Cordis fiber teardown (reverse order of registered effects)
     for (const d of scopeDisposers.reverse()) d()
@@ -565,5 +572,52 @@ describe('@apsis-ai/browser client plugin apply() & right-sidebar lifecycle', ()
     )
     expect(lastCloseIdx).toBeGreaterThanOrEqual(0)
     expect(firstUnregisterIdx).toBeGreaterThan(lastCloseIdx)
+  })
+
+  it('re-localizes tab title dynamically and passes locale-reactive translator to BrowserPreviewTabSlot on zh <-> en switch', () => {
+    let activeLocale: 'zh' | 'en' = 'zh'
+    let registeredDef: Record<string, unknown> | undefined
+    const listeners = new Set<() => void>()
+
+    const fullCtx = {
+      locale: {
+        getLocale: () => ({ active: activeLocale }),
+        subscribe(fn: () => void) {
+          listeners.add(fn)
+          return () => {
+            listeners.delete(fn)
+          }
+        },
+        register: () => () => undefined,
+        bind: () => (key: string) =>
+          LOCALE_DICTS[activeLocale][key as keyof typeof LOCALE_DICTS.zh] ?? key,
+      },
+      effect: () => () => undefined,
+      inject(_deps: string[], cb: (scope: unknown) => void) {
+        cb({
+          sidebarRight: { mounted: { getSnapshot: () => undefined } },
+          sidebarRightTabs: {
+            register(def: Record<string, unknown>) {
+              registeredDef = def
+              return () => undefined
+            },
+          },
+          slots: {
+            register: () => () => undefined,
+          },
+          effect: () => () => undefined,
+        })
+        return () => undefined
+      },
+    }
+
+    const dispose = apply(fullCtx as never)
+    expect((registeredDef?.title as () => string)()).toBe(LOCALE_DICTS.zh['tab.title'])
+
+    // Live switch to English updates tab title immediately without reload
+    activeLocale = 'en'
+    expect((registeredDef?.title as () => string)()).toBe(LOCALE_DICTS.en['tab.title'])
+
+    dispose()
   })
 })

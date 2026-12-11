@@ -2,5 +2,35 @@
   "meta": {
     "title": "Standalone Browser",
     "description": "Lazy-launch standalone CDP browser plugin with headless automation, idle auto-shutdown, right-sidebar live preview, and one-click human takeover."
+  },
+  "fields": {
+    "enabled": {
+      "label": "Enable Standalone Browser",
+      "description": "Allow Task mode to lazily launch a local browser for web reading and interaction; zero background processes when idle."
+    },
+    "defaultHeadless": {
+      "label": "Run Headless by Default",
+      "description": "Start in background headless mode to stay unobtrusive; pop out a visible window anytime from the preview tab."
+    },
+    "idleTimeoutMinutes": {
+      "label": "Idle Auto-Close (Minutes)",
+      "description": "Automatically close the managed browser and reclaim memory after this many idle minutes (default 15)."
+    },
+    "viewportWidth": {
+      "label": "Default Viewport Width (px)",
+      "description": "Default viewport width in pixels for newly launched browser sessions and live preview."
+    },
+    "viewportHeight": {
+      "label": "Default Viewport Height (px)",
+      "description": "Default viewport height in pixels for newly launched browser sessions and live preview."
+    },
+    "executablePath": {
+      "label": "Browser Executable Path",
+      "description": "Leave empty to auto-detect Chrome, Edge, or Brave; set a custom Chromium binary path to override."
+    },
+    "customCdpUrl": {
+      "label": "Custom Remote CDP URL",
+      "description": "Optional: attach directly to an existing browser CDP endpoint (e.g. http://127.0.0.1:9223) instead of launching an isolated instance."
+    }
   }
 }

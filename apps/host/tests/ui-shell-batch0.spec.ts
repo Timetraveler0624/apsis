@@ -461,7 +461,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           await waitForNativeUiReady(toggled.page)
           const beforeEnableSnapshot = await captureDomResidueSnapshot(toggled.page)
           // Before @apsis-ai/ui-shell is enabled, its offline backdrop route must not be mounted.
-          const backdropBeforeEnable = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          const backdropBeforeEnable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
           expect(backdropBeforeEnable.status).toBe(404)
           await toggled.page.evaluate(() => {
             ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive'
@@ -490,7 +490,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           expect(activeHostOverridesText).toContain('mask-image:')
 
           // Verify offline /apsis-backdrops WebP route (ETag + must-revalidate + 304), traversal/extension hardening, and offline LXGW WenKai Screen font slice
-          const backdropRes = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          const backdropRes = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
           expect(backdropRes.status).toBe(200)
           expect(backdropRes.headers.get('content-type')).toBe('image/webp')
           expect(backdropRes.headers.get('cache-control')).toBe('public, max-age=0, must-revalidate')
@@ -502,7 +502,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           expect(backdropBytes.subarray(0, 4).toString('ascii')).toBe('RIFF')
           expect(backdropBytes.subarray(8, 12).toString('ascii')).toBe('WEBP')
 
-          const backdrop304Res = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url), {
+          const backdrop304Res = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url), {
             headers: { 'if-none-match': backdropEtag! },
           })
           expect(backdrop304Res.status).toBe(304)
@@ -550,7 +550,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           await waitForNativeUiReady(toggled.page)
 
           // Both /apsis-backdrops and /apsis-fonts must unregister cleanly after hot-disable (404).
-          const backdropAfterDisable = await fetch(new URL('/apsis-backdrops/city-night.webp', toggleHost.url))
+          const backdropAfterDisable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
           expect(backdropAfterDisable.status).toBe(404)
           const lxgwFontAfterDisable = await fetch(new URL(firstLxgwSlicePath, toggleHost.url))
           expect(lxgwFontAfterDisable.status).toBe(404)

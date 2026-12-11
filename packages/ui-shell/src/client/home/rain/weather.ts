@@ -118,7 +118,14 @@ export const REGIME_ORDER: readonly WeatherRegimeId[] = Object.freeze([
   'squall',
 ])
 
-export function weatherPresetLabel(intensity: number): string {
+export function weatherPresetLabel(intensity: number, lang: 'zh' | 'en' = 'zh'): string {
+  if (lang === 'en') {
+    if (intensity < 0.13) return 'Lull · Residual drops'
+    if (intensity < 0.39) return 'Drizzle'
+    if (intensity < 0.66) return 'Moderate rain'
+    if (intensity < 0.87) return 'Shower'
+    return 'Squall'
+  }
   if (intensity < 0.13) return '雨歇 · 残滴'
   if (intensity < 0.39) return '细雨'
   if (intensity < 0.66) return '中雨'
@@ -126,7 +133,12 @@ export function weatherPresetLabel(intensity: number): string {
   return '骤雨'
 }
 
-export function dropCharacterLabel(character: number): string {
+export function dropCharacterLabel(character: number, lang: 'zh' | 'en' = 'zh'): string {
+  if (lang === 'en') {
+    if (character < 0.34) return 'Fine'
+    if (character < 0.67) return 'Balanced'
+    return 'Heavy'
+  }
   if (character < 0.34) return '细密'
   if (character < 0.67) return '匀润'
   return '豆大'

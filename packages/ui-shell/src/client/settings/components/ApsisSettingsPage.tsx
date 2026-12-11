@@ -1,17 +1,35 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react'
 import type { HostObservable } from '../../chat/apsis-stores.js'
-import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
+import {
+  APSIS_SHELL_EN,
+  APSIS_SHELL_ZH,
+  type ApsisShellLocaleKey,
+  type ShellTranslate,
+} from '../../i18n.js'
 import type {
   ApsisSettingsAdapter,
   SettingsDeepLinkEnvelope,
   SettingsSectionId,
 } from '../types.js'
 import { AppearanceSection } from './AppearanceSection.js'
+import { BrowserSection } from './BrowserSection.js'
 import { BudgetLedgerSection } from './BudgetLedgerSection.js'
+import { GeneralSection } from './GeneralSection.js'
 import { HotkeysDesktopSection } from './HotkeysDesktopSection.js'
 import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
 import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
+import { SystemSection } from './SystemSection.js'
 import { TriggersSection } from './TriggersSection.js'
 import {
   ApsisPageCloseButton,
@@ -37,20 +55,318 @@ const NOOP_UNSUB = (): void => {}
 const NOOP_SUB = (): (() => void) => NOOP_UNSUB
 const NULL_DEEP_LINK = (): SettingsDeepLinkEnvelope | null => null
 
-interface NavSectionItem {
+export interface NavSectionItem {
   readonly id: SettingsSectionId
   readonly labelKey: ApsisShellLocaleKey
+  readonly keywords: readonly string[]
 }
 
-const NAV_ITEMS: readonly NavSectionItem[] = [
-  { id: 'appearance', labelKey: 'settings.nav.appearance' },
-  { id: 'models', labelKey: 'settings.nav.models' },
-  { id: 'web', labelKey: 'settings.nav.web' },
-  { id: 'memory', labelKey: 'settings.nav.memory' },
-  { id: 'triggers', labelKey: 'settings.nav.triggers' },
-  { id: 'budget', labelKey: 'settings.nav.budget' },
-  { id: 'hotkeys', labelKey: 'settings.nav.hotkeys' },
-  { id: 'plugins', labelKey: 'settings.nav.plugins' },
+export interface NavSectionGroup {
+  readonly id: 'preferences' | 'capabilities' | 'system'
+  readonly labelKey: ApsisShellLocaleKey
+  readonly keywords: readonly string[]
+  readonly items: readonly NavSectionItem[]
+}
+
+const NAV_GROUPS: readonly NavSectionGroup[] = [
+  {
+    id: 'preferences',
+    labelKey: 'settings.nav.group.preferences',
+    keywords: ['偏好', 'preferences', 'prefs'],
+    items: [
+      {
+        id: 'general',
+        labelKey: 'settings.nav.general',
+        keywords: [
+          '通用',
+          '启动',
+          '首屏',
+          '上次会话',
+          'enter',
+          '发送',
+          '队列',
+          '纠偏',
+          '压缩',
+          '上下文',
+          '链接',
+          '执行细节',
+          '用量密度',
+          '伙伴',
+          '客厅',
+          '群聊',
+          '接力',
+          '称呼',
+          'unc',
+          'general',
+          'startup',
+          'compact',
+          'compaction',
+          'threshold',
+          'busy enter',
+          'steer',
+          'queue',
+          'partner',
+          'lounge',
+          'relay',
+          'routing',
+        ],
+      },
+      {
+        id: 'appearance',
+        labelKey: 'settings.nav.appearance',
+        keywords: [
+          '外观',
+          '主题',
+          '配色',
+          '深色',
+          'nord',
+          '语言',
+          '中文',
+          '英文',
+          '动效',
+          '弹簧',
+          '字体',
+          '字号',
+          '排版',
+          '本机字体',
+          '窗景',
+          '雨窗',
+          '天气',
+          '城市',
+          '画质',
+          '玻璃',
+          'appearance',
+          'theme',
+          'language',
+          'locale',
+          'english',
+          'chinese',
+          'motion',
+          'font',
+          'typography',
+          'window',
+          'rain',
+          'weather',
+          'city',
+          'backdrop',
+          'glass',
+        ],
+      },
+      {
+        id: 'hotkeys',
+        labelKey: 'settings.nav.hotkeys',
+        keywords: [
+          '快捷键',
+          '热键',
+          '呼出',
+          '桌面',
+          '键位',
+          '绑定',
+          'shortcuts',
+          'hotkeys',
+          'keybindings',
+          'global',
+          'summon',
+          'desktop',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'capabilities',
+    labelKey: 'settings.nav.group.capabilities',
+    keywords: ['能力', 'capabilities', 'features'],
+    items: [
+      {
+        id: 'models',
+        labelKey: 'settings.nav.models',
+        keywords: [
+          '模型',
+          '供应商',
+          'api',
+          'key',
+          '密钥',
+          '凭据',
+          'baseurl',
+          'openai',
+          'deepseek',
+          'gemini',
+          'claude',
+          'anthropic',
+          'ollama',
+          '整理模型',
+          '裁决模型',
+          '自我认知',
+          '辅助模型',
+          'models',
+          'providers',
+          'credentials',
+          'organizer',
+          'judge',
+          'self-cognition',
+          'auxiliary',
+        ],
+      },
+      {
+        id: 'web',
+        labelKey: 'settings.nav.web',
+        keywords: [
+          '联网',
+          '搜索',
+          '检索',
+          '网页抓取',
+          '博查',
+          'bocha',
+          'tavily',
+          'brave',
+          'searxng',
+          'grounding',
+          'web',
+          'search',
+          'fetch',
+          'internet',
+        ],
+      },
+      {
+        id: 'browser',
+        labelKey: 'settings.nav.browser',
+        keywords: [
+          '浏览器',
+          '独立浏览器',
+          '无头',
+          'cdp',
+          'chrome',
+          'edge',
+          'chromium',
+          '视口',
+          '空闲关闭',
+          '远程调试',
+          'browser',
+          'headless',
+          'viewport',
+          'executable',
+          'remote cdp',
+          'idle',
+        ],
+      },
+      {
+        id: 'memory',
+        labelKey: 'settings.nav.memory',
+        keywords: [
+          '记忆',
+          '长期记忆',
+          '向量',
+          'embedding',
+          'onnx',
+          'fts',
+          '整理',
+          '公共事实',
+          '只读',
+          '关闭',
+          '存储目录',
+          '路径',
+          '换日',
+          'memory',
+          'recall',
+          'vector',
+          'dreaming',
+          'public facts',
+          'storage',
+          'path',
+          'archive',
+        ],
+      },
+      {
+        id: 'triggers',
+        labelKey: 'settings.nav.triggers',
+        keywords: [
+          '自动化',
+          '定时',
+          '触发',
+          '心跳',
+          '简报',
+          '探针',
+          '文件监听',
+          'webhook',
+          'cron',
+          '并发',
+          'automation',
+          'triggers',
+          'schedule',
+          'heartbeat',
+          'probe',
+          'file watch',
+        ],
+      },
+    ],
+  },
+  {
+    id: 'system',
+    labelKey: 'settings.nav.group.system',
+    keywords: ['系统', 'system'],
+    items: [
+      {
+        id: 'budget',
+        labelKey: 'settings.nav.budget',
+        keywords: [
+          '用量',
+          '预算',
+          '费用',
+          '成本',
+          'token',
+          '明细',
+          '后台队列',
+          '调度器',
+          '礼让',
+          'usage',
+          'budget',
+          'cost',
+          'ledger',
+          'records',
+          'scheduler',
+          'queue',
+        ],
+      },
+      {
+        id: 'plugins',
+        labelKey: 'settings.nav.plugins',
+        keywords: [
+          '插件',
+          '扩展',
+          '模块',
+          '管理器',
+          '内置',
+          'plugins',
+          'extensions',
+          'modules',
+          'manager',
+        ],
+      },
+      {
+        id: 'system',
+        labelKey: 'settings.nav.system',
+        keywords: [
+          '系统',
+          '界面模式',
+          '原生界面',
+          'dsh',
+          '外壳',
+          '开发者工具',
+          '调试',
+          '配置文件',
+          'cordis',
+          '经典设置',
+          'system',
+          'shell',
+          'native ui',
+          'devtools',
+          'developer tools',
+          'raw config',
+          'classic settings',
+        ],
+      },
+    ],
+  },
 ]
 
 function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
@@ -66,11 +382,27 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
   }
 
   switch (id) {
+    case 'general':
+      return (
+        <svg {...shared}>
+          <path d="M3 4.5h10M3 8h10M3 11.5h10" />
+          <circle cx="6" cy="4.5" r="1.3" fill="currentColor" stroke="none" />
+          <circle cx="10.5" cy="8" r="1.3" fill="currentColor" stroke="none" />
+          <circle cx="7" cy="11.5" r="1.3" fill="currentColor" stroke="none" />
+        </svg>
+      )
     case 'appearance':
       return (
         <svg {...shared}>
           <circle cx="8" cy="8" r="5.5" />
           <path d="M8 2.5a5.5 5.5 0 0 0 0 11V2.5Z" />
+        </svg>
+      )
+    case 'hotkeys':
+      return (
+        <svg {...shared}>
+          <rect x="2" y="4" width="12" height="8" rx="1.5" />
+          <path d="M4.5 7h1M7.5 7h1M10.5 7h1M5.5 9.5h5" />
         </svg>
       )
     case 'models':
@@ -85,6 +417,15 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
         <svg {...shared}>
           <circle cx="8" cy="8" r="5.5" />
           <path d="M2.8 8h10.4M8 2.5c1.6 1.5 2.4 3.4 2.4 5.5S9.6 12 8 13.5C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.5Z" />
+        </svg>
+      )
+    case 'browser':
+      return (
+        <svg {...shared}>
+          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.8" />
+          <path d="M2.2 6h11.6" />
+          <circle cx="4.5" cy="4.4" r="0.55" fill="currentColor" stroke="none" />
+          <circle cx="6.5" cy="4.4" r="0.55" fill="currentColor" stroke="none" />
         </svg>
       )
     case 'memory':
@@ -108,17 +449,17 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
           <path d="M2 12.5h12" />
         </svg>
       )
-    case 'hotkeys':
-      return (
-        <svg {...shared}>
-          <rect x="2" y="4" width="12" height="8" rx="1.5" />
-          <path d="M4.5 7h1M7.5 7h1M10.5 7h1M5.5 9.5h5" />
-        </svg>
-      )
     case 'plugins':
       return (
         <svg {...shared}>
           <path d="M6.5 2.5h3v2.2a1.3 1.3 0 0 0 2.6 0V2.5h1.4v11H2.5v-11h1.4v2.2a1.3 1.3 0 0 0 2.6 0V2.5Z" />
+        </svg>
+      )
+    case 'system':
+      return (
+        <svg {...shared}>
+          <circle cx="8" cy="8" r="2.2" />
+          <path d="M8 2.4v1.5M8 12.1v1.5M2.4 8h1.5M12.1 8h1.5M4.04 4.04l1.06 1.06M10.9 10.9l1.06 1.06M11.96 4.04l-1.06 1.06M5.1 10.9l-1.06 1.06" />
         </svg>
       )
   }
@@ -126,7 +467,7 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
 
 export function ApsisSettingsPage({
   adapter,
-  defaultSection = 'appearance',
+  defaultSection = 'general',
   activeSection: controlledSection,
   deepLink,
   onConsumeDeepLink,
@@ -136,6 +477,7 @@ export function ApsisSettingsPage({
   className,
 }: ApsisSettingsPageProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
+  const navSearchId = useId()
   const subscribeDeepLink = useCallback(
     (listener: () => void) => (deepLink ? deepLink.subscribe(listener) : NOOP_SUB()),
     [deepLink],
@@ -152,6 +494,7 @@ export function ApsisSettingsPage({
   const [triggersAgentFilter, setTriggersAgentFilter] = useState<string | null>(
     () => deepLinkSnap?.target.agentId ?? null,
   )
+  const [navQuery, setNavQuery] = useState('')
   const lastDeepLinkSeqRef = useRef<number>(deepLinkSnap ? deepLinkSnap.seq : -1)
   const lastConsumedSeqRef = useRef<number>(-1)
   const detailRef = useRef<HTMLDivElement>(null)
@@ -160,10 +503,12 @@ export function ApsisSettingsPage({
     if (!deepLinkSnap) return
     if (deepLinkSnap.seq !== lastDeepLinkSeqRef.current) {
       lastDeepLinkSeqRef.current = deepLinkSnap.seq
-      if (deepLinkSnap.target.section && controlledSection === undefined) {
-        setInternalSection(deepLinkSnap.target.section)
-      }
       if (deepLinkSnap.target.section) {
+        if (controlledSection === undefined) {
+          setInternalSection(deepLinkSnap.target.section)
+        }
+        // Clear any stale nav search filter so the deep-linked section is immediately visible & highlighted.
+        setNavQuery('')
         onSectionChange?.(deepLinkSnap.target.section)
       }
       setTriggersAgentFilter(deepLinkSnap.target.agentId ?? null)
@@ -178,12 +523,15 @@ export function ApsisSettingsPage({
 
   usePageEscapeToClose(onClose)
 
-  const handleSelectSection = (next: SettingsSectionId): void => {
-    if (controlledSection === undefined) {
-      setInternalSection(next)
-    }
-    onSectionChange?.(next)
-  }
+  const handleSelectSection = useCallback(
+    (next: SettingsSectionId): void => {
+      if (controlledSection === undefined) {
+        setInternalSection(next)
+      }
+      onSectionChange?.(next)
+    },
+    [controlledSection, onSectionChange],
+  )
 
   useEffect(() => {
     if (detailRef.current) {
@@ -191,14 +539,99 @@ export function ApsisSettingsPage({
     }
   }, [currentSection])
 
+  const normalizedQuery = navQuery.trim().toLowerCase()
+
+  const { filteredGroups, firstMatchedSectionId } = useMemo(() => {
+    if (!normalizedQuery) {
+      return {
+        filteredGroups: NAV_GROUPS,
+        firstMatchedSectionId: NAV_GROUPS[0]?.items[0]?.id ?? null,
+      }
+    }
+    const tokens = normalizedQuery.split(/\s+/).filter(Boolean)
+    const out: NavSectionGroup[] = []
+    let bestMatch: { readonly id: SettingsSectionId; readonly score: number } | null = null
+
+    for (const group of NAV_GROUPS) {
+      const groupTitle = t(group.labelKey).toLowerCase()
+      const groupZh = APSIS_SHELL_ZH[group.labelKey].toLowerCase()
+      const groupEn = APSIS_SHELL_EN[group.labelKey].toLowerCase()
+      const groupHaystack = [group.id, groupTitle, groupZh, groupEn, ...group.keywords].join(' ')
+
+      const matchedItems = group.items.filter(item => {
+        const label = t(item.labelKey).toLowerCase()
+        const labelZh = APSIS_SHELL_ZH[item.labelKey].toLowerCase()
+        const labelEn = APSIS_SHELL_EN[item.labelKey].toLowerCase()
+        const itemHaystack = [item.id, label, labelZh, labelEn, ...item.keywords].join(' ')
+        const fullHaystack = `${itemHaystack} ${groupHaystack}`
+        if (!tokens.every(tok => fullHaystack.includes(tok))) return false
+
+        // Rank exact section label/id matches above prefix/keyword matches and group-only matches
+        let score = 0
+        if (
+          item.id === normalizedQuery ||
+          label === normalizedQuery ||
+          labelZh === normalizedQuery ||
+          labelEn === normalizedQuery
+        ) {
+          score = 3
+        } else if (
+          label.startsWith(normalizedQuery) ||
+          labelZh.startsWith(normalizedQuery) ||
+          labelEn.startsWith(normalizedQuery)
+        ) {
+          score = 2
+        } else if (tokens.every(tok => itemHaystack.includes(tok))) {
+          score = 1
+        }
+        if (bestMatch === null || score > bestMatch.score) {
+          bestMatch = { id: item.id, score }
+        }
+        return true
+      })
+      if (matchedItems.length > 0) {
+        out.push({ ...group, items: matchedItems })
+      }
+    }
+    return {
+      filteredGroups: out,
+      firstMatchedSectionId: bestMatch ? (bestMatch as { id: SettingsSectionId }).id : null,
+    }
+  }, [normalizedQuery, t])
+
+  const handleNavSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    const isComposing =
+      event.nativeEvent?.isComposing === true ||
+      (event as unknown as { isComposing?: boolean }).isComposing === true ||
+      event.keyCode === 229
+    if (isComposing) return
+
+    if (event.key === 'Escape' && navQuery.length > 0) {
+      event.preventDefault()
+      event.stopPropagation()
+      setNavQuery('')
+      return
+    }
+    if (event.key === 'Enter' && firstMatchedSectionId) {
+      event.preventDefault()
+      handleSelectSection(firstMatchedSectionId)
+    }
+  }
+
   const renderSection = (): ReactNode => {
     switch (currentSection) {
+      case 'general':
+        return <GeneralSection adapter={adapter} t={t} />
       case 'appearance':
         return <AppearanceSection adapter={adapter} t={t} />
+      case 'hotkeys':
+        return <HotkeysDesktopSection adapter={adapter} t={t} />
       case 'models':
         return <ModelsSection adapter={adapter} t={t} />
       case 'web':
         return <WebSearchSection adapter={adapter} t={t} />
+      case 'browser':
+        return <BrowserSection adapter={adapter} t={t} />
       case 'memory':
         return <MemoryDefaultsSection adapter={adapter} t={t} />
       case 'triggers':
@@ -212,10 +645,10 @@ export function ApsisSettingsPage({
         )
       case 'budget':
         return <BudgetLedgerSection adapter={adapter} t={t} />
-      case 'hotkeys':
-        return <HotkeysDesktopSection adapter={adapter} t={t} />
       case 'plugins':
         return <PluginsAdvancedSection adapter={adapter} t={t} />
+      case 'system':
+        return <SystemSection adapter={adapter} t={t} />
     }
   }
 
@@ -234,24 +667,68 @@ export function ApsisSettingsPage({
           <h1 className={css.navTitle}>{t('settings.title')}</h1>
         </div>
 
+        <div className={css.navSearchWrap}>
+          <input
+            id={navSearchId}
+            type="search"
+            className={css.navSearchInput}
+            value={navQuery}
+            placeholder={t('settings.nav.searchPlaceholder')}
+            aria-label={t('settings.nav.searchPlaceholder')}
+            data-testid="settings-nav-search"
+            onChange={e => setNavQuery(e.target.value)}
+            onKeyDown={handleNavSearchKeyDown}
+          />
+          {navQuery.length > 0 && (
+            <button
+              type="button"
+              className={css.navSearchClear}
+              aria-label={t('settings.nav.searchClear')}
+              data-testid="settings-nav-search-clear"
+              onClick={() => setNavQuery('')}
+            >
+              ×
+            </button>
+          )}
+        </div>
+
         <div className={css.navList}>
-          {NAV_ITEMS.map(item => {
-            const active = item.id === currentSection
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={active ? `${css.navItem} ${css.navItemActive}` : css.navItem}
-                aria-current={active ? 'page' : undefined}
-                data-apsis-settings-nav-item={item.id}
-                data-testid={`settings-nav-${item.id}`}
-                onClick={() => handleSelectSection(item.id)}
+          {filteredGroups.length === 0 ? (
+            <div className={css.navSearchEmpty} data-testid="settings-nav-search-empty">
+              {t('settings.nav.searchEmpty')}
+            </div>
+          ) : (
+            filteredGroups.map(group => (
+              <div
+                key={group.id}
+                className={css.navGroup}
+                role="group"
+                aria-label={t(group.labelKey)}
+                data-apsis-settings-nav-group={group.id}
               >
-                <SectionIcon id={item.id} />
-                <span className={css.navLabel}>{t(item.labelKey)}</span>
-              </button>
-            )
-          })}
+                <span className={css.navGroupLabel}>{t(group.labelKey)}</span>
+                <div className={css.navGroupItems}>
+                  {group.items.map(item => {
+                    const active = item.id === currentSection
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={active ? `${css.navItem} ${css.navItemActive}` : css.navItem}
+                        aria-current={active ? 'page' : undefined}
+                        data-apsis-settings-nav-item={item.id}
+                        data-testid={`settings-nav-${item.id}`}
+                        onClick={() => handleSelectSection(item.id)}
+                      >
+                        <SectionIcon id={item.id} />
+                        <span className={css.navLabel}>{t(item.labelKey)}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </nav>
 

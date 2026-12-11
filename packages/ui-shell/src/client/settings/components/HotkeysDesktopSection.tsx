@@ -19,6 +19,7 @@ import {
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
   SettingsKbd,
@@ -253,6 +254,7 @@ export function HotkeysDesktopSection({
   const [desktopBusy, setDesktopBusy] = useState(false)
 
   const [searchQuery, setSearchQuery] = useState('')
+  const [fixedOpenOverride, setFixedOpenOverride] = useState<boolean | null>(null)
   const [recordingCommandId, setRecordingCommandId] = useState<string | null>(null)
   const [rowErrors, setRowErrors] = useState<Readonly<Record<string, string>>>({})
   const [inAppError, setInAppError] = useState<string | null>(null)
@@ -471,6 +473,16 @@ export function HotkeysDesktopSection({
     }
     return [...groups.entries()]
   }, [searchQuery, state.fixedCatalog])
+
+  const totalFixedMatches = useMemo(
+    () => groupedFixed.reduce((sum, [, rows]) => sum + rows.length, 0),
+    [groupedFixed],
+  )
+  const hasSearchQuery = searchQuery.trim().length > 0
+  useEffect(() => {
+    setFixedOpenOverride(null)
+  }, [hasSearchQuery])
+  const fixedExpanded = fixedOpenOverride ?? (hasSearchQuery && totalFixedMatches > 0)
 
   const defaultHotkey = state.desktopHotkey?.defaultHotkey ?? DEFAULT_FALLBACK_HOTKEY
   const hasAnyModified = state.catalog.some(row => row.modified)
@@ -780,33 +792,37 @@ export function HotkeysDesktopSection({
         )}
       </SettingsCard>
 
-      {/* Fixed Read-Only Shortcuts */}
+      {/* Fixed Read-Only Shortcuts (collapsed by default; auto-expands when search matches) */}
       {groupedFixed.length > 0 && (
-        <SettingsCard
-          title={t('settings.hotkeys.inApp.fixedTitle')}
-          data-testid="settings-fixed-shortcuts-card"
-        >
-          {groupedFixed.map(([group, rows]) => (
-            <div key={group} className={opsCss.taskGroup}>
-              <h4 className={opsCss.groupHeading}>{t(resolveFixedGroupLabelKey(group))}</h4>
-              <div className={opsCss.shortcutList} role="list">
-                {rows.map(item => (
-                  <div key={item.id} role="listitem" className={opsCss.shortcutRow}>
-                    <div className={opsCss.shortcutInfo}>
-                      <div className={opsCss.shortcutTitleLine}>
-                        <span className={opsCss.shortcutName}>{item.label}</span>
-                        <SettingsBadge>{t('settings.hotkeys.inApp.fixedBadge')}</SettingsBadge>
+        <SettingsCard data-testid="settings-fixed-shortcuts-card">
+          <SettingsDisclosure
+            label={t('settings.hotkeys.inApp.fixedDisclosure', { count: totalFixedMatches })}
+            open={fixedExpanded}
+            onToggle={next => setFixedOpenOverride(next)}
+            data-testid="settings-fixed-shortcuts-disclosure"
+          >
+            {groupedFixed.map(([group, rows]) => (
+              <div key={group} className={opsCss.taskGroup}>
+                <h4 className={opsCss.groupHeading}>{t(resolveFixedGroupLabelKey(group))}</h4>
+                <div className={opsCss.shortcutList} role="list">
+                  {rows.map(item => (
+                    <div key={item.id} role="listitem" className={opsCss.shortcutRow}>
+                      <div className={opsCss.shortcutInfo}>
+                        <div className={opsCss.shortcutTitleLine}>
+                          <span className={opsCss.shortcutName}>{item.label}</span>
+                          <SettingsBadge>{t('settings.hotkeys.inApp.fixedBadge')}</SettingsBadge>
+                        </div>
+                        <span className={opsCss.shortcutId}>{item.id}</span>
                       </div>
-                      <span className={opsCss.shortcutId}>{item.id}</span>
+                      <div className={opsCss.shortcutActions}>
+                        <SettingsKbd keys={item.keys} />
+                      </div>
                     </div>
-                    <div className={opsCss.shortcutActions}>
-                      <SettingsKbd keys={item.keys} />
-                    </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </SettingsDisclosure>
         </SettingsCard>
       )}
     </div>

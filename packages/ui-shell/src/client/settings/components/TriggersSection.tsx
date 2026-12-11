@@ -959,28 +959,7 @@ export function TriggersSection({
             />
           </SettingsCard>
 
-          {/* 2. Quick-Start Rule Templates */}
-          <SettingsCard
-            title={t('triggers.templates.title')}
-            description={t('triggers.templates.desc')}
-          >
-            <div className={css.templateGrid} data-testid="triggers-templates-grid">
-              {templates.map(tpl => (
-                <button
-                  key={tpl.id}
-                  type="button"
-                  className={css.templateCard}
-                  data-testid={`triggers-template-${tpl.id}`}
-                  onClick={() => openTemplate(tpl.id)}
-                >
-                  <span className={css.templateTitle}>{t(tpl.titleKey)}</span>
-                  <span className={css.templateDesc}>{t(tpl.descKey)}</span>
-                </button>
-              ))}
-            </div>
-          </SettingsCard>
-
-          {/* 3. Create / Edit Rule Form */}
+          {/* 2. Create / Edit Rule Form */}
           {formOpen && (
             <SettingsCard
               title={
@@ -1590,6 +1569,51 @@ export function TriggersSection({
             )}
           </SettingsCard>
 
+          {/* 4. Quick-Start Rule Templates (expanded when 0 rules; collapsed once rules exist) */}
+          {allRules.length === 0 ? (
+            <SettingsCard
+              title={t('triggers.templates.title')}
+              description={t('triggers.templates.desc')}
+            >
+              <div className={css.templateGrid} data-testid="triggers-templates-grid">
+                {templates.map(tpl => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className={css.templateCard}
+                    data-testid={`triggers-template-${tpl.id}`}
+                    onClick={() => openTemplate(tpl.id)}
+                  >
+                    <span className={css.templateTitle}>{t(tpl.titleKey)}</span>
+                    <span className={css.templateDesc}>{t(tpl.descKey)}</span>
+                  </button>
+                ))}
+              </div>
+            </SettingsCard>
+          ) : (
+            <SettingsCard>
+              <SettingsDisclosure
+                label={t('triggers.templates.disclosure')}
+                data-testid="triggers-templates-disclosure"
+              >
+                <div className={css.templateGrid} data-testid="triggers-templates-grid">
+                  {templates.map(tpl => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      className={css.templateCard}
+                      data-testid={`triggers-template-${tpl.id}`}
+                      onClick={() => openTemplate(tpl.id)}
+                    >
+                      <span className={css.templateTitle}>{t(tpl.titleKey)}</span>
+                      <span className={css.templateDesc}>{t(tpl.descKey)}</span>
+                    </button>
+                  ))}
+                </div>
+              </SettingsDisclosure>
+            </SettingsCard>
+          )}
+
           {/* 5. Collapsible Recent Run Logs */}
           <SettingsCard>
             <SettingsDisclosure
@@ -1623,15 +1647,13 @@ export function TriggersSection({
             </SettingsDisclosure>
           </SettingsCard>
 
-          {/* 6. Read-Only Native DSH Schedules */}
-          <SettingsCard
-            title={t('triggers.native.title')}
-            description={t('triggers.native.desc')}
-            data-testid="triggers-native-schedules-card"
-          >
-            {nativeSchedules.length === 0 ? (
-              <SettingsEmptyState message={t('triggers.native.empty')} />
-            ) : (
+          {/* 6. Read-Only Native DSH Schedules (hidden when empty to reduce visual clutter) */}
+          {nativeSchedules.length > 0 && (
+            <SettingsCard
+              title={t('triggers.native.title')}
+              description={t('triggers.native.desc')}
+              data-testid="triggers-native-schedules-card"
+            >
               <div className={css.logList}>
                 {nativeSchedules.map(item => (
                   <div key={item.id} className={css.logRow}>
@@ -1658,8 +1680,8 @@ export function TriggersSection({
                   </div>
                 ))}
               </div>
-            )}
-          </SettingsCard>
+            </SettingsCard>
+          )}
         </>
       )}
     </div>

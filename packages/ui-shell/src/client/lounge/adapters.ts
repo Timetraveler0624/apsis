@@ -2425,7 +2425,7 @@ export function createMockLoungeAdapter(
       sessionId: 'room-doc-polish',
       groupId: 'grp_docs0002',
       title: isZh ? '文档润色间' : 'Documentation Desk',
-      topic: isZh ? '无痕模式下审校发布说明与接口约定' : 'Review release notes and API docs in incognito mode',
+      topic: isZh ? '关闭记忆模式下审校发布说明与接口约定' : 'Review release notes and API docs with memory off',
       state: 'loaded',
       memberAgentIds: ['researcher', 'editor'],
       members: pickMembers(['researcher', 'editor']),

@@ -392,7 +392,7 @@ export function buildSessionOrbitMoons(
     const labels = clusterLabelFn
       ? clusterLabelFn(overflow.length)
       : {
-          name: `更多产物星簇 (+${String(overflow.length)})`,
+          name: `More artifacts (+${String(overflow.length)})`,
           detail: `${String(overflow.length)} items`,
         }
     orbitMoons.push({

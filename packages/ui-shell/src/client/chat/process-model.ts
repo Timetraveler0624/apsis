@@ -274,7 +274,10 @@ export interface BuildProcessSummaryInput {
  * Builds the neutral Stage 2 single-line summary placed directly above settled prose.
  */
 export function buildProcessSummary(input: BuildProcessSummaryInput): string {
-  const lang = input.lang ?? 'zh'
+  const inferredLang: 'zh' | 'en' =
+    input.lang ??
+    (input.t && !/[\u4e00-\u9fff]/.test(input.t('chat.process.step.thinkingDone')) ? 'en' : 'zh')
+  const lang = inferredLang
   const translate = input.t ?? createShellTranslator(lang)
 
   if (input.outcome === 'stopped') {

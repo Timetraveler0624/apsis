@@ -1,12 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ApsisShellLocaleKey } from '../../i18n.js'
 import type {
-  SettingsBusyEnterBehavior,
-  SettingsLinkOpeningMode,
-  SettingsPerformanceUsageMode,
   SettingsPluginPhase,
   SettingsPluginRow,
-  SettingsTranscriptViewMode,
 } from '../types.js'
 import opsCss from './OpsSections.module.css'
 import {
@@ -17,7 +13,6 @@ import {
   SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
-  SettingsRow,
   SettingsSectionHeader,
   SettingsSegment,
   SettingsToggle,
@@ -98,11 +93,9 @@ export function PluginsAdvancedSection({
   const [pluginFilter, setPluginFilter] = useState<SettingsPluginsFilter>('all')
   const [builtinsOpenOverride, setBuiltinsOpenOverride] = useState<boolean | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [openingDoc, setOpeningDoc] = useState(false)
   const requestedInitialLoadRef = useRef(false)
 
   const searchId = useId()
-  const devToolsId = useId()
 
   useEffect(() => {
     if (state.status === 'idle' && !requestedInitialLoadRef.current) {
@@ -187,29 +180,6 @@ export function PluginsAdvancedSection({
     if (!plugin.entryId) return
     void runAction(() => adapter.plugins.setPluginEnabled(plugin.entryId!, nextEnabled))
   }
-
-  const handleOpenSettingsDocument = (): void => {
-    setOpeningDoc(true)
-    void runAction(() => adapter.plugins.openSettingsDocument()).finally(() => {
-      setOpeningDoc(false)
-    })
-  }
-
-  const { generalPrefs } = state
-  const showBusyEnter = generalPrefs.busyEnter !== undefined || generalPrefs.busyEnterWritable
-  const showLinkOpening = generalPrefs.linkOpening !== undefined || generalPrefs.chatPrefsWritable
-  const showTranscriptView =
-    generalPrefs.transcriptView !== undefined || generalPrefs.chatPrefsWritable
-  const showPerformanceUsage =
-    generalPrefs.performanceUsage !== undefined || generalPrefs.chatPrefsWritable
-  const showDevTools =
-    generalPrefs.developerTools !== undefined || generalPrefs.developerToolsWritable
-  const hasAnyHostPref =
-    showBusyEnter ||
-    showLinkOpening ||
-    showTranscriptView ||
-    showPerformanceUsage ||
-    showDevTools
 
   const renderPluginCard = (
     plugin: SettingsPluginRow,
@@ -401,137 +371,6 @@ export function PluginsAdvancedSection({
             )}
           </div>
         )}
-      </SettingsCard>
-
-      {/* Host Interaction Preferences */}
-      {hasAnyHostPref && (
-        <SettingsCard
-          title={t('settings.plugins.hostPrefs.title')}
-          data-testid="settings-host-prefs"
-        >
-          {showBusyEnter && (
-            <SettingsRow
-              label={t('settings.plugins.hostPrefs.busyEnter')}
-              control={
-                <SettingsSegment<SettingsBusyEnterBehavior>
-                  value={generalPrefs.busyEnter ?? 'queue'}
-                  disabled={!generalPrefs.busyEnterWritable}
-                  ariaLabel={t('settings.plugins.hostPrefs.busyEnter')}
-                  options={[
-                    { value: 'queue', label: t('settings.plugins.hostPrefs.busyEnter.queue') },
-                    { value: 'steer', label: t('settings.plugins.hostPrefs.busyEnter.steer') },
-                  ]}
-                  onChange={next => void runAction(() => adapter.plugins.setBusyEnter(next))}
-                />
-              }
-            />
-          )}
-
-          {showLinkOpening && (
-            <SettingsRow
-              label={t('settings.plugins.hostPrefs.linkOpening')}
-              control={
-                <SettingsSegment<SettingsLinkOpeningMode>
-                  value={generalPrefs.linkOpening ?? 'sidebar'}
-                  disabled={!generalPrefs.chatPrefsWritable}
-                  ariaLabel={t('settings.plugins.hostPrefs.linkOpening')}
-                  options={[
-                    { value: 'sidebar', label: t('settings.plugins.hostPrefs.linkOpening.sidebar') },
-                    { value: 'new-tab', label: t('settings.plugins.hostPrefs.linkOpening.newTab') },
-                  ]}
-                  onChange={next => void runAction(() => adapter.plugins.setLinkOpening(next))}
-                />
-              }
-            />
-          )}
-
-          {showTranscriptView && (
-            <SettingsRow
-              label={t('settings.plugins.hostPrefs.transcriptView')}
-              control={
-                <SettingsSegment<SettingsTranscriptViewMode>
-                  compact
-                  value={generalPrefs.transcriptView ?? 'standard'}
-                  disabled={!generalPrefs.chatPrefsWritable}
-                  ariaLabel={t('settings.plugins.hostPrefs.transcriptView')}
-                  options={[
-                    { value: 'compact', label: t('settings.plugins.hostPrefs.transcriptView.compact') },
-                    { value: 'standard', label: t('settings.plugins.hostPrefs.transcriptView.standard') },
-                    { value: 'detailed', label: t('settings.plugins.hostPrefs.transcriptView.detailed') },
-                    { value: 'verbose', label: t('settings.plugins.hostPrefs.transcriptView.verbose') },
-                  ]}
-                  onChange={next => void runAction(() => adapter.plugins.setTranscriptView(next))}
-                />
-              }
-            />
-          )}
-
-          {showPerformanceUsage && (
-            <SettingsRow
-              label={t('settings.plugins.hostPrefs.performanceUsage')}
-              control={
-                <SettingsSegment<SettingsPerformanceUsageMode>
-                  value={generalPrefs.performanceUsage ?? 'compact'}
-                  disabled={!generalPrefs.chatPrefsWritable}
-                  ariaLabel={t('settings.plugins.hostPrefs.performanceUsage')}
-                  options={[
-                    {
-                      value: 'compact',
-                      label: t('settings.plugins.hostPrefs.performanceUsage.compact'),
-                    },
-                    {
-                      value: 'detailed',
-                      label: t('settings.plugins.hostPrefs.performanceUsage.detailed'),
-                    },
-                  ]}
-                  onChange={next => void runAction(() => adapter.plugins.setPerformanceUsage(next))}
-                />
-              }
-            />
-          )}
-
-          {showDevTools && (
-            <SettingsRow
-              label={t('settings.plugins.hostPrefs.developerTools')}
-              htmlFor={devToolsId}
-              control={
-                <SettingsToggle
-                  id={devToolsId}
-                  checked={Boolean(generalPrefs.developerTools)}
-                  disabled={!generalPrefs.developerToolsWritable}
-                  ariaLabel={t('settings.plugins.hostPrefs.developerTools')}
-                  data-testid="settings-devtools-toggle"
-                  onChange={next => void runAction(() => adapter.plugins.setDeveloperTools(next))}
-                />
-              }
-            />
-          )}
-        </SettingsCard>
-      )}
-
-      {/* Raw Config & Escape Hatches */}
-      <SettingsCard
-        title={t('settings.plugins.escape.title')}
-        data-testid="settings-escape-hatches"
-      >
-        <div className={opsCss.escapeActions}>
-          <SettingsButton
-            disabled={!state.canOpenSettingsDocument || openingDoc}
-            data-testid="settings-open-raw-config"
-            onClick={handleOpenSettingsDocument}
-          >
-            {t('settings.plugins.escape.openDocument')}
-          </SettingsButton>
-
-          <SettingsButton
-            variant="ghost"
-            disabled={!state.canOpenClassicSettings}
-            data-testid="settings-open-classic"
-            onClick={() => adapter.plugins.openClassicSettings()}
-          >
-            {t('settings.plugins.escape.openClassic')}
-          </SettingsButton>
-        </div>
       </SettingsCard>
     </div>
   )

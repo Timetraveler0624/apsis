@@ -1,6 +1,7 @@
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { buildProcessSummary } from '../src/client/chat/process-model.js'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator, type ApsisShellLocaleKey } from '../src/client/i18n.js'
 import {
   APSIS_THEME_CATALOG,
@@ -11,7 +12,9 @@ import {
 } from '../src/client/settings/index.js'
 import { ApsisSettingsPage } from '../src/client/settings/components/ApsisSettingsPage.js'
 import { AppearanceSection } from '../src/client/settings/components/AppearanceSection.js'
+import { BrowserSection } from '../src/client/settings/components/BrowserSection.js'
 import { BudgetLedgerSection } from '../src/client/settings/components/BudgetLedgerSection.js'
+import { GeneralSection } from '../src/client/settings/components/GeneralSection.js'
 import {
   formatEventToElectronAccelerator,
   HotkeysDesktopSection,
@@ -28,6 +31,8 @@ import {
   classifyPluginOrigin,
   PluginsAdvancedSection,
 } from '../src/client/settings/components/PluginsAdvancedSection.js'
+import { SystemSection } from '../src/client/settings/components/SystemSection.js'
+import { TriggersSection } from '../src/client/settings/components/TriggersSection.js'
 import {
   formatWebRouteReason,
   WebSearchSection,
@@ -994,7 +999,14 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       expect(bar!.getAttribute('aria-valuenow')).toBe('57')
       expect(progressWrap!.textContent).toContain('MB')
 
-      // Read-only monospace paths
+      // Read-only monospace paths start tucked inside the collapsed Advanced disclosure
+      expect(container.querySelector('[data-testid="settings-memory-root-dir"]')).toBeNull()
+      const advDisclosure = container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!
+      expect(advDisclosure).not.toBeNull()
+      expect(advDisclosure.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        advDisclosure.click()
+      })
       expect(container.querySelector('[data-testid="settings-memory-root-dir"]')?.textContent).toBe(
         '~/.apsis/memory',
       )
@@ -1054,7 +1066,7 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
     })
   })
 
-  it('toggles memory defaults, switches self-cognition model slot, and updates agent/lounge defaults', async () => {
+  it('toggles memory defaults in MemorySection, switches self-cognition slot in ModelsSection, and updates agent/lounge defaults in GeneralSection', async () => {
     await withMountedDom(async ({ container, root, changeSelectValue }) => {
       const adapter = makeAdapter('default')
 
@@ -1073,7 +1085,13 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
       })
       expect(adapter.memory.state.getSnapshot().formValues.defaultSessionMemoryMode).toBe('readonly')
 
-      // Switch self-cognition model to custom and pick from catalog
+      // Subtle Memory page note renders
+      expect(container.textContent).toContain(tZh('settings.memory.pageLinkNote'))
+
+      // Self-cognition & growth model now lives in ModelsSection alongside organizer & judge
+      act(() => {
+        root.render(createElement(ModelsSection, { adapter, t: tZh }))
+      })
       const customModeBtn = container
         .querySelector('[data-testid="settings-memory-self-model"]')!
         .querySelectorAll('button[role="radio"]')
@@ -1095,8 +1113,34 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
         model: 'gpt-4.1-mini',
       })
 
-      // Subtle Memory page note renders
-      expect(container.textContent).toContain(tZh('settings.memory.pageLinkNote'))
+      // Partner & Lounge defaults now live in GeneralSection with low-frequency toggles tucked in Advanced
+      act(() => {
+        root.render(createElement(GeneralSection, { adapter, t: tZh }))
+      })
+      const agentAdv = container.querySelector('[data-testid="settings-agent-defaults-advanced"]')!
+      expect(agentAdv.getAttribute('aria-expanded')).toBe('false')
+      act(() => {
+        agentAdv.click()
+      })
+      const uncToggle = container
+        .querySelector('[data-testid="settings-agent-defaults"]')!
+        .querySelectorAll('button[role="switch"]')
+        .at(-1)!
+      await act(async () => {
+        uncToggle.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().agentDefaults.allowUncExternalPersona).toBe(true)
+
+      const loungeRoutingBtn = container
+        .querySelector('[data-testid="settings-lounge-defaults"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tZh('settings.memory.loungeDefaults.routing.roundRobin'))!
+      await act(async () => {
+        loungeRoutingBtn.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.memory.state.getSnapshot().groupDefaults.defaultRoutingMode).toBe('round_robin')
     })
   })
 
@@ -1116,6 +1160,11 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
 
         act(() => {
           root.render(createElement(MemoryDefaultsSection, { adapter, t: tEn }))
+        })
+
+        // Expand Advanced disclosure to access read-only storage path copy buttons
+        act(() => {
+          container.querySelector('[data-testid="settings-memory-advanced-disclosure"]')!.click()
         })
 
         const copyRootBtn = container.querySelector('[data-testid="settings-memory-copy-root"]')!
@@ -1158,13 +1207,13 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
     }
   })
 
-  it('W-09: renders auto-compaction threshold slider (15%–85%, default 30%), commits only on release, and resets to 30%', async () => {
+  it('W-09: renders auto-compaction threshold slider (15%–85%, default 30%) in GeneralSection, commits only on release, and resets to 30%', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeAdapter('default')
       const updateSpy = vi.spyOn(adapter.memory, 'updateCompactionThresholdRatio')
 
       act(() => {
-        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+        root.render(createElement(GeneralSection, { adapter, t: tZh }))
       })
 
       const card = container.querySelector('[data-testid="settings-memory-compaction"]')!
@@ -1280,9 +1329,10 @@ describe('Settings Section 5 — BudgetLedgerSection', () => {
       })
       expect(adapter.budget.state.getSnapshot().formValues.dailyBackgroundTokenBudget).toBe(0)
 
-      // Breakdown table defaults to By Category (derived cleanly from records when byCategory absent)
+      // Breakdown table defaults to By Category with localized labels and raw key in title attribute
       const breakdownTable = container.querySelector('[data-testid="settings-budget-breakdown-table"]')!
-      expect(breakdownTable.textContent).toContain('memory:dreaming')
+      expect(breakdownTable.textContent).toContain(tEn('settings.budget.category.memoryDreaming'))
+      expect(breakdownTable.querySelector('[title="memory:dreaming"]')).not.toBeNull()
 
       // Switch breakdown pill to By Model
       const byModelBtn = container
@@ -1574,7 +1624,16 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
       })
       expect(container.querySelectorAll('[data-apsis-plugin-row]')).toHaveLength(1)
 
-      // Host prefs update
+      // Plugin Manager callback fires from Plugins section
+      act(() => {
+        container.querySelector('[data-testid="settings-open-plugin-manager"]')!.click()
+      })
+      expect(openManagerSpy).toHaveBeenCalledTimes(1)
+
+      // Developer tools toggle, Raw Config, and Classic Settings now live in SystemSection
+      act(() => {
+        root.render(createElement(SystemSection, { adapter, t: tEn }))
+      })
       const devToggle = container.querySelector('[data-testid="settings-devtools-toggle"]')!
       await act(async () => {
         devToggle.click()
@@ -1582,16 +1641,13 @@ describe('Settings Section 7 — PluginsAdvancedSection', () => {
       })
       expect(adapter.plugins.state.getSnapshot().generalPrefs.developerTools).toBe(true)
 
-      // Plugin Manager, Raw Config, and Classic Settings callbacks fire
       act(() => {
-        container.querySelector('[data-testid="settings-open-plugin-manager"]')!.click()
         container.querySelector('[data-testid="settings-open-classic"]')!.click()
       })
       await act(async () => {
         container.querySelector('[data-testid="settings-open-raw-config"]')!.click()
         await flushMicrotasks()
       })
-      expect(openManagerSpy).toHaveBeenCalledTimes(1)
       expect(openDocSpy).toHaveBeenCalledTimes(1)
       expect(openClassicSpy).toHaveBeenCalledTimes(1)
     })
@@ -2325,6 +2381,419 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
       // Disabled plugin with diagnostic fault: shows "未启用" badge
       const diagDisabledRow = container.querySelector('[data-apsis-plugin-row="disabled-dep-ext"]')!
       expect(diagDisabledRow.textContent).toContain(tZh('settings.plugins.list.phase.inactive'))
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 7. Step 5E-7 (W-16) — 3-Group 11-Section IA, Browser, System, Disclosures & Bilingual Zero-Leak
+// ---------------------------------------------------------------------------
+
+describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, SystemSection & bilingual integrity', () => {
+  it('defaults to general, renders 3 groups × 11 flat nav items, and supports bilingual search + Enter jump + Escape clear', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
+      })
+
+      expect(SETTINGS_SECTION_IDS).toHaveLength(11)
+      expect(
+        container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
+      ).toBe('general')
+
+      const groups = container.querySelectorAll('[data-apsis-settings-nav-group]')
+      expect(groups.map(g => g.getAttribute('data-apsis-settings-nav-group'))).toEqual([
+        'preferences',
+        'capabilities',
+        'system',
+      ])
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+
+      // Bilingual nav search: English keyword "cdp" matches browser even while UI is in Chinese
+      const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'cdp')
+      })
+      expect(
+        container.querySelectorAll('[data-apsis-settings-nav-item]').map(el => el.getAttribute('data-apsis-settings-nav-item')),
+      ).toEqual(['browser'])
+
+      // Pressing Enter jumps straight to the top matched section
+      act(() => {
+        searchInput.dispatchEvent(createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(
+        container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
+      ).toBe('browser')
+      expect(container.querySelector('[data-apsis-settings-section="browser"]')).not.toBeNull()
+
+      // Escape inside non-empty nav search clears the query without closing the page
+      act(() => {
+        searchInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      })
+      expect(searchInput.value).toBe('')
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+
+      // Unmatched query renders empty state, Clear button restores all 11 items
+      act(() => {
+        changeInputValue(searchInput, 'zzz-no-match-xyz')
+      })
+      expect(container.querySelector('[data-testid="settings-nav-search-empty"]')).not.toBeNull()
+      const clearBtn = container.querySelector('[data-testid="settings-nav-search-clear"]')!
+      expect(clearBtn).not.toBeNull()
+      act(() => {
+        clearBtn.click()
+      })
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+
+      // Exact search "System" + Enter jumps to 'system' (NOT 'budget'/Usage), and IME isComposing is ignored
+      act(() => {
+        changeInputValue(searchInput, 'System')
+      })
+      act(() => {
+        searchInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }),
+        )
+      })
+      expect(
+        container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
+      ).toBe('browser')
+      act(() => {
+        searchInput.dispatchEvent(
+          createFakeEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+        )
+      })
+      expect(
+        container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
+      ).toBe('system')
+
+      // Bilingual group search in English UI: "偏好" matches preferences group
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, t: tEn }))
+      })
+      const searchEn = container.querySelector('[data-testid="settings-nav-search"]')!
+      act(() => {
+        changeInputValue(searchEn, '偏好')
+      })
+      expect(
+        container
+          .querySelectorAll('[data-apsis-settings-nav-item]')
+          .map(el => el.getAttribute('data-apsis-settings-nav-item')),
+      ).toEqual(['general', 'appearance', 'hotkeys'])
+    })
+  })
+
+  it('exercises BrowserSection fields, collapsed Advanced CDP settings, test connection, and close running instance', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      act(() => {
+        root.render(createElement(BrowserSection, { adapter, t: tZh }))
+      })
+
+      expect(container.querySelector('[data-apsis-settings-section="browser"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="settings-browser-core"]')).not.toBeNull()
+
+      // Toggle defaultHeadless
+      const headlessToggle = container.querySelector('[data-testid="settings-browser-headless"]')!
+      await act(async () => {
+        headlessToggle.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.defaultHeadless).toBe(false)
+
+      // Save idleTimeoutMinutes with out-of-range clamp (999 -> 240)
+      const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
+      act(() => {
+        changeInputValue(idleInput, '999')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-idle-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(240)
+
+      // Advanced disclosure starts collapsed
+      const advToggle = container.querySelector('[data-testid="settings-browser-advanced"]')!
+      expect(advToggle.getAttribute('aria-expanded')).toBe('false')
+      expect(container.querySelector('[data-testid="settings-browser-cdp-url"]')).toBeNull()
+      act(() => {
+        advToggle.click()
+      })
+
+      // Test valid & invalid CDP URLs inline
+      const cdpInput = container.querySelector('[data-testid="settings-browser-cdp-url"]')!
+      act(() => {
+        changeInputValue(cdpInput, 'http://127.0.0.1:9222')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-test-cdp"]')!.click()
+        await flushMicrotasks()
+      })
+      const okBanner = container.querySelector('[data-testid="settings-browser-cdp-result"]')!
+      expect(okBanner).not.toBeNull()
+      expect(okBanner.textContent).toContain('Chrome')
+
+      act(() => {
+        changeInputValue(cdpInput, 'ftp://invalid-endpoint')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-test-cdp"]')!.click()
+        await flushMicrotasks()
+      })
+      const errBanner = container.querySelector('[data-testid="settings-browser-cdp-result"]')!
+      expect(errBanner.textContent).toContain('http')
+
+      // Save viewport & executable path
+      act(() => {
+        changeInputValue(container.querySelector('[data-testid="settings-browser-viewport-width"]')!, '1440')
+        changeInputValue(container.querySelector('[data-testid="settings-browser-viewport-height"]')!, '900')
+        changeInputValue(container.querySelector('[data-testid="settings-browser-executable-path"]')!, '/usr/bin/chromium')
+        changeInputValue(cdpInput, 'http://127.0.0.1:9222')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-advanced-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues).toMatchObject({
+        viewportWidth: 1440,
+        viewportHeight: 900,
+        executablePath: '/usr/bin/chromium',
+        customCdpUrl: 'http://127.0.0.1:9222',
+      })
+    })
+  })
+
+  it('exercises SystemSection UI mode switch and collapsed low-frequency disclosures across Appearance, Hotkeys, Web & Triggers', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('desktop')
+      const switchNativeSpy = vi.spyOn(adapter.appearance, 'switchToNativeUi')
+
+      // 1. SystemSection switches to native UI
+      act(() => {
+        root.render(createElement(SystemSection, { adapter, t: tZh }))
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="switch-native-ui-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(switchNativeSpy).toHaveBeenCalledTimes(1)
+
+      // 2. AppearanceSection collapses low-frequency window fine-tuning by default
+      act(() => {
+        root.render(createElement(AppearanceSection, { adapter, t: tZh }))
+      })
+      expect(
+        container
+          .querySelector('[data-testid="settings-window-finetune-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('false')
+
+      // 3. HotkeysDesktopSection collapses fixed shortcuts by default and auto-expands on search match
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter, t: tEn }))
+      })
+      const fixedDisclosure = container.querySelector('[data-testid="settings-fixed-shortcuts-disclosure"]')!
+      expect(fixedDisclosure.getAttribute('aria-expanded')).toBe('false')
+      const searchInput = container.querySelector('[data-testid="settings-shortcuts-search"]')!
+      act(() => {
+        changeInputValue(searchInput, 'Esc')
+      })
+      expect(
+        container
+          .querySelector('[data-testid="settings-fixed-shortcuts-disclosure"]')
+          ?.getAttribute('aria-expanded'),
+      ).toBe('true')
+
+      // 4. WebSearchSection localizes advanced enum options in ZH and hides empty recent searches card
+      const emptyWebAdapter = makeAdapter('default')
+      const emptyWebSnap = {
+        ...emptyWebAdapter.web.state.getSnapshot(),
+        snapshot: {
+          ...emptyWebAdapter.web.state.getSnapshot().snapshot!,
+          recentSearches: [],
+        },
+      }
+      const patchedWebAdapter: ApsisSettingsAdapter = {
+        ...emptyWebAdapter,
+        web: {
+          ...emptyWebAdapter.web,
+          state: { getSnapshot: () => emptyWebSnap, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(WebSearchSection, { adapter: patchedWebAdapter, t: tZh }))
+      })
+      expect(container.querySelector('[data-testid="settings-web-recent"]')).toBeNull()
+      // Open Web Advanced disclosure and check localized Chinese select options (no raw 'noLimit'/'basic')
+      const webAdvBtn = container
+        .querySelectorAll('button[aria-expanded]')
+        .find(btn => btn.textContent.includes(tZh('settings.common.advancedToggle')))!
+      expect(webAdvBtn).toBeDefined()
+      act(() => {
+        webAdvBtn.click()
+      })
+      const optionTexts = container.querySelectorAll('option').map(o => o.textContent)
+      expect(optionTexts).toContain(tZh('settings.web.advanced.bochaFreshness.noLimit'))
+      expect(optionTexts).toContain(tZh('settings.web.advanced.tavilyDepth.basic'))
+      expect(optionTexts).not.toContain('noLimit')
+
+      // 5. TriggersSection expands templates upfront at 0 rules and hides empty native schedules card
+      const emptyTriggersBase = makeAdapter('default')
+      const emptyTriggersSnap = {
+        ...emptyTriggersBase.triggers.state.getSnapshot(),
+        snapshot: {
+          ...emptyTriggersBase.triggers.state.getSnapshot().snapshot!,
+          rules: [],
+          nativeSchedules: [],
+        },
+      }
+      const patchedTriggersAdapter: ApsisSettingsAdapter = {
+        ...emptyTriggersBase,
+        triggers: {
+          ...emptyTriggersBase.triggers,
+          state: { getSnapshot: () => emptyTriggersSnap, subscribe: () => () => {} },
+        },
+      }
+      act(() => {
+        root.render(createElement(TriggersSection, { adapter: patchedTriggersAdapter, t: tZh }))
+      })
+      expect(container.querySelector('[data-testid="triggers-templates-disclosure"]')).toBeNull()
+      expect(container.querySelector('[data-testid="triggers-templates-grid"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="triggers-native-schedules-card"]')).toBeNull()
+    })
+  })
+
+  it('leaks zero Chinese characters across all 11 settings sections when rendered in English', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = createMockSettingsAdapter('desktop', { initialLocale: 'en' })
+      activeAdapters.push(adapter)
+
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, t: tEn }))
+      })
+
+      for (const sectionId of SETTINGS_SECTION_IDS) {
+        act(() => {
+          container.querySelector(`[data-testid="settings-nav-${sectionId}"]`)!.click()
+        })
+
+        // Expand every collapsed disclosure inside the current section to inspect tucked content too
+        const disclosures = container.querySelectorAll('button[aria-expanded="false"]')
+        for (const btn of disclosures) {
+          act(() => {
+            btn.click()
+          })
+        }
+
+        // Exclude user-authored / city-name mock fixtures that intentionally show a CJK sample font/city
+        const rawText = container.textContent ?? ''
+        // Strip intentional native language name, bilingual font preview sample, CJK font family labels, and mock fixtures
+        const cleaned = rawText
+          .replace(/简体中文/g, '')
+          .replace(/窗外细雨微澜|正文段落行距舒展/g, '')
+          .replace(/杭州|北京|上海|深圳|广州|成都|南京|武汉|苏州|西安|台北|香港|东京|大阪|首尔/g, '')
+          .replace(/星回|微软雅黑|苹方|思源黑体|思源宋体|霞鹜文楷|更纱黑体|晴空雨窗，万籁俱寂。/g, '')
+          .replace(/每日晨报|每日复盘|仓库巡检/g, '')
+        const leakedCjk = cleaned.match(/[\u4e00-\u9fff]+/g)
+        expect(leakedCjk, `Unexpected CJK leak in EN section "${sectionId}": ${leakedCjk?.join(', ')}`).toBeNull()
+      }
+    })
+  })
+
+  it('5E-7 Codex UI regressions: preserves unsaved CDP draft on idle save, rejects blank numbers, formats CDP ok without targetsCount, clears nav search on deep-link, and infers EN in buildProcessSummary', async () => {
+    // Finding #13: buildProcessSummary with only English translator uses English duration unit ("2s", never "2 秒")
+    const summaryEn = buildProcessSummary({ steps: 1, durationMs: 2000, t: tEn })
+    expect(summaryEn).toContain('2s')
+    expect(summaryEn).not.toContain('秒')
+
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeAdapter('default')
+
+      // Finding #7, #9, #11 in BrowserSection
+      vi.spyOn(adapter.browser, 'testRemoteCdp').mockResolvedValueOnce({
+        ok: true,
+        browser: 'Chrome/134.0',
+      })
+      act(() => {
+        root.render(createElement(BrowserSection, { adapter, t: tEn }))
+      })
+
+      act(() => {
+        container.querySelector('[data-testid="settings-browser-advanced"]')!.click()
+      })
+      const cdpInput = container.querySelector('[data-testid="settings-browser-cdp-url"]')!
+      act(() => {
+        changeInputValue(cdpInput, 'http://127.0.0.1:9333')
+      })
+
+      // Saving idleTimeoutMinutes MUST NOT wipe unsaved customCdpUrl draft
+      const idleInput = container.querySelector('[data-testid="settings-browser-idle-timeout"]')!
+      act(() => {
+        changeInputValue(idleInput, '25')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-idle-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.idleTimeoutMinutes).toBe(25)
+      expect(container.querySelector('[data-testid="settings-browser-cdp-url"]')?.value).toBe(
+        'http://127.0.0.1:9333',
+      )
+
+      // Finding #11: CDP test ok without targetsCount renders browser name without fabricating "0 target(s)"
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-test-cdp"]')!.click()
+        await flushMicrotasks()
+      })
+      const cdpBanner = container.querySelector('[data-testid="settings-browser-cdp-result"]')!
+      expect(cdpBanner.textContent).toBe('Connected: Chrome/134.0')
+      expect(cdpBanner.textContent).not.toContain('target')
+
+      // Finding #9: Clearing viewportWidth and clicking Save MUST NOT silently persist 360
+      const widthInput = container.querySelector('[data-testid="settings-browser-viewport-width"]')!
+      const prevWidth = adapter.browser.state.getSnapshot().formValues.viewportWidth
+      act(() => {
+        changeInputValue(widthInput, '')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="settings-browser-advanced-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(adapter.browser.state.getSnapshot().formValues.viewportWidth).toBe(prevWidth)
+
+      // Finding #16: Deep-link clears stale nav search filter so target section is visible in left nav
+      let deepLinkSnap: { readonly seq: number; readonly target: { readonly section: 'triggers' } } | null = null
+      const dlListeners = new Set<() => void>()
+      const deepLinkObs = {
+        getSnapshot: () => deepLinkSnap,
+        subscribe(fn: () => void) {
+          dlListeners.add(fn)
+          return () => {
+            dlListeners.delete(fn)
+          }
+        },
+      }
+      act(() => {
+        root.render(createElement(ApsisSettingsPage, { adapter, deepLink: deepLinkObs, t: tEn }))
+      })
+      const navSearch = container.querySelector('[data-testid="settings-nav-search"]')!
+      act(() => {
+        changeInputValue(navSearch, 'cdp')
+      })
+      expect(container.querySelector('[data-testid="settings-nav-triggers"]')).toBeNull()
+
+      act(() => {
+        deepLinkSnap = { seq: 1, target: { section: 'triggers' } }
+        for (const fn of [...dlListeners]) fn()
+      })
+      expect(navSearch.value).toBe('')
+      expect(container.querySelector('[data-testid="settings-nav-triggers"]')).not.toBeNull()
+      expect(
+        container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
+      ).toBe('triggers')
     })
   })
 })

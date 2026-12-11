@@ -847,9 +847,9 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                   )
                 }}
               >
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
+                <option value="low">{t('settings.web.advanced.openaiContext.low')}</option>
+                <option value="medium">{t('settings.web.advanced.openaiContext.medium')}</option>
+                <option value="high">{t('settings.web.advanced.openaiContext.high')}</option>
               </SettingsSelect>
             </div>
 
@@ -893,11 +893,11 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                   )
                 }}
               >
-                <option value="noLimit">noLimit</option>
-                <option value="oneDay">oneDay</option>
-                <option value="oneWeek">oneWeek</option>
-                <option value="oneMonth">oneMonth</option>
-                <option value="oneYear">oneYear</option>
+                <option value="noLimit">{t('settings.web.advanced.bochaFreshness.noLimit')}</option>
+                <option value="oneDay">{t('settings.web.advanced.bochaFreshness.oneDay')}</option>
+                <option value="oneWeek">{t('settings.web.advanced.bochaFreshness.oneWeek')}</option>
+                <option value="oneMonth">{t('settings.web.advanced.bochaFreshness.oneMonth')}</option>
+                <option value="oneYear">{t('settings.web.advanced.bochaFreshness.oneYear')}</option>
               </SettingsSelect>
             </div>
 
@@ -913,8 +913,8 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
                   void updateField('tavilySearchDepth', e.target.value as 'basic' | 'advanced')
                 }}
               >
-                <option value="basic">basic</option>
-                <option value="advanced">advanced</option>
+                <option value="basic">{t('settings.web.advanced.tavilyDepth.basic')}</option>
+                <option value="advanced">{t('settings.web.advanced.tavilyDepth.advanced')}</option>
               </SettingsSelect>
             </div>
 
@@ -1113,11 +1113,9 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
         </SettingsDisclosure>
       </SettingsCard>
 
-      {/* 5. Recent Searches */}
-      <SettingsCard title={t('settings.web.recent.title')}>
-        {recentSearches.length === 0 ? (
-          <SettingsEmptyState message={t('settings.web.recent.empty')} />
-        ) : (
+      {/* 5. Recent Searches (hidden when empty to avoid empty-card clutter) */}
+      {recentSearches.length > 0 && (
+        <SettingsCard title={t('settings.web.recent.title')} data-testid="settings-web-recent">
           <div className={css.itemList}>
             {recentSearches.map((item, idx) => (
               <div key={`${item.timestamp}-${String(idx)}`} className={css.itemRow}>
@@ -1156,8 +1154,8 @@ export function WebSearchSection({ adapter, t: explicitT }: SettingsSectionProps
               </div>
             ))}
           </div>
-        )}
-      </SettingsCard>
+        </SettingsCard>
+      )}
     </div>
   )
 }

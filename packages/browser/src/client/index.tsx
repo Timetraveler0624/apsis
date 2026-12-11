@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement, useSyncExternalStore, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -119,7 +119,12 @@ interface SidebarTabScopeLike {
   readonly sidebarRight?: SidebarRightServiceLike
   readonly sidebarRightTabs?: SidebarRightTabsRegistryLike
   readonly slots?: SlotRegistryLike
-  readonly locale?: { bind?(ns: string): (key: string) => string }
+  readonly locale?: {
+    bind?(ns: string): (key: string) => string
+    getLocale?(): { readonly active?: string }
+    getSnapshot?(): { readonly active?: string }
+    subscribe?(listener: () => void): () => void
+  }
   effect?(fn: () => (() => void) | void, label?: string): () => void
 }
 
@@ -196,6 +201,12 @@ function readOptionalScopeService<
   }
 }
 
+interface BrowserPreviewSlotProps {
+  readonly t?: (key: string) => string
+}
+
+const NOOP_LOCALE_UNSUB = (): void => {}
+
 /**
  * Two-stage right-sidebar registration (`sidebarRightTabs` + keyed `sidebar.right.pane.tab`).
  * Returns an idempotent disposer that closes open `'apsis-browser'` tabs BEFORE unregistering.
@@ -203,6 +214,7 @@ function readOptionalScopeService<
 export function registerBrowserPreviewTab(
   scope: SidebarTabScopeLike,
   resolveT: () => BrowserTranslator,
+  localeService?: SidebarTabScopeLike['locale'],
 ): () => void {
   const sidebarRight = readOptionalScopeService(scope, 'sidebarRight')
   const sidebarRightTabs = readOptionalScopeService(scope, 'sidebarRightTabs')
@@ -234,9 +246,34 @@ export function registerBrowserPreviewTab(
   )
 
   // Stage 2: Register keyed body under `sidebar.right.pane.tab` with key === definition.id
-  const BrowserPreviewTabSlot = (): ReactNode => createElement(BrowserPreviewTab, { t: resolveT() })
+  const subscribeLocale = (listener: () => void): (() => void) =>
+    typeof localeService?.subscribe === 'function'
+      ? localeService.subscribe(listener)
+      : NOOP_LOCALE_UNSUB
+  const readActiveLocale = (): string =>
+    localeService?.getLocale?.()?.active ?? localeService?.getSnapshot?.()?.active ?? 'zh'
 
-  const registerSlot = (): (() => void) =>
+  const BrowserPreviewTabSlot = (props?: BrowserPreviewSlotProps): ReactNode => {
+    const activeLocale = useSyncExternalStore(subscribeLocale, readActiveLocale, readActiveLocale)
+    const fallbackLang: 'zh' | 'en' = activeLocale.toLowerCase().startsWith('en') ? 'en' : 'zh'
+    const slotT = props?.t
+    const effectiveT: BrowserTranslator = slotT
+      ? createBrowserTranslator(key => slotT(key), fallbackLang)
+      : resolveT()
+    return createElement(BrowserPreviewTab, { t: effectiveT })
+  }
+
+  const BrowserPreviewTabTitleSlot = (props?: BrowserPreviewSlotProps): ReactNode => {
+    const activeLocale = useSyncExternalStore(subscribeLocale, readActiveLocale, readActiveLocale)
+    const fallbackLang: 'zh' | 'en' = activeLocale.toLowerCase().startsWith('en') ? 'en' : 'zh'
+    const slotT = props?.t
+    const effectiveT: BrowserTranslator = slotT
+      ? createBrowserTranslator(key => slotT(key), fallbackLang)
+      : resolveT()
+    return effectiveT('tab.title')
+  }
+
+  const registerBodySlot = (): (() => void) =>
     slots.register(
       {
         name: 'sidebar.right.pane.tab',
@@ -246,10 +283,22 @@ export function registerBrowserPreviewTab(
       BrowserPreviewTabSlot as (props: never) => ReactNode,
     )
 
+  const registerTitleSlot = (): (() => void) =>
+    slots.register(
+      {
+        name: 'sidebar.right.pane.tab.title',
+        key: APSIS_BROWSER_TAB_ID,
+        locale: LOCALE_NS,
+      },
+      BrowserPreviewTabTitleSlot as (props: never) => ReactNode,
+    )
+
   if (typeof slots.inject === 'function') {
-    disposers.push(slots.inject('sidebar.right.pane.tab', registerSlot))
+    disposers.push(slots.inject('sidebar.right.pane.tab', registerBodySlot))
+    disposers.push(slots.inject('sidebar.right.pane.tab.title', registerTitleSlot))
   } else {
-    disposers.push(registerSlot())
+    disposers.push(registerBodySlot())
+    disposers.push(registerTitleSlot())
   }
 
   let disposed = false
@@ -276,8 +325,13 @@ export function apply(ctx: Context): () => void {
     rawDisposeLocale()
   }
 
+  const localeSvc = ctx.locale as unknown as SidebarTabScopeLike['locale']
   const localeBind = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(LOCALE_NS) : undefined
-  const resolveT = (): BrowserTranslator => createBrowserTranslator(localeBind, 'zh')
+  const resolveT = (): BrowserTranslator => {
+    const active = localeSvc?.getLocale?.()?.active ?? localeSvc?.getSnapshot?.()?.active ?? 'zh'
+    const fallbackLang: 'zh' | 'en' = active.toLowerCase().startsWith('en') ? 'en' : 'zh'
+    return createBrowserTranslator(localeBind, fallbackLang)
+  }
 
   const disposers: Array<() => void> = [disposeLocaleOnce]
 
@@ -294,7 +348,7 @@ export function apply(ctx: Context): () => void {
       ['sidebarRight', 'sidebarRightTabs', 'slots'] as never,
       (scope: unknown) => {
         const typedScope = scope as SidebarTabScopeLike
-        const disposeTab = registerBrowserPreviewTab(typedScope, resolveT)
+        const disposeTab = registerBrowserPreviewTab(typedScope, resolveT, localeSvc)
         if (typeof typedScope.effect === 'function') {
           typedScope.effect(() => disposeTab, 'apsis-browser: preview-tab')
         } else {

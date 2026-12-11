@@ -6,7 +6,7 @@
   "fields": {
     "defaultSessionMemoryMode": {
       "label": "Default Session Memory Mode",
-      "description": "Default memory mode for brand-new non-group sessions before the first turn (write, readonly, or incognito); group sessions always default to readonly."
+      "description": "Default memory mode for brand-new non-group sessions before the first turn (write: On, readonly: Read-only, or incognito: Off); group sessions always default to read-only."
     }
   }
 }

@@ -580,11 +580,21 @@ export function SettingsKbd({ keys, emptyLabel, className }: SettingsKbdProps): 
 
 export interface SettingsEmptyStateProps {
   readonly message: string
+  readonly action?: ReactNode
   readonly className?: string
 }
 
-export function SettingsEmptyState({ message, className }: SettingsEmptyStateProps): ReactNode {
-  return <div className={cx(css.emptyState, className)}>{message}</div>
+export function SettingsEmptyState({
+  message,
+  action,
+  className,
+}: SettingsEmptyStateProps): ReactNode {
+  return (
+    <div className={cx(css.emptyState, className)}>
+      <span>{message}</span>
+      {action && <div className={css.sectionActions}>{action}</div>}
+    </div>
+  )
 }
 
 // ---------------------------------------------------------------------------

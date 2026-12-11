@@ -31,13 +31,12 @@ import type {
   ApsisSansFontId,
   ApsisThemeMeta,
   RealWeatherProviderId,
-  StartupLandingMode,
 } from '../types.js'
 import {
-  SettingsBadge,
   SettingsBanner,
   SettingsButton,
   SettingsCard,
+  SettingsDisclosure,
   SettingsInput,
   SettingsRow,
   SettingsSectionHeader,
@@ -222,7 +221,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
   const weatherState = useSettingsObservable(adapter.appearance.weatherClient.state)
   const localeState = useSettingsObservable(adapter.appearance.locale)
   const motionState = useSettingsObservable(adapter.appearance.motionLevel)
-  const uiModeState = useSettingsObservable(adapter.appearance.uiMode)
 
   const sansFieldId = useId()
   const monoFieldId = useId()
@@ -236,7 +234,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
   const [cityDraft, setCityDraft] = useState(weatherState.serverState?.city ?? '')
   const [weatherExpandedManually, setWeatherExpandedManually] = useState(false)
   const [weatherActionError, setWeatherActionError] = useState<string | null>(null)
-  const [uiSwitchError, setUiSwitchError] = useState<string | null>(null)
   const cityWrapRef = useRef<HTMLDivElement>(null)
 
   // Keep draft synced when server state arrives and user is not mid-edit
@@ -246,12 +243,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
       setCityDraft(serverCity)
     }
   }, [serverCity, cityOpen])
-
-  useEffect(() => {
-    if (uiModeState.status === 'idle') {
-      void adapter.appearance.refreshUiMode()
-    }
-  }, [adapter, uiModeState.status])
 
   useEffect(() => {
     if (!cityOpen || typeof document === 'undefined') return
@@ -455,15 +446,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
     })
   }
 
-  const handleSwitchNative = async (): Promise<void> => {
-    setUiSwitchError(null)
-    try {
-      await adapter.appearance.switchToNativeUi()
-    } catch (err) {
-      setUiSwitchError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
   const isZh = localeState.active.toLowerCase().startsWith('zh')
   const localeSegmentValue = isZh ? 'zh' : 'en'
 
@@ -546,7 +528,7 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
         </div>
       </SettingsCard>
 
-      {/* 2. Language, Motion Level & Startup Landing */}
+      {/* 2. Display Language & Motion Level (language switcher kept in place) */}
       <SettingsCard title={t('settings.appearance.general.title')}>
         <SettingsRow
           label={t('settings.appearance.locale.label')}
@@ -579,21 +561,6 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
                 { value: 'off', label: t('settings.appearance.motion.off') },
               ]}
               onChange={level => adapter.appearance.setMotionLevel(level)}
-            />
-          }
-        />
-        <SettingsRow
-          label={t('settings.appearance.startup.label')}
-          description={t('settings.appearance.startup.desc')}
-          control={
-            <SettingsSegment<StartupLandingMode>
-              value={appearance.startupLanding}
-              ariaLabel={t('settings.appearance.startup.label')}
-              options={[
-                { value: 'home', label: t('settings.appearance.startup.home') },
-                { value: 'last-session', label: t('settings.appearance.startup.lastSession') },
-              ]}
-              onChange={mode => adapter.appearance.appearanceStore.setStartupLanding(mode)}
             />
           }
         />
@@ -1109,110 +1076,74 @@ export function AppearanceSection({ adapter, t: explicitT }: SettingsSectionProp
           }
         />
 
-        <SettingsRow
-          label={t('home.env.themeTint')}
-          control={
-            <SettingsSlider
-              value={Math.round(envState.settings.themeTintStrength * 100)}
-              min={0}
-              max={100}
-              step={1}
-              displayValue={`${Math.round(envState.settings.themeTintStrength * 100)}%`}
-              ariaLabel={t('home.env.themeTint')}
-              onChange={pct =>
-                adapter.appearance.windowEnvironmentStore.setThemeTintStrength(pct / 100)
-              }
-            />
-          }
-        />
+        <SettingsDisclosure
+          label={t('settings.appearance.window.fineTuneToggle')}
+          data-testid="settings-window-finetune-disclosure"
+        >
+          <SettingsRow
+            label={t('home.env.themeTint')}
+            control={
+              <SettingsSlider
+                value={Math.round(envState.settings.themeTintStrength * 100)}
+                min={0}
+                max={100}
+                step={1}
+                displayValue={`${Math.round(envState.settings.themeTintStrength * 100)}%`}
+                ariaLabel={t('home.env.themeTint')}
+                onChange={pct =>
+                  adapter.appearance.windowEnvironmentStore.setThemeTintStrength(pct / 100)
+                }
+              />
+            }
+          />
 
-        <SettingsRow
-          label={t('home.env.dayCeiling')}
-          control={
-            <SettingsSlider
-              value={Math.round(envState.settings.dayLuminanceCeiling * 100)}
-              min={35}
-              max={85}
-              step={1}
-              displayValue={`${Math.round(envState.settings.dayLuminanceCeiling * 100)}%`}
-              ariaLabel={t('home.env.dayCeiling')}
-              onChange={pct =>
-                adapter.appearance.windowEnvironmentStore.setDayLuminanceCeiling(pct / 100)
-              }
-            />
-          }
-        />
+          <SettingsRow
+            label={t('home.env.dayCeiling')}
+            control={
+              <SettingsSlider
+                value={Math.round(envState.settings.dayLuminanceCeiling * 100)}
+                min={35}
+                max={85}
+                step={1}
+                displayValue={`${Math.round(envState.settings.dayLuminanceCeiling * 100)}%`}
+                ariaLabel={t('home.env.dayCeiling')}
+                onChange={pct =>
+                  adapter.appearance.windowEnvironmentStore.setDayLuminanceCeiling(pct / 100)
+                }
+              />
+            }
+          />
 
-        <SettingsRow
-          label={t('home.env.density')}
-          control={
-            <SettingsSegment<ForegroundDensity>
-              value={envState.settings.foregroundDensity}
-              ariaLabel={t('home.env.density')}
-              options={[
-                { value: 'standard', label: t('home.env.density.standard') },
-                { value: 'airy', label: t('home.env.density.airy') },
-              ]}
-              onChange={density =>
-                adapter.appearance.windowEnvironmentStore.setForegroundDensity(density)
-              }
-            />
-          }
-        />
+          <SettingsRow
+            label={t('home.env.density')}
+            control={
+              <SettingsSegment<ForegroundDensity>
+                value={envState.settings.foregroundDensity}
+                ariaLabel={t('home.env.density')}
+                options={[
+                  { value: 'standard', label: t('home.env.density.standard') },
+                  { value: 'airy', label: t('home.env.density.airy') },
+                ]}
+                onChange={density =>
+                  adapter.appearance.windowEnvironmentStore.setForegroundDensity(density)
+                }
+              />
+            }
+          />
 
-        <SettingsRow
-          label={t('home.env.hideAwayWhenEmpty')}
-          control={
-            <SettingsToggle
-              checked={envState.settings.hideAwayWhenEmpty}
-              ariaLabel={t('home.env.hideAwayWhenEmpty')}
-              onChange={hide =>
-                adapter.appearance.windowEnvironmentStore.setHideAwayWhenEmpty(hide)
-              }
-            />
-          }
-        />
-      </SettingsCard>
-
-      {/* 5. Interface Shell Mode (One-click atomic Switch back to Native UI) */}
-      <SettingsCard title={t('settings.appearance.uiMode.title')}>
-        <SettingsRow
-          label={
-            uiModeState.mode === 'native'
-              ? t('settings.appearance.uiMode.currentNative')
-              : t('settings.appearance.uiMode.currentApsis')
-          }
-          description={
-            uiModeState.overriddenByCliPatch
-              ? t('settings.appearance.uiMode.cliOverride')
-              : !uiModeState.hotSwitchAvailable
-                ? t('settings.appearance.uiMode.hotSwitchUnavailable')
-                : undefined
-          }
-          control={
-            <div className={css.mediaControls}>
-              <SettingsBadge tone="neutral" dot>
-                {uiModeState.mode === 'native' ? 'DSH' : 'Apsis'}
-              </SettingsBadge>
-              <SettingsButton
-                disabled={uiModeState.status === 'switching' || uiModeState.mode === 'native'}
-                data-testid="switch-native-ui-btn"
-                onClick={() => {
-                  void handleSwitchNative()
-                }}
-              >
-                {uiModeState.status === 'switching'
-                  ? t('settings.appearance.uiMode.switching')
-                  : t('settings.appearance.uiMode.switchToNative')}
-              </SettingsButton>
-            </div>
-          }
-        />
-        {(uiSwitchError || uiModeState.error) && (
-          <SettingsBanner tone="danger">
-            {t('settings.common.errorPrefix')}: {uiSwitchError ?? uiModeState.error}
-          </SettingsBanner>
-        )}
+          <SettingsRow
+            label={t('home.env.hideAwayWhenEmpty')}
+            control={
+              <SettingsToggle
+                checked={envState.settings.hideAwayWhenEmpty}
+                ariaLabel={t('home.env.hideAwayWhenEmpty')}
+                onChange={hide =>
+                  adapter.appearance.windowEnvironmentStore.setHideAwayWhenEmpty(hide)
+                }
+              />
+            }
+          />
+        </SettingsDisclosure>
       </SettingsCard>
     </div>
   )

@@ -40,6 +40,10 @@ import type {
   MockSettingsScenario,
   RealWeatherServerState,
   SettingsAgentDefaultsFormValues,
+  SettingsBrowserCdpTestResult,
+  SettingsBrowserFormValues,
+  SettingsBrowserSnapshotLike,
+  SettingsBrowserState,
   SettingsBudgetFormValues,
   SettingsBudgetState,
   SettingsBusyEnterBehavior,
@@ -84,6 +88,19 @@ import type {
 export const APSIS_UI_MODE_ENDPOINT = '/api/apsis/ui-mode'
 export const APSIS_USAGE_RECORDS_ENDPOINT = '/api/apsis/core-infra/usage-records'
 export const APSIS_WEB_ACTIONS_ENDPOINT = '/api/apsis/web/actions'
+export const APSIS_BROWSER_SNAPSHOT_ENDPOINT = '/api/apsis/browser/snapshot'
+export const APSIS_BROWSER_ACTIONS_ENDPOINT = '/api/apsis/browser/actions'
+export const APSIS_BROWSER_SSE_TOPIC = 'browser'
+
+const DEFAULT_BROWSER_FORM: SettingsBrowserFormValues = Object.freeze({
+  enabled: true,
+  defaultHeadless: true,
+  idleTimeoutMinutes: 15,
+  viewportWidth: 1280,
+  viewportHeight: 800,
+  executablePath: '',
+  customCdpUrl: '',
+})
 
 const DEFAULT_PROTOCOL_CHOICES: readonly string[] = Object.freeze([
   'openai-completions',
@@ -264,6 +281,166 @@ function emptySlot(slotId: 'organizer' | 'judge'): ApsisModelSlotViewLike {
     configured: null,
     effective: null,
   })
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(num)) return fallback
+  return Math.max(min, Math.min(max, Math.round(num)))
+}
+
+function validateCustomCdpUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Remote CDP URL must be a valid http://, https://, ws://, or wss:// URL')
+  }
+  if (
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'ws:' &&
+    parsed.protocol !== 'wss:'
+  ) {
+    throw new Error('Remote CDP URL must start with http://, https://, ws://, or wss://')
+  }
+  return trimmed
+}
+
+function mergeBrowserForm(
+  raw: Record<string, unknown> | undefined,
+  snapshotFallback?: SettingsBrowserSnapshotLike | null,
+): SettingsBrowserFormValues {
+  const fallbackIdleMinutes =
+    snapshotFallback && Number.isFinite(snapshotFallback.idleTimeoutMs)
+      ? clampNumber(
+          Math.round(snapshotFallback.idleTimeoutMs / 60_000),
+          1,
+          240,
+          DEFAULT_BROWSER_FORM.idleTimeoutMinutes,
+        )
+      : DEFAULT_BROWSER_FORM.idleTimeoutMinutes
+  return {
+    enabled:
+      typeof raw?.enabled === 'boolean'
+        ? raw.enabled
+        : snapshotFallback
+          ? snapshotFallback.enabled
+          : DEFAULT_BROWSER_FORM.enabled,
+    defaultHeadless:
+      typeof raw?.defaultHeadless === 'boolean'
+        ? raw.defaultHeadless
+        : snapshotFallback
+          ? snapshotFallback.mode !== 'visible'
+          : DEFAULT_BROWSER_FORM.defaultHeadless,
+    idleTimeoutMinutes: clampNumber(raw?.idleTimeoutMinutes, 1, 240, fallbackIdleMinutes),
+    viewportWidth: clampNumber(
+      raw?.viewportWidth,
+      360,
+      3840,
+      snapshotFallback?.viewport.width ?? DEFAULT_BROWSER_FORM.viewportWidth,
+    ),
+    viewportHeight: clampNumber(
+      raw?.viewportHeight,
+      320,
+      2160,
+      snapshotFallback?.viewport.height ?? DEFAULT_BROWSER_FORM.viewportHeight,
+    ),
+    executablePath:
+      typeof raw?.executablePath === 'string'
+        ? raw.executablePath.trim()
+        : DEFAULT_BROWSER_FORM.executablePath,
+    customCdpUrl:
+      typeof raw?.customCdpUrl === 'string'
+        ? raw.customCdpUrl.trim()
+        : DEFAULT_BROWSER_FORM.customCdpUrl,
+  }
+}
+
+function normalizeBrowserSnapshot(raw: unknown): SettingsBrowserSnapshotLike | null {
+  if (!isRecord(raw)) return null
+  const status =
+    raw.status === 'idle' ||
+    raw.status === 'starting' ||
+    raw.status === 'running' ||
+    raw.status === 'paused_for_human' ||
+    raw.status === 'error'
+      ? raw.status
+      : null
+  if (!status) return null
+  const mode =
+    raw.mode === 'headless' || raw.mode === 'visible' || raw.mode === 'remote_cdp'
+      ? raw.mode
+      : 'headless'
+  const vp = isRecord(raw.viewport) ? raw.viewport : {}
+  const tabs = Array.isArray(raw.tabs)
+    ? raw.tabs
+        .filter(isRecord)
+        .filter(item => typeof item.id === 'string')
+        .map(item => ({
+          id: item.id as string,
+          title: typeof item.title === 'string' ? item.title : '',
+          url: typeof item.url === 'string' ? item.url : '',
+          active: Boolean(item.active),
+        }))
+    : []
+  return {
+    status,
+    mode,
+    enabled: raw.enabled !== false,
+    activeTabId: typeof raw.activeTabId === 'string' ? raw.activeTabId : null,
+    url: typeof raw.url === 'string' ? raw.url : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    viewport: {
+      width: clampNumber(vp.width, 360, 3840, DEFAULT_BROWSER_FORM.viewportWidth),
+      height: clampNumber(vp.height, 320, 2160, DEFAULT_BROWSER_FORM.viewportHeight),
+    },
+    tabs,
+    pausedForHuman: Boolean(raw.pausedForHuman),
+    pauseReason: typeof raw.pauseReason === 'string' ? raw.pauseReason : null,
+    idleTimeoutMs:
+      typeof raw.idleTimeoutMs === 'number' && Number.isFinite(raw.idleTimeoutMs)
+        ? raw.idleTimeoutMs
+        : DEFAULT_BROWSER_FORM.idleTimeoutMinutes * 60_000,
+    idleExpiresAt:
+      typeof raw.idleExpiresAt === 'number' && Number.isFinite(raw.idleExpiresAt)
+        ? raw.idleExpiresAt
+        : null,
+    customCdpConfigured: Boolean(raw.customCdpConfigured),
+    executableLabel: typeof raw.executableLabel === 'string' ? raw.executableLabel : null,
+    lastFrameSeq:
+      typeof raw.lastFrameSeq === 'number' && Number.isFinite(raw.lastFrameSeq)
+        ? raw.lastFrameSeq
+        : 0,
+    lastActivityAt:
+      typeof raw.lastActivityAt === 'number' && Number.isFinite(raw.lastActivityAt)
+        ? raw.lastActivityAt
+        : null,
+    error: typeof raw.error === 'string' ? raw.error : null,
+  }
+}
+
+function normalizeBrowserFieldValue<K extends keyof SettingsBrowserFormValues>(
+  field: K,
+  value: SettingsBrowserFormValues[K],
+): SettingsBrowserFormValues[K] {
+  switch (field) {
+    case 'enabled':
+    case 'defaultHeadless':
+      return Boolean(value) as SettingsBrowserFormValues[K]
+    case 'idleTimeoutMinutes':
+      return clampNumber(value, 1, 240, DEFAULT_BROWSER_FORM.idleTimeoutMinutes) as SettingsBrowserFormValues[K]
+    case 'viewportWidth':
+      return clampNumber(value, 360, 3840, DEFAULT_BROWSER_FORM.viewportWidth) as SettingsBrowserFormValues[K]
+    case 'viewportHeight':
+      return clampNumber(value, 320, 2160, DEFAULT_BROWSER_FORM.viewportHeight) as SettingsBrowserFormValues[K]
+    case 'executablePath':
+      return (typeof value === 'string' ? value.trim() : '') as SettingsBrowserFormValues[K]
+    case 'customCdpUrl':
+      return validateCustomCdpUrl(typeof value === 'string' ? value : '') as SettingsBrowserFormValues[K]
+  }
 }
 
 function mergeMemoryForm(
@@ -810,28 +987,28 @@ export function createLiveSettingsAdapter(
 ): ApsisSettingsAdapter {
   const { ctx } = options
   const cleanups: (() => void)[] = []
-  const pendingControllers = new Set<AbortController>()
+  const adapterAbort = new AbortController()
   let disposed = false
 
   const resolveFetch = (): typeof fetch | undefined =>
     options.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
 
   const trackedFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    if (disposed) {
+      const abortErr = new Error('Settings adapter is disposed')
+      abortErr.name = 'AbortError'
+      throw abortErr
+    }
     const fetchFn = resolveFetch()
     if (!fetchFn) {
       throw new Error('Fetch API is unavailable')
     }
-    const controller = new AbortController()
-    pendingControllers.add(controller)
-    try {
-      return await fetchFn(url, {
-        credentials: 'same-origin',
-        ...init,
-        signal: controller.signal,
-      })
-    } finally {
-      pendingControllers.delete(controller)
-    }
+    // Keep the adapter-lifetime AbortSignal attached through both headers AND body (`res.json()`) reads.
+    return await fetchFn(url, {
+      credentials: 'same-origin',
+      ...init,
+      signal: adapterAbort.signal,
+    })
   }
 
   const localeService = softService<LocaleServiceLike>(ctx, 'locale', 'locale')
@@ -896,10 +1073,14 @@ export function createLiveSettingsAdapter(
     })
   }
   const localeBox = createBox<SettingsLocaleState>(readLocaleState())
+  let relocalizePlugins: (() => void) | null = null
   if (typeof localeService?.subscribe === 'function') {
     cleanups.push(
       localeService.subscribe(() => {
-        if (!disposed) localeBox.set(readLocaleState())
+        if (!disposed) {
+          localeBox.set(readLocaleState())
+          relocalizePlugins?.()
+        }
       }),
     )
   }
@@ -969,17 +1150,39 @@ export function createLiveSettingsAdapter(
       })
       if (disposed) return
       const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
-      if (!resp.ok || body?.ok === false) {
+      if (disposed) return
+      if (!resp.ok || !body || body.ok === false) {
         throw new Error(
           typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
         )
       }
-      uiModeBox.update(prev => ({
-        ...prev,
-        status: 'ready',
-        mode: 'native',
-        error: null,
-      }))
+      const result = isRecord(body.result) ? body.result : body
+      uiModeBox.update(prev => {
+        const effectiveMode =
+          result.mode === 'native' || result.mode === 'apsis'
+            ? result.mode
+            : result.hotSwitched === false
+              ? prev.mode
+              : 'native'
+        const requestedMode =
+          result.requestedMode === 'native' || result.requestedMode === 'apsis'
+            ? result.requestedMode
+            : 'native'
+        const overriddenByCliPatch =
+          typeof result.overriddenByCliPatch === 'boolean'
+            ? result.overriddenByCliPatch
+            : prev.overriddenByCliPatch
+        const restartRequired = Boolean(result.restartRequired)
+        return {
+          ...prev,
+          status: 'ready',
+          mode: effectiveMode,
+          requestedMode,
+          overriddenByCliPatch,
+          restartRequired,
+          error: null,
+        }
+      })
     } catch (err) {
       if (disposed || isAbortError(err)) return
       const msg = err instanceof Error ? err.message : String(err)
@@ -1548,6 +1751,185 @@ export function createLiveSettingsAdapter(
     return body?.result as R
   }
 
+  // -- Section 3.5: Standalone Browser (`@apsis-ai/browser`) ----------------
+
+  const browserForm = getForm<Record<string, unknown>>('apsis-browser')
+  let latestBrowserSnapshot: SettingsBrowserSnapshotLike | null = null
+  let browserEndpointDetected: boolean | null = null
+  let browserSnapshotEpoch = 0
+  let browserFormWasReady = browserForm?.getSnapshot()?.status === 'ready'
+
+  const buildBrowserState = (
+    statusOverride?: SettingsBrowserState['status'],
+    errorOverride: string | null = null,
+  ): SettingsBrowserState => {
+    const formSnap = browserForm?.getSnapshot()
+    const formReady = formSnap?.status === 'ready'
+    const rawVal = formReady && isRecord(formSnap?.value) ? formSnap.value : undefined
+    const available = formReady || latestBrowserSnapshot !== null || browserEndpointDetected === true
+    return {
+      available,
+      status:
+        statusOverride ??
+        (available
+          ? 'ready'
+          : browserEndpointDetected === null
+            ? 'idle'
+            : 'ready'),
+      writable: formReady && Boolean(formSnap?.writable),
+      error: errorOverride ?? latestBrowserSnapshot?.error ?? null,
+      snapshot: latestBrowserSnapshot,
+      formValues: mergeBrowserForm(rawVal, formReady ? null : latestBrowserSnapshot),
+    }
+  }
+
+  const browserBox = createBox<SettingsBrowserState>(buildBrowserState())
+  const syncBrowser = (
+    statusOverride?: SettingsBrowserState['status'],
+    errorOverride: string | null = null,
+  ): void => {
+    if (!disposed) {
+      browserBox.set(buildBrowserState(statusOverride, errorOverride))
+    }
+  }
+
+  let boundBrowserTopicInfra: unknown = null
+  let unsubBrowserTopic: (() => void) | null = null
+  const rebindBrowserTopic = (): void => {
+    if (disposed) return
+    const infra = getApsisClients().coreInfra
+    if (infra === boundBrowserTopicInfra) return
+    unsubBrowserTopic?.()
+    unsubBrowserTopic = null
+    boundBrowserTopicInfra = infra ?? null
+    if (infra && typeof infra.topicStore === 'function') {
+      try {
+        const topic = infra.topicStore<SettingsBrowserSnapshotLike>(
+          APSIS_BROWSER_SSE_TOPIC,
+          APSIS_BROWSER_SNAPSHOT_ENDPOINT,
+        )
+        const existing = normalizeBrowserSnapshot(topic.getSnapshot())
+        if (existing) {
+          browserSnapshotEpoch += 1
+          latestBrowserSnapshot = existing
+          browserEndpointDetected = true
+          syncBrowser('ready', null)
+        }
+        unsubBrowserTopic = topic.subscribe(() => {
+          if (disposed) return
+          const next = normalizeBrowserSnapshot(topic.getSnapshot())
+          if (next) {
+            browserSnapshotEpoch += 1
+            latestBrowserSnapshot = next
+            browserEndpointDetected = true
+            syncBrowser('ready', null)
+          }
+        })
+      } catch {
+        // Fall back to direct GET snapshot on refresh.
+      }
+    }
+  }
+  cleanups.push(() => {
+    unsubBrowserTopic?.()
+    unsubBrowserTopic = null
+    boundBrowserTopicInfra = null
+  })
+
+  const refreshBrowser = async (): Promise<void> => {
+    if (disposed) return
+    rebindBrowserTopic()
+    if (!resolveFetch()) {
+      syncBrowser('ready', null)
+      return
+    }
+    const startEpoch = ++browserSnapshotEpoch
+    if (!latestBrowserSnapshot) {
+      browserBox.update(prev => ({ ...prev, status: 'loading', error: null }))
+    }
+    try {
+      const resp = await trackedFetch(APSIS_BROWSER_SNAPSHOT_ENDPOINT, { method: 'GET' })
+      if (disposed || startEpoch !== browserSnapshotEpoch) return
+      if (resp.status === 404 || resp.status === 503) {
+        browserEndpointDetected = false
+        latestBrowserSnapshot = null
+        syncBrowser('ready', null)
+        return
+      }
+      const body = (await resp.json().catch(() => null)) as unknown
+      if (disposed || startEpoch !== browserSnapshotEpoch) return
+      if (!resp.ok) {
+        const errMsg =
+          isRecord(body) && typeof body.error === 'string'
+            ? body.error
+            : `HTTP ${String(resp.status)}`
+        syncBrowser('error', errMsg)
+        return
+      }
+      const normalized = normalizeBrowserSnapshot(body)
+      if (normalized) {
+        latestBrowserSnapshot = normalized
+        browserEndpointDetected = true
+      }
+      syncBrowser('ready', null)
+    } catch (err) {
+      if (disposed || isAbortError(err) || startEpoch !== browserSnapshotEpoch) return
+      const msg = err instanceof Error ? err.message : String(err)
+      syncBrowser('error', msg)
+    }
+  }
+
+  if (browserForm) {
+    cleanups.push(
+      browserForm.subscribe(() => {
+        if (disposed) return
+        const nowReady = browserForm.getSnapshot()?.status === 'ready'
+        const droppedFromReady = browserFormWasReady && !nowReady
+        browserFormWasReady = nowReady
+        syncBrowser()
+        if (droppedFromReady) {
+          void refreshBrowser()
+        }
+      }),
+    )
+  }
+
+  const postBrowserAction = async (
+    payload: Record<string, unknown>,
+  ): Promise<{
+    readonly ok: boolean
+    readonly snapshot?: SettingsBrowserSnapshotLike
+    readonly summary?: string
+    readonly detail?: Record<string, unknown>
+    readonly error?: string
+  }> => {
+    const postEpoch = ++browserSnapshotEpoch
+    const resp = await trackedFetch(APSIS_BROWSER_ACTIONS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+    if (!resp.ok || !body) {
+      throw new Error(
+        typeof body?.error === 'string' ? body.error : `HTTP ${String(resp.status)}`,
+      )
+    }
+    const nextSnap = normalizeBrowserSnapshot(body.snapshot)
+    if (nextSnap && !disposed && postEpoch === browserSnapshotEpoch) {
+      latestBrowserSnapshot = nextSnap
+      browserEndpointDetected = true
+      syncBrowser('ready', null)
+    }
+    return {
+      ok: body.ok === true,
+      ...(nextSnap ? { snapshot: nextSnap } : {}),
+      ...(typeof body.summary === 'string' ? { summary: body.summary } : {}),
+      ...(isRecord(body.detail) ? { detail: body.detail } : {}),
+      ...(typeof body.error === 'string' ? { error: body.error } : {}),
+    }
+  }
+
   // -- Section 4: Memory, Agent & Lounge Defaults ---------------------------
 
   const memoryForm = getForm<Record<string, unknown>>('apsis-memory')
@@ -1713,6 +2095,7 @@ export function createLiveSettingsAdapter(
     bindClientStore('coreInfra', clients.coreInfra, syncCoreInfra)
     bindClientStore('triggers', clients.triggers, syncTriggers)
     bindClientStore('agentProfile', clients.agentProfile, syncTriggers)
+    rebindBrowserTopic()
   }
 
   rebindApsisClients()
@@ -1910,17 +2293,55 @@ export function createLiveSettingsAdapter(
     cleanups.push(configForms.developerTools.enabled.subscribe(syncGeneralPrefs))
   }
 
+  interface RawPluginMetaSnapshot {
+    readonly id: string
+    readonly moduleName: string
+    readonly titleRaw: unknown
+    readonly descRaw: unknown
+  }
+  let cachedPluginMetaById = new Map<string, RawPluginMetaSnapshot>()
+
+  relocalizePlugins = () => {
+    if (cachedPluginMetaById.size === 0) return
+    pluginsBox.update(prev => ({
+      ...prev,
+      plugins: prev.plugins.map(row => {
+        const rawMeta = cachedPluginMetaById.get(row.id)
+        if (!rawMeta) return row
+        const title =
+          resolveLocalizedMetaText(rawMeta.titleRaw, localeService) ??
+          moduleShortName(rawMeta.moduleName)
+        const description = resolveLocalizedMetaText(rawMeta.descRaw, localeService)
+        return {
+          ...row,
+          title,
+          ...(description ? { description } : { description: undefined }),
+        }
+      }),
+    }))
+  }
+
+  let pluginsLoadSeq = 0
   const loadPlugins = async (): Promise<void> => {
     if (disposed) return
+    const seq = ++pluginsLoadSeq
     pluginsBox.update(prev => ({ ...prev, status: 'loading', error: null }))
     try {
       if (remote?.pluginManager) {
         const res = await remote.pluginManager.listPlugins()
-        if (disposed) return
+        if (disposed || seq !== pluginsLoadSeq) return
         if (!res.ok) throw new Error(res.error.message)
+        const nextMeta = new Map<string, RawPluginMetaSnapshot>()
         const rows: SettingsPluginRow[] = res.value.map((item, idx) => {
           const entryId = nonEmptyString(item.entryId)
           const patchId = nonEmptyString(item.patchId)
+          const rowId = entryId ?? patchId ?? `${item.moduleName}#${String(idx)}`
+          nextMeta.set(rowId, {
+            id: rowId,
+            moduleName: item.moduleName,
+            titleRaw: item.meta?.title,
+            descRaw: item.meta?.description,
+          })
           const title =
             resolveLocalizedMetaText(item.meta?.title, localeService) ??
             moduleShortName(item.moduleName)
@@ -1929,7 +2350,7 @@ export function createLiveSettingsAdapter(
             (entryId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(entryId)) ||
             (patchId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(patchId))
           return {
-            id: entryId ?? patchId ?? `${item.moduleName}#${String(idx)}`,
+            id: rowId,
             ...(entryId ? { entryId } : {}),
             ...(patchId ? { patchId } : {}),
             moduleName: item.moduleName,
@@ -1942,6 +2363,7 @@ export function createLiveSettingsAdapter(
             ...(isProtected ? { isProtected: true } : {}),
           }
         })
+        cachedPluginMetaById = nextMeta
         pluginsBox.update(prev => ({
           ...prev,
           status: 'ready',
@@ -1955,10 +2377,18 @@ export function createLiveSettingsAdapter(
 
       if (remote?.pluginInventory) {
         const res = await remote.pluginInventory.list()
-        if (disposed) return
+        if (disposed || seq !== pluginsLoadSeq) return
         if (!res.ok) throw new Error(res.error.message)
+        const nextMeta = new Map<string, RawPluginMetaSnapshot>()
         const rows: SettingsPluginRow[] = res.value.entries.map((item, idx) => {
           const entryId = nonEmptyString(item.entryId)
+          const rowId = entryId ?? `${item.moduleName}#${String(idx)}`
+          nextMeta.set(rowId, {
+            id: rowId,
+            moduleName: item.moduleName,
+            titleRaw: item.meta?.title,
+            descRaw: item.meta?.description,
+          })
           const title =
             resolveLocalizedMetaText(item.meta?.title, localeService) ??
             moduleShortName(item.moduleName)
@@ -1966,7 +2396,7 @@ export function createLiveSettingsAdapter(
           const isProtected =
             entryId !== undefined && PROTECTED_UI_SHELL_PLUGIN_IDS.has(entryId)
           return {
-            id: entryId ?? `${item.moduleName}#${String(idx)}`,
+            id: rowId,
             ...(entryId ? { entryId } : {}),
             moduleName: item.moduleName,
             title,
@@ -1977,6 +2407,7 @@ export function createLiveSettingsAdapter(
             ...(isProtected ? { isProtected: true } : {}),
           }
         })
+        cachedPluginMetaById = nextMeta
         pluginsBox.update(prev => ({
           ...prev,
           status: 'ready',
@@ -1996,7 +2427,7 @@ export function createLiveSettingsAdapter(
         plugins: [],
       }))
     } catch (err) {
-      if (disposed) return
+      if (disposed || seq !== pluginsLoadSeq) return
       pluginsBox.update(prev => ({
         ...prev,
         status: 'error',
@@ -2105,6 +2536,89 @@ export function createLiveSettingsAdapter(
           ...(opts?.query ? { query: opts.query } : {}),
           ...(opts?.llmProvider ? { llmProvider: opts.llmProvider } : {}),
         })
+      },
+    },
+
+    browser: {
+      state: browserBox.observable,
+      refresh: refreshBrowser,
+      async updateField(field, value) {
+        if (disposed) throw new Error('Settings adapter is disposed')
+        if (!browserForm || browserForm.getSnapshot()?.status !== 'ready') {
+          throw new Error('Browser settings form is unavailable')
+        }
+        const normalized = normalizeBrowserFieldValue(field, value)
+        const accepted = await browserForm.set(field, normalized)
+        if (!accepted) throw new Error(`Failed to update browser field "${String(field)}"`)
+        if (!disposed) {
+          await refreshBrowser()
+        }
+      },
+      async updateFields(patch) {
+        if (disposed) throw new Error('Settings adapter is disposed')
+        const formSnap = browserForm?.getSnapshot()
+        if (!browserForm || formSnap?.status !== 'ready') {
+          throw new Error('Browser settings form is unavailable')
+        }
+        const normalizedEntries: Array<
+          [keyof SettingsBrowserFormValues, SettingsBrowserFormValues[keyof SettingsBrowserFormValues]]
+        > = []
+        for (const [rawKey, rawVal] of Object.entries(patch)) {
+          if (rawVal === undefined) continue
+          const key = rawKey as keyof SettingsBrowserFormValues
+          const norm = normalizeBrowserFieldValue(key, rawVal as never)
+          normalizedEntries.push([key, norm])
+        }
+        if (normalizedEntries.length === 0) return
+        const ops = normalizedEntries.map(([key, val]) => ({
+          op: 'set' as const,
+          path: [key] as const,
+          value: val,
+        }))
+        if (typeof browserForm.mutate === 'function') {
+          const accepted = await browserForm.mutate(ops)
+          if (!accepted) throw new Error('Failed to update browser settings')
+        } else if (remote?.settings) {
+          const res = await remote.settings.mutate('apsis-browser', ops, formSnap.revision)
+          if (!res.ok) throw new Error(res.error.message)
+        } else {
+          for (const [key, val] of normalizedEntries) {
+            if (disposed) throw new Error('Settings adapter is disposed')
+            const accepted = await browserForm.set(key, val)
+            if (!accepted) throw new Error(`Failed to update browser field "${String(key)}"`)
+          }
+        }
+        if (!disposed) {
+          await refreshBrowser()
+        }
+      },
+      async testRemoteCdp(cdpUrl): Promise<SettingsBrowserCdpTestResult> {
+        if (disposed) throw new Error('Settings adapter is disposed')
+        const trimmed = typeof cdpUrl === 'string' ? cdpUrl.trim() : undefined
+        const res = await postBrowserAction({
+          action: 'testRemoteCdp',
+          ...(trimmed !== undefined ? { cdpUrl: trimmed } : {}),
+        })
+        const detail = res.detail
+        return {
+          ok: res.ok,
+          ...(typeof detail?.browser === 'string' ? { browser: detail.browser } : {}),
+          ...(typeof detail?.protocolVersion === 'string'
+            ? { protocolVersion: detail.protocolVersion }
+            : {}),
+          ...(typeof detail?.targetsCount === 'number'
+            ? { targetsCount: detail.targetsCount }
+            : {}),
+          ...(res.summary ? { summary: res.summary } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        }
+      },
+      async closeBrowser() {
+        if (disposed) throw new Error('Settings adapter is disposed')
+        const res = await postBrowserAction({ action: 'close' })
+        if (!res.ok) {
+          throw new Error(res.error ?? 'Failed to close browser')
+        }
       },
     },
 
@@ -2451,14 +2965,11 @@ export function createLiveSettingsAdapter(
     dispose() {
       if (disposed) return
       disposed = true
-      for (const controller of [...pendingControllers]) {
-        try {
-          controller.abort()
-        } catch {
-          // Ignore abort errors.
-        }
+      try {
+        adapterAbort.abort()
+      } catch {
+        // Ignore abort errors.
       }
-      pendingControllers.clear()
       for (let i = cleanups.length - 1; i >= 0; i -= 1) {
         try {
           cleanups[i]!()
@@ -2467,11 +2978,13 @@ export function createLiveSettingsAdapter(
         }
       }
       cleanups.length = 0
+      cachedPluginMetaById.clear()
       localeBox.clear()
       motionBox.clear()
       uiModeBox.clear()
       modelsBox.clear()
       webBox.clear()
+      browserBox.clear()
       memoryBox.clear()
       triggersBox.clear()
       budgetBox.clear()
@@ -3087,6 +3600,37 @@ export function createMockSettingsAdapter(
       braveApiKeyEnv: 'BRAVE_API_KEY',
       searxngBaseURL: '',
     },
+  })
+
+  // -- Section 3.5: Standalone Browser (`@apsis-ai/browser`) ----------------
+
+  const mockBrowserSnapshot: SettingsBrowserSnapshotLike = {
+    status: isError ? 'error' : 'idle',
+    mode: 'headless',
+    enabled: true,
+    activeTabId: null,
+    url: '',
+    title: '',
+    viewport: { width: 1280, height: 800 },
+    tabs: [],
+    pausedForHuman: false,
+    pauseReason: null,
+    idleTimeoutMs: 15 * 60_000,
+    idleExpiresAt: null,
+    customCdpConfigured: false,
+    executableLabel: 'Chrome (auto-detected)',
+    lastFrameSeq: 0,
+    lastActivityAt: null,
+    error: isError ? 'Failed to probe local Chromium executable' : null,
+  }
+
+  const browserBox = createBox<SettingsBrowserState>({
+    available: true,
+    status: isLoading ? 'loading' : isError ? 'error' : 'ready',
+    writable: true,
+    error: isError ? 'Failed to probe local Chromium executable' : null,
+    snapshot: isLoading ? null : mockBrowserSnapshot,
+    formValues: { ...DEFAULT_BROWSER_FORM },
   })
 
   // -- Section 4: Memory, Embedding, Agent & Lounge Defaults ----------------
@@ -3795,6 +4339,108 @@ export function createMockSettingsAdapter(
       },
     },
 
+    browser: {
+      state: browserBox.observable,
+      async refresh() {
+        browserBox.update(prev => ({
+          ...prev,
+          status: 'ready',
+          error: null,
+          snapshot: prev.snapshot ?? mockBrowserSnapshot,
+        }))
+      },
+      async updateField(field, value) {
+        const normalized = normalizeBrowserFieldValue(field, value)
+        browserBox.update(prev => {
+          const nextForm = { ...prev.formValues, [field]: normalized }
+          return {
+            ...prev,
+            formValues: nextForm,
+            snapshot: prev.snapshot
+              ? {
+                  ...prev.snapshot,
+                  enabled: nextForm.enabled,
+                  mode: nextForm.customCdpUrl
+                    ? 'remote_cdp'
+                    : nextForm.defaultHeadless
+                      ? 'headless'
+                      : 'visible',
+                  viewport: {
+                    width: nextForm.viewportWidth,
+                    height: nextForm.viewportHeight,
+                  },
+                  idleTimeoutMs: nextForm.idleTimeoutMinutes * 60_000,
+                  customCdpConfigured: nextForm.customCdpUrl.length > 0,
+                }
+              : prev.snapshot,
+          }
+        })
+      },
+      async updateFields(patch) {
+        const normalizedPatch: Partial<Record<keyof SettingsBrowserFormValues, unknown>> = {}
+        for (const [rawKey, rawVal] of Object.entries(patch)) {
+          if (rawVal === undefined) continue
+          const key = rawKey as keyof SettingsBrowserFormValues
+          normalizedPatch[key] = normalizeBrowserFieldValue(key, rawVal as never)
+        }
+        if (Object.keys(normalizedPatch).length === 0) return
+        browserBox.update(prev => {
+          const nextForm: SettingsBrowserFormValues = {
+            ...prev.formValues,
+            ...(normalizedPatch as Partial<SettingsBrowserFormValues>),
+          }
+          return {
+            ...prev,
+            formValues: nextForm,
+            snapshot: prev.snapshot
+              ? {
+                  ...prev.snapshot,
+                  enabled: nextForm.enabled,
+                  mode: nextForm.customCdpUrl
+                    ? 'remote_cdp'
+                    : nextForm.defaultHeadless
+                      ? 'headless'
+                      : 'visible',
+                  viewport: {
+                    width: nextForm.viewportWidth,
+                    height: nextForm.viewportHeight,
+                  },
+                  idleTimeoutMs: nextForm.idleTimeoutMinutes * 60_000,
+                  customCdpConfigured: nextForm.customCdpUrl.length > 0,
+                }
+              : prev.snapshot,
+          }
+        })
+      },
+      async testRemoteCdp(cdpUrl) {
+        const candidate = (cdpUrl ?? browserBox.get().formValues.customCdpUrl).trim()
+        if (!candidate) {
+          return { ok: false, error: 'Custom CDP URL is empty' }
+        }
+        if (!/^(https?|wss?):\/\//i.test(candidate)) {
+          return { ok: false, error: 'CDP URL must start with http://, https://, ws://, or wss://' }
+        }
+        if (isError) {
+          return { ok: false, error: `Could not reach ${candidate}` }
+        }
+        return {
+          ok: true,
+          browser: 'Chrome/134.0.0.0',
+          protocolVersion: '1.3',
+          targetsCount: 2,
+          summary: `Connected to Chrome/134.0.0.0 (${candidate})`,
+        }
+      },
+      async closeBrowser() {
+        browserBox.update(prev => ({
+          ...prev,
+          snapshot: prev.snapshot
+            ? { ...prev.snapshot, status: 'idle', activeTabId: null, tabs: [], url: '', title: '' }
+            : prev.snapshot,
+        }))
+      },
+    },
+
     memory: {
       state: memoryBox.observable,
       async refresh() {
@@ -4313,6 +4959,7 @@ export function createMockSettingsAdapter(
       uiModeBox.clear()
       modelsBox.clear()
       webBox.clear()
+      browserBox.clear()
       memoryBox.clear()
       mockTriggersBox.clear()
       budgetBox.clear()

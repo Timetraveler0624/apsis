@@ -401,8 +401,8 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [cdpProbe, setCdpProbe] = useState<{
     readonly status: 'idle' | 'testing' | 'ok' | 'error'
-    readonly message: string
-  }>({ status: 'idle', message: '' })
+    readonly detailText?: string
+  }>({ status: 'idle' })
 
   const stageRef = useRef<HTMLDivElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
@@ -514,7 +514,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   }
 
   const handleTestRemoteCdp = async () => {
-    setCdpProbe({ status: 'testing', message: t('cdpTest.testing') })
+    setCdpProbe({ status: 'testing' })
     const response = await runAction({ action: 'testRemoteCdp' })
     if (response.ok) {
       const detail = response.detail ?? {}
@@ -522,12 +522,12 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       const summary = response.summary || browserText
       setCdpProbe({
         status: 'ok',
-        message: summary ? `${t('cdpTest.ok')}: ${summary}` : t('cdpTest.ok'),
+        ...(summary ? { detailText: summary } : {}),
       })
     } else {
       setCdpProbe({
         status: 'error',
-        message: response.error ? `${t('cdpTest.failed')}: ${response.error}` : t('cdpTest.failed'),
+        ...(response.error ? { detailText: response.error } : {}),
       })
     }
   }
@@ -681,7 +681,15 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
                 }`}
                 style={{ margin: 0 }}
               >
-                {cdpProbe.message}
+                {cdpProbe.status === 'testing'
+                  ? t('cdpTest.testing')
+                  : cdpProbe.status === 'ok'
+                    ? cdpProbe.detailText
+                      ? `${t('cdpTest.ok')}: ${cdpProbe.detailText}`
+                      : t('cdpTest.ok')
+                    : cdpProbe.detailText
+                      ? `${t('cdpTest.failed')}: ${cdpProbe.detailText}`
+                      : t('cdpTest.failed')}
               </div>
             )}
 

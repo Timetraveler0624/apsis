@@ -2,5 +2,35 @@
   "meta": {
     "title": "独立浏览器",
     "description": "按需冷启动的独立 CDP 浏览器插件，支持无头执行、空闲自动退出、右侧栏实时预览与一键人机接管，可随时禁用或替换。"
+  },
+  "fields": {
+    "enabled": {
+      "label": "启用独立浏览器",
+      "description": "开启后，任务模式可按需冷启动浏览器执行网页读取与交互操作；未调用时不常驻后台进程。"
+    },
+    "defaultHeadless": {
+      "label": "默认后台无头运行",
+      "description": "默认在后台无头运行以减少打扰，随时可在右侧预览栏一键弹出可见窗口。"
+    },
+    "idleTimeoutMinutes": {
+      "label": "空闲自动关闭（分钟）",
+      "description": "浏览器连续无操作达到设定分钟数后自动退出并释放内存，默认 15 分钟。"
+    },
+    "viewportWidth": {
+      "label": "默认视口宽度（px）",
+      "description": "新建浏览器实例与实时预览画布的默认页面宽度（像素）。"
+    },
+    "viewportHeight": {
+      "label": "默认视口高度（px）",
+      "description": "新建浏览器实例与实时预览画布的默认页面高度（像素）。"
+    },
+    "executablePath": {
+      "label": "浏览器可执行文件路径",
+      "description": "留空时自动探测本机 Chrome / Edge / Brave；也可手动填写自定义 Chromium 内核路径。"
+    },
+    "customCdpUrl": {
+      "label": "自定义远程 CDP 地址",
+      "description": "可选：填写已有浏览器的远程调试地址（如 http://127.0.0.1:9223）以直接附着，留空则由插件隔离拉起。"
+    }
   }
 }

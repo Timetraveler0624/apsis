@@ -758,6 +758,8 @@ function AuxiliarySlotSelect({
 export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
   const state = useSettingsObservable(adapter.models.state)
+  const memoryState = useSettingsObservable(adapter.memory.state)
+  const selfCognitionModel = memoryState.formValues.selfCognitionModel
 
   const [expandedProvider, setExpandedProvider] = useState<{
     readonly providerId: string
@@ -776,7 +778,7 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const [addingProvider, setAddingProvider] = useState(false)
   const [addError, setAddError] = useState<string | null>(null)
   const [slotFilter, setSlotFilter] = useState('')
-  const [slotSaving, setSlotSaving] = useState<'organizer' | 'judge' | null>(null)
+  const [slotSaving, setSlotSaving] = useState<'organizer' | 'judge' | 'self-cognition' | null>(null)
   const [slotError, setSlotError] = useState<string | null>(null)
 
   const providerSearchId = useId()
@@ -785,6 +787,7 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const newProtocolSelectId = useId()
   const organizerSelectId = useId()
   const judgeSelectId = useId()
+  const selfModelSelectId = useId()
 
   useEffect(() => {
     if (state.status === 'idle') {
@@ -940,6 +943,58 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
       setSlotSaving(null)
     }
   }
+
+  const handleSelfCognitionModeChange = async (
+    nextMode: 'follow_agent_primary' | 'custom',
+  ): Promise<void> => {
+    setSlotSaving('self-cognition')
+    setSlotError(null)
+    try {
+      await adapter.memory.updateMemoryField('selfCognitionModel', {
+        mode: nextMode,
+        provider: nextMode === 'custom' ? selfCognitionModel.provider : '',
+        model: nextMode === 'custom' ? selfCognitionModel.model : '',
+      })
+    } catch (err) {
+      setSlotError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSlotSaving(null)
+    }
+  }
+
+  const handleSelfCognitionPick = async (raw: string): Promise<void> => {
+    if (!raw) return
+    const decoded = decodeRouteValue(raw)
+    if (!decoded.provider || !decoded.model) return
+    setSlotSaving('self-cognition')
+    setSlotError(null)
+    try {
+      await adapter.memory.updateMemoryField('selfCognitionModel', {
+        mode: 'custom',
+        provider: decoded.provider,
+        model: decoded.model,
+      })
+    } catch (err) {
+      setSlotError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSlotSaving(null)
+    }
+  }
+
+  const currentSelfModelKey =
+    selfCognitionModel.provider && selfCognitionModel.model
+      ? encodeRouteValue(selfCognitionModel.provider, selfCognitionModel.model)
+      : ''
+
+  const hasCurrentSelfModelInCatalog = useMemo(() => {
+    if (!currentSelfModelKey) return true
+    for (const group of filteredCatalogGroups) {
+      for (const m of group.models) {
+        if (encodeRouteValue(group.id, m.id) === currentSelfModelKey) return true
+      }
+    }
+    return false
+  }, [currentSelfModelKey, filteredCatalogGroups])
 
   const totalCatalogModels = state.catalogGroups.reduce((acc, g) => acc + g.models.length, 0)
 
@@ -1275,6 +1330,70 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
             />
           }
         />
+
+        {memoryState.available && (
+          <div data-testid="settings-memory-self-model">
+            <SettingsRow
+              label={t('settings.memory.selfModel.title')}
+              description={t('settings.memory.selfModel.hint')}
+              control={
+                <SettingsSegment<'follow_agent_primary' | 'custom'>
+                  value={selfCognitionModel.mode}
+                  disabled={!memoryState.writable || slotSaving !== null}
+                  ariaLabel={t('settings.memory.selfModel.title')}
+                  options={[
+                    {
+                      value: 'follow_agent_primary',
+                      label: t('settings.memory.selfModel.followPrimary'),
+                    },
+                    { value: 'custom', label: t('settings.memory.selfModel.custom') },
+                  ]}
+                  onChange={nextMode => {
+                    void handleSelfCognitionModeChange(nextMode)
+                  }}
+                />
+              }
+            />
+
+            {selfCognitionModel.mode === 'custom' && (
+              <SettingsRow
+                label={t('settings.memory.selfModel.custom')}
+                htmlFor={selfModelSelectId}
+                stacked
+                control={
+                  <SettingsSelect
+                    id={selfModelSelectId}
+                    disabled={!memoryState.writable || slotSaving !== null}
+                    value={currentSelfModelKey}
+                    data-testid="settings-memory-self-model-select"
+                    onChange={e => {
+                      void handleSelfCognitionPick(e.target.value)
+                    }}
+                  >
+                    <option value="">{t('settings.memory.selfModel.selectPlaceholder')}</option>
+                    {!hasCurrentSelfModelInCatalog && currentSelfModelKey && (
+                      <option value={currentSelfModelKey}>
+                        {`${selfCognitionModel.provider} / ${selfCognitionModel.model}`}
+                      </option>
+                    )}
+                    {filteredCatalogGroups.map(group => (
+                      <optgroup key={group.id} label={group.name}>
+                        {group.models.map(m => {
+                          const val = encodeRouteValue(group.id, m.id)
+                          return (
+                            <option key={val} value={val}>
+                              {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                            </option>
+                          )
+                        })}
+                      </optgroup>
+                    ))}
+                  </SettingsSelect>
+                }
+              />
+            )}
+          </div>
+        )}
       </SettingsCard>
     </div>
   )

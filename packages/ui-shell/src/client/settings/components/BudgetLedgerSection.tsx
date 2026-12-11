@@ -3,6 +3,7 @@ import type {
   ApsisUsageBucketLike,
   ApsisUsageRecordLike,
 } from '../../chat/apsis-stores.js'
+import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
 import opsCss from './OpsSections.module.css'
 import {
   SettingsBadge,
@@ -23,6 +24,26 @@ import {
 } from './SettingsControls.js'
 
 type BreakdownTab = 'category' | 'model'
+
+const USAGE_CATEGORY_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> = {
+  'memory:dreaming': 'settings.budget.category.memoryDreaming',
+  'memory:self-cognition': 'settings.budget.category.memorySelfCognition',
+  'memory:embedding': 'settings.budget.category.memoryEmbedding',
+  'memory:embedding-sync': 'settings.budget.category.memoryEmbeddingSync',
+  'memory:solo-summary': 'settings.budget.category.memorySoloSummary',
+  'memory:compaction': 'settings.budget.category.memoryCompaction',
+  'session:compaction': 'settings.budget.category.memoryCompaction',
+  compaction: 'settings.budget.category.memoryCompaction',
+  'web:grounding': 'settings.budget.category.webGrounding',
+  'group:router': 'settings.budget.category.groupRouter',
+  'group:compaction': 'settings.budget.category.groupCompaction',
+  'agent:handoff': 'settings.budget.category.agentHandoff',
+}
+
+export function formatUsageCategoryLabel(category: string, t: ShellTranslate): string {
+  const key = USAGE_CATEGORY_LABEL_KEYS[category.trim()]
+  return key ? t(key) : category
+}
 
 function formatInt(value: number): string {
   if (!Number.isFinite(value)) return '0'
@@ -296,6 +317,7 @@ export function BudgetLedgerSection({
           {/* Daily Budget Bars */}
           <SettingsCard
             title={t('settings.budget.caps.title')}
+            description={t('settings.budget.caps.desc')}
             data-testid="settings-budget-caps"
           >
             <div className={opsCss.budgetBlock} data-testid="settings-budget-bg-block">
@@ -368,6 +390,7 @@ export function BudgetLedgerSection({
               />
               <SettingsRow
                 label={t('settings.budget.caps.foreground')}
+                description={t('settings.budget.caps.foregroundDesc')}
                 htmlFor={fgCapId}
                 control={
                   <div className={opsCss.inlineGroup}>
@@ -492,7 +515,12 @@ export function BudgetLedgerSection({
                   <tbody>
                     {breakdownRows.map(({ key, bucket }) => (
                       <tr key={key}>
-                        <td className={opsCss.monoCell}>{key}</td>
+                        <td
+                          className={breakdownTab === 'category' ? undefined : opsCss.monoCell}
+                          title={key}
+                        >
+                          {breakdownTab === 'category' ? formatUsageCategoryLabel(key, t) : key}
+                        </td>
                         <td className={opsCss.numCol}>{formatInt(bucket.callCount)}</td>
                         <td className={opsCss.numCol}>{formatInt(bucket.uncachedInputTokens)}</td>
                         <td className={opsCss.numCol}>{formatInt(bucket.cacheReadTokens)}</td>
@@ -562,7 +590,9 @@ export function BudgetLedgerSection({
                         return (
                           <tr key={rec.id}>
                             <td className={opsCss.monoCell}>{formatRecordTime(rec.timestamp)}</td>
-                            <td className={opsCss.monoCell}>{rec.category}</td>
+                            <td title={rec.category}>
+                              {formatUsageCategoryLabel(rec.category, t)}
+                            </td>
                             <td className={opsCss.monoCell}>{`${rec.provider}/${rec.model}`}</td>
                             <td className={opsCss.numCol}>{formatInt(totalTok)}</td>
                             <td className={opsCss.numCol}>{formatUsd(rec.estimatedCostUsd)}</td>
@@ -665,8 +695,12 @@ export function BudgetLedgerSection({
                 {(scheduler?.runningTasks ?? []).map(task => (
                   <li key={task.id} className={opsCss.taskItem}>
                     <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>{task.label || task.kind}</span>
-                      <span className={opsCss.taskSub}>{task.kind}</span>
+                      <span className={opsCss.taskTitle}>
+                        {task.label || formatUsageCategoryLabel(task.kind, t)}
+                      </span>
+                      <span className={opsCss.taskSub} title={task.kind}>
+                        {formatUsageCategoryLabel(task.kind, t)}
+                      </span>
                     </div>
                     <SettingsBadge tone="neutral" dot>
                       {t('chat.process.status.running')}
@@ -676,8 +710,12 @@ export function BudgetLedgerSection({
                 {(scheduler?.queuedTasks ?? []).map(task => (
                   <li key={task.id} className={opsCss.taskItem}>
                     <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>{task.label || task.kind}</span>
-                      <span className={opsCss.taskSub}>{task.kind}</span>
+                      <span className={opsCss.taskTitle}>
+                        {task.label || formatUsageCategoryLabel(task.kind, t)}
+                      </span>
+                      <span className={opsCss.taskSub} title={task.kind}>
+                        {formatUsageCategoryLabel(task.kind, t)}
+                      </span>
                     </div>
                     <SettingsBadge>{t('settings.plugins.list.phase.pending')}</SettingsBadge>
                   </li>
@@ -685,8 +723,12 @@ export function BudgetLedgerSection({
                 {(scheduler?.recentFinishedTasks ?? []).slice(0, 5).map(task => (
                   <li key={task.id} className={opsCss.taskItem}>
                     <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>{task.label || task.kind}</span>
-                      <span className={opsCss.taskSub}>{task.kind}</span>
+                      <span className={opsCss.taskTitle}>
+                        {task.label || formatUsageCategoryLabel(task.kind, t)}
+                      </span>
+                      <span className={opsCss.taskSub} title={task.kind}>
+                        {formatUsageCategoryLabel(task.kind, t)}
+                      </span>
                     </div>
                     <SettingsBadge
                       tone={task.status === 'failed' ? 'danger' : 'neutral'}

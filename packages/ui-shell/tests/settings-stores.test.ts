@@ -1703,4 +1703,409 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
 
     adapter.dispose()
   })
+
+  it('5E-7: wires live browser adapter (form, snapshot, actions, SSE, dispose) and re-localizes plugin metadata on live locale switch', async () => {
+    const browserTopic = createTestObservable<unknown>(null)
+    const browserFormSet = vi.fn(async () => true)
+    const browserFormObs = createTestObservable({
+      status: 'ready' as const,
+      value: {
+        enabled: true,
+        defaultHeadless: true,
+        idleTimeoutMinutes: 15,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        executablePath: '',
+        customCdpUrl: '',
+      },
+      writable: true,
+    })
+
+    let activeLocale: 'zh' | 'en' = 'zh'
+    const localeListeners = new Set<() => void>()
+
+    const fetchCalls: Array<{ url: string; method: string; body?: string }> = []
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url)
+      const method = init?.method ?? 'GET'
+      fetchCalls.push({ url: target, method, body: init?.body ? String(init.body) : undefined })
+      if (target.includes('/api/apsis/browser/snapshot')) {
+        return createJsonResponse({
+          status: 'running',
+          mode: 'headless',
+          enabled: true,
+          url: 'https://example.com',
+          title: 'Example',
+          executableLabel: 'Chrome 132',
+          idleTimeoutMs: 900_000,
+          customCdpConfigured: false,
+          error: null,
+        })
+      }
+      if (target.includes('/api/apsis/browser/actions')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { action?: string; cdpUrl?: string }
+        if (parsed.action === 'testRemoteCdp') {
+          return createJsonResponse({
+            ok: true,
+            summary: 'Connected to Chrome/132.0 (3 tabs).',
+            detail: {
+              browser: 'Chrome/132.0',
+              targetsCount: 3,
+            },
+          })
+        }
+        if (parsed.action === 'close') {
+          return createJsonResponse({
+            ok: true,
+            snapshot: {
+              status: 'idle',
+              mode: 'headless',
+              enabled: true,
+              url: '',
+              title: '',
+              executableLabel: 'Chrome 132',
+              idleTimeoutMs: 900_000,
+              customCdpConfigured: false,
+              error: null,
+            },
+          })
+        }
+      }
+      return createJsonResponse({})
+    })
+
+    const coreClient: ApsisCoreInfraClientLike = {
+      store: createTestObservable<ApsisCoreInfraSnapshotLike | null>(null),
+      topicStore<T>(topic: string) {
+        if (topic === 'browser') {
+          return browserTopic as unknown as HostObservable<T | null>
+        }
+        return createTestObservable<T | null>(null)
+      },
+    }
+
+    const ctx: LiveSettingsContextLike = {
+      get(name: string) {
+        if (name === 'apsisCoreInfraClient') return coreClient
+        return undefined
+      },
+      locale: {
+        getLocale: () => ({
+          active: activeLocale,
+          locales: [
+            { id: 'zh', label: '简体中文' },
+            { id: 'en', label: 'English' },
+          ],
+        }),
+        setLocale(next: string) {
+          activeLocale = next.startsWith('en') ? 'en' : 'zh'
+          for (const fn of [...localeListeners]) fn()
+        },
+        subscribe(fn: () => void) {
+          localeListeners.add(fn)
+          return () => {
+            localeListeners.delete(fn)
+          }
+        },
+      },
+      configForms: {
+        get(id: string) {
+          if (id === 'apsis-browser') {
+            return {
+              getSnapshot: browserFormObs.getSnapshot,
+              subscribe: browserFormObs.subscribe,
+              set: browserFormSet,
+            }
+          }
+          return undefined
+        },
+      },
+      remote: {
+        pluginManager: {
+          listPlugins: vi.fn(async () => ({
+            ok: true as const,
+            value: [
+              {
+                entryId: 'apsis-browser',
+                moduleName: '@apsis-ai/browser',
+                enabled: true,
+                fiberPhase: 'active' as const,
+                meta: {
+                  title: { zh: '星回独立浏览器', en: 'Apsis Browser' },
+                  description: { zh: '内置无头与接管浏览器', en: 'Built-in browser automation' },
+                },
+              },
+            ],
+          })),
+        },
+      },
+    }
+
+    const adapter = createLiveSettingsAdapter({
+      ctx,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    })
+
+    // 1. Live browser snapshot, field clamping, testRemoteCdp, close, and SSE update
+    expect(browserTopic.listenerCount()).toBe(1)
+    await adapter.browser.refresh()
+    expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('running')
+    expect(adapter.browser.state.getSnapshot().snapshot?.executableLabel).toBe('Chrome 132')
+
+    await adapter.browser.updateField('idleTimeoutMinutes', 500)
+    expect(browserFormSet).toHaveBeenCalledWith('idleTimeoutMinutes', 240)
+    await adapter.browser.updateField('viewportWidth', 100)
+    expect(browserFormSet).toHaveBeenCalledWith('viewportWidth', 360)
+    await adapter.browser.updateField('customCdpUrl', '  http://127.0.0.1:9222  ')
+    expect(browserFormSet).toHaveBeenCalledWith('customCdpUrl', 'http://127.0.0.1:9222')
+
+    const cdpRes = await adapter.browser.testRemoteCdp('http://127.0.0.1:9222')
+    expect(cdpRes).toEqual({
+      ok: true,
+      browser: 'Chrome/132.0',
+      targetsCount: 3,
+      summary: 'Connected to Chrome/132.0 (3 tabs).',
+    })
+
+    await adapter.browser.closeBrowser()
+    expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('idle')
+
+    browserTopic.set({
+      status: 'paused_for_human',
+      mode: 'visible',
+      enabled: true,
+      url: 'https://login.example.com',
+      title: 'Sign in',
+      executableLabel: 'Chrome 132',
+      idleTimeoutMs: 900_000,
+      customCdpConfigured: false,
+      error: null,
+    })
+    expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('paused_for_human')
+
+    // 2. Live plugin inventory re-localizes immediately on locale switch without reload
+    await adapter.plugins.load()
+    expect(adapter.plugins.state.getSnapshot().plugins[0]?.title).toBe('星回独立浏览器')
+    expect(adapter.plugins.state.getSnapshot().plugins[0]?.description).toBe('内置无头与接管浏览器')
+
+    adapter.appearance.setLocale('en')
+    expect(adapter.plugins.state.getSnapshot().plugins[0]?.title).toBe('Apsis Browser')
+    expect(adapter.plugins.state.getSnapshot().plugins[0]?.description).toBe(
+      'Built-in browser automation',
+    )
+
+    // 3. Dispose cleans up SSE & locale listeners
+    adapter.dispose()
+    expect(browserTopic.listenerCount()).toBe(0)
+    expect(browserFormObs.listenerCount()).toBe(0)
+    expect(localeListeners.size).toBe(0)
+  })
+
+  it('5E-7 Codex regressions: atomic browser updateFields, SSE epoch vs stale GET, body abort on dispose, plugin load race, CLI ui-mode override, strict CDP ok', async () => {
+    const browserTopic = createTestObservable<unknown>(null)
+    const mutateSpy = vi.fn(async () => true)
+    const browserFormObs = createTestObservable({
+      status: 'ready' as const,
+      value: {
+        enabled: true,
+        defaultHeadless: true,
+        idleTimeoutMinutes: 15,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        executablePath: '',
+        customCdpUrl: '',
+      },
+      writable: true,
+    })
+
+    let resolveDelayedGet!: (res: Response) => void
+    let capturedBodyAbortSignal: AbortSignal | undefined
+    let resolveHangingJson!: (val: unknown) => void
+    let pluginCall = 0
+    let resolvePlugin1!: (val: unknown) => void
+    let resolvePlugin2!: (val: unknown) => void
+
+    const fetchMock = vi.fn((url: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(url)
+      if (target.includes('/api/apsis/browser/snapshot')) {
+        if (capturedBodyAbortSignal === undefined) {
+          capturedBodyAbortSignal = init?.signal ?? undefined
+          return new Promise<Response>(r => {
+            resolveDelayedGet = r
+          })
+        }
+        return Promise.resolve(
+          createJsonResponse({
+            status: 'idle',
+            mode: 'headless',
+            enabled: true,
+            idleTimeoutMs: 900_000,
+          }),
+        )
+      }
+      if (target.includes('/api/apsis/browser/actions')) {
+        // HTTP 200 `{}` MUST NOT report ok: true
+        return Promise.resolve(createJsonResponse({}))
+      }
+      if (target.includes('/api/apsis/ui-mode') && init?.method === 'POST') {
+        return Promise.resolve(
+          createJsonResponse({
+            ok: true,
+            result: {
+              mode: 'apsis',
+              requestedMode: 'native',
+              changed: true,
+              hotSwitched: false,
+              restartRequired: false,
+              overriddenByCliPatch: true,
+            },
+          }),
+        )
+      }
+      return Promise.resolve(createJsonResponse({}))
+    })
+
+    const coreClient: ApsisCoreInfraClientLike = {
+      store: createTestObservable<ApsisCoreInfraSnapshotLike | null>(null),
+      topicStore<T>(topic: string) {
+        if (topic === 'browser') return browserTopic as unknown as HostObservable<T | null>
+        return createTestObservable<T | null>(null)
+      },
+    }
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        get(name: string) {
+          if (name === 'apsisCoreInfraClient') return coreClient
+          return undefined
+        },
+        configForms: {
+          get(id: string) {
+            if (id === 'apsis-browser') {
+              return {
+                getSnapshot: browserFormObs.getSnapshot,
+                subscribe: browserFormObs.subscribe,
+                set: vi.fn(async () => true),
+                mutate: mutateSpy,
+              }
+            }
+            return undefined
+          },
+        },
+        remote: {
+          pluginManager: {
+            listPlugins: vi.fn(() => {
+              pluginCall += 1
+              return new Promise(r => {
+                if (pluginCall === 1) resolvePlugin1 = r
+                else resolvePlugin2 = r
+              }) as never
+            }),
+          },
+        },
+      },
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    })
+
+    // 1. Stale GET resolving after newer SSE MUST NOT overwrite paused_for_human
+    const slowGet = adapter.browser.refresh()
+    browserTopic.set({
+      status: 'paused_for_human',
+      mode: 'visible',
+      enabled: true,
+      idleTimeoutMs: 900_000,
+    })
+    expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('paused_for_human')
+    resolveDelayedGet(
+      createJsonResponse({
+        status: 'running',
+        mode: 'headless',
+        enabled: true,
+        idleTimeoutMs: 900_000,
+      }),
+    )
+    await slowGet
+    expect(adapter.browser.state.getSnapshot().snapshot?.status).toBe('paused_for_human')
+
+    // 2. Atomic updateFields rejects invalid customCdpUrl with zero writes, and batches valid fields via mutate()
+    await expect(
+      adapter.browser.updateFields!({ viewportWidth: 1440, customCdpUrl: 'ftp://invalid.test' }),
+    ).rejects.toThrow(/http|ws/i)
+    expect(mutateSpy).not.toHaveBeenCalled()
+
+    await adapter.browser.updateFields!({
+      viewportWidth: 1440,
+      viewportHeight: 900,
+      customCdpUrl: 'http://127.0.0.1:9222',
+    })
+    expect(mutateSpy).toHaveBeenCalledTimes(1)
+    expect(mutateSpy).toHaveBeenCalledWith([
+      { op: 'set', path: ['viewportWidth'], value: 1440 },
+      { op: 'set', path: ['viewportHeight'], value: 900 },
+      { op: 'set', path: ['customCdpUrl'], value: 'http://127.0.0.1:9222' },
+    ])
+
+    // 3. HTTP 200 `{}` on testRemoteCdp MUST return ok: false
+    const emptyRes = await adapter.browser.testRemoteCdp('http://127.0.0.1:9222')
+    expect(emptyRes.ok).toBe(false)
+
+    // 4. CLI-overridden ui-mode switch preserves mode: 'apsis' + overriddenByCliPatch: true
+    await adapter.appearance.switchToNativeUi()
+    expect(adapter.appearance.uiMode.getSnapshot()).toMatchObject({
+      status: 'ready',
+      mode: 'apsis',
+      requestedMode: 'native',
+      overriddenByCliPatch: true,
+    })
+
+    // 5. Concurrent loadPlugins: out-of-order older response MUST NOT roll back newer list
+    const load1 = adapter.plugins.load()
+    const load2 = adapter.plugins.load()
+    resolvePlugin2({
+      ok: true,
+      value: [{ entryId: 'new-plugin', moduleName: '@apsis-ai/new', enabled: true }],
+    })
+    await load2
+    expect(adapter.plugins.state.getSnapshot().plugins.map(p => p.id)).toEqual(['new-plugin'])
+    resolvePlugin1({
+      ok: true,
+      value: [{ entryId: 'old-plugin', moduleName: '@apsis-ai/old', enabled: true }],
+    })
+    await load1
+    expect(adapter.plugins.state.getSnapshot().plugins.map(p => p.id)).toEqual(['new-plugin'])
+
+    // 6. Hot-unload drops form from ready -> writable becomes false & snapshot refreshes
+    browserFormObs.set({ status: 'unavailable' as never, value: {} as never, writable: true })
+    expect(adapter.browser.state.getSnapshot().writable).toBe(false)
+
+    // 7. Disposing adapter aborts adapter-lifetime signal (even during pending body reads) and blocks further writes
+    let markJsonStarted!: () => void
+    const jsonStarted = new Promise<void>(r => {
+      markJsonStarted = r
+    })
+    const fakeHangingResp = {
+      ok: true,
+      status: 200,
+      json: () => {
+        markJsonStarted()
+        return new Promise(r => {
+          resolveHangingJson = r
+        })
+      },
+    } as unknown as Response
+    fetchMock.mockImplementationOnce((_u, init) => {
+      capturedBodyAbortSignal = init?.signal ?? undefined
+      return Promise.resolve(fakeHangingResp)
+    })
+    const hangingRefresh = adapter.browser.refresh()
+    await jsonStarted
+    expect(capturedBodyAbortSignal?.aborted).toBe(false)
+    adapter.dispose()
+    expect(capturedBodyAbortSignal?.aborted).toBe(true)
+    resolveHangingJson({})
+    await hangingRefresh
+    await expect(adapter.browser.updateField('enabled', false)).rejects.toThrow(/disposed/i)
+  })
 })

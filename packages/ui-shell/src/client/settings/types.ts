@@ -29,24 +29,30 @@ import type { StorageLike } from '../shell/layout-store.js'
 // ---------------------------------------------------------------------------
 
 export type SettingsSectionId =
+  | 'general'
   | 'appearance'
+  | 'hotkeys'
   | 'models'
   | 'web'
+  | 'browser'
   | 'memory'
   | 'triggers'
   | 'budget'
-  | 'hotkeys'
   | 'plugins'
+  | 'system'
 
 export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = Object.freeze([
+  'general',
   'appearance',
+  'hotkeys',
   'models',
   'web',
+  'browser',
   'memory',
   'triggers',
   'budget',
-  'hotkeys',
   'plugins',
+  'system',
 ])
 
 export type MockSettingsScenario =
@@ -245,8 +251,10 @@ export interface SettingsMotionState {
 export interface SettingsUiModeState {
   readonly status: 'idle' | 'loading' | 'ready' | 'switching' | 'error'
   readonly mode: 'apsis' | 'native'
+  readonly requestedMode?: 'apsis' | 'native'
   readonly hotSwitchAvailable: boolean
   readonly overriddenByCliPatch: boolean
+  readonly restartRequired?: boolean
   readonly error: string | null
 }
 
@@ -441,6 +449,78 @@ export interface SettingsWebSectionAdapter {
     readonly query?: string
     readonly llmProvider?: string
   }): Promise<ApsisWebSearchTestResultLike>
+}
+
+// ---------------------------------------------------------------------------
+// Section 3.5 (Step 5C / W-16): Standalone Browser (`@apsis-ai/browser`)
+// ---------------------------------------------------------------------------
+
+export type SettingsBrowserStatus = 'idle' | 'starting' | 'running' | 'paused_for_human' | 'error'
+export type SettingsBrowserRunMode = 'headless' | 'visible' | 'remote_cdp'
+
+export interface SettingsBrowserFormValues {
+  readonly enabled: boolean
+  readonly defaultHeadless: boolean
+  readonly idleTimeoutMinutes: number
+  readonly viewportWidth: number
+  readonly viewportHeight: number
+  readonly executablePath: string
+  readonly customCdpUrl: string
+}
+
+export interface SettingsBrowserSnapshotLike {
+  readonly status: SettingsBrowserStatus
+  readonly mode: SettingsBrowserRunMode
+  readonly enabled: boolean
+  readonly activeTabId: string | null
+  readonly url: string
+  readonly title: string
+  readonly viewport: { readonly width: number; readonly height: number }
+  readonly tabs: readonly {
+    readonly id: string
+    readonly title: string
+    readonly url: string
+    readonly active: boolean
+  }[]
+  readonly pausedForHuman: boolean
+  readonly pauseReason: string | null
+  readonly idleTimeoutMs: number
+  readonly idleExpiresAt: number | null
+  readonly customCdpConfigured: boolean
+  readonly executableLabel: string | null
+  readonly lastFrameSeq: number
+  readonly lastActivityAt: number | null
+  readonly error: string | null
+}
+
+export interface SettingsBrowserCdpTestResult {
+  readonly ok: boolean
+  readonly browser?: string
+  readonly protocolVersion?: string
+  readonly targetsCount?: number
+  readonly summary?: string
+  readonly error?: string
+}
+
+export interface SettingsBrowserState {
+  readonly available: boolean
+  readonly status: 'idle' | 'loading' | 'ready' | 'error'
+  readonly writable: boolean
+  readonly error: string | null
+  readonly snapshot: SettingsBrowserSnapshotLike | null
+  readonly formValues: SettingsBrowserFormValues
+}
+
+export interface SettingsBrowserSectionAdapter {
+  readonly state: HostObservable<SettingsBrowserState>
+  refresh(): Promise<void>
+  updateField<K extends keyof SettingsBrowserFormValues>(
+    field: K,
+    value: SettingsBrowserFormValues[K],
+  ): Promise<void>
+  updateFields?(patch: Partial<SettingsBrowserFormValues>): Promise<void>
+  testRemoteCdp(cdpUrl?: string): Promise<SettingsBrowserCdpTestResult>
+  closeBrowser(): Promise<void>
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +895,7 @@ export interface ApsisSettingsAdapter {
   readonly appearance: SettingsAppearanceSectionAdapter
   readonly models: SettingsModelsSectionAdapter
   readonly web: SettingsWebSectionAdapter
+  readonly browser: SettingsBrowserSectionAdapter
   readonly memory: SettingsMemorySectionAdapter
   readonly triggers: SettingsTriggersSectionAdapter
   readonly budget: SettingsBudgetSectionAdapter

@@ -134,7 +134,7 @@ export function ApsisAttachMenu({
   mode = APSIS_ATTACH_MENU_DEFAULTS.mode,
   gooeyBlurPx = APSIS_ATTACH_MENU_DEFAULTS.gooeyBlurPx,
   reducedMotion: reducedMotionOverride,
-  triggerLabel = '添加附件',
+  triggerLabel = 'Attach',
   disabled = false,
   className,
 }: ApsisAttachMenuProps) {

@@ -231,11 +231,13 @@ function extractCompactTriggerWakeLabel(messages: readonly Message[]): string {
     if (typeof src.wakeKind === 'string' && src.wakeKind.trim()) {
       parts.push(src.wakeKind.trim())
     }
+    // Prefer trusted configured `ruleName` over legacy `label` so untrusted webhook/probe summaries
+    // never bypass `<untrusted-trigger-data>` into cross-session `HANDOFF.md` / system prompts.
     const label =
-      typeof src.label === 'string' && src.label.trim()
-        ? src.label.trim()
-        : typeof src.ruleName === 'string' && src.ruleName.trim()
-          ? src.ruleName.trim()
+      typeof src.ruleName === 'string' && src.ruleName.trim()
+        ? src.ruleName.trim()
+        : typeof src.label === 'string' && src.label.trim()
+          ? src.label.trim()
           : ''
     if (label && !parts.includes(label)) {
       parts.push(label)

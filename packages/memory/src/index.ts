@@ -6581,11 +6581,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         : ''
 
       const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by the user.
-Read your current self-cognition and core memory, reflect genuinely from your own perspective, and output ONLY valid JSON:
+Read your current self-cognition and core memory, reflect genuinely from your own perspective, and output ONLY valid JSON.
+Write both "feedback" and "revisedContent" (when provided) in the exact same language and script as the draft (preserving mixed-language wording and verbatim quotes; never translate):
 {
   "decision": "approve" | "suggest_revision" | "decline",
-  "feedback": "Your candid first-person feedback in the same language as the draft",
-  "revisedContent": "Optional counter-wording if decision is suggest_revision"
+  "feedback": "Your candid first-person feedback in the same language and script as the draft",
+  "revisedContent": "Optional counter-wording in the same language and script as the draft if decision is suggest_revision"
 }`
 
       const userPrompt = [

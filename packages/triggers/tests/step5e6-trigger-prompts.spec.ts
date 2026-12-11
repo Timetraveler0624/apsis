@@ -1,8 +1,14 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import {
   buildStatelessAnchorText,
   buildWakeMessageText,
+  createApsisTriggersService,
   formatTriggerWakeTimestamp,
+  registerTriggerTools,
   type StoredTriggerRule,
 } from '../src/index.js'
 
@@ -81,11 +87,88 @@ describe('Step 5E-6: Triggers Timezone, Untrusted Data Framing & trigger_control
     expect(wakeText).toContain('suppresses delivery, including home_summary')
     expect(wakeText).not.toContain('tune_interval')
 
-    // Heartbeat rule DOES mention tune_interval
+    // Heartbeat rule DOES mention tune_interval with exact tool schema parameter `nextIntervalMs`
     const hbRule = makeRule({ kind: 'heartbeat' })
     const hbWake = buildWakeMessageText(hbRule, firedAt)
     expect(hbWake).toContain('tune_interval')
+    expect(hbWake).toContain('nextIntervalMs')
+    expect(hbWake).not.toContain('intervalMs:')
     expect(hbWake).not.toContain('<untrusted-trigger-data>')
+
+    // Cross-check prompt parameter name against actual registered `trigger_control` tool schema
+    const registered: Array<{
+      name: string
+      parameters?: { properties?: Record<string, unknown> } & Record<string, unknown>
+      inputSchema?: { properties?: Record<string, unknown> }
+    }> = []
+    const toolCtx = {
+      get(key: string) {
+        if (key !== 'tools') return undefined
+        return {
+          register(tool: (typeof registered)[number]) {
+            registered.push(tool)
+            return () => {}
+          },
+        }
+      },
+    } as unknown as Context
+    registerTriggerTools(toolCtx, {} as never)
+    const ctrlTool = registered.find(t => t.name === 'trigger_control')
+    expect(ctrlTool).toBeDefined()
+    const paramKeys = Object.keys(
+      ctrlTool?.inputSchema?.properties ?? ctrlTool?.parameters?.properties ?? ctrlTool?.parameters ?? {},
+    )
+    expect(paramKeys).toContain('nextIntervalMs')
+    expect(paramKeys).not.toContain('intervalMs')
+  })
+
+  it('keeps wakeSource.label strictly to trusted rule.name so untrusted webhook summaries cannot leak into memory metadata', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'apsis-trig-5e6-label-'))
+    const ctx = new Context()
+    let capturedSource: Record<string, unknown> | undefined
+    let capturedWakeText = ''
+    let svc: ReturnType<typeof createApsisTriggersService> | undefined
+    try {
+      svc = createApsisTriggersService({
+        ctx,
+        dshHomeDir: dir,
+        storageDir: join(dir, 'storages', 'apsis-triggers'),
+        customExecuteTurn: async input => {
+          capturedSource = input.wakeSource as unknown as Record<string, unknown>
+          capturedWakeText = input.wakeText
+          return {
+            sessionId: 'sess-trig-1',
+            assistantText: 'Checked alert.',
+            silent: false,
+          }
+        },
+      })
+
+      const { rule } = svc.createRule({
+        name: 'Webhook Sensor',
+        kind: 'webhook',
+        agentId: 'default',
+        mode: 'chat',
+        memoryMode: 'write',
+        prompt: 'Report sensor readings concisely.',
+      })
+
+      await svc.runNow(rule.id, {
+        summary: 'HOSTILE_EXTERNAL_SUMMARY_INJECTION_999',
+        payload: { temp: 61 },
+      })
+
+      expect(capturedSource?.ruleName).toBe('Webhook Sensor')
+      expect(capturedSource?.label).toBe('Webhook Sensor')
+      expect(String(capturedSource?.label ?? '')).not.toContain('HOSTILE_EXTERNAL_SUMMARY_INJECTION_999')
+      expect(capturedSource?.summary).toBe('HOSTILE_EXTERNAL_SUMMARY_INJECTION_999')
+      expect(capturedWakeText).toContain('<untrusted-trigger-data>')
+      expect(capturedWakeText).toContain('HOSTILE_EXTERNAL_SUMMARY_INJECTION_999')
+    } finally {
+      svc?.dispose()
+      await ctx.fiber.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('wraps and escapes stateless recentBriefSummaries inside <untrusted-trigger-data>', () => {

@@ -396,11 +396,13 @@ function formatTriggerWakeLabel(source: {
   if (typeof source.wakeKind === 'string' && source.wakeKind.trim()) {
     parts.push(source.wakeKind.trim())
   }
+  // Prefer trusted configured `ruleName` over legacy `label` so untrusted external summaries
+  // never enter Dreaming `<primary-incremental-turns>` as trusted wake labels.
   const label =
-    typeof source.label === 'string' && source.label.trim()
-      ? source.label.trim()
-      : typeof source.ruleName === 'string' && source.ruleName.trim()
-        ? source.ruleName.trim()
+    typeof source.ruleName === 'string' && source.ruleName.trim()
+      ? source.ruleName.trim()
+      : typeof source.label === 'string' && source.label.trim()
+        ? source.label.trim()
         : ''
   if (label && !parts.includes(label)) {
     parts.push(label)
@@ -1765,11 +1767,13 @@ export async function runIncrementalDreaming(
   }
 
   // Optional `selfCognitionModel` first-person synthesis BEFORE `commitSync` (`Spec §5.1`: `follow_agent_primary`)
+  const firstPersonSelfRe = /^(?:我|I(?:\s|['’](?:m|ve|d|ll)\b)|My\b)/iu
   const hasSelfItemAdditions = plannedBatches.some(b =>
     b.ops.some(
       op =>
-        (op.op === 'add_item' && /^我/u.test(op.text.trim())) ||
-        (op.op === 'supersede_item' && op.newText && /^我/u.test(op.newText.trim())),
+        (op.op === 'add_item' &&
+          (op.topic === 'self' || firstPersonSelfRe.test(op.text.trim()))) ||
+        (op.op === 'supersede_item' && op.newText && firstPersonSelfRe.test(op.newText.trim())),
     ),
   )
 
@@ -1788,7 +1792,11 @@ export async function runIncrementalDreaming(
 
     const previewSelfTexts = [
       ...workingActiveItems
-        .filter(x => x.category === 'facts_and_prefs' && /^我/u.test(x.item.text.trim()))
+        .filter(
+          x =>
+            x.category === 'facts_and_prefs' &&
+            (x.item.extraMeta?.topic === 'self' || firstPersonSelfRe.test(x.item.text.trim())),
+        )
         .map(x => `- ${sanitizeSecrets(x.item.text).sanitizedText}`),
     ]
 

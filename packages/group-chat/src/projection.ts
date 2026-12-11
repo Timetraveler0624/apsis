@@ -439,7 +439,7 @@ export function buildGroupStageInstructions(
       '- Never speak on behalf of other participants or fabricate their replies.',
       '- Do not guess or assume which other participants are human versus AI.',
       '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
-      '- This group chat is a text-only conversation room without local file, terminal, or workspace editing tools.',
+      '- This group chat is a conversation-only room without local file, terminal, or workspace editing tools; rely on the dialogue and any attachments provided in this request.',
       '- Speak naturally and concisely, adding your own perspective instead of repeating what another participant already covered.',
     ].join('\n')
   }
@@ -467,7 +467,7 @@ export function buildGroupStageInstructions(
     '- Respond directly in your own voice. Do NOT prepend your own `[Name]:` label to the start of your reply.',
     '- Never speak on behalf of other participants or fabricate their replies.',
     '- Keep your private memory private unless you intentionally choose to mention something relevant in conversation.',
-    '- This group chat is a text-only conversation room without local file, terminal, or workspace editing tools.',
+    '- This group chat is a conversation-only room without local file, terminal, or workspace editing tools; rely on the dialogue and any attachments provided in this request.',
     '- Speak naturally and concisely, adding your own perspective instead of repeating what another participant already covered.',
   ].join('\n')
 }

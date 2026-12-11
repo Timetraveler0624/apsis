@@ -211,6 +211,11 @@ function compactionFinishError(finish: FinishReason): Error | undefined {
       error.code = 'MAX_TOKENS'
       return error
     }
+    case 'tool-calls':
+      return new LlmError(
+        'compaction summarization attempted tool calls instead of returning a checkpoint',
+        'UNSUPPORTED_CONTENT',
+      )
     default:
       return undefined
   }
@@ -221,6 +226,9 @@ function extractSafeSummaryTextBlocks(
 ): Array<Extract<ContentBlock, { type: 'text' }>> {
   if (contentHasImage(blocks)) {
     throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
+  }
+  if (blocks.some(block => block.type === 'tool-call')) {
+    throw new LlmError('compaction summary cannot contain tool-call output', 'UNSUPPORTED_CONTENT')
   }
   return blocks.filter(
     (block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text',

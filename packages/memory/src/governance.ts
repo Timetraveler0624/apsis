@@ -446,7 +446,11 @@ export function regenerateAgentDerivedPagesSync(options: {
 
   // 2. `cognition/self.md`
   if (targetPages.has('self')) {
-    const selfItems = activeFacts.filter(i => /^我/u.test(i.text.trim()) || i.extraMeta?.topic === 'self')
+    const selfItems = activeFacts.filter(
+      i =>
+        /^(?:我|I(?:\s|['’](?:m|ve|d|ll)\b)|My\b)/iu.test(i.text.trim()) ||
+        i.extraMeta?.topic === 'self',
+    )
     writeDerivedPageWithBaseline(paths.selfCognitionFile, cur =>
       renderSelfCognitionDerivedMarkdown(
         cur,

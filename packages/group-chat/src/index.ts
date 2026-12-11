@@ -5189,7 +5189,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!rewritten) {
         throw new Error('group-chat compaction guard rejected non-array message payload')
       }
-      if (!Object.isFrozen(options)) {
+      const canAssignProp = (obj: object, prop: string): boolean => {
+        const desc = Object.getOwnPropertyDescriptor(obj, prop)
+        if (desc) {
+          return Boolean(desc.writable || typeof desc.set === 'function')
+        }
+        return Object.isExtensible(obj)
+      }
+      if (canAssignProp(options, 'system') && canAssignProp(options, 'messages')) {
         options.system = rewritten.system
         options.messages = rewritten.messages
         return next()
@@ -5200,7 +5207,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       ).get('llm')
       if (!llmSvc || typeof llmSvc.stream !== 'function') {
-        throw new Error('group-chat compaction guard cannot forward frozen options without llm service')
+        throw new Error('group-chat compaction guard cannot forward non-writable options without llm service')
       }
       const cloned = {
         ...options,

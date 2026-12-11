@@ -36,7 +36,9 @@ function truncateLine(text: string, maxChars: number): string {
 
 /**
  * Pure deterministic fallback summarizer for `handoffToTaskSession`:
- * extracts recent genuine user/assistant dialogue turns while filtering out internal recall/catalog injections.
+ * preserves the latest active `compact-checkpoint` (so compacted long-chat goals and
+ * constraints survive handoff) followed by recent genuine user/assistant dialogue turns,
+ * while filtering out internal recall/catalog/notice injections.
  */
 export function buildDeterministicChatSummary(
   messages: readonly Message[],
@@ -45,11 +47,21 @@ export function buildDeterministicChatSummary(
   const maxEntries = Math.max(2, (options.maxTurns ?? 6) * 2)
   const maxChars = Math.max(300, options.maxTotalChars ?? 1600)
 
+  let latestCheckpoint = ''
   const dialogue: { readonly role: 'User' | 'Assistant'; readonly text: string }[] = []
   for (const msg of messages) {
     if (!msg || typeof msg !== 'object') continue
     if (msg.role === 'user') {
       const srcKind = (msg.source as { kind?: string } | undefined)?.kind
+      if (srcKind === 'compact-checkpoint') {
+        const rawCheckpoint = extractTextFromBlocks(msg.content)
+          .replace(/<\/?compacted-summary>/gi, '')
+          .trim()
+        if (rawCheckpoint) {
+          latestCheckpoint = rawCheckpoint
+        }
+        continue
+      }
       if (srcKind && srcKind !== 'user' && srcKind !== 'retry') continue
       const text = extractTextFromBlocks(msg.content)
       if (text) dialogue.push({ role: 'User', text })
@@ -59,13 +71,20 @@ export function buildDeterministicChatSummary(
     }
   }
 
-  if (dialogue.length === 0) {
+  if (dialogue.length === 0 && !latestCheckpoint) {
     return 'Handoff from previous chat session (no prior dialogue messages recorded).'
   }
 
-  const tail = dialogue.slice(-maxEntries)
   const lines: string[] = []
   let usedChars = 0
+  if (latestCheckpoint) {
+    const checkpointBudget = dialogue.length > 0 ? Math.min(800, Math.floor(maxChars * 0.5)) : maxChars
+    const checkpointLine = `- **Prior Context (Compacted)**: ${truncateLine(latestCheckpoint, checkpointBudget)}`
+    lines.push(checkpointLine)
+    usedChars += checkpointLine.length + 1
+  }
+
+  const tail = dialogue.slice(-maxEntries)
   for (const entry of tail) {
     const line = `- **${entry.role}**: ${truncateLine(entry.text, 280)}`
     if (usedChars + line.length > maxChars && lines.length > 0) break

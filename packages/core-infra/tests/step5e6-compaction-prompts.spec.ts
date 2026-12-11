@@ -96,7 +96,7 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
   it('replays prefix + tools verbatim, injects mode-specific directive, caps maxTokens, honors "" override, and enforces MAX_TOKENS & image rejection', async () => {
     const ctx = new Context()
     const captured: GenerateOptions[] = []
-    let nextStreamMode: 'ok' | 'max-tokens' | 'image' = 'ok'
+    let nextStreamMode: 'ok' | 'max-tokens' | 'image' | 'tool-calls' | 'tool-call-block' = 'ok'
 
     ctx.provide('sessions', { get: () => undefined, list: () => [] } as never)
     ctx.provide('tokenMeter', { measure: () => ({ totalTokens: 0, nodes: [] }) } as never)
@@ -107,19 +107,115 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
       stream: (opts: GenerateOptions) => {
         captured.push(opts)
         if (nextStreamMode === 'max-tokens') {
+          if (nextStreamMode === 'tool-calls') {
           return streamChunks([
+            { type: 'text-delta', index: 0, text: 'I will check the docs first.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-1',
+                name: 'read',
+                arguments: '{"path":"README.md"}',
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'tool-calls' } },
+          ])
+        }
+        if (nextStreamMode === 'tool-call-block') {
+          return streamChunks([
+            { type: 'text-delta', index: 0, text: 'Let me inspect that.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-2',
+                name: 'grep',
+                arguments: '{"pattern":"foo"}',
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'stop' } },
+          ])
+        }
+        return streamChunks([
             { type: 'text-delta', index: 0, text: 'partial' },
             { type: 'finish', reason: { kind: 'max-tokens' } },
           ])
         }
         if (nextStreamMode === 'image') {
+          if (nextStreamMode === 'tool-calls') {
           return streamChunks([
+            { type: 'text-delta', index: 0, text: 'I will check the docs first.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-1',
+                name: 'read',
+                arguments: '{"path":"README.md"}',
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'tool-calls' } },
+          ])
+        }
+        if (nextStreamMode === 'tool-call-block') {
+          return streamChunks([
+            { type: 'text-delta', index: 0, text: 'Let me inspect that.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-2',
+                name: 'grep',
+                arguments: '{"pattern":"foo"}',
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'stop' } },
+          ])
+        }
+        return streamChunks([
             {
               type: 'block-end',
               index: 0,
               block: {
                 type: 'image',
                 attachment: { attachmentId: 'att-1' as never, mediaType: 'image/png', bytes: 10 },
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'stop' } },
+          ])
+        }
+        if (nextStreamMode === 'tool-calls') {
+          return streamChunks([
+            { type: 'text-delta', index: 0, text: 'I will check the docs first.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-1',
+                name: 'read',
+                arguments: '{"path":"README.md"}',
+              },
+            } as unknown as StreamChunk,
+            { type: 'finish', reason: { kind: 'tool-calls' } },
+          ])
+        }
+        if (nextStreamMode === 'tool-call-block') {
+          return streamChunks([
+            { type: 'text-delta', index: 0, text: 'Let me inspect that.' },
+            {
+              type: 'block-end',
+              index: 1,
+              block: {
+                type: 'tool-call',
+                id: 'call-2',
+                name: 'grep',
+                arguments: '{"pattern":"foo"}',
               },
             } as unknown as StreamChunk,
             { type: 'finish', reason: { kind: 'stop' } },
@@ -224,6 +320,17 @@ describe('Step 5E-6: Mode-Aware Multilingual Single-Chat Compaction', () => {
 
     // 4. Image output throws UNSUPPORTED_CONTENT
     nextStreamMode = 'image'
+    await expect(invokeSummarize({ messages: prefixMessages }, taskAgent)).rejects.toMatchObject({
+      code: 'UNSUPPORTED_CONTENT',
+    })
+
+    // 5. Tool-call finish or tool-call output blocks MUST be rejected so transitional text cannot overwrite history
+    nextStreamMode = 'tool-calls'
+    await expect(invokeSummarize({ messages: prefixMessages }, taskAgent)).rejects.toMatchObject({
+      code: 'UNSUPPORTED_CONTENT',
+    })
+
+    nextStreamMode = 'tool-call-block'
     await expect(invokeSummarize({ messages: prefixMessages }, taskAgent)).rejects.toMatchObject({
       code: 'UNSUPPORTED_CONTENT',
     })

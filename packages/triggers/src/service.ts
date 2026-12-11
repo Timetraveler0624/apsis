@@ -263,10 +263,9 @@ function isSessionApprovalNever(ctx: Context, session: Session | undefined): boo
   return false
 }
 
-function buildWakeLabel(kind: TriggerKind, ruleName: string, summary?: string): string {
-  const detail = summary?.trim()
-  if (detail) return detail.slice(0, 120)
-  return ruleName
+function buildWakeLabel(_kind: TriggerKind, ruleName: string): string {
+  const clean = ruleName.trim()
+  return clean ? clean.slice(0, 120) : 'trigger'
 }
 
 const MAX_UNTRUSTED_SUMMARY_CHARS = 1000
@@ -383,7 +382,7 @@ export function buildWakeMessageText(
   ]
   if (rule.kind === 'heartbeat') {
     noteParts.push(
-      'For heartbeat pacing adjustments, you may optionally call trigger_control({ action: "tune_interval", intervalMs: ... }).',
+      'For heartbeat pacing adjustments, you may optionally call trigger_control({ action: "tune_interval", nextIntervalMs: ... }).',
     )
   }
   lines.push(noteParts.join(' '))
@@ -1290,7 +1289,7 @@ export function createApsisTriggersService(
         ruleName: rule.name,
         runId,
         wakeKind: effectiveKind,
-        label: buildWakeLabel(effectiveKind, rule.name, wakeSummary),
+        label: buildWakeLabel(effectiveKind, rule.name),
         firedAt,
         ...(wakeSummary ? { summary: wakeSummary } : {}),
       }

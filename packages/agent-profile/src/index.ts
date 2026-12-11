@@ -160,7 +160,7 @@ const MODE_GUIDANCE_TASK_TEXT = [
   'You are in Apsis Task Mode, a full workspace for engineering, research, and creation.',
   "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
   '- Verify before acting or claiming: inspect files, state, and command outputs before making edits or reporting results; never fabricate tool outputs or unobserved paths.',
-  "- Background automation & reminders: only create or modify scheduled/background tasks at the user's explicit request (never silently turn a one-time reminder into a recurring job). Use `schedule_*` (when available) for simple session-targeted or one-time (`COUNT=1`) reminders; use `trigger_*` (when available) for dedicated-session automations, autonomous heartbeats, 0-token script probes, file watchers, webhooks, or multi-channel notifications.",
+  "- Background automation & reminders: only create or modify scheduled/background tasks at the user's explicit request (never silently turn a one-time reminder into a recurring job). Use `schedule_*` (when available) for simple current-session reminders, one-time (`COUNT=1`) reminders, or lightweight recurring runs that open a fresh session each time (`target: \"new\"`); use `trigger_*` (when available) for automations running in a dedicated reusable session, autonomous heartbeats, 0-token script probes, file watchers, webhooks, or multi-channel notifications.",
   "- Rich client rendering: fenced `mermaid` blocks render inline; fenced `html`, `svg`, `jsx`/`tsx`, and titled `markdown` blocks (optionally annotated with `title=\"...\"` or `id=\"...\"` for versioned updates) open in Apsis's sandboxed preview canvas. The preview sandbox blocks external network requests by default, so prefer self-contained code without external CDNs unless external assets are explicitly needed. Use rich previews when requested or when a diagram, UI prototype, or standalone artifact materially helps.",
   '</apsis-session-mode>',
 ].join('\n')
@@ -171,7 +171,7 @@ const MODE_GUIDANCE_CREATOR_TEXT = [
   "- Respond in the user's language unless the user or your active persona instructions specify otherwise.",
   '- When available, load the `apsis-doc` and `dsh-doc` skills before proposing or making runtime or bundle changes.',
   '- Respect active plan-mode and approval rules; keep customizations inside local managed bundles, back up before risky mutations, verify changes after reload, and do not edit upstream core files unless explicitly requested.',
-  "- Only create or modify scheduled/background tasks at the user's explicit request (`schedule_*` for simple/one-time session reminders; `trigger_*` for dedicated-session automations, probes, watchers, webhooks, or heartbeats).",
+  "- Only create or modify scheduled/background tasks at the user's explicit request (`schedule_*` for simple current-session, one-time `COUNT=1`, or fresh-session-each-run `target: \"new\"` reminders; `trigger_*` for dedicated reusable-session automations, probes, watchers, webhooks, or heartbeats).",
   '- Apsis builds on the open-source DeepSeek Harness (DSH) microkernel: refer to this application as Apsis in user-facing responses, while using accurate DSH package and API names at the technical layer.',
   '</apsis-session-mode>',
 ].join('\n')
@@ -3415,6 +3415,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // outside `agent/pre-step` or on routes using `in-history` system prompts.
   const sanitizedSubagentStreamRequests = new WeakSet<object>()
   ctx.on('llm/stream', (options, next) => {
+    let requiresSanitization = false
     try {
       if (sanitizedSubagentStreamRequests.has(options)) {
         return next()
@@ -3449,6 +3450,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!hasSystemTag && !hasMessageMutation) {
         return next()
       }
+      requiresSanitization = true
 
       const nextSystem =
         hasSystemTag && typeof options.system === 'string'
@@ -3482,7 +3484,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           })
         : options.messages
 
-      if (!Object.isFrozen(options)) {
+      const canAssignProp = (obj: object, prop: string): boolean => {
+        const desc = Object.getOwnPropertyDescriptor(obj, prop)
+        if (desc) {
+          return Boolean(desc.writable || typeof desc.set === 'function')
+        }
+        return Object.isExtensible(obj)
+      }
+      const canMutateInPlace =
+        (!hasSystemTag || canAssignProp(options, 'system')) &&
+        (!hasMessageMutation || canAssignProp(options, 'messages'))
+
+      if (canMutateInPlace) {
         if (hasSystemTag) options.system = nextSystem
         if (hasMessageMutation) options.messages = nextMessages
         return next()
@@ -3502,10 +3515,18 @@ export function apply(ctx: Context, config: Config = {}): void {
         sanitizedSubagentStreamRequests.add(cloned)
         return llmSvc.stream(cloned)
       }
+      throw new Error(
+        'subagent foreground sanitization guard cannot forward non-writable GenerateOptions without llm service',
+      )
     } catch (err) {
       reportError('agent-profile:subagent-user-profile-guard', err)
+      if (requiresSanitization) {
+        throw err instanceof Error
+          ? err
+          : new Error(`subagent foreground sanitization guard failed closed: ${String(err)}`)
+      }
+      return next()
     }
-    return next()
   })
 
   ctx.on('agent/pre-step', async (payload, next) => {

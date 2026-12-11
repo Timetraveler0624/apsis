@@ -34,7 +34,7 @@ afterEach(() => {
 })
 
 describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channel Guard', () => {
-  it('uses neutral "other AI participants" wording and injects text-only + concise etiquette in both normal and hideHumanIdentity modes', () => {
+  it('uses neutral "other AI participants" wording and accurate attachment-compatible room etiquette in both normal and hideHumanIdentity modes', () => {
     const roster = [
       { agentId: 'alpha', displayName: 'Alpha', bio: 'Systems engineer', enabled: true },
       { agentId: 'beta', displayName: 'Beta', bio: 'Visual artist', enabled: true },
@@ -57,7 +57,10 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
     })
     expect(normal.system).toContain('other AI participants')
     expect(normal.system).not.toContain('other AI companions')
-    expect(normal.system).toContain('text-only conversation room without local file, terminal, or workspace editing tools')
+    expect(normal.system).toContain(
+      'conversation-only room without local file, terminal, or workspace editing tools',
+    )
+    expect(normal.system).not.toContain('text-only conversation room')
     expect(normal.system).toContain('Speak naturally and concisely')
 
     const hidden = projectMessagesForSpeaker({
@@ -70,7 +73,10 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
       hideHumanIdentity: true,
       groupId: 'grp-hidden',
     })
-    expect(hidden.system).toContain('text-only conversation room without local file, terminal, or workspace editing tools')
+    expect(hidden.system).toContain(
+      'conversation-only room without local file, terminal, or workspace editing tools',
+    )
+    expect(hidden.system).not.toContain('text-only conversation room')
     expect(hidden.system).toContain('Speak naturally and concisely')
     expect(hidden.system).not.toContain('other AI companions')
   })
@@ -84,8 +90,7 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
     expect(prompt.system).toContain('same language and script as the public transcript')
     expect(prompt.system).toContain('Never translate')
     expect(prompt.system).toContain('"Alex", "Alpha (@alpha)", "Beta (@beta)"')
-    expect(prompt.system).not.toContain('Liora (@liora)')
-    expect(prompt.system).not.toContain('Clair (@clair)')
+    expect(prompt.system).not.toContain('"Charlie')
   })
 
   it('handles frozen compaction GenerateOptions by cloning/re-dispatching neutral transcript and fails closed on rewrite errors', async () => {
@@ -173,7 +178,27 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
     expect(deliveredBody).toContain('Public hello from human')
     expect(deliveredBody).not.toContain('TOP_SECRET_PRIVATE_RECALL')
 
-    // 2. Malformed non-array messages MUST fail closed (never forward un-neutralized request)
+    // 2. Sealed GenerateOptions without an existing `system` property MUST clone/re-dispatch cleanly
+    const sealedOptions = Object.seal({
+      provider: 'deepseek',
+      model: 'deepseek-v4.1-flash-max',
+      sessionId: created.sessionId as SessionId,
+      purpose: 'compaction',
+      messages: [
+        createUserMessage({
+          content: [{ type: 'text', text: 'Sealed public hello' }],
+          source: { kind: 'user' },
+        }),
+      ],
+    }) as unknown as GenerateOptions
+
+    for await (const _c of (ctx.get('llm') as { stream(o: GenerateOptions): AsyncIterable<StreamChunk> }).stream(sealedOptions)) {
+      // drain
+    }
+    expect(forwardedRequests).toHaveLength(2)
+    expect(forwardedRequests[1]!.system).toContain('strictly neutral third-party meeting recorder')
+
+    // 3. Malformed non-array messages MUST fail closed (never forward un-neutralized request)
     const malformedOptions = Object.freeze({
       provider: 'deepseek',
       model: 'deepseek-v4.1-flash-max',
@@ -184,7 +209,7 @@ describe('Step 5E-6: Group Chat Prompt Alignment & Frozen Compaction Side-Channe
     expect(() =>
       (ctx.get('llm') as { stream(o: GenerateOptions): unknown }).stream(malformedOptions),
     ).toThrow(/rejected non-array message payload/i)
-    expect(forwardedRequests).toHaveLength(1)
+    expect(forwardedRequests).toHaveLength(2)
 
     await ctx.fiber.dispose()
   })

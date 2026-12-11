@@ -202,24 +202,24 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
 
     // Custom agent with SOUL.md + User Persona: exact boilerplate stripped, ordering 100 -> 150 -> 200!
     ctx.apsisAgentProfile.createProfile({
-      agentId: 'liora',
-      displayName: 'Liora',
+      agentId: 'nova',
+      displayName: 'Nova',
     })
     ctx.apsisAgentProfile.writeManagedPersona(
-      'liora',
-      'I am Liora. Keep {{literal}} untouched.',
+      'nova',
+      'I am Nova. Keep {{literal}} untouched.',
     )
     ctx.apsisAgentProfile.createUserPersona({
       personaId: 'owner',
-      displayName: 'Dango',
+      displayName: 'Alex',
       bio: 'Prefers concise answers.',
     })
     ctx.apsisAgentProfile.setActiveUserPersona('owner')
 
-    await ctx.apsisAgentProfile.bindSessionToAgent(customTask.session, 'liora', {
+    await ctx.apsisAgentProfile.bindSessionToAgent(customTask.session, 'nova', {
       preservePreset: true,
     })
-    await ctx.apsisAgentProfile.bindSessionToAgent(customCreator.session, 'liora', {
+    await ctx.apsisAgentProfile.bindSessionToAgent(customCreator.session, 'nova', {
       preservePreset: true,
     })
 
@@ -228,10 +228,11 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       scope: customTask.agent,
     } as never)
     const taskPrompt = renderPrompt(taskAssembly)
-    expect(taskPrompt).toContain('I am Liora. Keep {{literal}} untouched.')
+    expect(taskPrompt).toContain('I am Nova. Keep {{literal}} untouched.')
     expect(taskPrompt).not.toContain('You are a capable, honest AI assistant in Apsis')
     expect(taskPrompt).toContain('<apsis-session-mode mode="task">')
     expect(taskPrompt).toContain('schedule_*')
+    expect(taskPrompt).toContain('target: "new"')
     expect(taskPrompt).toContain('trigger_*')
 
     const personaIdx = taskAssembly.sections.findIndex(s => s.name === 'apsis:agent-persona')
@@ -247,8 +248,9 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       scope: customCreator.agent,
     } as never)
     const creatorPrompt = renderPrompt(creatorAssembly)
-    expect(creatorPrompt).toContain('I am Liora.')
+    expect(creatorPrompt).toContain('I am Nova.')
     expect(creatorPrompt).toContain('<apsis-session-mode mode="creator">')
+    expect(creatorPrompt).toContain('target: "new"')
     expect(creatorPrompt).toContain('apsis-doc')
     expect(creatorPrompt).toContain('dsh-doc')
 
@@ -301,7 +303,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
     } as never)
     await customPrefixCtx.apsisAgentProfile.bindSessionToAgent(
       customPrefixSession.session,
-      'liora',
+      'nova',
       { preservePreset: true },
     )
     const customPrefixPrompt = renderPrompt(
@@ -311,7 +313,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       } as never),
     )
     expect(customPrefixPrompt).toContain('Custom deployment header for test-model.')
-    expect(customPrefixPrompt).toContain('I am Liora.')
+    expect(customPrefixPrompt).toContain('I am Nova.')
 
     // `complete: true` section takes precedence cleanly
     const disposeComplete = customPrefixCtx.systemPrompt.section({
@@ -677,19 +679,48 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       .join('\n')
     expect(sysMsgText).not.toContain('<apsis-session-mode')
 
+    // 3) Partially non-writable GenerateOptions (read-only `messages` prop) MUST clone/re-dispatch cleanly
+    const partialReadonlyReq: Record<string, unknown> = {
+      sessionId: 'sess-child-sub',
+      system: 'Clean subagent system',
+    }
+    Object.defineProperty(partialReadonlyReq, 'messages', {
+      value: [
+        createUserMessage({
+          content: [{ type: 'text', text: '<apsis-btw-branch>Side</apsis-btw-branch>' }],
+          source: { kind: 'apsis:btw-context', form: 'notice', summary: 'Side' } as never,
+        }),
+        createUserMessage({
+          content: [{ type: 'text', text: 'Delegated work' }],
+          source: { kind: 'user' },
+        }),
+      ],
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    })
+    capturedOptions = undefined
+    const roRes = await (ctx.get('llm') as { stream(o: GenerateOptions): unknown }).stream(
+      partialReadonlyReq as unknown as GenerateOptions,
+    )
+    expect(roRes).toBe('stream-ok')
+    expect(capturedOptions?.messages).toHaveLength(1)
+
     await ctx.fiber.dispose()
   })
 
-  it('uses generalized Task Mode and language-neutral wording in summarizeSessionForTaskHandoff', async () => {
+  it('uses generalized Task Mode, language-neutral wording, and preserves latest compacted checkpoint in task handoff', async () => {
     let capturedSystem = ''
+    let capturedPrompt = ''
     const fakeCtx = {
       get(key: string) {
         if (key !== 'apsisCoreInfra') return undefined
         return {
           resolveModelSlot: () => ({ provider: 'mock', model: 'mock-fast' }),
-          invokeAuxiliaryModel: async (req: { system: string }) => {
+          invokeAuxiliaryModel: async (req: { system: string; prompt: string }) => {
             capturedSystem = req.system
-            return { text: '- Continue research' }
+            capturedPrompt = req.prompt
+            return { text: '- Continue CSV export task' }
           },
         }
       },
@@ -700,15 +731,27 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
       agentId: 'default',
       messages: [
         createUserMessage({
-          content: [{ type: 'text', text: 'Let us compare two designs.' }],
+          content: [
+            {
+              type: 'text',
+              text: '<compacted-summary>## Key Facts\n- Deliverable must be exported as UTF-8 CSV.</compacted-summary>',
+            },
+          ],
+          source: { kind: 'compact-checkpoint', compactionId: 'c-1' } as never,
+        }),
+        createUserMessage({
+          content: [{ type: 'text', text: 'Please proceed.' }],
           source: { kind: 'user' },
         }),
       ],
     })
-    expect(out).toBe('- Continue research')
+    expect(out).toBe('- Continue CSV export task')
     expect(capturedSystem).toContain('Task Mode session')
     expect(capturedSystem).not.toContain('Task Mode coding session')
     expect(capturedSystem).toContain('same language and script')
     expect(capturedSystem).toContain('never translate')
+    expect(capturedPrompt).toContain('Prior Context (Compacted)')
+    expect(capturedPrompt).toContain('Deliverable must be exported as UTF-8 CSV.')
+    expect(capturedPrompt).toContain('Please proceed.')
   })
 })

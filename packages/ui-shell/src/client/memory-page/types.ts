@@ -152,13 +152,12 @@ export type {
 // Navigation, Tabs & Deep-Link Resolution
 // ---------------------------------------------------------------------------
 
-export type MemoryPageTab = 'profile' | 'memories' | 'growth' | 'dreaming'
+export type MemoryPageTab = 'profile' | 'memories' | 'settings'
 
 export const MEMORY_PAGE_TABS: readonly MemoryPageTab[] = Object.freeze([
   'profile',
   'memories',
-  'growth',
-  'dreaming',
+  'settings',
 ])
 
 export type MemoryPageNavSelection =
@@ -169,21 +168,32 @@ export type MemoryPageNavSelection =
 
 export interface MemoryPageDeepLinkTarget {
   readonly agentId?: string
-  readonly tab?: MemoryPageTab
+  /** Supports current 3-tab IDs plus legacy `'growth'` / `'dreaming'` deep links cleanly. */
+  readonly tab?: MemoryPageTab | 'growth' | 'dreaming'
   readonly kind?: string
 }
 
 export function isMemoryPageTab(value: unknown): value is MemoryPageTab {
-  return value === 'profile' || value === 'memories' || value === 'growth' || value === 'dreaming'
+  return value === 'profile' || value === 'memories' || value === 'settings'
 }
 
 function inferTabFromDeepLink(target: MemoryPageDeepLinkTarget | null | undefined): MemoryPageTab {
   if (isMemoryPageTab(target?.tab)) return target.tab
+  if (target?.tab === 'growth') return 'profile'
+  if (target?.tab === 'dreaming') return 'memories'
   const rawKind = typeof target?.kind === 'string' ? target.kind.trim().toLowerCase() : ''
-  if (rawKind === 'growth') return 'growth'
-  if (rawKind === 'dreaming' || rawKind === 'task' || rawKind === 'diagnostics') return 'dreaming'
-  if (rawKind === 'solo' || rawKind === 'memories' || rawKind === 'memory') return 'memories'
-  if (rawKind === 'profile' || rawKind === 'persona') return 'profile'
+  if (rawKind === 'growth' || rawKind === 'profile' || rawKind === 'persona') return 'profile'
+  if (rawKind === 'settings' || rawKind === 'defaults' || rawKind === 'triggers') return 'settings'
+  if (
+    rawKind === 'solo' ||
+    rawKind === 'memories' ||
+    rawKind === 'memory' ||
+    rawKind === 'dreaming' ||
+    rawKind === 'task' ||
+    rawKind === 'diagnostics'
+  ) {
+    return 'memories'
+  }
   return 'profile'
 }
 
@@ -465,14 +475,6 @@ export interface MemoryPageMemoryActions {
   listGrowthProposals(
     options?: string | ApsisListGrowthProposalsOptionsLike,
   ): Promise<readonly ApsisGrowthProposalSummaryLike[]>
-  proposeGrowthDraft(options: {
-    readonly agentId?: string
-    readonly sessionId?: string
-    readonly title: string
-    readonly summary?: string
-    readonly proposedContent: string
-    readonly targetRelPath?: string
-  }): Promise<ApsisGrowthProposalSummaryLike>
   reviewGrowthProposal(
     proposalId: string,
     options: {
@@ -483,10 +485,6 @@ export interface MemoryPageMemoryActions {
       readonly targetRelPath?: string
     },
   ): Promise<{ readonly proposal: ApsisGrowthProposalSummaryLike; readonly applied: boolean }>
-  evaluateGrowthProposal(
-    proposalId: string,
-    agentId?: string,
-  ): Promise<ApsisGrowthProposalSummaryLike>
   listGrowthPersonaVersions(agentId?: string): Promise<readonly ApsisPersonaVersionBackupSummaryLike[]>
   rollbackGrowthPersonaVersion(
     versionId: string,

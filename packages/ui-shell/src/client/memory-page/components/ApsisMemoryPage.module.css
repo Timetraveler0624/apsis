@@ -109,8 +109,7 @@
     box-sizing: border-box;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out),
-      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .navItem:hover {
@@ -355,8 +354,7 @@
     cursor: pointer;
     transition:
       background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out),
-      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 
   .tabBtn:hover {

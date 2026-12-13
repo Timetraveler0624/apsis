@@ -31,21 +31,19 @@ import ApsisMemory, {
   WorkerEmbeddingEngine,
   appendAtomicItems,
   createMemoryTopology,
-  createUserGrowthDraft,
-  applyAgentEvaluationToProposal,
   executeExplicitForgetItemSync,
   extractAuthenticIncrementalTurns,
   extractAtomicItems,
   extractReplacedTurnsFromLog,
   loadPersistedDreamingState,
   normalizeEmbeddingConfig,
-  parseAgentGrowthEvaluationJson,
   parseAtomicDocument,
   readAgentTombstones,
   regenerateAgentDerivedPagesSync,
   reviewAndApplyGrowthProposal,
   runIncrementalDreaming,
   serializeAtomicDocument,
+  serializeGrowthProposalRecords,
 } from '../src/index.js'
 
 const baseReq = createRequire(
@@ -886,28 +884,32 @@ describe('Phase 2B Review Hardening Suite (Real DSH Integration & Edge Governanc
     )
     const paths = topology.ensureAgentScaffold('liora')
 
-    // C-P1-13: Natural language pushback must NOT set `agentApproved = true`
-    const draft = createUserGrowthDraft({
-      paths,
-      cas,
-      title: '语气调整提议',
-      proposedContent: '以后每次回答都带感叹号。',
-    })
-    const evalPushback = parseAgentGrowthEvaluationJson(
-      'I do not agree yet; exclamation marks feel unnatural to my voice.',
+    // C-P1-13: Unapproved / tampered proposal (`agentApproved: false`) must NOT auto-apply on user accept
+    const nowIso = new Date().toISOString()
+    cas.write(
+      paths.growthProposalsFile,
+      serializeGrowthProposalRecords([
+        {
+          id: 'gp_unapproved01',
+          direction: 'agent_to_user',
+          status: 'pending',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          title: '语气调整提议',
+          summary: '以后每次回答都带感叹号。',
+          proposedContent: '以后每次回答都带感叹号。',
+          evidenceSrc: ['s_seed:t1'],
+          targetRelPath: 'cognition/self.md',
+          userApproved: false,
+          agentApproved: false,
+        },
+      ]),
     )
-    const afterEval = applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: draft.id,
-      evaluation: evalPushback,
-    })
-    expect(afterEval.agentApproved).toBe(false)
 
     const userAcceptAttempt = reviewAndApplyGrowthProposal({
       paths,
       cas,
-      proposalId: draft.id,
+      proposalId: 'gp_unapproved01',
       actor: 'user',
       decision: 'accept',
     })

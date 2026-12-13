@@ -802,19 +802,6 @@ export function createLiveMemoryPageAdapter(
         }
         throw new Error('Memory client does not support listGrowthProposals')
       },
-      async proposeGrowthDraft(opts) {
-        const client = requireMemoryClient()
-        if (typeof client.proposeGrowthDraft === 'function') {
-          return client.proposeGrowthDraft(opts)
-        }
-        if (typeof client.invokeAction === 'function') {
-          return client.invokeAction<ApsisGrowthProposalSummaryLike>({
-            action: 'propose_growth_draft',
-            ...opts,
-          })
-        }
-        throw new Error('Memory client does not support proposeGrowthDraft')
-      },
       async reviewGrowthProposal(proposalId, opts) {
         const client = requireMemoryClient()
         if (typeof client.reviewGrowthProposal === 'function') {
@@ -831,20 +818,6 @@ export function createLiveMemoryPageAdapter(
           })
         }
         throw new Error('Memory client does not support reviewGrowthProposal')
-      },
-      async evaluateGrowthProposal(proposalId, agentId) {
-        const client = requireMemoryClient()
-        if (typeof client.evaluateGrowthProposal === 'function') {
-          return client.evaluateGrowthProposal(proposalId, agentId)
-        }
-        if (typeof client.invokeAction === 'function') {
-          return client.invokeAction<ApsisGrowthProposalSummaryLike>({
-            action: 'evaluate_growth_proposal',
-            proposalId,
-            ...(agentId ? { agentId } : {}),
-          })
-        }
-        throw new Error('Memory client does not support evaluateGrowthProposal')
       },
       async listGrowthPersonaVersions(agentId) {
         const client = requireMemoryClient()
@@ -1795,20 +1768,6 @@ export function createMockMemoryPageAdapter(
             resolvedTargetFilePath: 'agents/default/SOUL.md',
           },
           {
-            id: 'gp_20261201_02',
-            direction: 'user_to_agent',
-            status: 'pending',
-            createdAt: '2026-12-01T21:10:00.000Z',
-            title: 'Include explicit rollback notes for schema migrations',
-            summary: 'User draft proposing a consistent rollback section whenever proposing storage format updates.',
-            evidenceSrc: ['manual'],
-            userApproved: true,
-            agentApproved: undefined,
-            proposedContent: '- Whenever proposing a storage or schema migration, include a verified rollback path.',
-            targetRelPath: 'SOUL.md',
-            resolvedTargetFilePath: 'agents/default/SOUL.md',
-          },
-          {
             id: 'gp_20261128_03',
             direction: 'agent_to_user',
             status: 'accepted',
@@ -2252,8 +2211,8 @@ export function createMockMemoryPageAdapter(
           ts: new Date(nowMs - 3 * 3_600_000).toISOString(),
           kind: 'governance',
           agentId: 'default',
-          action: 'propose_growth_draft',
-          outcome: 'created:gp_20261201_02',
+          action: 'review_growth_proposal',
+          outcome: 'accepted:gp_20261128_03',
           elapsedMs: 14,
         },
         {
@@ -2405,7 +2364,9 @@ export function createMockMemoryPageAdapter(
       profilesList.push(entry.profile)
       const activeCount = entry.items.filter(item => !item.invalidAt && !item.archived).length
       const invalidatedCount = entry.items.filter(item => Boolean(item.invalidAt)).length
-      const pendingProposals = entry.proposals.filter(p => p.status === 'pending')
+      const pendingProposals = entry.proposals.filter(
+        p => p.status === 'pending' && p.direction !== 'user_to_agent',
+      )
       agentViews[agentId] = {
         revision,
         agentId,
@@ -2713,10 +2674,13 @@ export function createMockMemoryPageAdapter(
 
         const queryLower = query.toLowerCase()
         const tokens = queryLower.split(/\s+/).filter(Boolean)
-        const pool: ApsisMemoryBrowserItemLike[] = [
-          ...agent.items,
-          ...(opts.includeShared !== false ? sharedItems : []),
-        ]
+        const scopeFilter = opts.scope ?? 'all'
+        const pool: ApsisMemoryBrowserItemLike[] =
+          scopeFilter === 'shared'
+            ? [...sharedItems]
+            : scopeFilter === 'agent'
+              ? [...agent.items]
+              : [...agent.items, ...(opts.includeShared !== false ? sharedItems : [])]
 
         const hits: ApsisMemorySearchHitLike[] = []
         for (const item of pool) {
@@ -3074,35 +3038,11 @@ export function createMockMemoryPageAdapter(
         const normalized = typeof opts === 'string' ? { agentId: opts } : (opts ?? {})
         const agent = ensureAgent(normalized.agentId)
         const status = normalized.status ?? 'all'
-        return agent.proposals.filter(p => status === 'all' || p.status === status)
-      },
-
-      async proposeGrowthDraft(opts): Promise<ApsisGrowthProposalSummaryLike> {
-        assertMemoryWriteAllowed()
-        const agent = ensureAgent(opts.agentId)
-        const title = opts.title.trim()
-        const proposedContent = opts.proposedContent.trim()
-        if (!title || !proposedContent) {
-          throw createCodedError('Title and proposedContent are required.', 'APSIS_MEMORY_BAD_REQUEST', 400)
-        }
-        idSeq += 1
-        const proposal: ApsisGrowthProposalSummaryLike = {
-          id: `gp_${String(idSeq)}`,
-          direction: 'user_to_agent',
-          status: 'pending',
-          createdAt: new Date(nowMs + idSeq * 1000).toISOString(),
-          title,
-          summary: opts.summary?.trim() || 'User-proposed persona revision.',
-          evidenceSrc: opts.sessionId ? [`s_${opts.sessionId}`] : ['manual'],
-          userApproved: true,
-          agentApproved: undefined,
-          proposedContent,
-          targetRelPath: opts.targetRelPath?.trim() || 'SOUL.md',
-          resolvedTargetFilePath: `agents/${agent.profile.agentId}/SOUL.md`,
-        }
-        agent.proposals.unshift(proposal)
-        emitState()
-        return proposal
+        return agent.proposals.filter(
+          p =>
+            !(p.direction === 'user_to_agent' && p.status === 'pending') &&
+            (status === 'all' || p.status === status),
+        )
       },
 
       async reviewGrowthProposal(proposalId, opts) {
@@ -3113,6 +3053,13 @@ export function createMockMemoryPageAdapter(
           throw createCodedError(`Growth proposal "${proposalId}" not found.`, 'APSIS_MEMORY_NOT_FOUND', 404)
         }
         const current = agent.proposals[idx]!
+        if (current.direction === 'user_to_agent') {
+          throw createCodedError(
+            `Legacy user_to_agent growth proposal "${proposalId}" is read-only.`,
+            'APSIS_MEMORY_BAD_REQUEST',
+            400,
+          )
+        }
         idSeq += 1
         const ts = new Date(nowMs + idSeq * 1000).toISOString()
 
@@ -3133,7 +3080,7 @@ export function createMockMemoryPageAdapter(
         agent.growthBackups.unshift({
           versionId: backupVersionId,
           proposalId,
-          targetRelPath: current.targetRelPath ?? 'SOUL.md',
+          targetRelPath: opts.targetRelPath?.trim() || current.targetRelPath || 'SOUL.md',
           createdAt: ts,
           backupFilePath: `agents/${agent.profile.agentId}/.persona-backups/${backupVersionId}.md`,
           content: agent.personaContent,
@@ -3163,27 +3110,6 @@ export function createMockMemoryPageAdapter(
         agent.proposals[idx] = updated
         emitState()
         return { proposal: updated, applied: true }
-      },
-
-      async evaluateGrowthProposal(proposalId, agentId): Promise<ApsisGrowthProposalSummaryLike> {
-        assertMemoryWriteAllowed()
-        const agent = ensureAgent(agentId)
-        const idx = agent.proposals.findIndex(p => p.id === proposalId)
-        if (idx < 0) {
-          throw createCodedError(`Growth proposal "${proposalId}" not found.`, 'APSIS_MEMORY_NOT_FOUND', 404)
-        }
-        const current = agent.proposals[idx]!
-        idSeq += 1
-        const updated: ApsisGrowthProposalSummaryLike = {
-          ...current,
-          updatedAt: new Date(nowMs + idSeq * 1000).toISOString(),
-          agentApproved: true,
-          agentFeedback:
-            'Evaluated against current SOUL.md conventions: consistent, concise, and ready to apply upon final confirmation.',
-        }
-        agent.proposals[idx] = updated
-        emitState()
-        return updated
       },
 
       async listGrowthPersonaVersions(agentId): Promise<readonly ApsisPersonaVersionBackupSummaryLike[]> {

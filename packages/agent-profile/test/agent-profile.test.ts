@@ -825,25 +825,51 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
         true,
       )
 
-      // 4. Verify `@apsis-ai/memory` `evaluateGrowthProposalByAgent` picks up BOTH `liora`'s external persona AND `primaryModel`!
-      const draft = ctx.apsisMemory.proposeUserGrowthDraft({
-        agentId: 'liora',
-        title: '补充画云小习惯',
-        proposedContent: '## 补充细节\n画雨后微光时会反复打磨边缘。',
-        targetRelPath: 'SOUL.md',
-      })
-
+      // 4. Verify `@apsis-ai/memory` `runDreaming` picks up BOTH `liora`'s external persona AND `primaryModel`
+      //    and emits an `agent_to_user` growth proposal targeting `SOUL.md`!
       let capturedRoute: { provider: string; model: string } | undefined
       let capturedSystem = ''
-      await ctx.apsisMemory.evaluateGrowthProposalByAgent(draft.id, {
+      await ctx.apsisMemory.runDreaming({
         agentId: 'liora',
+        sessions: [
+          {
+            sessionId: 's_liora_ext_growth',
+            currentSeq: 2,
+            turns: [
+              {
+                turnNumber: 1,
+                endEventSeq: 2,
+                userText: '以后画雨后微光时可以反复打磨边缘。',
+                assistantText: '好呀，我会把这个画云小习惯记进成长提案里。',
+              },
+            ],
+          },
+        ],
         async customInvokeLlm(call) {
-          capturedRoute = call.explicitRoute
-          capturedSystem = call.system
+          if (call.explicitRoute) {
+            capturedRoute = call.explicitRoute
+            capturedSystem = call.system
+            return { text: '我画雨后微光时会反复打磨边缘。' }
+          }
           return {
             text: JSON.stringify({
-              decision: 'approve',
-              feedback: '很贴合我平时的习惯，同意加上！',
+              operations: [
+                {
+                  op: 'add_item',
+                  target: 'facts_and_prefs',
+                  topic: 'self',
+                  text: '我画雨后微光时会反复打磨边缘。',
+                  turnNumbers: [1],
+                },
+                {
+                  op: 'propose_growth_card',
+                  title: '补充画云小习惯',
+                  summary: '画雨后微光时会反复打磨边缘。',
+                  proposedContent: '## 补充细节\n画雨后微光时会反复打磨边缘。',
+                  targetRelPath: 'SOUL.md',
+                  turnNumbers: [1],
+                },
+              ],
             }),
           }
         },
@@ -852,8 +878,12 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       expect(capturedRoute).toEqual({ provider: 'gemini', model: 'gemini-3-pro' })
       expect(capturedSystem).toContain('初始外部人设正文')
 
-      // 5. Mutual approval (`user` + `agent` already approved) targeting `SOUL.md` applies directly to linked `extPersonaFile` with rollback backup!
-      const appliedRes = await ctx.apsisMemory.reviewGrowthProposal(draft.id, {
+      const proposals = ctx.apsisMemory.listGrowthProposals('liora')
+      const draft = proposals.find(p => p.title === '补充画云小习惯')
+      expect(draft).toBeDefined()
+
+      // 5. User accepting an `agent_to_user` proposal targeting `SOUL.md` applies directly to linked `extPersonaFile` with rollback backup!
+      const appliedRes = await ctx.apsisMemory.reviewGrowthProposal(draft!.id, {
         agentId: 'liora',
         actor: 'user',
         decision: 'accept',

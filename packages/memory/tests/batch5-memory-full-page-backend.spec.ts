@@ -37,6 +37,7 @@ import ApsisMemory, {
   CasConflictError,
   createMemoryTopology,
   mountMemoryWebRoutes,
+  serializeGrowthProposalRecords,
   upsertSessionLineageEntry,
   type ApsisMemorySnapshot,
   type GrowthProposalSummary,
@@ -291,18 +292,25 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(snap1.sessionAgents['cold-sess-clair']).toBe('clair')
       expect(snap1.sessionModes['cold-sess-clair']).toBe('readonly')
 
-      // Disabled governance: add_quick_note, propose_growth_draft, remember_item, update_memory_item -> 409
+      // Disabled governance: add_quick_note, remember_item -> 409; removed reverse-approval actions -> 400 unknown action
       const qnDisabled = await host.postAction({ action: 'add_quick_note', text: 'should block' })
       expect(qnDisabled.status).toBe(409)
       expect(qnDisabled.body.code).toBe('APSIS_MEMORY_CONFLICT')
 
-      const gpDisabled = await host.postAction({
+      const removedDraft = await host.postAction({
         action: 'propose_growth_draft',
-        title: 'Blocked draft',
-        proposedContent: '- blocked',
+        title: 'Removed reverse draft',
+        proposedContent: '- removed',
       })
-      expect(gpDisabled.status).toBe(409)
-      expect(gpDisabled.body.code).toBe('APSIS_MEMORY_CONFLICT')
+      expect(removedDraft.status).toBe(400)
+      expect(removedDraft.body.code).toBe('APSIS_HTTP_UNKNOWN_ACTION')
+
+      const removedEval = await host.postAction({
+        action: 'evaluate_growth_proposal',
+        proposalId: 'gp_removed',
+      })
+      expect(removedEval.status).toBe(400)
+      expect(removedEval.body.code).toBe('APSIS_HTTP_UNKNOWN_ACTION')
 
       const remDisabled = await host.postAction({ action: 'remember_item', text: 'blocked item' })
       expect(remDisabled.status).toBe(409)
@@ -878,16 +886,29 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(sharedTombs.body.result?.entries[0]?.itemId).toBe(s1.body.result!.itemId)
       expect(sharedTombs.body.result?.entries[0]?.scope).toBe('shared')
 
-      // B. Growth proposals: propose -> list (all/pending) -> evaluate_growth_proposal -> review accept -> list_persona_versions
-      const draftRes = await host.postAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        agentId: 'liora',
-        title: '代码审阅保持干净克制',
-        proposedContent: '- 审阅架构时优先直击关键盲点，避免冗长客套。',
-        targetRelPath: 'cognition/self.md',
-      })
-      expect(draftRes.status).toBe(200)
-      const proposalId = draftRes.body.result!.id
+      // B. Growth proposals (`agent_to_user`): list (all/pending) -> review accept -> list_persona_versions
+      const lioraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('liora')
+      const proposalId = 'gp_agent01'
+      const nowIso = new Date().toISOString()
+      host.ctx.apsisMemory.cas.write(
+        lioraPaths.growthProposalsFile,
+        serializeGrowthProposalRecords([
+          {
+            id: proposalId,
+            direction: 'agent_to_user',
+            status: 'pending',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            title: '代码审阅保持干净克制',
+            summary: '审阅架构时优先直击关键盲点，避免冗长客套。',
+            proposedContent: '- 审阅架构时优先直击关键盲点，避免冗长客套。',
+            evidenceSrc: ['s_demo:t1'],
+            targetRelPath: 'cognition/self.md',
+            userApproved: false,
+            agentApproved: true,
+          },
+        ]),
+      )
 
       const pendingList = await host.postAction<GrowthProposalSummary[]>({
         action: 'list_growth_proposals',
@@ -897,15 +918,6 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
       expect(pendingList.status).toBe(200)
       expect(pendingList.body.result).toHaveLength(1)
       expect(pendingList.body.result?.[0]?.id).toBe(proposalId)
-
-      const evalRes = await host.postAction<GrowthProposalSummary>({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId,
-      })
-      expect(evalRes.status).toBe(200)
-      expect(evalRes.body.result?.agentApproved).toBe(true)
-      expect(evalRes.body.result?.agentFeedback).toContain('贴合我的脾气')
 
       const acceptRes = await host.postAction<{ proposal: GrowthProposalSummary; applied: boolean }>({
         action: 'review_growth_proposal',
@@ -928,6 +940,21 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         status: 'rejected',
       })
       expect(rejectedList.body.result).toHaveLength(0)
+
+      // Also verify `forget_item` forwards `expectedText` through sse-bridge and rejects mismatches with 409
+      const guardItem = await host.postAction<RememberItemResult>({
+        action: 'remember_item',
+        agentId: 'liora',
+        text: '当前最新版偏好：热美式不加糖',
+      })
+      const mismatchForget = await host.postAction({
+        action: 'forget_item',
+        agentId: 'liora',
+        itemId: guardItem.body.result!.itemId!,
+        expectedText: '过时旧文本：冰拿铁',
+      })
+      expect(mismatchForget.status).toBe(409)
+      expect(mismatchForget.body.code).toBe('APSIS_MEMORY_FORGET_TEXT_MISMATCH')
 
       const versionsRes = await host.postAction<PersonaVersionBackupSummary[]>({
         action: 'list_persona_versions',
@@ -1181,7 +1208,6 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         expectedFileSha256: 'abc123',
       })
       await client.forgetItem('m_2', { agentId: 'liora', scope: 'shared', reason: 'cleanup' })
-      await client.evaluateGrowthProposal('gp_1', 'liora')
       await client.clearLastError()
 
       const actionCalls = fetchCalls.filter(c => c.url.endsWith('/actions'))
@@ -1189,7 +1215,6 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         'remember_item',
         'update_memory_item',
         'forget_item',
-        'evaluate_growth_proposal',
         'clear_last_error',
       ])
       expect(actionCalls[1]?.body).toMatchObject({
@@ -1200,7 +1225,7 @@ describe('Phase 4 Batch 5 `@apsis-ai/memory` backend contracts', () => {
         action: 'forget_item',
         scope: 'shared',
       })
-      expect(fetchCalls.filter(c => c.url.endsWith('/snapshot'))).toHaveLength(5)
+      expect(fetchCalls.filter(c => c.url.endsWith('/snapshot'))).toHaveLength(4)
     } finally {
       await ctx.fiber.dispose()
       globalThis.fetch = origFetch

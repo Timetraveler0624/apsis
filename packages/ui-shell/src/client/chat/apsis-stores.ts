@@ -314,6 +314,8 @@ export interface ApsisMemoryEmbeddingRuntimeStatusLike {
   readonly errorMessage?: string
   readonly retryAfterMs?: number
   readonly vectorizedCount: number
+  readonly sharedVectorizedCount?: number
+  readonly privateVectorizedCount?: number
   readonly activeCount: number
   readonly coverageRatio: number
 }
@@ -450,6 +452,7 @@ export interface ApsisListMemoryItemsResultLike {
 export interface ApsisSearchMemoryItemsOptionsLike {
   readonly query: string
   readonly agentId?: string
+  readonly scope?: 'all' | 'agent' | 'shared'
   readonly limit?: number
   readonly includeShared?: boolean
   readonly includeInvalidated?: boolean
@@ -691,14 +694,6 @@ export interface ApsisMemoryClientLike {
   listGrowthProposals?(
     options?: string | ApsisListGrowthProposalsOptionsLike,
   ): Promise<readonly ApsisGrowthProposalSummaryLike[]>
-  proposeGrowthDraft?(options: {
-    readonly agentId?: string
-    readonly sessionId?: string
-    readonly title: string
-    readonly summary?: string
-    readonly proposedContent: string
-    readonly targetRelPath?: string
-  }): Promise<ApsisGrowthProposalSummaryLike>
   reviewGrowthProposal?(
     proposalId: string,
     options: {
@@ -709,10 +704,6 @@ export interface ApsisMemoryClientLike {
       readonly targetRelPath?: string
     },
   ): Promise<{ readonly proposal: ApsisGrowthProposalSummaryLike; readonly applied: boolean }>
-  evaluateGrowthProposal?(
-    proposalId: string,
-    agentId?: string,
-  ): Promise<ApsisGrowthProposalSummaryLike>
   listPersonaVersions?(agentId?: string): Promise<readonly ApsisPersonaVersionBackupSummaryLike[]>
   rollbackPersonaVersion?(
     versionId: string,

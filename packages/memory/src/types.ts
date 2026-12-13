@@ -200,6 +200,8 @@ export interface MemoryEmbeddingRuntimeStatus {
   readonly errorMessage?: string
   readonly retryAfterMs?: number
   readonly vectorizedCount: number
+  readonly sharedVectorizedCount?: number
+  readonly privateVectorizedCount?: number
   readonly activeCount: number
   readonly coverageRatio: number
 }
@@ -307,6 +309,7 @@ export interface ListMemoryItemsResult {
 export interface SearchMemoryItemsOptions {
   readonly query: string
   readonly agentId?: string
+  readonly scope?: 'all' | 'agent' | 'shared'
   readonly limit?: number
   readonly includeShared?: boolean
   readonly includeInvalidated?: boolean
@@ -600,15 +603,6 @@ export type MemoryClientActionRequest =
       readonly activeSessionId?: string
     }
   | {
-      readonly action: 'propose_growth_draft'
-      readonly agentId?: string
-      readonly sessionId?: string
-      readonly title: string
-      readonly summary?: string
-      readonly proposedContent: string
-      readonly targetRelPath?: string
-    }
-  | {
       readonly action: 'review_growth_proposal'
       readonly proposalId: string
       readonly agentId?: string
@@ -658,6 +652,7 @@ export type MemoryClientActionRequest =
       readonly action: 'search_memory'
       readonly query: string
       readonly agentId?: string
+      readonly scope?: 'all' | 'agent' | 'shared'
       readonly limit?: number
       readonly includeShared?: boolean
       readonly includeInvalidated?: boolean
@@ -700,11 +695,6 @@ export type MemoryClientActionRequest =
       readonly action: 'list_growth_proposals'
       readonly agentId?: string
       readonly status?: 'all' | 'pending' | 'accepted' | 'rejected'
-    }
-  | {
-      readonly action: 'evaluate_growth_proposal'
-      readonly proposalId: string
-      readonly agentId?: string
     }
   | {
       readonly action: 'list_persona_versions'

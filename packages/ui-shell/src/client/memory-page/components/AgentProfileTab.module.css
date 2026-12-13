@@ -626,6 +626,114 @@
     min-width: 0;
   }
 
+  /* ── Lightweight AI Persona Suggestions Banner (hidden when 0) ── */
+  .suggestionBanner {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    padding: var(--apsis-space-3) var(--apsis-space-4);
+    border-radius: var(--apsis-radius-md);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    min-width: 0;
+  }
+
+  .suggestionBannerHeader {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .suggestionBannerLead {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .suggestionBannerTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-strong);
+  }
+
+  .suggestionBannerHint {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
+  }
+
+  .suggestionList {
+    list-style: none;
+    margin: 0;
+    padding: var(--apsis-space-2) 0 0;
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+  }
+
+  .suggestionItem {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .suggestionItem + .suggestionItem {
+    padding-top: var(--apsis-space-3);
+    border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .suggestionItemHead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  .suggestionItemTitle {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text);
+  }
+
+  .suggestionSummary {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+  }
+
+  .suggestionPreview {
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-code-fill);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .suggestionActions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .swatchBtn,
     .textarea,

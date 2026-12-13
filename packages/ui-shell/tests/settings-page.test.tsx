@@ -5,6 +5,7 @@ import { buildProcessSummary } from '../src/client/chat/process-model.js'
 import { APSIS_SHELL_EN, APSIS_SHELL_ZH, createShellTranslator, type ApsisShellLocaleKey } from '../src/client/i18n.js'
 import {
   APSIS_THEME_CATALOG,
+  createLiveSettingsAdapter,
   createMockSettingsAdapter,
   SETTINGS_SECTION_IDS,
   type ApsisSettingsAdapter,
@@ -2104,8 +2105,12 @@ describe('Phase 4 Live Polish — Providers compact grid, top-right close × & E
     // Spot-check key global renames
     expect(APSIS_SHELL_ZH['rail.memory']).toBe('伙伴与记忆')
     expect(APSIS_SHELL_EN['rail.memory']).toBe('Partners & Memory')
-    expect(APSIS_SHELL_ZH['memoryPage.tab.profile']).toBe('档案与设定')
-    expect(APSIS_SHELL_EN['memoryPage.tab.profile']).toBe('Profile & Identity')
+    expect(APSIS_SHELL_ZH['memoryPage.tab.profile']).toBe('档案')
+    expect(APSIS_SHELL_EN['memoryPage.tab.profile']).toBe('Profile')
+    expect(APSIS_SHELL_ZH['memoryPage.tab.settings']).toBe('设定')
+    expect(APSIS_SHELL_EN['memoryPage.tab.settings']).toBe('Settings')
+    expect(APSIS_SHELL_ZH['memoryPage.nav.shared']).toBe('公共记忆')
+    expect(APSIS_SHELL_EN['memoryPage.nav.shared']).toBe('Shared Memory')
     expect(APSIS_SHELL_ZH['memoryPage.nav.createAgent']).toBe('添加伙伴')
     expect(APSIS_SHELL_EN['memoryPage.nav.createAgent']).toBe('Add partner')
   })
@@ -2831,5 +2836,180 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
       ).toBe('triggers')
     })
+  })
+})
+
+describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
+  it('aggregates deduplicated multi-partner embedding coverage across hydrated agents', () => {
+    const memorySnapshot = {
+      revision: 3,
+      enabled: true,
+      defaultAgentId: 'default',
+      agents: {
+        default: {
+          agentId: 'default',
+          indexStats: { activeItemCount: 0, sharedFactCount: 7, vectorizedItemCount: 7 },
+          embeddingStatus: {
+            mode: 'local' as const,
+            modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+            state: 'ready' as const,
+            activeCount: 7,
+            vectorizedCount: 7,
+            coverageRatio: 1,
+          },
+        },
+        guzhou: {
+          agentId: 'guzhou',
+          indexStats: { activeItemCount: 9, sharedFactCount: 7, vectorizedItemCount: 16 },
+          embeddingStatus: {
+            mode: 'local' as const,
+            modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+            state: 'ready' as const,
+            activeCount: 16,
+            vectorizedCount: 16,
+            coverageRatio: 1,
+          },
+        },
+        linyu: {
+          agentId: 'linyu',
+          indexStats: { activeItemCount: 8, sharedFactCount: 7, vectorizedItemCount: 15 },
+          embeddingStatus: {
+            mode: 'local' as const,
+            modelKey: 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+            state: 'ready' as const,
+            activeCount: 15,
+            vectorizedCount: 15,
+            coverageRatio: 1,
+          },
+        },
+      },
+    }
+    const memStore = {
+      getSnapshot: () => memorySnapshot,
+      subscribe: () => () => {},
+    }
+    const live = createLiveSettingsAdapter({
+      ctx: {
+        get(name: string) {
+          if (name === 'apsisMemoryClient') return { store: memStore }
+          return undefined
+        },
+      },
+    })
+    try {
+      const emb = live.memory.state.getSnapshot().embeddingStatus
+      expect(emb?.activeCount).toBe(24)
+      expect(emb?.vectorizedCount).toBe(24)
+      expect(emb?.coverageRatio).toBe(1)
+    } finally {
+      live.dispose()
+    }
+  })
+
+  it('folds maintenance tools into Advanced Maintenance with newest-first traces, plain Forgotten Records wording, and non-contradictory disabled state', async () => {
+    const adapter = createMockSettingsAdapter('default', { initialLocale: 'zh' })
+    activeAdapters.push(adapter)
+
+    await withMountedDom(async ({ container, root }) => {
+      await act(async () => {
+        root.render(createElement(MemoryDefaultsSection, { adapter, t: tZh }))
+        await flushMicrotasks()
+      })
+
+      // Maintenance disclosure is collapsed by default
+      expect(container.querySelector('[data-testid="settings-memory-maintenance-panel"]')).toBeNull()
+
+      // Expand Advanced Maintenance
+      const maintDisclosure = container.querySelector(
+        '[data-testid="settings-memory-maintenance-disclosure"]',
+      )!
+      await act(async () => {
+        maintDisclosure.click()
+        await flushMicrotasks()
+      })
+
+      const panel = container.querySelector('[data-testid="settings-memory-maintenance-panel"]')!
+      expect(panel).not.toBeNull()
+      // No abstract tombstone wording in ZH UI
+      expect(panel.textContent).not.toContain('墓碑')
+      expect(panel.textContent).toContain('已遗忘记录')
+
+      // Traces must be sorted newest-first (recall_context is 10m ago, run_dreaming is 45m ago)
+      const firstTrace = panel.querySelector('[data-testid="maintenance-trace-row-0"]')!
+      const secondTrace = panel.querySelector('[data-testid="maintenance-trace-row-1"]')!
+      expect(firstTrace.textContent).toContain('recall_context')
+      expect(secondTrace.textContent).toContain('run_dreaming')
+
+      // Toggle global memory OFF -> disables embedding backend select AND reflects paused state in maintenance
+      await act(async () => {
+        container.querySelector('[data-testid="settings-memory-enabled"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="settings-embedding-mode"]')!.disabled).toBe(true)
+      expect(
+        container.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.disabled,
+      ).toBe(true)
+      expect(panel.textContent).toContain('空闲自动整理：总开关已关闭')
+    })
+  })
+
+  it('M4 Codex P2-09 regression: exact per-scope vector coverage aggregates private + shared accurately when shared is unvectorized', () => {
+    const mockSnap = {
+      revision: 3,
+      enabled: true,
+      defaultAgentId: 'a',
+      agents: {
+        a: {
+          revision: 1,
+          agentId: 'a',
+          indexStats: { activeItemCount: 2, sharedFactCount: 1 },
+          embeddingStatus: {
+            mode: 'local' as const,
+            modelKey: 'local:minilm',
+            state: 'ready' as const,
+            activeCount: 2,
+            vectorizedCount: 1,
+            privateVectorizedCount: 1,
+            sharedVectorizedCount: 0,
+            coverageRatio: 0.5,
+          },
+        },
+        b: {
+          revision: 1,
+          agentId: 'b',
+          indexStats: { activeItemCount: 2, sharedFactCount: 1 },
+          embeddingStatus: {
+            mode: 'local' as const,
+            modelKey: 'local:minilm',
+            state: 'ready' as const,
+            activeCount: 2,
+            vectorizedCount: 1,
+            privateVectorizedCount: 1,
+            sharedVectorizedCount: 0,
+            coverageRatio: 0.5,
+          },
+        },
+      },
+    }
+    const memStore = {
+      getSnapshot: () => mockSnap,
+      subscribe: () => () => {},
+    }
+    const live = createLiveSettingsAdapter({
+      ctx: {
+        get(key: string) {
+          if (key === 'apsisMemoryClient') return { store: memStore }
+          return undefined
+        },
+      },
+    })
+    try {
+      const emb = live.memory.state.getSnapshot().embeddingStatus!
+      // 2 private active (both vectorized) + 1 shared active (0 vectorized) => 2 / 3 (NOT 1 / 3!)
+      expect(emb.activeCount).toBe(3)
+      expect(emb.vectorizedCount).toBe(2)
+    } finally {
+      live.dispose()
+    }
   })
 })

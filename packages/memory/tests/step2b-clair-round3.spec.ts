@@ -21,8 +21,6 @@ import {
   upsertSessionLineageEntry,
 } from '../src/governance.js'
 import {
-  applyAgentEvaluationToProposal,
-  createUserGrowthDraft,
   normalizeGrowthProposalFields,
   parseGrowthProposalRecords,
   reviewAndApplyGrowthProposal,
@@ -457,23 +455,21 @@ describe('Step 2B Clair Round-3 Final Closure Suite (2 P1 + 3 P2 + Lightweight P
     const originalCrlf = '# Header\r\n\r\n\r\nParagraph with intentional triple CRLF.\r\n'
     writeFileSync(extPath, originalCrlf, 'utf8')
 
-    const extDraft = createUserGrowthDraft({
-      paths,
-      cas,
+    const extCard: GrowthProposalRecord = {
+      ...agentCard,
+      id: 'gp_crlf01',
       title: '外部 CRLF 测试',
+      summary: '外部新增段落。',
       proposedContent: '外部新增段落。',
       targetRelPath: 'AGENTS.md',
-    })
-    applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: extDraft.id,
-      evaluation: { decision: 'approve', feedback: 'OK' },
-    })
+      userApproved: false,
+      agentApproved: true,
+    }
+    cas.write(paths.growthProposalsFile, serializeGrowthProposalRecords([extCard]))
     const extApplied = reviewAndApplyGrowthProposal({
       paths,
       cas,
-      proposalId: extDraft.id,
+      proposalId: extCard.id,
       actor: 'user',
       decision: 'accept',
       explicitPersonaFilePath: extPath,

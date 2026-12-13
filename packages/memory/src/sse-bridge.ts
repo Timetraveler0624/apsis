@@ -34,6 +34,7 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     scope: z.union([z.const('agent'), z.const('shared')]),
     sessionId: z.string(),
     reason: z.string(),
+    expectedText: z.string(),
   }),
   list_session_items: z.object({
     action: z.const('list_session_items').required(),
@@ -52,15 +53,6 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     agentId: z.string(),
     forbidLive: z.boolean(),
     activeSessionId: z.string(),
-  }),
-  propose_growth_draft: z.object({
-    action: z.const('propose_growth_draft').required(),
-    title: z.string().required(),
-    proposedContent: z.string().required(),
-    summary: z.string(),
-    targetRelPath: z.string(),
-    agentId: z.string(),
-    sessionId: z.string(),
   }),
   review_growth_proposal: z.object({
     action: z.const('review_growth_proposal').required(),
@@ -118,6 +110,7 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     action: z.const('search_memory').required(),
     query: z.string().required(),
     agentId: z.string(),
+    scope: z.union([z.const('all'), z.const('agent'), z.const('shared')]),
     limit: z.number().min(1),
     includeShared: z.boolean(),
     includeInvalidated: z.boolean(),
@@ -170,11 +163,6 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
       z.const('accepted'),
       z.const('rejected'),
     ]),
-  }),
-  evaluate_growth_proposal: z.object({
-    action: z.const('evaluate_growth_proposal').required(),
-    proposalId: z.string().required(),
-    agentId: z.string(),
   }),
   list_persona_versions: z.object({
     action: z.const('list_persona_versions').required(),
@@ -275,6 +263,7 @@ export function mountMemoryWebRoutes(
         (code === 'APSIS_MEMORY_SESSION_MODE_LOCKED' ||
         code === 'APSIS_MEMORY_CONFLICT' ||
         code === 'APSIS_MEMORY_CAS_CONFLICT' ||
+        code === 'APSIS_MEMORY_FORGET_TEXT_MISMATCH' ||
         code === 'APSIS_MEMORY_ACTIVE_SESSION_FORBIDDEN' ||
         code === 'APSIS_MEMORY_IMPORT_TARGET_NOT_EMPTY' ||
         code === 'APSIS_MEMORY_EXPORT_TARGET_NOT_EMPTY'

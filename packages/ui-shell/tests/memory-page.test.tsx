@@ -745,22 +745,21 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(closeBtn.hasAttribute('data-apsis-page-close')).toBe(true)
       expect(closeBtn.getAttribute('title')).toBe(tEn('memoryPage.backToChat'))
 
-      // Default tab is now 'profile' and tab bar order is profile -> memories -> growth -> dreaming
+      // Default tab is 'profile' and tab bar order is profile -> memories -> settings
       const tabIds = container
         .querySelectorAll('[role="tab"]')
         .map(tab => tab.getAttribute('data-testid'))
       expect(tabIds).toEqual([
         'memory-tab-profile',
         'memory-tab-memories',
-        'memory-tab-growth',
-        'memory-tab-dreaming',
+        'memory-tab-settings',
       ])
       expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
 
-      // Pending growth proposal badges on left roster
+      // Pending agent_to_user growth suggestion badges on left roster (user_to_agent removed in M4)
       expect(
         container.querySelector('[data-testid="memory-nav-pending-default"]')?.textContent,
-      ).toBe('2')
+      ).toBe('1')
       expect(container.querySelector('[data-testid="memory-nav-pending-nova"]')?.textContent).toBe(
         '1',
       )
@@ -782,6 +781,13 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       })
       expect(container.querySelector('[data-testid="memory-item-m_nov0010a1b"]')).not.toBeNull()
 
+      // Switch to Settings tab
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="agent-settings-tab"]')).not.toBeNull()
+
       // Switch to My Identities (User Personas) view
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
@@ -789,13 +795,13 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       })
       expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
 
-      // Switch to Shared & Maintenance view
+      // Switch to pure Shared Memory view
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-shared"]')!.click()
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="shared-maintenance-view"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="shared-master-switch-card"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="shared-facts-card"]')).not.toBeNull()
 
       // Switch to Create Agent view
       await act(async () => {
@@ -866,30 +872,12 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
     })
   })
 
-  it('toggles Memory Master Switch inside Shared Maintenance OFF -> renders paused banner & disables writes -> Re-enable restores writes', async () => {
+  it('disables memory writes when global memory toggle is OFF and re-enables cleanly from the paused banner', async () => {
     await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const adapter = makeMemoryAdapter({ initialLocale: 'en', scenario: 'disabled' })
 
       await act(async () => {
         root.render(createElement(ApsisMemoryPage, { adapter, t: tEn }))
-        await flushMicrotasks()
-      })
-
-      // Navigate to Shared & Maintenance where the master switch lives
-      await act(async () => {
-        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
-        await flushMicrotasks()
-      })
-
-      const masterToggle = container.querySelector('[data-testid="memory-page-master-switch"]')!
-      expect(masterToggle.getAttribute('aria-checked')).toBe('true')
-      expect(container.querySelector('[data-testid="memory-page-disabled-banner"]')).toBeNull()
-      expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).toBeNull()
-      expect(container.querySelector('[data-testid="memory-nav-shared-paused"]')).toBeNull()
-
-      // Toggle master switch OFF
-      await act(async () => {
-        masterToggle.click()
         await flushMicrotasks()
       })
 
@@ -899,39 +887,20 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
           .querySelector('[data-apsis-memory-page="true"]')
           ?.getAttribute('data-apsis-memory-enabled'),
       ).toBe('false')
-      expect(container.querySelector('[data-testid="memory-nav-shared-paused"]')).not.toBeNull()
       const pausedBanner = container.querySelector('[data-testid="memory-page-disabled-banner"]')
       expect(pausedBanner).not.toBeNull()
       expect(pausedBanner?.textContent).toContain(tEn('memoryPage.disabledBanner.title'))
       expect(pausedBanner?.textContent).toContain(tEn('memoryPage.disabledBanner.desc'))
       expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).not.toBeNull()
 
-      // Switch to default partner -> Memory tab -> Add memory disabled
-      await act(async () => {
-        container.querySelector('[data-testid="memory-nav-agent-default"]')!.click()
-        await flushMicrotasks()
-      })
+      // Memory tab -> Add memory disabled while OFF
       await act(async () => {
         container.querySelector('[data-testid="memory-tab-memories"]')!.click()
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="memory-add-toggle-btn"]')!.disabled).toBe(true)
 
-      // Check Growth tab "New growth draft" disabled
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-growth"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-new-draft-btn"]')!.disabled).toBe(true)
-
-      // Check Dreaming tab "Run now" disabled
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-dreaming"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="dreaming-run-now-btn"]')!.disabled).toBe(true)
-
-      // Click Re-enable inside the paused banner
+      // Click Re-enable inside the paused banner -> restores writes
       await act(async () => {
         container.querySelector('[data-testid="memory-page-reenable-btn"]')!.click()
         await flushMicrotasks()
@@ -940,11 +909,11 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(adapter.state.getSnapshot().memoryEnabled).toBe(true)
       expect(container.querySelector('[data-testid="memory-page-disabled-banner"]')).toBeNull()
       expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).toBeNull()
-      expect(container.querySelector('[data-testid="dreaming-run-now-btn"]')!.disabled).toBe(false)
+      expect(container.querySelector('[data-testid="memory-add-toggle-btn"]')!.disabled).toBe(false)
     })
   })
 
-  it('reacts to deepLink observable across growth, dreaming, profile, memories, solo, user-personas, and shared targets', async () => {
+  it('reacts to deepLink observable across profile, settings, memories, legacy growth/dreaming aliases, solo, user-personas, and shared targets', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
       const deepLink = createDeepLinkSubject()
@@ -960,7 +929,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
         await flushMicrotasks()
       })
 
-      // 1. Deep-link to Nova -> Growth
+      // 1. Legacy deep-link to Nova -> Growth resolves cleanly to Profile tab (where lightweight suggestions live)
       await act(async () => {
         deepLink.push({ target: { agentId: 'nova', kind: 'growth' }, seq: 1 })
         await flushMicrotasks()
@@ -968,26 +937,27 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
         'Nova',
       )
-      expect(container.querySelector('[data-testid="growth-proposals-tab"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-growth-suggestions"]')).not.toBeNull()
 
-      // 2. Deep-link to Default -> Dreaming
+      // 2. Legacy deep-link to Default -> Dreaming resolves cleanly to Memories tab
       await act(async () => {
         deepLink.push({ target: { agentId: 'default', kind: 'dreaming' }, seq: 2 })
         await flushMicrotasks()
       })
-      expect(container.querySelector('[data-testid="dreaming-import-tab"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="memory-browser-tab"]')).not.toBeNull()
 
-      // 3. Deep-link to Atlas -> Profile
+      // 3. Deep-link to Atlas -> Settings tab
       await act(async () => {
-        deepLink.push({ target: { agentId: 'atlas', kind: 'profile' }, seq: 3 })
+        deepLink.push({ target: { agentId: 'atlas', tab: 'settings' }, seq: 3 })
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
         'Atlas',
       )
-      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="agent-settings-tab"]')).not.toBeNull()
 
-      // 4. Deep-link to Default -> Memories & Home 'solo' -> Memories
+      // 4. Deep-link to Default -> Home 'solo' -> Memories
       await act(async () => {
         deepLink.push({ target: { agentId: 'default', kind: 'solo' }, seq: 4 })
         await flushMicrotasks()
@@ -1001,7 +971,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       })
       expect(container.querySelector('[data-testid="user-personas-view"]')).not.toBeNull()
 
-      // 6. Deep-link to Shared
+      // 6. Deep-link to Shared Memory
       await act(async () => {
         deepLink.push({ target: { kind: 'shared' }, seq: 6 })
         await flushMicrotasks()
@@ -1023,6 +993,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
 
         expect(container.querySelector('[data-apsis-memory-page="true"]')).not.toBeNull()
         if (scenario === 'empty') {
+          expect(container.querySelector('[data-testid="agent-profile-growth-suggestions"]')).toBeNull()
           await act(async () => {
             container.querySelector('[data-testid="memory-tab-memories"]')!.click()
             await flushMicrotasks()
@@ -1031,9 +1002,6 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
         }
         if (scenario === 'disabled') {
           expect(container.querySelector('[data-testid="memory-page-reenable-btn"]')).not.toBeNull()
-        }
-        if (scenario === 'dreaming') {
-          expect(container.querySelector('[data-testid="memory-tab-dreaming-dot"]')).not.toBeNull()
         }
       })
     }
@@ -1271,35 +1239,26 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
         'Uses pnpm workspace filters and Vitest with clean diffs.',
       )
 
-      // 4. Forget item with tombstone reason via confirmation modal
-      const forgetBtn = container
-        .querySelector('[data-testid="memory-item-m_def0040g4h"]')!
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.action.forget'))!
+      // 4. Forget item via unified inline 2-click confirm (no modal dialog)
+      const forgetBtn = container.querySelector('[data-testid="memory-forget-btn-m_def0040g4h"]')!
+      expect(forgetBtn).not.toBeNull()
       act(() => {
         forgetBtn.click()
       })
 
-      const modal = container.querySelector('[data-testid="memory-forget-modal"]')!
-      expect(modal).not.toBeNull()
-      const reasonInput = modal.querySelector('input')!
-      act(() => {
-        changeInputValue(reasonInput, 'Superseded by updated preference')
-      })
-      const confirmForgetBtn = modal
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.forgetDialog.confirm'))!
+      expect(container.querySelector('[data-testid="memory-forget-modal"]')).toBeNull()
+      const confirmForgetBtn = container.querySelector(
+        '[data-testid="memory-forget-confirm-m_def0040g4h"]',
+      )!
+      expect(confirmForgetBtn).not.toBeNull()
       await act(async () => {
         confirmForgetBtn.click()
         await flushMicrotasks()
       })
 
-      expect(container.querySelector('[data-testid="memory-forget-modal"]')).toBeNull()
       expect(container.querySelector('[data-testid="memory-item-m_def0040g4h"]')).toBeNull()
       const tombstones = await adapter.memory.listTombstones({ agentId: 'default', scope: 'agent' })
-      expect(tombstones.entries.some(e => e.reason === 'Superseded by updated preference')).toBe(
-        true,
-      )
+      expect(tombstones.entries.some(e => e.itemId === 'm_def0040g4h')).toBe(true)
 
       // 5. Open raw File Inspector drawer (CORE.md -> HANDOFF.md -> conflict file -> Escape closes)
       await act(async () => {
@@ -1436,371 +1395,74 @@ describe('MemoryBrowserTab — Browse, Filter, Search, CRUD, CAS Conflict, Forge
 })
 
 // ---------------------------------------------------------------------------
-// 3. Growth Proposals Tab
+// 3. Lightweight AI Persona Suggestions Banner on Profile Tab (M4)
 // ---------------------------------------------------------------------------
 
-describe('GrowthProposalsTab — Filter, Propose Draft, Evaluate, Approve/Reject & Rollback', () => {
-  it('filters by status, creates a draft, runs agent evaluation, approves/rejects, and rolls back a backup', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+describe('AgentProfileTab — Lightweight AI Persona Suggestions Banner (hidden when empty)', () => {
+  it('shows collapsible agent_to_user suggestions on profile tab, accepts/dismisses cleanly, hides when 0, and supports growth backup rollback in version history', async () => {
+    await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
+      const reviewSpy = vi.spyOn(adapter.memory, 'reviewGrowthProposal')
       const rollbackSpy = vi.spyOn(adapter.memory, 'rollbackGrowthPersonaVersion')
 
       await act(async () => {
         root.render(
           createElement(ApsisMemoryPage, {
             adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'growth' },
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
             t: tEn,
           }),
         )
         await flushMicrotasks()
       })
 
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_01"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_02"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261128_03"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261120_04"]')).not.toBeNull()
+      // Default agent has 1 pending agent_to_user suggestion -> banner visible, collapsed initially
+      expect(container.querySelector('[data-testid="agent-profile-growth-suggestions"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-growth-suggestions-list"]')).toBeNull()
 
-      // Filter by accepted
-      const acceptedRadio = container
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('memoryPage.growth.filter.accepted'))!
-      await act(async () => {
-        acceptedRadio.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261128_03"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_01"]')).toBeNull()
-
-      // Filter by rejected
-      const rejectedRadio = container
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('memoryPage.growth.filter.rejected'))!
-      await act(async () => {
-        rejectedRadio.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261120_04"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261128_03"]')).toBeNull()
-
-      // Filter by pending
-      const pendingRadio = container
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('memoryPage.growth.filter.pending'))!
-      await act(async () => {
-        pendingRadio.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_01"]')).not.toBeNull()
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_02"]')).not.toBeNull()
-
-      // Submit a new growth draft
+      // Expand suggestion strip
       act(() => {
-        container.querySelector('[data-testid="growth-new-draft-btn"]')!.click()
+        container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!.click()
       })
-      const draftForm = container.querySelector('[data-testid="growth-draft-form"]')!
-      const draftInputs = draftForm.querySelectorAll('input')
-      const draftTextarea = draftForm.querySelector('textarea')!
-      act(() => {
-        changeInputValue(draftInputs[0]!, 'Always mention test command output')
-        changeInputValue(draftInputs[1]!, 'SOUL.md')
-        changeInputValue(draftInputs[2]!, 'Makes verification easier to audit')
-        changeInputValue(draftTextarea, '- Include exact test summary counts in completion notes.')
-      })
+      expect(container.querySelector('[data-testid="agent-growth-suggestion-gp_20261201_01"]')).not.toBeNull()
+
+      // Accept suggestion -> passes targetRelPath and removes banner when 0 remain
       await act(async () => {
-        container.querySelector('[data-testid="growth-draft-submit-btn"]')!.click()
+        container.querySelector('[data-testid="agent-growth-accept-gp_20261201_01"]')!.click()
         await flushMicrotasks()
       })
-      expect(container.textContent).toContain('Always mention test command output')
-
-      // V4: User-authored draft (gp_20261201_02: userApproved=true, !agentApproved)
-      // highlights Request Agent Review as primary CTA and disables Accept & apply with waiting hint,
-      // while agent-proposed gp_20261201_01 (!userApproved) keeps Accept & apply enabled as primary.
-      const accept01 = container.querySelector('[data-testid="growth-accept-gp_20261201_01"]')!
-      const evaluate02 = container.querySelector('[data-testid="growth-evaluate-gp_20261201_02"]')!
-      const accept02 = container.querySelector('[data-testid="growth-accept-gp_20261201_02"]')!
-      expect(accept01.disabled).toBe(false)
-      expect(accept01.className.split(/\s+/)).toContain(settingsControlsCss.buttonPrimary)
-      expect(evaluate02.className.split(/\s+/)).toContain(settingsControlsCss.buttonPrimary)
-      expect(accept02.disabled).toBe(true)
-      expect(accept02.className.split(/\s+/)).not.toContain(settingsControlsCss.buttonPrimary)
-      expect(accept02.getAttribute('title')).toBe(tEn('memoryPage.growth.waitingForAgentHint'))
-      expect(
-        container.querySelector('[data-testid="growth-waiting-hint-gp_20261201_02"]')?.textContent,
-      ).toBe(tEn('memoryPage.growth.waitingForAgentHint'))
-
-      // Request Agent Review on gp_20261201_02 (where agentApproved is undefined)
-      await act(async () => {
-        evaluate02.click()
-        await flushMicrotasks()
-      })
-      const evaluatedCard = container.querySelector('[data-testid="growth-proposal-gp_20261201_02"]')!
-      expect(evaluatedCard.textContent).toContain(tEn('memoryPage.growth.approval.agentApproved'))
-      expect(evaluatedCard.textContent).toContain('Evaluated against current SOUL.md conventions')
-      expect(container.querySelector('[data-testid="growth-waiting-hint-gp_20261201_02"]')).toBeNull()
-      expect(container.querySelector('[data-testid="growth-accept-gp_20261201_02"]')!.disabled).toBe(
-        false,
-      )
-
-      // Approve gp_20261201_01
-      await act(async () => {
-        container.querySelector('[data-testid="growth-accept-gp_20261201_01"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_01"]')).toBeNull()
-
-      // Reject gp_20261201_02 with inline feedback
-      const rejectFeedbackInput = container.querySelector(
-        '[data-testid="growth-proposal-gp_20261201_02"] input',
-      )!
-      act(() => {
-        changeInputValue(rejectFeedbackInput, 'Keep rollback guidance in PR template instead')
-      })
-      await act(async () => {
-        container.querySelector('[data-testid="growth-reject-gp_20261201_02"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="growth-proposal-gp_20261201_02"]')).toBeNull()
-
-      // Expand Growth Persona Backups and confirm rollback
-      const versionsCard = container.querySelector('[data-testid="growth-versions-card"]')!
-      const disclosureBtn = versionsCard.querySelector('button[aria-expanded]')!
-      act(() => {
-        disclosureBtn.click()
-      })
-
-      const rollbackTrigger = container.querySelector('[data-testid="growth-rollback-gv-20261128-01"]')!
-      expect(rollbackTrigger).not.toBeNull()
-      act(() => {
-        rollbackTrigger.click()
-      })
-
-      const rollbackModal = container.querySelector('[data-testid="growth-rollback-modal"]')!
-      expect(rollbackModal).not.toBeNull()
-      const confirmRollbackBtn = rollbackModal
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.growth.versions.rollback'))!
-      await act(async () => {
-        confirmRollbackBtn.click()
-        await flushMicrotasks()
-      })
-
-      expect(rollbackSpy).toHaveBeenCalledWith('gv-20261128-01', 'default')
-      expect(container.querySelector('[data-testid="growth-rollback-modal"]')).toBeNull()
-    })
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 4. Dreaming & Historical Import Tab
-// ---------------------------------------------------------------------------
-
-describe('DreamingImportTab — Live Progress, Run Now, Historical Pagination & Backfill, Traces & Error Clear', () => {
-  it('renders live dreaming progress bar in dreaming scenario and clears lastError in error scenario', async () => {
-    // Dreaming running scenario
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ scenario: 'dreaming', initialLocale: 'en' })
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisMemoryPage, {
-            adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
-            t: tEn,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      const progressBar = container.querySelector('[role="progressbar"]')!
-      expect(progressBar).not.toBeNull()
-      expect(progressBar.getAttribute('aria-valuenow')).toBe('60')
-      expect(container.querySelector('[data-testid="dreaming-run-now-btn"]')!.disabled).toBe(true)
-    })
-
-    // Error scenario -> Clear Error
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ scenario: 'error', initialLocale: 'en' })
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisMemoryPage, {
-            adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
-            t: tEn,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      const clearBtn = container.querySelector('[data-testid="dreaming-clear-error-btn"]')!
-      expect(clearBtn).not.toBeNull()
-      await act(async () => {
-        clearBtn.click()
-        await flushMicrotasks()
-      })
-      expect(adapter.state.getSnapshot().memorySnapshot?.lastError).toBeNull()
-      expect(container.querySelector('[data-testid="dreaming-clear-error-btn"]')).toBeNull()
-    })
-  })
-
-  it('runs dreaming manually, scans paginated historical sessions, selects & consolidates, and filters traces', async () => {
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
-      const origPreview = adapter.memory.previewHistoricalSessions.bind(adapter.memory)
-      const previewSpy = vi
-        .spyOn(adapter.memory, 'previewHistoricalSessions')
-        .mockImplementation(opts => {
-          const normalized = typeof opts === 'string' ? { agentId: opts } : (opts ?? {})
-          return origPreview({ ...normalized, limit: 3 })
-        })
-      const consolidateSpy = vi.spyOn(adapter.memory, 'consolidateHistoricalSessions')
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisMemoryPage, {
-            adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
-            t: tEn,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      // 1. Run dreaming now
-      await act(async () => {
-        container.querySelector('[data-testid="dreaming-run-now-btn"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(
-        adapter.state.getSnapshot().memorySnapshot?.agents?.default?.dreaming?.processedSessions,
-      ).toBe(5)
-
-      // 2. Scan historical sessions (page 1 of 3)
-      await act(async () => {
-        container.querySelector('[data-testid="historical-scan-btn"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(previewSpy).toHaveBeenCalledTimes(1)
-      let checkboxes = container.querySelectorAll('[data-testid="historical-sessions-list"] input')
-      expect(checkboxes).toHaveLength(3)
-
-      // Select first session on page 1
-      act(() => {
-        checkboxes[0]!.click()
-      })
-
-      // Load more via nextCursor
-      const loadMoreBtn = container.querySelector('[data-testid="historical-load-more-btn"]')!
-      expect(loadMoreBtn).not.toBeNull()
-      await act(async () => {
-        loadMoreBtn.click()
-        await flushMicrotasks()
-      })
-      expect(previewSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({ agentId: 'default', cursor: '3' }),
-      )
-      checkboxes = container.querySelectorAll('[data-testid="historical-sessions-list"] input')
-      expect(checkboxes).toHaveLength(6)
-
-      // Select a session from page 2 as well
-      act(() => {
-        checkboxes[3]!.click()
-      })
-
-      // Consolidate selected (2 sessions)
-      await act(async () => {
-        container.querySelector('[data-testid="historical-consolidate-btn"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(consolidateSpy).toHaveBeenCalledWith({
-        agentId: 'default',
-        sessionIds: ['sess_hist_01', 'sess_hist_04'],
-      })
-
-      // 3. Filter diagnostic traces by kind -> error
-      const tracesCard = container.querySelector('[data-testid="diagnostic-traces-card"]')!
-      const errorFilterBtn = tracesCard
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('memoryPage.dreaming.traces.kind.error'))!
-      await act(async () => {
-        errorFilterBtn.click()
-        await flushMicrotasks()
-      })
-      expect(tracesCard.textContent).toContain('embedding_warmup')
-      expect(tracesCard.textContent).not.toContain('recall_context')
-    })
-  })
-
-  it('resets scanning state and ignores stale scan responses when switching agents mid-request (P2-05)', async () => {
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ initialLocale: 'en' })
-      let resolveDefaultScan!: (
-        value: Awaited<ReturnType<ApsisMemoryPageAdapter['memory']['previewHistoricalSessions']>>,
-      ) => void
-      const origPreview = adapter.memory.previewHistoricalSessions.bind(adapter.memory)
-      vi.spyOn(adapter.memory, 'previewHistoricalSessions').mockImplementation(opts => {
-        const normalized = typeof opts === 'string' ? { agentId: opts } : (opts ?? {})
-        if (normalized.agentId === 'default') {
-          return new Promise(resolve => {
-            resolveDefaultScan = resolve
-          })
-        }
-        return origPreview(opts)
-      })
-
-      await act(async () => {
-        root.render(
-          createElement(ApsisMemoryPage, {
-            adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
-            t: tEn,
-          }),
-        )
-        await flushMicrotasks()
-      })
-
-      // Start scanning on default -> scan button becomes disabled
-      act(() => {
-        container.querySelector('[data-testid="historical-scan-btn"]')!.click()
-      })
-      expect(container.querySelector('[data-testid="historical-scan-btn"]')!.disabled).toBe(true)
-
-      // Switch to nova before default's scan finishes (defaults to profile tab, then open dreaming tab)
-      await act(async () => {
-        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-dreaming"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="historical-scan-btn"]')!.disabled).toBe(false)
-
-      // Resolve default's stale scan -> must NOT leak into nova's UI
-      await act(async () => {
-        resolveDefaultScan({
+      expect(reviewSpy).toHaveBeenCalledWith(
+        'gp_20261201_01',
+        expect.objectContaining({
           agentId: 'default',
-          sessionIds: ['sess_hist_01'],
-          sessionCount: 1,
-          totalTurns: 12,
-          estimatedInputTokens: 4820,
-          items: [
-            {
-              sessionId: 'sess_hist_01',
-              title: 'Stale default session',
-              turnCount: 12,
-              estimatedInputTokens: 4820,
-            },
-          ],
-          nextCursor: null,
-          hasMore: false,
-        })
+          decision: 'accept',
+          targetRelPath: 'SOUL.md',
+        }),
+      )
+      expect(container.querySelector('[data-testid="agent-profile-growth-suggestions"]')).toBeNull()
+
+      // Open SOUL.md version history -> growth backup rollback is accessible inline
+      await act(async () => {
+        container.querySelector('[data-testid="agent-persona-history-toggle"]')!.click()
         await flushMicrotasks()
       })
-      expect(container.textContent).not.toContain('Stale default session')
-      expect(container.querySelector('[data-testid="historical-scan-btn"]')!.disabled).toBe(false)
+      const rollbackBtn = container.querySelector('[data-testid="agent-growth-rollback-gv-20261128-01"]')!
+      expect(rollbackBtn).not.toBeNull()
+      act(() => {
+        rollbackBtn.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="agent-growth-rollback-confirm-gv-20261128-01"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(rollbackSpy).toHaveBeenCalledWith('gv-20261128-01', 'default')
+
+      // Atlas has 0 suggestions -> banner is completely absent
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-agent-atlas"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-growth-suggestions"]')).toBeNull()
     })
   })
 })
@@ -1809,8 +1471,8 @@ describe('DreamingImportTab — Live Progress, Run Now, Historical Pagination & 
 // 5. Shared & Maintenance View
 // ---------------------------------------------------------------------------
 
-describe('SharedMaintenanceView — Shared Facts CRUD, Conflict Drawer & Tombstones', () => {
-  it('lists, adds, edits, forgets shared facts, inspects conflict files, and toggles tombstones', async () => {
+describe('SharedMaintenanceView — Pure Shared Memory Browser (search, add, edit & inline 2-click forget)', () => {
+  it('lists, searches, adds, edits, and forgets shared facts via unified inline 2-click confirm with zero maintenance clutter', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
 
@@ -1825,9 +1487,29 @@ describe('SharedMaintenanceView — Shared Facts CRUD, Conflict Drawer & Tombsto
         await flushMicrotasks()
       })
 
+      // Pure Shared Memory view has ONLY the shared-facts-card (no master switch / bundle / conflicts / tombstones)
+      const sections = container
+        .querySelectorAll('[data-testid="shared-maintenance-view"] section')
+        .map(sec => sec.getAttribute('data-testid'))
+      expect(sections).toEqual(['shared-facts-card'])
+
       // Existing shared facts listed
       expect(container.querySelector('[data-testid="shared-fact-m_shr0010a1b"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="shared-fact-m_shr0020c2d"]')).not.toBeNull()
+
+      // Search shared facts
+      const searchInput = container.querySelector('[data-testid="shared-fact-search-input"]')!
+      act(() => {
+        changeInputValue(searchInput, 'Node 22')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="shared-fact-search-submit"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="shared-fact-m_shr0010a1b"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="shared-fact-search-clear"]')!.click()
+      })
 
       // Add a new shared fact
       const addInput = container.querySelector('[data-testid="shared-fact-add-input"]')!
@@ -1876,21 +1558,14 @@ describe('SharedMaintenanceView — Shared Facts CRUD, Conflict Drawer & Tombsto
         'UI strings maintain strict 1:1 Chinese and English parity.',
       )
 
-      // Forget shared fact m_shr0030e3f (P1-06: passes scope: 'shared')
+      // Forget shared fact m_shr0030e3f via inline 2-click confirm (no modal)
       const sharedForgetSpy = vi.spyOn(adapter.memory, 'forgetItem')
-      const forgetBtn = container
-        .querySelector('[data-testid="shared-fact-m_shr0030e3f"]')!
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.action.forget'))!
       act(() => {
-        forgetBtn.click()
+        container.querySelector('[data-testid="shared-fact-forget-btn-m_shr0030e3f"]')!.click()
       })
-      const modal = container.querySelector('[data-testid="shared-forget-modal"]')!
-      const confirmBtn = modal
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.forgetDialog.confirm'))!
+      expect(container.querySelector('[data-testid="shared-forget-modal"]')).toBeNull()
       await act(async () => {
-        confirmBtn.click()
+        container.querySelector('[data-testid="shared-fact-forget-confirm-m_shr0030e3f"]')!.click()
         await flushMicrotasks()
       })
       expect(sharedForgetSpy).toHaveBeenCalledWith(
@@ -1898,44 +1573,10 @@ describe('SharedMaintenanceView — Shared Facts CRUD, Conflict Drawer & Tombsto
         expect.objectContaining({ scope: 'shared' }),
       )
       expect(container.querySelector('[data-testid="shared-fact-m_shr0030e3f"]')).toBeNull()
-
-      // Click conflict file to inspect in read-only drawer
-      const conflictBtn = container.querySelector(
-        '[data-testid="shared-conflict-file-agents/default/items/facts_and_prefs.sync-conflict-20261129.md"]',
-      )!
-      await act(async () => {
-        conflictBtn.click()
-        await flushMicrotasks()
-      })
-      const conflictDrawer = container.querySelector('[data-testid="shared-conflict-drawer"]')!
-      expect(conflictDrawer).not.toBeNull()
-      expect(conflictDrawer.textContent).toContain('# Sync Conflict Snapshot (Isolated)')
-
-      // Close drawer
-      const closeBtn = conflictDrawer
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.common.close'))!
-      act(() => {
-        closeBtn.click()
-      })
-      expect(container.querySelector('[data-testid="shared-conflict-drawer"]')).toBeNull()
-
-      // View shared tombstones & toggle to agent tombstones
-      const tombstonesCard = container.querySelector('[data-testid="shared-tombstones-card"]')!
-      expect(tombstonesCard.textContent).toContain('tmb_shared_20261118_01')
-
-      const agentScopeRadio = tombstonesCard
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('memoryPage.shared.tombstonesScopeAgent'))!
-      await act(async () => {
-        agentScopeRadio.click()
-        await flushMicrotasks()
-      })
-      expect(tombstonesCard.textContent).toContain('tmb_20261124_01')
     })
   })
 
-  it('keeps forget modal open with inline error when shared forgetItem returns found: false (P1-06) and surfaces derivedRefreshDegraded (P1-09)', async () => {
+  it('surfaces inline notice when shared forgetItem returns found: false (P1-06) and surfaces derivedRefreshDegraded (P1-09)', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const origUpdate = adapter.memory.updateItem.bind(adapter.memory)
@@ -1958,35 +1599,17 @@ describe('SharedMaintenanceView — Shared Facts CRUD, Conflict Drawer & Tombsto
         await flushMicrotasks()
       })
 
-      // 1. Trigger forget -> found: false keeps modal open with forgetNotFound error
-      const forgetBtn = container
-        .querySelector('[data-testid="shared-fact-m_shr0010a1b"]')!
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.action.forget'))!
+      // 1. Trigger inline 2-click forget -> found: false surfaces warn notice banner
       act(() => {
-        forgetBtn.click()
+        container.querySelector('[data-testid="shared-fact-forget-btn-m_shr0010a1b"]')!.click()
       })
-      const modal = container.querySelector('[data-testid="shared-forget-modal"]')!
-      const confirmBtn = modal
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.memories.forgetDialog.confirm'))!
       await act(async () => {
-        confirmBtn.click()
+        container.querySelector('[data-testid="shared-fact-forget-confirm-m_shr0010a1b"]')!.click()
         await flushMicrotasks()
       })
-
-      const openModal = container.querySelector('[data-testid="shared-forget-modal"]')!
-      expect(openModal).not.toBeNull()
-      expect(openModal.textContent).toContain(tEn('memoryPage.shared.forgetNotFound'))
-
-      // Cancel modal cleanly
-      const cancelBtn = openModal
-        .querySelectorAll('button')
-        .find(b => b.textContent === tEn('memoryPage.common.cancel'))!
-      act(() => {
-        cancelBtn.click()
-      })
-      expect(container.querySelector('[data-testid="shared-forget-modal"]')).toBeNull()
+      expect(container.querySelector('[data-testid="shared-notice-banner"]')?.textContent).toContain(
+        tEn('memoryPage.shared.forgetNotFound'),
+      )
 
       // 2. Shared edit returning derivedRefreshDegraded: true surfaces persistent warn banner
       vi.spyOn(adapter.memory, 'updateItem').mockImplementationOnce(async opts => {
@@ -2044,22 +1667,16 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         await flushMicrotasks()
       })
 
-      // Loaded profile + SOUL.md content
+      // Loaded profile + SOUL.md content on Profile tab
       const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
       expect(nameInput.value).toBe('Default Assistant')
       const personaEditor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
       expect(personaEditor.value).toContain('# Default Assistant — SOUL.md')
 
-      // Default agent delete button must be disabled
-      expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
-        true,
-      )
-
-      // Edit identity fields: displayName, homeGreeting (check 160-char counter), bio, swatch/hex, mode, model
+      // Edit identity fields: displayName, homeGreeting (check 160-char counter), bio, swatch/hex
       const greetingInput = container.querySelector('[data-testid="agent-profile-home-greeting"]')!
       const bioInput = container.querySelector('[data-testid="agent-profile-bio"]')!
       const accentInput = container.querySelector('[data-testid="agent-profile-accent-input"]')!
-      const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
 
       act(() => {
         changeInputValue(nameInput, 'Workspace Lead')
@@ -2073,15 +1690,9 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
       expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="agent-profile-save"]')!.disabled).toBe(true)
 
-      // Pick calm preset swatch & switch defaultMode -> chat & primaryModel -> anthropic::claude-sonnet-4-5
-      const chatModeRadio = container
-        .querySelector('[data-testid="agent-profile-defaults-card"]')!
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('chat.mode.chat'))!
+      // Pick calm preset swatch & save Profile card
       act(() => {
         container.querySelector('[data-testid="agent-profile-swatch-sage"]')!.click()
-        chatModeRadio.click()
-        changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
       })
       expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).toBeNull()
 
@@ -2095,8 +1706,6 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
           displayName: 'Workspace Lead',
           homeGreeting: 'Calm evening studio ready.',
           bio: 'Focused on architecture and strict verification.',
-          defaultMode: 'chat',
-          primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
         }),
       )
       expect(container.querySelector('[data-testid="agent-profile-saved-badge"]')).not.toBeNull()
@@ -2138,6 +1747,36 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
       expect(
         container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
       ).toContain('General-purpose engineering assistant')
+
+      // Switch to Settings tab -> check default delete protected, update mode + model, rollback custom preset backup
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
+        true,
+      )
+      const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
+      const chatModeRadio = container
+        .querySelector('[data-testid="agent-profile-defaults-card"]')!
+        .querySelectorAll('button[role="radio"]')
+        .find(b => b.textContent === tEn('chat.mode.chat'))!
+      act(() => {
+        chatModeRadio.click()
+        changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-defaults-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenLastCalledWith(
+        'default',
+        expect.objectContaining({
+          defaultMode: 'chat',
+          primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+        }),
+      )
+      expect(container.querySelector('[data-testid="agent-settings-saved-badge"]')).not.toBeNull()
 
       // Expand Custom Mode Presets & Bundle Backups -> confirm rollback
       const presetsCard = container.querySelector('[data-testid="agent-profile-presets-card"]')!
@@ -2198,9 +1837,13 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
       ).toContain('Workspace Engineering Rules (AGENTS.md)')
 
-      // Switch to non-default Nova -> Danger Zone requires typed slug confirmation
+      // Switch to non-default Nova -> Settings tab -> Danger Zone requires typed slug confirmation
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
         await flushMicrotasks()
       })
       const deleteTrigger = container.querySelector('[data-testid="agent-profile-delete-trigger"]')!
@@ -2839,353 +2482,10 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
 })
 
 // ---------------------------------------------------------------------------
-// 9. SharedMaintenanceView — Card Order & Memory Bundle Export/Import
+// 9. Partners & Memory — M4 Aesthetic & Cleanliness Invariants
 // ---------------------------------------------------------------------------
 
-describe('SharedMaintenanceView — Master Switch Card & Memory Bundle Export/Import UI', () => {
-  it('enforces card order, desktop pickDirectory, export/merge/replace confirm modal, ambiguous availableSlugs recovery, and disabled guard', async () => {
-    const g = globalThis as Record<string, unknown>
-    const prevDesktop = g.apsisDesktop
-
-    try {
-      // 1. Browser mode (no apsisDesktop.pickDirectory): Browse buttons hidden
-      delete g.apsisDesktop
-      await withMountedDom(async ({ container, root }) => {
-        const adapter = makeMemoryAdapter({ initialLocale: 'en' })
-        await act(async () => {
-          root.render(
-            createElement(ApsisMemoryPage, {
-              adapter,
-              initialSelection: { kind: 'shared' },
-              t: tEn,
-            }),
-          )
-          await flushMicrotasks()
-        })
-
-        // Exact card order in SharedMaintenanceView
-        const cardOrder = container
-          .querySelectorAll('[data-testid="shared-maintenance-view"] section')
-          .map(sec => sec.getAttribute('data-testid'))
-        expect(cardOrder).toEqual([
-          'shared-master-switch-card',
-          'shared-facts-card',
-          'shared-bundle-card',
-          'shared-conflicts-card',
-          'shared-tombstones-card',
-          'shared-storage-card',
-        ])
-
-        expect(container.querySelector('[data-testid="memory-bundle-export-browse"]')).toBeNull()
-        expect(container.querySelector('[data-testid="memory-bundle-import-browse"]')).toBeNull()
-        expect(container.querySelector('[data-testid="shared-bundle-card"]')?.textContent).toContain(
-          tEn('memoryPage.bundle.browseHint'),
-        )
-      })
-
-      // 2. Desktop mode (apsisDesktop.pickDirectory present): full export, merge, replace confirm, ambiguous recovery, disabled guard
-      const pickDirectory = vi
-        .fn()
-        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\nova-export' })
-        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\nova-export' })
-      g.apsisDesktop = {
-        platform: 'win32',
-        getGlobalHotkey: vi.fn(),
-        setGlobalHotkey: vi.fn(),
-        resetGlobalHotkey: vi.fn(),
-        pickDirectory,
-      }
-
-      await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
-        const adapter = makeMemoryAdapter({ initialLocale: 'en' })
-        const exportSpy = vi.spyOn(adapter.memory, 'exportBundle')
-        const importSpy = vi.spyOn(adapter.memory, 'importBundle')
-
-        await act(async () => {
-          root.render(
-            createElement(ApsisMemoryPage, {
-              adapter,
-              initialSelection: { kind: 'shared' },
-              t: tEn,
-            }),
-          )
-          await flushMicrotasks()
-        })
-
-        // Export flow with desktop Browse… + overwrite
-        const exportBrowseBtn = container.querySelector('[data-testid="memory-bundle-export-browse"]')!
-        expect(exportBrowseBtn).not.toBeNull()
-        await act(async () => {
-          exportBrowseBtn.click()
-          await flushMicrotasks()
-        })
-        expect(pickDirectory).toHaveBeenCalledTimes(1)
-        expect(container.querySelector('[data-testid="memory-bundle-export-dir"]')!.value).toBe(
-          'D:\\backups\\nova-export',
-        )
-
-        act(() => {
-          changeSelectValue(
-            container.querySelector('[data-testid="memory-bundle-export-agent"]')!,
-            'nova',
-          )
-          container.querySelector('[data-testid="memory-bundle-export-overwrite"]')!.click()
-        })
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-export-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(exportSpy).toHaveBeenCalledWith({
-          agentId: 'nova',
-          destinationDir: 'D:\\backups\\nova-export',
-          overwrite: true,
-        })
-        expect(
-          container.querySelector('[data-testid="memory-bundle-export-result"]')?.textContent,
-        ).toContain('D:\\backups\\nova-export')
-
-        // Import merge flow with desktop Browse… + includeShared
-        const importBrowseBtn = container.querySelector('[data-testid="memory-bundle-import-browse"]')!
-        await act(async () => {
-          importBrowseBtn.click()
-          await flushMicrotasks()
-        })
-        expect(container.querySelector('[data-testid="memory-bundle-import-dir"]')!.value).toBe(
-          'D:\\backups\\nova-export',
-        )
-
-        act(() => {
-          container.querySelector('[data-testid="memory-bundle-import-include-shared"]')!.click()
-        })
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(container.querySelector('[data-testid="memory-bundle-replace-modal"]')).toBeNull()
-        expect(importSpy).toHaveBeenLastCalledWith({
-          agentId: 'default',
-          sourceBundleDir: 'D:\\backups\\nova-export',
-          mode: 'merge',
-          includeShared: true,
-        })
-
-        // Import replace mode -> opens danger MemoryConfirmModal -> confirm runs replace & shows snapshotDir
-        const replaceRadio = container
-          .querySelector('[data-testid="memory-bundle-import-mode"]')!
-          .querySelector('[data-segment-value="replace"]')!
-        act(() => {
-          replaceRadio.click()
-        })
-        act(() => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-        })
-        const replaceModal = container.querySelector('[data-testid="memory-bundle-replace-modal"]')!
-        expect(replaceModal).not.toBeNull()
-        expect(replaceModal.textContent).toContain('.snapshots/pre-import-*')
-
-        const confirmReplaceBtn = replaceModal
-          .querySelectorAll('button')
-          .find(b => b.textContent === tEn('memoryPage.bundle.replaceConfirmAction'))!
-        await act(async () => {
-          confirmReplaceBtn.click()
-          await flushMicrotasks()
-        })
-        expect(container.querySelector('[data-testid="memory-bundle-replace-modal"]')).toBeNull()
-        expect(importSpy).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            agentId: 'default',
-            mode: 'replace',
-          }),
-        )
-        expect(
-          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
-        ).toContain('.snapshots/pre-import-')
-
-        // Ambiguous bundle recovery -> switches sourceAgentId control into <select> populated with availableSlugs
-        const mergeRadio = container
-          .querySelector('[data-testid="memory-bundle-import-mode"]')!
-          .querySelector('[data-segment-value="merge"]')!
-        act(() => {
-          mergeRadio.click()
-          changeInputValue(
-            container.querySelector('[data-testid="memory-bundle-import-dir"]')!,
-            'D:\\backups\\ambiguous-multi-bundle',
-          )
-        })
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(
-          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
-        ).toContain(tEn('memoryPage.bundle.ambiguousHint'))
-
-        const sourceAgentControl = container.querySelector(
-          '[data-testid="memory-bundle-import-source-agent"]',
-        )!
-        expect(sourceAgentControl.tagName).toBe('SELECT')
-        expect(sourceAgentControl.options.map(opt => opt.value)).toEqual(['nova', 'atlas'])
-
-        act(() => {
-          changeSelectValue(sourceAgentControl, 'atlas')
-        })
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(importSpy).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            sourceBundleDir: 'D:\\backups\\ambiguous-multi-bundle',
-            sourceAgentId: 'atlas',
-            mode: 'merge',
-          }),
-        )
-        expect(
-          container.querySelector('[data-testid="memory-bundle-import-result"]')?.textContent,
-        ).toContain('Imported')
-
-        // Disable memory master switch -> Import controls disabled with calm disabledNotice, Export still enabled
-        await act(async () => {
-          container.querySelector('[data-testid="memory-page-master-switch"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(
-          container.querySelector('[data-testid="memory-bundle-import-disabled"]')?.textContent,
-        ).toContain(tEn('memoryPage.bundle.disabledNotice'))
-        expect(container.querySelector('[data-testid="memory-bundle-import-btn"]')!.disabled).toBe(
-          true,
-        )
-        expect(container.querySelector('[data-testid="memory-bundle-export-btn"]')!.disabled).toBe(
-          false,
-        )
-      })
-    } finally {
-      if (prevDesktop === undefined) {
-        delete g.apsisDesktop
-      } else {
-        g.apsisDesktop = prevDesktop
-      }
-    }
-  })
-
-  it('[P2-06 & V1] clears importSourceAgentId on manual or picked directory changes and deduplicates Card 1 master switch title', async () => {
-    const g = globalThis as Record<string, unknown>
-    const prevDesktop = g.apsisDesktop
-
-    try {
-      const pickDirectory = vi
-        .fn()
-        .mockResolvedValueOnce({ ok: true, canceled: false, path: 'D:\\backups\\picked-clean-bundle' })
-      g.apsisDesktop = {
-        platform: 'win32',
-        getGlobalHotkey: vi.fn(),
-        setGlobalHotkey: vi.fn(),
-        resetGlobalHotkey: vi.fn(),
-        pickDirectory,
-      }
-
-      await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
-        const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
-        const importSpy = vi.spyOn(adapter.memory, 'importBundle')
-
-        await act(async () => {
-          root.render(
-            createElement(ApsisMemoryPage, {
-              adapter,
-              initialSelection: { kind: 'shared' },
-              t: tZh,
-            }),
-          )
-          await flushMicrotasks()
-        })
-
-        // V1: Card 1 header title and inner SettingsRow label must NOT duplicate "长期记忆总开关"
-        const masterCard = container.querySelector('[data-testid="shared-master-switch-card"]')!
-        const cardTitle = masterCard.querySelector('h3')?.textContent
-        expect(cardTitle).toBe(tZh('memoryPage.shared.masterSwitchTitle'))
-        const switchEl = masterCard.querySelector('[data-testid="memory-page-master-switch"]')!
-        expect(switchEl.getAttribute('aria-label')).toBe(tZh('settings.memory.core.enabled'))
-        expect(switchEl.getAttribute('aria-label')).not.toBe(cardTitle)
-        expect(masterCard.textContent).toContain(tZh('settings.memory.core.enabled'))
-
-        // 1. Trigger ambiguous bundle so sourceAgentId becomes 'atlas'
-        const importDirInput = container.querySelector('[data-testid="memory-bundle-import-dir"]')!
-        act(() => {
-          changeInputValue(importDirInput, 'D:\\backups\\ambiguous-multi-bundle')
-        })
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        const sourceSelect = container.querySelector(
-          '[data-testid="memory-bundle-import-source-agent"]',
-        )!
-        expect(sourceSelect.tagName).toBe('SELECT')
-        act(() => {
-          changeSelectValue(sourceSelect, 'atlas')
-        })
-        expect(sourceSelect.value).toBe('atlas')
-
-        // 2. Manual directory change MUST clear both ambiguousSlugs AND importSourceAgentId
-        act(() => {
-          changeInputValue(importDirInput, 'D:\\backups\\single-clean-bundle')
-        })
-        const sourceAfterManual = container.querySelector(
-          '[data-testid="memory-bundle-import-source-agent"]',
-        )!
-        expect(sourceAfterManual.tagName).toBe('INPUT')
-        expect(sourceAfterManual.value).toBe('')
-
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        const payloadAfterManual = importSpy.mock.calls[importSpy.mock.calls.length - 1]?.[0]
-        expect(payloadAfterManual).toEqual(
-          expect.objectContaining({ sourceBundleDir: 'D:\\backups\\single-clean-bundle' }),
-        )
-        expect(payloadAfterManual && 'sourceAgentId' in payloadAfterManual).toBe(false)
-
-        // 3. Desktop pickDirectory MUST ALSO clear stale importSourceAgentId
-        act(() => {
-          changeInputValue(sourceAfterManual, 'stale-partner-slug')
-        })
-        expect(sourceAfterManual.value).toBe('stale-partner-slug')
-
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-browse"]')!.click()
-          await flushMicrotasks()
-        })
-        expect(importDirInput.value).toBe('D:\\backups\\picked-clean-bundle')
-        expect(
-          container.querySelector('[data-testid="memory-bundle-import-source-agent"]')!.value,
-        ).toBe('')
-
-        await act(async () => {
-          container.querySelector('[data-testid="memory-bundle-import-btn"]')!.click()
-          await flushMicrotasks()
-        })
-        const payloadAfterPick = importSpy.mock.calls[importSpy.mock.calls.length - 1]?.[0]
-        expect(payloadAfterPick).toEqual(
-          expect.objectContaining({ sourceBundleDir: 'D:\\backups\\picked-clean-bundle' }),
-        )
-        expect(payloadAfterPick && 'sourceAgentId' in payloadAfterPick).toBe(false)
-      })
-    } finally {
-      if (prevDesktop === undefined) {
-        delete g.apsisDesktop
-      } else {
-        g.apsisDesktop = prevDesktop
-      }
-    }
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 10. Clair Phase 4 Aesthetic Audit Invariants
-// ---------------------------------------------------------------------------
-
-describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () => {
+describe('Partners & Memory — M4 Clean Information Architecture Invariants', () => {
   const __dirname = dirname(fileURLToPath(import.meta.url))
   const memoryComponentsDir = resolve(
     __dirname,
@@ -3196,7 +2496,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
     'components',
   )
 
-  it('removes duplicated slug/default badges, avatar engineering hint, duplicated homeGreeting copy, and non-diagnostic Refresh buttons', async () => {
+  it('removes duplicated slug/default badges, avatar engineering hint, duplicated homeGreeting copy, proof/supersedes clutter, and non-diagnostic Refresh buttons', async () => {
     await withMountedDom(async ({ container, root }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
 
@@ -3211,7 +2511,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
         await flushMicrotasks()
       })
 
-      // 1. Partner Profile (active partner): no duplicate slug or active badge in card, no avatarHint, no Refresh button
+      // 1. Partner Profile (active partner): no duplicate slug/active badge, no avatarHint, single char counter
       const profileTab = container.querySelector('[data-testid="agent-profile-tab"]')!
       expect(profileTab.querySelector('[data-testid="agent-profile-slug"]')).toBeNull()
       expect(profileTab.querySelector('[data-testid="agent-profile-active-badge"]')).toBeNull()
@@ -3241,7 +2541,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
         container.querySelector('[data-testid="agent-profile-avatar-preview"]')?.textContent,
       ).toBe('N')
 
-      // 2. Memories tab: no Refresh button, invalidated badge uses neutral tone, editing row sets data-editing="true"
+      // 2. Memories tab: no Refresh button, no proof/supersedes engineering clutter, editing row sets data-editing="true"
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-default"]')!.click()
         await flushMicrotasks()
@@ -3254,6 +2554,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
       expect(
         memoriesTab.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
       ).toBe(false)
+      expect(memoriesTab.textContent).not.toContain('佐证 ×')
       await act(async () => {
         container.querySelector('[data-testid="memory-filter-invalidated"]')!.click()
         await flushMicrotasks()
@@ -3272,26 +2573,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
         container.querySelector('[data-testid="memory-item-m_def0010a1b"]')?.getAttribute('data-editing'),
       ).toBe('true')
 
-      // 3. Growth tab: no Refresh button, no warm/amber badges
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-growth"]')!.click()
-        await flushMicrotasks()
-      })
-      const growthTab = container.querySelector('[data-testid="growth-proposals-tab"]')!
-      expect(
-        growthTab.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
-      ).toBe(false)
-      expect(growthTab.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
-      expect(growthTab.querySelector(`.${settingsControlsCss.badgeWarn}`)).toBeNull()
-
-      // 4. Dreaming & Diagnostics tab: keeps manual Refresh button inside diagnostics
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-dreaming"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="traces-refresh-btn"]')).not.toBeNull()
-
-      // 5. Shared & Maintenance: no Refresh buttons in header or tombstones toolbar
+      // 3. Shared Memory view: pure shared facts, no Refresh buttons, no tombstone wording
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-shared"]')!.click()
         await flushMicrotasks()
@@ -3300,8 +2582,9 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
       expect(
         sharedView.querySelectorAll('button').some(b => b.textContent === tZh('memoryPage.common.refresh')),
       ).toBe(false)
+      expect(sharedView.textContent).not.toContain('墓碑')
 
-      // 6. Agent Create View: calm default #88C0D0, no avatarHint, no duplicated homeGreeting copy
+      // 4. Agent Create View: calm default #88C0D0, no avatarHint, no duplicated homeGreeting copy
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
         await flushMicrotasks()
@@ -3316,7 +2599,7 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
       expect(createView.textContent).not.toContain(tZh('agentProfile.field.avatarHint'))
       expect(createView.textContent).not.toContain(tZh('agentProfile.field.homeGreetingPlaceholder'))
 
-      // 7. User Personas View: single-char initials, no top banner, no avatarHint when form opens
+      // 5. User Personas View: single-char initials, no top banner, no avatarHint when form opens
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
         await flushMicrotasks()
@@ -3332,31 +2615,90 @@ describe('Partners & Memory — Clair Phase 4 Aesthetic Audit Invariants', () =>
     })
   })
 
-  it('uses neutral badges for running dreaming status and hover/focus reveal CSS for memory row actions', async () => {
-    await withMountedDom(async ({ container, root }) => {
-      const adapter = makeMemoryAdapter({ scenario: 'dreaming', initialLocale: 'zh' })
+  it('keeps memory row actions subtly visible by default and bright on hover/focus', () => {
+    const browserCss = readFileSync(resolve(memoryComponentsDir, 'MemoryBrowserTab.module.css'), 'utf8')
+    expect(browserCss).toMatch(/\.itemActions\s*\{[^}]*opacity:\s*0\.68;/s)
+    expect(browserCss).toContain('.itemRow:hover .itemActions')
+    expect(browserCss).toContain('.itemRow:focus-within .itemActions')
+    expect(browserCss).toContain('.itemRowEditing .itemActions')
+    expect(browserCss).toContain('@media (hover: none)')
+  })
 
+  it('M4 Codex regressions: adopting persona suggestion syncs clean SOUL.md draft (P1-06) and inline forget cancels if text mutates between clicks (P1-01)', async () => {
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+
+      // 1. P1-06: Open default agent profile (which has a pending agent_to_user SOUL.md suggestion)
       await act(async () => {
         root.render(
           createElement(ApsisMemoryPage, {
             adapter,
-            initialSelection: { kind: 'agent', agentId: 'default', tab: 'dreaming' },
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
             t: tZh,
           }),
         )
         await flushMicrotasks()
       })
 
-      const dreamingTab = container.querySelector('[data-testid="dreaming-import-tab"]')!
-      expect(dreamingTab.querySelector(`.${settingsControlsCss.badgeWarn}`)).toBeNull()
-      expect(dreamingTab.querySelector(`.${settingsControlsCss.badgeWarm}`)).toBeNull()
-    })
+      const textareaBefore = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      const lenBefore = textareaBefore.value.length
+      const saveBtnBefore = container.querySelector('[data-testid="agent-persona-save"]')!
+      expect(saveBtnBefore.disabled).toBe(true)
 
-    const browserCss = readFileSync(resolve(memoryComponentsDir, 'MemoryBrowserTab.module.css'), 'utf8')
-    expect(browserCss).toMatch(/\.itemActions\s*\{[^}]*opacity:\s*0;/s)
-    expect(browserCss).toContain('.itemRow:hover .itemActions')
-    expect(browserCss).toContain('.itemRow:focus-within .itemActions')
-    expect(browserCss).toContain('.itemRowEditing .itemActions')
-    expect(browserCss).toContain('@media (hover: none)')
+      // Expand suggestions banner & accept the SOUL.md proposal
+      const toggleBtn = container.querySelector('[data-testid="agent-profile-growth-suggestions-toggle"]')!
+      expect(toggleBtn).not.toBeNull()
+      act(() => {
+        toggleBtn.click()
+      })
+      const acceptBtn = container
+        .querySelectorAll('button')
+        .find(b => b.getAttribute('data-testid')?.startsWith('agent-growth-accept-'))!
+      expect(acceptBtn).toBeDefined()
+      await act(async () => {
+        acceptBtn.click()
+        await flushMicrotasks()
+      })
+
+      const textareaAfter = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
+      const saveBtnAfter = container.querySelector('[data-testid="agent-persona-save"]')!
+      expect(textareaAfter.value.length).toBeGreaterThan(lenBefore)
+      expect(saveBtnAfter.disabled).toBe(true)
+
+      // 2. P1-01: Switch to Shared Memory, click forget once, then mutate item externally -> confirmation auto-cancels!
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-shared"]')!.click()
+        await flushMicrotasks()
+      })
+      const firstForgetBtn = container
+        .querySelectorAll('button')
+        .find(b => b.getAttribute('data-testid')?.startsWith('shared-fact-forget-btn-'))!
+      expect(firstForgetBtn).toBeDefined()
+      const itemId = firstForgetBtn.getAttribute('data-testid')!.replace('shared-fact-forget-btn-', '')
+      act(() => {
+        firstForgetBtn.click()
+      })
+      expect(
+        container.querySelector(`[data-testid="shared-fact-forget-confirm-${itemId}"]`),
+      ).not.toBeNull()
+
+      const listNow = await adapter.memory.listItems({ scope: 'shared', offset: 0, limit: 20 })
+      const targetItem = listNow.items.find(i => i.itemId === itemId)!
+      await act(async () => {
+        await adapter.memory.updateItem({
+          itemId,
+          scope: 'shared',
+          text: `${targetItem.text} (externally edited)`,
+          expectedFileMtimeMs: targetItem.fileMtimeMs,
+          expectedFileSha256: targetItem.fileSha256,
+        })
+        await flushMicrotasks()
+      })
+
+      // Inline confirm MUST cancel because the rendered text no longer matches the frozen snapshot!
+      expect(
+        container.querySelector(`[data-testid="shared-fact-forget-confirm-${itemId}"]`),
+      ).toBeNull()
+    })
   })
 })

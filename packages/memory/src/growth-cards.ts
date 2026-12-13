@@ -16,12 +16,11 @@ import { sanitizeSecrets } from './sanitizer.js'
 import type { GrowthProposalSummary, PersonaVersionBackupSummary } from './types.js'
 
 /**
- * Bidirectional Controlled Persona Growth Cards (`Spec §2.2.4`).
+ * Controlled Persona Growth Suggestions (`agent_to_user`).
  * - Strictly forbids silent background mutation of core persona files (`AGENTS.md` / `SOUL.md` / `self.md`);
- * - Supports both `agent_to_user` (Dreaming proposals citing shared `src`) and `user_to_agent`
- *   (user drafts evaluated by the Agent with feedback or counter-wording);
- * - Requires MUTUAL confirmation (`userApproved && agentApproved`) before applying any update,
- *   always saving a versioned rollback point under `.snapshots/persona-versions/`.
+ * - Surfaces rare `agent_to_user` suggestions raised during Dreaming for direct user acceptance or dismissal,
+ *   always saving a versioned rollback point under `.snapshots/persona-versions/` before applying;
+ * - Keeps read-only parser compatibility for any legacy `user_to_agent` records already on disk.
  */
 
 export interface GrowthProposalRecord extends GrowthProposalSummary {
@@ -435,241 +434,6 @@ export function serializeGrowthProposalRecords(records: readonly GrowthProposalR
   return `${lines.join('\n')}\n`
 }
 
-export interface CreateUserGrowthDraftInput {
-  readonly paths: AgentMemoryPaths
-  readonly cas: CasFileStore
-  readonly title: string
-  readonly summary?: string
-  readonly proposedContent: string
-  /** Relative target inside agent dir (defaults to `'cognition/self.md'`) or explicit persona path. */
-  readonly targetRelPath?: string
-  /** Canonical physical persona file locked at proposal creation time (`A-P2-09`). */
-  readonly resolvedTargetFilePath?: string
-  readonly nowIso?: string
-}
-
-export function createUserGrowthDraft(input: CreateUserGrowthDraftInput): GrowthProposalRecord {
-  const sanitizedTitle = sanitizeSecrets(input.title).sanitizedText
-  const sanitizedProposed = sanitizeSecrets(input.proposedContent).sanitizedText
-  const rawSummarySource =
-    input.summary && input.summary.trim()
-      ? input.summary
-      : sanitizedProposed.split(/\r?\n/)[0] || sanitizedTitle
-  const sanitizedSummary = sanitizeSecrets(rawSummarySource).sanitizedText
-  const normalizedTargetRel = (input.targetRelPath?.trim() || 'cognition/self.md').replace(/\\/g, '/')
-
-  if (
-    normalizedTargetRel.startsWith('/') ||
-    normalizedTargetRel.startsWith('..') ||
-    normalizedTargetRel.includes('/../') ||
-    WINDOWS_DRIVE_PREFIX_RE.test(normalizedTargetRel) ||
-    normalizedTargetRel.includes(':') ||
-    isAbsolute(normalizedTargetRel) ||
-    normalizedTargetRel.startsWith('items/') ||
-    normalizedTargetRel.startsWith('inbox/') ||
-    normalizedTargetRel.startsWith('.snapshots/') ||
-    !normalizedTargetRel.toLowerCase().endsWith('.md')
-  ) {
-    throw makeClientError(
-      `[apsis-memory] Unsafe growth draft targetRelPath "${normalizedTargetRel}".`,
-      400,
-      'APSIS_MEMORY_BAD_REQUEST',
-    )
-  }
-
-  const norm = normalizeGrowthProposalFields({
-    title: sanitizedTitle,
-    summary: sanitizedSummary,
-    proposedContent: sanitizedProposed,
-    targetRelPath: normalizedTargetRel,
-    ...(input.resolvedTargetFilePath ? { resolvedTargetFilePath: input.resolvedTargetFilePath } : {}),
-  })
-
-  if (!norm.title || !norm.proposedContent) {
-    throw makeClientError(
-      '[apsis-memory] Growth draft requires both a non-empty title and proposedContent.',
-      400,
-      'APSIS_MEMORY_BAD_REQUEST',
-    )
-  }
-
-  const nowIso = input.nowIso ?? new Date().toISOString()
-  const id = `gp_${generateDeterministicItemId(`user_to_agent:${nowIso}:${norm.title}`).slice(2, 10)}`
-  const curRead = input.cas.read(input.paths.growthProposalsFile)
-  const existing = parseGrowthProposalRecords(curRead.content)
-
-  const record: GrowthProposalRecord = {
-    id,
-    direction: 'user_to_agent',
-    status: 'pending',
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    title: norm.title,
-    summary: norm.summary,
-    proposedContent: norm.proposedContent,
-    evidenceSrc: ['manual'],
-    ...(norm.targetRelPath ? { targetRelPath: norm.targetRelPath } : {}),
-    ...(norm.resolvedTargetFilePath ? { resolvedTargetFilePath: norm.resolvedTargetFilePath } : {}),
-    userApproved: true,
-    agentApproved: false,
-  }
-
-  const next = [...existing, record]
-  input.cas.write(
-    input.paths.growthProposalsFile,
-    serializeGrowthProposalRecords(next),
-    curRead.exists ? curRead.sha256 : null,
-  )
-  return record
-}
-
-export interface AgentGrowthEvaluationOutput {
-  readonly decision: 'approve' | 'suggest_revision' | 'decline'
-  readonly feedback: string
-  readonly revisedContent?: string
-}
-
-export function parseAgentGrowthEvaluationJson(rawText: string): AgentGrowthEvaluationOutput {
-  const trimmed = rawText.trim()
-  const fenceMatch = /```(?:json)?\s*([\s\S]*?)```/iu.exec(trimmed)
-  const candidate = fenceMatch?.[1]?.trim() ?? trimmed
-  const first = candidate.indexOf('{')
-  const last = candidate.lastIndexOf('}')
-  if (first !== -1 && last > first) {
-    try {
-      const parsed = JSON.parse(candidate.slice(first, last + 1)) as Record<string, unknown>
-      const dec = parsed.decision
-      const feedback = typeof parsed.feedback === 'string' ? parsed.feedback.trim() : ''
-      const revised = typeof parsed.revisedContent === 'string' ? parsed.revisedContent.trim() : undefined
-      if (
-        (dec === 'approve' || dec === 'suggest_revision' || dec === 'decline') &&
-        feedback
-      ) {
-        return {
-          decision: dec,
-          feedback: sanitizeSecrets(feedback).sanitizedText,
-          ...(revised ? { revisedContent: sanitizeSecrets(revised).sanitizedText } : {}),
-        }
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-  return {
-    decision: 'suggest_revision',
-    feedback: sanitizeSecrets(trimmed.slice(0, 300) || '请再一起商量一下具体措辞。').sanitizedText,
-  }
-}
-
-export function applyAgentEvaluationToProposal(options: {
-  readonly paths: AgentMemoryPaths
-  readonly cas: CasFileStore
-  readonly proposalId: string
-  readonly evaluation: AgentGrowthEvaluationOutput
-  readonly expectedSnapshotHash?: string
-  readonly expectedTargetRelPath?: string
-  readonly nowIso?: string
-}): GrowthProposalRecord {
-  const curRead = options.cas.read(options.paths.growthProposalsFile)
-  const records = parseGrowthProposalRecords(curRead.content)
-  const idx = records.findIndex(r => r.id === options.proposalId)
-  if (idx === -1) {
-    throw makeClientError(
-      `[apsis-memory] Growth proposal "${options.proposalId}" not found.`,
-      404,
-      'APSIS_MEMORY_NOT_FOUND',
-    )
-  }
-
-  const prev = records[idx]!
-  if (prev.status !== 'pending') {
-    throw makeClientError(
-      `[apsis-memory] Growth proposal "${options.proposalId}" is already ${prev.status}.`,
-      409,
-      'APSIS_MEMORY_CONFLICT',
-    )
-  }
-
-  if (options.expectedSnapshotHash !== undefined) {
-    const currentHash = computeGrowthProposalSnapshotHash(prev)
-    if (currentHash !== options.expectedSnapshotHash) {
-      throw makeClientError(
-        `[apsis-memory] Growth proposal "${options.proposalId}" was modified while evaluation was in progress; refusing to apply stale agent evaluation.`,
-        409,
-        'APSIS_MEMORY_CONFLICT',
-      )
-    }
-  }
-  if (
-    options.expectedTargetRelPath !== undefined &&
-    (prev.targetRelPath ?? '') !== options.expectedTargetRelPath
-  ) {
-    throw makeClientError(
-      `[apsis-memory] Growth proposal "${options.proposalId}" target changed while evaluation was in progress; refusing to apply stale agent evaluation.`,
-      409,
-      'APSIS_MEMORY_CONFLICT',
-    )
-  }
-
-  const nowIso = options.nowIso ?? new Date().toISOString()
-  const evalRes = options.evaluation
-  let nextRec: GrowthProposalRecord
-
-  if (evalRes.decision === 'decline') {
-    nextRec = {
-      ...prev,
-      status: 'rejected',
-      agentApproved: false,
-      agentFeedback: evalRes.feedback,
-      updatedAt: nowIso,
-    }
-  } else if (evalRes.decision === 'approve') {
-    // Explicit Agent approval of the user's exact draft (`userApproved` remains as-is)
-    nextRec = {
-      ...prev,
-      status: 'pending',
-      agentFeedback: evalRes.feedback,
-      agentApproved: true,
-      updatedAt: nowIso,
-    }
-  } else if (
-    evalRes.decision === 'suggest_revision' &&
-    evalRes.revisedContent &&
-    evalRes.revisedContent.trim() !== (prev.proposedContent ?? '').trim()
-  ) {
-    // Agent proposed counter-wording: Agent approves its revised wording, and `userApproved` resets to `false`
-    // so the user MUST explicitly inspect and confirm the revised wording before anything can be applied!
-    nextRec = {
-      ...prev,
-      status: 'pending',
-      proposedContent: evalRes.revisedContent.trim(),
-      agentFeedback: evalRes.feedback,
-      agentApproved: true,
-      userApproved: false,
-      updatedAt: nowIso,
-    }
-  } else {
-    // `suggest_revision` without distinct counter-wording (or unparsed natural-language pushback):
-    // NEVER grant `agentApproved: true`; keep proposal pending for further mutual discussion!
-    nextRec = {
-      ...prev,
-      status: 'pending',
-      agentFeedback: evalRes.feedback,
-      agentApproved: false,
-      updatedAt: nowIso,
-    }
-  }
-
-  const nextRecords = [...records]
-  nextRecords[idx] = nextRec
-  options.cas.write(
-    options.paths.growthProposalsFile,
-    serializeGrowthProposalRecords(nextRecords),
-    curRead.exists ? curRead.sha256 : null,
-  )
-  return nextRec
-}
-
 function loadPersonaVersionIndex(paths: AgentMemoryPaths): PersistedPersonaVersionIndexEntry[] {
   const indexFile = join(paths.personaVersionsDir, 'index.json')
   if (!existsSync(indexFile)) return []
@@ -861,6 +625,13 @@ export function reviewAndApplyGrowthProposal(
   }
 
   const prev = records[idx]!
+  if (prev.direction === 'user_to_agent') {
+    throw makeClientError(
+      `[apsis-memory] Legacy user_to_agent growth proposal "${options.proposalId}" is read-only and can no longer be reviewed or applied.`,
+      400,
+      'APSIS_MEMORY_BAD_REQUEST',
+    )
+  }
   if (prev.status !== 'pending') {
     throw makeClientError(
       `[apsis-memory] Growth proposal "${options.proposalId}" is already ${prev.status}.`,

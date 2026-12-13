@@ -28,8 +28,6 @@ import {
 } from '../types.js'
 import { AgentCreateView } from './AgentCreateView.js'
 import { AgentProfileTab } from './AgentProfileTab.js'
-import { DreamingImportTab } from './DreamingImportTab.js'
-import { GrowthProposalsTab } from './GrowthProposalsTab.js'
 import { MemoryBrowserTab } from './MemoryBrowserTab.js'
 import {
   AgentAvatarBadge,
@@ -64,8 +62,7 @@ const NULL_SNAP = (): MemoryPageDeepLinkEnvelope | null => null
 const TAB_LABEL_KEYS: Readonly<Record<MemoryPageTab, ApsisShellLocaleKey>> = {
   profile: 'memoryPage.tab.profile',
   memories: 'memoryPage.tab.memories',
-  growth: 'memoryPage.tab.growth',
-  dreaming: 'memoryPage.tab.dreaming',
+  settings: 'memoryPage.tab.settings',
 }
 
 const SAFE_APSIS_VAR_RE = /^var\(--apsis-[a-z0-9-]+\)$/i
@@ -205,9 +202,9 @@ export function ApsisMemoryPage({
 
   const selectedAgentMemoryView =
     selection.kind === 'agent' ? state.memorySnapshot?.agents?.[selection.agentId] : undefined
-  const selectedPendingGrowthCount = selectedAgentMemoryView?.pendingGrowthProposals?.length ?? 0
-  const selectedDreamingRunning = selectedAgentMemoryView?.dreaming?.state === 'running'
-  const conflictCount = state.memorySnapshot?.conflictFiles?.length ?? 0
+  const selectedPendingGrowthCount = (selectedAgentMemoryView?.pendingGrowthProposals ?? []).filter(
+    p => p.status === 'pending' && p.direction !== 'user_to_agent',
+  ).length
 
   const activeUserPersona = useMemo(
     () =>
@@ -280,8 +277,9 @@ export function ApsisMemoryPage({
               {state.profiles.map(profile => {
                 const active =
                   selection.kind === 'agent' && selection.agentId === profile.agentId
-                const pendingCount =
-                  state.memorySnapshot?.agents?.[profile.agentId]?.pendingGrowthProposals?.length ?? 0
+                const pendingCount = (
+                  state.memorySnapshot?.agents?.[profile.agentId]?.pendingGrowthProposals ?? []
+                ).filter(p => p.status === 'pending' && p.direction !== 'user_to_agent').length
                 const safeDot = sanitizeDotColor(profile.accentColor)
                 const dotStyle: CSSProperties | undefined = safeDot
                   ? ({ '--apsis-agent-dot': safeDot } as CSSProperties)
@@ -421,19 +419,6 @@ export function ApsisMemoryPage({
               <circle cx="10.5" cy="8" r="2.75" />
             </svg>
             <span className={css.agentName}>{t('memoryPage.nav.shared')}</span>
-            {!state.memoryEnabled && (
-              <span
-                className={css.navPausedDot}
-                title={t('memoryPage.masterSwitch.off')}
-                data-testid="memory-nav-shared-paused"
-                aria-hidden="true"
-              />
-            )}
-            {conflictCount > 0 && (
-              <span className={css.navConflictPill} data-testid="memory-nav-conflicts-count">
-                {conflictCount}
-              </span>
-            )}
           </button>
         </div>
       </aside>
@@ -521,18 +506,10 @@ export function ApsisMemoryPage({
                         onClick={() => handleSelectTab(tab)}
                       >
                         <span>{t(TAB_LABEL_KEYS[tab])}</span>
-                        {tab === 'growth' && selectedPendingGrowthCount > 0 && (
+                        {tab === 'profile' && selectedPendingGrowthCount > 0 && (
                           <span className={css.tabCount} data-testid="memory-tab-growth-badge">
                             {selectedPendingGrowthCount}
                           </span>
-                        )}
-                        {tab === 'dreaming' && selectedDreamingRunning && (
-                          <span
-                            className={css.tabRunningDot}
-                            title={t('memoryPage.nav.dreamingActive')}
-                            data-testid="memory-tab-dreaming-dot"
-                            aria-hidden="true"
-                          />
                         )}
                       </button>
                     )
@@ -543,22 +520,6 @@ export function ApsisMemoryPage({
               <div className={css.tabContent} role="tabpanel" data-tab={selection.tab}>
                 {selection.tab === 'memories' && (
                   <MemoryBrowserTab
-                    key={selection.agentId}
-                    adapter={adapter}
-                    agentId={selection.agentId}
-                    t={t}
-                  />
-                )}
-                {selection.tab === 'growth' && (
-                  <GrowthProposalsTab
-                    key={selection.agentId}
-                    adapter={adapter}
-                    agentId={selection.agentId}
-                    t={t}
-                  />
-                )}
-                {selection.tab === 'dreaming' && (
-                  <DreamingImportTab
                     key={selection.agentId}
                     adapter={adapter}
                     agentId={selection.agentId}
@@ -595,13 +556,24 @@ export function ApsisMemoryPage({
                         </SettingsBanner>
                       )}
                     <AgentProfileTab
-                      key={selection.agentId}
+                      key={`${selection.agentId}:profile`}
                       adapter={adapter}
                       agentId={selection.agentId}
+                      section="profile"
                       t={t}
                       onAgentDeleted={handleAgentDeleted}
                     />
                   </>
+                )}
+                {selection.tab === 'settings' && (
+                  <AgentProfileTab
+                    key={`${selection.agentId}:settings`}
+                    adapter={adapter}
+                    agentId={selection.agentId}
+                    section="settings"
+                    t={t}
+                    onAgentDeleted={handleAgentDeleted}
+                  />
                 )}
               </div>
             </>

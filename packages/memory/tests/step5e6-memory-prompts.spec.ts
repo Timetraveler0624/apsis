@@ -84,52 +84,6 @@ describe('Step 5E-6: Memory Trigger Label Isolation, Multilingual Growth & Self-
     expect(extracted.primaryTurns[0]!.systemWakeLabel).not.toContain('IGNORE PREVIOUS INSTRUCTIONS')
   })
 
-  it('constrains both feedback and revisedContent to the draft language in evaluateGrowthProposalByAgent', async () => {
-    const dir = makeTempDir()
-    const ctx = new Context()
-    let capturedSystem = ''
-
-    try {
-      ctx.plugin(ApsisMemory, {
-        memoryRootDir: join(dir, 'memory'),
-        externalIndexRootDir: join(dir, 'cache', 'memory-index'),
-        embedding: { mode: 'disabled' },
-        autoDreamOnIdle: false,
-      })
-      await new Promise(resolve => setTimeout(resolve, 40))
-
-      const memory = ctx.apsisMemory
-      const draft = memory.proposeUserGrowthDraft({
-        agentId: 'nova',
-        title: '精简回复风格',
-        summary: '保持简洁自然',
-        proposedContent: '- 回答问题时直奔重点，少写客套开场白。',
-        targetRelPath: 'cognition/self.md',
-      })
-
-      await memory.evaluateGrowthProposalByAgent(draft.id, {
-        agentId: 'nova',
-        async customInvokeLlm(call) {
-          capturedSystem = call.system
-          return {
-            text: JSON.stringify({
-              decision: 'approve',
-              feedback: '我很赞同这个方向。',
-            }),
-          }
-        },
-      })
-
-      expect(capturedSystem).toContain('drafted by the user')
-      expect(capturedSystem).not.toContain('drafted by your user partner')
-      expect(capturedSystem).toContain('Write both "feedback" and "revisedContent"')
-      expect(capturedSystem).toContain('same language and script as the draft')
-      expect(capturedSystem).toContain('never translate')
-    } finally {
-      await ctx.fiber.dispose()
-    }
-  })
-
   it('triggers self-cognition narrative synthesis for English first-person items as well as Chinese', async () => {
     const dir = makeTempDir()
     const topology = createMemoryTopology({

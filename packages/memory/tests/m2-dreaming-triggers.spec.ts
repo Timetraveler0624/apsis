@@ -15,6 +15,7 @@ import {
   loadPersistedDreamingState,
   previewDreamingActionability,
   runIncrementalDreaming,
+  withArchiveDatePreservingOutcome,
 } from '../src/dreaming.js'
 import { CasFileStore } from '../src/cas-fs.js'
 import { createMemoryTopology } from '../src/layout.js'
@@ -243,6 +244,41 @@ describe('M2 Dreaming Trigger Strategy, Greeting Fast-Path & Persisted Outcome',
         sessions: {
           s_greeting: { dreamedUpToSeq: 4, lastDreamedAt: 1_700_000_999_000 },
         },
+      }),
+    ).toEqual({})
+    // M4: daily archive upgrade carries legacy lastCompletedAt forward and recovers previously upgraded v2+lastRunAt files
+    const upgradedLegacy = withArchiveDatePreservingOutcome(
+      {
+        sessions: { s1: { dreamedUpToSeq: 24, lastDreamedAt: 1_700_000_800_000 } },
+        lastRunAt: 1_700_000_800_000,
+      },
+      '2026-12-13',
+    )
+    expect(upgradedLegacy.stateVersion).toBe(3)
+    expect(upgradedLegacy.lastCompletedAt).toBe(1_700_000_800_000)
+    expect(
+      deriveLastDreamingOutcomeFromPersistedState({
+        stateVersion: 2,
+        lastArchiveDate: '2026-12-13',
+        lastRunAt: 1_700_000_800_000,
+        sessions: { s1: { dreamedUpToSeq: 24, lastDreamedAt: 1_700_000_800_000 } },
+      }),
+    ).toEqual({ lastCompletedAt: 1_700_000_800_000 })
+    // M4 P2-01: pre-M4 v2 greeting-only state (lastRunAt without lastArchiveDate) must NOT fabricate lastCompletedAt
+    expect(
+      deriveLastDreamingOutcomeFromPersistedState({
+        stateVersion: 2,
+        lastRunAt: 1_700_000_999_000,
+        sessions: { s_greeting: { dreamedUpToSeq: 4, lastDreamedAt: 1_700_000_999_000 } },
+      }),
+    ).toEqual({})
+    // M4 P2-01: v3 state without lastCompletedAt never falls back
+    expect(
+      deriveLastDreamingOutcomeFromPersistedState({
+        stateVersion: 3,
+        lastArchiveDate: '2026-12-13',
+        lastRunAt: 1_700_000_999_000,
+        sessions: { s_greeting: { dreamedUpToSeq: 4, lastDreamedAt: 1_700_000_999_000 } },
       }),
     ).toEqual({})
 

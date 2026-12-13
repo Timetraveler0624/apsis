@@ -39,6 +39,7 @@ export type { HybridSearchDiagnostics, SqliteSessionItemRow }
 export interface SearchFtsOptions {
   readonly query: string
   readonly includeShared?: boolean
+  readonly scope?: 'all' | 'agent' | 'shared'
   readonly limit?: number
   readonly maxTokens?: number
   readonly minCoverage?: number
@@ -497,6 +498,8 @@ export class MemoryIndexWorkerClient {
     readonly preserveCasWatcherHashes?: boolean
     /** Whether to synchronously await embedding backfill when local model is already cached. */
     readonly syncEmbeddingsIfCached?: boolean
+    /** Live continuation predicate checked before and between embedding backfill batches (`P1-07`). */
+    readonly shouldContinueEmbedding?: () => boolean
   }): Promise<{
     readonly syncedFiles: number
     readonly normalizedManualItems: number
@@ -642,11 +645,17 @@ export class MemoryIndexWorkerClient {
     if (
       options.syncEmbeddingsIfCached !== false &&
       (dirtyPayloads.length > 0 || options.forceFull || !sqliteExisted) &&
-      this.embeddingConfig.mode !== 'disabled'
+      this.embeddingConfig.mode !== 'disabled' &&
+      (!options.shouldContinueEmbedding || options.shouldContinueEmbedding())
     ) {
       // Non-blocking download (`allowDownloadWait: false`): embeds immediately in <80ms if local ONNX is cached,
       // or starts background model download without blocking reconcile!
-      await this.syncAllEmbeddings({ allowDownloadWait: false }).catch(() => {})
+      await this.syncAllEmbeddings({
+        allowDownloadWait: false,
+        ...(options.shouldContinueEmbedding
+          ? { shouldContinue: options.shouldContinueEmbedding }
+          : {}),
+      }).catch(() => {})
     }
 
     // Seed baselines for `CORE.md`, `cognition/*.md` & `cognition/relations/*.md`
@@ -703,6 +712,7 @@ export class MemoryIndexWorkerClient {
           type: 'search_hybrid',
           query: options.query,
           includeShared: options.includeShared ?? true,
+          ...(options.scope ? { scope: options.scope } : {}),
           limit: options.limit ?? 3,
           ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
           ...(options.minCoverage === undefined ? {} : { minFtsCoverage: options.minCoverage }),
@@ -784,6 +794,7 @@ export class MemoryIndexWorkerClient {
           type: 'search_fts',
           query: options.query,
           includeShared: options.includeShared ?? true,
+          ...(options.scope ? { scope: options.scope } : {}),
           limit: options.limit ?? 3,
           ...(options.minCoverage === undefined ? {} : { minCoverage: options.minCoverage }),
           ...(options.knownVocatives === undefined

@@ -91,14 +91,6 @@ export interface ApsisMemoryClientService {
     sessionId: string,
     options?: string | DeleteSessionCascadeOptions,
   ): Promise<DeleteSessionCascadeResult>
-  proposeGrowthDraft(options: {
-    readonly agentId?: string
-    readonly sessionId?: string
-    readonly title: string
-    readonly summary?: string
-    readonly proposedContent: string
-    readonly targetRelPath?: string
-  }): Promise<GrowthProposalSummary>
   reviewGrowthProposal(
     proposalId: string,
     options: {
@@ -130,7 +122,6 @@ export interface ApsisMemoryClientService {
   listGrowthProposals(
     options?: string | ListGrowthProposalsOptions,
   ): Promise<readonly GrowthProposalSummary[]>
-  evaluateGrowthProposal(proposalId: string, agentId?: string): Promise<GrowthProposalSummary>
   listPersonaVersions(agentId?: string): Promise<readonly PersonaVersionBackupSummary[]>
   readDiagnosticTraces(options?: ReadDiagnosticTracesOptions): Promise<readonly MemoryTraceEntry[]>
   exportBundle(options: ExportMemoryBundleActionOptions): Promise<ExportMemoryBundleResult>
@@ -311,16 +302,6 @@ export function apply(ctx: Context): () => void {
         ...(normalized?.activeSessionId ? { activeSessionId: normalized.activeSessionId } : {}),
       })
     },
-    proposeGrowthDraft: opts =>
-      invokeAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        title: opts.title,
-        proposedContent: opts.proposedContent,
-        ...(opts.summary ? { summary: opts.summary } : {}),
-        ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
-        ...(opts.agentId ? { agentId: opts.agentId } : {}),
-        ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-      }),
     reviewGrowthProposal: (proposalId, opts) =>
       invokeAction<{ readonly proposal: GrowthProposalSummary; readonly applied: boolean }>({
         action: 'review_growth_proposal',
@@ -391,6 +372,7 @@ export function apply(ctx: Context): () => void {
           action: 'search_memory',
           query: opts.query,
           ...(opts.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts.scope ? { scope: opts.scope } : {}),
           ...(opts.limit === undefined ? {} : { limit: opts.limit }),
           ...(opts.includeShared === undefined ? {} : { includeShared: opts.includeShared }),
           ...(opts.includeInvalidated === undefined
@@ -465,12 +447,6 @@ export function apply(ctx: Context): () => void {
         { skipRefresh: true },
       )
     },
-    evaluateGrowthProposal: (proposalId, agentId) =>
-      invokeAction<GrowthProposalSummary>({
-        action: 'evaluate_growth_proposal',
-        proposalId,
-        ...(agentId ? { agentId } : {}),
-      }),
     listPersonaVersions: agentId =>
       invokeAction<readonly PersonaVersionBackupSummary[]>(
         {

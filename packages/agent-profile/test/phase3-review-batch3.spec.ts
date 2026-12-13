@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ApsisCoreInfra from '@apsis-ai/core-infra'
 import ApsisMemory, { assertSafeAgentSlug as assertMemorySlug, resolveSafeTargetPersonaFile } from '@apsis-ai/memory'
@@ -491,25 +491,37 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
         displayName: 'Ghost',
         initialPersonaContent: 'GHOST-SOUL',
       })
-      const ghostDraft = mem.proposeUserGrowthDraft({
-        agentId: 'ghost',
-        title: 'ghost update',
-        proposedContent: 'GHOST-ONLY-LINE',
-        targetRelPath: 'SOUL.md',
-      })
+      const ghostProposalFile = join(
+        dshHome,
+        'memory',
+        'agents',
+        'ghost',
+        'inbox',
+        'growth_proposals.md',
+      )
+      mkdirSync(dirname(ghostProposalFile), { recursive: true })
+      writeFileSync(
+        ghostProposalFile,
+        [
+          '# Growth Proposals',
+          '',
+          '## [pending] `gp_ghost_1` · ghost update',
+          '<!-- proposal direction:agent_to_user created_at:2026-12-13T00:00:00.000Z agent_approved:true user_approved:false target:SOUL.md -->',
+          '',
+          'ghost update',
+          '',
+          '### Proposed Content',
+          '```markdown',
+          'GHOST-ONLY-LINE',
+          '```',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
       ap.deleteProfile('ghost')
 
-      let evalSys = ''
-      await mem.evaluateGrowthProposalByAgent(ghostDraft.id, {
-        agentId: 'ghost',
-        async customInvokeLlm(call) {
-          evalSys = call.system
-          return { text: JSON.stringify({ decision: 'approve', feedback: 'ok' }) }
-        },
-      })
-      expect(evalSys).not.toContain('DEFAULT-SOUL-ONLY')
       await expect(
-        mem.reviewGrowthProposal(ghostDraft.id, {
+        mem.reviewGrowthProposal('gp_ghost_1', {
           agentId: 'ghost',
           actor: 'user',
           decision: 'accept',
@@ -526,18 +538,35 @@ describe('Phase 3 Review · Batch 3 (@apsis-ai/agent-profile + memory linkage)',
         displayName: 'Liora',
         personaSource: { kind: 'external', filePath: fileA },
       })
-      const draft = mem.proposeUserGrowthDraft({
-        agentId: 'liora',
-        title: 'retarget guard test',
-        proposedContent: 'NEW-GROWTH-DETAIL',
-        targetRelPath: 'SOUL.md',
-      })
+      const lioraProposalFile = join(
+        dshHome,
+        'memory',
+        'agents',
+        'liora',
+        'inbox',
+        'growth_proposals.md',
+      )
+      mkdirSync(dirname(lioraProposalFile), { recursive: true })
+      writeFileSync(
+        lioraProposalFile,
+        [
+          '# Growth Proposals',
+          '',
+          '## [pending] `gp_liora_retarget` · retarget guard test',
+          `<!-- proposal direction:agent_to_user created_at:2026-12-13T00:00:00.000Z agent_approved:true user_approved:false target:SOUL.md target_file:${encodeURIComponent(fileA)} -->`,
+          '',
+          'retarget guard test',
+          '',
+          '### Proposed Content',
+          '```markdown',
+          'NEW-GROWTH-DETAIL',
+          '```',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      const draft = mem.listGrowthProposals('liora').find(p => p.id === 'gp_liora_retarget')!
       expect(draft.resolvedTargetFilePath).toBe(fileA)
-
-      await mem.evaluateGrowthProposalByAgent(draft.id, {
-        agentId: 'liora',
-        explicitEvaluation: { decision: 'approve', feedback: 'Looks great for fileA' },
-      })
 
       // Relink liora from fileA to fileB before user finalizes acceptance!
       ap.linkExternalPersona('liora', fileB)

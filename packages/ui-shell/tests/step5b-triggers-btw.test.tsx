@@ -956,11 +956,11 @@ describe('Step 5B Triggers Settings & Partner Profile Linkage', () => {
       })
       await flushMicrotasks()
 
-      // Switch to Partner Profile tab
-      const profileTabBtn = container.querySelector('[data-testid="memory-tab-profile"]')
-      expect(profileTabBtn).not.toBeNull()
+      // Switch to Partner Settings tab (where partner triggers now live)
+      const settingsTabBtn = container.querySelector('[data-testid="memory-tab-settings"]')
+      expect(settingsTabBtn).not.toBeNull()
       act(() => {
-        profileTabBtn!.click()
+        settingsTabBtn!.click()
       })
       await flushMicrotasks()
 
@@ -2348,9 +2348,9 @@ describe('Step 5B Hardening Regressions', () => {
       })
       await flushMicrotasks()
 
-      const profileTab = container.querySelector('[data-testid="memory-tab-profile"]')
+      const settingsTab = container.querySelector('[data-testid="memory-tab-settings"]')
       act(() => {
-        profileTab!.click()
+        settingsTab!.click()
       })
       await flushMicrotasks()
 

@@ -13,6 +13,7 @@ import ApsisMemory, {
   parseAtomicDocument,
   readAgentTombstones,
   serializeAtomicDocument,
+  serializeGrowthProposalRecords,
   SessionMemoryPermissionError,
 } from '../src/index.js'
 
@@ -642,48 +643,32 @@ describe('Step 2B-2 Governance: Fork Readonly, Linear Replacement, Archive/Tombs
 
       const initialSelfContent = memory.cas.read(paths.selfCognitionFile).content
 
-      // 5A. User drafts a persona tweak (`user_to_agent`: `userApproved = true`, `agentApproved = false`)
-      const draft = memory.proposeUserGrowthDraft({
-        agentId: 'liora',
-        title: '技术复盘保持绝对犀利',
-        proposedContent: '- 遇到代码坏味道直接严厉批评不留情面。',
-        targetRelPath: 'cognition/self.md',
-      })
-      expect(draft.userApproved).toBe(true)
-      expect(draft.agentApproved).toBe(false)
-
-      // Unilateral user accept BEFORE Agent review MUST NOT apply or mutate `self.md`!
-      const prematureRes = await memory.reviewGrowthProposal(draft.id, {
-        agentId: 'liora',
-        actor: 'user',
-        decision: 'accept',
-      })
-      expect(prematureRes.applied).toBe(false)
+      // 5A. Agent proposes a controlled persona suggestion (`agent_to_user`: `agentApproved = true`, `userApproved = false`)
+      const nowIso = new Date().toISOString()
+      const proposalId = 'gp_agent_gov1'
+      memory.cas.write(
+        paths.growthProposalsFile,
+        serializeGrowthProposalRecords([
+          {
+            id: proposalId,
+            direction: 'agent_to_user',
+            status: 'pending',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            title: '审阅方案保持坦诚清晰',
+            summary: '审阅方案时坦诚直指潜在盲点与隐患，同时顾及彼此并肩切磋的温度。',
+            proposedContent: '- 审阅方案时坦诚直指潜在盲点与隐患，同时顾及彼此并肩切磋的温度。',
+            evidenceSrc: ['s_seed:t1'],
+            targetRelPath: 'cognition/self.md',
+            userApproved: false,
+            agentApproved: true,
+          },
+        ]),
+      )
       expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
 
-      // 5B. Agent evaluates the draft and suggests gentler authentic counter-wording (`suggest_revision`)
-      const evaluated = await memory.evaluateGrowthProposalByAgent(draft.id, {
-        agentId: 'liora',
-        async customInvokeLlm() {
-          return {
-            text: JSON.stringify({
-              decision: 'suggest_revision',
-              feedback: '我想把盲点摊开讲清楚，但不想用居高临下严厉训人的语气，改成坦诚直指隐患好不好？',
-              revisedContent: '- 审阅方案时坦诚直指潜在盲点与隐患，同时顾及彼此并肩切磋的温度。',
-            }),
-          }
-        },
-      })
-
-      // Because Agent revised the wording, `agentApproved` is now `true` and `userApproved` reset to `false` awaiting user re-confirmation!
-      expect(evaluated.status).toBe('pending')
-      expect(evaluated.agentApproved).toBe(true)
-      expect(evaluated.userApproved).toBe(false)
-      expect(evaluated.agentFeedback).toContain('坦诚直指隐患')
-      expect(memory.cas.read(paths.selfCognitionFile).content).toBe(initialSelfContent)
-
-      // 5C. User accepts Agent's revised wording -> Mutual confirmation (`true && true`) -> Backup created & pinned block applied!
-      const confirmed = await memory.reviewGrowthProposal(draft.id, {
+      // 5B. User accepts Agent's suggestion -> Backup created & pinned block applied!
+      const confirmed = await memory.reviewGrowthProposal(proposalId, {
         agentId: 'liora',
         actor: 'user',
         decision: 'accept',

@@ -70,6 +70,12 @@ export interface WingRecalledMemoryItem {
   readonly sourceKind: ParsedMemorySourceKind
   readonly category: ParsedMemoryCategory
   readonly recallCount: number
+  /** Owning agent ID from the recall event provenance (used for scoped forget & cross-view sync). */
+  readonly agentId?: string
+  /** True when the recall event carried an explicit valid category (required for safe destructive forget). */
+  readonly categoryExplicit?: boolean
+  /** True when `text` came from the recalled preview body rather than falling back to bare `itemId`. */
+  readonly hasPreviewText?: boolean
 }
 
 export type WingSavedMemorySource = 'remember' | 'dreaming' | 'quick_note'
@@ -82,6 +88,8 @@ export interface WingSavedMemoryItem {
   readonly source: WingSavedMemorySource
   readonly updatedAt?: number
   readonly src?: readonly string[]
+  /** Owning agent ID of the session that produced/loaded this saved item. */
+  readonly agentId?: string
 }
 
 export interface WingMemorySectionData {
@@ -416,8 +424,37 @@ export function aggregateRecalledMemories(
 ): readonly WingRecalledMemoryItem[] {
   if (!Array.isArray(events) || events.length === 0) return []
 
-  const byId = new Map<string, WingRecalledMemoryItem>()
+  const byKey = new Map<string, WingRecalledMemoryItem>()
   const order: string[] = []
+
+  const buildExplicitKey = (
+    itemId: string,
+    category: ParsedMemoryCategory,
+    agentId?: string,
+  ): string => {
+    if (category === 'shared_facts') return `shared::*::${itemId}`
+    return `agent::${agentId ?? ''}::${itemId}`
+  }
+
+  const findLegacyPlaceholderKey = (itemId: string, agentId?: string): string | undefined => {
+    if (agentId) {
+      const exact = `unknown::${agentId}::${itemId}`
+      if (byKey.has(exact)) return exact
+    }
+    const bare = `unknown::::${itemId}`
+    if (byKey.has(bare)) return bare
+    return undefined
+  }
+
+  const findMatchingExplicitKey = (itemId: string, agentId?: string): string | undefined => {
+    if (agentId) {
+      const priv = `agent::${agentId}::${itemId}`
+      if (byKey.has(priv)) return priv
+    }
+    const shared = `shared::*::${itemId}`
+    if (byKey.has(shared)) return shared
+    return undefined
+  }
 
   for (const rawEvent of events) {
     const { source, content } = unwrapEventPayload(rawEvent)
@@ -428,53 +465,99 @@ export function aggregateRecalledMemories(
 
     if (parsed.items.length > 0) {
       for (const item of parsed.items) {
-        const previewText = nonEmptyString(previews.get(item.itemId)) ?? item.itemId
-        const existing = byId.get(item.itemId)
-        if (!existing) {
-          order.push(item.itemId)
-          byId.set(item.itemId, {
-            itemId: item.itemId,
-            text: previewText,
-            ...(item.sinceDate ? { sinceDate: item.sinceDate } : {}),
-            sourceKind: item.sourceKind,
-            category: item.category,
-            recallCount: 1,
-          })
-        } else {
-          const upgradedText =
-            existing.text === existing.itemId && previewText !== item.itemId
-              ? previewText
-              : existing.text
+        const rawPreview = nonEmptyString(previews.get(item.itemId))
+        const previewText = rawPreview ?? item.itemId
+        const isExplicit = item.categoryExplicit !== false
+        const key = isExplicit
+          ? buildExplicitKey(item.itemId, item.category, parsed.agentId)
+          : `unknown::${parsed.agentId ?? ''}::${item.itemId}`
+        const existing = byKey.get(key)
+        if (existing) {
+          const upgradedPreview = !existing.hasPreviewText && Boolean(rawPreview)
+          const upgradedText = upgradedPreview ? rawPreview! : existing.text
           const upgradedDate = existing.sinceDate ?? (item.sinceDate || undefined)
-          byId.set(item.itemId, {
+          byKey.set(key, {
             ...existing,
             text: upgradedText,
             ...(upgradedDate ? { sinceDate: upgradedDate } : {}),
+            hasPreviewText: existing.hasPreviewText || Boolean(rawPreview),
             recallCount: existing.recallCount + 1,
           })
+          continue
         }
+
+        // If a complete explicit recall arrives after an earlier legacy `itemIds`-only placeholder,
+        // replace the placeholder wholesale so its fallback `'facts_and_prefs'` never contaminates scope (`P1-02`).
+        if (isExplicit) {
+          const placeholderKey = findLegacyPlaceholderKey(item.itemId, parsed.agentId)
+          if (placeholderKey) {
+            const placeholder = byKey.get(placeholderKey)!
+            byKey.delete(placeholderKey)
+            const orderIdx = order.indexOf(placeholderKey)
+            if (orderIdx >= 0) order[orderIdx] = key
+            else order.push(key)
+            byKey.set(key, {
+              itemId: item.itemId,
+              text: rawPreview ?? (placeholder.hasPreviewText ? placeholder.text : previewText),
+              ...(item.sinceDate ? { sinceDate: item.sinceDate } : {}),
+              sourceKind: item.sourceKind,
+              category: item.category,
+              recallCount: placeholder.recallCount + 1,
+              ...(parsed.agentId ? { agentId: parsed.agentId } : {}),
+              categoryExplicit: true,
+              hasPreviewText: Boolean(rawPreview) || Boolean(placeholder.hasPreviewText),
+            })
+            continue
+          }
+        }
+
+        order.push(key)
+        byKey.set(key, {
+          itemId: item.itemId,
+          text: previewText,
+          ...(item.sinceDate ? { sinceDate: item.sinceDate } : {}),
+          sourceKind: item.sourceKind,
+          category: item.category,
+          recallCount: 1,
+          ...(parsed.agentId ? { agentId: parsed.agentId } : {}),
+          categoryExplicit: isExplicit,
+          hasPreviewText: Boolean(rawPreview),
+        })
       }
     } else if (parsed.itemIds.length > 0) {
       for (const itemId of parsed.itemIds) {
-        const previewText = nonEmptyString(previews.get(itemId)) ?? itemId
-        const existing = byId.get(itemId)
+        const rawPreview = nonEmptyString(previews.get(itemId))
+        const previewText = rawPreview ?? itemId
+        const explicitKey = findMatchingExplicitKey(itemId, parsed.agentId)
+        if (explicitKey) {
+          const existing = byKey.get(explicitKey)!
+          byKey.set(explicitKey, {
+            ...existing,
+            recallCount: existing.recallCount + 1,
+          })
+          continue
+        }
+        const key = `unknown::${parsed.agentId ?? ''}::${itemId}`
+        const existing = byKey.get(key)
         if (!existing) {
-          order.push(itemId)
-          byId.set(itemId, {
+          order.push(key)
+          byKey.set(key, {
             itemId,
             text: previewText,
             sourceKind: 'session',
             category: 'facts_and_prefs',
             recallCount: 1,
+            ...(parsed.agentId ? { agentId: parsed.agentId } : {}),
+            categoryExplicit: false,
+            hasPreviewText: Boolean(rawPreview),
           })
         } else {
-          const upgradedText =
-            existing.text === existing.itemId && previewText !== itemId
-              ? previewText
-              : existing.text
-          byId.set(itemId, {
+          const upgradedPreview = !existing.hasPreviewText && Boolean(rawPreview)
+          const upgradedText = upgradedPreview ? rawPreview! : existing.text
+          byKey.set(key, {
             ...existing,
             text: upgradedText,
+            hasPreviewText: existing.hasPreviewText || Boolean(rawPreview),
             recallCount: existing.recallCount + 1,
           })
         }
@@ -482,18 +565,20 @@ export function aggregateRecalledMemories(
     }
   }
 
-  return order.map(id => byId.get(id)!).filter(Boolean)
+  return order.map(k => byKey.get(k)!).filter(Boolean)
 }
 
 /**
  * Normalizes and filters session-saved memory items returned by `apsisMemoryClient.listSessionItems`,
- * omitting invalidated items and deduplicating by `itemId`.
+ * omitting invalidated items and deduplicating by `(scope, itemId)`.
  */
 export function normalizeSavedMemoryItems(
   items: readonly ApsisSessionMemoryItemLike[] | null | undefined,
+  defaultAgentId?: string | null,
 ): readonly WingSavedMemoryItem[] {
   if (!Array.isArray(items) || items.length === 0) return []
 
+  const cleanDefaultAgent = nonEmptyString(defaultAgentId)
   const seen = new Set<string>()
   const result: WingSavedMemoryItem[] = []
 
@@ -503,12 +588,15 @@ export function normalizeSavedMemoryItems(
 
     const itemId = nonEmptyString(item.itemId)
     const text = nonEmptyString(item.text)
-    if (!itemId || !text || seen.has(itemId)) continue
-    seen.add(itemId)
+    if (!itemId || !text) continue
 
     const source: WingSavedMemorySource =
       item.source === 'dreaming' || item.source === 'quick_note' ? item.source : 'remember'
     const category = nonEmptyString(item.category) ?? 'facts_and_prefs'
+    const dedupeKey = `${category === 'shared_facts' ? 'shared' : 'agent'}:${itemId}`
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+
     const sinceDate = nonEmptyString(item.sinceDate)
     const updatedAt =
       typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
@@ -519,6 +607,9 @@ export function normalizeSavedMemoryItems(
           (entry: unknown): entry is string => typeof entry === 'string' && entry.length > 0,
         )
       : undefined
+    const explicitAgent =
+      'agentId' in item ? nonEmptyString((item as { readonly agentId?: unknown }).agentId) : undefined
+    const resolvedAgent = category === 'shared_facts' ? undefined : (explicitAgent ?? cleanDefaultAgent)
 
     result.push({
       itemId,
@@ -528,6 +619,7 @@ export function normalizeSavedMemoryItems(
       source,
       ...(updatedAt !== undefined ? { updatedAt } : {}),
       ...(src && src.length > 0 ? { src } : {}),
+      ...(resolvedAgent ? { agentId: resolvedAgent } : {}),
     })
   }
 
@@ -1530,8 +1622,18 @@ export function buildWingConversationData(input: {
   readonly sessionSkills?: readonly (string | { readonly name: string; readonly description?: string })[] | null
   readonly untitledFallback?: string
 }): WingConversationData {
+  const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
+  const resolvedAgentId =
+    nonEmptyString(input.agentId) ??
+    nonEmptyString(liveSession?.agentId) ??
+    nonEmptyString(lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)) ??
+    nonEmptyString(input.agentsSnapshot?.activeAgentId) ??
+    nonEmptyString(input.agentsSnapshot?.defaultAgentId) ??
+    nonEmptyString(input.memorySnapshot?.defaultAgentId) ??
+    null
+
   const recalled = aggregateRecalledMemories(input.events)
-  const saved = normalizeSavedMemoryItems(input.savedMemories)
+  const saved = normalizeSavedMemoryItems(input.savedMemories, resolvedAgentId)
   const deliverableFiles = extractChangedFilesFromDeliverables({
     timeline: input.timeline,
     events: input.events,
@@ -1542,16 +1644,6 @@ export function buildWingConversationData(input: {
       ? [...deliverableFiles, ...input.changedFiles]
       : deliverableFiles
   const files = normalizeChangedFiles(mergedChangedFiles)
-
-  const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
-  const resolvedAgentId =
-    nonEmptyString(input.agentId) ??
-    nonEmptyString(liveSession?.agentId) ??
-    nonEmptyString(lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)) ??
-    nonEmptyString(input.agentsSnapshot?.activeAgentId) ??
-    nonEmptyString(input.agentsSnapshot?.defaultAgentId) ??
-    nonEmptyString(input.memorySnapshot?.defaultAgentId) ??
-    null
 
   const profile = resolvedAgentId
     ? input.agentsSnapshot?.profiles?.find(item => item.agentId === resolvedAgentId) ?? null

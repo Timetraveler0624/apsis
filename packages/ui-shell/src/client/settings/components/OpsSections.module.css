@@ -41,6 +41,8 @@
 
   .modelSelect {
     max-width: min(18rem, 100%);
+    white-space: nowrap;
+    overflow: hidden;
     text-overflow: ellipsis;
   }
 

@@ -83,8 +83,8 @@ export const zh: Record<MemoryLocaleKey, string> = {
   'fields.maxRecalledItems.hint': '每轮动态拼入上下文的高相关记忆条目上限（1–8，默认 3）。',
   'fields.enableAwaySoloSummary': '启用空闲独处微摘要',
   'fields.enableAwaySoloSummary.hint': '久别重逢开启新窗时，在开场背景里附带一句离线整理期间沉淀的近况摘要。',
-  'fields.selfCognitionModel': '自我认知与成长评估模型',
-  'fields.selfCognitionModel.hint': '用于评估人格成长提议的模型配置；默认跟随角色自身主模型，也可自定义指定。',
+  'fields.selfCognitionModel': '自我认知提炼模型',
+  'fields.selfCognitionModel.hint': '用于整理伙伴自我认知摘要的模型配置；默认跟随伙伴自身主模型，也可自定义指定。',
   'fields.embedding': '语义向量检索配置',
   'fields.embedding.hint': '配置本地 ONNX 向量模型或外部 Embedding API，与 FTS5 关键词检索组合提升召回精度。',
 }
@@ -128,8 +128,8 @@ export const en: Record<MemoryLocaleKey, string> = {
   'fields.maxRecalledItems.hint': 'Maximum number of relevant memory items injected per turn (1–8, default 3).',
   'fields.enableAwaySoloSummary': 'Enable While-Away Solo Summary',
   'fields.enableAwaySoloSummary.hint': 'Include a brief summary of offline consolidated reflections when starting a new session after time away.',
-  'fields.selfCognitionModel': 'Self-Cognition & Growth Model',
-  'fields.selfCognitionModel.hint': "Model used when evaluating persona growth proposals; follows the agent's primary model by default or can be customized.",
+  'fields.selfCognitionModel': 'Self-Cognition Model',
+  'fields.selfCognitionModel.hint': "Model used when refreshing the partner's self-cognition summary; follows the partner's primary model by default or can be customized.",
   'fields.embedding': 'Semantic Embedding Configuration',
   'fields.embedding.hint': 'Configure local ONNX embeddings or an external Embedding API to pair with FTS5 keyword search.',
 }

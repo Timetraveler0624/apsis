@@ -2,6 +2,12 @@ import { act, createElement, useSyncExternalStore } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApsisMemoryRecallCard } from '../src/client/chat/MemoryRecallNode.js'
+import {
+  clearForgottenMemoryStoreForTest,
+  lookupForgottenMemory,
+  recordForgottenMemory,
+} from '../src/client/chat/forgotten-memory-store.js'
 import { createShellTranslator } from '../src/client/i18n.js'
 import { createApsisLayoutStore, type HostObservable } from '../src/client/shell/layout-store.js'
 import type {
@@ -573,13 +579,15 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
 
     const recalled = aggregateRecalledMemories(events)
     expect(recalled).toHaveLength(2)
-    expect(recalled[0]).toEqual({
+    expect(recalled[0]).toMatchObject({
       itemId: 'mem_01',
       text: 'Prefers calm crystal glass surfaces',
       sinceDate: '2026-11-28',
       sourceKind: 'session',
       category: 'facts_and_prefs',
       recallCount: 2,
+      categoryExplicit: true,
+      hasPreviewText: true,
     })
     expect(recalled[1]?.itemId).toBe('mem_02')
     expect(recalled[1]?.sourceKind).toBe('manual')
@@ -1047,22 +1055,31 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
       })
       expect(expandTextBtn?.getAttribute('aria-expanded')).toBe('true')
 
-      // 3. Forget pending state -> error recovery keeps item intact and surfaces alert
+      // 3. Forget inline 2-click confirm -> pending state -> error recovery keeps item intact and surfaces alert
       const forgetBtn = container.querySelector('[data-wing-forget-btn="sav_err"]')
       expect(forgetBtn).not.toBeNull()
       act(() => {
         forgetBtn?.click()
       })
-      expect(forgetSpy).toHaveBeenCalledWith('sav_err')
-      expect(forgetBtn?.disabled).toBe(true)
-      expect(forgetBtn?.getAttribute('aria-busy')).toBe('true')
-      expect(forgetBtn?.textContent).toBe('正在遗忘…')
+      expect(forgetSpy).not.toHaveBeenCalled()
+      const confirmBtn = container.querySelector('[data-wing-forget-confirm="sav_err"]')
+      expect(confirmBtn).not.toBeNull()
+      act(() => {
+        confirmBtn?.click()
+      })
+      expect(forgetSpy).toHaveBeenCalledTimes(1)
+      expect(forgetSpy.mock.calls[0]?.[0]).toBe('sav_err')
+      const busyForgetBtn = container.querySelector('[data-wing-forget-btn="sav_err"]')
+      expect(busyForgetBtn?.disabled).toBe(true)
+      expect(busyForgetBtn?.getAttribute('aria-busy')).toBe('true')
+      expect(busyForgetBtn?.textContent).toBe('正在遗忘…')
 
       await act(async () => {
         rejectForget?.(new Error('network down'))
         await Promise.resolve()
       })
-      expect(forgetBtn?.disabled).toBe(false)
+      const recoveredBtn = container.querySelector('[data-wing-forget-btn="sav_err"]')
+      expect(recoveredBtn?.disabled).toBe(false)
       expect(container.querySelector('[data-wing-forget-error="sav_err"]')?.textContent).toBe(
         '遗忘失败，请重试',
       )
@@ -1544,15 +1561,20 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
         expect(listSessionItems).toHaveBeenCalledTimes(2)
         expect(container.textContent).toContain('Refreshed after revision bump')
 
-        // Click Forget -> calls `apsisMemoryClient.forgetItem` and prunes item locally
-        await act(async () => {
+        // Click Forget -> inline 2-click confirm -> calls `apsisMemoryClient.forgetItem` and prunes item locally
+        act(() => {
           container.querySelector('[data-wing-forget-btn="m_initial"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-wing-forget-confirm="m_initial"]')?.click()
           await Promise.resolve()
           await Promise.resolve()
         })
         expect(forgetItem).toHaveBeenCalledWith('m_initial', {
           agentId: 'alpha',
+          scope: 'agent',
           sessionId: 's_live1',
+          expectedText: 'Initial saved memory',
         })
         expect(container.querySelector('[data-wing-saved-id="m_initial"]')).toBeNull()
 
@@ -2279,6 +2301,239 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       })
     } finally {
       controller.dispose()
+    }
+  })
+
+  it('syncs inline 2-click forget bidirectionally between chat-stream recall card and right wing, and omits stale Long-Term Memory footer', async () => {
+    clearForgottenMemoryStoreForTest()
+    try {
+      const forgetSpy = vi.fn(async () => ({ found: true }))
+      const recall = {
+        agentId: 'guzhou',
+        timedOut: false,
+        totalCount: 2,
+        omittedMessages: 0,
+        truncated: false,
+        itemIds: ['m_rec_1', 'm_rec_2'],
+        items: [
+          {
+            itemId: 'm_rec_1',
+            sourceKind: 'session' as const,
+            category: 'shared_facts' as const,
+            categoryExplicit: true,
+            sinceDate: '2026-12-12',
+          },
+          {
+            itemId: 'm_rec_2',
+            sourceKind: 'session' as const,
+            category: 'facts_and_prefs' as const,
+            categoryExplicit: true,
+            sinceDate: '2026-12-12',
+          },
+        ],
+        references: [{ label: 'Long-Term Memory (2)', retainedMessages: 2, omittedMessages: 0, truncated: false }],
+      }
+      const previews = new Map<string, string>([
+        ['m_rec_1', 'Shared fact text'],
+        ['m_rec_2', 'Private preference text'],
+      ])
+      const wingData = {
+        ...EMPTY_WING_CONVERSATION_DATA,
+        memory: {
+          recalled: [
+            {
+              itemId: 'm_rec_1',
+              agentId: 'guzhou',
+              text: 'Shared fact text',
+              sinceDate: '2026-12-12',
+              sourceKind: 'session' as const,
+              category: 'shared_facts' as const,
+              categoryExplicit: true,
+              hasPreviewText: true,
+              recallCount: 1,
+            },
+            {
+              itemId: 'm_rec_2',
+              agentId: 'guzhou',
+              text: 'Private preference text',
+              sinceDate: '2026-12-12',
+              sourceKind: 'session' as const,
+              category: 'facts_and_prefs' as const,
+              categoryExplicit: true,
+              hasPreviewText: true,
+              recallCount: 1,
+            },
+          ],
+          saved: [],
+        },
+      }
+
+      await withReactDom(async ({ container, root }) => {
+        act(() => {
+          root.render(
+            createElement(
+              'div',
+              null,
+              createElement(ApsisMemoryRecallCard, {
+                recall,
+                previews,
+                defaultOpen: true,
+                onForgetItem: forgetSpy,
+                t: tZh,
+              }),
+              createElement(ApsisConversationWing, {
+                data: wingData,
+                sessionId: 'sess_sync_1',
+                onForgetMemory: forgetSpy,
+                t: tZh,
+              }),
+            ),
+          )
+        })
+
+        // Redundant "Long-Term Memory (2)" footer is omitted when items are displayed
+        expect(container.textContent).not.toContain('Long-Term Memory (2)')
+        expect(
+          container.querySelector('[data-apsis-memory-recall="true"]')?.getAttribute('data-recall-count'),
+        ).toBe('2')
+        expect(container.querySelector('[data-wing-recalled-id="m_rec_1"]')).not.toBeNull()
+
+        // 1. Forget m_rec_1 from Right Wing -> immediately updates Chat Recall Card!
+        act(() => {
+          container.querySelector('[data-wing-forget-btn="m_rec_1"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-wing-forget-confirm="m_rec_1"]')?.click()
+          await Promise.resolve()
+        })
+        expect(container.querySelector('[data-wing-recalled-id="m_rec_1"]')).toBeNull()
+        expect(
+          container
+            .querySelector('[data-recall-item-id="m_rec_1"]')
+            ?.getAttribute('data-recall-item-forgotten'),
+        ).toBe('true')
+        expect(
+          container.querySelector('[data-apsis-memory-recall="true"]')?.getAttribute('data-recall-count'),
+        ).toBe('1')
+
+        // 2. Forget m_rec_2 from Chat Recall Card -> immediately updates Right Wing!
+        act(() => {
+          container.querySelector('[data-recall-forget-btn="m_rec_2"]')?.click()
+        })
+        await act(async () => {
+          container.querySelector('[data-recall-forget-confirm="m_rec_2"]')?.click()
+          await Promise.resolve()
+        })
+        expect(container.querySelector('[data-wing-recalled-id="m_rec_2"]')).toBeNull()
+        expect(
+          container.querySelector('[data-apsis-memory-recall="true"]')?.getAttribute('data-recall-count'),
+        ).toBe('0')
+      })
+    } finally {
+      clearForgottenMemoryStoreForTest()
+    }
+  })
+
+  it('M4 Codex regressions: replaces legacy itemIds placeholder scope cleanly (P1-02), isolates cross-agent & versioned forget store (P1-03/P2-02)', () => {
+    clearForgottenMemoryStoreForTest()
+    try {
+      // P1-02: legacy itemIds-only event followed by explicit shared_facts event MUST upgrade category to shared_facts
+      const merged = aggregateRecalledMemories([
+        {
+          kind: 'context',
+          data: {
+            source: {
+              kind: 'apsis:memory-recall',
+              form: 'recall',
+              itemIds: ['m_shared_1'],
+            },
+            content: [{ type: 'text', text: '- [m_shared_1 · since:2026-12-12] Shared fact body' }],
+          },
+        },
+        {
+          kind: 'context',
+          data: {
+            source: {
+              kind: 'apsis:memory-recall',
+              form: 'recall',
+              agentId: 'guzhou',
+              items: [
+                {
+                  itemId: 'm_shared_1',
+                  sinceDate: '2026-12-12',
+                  sourceKind: 'session',
+                  category: 'shared_facts',
+                },
+              ],
+            },
+            content: [{ type: 'text', text: '- [m_shared_1 · since:2026-12-12] Shared fact body' }],
+          },
+        },
+      ])
+      expect(merged).toHaveLength(1)
+      expect(merged[0]?.category).toBe('shared_facts')
+      expect(merged[0]?.categoryExplicit).toBe(true)
+      expect(merged[0]?.recallCount).toBe(2)
+
+      // P1-03: forgetting private item for Agent A must NEVER hide Agent B's identical itemId + text
+      recordForgottenMemory({
+        agentId: 'agent_a',
+        scope: 'agent',
+        category: 'facts_and_prefs',
+        itemId: 'm_same_1',
+        text: 'Same imported text',
+        status: 'forgotten',
+      })
+      expect(
+        lookupForgottenMemory({
+          agentId: 'agent_a',
+          scope: 'agent',
+          itemId: 'm_same_1',
+          text: 'Same imported text',
+        }),
+      ).toBe('forgotten')
+      expect(
+        lookupForgottenMemory({
+          agentId: 'agent_b',
+          scope: 'agent',
+          itemId: 'm_same_1',
+          text: 'Same imported text',
+        }),
+      ).toBeUndefined()
+
+      // P2-02: forgetting version A after version B must preserve BOTH distinct text versions
+      recordForgottenMemory({
+        agentId: 'agent_a',
+        scope: 'agent',
+        itemId: 'm_ver_1',
+        text: 'Version B text',
+        status: 'forgotten',
+      })
+      recordForgottenMemory({
+        agentId: 'agent_a',
+        scope: 'agent',
+        itemId: 'm_ver_1',
+        text: 'Version A text',
+        status: 'not_found',
+      })
+      expect(
+        lookupForgottenMemory({
+          agentId: 'agent_a',
+          scope: 'agent',
+          itemId: 'm_ver_1',
+          text: 'Version B text',
+        }),
+      ).toBe('forgotten')
+      expect(
+        lookupForgottenMemory({
+          agentId: 'agent_a',
+          scope: 'agent',
+          itemId: 'm_ver_1',
+          text: 'Version A text',
+        }),
+      ).toBe('not_found')
+    } finally {
+      clearForgottenMemoryStoreForTest()
     }
   })
 })

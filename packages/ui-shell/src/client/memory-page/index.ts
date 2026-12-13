@@ -33,15 +33,8 @@ export {
 } from './components/MemoryPageShared.js'
 export { MemoryBrowserTab, type MemoryBrowserTabProps } from './components/MemoryBrowserTab.js'
 export {
-  GrowthProposalsTab,
-  type GrowthProposalsTabProps,
-} from './components/GrowthProposalsTab.js'
-export {
-  DreamingImportTab,
-  type DreamingImportTabProps,
-} from './components/DreamingImportTab.js'
-export {
   SharedMaintenanceView,
+  SharedFactsView,
   type SharedMaintenanceViewProps,
 } from './components/SharedMaintenanceView.js'
 export { AgentProfileTab, type AgentProfileTabProps } from './components/AgentProfileTab.js'

@@ -10,6 +10,7 @@ import {
   SettingsSegment,
   SettingsSelect,
 } from '../../settings/components/SettingsControls.js'
+import { recordForgottenMemory } from '../../chat/forgotten-memory-store.js'
 import {
   isMemoryCasConflictError,
   type ApsisMemoryBrowserItemLike,
@@ -23,7 +24,6 @@ import {
   formatErrorMessage,
   memoryCategoryLabelKey,
   memoryChannelLabelKey,
-  MemoryConfirmModal,
   MemoryFileInspectorDrawer,
   memorySourceLabelKey,
   MemoryTextarea,
@@ -96,11 +96,16 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
   const [pinCasConflict, setPinCasConflict] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
 
-  // Forget confirmation modal
-  const [forgetTarget, setForgetTarget] = useState<ApsisMemoryBrowserItemLike | null>(null)
-  const [forgetReason, setForgetReason] = useState('')
-  const [forgetBusy, setForgetBusy] = useState(false)
-  const [forgetError, setForgetError] = useState<string | null>(null)
+  // Inline 2-click forget confirmation (frozen snapshot prevents stale CAS overwrite across SSE refreshes)
+  const [confirmingForget, setConfirmingForget] = useState<{
+    readonly key: string
+    readonly itemId: string
+    readonly scope: 'agent' | 'shared'
+    readonly agentId?: string
+    readonly category: ApsisMemoryBrowserItemLike['category']
+    readonly expectedText: string
+  } | null>(null)
+  const [forgetBusyKey, setForgetBusyKey] = useState<string | null>(null)
 
   // Raw files inspector drawer
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false)
@@ -150,9 +155,8 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
     setNotice(null)
     setAddOpen(false)
     setAddError(null)
-    setForgetTarget(null)
-    setForgetReason('')
-    setForgetError(null)
+    setConfirmingForget(null)
+    setForgetBusyKey(null)
   }, [agentId])
 
   const loadList = useCallback(
@@ -165,6 +169,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
       if (append) {
         setLoadingMore(true)
       } else {
+        setLoadingMore(false)
         setListLoading(true)
         setListError(null)
       }
@@ -288,6 +293,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
     if (!memoryAvailable) return
     const reqId = ++listReqRef.current
     const targetAgent = agentId
+    setLoadingMore(false)
     setListLoading(true)
     setListError(null)
     void adapter.memory
@@ -308,6 +314,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
         setTotalItems(res.total)
         setHasMore(res.hasMore)
         setListLoading(false)
+        setLoadingMore(false)
       })
       .catch(err => {
         if (!mountedRef.current || activeAgentRef.current !== targetAgent || reqId !== listReqRef.current) {
@@ -315,6 +322,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
         }
         setListError(formatErrorMessage(err))
         setListLoading(false)
+        setLoadingMore(false)
       })
   }, [adapter, agentId, categoryFilter, includeInvalidated, includeArchived, memoryAvailable, revision])
 
@@ -548,35 +556,53 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
     }
   }
 
-  const handleConfirmForget = async (): Promise<void> => {
-    if (!forgetTarget || forgetBusy) return
-    setForgetBusy(true)
-    setForgetError(null)
+  const handleConfirmForget = async (target: {
+    readonly key: string
+    readonly itemId: string
+    readonly scope: 'agent' | 'shared'
+    readonly agentId?: string
+    readonly category: ApsisMemoryBrowserItemLike['category']
+    readonly expectedText: string
+  }): Promise<void> => {
+    const rowKey = target.key
+    if (forgetBusyKey) return
+    setConfirmingForget(null)
+    setForgetBusyKey(rowKey)
+    setNotice(null)
     try {
-      const targetScope = forgetTarget.scope ?? 'agent'
-      const res = await adapter.memory.forgetItem(forgetTarget.itemId, {
-        agentId: targetScope === 'shared' ? undefined : forgetTarget.agentId,
+      const targetScope = target.scope
+      const res = await adapter.memory.forgetItem(target.itemId, {
+        agentId: targetScope === 'shared' ? undefined : target.agentId,
         scope: targetScope,
-        ...(forgetReason.trim() ? { reason: forgetReason.trim() } : {}),
+        expectedText: target.expectedText,
       })
       if (!res.found) {
-        setForgetError(
-          targetScope === 'shared'
-            ? t('memoryPage.shared.forgetNotFound')
-            : t('memoryPage.memories.emptyTitle'),
-        )
+        setNotice({
+          tone: 'warn',
+          message:
+            targetScope === 'shared'
+              ? t('memoryPage.shared.forgetNotFound')
+              : t('memoryPage.memories.emptyTitle'),
+        })
+        await refreshActiveView()
         return
       }
-      if (editingItem?.itemId === forgetTarget.itemId) {
+      recordForgottenMemory({
+        agentId: targetScope === 'shared' ? undefined : (res.agentId || target.agentId),
+        scope: targetScope,
+        category: target.category,
+        itemId: target.itemId,
+        status: 'forgotten',
+        text: target.expectedText,
+      })
+      if (editingItem?.itemId === target.itemId) {
         cancelEdit()
       }
-      setForgetTarget(null)
-      setForgetReason('')
       await refreshActiveView()
     } catch (err) {
-      setForgetError(formatErrorMessage(err))
+      setNotice({ tone: 'danger', message: formatErrorMessage(err) })
     } finally {
-      setForgetBusy(false)
+      setForgetBusyKey(prev => (prev === rowKey ? null : prev))
     }
   }
 
@@ -632,7 +658,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
           <div className={css.toolbarActions}>
             <SettingsButton
               size="sm"
-              variant="default"
+              variant="ghost"
               onClick={() => setFilesDrawerOpen(true)}
               data-testid="memory-inspect-files-btn"
             >
@@ -893,20 +919,26 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
         ) : (
           <div className={css.listRows}>
             {displayedItems.map(item => {
+              const targetScope: 'agent' | 'shared' = item.scope ?? 'agent'
+              const rowKey = `${targetScope}:${item.itemId}`
               const isEditing = editingItem?.itemId === item.itemId
+              const isConfirmingForget =
+                confirmingForget?.key === rowKey &&
+                confirmingForget.expectedText === item.text &&
+                confirmingForget.scope === targetScope
+              const isForgetting = forgetBusyKey === rowKey
               const isInvalidated = Boolean(item.invalidAt)
               const isInactive = isInvalidated || item.archived
-              const proofCount = Math.max(item.proofCount, item.src.length)
               const searchChannel = 'channel' in item ? item.channel : undefined
 
               return (
                 <article
-                  key={`${item.scope}:${item.itemId}`}
+                  key={rowKey}
                   className={cx(
                     css.itemRow,
                     item.pinned && !isInactive && css.itemRowPinned,
                     isInactive && css.itemRowDimmed,
-                    isEditing && css.itemRowEditing,
+                    (isEditing || isConfirmingForget) && css.itemRowEditing,
                   )}
                   data-editing={isEditing ? 'true' : undefined}
                   data-testid={`memory-item-${item.itemId}`}
@@ -953,58 +985,88 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
                             {t('memoryPage.memories.meta.since', { date: item.since })}
                           </span>
                         )}
-                        {proofCount > 0 && (
-                          <span className={css.metaToken}>
-                            {t('memoryPage.memories.meta.proof', { count: proofCount })}
-                          </span>
-                        )}
                         {item.invalidAt && (
                           <span className={css.metaToken}>
                             {t('memoryPage.memories.meta.invalidAt', { date: item.invalidAt })}
-                          </span>
-                        )}
-                        {item.supersedes && (
-                          <span className={css.metaFaint}>
-                            {t('memoryPage.memories.meta.supersedes', { id: item.supersedes })}
                           </span>
                         )}
                       </div>
                     </div>
 
                     <div className={css.itemActions}>
-                      {!isInactive && (
-                        <SettingsButton
-                          size="sm"
-                          variant="ghost"
-                          disabled={!memoryEnabled || pinBusyId === item.itemId || isEditing}
-                          onClick={() => void handleTogglePin(item)}
-                        >
-                          {item.pinned
-                            ? t('memoryPage.memories.action.unpin')
-                            : t('memoryPage.memories.action.pin')}
-                        </SettingsButton>
+                      {isConfirmingForget ? (
+                        <>
+                          <SettingsButton
+                            size="sm"
+                            variant="danger"
+                            disabled={isForgetting}
+                            data-testid={`memory-forget-confirm-${item.itemId}`}
+                            onClick={() => {
+                              if (!confirmingForget) return
+                              void handleConfirmForget(confirmingForget)
+                            }}
+                          >
+                            {t('chat.recall.forgetConfirm')}
+                          </SettingsButton>
+                          <SettingsButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={isForgetting}
+                            data-testid={`memory-forget-cancel-${item.itemId}`}
+                            onClick={() => setConfirmingForget(null)}
+                          >
+                            {t('memoryPage.common.cancel')}
+                          </SettingsButton>
+                        </>
+                      ) : (
+                        <>
+                          {!isInactive && (
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={!memoryEnabled || pinBusyId === item.itemId || isEditing || isForgetting}
+                              onClick={() => void handleTogglePin(item)}
+                            >
+                              {item.pinned
+                                ? t('memoryPage.memories.action.unpin')
+                                : t('memoryPage.memories.action.pin')}
+                            </SettingsButton>
+                          )}
+                          {!isInactive && (
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={!memoryEnabled || isEditing || isForgetting}
+                              onClick={() => {
+                                setConfirmingForget(null)
+                                startEdit(item)
+                              }}
+                            >
+                              {t('memoryPage.memories.action.edit')}
+                            </SettingsButton>
+                          )}
+                          <SettingsButton
+                            size="sm"
+                            variant="ghost"
+                            disabled={isForgetting}
+                            data-testid={`memory-forget-btn-${item.itemId}`}
+                            onClick={() =>
+                              setConfirmingForget({
+                                key: rowKey,
+                                itemId: item.itemId,
+                                scope: targetScope,
+                                ...(targetScope === 'shared' ? {} : { agentId: item.agentId }),
+                                category: item.category,
+                                expectedText: item.text,
+                              })
+                            }
+                          >
+                            {isForgetting
+                              ? t('memoryPage.memories.forgetDialog.forgetting')
+                              : t('memoryPage.memories.action.forget')}
+                          </SettingsButton>
+                        </>
                       )}
-                      {!isInactive && (
-                        <SettingsButton
-                          size="sm"
-                          variant="ghost"
-                          disabled={!memoryEnabled || isEditing}
-                          onClick={() => startEdit(item)}
-                        >
-                          {t('memoryPage.memories.action.edit')}
-                        </SettingsButton>
-                      )}
-                      <SettingsButton
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setForgetTarget(item)
-                          setForgetReason('')
-                          setForgetError(null)
-                        }}
-                      >
-                        {t('memoryPage.memories.action.forget')}
-                      </SettingsButton>
                     </div>
                   </div>
 
@@ -1092,30 +1154,6 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
           </div>
         )}
       </SettingsCard>
-
-      {/* Forget Confirmation Modal */}
-      <MemoryConfirmModal
-        open={forgetTarget !== null}
-        title={t('memoryPage.memories.forgetDialog.title')}
-        description={t('memoryPage.memories.forgetDialog.desc')}
-        confirmLabel={t('memoryPage.memories.forgetDialog.confirm')}
-        busyLabel={t('memoryPage.memories.forgetDialog.forgetting')}
-        cancelLabel={t('memoryPage.common.cancel')}
-        confirmVariant="danger"
-        busy={forgetBusy}
-        error={forgetError}
-        inputLabel={t('memoryPage.memories.forgetDialog.reasonLabel')}
-        inputPlaceholder={t('memoryPage.memories.forgetDialog.reasonPlaceholder')}
-        inputValue={forgetReason}
-        onInputChange={setForgetReason}
-        onConfirm={() => void handleConfirmForget()}
-        onCancel={() => {
-          setForgetTarget(null)
-          setForgetReason('')
-          setForgetError(null)
-        }}
-        data-testid="memory-forget-modal"
-      />
 
       {/* Raw Memory Files Inspector Drawer */}
       <MemoryFileInspectorDrawer

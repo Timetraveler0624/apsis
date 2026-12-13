@@ -18,10 +18,8 @@ import {
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork'
 import ApsisMemory, {
   appendAtomicItems,
-  applyAgentEvaluationToProposal,
   CasFileStore,
   createMemoryTopology,
-  createUserGrowthDraft,
   extractAtomicItems,
   extractAuthenticIncrementalTurns,
   mountMemoryWebRoutes,
@@ -35,6 +33,7 @@ import ApsisMemory, {
   rollbackPersonaToVersion,
   runIncrementalDreaming,
   serializeAtomicDocument,
+  serializeGrowthProposalRecords,
   upsertSessionLineageEntry,
   WorkerEmbeddingEngine,
 } from '../src/index.js'
@@ -571,18 +570,37 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     expect(() => resolveSafeTargetPersonaFile(paths, 'inbox/growth_proposals.md')).toThrow()
 
     // CR-P2-06: Tampering with `Proposed Content` in plain Markdown invalidates prior signatures!
-    const draft = createUserGrowthDraft({
-      paths,
-      cas,
+    const nowIso = new Date().toISOString()
+    const seedAgentProposal = (input: {
+      readonly id: string
+      readonly title: string
+      readonly proposedContent: string
+      readonly targetRelPath: string
+    }) => {
+      const existing = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+      const rec = {
+        id: input.id,
+        direction: 'agent_to_user' as const,
+        status: 'pending' as const,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        title: input.title,
+        summary: input.proposedContent,
+        proposedContent: input.proposedContent,
+        evidenceSrc: ['s_seed:t1'],
+        targetRelPath: input.targetRelPath,
+        userApproved: false,
+        agentApproved: true,
+      }
+      cas.write(paths.growthProposalsFile, serializeGrowthProposalRecords([...existing, rec]))
+      return rec
+    }
+
+    seedAgentProposal({
+      id: 'gp_tamper01',
       title: '回应节奏微调',
       proposedContent: '每次先给结论再展开细节。',
       targetRelPath: 'cognition/self.md',
-    })
-    applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: draft.id,
-      evaluation: { decision: 'approve', feedback: '赞同这个清爽节奏。' },
     })
     const rawMd = cas.read(paths.growthProposalsFile).content
     const tamperedMd = rawMd.replace('每次先给结论再展开细节。', '被事后偷偷篡改的不合理要求。')
@@ -591,18 +609,11 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     expect(reparsed[0]?.agentApproved).toBe(false)
 
     // CR-P2-08: Derived-page rollback removes ONLY that card's pinned block; new external file rollback deletes file!
-    const card1 = createUserGrowthDraft({
-      paths,
-      cas,
+    const card1 = seedAgentProposal({
+      id: 'gp_card01',
       title: '自省卡片一',
       proposedContent: '保留第一张成长卡感悟。',
       targetRelPath: 'cognition/self.md',
-    })
-    applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: card1.id,
-      evaluation: { decision: 'approve', feedback: '好' },
     })
     const applied1 = reviewAndApplyGrowthProposal({
       paths,
@@ -613,18 +624,11 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     })
     expect(applied1.applied).toBe(true)
 
-    const card2 = createUserGrowthDraft({
-      paths,
-      cas,
+    const card2 = seedAgentProposal({
+      id: 'gp_card02',
       title: '自省卡片二',
       proposedContent: '第二张紧接着要回退的感悟。',
       targetRelPath: 'cognition/self.md',
-    })
-    applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: card2.id,
-      evaluation: { decision: 'approve', feedback: '好' },
     })
     const applied2 = reviewAndApplyGrowthProposal({
       paths,
@@ -645,18 +649,11 @@ describe('Phase 2B Clair Review Hardening & Probe Regressions (CR-P0-1, CR-P1-1.
     expect(selfAfterUndo).not.toContain('第二张紧接着要回退的感悟。')
 
     const newExternalPersona = join(sandbox, 'NEW_PERSONA.md')
-    const cardExt = createUserGrowthDraft({
-      paths,
-      cas,
+    const cardExt = seedAgentProposal({
+      id: 'gp_ext01',
       title: '外部新建人格文件',
       proposedContent: '一段外部实验设定。',
       targetRelPath: 'AGENTS.md',
-    })
-    applyAgentEvaluationToProposal({
-      paths,
-      cas,
-      proposalId: cardExt.id,
-      evaluation: { decision: 'approve', feedback: '同意' },
     })
     const appliedExt = reviewAndApplyGrowthProposal({
       paths,

@@ -14,6 +14,11 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import { formatBackgroundTaskLabel } from '../chat/background-task-policy.js'
+import {
+  lookupForgottenMemory,
+  recordForgottenMemory,
+  useForgottenMemoryVersion,
+} from '../chat/forgotten-memory-store.js'
 import type {
   ParsedMemoryCategory,
   ParsedMemorySourceKind,
@@ -249,6 +254,14 @@ function formatQueuedLabel(t: ShellTranslate): string {
 // Component Props
 // ---------------------------------------------------------------------------
 
+export interface WingForgetMemoryMeta {
+  readonly source: 'recalled' | 'saved'
+  readonly agentId?: string
+  readonly category?: string
+  readonly scope: 'agent' | 'shared'
+  readonly expectedText?: string
+}
+
 export interface ApsisConversationWingProps {
   readonly data: WingConversationData
   readonly sessionId?: string
@@ -256,7 +269,7 @@ export interface ApsisConversationWingProps {
   readonly onTogglePresentationMode?: () => void
   readonly onOpenTools?: () => void
   readonly onClose?: () => void
-  readonly onForgetMemory?: (itemId: string) => Promise<unknown> | void
+  readonly onForgetMemory?: (itemId: string, meta?: WingForgetMemoryMeta) => Promise<unknown> | void
   readonly forgettingIds?: ReadonlySet<string>
   readonly forgetErrors?: Readonly<Record<string, string>>
   readonly memoryLoading?: boolean
@@ -347,10 +360,16 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
   }, [sessionId, expandedSections])
 
   const [expandedTextIds, setExpandedTextIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [confirmingTarget, setConfirmingTarget] = useState<{
+    readonly key: string
+    readonly itemId: string
+    readonly meta: WingForgetMemoryMeta
+  } | null>(null)
   const [localForgettingIds, setLocalForgettingIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
   const [localForgetErrors, setLocalForgetErrors] = useState<Readonly<Record<string, string>>>({})
+  const forgottenStoreVersion = useForgottenMemoryVersion()
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -363,11 +382,48 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
   // Reset transient item text / forget state when switching sessions.
   useEffect(() => {
     setExpandedTextIds(new Set())
+    setConfirmingTarget(null)
     setLocalForgettingIds(new Set())
     setLocalForgetErrors({})
   }, [sessionId])
 
-  const visibleSections = useMemo(() => buildVisibleWingSections(data), [data])
+  // Filter out memories forgotten from either the chat-stream recall card or this right wing.
+  const effectiveData = useMemo<WingConversationData>(() => {
+    void forgottenStoreVersion
+    const activeRecalled = data.memory.recalled.filter(
+      item =>
+        lookupForgottenMemory({
+          agentId: item.agentId,
+          category: item.category,
+          itemId: item.itemId,
+          text: item.text,
+        }) === undefined,
+    )
+    const activeSaved = data.memory.saved.filter(
+      item =>
+        lookupForgottenMemory({
+          agentId: item.agentId,
+          category: item.category,
+          itemId: item.itemId,
+          text: item.text,
+        }) === undefined,
+    )
+    if (
+      activeRecalled.length === data.memory.recalled.length &&
+      activeSaved.length === data.memory.saved.length
+    ) {
+      return data
+    }
+    return {
+      ...data,
+      memory: {
+        recalled: activeRecalled,
+        saved: activeSaved,
+      },
+    }
+  }, [data, forgottenStoreVersion])
+
+  const visibleSections = useMemo(() => buildVisibleWingSections(effectiveData), [effectiveData])
   const hasMemorySection = visibleSections.some(section => section.id === 'memory')
 
   const isSectionExpanded = useCallback(
@@ -409,11 +465,12 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     })
   }, [])
 
-  const handleForgetSavedItem = useCallback(
-    async (itemId: string) => {
+  const handleConfirmForgetItem = useCallback(
+    async (itemId: string, confirmKey: string, meta: WingForgetMemoryMeta) => {
       if (!onForgetMemory) return
       if (localForgettingIds.has(itemId) || forgettingIds?.has(itemId)) return
 
+      setConfirmingTarget(prev => (prev?.key === confirmKey ? null : prev))
       setLocalForgettingIds(prev => {
         const next = new Set(prev)
         next.add(itemId)
@@ -427,12 +484,34 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
       })
 
       try {
-        await onForgetMemory(itemId)
-      } catch {
+        const result = await onForgetMemory(itemId, meta)
+        const resultObj =
+          result && typeof result === 'object'
+            ? (result as { readonly found?: unknown; readonly agentId?: unknown })
+            : undefined
+        const outcome = resultObj && resultObj.found === false ? 'not_found' : 'forgotten'
+        const confirmedAgentId =
+          typeof resultObj?.agentId === 'string' && resultObj.agentId.trim().length > 0
+            ? resultObj.agentId.trim()
+            : meta.agentId
+        recordForgottenMemory({
+          agentId: meta.scope === 'shared' ? undefined : confirmedAgentId,
+          scope: meta.scope,
+          category: meta.category,
+          itemId,
+          status: outcome,
+          text: meta.expectedText,
+        })
+      } catch (err) {
         if (mountedRef.current) {
+          const isMismatch =
+            Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'APSIS_MEMORY_FORGET_TEXT_MISMATCH') ||
+            (err instanceof Error && err.message.includes('APSIS_MEMORY_FORGET_TEXT_MISMATCH'))
           setLocalForgetErrors(prev => ({
             ...prev,
-            [itemId]: t('wing.section.memoryForgetFailed'),
+            [itemId]: isMismatch
+              ? t('chat.recall.forgetTextMismatch')
+              : t('wing.section.memoryForgetFailed'),
           }))
         }
       } finally {
@@ -450,7 +529,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
   )
 
   const renderMemorySection = (): ReactNode => {
-    const { recalled, saved } = data.memory
+    const { recalled, saved } = effectiveData.memory
     const showSavedGroup = saved.length > 0 || memoryLoading || Boolean(memoryError)
 
     return (
@@ -460,12 +539,36 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
             <h4 className={styles.subgroupLabel}>{t('wing.section.memoryRecalled')}</h4>
             <ul className={styles.itemList}>
               {recalled.map((item: WingRecalledMemoryItem) => {
-                const textKey = `recalled:${item.itemId}`
+                const scope: 'agent' | 'shared' =
+                  item.category === 'shared_facts' ? 'shared' : 'agent'
+                const textKey = `recalled:${scope}:${item.agentId ?? ''}:${item.itemId}`
+                const isForgetting =
+                  localForgettingIds.has(item.itemId) || Boolean(forgettingIds?.has(item.itemId))
+                const isConfirming =
+                  confirmingTarget?.key === textKey &&
+                  confirmingTarget.meta.expectedText === item.text &&
+                  confirmingTarget.meta.scope === scope &&
+                  confirmingTarget.meta.agentId === item.agentId
+                const forgetError = forgetErrors?.[item.itemId] ?? localForgetErrors[item.itemId]
                 const sourceLabel = t(RECALL_SOURCE_KEYS[item.sourceKind])
                 const categoryLabel = resolveCategoryLabel(item.category, t)
+                const canForgetRecalled = Boolean(
+                  onForgetMemory &&
+                    item.categoryExplicit !== false &&
+                    item.hasPreviewText !== false &&
+                    item.text.trim().length > 0 &&
+                    (scope === 'shared' || Boolean(item.agentId)),
+                )
+                const meta: WingForgetMemoryMeta = {
+                  source: 'recalled',
+                  ...(item.agentId ? { agentId: item.agentId } : {}),
+                  category: item.category,
+                  scope,
+                  expectedText: item.text,
+                }
                 return (
                   <li
-                    key={item.itemId}
+                    key={textKey}
                     className={styles.memoCard}
                     data-wing-recalled-id={item.itemId}
                   >
@@ -474,25 +577,90 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                       expanded={expandedTextIds.has(textKey)}
                       onToggle={() => handleToggleMemoryText(textKey)}
                     />
-                    <div className={styles.memoMeta}>
-                      <span>{sourceLabel}</span>
-                      {categoryLabel ? (
-                        <>
-                          <span className={styles.metaSep} aria-hidden="true">
-                            ·
-                          </span>
-                          <span>{categoryLabel}</span>
-                        </>
-                      ) : null}
-                      {item.sinceDate ? (
-                        <>
-                          <span className={styles.metaSep} aria-hidden="true">
-                            ·
-                          </span>
-                          <span>{item.sinceDate}</span>
-                        </>
+                    <div className={styles.memoFooter}>
+                      <div className={styles.memoMeta}>
+                        <span>{sourceLabel}</span>
+                        {categoryLabel ? (
+                          <>
+                            <span className={styles.metaSep} aria-hidden="true">
+                              ·
+                            </span>
+                            <span>{categoryLabel}</span>
+                          </>
+                        ) : null}
+                        {item.sinceDate ? (
+                          <>
+                            <span className={styles.metaSep} aria-hidden="true">
+                              ·
+                            </span>
+                            <span>{item.sinceDate}</span>
+                          </>
+                        ) : null}
+                      </div>
+                      {canForgetRecalled ? (
+                        <div className={styles.forgetActions}>
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                className={styles.forgetConfirmBtn}
+                                disabled={isForgetting}
+                                data-wing-forget-confirm={item.itemId}
+                                onClick={() => {
+                                  if (!confirmingTarget) return
+                                  void handleConfirmForgetItem(
+                                    confirmingTarget.itemId,
+                                    confirmingTarget.key,
+                                    confirmingTarget.meta,
+                                  )
+                                }}
+                              >
+                                {t('chat.recall.forgetConfirm')}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.forgetCancelBtn}
+                                disabled={isForgetting}
+                                data-wing-forget-cancel={item.itemId}
+                                onClick={() => setConfirmingTarget(null)}
+                              >
+                                {t('chat.recall.forgetCancel')}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className={styles.forgetBtn}
+                              disabled={isForgetting}
+                              aria-busy={isForgetting ? 'true' : undefined}
+                              data-wing-forget-btn={item.itemId}
+                              onClick={() => {
+                                setLocalForgetErrors(prev => {
+                                  if (!(item.itemId in prev)) return prev
+                                  const next = { ...prev }
+                                  delete next[item.itemId]
+                                  return next
+                                })
+                                setConfirmingTarget({ key: textKey, itemId: item.itemId, meta })
+                              }}
+                            >
+                              {isForgetting
+                                ? t('wing.section.memoryForgetting')
+                                : t('wing.section.memoryForget')}
+                            </button>
+                          )}
+                        </div>
                       ) : null}
                     </div>
+                    {forgetError && (
+                      <p
+                        className={styles.forgetError}
+                        role="alert"
+                        data-wing-forget-error={item.itemId}
+                      >
+                        {forgetError}
+                      </p>
+                    )}
                   </li>
                 )
               })}
@@ -534,16 +702,30 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
             {saved.length > 0 && (
               <ul className={styles.itemList}>
                 {saved.map((item: WingSavedMemoryItem) => {
-                  const textKey = `saved:${item.itemId}`
+                  const scope: 'agent' | 'shared' =
+                    item.category === 'shared_facts' ? 'shared' : 'agent'
+                  const textKey = `saved:${scope}:${item.agentId ?? ''}:${item.itemId}`
                   const isForgetting =
                     localForgettingIds.has(item.itemId) || Boolean(forgettingIds?.has(item.itemId))
+                  const isConfirming =
+                    confirmingTarget?.key === textKey &&
+                    confirmingTarget.meta.expectedText === item.text &&
+                    confirmingTarget.meta.scope === scope &&
+                    confirmingTarget.meta.agentId === item.agentId
                   const forgetError = forgetErrors?.[item.itemId] ?? localForgetErrors[item.itemId]
                   const sourceLabel = t(SAVED_SOURCE_KEYS[item.source])
                   const categoryLabel = resolveCategoryLabel(item.category, t)
+                  const meta: WingForgetMemoryMeta = {
+                    source: 'saved',
+                    ...(item.agentId ? { agentId: item.agentId } : {}),
+                    category: item.category,
+                    scope,
+                    expectedText: item.text,
+                  }
 
                   return (
                     <li
-                      key={item.itemId}
+                      key={textKey}
                       className={`${styles.memoCard} ${styles.memoCardSaved}`}
                       data-wing-saved-id={item.itemId}
                       data-wing-saved-source={item.source}
@@ -574,21 +756,58 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                           ) : null}
                         </div>
                         {onForgetMemory && (
-                          <button
-                            type="button"
-                            className={styles.forgetBtn}
-                            disabled={isForgetting}
-                            aria-busy={isForgetting ? 'true' : undefined}
-                            data-visible={isForgetting || Boolean(forgetError) ? 'true' : undefined}
-                            data-wing-forget-btn={item.itemId}
-                            onClick={() => {
-                              void handleForgetSavedItem(item.itemId)
-                            }}
-                          >
-                            {isForgetting
-                              ? t('wing.section.memoryForgetting')
-                              : t('wing.section.memoryForget')}
-                          </button>
+                          <div className={styles.forgetActions}>
+                            {isConfirming ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className={styles.forgetConfirmBtn}
+                                  disabled={isForgetting}
+                                  data-wing-forget-confirm={item.itemId}
+                                  onClick={() => {
+                                    if (!confirmingTarget) return
+                                    void handleConfirmForgetItem(
+                                      confirmingTarget.itemId,
+                                      confirmingTarget.key,
+                                      confirmingTarget.meta,
+                                    )
+                                  }}
+                                >
+                                  {t('chat.recall.forgetConfirm')}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={styles.forgetCancelBtn}
+                                  disabled={isForgetting}
+                                  data-wing-forget-cancel={item.itemId}
+                                  onClick={() => setConfirmingTarget(null)}
+                                >
+                                  {t('chat.recall.forgetCancel')}
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className={styles.forgetBtn}
+                                disabled={isForgetting}
+                                aria-busy={isForgetting ? 'true' : undefined}
+                                data-wing-forget-btn={item.itemId}
+                                onClick={() => {
+                                  setLocalForgetErrors(prev => {
+                                    if (!(item.itemId in prev)) return prev
+                                    const next = { ...prev }
+                                    delete next[item.itemId]
+                                    return next
+                                  })
+                                  setConfirmingTarget({ key: textKey, itemId: item.itemId, meta })
+                                }}
+                              >
+                                {isForgetting
+                                  ? t('wing.section.memoryForgetting')
+                                  : t('wing.section.memoryForget')}
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                       {forgetError && (

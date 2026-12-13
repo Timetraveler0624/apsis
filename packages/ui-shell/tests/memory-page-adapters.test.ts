@@ -156,7 +156,7 @@ describe('memory-page types & pure helpers', () => {
   ]
 
   it('resolves deep links for user-personas, shared, create-agent, explicit tab, away kinds, and fallbacks', () => {
-    expect(MEMORY_PAGE_TABS).toEqual(['profile', 'memories', 'growth', 'dreaming'])
+    expect(MEMORY_PAGE_TABS).toEqual(['profile', 'memories', 'settings'])
 
     expect(resolveMemoryPageDeepLink({ kind: 'user-personas' }, profiles, 'nova')).toEqual({
       kind: 'user-personas',
@@ -178,25 +178,32 @@ describe('memory-page types & pure helpers', () => {
       tab: 'profile',
     })
     expect(
+      resolveMemoryPageDeepLink({ agentId: 'atlas', tab: 'settings' }, profiles, 'default'),
+    ).toEqual({
+      kind: 'agent',
+      agentId: 'atlas',
+      tab: 'settings',
+    })
+    expect(
       resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'growth' }, profiles, 'default'),
     ).toEqual({
       kind: 'agent',
       agentId: 'nova',
-      tab: 'growth',
+      tab: 'profile',
     })
     expect(
       resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'dreaming' }, profiles, 'default'),
     ).toEqual({
       kind: 'agent',
       agentId: 'nova',
-      tab: 'dreaming',
+      tab: 'memories',
     })
     expect(
       resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'task' }, profiles, 'default'),
     ).toEqual({
       kind: 'agent',
       agentId: 'nova',
-      tab: 'dreaming',
+      tab: 'memories',
     })
     expect(
       resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'solo' }, profiles, 'default'),
@@ -219,13 +226,13 @@ describe('memory-page types & pure helpers', () => {
       agentId: 'nova',
       tab: 'memories',
     })
-    // Unknown agent falls back to activeAgentId, then first profile
+    // Unknown agent falls back to activeAgentId, then first profile; legacy 'growth' maps to 'profile'
     expect(
       resolveMemoryPageDeepLink({ agentId: 'deleted-agent', tab: 'growth' }, profiles, 'nova'),
     ).toEqual({
       kind: 'agent',
       agentId: 'nova',
-      tab: 'growth',
+      tab: 'profile',
     })
     expect(resolveMemoryPageDeepLink(undefined, profiles, 'missing-active')).toEqual({
       kind: 'agent',
@@ -887,9 +894,7 @@ describe('createLiveMemoryPageAdapter', () => {
     const readMemoryFile = vi.fn(async () => ({ relPath: 'agents/default/CORE.md', content: '# CORE', sizeBytes: 6, mtimeMs: 1, truncated: false }))
     const listTombstones = vi.fn(async () => ({ agentId: 'default', scope: 'agent' as const, entries: [], total: 0 }))
     const listGrowthProposals = vi.fn(async () => [])
-    const proposeGrowthDraft = vi.fn(async () => ({ id: 'gp_1' }))
     const reviewGrowthProposal = vi.fn(async () => ({ proposal: { id: 'gp_1' }, applied: true }))
-    const evaluateGrowthProposal = vi.fn(async () => ({ id: 'gp_1', agentApproved: true }))
     const listMemPersonaVersions = vi.fn(async () => [])
     const rollbackMemPersonaVersion = vi.fn(async () => ({ versionId: 'gv_1', proposalId: 'gp_1', targetRelPath: 'SOUL.md', createdAt: '', backupFilePath: '' }))
     const runDreaming = vi.fn(async () => ({ ok: true }))
@@ -921,9 +926,7 @@ describe('createLiveMemoryPageAdapter', () => {
       readMemoryFile,
       listTombstones,
       listGrowthProposals,
-      proposeGrowthDraft,
       reviewGrowthProposal,
-      evaluateGrowthProposal,
       listPersonaVersions: listMemPersonaVersions,
       rollbackPersonaVersion: rollbackMemPersonaVersion,
       runDreaming,
@@ -1025,9 +1028,7 @@ describe('createLiveMemoryPageAdapter', () => {
     await adapter.memory.readFile('agents/default/CORE.md', 'default')
     await adapter.memory.listTombstones({ agentId: 'default' })
     await adapter.memory.listGrowthProposals({ agentId: 'default', status: 'pending' })
-    await adapter.memory.proposeGrowthDraft({ title: 'T', proposedContent: 'C' })
     await adapter.memory.reviewGrowthProposal('gp_1', { decision: 'accept' })
-    await adapter.memory.evaluateGrowthProposal('gp_1', 'default')
     await adapter.memory.listGrowthPersonaVersions('default')
     await adapter.memory.rollbackGrowthPersonaVersion('gv_1', 'default')
     await adapter.memory.runDreaming('default')
@@ -1058,9 +1059,7 @@ describe('createLiveMemoryPageAdapter', () => {
     expect(readMemoryFile).toHaveBeenCalledTimes(1)
     expect(listTombstones).toHaveBeenCalledTimes(1)
     expect(listGrowthProposals).toHaveBeenCalledTimes(1)
-    expect(proposeGrowthDraft).toHaveBeenCalledTimes(1)
     expect(reviewGrowthProposal).toHaveBeenCalledTimes(1)
-    expect(evaluateGrowthProposal).toHaveBeenCalledTimes(1)
     expect(listMemPersonaVersions).toHaveBeenCalledTimes(1)
     expect(rollbackMemPersonaVersion).toHaveBeenCalledTimes(1)
     expect(runDreaming).toHaveBeenCalledTimes(1)
@@ -1291,27 +1290,17 @@ describe('createMockMemoryPageAdapter', () => {
     expect(clearRes.cleared).toBe(true)
     expect(adapter.state.getSnapshot().lastMemoryError).toBeNull()
 
-    // Growth proposals: filter, propose draft, evaluate with agent, accept & rollback
+    // Growth proposals (agent_to_user only): filter, accept & rollback
     const pending = await adapter.memory.listGrowthProposals({
       agentId: 'default',
       status: 'pending',
     })
-    expect(pending).toHaveLength(2)
+    expect(pending).toHaveLength(1)
 
-    const draft = await adapter.memory.proposeGrowthDraft({
-      agentId: 'default',
-      title: 'Include timing breakdown for long tasks',
-      proposedContent: '- Include step timing summary for tasks exceeding 5 commands.',
-    })
-    expect(draft.status).toBe('pending')
-
-    const evaluated = await adapter.memory.evaluateGrowthProposal(draft.id!, 'default')
-    expect(evaluated.agentApproved).toBe(true)
-    expect(evaluated.agentFeedback).toBeTruthy()
-
-    const accepted = await adapter.memory.reviewGrowthProposal(draft.id!, {
+    const accepted = await adapter.memory.reviewGrowthProposal(pending[0]!.id!, {
       agentId: 'default',
       decision: 'accept',
+      targetRelPath: 'cognition/self.md',
     })
     expect(accepted.applied).toBe(true)
     expect(accepted.proposal.backupVersionId).toBeTruthy()

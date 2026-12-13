@@ -11,6 +11,7 @@ import type {
   SettingsModelCatalogGroup,
 } from '../types.js'
 import opsCss from './OpsSections.module.css'
+import { MemoryMaintenancePanel } from './MemoryMaintenancePanel.js'
 import {
   SettingsBadge,
   SettingsBanner,
@@ -274,6 +275,7 @@ export function MemoryDefaultsSection({
   }
 
   const memoryReadOnly = !state.writable
+  const memoryControlsDisabled = memoryReadOnly || !formValues.enabled
   const organizerSlot = modelsState.auxiliarySlots.organizer
   const organizerCurrentVal = organizerSlot.configured
     ? encodeModelRoute(organizerSlot.configured.provider, organizerSlot.configured.model)
@@ -491,9 +493,7 @@ export function MemoryDefaultsSection({
                         const val = encodeModelRoute(group.id, model.id)
                         return (
                           <option key={val} value={val}>
-                            {model.name && model.name !== model.id
-                              ? `${model.name} (${model.id})`
-                              : model.id}
+                            {model.name || model.id}
                           </option>
                         )
                       })}
@@ -518,7 +518,7 @@ export function MemoryDefaultsSection({
                     min={0}
                     max={12}
                     mono
-                    disabled={memoryReadOnly}
+                    disabled={memoryControlsDisabled}
                     value={rolloverHourDraft}
                     onChange={e => setRolloverHourDraft(e.target.value)}
                   />
@@ -533,7 +533,7 @@ export function MemoryDefaultsSection({
                     min={50}
                     step={50}
                     mono
-                    disabled={memoryReadOnly}
+                    disabled={memoryControlsDisabled}
                     value={recallTimeoutDraft}
                     onChange={e => setRecallTimeoutDraft(e.target.value)}
                   />
@@ -548,7 +548,7 @@ export function MemoryDefaultsSection({
                     min={1}
                     max={50}
                     mono
-                    disabled={memoryReadOnly}
+                    disabled={memoryControlsDisabled}
                     value={maxRecalledDraft}
                     onChange={e => setMaxRecalledDraft(e.target.value)}
                   />
@@ -562,7 +562,7 @@ export function MemoryDefaultsSection({
                     type="number"
                     min={1}
                     mono
-                    disabled={memoryReadOnly}
+                    disabled={memoryControlsDisabled}
                     value={archiveDaysDraft}
                     onChange={e => setArchiveDaysDraft(e.target.value)}
                   />
@@ -571,7 +571,7 @@ export function MemoryDefaultsSection({
               <div className={opsCss.inlineGroup}>
                 <SettingsButton
                   size="sm"
-                  disabled={memoryReadOnly || savingTarget === 'memory-advanced'}
+                  disabled={memoryControlsDisabled || savingTarget === 'memory-advanced'}
                   onClick={handleSaveMemoryAdvanced}
                 >
                   {savingTarget === 'memory-advanced'
@@ -645,11 +645,12 @@ export function MemoryDefaultsSection({
             <SettingsRow
               label={t('settings.memory.embedding.mode')}
               htmlFor={embModeId}
+              muted={!formValues.enabled}
               control={
                 <SettingsSelect
                   id={embModeId}
                   value={embeddingMode}
-                  disabled={memoryReadOnly}
+                  disabled={memoryControlsDisabled}
                   aria-label={t('settings.memory.embedding.mode')}
                   data-testid="settings-embedding-mode"
                   onChange={e =>
@@ -742,7 +743,7 @@ export function MemoryDefaultsSection({
                     <SettingsInput
                       id={embLocalModelId}
                       mono
-                      disabled={memoryReadOnly}
+                      disabled={memoryControlsDisabled}
                       value={localModelDraft}
                       onChange={e => setLocalModelDraft(e.target.value)}
                     />
@@ -757,7 +758,7 @@ export function MemoryDefaultsSection({
                     <SettingsInput
                       id={embHfEndpointId}
                       mono
-                      disabled={memoryReadOnly}
+                      disabled={memoryControlsDisabled}
                       value={hfEndpointDraft}
                       onChange={e => setHfEndpointDraft(e.target.value)}
                     />
@@ -766,7 +767,7 @@ export function MemoryDefaultsSection({
                 <div className={opsCss.inlineGroup}>
                   <SettingsButton
                     size="sm"
-                    disabled={memoryReadOnly || savingTarget === 'embedding-local'}
+                    disabled={memoryControlsDisabled || savingTarget === 'embedding-local'}
                     onClick={handleSaveLocalEmbedding}
                   >
                     {savingTarget === 'embedding-local'
@@ -791,7 +792,7 @@ export function MemoryDefaultsSection({
                       <SettingsInput
                         id={embApiBaseUrlId}
                         mono
-                        disabled={memoryReadOnly}
+                        disabled={memoryControlsDisabled}
                         value={apiBaseUrlDraft}
                         onChange={e => setApiBaseUrlDraft(e.target.value)}
                       />
@@ -804,7 +805,7 @@ export function MemoryDefaultsSection({
                     <SettingsInput
                       id={embApiModelId}
                       mono
-                      disabled={memoryReadOnly}
+                      disabled={memoryControlsDisabled}
                       value={apiModelDraft}
                       onChange={e => setApiModelDraft(e.target.value)}
                     />
@@ -818,7 +819,7 @@ export function MemoryDefaultsSection({
                       type="password"
                       autoComplete="off"
                       mono
-                      disabled={memoryReadOnly}
+                      disabled={memoryControlsDisabled}
                       value={apiKeyDraft}
                       placeholder={t('settings.memory.embedding.apiKeyPlaceholder')}
                       data-testid="settings-embedding-apikey"
@@ -829,7 +830,7 @@ export function MemoryDefaultsSection({
                 <div className={opsCss.inlineGroup}>
                   <SettingsButton
                     size="sm"
-                    disabled={memoryReadOnly || savingTarget === 'embedding-remote'}
+                    disabled={memoryControlsDisabled || savingTarget === 'embedding-remote'}
                     data-testid="settings-embedding-remote-save"
                     onClick={handleSaveRemoteEmbedding}
                   >
@@ -841,6 +842,14 @@ export function MemoryDefaultsSection({
               </>
             )}
           </SettingsCard>
+
+          {/* 3. Advanced Maintenance (Collapsed by Default) */}
+          <SettingsDisclosure
+            label={t('settings.memory.maintenance.disclosure')}
+            data-testid="settings-memory-maintenance-disclosure"
+          >
+            <MemoryMaintenancePanel memoryAdapter={adapter.memory} state={state} t={t} />
+          </SettingsDisclosure>
         </>
       )}
 

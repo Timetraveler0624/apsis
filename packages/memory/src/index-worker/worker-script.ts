@@ -142,6 +142,7 @@ export type IndexWorkerRequest =
       readonly type: 'search_fts'
       readonly query: string
       readonly includeShared: boolean
+      readonly scope?: 'all' | 'agent' | 'shared'
       readonly limit: number
       readonly minCoverage?: number
       readonly knownVocatives?: readonly string[]
@@ -153,6 +154,7 @@ export type IndexWorkerRequest =
       readonly type: 'search_hybrid'
       readonly query: string
       readonly includeShared: boolean
+      readonly scope?: 'all' | 'agent' | 'shared'
       readonly limit: number
       readonly maxTokens?: number
       readonly minFtsCoverage?: number
@@ -821,6 +823,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     excludedDocKeys?: Set<string>,
     collectVectorCorroboration = false,
     deferSessionExclusion = false,
+    scopeFilter?: 'all' | 'agent' | 'shared',
   ): FtsScoredCandidate[] => {
     const prepared = prepareFtsSearchQuery(rawQuery, knownVocatives, {
       bypassGreetingShortCircuit,
@@ -930,8 +933,14 @@ function bootIndexWorker(init: WorkerInitData): void {
         ? activeTermsList.map(t => ` ${t} `)
         : []
 
-    const sql = includeShared
-      ? `
+    const scopeSqlClause =
+      scopeFilter === 'shared'
+        ? `AND m.scope = 'shared'`
+        : scopeFilter === 'agent' || !includeShared
+          ? `AND m.scope = 'agent'`
+          : ''
+
+    const sql = `
         SELECT
           m.file_rel_path,
           m.id,
@@ -948,28 +957,7 @@ function bootIndexWorker(init: WorkerInitData): void {
          AND m.id = memory_items_fts.id
         WHERE memory_items_fts MATCH ?
           AND m.invalid_at IS NULL
-          ${exactTokenSqlClause}
-        ORDER BY raw_bm25 ASC
-        LIMIT ? OFFSET ?
-      `
-      : `
-        SELECT
-          m.file_rel_path,
-          m.id,
-          m.text,
-          m.segmented_text,
-          m.since,
-          m.src_raw,
-          m.proof,
-          m.category,
-          bm25(memory_items_fts) AS raw_bm25
-        FROM memory_items_fts
-        JOIN memory_items m
-          ON m.file_rel_path = memory_items_fts.file_rel_path
-         AND m.id = memory_items_fts.id
-        WHERE memory_items_fts MATCH ?
-          AND m.invalid_at IS NULL
-          AND m.scope = 'agent'
+          ${scopeSqlClause}
           ${exactTokenSqlClause}
         ORDER BY raw_bm25 ASC
         LIMIT ? OFFSET ?
@@ -1143,15 +1131,29 @@ function bootIndexWorker(init: WorkerInitData): void {
     const totalActive = Number(
       (countActiveFtsDocsStmt.get() as { cnt?: number } | undefined)?.cnt ?? 0,
     )
-    const vecCount = engineSt.modelKey
-      ? Number(
-          (
-            db
-              .prepare(`SELECT COUNT(*) AS cnt FROM memory_vectors WHERE model_key = ?`)
-              .get(engineSt.modelKey) as { cnt?: number } | undefined
-          )?.cnt ?? 0,
-        )
-      : 0
+    const vecBreakdown = engineSt.modelKey
+      ? (db
+          .prepare(
+            `
+            SELECT
+              COUNT(*) AS total_cnt,
+              COALESCE(SUM(CASE WHEN m.scope = 'shared' THEN 1 ELSE 0 END), 0) AS shared_cnt,
+              COALESCE(SUM(CASE WHEN m.scope != 'shared' THEN 1 ELSE 0 END), 0) AS private_cnt
+            FROM memory_vectors v
+            JOIN memory_items m
+              ON m.file_rel_path = v.file_rel_path
+             AND m.id = v.item_id
+            WHERE v.model_key = ?
+              AND m.invalid_at IS NULL
+          `,
+          )
+          .get(engineSt.modelKey) as
+          | { total_cnt?: number; shared_cnt?: number; private_cnt?: number }
+          | undefined)
+      : undefined
+    const vecCount = Number(vecBreakdown?.total_cnt ?? 0)
+    const sharedVecCount = Number(vecBreakdown?.shared_cnt ?? 0)
+    const privateVecCount = Number(vecBreakdown?.private_cnt ?? 0)
     const coverageRatio =
       totalActive > 0 ? Number(Math.min(1, vecCount / totalActive).toFixed(4)) : 1
 
@@ -1164,6 +1166,8 @@ function bootIndexWorker(init: WorkerInitData): void {
       ...(engineSt.errorMessage ? { errorMessage: engineSt.errorMessage } : {}),
       ...(engineSt.retryAfterMs !== undefined ? { retryAfterMs: engineSt.retryAfterMs } : {}),
       vectorizedCount: vecCount,
+      sharedVectorizedCount: sharedVecCount,
+      privateVectorizedCount: privateVecCount,
       activeCount: totalActive,
       coverageRatio,
     }
@@ -1245,6 +1249,7 @@ function bootIndexWorker(init: WorkerInitData): void {
     allowDownloadWait = false,
     excludeItemTexts?: Readonly<Record<string, string | null>>,
     excludedDocKeys?: Set<string>,
+    scopeFilter?: 'all' | 'agent' | 'shared',
   ): Promise<{
     candidates: VectorScoredCandidate[]
     docVectorsByKey: ReadonlyMap<string, Float32Array>
@@ -1257,7 +1262,11 @@ function bootIndexWorker(init: WorkerInitData): void {
     if (!modelKey) return { candidates: [], docVectorsByKey: emptyMap, queryVec: null }
 
     const filterScope = (all: readonly CachedVectorEntry[]): readonly CachedVectorEntry[] =>
-      includeShared ? all : all.filter(e => e.scope === 'agent')
+      scopeFilter === 'shared'
+        ? all.filter(e => e.scope === 'shared')
+        : scopeFilter === 'agent' || !includeShared
+          ? all.filter(e => e.scope === 'agent')
+          : all
 
     let allCached = ensureInMemoryVectorCache(modelKey)
     const totalActive = Number(
@@ -1331,6 +1340,7 @@ function bootIndexWorker(init: WorkerInitData): void {
   const searchHybrid = async (opts: {
     readonly query: string
     readonly includeShared: boolean
+    readonly scope?: 'all' | 'agent' | 'shared'
     readonly limit: number
     readonly maxTokens: number
     readonly minFtsCoverage: number
@@ -1362,6 +1372,7 @@ function bootIndexWorker(init: WorkerInitData): void {
       excludedDocKeys,
       !opts.disableVectorSearch,
       !opts.disableVectorSearch,
+      opts.scope,
     )
     const vecOutcome = opts.disableVectorSearch
       ? {
@@ -1377,6 +1388,7 @@ function bootIndexWorker(init: WorkerInitData): void {
           opts.allowDownloadWait,
           opts.excludeItemTexts,
           excludedDocKeys,
+          opts.scope,
         )
     const vecCandidates = vecOutcome.candidates
 
@@ -1749,6 +1761,10 @@ function bootIndexWorker(init: WorkerInitData): void {
           msg.knownVocatives,
           false,
           msg.excludeItemTexts,
+          undefined,
+          false,
+          false,
+          msg.scope,
         )
         return scored.slice(0, Math.max(1, msg.limit)).map(c => {
           const srcList = c.row.src_raw.split(',').filter(Boolean)
@@ -1770,6 +1786,7 @@ function bootIndexWorker(init: WorkerInitData): void {
         return searchHybrid({
           query: msg.query,
           includeShared: msg.includeShared,
+          ...(msg.scope ? { scope: msg.scope } : {}),
           limit: msg.limit,
           maxTokens: msg.maxTokens ?? 600,
           minFtsCoverage: msg.minFtsCoverage ?? 0.34,

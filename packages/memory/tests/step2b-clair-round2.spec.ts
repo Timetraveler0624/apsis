@@ -36,7 +36,6 @@ import {
   upsertSessionLineageEntry,
 } from '../src/governance.js'
 import {
-  createUserGrowthDraft,
   parseGrowthProposalRecords,
   reviewAndApplyGrowthProposal,
   rollbackPersonaToVersion,
@@ -507,16 +506,28 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
       expect(s2).toBe(s1)
     }
 
-    // User draft with multi-line summary retains `userApproved: true`
-    createUserGrowthDraft({
-      paths,
-      cas,
-      title: '补一条外部 AGENTS 规则',
-      summary: '原因一：更清晰。\n原因二：更好回滚。',
-      proposedContent: '保持简洁留白。',
-    })
+    // Agent growth suggestion with multi-line summary retains `agentApproved: true`
+    const nowIso = new Date().toISOString()
+    cas.write(
+      paths.growthProposalsFile,
+      serializeGrowthProposalRecords([
+        {
+          id: 'gp_ext_r2',
+          direction: 'agent_to_user',
+          status: 'pending',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          title: '补一条外部 AGENTS 规则',
+          summary: '原因一：更清晰。\n原因二：更好回滚。',
+          proposedContent: '保持简洁留白。',
+          evidenceSrc: ['s_seed:t1'],
+          userApproved: false,
+          agentApproved: true,
+        },
+      ]),
+    )
     const createdDraft = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)[0]!
-    expect(createdDraft.userApproved).toBe(true)
+    expect(createdDraft.agentApproved).toBe(true)
 
     // External `AGENTS.md` (`existedBefore: true`) paired marker rollback (`R2-P2-05`)
     const externalDir = join(dir, 'external-home')
@@ -525,11 +536,6 @@ describe('Step 2B Clair Round-2 Review Regression Suite (4 P1 + 11 P2 + 7 Probes
     writeFileSync(externalAgentsMd, '# Liora\n\n原始第一段。\n', 'utf8')
 
     // Unassigned proposal (`targetRelPath: undefined`) MUST fail if accepted without `targetRelPath` or `explicitPersonaFilePath` (`R2-P2-10`)
-    const { targetRelPath: _droppedTarget, ...unassignedDraft } = createdDraft
-    cas.write(
-      paths.growthProposalsFile,
-      serializeGrowthProposalRecords([{ ...unassignedDraft, agentApproved: true }]),
-    )
     expect(() =>
       reviewAndApplyGrowthProposal({
         paths,

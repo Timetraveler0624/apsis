@@ -41,20 +41,25 @@ import {
   normalizePersonaStatus,
   type ApsisAgentDefaultMode,
   type ApsisAgentProfileSummaryLike,
+  type ApsisGrowthProposalSummaryLike,
   type ApsisManagedPersonaVersionDetailLike,
   type ApsisManagedPersonaVersionReason,
   type ApsisManagedPersonaVersionSummaryLike,
   type ApsisMemoryPageAdapter,
   type ApsisModelRouteConfigLike,
   type ApsisPersonaStatusState,
+  type ApsisPersonaVersionBackupSummaryLike,
   type ApsisSkillFilterLike,
   type ApsisUpdateAgentProfileInputLike,
 } from '../types.js'
 import css from './AgentProfileTab.module.css'
 
+export type AgentProfileSectionMode = 'profile' | 'settings' | 'all'
+
 export interface AgentProfileTabProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly agentId: string
+  readonly section?: AgentProfileSectionMode
   readonly t: ShellTranslate
   readonly onAgentDeleted?: (fallbackAgentId: string) => void
 }
@@ -282,9 +287,12 @@ function mergeUpdatedProfilePreservingStatus(
 export function AgentProfileTab({
   adapter,
   agentId,
+  section = 'all',
   t,
   onAgentDeleted,
 }: AgentProfileTabProps): ReactNode {
+  const showProfileSections = section === 'profile' || section === 'all'
+  const showSettingsSections = section === 'settings' || section === 'all'
   const state = useSyncExternalStore(
     adapter.state.subscribe,
     adapter.state.getSnapshot,
@@ -339,6 +347,11 @@ export function AgentProfileTab({
   const [loadingVersionDetail, setLoadingVersionDetail] = useState(false)
   const [confirmRollbackVersionId, setConfirmRollbackVersionId] = useState<string | null>(null)
 
+  // Lightweight AI persona growth suggestions banner (shown on `profile` ONLY when >= 1 pending agent_to_user item)
+  const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
+  const [growthBackups, setGrowthBackups] = useState<readonly ApsisPersonaVersionBackupSummaryLike[]>([])
+  const [confirmRollbackGrowthId, setConfirmRollbackGrowthId] = useState<string | null>(null)
+
   // Section 4 custom bundle rollback confirmation
   const [confirmRollbackBackupId, setConfirmRollbackBackupId] = useState<string | null>(null)
 
@@ -382,7 +395,7 @@ export function AgentProfileTab({
     [adapter, t],
   )
   const [actionError, setActionError] = useState<string | null>(null)
-  const [savedNotice, setSavedNotice] = useState<'profile' | 'persona' | null>(null)
+  const [savedNotice, setSavedNotice] = useState<'profile' | 'settings' | 'persona' | null>(null)
 
   // Monotonic request & lifecycle refs
   const mountedRef = useRef(true)
@@ -400,6 +413,10 @@ export function AgentProfileTab({
   snapshotProfileRef.current = snapshotProfile
   const baselineRef = useRef<ProfileFormBaseline | null>(profileBaseline)
   baselineRef.current = profileBaseline
+  const personaDraftRef = useRef(personaDraft)
+  personaDraftRef.current = personaDraft
+  const savedPersonaContentRef = useRef(savedPersonaContent)
+  savedPersonaContentRef.current = savedPersonaContent
   const lastObservedSnapshotRef = useRef<{
     readonly agentId: string
     readonly base: ProfileFormBaseline
@@ -451,7 +468,7 @@ export function AgentProfileTab({
     }
   }, [])
 
-  const flashSavedNotice = useCallback((kind: 'profile' | 'persona') => {
+  const flashSavedNotice = useCallback((kind: 'profile' | 'settings' | 'persona') => {
     if (savedNoticeTimerRef.current !== null) {
       clearTimeout(savedNoticeTimerRef.current)
     }
@@ -481,7 +498,10 @@ export function AgentProfileTab({
   }, [])
 
   const loadAgentData = useCallback(
-    async (targetAgentId: string, options: { readonly hydrateForm: boolean }) => {
+    async (
+      targetAgentId: string,
+      options: { readonly hydrateForm: boolean; readonly syncPersonaDraftIfClean?: boolean },
+    ) => {
       const seq = ++loadSeqRef.current
       if (options.hydrateForm) {
         setLoadingProfile(true)
@@ -501,6 +521,7 @@ export function AgentProfileTab({
         setLoadedProfile(result.profile)
         setDetailLoadedForAgentId(targetAgentId)
         const content = result.personaContent ?? ''
+        const wasPersonaClean = personaDraftRef.current === savedPersonaContentRef.current
         setSavedPersonaContent(content)
         const snap = snapshotProfileRef.current
         const nextBaseline = extractProfileBaseline(result.profile)
@@ -516,6 +537,12 @@ export function AgentProfileTab({
                 ? extractProfileBaseline(snap)
                 : nextBaseline,
             avatar: snap && snap.agentId === targetAgentId ? snap.avatar : result.profile.avatar,
+          }
+        } else if (options.syncPersonaDraftIfClean) {
+          if (wasPersonaClean) {
+            setPersonaDraft(content)
+          } else if (content !== personaDraftRef.current) {
+            setExternalConflict(true)
           }
         }
       } else {
@@ -561,9 +588,15 @@ export function AgentProfileTab({
     async (targetAgentId: string) => {
       setVersionsLoading(true)
       try {
-        const list = await adapter.profiles.listPersonaVersions(targetAgentId)
+        const [list, gBackups] = await Promise.all([
+          adapter.profiles.listPersonaVersions(targetAgentId),
+          state.memoryAvailable
+            ? adapter.memory.listGrowthPersonaVersions(targetAgentId).catch(() => [])
+            : Promise.resolve([]),
+        ])
         if (!mountedRef.current || currentAgentIdRef.current !== targetAgentId) return
         setVersions(list)
+        setGrowthBackups(gBackups)
       } catch {
         // Leave prior version list intact if background refresh fails.
       } finally {
@@ -572,7 +605,7 @@ export function AgentProfileTab({
         }
       }
     },
-    [adapter.profiles],
+    [adapter.memory, adapter.profiles, state.memoryAvailable],
   )
 
   // Reset per-agent UI state and load fresh profile + versions on agentId switch.
@@ -592,6 +625,9 @@ export function AgentProfileTab({
     setSelectedVersionId(null)
     setSelectedVersionDetail(null)
     setConfirmRollbackVersionId(null)
+    setConfirmRollbackGrowthId(null)
+    setSuggestionsExpanded(false)
+    setGrowthBackups([])
     setConfirmRollbackBackupId(null)
     setDeleteConfirmOpen(false)
     setDeleteConfirmSlug('')
@@ -808,16 +844,22 @@ export function AgentProfileTab({
     dirtyFields.primaryModel ||
     dirtyFields.skillFilter
 
-  const isProfileDirty = section1Dirty || section2Dirty
   const isDisplayNameValid = displayNameDraft.trim().length > 0
   const isAccentValid = accentDraft.trim().length === 0 || isValidHexColor(accentDraft)
-  const canSaveProfile =
+  const canSaveIdentity =
     isDetailLoaded &&
     Boolean(effectiveProfile) &&
-    isProfileDirty &&
+    (section === 'all' ? section1Dirty || section2Dirty : section1Dirty) &&
     isDisplayNameValid &&
     isAccentValid &&
     busyAction === null
+  const canSaveSettings =
+    isDetailLoaded && Boolean(effectiveProfile) && section2Dirty && busyAction === null
+
+  const pendingGrowthSuggestions = useMemo<readonly ApsisGrowthProposalSummaryLike[]>(() => {
+    const raw = state.memorySnapshot?.agents?.[agentId]?.pendingGrowthProposals ?? []
+    return raw.filter(p => p.status === 'pending' && p.direction !== 'user_to_agent')
+  }, [agentId, state.memorySnapshot?.agents])
 
   const isPersonaDirty = personaDraft !== savedPersonaContent
 
@@ -923,9 +965,13 @@ export function AgentProfileTab({
     }
   }
 
-  const handleSaveProfile = async (): Promise<void> => {
-    if (!effectiveProfile || !canSaveProfile) return
+  const handleSaveProfile = async (scope: 'identity' | 'settings' | 'all' = 'all'): Promise<void> => {
+    const allowed = scope === 'settings' ? canSaveSettings : canSaveIdentity
+    if (!effectiveProfile || !allowed) return
     const targetAgent = agentId
+
+    const includeIdentity = scope === 'identity' || scope === 'all'
+    const includeSettings = scope === 'settings' || scope === 'all'
 
     const trimmedName = displayNameDraft.trim()
     const trimmedGreeting = sanitizeHomeGreeting(homeGreetingDraft).trim()
@@ -942,27 +988,29 @@ export function AgentProfileTab({
           }
         : null
 
-    // [P1-13] Send ONLY fields the user actually modified so concurrent edits to other
-    // fields in another window are never clobbered.
+    // [P1-13] Send ONLY fields the user actually modified within the active card scope.
     const patch: ApsisUpdateAgentProfileInputLike = {
-      ...(dirtyFields.displayName ? { displayName: trimmedName } : {}),
-      ...(dirtyFields.bio ? { bio: bioDraft.trim() } : {}),
-      ...(dirtyFields.homeGreeting
+      ...(includeIdentity && dirtyFields.displayName ? { displayName: trimmedName } : {}),
+      ...(includeIdentity && dirtyFields.bio ? { bio: bioDraft.trim() } : {}),
+      ...(includeIdentity && dirtyFields.homeGreeting
         ? { homeGreeting: trimmedGreeting.length > 0 ? trimmedGreeting : null }
         : {}),
-      ...(dirtyFields.accentColor && normalizedAccent ? { accentColor: normalizedAccent } : {}),
-      ...(dirtyFields.defaultMode ? { defaultMode: defaultModeDraft } : {}),
-      ...(dirtyFields.defaultWorkspace
+      ...(includeIdentity && dirtyFields.accentColor && normalizedAccent
+        ? { accentColor: normalizedAccent }
+        : {}),
+      ...(includeSettings && dirtyFields.defaultMode ? { defaultMode: defaultModeDraft } : {}),
+      ...(includeSettings && dirtyFields.defaultWorkspace
         ? { defaultWorkspace: trimmedWorkspace.length > 0 ? trimmedWorkspace : null }
         : {}),
-      ...(dirtyFields.primaryModel ? { primaryModel: parsedModel } : {}),
-      ...(dirtyFields.skillFilter ? { skillFilter: nextSkillFilter } : {}),
+      ...(includeSettings && dirtyFields.primaryModel ? { primaryModel: parsedModel } : {}),
+      ...(includeSettings && dirtyFields.skillFilter ? { skillFilter: nextSkillFilter } : {}),
     }
 
     if (Object.keys(patch).length === 0) return
 
     setActionError(null)
-    setBusyAction('save-profile')
+    const actionKey = scope === 'settings' ? 'save-settings' : 'save-profile'
+    setBusyAction(actionKey)
 
     try {
       const updated = await adapter.profiles.updateProfile(targetAgent, patch)
@@ -978,7 +1026,7 @@ export function AgentProfileTab({
         base: savedBase,
         avatar: merged.avatar,
       }
-      flashSavedNotice('profile')
+      flashSavedNotice(scope === 'settings' ? 'settings' : 'profile')
       void refreshProfileStatusSilently(targetAgent)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
@@ -986,7 +1034,71 @@ export function AgentProfileTab({
       }
     } finally {
       if (mountedRef.current) {
-        setBusyAction(prev => (prev === 'save-profile' ? null : prev))
+        setBusyAction(prev => (prev === actionKey ? null : prev))
+      }
+    }
+  }
+
+  const handleReviewSuggestion = async (
+    proposal: ApsisGrowthProposalSummaryLike,
+    decision: 'accept' | 'reject',
+  ): Promise<void> => {
+    const proposalId = proposal.id?.trim()
+    if (!proposalId || !state.memoryAvailable || !state.memoryEnabled) return
+    const targetAgent = agentId
+    setActionError(null)
+    const actionKey = `review-suggestion:${proposalId}`
+    setBusyAction(actionKey)
+    try {
+      await adapter.memory.reviewGrowthProposal(proposalId, {
+        agentId: targetAgent,
+        decision,
+        ...(decision === 'accept'
+          ? { targetRelPath: proposal.targetRelPath?.trim() || 'cognition/self.md' }
+          : {}),
+      })
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      if (decision === 'accept') {
+        await Promise.all([
+          loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
+          refreshPersonaVersions(targetAgent),
+        ])
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        flashSavedNotice('persona')
+      }
+    } catch (err) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+        setActionError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(prev => (prev === actionKey ? null : prev))
+      }
+    }
+  }
+
+  const handleRollbackGrowthBackup = async (versionId: string): Promise<void> => {
+    const targetAgent = agentId
+    setActionError(null)
+    const actionKey = `rollback-growth:${versionId}`
+    setBusyAction(actionKey)
+    try {
+      await adapter.memory.rollbackGrowthPersonaVersion(versionId, targetAgent)
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      setConfirmRollbackGrowthId(null)
+      await Promise.all([
+        loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
+        refreshPersonaVersions(targetAgent),
+      ])
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      flashSavedNotice('persona')
+    } catch (err) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+        setActionError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(prev => (prev === actionKey ? null : prev))
       }
     }
   }
@@ -1225,10 +1337,15 @@ export function AgentProfileTab({
   // Render guards
   // -------------------------------------------------------------------------
 
+  const sectionTitle =
+    section === 'settings' ? t('agentProfile.settings.title') : t('agentProfile.title')
+  const sectionSubtitle =
+    section === 'settings' ? t('agentProfile.settings.subtitle') : t('agentProfile.subtitle')
+
   if (!state.profilesAvailable) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={t('agentProfile.title')} subtitle={t('agentProfile.subtitle')} />
+        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         <SettingsEmptyState message={t('memoryPage.unavailable.profiles')} />
       </div>
     )
@@ -1237,7 +1354,7 @@ export function AgentProfileTab({
   if (loadingProfile && !effectiveProfile) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={t('agentProfile.title')} subtitle={t('agentProfile.subtitle')} />
+        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         <SettingsEmptyState message={t('memoryPage.common.loading')} />
       </div>
     )
@@ -1246,7 +1363,7 @@ export function AgentProfileTab({
   if (!effectiveProfile) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={t('agentProfile.title')} subtitle={t('agentProfile.subtitle')} />
+        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         {loadError && (
           <SettingsBanner
             tone="danger"
@@ -1277,11 +1394,12 @@ export function AgentProfileTab({
     personaTrackTab === 'managed' ? personaDraft.length : personaStatus.charCount
 
   return (
-    <div className={css.root} data-testid="agent-profile-tab" data-agent-id={agentId}>
-      <SettingsSectionHeader
-        title={t('agentProfile.title')}
-        subtitle={t('agentProfile.subtitle')}
-      />
+    <div
+      className={css.root}
+      data-testid={section === 'settings' ? 'agent-settings-tab' : 'agent-profile-tab'}
+      data-agent-id={agentId}
+    >
+      <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
 
       {loadError && (
         <SettingsBanner
@@ -1321,7 +1439,97 @@ export function AgentProfileTab({
         </SettingsBanner>
       )}
 
+      {/* ── Lightweight Conditional AI Persona Suggestions Strip (0 items = invisible) ── */}
+      {showProfileSections && pendingGrowthSuggestions.length > 0 && (
+        <section
+          className={css.suggestionBanner}
+          data-testid="agent-profile-growth-suggestions"
+          aria-label={t('agentProfile.suggestions.bannerTitle', {
+            count: pendingGrowthSuggestions.length,
+          })}
+        >
+          <div className={css.suggestionBannerHeader}>
+            <div className={css.suggestionBannerLead}>
+              <span className={css.suggestionBannerTitle}>
+                {t('agentProfile.suggestions.bannerTitle', {
+                  count: pendingGrowthSuggestions.length,
+                })}
+              </span>
+              <span className={css.suggestionBannerHint}>
+                {t('agentProfile.suggestions.bannerHint')}
+              </span>
+            </div>
+            <SettingsButton
+              size="sm"
+              variant="ghost"
+              data-testid="agent-profile-growth-suggestions-toggle"
+              onClick={() => setSuggestionsExpanded(prev => !prev)}
+            >
+              {suggestionsExpanded
+                ? t('agentProfile.suggestions.collapse')
+                : t('agentProfile.suggestions.expand')}
+            </SettingsButton>
+          </div>
+
+          {suggestionsExpanded && (
+            <ul className={css.suggestionList} data-testid="agent-profile-growth-suggestions-list">
+              {pendingGrowthSuggestions.map((proposal, idx) => {
+                const pid = proposal.id ?? `suggestion-${String(idx)}`
+                const isReviewing = busyAction === `review-suggestion:${pid}`
+                return (
+                  <li
+                    key={pid}
+                    className={css.suggestionItem}
+                    data-testid={`agent-growth-suggestion-${pid}`}
+                  >
+                    <div className={css.suggestionItemHead}>
+                      <span className={css.suggestionItemTitle}>
+                        {proposal.title || pid}
+                      </span>
+                      {proposal.createdAt && (
+                        <span className={css.metaText}>
+                          {formatDateTime(proposal.createdAt, locale)}
+                        </span>
+                      )}
+                    </div>
+                    {proposal.summary && (
+                      <p className={css.suggestionSummary}>{proposal.summary}</p>
+                    )}
+                    {proposal.proposedContent && (
+                      <pre className={css.suggestionPreview}>{proposal.proposedContent}</pre>
+                    )}
+                    <div className={css.suggestionActions}>
+                      <SettingsButton
+                        size="sm"
+                        variant="primary"
+                        disabled={!state.memoryEnabled || busyAction !== null}
+                        data-testid={`agent-growth-accept-${pid}`}
+                        onClick={() => void handleReviewSuggestion(proposal, 'accept')}
+                      >
+                        {isReviewing
+                          ? t('memoryPage.common.saving')
+                          : t('agentProfile.suggestions.accept')}
+                      </SettingsButton>
+                      <SettingsButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={!state.memoryEnabled || busyAction !== null}
+                        data-testid={`agent-growth-reject-${pid}`}
+                        onClick={() => void handleReviewSuggestion(proposal, 'reject')}
+                      >
+                        {t('agentProfile.suggestions.dismiss')}
+                      </SettingsButton>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
       {/* ── Section 1: Identity & Home Presence Card ── */}
+      {showProfileSections && (
       <SettingsCard data-testid="agent-profile-identity-card">
         <div className={css.identityHeader}>
           <div
@@ -1536,10 +1744,10 @@ export function AgentProfileTab({
           </div>
           <div className={css.actionGroup}>
             <SettingsButton
-              variant={canSaveProfile ? 'primary' : 'default'}
-              disabled={!canSaveProfile}
+              variant={canSaveIdentity ? 'primary' : 'default'}
+              disabled={!canSaveIdentity}
               data-testid="agent-profile-save"
-              onClick={() => void handleSaveProfile()}
+              onClick={() => void handleSaveProfile(section === 'all' ? 'all' : 'identity')}
             >
               {busyAction === 'save-profile'
                 ? t('memoryPage.common.saving')
@@ -1548,8 +1756,10 @@ export function AgentProfileTab({
           </div>
         </div>
       </SettingsCard>
+      )}
 
       {/* ── Section 2: Defaults & Model Card ── */}
+      {showSettingsSections && (
       <SettingsCard data-testid="agent-profile-defaults-card">
         <SettingsRow
           label={t('agentProfile.field.defaultMode')}
@@ -1658,28 +1868,34 @@ export function AgentProfileTab({
           </div>
         </SettingsDisclosure>
 
-        {section2Dirty && (
-          <div className={css.cardFooter}>
-            <div className={css.footerStatus} />
-            <div className={css.actionGroup}>
-              <SettingsButton
-                size="sm"
-                variant="default"
-                disabled={!canSaveProfile}
-                data-testid="agent-profile-defaults-save"
-                onClick={() => void handleSaveProfile()}
-              >
-                {busyAction === 'save-profile'
-                  ? t('memoryPage.common.saving')
-                  : t('agentProfile.action.saveProfile')}
-              </SettingsButton>
-            </div>
+        <div className={css.cardFooter}>
+          <div className={css.footerStatus}>
+            {savedNotice === 'settings' && (
+              <span data-testid="agent-settings-saved-badge">
+                <SettingsBadge tone="success" dot>
+                  {t('memoryPage.common.saved')}
+                </SettingsBadge>
+              </span>
+            )}
           </div>
-        )}
+          <div className={css.actionGroup}>
+            <SettingsButton
+              variant={canSaveSettings ? 'primary' : 'default'}
+              disabled={!canSaveSettings}
+              data-testid="agent-profile-defaults-save"
+              onClick={() => void handleSaveProfile('settings')}
+            >
+              {busyAction === 'save-settings'
+                ? t('memoryPage.common.saving')
+                : t('agentProfile.action.saveSettings')}
+            </SettingsButton>
+          </div>
+        </div>
       </SettingsCard>
+      )}
 
       {/* ── Section 2B: Partner-Linked Autonomous Triggers Card ── */}
-      {(() => {
+      {showSettingsSections && (() => {
         const partnerTriggers = (state.triggersSnapshot?.rules ?? []).filter(
           rule => rule.agentId === agentId,
         )
@@ -1744,6 +1960,7 @@ export function AgentProfileTab({
       })()}
 
       {/* ── Section 3: Persona Source (SOUL.md vs External .md) Card ── */}
+      {showProfileSections && (
       <SettingsCard
         title={t('agentProfile.persona.title')}
         actions={
@@ -1765,7 +1982,7 @@ export function AgentProfileTab({
             <SettingsBadge tone={statusBadge.tone} dot>
               {t(statusBadge.labelKey)}
             </SettingsBadge>
-            <span className={css.metaText}>
+            <span className={css.metaText} data-testid="agent-persona-char-count">
               {t('memoryPage.common.charsCount', { count: displayCharCount })}
             </span>
           </div>
@@ -1825,9 +2042,6 @@ export function AgentProfileTab({
 
             <div className={css.cardFooter}>
               <div className={css.footerStatus}>
-                <span className={css.metaText} data-testid="agent-persona-char-count">
-                  {t('memoryPage.common.charsCount', { count: personaDraft.length })}
-                </span>
                 {savedNotice === 'persona' && (
                   <SettingsBadge tone="success" dot>
                     {t('memoryPage.common.saved')}
@@ -1854,7 +2068,7 @@ export function AgentProfileTab({
 
                 <SettingsButton
                   variant={
-                    (isPersonaDirty || persistedTrack !== 'managed') && !canSaveProfile
+                    (isPersonaDirty || persistedTrack !== 'managed') && !canSaveIdentity
                       ? 'primary'
                       : 'default'
                   }
@@ -2002,6 +2216,63 @@ export function AgentProfileTab({
                     </pre>
                   </div>
                 )}
+
+                {growthBackups.length > 0 && (
+                  <div className={css.presetSubSection}>
+                    <h4 className={css.subHeading}>{t('memoryPage.growth.versions.title')}</h4>
+                    <ul className={css.flatList}>
+                      {growthBackups.map(backup => {
+                        const isConfirming = confirmRollbackGrowthId === backup.versionId
+                        return (
+                          <li key={backup.versionId} className={css.flatRow}>
+                            <div className={css.flatRowMain}>
+                              <div className={css.flatRowTitleLine}>
+                                <code className={css.slugBadge}>{backup.versionId}</code>
+                                <span className={css.metaText}>{backup.targetRelPath}</span>
+                                <span className={css.metaText}>
+                                  {formatDateTime(backup.createdAt, locale)}
+                                </span>
+                              </div>
+                            </div>
+                            <div className={css.actionGroup}>
+                              {isConfirming ? (
+                                <>
+                                  <SettingsButton
+                                    size="sm"
+                                    variant="default"
+                                    disabled={busyAction !== null}
+                                    data-testid={`agent-growth-rollback-confirm-${backup.versionId}`}
+                                    onClick={() => void handleRollbackGrowthBackup(backup.versionId)}
+                                  >
+                                    {t('memoryPage.common.confirm')}
+                                  </SettingsButton>
+                                  <SettingsButton
+                                    size="sm"
+                                    variant="ghost"
+                                    disabled={busyAction !== null}
+                                    onClick={() => setConfirmRollbackGrowthId(null)}
+                                  >
+                                    {t('memoryPage.common.cancel')}
+                                  </SettingsButton>
+                                </>
+                              ) : (
+                                <SettingsButton
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={busyAction !== null}
+                                  data-testid={`agent-growth-rollback-${backup.versionId}`}
+                                  onClick={() => setConfirmRollbackGrowthId(backup.versionId)}
+                                >
+                                  {t('memoryPage.growth.versions.rollback')}
+                                </SettingsButton>
+                              )}
+                            </div>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </div>
+                )}
               </div>
             )}
           </>
@@ -2093,8 +2364,10 @@ export function AgentProfileTab({
           </>
         )}
       </SettingsCard>
+      )}
 
       {/* ── Section 4: Custom Mode Presets & Bundle Backups (Collapsed by Default) ── */}
+      {showSettingsSections && (
       <SettingsCard
         title={t('agentProfile.presets.title')}
         description={t('agentProfile.presets.subtitle')}
@@ -2210,8 +2483,10 @@ export function AgentProfileTab({
           </div>
         </SettingsDisclosure>
       </SettingsCard>
+      )}
 
       {/* ── Section 5: Danger Zone (Compact Footer Row) ── */}
+      {showSettingsSections && (
       <SettingsCard data-testid="agent-profile-danger-zone">
         <SettingsRow
           label={t('agentProfile.danger.title')}
@@ -2281,6 +2556,7 @@ export function AgentProfileTab({
           </div>
         )}
       </SettingsCard>
+      )}
     </div>
   )
 }

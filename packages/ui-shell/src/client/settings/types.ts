@@ -2,10 +2,21 @@ import type { CuratedWeatherCity } from '../../shared/weather-cities.js'
 import type {
   ApsisAgentProfileSummaryLike,
   ApsisCoreInfraSnapshotLike,
+  ApsisExportMemoryBundleInputLike,
+  ApsisExportMemoryBundleResultLike,
+  ApsisHistoricalSessionsPreviewLike,
+  ApsisImportMemoryBundleInputLike,
+  ApsisImportMemoryBundleResultLike,
+  ApsisListTombstonesOptionsLike,
+  ApsisListTombstonesResultLike,
   ApsisMemoryEmbeddingRuntimeStatusLike,
+  ApsisMemoryFileReadResultLike,
   ApsisMemorySnapshotLike,
+  ApsisMemoryTraceEntryLike,
   ApsisModelRouteConfigLike,
   ApsisModelSlotViewLike,
+  ApsisPreviewHistoricalSessionsOptionsLike,
+  ApsisReadDiagnosticTracesOptionsLike,
   ApsisSessionMemoryMode,
   ApsisTriggerRuleDraftInput,
   ApsisTriggerRulePatchInput,
@@ -580,6 +591,7 @@ export interface SettingsMemoryState {
   readonly writable: boolean
   readonly error: string | null
   readonly snapshot: ApsisMemorySnapshotLike | null
+  readonly agents?: readonly ApsisAgentProfileSummaryLike[]
   readonly formValues: SettingsMemoryFormValues
   readonly embeddingStatus: ApsisMemoryEmbeddingRuntimeStatusLike | null
   readonly memoryRootDir: string
@@ -612,6 +624,27 @@ export interface SettingsMemorySectionAdapter {
     field: K,
     value: SettingsGroupChatDefaultsFormValues[K],
   ): Promise<void>
+  runDreaming?(agentId?: string): Promise<unknown>
+  previewHistoricalSessions?(
+    options?: string | ApsisPreviewHistoricalSessionsOptionsLike,
+  ): Promise<ApsisHistoricalSessionsPreviewLike>
+  consolidateHistoricalSessions?(options?: {
+    readonly agentId?: string
+    readonly sessionIds?: readonly string[]
+    readonly maxSessions?: number
+  }): Promise<unknown>
+  readDiagnosticTraces?(
+    options?: ApsisReadDiagnosticTracesOptionsLike,
+  ): Promise<readonly ApsisMemoryTraceEntryLike[]>
+  exportBundle?(
+    options: ApsisExportMemoryBundleInputLike,
+  ): Promise<ApsisExportMemoryBundleResultLike>
+  importBundle?(
+    options: ApsisImportMemoryBundleInputLike,
+  ): Promise<ApsisImportMemoryBundleResultLike>
+  listTombstones?(options?: ApsisListTombstonesOptionsLike): Promise<ApsisListTombstonesResultLike>
+  readFile?(relPath: string, agentId?: string): Promise<ApsisMemoryFileReadResultLike>
+  clearLastError?(): Promise<{ readonly cleared: boolean }>
 }
 
 // ---------------------------------------------------------------------------
@@ -878,7 +911,7 @@ export interface SettingsTriggersSectionAdapter {
 
 export interface SettingsMemoryPageJumpTarget {
   readonly agentId?: string
-  readonly tab?: 'memories' | 'growth' | 'dreaming' | 'profile'
+  readonly tab?: 'profile' | 'memories' | 'settings' | 'growth' | 'dreaming'
 }
 
 export interface SettingsDeepLinkTarget {

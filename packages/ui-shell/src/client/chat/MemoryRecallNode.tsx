@@ -10,6 +10,13 @@ import {
   type ApsisStoreHooks,
 } from './apsis-stores.js'
 import {
+  clearForgottenMemoryStoreForTest,
+  lookupForgottenMemory,
+  recordForgottenMemory,
+  useForgottenMemoryVersion,
+  type ForgottenMemoryStatus,
+} from './forgotten-memory-store.js'
+import {
   extractRecallPreviewsFromContent,
   parseMemoryRecallSource,
   type ParsedMemoryCategory,
@@ -26,16 +33,8 @@ import styles from './MemoryRecallNode.module.css'
 
 const MAX_FALLBACK_TEXT_CHARS = 20_000
 const MAX_CATALOG_ENTRIES = 200
-const MAX_REMEMBERED_FORGOTTEN_RECALLS = 500
 
-type RecallForgetOutcomeStatus = 'forgotten' | 'not_found'
-
-/**
- * Bounded session-lifetime UI cache of forgotten recalled items keyed by
- * `(agentId, scope, itemId, preview)` so historical recall cards keep their
- * forgotten state across virtual-list unmounts / tab switches (`M3 P2-04`).
- */
-const rememberedForgottenRecalls = new Map<string, RecallForgetOutcomeStatus>()
+type RecallForgetOutcomeStatus = ForgottenMemoryStatus
 
 function buildRecallItemStateKey(
   agentId: string,
@@ -47,20 +46,8 @@ function buildRecallItemStateKey(
   return `${agentId}::${scope}::${category}::${itemId}::${(preview ?? '').trim()}`
 }
 
-function recordRememberedForgottenRecall(key: string, status: RecallForgetOutcomeStatus): void {
-  if (rememberedForgottenRecalls.has(key)) {
-    rememberedForgottenRecalls.delete(key)
-  }
-  rememberedForgottenRecalls.set(key, status)
-  while (rememberedForgottenRecalls.size > MAX_REMEMBERED_FORGOTTEN_RECALLS) {
-    const oldest = rememberedForgottenRecalls.keys().next().value
-    if (oldest === undefined) break
-    rememberedForgottenRecalls.delete(oldest)
-  }
-}
-
 export function clearForgottenRecallUiCacheForTest(): void {
-  rememberedForgottenRecalls.clear()
+  clearForgottenMemoryStoreForTest()
 }
 
 function isForgetTextMismatchError(err: unknown): boolean {
@@ -167,25 +154,10 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
 }: ApsisMemoryRecallCardProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
+  const forgottenStoreVersion = useForgottenMemoryVersion()
   const [open, setOpen] = useState(defaultOpen)
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null)
   const [forgettingKeys, setForgettingKeys] = useState<ReadonlySet<string>>(() => new Set())
-  const [forgottenStates, setForgottenStates] = useState<
-    Readonly<Record<string, RecallForgetOutcomeStatus>>
-  >(() => {
-    const initial: Record<string, RecallForgetOutcomeStatus> = {}
-    for (const item of recall.items) {
-      const k = buildRecallItemStateKey(
-        recall.agentId,
-        item.category,
-        item.itemId,
-        previews?.get(item.itemId),
-      )
-      const cached = rememberedForgottenRecalls.get(k)
-      if (cached) initial[k] = cached
-    }
-    return initial
-  })
   const [forgetErrors, setForgetErrors] = useState<Readonly<Record<string, string>>>({})
   const isMountedRef = useRef(true)
   const panelId = useId()
@@ -197,7 +169,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
     }
   }, [])
 
-  // Reset pending inline confirmation and hydrate persisted forgotten states when card items/scope change (`P2-03`, `P2-04`).
+  // Reset pending inline confirmation when card items/scope change (`P2-03`).
   const recallItemsKey = useMemo(
     () =>
       `${recall.agentId}:${recall.items
@@ -207,25 +179,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
   )
   useEffect(() => {
     setConfirmingKey(null)
-    setForgottenStates(prev => {
-      let changed = false
-      const next = { ...prev }
-      for (const item of recall.items) {
-        const k = buildRecallItemStateKey(
-          recall.agentId,
-          item.category,
-          item.itemId,
-          previews?.get(item.itemId),
-        )
-        const cached = rememberedForgottenRecalls.get(k)
-        if (cached && next[k] !== cached) {
-          next[k] = cached
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
-  }, [open, recallItemsKey, recall.agentId, recall.items, previews])
+  }, [open, recallItemsKey])
 
   const handleConfirmForget = useCallback(
     async (item: ParsedMemoryRecallItem, expectedText: string, itemKey: string): Promise<void> => {
@@ -252,11 +206,13 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
           (result as { readonly found?: unknown }).found === false
             ? 'not_found'
             : 'forgotten'
-        recordRememberedForgottenRecall(itemKey, outcome)
-        if (!isMountedRef.current) return
-        setForgottenStates(prev =>
-          prev[itemKey] === outcome ? prev : { ...prev, [itemKey]: outcome },
-        )
+        recordForgottenMemory({
+          agentId: recall.agentId,
+          category: item.category,
+          itemId: item.itemId,
+          status: outcome,
+          text: expectedText,
+        })
       } catch (err) {
         if (!isMountedRef.current) return
         const msg = isForgetTextMismatchError(err)
@@ -276,19 +232,19 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
         }
       }
     },
-    [onForgetItem, t],
+    [onForgetItem, recall.agentId, t],
   )
 
   const resolveItemForgetStatus = (
     item: ParsedMemoryRecallItem,
   ): RecallForgetOutcomeStatus | undefined => {
-    const k = buildRecallItemStateKey(
-      recall.agentId,
-      item.category,
-      item.itemId,
-      previews?.get(item.itemId),
-    )
-    return forgottenStates[k] ?? rememberedForgottenRecalls.get(k)
+    void forgottenStoreVersion
+    return lookupForgottenMemory({
+      agentId: recall.agentId,
+      category: item.category,
+      itemId: item.itemId,
+      text: previews?.get(item.itemId),
+    })
   }
 
   const activeItemCount =
@@ -363,7 +319,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
                   item.itemId,
                   preview,
                 )
-                const forgetStatus = forgottenStates[itemKey] ?? rememberedForgottenRecalls.get(itemKey)
+                const forgetStatus = resolveItemForgetStatus(item)
                 const isForgetting = forgettingKeys.has(itemKey)
                 const isConfirming = confirmingKey === itemKey
                 const forgetError = forgetErrors[itemKey]
@@ -484,14 +440,8 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
             </div>
           ) : null}
 
-          {recall.references.length > 0 && (
-            <ul
-              className={
-                recall.items.length > 0 || recall.itemIds.length > 0
-                  ? styles.refList
-                  : `${styles.refList} ${styles.refListSolo}`
-              }
-            >
+          {recall.items.length === 0 && recall.itemIds.length === 0 && recall.references.length > 0 && (
+            <ul className={`${styles.refList} ${styles.refListSolo}`}>
               {recall.references.map((ref, idx) => (
                 <li key={`${ref.label}-${String(idx)}`} className={styles.refRow}>
                   <span className={styles.refLabel}>{ref.label}</span>

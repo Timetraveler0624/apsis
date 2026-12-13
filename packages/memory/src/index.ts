@@ -95,6 +95,7 @@ import {
   loadPersistedDreamingStateForWrite,
   previewDreamingActionability,
   runIncrementalDreaming,
+  withArchiveDatePreservingOutcome,
   type DreamingLlmCallInput,
   type DreamingLlmCallOutput,
   type DreamSessionInput,
@@ -140,16 +141,10 @@ import {
   type PersistedSessionLineageEntry,
 } from './governance.js'
 import {
-  applyAgentEvaluationToProposal,
-  computeGrowthProposalSnapshotHash,
-  createUserGrowthDraft,
   listPersonaVersionBackups,
-  parseAgentGrowthEvaluationJson,
   parseGrowthProposalRecords,
-  resolveSafeTargetPersonaFile,
   reviewAndApplyGrowthProposal,
   rollbackPersonaToVersion,
-  type AgentGrowthEvaluationOutput,
   type GrowthProposalRecord,
   type ResolvePersonaFileGuardOptions,
   type ReviewGrowthProposalResult,
@@ -542,23 +537,6 @@ export interface ApsisMemoryService {
   wipeExternalSqliteIndex(agentId?: string): Promise<void>
 
   listGrowthProposals(agentId?: string): readonly GrowthProposalRecord[]
-  proposeUserGrowthDraft(options: {
-    readonly agentId?: string
-    readonly sessionId?: string
-    readonly title: string
-    readonly summary?: string
-    readonly proposedContent: string
-    readonly targetRelPath?: string
-  }): GrowthProposalRecord
-  evaluateGrowthProposalByAgent(
-    proposalId: string,
-    options?: {
-      readonly agentId?: string
-      readonly agentPersonaPrompt?: string
-      readonly customInvokeLlm?: (input: DreamingLlmCallInput) => Promise<DreamingLlmCallOutput>
-      readonly explicitEvaluation?: AgentGrowthEvaluationOutput
-    },
-  ): Promise<GrowthProposalRecord>
   reviewGrowthProposal(
     proposalId: string,
     options: {
@@ -1061,6 +1039,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
   const pendingDerivedPagesByAgent = new Map<string, Set<string>>()
   const backgroundReconcileInFlight = new Set<string>()
+  const backgroundReconcileCooldownUntil = new Map<string, number>()
   const pendingDerivedRepairTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const pendingDerivedRepairState = new Map<
     string,
@@ -1410,6 +1389,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       Date.now(),
       readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
     )
+    const embedGen = workerEmbeddingGenerations.get(agentId) ?? 0
     const reconcileRes = await worker.reconcileFromPlaintext({
       topology,
       cas,
@@ -1419,6 +1399,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       allowPersistSharedTags: isSharePublicFactsEnabled,
       preserveCasWatcherHashes,
       syncEmbeddingsIfCached: isMemoryEnabled(),
+      shouldContinueEmbedding: () =>
+        !disposed &&
+        isMemoryEnabled() &&
+        (workerEmbeddingGenerations.get(agentId) ?? 0) === embedGen &&
+        getEffectiveEmbeddingConfig().mode !== 'disabled',
     })
     if (disposed) {
       throw conflictError('Memory service was disposed during index reconciliation.')
@@ -1440,15 +1425,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     return stats
   }
 
+  const isKnownExistingAgentForBackfill = (agentId: string): boolean =>
+    agentId === getDefaultAgentId() ||
+    workerClients.has(agentId) ||
+    Boolean(getAgentProfileSvc()?.getProfile?.(agentId)) ||
+    existsSync(topology.forAgent(agentId).agentDir)
+
   const scheduleBackgroundIndexReconcile = (agentId: string): void => {
     if (disposed || backgroundReconcileInFlight.has(agentId)) return
+    const cooldownUntil = backgroundReconcileCooldownUntil.get(agentId) ?? 0
+    if (Date.now() < cooldownUntil) return
     backgroundReconcileInFlight.add(agentId)
     void Promise.resolve()
       .then(() => {
         if (disposed) return
         return reconcileAgentIndex(agentId, false, false, true)
       })
+      .then(() => {
+        backgroundReconcileCooldownUntil.delete(agentId)
+      })
       .catch(err => {
+        backgroundReconcileCooldownUntil.set(agentId, Date.now() + 30_000)
         if (!disposed) {
           reportError(`memory:background-index-reconcile:${agentId}`, err)
         }
@@ -2041,9 +2038,39 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
     watcher.start()
     if (isMemoryEnabled()) {
-      void reconcileAgentIndex(bootAgentId, false, false).catch(err =>
-        reportError('memory:initial-reconcile', err),
-      )
+      void (async () => {
+        backgroundReconcileInFlight.add(bootAgentId)
+        try {
+          await reconcileAgentIndex(bootAgentId, false, false)
+          backgroundReconcileCooldownUntil.delete(bootAgentId)
+        } catch (err) {
+          backgroundReconcileCooldownUntil.set(bootAgentId, Date.now() + 30_000)
+          if (!disposed) {
+            reportError('memory:initial-reconcile', err)
+          }
+        } finally {
+          backgroundReconcileInFlight.delete(bootAgentId)
+        }
+        // Sequentially hydrate remaining known partners on boot so their index stats and
+        // vector coverage are immediately accurate without blocking foreground startup.
+        const otherAgents = getAllKnownAgentIds().filter(id => id !== bootAgentId)
+        for (const otherId of otherAgents) {
+          if (disposed || !isMemoryEnabled()) break
+          if (hydratedAgentIds.has(otherId) || backgroundReconcileInFlight.has(otherId)) continue
+          backgroundReconcileInFlight.add(otherId)
+          try {
+            await reconcileAgentIndex(otherId, false, false, true)
+            backgroundReconcileCooldownUntil.delete(otherId)
+          } catch (err) {
+            backgroundReconcileCooldownUntil.set(otherId, Date.now() + 30_000)
+            if (!disposed) {
+              reportError(`memory:initial-reconcile:${otherId}`, err)
+            }
+          } finally {
+            backgroundReconcileInFlight.delete(otherId)
+          }
+        }
+      })()
     }
   } catch (err) {
     reportError('memory:boot', err)
@@ -4566,11 +4593,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!hasAnyInvalidatedTag) {
       if (dreamRead.existed) {
         try {
-          writeJsonAtomicSync(paths.dreamingStateFile, {
-            ...dreamRead.state,
-            stateVersion: 2,
-            lastArchiveDate: todayDate,
-          } satisfies PersistedDreamingState)
+          writeJsonAtomicSync(
+            paths.dreamingStateFile,
+            withArchiveDatePreservingOutcome(dreamRead.state, todayDate),
+          )
         } catch {
           // Best-effort daily marker
         }
@@ -7427,16 +7453,28 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const forgetItem: ApsisMemoryService['forgetItem'] = async (itemId, opts) => {
-    if (opts?.sessionId) {
-      const mode = getSessionMode(opts.sessionId)
+    const rawSessionId = opts?.sessionId?.trim() || undefined
+    const cleanSid = rawSessionId ? rawSessionId.replace(/^s_/, '') : ''
+    if (rawSessionId) {
+      if (!isMemoryEnabled()) {
+        throw conflictError('Memory system is currently disabled; cannot forget memory from a session.')
+      }
+      const mode = getSessionMode(rawSessionId)
       if (mode !== 'write') {
-        throw new SessionMemoryPermissionError(opts.sessionId, mode, 'write')
+        throw new SessionMemoryPermissionError(rawSessionId, mode, 'write')
       }
     }
 
-    const agentId = assertSafeAgentSlug(
-      opts?.agentId ?? (opts?.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
-    )
+    const sessionOwnerAgent = rawSessionId ? resolveAgentIdForSession(rawSessionId) : undefined
+    const agentId = assertSafeAgentSlug(opts?.agentId ?? sessionOwnerAgent ?? getDefaultAgentId())
+    if (rawSessionId && sessionOwnerAgent && agentId !== sessionOwnerAgent) {
+      throw Object.assign(
+        new Error(
+          `[apsis-memory] Session "${rawSessionId}" belongs to agent "${sessionOwnerAgent}", not "${agentId}".`,
+        ),
+        { statusCode: 403, code: 'APSIS_MEMORY_PERMISSION_DENIED' },
+      )
+    }
     const sharePublicFacts = readVolatile(
       liveCfg().sharePublicFacts ?? config.sharePublicFacts,
       true,
@@ -7459,8 +7497,41 @@ export function apply(ctx: Context, config: Config = {}): void {
       readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
     )
 
-    const runForgetCommit = (): ForgetItemResult =>
-      executeExplicitForgetItemSync({
+    const runForgetCommit = (): ForgetItemResult => {
+      if (disposed) {
+        throw conflictError('Memory service has been disposed; cannot forget memory item.')
+      }
+      // Re-validate session write permission, master switch & agent binding INSIDE the
+      // synchronous commit barrier so queued requests cannot mutate after mode flips (`P1-04`).
+      if (rawSessionId && cleanSid) {
+        if (!isMemoryEnabled() || openDisabledTurnStartSeqs.has(cleanSid)) {
+          throw conflictError('Memory system is currently disabled; cannot forget memory from a session.')
+        }
+        const liveSessionNow = lookupLiveSession(cleanSid)
+        if (liveSessionNow && isSubagentSession(liveSessionNow)) {
+          throw new SessionMemoryPermissionError(rawSessionId, getSessionMode(liveSessionNow), 'write')
+        }
+        if (
+          (liveSessionNow && isSharedGroupSession(liveSessionNow)) ||
+          isSharedGroupSession(cleanSid)
+        ) {
+          throw new SessionMemoryPermissionError(rawSessionId, 'readonly', 'write')
+        }
+        const liveModeNow = getSessionMode(liveSessionNow ?? rawSessionId)
+        if (liveModeNow !== 'write') {
+          throw new SessionMemoryPermissionError(rawSessionId, liveModeNow, 'write')
+        }
+        const liveOwnerNow = resolveAgentIdForSession(liveSessionNow ?? rawSessionId)
+        if (liveOwnerNow !== agentId) {
+          throw Object.assign(
+            new Error(
+              `[apsis-memory] Session "${rawSessionId}" belongs to agent "${liveOwnerNow}", not "${agentId}".`,
+            ),
+            { statusCode: 403, code: 'APSIS_MEMORY_PERMISSION_DENIED' },
+          )
+        }
+      }
+      return executeExplicitForgetItemSync({
         agentId,
         itemId,
         ...(opts?.scope ? { scope: opts.scope } : {}),
@@ -7471,6 +7542,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         sharePublicFacts,
         todayDate,
       })
+    }
 
     const res = coreInfra
       ? await coreInfra.enqueueTask({
@@ -7551,11 +7623,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         latestRead.state.lastArchiveDate !== todayDate &&
         (archived.archivedCount > 0 || latestRead.existed)
       ) {
-        writeJsonAtomicSync(dreamStatePath, {
-          ...latestRead.state,
-          stateVersion: 2,
-          lastArchiveDate: todayDate,
-        } satisfies PersistedDreamingState)
+        writeJsonAtomicSync(
+          dreamStatePath,
+          withArchiveDatePreservingOutcome(latestRead.state, todayDate),
+        )
       }
       dailyArchivedAgents.add(`${agentId}:${todayDate}`)
       return archived
@@ -7615,184 +7686,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
     const paths = topology.forAgent(agentId)
     return parseGrowthProposalRecords(readFileWithShaReadOnly(paths.growthProposalsFile).content)
-  }
-
-  const proposeUserGrowthDraft: ApsisMemoryService['proposeUserGrowthDraft'] = opts => {
-    if (!isMemoryEnabled()) {
-      throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
-    }
-    if (opts.sessionId) {
-      const mode = getSessionMode(opts.sessionId)
-      if (mode !== 'write') {
-        throw new SessionMemoryPermissionError(opts.sessionId, mode, 'write')
-      }
-    }
-    const agentId = assertSafeAgentSlug(
-      opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : getDefaultAgentId()),
-    )
-    const paths = topology.ensureAgentScaffold(agentId)
-    const normalizedTargetSpec = (opts.targetRelPath ?? '').trim().replace(/\\/g, '/')
-    let lockedTargetFilePath: string | undefined
-    if (
-      (normalizedTargetSpec === 'SOUL.md' ||
-        normalizedTargetSpec === 'PERSONA.md' ||
-        normalizedTargetSpec === 'EXTERNAL_PERSONA') &&
-      getAgentProfileSvc()
-    ) {
-      // `A-P1-05` & `A-P2-09`: Resolve and lock the exact physical target file at proposal creation time
-      const candidateTarget = resolveStrictPersonaTargetFilePath(agentId)
-      const validated = resolveSafeTargetPersonaFile(
-        paths,
-        normalizedTargetSpec,
-        candidateTarget,
-        getPersonaGuardOptions(),
-      )
-      lockedTargetFilePath = validated.absPath
-    }
-    if (!isMemoryEnabled()) {
-      throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
-    }
-    const created = createUserGrowthDraft({
-      paths,
-      cas,
-      title: opts.title,
-      ...(opts.summary ? { summary: opts.summary } : {}),
-      proposedContent: opts.proposedContent,
-      ...(opts.targetRelPath ? { targetRelPath: opts.targetRelPath } : {}),
-      ...(lockedTargetFilePath ? { resolvedTargetFilePath: lockedTargetFilePath } : {}),
-    })
-    bumpAgentRevision(agentId)
-    emitChange()
-    return created
-  }
-
-  const evaluateGrowthProposalByAgent: ApsisMemoryService['evaluateGrowthProposalByAgent'] = async (
-    proposalId,
-    opts,
-  ) => {
-    if (!isMemoryEnabled()) {
-      throw conflictError('Memory system is currently disabled; enable memory before evaluating growth proposals.')
-    }
-    const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
-    const paths = topology.ensureAgentScaffold(agentId)
-
-    const initialProps = parseGrowthProposalRecords(
-      readFileWithShaReadOnly(paths.growthProposalsFile).content,
-    )
-    const target = initialProps.find(p => p.id === proposalId)
-    if (!target) {
-      throw notFoundError(`[apsis-memory] Growth proposal "${proposalId}" not found.`)
-    }
-    if (target.status !== 'pending') {
-      throw conflictError(
-        `[apsis-memory] Growth proposal "${proposalId}" is already ${target.status}.`,
-      )
-    }
-
-    const expectedSnapshotHash = computeGrowthProposalSnapshotHash(target)
-    const expectedTargetRelPath = target.targetRelPath ?? ''
-
-    let evaluation = opts?.explicitEvaluation
-    if (!evaluation) {
-      const selfMarkdown = readFileWithShaReadOnly(paths.selfCognitionFile).content.slice(0, 2000)
-      const coreMarkdown = readFileWithShaReadOnly(paths.coreFile).content.slice(0, 2000)
-      const effectivePersonaPrompt =
-        opts?.agentPersonaPrompt?.trim() || readStrictAgentPersonaPrompt(agentId)
-      const personaHeader = effectivePersonaPrompt
-        ? `Persona Identity Reference:\n${effectivePersonaPrompt.slice(0, 1500)}\n\n`
-        : ''
-
-      const systemPrompt = `${personaHeader}You are evaluating a proposed persona/style growth update drafted by the user.
-Read your current self-cognition and core memory, reflect genuinely from your own perspective, and output ONLY valid JSON.
-Write both "feedback" and "revisedContent" (when provided) in the exact same language and script as the draft (preserving mixed-language wording and verbatim quotes; never translate):
-{
-  "decision": "approve" | "suggest_revision" | "decline",
-  "feedback": "Your candid first-person feedback in the same language and script as the draft",
-  "revisedContent": "Optional counter-wording in the same language and script as the draft if decision is suggest_revision"
-}`
-
-      const userPrompt = [
-        `<current-self-cognition>\n${selfMarkdown}\n</current-self-cognition>`,
-        `<current-core-memory>\n${coreMarkdown}\n</current-core-memory>`,
-        `<user-growth-draft title="${target.title}">`,
-        target.proposedContent ?? target.summary,
-        `</user-growth-draft>`,
-      ].join('\n\n')
-
-      const selfModelCfg = readVolatile<SelfModelSelectionRef>(config.selfCognitionModel, {
-        mode: 'follow_agent_primary',
-        provider: '',
-        model: '',
-      })
-      const explicitRoute =
-        selfModelCfg.mode === 'custom' && selfModelCfg.provider.trim() && selfModelCfg.model.trim()
-          ? { provider: selfModelCfg.provider.trim(), model: selfModelCfg.model.trim() }
-          : resolveAgentPrimaryModelFallback(agentId) ?? undefined
-
-      if (opts?.customInvokeLlm) {
-        const out = await opts.customInvokeLlm({
-          category: 'memory:self-cognition',
-          role: 'self_cognition',
-          ...(explicitRoute ? { explicitRoute } : {}),
-          system: systemPrompt,
-          prompt: userPrompt,
-        })
-        evaluation = parseAgentGrowthEvaluationJson(out.text)
-      } else {
-        const coreInfra = getCoreInfra()
-        if (!coreInfra) {
-          throw new Error(
-            '[apsis-memory] `@apsis-ai/core-infra` or `customInvokeLlm` is required for Agent growth evaluation.',
-          )
-        }
-        const out = await coreInfra.invokeAuxiliaryModel({
-          category: 'memory:self-cognition',
-          slot: explicitRoute ?? 'organizer',
-          scopeKey: `agent:${agentId}`,
-          system: systemPrompt,
-          prompt: userPrompt,
-          temperature: 0.25,
-        })
-        evaluation = parseAgentGrowthEvaluationJson(out.text)
-      }
-    }
-
-    if (!isMemoryEnabled()) {
-      throw conflictError('Memory system is currently disabled; refusing to persist growth proposal evaluation.')
-    }
-
-    const coreInfra = getCoreInfra()
-    const runApplyEvaluation = (): GrowthProposalRecord => {
-      if (!isMemoryEnabled()) {
-        throw conflictError('Memory system is currently disabled; refusing to persist growth proposal evaluation.')
-      }
-      return applyAgentEvaluationToProposal({
-        paths,
-        cas,
-        proposalId,
-        evaluation: evaluation!,
-        expectedSnapshotHash,
-        expectedTargetRelPath,
-      })
-    }
-
-    const updated = coreInfra
-      ? await coreInfra.enqueueTask({
-          kind: 'memory:evaluate-growth-proposal',
-          label: `Apply agent evaluation to growth proposal ${proposalId}`,
-          scopeKey: `agent:${agentId}`,
-          priority: 'high',
-          visibility: 'internal',
-          preemptible: false,
-          async run(taskCtx) {
-            return taskCtx.commit(runApplyEvaluation)
-          },
-        }).result
-      : runApplyEvaluation()
-
-    bumpAgentRevision(agentId)
-    emitChange()
-    return updated
   }
 
   const reviewGrowthProposal: ApsisMemoryService['reviewGrowthProposal'] = async (
@@ -8983,6 +8876,15 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     const offset = Math.max(0, Math.floor(opts?.offset ?? 0))
     const limit = Math.max(1, Math.min(200, Math.floor(opts?.limit ?? 50)))
 
+    if (
+      scope === 'agent' &&
+      isMemoryEnabled() &&
+      !hydratedAgentIds.has(agentId) &&
+      isKnownExistingAgentForBackfill(agentId)
+    ) {
+      scheduleBackgroundIndexReconcile(agentId)
+    }
+
     const scanned = scanDiskMemoryItems({
       agentId,
       includeAgent: scope === 'agent',
@@ -9048,8 +8950,15 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     const agentId = assertSafeAgentSlug(opts.agentId ?? getDefaultAgentId())
     const query = opts.query.trim()
     const limit = Math.max(1, Math.min(100, Math.floor(opts.limit ?? 30)))
+    const scopeFilter = opts.scope ?? 'all'
     const includeShared =
-      opts.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
+      scopeFilter === 'shared'
+        ? true
+        : scopeFilter === 'agent'
+          ? false
+          : (opts.includeShared ??
+            readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true))
+    const includeAgent = scopeFilter !== 'shared'
     const includeInvalidated = Boolean(opts.includeInvalidated)
     const bypassGreetingShortCircuit = Boolean(opts.bypassGreetingShortCircuit)
 
@@ -9067,7 +8976,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
 
     const diskScanned = scanDiskMemoryItems({
       agentId,
-      includeAgent: true,
+      includeAgent,
       includeShared,
       includeArchived: false,
     })
@@ -9100,6 +9009,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         query,
         agentId,
         includeShared,
+        ...(scopeFilter !== 'all' ? { scope: scopeFilter } : {}),
         limit,
         maxTokens: Math.max(4000, limit * 120),
         disableVectorSearch: !memoryEnabled,
@@ -10364,38 +10274,6 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           ...(req.activeSessionId ? { activeSessionId: req.activeSessionId } : {}),
         })
       }
-      case 'propose_growth_draft': {
-        if (!isMemoryEnabled()) {
-          throw conflictError('Memory system is currently disabled; enable memory before creating growth drafts.')
-        }
-        const draftInput = {
-          title: req.title,
-          proposedContent: req.proposedContent,
-          ...(req.summary ? { summary: req.summary } : {}),
-          ...(req.targetRelPath ? { targetRelPath: req.targetRelPath } : {}),
-          ...(req.agentId ? { agentId: req.agentId } : {}),
-          ...(req.sessionId ? { sessionId: req.sessionId } : {}),
-        }
-        const targetAgent = assertSafeAgentSlug(
-          req.agentId ??
-            (req.sessionId ? resolveAgentIdForSession(req.sessionId) : getDefaultAgentId()),
-        )
-        const coreInfra = getCoreInfra()
-        if (coreInfra) {
-          return coreInfra.enqueueTask({
-            kind: 'memory:propose-growth-draft',
-            label: `Create growth draft for ${targetAgent}`,
-            scopeKey: `agent:${targetAgent}`,
-            priority: 'high',
-            visibility: 'internal',
-            preemptible: false,
-            async run(taskCtx) {
-              return taskCtx.commit(() => proposeUserGrowthDraft(draftInput))
-            },
-          }).result
-        }
-        return proposeUserGrowthDraft(draftInput)
-      }
       case 'review_growth_proposal': {
         return reviewGrowthProposal(req.proposalId, {
           actor: 'user',
@@ -10446,6 +10324,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         return searchMemoryItems({
           query: req.query,
           ...(req.agentId ? { agentId: req.agentId } : {}),
+          ...(req.scope ? { scope: req.scope } : {}),
           ...(req.limit === undefined ? {} : { limit: req.limit }),
           ...(req.includeShared === undefined ? {} : { includeShared: req.includeShared }),
           ...(req.includeInvalidated === undefined
@@ -10494,15 +10373,11 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         })
       }
       case 'list_growth_proposals': {
-        const all = listGrowthProposals(req.agentId)
+        const all = listGrowthProposals(req.agentId).filter(
+          p => !(p.direction === 'user_to_agent' && p.status === 'pending'),
+        )
         if (!req.status || req.status === 'all') return all
         return all.filter(p => p.status === req.status)
-      }
-      case 'evaluate_growth_proposal': {
-        return evaluateGrowthProposalByAgent(
-          req.proposalId,
-          req.agentId ? { agentId: req.agentId } : undefined,
-        )
       }
       case 'list_persona_versions': {
         return listPersonaVersions(req.agentId)
@@ -10587,7 +10462,9 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         return st.proposalsCache.pending
       }
       const res = cas.peek(paths.growthProposalsFile)
-      const pending = parseGrowthProposalsMarkdown(res.content).filter(p => p.status === 'pending')
+      const pending = parseGrowthProposalsMarkdown(res.content).filter(
+        p => p.status === 'pending' && p.direction !== 'user_to_agent',
+      )
       st.proposalsCache = { sha256: res.sha256, pending }
       return pending
     }
@@ -10824,6 +10701,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       const outcome = await worker.searchHybrid({
         query: opts.query,
         includeShared: effectiveIncludeShared,
+        ...(opts.scope ? { scope: opts.scope } : {}),
         limit: opts.limit ?? readVolatile(liveCfg().maxRecalledItems ?? config.maxRecalledItems, 3),
         maxTokens: opts.maxTokens ?? 600,
         knownVocatives: opts.knownVocatives ?? getKnownVocativeList(),
@@ -10926,8 +10804,6 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     archiveExpiredItems,
     wipeExternalSqliteIndex,
     listGrowthProposals,
-    proposeUserGrowthDraft,
-    evaluateGrowthProposalByAgent,
     reviewGrowthProposal,
     listPersonaVersions,
     rollbackPersonaVersion,
@@ -11129,6 +11005,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     pendingDerivedRepairTimers.clear()
     pendingDerivedRepairState.clear()
     backgroundReconcileInFlight.clear()
+    backgroundReconcileCooldownUntil.clear()
     pendingDerivedPagesByAgent.clear()
     replacementRollbackPromises.clear()
     watcher.dispose()

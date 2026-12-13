@@ -265,7 +265,7 @@
     gap: var(--apsis-space-1);
     flex: none;
     flex-wrap: wrap;
-    opacity: 0;
+    opacity: 0.68;
     transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
   }
 

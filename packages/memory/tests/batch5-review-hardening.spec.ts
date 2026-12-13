@@ -17,6 +17,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { Session, SESSION_FORMAT_VERSION, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import ApsisMemory, {
+  createMemoryTopology,
   normalizeLf,
   parseGrowthProposalRecords,
   readFileWithShaReadOnly,
@@ -441,20 +442,44 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       expect(rem.status).toBe(200)
       const itemId = rem.body.result!.itemId!
 
-      const draftToAccept = await host.postAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        agentId: 'liora',
-        title: '草案一',
-        proposedContent: '- 保持回答简洁笃定。',
-        targetRelPath: 'cognition/self.md',
-      })
-      expect(draftToAccept.status).toBe(200)
-      const acceptedPropId = draftToAccept.body.result!.id
-      await host.postAction({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId: acceptedPropId,
-      })
+      const lioraPaths = host.ctx.apsisMemory.topology.ensureAgentScaffold('liora')
+      const nowIso = new Date().toISOString()
+      const acceptedPropId = 'gp_acc01'
+      const pendingPropId = 'gp_pen02'
+      host.ctx.apsisMemory.cas.write(
+        lioraPaths.growthProposalsFile,
+        serializeGrowthProposalRecords([
+          {
+            id: acceptedPropId,
+            direction: 'agent_to_user',
+            status: 'pending',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            title: '建议一',
+            summary: '保持回答简洁笃定。',
+            proposedContent: '- 保持回答简洁笃定。',
+            evidenceSrc: ['s_seed:t1'],
+            targetRelPath: 'cognition/self.md',
+            userApproved: false,
+            agentApproved: true,
+          },
+          {
+            id: pendingPropId,
+            direction: 'agent_to_user',
+            status: 'pending',
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            title: '待审建议二',
+            summary: '回复多留气口。',
+            proposedContent: '- 回复多留气口。',
+            evidenceSrc: ['s_seed:t2'],
+            targetRelPath: 'cognition/self.md',
+            userApproved: false,
+            agentApproved: true,
+          },
+        ]),
+      )
+
       const acceptRes = await host.postAction({
         action: 'review_growth_proposal',
         agentId: 'liora',
@@ -469,27 +494,9 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       })
       const versionId = versions.body.result![0]!.versionId
 
-      const pendingDraft = await host.postAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        agentId: 'liora',
-        title: '待审草案二',
-        proposedContent: '- 回复多留气口。',
-        targetRelPath: 'cognition/self.md',
-      })
-      const pendingPropId = pendingDraft.body.result!.id
-
-      // A. Disable master toggle: evaluate, review, rollback -> 409 APSIS_MEMORY_CONFLICT, 0 LLM calls!
+      // A. Disable master toggle: review & rollback -> 409 APSIS_MEMORY_CONFLICT, 0 LLM calls!
       enabledRef.value = false
       const callsBefore = llmCallCount
-
-      const evalDisabled = await host.postAction({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId: pendingPropId,
-      })
-      expect(evalDisabled.status).toBe(409)
-      expect(evalDisabled.body.code).toBe('APSIS_MEMORY_CONFLICT')
-      expect(llmCallCount).toBe(callsBefore)
 
       const reviewDisabled = await host.postAction({
         action: 'review_growth_proposal',
@@ -499,6 +506,7 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       })
       expect(reviewDisabled.status).toBe(409)
       expect(reviewDisabled.body.code).toBe('APSIS_MEMORY_CONFLICT')
+      expect(llmCallCount).toBe(callsBefore)
 
       const rollbackDisabled = await host.postAction({
         action: 'rollback_persona_version',
@@ -508,24 +516,8 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
       expect(rollbackDisabled.status).toBe(409)
       expect(rollbackDisabled.body.code).toBe('APSIS_MEMORY_CONFLICT')
 
-      // B. Mid-flight disable DURING async LLM call in evaluate_growth_proposal -> 409 and NO writeback!
-      enabledRef.value = true
-      flipDisabledDuringLlm = true
-      const evalMidDisable = await host.postAction({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId: pendingPropId,
-      })
-      flipDisabledDuringLlm = false
-      expect(evalMidDisable.status).toBe(409)
-      expect(evalMidDisable.body.code).toBe('APSIS_MEMORY_CONFLICT')
-      const propsAfterMid = host.ctx.apsisMemory.listGrowthProposals('liora')
-      const pendingAfterMid = propsAfterMid.find(p => p.id === pendingPropId)!
-      expect(pendingAfterMid.agentApproved).toBe(false)
-      expect(pendingAfterMid.agentFeedback).toBeUndefined()
-
       // C. Mid-flight disable inside serialized write queue commit point for remember_item (agent + shared),
-      // update_memory_item, add_quick_note, and propose_growth_draft!
+      // update_memory_item, and add_quick_note!
       const queuedCases: readonly { readonly label: string; readonly payload: Record<string, unknown> }[] = [
         {
           label: 'remember_item (agent)',
@@ -559,15 +551,6 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
             action: 'add_quick_note',
             agentId: 'liora',
             text: '排队中被关闭阻断的速记',
-          },
-        },
-        {
-          label: 'propose_growth_draft',
-          payload: {
-            action: 'propose_growth_draft',
-            agentId: 'liora',
-            title: '排队中被阻断的草案',
-            proposedContent: '- 不应写入',
           },
         },
       ]
@@ -1076,88 +1059,83 @@ describe('Codex Batch 5 Review Hardening (`@apsis-ai/memory`, 13 findings)', () 
     }
   })
 
-  it('9. [P1-10] guards evaluate_growth_proposal against in-flight TOCTOU content or status mutations', async () => {
-    let mutateMode: 'none' | 'content' | 'status' = 'none'
-    let proposalsFilePath = ''
-    let targetPropId = ''
-
-    const host = await bootReviewHost({
-      label: 'p1-10-growth-toctou',
-      mockAuxiliaryLlm: async () => {
-        if (mutateMode !== 'none' && proposalsFilePath) {
-          const cur = parseGrowthProposalRecords(readFileSync(proposalsFilePath, 'utf8'))
-          const mutated = cur.map(p => {
-            if (p.id !== targetPropId) return p
-            if (mutateMode === 'content') {
-              return {
-                ...p,
-                proposedContent: '- 飞行途中被篡改的新内容，未经模型审阅。',
-              }
-            }
-            return {
-              ...p,
-              status: 'rejected' as const,
-            }
-          })
-          writeFileSync(proposalsFilePath, serializeGrowthProposalRecords(mutated), 'utf8')
-        }
-        return {
-          text: JSON.stringify({
-            decision: 'approve',
-            feedback: '基于旧内容的过期同意意见',
-          }),
-        }
-      },
+  it('9. [M4] hydrates all known partners on boot, filters legacy user_to_agent pending badges, and preserves lastCompletedAt across daily archive v2 upgrade', async () => {
+    const dir = makeSandbox('m4-boot-stats-and-dream-state')
+    const topo = createMemoryTopology({
+      memoryRootDir: join(dir, 'memory'),
+      externalIndexRootDir: join(dir, 'cache', 'index'),
     })
+    const guzhouPaths = topo.ensureAgentScaffold('guzhou')
+    writeFileSync(
+      guzhouPaths.itemFiles.facts_and_prefs,
+      '# Facts & Prefs\n\n- 喜欢先讲结论再展开细节。 <!-- mem id:m_gz001 src:s_demo:t1 since:2026-12-12 -->\n',
+      'utf8',
+    )
+    writeFileSync(
+      topo.sharedFactsFile,
+      '# Shared Facts\n\n- 本机系统为 Windows 11。 <!-- mem id:m_sh001 src:s_demo:t1 since:2026-12-12 -->\n',
+      'utf8',
+    )
+    // Simulate legacy v1 file already upgraded by earlier M2 archive (stateVersion: 2 + lastRunAt, missing lastCompletedAt)
+    writeFileSync(
+      guzhouPaths.dreamingStateFile,
+      JSON.stringify({
+        stateVersion: 2,
+        lastArchiveDate: '2026-12-13',
+        lastRunAt: 1_797_144_476_543,
+        sessions: {
+          'sess-1': { dreamedUpToSeq: 36, lastDreamedAt: 1_797_144_476_543 },
+        },
+      }),
+      'utf8',
+    )
+    // Seed one legacy user_to_agent pending record + one agent_to_user pending record
+    const nowIso = new Date().toISOString()
+    writeFileSync(
+      guzhouPaths.growthProposalsFile,
+      serializeGrowthProposalRecords([
+        {
+          id: 'gp_legacy01',
+          direction: 'user_to_agent',
+          status: 'pending',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          title: '旧反向草案',
+          summary: '不再展示在待处理徽章',
+          evidenceSrc: ['manual'],
+          userApproved: true,
+          agentApproved: false,
+        },
+        {
+          id: 'gp_agent02',
+          direction: 'agent_to_user',
+          status: 'pending',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          title: '新单向建议',
+          summary: '可以采纳或忽略',
+          evidenceSrc: ['s_demo:t1'],
+          userApproved: false,
+          agentApproved: true,
+        },
+      ]),
+      'utf8',
+    )
 
+    const host = await bootReviewHost({ label: 'm4-boot-hydrate', rootDir: dir })
     try {
-      proposalsFilePath = host.ctx.apsisMemory.topology.forAgent('liora').growthProposalsFile
-
-      // Case A: proposal proposedContent mutated while LLM is running -> 409 without applying stale approval!
-      const draftA = await host.postAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        agentId: 'liora',
-        title: 'TOCTOU 内容测试',
-        proposedContent: '- 原始安全草案内容。',
-        targetRelPath: 'cognition/self.md',
-      })
-      targetPropId = draftA.body.result!.id
-      mutateMode = 'content'
-
-      const evalA = await host.postAction({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId: targetPropId,
-      })
-      expect(evalA.status).toBe(409)
-      expect(evalA.body.code).toBe('APSIS_MEMORY_CONFLICT')
-
-      const afterA = host.ctx.apsisMemory.listGrowthProposals('liora').find(p => p.id === targetPropId)!
-      expect(afterA.agentApproved).toBe(false)
-      expect(afterA.agentFeedback).toBeUndefined()
-
-      // Case B: proposal rejected while LLM is running -> 409 without applying stale approval!
-      const draftB = await host.postAction<GrowthProposalSummary>({
-        action: 'propose_growth_draft',
-        agentId: 'liora',
-        title: 'TOCTOU 状态测试',
-        proposedContent: '- 原始待审状态。',
-        targetRelPath: 'cognition/self.md',
-      })
-      targetPropId = draftB.body.result!.id
-      mutateMode = 'status'
-
-      const evalB = await host.postAction({
-        action: 'evaluate_growth_proposal',
-        agentId: 'liora',
-        proposalId: targetPropId,
-      })
-      expect(evalB.status).toBe(409)
-      expect(evalB.body.code).toBe('APSIS_MEMORY_CONFLICT')
-
-      const afterB = host.ctx.apsisMemory.listGrowthProposals('liora').find(p => p.id === targetPropId)!
-      expect(afterB.status).toBe('rejected')
-      expect(afterB.agentApproved).toBe(false)
+      // Wait briefly for sequential boot reconcile across non-default known partners
+      const deadline = Date.now() + 5_000
+      let guzhouView = host.ctx.apsisMemory.getSnapshot().agents['guzhou']
+      while (Date.now() < deadline && (guzhouView?.indexStats.activeItemCount ?? 0) === 0) {
+        await sleep(50)
+        guzhouView = host.ctx.apsisMemory.getSnapshot().agents['guzhou']
+      }
+      expect(guzhouView?.indexStats.activeItemCount).toBe(1)
+      expect(guzhouView?.indexStats.sharedFactCount).toBe(1)
+      expect(guzhouView?.dreaming.lastCompletedAt).toBe(1_797_144_476_543)
+      // Only agent_to_user suggestions surface in snapshot pendingGrowthProposals
+      expect(guzhouView?.pendingGrowthProposals.map(p => p.id)).toEqual(['gp_agent02'])
     } finally {
       await host.dispose()
     }

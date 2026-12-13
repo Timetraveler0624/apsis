@@ -167,8 +167,12 @@ export interface PersistedDreamingOutcomeSummary {
 
 /**
  * Hydrate the last productive Dreaming outcome from persisted `dreaming_state.json`.
- * Only falls back to `sessions[sid].lastDreamedAt` for legacy pre-M2 files (`stateVersion === undefined`),
- * so zero-LLM greeting skips on M2+ never fabricate a fake `lastCompletedAt` across restarts (`P2-05`).
+ * - Explicit `lastCompletedAt` always wins.
+ * - For schema `stateVersion >= 3`, `lastCompletedAt` is authoritative (zero fallback).
+ * - For legacy pre-M2 files (`stateVersion === undefined`), falls back to the latest `sessions[sid].lastDreamedAt`.
+ * - For pre-M4 `stateVersion === 2` files that were upgraded by an earlier daily-archive pass before `lastCompletedAt`
+ *   was carried forward, recovers ONLY when BOTH `lastRunAt` AND `lastArchiveDate` are recorded, so earlier v2
+ *   greeting-only skips without archive upgrade never fabricate a fake `lastCompletedAt`.
  */
 export function deriveLastDreamingOutcomeFromPersistedState(
   state: PersistedDreamingState,
@@ -186,7 +190,17 @@ export function deriveLastDreamingOutcomeFromPersistedState(
         : {}),
     }
   }
-  if (typeof state.stateVersion === 'number' && state.stateVersion >= 2) {
+  if (typeof state.stateVersion === 'number' && state.stateVersion >= 3) {
+    return {}
+  }
+  const hasRecordedRunAt = typeof state.lastRunAt === 'number' && Number.isFinite(state.lastRunAt)
+  const hasArchiveUpgradeMarker =
+    typeof state.lastArchiveDate === 'string' && state.lastArchiveDate.trim().length > 0
+  if (
+    typeof state.stateVersion === 'number' &&
+    state.stateVersion === 2 &&
+    !(hasRecordedRunAt && hasArchiveUpgradeMarker)
+  ) {
     return {}
   }
   let latestSessionDreamedAt: number | undefined
@@ -194,12 +208,32 @@ export function deriveLastDreamingOutcomeFromPersistedState(
     if (
       typeof entry?.lastDreamedAt === 'number' &&
       Number.isFinite(entry.lastDreamedAt) &&
+      (!hasRecordedRunAt || entry.lastDreamedAt <= state.lastRunAt!) &&
       (latestSessionDreamedAt === undefined || entry.lastDreamedAt > latestSessionDreamedAt)
     ) {
       latestSessionDreamedAt = entry.lastDreamedAt
     }
   }
   return latestSessionDreamedAt !== undefined ? { lastCompletedAt: latestSessionDreamedAt } : {}
+}
+
+/**
+ * Stamps `lastArchiveDate` and upgrades to `stateVersion: 2` while carrying forward any
+ * derived `lastCompletedAt` from legacy v1 state files so daily archival never erases history.
+ */
+export function withArchiveDatePreservingOutcome(
+  prev: PersistedDreamingState,
+  todayDate: string,
+): PersistedDreamingState {
+  const hydrated = deriveLastDreamingOutcomeFromPersistedState(prev)
+  return {
+    ...prev,
+    stateVersion: 3,
+    lastArchiveDate: todayDate,
+    ...(prev.lastCompletedAt === undefined && hydrated.lastCompletedAt !== undefined
+      ? { lastCompletedAt: hydrated.lastCompletedAt }
+      : {}),
+  }
 }
 
 export const MAX_TRIVIAL_GREETING_TURNS = 2
@@ -1925,11 +1959,10 @@ export async function runIncrementalDreaming(
             latestRead.state.lastArchiveDate !== todayDate &&
             (res.archivedCount > 0 || latestRead.existed)
           ) {
-            writeJsonAtomicSync(paths.dreamingStateFile, {
-              ...latestRead.state,
-              stateVersion: 2,
-              lastArchiveDate: todayDate,
-            } satisfies PersistedDreamingState)
+            writeJsonAtomicSync(
+              paths.dreamingStateFile,
+              withArchiveDatePreservingOutcome(latestRead.state, todayDate),
+            )
           }
           return res
         })
@@ -3543,26 +3576,17 @@ export async function runIncrementalDreaming(
             processedSessions: committedSessions,
             updatedItemsCount: committedUpdatedItemsCount,
           }
-        : {
-            ...(latestPersisted.lastCompletedAt !== undefined
-              ? { lastCompletedAt: latestPersisted.lastCompletedAt }
-              : {}),
-            ...(latestPersisted.lastProcessedSessions !== undefined
-              ? { processedSessions: latestPersisted.lastProcessedSessions }
-              : {}),
-            ...(latestPersisted.lastUpdatedItemsCount !== undefined
-              ? { updatedItemsCount: latestPersisted.lastUpdatedItemsCount }
-              : {}),
-          }
+        : deriveLastDreamingOutcomeFromPersistedState(latestPersisted)
+    const nextRunAt = committedSessions > 0 ? now : latestPersisted.lastRunAt
     const nextArchiveDate = !options.skipExpiredArchive
       ? todayDate
       : latestPersisted.lastArchiveDate
 
     writeJsonAtomicSync(paths.dreamingStateFile, {
-      stateVersion: 2,
+      stateVersion: 3,
       sessions: nextSessions,
       ...(Object.keys(nextFailed).length > 0 ? { failedAttempts: nextFailed } : {}),
-      lastRunAt: now,
+      ...(nextRunAt !== undefined ? { lastRunAt: nextRunAt } : {}),
       ...(persistedOutcome.lastCompletedAt !== undefined
         ? { lastCompletedAt: persistedOutcome.lastCompletedAt }
         : {}),

@@ -599,15 +599,71 @@ function mergeBudgetForm(
 
 function extractEmbeddingStatus(snapshot: ApsisMemorySnapshotLike | null) {
   if (!snapshot?.agents) return null
+  const views = Object.values(snapshot.agents).filter(view => Boolean(view?.embeddingStatus))
+  if (views.length === 0) return null
+  if (views.length === 1) return views[0]!.embeddingStatus!
+
   const preferredId = snapshot.defaultAgentId
-  if (preferredId && Object.prototype.hasOwnProperty.call(snapshot.agents, preferredId)) {
-    const view = snapshot.agents[preferredId]
-    if (view?.embeddingStatus) return view.embeddingStatus
+  const preferred =
+    preferredId && Object.prototype.hasOwnProperty.call(snapshot.agents, preferredId)
+      ? snapshot.agents[preferredId]?.embeddingStatus
+      : undefined
+  const base = preferred ?? views[0]!.embeddingStatus!
+
+  const stateRank = (state: string): number => {
+    switch (state) {
+      case 'downloading':
+        return 5
+      case 'failed':
+        return 4
+      case 'ready':
+        return 3
+      case 'idle':
+        return 2
+      default:
+        return 1
+    }
   }
-  for (const view of Object.values(snapshot.agents)) {
-    if (view?.embeddingStatus) return view.embeddingStatus
+
+  let chosenStatus = base
+  let sharedActive = 0
+  let privateActiveSum = 0
+  let sharedVectorized = 0
+  let privateVectorizedSum = 0
+
+  for (const view of views) {
+    const emb = view.embeddingStatus!
+    if (stateRank(emb.state) > stateRank(chosenStatus.state)) {
+      chosenStatus = emb
+    }
+    const agentShared = Math.max(0, view.indexStats?.sharedFactCount ?? 0)
+    sharedActive = Math.max(sharedActive, agentShared)
+    const agentPrivateActive = Math.max(0, emb.activeCount - agentShared)
+    privateActiveSum += agentPrivateActive
+
+    const hasExactScopeVec =
+      typeof emb.sharedVectorizedCount === 'number' &&
+      typeof emb.privateVectorizedCount === 'number'
+    const agentSharedVec = hasExactScopeVec
+      ? Math.min(agentShared, Math.max(0, emb.sharedVectorizedCount!))
+      : Math.min(agentShared, Math.max(0, emb.vectorizedCount))
+    sharedVectorized = Math.max(sharedVectorized, agentSharedVec)
+    const agentPrivateVec = hasExactScopeVec
+      ? Math.min(agentPrivateActive, Math.max(0, emb.privateVectorizedCount!))
+      : Math.min(agentPrivateActive, Math.max(0, emb.vectorizedCount - agentSharedVec))
+    privateVectorizedSum += agentPrivateVec
   }
-  return null
+
+  const totalActive = privateActiveSum + sharedActive
+  const totalVectorized = Math.min(totalActive, privateVectorizedSum + sharedVectorized)
+  const coverageRatio = totalActive > 0 ? totalVectorized / totalActive : 0
+
+  return {
+    ...chosenStatus,
+    activeCount: totalActive,
+    vectorizedCount: totalVectorized,
+    coverageRatio,
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,10 +1993,12 @@ export function createLiveSettingsAdapter(
   const groupChatForm = getForm<Record<string, unknown>>('apsis-group-chat')
 
   const buildMemoryState = (prevError: string | null = null): SettingsMemoryState => {
-    const memClient = getApsisClients().memory
-    const coreClient = getApsisClients().coreInfra
+    const clients = getApsisClients()
+    const memClient = clients.memory
+    const coreClient = clients.coreInfra
     const snap = memClient?.store.getSnapshot() ?? null
     const coreSnap = coreClient?.store.getSnapshot() ?? null
+    const agents = clients.agentProfile?.store.getSnapshot()?.profiles ?? []
     const memFormSnap = memoryForm?.getSnapshot()
     const coreFormSnap = coreInfraForm?.getSnapshot()
     const agentFormSnap = agentProfileForm?.getSnapshot()
@@ -1964,6 +2022,7 @@ export function createLiveSettingsAdapter(
       writable: Boolean(memFormSnap?.writable),
       error: prevError ?? snap?.lastError?.message ?? null,
       snapshot: snap,
+      agents,
       formValues: mergeMemoryForm(rawMem, snap),
       embeddingStatus: extractEmbeddingStatus(snap),
       memoryRootDir: snap?.memoryRootDir ?? '',
@@ -2087,6 +2146,11 @@ export function createLiveSettingsAdapter(
     syncFn()
   }
 
+  const syncAgentProfile = (): void => {
+    syncTriggers()
+    syncMemory()
+  }
+
   const rebindApsisClients = (): void => {
     if (disposed) return
     const clients = getApsisClients()
@@ -2094,7 +2158,7 @@ export function createLiveSettingsAdapter(
     bindClientStore('memory', clients.memory, syncMemory)
     bindClientStore('coreInfra', clients.coreInfra, syncCoreInfra)
     bindClientStore('triggers', clients.triggers, syncTriggers)
-    bindClientStore('agentProfile', clients.agentProfile, syncTriggers)
+    bindClientStore('agentProfile', clients.agentProfile, syncAgentProfile)
     rebindBrowserTopic()
   }
 
@@ -2682,6 +2746,106 @@ export function createLiveSettingsAdapter(
         const accepted = await groupChatForm.set(field, value)
         if (!accepted) throw new Error(`Failed to update group field "${String(field)}"`)
         await getApsisClients().groupChat?.refresh?.()
+      },
+      async runDreaming(agentId) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.runDreaming === 'function') return client.runDreaming(agentId)
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction({ action: 'run_dreaming', ...(agentId ? { agentId } : {}) })
+        }
+        throw new Error('Memory client does not support runDreaming')
+      },
+      async previewHistoricalSessions(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.previewHistoricalSessions === 'function') {
+          return client.previewHistoricalSessions(opts)
+        }
+        if (typeof client.invokeAction === 'function') {
+          const normalized = typeof opts === 'string' ? { agentId: opts } : (opts ?? {})
+          return client.invokeAction(
+            { action: 'preview_historical_sessions', ...normalized },
+            { skipRefresh: true },
+          )
+        }
+        throw new Error('Memory client does not support previewHistoricalSessions')
+      },
+      async consolidateHistoricalSessions(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.consolidateHistoricalSessions === 'function') {
+          return client.consolidateHistoricalSessions(opts)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction({ action: 'consolidate_historical_sessions', ...(opts ?? {}) })
+        }
+        throw new Error('Memory client does not support consolidateHistoricalSessions')
+      },
+      async readDiagnosticTraces(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.readDiagnosticTraces === 'function') {
+          return client.readDiagnosticTraces(opts)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction(
+            { action: 'read_diagnostic_traces', ...(opts ?? {}) },
+            { skipRefresh: true },
+          )
+        }
+        throw new Error('Memory client does not support readDiagnosticTraces')
+      },
+      async exportBundle(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.exportBundle === 'function') return client.exportBundle(opts)
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction({ action: 'export_bundle', ...opts }, { skipRefresh: true })
+        }
+        throw new Error('Memory client does not support exportBundle')
+      },
+      async importBundle(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.importBundle === 'function') return client.importBundle(opts)
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction({ action: 'import_bundle', ...opts })
+        }
+        throw new Error('Memory client does not support importBundle')
+      },
+      async listTombstones(opts) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.listTombstones === 'function') return client.listTombstones(opts)
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction(
+            { action: 'list_tombstones', ...(opts ?? {}) },
+            { skipRefresh: true },
+          )
+        }
+        throw new Error('Memory client does not support listTombstones')
+      },
+      async readFile(relPath, agentId) {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.readMemoryFile === 'function') return client.readMemoryFile(relPath, agentId)
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction(
+            { action: 'read_memory_file', relPath, ...(agentId ? { agentId } : {}) },
+            { skipRefresh: true },
+          )
+        }
+        throw new Error('Memory client does not support readMemoryFile')
+      },
+      async clearLastError() {
+        const client = getApsisClients().memory
+        if (!client) throw new Error('Memory service is unavailable')
+        if (typeof client.clearLastError === 'function') return client.clearLastError()
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction({ action: 'clear_last_error' })
+        }
+        throw new Error('Memory client does not support clearLastError')
       },
     },
 
@@ -3701,6 +3865,9 @@ export function createMockSettingsAdapter(
     writable: true,
     error: isError ? 'Embedding worker failed to fetch weights' : null,
     snapshot: isLoading ? null : mockMemorySnapshot,
+    agents: [
+      { agentId: 'default', displayName: 'Assistant' },
+    ],
     formValues: { ...DEFAULT_MEMORY_FORM },
     embeddingStatus: isLoading ? null : mockEmbeddingStatus,
     memoryRootDir: '~/.apsis/memory',
@@ -4500,6 +4667,114 @@ export function createMockSettingsAdapter(
           ...prev,
           groupDefaults: { ...prev.groupDefaults, [field]: value },
         }))
+      },
+      async runDreaming(agentId) {
+        const target = agentId || 'default'
+        memoryBox.update(prev => {
+          const snap = prev.snapshot
+          if (!snap) return prev
+          const prevAgent = snap.agents?.[target]
+          return {
+            ...prev,
+            snapshot: {
+              ...snap,
+              revision: (snap.revision ?? 1) + 1,
+              agents: {
+                ...(snap.agents ?? {}),
+                [target]: {
+                  ...(prevAgent ?? {}),
+                  agentId: target,
+                  dreaming: {
+                    state: 'idle',
+                    lastCompletedAt: Date.now(),
+                    processedSessions: (prevAgent?.dreaming?.processedSessions ?? 0) + 1,
+                  },
+                },
+              },
+            },
+          }
+        })
+        return { completed: true }
+      },
+      async previewHistoricalSessions(opts) {
+        const agentId = typeof opts === 'string' ? opts : (opts?.agentId ?? 'default')
+        return {
+          agentId,
+          sessionIds: [],
+          sessionCount: 0,
+          totalTurns: 0,
+          estimatedInputTokens: 0,
+          items: [],
+          nextCursor: null,
+          hasMore: false,
+        }
+      },
+      async consolidateHistoricalSessions() {
+        return { submitted: true }
+      },
+      async readDiagnosticTraces(opts) {
+        const agentId = opts?.agentId ?? 'default'
+        return [
+          {
+            ts: new Date(nowMs - 45 * 60_000).toISOString(),
+            kind: 'dreaming',
+            agentId,
+            action: 'run_dreaming',
+            outcome: 'completed:3_sessions',
+            elapsedMs: 1240,
+          },
+          {
+            ts: new Date(nowMs - 10 * 60_000).toISOString(),
+            kind: 'recall',
+            agentId,
+            action: 'recall_context',
+            outcome: 'hit:2',
+            queryPreview: 'Mock recall query',
+            elapsedMs: 36,
+          },
+        ]
+      },
+      async exportBundle(opts) {
+        return {
+          destinationDir: opts.destinationDir,
+          agentId: opts.agentId ?? 'default',
+          exportedFiles: ['manifest.json', 'shared/facts.md'],
+        }
+      },
+      async importBundle(opts) {
+        const modeUsed = opts.mode === 'replace' ? 'replace' : 'merge'
+        return {
+          agentId: opts.agentId ?? 'default',
+          sourceAgentId: opts.sourceAgentId ?? 'default',
+          modeUsed,
+          importedFiles: ['items/facts_and_prefs.md'],
+          snapshotDir: modeUsed === 'replace' ? '.snapshots/pre-import-mock' : null,
+        }
+      },
+      async listTombstones(opts) {
+        return {
+          agentId: opts?.agentId ?? 'default',
+          scope: opts?.scope ?? 'shared',
+          entries: [],
+          total: 0,
+        }
+      },
+      async readFile(relPath) {
+        return {
+          relPath,
+          content: `# Mock file ${relPath}`,
+          sizeBytes: 24,
+          mtimeMs: nowMs,
+          truncated: false,
+        }
+      },
+      async clearLastError() {
+        memoryBox.update(prev => ({
+          ...prev,
+          error: null,
+          snapshot: prev.snapshot ? { ...prev.snapshot, lastError: null } : prev.snapshot,
+        }))
+        return { cleared: true }
       },
     },
 

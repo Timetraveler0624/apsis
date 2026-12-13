@@ -19,6 +19,7 @@ import {
   normalizeApsisSessionId,
   readApsisClients,
   resolveSessionAgentView,
+  resolveSessionMemoryView,
   useApsisStoreSlice,
   type ApsisServiceLookupLike,
   type ApsisSessionMemoryItemLike,
@@ -30,7 +31,7 @@ import {
   type HostObservable,
   type StorageLike,
 } from '../shell/layout-store.js'
-import { ApsisConversationWing } from './ApsisConversationWing.js'
+import { ApsisConversationWing, type WingForgetMemoryMeta } from './ApsisConversationWing.js'
 import {
   buildChangesSummaryUrl,
   buildWingConversationData,
@@ -702,22 +703,50 @@ function createApsisContextTabSlot(deps: {
       [memorySnapshot, resolvedAgent.agentId, sessionId],
     )
 
-    const [savedItems, setSavedItems] =
-      useState<readonly ApsisSessionMemoryItemLike[]>(EMPTY_SAVED_ITEMS)
+    const [savedItemsState, setSavedItemsState] = useState<{
+      readonly sessionId: string | undefined
+      readonly agentId: string | null | undefined
+      readonly items: readonly ApsisSessionMemoryItemLike[]
+    }>(() => ({
+      sessionId: undefined,
+      agentId: undefined,
+      items: EMPTY_SAVED_ITEMS,
+    }))
     const [memoryLoading, setMemoryLoading] = useState(false)
     const [memoryError, setMemoryError] = useState<string | null>(null)
     const [retryNonce, setRetryNonce] = useState(0)
     const requestSeqRef = useRef(0)
 
+    const savedItems =
+      savedItemsState.sessionId === sessionId &&
+      savedItemsState.agentId === resolvedAgent.agentId
+        ? savedItemsState.items
+        : EMPTY_SAVED_ITEMS
+
     useEffect(() => {
       const normalizedSid = normalizeApsisSessionId(sessionId)
+      const targetAgentId = resolvedAgent.agentId
       const memoryClient = getClients().memory
       if (!normalizedSid || !memoryClient || typeof memoryClient.listSessionItems !== 'function') {
-        setSavedItems(prev => (prev.length === 0 ? prev : EMPTY_SAVED_ITEMS))
+        setSavedItemsState(prev =>
+          prev.sessionId === sessionId &&
+          prev.agentId === targetAgentId &&
+          prev.items.length === 0
+            ? prev
+            : { sessionId, agentId: targetAgentId, items: EMPTY_SAVED_ITEMS },
+        )
         setMemoryLoading(prev => (prev ? false : prev))
         setMemoryError(prev => (prev === null ? prev : null))
         return
       }
+
+      // Immediately clear saved items from any previously viewed session/partner (`P2-03`),
+      // while preserving current items smoothly on same-session revision refreshes.
+      setSavedItemsState(prev =>
+        prev.sessionId === sessionId && prev.agentId === targetAgentId
+          ? prev
+          : { sessionId, agentId: targetAgentId, items: EMPTY_SAVED_ITEMS },
+      )
 
       const seq = ++requestSeqRef.current
       let cancelled = false
@@ -726,13 +755,20 @@ function createApsisContextTabSlot(deps: {
 
       void memoryClient
         .listSessionItems(sessionId, {
-          ...(resolvedAgent.agentId ? { agentId: resolvedAgent.agentId } : {}),
+          ...(targetAgentId ? { agentId: targetAgentId } : {}),
         })
         .then(
           items => {
             if (cancelled || requestSeqRef.current !== seq) return
             const nextItems = Array.isArray(items) && items.length > 0 ? items : EMPTY_SAVED_ITEMS
-            setSavedItems(prev => (prev.length === 0 && nextItems.length === 0 ? prev : nextItems))
+            setSavedItemsState(prev =>
+              prev.sessionId === sessionId &&
+              prev.agentId === targetAgentId &&
+              prev.items.length === 0 &&
+              nextItems.length === 0
+                ? prev
+                : { sessionId, agentId: targetAgentId, items: nextItems },
+            )
             setMemoryLoading(false)
           },
           err => {
@@ -754,19 +790,39 @@ function createApsisContextTabSlot(deps: {
     }, [])
 
     const handleForgetMemory = useCallback(
-      async (itemId: string) => {
+      async (itemId: string, meta?: WingForgetMemoryMeta) => {
         const memoryClient = getClients().memory
         if (!memoryClient || typeof memoryClient.forgetItem !== 'function') {
           throw new Error('apsisMemoryClient.forgetItem unavailable')
         }
-        await memoryClient.forgetItem(itemId, {
-          ...(resolvedAgent.agentId ? { agentId: resolvedAgent.agentId } : {}),
-          ...(sessionId ? { sessionId } : {}),
+        const expectedSessionId = sessionId
+        const expectedOwnerAgentId = resolvedAgent.agentId
+        const targetScope =
+          meta?.scope ?? (meta?.category === 'shared_facts' ? 'shared' : 'agent')
+        const effectiveAgentId =
+          targetScope === 'shared' ? undefined : (meta?.agentId ?? expectedOwnerAgentId)
+        const result = await memoryClient.forgetItem(itemId, {
+          ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+          ...(targetScope ? { scope: targetScope } : {}),
+          ...(expectedSessionId ? { sessionId: expectedSessionId } : {}),
+          ...(meta?.expectedText ? { expectedText: meta.expectedText } : {}),
         })
-        setSavedItems(prev => {
-          const next = prev.filter(item => item.itemId !== itemId)
-          return next.length === 0 ? EMPTY_SAVED_ITEMS : next
+        setSavedItemsState(prev => {
+          if (prev.sessionId !== expectedSessionId || prev.agentId !== expectedOwnerAgentId) {
+            return prev
+          }
+          const next = prev.items.filter(item => {
+            if (item.itemId !== itemId) return true
+            const itemScope = item.category === 'shared_facts' ? 'shared' : 'agent'
+            return itemScope !== targetScope
+          })
+          if (next.length === prev.items.length) return prev
+          return {
+            ...prev,
+            items: next.length === 0 ? EMPTY_SAVED_ITEMS : next,
+          }
         })
+        return result
       },
       [resolvedAgent.agentId, sessionId],
     )
@@ -989,7 +1045,26 @@ function createApsisContextTabSlot(deps: {
       : deps.options.sideQuestionSlot
 
     const memoryClient = getClients().memory
-    const canForget = Boolean(memoryClient && typeof memoryClient.forgetItem === 'function')
+    const sessionWritable = useMemo(() => {
+      const cleanSid = typeof sessionId === 'string' ? sessionId.trim() : ''
+      if (!cleanSid) return false
+      if (!memorySnapshot) return false
+      if (memorySnapshot.enabled === false) return false
+      const resolved = resolveSessionMemoryView({
+        sessionId: cleanSid,
+        sessionBlank: false,
+        memorySnapshot,
+      })
+      return (
+        resolved.availability === 'ready' &&
+        resolved.mode === 'write' &&
+        !resolved.isPendingDelete &&
+        !resolved.isForkReadonly
+      )
+    }, [sessionId, memorySnapshot])
+    const canForget = Boolean(
+      sessionWritable && memoryClient && typeof memoryClient.forgetItem === 'function',
+    )
 
     return createElement(ApsisConversationWing, {
       data,

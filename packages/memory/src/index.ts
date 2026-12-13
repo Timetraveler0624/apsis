@@ -7,6 +7,7 @@ import {
   SchedulerDisposedError,
   StaleGenerationError,
   TaskCancelledError,
+  writeJsonAtomicSync,
   type ApsisFieldUiMeta,
   type ApsisLastError,
   type ModelRouteConfig,
@@ -85,15 +86,19 @@ import {
 } from './recall-builder.js'
 import {
   computeActionableClosedTurnSeq,
+  deriveLastDreamingOutcomeFromPersistedState,
   doesCompactionOverlapDisabledRanges,
   estimatePromptTokens,
   extractAuthenticIncrementalTurns,
   isHeartbeatSoloSession,
   loadPersistedDreamingState,
+  loadPersistedDreamingStateForWrite,
+  previewDreamingActionability,
   runIncrementalDreaming,
   type DreamingLlmCallInput,
   type DreamingLlmCallOutput,
   type DreamSessionInput,
+  type PersistedDreamingState,
   type RunDreamingResult,
 } from './dreaming.js'
 import {
@@ -619,6 +624,11 @@ const EmbeddingConfigSchema = z.object({
   apiModel: z.string().default('text-embedding-3-small'),
 })
 
+/** Default idle debounce window before automatic background Dreaming runs (M2: 30 minutes). */
+export const DEFAULT_IDLE_DREAM_DELAY_MS = 30 * 60 * 1000
+/** Default startup delay before checking local lineage for leftover undreamed sessions (M2: 15 seconds). */
+export const DEFAULT_BOOT_SWEEP_DELAY_MS = 15_000
+
 export const Config = z.object({
   enabled: z
     .boolean()
@@ -652,6 +662,19 @@ export const Config = z.object({
   /** Quiet window (ms) before untagged user bullets in `.md` files receive persistent `<!-- id:m_... -->` tags. */
   manualTagWritebackQuietMs: z.number().default(45_000).hidden(),
   autoDreamOnIdle: z.boolean().default(true).volatile().hidden(),
+  idleDreamDelayMs: z
+    .number()
+    .min(250)
+    .max(24 * 60 * 60 * 1000)
+    .default(DEFAULT_IDLE_DREAM_DELAY_MS)
+    .volatile()
+    .hidden(),
+  bootSweepDelayMs: z
+    .number()
+    .min(250)
+    .max(10 * 60 * 1000)
+    .default(DEFAULT_BOOT_SWEEP_DELAY_MS)
+    .hidden(),
   maxDreamSessionsPerRun: z.number().default(3).hidden(),
   maxDreamTokensPerRun: z.number().default(24_000).hidden(),
   archiveInvalidatedAfterDays: z.number().min(1).max(3650).default(30).volatile().hidden(),
@@ -792,6 +815,8 @@ export interface Config {
   knownVocatives?: Volatile<readonly string[]> | readonly string[]
   manualTagWritebackQuietMs?: number
   autoDreamOnIdle?: Volatile<boolean> | boolean
+  idleDreamDelayMs?: Volatile<number> | number
+  bootSweepDelayMs?: number
   maxDreamSessionsPerRun?: number
   maxDreamTokensPerRun?: number
   archiveInvalidatedAfterDays?: Volatile<number> | number
@@ -931,6 +956,24 @@ export function apply(ctx: Context, config: Config = {}): void {
     readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
   const isAutoDreamOnIdleEnabled = (): boolean =>
     readVolatile(liveCfg().autoDreamOnIdle ?? config.autoDreamOnIdle, true)
+  const getIdleDreamDelayMs = (): number => {
+    const raw = readVolatile(
+      liveCfg().idleDreamDelayMs ?? config.idleDreamDelayMs,
+      DEFAULT_IDLE_DREAM_DELAY_MS,
+    )
+    return Number.isFinite(raw)
+      ? Math.max(250, Math.min(24 * 60 * 60 * 1000, Math.floor(raw)))
+      : DEFAULT_IDLE_DREAM_DELAY_MS
+  }
+  const getBootSweepDelayMs = (): number => {
+    const raw = config.bootSweepDelayMs ?? DEFAULT_BOOT_SWEEP_DELAY_MS
+    return Number.isFinite(raw)
+      ? Math.max(250, Math.min(10 * 60 * 1000, Math.floor(raw)))
+      : DEFAULT_BOOT_SWEEP_DELAY_MS
+  }
+  const dailyArchivedAgents = new Set<string>()
+  const sessionsTouchedSinceBoot = new Set<string>()
+  const pendingAutoMaintenanceTasks = new Set<{ cancel(reason?: string): boolean }>()
   const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
@@ -1072,6 +1115,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     const agentId = assertSafeAgentSlug(rawAgentId)
     let st = agentStates.get(agentId)
     if (!st) {
+      const persistedDreamState = loadPersistedDreamingState(
+        topology.forAgent(agentId).dreamingStateFile,
+      )
+      const hydratedOutcome = deriveLastDreamingOutcomeFromPersistedState(persistedDreamState)
       st = {
         revision: 1,
         stats: {
@@ -1083,7 +1130,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           lastIndexedAt: null,
         },
         lastHandoffSyncedAt: null,
-        dreaming: { state: 'idle' },
+        dreaming: {
+          state: 'idle',
+          ...hydratedOutcome,
+        },
         duplicateItemIds: [],
       }
       agentStates.set(agentId, st)
@@ -3754,6 +3804,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (event.type === 'turn/start') {
         const turnAgentId = resolveAgentIdForSession(session)
+        sessionsTouchedSinceBoot.add(sid)
         activeOpenTurnSessions.set(sid, turnAgentId)
         cancelIdleDreamTimer(turnAgentId, false)
         sessionStartedCache.add(sid)
@@ -4383,7 +4434,160 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
-  const scheduleIdleDreaming = (agentId: string, delayMs = 30_000, isContinuation = false): void => {
+  /**
+   * Pure synchronous local pre-check for startup catch-up (`M2`, `P2-01`, `P2-03`):
+   * inspects leftover cold sessions in `.session-lineage.json` against `dreaming_state.json`
+   * WITHOUT creating scaffolds, reading cold session logs, enqueuing tasks, or clobbering active debounce timers.
+   */
+  const inspectColdBootDreamCandidates = (
+    rawAgentId: string,
+  ): { readonly hasImmediate: boolean; readonly nextRetryAtMs?: number } => {
+    if (disposed || !isMemoryEnabled()) return { hasImmediate: false }
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    // Never interrupt an active foreground turn or override a fresh 30-min debounce timer started after boot (`P2-01`)
+    if (idleDreamTimers.has(agentId) || hasActiveOpenTurnForAgent(agentId)) {
+      return { hasImmediate: false }
+    }
+    if (loadGovernanceMeta(topology.memoryRootDir).lineageQuarantinedNeedsRebuild) {
+      return { hasImmediate: true }
+    }
+    const paths = topology.forAgent(agentId)
+    const dreamState = loadPersistedDreamingState(paths.dreamingStateFile)
+    const nowMs = Date.now()
+    const defaultAgent = getDefaultAgentId()
+    let earliestRetryAtMs: number | undefined
+
+    const lineage = loadSessionLineageLedger(topology.sessionLineageFile)
+    for (const [sid, entry] of Object.entries(lineage.sessions)) {
+      if (
+        sessionsTouchedSinceBoot.has(sid) ||
+        entry.origin === 'subagent' ||
+        entry.pendingDelete ||
+        entry.isGroupSession ||
+        entry.isBtwSession ||
+        entry.modeReason === 'group' ||
+        hasPendingDeleteFlag(sid)
+      ) {
+        continue
+      }
+      if ((entry.agentId ?? defaultAgent) !== agentId) continue
+      if ((entry.mode ?? 'write') !== 'write') continue
+      if ((entry.coldReadFailures ?? 0) >= 3) continue
+      const prevDreamed = dreamState.sessions[sid]?.dreamedUpToSeq ?? 0
+      if (entry.lastKnownSeq !== undefined && entry.lastKnownSeq <= prevDreamed) continue
+      if (
+        entry.dreamCaughtUpSeq !== undefined &&
+        entry.lastKnownSeq !== undefined &&
+        entry.dreamCaughtUpSeq >= entry.lastKnownSeq &&
+        entry.dreamCaughtUpSeq <= prevDreamed
+      ) {
+        continue
+      }
+      if (entry.lastKnownSeq !== undefined) {
+        const failRec = dreamState.failedAttempts?.[sid]
+        if (failRec && failRec.lastFailedSeq >= entry.lastKnownSeq) {
+          if (failRec.count >= 3) continue
+          if (nowMs < failRec.nextRetryAfter) {
+            if (earliestRetryAtMs === undefined || failRec.nextRetryAfter < earliestRetryAtMs) {
+              earliestRetryAtMs = failRec.nextRetryAfter
+            }
+            continue
+          }
+        }
+      }
+      const cachedSkip = nonActionableColdSkipCache.get(sid)
+      if (cachedSkip) {
+        const matchesLineage =
+          entry.lastKnownSeq !== undefined
+            ? cachedSkip.seq === entry.lastKnownSeq
+            : entry.updatedAt !== undefined && cachedSkip.updatedAt === entry.updatedAt
+        if (matchesLineage) {
+          if (cachedSkip.reason === 'unclosed') continue
+          if (cachedSkip.reason === 'backoff' && nowMs < cachedSkip.retryAfterMs) {
+            if (
+              Number.isFinite(cachedSkip.retryAfterMs) &&
+              (earliestRetryAtMs === undefined || cachedSkip.retryAfterMs < earliestRetryAtMs)
+            ) {
+              earliestRetryAtMs = cachedSkip.retryAfterMs
+            }
+            continue
+          }
+        }
+      }
+      return { hasImmediate: true }
+    }
+
+    return earliestRetryAtMs !== undefined
+      ? { hasImmediate: false, nextRetryAtMs: earliestRetryAtMs }
+      : { hasImmediate: false }
+  }
+
+  /**
+   * Run expired-invalidated archiving at most once per local journal day per agent (`M2`),
+   * strictly refusing to overwrite `dreaming_state.json` on transient I/O errors (`P1-01`),
+   * checking both `invalid_at:` and legacy `[已失效]` markers (`P2-09`), and respecting disable cancellation (`P2-08`).
+   */
+  const maybeScheduleDailyExpiredArchiveQuietly = (rawAgentId: string): void => {
+    if (disposed || !isMemoryEnabled()) return
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const todayDate = computeJournalDate(
+      Date.now(),
+      readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+    )
+    const dayKey = `${agentId}:${todayDate}`
+    if (dailyArchivedAgents.has(dayKey)) return
+
+    const paths = topology.forAgent(agentId)
+    if (!existsSync(paths.itemsDir)) {
+      dailyArchivedAgents.add(dayKey)
+      return
+    }
+    const dreamRead = loadPersistedDreamingStateForWrite(paths.dreamingStateFile)
+    if (!dreamRead.ok) {
+      // Transient read error (e.g. Windows EBUSY): do NOT overwrite existing state or mark day complete
+      return
+    }
+    if (dreamRead.state.lastArchiveDate === todayDate) {
+      dailyArchivedAgents.add(dayKey)
+      return
+    }
+
+    const hasAnyInvalidatedTag = Object.values(paths.itemFiles).some(filePath => {
+      if (!existsSync(filePath)) return false
+      try {
+        const text = readFileWithShaReadOnly(filePath).content
+        return text.includes('invalid_at:') || text.includes('[已失效]')
+      } catch {
+        return false
+      }
+    })
+    dailyArchivedAgents.add(dayKey)
+    if (!hasAnyInvalidatedTag) {
+      if (dreamRead.existed) {
+        try {
+          writeJsonAtomicSync(paths.dreamingStateFile, {
+            ...dreamRead.state,
+            stateVersion: 2,
+            lastArchiveDate: todayDate,
+          } satisfies PersistedDreamingState)
+        } catch {
+          // Best-effort daily marker
+        }
+      }
+      return
+    }
+
+    void archiveExpiredItemsInternal({ agentId, todayDate, backgroundAuto: true }).catch(err => {
+      if (err instanceof TaskCancelledError || err instanceof SchedulerDisposedError) return
+      reportError(`memory:daily-archive:${agentId}`, err)
+    })
+  }
+
+  const scheduleIdleDreaming = (
+    agentId: string,
+    delayMs?: number,
+    isContinuation = false,
+  ): void => {
     if (
       disposed ||
       !isMemoryEnabled() ||
@@ -4392,7 +4596,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       return
     }
     const coreInfra = getCoreInfra()
-    if (!coreInfra || !coreInfra.resolveModelSlot('organizer')) return
+    if (
+      !coreInfra ||
+      (typeof coreInfra.resolveModelSlot === 'function' && !coreInfra.resolveModelSlot('organizer'))
+    ) {
+      return
+    }
     if (coreInfra.isDailyBudgetExceeded()) return
 
     if (!isContinuation) {
@@ -4403,6 +4612,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     const prev = idleDreamTimers.get(agentId)
     if (prev !== undefined) clearTimeout(prev)
 
+    const effectiveDelayMs = delayMs ?? getIdleDreamDelayMs()
     const timer = setTimeout(() => {
       idleDreamTimers.delete(agentId)
       if (
@@ -4423,7 +4633,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       void runDreamingInternal({ agentId, backgroundAuto: true }).catch(() => {
         // Handled via attachTaskErrorReporter / daily-budget guard
       })
-    }, Math.max(250, delayMs))
+    }, Math.max(250, effectiveDelayMs))
     timer.unref?.()
     idleDreamTimers.set(agentId, timer)
   }
@@ -4479,11 +4689,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     growthProposalsCount: 0,
     blockedByTombstoneCount: 0,
     skippedSecondaryOnlySessions: 0,
+    skippedTrivialGreetingSessions: 0,
     stoppedByTokenBudget: false,
     consumedTokens: 0,
     droppedInvalidOpCount: 0,
     failedParseCount: 0,
     remainingBacklogSessions: 0,
+    affectedItemIds: [],
   })
 
   const runDreamingInternal = async (
@@ -4541,6 +4753,76 @@ export function apply(ctx: Context, config: Config = {}): void {
       return makeEmptyDreamResult()
     }
     const sessions = collectedInfo.sessions
+    const knownVocatives = getKnownVocativeList()
+    const rolloverHour = readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4)
+    const todayDate = computeJournalDate(Date.now(), rolloverHour)
+    const archiveDayKey = `${agentId}:${todayDate}`
+    const preDreamState = loadPersistedDreamingState(topology.forAgent(agentId).dreamingStateFile)
+    const needsDailyArchiveToday =
+      !dailyArchivedAgents.has(archiveDayKey) && preDreamState.lastArchiveDate !== todayDate
+
+    let isZeroLlmAutoSkipPass = false
+    if (isBackgroundAuto) {
+      const actionability = previewDreamingActionability({
+        sessions,
+        persistedState: preDreamState,
+        maxSessionsPerRun: maxPerRun,
+        respectFailureBackoff: shouldRespectFailureBackoff,
+        skipTrivialGreetingSessions: true,
+        knownVocatives,
+      })
+
+      // M2 Zero-Noise Fast-Path: when background auto finds ZERO actionable sessions,
+      // return quietly WITHOUT enqueuing into scheduler, flashing state, or writing empty trace entries!
+      if (
+        actionability.llmRequiredSessions === 0 &&
+        actionability.zeroLlmWatermarkSessions === 0
+      ) {
+        if (
+          capturedPendingGen > 0 &&
+          (pendingIdleDreamGenByAgent.get(agentId) ?? 0) <= capturedPendingGen
+        ) {
+          pendingIdleDreamGenByAgent.delete(agentId)
+        }
+        maybeScheduleDailyExpiredArchiveQuietly(agentId)
+        const madeColdSweepProgress =
+          collectedInfo.closedStaleColdCount > 0 ||
+          collectedInfo.newlyCachedNonActionableColdCount > 0
+        if (
+          !disposed &&
+          !isExplicitCallerSessions &&
+          collectedInfo.unreadColdCandidates > 0 &&
+          madeColdSweepProgress &&
+          isMemoryEnabled()
+        ) {
+          const round = (continuationRoundsByAgent.get(agentId) ?? 0) + 1
+          continuationRoundsByAgent.set(agentId, round)
+          const nextDelay = Math.min(60_000, 5_000 * Math.pow(2, Math.min(4, round - 1)))
+          scheduleIdleDreaming(agentId, nextDelay, true)
+        } else {
+          continuationRoundsByAgent.delete(agentId)
+          maybeReschedulePendingIdleDream(agentId)
+        }
+        return {
+          ...makeEmptyDreamResult(),
+          remainingBacklogSessions: collectedInfo.unreadColdCandidates,
+        }
+      }
+
+      if (actionability.llmRequiredSessions === 0 && actionability.zeroLlmWatermarkSessions > 0) {
+        isZeroLlmAutoSkipPass = true
+      }
+    }
+
+    const resolvedOrganizerSlot =
+      typeof coreInfra?.resolveModelSlot === 'function'
+        ? coreInfra.resolveModelSlot('organizer')
+        : null
+    let actualOrganizerRoute: {
+      readonly provider: string
+      readonly model: string
+      readonly source?: string
+    } | null = null
 
     const defaultInvokeLlm = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
       if (!coreInfra) {
@@ -4560,6 +4842,13 @@ export function apply(ctx: Context, config: Config = {}): void {
         bypassDailyBudget: !mustEnforceDailyBudget,
         ...(call.signal ? { signal: call.signal } : {}),
       })
+      if (call.role === 'organizer' && res.route?.provider && res.route?.model) {
+        actualOrganizerRoute = {
+          provider: res.route.provider,
+          model: res.route.model,
+          ...(res.route.source ? { source: res.route.source } : {}),
+        }
+      }
       return {
         text: res.text,
         ...(res.usage?.totalTokens === undefined ? {} : { totalTokens: res.usage.totalTokens }),
@@ -4616,6 +4905,25 @@ export function apply(ctx: Context, config: Config = {}): void {
         emitChange()
         return makeEmptyDreamResult()
       }
+      // If newer write turns arrived while this background auto task waited in the scheduler queue,
+      // yield quietly so the fresh idle debounce timer consolidates all turns in a single batch (`P2-02`)!
+      if (
+        isBackgroundAuto &&
+        capturedPendingGen > 0 &&
+        (pendingIdleDreamGenByAgent.get(agentId) ?? 0) > capturedPendingGen
+      ) {
+        if (!disposed) {
+          const resetSt = ensureAgentState(agentId)
+          if (resetSt.dreaming.state !== 'idle') {
+            resetSt.dreaming = {
+              state: 'idle',
+              ...carryLastDreamingOutcome(resetSt.dreaming),
+            }
+            emitChange()
+          }
+        }
+        return makeEmptyDreamResult()
+      }
       // Only clear pending idle work if NO newer write session finished after this task collected its snapshot (`P2-1`)!
       if (
         capturedPendingGen > 0 &&
@@ -4647,13 +4955,15 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const st = ensureAgentState(agentId)
       const prevOutcome = carryLastDreamingOutcome(st.dreaming)
-      st.dreaming = {
-        state: 'running',
-        progress: { done: 0, total: sessions.length, phase: 'starting' },
-        ...prevOutcome,
+      if (!isZeroLlmAutoSkipPass) {
+        st.dreaming = {
+          state: 'running',
+          progress: { done: 0, total: sessions.length, phase: 'starting' },
+          ...prevOutcome,
+        }
+        bumpAgentRevision(agentId)
+        emitChange()
       }
-      bumpAgentRevision(agentId)
-      emitChange()
 
       const dreamStartMs = performance.now()
       try {
@@ -4664,6 +4974,9 @@ export function apply(ctx: Context, config: Config = {}): void {
           sessions,
           invokeLlm: invokeFn,
           respectFailureBackoff: shouldRespectFailureBackoff,
+          skipTrivialGreetingSessions: isBackgroundAuto,
+          knownVocatives,
+          skipExpiredArchive: isBackgroundAuto && !needsDailyArchiveToday,
           async findRelevantItemIds(queryText) {
             const out = await getWorkerForAgent(agentId).searchHybrid({
               query: queryText,
@@ -4672,7 +4985,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               maxTokens: 4_000,
               minCoverage: 0.2,
               minVectorSimilarity: 0.45,
-              knownVocatives: getKnownVocativeList(),
+              knownVocatives,
               allowDownloadWait: false,
               timeoutMs: 1_500,
             })
@@ -4695,7 +5008,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           })(),
           sharePublicFacts: isSharePublicFactsEnabled(),
           isSharePublicFactsEnabled,
-          journalRolloverHour: readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+          journalRolloverHour: rolloverHour,
           maxSessionsPerRun: maxPerRun,
           maxTokensPerRun: opts?.maxTokensPerRun ?? (config.maxDreamTokensPerRun ?? 24_000),
           ...(opts?.isBudgetRemainder ? { isBudgetRemainder: true } : {}),
@@ -4703,7 +5016,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           ...(signal ? { signal } : {}),
           commitSync: safeCommitSync,
           onProgress(done, total, phase) {
-            if (disposed) return
+            if (disposed || isZeroLlmAutoSkipPass) return
             st.dreaming = {
               state: 'running',
               progress: { done, total, phase },
@@ -4713,10 +5026,19 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
         })
 
+        if (!isBackgroundAuto || needsDailyArchiveToday) {
+          dailyArchivedAgents.add(archiveDayKey)
+        }
+
         // Refresh FTS5 + Vector index immediately after atomic disk commit using hash-preserving reads
         // so no-op Dreaming never swallows pending external edits to `shared/facts.md` (`R5-P2-04`)!
+        // Isolate post-commit index refresh errors so committed Dreaming outcome/status never rolls back (`P2-06`).
         if (!disposed) {
-          await reconcileAgentIndex(agentId, false, false, true)
+          if (!isZeroLlmAutoSkipPass || res.processedSessions > 0 || (res.archivedExpiredCount ?? 0) > 0) {
+            await reconcileAgentIndex(agentId, false, false, true).catch(err => {
+              reportError(`memory:reconcile-after-dream:${agentId}`, err)
+            })
+          }
           if (res.sharedFactsMutated) {
             const siblingIds = new Set([...getAllKnownAgentIds(), ...workerClients.keys()])
             for (const otherId of siblingIds) {
@@ -4732,34 +5054,62 @@ export function apply(ctx: Context, config: Config = {}): void {
             }
           }
         }
-        frozenPromptCache.clear()
+        if (res.processedSessions > 0 || (res.archivedExpiredCount ?? 0) > 0) {
+          frozenPromptCache.clear()
+        }
 
         const totalRemainingBacklog =
           (res.remainingBacklogSessions ?? 0) + collectedInfo.unreadColdCandidates
 
-        traceLogger.record({
-          kind: 'dreaming',
-          agentId,
-          action: 'run_dreaming',
-          outcome: res.stoppedByTokenBudget ? 'stopped_by_budget' : 'completed',
-          elapsedMs: performance.now() - dreamStartMs,
-          details: {
-            candidateSessionIds: sessions.map(s => s.sessionId),
-            processedSessions: res.processedSessions,
-            skippedSecondaryOnlySessions: res.skippedSecondaryOnlySessions,
-            addedCount: res.addedCount,
-            supersededCount: res.supersededCount,
-            proofIncrementedCount: res.proofIncrementedCount,
-            promotedCount: res.promotedCount,
-            journalAppendedCount: res.journalAppendedCount,
-            growthProposalsCount: res.growthProposalsCount,
-            blockedByTombstoneCount: res.blockedByTombstoneCount,
-            droppedInvalidOpCount: res.droppedInvalidOpCount ?? 0,
-            failedParseCount: res.failedParseCount ?? 0,
-            consumedTokens: res.consumedTokens,
-            remainingBacklogSessions: totalRemainingBacklog,
-          },
-        })
+        const isSilentNoOpAutoRun =
+          isBackgroundAuto &&
+          res.processedSessions === 0 &&
+          res.consumedTokens === 0 &&
+          (res.failedParseCount ?? 0) === 0 &&
+          !res.stoppedByTokenBudget
+
+        if (!isSilentNoOpAutoRun) {
+          const effectiveOrgRoute = actualOrganizerRoute ?? resolvedOrganizerSlot
+          const organizerModelLabel = effectiveOrgRoute
+            ? `${effectiveOrgRoute.provider}/${effectiveOrgRoute.model}`
+            : null
+          const affectedIds = res.affectedItemIds ?? []
+          traceLogger.record({
+            kind: 'dreaming',
+            agentId,
+            action: 'run_dreaming',
+            outcome: res.stoppedByTokenBudget ? 'stopped_by_budget' : 'completed',
+            elapsedMs: performance.now() - dreamStartMs,
+            details: {
+              ...(organizerModelLabel ? { organizerModel: organizerModelLabel } : {}),
+              ...(effectiveOrgRoute?.source
+                ? { organizerModelSource: effectiveOrgRoute.source }
+                : {}),
+              candidateSessionIds: sessions.map(s => s.sessionId),
+              processedSessions: res.processedSessions,
+              skippedSecondaryOnlySessions: res.skippedSecondaryOnlySessions,
+              skippedTrivialGreetingSessions: res.skippedTrivialGreetingSessions ?? 0,
+              addedCount: res.addedCount,
+              supersededCount: res.supersededCount,
+              proofIncrementedCount: res.proofIncrementedCount,
+              promotedCount: res.promotedCount,
+              journalAppendedCount: res.journalAppendedCount,
+              growthProposalsCount: res.growthProposalsCount,
+              blockedByTombstoneCount: res.blockedByTombstoneCount,
+              droppedInvalidOpCount: res.droppedInvalidOpCount ?? 0,
+              failedParseCount: res.failedParseCount ?? 0,
+              consumedTokens: res.consumedTokens,
+              remainingBacklogSessions: totalRemainingBacklog,
+              affectedItemIds: affectedIds,
+              ...(affectedIds.length > 32
+                ? {
+                    affectedItemIdsTotal: affectedIds.length,
+                    affectedItemIdsTruncated: true,
+                  }
+                : {}),
+            },
+          })
+        }
 
         const updatedItemsCount =
           res.addedCount +
@@ -4768,27 +5118,30 @@ export function apply(ctx: Context, config: Config = {}): void {
           res.journalAppendedCount +
           res.growthProposalsCount
 
-        const doneSt = bumpAgentRevision(agentId)
-        doneSt.dreaming =
-          res.processedSessions > 0
-            ? {
-                state: 'idle',
-                lastCompletedAt: Date.now(),
-                processedSessions: res.processedSessions,
-                updatedItemsCount,
-              }
-            : {
-                state: 'idle',
-                ...prevOutcome,
-              }
-        if (!disposed) {
-          emitChange()
+        if (!isZeroLlmAutoSkipPass || res.processedSessions > 0) {
+          const doneSt = bumpAgentRevision(agentId)
+          doneSt.dreaming =
+            res.processedSessions > 0
+              ? {
+                  state: 'idle',
+                  lastCompletedAt: res.completedAt ?? Date.now(),
+                  processedSessions: res.processedSessions,
+                  updatedItemsCount,
+                }
+              : {
+                  state: 'idle',
+                  ...prevOutcome,
+                }
+          if (!disposed) {
+            emitChange()
+          }
         }
 
         // Self-schedule continuation pass with stepped backoff (`5s -> 10s -> 20s -> 40s -> 60s`) ONLY when backlog remains AND progress was made (`R2-P1-03`, `R3-P2-03`, `P2-03`)!
         const madeProgress =
           res.processedSessions > 0 ||
           res.skippedSecondaryOnlySessions > 0 ||
+          (res.skippedTrivialGreetingSessions ?? 0) > 0 ||
           collectedInfo.closedStaleColdCount > 0 ||
           collectedInfo.newlyCachedNonActionableColdCount > 0
         if (
@@ -4857,19 +5210,21 @@ export function apply(ctx: Context, config: Config = {}): void {
         return makeEmptyDreamResult()
       }
       const prevOutcome = carryLastDreamingOutcome(ensureAgentState(agentId).dreaming)
-      const st = bumpAgentRevision(agentId)
-      st.dreaming = {
-        state: 'queued',
-        ...prevOutcome,
+      if (!isZeroLlmAutoSkipPass) {
+        const st = bumpAgentRevision(agentId)
+        st.dreaming = {
+          state: 'queued',
+          ...prevOutcome,
+        }
+        emitChange()
       }
-      emitChange()
 
       const handle = coreInfra.enqueueTask({
         kind: 'memory:dreaming',
         label: `Dreaming consolidation for ${agentId}`,
         scopeKey: `agent:${agentId}`,
         priority: 'low',
-        visibility: 'user',
+        visibility: isZeroLlmAutoSkipPass ? 'internal' : 'user',
         preemptible: true,
         async run(taskCtx) {
           return executeCore(taskCtx.signal, fn => taskCtx.commit(fn))
@@ -5400,21 +5755,30 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
-  // Kick off one low-priority boot sweep ONLY for managed cold sessions left undreamed before last exit (`CR-P1-2` & `R2-P1-02`)
+  // Kick off one quiet local check after startup (15s default) and ONLY enqueue catch-up Dreaming
+  // for partners that have cold pre-boot leftover sessions (`CR-P1-2`, `R2-P1-02`, `M2`, `P2-01`, `P2-03`)!
   ctx.inject(['apsisCoreInfra'], child => {
     child.effect(() => {
       const bootSweepTimer = setTimeout(() => {
         if (
           disposed ||
           !isMemoryEnabled() ||
-          !readVolatile(config.autoDreamOnIdle, true)
+          !isAutoDreamOnIdleEnabled()
         ) {
           return
         }
+        const nowMs = Date.now()
         for (const id of getAllKnownAgentIds()) {
-          scheduleIdleDreaming(id, 2_000)
+          maybeScheduleDailyExpiredArchiveQuietly(id)
+          const bootCheck = inspectColdBootDreamCandidates(id)
+          if (bootCheck.hasImmediate) {
+            scheduleIdleDreaming(id, 1_000)
+          } else if (bootCheck.nextRetryAtMs !== undefined) {
+            const waitMs = Math.max(1_000, bootCheck.nextRetryAtMs - nowMs + 250)
+            scheduleIdleDreaming(id, waitMs)
+          }
         }
-      }, 2_500)
+      }, getBootSweepDelayMs())
       bootSweepTimer.unref?.()
       return () => {
         clearTimeout(bootSweepTimer)
@@ -5426,6 +5790,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.on('agent/turn-stopping', ({ agent }) => {
     try {
       const sid = String(agent.session.id)
+      sessionsTouchedSinceBoot.add(sid)
       // Do NOT clear `activeOpenTurnSessions` here — `agent/turn-stopping` can be followed by further steps;
       // wait for the authoritative `turn/end` (or `session/disposed`) event to release the open-turn guard.
       if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
@@ -7150,43 +7515,91 @@ export function apply(ctx: Context, config: Config = {}): void {
     return res
   }
 
-  const archiveExpiredItems: ApsisMemoryService['archiveExpiredItems'] = async opts => {
+  const archiveExpiredItemsInternal = async (
+    opts?: Parameters<ApsisMemoryService['archiveExpiredItems']>[0] & {
+      readonly backgroundAuto?: boolean
+    },
+  ): Promise<ArchiveExpiredItemsResult> => {
+    const isBackgroundAuto = Boolean(opts?.backgroundAuto)
     const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
+    if (isBackgroundAuto && (disposed || !isMemoryEnabled())) {
+      return { agentId, archivedCount: 0, archivedItemIds: [] }
+    }
     const todayDate =
       opts?.todayDate ?? computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
     const archiveAfterDays =
       opts?.archiveAfterDays ?? readVolatile(config.archiveInvalidatedAfterDays, 30)
     const coreInfra = getCoreInfra()
 
-    const runArchive = (): ArchiveExpiredItemsResult =>
-      archiveExpiredInvalidatedItemsSync({
+    const runArchive = (): ArchiveExpiredItemsResult => {
+      if (isBackgroundAuto && (disposed || !isMemoryEnabled())) {
+        return { agentId, archivedCount: 0, archivedItemIds: [] }
+      }
+      const archived = archiveExpiredInvalidatedItemsSync({
         agentId,
         topology,
         cas,
         todayDate,
         archiveAfterDays,
       })
+      const dreamStatePath = topology.forAgent(agentId).dreamingStateFile
+      const latestRead = loadPersistedDreamingStateForWrite(dreamStatePath)
+      if (
+        latestRead.ok &&
+        latestRead.state.lastArchiveDate !== todayDate &&
+        (archived.archivedCount > 0 || latestRead.existed)
+      ) {
+        writeJsonAtomicSync(dreamStatePath, {
+          ...latestRead.state,
+          stateVersion: 2,
+          lastArchiveDate: todayDate,
+        } satisfies PersistedDreamingState)
+      }
+      dailyArchivedAgents.add(`${agentId}:${todayDate}`)
+      return archived
+    }
 
-    const res = coreInfra
-      ? await coreInfra.enqueueTask({
-          kind: 'memory:archive-expired',
-          label: `Archive expired invalidated items for ${agentId}`,
-          scopeKey: `agent:${agentId}`,
-          priority: 'low',
-          visibility: 'internal',
-          preemptible: true,
-          async run(taskCtx) {
-            return taskCtx.commit(runArchive)
+    let res: ArchiveExpiredItemsResult
+    if (coreInfra) {
+      const handle = coreInfra.enqueueTask({
+        kind: 'memory:archive-expired',
+        label: `Archive expired invalidated items for ${agentId}`,
+        scopeKey: `agent:${agentId}`,
+        priority: 'low',
+        visibility: 'internal',
+        preemptible: true,
+        async run(taskCtx) {
+          if (isBackgroundAuto && (disposed || !isMemoryEnabled())) {
+            return { agentId, archivedCount: 0, archivedItemIds: [] }
+          }
+          return taskCtx.commit(runArchive)
+        },
+      })
+      if (isBackgroundAuto) {
+        pendingAutoMaintenanceTasks.add(handle)
+        void handle.result.then(
+          () => {
+            pendingAutoMaintenanceTasks.delete(handle)
           },
-        }).result
-      : runArchive()
+          () => {
+            pendingAutoMaintenanceTasks.delete(handle)
+          },
+        )
+      }
+      res = await handle.result
+    } else {
+      res = runArchive()
+    }
 
-    if (res.archivedCount > 0) {
+    if (res.archivedCount > 0 && !disposed) {
       await reconcileAgentIndex(agentId, true, false)
       emitChange()
     }
     return res
   }
+
+  const archiveExpiredItems: ApsisMemoryService['archiveExpiredItems'] = opts =>
+    archiveExpiredItemsInternal(opts)
 
   const wipeExternalSqliteIndex: ApsisMemoryService['wipeExternalSqliteIndex'] = async rawAgentId => {
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
@@ -10563,10 +10976,28 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       const flippedBackOn = !wasMemoryEnabledForEmbedding && enabledNow
       wasMemoryEnabledForEmbedding = enabledNow
       syncEnabledGovernanceMeta()
+      if (!enabledNow) {
+        for (const handle of [...pendingAutoMaintenanceTasks]) {
+          try {
+            handle.cancel('Memory disabled')
+          } catch {
+            // Best-effort cancellation on disable
+          }
+          pendingAutoMaintenanceTasks.delete(handle)
+        }
+      }
       if (!enabledNow || !isAutoDreamOnIdleEnabled()) {
         cancelAllIdleDreamTimers()
         const cancelledAgents = new Map<string, DreamingLastOutcome>()
-        for (const entry of [...pendingDreamTasks]) {
+        for (const handle of [...pendingAutoMaintenanceTasks]) {
+      try {
+        handle.cancel('Memory plugin disposed')
+      } catch {
+        // Best-effort cancellation on plugin teardown
+      }
+    }
+    pendingAutoMaintenanceTasks.clear()
+    for (const entry of [...pendingDreamTasks]) {
           if (entry.isBackgroundAuto || !enabledNow) {
             try {
               const cancelled = entry.handle.cancel(
@@ -10653,6 +11084,14 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         // Best-effort cancellation on plugin teardown
       }
     }
+    for (const handle of [...pendingAutoMaintenanceTasks]) {
+      try {
+        handle.cancel('Memory plugin disposed')
+      } catch {
+        // Best-effort cancellation on plugin teardown
+      }
+    }
+    pendingAutoMaintenanceTasks.clear()
     for (const entry of [...pendingDreamTasks]) {
       try {
         entry.handle.cancel('Memory plugin disposed')
@@ -10676,6 +11115,8 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       clearTimeout(timer)
     }
     idleDreamTimers.clear()
+    dailyArchivedAgents.clear()
+    sessionsTouchedSinceBoot.clear()
     activeOpenTurnSessions.clear()
     pendingIdleDreamGenByAgent.clear()
     continuationRoundsByAgent.clear()

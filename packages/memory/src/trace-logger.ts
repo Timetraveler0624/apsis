@@ -144,11 +144,28 @@ export class MemoryTraceLogger {
           const trimmed = line.trim()
           if (!trimmed) continue
           try {
-            const obj = JSON.parse(trimmed) as { sessionId?: string }
+            const obj = JSON.parse(trimmed) as {
+              sessionId?: string
+              details?: Record<string, unknown>
+            }
             if (obj.sessionId && targetSet.has(obj.sessionId.replace(/^s_/, ''))) {
               mutated = true
               removedLines += 1
               continue
+            }
+            // Scrub deleted session IDs from `details.candidateSessionIds` arrays (`P2-12`)
+            if (obj.details && Array.isArray(obj.details.candidateSessionIds)) {
+              const filtered = obj.details.candidateSessionIds.filter(
+                entry =>
+                  typeof entry !== 'string' || !targetSet.has(entry.replace(/^s_/, '')),
+              )
+              if (filtered.length !== obj.details.candidateSessionIds.length) {
+                obj.details = { ...obj.details, candidateSessionIds: filtered }
+                mutated = true
+                removedLines += 1
+                kept.push(JSON.stringify(obj))
+                continue
+              }
             }
           } catch {
             // Keep unparsed line
@@ -196,6 +213,19 @@ export class MemoryTraceLogger {
               mutated = true
               removedLines += 1
               continue
+            }
+            // Scrub forgotten item IDs from `details.affectedItemIds` arrays (`P2-12`)
+            if (obj.details && Array.isArray(obj.details.affectedItemIds)) {
+              const filtered = obj.details.affectedItemIds.filter(
+                entry => typeof entry !== 'string' || !targetSet.has(entry),
+              )
+              if (filtered.length !== obj.details.affectedItemIds.length) {
+                obj.details = { ...obj.details, affectedItemIds: filtered }
+                mutated = true
+                removedLines += 1
+                kept.push(JSON.stringify(obj))
+                continue
+              }
             }
           } catch {
             // Keep unparsed line

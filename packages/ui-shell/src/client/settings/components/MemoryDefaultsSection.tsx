@@ -1,12 +1,14 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   ApsisMemoryEmbeddingRuntimeStatusLike,
+  ApsisModelSlotViewLike,
   ApsisSessionMemoryMode,
 } from '../../chat/apsis-stores.js'
 import type { ApsisShellLocaleKey } from '../../i18n.js'
 import type {
   SettingsEmbeddingMode,
   SettingsMemoryEmbeddingConfig,
+  SettingsModelCatalogGroup,
 } from '../types.js'
 import opsCss from './OpsSections.module.css'
 import {
@@ -29,6 +31,41 @@ import {
   type SettingsBadgeProps,
   type SettingsSectionProps,
 } from './SettingsControls.js'
+
+const ROUTE_DELIMITER = '::'
+
+function encodeModelRoute(provider: string, model: string): string {
+  const p = provider.trim()
+  const m = model.trim()
+  if (!p || !m) return ''
+  return `${p}${ROUTE_DELIMITER}${m}`
+}
+
+function decodeModelRoute(value: string): { readonly provider: string; readonly model: string } {
+  if (!value) return { provider: '', model: '' }
+  const idx = value.indexOf(ROUTE_DELIMITER)
+  if (idx <= 0) return { provider: '', model: '' }
+  return {
+    provider: value.slice(0, idx),
+    model: value.slice(idx + ROUTE_DELIMITER.length),
+  }
+}
+
+function resolveEffectiveModelDisplayName(
+  slot: ApsisModelSlotViewLike,
+  groups: readonly SettingsModelCatalogGroup[],
+): string | null {
+  const eff = slot.effective
+  if (!eff?.provider || !eff?.model) return null
+  for (const g of groups) {
+    if (g.id !== eff.provider) continue
+    const found = g.models.find(m => m.id === eff.model)
+    if (found) {
+      return found.name && found.name !== found.id ? found.name : found.id
+    }
+  }
+  return `${eff.provider}/${eff.model}`
+}
 
 function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
@@ -74,7 +111,14 @@ export function MemoryDefaultsSection({
 }: SettingsSectionProps): ReactNode {
   const t = useSettingsTranslator(adapter, explicitT)
   const state = useSettingsObservable(adapter.memory.state)
+  const modelsState = useSettingsObservable(adapter.models.state)
   const { formValues, embeddingStatus } = state
+
+  useEffect(() => {
+    if (modelsState.status === 'idle') {
+      void adapter.models.load()
+    }
+  }, [adapter.models, modelsState.status])
 
   const [actionError, setActionError] = useState<string | null>(null)
   const [savingTarget, setSavingTarget] = useState<string | null>(null)
@@ -137,6 +181,7 @@ export function MemoryDefaultsSection({
   const sharePublicId = useId()
   const awaySummaryId = useId()
   const autoDreamId = useId()
+  const organizerModelId = useId()
   const embModeId = useId()
   const embLocalModelId = useId()
   const embHfEndpointId = useId()
@@ -229,6 +274,33 @@ export function MemoryDefaultsSection({
   }
 
   const memoryReadOnly = !state.writable
+  const organizerSlot = modelsState.auxiliarySlots.organizer
+  const organizerCurrentVal = organizerSlot.configured
+    ? encodeModelRoute(organizerSlot.configured.provider, organizerSlot.configured.model)
+    : ''
+  const hasOrganizerCurrentInGroups = useMemo(() => {
+    if (!organizerCurrentVal) return true
+    for (const group of modelsState.catalogGroups) {
+      if (group.models.some(m => encodeModelRoute(group.id, m.id) === organizerCurrentVal)) {
+        return true
+      }
+    }
+    return false
+  }, [organizerCurrentVal, modelsState.catalogGroups])
+  const organizerFollowDefaultLabel = useMemo(() => {
+    if (!organizerSlot.configured && organizerSlot.effective?.source === 'default_fallback') {
+      const display = resolveEffectiveModelDisplayName(organizerSlot, modelsState.catalogGroups)
+      if (display) {
+        return t('settings.memory.core.followDefaultWithModel', { model: display })
+      }
+    }
+    return t('settings.common.followDefault')
+  }, [organizerSlot, modelsState.catalogGroups, t])
+  const organizerSelectDisabled =
+    memoryReadOnly ||
+    !formValues.enabled ||
+    !modelsState.auxiliarySlots.writable ||
+    savingTarget === 'organizerModel'
   const embeddingMode = formValues.embedding.mode
   const downloadRatio =
     embeddingStatus?.state === 'downloading' &&
@@ -384,6 +456,50 @@ export function MemoryDefaultsSection({
                     )
                   }
                 />
+              }
+            />
+
+            <SettingsRow
+              label={t('settings.memory.core.organizerModel')}
+              description={t('settings.memory.core.organizerModelDesc')}
+              htmlFor={organizerModelId}
+              muted={!formValues.enabled}
+              control={
+                <SettingsSelect
+                  id={organizerModelId}
+                  className={opsCss.modelSelect}
+                  value={organizerCurrentVal}
+                  disabled={organizerSelectDisabled}
+                  aria-label={t('settings.memory.core.organizerModel')}
+                  data-testid="settings-memory-organizer-model"
+                  onChange={e => {
+                    const route = decodeModelRoute(e.target.value)
+                    void runAction('organizerModel', () =>
+                      adapter.models.setAuxiliarySlot('organizer', route),
+                    )
+                  }}
+                >
+                  <option value="">{organizerFollowDefaultLabel}</option>
+                  {!hasOrganizerCurrentInGroups && organizerSlot.configured && (
+                    <option value={organizerCurrentVal}>
+                      {`${organizerSlot.configured.provider} / ${organizerSlot.configured.model}`}
+                    </option>
+                  )}
+                  {modelsState.catalogGroups.map(group => (
+                    <optgroup key={group.id} label={group.name}>
+                      {group.models.map(model => {
+                        const val = encodeModelRoute(group.id, model.id)
+                        return (
+                          <option key={val} value={val}>
+                            {model.name && model.name !== model.id
+                              ? `${model.name} (${model.id})`
+                              : model.id}
+                          </option>
+                        )
+                      })}
+                    </optgroup>
+                  ))}
+                </SettingsSelect>
               }
             />
 

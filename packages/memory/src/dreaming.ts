@@ -133,6 +133,8 @@ export interface PersistedDreamFailureRecord {
 }
 
 export interface PersistedDreamingState {
+  /** Schema version (`2` written by M2+ to distinguish new files from legacy pre-M2 state files). */
+  readonly stateVersion?: number
   readonly sessions: Record<
     string,
     {
@@ -142,6 +144,303 @@ export interface PersistedDreamingState {
   >
   readonly failedAttempts?: Record<string, PersistedDreamFailureRecord>
   readonly lastRunAt?: number
+  /** Timestamp of the most recent productive Dreaming run (`processedSessions > 0`), hydrated on boot. */
+  readonly lastCompletedAt?: number
+  readonly lastProcessedSessions?: number
+  readonly lastUpdatedItemsCount?: number
+  /** Local journal date (`YYYY-MM-DD`) when expired invalidated items were last archived. */
+  readonly lastArchiveDate?: string
+}
+
+export interface PersistedDreamingStateReadResult {
+  readonly ok: boolean
+  readonly existed: boolean
+  readonly state: PersistedDreamingState
+  readonly error?: unknown
+}
+
+export interface PersistedDreamingOutcomeSummary {
+  readonly lastCompletedAt?: number
+  readonly processedSessions?: number
+  readonly updatedItemsCount?: number
+}
+
+/**
+ * Hydrate the last productive Dreaming outcome from persisted `dreaming_state.json`.
+ * Only falls back to `sessions[sid].lastDreamedAt` for legacy pre-M2 files (`stateVersion === undefined`),
+ * so zero-LLM greeting skips on M2+ never fabricate a fake `lastCompletedAt` across restarts (`P2-05`).
+ */
+export function deriveLastDreamingOutcomeFromPersistedState(
+  state: PersistedDreamingState,
+): PersistedDreamingOutcomeSummary {
+  if (typeof state.lastCompletedAt === 'number' && Number.isFinite(state.lastCompletedAt)) {
+    return {
+      lastCompletedAt: state.lastCompletedAt,
+      ...(typeof state.lastProcessedSessions === 'number' &&
+      Number.isFinite(state.lastProcessedSessions)
+        ? { processedSessions: state.lastProcessedSessions }
+        : {}),
+      ...(typeof state.lastUpdatedItemsCount === 'number' &&
+      Number.isFinite(state.lastUpdatedItemsCount)
+        ? { updatedItemsCount: state.lastUpdatedItemsCount }
+        : {}),
+    }
+  }
+  if (typeof state.stateVersion === 'number' && state.stateVersion >= 2) {
+    return {}
+  }
+  let latestSessionDreamedAt: number | undefined
+  for (const entry of Object.values(state.sessions)) {
+    if (
+      typeof entry?.lastDreamedAt === 'number' &&
+      Number.isFinite(entry.lastDreamedAt) &&
+      (latestSessionDreamedAt === undefined || entry.lastDreamedAt > latestSessionDreamedAt)
+    ) {
+      latestSessionDreamedAt = entry.lastDreamedAt
+    }
+  }
+  return latestSessionDreamedAt !== undefined ? { lastCompletedAt: latestSessionDreamedAt } : {}
+}
+
+export const MAX_TRIVIAL_GREETING_TURNS = 2
+export const MAX_TRIVIAL_ASSISTANT_REPLY_CHARS = 160
+
+const PURE_PHATIC_UTTERANCE_EXACT = new Set([
+  '你好',
+  '您好',
+  '早安',
+  '早上好',
+  '早呀',
+  '早啊',
+  '午安',
+  '中午好',
+  '下午好',
+  '晚上好',
+  '晚安',
+  '晚安呀',
+  '在吗',
+  '在么',
+  '在不在',
+  '嗨呀',
+  '哈喽',
+  '哈啰',
+  '拜拜',
+  '再见',
+  '回见',
+  '回头见',
+  '谢谢',
+  '谢谢你',
+  '谢谢啦',
+  '谢谢呀',
+  '多谢',
+  '感谢',
+  '不客气',
+  '收到',
+  '收到啦',
+  '好的',
+  '好滴',
+  '好嘞',
+  '好的呀',
+  '嗯嗯',
+  '嗯呐',
+  '哈哈',
+  '哈哈哈',
+  '哈哈哈哈',
+  'hi',
+  'hey',
+  'hello',
+  'yo',
+  'gm',
+  'gn',
+  'good morning',
+  'good afternoon',
+  'good evening',
+  'good night',
+  'morning',
+  'night',
+  'thanks',
+  'thank you',
+  'thx',
+  'ty',
+  'ok',
+  'okay',
+  'got it',
+  'bye',
+  'goodbye',
+  'see you',
+  'see ya',
+])
+
+const PURE_PHATIC_VOCATIVE_TAILS = new Set([
+  '你好',
+  '您好',
+  '早安',
+  '早上好',
+  '早呀',
+  '早啊',
+  '午安',
+  '中午好',
+  '下午好',
+  '晚上好',
+  '晚安',
+  '晚安呀',
+  '在吗',
+  '在么',
+  '在不在',
+  '哈喽',
+  '拜拜',
+  '再见',
+  '谢谢',
+  '谢谢你',
+  'hi',
+  'hey',
+  'hello',
+  'good morning',
+  'good night',
+  'thanks',
+  'bye',
+])
+
+const PURE_PHATIC_LAUGH_RE = /^(?:哈{2,}|呵{2,}|嘻{2,}|ha(?:ha)+|he(?:he)+|lol+)$/iu
+
+/**
+ * Strict, explicit-allowlist phatic utterance matcher dedicated to Dreaming watermark skipping (`P1-03`).
+ * Deliberately NEVER matches arbitrary single characters (e.g. "茶", "好") or emotional/state expressions
+ * (e.g. "唔舒服", "累了") so short substantive answers are never permanently dropped.
+ */
+export function isPurePhaticDreamingUtterance(
+  rawText: string,
+  knownVocatives?: readonly string[],
+): boolean {
+  const cleaned = rawText
+    .trim()
+    .toLowerCase()
+    .replace(/[\s.,!?;:，。！？；：、~～…"'“”‘’()（）【】[\]]+/gu, ' ')
+    .trim()
+  if (!cleaned) return false
+  if (PURE_PHATIC_UTTERANCE_EXACT.has(cleaned)) return true
+
+  const noSpace = cleaned.replace(/\s+/g, '')
+  if (PURE_PHATIC_UTTERANCE_EXACT.has(noSpace)) return true
+  if (PURE_PHATIC_LAUGH_RE.test(noSpace)) return true
+
+  if (knownVocatives && knownVocatives.length > 0) {
+    for (const rawVoc of knownVocatives) {
+      const voc = rawVoc.trim().toLowerCase()
+      if (!voc) continue
+      if (noSpace.startsWith(voc) && noSpace.length > voc.length) {
+        const tail = noSpace.slice(voc.length)
+        if (PURE_PHATIC_VOCATIVE_TAILS.has(tail)) return true
+      }
+      if (cleaned.startsWith(`${voc} `)) {
+        const tail = cleaned.slice(voc.length + 1).trim()
+        if (PURE_PHATIC_VOCATIVE_TAILS.has(tail)) return true
+      }
+    }
+  }
+
+  return false
+}
+
+/**
+ * Conservative zero-LLM filter for purely phatic greeting/acknowledgement increments (M2).
+ * Only skips when ALL closed turns (at most 2) have explicit phatic user utterances AND brief replies;
+ * any substantive user sentence (including single-character answers like "茶" or short preferences) passes through.
+ */
+export function isTrivialGreetingOnlyTurns(
+  turns: readonly DreamSessionTurn[],
+  knownVocatives?: readonly string[],
+): boolean {
+  if (turns.length === 0 || turns.length > MAX_TRIVIAL_GREETING_TURNS) return false
+  for (const turn of turns) {
+    if (turn.systemWakeLabel) return false
+    const userText = turn.userText.trim()
+    if (!userText || !isPurePhaticDreamingUtterance(userText, knownVocatives)) {
+      return false
+    }
+    if (turn.assistantText.trim().length > MAX_TRIVIAL_ASSISTANT_REPLY_CHARS) {
+      return false
+    }
+  }
+  return true
+}
+
+export interface DreamingActionabilityPreview {
+  /** Number of candidate sessions in this batch that require an actual LLM Dreaming call. */
+  readonly llmRequiredSessions: number
+  /** Number of candidate sessions in this batch that only need zero-LLM watermark advancement. */
+  readonly zeroLlmWatermarkSessions: number
+}
+
+/**
+ * Pure local pre-check mirroring `runIncrementalDreaming`'s exact `maxSessionsPerRun` candidate slice (`P2-04`):
+ * distinguishes real LLM work from zero-LLM skips and empty queues before enqueuing user-visible tasks.
+ */
+export function previewDreamingActionability(options: {
+  readonly sessions: readonly DreamSessionInput[]
+  readonly persistedState: PersistedDreamingState
+  readonly maxSessionsPerRun?: number
+  readonly respectFailureBackoff?: boolean
+  readonly skipTrivialGreetingSessions?: boolean
+  readonly knownVocatives?: readonly string[]
+  readonly nowMs?: number
+}): DreamingActionabilityPreview {
+  const nowAtCheck = options.nowMs ?? Date.now()
+  const maxSessions = Math.max(1, options.maxSessionsPerRun ?? 3)
+  let selectedCount = 0
+  let llmRequiredSessions = 0
+  let zeroLlmWatermarkSessions = 0
+
+  for (let i = options.sessions.length - 1; i >= 0; i -= 1) {
+    if (selectedCount >= maxSessions) break
+    const s = options.sessions[i]!
+    const effectiveCeiling =
+      s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
+    const prevWatermark = options.persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    if (effectiveCeiling <= prevWatermark) continue
+
+    const extracted = extractAuthenticIncrementalTurns({
+      events: s.events,
+      messages: s.messages,
+      turns: s.turns,
+      compactedSummaries: s.compactedSummaries,
+      dreamedUpToSeq: prevWatermark,
+      currentSeq: s.currentSeq,
+      ...(s.maxEventSeq !== undefined ? { maxEventSeq: s.maxEventSeq } : {}),
+      ...(s.disabledSeqRanges ? { disabledSeqRanges: s.disabledSeqRanges } : {}),
+    })
+    if (extracted.primaryTurns.length === 0 && extracted.hasUnclosedOpenTurn) {
+      continue
+    }
+    if (options.respectFailureBackoff) {
+      const failRec = options.persistedState.failedAttempts?.[s.sessionId]
+      const actionableCeiling = computeActionableClosedTurnSeq(extracted, effectiveCeiling)
+      if (
+        failRec &&
+        failRec.lastFailedSeq >= actionableCeiling &&
+        (failRec.count >= 3 || nowAtCheck < failRec.nextRetryAfter)
+      ) {
+        continue
+      }
+    }
+    selectedCount += 1
+    if (extracted.primaryTurns.length === 0) {
+      zeroLlmWatermarkSessions += 1
+      continue
+    }
+    const effectiveIsSoloSession = s.isSoloSession ?? extracted.isSoloSession
+    if (
+      !effectiveIsSoloSession &&
+      options.skipTrivialGreetingSessions &&
+      isTrivialGreetingOnlyTurns(extracted.primaryTurns, options.knownVocatives)
+    ) {
+      zeroLlmWatermarkSessions += 1
+      continue
+    }
+    llmRequiredSessions += 1
+  }
+
+  return { llmRequiredSessions, zeroLlmWatermarkSessions }
 }
 
 export interface RunDreamingOptions {
@@ -179,6 +478,12 @@ export interface RunDreamingOptions {
   readonly isBudgetRemainder?: boolean
   /** Auto-archive invalidated items older than N days into `items/archive/*.md` (`30` default per Spec §3.2.2). */
   readonly archiveInvalidatedAfterDays?: number
+  /** Skip trivial greeting/ack-only increments without calling the organizer LLM (`M2` background auto). */
+  readonly skipTrivialGreetingSessions?: boolean
+  /** Known partner/user display names safe for vocative greeting detection. */
+  readonly knownVocatives?: readonly string[]
+  /** Skip expired-item archiving during this run (used when daily archive already ran or on pure-skip sweeps). */
+  readonly skipExpiredArchive?: boolean
   readonly signal?: AbortSignal
   /** Synchronous commit wrapper (`BackgroundTaskExecutionContext.commit`) ensuring generation-fenced atomic writes! */
   readonly commitSync?: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => R
@@ -196,6 +501,7 @@ export interface RunDreamingResult {
   readonly growthProposalsCount: number
   readonly blockedByTombstoneCount: number
   readonly skippedSecondaryOnlySessions: number
+  readonly skippedTrivialGreetingSessions?: number
   readonly stoppedByTokenBudget: boolean
   readonly consumedTokens: number
   readonly droppedInvalidOpCount?: number
@@ -204,6 +510,10 @@ export interface RunDreamingResult {
   readonly remainingBacklogSessions?: number
   /** True when `shared/facts.md` was mutated during commit (so sibling partner indexes should reconcile). */
   readonly sharedFactsMutated?: boolean
+  /** Deduplicated item IDs created, superseded, invalidated, or proof-incremented during commit (`M2`). */
+  readonly affectedItemIds?: readonly string[]
+  /** Exact commit timestamp persisted into `dreaming_state.json` when `processedSessions > 0`. */
+  readonly completedAt?: number
 }
 
 /**
@@ -281,25 +591,63 @@ Ops: add_item(target,text,turnNumbers), supersede_item(oldItemId,newText?,turnNu
 const COMPACTED_SUMMARY_BLOCK_RE = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/giu
 const RECALL_XML_BLOCK_RE = /<apsis-memory-(?:recall|snapshot)(?:\s+[^>]*)?(?:\/>|>[\s\S]*?<\/apsis-memory-(?:recall|snapshot)>)/giu
 
-export function loadPersistedDreamingState(stateFilePath: string): PersistedDreamingState {
-  if (!existsSync(stateFilePath)) {
-    return { sessions: {} }
+function parsePersistedDreamingStateJson(rawText: string): PersistedDreamingState | null {
+  const raw = JSON.parse(rawText) as Partial<PersistedDreamingState>
+  if (raw && raw.sessions && typeof raw.sessions === 'object') {
+    return {
+      ...(typeof raw.stateVersion === 'number' ? { stateVersion: raw.stateVersion } : {}),
+      sessions: raw.sessions,
+      ...(raw.failedAttempts && typeof raw.failedAttempts === 'object'
+        ? { failedAttempts: raw.failedAttempts }
+        : {}),
+      ...(typeof raw.lastRunAt === 'number' ? { lastRunAt: raw.lastRunAt } : {}),
+      ...(typeof raw.lastCompletedAt === 'number' ? { lastCompletedAt: raw.lastCompletedAt } : {}),
+      ...(typeof raw.lastProcessedSessions === 'number'
+        ? { lastProcessedSessions: raw.lastProcessedSessions }
+        : {}),
+      ...(typeof raw.lastUpdatedItemsCount === 'number'
+        ? { lastUpdatedItemsCount: raw.lastUpdatedItemsCount }
+        : {}),
+      ...(typeof raw.lastArchiveDate === 'string' && raw.lastArchiveDate.trim().length > 0
+        ? { lastArchiveDate: raw.lastArchiveDate.trim() }
+        : {}),
+    }
+  }
+  return null
+}
+
+/**
+ * Strict read helper for write-back paths (`P1-01`):
+ * distinguishes missing file (`ENOENT` -> `ok: true, existed: false`) from transient OS read errors
+ * (e.g. Windows `EBUSY`/`EPERM` -> `ok: false`), so callers NEVER overwrite intact watermarks with `{ sessions: {} }`.
+ */
+export function loadPersistedDreamingStateForWrite(
+  stateFilePath: string,
+): PersistedDreamingStateReadResult {
+  let rawText: string
+  try {
+    rawText = readFileSync(stateFilePath, 'utf8')
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code
+    if (code === 'ENOENT') {
+      return { ok: true, existed: false, state: { sessions: {} } }
+    }
+    return { ok: false, existed: true, state: { sessions: {} }, error: err }
   }
   try {
-    const raw = JSON.parse(readFileSync(stateFilePath, 'utf8')) as Partial<PersistedDreamingState>
-    if (raw && raw.sessions && typeof raw.sessions === 'object') {
-      return {
-        sessions: raw.sessions,
-        ...(raw.failedAttempts && typeof raw.failedAttempts === 'object'
-          ? { failedAttempts: raw.failedAttempts }
-          : {}),
-        ...(typeof raw.lastRunAt === 'number' ? { lastRunAt: raw.lastRunAt } : {}),
-      }
+    const parsed = parsePersistedDreamingStateJson(rawText)
+    if (parsed) {
+      return { ok: true, existed: true, state: parsed }
     }
   } catch {
-    // Rebuild cleanly from empty state if corrupted
+    // Corrupted JSON file: safe to rebuild cleanly on next write
   }
-  return { sessions: {} }
+  return { ok: true, existed: true, state: { sessions: {} } }
+}
+
+export function loadPersistedDreamingState(stateFilePath: string): PersistedDreamingState {
+  const res = loadPersistedDreamingStateForWrite(stateFilePath)
+  return res.state
 }
 
 function extractCleanPrimaryTextFromBlocks(
@@ -1561,15 +1909,30 @@ export async function runIncrementalDreaming(
 
   if (candidateEntries.length === 0) {
     const runArchiveOnly = options.commitSync ?? (<R>(fn: () => R): R => fn())
-    const archivedRes = runArchiveOnly(() =>
-      archiveExpiredInvalidatedItemsSync({
-        agentId: options.agentId,
-        topology: options.topology,
-        cas: options.cas,
-        todayDate,
-        archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
-      }),
-    )
+    const archivedRes = options.skipExpiredArchive
+      ? { archivedCount: 0 }
+      : runArchiveOnly(() => {
+          const res = archiveExpiredInvalidatedItemsSync({
+            agentId: options.agentId,
+            topology: options.topology,
+            cas: options.cas,
+            todayDate,
+            archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
+          })
+          const latestRead = loadPersistedDreamingStateForWrite(paths.dreamingStateFile)
+          if (
+            latestRead.ok &&
+            latestRead.state.lastArchiveDate !== todayDate &&
+            (res.archivedCount > 0 || latestRead.existed)
+          ) {
+            writeJsonAtomicSync(paths.dreamingStateFile, {
+              ...latestRead.state,
+              stateVersion: 2,
+              lastArchiveDate: todayDate,
+            } satisfies PersistedDreamingState)
+          }
+          return res
+        })
     return {
       processedSessions: 0,
       addedCount: 0,
@@ -1581,9 +1944,11 @@ export async function runIncrementalDreaming(
       growthProposalsCount: 0,
       blockedByTombstoneCount: 0,
       skippedSecondaryOnlySessions: 0,
+      skippedTrivialGreetingSessions: 0,
       stoppedByTokenBudget: false,
       consumedTokens: 0,
       remainingBacklogSessions: 0,
+      affectedItemIds: [],
     }
   }
 
@@ -1661,11 +2026,13 @@ export async function runIncrementalDreaming(
 
   const plannedBatches: SessionPlannedBatch[] = []
   const secondaryOnlyWatermarkAdvances: { sessionId: string; seq: number }[] = []
+  const trivialGreetingWatermarkAdvances: { sessionId: string; seq: number }[] = []
   const failedParseSessions: { sessionId: string; failedSeq: number }[] = []
   let totalDroppedInvalidOpCount = 0
   let partialTurnSlicedSessions = 0
   let skippedUnexaminedCandidateCount = 0
   let skippedSecondaryOnlySessions = 0
+  let skippedTrivialGreetingSessions = 0
   let stoppedByTokenBudget = false
   let consumedTokens = 0
 
@@ -1793,6 +2160,20 @@ export async function runIncrementalDreaming(
     }
 
     const effectiveIsSoloSession = session.isSoloSession ?? extracted.isSoloSession
+    // M2 Zero-LLM Phatic Greeting Gate: skip purely phatic greeting/ack increments without burning LLM calls.
+    // Strictly cap watermark at the last closed turn seq (`P1-02`) so any trailing unclosed substantive turn is preserved!
+    if (
+      !effectiveIsSoloSession &&
+      options.skipTrivialGreetingSessions &&
+      isTrivialGreetingOnlyTurns(extracted.primaryTurns, options.knownVocatives)
+    ) {
+      skippedTrivialGreetingSessions += 1
+      trivialGreetingWatermarkAdvances.push({
+        sessionId: session.sessionId,
+        seq: computeActionableClosedTurnSeq(extracted, effectiveSessionCeiling),
+      })
+      continue
+    }
     const sessionDate = session.sessionDate ?? todayDate
     // Derive shared-item visibility from the immutable `preExistingSharedIds` set so proof increments
     // never drop shared provenance, and recompute visibility AFTER async semantic lookup (`P1-02`)!
@@ -2950,6 +3331,7 @@ export async function runIncrementalDreaming(
             srcBucket.dirty = true
           }
 
+          mutatedInCommitIds.add(located.item.id)
           proofIncrementedCount += 1
           itemsMutated = true
         } else if (op.op === 'append_journal') {
@@ -3037,13 +3419,15 @@ export async function runIncrementalDreaming(
     }
 
     // Auto-archive invalidated items older than N days (`30` default per Spec §3.2.2) into `items/archive/*.md`
-    const archiveRes = archiveExpiredInvalidatedItemsSync({
-      agentId: options.agentId,
-      topology: options.topology,
-      cas: options.cas,
-      todayDate,
-      archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
-    })
+    const archiveRes = options.skipExpiredArchive
+      ? { archivedCount: 0 }
+      : archiveExpiredInvalidatedItemsSync({
+          agentId: options.agentId,
+          topology: options.topology,
+          cas: options.cas,
+          todayDate,
+          archiveAfterDays: options.archiveInvalidatedAfterDays ?? 30,
+        })
 
     // Regenerate derived synthesis pages (`CORE.md`, `cognition/self.md`, `cognition/worldview.md`, `cognition/relations/*.md`)
     // AND synchronously update `.snapshots/baseline/` inside the exact same commit (`Clair 2B Convention #1`)!
@@ -3087,10 +3471,19 @@ export async function runIncrementalDreaming(
     }
 
     // Persist updated `dreamedUpToSeq` session watermarks + failure retry backoff (`CR-P2-04`)
+    // Re-read strictly inside `commitSync` (`P1-01`): if a transient I/O error (e.g. Windows EBUSY) prevents
+    // reading existing watermarks, abort writing `dreaming_state.json` instead of clobbering intact history!
+    const latestRead = loadPersistedDreamingStateForWrite(paths.dreamingStateFile)
+    if (!latestRead.ok) {
+      throw latestRead.error instanceof Error
+        ? latestRead.error
+        : new Error(`Failed to read dreaming_state.json safely: ${String(latestRead.error)}`)
+    }
+    const latestPersisted = latestRead.state
     const now = Date.now()
-    const nextSessions = { ...persistedState.sessions }
+    const nextSessions = { ...latestPersisted.sessions }
     const nextFailed: Record<string, PersistedDreamFailureRecord> = {
-      ...(persistedState.failedAttempts ?? {}),
+      ...(latestPersisted.failedAttempts ?? {}),
     }
 
     for (const f of failedParseSessions) {
@@ -3113,6 +3506,13 @@ export async function runIncrementalDreaming(
         lastDreamedAt: now,
       }
     }
+    for (const s of trivialGreetingWatermarkAdvances) {
+      delete nextFailed[s.sessionId]
+      nextSessions[s.sessionId] = {
+        dreamedUpToSeq: Math.max(nextSessions[s.sessionId]?.dreamedUpToSeq ?? 0, s.seq),
+        lastDreamedAt: now,
+      }
+    }
     let committedSessions = 0
     for (const batch of plannedBatches) {
       if (deferredByManualEditSessionIds.has(batch.session.sessionId)) {
@@ -3129,10 +3529,50 @@ export async function runIncrementalDreaming(
       }
     }
 
+    const committedUpdatedItemsCount =
+      addedCount +
+      supersededCount +
+      proofIncrementedCount +
+      journalAppendedCount +
+      growthProposalsCount
+
+    const persistedOutcome: PersistedDreamingOutcomeSummary =
+      committedSessions > 0
+        ? {
+            lastCompletedAt: now,
+            processedSessions: committedSessions,
+            updatedItemsCount: committedUpdatedItemsCount,
+          }
+        : {
+            ...(latestPersisted.lastCompletedAt !== undefined
+              ? { lastCompletedAt: latestPersisted.lastCompletedAt }
+              : {}),
+            ...(latestPersisted.lastProcessedSessions !== undefined
+              ? { processedSessions: latestPersisted.lastProcessedSessions }
+              : {}),
+            ...(latestPersisted.lastUpdatedItemsCount !== undefined
+              ? { updatedItemsCount: latestPersisted.lastUpdatedItemsCount }
+              : {}),
+          }
+    const nextArchiveDate = !options.skipExpiredArchive
+      ? todayDate
+      : latestPersisted.lastArchiveDate
+
     writeJsonAtomicSync(paths.dreamingStateFile, {
+      stateVersion: 2,
       sessions: nextSessions,
       ...(Object.keys(nextFailed).length > 0 ? { failedAttempts: nextFailed } : {}),
       lastRunAt: now,
+      ...(persistedOutcome.lastCompletedAt !== undefined
+        ? { lastCompletedAt: persistedOutcome.lastCompletedAt }
+        : {}),
+      ...(persistedOutcome.processedSessions !== undefined
+        ? { lastProcessedSessions: persistedOutcome.processedSessions }
+        : {}),
+      ...(persistedOutcome.updatedItemsCount !== undefined
+        ? { lastUpdatedItemsCount: persistedOutcome.updatedItemsCount }
+        : {}),
+      ...(nextArchiveDate ? { lastArchiveDate: nextArchiveDate } : {}),
     } satisfies PersistedDreamingState)
 
     const remainingBacklogSessions =
@@ -3152,12 +3592,15 @@ export async function runIncrementalDreaming(
       growthProposalsCount,
       blockedByTombstoneCount,
       skippedSecondaryOnlySessions,
+      skippedTrivialGreetingSessions,
       stoppedByTokenBudget,
       consumedTokens,
       droppedInvalidOpCount: totalDroppedInvalidOpCount,
       failedParseCount: failedParseSessions.length,
       remainingBacklogSessions,
       sharedFactsMutated: Boolean(docsByCategory.get('shared_facts')?.dirty),
+      affectedItemIds: [...mutatedInCommitIds],
+      ...(committedSessions > 0 ? { completedAt: now } : {}),
     }
   })
 }

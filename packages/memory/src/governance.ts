@@ -2307,6 +2307,22 @@ export function archiveExpiredInvalidatedItemsSync(options: {
     const activeFilePath = paths.itemFiles[cat]
     if (!existsSync(activeFilePath)) continue
 
+    // Use hash-preserving `cas.peek()` for read-only scanning (`P2-10`) so zero-archive sweeps
+    // never advance CAS baseline hashes and swallow pending external manual edits!
+    const peekedActive = options.cas.peek(activeFilePath)
+    const peekedDoc = parseAtomicDocument(peekedActive.content)
+    let hasExpired = false
+    for (const node of peekedDoc.nodes) {
+      if (node.kind === 'atomic' && node.item.invalidAt) {
+        const ageDays = daysBetweenIsoDates(node.item.invalidAt, options.todayDate)
+        if (ageDays !== null && ageDays >= thresholdDays) {
+          hasExpired = true
+          break
+        }
+      }
+    }
+    if (!hasExpired) continue
+
     const curActive = options.cas.read(activeFilePath)
     const activeDoc = parseAtomicDocument(curActive.content)
     const toArchive: AtomicMemoryItem[] = []

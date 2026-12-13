@@ -39,6 +39,11 @@
     min-width: 0;
   }
 
+  .modelSelect {
+    max-width: min(18rem, 100%);
+    text-overflow: ellipsis;
+  }
+
   /* ── Status strips & subtle notes ── */
   .statusStrip {
     display: flex;

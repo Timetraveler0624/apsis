@@ -1087,11 +1087,47 @@ describe('Settings Section 4 — MemoryDefaultsSection', () => {
 
       // Subtle Memory page note renders
       expect(container.textContent).toContain(tZh('settings.memory.pageLinkNote'))
+      // M2: Auto-dreaming description states ~30-minute idle cadence without extra frequency knobs
+      expect(container.textContent).toContain('30 分钟')
+
+      // M2: Organizer model selector lives inline in MemoryDefaultsSection and stays in sync with ModelsSection
+      const memoryOrganizerSelect = container.querySelector(
+        '[data-testid="settings-memory-organizer-model"]',
+      )!
+      expect(memoryOrganizerSelect).not.toBeNull()
+      expect(memoryOrganizerSelect.options.find(o => o.selected)?.value).toBe(
+        'deepseek-official::deepseek-chat',
+      )
+
+      // Switch to follow-default -> empty option displays effective fallback model name cleanly
+      await act(async () => {
+        changeSelectValue(memoryOrganizerSelect, '')
+        await flushMicrotasks()
+      })
+      expect(adapter.models.state.getSnapshot().auxiliarySlots.organizer.configured).toBeNull()
+      const defaultOpt = memoryOrganizerSelect.querySelector('option[value=""]')!
+      expect(defaultOpt.textContent).toContain('跟随默认主模型')
+      expect(defaultOpt.textContent).toContain('DeepSeek Chat')
+
+      // Switch to explicit lightweight model -> updates shared organizer slot
+      await act(async () => {
+        changeSelectValue(memoryOrganizerSelect, 'openai::gpt-4.1-mini')
+        await flushMicrotasks()
+      })
+      expect(adapter.models.state.getSnapshot().auxiliarySlots.organizer.configured).toEqual({
+        provider: 'openai',
+        model: 'gpt-4.1-mini',
+      })
 
       // Self-cognition & growth model now lives in ModelsSection alongside organizer & judge
       act(() => {
         root.render(createElement(ModelsSection, { adapter, t: tZh }))
       })
+      // Shared organizer slot reflects the exact selection made on the Memory tab
+      const modelsOrganizerSelect = container.querySelector('[data-testid="aux-slot-organizer"]')!
+      expect(modelsOrganizerSelect.options.find(o => o.selected)?.value).toBe(
+        'openai::gpt-4.1-mini',
+      )
       const customModeBtn = container
         .querySelector('[data-testid="settings-memory-self-model"]')!
         .querySelectorAll('button[role="radio"]')

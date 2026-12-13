@@ -343,6 +343,8 @@ export interface ParsedMemoryRecallItem {
   readonly sinceDate: string
   readonly sourceKind: ParsedMemorySourceKind
   readonly category: ParsedMemoryCategory
+  /** True when the raw source carried an explicit valid category (false on legacy/malformed fallback). */
+  readonly categoryExplicit?: boolean
 }
 
 export interface ParsedMemoryRecallReference {
@@ -431,12 +433,13 @@ export function parseMemoryRecallSource(source: unknown): ParsedMemoryRecall | n
           ? (rawSourceKind as ParsedMemorySourceKind)
           : 'session'
       const rawCategory = entry.category
-      const category: ParsedMemoryCategory =
+      const categoryExplicit =
         typeof rawCategory === 'string' &&
         VALID_MEMORY_CATEGORIES.has(rawCategory as ParsedMemoryCategory)
-          ? (rawCategory as ParsedMemoryCategory)
-          : 'facts_and_prefs'
-      items.push({ itemId, sinceDate, sourceKind, category })
+      const category: ParsedMemoryCategory = categoryExplicit
+        ? (rawCategory as ParsedMemoryCategory)
+        : 'facts_and_prefs'
+      items.push({ itemId, sinceDate, sourceKind, category, categoryExplicit })
     }
   }
 

@@ -574,7 +574,10 @@ describe('M2 Dreaming Trigger Strategy, Greeting Fast-Path & Persisted Outcome',
     // P1-02: Turn 1 greeting closed at seq 4 + Turn 2 substantive unclosed open turn ending at seq 8 -> watermark MUST stop at seq 4!
     {
       const root = makeSandbox('p1-02-unclosed')
-      const topology = createMemoryTopology(join(root, 'memory'))
+      const topology = createMemoryTopology({
+        memoryRootDir: join(root, 'memory'),
+        externalIndexRootDir: join(root, 'cache', 'memory-index'),
+      })
       const cas = new CasFileStore()
       const llmCalled = { count: 0 }
       const events = [

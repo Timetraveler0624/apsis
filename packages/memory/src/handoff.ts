@@ -427,6 +427,8 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     sections.push(
       [
         '### Memory Recall & Tool Discipline',
+        '- Treat `<apsis-memory-snapshot>` and `<apsis-memory-recall>` as quiet lived background: weave relevant details in naturally only when they genuinely help the current message, and quietly ignore loosely related items on unrelated coding or casual turns.',
+        '- Never speak like a database lookup (avoid "my memory only stores...", "no record in memory", or citing `m_...` IDs to the user); if you do not know a detail, simply say so naturally in your own voice.',
         '- Automatic memory recall runs before EVERY user turn and injects any matching items in `<apsis-memory-recall>`. If a turn has NO `<apsis-memory-recall>` block (and no `status="timeout"`), automatic recall ALREADY checked your memory and found nothing new matching this message—answer directly without probing memory.',
         '- NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall status="timeout">` is present, `<apsis-memory-recall omitted="N">` shows `N > 0`, or the user explicitly asks to search a different proper noun/topic not already surfaced.',
         '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',

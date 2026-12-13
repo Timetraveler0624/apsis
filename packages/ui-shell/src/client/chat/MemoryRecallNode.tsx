@@ -1,14 +1,20 @@
-import { memo, type ReactNode, useId, useMemo, useState } from 'react'
+import { memo, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   createShellTranslator,
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
 import {
+  resolveSessionMemoryView,
+  type ApsisMemoryClientLike,
+  type ApsisStoreHooks,
+} from './apsis-stores.js'
+import {
   extractRecallPreviewsFromContent,
   parseMemoryRecallSource,
   type ParsedMemoryCategory,
   type ParsedMemoryRecall,
+  type ParsedMemoryRecallItem,
   type ParsedMemorySourceKind,
 } from './process-model.js'
 import {
@@ -20,6 +26,52 @@ import styles from './MemoryRecallNode.module.css'
 
 const MAX_FALLBACK_TEXT_CHARS = 20_000
 const MAX_CATALOG_ENTRIES = 200
+const MAX_REMEMBERED_FORGOTTEN_RECALLS = 500
+
+type RecallForgetOutcomeStatus = 'forgotten' | 'not_found'
+
+/**
+ * Bounded session-lifetime UI cache of forgotten recalled items keyed by
+ * `(agentId, scope, itemId, preview)` so historical recall cards keep their
+ * forgotten state across virtual-list unmounts / tab switches (`M3 P2-04`).
+ */
+const rememberedForgottenRecalls = new Map<string, RecallForgetOutcomeStatus>()
+
+function buildRecallItemStateKey(
+  agentId: string,
+  category: ParsedMemoryCategory,
+  itemId: string,
+  preview?: string,
+): string {
+  const scope = category === 'shared_facts' ? 'shared' : 'agent'
+  return `${agentId}::${scope}::${category}::${itemId}::${(preview ?? '').trim()}`
+}
+
+function recordRememberedForgottenRecall(key: string, status: RecallForgetOutcomeStatus): void {
+  if (rememberedForgottenRecalls.has(key)) {
+    rememberedForgottenRecalls.delete(key)
+  }
+  rememberedForgottenRecalls.set(key, status)
+  while (rememberedForgottenRecalls.size > MAX_REMEMBERED_FORGOTTEN_RECALLS) {
+    const oldest = rememberedForgottenRecalls.keys().next().value
+    if (oldest === undefined) break
+    rememberedForgottenRecalls.delete(oldest)
+  }
+}
+
+export function clearForgottenRecallUiCacheForTest(): void {
+  rememberedForgottenRecalls.clear()
+}
+
+function isForgetTextMismatchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { readonly code?: unknown; readonly message?: unknown }
+  if (rec.code === 'APSIS_MEMORY_FORGET_TEXT_MISMATCH') return true
+  if (typeof rec.message === 'string' && rec.message.includes('APSIS_MEMORY_FORGET_TEXT_MISMATCH')) {
+    return true
+  }
+  return false
+}
 
 const SOURCE_KIND_KEYS: Readonly<Record<ParsedMemorySourceKind, ApsisShellLocaleKey>> = {
   session: 'chat.recall.source.session',
@@ -91,6 +143,15 @@ export interface ApsisMemoryRecallCardProps {
   readonly recall: ParsedMemoryRecall
   /** Optional per-itemId text previews (extracted via `extractRecallPreviewsFromContent`). */
   readonly previews?: ReadonlyMap<string, string>
+  /**
+   * Optional per-item forget handler (enables inline 2-click confirm forget per recalled row).
+   * Receives both the parsed item provenance and the exact visible `expectedText` preview so
+   * the backend rejects stale deletes if the item was edited in place (`M3 P1-02`).
+   */
+  readonly onForgetItem?: (
+    item: ParsedMemoryRecallItem,
+    expectedText: string,
+  ) => Promise<unknown> | void
   readonly defaultOpen?: boolean
   readonly t?: ShellTranslate
   readonly className?: string
@@ -99,6 +160,7 @@ export interface ApsisMemoryRecallCardProps {
 export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
   recall,
   previews,
+  onForgetItem,
   defaultOpen = false,
   t: providedT,
   className,
@@ -106,13 +168,143 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
   const [open, setOpen] = useState(defaultOpen)
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null)
+  const [forgettingKeys, setForgettingKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [forgottenStates, setForgottenStates] = useState<
+    Readonly<Record<string, RecallForgetOutcomeStatus>>
+  >(() => {
+    const initial: Record<string, RecallForgetOutcomeStatus> = {}
+    for (const item of recall.items) {
+      const k = buildRecallItemStateKey(
+        recall.agentId,
+        item.category,
+        item.itemId,
+        previews?.get(item.itemId),
+      )
+      const cached = rememberedForgottenRecalls.get(k)
+      if (cached) initial[k] = cached
+    }
+    return initial
+  })
+  const [forgetErrors, setForgetErrors] = useState<Readonly<Record<string, string>>>({})
+  const isMountedRef = useRef(true)
   const panelId = useId()
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
+
+  // Reset pending inline confirmation and hydrate persisted forgotten states when card items/scope change (`P2-03`, `P2-04`).
+  const recallItemsKey = useMemo(
+    () =>
+      `${recall.agentId}:${recall.items
+        .map(i => `${i.category}:${i.itemId}:${(previews?.get(i.itemId) ?? '').trim()}`)
+        .join('|')}`,
+    [recall.agentId, recall.items, previews],
+  )
+  useEffect(() => {
+    setConfirmingKey(null)
+    setForgottenStates(prev => {
+      let changed = false
+      const next = { ...prev }
+      for (const item of recall.items) {
+        const k = buildRecallItemStateKey(
+          recall.agentId,
+          item.category,
+          item.itemId,
+          previews?.get(item.itemId),
+        )
+        const cached = rememberedForgottenRecalls.get(k)
+        if (cached && next[k] !== cached) {
+          next[k] = cached
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [open, recallItemsKey, recall.agentId, recall.items, previews])
+
+  const handleConfirmForget = useCallback(
+    async (item: ParsedMemoryRecallItem, expectedText: string, itemKey: string): Promise<void> => {
+      if (!onForgetItem) return
+      setConfirmingKey(prev => (prev === itemKey ? null : prev))
+      setForgettingKeys(prev => {
+        if (prev.has(itemKey)) return prev
+        const next = new Set(prev)
+        next.add(itemKey)
+        return next
+      })
+      setForgetErrors(prev => {
+        if (!Object.prototype.hasOwnProperty.call(prev, itemKey)) return prev
+        const next = { ...prev }
+        delete next[itemKey]
+        return next
+      })
+      try {
+        const result = await onForgetItem(item, expectedText)
+        const outcome: RecallForgetOutcomeStatus =
+          result &&
+          typeof result === 'object' &&
+          'found' in result &&
+          (result as { readonly found?: unknown }).found === false
+            ? 'not_found'
+            : 'forgotten'
+        recordRememberedForgottenRecall(itemKey, outcome)
+        if (!isMountedRef.current) return
+        setForgottenStates(prev =>
+          prev[itemKey] === outcome ? prev : { ...prev, [itemKey]: outcome },
+        )
+      } catch (err) {
+        if (!isMountedRef.current) return
+        const msg = isForgetTextMismatchError(err)
+          ? t('chat.recall.forgetTextMismatch')
+          : err instanceof Error && err.message.trim().length > 0
+            ? err.message.trim()
+            : t('chat.recall.forgetError')
+        setForgetErrors(prev => ({ ...prev, [itemKey]: msg }))
+      } finally {
+        if (isMountedRef.current) {
+          setForgettingKeys(prev => {
+            if (!prev.has(itemKey)) return prev
+            const next = new Set(prev)
+            next.delete(itemKey)
+            return next
+          })
+        }
+      }
+    },
+    [onForgetItem, t],
+  )
+
+  const resolveItemForgetStatus = (
+    item: ParsedMemoryRecallItem,
+  ): RecallForgetOutcomeStatus | undefined => {
+    const k = buildRecallItemStateKey(
+      recall.agentId,
+      item.category,
+      item.itemId,
+      previews?.get(item.itemId),
+    )
+    return forgottenStates[k] ?? rememberedForgottenRecalls.get(k)
+  }
+
+  const activeItemCount =
+    recall.items.length > 0
+      ? recall.items.filter(item => resolveItemForgetStatus(item) === undefined).length
+      : recall.totalCount
+  const allItemsForgotten =
+    !recall.timedOut && recall.items.length > 0 && activeItemCount === 0
 
   const headerText = recall.timedOut
     ? t('chat.recall.timeout')
-    : recall.totalCount === 1
-      ? t('chat.recall.headerSingle')
-      : t('chat.recall.header', { count: recall.totalCount })
+    : allItemsForgotten
+      ? t('chat.recall.allForgotten')
+      : activeItemCount === 1
+        ? t('chat.recall.headerSingle')
+        : t('chat.recall.header', { count: activeItemCount })
 
   const hasDetails =
     recall.items.length > 0 || recall.itemIds.length > 0 || recall.references.length > 0
@@ -125,7 +317,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
       data-apsis-memory-recall="true"
       data-open={open ? 'true' : 'false'}
       data-timed-out={recall.timedOut ? 'true' : 'false'}
-      data-recall-count={recall.totalCount}
+      data-recall-count={activeItemCount}
     >
       <button
         type="button"
@@ -165,18 +357,119 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
             <ul className={styles.itemList}>
               {recall.items.map(item => {
                 const preview = previews?.get(item.itemId)
+                const itemKey = buildRecallItemStateKey(
+                  recall.agentId,
+                  item.category,
+                  item.itemId,
+                  preview,
+                )
+                const forgetStatus = forgottenStates[itemKey] ?? rememberedForgottenRecalls.get(itemKey)
+                const isForgetting = forgettingKeys.has(itemKey)
+                const isConfirming = confirmingKey === itemKey
+                const forgetError = forgetErrors[itemKey]
+                // Destructive forget requires complete provenance (`agentId`, explicit valid `category`,
+                // and visible `preview` text for optimistic backend text verification: `P1-02`, `P2-02`).
+                const itemCanForget = Boolean(
+                  onForgetItem &&
+                    !recall.timedOut &&
+                    recall.agentId.length > 0 &&
+                    item.categoryExplicit !== false &&
+                    preview &&
+                    preview.trim().length > 0,
+                )
+                if (forgetStatus) {
+                  return (
+                    <li
+                      key={itemKey}
+                      className={`${styles.itemRow} ${styles.forgottenRow}`}
+                      data-recall-item-id={item.itemId}
+                      data-recall-item-forgotten={forgetStatus === 'forgotten' ? 'true' : undefined}
+                      data-recall-item-not-found={forgetStatus === 'not_found' ? 'true' : undefined}
+                    >
+                      <p className={styles.forgottenText}>
+                        {forgetStatus === 'not_found'
+                          ? t('chat.recall.forgetNotFound')
+                          : t('chat.recall.forgotten')}
+                      </p>
+                    </li>
+                  )
+                }
                 return (
-                  <li key={item.itemId} className={styles.itemRow} data-recall-item-id={item.itemId}>
+                  <li key={itemKey} className={styles.itemRow} data-recall-item-id={item.itemId}>
                     <div className={styles.itemMeta}>
-                      <span className={styles.badge}>{t(SOURCE_KIND_KEYS[item.sourceKind])}</span>
-                      <span className={styles.categoryBadge}>{t(CATEGORY_KEYS[item.category])}</span>
-                      {item.sinceDate ? (
-                        <span className={styles.dateText}>
-                          {t('chat.recall.sinceDate', { date: item.sinceDate })}
-                        </span>
+                      <div className={styles.itemMetaTags}>
+                        <span className={styles.badge}>{t(SOURCE_KIND_KEYS[item.sourceKind])}</span>
+                        <span className={styles.categoryBadge}>{t(CATEGORY_KEYS[item.category])}</span>
+                        {item.sinceDate ? (
+                          <span className={styles.dateText}>
+                            {t('chat.recall.sinceDate', { date: item.sinceDate })}
+                          </span>
+                        ) : null}
+                      </div>
+                      {itemCanForget ? (
+                        <div className={styles.itemActions}>
+                          {isConfirming ? (
+                            <>
+                              <button
+                                type="button"
+                                className={styles.forgetConfirmBtn}
+                                disabled={isForgetting}
+                                data-recall-forget-confirm={item.itemId}
+                                onClick={() => {
+                                  void handleConfirmForget(item, preview!, itemKey)
+                                }}
+                              >
+                                {t('chat.recall.forgetConfirm')}
+                              </button>
+                              <button
+                                type="button"
+                                className={styles.forgetCancelBtn}
+                                disabled={isForgetting}
+                                data-recall-forget-cancel={item.itemId}
+                                onClick={() => {
+                                  setConfirmingKey(null)
+                                }}
+                              >
+                                {t('chat.recall.forgetCancel')}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className={styles.forgetBtn}
+                              disabled={isForgetting}
+                              aria-busy={isForgetting ? 'true' : undefined}
+                              data-recall-forget-btn={item.itemId}
+                              onClick={() => {
+                                setForgetErrors(prev => {
+                                  if (!Object.prototype.hasOwnProperty.call(prev, itemKey)) {
+                                    return prev
+                                  }
+                                  const next = { ...prev }
+                                  delete next[itemKey]
+                                  return next
+                                })
+                                setConfirmingKey(itemKey)
+                              }}
+                            >
+                              {isForgetting
+                                ? t('chat.recall.forgetting')
+                                : t('chat.recall.forget')}
+                            </button>
+                          )}
+                        </div>
                       ) : null}
                     </div>
                     {preview ? <p className={styles.previewText}>{preview}</p> : null}
+                    {forgetError ? (
+                      <p
+                        className={styles.forgetError}
+                        role="alert"
+                        data-recall-forget-error={item.itemId}
+                      >
+                        {forgetError}
+                      </p>
+                    ) : null}
                   </li>
                 )
               })}
@@ -744,17 +1037,31 @@ export interface ApsisContextNodeSlotProps {
     readonly kind: 'context'
     readonly data: GenericContextNodeDataLike
   }
+  /** Host session ID injected by DSH `conversation.chat.node` (`scope: 'session'`). */
+  readonly sessionId?: string
   readonly t?: (key: string, params?: Record<string, unknown>) => string
+}
+
+export interface ApsisContextNodeSlotOptions {
+  /** Optional lazy accessor for `@apsis-ai/memory` client, enabling per-item forget in recall cards. */
+  readonly getMemoryClient?: () => ApsisMemoryClientLike | undefined
+  /** Optional reactive Apsis store hooks for live session write-permission checks (`M3 P1-01`). */
+  readonly hooks?: Pick<ApsisStoreHooks, 'useMemory'>
 }
 
 export function createApsisContextNodeSlot(
   resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
+  options?: ApsisContextNodeSlotOptions,
 ): (props: ApsisContextNodeSlotProps) => ReactNode {
+  const useMemoryHook = options?.hooks?.useMemory
   return memo(function ApsisContextNodeSlot({
     node,
+    sessionId,
     t: slotT,
   }: ApsisContextNodeSlotProps): ReactNode {
     const t = resolveT(slotT)
+    // Hook identity is fixed per factory instance (never conditional across renders).
+    const liveMemorySnapshot = useMemoryHook ? useMemoryHook() : undefined
     const data = node?.data
     const srcKind =
       data?.source && typeof data.source === 'object'
@@ -763,7 +1070,8 @@ export function createApsisContextNodeSlot(
     const isSilentInternalNotice =
       isStatelessTriggerAnchorSource(data?.source) ||
       srcKind === 'apsis:btw-context' ||
-      srcKind === 'apsis:btw-promoted'
+      srcKind === 'apsis:btw-promoted' ||
+      srcKind === 'apsis:memory-recall-redacted'
     const triggerWake = useMemo(() => parseApsisTriggerWakeSource(data?.source), [data?.source])
     const triggerWakeFallbackText = useMemo(() => {
       if (!triggerWake || !Array.isArray(data?.content)) return undefined
@@ -779,6 +1087,60 @@ export function createApsisContextNodeSlot(
     const previews = useMemo(
       () => (recall ? extractRecallPreviewsFromContent(data?.content) : undefined),
       [recall, data?.content],
+    )
+    const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+    const memoryClient = options?.getMemoryClient?.()
+    const effectiveSnapshot =
+      liveMemorySnapshot !== undefined
+        ? liveMemorySnapshot
+        : memoryClient?.store?.getSnapshot?.() ?? null
+    const sessionWritable = useMemo(() => {
+      // Enforce session write permission (`M3 P1-01`): require explicit `sessionId` AND writable session state
+      // so `readonly` forks, group chats, `incognito`, and `pendingDelete` sessions never bypass write gates.
+      if (!cleanSessionId) return false
+      if (!effectiveSnapshot) return false
+      if (effectiveSnapshot.enabled === false) return false
+      const resolved = resolveSessionMemoryView({
+        sessionId: cleanSessionId,
+        sessionBlank: false,
+        memorySnapshot: effectiveSnapshot,
+      })
+      return (
+        resolved.availability === 'ready' &&
+        resolved.mode === 'write' &&
+        !resolved.isPendingDelete &&
+        !resolved.isForkReadonly
+      )
+    }, [cleanSessionId, effectiveSnapshot])
+
+    const canForget = Boolean(
+      recall &&
+        !recall.timedOut &&
+        recall.agentId.length > 0 &&
+        sessionWritable &&
+        memoryClient &&
+        typeof memoryClient.forgetItem === 'function',
+    )
+    const handleForgetRecallItem = useCallback(
+      async (item: ParsedMemoryRecallItem, expectedText: string): Promise<unknown> => {
+        const client = options?.getMemoryClient?.()
+        if (!client || typeof client.forgetItem !== 'function') {
+          throw new Error('apsisMemoryClient.forgetItem unavailable')
+        }
+        if (!cleanSessionId) {
+          throw new Error('Cannot forget memory from recall card without sessionId')
+        }
+        if (!recall?.agentId) {
+          throw new Error('Cannot forget memory from recall card without agentId')
+        }
+        return client.forgetItem(item.itemId, {
+          agentId: recall.agentId,
+          scope: item.category === 'shared_facts' ? 'shared' : 'agent',
+          sessionId: cleanSessionId,
+          expectedText,
+        })
+      },
+      [recall?.agentId, cleanSessionId],
     )
 
     if (isSilentInternalNotice) {
@@ -797,7 +1159,14 @@ export function createApsisContextNodeSlot(
     }
 
     if (recall) {
-      return <ApsisMemoryRecallCard recall={recall} previews={previews} t={t} />
+      return (
+        <ApsisMemoryRecallCard
+          recall={recall}
+          previews={previews}
+          onForgetItem={canForget ? handleForgetRecallItem : undefined}
+          t={t}
+        />
+      )
     }
 
     return <ApsisContextFallbackRow data={data ?? {}} t={t} />

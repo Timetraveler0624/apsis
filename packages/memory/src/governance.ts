@@ -2110,11 +2110,25 @@ export function executeSessionMemoryCascadeSync(options: {
 
 // --- 4. Explicit-Only `.forgotten.jsonl` Tombstone Forget (`Spec §5.4.3`) ---
 
+export class ForgetItemTextMismatchError extends Error {
+  readonly code = 'APSIS_MEMORY_FORGET_TEXT_MISMATCH' as const
+  readonly statusCode = 409 as const
+  readonly itemId: string
+  constructor(itemId: string) {
+    super(
+      `[apsis-memory] Memory item "${itemId}" has been edited since it was shown; reload the latest memory content before forgetting.`,
+    )
+    this.name = 'ForgetItemTextMismatchError'
+    this.itemId = itemId
+  }
+}
+
 export function executeExplicitForgetItemSync(options: {
   readonly agentId: string
   readonly itemId: string
   readonly scope?: 'agent' | 'shared'
   readonly reason?: string
+  readonly expectedText?: string
   readonly topology: MemoryStorageTopology
   readonly cas: CasFileStore
   readonly sharePublicFacts: boolean
@@ -2199,6 +2213,16 @@ export function executeExplicitForgetItemSync(options: {
       agentId: options.agentId,
       refreshedDerivedPages: [],
     }
+  }
+
+  // Optimistic content verification (`M3 P1-02`): prevent a stale historical recall card from deleting
+  // (and tombstoning) an in-place edited newer version of the same `m_...` item!
+  if (
+    typeof options.expectedText === 'string' &&
+    options.expectedText.trim().length > 0 &&
+    foundItem.text.trim() !== options.expectedText.trim()
+  ) {
+    throw new ForgetItemTextMismatchError(foundItem.id)
   }
 
   const isSharedFact = resolve(hitFilePath) === resolve(options.topology.sharedFactsFile)

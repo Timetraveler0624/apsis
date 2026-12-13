@@ -531,6 +531,7 @@ export interface ApsisMemoryService {
       readonly scope?: 'agent' | 'shared'
       readonly sessionId?: string
       readonly reason?: string
+      readonly expectedText?: string
     },
   ): Promise<ForgetItemResult>
   archiveExpiredItems(options?: {
@@ -7464,6 +7465,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         itemId,
         ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
+        ...(opts?.expectedText ? { expectedText: opts.expectedText } : {}),
         topology,
         cas,
         sharePublicFacts,
@@ -10336,6 +10338,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           ...(req.scope ? { scope: req.scope } : {}),
           ...(req.sessionId ? { sessionId: req.sessionId } : {}),
           ...(req.reason ? { reason: req.reason } : {}),
+          ...(req.expectedText ? { expectedText: req.expectedText } : {}),
         })
       }
       case 'list_session_items': {

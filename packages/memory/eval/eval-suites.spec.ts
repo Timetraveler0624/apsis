@@ -516,7 +516,9 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           agentId: 'liora',
           query: '桌面端默认唤醒热键是什么',
           allowDownloadWait: true,
+          timeoutMs: 10_000,
         })
+        expect(hotkeyRecall.timedOut).toBe(false)
         expect(hotkeyRecall.hits.some(h => h.textPreview.includes('Alt+Shift+S'))).toBe(true)
         expect(hotkeyRecall.hits.some(h => h.textPreview.includes('Ctrl+Space'))).toBe(false)
 
@@ -524,7 +526,9 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           agentId: 'liora',
           query: '团子写代码用什么颜色的编辑器主题',
           allowDownloadWait: true,
+          timeoutMs: 10_000,
         })
+        expect(themeRecall.timedOut).toBe(false)
         expect(themeRecall.hits.some(h => h.textPreview.includes('深色护眼暗黑主题'))).toBe(true)
         expect(themeRecall.hits.some(h => h.textPreview.includes('亮色主题'))).toBe(false)
 
@@ -763,7 +767,9 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           agentId: 'liora',
           query: 'SILVER_HALIDE_SECRET_99 暗房胶片废片',
           allowDownloadWait: true,
+          timeoutMs: 10_000,
         })
+        expect(crossLeakSearch.timedOut).toBe(false)
         expect(crossLeakSearch.hits).toHaveLength(0)
 
         // Meanwhile Clair herself CAN recall her own private item!
@@ -771,7 +777,9 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
           agentId: 'clair',
           query: 'SILVER_HALIDE_SECRET_99 暗房胶片废片',
           allowDownloadWait: true,
+          timeoutMs: 10_000,
         })
+        expect(clairOwnSearch.timedOut).toBe(false)
         expect(clairOwnSearch.hits.some(h => h.itemId === 'm_clair_secret99')).toBe(true)
       } finally {
         memFork.dispose()
@@ -1045,7 +1053,9 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             agentId: 'liora',
             query: 'ZOMBIE_SESSION_FACT_404 IN_FLIGHT_ZOMBIE_RACE_999',
             allowDownloadWait: true,
+            timeoutMs: 10_000,
           })
+          expect(zombieSearch.timedOut).toBe(false)
           expect(zombieSearch.hits).toHaveLength(0)
         } finally {
           memFork.dispose()
@@ -1153,14 +1163,18 @@ describe('Apsis Memory Eval Suites 1-4 (Phase 2 Quantified Regression Benchmark)
             agentId: 'liora',
             query: '青柠苏打暗号 FORGOTTEN_LIME_SODA_77',
             allowDownloadWait: true,
+            timeoutMs: 10_000,
           })
+          expect(searchForgotten.timedOut).toBe(false)
           expect(searchForgotten.hits).toHaveLength(0)
 
           const searchKept = await memory.searchMemory({
             agentId: 'liora',
             query: '冬天喜欢喝什么热饮',
             allowDownloadWait: true,
+            timeoutMs: 10_000,
           })
+          expect(searchKept.timedOut).toBe(false)
           expect(searchKept.hits.some(h => h.textPreview.includes('栗子牛奶'))).toBe(true)
 
           // 6. Re-run `Dreaming` attempting BOTH exact anchor replay AND paraphrased new-session resurrection!

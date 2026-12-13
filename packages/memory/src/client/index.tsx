@@ -79,6 +79,7 @@ export interface ApsisMemoryClientService {
       readonly scope?: 'agent' | 'shared'
       readonly sessionId?: string
       readonly reason?: string
+      readonly expectedText?: string
     },
   ): Promise<ForgetItemResult>
   listSessionItems(
@@ -280,6 +281,7 @@ export function apply(ctx: Context): () => void {
         ...(opts?.scope ? { scope: opts.scope } : {}),
         ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
         ...(opts?.reason ? { reason: opts.reason } : {}),
+        ...(opts?.expectedText ? { expectedText: opts.expectedText } : {}),
       }),
     listSessionItems: (sessionId, opts) =>
       invokeAction<readonly SessionMemoryItemSummary[]>(

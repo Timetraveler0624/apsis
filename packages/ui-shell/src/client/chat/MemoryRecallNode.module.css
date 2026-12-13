@@ -113,7 +113,108 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     gap: var(--apsis-chip-gap);
+  }
+
+  .itemMetaTags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    min-width: 0;
+  }
+
+  .itemActions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    flex: none;
+    margin-left: auto;
+  }
+
+  .forgetBtn,
+  .forgetConfirmBtn,
+  .forgetCancelBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .forgetBtn {
+    color: var(--apsis-text-faint);
+  }
+
+  .forgetBtn:hover:not(:disabled),
+  .forgetBtn:focus-visible {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-dim);
+  }
+
+  .forgetConfirmBtn {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+  }
+
+  .forgetConfirmBtn:hover:not(:disabled),
+  .forgetConfirmBtn:focus-visible {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-danger);
+  }
+
+  .forgetCancelBtn {
+    color: var(--apsis-text-muted);
+  }
+
+  .forgetCancelBtn:hover:not(:disabled),
+  .forgetCancelBtn:focus-visible {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-dim);
+  }
+
+  .forgetBtn:focus-visible,
+  .forgetConfirmBtn:focus-visible,
+  .forgetCancelBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .forgetBtn:disabled,
+  .forgetConfirmBtn:disabled,
+  .forgetCancelBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .forgottenRow {
+    opacity: var(--apsis-disabled-opacity);
+  }
+
+  .forgottenText {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+  }
+
+  .forgetError {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-danger);
+    overflow-wrap: anywhere;
   }
 
   .badge {
@@ -325,7 +426,10 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .chevron {
+    .chevron,
+    .forgetBtn,
+    .forgetConfirmBtn,
+    .forgetCancelBtn {
       transition-duration: 0ms;
     }
   }

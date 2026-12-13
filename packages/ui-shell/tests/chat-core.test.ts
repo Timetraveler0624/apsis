@@ -1063,12 +1063,14 @@ describe('parseMemoryRecallSource & content preview extraction', () => {
           sinceDate: '2026-11-20',
           sourceKind: 'session',
           category: 'facts_and_prefs',
+          categoryExplicit: true,
         },
         {
           itemId: 'm_002',
           sinceDate: '2026-11-25',
           sourceKind: 'manual',
           category: 'shared_facts',
+          categoryExplicit: true,
         },
       ],
       references: [

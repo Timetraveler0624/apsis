@@ -297,7 +297,10 @@ export function registerBatch1ChatSlots(
   const ApsisSidebarBrandMarkSlot = createApsisSidebarBrandMarkSlot()
   const ApsisSidebarBrandNameSlot = createApsisSidebarBrandNameSlot()
   const ApsisTurnProcessSlot = createApsisTurnProcessSlot(resolveT)
-  const ApsisContextNodeSlot = createApsisContextNodeSlot(resolveT)
+  const ApsisContextNodeSlot = createApsisContextNodeSlot(resolveT, {
+    getMemoryClient: () => getClients().memory,
+    hooks,
+  })
   const ApsisInputAttachSlot = createApsisInputAttachSlot(resolveT)
   const ApsisComposerFxBridge = createApsisComposerFxBridge(
     resolveT,

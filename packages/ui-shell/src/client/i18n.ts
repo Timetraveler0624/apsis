@@ -105,6 +105,15 @@ export const APSIS_SHELL_ZH = {
   'chat.recall.truncated': '已按上下文预算截断',
   'chat.recall.toggle.expand': '展开召回详情',
   'chat.recall.toggle.collapse': '收起召回详情',
+  'chat.recall.forget': '遗忘',
+  'chat.recall.forgetConfirm': '确认遗忘？',
+  'chat.recall.forgetCancel': '取消',
+  'chat.recall.forgetting': '遗忘中…',
+  'chat.recall.forgotten': '已遗忘，后续不再召回',
+  'chat.recall.forgetNotFound': '该记忆已不存在或已被移除',
+  'chat.recall.forgetTextMismatch': '该记忆内容已被修改，请前往记忆页查看最新内容',
+  'chat.recall.allForgotten': '已遗忘本条召回的记忆',
+  'chat.recall.forgetError': '遗忘失败，请重试',
 
   // Batch 1: Composer, attachments, reasoning, context meter, empty/loading/error states
   'chat.composer.placeholder': '输入消息…',
@@ -2080,6 +2089,15 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'chat.recall.truncated': 'Truncated to fit context budget',
   'chat.recall.toggle.expand': 'Expand recall details',
   'chat.recall.toggle.collapse': 'Collapse recall details',
+  'chat.recall.forget': 'Forget',
+  'chat.recall.forgetConfirm': 'Confirm forget?',
+  'chat.recall.forgetCancel': 'Cancel',
+  'chat.recall.forgetting': 'Forgetting…',
+  'chat.recall.forgotten': 'Forgotten — will not be recalled again',
+  'chat.recall.forgetNotFound': 'This memory no longer exists or was already removed',
+  'chat.recall.forgetTextMismatch': 'This memory was edited since it was shown — open Memory to review the latest text',
+  'chat.recall.allForgotten': 'Recalled memories forgotten',
+  'chat.recall.forgetError': 'Failed to forget, try again',
 
   // Batch 1: Composer, attachments, reasoning, context meter, empty/loading/error states
   'chat.composer.placeholder': 'Type a message…',

@@ -579,6 +579,7 @@ export type MemoryClientActionRequest =
       readonly scope?: 'agent' | 'shared'
       readonly sessionId?: string
       readonly reason?: string
+      readonly expectedText?: string
     }
   | {
       readonly action: 'list_session_items'

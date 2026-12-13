@@ -135,8 +135,9 @@ const TRIVIAL_PURE_PATTERNS: readonly RegExp[] = [
   /^(?:早安|晚安|午安|你好|您好|谢谢|多谢|辛苦了|辛苦啦|收到|好的|好哒|明白|拜拜|再见|回来啦|我回来啦)[呀啦哦呢嘛~～!！,，。.\s]*(?:先去睡了|去睡了|我们继续|继续吧|没问题|辛苦了|辛苦啦)?[呀啦哦呢嘛~～!！?？。.\s]*$/u,
 ]
 
-const VOCATIVE_TAIL_RE =
-  /^([\p{Script=Han}a-z0-9_-]{1,12}?)[，,、\s]*(?:你觉得呢|你怎么看|你说呢|你看呢|觉得呢|觉得怎么样|觉得如何|好不好|行不行|对不对|在吗|在不在|在干嘛|干嘛呢|忙吗|早安|晚安|午安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|辛苦了|辛苦啦|拜拜|再见|回来啦|回来了)[，,、\s]*(?:我们继续|继续吧|先去睡了)?[呀啦哦呢嘛~～!！?？。.\s]*$/iu
+const VOCATIVE_TAIL_NORMALIZED_RE =
+  /^([\p{Script=Han}a-z0-9_-]{1,12}?)\s*(?:你觉得呢|你怎么看|你说呢|你看呢|觉得呢|觉得怎么样|觉得如何|好不好|行不行|对不对|在吗|在不在|在干嘛|干嘛呢|忙吗|早安|晚安|午安|早上好|下午好|晚上好|你好|您好|谢谢|多谢|辛苦了|辛苦啦|拜拜|再见|回来啦|回来了)(?:\s+(?:我们继续|继续吧|先去睡了))?(?:\s*[呀啦哦呢嘛]+)?$/iu
+const MAX_VOCATIVE_UTTERANCE_CHARS = 48
 
 /**
  * Low-information conversational query stopwords excluded from FTS5 query concept units.
@@ -410,18 +411,24 @@ export function isTrivialGreetingOrAck(
   const noSpace = cleaned.replace(/\s+/g, '')
   if (noSpace.length <= 1) return true
   if (TRIVIAL_UTTERANCE_EXACT.has(noSpace)) return true
-  if (TRIVIAL_PURE_PATTERNS.some(re => re.test(rawQuery.trim()))) return true
+  const rawTrimmed = rawQuery.trim()
+  if (TRIVIAL_PURE_PATTERNS.some(re => re.test(rawTrimmed))) return true
 
-  const vocMatch = VOCATIVE_TAIL_RE.exec(rawQuery.trim())
-  if (vocMatch?.[1]) {
-    const prefix = vocMatch[1].trim().toLowerCase()
-    if (DEFAULT_HONORIFIC_VOCATIVES.has(prefix)) {
-      return true
-    }
-    if (knownVocatives) {
-      for (const v of knownVocatives) {
-        if (v.trim().toLowerCase() === prefix) {
-          return true
+  // Linear-time length guard + punctuation collapse avoids regex backtracking on long inputs
+  // while cleanly recognizing vocative greetings with `?` / `？` / `~` separators (e.g. "洛洛在吗？我们继续").
+  if (rawTrimmed.length <= MAX_VOCATIVE_UTTERANCE_CHARS) {
+    const normalizedVoc = rawTrimmed.replace(/[\s,，、~～!！?？。.…]+/gu, ' ').trim()
+    const vocMatch = VOCATIVE_TAIL_NORMALIZED_RE.exec(normalizedVoc)
+    if (vocMatch?.[1]) {
+      const prefix = vocMatch[1].trim().toLowerCase()
+      if (DEFAULT_HONORIFIC_VOCATIVES.has(prefix)) {
+        return true
+      }
+      if (knownVocatives) {
+        for (const v of knownVocatives) {
+          if (v.trim().toLowerCase() === prefix) {
+            return true
+          }
         }
       }
     }
@@ -530,7 +537,9 @@ export function prepareFtsSearchQuery(
       }
       if (prevWasKeptMultiCjkWord && conceptUnits.length > 0) {
         const prev = conceptUnits[conceptUnits.length - 1]!
-        const merged = new Set<string>([...prev.tokens, `${lastMultiCjkChar}${ch}`, ch])
+        // Append only the cross-boundary bigram (`许可` + `证` -> `可证`), NEVER bare single-char `ch`
+        // (bare trailing chars like `多`/`并`/`开`/`里`/`下`/`库` would falsely satisfy the entire word unit).
+        const merged = new Set<string>([...prev.tokens, `${lastMultiCjkChar}${ch}`])
         conceptUnits[conceptUnits.length - 1] = {
           kind: 'word',
           tokens: [...merged],
@@ -627,8 +636,23 @@ export function prepareFtsSearchQuery(
     return { conceptUnits: [], informativeTerms: [], ftsMatchExpr: '' }
   }
 
-  const allTokens = new Set<string>()
+  // Deduplicate identical concept units so repeating a single term in a query
+  // (e.g. "WAL 模式 vs journal 模式" or "git rebase 和 git merge") never inflates matched-unit counts.
+  // Preserve `rawChars` order for `cjk_run` units so downstream DF-aware prefix splitting stays order-accurate.
+  const dedupedUnits: QueryConceptUnit[] = []
+  const seenUnitSigs = new Set<string>()
   for (const unit of conceptUnits) {
+    const sig =
+      unit.kind === 'cjk_run' && unit.rawChars
+        ? `cjk_run:${unit.rawChars.join('')}`
+        : `${unit.kind}:${[...unit.tokens].sort().join('\u0000')}`
+    if (seenUnitSigs.has(sig)) continue
+    seenUnitSigs.add(sig)
+    dedupedUnits.push(unit)
+  }
+
+  const allTokens = new Set<string>()
+  for (const unit of dedupedUnits) {
     for (const t of unit.tokens) {
       allTokens.add(t)
     }
@@ -640,7 +664,7 @@ export function prepareFtsSearchQuery(
     .join(' OR ')
 
   return {
-    conceptUnits,
+    conceptUnits: dedupedUnits,
     informativeTerms,
     ftsMatchExpr,
   }

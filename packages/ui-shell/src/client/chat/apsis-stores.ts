@@ -396,6 +396,7 @@ export interface ApsisForgetItemInputLike {
   readonly sessionId?: string
   readonly reason?: string
   readonly scope?: 'agent' | 'shared'
+  readonly expectedText?: string
 }
 
 export interface ApsisForgetItemResultLike {

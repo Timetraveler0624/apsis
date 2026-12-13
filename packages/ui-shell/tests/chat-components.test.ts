@@ -36,6 +36,7 @@ import {
   ApsisTurnProcessView,
   BATCH1_CHAT_SLOT_NAMES,
   beginSessionMemorySwitch,
+  clearForgottenRecallUiCacheForTest,
   createApsisComposerFxBridge,
   createApsisContextNodeSlot,
   createApsisHeaderAgentSlot,
@@ -2673,6 +2674,291 @@ describe('Codex P1/P2 Runtime Regression Tests (Findings #1, #2, #7, #8)', () =>
       handle.dispatchEvent(createFakeEvent('pointerdown', { button: 0, bubbles: true }))
       expect(widthSeenByOnStart).toBeNull()
       expect(mockStorage.getItem(DSH_CONTENT_WIDTH_STORAGE_KEY)).toBeNull()
+    })
+  })
+
+  it('supports inline 2-click confirm forget per recalled memory item with session write gates, expectedText guard, cross-agent isolation, remount persistence, and suppresses memory-recall-redacted (M3)', async () => {
+    clearForgottenRecallUiCacheForTest()
+    const calls: Array<{ itemId: string; opts?: Record<string, unknown> }> = []
+    let nextResultMode: 'ok' | 'fail' | 'mismatch' | 'not_found' = 'ok'
+    let pendingDeferred: { resolve: (v: unknown) => void } | null = null
+    let holdNextCall = false
+
+    const memorySnapshot = {
+      enabled: true,
+      defaultSessionMemoryMode: 'write' as const,
+      sessionModes: {
+        s_write_1: 'write' as const,
+        s_readonly_1: 'readonly' as const,
+        s_incognito_1: 'incognito' as const,
+      },
+      sessionModeReasons: {
+        s_readonly_1: 'fork_readonly' as const,
+      },
+      pendingDeleteSessionIds: ['s_pending_del_1'],
+      agents: {},
+    }
+    const mockMemoryClient = {
+      store: {
+        getSnapshot: () => memorySnapshot,
+        subscribe: () => () => {},
+      },
+      forgetItem: vi.fn(async (itemId: string, opts?: Record<string, unknown>) => {
+        calls.push({ itemId, opts })
+        if (holdNextCall) {
+          holdNextCall = false
+          return await new Promise(resolve => {
+            pendingDeferred = { resolve }
+          })
+        }
+        const mode = nextResultMode
+        nextResultMode = 'ok'
+        if (mode === 'fail') {
+          throw new Error('Disk temporarily busy')
+        }
+        if (mode === 'mismatch') {
+          throw Object.assign(new Error('edited'), {
+            code: 'APSIS_MEMORY_FORGET_TEXT_MISMATCH',
+            statusCode: 409,
+          })
+        }
+        if (mode === 'not_found') {
+          return { found: false, itemId, agentId: String(opts?.agentId ?? '') }
+        }
+        return { found: true, itemId, agentId: String(opts?.agentId ?? '') }
+      }),
+    }
+
+    const hooks = createApsisStoreHooks({ memory: mockMemoryClient })
+    const ContextSlot = createApsisContextNodeSlot(() => tZh, {
+      getMemoryClient: () => mockMemoryClient,
+      hooks,
+    })
+
+    // 1. `apsis:memory-recall-redacted` MUST stay completely silent
+    const redactedHtml = renderToStaticMarkup(
+      createElement(ContextSlot, {
+        sessionId: 's_write_1',
+        node: {
+          kind: 'context',
+          data: {
+            source: { kind: 'apsis:memory-recall-redacted' },
+            content: [],
+          },
+        },
+      }),
+    )
+    expect(redactedHtml).toBe('')
+
+    const makeRecallNode = (agentId: string, itemId = 'm_agent_01', category = 'facts_and_prefs') => ({
+      kind: 'context' as const,
+      data: {
+        source: {
+          kind: 'apsis:memory-recall',
+          form: 'recall',
+          agentId,
+          itemIds: [itemId, 'm_shared_02'],
+          items: [
+            {
+              itemId,
+              sinceDate: '2026-12-12',
+              sourceKind: 'session',
+              category,
+            },
+            {
+              itemId: 'm_shared_02',
+              sinceDate: '2026-12-12',
+              sourceKind: 'manual',
+              category: 'shared_facts',
+            },
+          ],
+          references: [
+            {
+              label: 'Long-Term Memory (2)',
+              retainedMessages: 2,
+              omittedMessages: 0,
+              truncated: false,
+            },
+          ],
+        },
+        content: [
+          {
+            type: 'text',
+            text: `- [${itemId} · since:2026-12-12] 晚上画画改喝冰无糖冷萃拿铁。\n- [m_shared_02 · shared · since:2026-12-12] Apsis 使用 Node 24 与 pnpm。`,
+          },
+        ],
+      },
+    })
+
+    // 2. Interactive checks across P1-01, P1-02, P2-01..04
+    await withMinimalDom(async ({ doc }) => {
+      const container = doc.createElement('div')
+      doc.body.appendChild(container)
+      const root = createRoot(container as unknown as Element)
+
+      const clickEl = (el: ReturnType<typeof container.querySelector>): void => {
+        expect(el).not.toBeNull()
+        el!.dispatchEvent(createFakeEvent('click', { bubbles: true }))
+      }
+
+      try {
+        // P1-01: readonly, incognito, pendingDelete, and missing sessionId MUST hide forget buttons!
+        for (const blockedSessionId of ['s_readonly_1', 's_incognito_1', 's_pending_del_1', undefined]) {
+          act(() => {
+            root.render(
+              createElement(ContextSlot, {
+                sessionId: blockedSessionId,
+                node: makeRecallNode('linyu'),
+              }),
+            )
+          })
+          const hdr = container.querySelector('button[aria-expanded]')
+          if (hdr?.getAttribute('aria-expanded') !== 'true') {
+            act(() => clickEl(hdr))
+          }
+          expect(
+            container.querySelector('button[data-recall-forget-btn]'),
+            `sessionId=${String(blockedSessionId)} must not expose forget button`,
+          ).toBeNull()
+        }
+
+        // P2-02: missing agentId or unknown/fallback category MUST disable destructive forget!
+        act(() => {
+          root.render(
+            createElement(ContextSlot, {
+              sessionId: 's_write_1',
+              node: makeRecallNode('', 'm_missing_agent', 'facts_and_prefs'),
+            }),
+          )
+        })
+        expect(container.querySelector('button[data-recall-forget-btn]')).toBeNull()
+
+        act(() => {
+          root.render(
+            createElement(ContextSlot, {
+              sessionId: 's_write_1',
+              node: makeRecallNode('linyu', 'm_bad_cat', 'unknown_legacy_category'),
+            }),
+          )
+        })
+        expect(container.querySelector('button[data-recall-forget-btn="m_bad_cat"]')).toBeNull()
+        expect(container.querySelector('button[data-recall-forget-btn="m_shared_02"]')).not.toBeNull()
+
+        // Normal writable session with valid provenance
+        const linyuNode = makeRecallNode('linyu')
+        act(() => {
+          root.render(createElement(ContextSlot, { sessionId: 's_write_1', node: linyuNode }))
+        })
+        expect(container.textContent).toContain('召回了 2 条记忆')
+
+        // Click forget -> confirm + cancel appear without calling backend yet
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-btn="m_agent_01"]'))
+        })
+        expect(calls).toHaveLength(0)
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-cancel="m_agent_01"]'))
+        })
+        expect(calls).toHaveLength(0)
+
+        // P1-02: 409 text mismatch surfaces localized conflict alert & does NOT mark forgotten
+        nextResultMode = 'mismatch'
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-btn="m_agent_01"]'))
+        })
+        await act(async () => {
+          clickEl(container.querySelector('button[data-recall-forget-confirm="m_agent_01"]'))
+          await Promise.resolve()
+        })
+        expect(calls[0]).toEqual({
+          itemId: 'm_agent_01',
+          opts: {
+            agentId: 'linyu',
+            scope: 'agent',
+            sessionId: 's_write_1',
+            expectedText: '晚上画画改喝冰无糖冷萃拿铁。',
+          },
+        })
+        expect(
+          container.querySelector('[data-recall-forget-error="m_agent_01"]')?.textContent,
+        ).toContain('该记忆内容已被修改')
+        expect(container.querySelector('[data-recall-item-forgotten="true"]')).toBeNull()
+
+        // Generic backend failure surfaces error and allows retry
+        nextResultMode = 'fail'
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-btn="m_agent_01"]'))
+        })
+        await act(async () => {
+          clickEl(container.querySelector('button[data-recall-forget-confirm="m_agent_01"]'))
+          await Promise.resolve()
+        })
+        expect(
+          container.querySelector('[data-recall-forget-error="m_agent_01"]')?.textContent,
+        ).toContain('Disk temporarily busy')
+
+        // P2-03: pending async forget for `linyu` MUST NOT leak onto `guzhou` when component re-renders with same itemId!
+        holdNextCall = true
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-btn="m_agent_01"]'))
+        })
+        act(() => {
+          clickEl(container.querySelector('button[data-recall-forget-confirm="m_agent_01"]'))
+        })
+        // Switch component to another agent with the same itemId while linyu's forget is still in flight
+        act(() => {
+          root.render(
+            createElement(ContextSlot, {
+              sessionId: 's_write_1',
+              node: makeRecallNode('guzhou', 'm_agent_01'),
+            }),
+          )
+        })
+        await act(async () => {
+          pendingDeferred?.resolve({ found: true, itemId: 'm_agent_01', agentId: 'linyu' })
+          await Promise.resolve()
+        })
+        // guzhou's m_agent_01 MUST remain active & unforgiven!
+        expect(container.querySelector('button[data-recall-forget-btn="m_agent_01"]')).not.toBeNull()
+
+        // Switch back to linyu + unmount/remount (`P2-04`): linyu's m_agent_01 MUST stay forgotten across remount!
+        act(() => {
+          root.unmount()
+        })
+        const root2 = createRoot(container as unknown as Element)
+        try {
+          act(() => {
+            root2.render(createElement(ContextSlot, { sessionId: 's_write_1', node: linyuNode }))
+          })
+          act(() => {
+            clickEl(container.querySelector('button[aria-expanded]'))
+          })
+          expect(container.querySelector('[data-recall-item-forgotten="true"]')?.textContent).toContain(
+            '已遗忘，后续不再召回',
+          )
+          expect(container.textContent).toContain('召回了 1 条记忆')
+
+          // P2-01: `found: false` renders distinct "not found" state (not falsely labeled as newly deleted)
+          nextResultMode = 'not_found'
+          act(() => {
+            clickEl(container.querySelector('button[data-recall-forget-btn="m_shared_02"]'))
+          })
+          await act(async () => {
+            clickEl(container.querySelector('button[data-recall-forget-confirm="m_shared_02"]'))
+            await Promise.resolve()
+          })
+          expect(container.querySelector('[data-recall-item-not-found="true"]')?.textContent).toContain(
+            '该记忆已不存在或已被移除',
+          )
+          expect(container.textContent).toContain('已遗忘本条召回的记忆')
+        } finally {
+          act(() => {
+            root2.unmount()
+          })
+        }
+      } finally {
+        clearForgottenRecallUiCacheForTest()
+      }
     })
   })
 })

@@ -188,8 +188,10 @@ export {
 export {
   ApsisContextFallbackRow,
   ApsisMemoryRecallCard,
+  clearForgottenRecallUiCacheForTest,
   createApsisContextNodeSlot,
   type ApsisContextFallbackRowProps,
+  type ApsisContextNodeSlotOptions,
   type ApsisContextNodeSlotProps,
   type ApsisMemoryRecallCardProps,
   type GenericContextContentBlockLike,

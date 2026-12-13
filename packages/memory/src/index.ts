@@ -84,6 +84,7 @@ import {
   parseGrowthProposalsMarkdown,
 } from './recall-builder.js'
 import {
+  computeActionableClosedTurnSeq,
   doesCompactionOverlapDisabledRanges,
   estimatePromptTokens,
   extractAuthenticIncrementalTurns,
@@ -389,6 +390,8 @@ export interface ApsisMemoryService {
   getSessionModeReason(sessionOrId: Session | string): SessionMemoryModeReason | undefined
   /** Whether the global long-term memory system is currently enabled. */
   isMemoryEnabled(): boolean
+  /** Whether cross-partner shared public facts (`shared/facts.md`) are currently enabled. */
+  isSharePublicFactsEnabled(): boolean
   /**
    * Determine the memory mode a task-handoff session must inherit from its source session (`A-P2-05`):
    * preserves `incognito` / `readonly` and shields conversations produced while memory was disabled.
@@ -897,7 +900,28 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
+  const hydratedAgentIds = new Set<string>()
+  const inFlightInitialHydrate = new Map<string, Promise<'ready' | 'failed'>>()
+  const nonActionableColdSkipCache = new Map<
+    string,
+    {
+      readonly seq: number
+      readonly updatedAt?: number
+      readonly reason: 'unclosed' | 'backoff'
+      readonly retryAfterMs: number
+    }
+  >()
   const pendingImportTasks = new Set<{ cancel(reason?: string): boolean }>()
+  const pendingDreamTasks = new Set<{
+    readonly handle: { cancel(reason?: string): boolean }
+    readonly isBackgroundAuto: boolean
+    readonly agentId: string
+    readonly prevLastCompletedAt?: number
+  }>()
+  const isSharePublicFactsEnabled = (): boolean =>
+    readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
+  const isAutoDreamOnIdleEnabled = (): boolean =>
+    readVolatile(liveCfg().autoDreamOnIdle ?? config.autoDreamOnIdle, true)
   const agentStates = new Map<string, AgentRuntimeState>()
   const sessionModes = new Map<string, SessionMemoryMode>()
   const sessionModeReasons = new Map<string, SessionMemoryModeReason>()
@@ -916,6 +940,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const hydratedSessions = new WeakSet<object>()
   const hydratedDisabledSessions = new WeakSet<object>()
   let lastObservedEnabledState: boolean | undefined
+  let lastObservedSharePublicFactsState: boolean | undefined
   let cachedGovernanceMeta: PersistedMemoryGovernanceMeta | undefined
   let activeLineageRebuildPromise: Promise<boolean> | null = null
 
@@ -931,8 +956,56 @@ export function apply(ctx: Context, config: Config = {}): void {
     )
     return cachedGovernanceMeta
   }
-  const frozenPromptCache = new Map<string, string>()
+  const frozenPromptCache = new Map<string, { readonly prompt: string; readonly includeShared: boolean }>()
   const quietTagTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const continuationRoundsByAgent = new Map<string, number>()
+  /** Live foreground sessions currently mid-turn (`turn/start` seen without matching `turn/end`), keyed `sid -> agentId`. */
+  const activeOpenTurnSessions = new Map<string, string>()
+  /** Monotonic generation of un-consolidated write-turn work waiting per agent (`P2-1` race guard). */
+  let nextIdleDreamGen = 0
+  const pendingIdleDreamGenByAgent = new Map<string, number>()
+  const markPendingIdleDream = (agentId: string): number => {
+    nextIdleDreamGen += 1
+    pendingIdleDreamGenByAgent.set(agentId, nextIdleDreamGen)
+    return nextIdleDreamGen
+  }
+  const cancelIdleDreamTimer = (agentId: string, clearPending = false): void => {
+    const timer = idleDreamTimers.get(agentId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      idleDreamTimers.delete(agentId)
+    }
+    continuationRoundsByAgent.delete(agentId)
+    if (clearPending) {
+      pendingIdleDreamGenByAgent.delete(agentId)
+    }
+  }
+  const cancelAllIdleDreamTimers = (): void => {
+    for (const timer of idleDreamTimers.values()) {
+      clearTimeout(timer)
+    }
+    idleDreamTimers.clear()
+    continuationRoundsByAgent.clear()
+    pendingIdleDreamGenByAgent.clear()
+  }
+  const hasActiveOpenTurnForAgent = (agentId: string): boolean => {
+    for (const owner of activeOpenTurnSessions.values()) {
+      if (owner === agentId) return true
+    }
+    return false
+  }
+  let scheduleIdleDreamingHook: ((agentId: string, delayMs?: number, isContinuation?: boolean) => void) | null = null
+  const maybeReschedulePendingIdleDream = (agentId: string): void => {
+    if (
+      !disposed &&
+      pendingIdleDreamGenByAgent.has(agentId) &&
+      !idleDreamTimers.has(agentId) &&
+      !hasActiveOpenTurnForAgent(agentId)
+    ) {
+      scheduleIdleDreamingHook?.(agentId)
+    }
+  }
   const pendingDerivedPagesByAgent = new Map<string, Set<string>>()
   const backgroundReconcileInFlight = new Set<string>()
   const pendingDerivedRepairTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -1163,13 +1236,21 @@ export function apply(ctx: Context, config: Config = {}): void {
     listProfiles?(): readonly {
       readonly agentId: string
       readonly displayName: string
+      readonly bio?: string
       readonly primaryModel?: { readonly provider: string; readonly model: string }
     }[]
     getProfile?(agentId: string):
       | {
           readonly agentId: string
           readonly displayName: string
+          readonly bio?: string
           readonly primaryModel?: { readonly provider: string; readonly model: string }
+        }
+      | undefined
+    getActiveUserPersona?():
+      | {
+          readonly displayName: string
+          readonly bio: string
         }
       | undefined
     readPersonaPrompt?(agentId?: string): { readonly content: string }
@@ -1258,6 +1339,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     rawAgentId?: string,
     forceFull = false,
     persistNormalizedManualTags = false,
+    preserveCasWatcherHashes = true,
   ): Promise<MemoryIndexStats> => {
     if (disposed) {
       throw conflictError('Memory service has been disposed; cannot reconcile SQLite index.')
@@ -1274,11 +1356,14 @@ export function apply(ctx: Context, config: Config = {}): void {
       todayDate,
       forceFull,
       persistNormalizedManualTags,
+      allowPersistSharedTags: isSharePublicFactsEnabled,
+      preserveCasWatcherHashes,
       syncEmbeddingsIfCached: isMemoryEnabled(),
     })
     if (disposed) {
       throw conflictError('Memory service was disposed during index reconciliation.')
     }
+    hydratedAgentIds.add(agentId)
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
     if (disposed) {
@@ -1301,7 +1386,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     void Promise.resolve()
       .then(() => {
         if (disposed) return
-        return reconcileAgentIndex(agentId, false, false)
+        return reconcileAgentIndex(agentId, false, false, true)
       })
       .catch(err => {
         if (!disposed) {
@@ -1311,6 +1396,89 @@ export function apply(ctx: Context, config: Config = {}): void {
       .finally(() => {
         backgroundReconcileInFlight.delete(agentId)
       })
+  }
+
+  /**
+   * Fast FTS-only initial hydration (`P2-9`, `P2-05`, `P2-06`, `R4-P1-03`) so a brand-new or cold-restarted partner whose
+   * SQLite index has never been reconciled immediately sees existing `shared/facts.md` and its own plaintext files
+   * on its VERY FIRST recall, while:
+   * - Deferring synchronous disk reads onto a microtask and enforcing one absolute `deadlineMs` (`performance.now()` clock)
+   *   via `Promise.race` so synchronous work never runs ahead of the caller's deadline;
+   * - Reading via `cas.peek()` (`preserveCasWatcherHashes: true`) so pending external edits are never hidden from warm partners;
+   * - Surfacing real hydration errors via `reportError` and returning `'failed'` so callers never inject stale/deleted SQLite hits.
+   */
+  const ensureInitialAgentIndexHydrated = async (
+    rawAgentId?: string,
+    deadlineMs?: number,
+  ): Promise<'ready' | 'timed_out' | 'failed'> => {
+    if (disposed) return 'ready'
+    const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    const paths = topology.ensureAgentScaffold(agentId)
+    if (hydratedAgentIds.has(agentId) && existsSync(paths.sqliteIndexFile)) {
+      return 'ready'
+    }
+    let pending = inFlightInitialHydrate.get(agentId)
+    if (!pending) {
+      pending = Promise.resolve()
+        .then(async (): Promise<'ready' | 'failed'> => {
+          if (disposed) return 'ready'
+          const sqliteExisted = existsSync(paths.sqliteIndexFile)
+          const worker = getWorkerForAgent(agentId)
+          const todayDate = computeJournalDate(
+            Date.now(),
+            readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
+          )
+          await worker.reconcileFromPlaintext({
+            topology,
+            cas,
+            todayDate,
+            forceFull: !sqliteExisted,
+            persistNormalizedManualTags: false,
+            allowPersistSharedTags: false,
+            preserveCasWatcherHashes: true,
+            syncEmbeddingsIfCached: false,
+          })
+          if (!disposed) {
+            hydratedAgentIds.add(agentId)
+            if (isMemoryEnabled()) {
+              scheduleBackgroundIndexReconcile(agentId)
+            }
+          }
+          return 'ready'
+        })
+        .catch((err): 'failed' => {
+          if (!disposed) {
+            reportError(`memory:initial-index-hydrate:${agentId}`, err)
+          }
+          return 'failed'
+        })
+        .finally(() => {
+          inFlightInitialHydrate.delete(agentId)
+        })
+      inFlightInitialHydrate.set(agentId, pending)
+    }
+
+    if (deadlineMs === undefined || !Number.isFinite(deadlineMs)) {
+      return pending
+    }
+    const waitMs = Math.floor(deadlineMs - performance.now())
+    if (waitMs <= 0) {
+      return 'timed_out'
+    }
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<'timed_out'>(resolve => {
+          timeoutHandle = setTimeout(() => resolve('timed_out'), waitMs)
+          timeoutHandle.unref?.()
+        }),
+      ])
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle)
+      }
+    }
   }
 
   const scheduleIdempotentDerivedRepair = (
@@ -1858,6 +2026,7 @@ export function apply(ctx: Context, config: Config = {}): void {
    * `disabled-window`, `isSeeded`) whenever `.session-lineage.json` was quarantined due to corruption (`R3-P2-01`)!
    */
   const ensureQuarantinedLineageRebuiltAsync = async (): Promise<boolean> => {
+    if (disposed) return false
     const govMeta = loadGovernanceMeta(topology.memoryRootDir)
     if (!govMeta.lineageQuarantinedNeedsRebuild) {
       return true
@@ -1868,6 +2037,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     activeLineageRebuildPromise = (async (): Promise<boolean> => {
       try {
+        if (disposed) return false
         const persistenceSvc = (
           ctx as unknown as {
             get(k: 'sessionPersistence'):
@@ -1894,28 +2064,32 @@ export function apply(ctx: Context, config: Config = {}): void {
           return false
         }
 
-        const currentLedger = loadSessionLineageLedger(topology.sessionLineageFile)
-        const rebuiltSessions: Record<string, PersistedSessionLineageEntry> = {
-          ...currentLedger.sessions,
-        }
+        const initialLedger = loadSessionLineageLedger(topology.sessionLineageFile)
+        // Track ONLY newly reconstructed entries separately from `initialLedger.sessions` so
+        // merging into the latest on-disk ledger never resurrects entries deleted during the rebuild (`R5-P2-02`)!
+        const initialSessionIds = new Set(Object.keys(initialLedger.sessions))
+        const newlyRebuiltSessions: Record<string, PersistedSessionLineageEntry> = {}
         const persisted = await persistenceSvc.list()
+        if (disposed) return false
         let allObservedOk = true
 
         for (const snap of persisted) {
+          if (disposed) return false
           const sid = String(snap.header?.id ?? '')
           if (!sid || snap.header.origin === 'subagent') continue
-          if (rebuiltSessions[sid] !== undefined) continue
+          if (initialSessionIds.has(sid) || newlyRebuiltSessions[sid] !== undefined) continue
 
           try {
             const obs = await sessionQuerySvc.observeSession(sid as SessionId)
             try {
+              if (disposed) return false
               if (obs.header?.origin === 'subagent') continue
               const obsInheritedCut = Number(
                 (obs as { readonly inheritedEventCount?: unknown }).inheritedEventCount ?? 0,
               )
               const logMeta = extractSessionLogGovernanceMeta(obs.events, obsInheritedCut)
               if (logMeta.isGroupSession || isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)) {
-                rebuiltSessions[sid] = {
+                newlyRebuiltSessions[sid] = {
                   origin: 'foreground',
                   mode: logMeta.mode === 'incognito' ? 'incognito' : 'readonly',
                   modeReason: logMeta.mode === 'incognito' ? (logMeta.modeReason ?? 'user') : 'group',
@@ -1974,7 +2148,7 @@ export function apply(ctx: Context, config: Config = {}): void {
                 : logMeta.modeReason
               const rootMsgId = extractRootUserMessageId(obs.events)
 
-              rebuiltSessions[sid] = {
+              newlyRebuiltSessions[sid] = {
                 origin: 'foreground',
                 ...(logMeta.agentId ? { agentId: logMeta.agentId } : {}),
                 ...(effectiveMode ? { mode: effectiveMode } : {}),
@@ -1998,8 +2172,17 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         }
 
-        saveSessionLineageLedger(topology.sessionLineageFile, { sessions: rebuiltSessions })
-        if (allObservedOk) {
+        if (disposed) return false
+        // Merge ONLY newly reconstructed entries into the latest on-disk ledger so concurrent deletes
+        // AND concurrent writes to existing entries both win (`P2-04`, `R5-P2-02`)!
+        const latestLedger = loadSessionLineageLedger(topology.sessionLineageFile)
+        saveSessionLineageLedger(topology.sessionLineageFile, {
+          sessions: {
+            ...newlyRebuiltSessions,
+            ...latestLedger.sessions,
+          },
+        })
+        if (allObservedOk && !disposed) {
           markLineageQuarantinedInGovernanceMeta(topology.memoryRootDir, false)
           cachedGovernanceMeta = loadGovernanceMeta(topology.memoryRootDir)
         }
@@ -2833,11 +3016,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     // Never delete `frozenPromptCache` here; instead seed it from the inherited `system/message`
     // (or live parent's frozen snapshot) when not yet populated.
     if (finalMode !== 'incognito' && !frozenPromptCache.has(sid)) {
-      const inheritedSnap =
-        (session ? extractCommittedMemorySnapshotFromSession(session) : undefined) ??
-        (cleanParentSid ? frozenPromptCache.get(cleanParentSid) : undefined)
-      if (inheritedSnap !== undefined) {
-        frozenPromptCache.set(sid, inheritedSnap)
+      const committedSnap = session ? extractCommittedMemorySnapshotFromSession(session) : undefined
+      if (committedSnap !== undefined) {
+        frozenPromptCache.set(sid, {
+          prompt: committedSnap,
+          includeShared: committedSnap.includes('## Shared Facts') || isSharePublicFactsEnabled(),
+        })
+      } else if (cleanParentSid) {
+        const parentEntry = frozenPromptCache.get(cleanParentSid)
+        if (parentEntry !== undefined) {
+          frozenPromptCache.set(sid, parentEntry)
+        }
       }
     }
 
@@ -2967,8 +3156,13 @@ export function apply(ctx: Context, config: Config = {}): void {
     sessionAgentBindings.delete(sid)
     sessionStartedCache.delete(sid)
     sessionRootUserMsgIds.delete(sid)
+    const openOwner = activeOpenTurnSessions.get(sid)
+    activeOpenTurnSessions.delete(sid)
     persistedSessionModeLogKeys.delete(sid)
     persistedSessionModeLogKeys.delete(cleanSid)
+    if (openOwner) {
+      maybeReschedulePendingIdleDream(openOwner)
+    }
   }
 
   ctx.on('session/disposed', session => {
@@ -3094,14 +3288,19 @@ export function apply(ctx: Context, config: Config = {}): void {
               return ''
             }
 
+            const shareAllowedNow = isSharePublicFactsEnabled()
             const cached = frozenPromptCache.get(sid)
-            if (cached !== undefined) {
-              return cached
+            if (
+              cached !== undefined &&
+              (cached.includeShared === shareAllowedNow ||
+                (!shareAllowedNow && !cached.prompt.includes('## Shared Facts')))
+            ) {
+              return cached.prompt
             }
 
             // Preserve byte-identical parent Prefix KV Cache for seeded forks & `/btw` branches:
-            // reuse the exact `<apsis-memory-snapshot>` committed in surface node 0 instead of
-            // rebuilding with `sessionMode: 'readonly'` or a newer `CORE.md`/`HANDOFF.md`!
+            // reuse the exact `<apsis-memory-snapshot>` committed in surface node 0 whenever
+            // live sharing permissions still allow its contents (`R5-P2-01`)!
             const sessionEvents = readSessionEventsSafe(agent.session)
             const cleanSid = sid.replace(/^s_/, '')
             const isForkBranch =
@@ -3110,8 +3309,14 @@ export function apply(ctx: Context, config: Config = {}): void {
               loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanSid]?.isBtwSession === true
             if (isForkBranch) {
               const committedInherited = extractCommittedMemorySnapshotFromSession(agent.session)
-              if (committedInherited !== undefined) {
-                frozenPromptCache.set(sid, committedInherited)
+              if (
+                committedInherited !== undefined &&
+                (shareAllowedNow || !committedInherited.includes('## Shared Facts'))
+              ) {
+                frozenPromptCache.set(sid, {
+                  prompt: committedInherited,
+                  includeShared: shareAllowedNow,
+                })
                 return committedInherited
               }
               const parentSid = agent.session.header?.parentSession
@@ -3119,22 +3324,30 @@ export function apply(ctx: Context, config: Config = {}): void {
                 : undefined
               if (parentSid) {
                 const parentCached = frozenPromptCache.get(parentSid)
-                if (parentCached !== undefined) {
-                  frozenPromptCache.set(sid, parentCached)
-                  return parentCached
+                if (
+                  parentCached !== undefined &&
+                  (parentCached.includeShared === shareAllowedNow ||
+                    (shareAllowedNow === false && !parentCached.prompt.includes('## Shared Facts')))
+                ) {
+                  frozenPromptCache.set(sid, {
+                    prompt: parentCached.prompt,
+                    includeShared: shareAllowedNow,
+                  })
+                  return parentCached.prompt
                 }
               }
             }
 
             const agentId = resolveAgentIdForSession(agent.session)
             const paths = topology.ensureAgentScaffold(agentId)
-            const sharedMarkdown = readVolatile(config.sharePublicFacts, true)
-              ? cas.read(topology.sharedFactsFile).content
+            // Pure read-only frozen prompt assembly uses `cas.peek()` so pending external watcher diffs are never swallowed (`P2-06`).
+            const sharedMarkdown = shareAllowedNow
+              ? cas.peek(topology.sharedFactsFile).content
               : ''
-            const coreMarkdown = cas.read(paths.coreFile).content
-            const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
+            const coreMarkdown = cas.peek(paths.coreFile).content
+            const handoffDoc = parseHandoffDocument(cas.peek(paths.handoffFile).content)
             const soloAwaySummary = readVolatile(config.enableAwaySoloSummary, true)
-              ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
+              ? buildSoloAwayMicroSummary(cas.peek(paths.itemFiles.experiences).content)
               : null
 
             const built = buildFrozenMemoryPromptSection({
@@ -3144,12 +3357,12 @@ export function apply(ctx: Context, config: Config = {}): void {
               currentSessionId: sid,
               soloAwaySummary,
               maxCoreLines: 200,
-              maxSharedItems: 80,
+              maxSharedItems: 12,
               includeUsageGuide: true,
               sessionMode: mode,
             })
 
-            frozenPromptCache.set(sid, built)
+            frozenPromptCache.set(sid, { prompt: built, includeShared: shareAllowedNow })
             return built
           } catch (err) {
             reportError('memory:system-prompt', err)
@@ -3246,25 +3459,146 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (!queryText) return decision
 
+      const recallStartMs = performance.now()
+      const curCfgAtStart = liveCfg()
+      const recallTimeoutMs = Math.max(
+        50,
+        readVolatile(curCfgAtStart.recallTimeoutMs ?? config.recallTimeoutMs, 800),
+      )
+      const recallDeadlineMs = recallStartMs + recallTimeoutMs
+
+      const hydrateStatus = await ensureInitialAgentIndexHydrated(agentId, recallDeadlineMs)
+      // Re-validate memory eligibility after async hydration (`P1-03`)!
+      if (
+        disposed ||
+        !isMemoryEnabled() ||
+        getSessionMode(payload.agent.session) === 'incognito' ||
+        isSharedGroupSession(payload.agent.session)
+      ) {
+        return decision
+      }
+
+      // Never query stale SQLite (which could still hold deleted facts) when initial hydration failed (`R4-P1-03`)!
+      if (hydrateStatus === 'failed') {
+        traceLogger.record({
+          kind: 'recall',
+          agentId,
+          sessionId: sid,
+          action: 'pre_step',
+          outcome: 'hydration_failed',
+          queryPreview: queryText,
+          elapsedMs: Number((performance.now() - recallStartMs).toFixed(2)),
+          details: { mode, turn: payload.turn, step: payload.step },
+        })
+        return decision
+      }
+
       const worker = getWorkerForAgent(agentId)
       const curCfg = liveCfg()
-      const outcome = await worker.searchHybrid({
-        query: queryText,
-        includeShared: readVolatile(curCfg.sharePublicFacts ?? config.sharePublicFacts, true),
-        limit: readVolatile(curCfg.maxRecalledItems ?? config.maxRecalledItems, 3),
-        maxTokens: 600,
-        knownVocatives: getKnownVocativeList(),
-        allowDownloadWait: false,
-        timeoutMs: readVolatile(curCfg.recallTimeoutMs ?? config.recallTimeoutMs, 800),
-      })
+      const desiredLimit = readVolatile(curCfg.maxRecalledItems ?? config.maxRecalledItems, 3)
+
+      // Collect `(itemId -> latest shown text)` from currently visible `<apsis-memory-recall>` blocks
+      // so the worker excludes already-shown versions BEFORE limit/token packing & `omitted` counting,
+      // while allowing in-place edited items (same ID, updated text) to resurface cleanly!
+      const excludeItemTexts: Record<string, string | null> = {}
+      let hasExcludedItems = false
+      const recallLineRe = /^- \[([^\s\]]+)(?:\s+·[^\]]*)?\]\s+(.+)$/
+      try {
+        const liveMsgs =
+          typeof payload.agent.session.deriveMessages === 'function'
+            ? payload.agent.session.deriveMessages()
+            : []
+        for (const msg of liveMsgs) {
+          if (msg.role !== 'user') continue
+          const src = msg.source as { kind?: string; itemIds?: readonly unknown[] } | undefined
+          if (src?.kind !== 'apsis:memory-recall') continue
+          const parsedIdsInMsg = new Set<string>()
+          if (Array.isArray(msg.content)) {
+            for (const block of msg.content) {
+              if (block?.type !== 'text' || typeof block.text !== 'string') continue
+              for (const line of block.text.split(/\r?\n/)) {
+                const m = recallLineRe.exec(line.trim())
+                if (m?.[1] && m[2]) {
+                  excludeItemTexts[m[1]] = m[2].trim()
+                  parsedIdsInMsg.add(m[1])
+                  hasExcludedItems = true
+                }
+              }
+            }
+          }
+          if (Array.isArray(src.itemIds)) {
+            for (const rawId of src.itemIds) {
+              if (
+                typeof rawId === 'string' &&
+                rawId &&
+                !parsedIdsInMsg.has(rawId) &&
+                !Object.prototype.hasOwnProperty.call(excludeItemTexts, rawId)
+              ) {
+                excludeItemTexts[rawId] = null
+                hasExcludedItems = true
+              }
+            }
+          }
+        }
+      } catch {
+        // Synthetic session stubs without `deriveMessages` skip intra-session dedup cleanly
+      }
+
+      const remainingTimeoutMs = Math.floor(recallDeadlineMs - performance.now())
+      let outcome: SearchFtsOutcome =
+        hydrateStatus === 'timed_out' || remainingTimeoutMs <= 1
+          ? {
+              hits: [],
+              timedOut: true,
+              shortCircuitedGreeting: false,
+              elapsedMs: Number((performance.now() - recallStartMs).toFixed(2)),
+            }
+          : await worker.searchHybrid({
+              query: queryText,
+              includeShared: isSharePublicFactsEnabled(),
+              limit: desiredLimit,
+              maxTokens: 600,
+              knownVocatives: getKnownVocativeList(),
+              ...(hasExcludedItems ? { excludeItemTexts } : {}),
+              allowDownloadWait: false,
+              timeoutMs: remainingTimeoutMs,
+            })
+
+      // Enforce the single absolute deadline even if event-loop jitter caused worker reply past deadline (`P2-05`).
+      if (!outcome.timedOut && performance.now() > recallDeadlineMs) {
+        outcome = {
+          hits: [],
+          timedOut: true,
+          shortCircuitedGreeting: false,
+          elapsedMs: Number((performance.now() - recallStartMs).toFixed(2)),
+        }
+      }
+
+      // Final eligibility re-check right before trace & injection (`P1-03`)!
+      if (
+        disposed ||
+        !isMemoryEnabled() ||
+        getSessionMode(payload.agent.session) === 'incognito' ||
+        isSharedGroupSession(payload.agent.session)
+      ) {
+        return decision
+      }
+
+      const totalRecallElapsedMs = Number((performance.now() - recallStartMs).toFixed(2))
+      const alreadyRecalledHitCount = outcome.diagnostics?.excludedAlreadyInSessionCount ?? 0
+      const freshHits = isSharePublicFactsEnabled()
+        ? outcome.hits
+        : outcome.hits.filter(h => h.category !== 'shared_facts')
 
       const recallOutcomeLabel = outcome.timedOut
         ? 'timeout'
         : outcome.shortCircuitedGreeting
           ? 'greeting_shortcircuit'
-          : outcome.hits.length > 0
+          : freshHits.length > 0
             ? 'hit'
-            : 'gated_out'
+            : alreadyRecalledHitCount > 0
+              ? 'deduped_in_session'
+              : 'gated_out'
 
       traceLogger.record({
         kind: 'recall',
@@ -3273,13 +3607,16 @@ export function apply(ctx: Context, config: Config = {}): void {
         action: 'pre_step',
         outcome: recallOutcomeLabel,
         queryPreview: queryText,
-        elapsedMs: outcome.elapsedMs,
+        elapsedMs: totalRecallElapsedMs,
         details: {
           mode,
           turn: payload.turn,
           step: payload.step,
-          hitCount: outcome.hits.length,
-          hits: outcome.hits.map(h => ({
+          hitCount: freshHits.length,
+          ...(alreadyRecalledHitCount > 0
+            ? { dedupedAlreadyInSessionCount: alreadyRecalledHitCount }
+            : {}),
+          hits: freshHits.map(h => ({
             itemId: h.itemId,
             score: h.score,
             channel: h.channel,
@@ -3289,17 +3626,19 @@ export function apply(ctx: Context, config: Config = {}): void {
         },
       })
 
-      if (outcome.hits.length === 0 && !outcome.timedOut) {
+      if (freshHits.length === 0 && !outcome.timedOut) {
         return decision
       }
+
+      const effectiveTotalCandidates = outcome.diagnostics?.distinctCandidates
 
       const isGroup = isSharedGroupSession(payload.agent.session)
       const recallMsg = buildMemoryRecallUserMessage({
         agentId,
-        hits: outcome.hits,
+        hits: freshHits,
         timedOut: outcome.timedOut,
-        ...(outcome.diagnostics?.distinctCandidates !== undefined
-          ? { totalCandidates: outcome.diagnostics.distinctCandidates }
+        ...(effectiveTotalCandidates !== undefined
+          ? { totalCandidates: effectiveTotalCandidates }
           : {}),
         ...(isGroup ? { visibleTo: agentId } : {}),
       })
@@ -3387,6 +3726,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         const srcKind = (event.data as { source?: { kind?: string } }).source?.kind
         if (srcKind === 'user' || srcKind === 'retry') {
           ensureSoloSessionModePersisted(session)
+          // Debounce any imminent idle Dreaming timer while a new prompt is entering `turn/start`
+          // without losing pending work if `turn/start` never fires (e.g. validation error / readonly turn).
+          const msgAgentId = resolveAgentIdForSession(session)
+          if (idleDreamTimers.has(msgAgentId)) {
+            scheduleIdleDreamingHook?.(msgAgentId)
+          }
         }
         if (!memoryEnabled) {
           if ((srcKind === 'user' || srcKind === 'retry') && !openDisabledTurnStartSeqs.has(sid)) {
@@ -3397,6 +3742,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       if (event.type === 'turn/start') {
+        const turnAgentId = resolveAgentIdForSession(session)
+        activeOpenTurnSessions.set(sid, turnAgentId)
+        cancelIdleDreamTimer(turnAgentId, false)
         sessionStartedCache.add(sid)
         ensureSoloSessionModePersisted(session)
         if (!memoryEnabled) {
@@ -3408,6 +3756,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
 
       if (event.type === 'turn/end') {
+        const closedTurnAgentId = activeOpenTurnSessions.get(sid) ?? resolveAgentIdForSession(session)
+        activeOpenTurnSessions.delete(sid)
         const seqNum = Number(event.seq ?? session.seq ?? 0)
         const openDisabledStart = openDisabledTurnStartSeqs.get(sid)
         openDisabledTurnStartSeqs.delete(sid)
@@ -3452,6 +3802,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               })
             }
           }
+          maybeReschedulePendingIdleDream(closedTurnAgentId)
           return
         }
 
@@ -3463,7 +3814,9 @@ export function apply(ctx: Context, config: Config = {}): void {
         ) {
           // Record in-memory first and coalesce disk flush into `agent/turn-stopping` / `session/disposed` (`R2-P2-03`)!
           sessionLastKnownSeqs.set(sid, seqNum)
+          nonActionableColdSkipCache.delete(sid)
         }
+        maybeReschedulePendingIdleDream(closedTurnAgentId)
         return
       }
 
@@ -3593,17 +3946,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   })
 
-  const idleDreamTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  const continuationRoundsByAgent = new Map<string, number>()
-
-  const cancelAllIdleDreamTimers = (): void => {
-    for (const timer of idleDreamTimers.values()) {
-      clearTimeout(timer)
-    }
-    idleDreamTimers.clear()
-    continuationRoundsByAgent.clear()
-  }
-
   /**
    * Unified live + managed cold Dreaming candidate collector (`CR-P1-1`, `CR-P1-2`, `R2-P1-02`, `R2-P1-03`, `R2-P2-04`, `R3-P1-02`, `R3-P2-01`, `R3-P2-03`):
    * - NEVER scans unmanaged `persistenceSvc.list()` pre-memory archives automatically (`R2-P1-03`);
@@ -3619,14 +3961,39 @@ export function apply(ctx: Context, config: Config = {}): void {
     readonly sessions: DreamSessionInput[]
     readonly unreadColdCandidates: number
     readonly closedStaleColdCount: number
+    readonly newlyCachedNonActionableColdCount: number
   }> => {
+    if (disposed) {
+      return {
+        sessions: [],
+        unreadColdCandidates: 0,
+        closedStaleColdCount: 0,
+        newlyCachedNonActionableColdCount: 0,
+      }
+    }
     await ensureQuarantinedLineageRebuiltAsync()
+    if (disposed) {
+      return {
+        sessions: [],
+        unreadColdCandidates: 0,
+        closedStaleColdCount: 0,
+        newlyCachedNonActionableColdCount: 0,
+      }
+    }
     const govMeta = syncEnabledGovernanceMeta()
     const paths = topology.ensureAgentScaffold(agentId)
     const dreamState = loadPersistedDreamingState(paths.dreamingStateFile)
     let lineage = loadSessionLineageLedger(topology.sessionLineageFile)
     if (loadGovernanceMeta(topology.memoryRootDir).lineageQuarantinedNeedsRebuild) {
       await ensureQuarantinedLineageRebuiltAsync()
+      if (disposed) {
+        return {
+          sessions: [],
+          unreadColdCandidates: 0,
+          closedStaleColdCount: 0,
+          newlyCachedNonActionableColdCount: 0,
+        }
+      }
       lineage = loadSessionLineageLedger(topology.sessionLineageFile)
     }
     const defaultAgent = getDefaultAgentId()
@@ -3652,13 +4019,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       seenSessionIds.add(sid)
       if (currentSeq <= prevDreamed) return
 
-      if (respectBackoff) {
-        const failRec = dreamState.failedAttempts?.[sid]
-        if (failRec && failRec.lastFailedSeq >= currentSeq && (failRec.count >= 3 || nowMs < failRec.nextRetryAfter)) {
-          return
-        }
-      }
-
       const liveLogMeta = extractSessionLogGovernanceMeta(
         events,
         Number(session.inheritedEventCount ?? 0),
@@ -3669,6 +4029,26 @@ export function apply(ctx: Context, config: Config = {}): void {
         lineage.sessions[sid]?.disabledSeqRanges,
         mergeDisabledRangeLists(liveLogMeta.disabledSeqRanges, liveTimeRanges),
       )
+      const liveExtractPreview = extractAuthenticIncrementalTurns({
+        events,
+        dreamedUpToSeq: prevDreamed,
+        currentSeq,
+        ...(mergedDisabled.length > 0 ? { disabledSeqRanges: mergedDisabled } : {}),
+      })
+      if (liveExtractPreview.primaryTurns.length === 0 && liveExtractPreview.hasUnclosedOpenTurn) {
+        return
+      }
+      if (respectBackoff) {
+        const failRec = dreamState.failedAttempts?.[sid]
+        const actionableLiveCeiling = computeActionableClosedTurnSeq(liveExtractPreview, currentSeq)
+        if (
+          failRec &&
+          failRec.lastFailedSeq >= actionableLiveCeiling &&
+          (failRec.count >= 3 || nowMs < failRec.nextRetryAfter)
+        ) {
+          return
+        }
+      }
 
       collected.push({
         sessionId: sid,
@@ -3718,6 +4098,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     let unreadColdCandidates = 0
     let closedStaleColdCount = 0
+    let newlyCachedNonActionableColdCount = 0
     if (sessionQuerySvc?.observeSession) {
       const candidateColdEntries: { sid: string; entry: PersistedSessionLineageEntry }[] = []
       for (const [sid, entry] of Object.entries(lineage.sessions)) {
@@ -3760,6 +4141,25 @@ export function apply(ctx: Context, config: Config = {}): void {
             continue
           }
         }
+        // Pre-exclude known unclosed-only or backoff/breaker-blocked cold sessions at unchanged seq/updatedAt
+        // BEFORE bounded loop accounting so 640+ unclosed or 40+ breaker-blocked sessions NEVER starve older ready sessions (`P2-03`)!
+        const cachedSkip = nonActionableColdSkipCache.get(sid)
+        if (cachedSkip) {
+          const matchesLineage =
+            entry.lastKnownSeq !== undefined
+              ? cachedSkip.seq === entry.lastKnownSeq
+              : entry.updatedAt !== undefined && cachedSkip.updatedAt === entry.updatedAt
+          if (matchesLineage) {
+            if (cachedSkip.reason === 'unclosed') {
+              continue
+            }
+            if (cachedSkip.reason === 'backoff' && respectBackoff && nowMs < cachedSkip.retryAfterMs) {
+              continue
+            }
+          } else if (entry.lastKnownSeq !== undefined || entry.updatedAt !== undefined) {
+            nonActionableColdSkipCache.delete(sid)
+          }
+        }
         candidateColdEntries.push({ sid, entry })
       }
 
@@ -3767,24 +4167,30 @@ export function apply(ctx: Context, config: Config = {}): void {
       candidateColdEntries.sort((a, b) => (a.entry.updatedAt ?? 0) - (b.entry.updatedAt ?? 0))
       const maxRealObserveBudget = Math.max(1, maxColdToInspect) + 2
       const maxTotalScanCeiling = Math.max(24, maxRealObserveBudget * 8)
+      const maxHardLoopIterations = Math.max(512, maxTotalScanCeiling * 16)
       let realObservedCount = 0
       let totalScannedCount = 0
+      let loopIterations = 0
       let addedColdCount = 0
 
       for (let i = candidateColdEntries.length - 1; i >= 0; i -= 1) {
+        if (disposed) break
         if (
           addedColdCount >= maxColdToInspect ||
           realObservedCount >= maxRealObserveBudget ||
-          totalScannedCount >= maxTotalScanCeiling
+          totalScannedCount >= maxTotalScanCeiling ||
+          loopIterations >= maxHardLoopIterations
         ) {
           unreadColdCandidates = i + 1
           break
         }
         const { sid: coldSid, entry: coldEntry } = candidateColdEntries[i]!
+        loopIterations += 1
         totalScannedCount += 1
         try {
           const obs = await sessionQuerySvc.observeSession(coldSid as SessionId)
           try {
+            if (disposed) break
             if (obs.header?.origin === 'subagent') {
               removeSessionsFromLineageLedger(topology.sessionLineageFile, [coldSid])
               closedStaleColdCount += 1
@@ -3872,7 +4278,6 @@ export function apply(ctx: Context, config: Config = {}): void {
               continue
             }
 
-            realObservedCount += 1
             const coldTimeRanges = computeTimeWindowDisabledSeqRanges(
               coldEvents,
               govMeta.disabledTimeIntervals,
@@ -3881,7 +4286,46 @@ export function apply(ctx: Context, config: Config = {}): void {
               coldEntry.disabledSeqRanges,
               mergeDisabledRangeLists(coldLogMeta.disabledSeqRanges, coldTimeRanges),
             )
+            // Never let a crashed/unclosed or backoff-blocked cold session consume our cold scan budget and starve older ready sessions (`P2-03`)!
+            const coldExtractPreview = extractAuthenticIncrementalTurns({
+              events: coldEvents,
+              dreamedUpToSeq: prevDreamed,
+              currentSeq: coldSeq,
+              ...(mergedColdDisabled.length > 0 ? { disabledSeqRanges: mergedColdDisabled } : {}),
+            })
+            if (coldExtractPreview.primaryTurns.length === 0 && coldExtractPreview.hasUnclosedOpenTurn) {
+              nonActionableColdSkipCache.set(coldSid, {
+                seq: coldEntry.lastKnownSeq ?? coldSeq,
+                ...(coldEntry.updatedAt === undefined ? {} : { updatedAt: coldEntry.updatedAt }),
+                reason: 'unclosed',
+                retryAfterMs: Number.POSITIVE_INFINITY,
+              })
+              newlyCachedNonActionableColdCount += 1
+              totalScannedCount = Math.max(0, totalScannedCount - 1)
+              continue
+            }
+            if (respectBackoff) {
+              const failRec = dreamState.failedAttempts?.[coldSid]
+              const actionableColdCeiling = computeActionableClosedTurnSeq(coldExtractPreview, coldSeq)
+              if (
+                failRec &&
+                failRec.lastFailedSeq >= actionableColdCeiling &&
+                (failRec.count >= 3 || nowMs < failRec.nextRetryAfter)
+              ) {
+                nonActionableColdSkipCache.set(coldSid, {
+                  seq: coldEntry.lastKnownSeq ?? coldSeq,
+                  ...(coldEntry.updatedAt === undefined ? {} : { updatedAt: coldEntry.updatedAt }),
+                  reason: 'backoff',
+                  retryAfterMs: failRec.count >= 3 ? Number.POSITIVE_INFINITY : failRec.nextRetryAfter,
+                })
+                newlyCachedNonActionableColdCount += 1
+                totalScannedCount = Math.max(0, totalScannedCount - 1)
+                continue
+              }
+            }
+            nonActionableColdSkipCache.delete(coldSid)
 
+            realObservedCount += 1
             collected.unshift({
               sessionId: coldSid,
               currentSeq: coldSeq,
@@ -3894,6 +4338,8 @@ export function apply(ctx: Context, config: Config = {}): void {
             obs[Symbol.dispose]?.()
           }
         } catch {
+          // Never mutate lineage ledger after plugin disposal (`P2-04`)!
+          if (disposed) break
           // Blank unpersisted or externally deleted cold session (`R3-P2-03`): prune if absent on disk or after 3 failures!
           let existsOnDisk = true
           if (typeof persistenceSvc?.stat === 'function') {
@@ -3904,6 +4350,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               existsOnDisk = false
             }
           }
+          if (disposed) break
           const nextFailures = (coldEntry.coldReadFailures ?? 0) + 1
           if (!existsOnDisk || nextFailures >= 3) {
             removeSessionsFromLineageLedger(topology.sessionLineageFile, [coldSid])
@@ -3917,14 +4364,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    return { sessions: collected, unreadColdCandidates, closedStaleColdCount }
+    return {
+      sessions: collected,
+      unreadColdCandidates,
+      closedStaleColdCount,
+      newlyCachedNonActionableColdCount,
+    }
   }
 
   const scheduleIdleDreaming = (agentId: string, delayMs = 30_000, isContinuation = false): void => {
     if (
       disposed ||
       !isMemoryEnabled() ||
-      !readVolatile(config.autoDreamOnIdle, true)
+      !isAutoDreamOnIdleEnabled()
     ) {
       return
     }
@@ -3935,6 +4387,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     if (!isContinuation) {
       continuationRoundsByAgent.delete(agentId)
     }
+    markPendingIdleDream(agentId)
 
     const prev = idleDreamTimers.get(agentId)
     if (prev !== undefined) clearTimeout(prev)
@@ -3944,11 +4397,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (
         disposed ||
         !isMemoryEnabled() ||
-        !readVolatile(config.autoDreamOnIdle, true)
+        !isAutoDreamOnIdleEnabled()
       ) {
+        pendingIdleDreamGenByAgent.delete(agentId)
         return
       }
-      if (getCoreInfra()?.isDailyBudgetExceeded()) return
+      // Never start background idle Dreaming while this partner has a foreground turn actively streaming;
+      // keep `pendingIdleDreamGenByAgent` set so `turn/end` / session disposal reschedules cleanly!
+      if (hasActiveOpenTurnForAgent(agentId)) return
+      if (getCoreInfra()?.isDailyBudgetExceeded()) {
+        pendingIdleDreamGenByAgent.delete(agentId)
+        return
+      }
       void runDreamingInternal({ agentId, backgroundAuto: true }).catch(() => {
         // Handled via attachTaskErrorReporter / daily-budget guard
       })
@@ -3956,6 +4416,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     timer.unref?.()
     idleDreamTimers.set(agentId, timer)
   }
+  scheduleIdleDreamingHook = scheduleIdleDreaming
 
   const resolveAgentPrimaryModelFallback = (agentId: string): ModelRouteConfig | null => {
     const profileModel = getAgentProfileSvc()?.getProfile?.(agentId)?.primaryModel
@@ -4018,15 +4479,18 @@ export function apply(ctx: Context, config: Config = {}): void {
     opts?: Parameters<ApsisMemoryService['runDreaming']>[0] & {
       readonly backgroundAuto?: boolean
       readonly enforceDailyBudget?: boolean
+      readonly enforceMemoryEnabled?: boolean
+      readonly isBudgetRemainder?: boolean
     },
   ): Promise<RunDreamingResult> => {
     const agentId = assertSafeAgentSlug(opts?.agentId ?? getDefaultAgentId())
     const isExplicitCallerSessions = opts?.sessions !== undefined
     const isBackgroundAuto = Boolean(opts?.backgroundAuto)
     const mustEnforceDailyBudget = isBackgroundAuto || Boolean(opts?.enforceDailyBudget)
+    const mustEnforceEnabled = !isExplicitCallerSessions || Boolean(opts?.enforceMemoryEnabled)
 
-    // Hard `enabled` switch guard (`R2-P1-02`): when memory is switched OFF, NEVER consolidate host sessions!
-    if (!isMemoryEnabled() && !isExplicitCallerSessions) {
+    // Hard `enabled` & disposal switch guard (`R2-P1-02`, `R5-P1-05`): NEVER consolidate host/historical sessions while disabled or disposed!
+    if (disposed || (mustEnforceEnabled && !isMemoryEnabled())) {
       cancelAllIdleDreamTimers()
       return makeEmptyDreamResult()
     }
@@ -4042,7 +4506,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       return makeEmptyDreamResult()
     }
 
+    const capturedPendingGen = pendingIdleDreamGenByAgent.get(agentId) ?? 0
     const maxPerRun = opts?.maxSessionsPerRun ?? (config.maxDreamSessionsPerRun ?? 3)
+    // Share ONE failure-backoff policy between session collection and Dreaming execution for ALL managed
+    // (non-explicit-session) runs — both background auto and manual — so breaker-blocked cold sessions
+    // never consume collection slots and starve older eligible sessions (`P2-03`).
+    const shouldRespectFailureBackoff = !isExplicitCallerSessions
     const collectedInfo = opts?.sessions
       ? {
           sessions: opts.sessions.filter(
@@ -4050,8 +4519,16 @@ export function apply(ctx: Context, config: Config = {}): void {
           ),
           unreadColdCandidates: 0,
           closedStaleColdCount: 0,
+          newlyCachedNonActionableColdCount: 0,
         }
-      : await collectDreamSessionsForAgentAsync(agentId, maxPerRun, isBackgroundAuto)
+      : await collectDreamSessionsForAgentAsync(agentId, maxPerRun, shouldRespectFailureBackoff)
+    if (
+      disposed ||
+      (mustEnforceEnabled && !isMemoryEnabled()) ||
+      (isBackgroundAuto && !isAutoDreamOnIdleEnabled())
+    ) {
+      return makeEmptyDreamResult()
+    }
     const sessions = collectedInfo.sessions
 
     const defaultInvokeLlm = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
@@ -4078,7 +4555,16 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    const invokeFn = opts?.customInvokeLlm ?? defaultInvokeLlm
+    const rawInvokeFn = opts?.customInvokeLlm ?? defaultInvokeLlm
+    const invokeFn = async (call: DreamingLlmCallInput): Promise<DreamingLlmCallOutput> => {
+      if (disposed) {
+        throw new SchedulerDisposedError()
+      }
+      if (mustEnforceEnabled && !isMemoryEnabled()) {
+        throw new TaskCancelledError('Memory disabled during Dreaming')
+      }
+      return rawInvokeFn(call)
+    }
     const selfModelCfg = readVolatile<SelfModelSelectionRef>(config.selfCognitionModel, {
       mode: 'follow_agent_primary',
       provider: '',
@@ -4090,9 +4576,67 @@ export function apply(ctx: Context, config: Config = {}): void {
       signal?: AbortSignal,
       commitSync?: <R>(fn: () => R extends PromiseLike<unknown> ? never : R) => R,
     ): Promise<RunDreamingResult> => {
-      if (!isMemoryEnabled() && !isExplicitCallerSessions) {
+      if (
+        disposed ||
+        (mustEnforceEnabled && !isMemoryEnabled()) ||
+        (isBackgroundAuto && !isAutoDreamOnIdleEnabled())
+      ) {
+        if (!disposed) {
+          const resetSt = ensureAgentState(agentId)
+          resetSt.dreaming = {
+            state: 'idle',
+            ...(resetSt.dreaming.lastCompletedAt === undefined
+              ? {}
+              : { lastCompletedAt: resetSt.dreaming.lastCompletedAt }),
+          }
+          emitChange()
+        }
         return makeEmptyDreamResult()
       }
+      // Re-check active foreground turns at ACTUAL queued task execution time so a queued auto-Dreaming
+      // task never runs concurrently with a newly started turn; keep pending so `turn/end` reschedules!
+      if (isBackgroundAuto && hasActiveOpenTurnForAgent(agentId)) {
+        if (!pendingIdleDreamGenByAgent.has(agentId)) {
+          markPendingIdleDream(agentId)
+        }
+        const resetSt = ensureAgentState(agentId)
+        resetSt.dreaming = {
+          state: 'idle',
+          ...(resetSt.dreaming.lastCompletedAt === undefined
+            ? {}
+            : { lastCompletedAt: resetSt.dreaming.lastCompletedAt }),
+        }
+        emitChange()
+        return makeEmptyDreamResult()
+      }
+      // Only clear pending idle work if NO newer write session finished after this task collected its snapshot (`P2-1`)!
+      if (
+        capturedPendingGen > 0 &&
+        (pendingIdleDreamGenByAgent.get(agentId) ?? 0) <= capturedPendingGen
+      ) {
+        pendingIdleDreamGenByAgent.delete(agentId)
+      }
+
+      const safeCommitSync: typeof commitSync = commitSync
+        ? fn =>
+            commitSync(() => {
+              if (disposed) {
+                throw new SchedulerDisposedError()
+              }
+              if (mustEnforceEnabled && !isMemoryEnabled()) {
+                throw new TaskCancelledError('Memory disabled before Dreaming commit')
+              }
+              return fn()
+            })
+        : fn => {
+            if (disposed) {
+              throw new SchedulerDisposedError()
+            }
+            if (mustEnforceEnabled && !isMemoryEnabled()) {
+              throw new TaskCancelledError('Memory disabled before Dreaming commit')
+            }
+            return fn()
+          }
 
       const st = ensureAgentState(agentId)
       st.dreaming = {
@@ -4110,11 +4654,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           cas,
           sessions,
           invokeLlm: invokeFn,
-          respectFailureBackoff: !isExplicitCallerSessions && !opts?.customInvokeLlm,
+          respectFailureBackoff: shouldRespectFailureBackoff,
           async findRelevantItemIds(queryText) {
             const out = await getWorkerForAgent(agentId).searchHybrid({
               query: queryText,
-              includeShared: readVolatile(config.sharePublicFacts, true),
+              includeShared: isSharePublicFactsEnabled(),
               limit: 24,
               maxTokens: 4_000,
               minCoverage: 0.2,
@@ -4128,18 +4672,29 @@ export function apply(ctx: Context, config: Config = {}): void {
           selfCognitionModel: selfModelCfg,
           agentPrimaryModel: primaryRoute,
           ...(() => {
+            const profileSvc = getAgentProfileSvc()
+            const profileRec = profileSvc?.getProfile?.(agentId)
             const resolvedPersona =
               opts?.agentPersonaPrompt ?? readStrictAgentPersonaPrompt(agentId)
-            return resolvedPersona ? { agentPersonaPrompt: resolvedPersona } : {}
+            // Note: NEVER stamp live global User Persona onto Dreaming batches — `dreaming.ts` reads
+            // each session's own `plugin:apsis-agent-profile/frozen-user-persona` record (anonymous if absent).
+            return {
+              ...(resolvedPersona ? { agentPersonaPrompt: resolvedPersona } : {}),
+              ...(profileRec?.displayName ? { agentDisplayName: profileRec.displayName } : {}),
+              ...(profileRec?.bio ? { agentBio: profileRec.bio } : {}),
+            }
           })(),
-          sharePublicFacts: readVolatile(config.sharePublicFacts, true),
-          journalRolloverHour: readVolatile(config.journalRolloverHour, 4),
+          sharePublicFacts: isSharePublicFactsEnabled(),
+          isSharePublicFactsEnabled,
+          journalRolloverHour: readVolatile(liveCfg().journalRolloverHour ?? config.journalRolloverHour, 4),
           maxSessionsPerRun: maxPerRun,
           maxTokensPerRun: opts?.maxTokensPerRun ?? (config.maxDreamTokensPerRun ?? 24_000),
+          ...(opts?.isBudgetRemainder ? { isBudgetRemainder: true } : {}),
           archiveInvalidatedAfterDays: readVolatile(config.archiveInvalidatedAfterDays, 30),
           ...(signal ? { signal } : {}),
-          ...(commitSync ? { commitSync } : {}),
+          commitSync: safeCommitSync,
           onProgress(done, total, phase) {
+            if (disposed) return
             st.dreaming = {
               state: 'running',
               progress: { done, total, phase },
@@ -4148,8 +4703,25 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
         })
 
-        // Refresh FTS5 + Vector index immediately after atomic disk commit!
-        await reconcileAgentIndex(agentId, false, true)
+        // Refresh FTS5 + Vector index immediately after atomic disk commit using hash-preserving reads
+        // so no-op Dreaming never swallows pending external edits to `shared/facts.md` (`R5-P2-04`)!
+        if (!disposed) {
+          await reconcileAgentIndex(agentId, false, false, true)
+          if (res.sharedFactsMutated) {
+            const siblingIds = new Set([...getAllKnownAgentIds(), ...workerClients.keys()])
+            for (const otherId of siblingIds) {
+              if (otherId === agentId) continue
+              if (
+                workerClients.has(otherId) ||
+                existsSync(topology.forAgent(otherId).sqliteIndexFile)
+              ) {
+                await reconcileAgentIndex(otherId, false, false, true).catch(err => {
+                  reportError(`memory:reconcile-shared-sibling:${otherId}`, err)
+                })
+              }
+            }
+          }
+        }
         frozenPromptCache.clear()
 
         const totalRemainingBacklog =
@@ -4185,14 +4757,18 @@ export function apply(ctx: Context, config: Config = {}): void {
           lastCompletedAt: Date.now(),
           processedSessions: res.processedSessions,
         }
-        emitChange()
+        if (!disposed) {
+          emitChange()
+        }
 
-        // Self-schedule continuation pass with stepped backoff (`5s -> 10s -> 20s -> 40s -> 60s`) ONLY when backlog remains AND progress was made (`R2-P1-03` & `R3-P2-03`)!
+        // Self-schedule continuation pass with stepped backoff (`5s -> 10s -> 20s -> 40s -> 60s`) ONLY when backlog remains AND progress was made (`R2-P1-03`, `R3-P2-03`, `P2-03`)!
         const madeProgress =
           res.processedSessions > 0 ||
           res.skippedSecondaryOnlySessions > 0 ||
-          collectedInfo.closedStaleColdCount > 0
+          collectedInfo.closedStaleColdCount > 0 ||
+          collectedInfo.newlyCachedNonActionableColdCount > 0
         if (
+          !disposed &&
           !isExplicitCallerSessions &&
           totalRemainingBacklog > 0 &&
           madeProgress &&
@@ -4204,6 +4780,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           scheduleIdleDreaming(agentId, nextDelay, true)
         } else {
           continuationRoundsByAgent.delete(agentId)
+          maybeReschedulePendingIdleDream(agentId)
         }
         return {
           ...res,
@@ -4256,8 +4833,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     if (coreInfra) {
+      if (disposed || (isBackgroundAuto && !isAutoDreamOnIdleEnabled())) {
+        return makeEmptyDreamResult()
+      }
+      const prevLastCompletedAt = ensureAgentState(agentId).dreaming.lastCompletedAt
       const st = bumpAgentRevision(agentId)
-      st.dreaming = { state: 'queued' }
+      st.dreaming = {
+        state: 'queued',
+        ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+      }
       emitChange()
 
       const handle = coreInfra.enqueueTask({
@@ -4270,6 +4854,38 @@ export function apply(ctx: Context, config: Config = {}): void {
           return executeCore(taskCtx.signal, fn => taskCtx.commit(fn))
         },
       })
+      const dreamEntry = {
+        handle,
+        isBackgroundAuto,
+        agentId,
+        ...(prevLastCompletedAt === undefined ? {} : { prevLastCompletedAt }),
+      }
+      const resetQueuedIfNoLongerPending = (): void => {
+        if (disposed) return
+        for (const e of pendingDreamTasks) {
+          if (e.agentId === agentId) return
+        }
+        const curSt = ensureAgentState(agentId)
+        if (curSt.dreaming.state === 'queued') {
+          const resetSt = bumpAgentRevision(agentId)
+          resetSt.dreaming = {
+            state: 'idle',
+            ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+          }
+          emitChange()
+        }
+      }
+      pendingDreamTasks.add(dreamEntry)
+      void handle.result.then(
+        () => {
+          pendingDreamTasks.delete(dreamEntry)
+          resetQueuedIfNoLongerPending()
+        },
+        () => {
+          pendingDreamTasks.delete(dreamEntry)
+          resetQueuedIfNoLongerPending()
+        },
+      )
       attachTaskErrorReporter('memory:dreaming', handle.result)
       return handle.result
     }
@@ -4644,12 +5260,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     let examinedCount = 0
 
     for (let i = 0; i < selectedMeta.length; i += 1) {
-      if (!isMemoryEnabled()) break
+      if (disposed || !isMemoryEnabled()) break
       if (getCoreInfra()?.isDailyBudgetExceeded()) {
         stoppedByTokenBudget = true
         break
       }
-      if (i > 0 && remainingTokens <= 0) {
+      if (remainingTokens < 352) {
         stoppedByTokenBudget = true
         break
       }
@@ -4667,24 +5283,20 @@ export function apply(ctx: Context, config: Config = {}): void {
         continue
       }
 
+      if (disposed || !isMemoryEnabled()) {
+        obs[Symbol.dispose]?.()
+        break
+      }
+
       let stepRes: RunDreamingResult
       try {
-        upsertSessionLineageEntry(topology.sessionLineageFile, meta.sessionId, {
-          origin: 'foreground',
-          agentId: meta.boundAgentId ?? agentId,
-          mode: 'write',
-          modeReason: 'user',
-          lastKnownSeq: meta.currentSeq,
-          ...(meta.disabledSeqRanges.length > 0
-            ? { disabledSeqRanges: meta.disabledSeqRanges }
-            : {}),
-        })
-
         stepRes = await runDreamingInternal({
           agentId,
           enforceDailyBudget: true,
+          enforceMemoryEnabled: true,
+          isBudgetRemainder: i > 0,
           maxSessionsPerRun: 1,
-          maxTokensPerRun: Math.max(1, remainingTokens),
+          maxTokensPerRun: remainingTokens,
           sessions: [
             {
               sessionId: meta.sessionId,
@@ -4696,11 +5308,37 @@ export function apply(ctx: Context, config: Config = {}): void {
             },
           ],
         })
+      } catch (err) {
+        if (err instanceof TaskCancelledError || err instanceof SchedulerDisposedError) {
+          break
+        }
+        throw err
       } finally {
         obs[Symbol.dispose]?.()
       }
 
-      examinedCount += 1
+      if (disposed || !isMemoryEnabled()) {
+        break
+      }
+
+      // Only register opted-in historical session into managed lineage once consolidation actually made progress,
+      // and only advance `examinedCount` when the session did not leave deferred/sliced backlog (`R5-P1-04`, `R5-P1-05`).
+      if (stepRes.processedSessions > 0 || stepRes.skippedSecondaryOnlySessions > 0) {
+        upsertSessionLineageEntry(topology.sessionLineageFile, meta.sessionId, {
+          origin: 'foreground',
+          agentId: meta.boundAgentId ?? agentId,
+          mode: 'write',
+          modeReason: 'user',
+          lastKnownSeq: meta.currentSeq,
+          ...(meta.disabledSeqRanges.length > 0
+            ? { disabledSeqRanges: meta.disabledSeqRanges }
+            : {}),
+        })
+      }
+
+      if ((stepRes.remainingBacklogSessions ?? 0) === 0) {
+        examinedCount += 1
+      }
       processedSessions += stepRes.processedSessions
       addedCount += stepRes.addedCount
       supersededCount += stepRes.supersededCount
@@ -4766,8 +5404,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   // 5. Turn-End Handoff Refresh + Idle Dreaming Schedule (via `@apsis-ai/core-infra` background scheduler)
   ctx.on('agent/turn-stopping', ({ agent }) => {
     try {
-      if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
       const sid = String(agent.session.id)
+      // Do NOT clear `activeOpenTurnSessions` here — `agent/turn-stopping` can be followed by further steps;
+      // wait for the authoritative `turn/end` (or `session/disposed`) event to release the open-turn guard.
+      if (!isMemoryEnabled() || !isForegroundAgent(agent)) return
       if (
         hasPendingDeleteFlag(sid) ||
         isSharedGroupSession(agent.session) ||
@@ -5001,12 +5641,38 @@ export function apply(ctx: Context, config: Config = {}): void {
     coreInfra?.bumpGeneration(`agent:${agentId}`)
 
     const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
-      if (!isMemoryEnabled()) {
+      if (disposed || !isMemoryEnabled()) {
         if (throwOnDisabled) {
           throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
         }
         return { saved: false, blockedByMode: 'disabled', didMutateDisk: false }
       }
+      // Revalidate session mode, group status, disabled turn, subagent, ownership & sharing INSIDE the
+      // synchronous commit barrier before any persistent mutation or shared lookup (`R4-P1-04`)!
+      if (cleanSid) {
+        if (openDisabledTurnStartSeqs.has(cleanSid)) {
+          return { saved: false, blockedByMode: 'disabled', didMutateDisk: false }
+        }
+        const liveSessionNow = lookupLiveSession(cleanSid)
+        if (liveSessionNow && isSubagentSession(liveSessionNow)) {
+          return { saved: false, blockedByMode: getSessionMode(liveSessionNow), didMutateDisk: false }
+        }
+        if (
+          (liveSessionNow && isSharedGroupSession(liveSessionNow)) ||
+          isSharedGroupSession(cleanSid)
+        ) {
+          return { saved: false, blockedByMode: 'group_readonly', didMutateDisk: false }
+        }
+        const liveModeNow = getSessionMode(liveSessionNow ?? cleanSid)
+        if (liveModeNow !== 'write') {
+          return { saved: false, blockedByMode: liveModeNow, didMutateDisk: false }
+        }
+        const liveOwnerAgent = resolveAgentIdForSession(liveSessionNow ?? cleanSid)
+        if (liveOwnerAgent !== agentId) {
+          return { saved: false, blockedByMode: 'agent_mismatch', didMutateDisk: false }
+        }
+      }
+      const liveSharePublicFacts = isSharePublicFactsEnabled()
       const paths = topology.ensureAgentScaffold(agentId)
       if (cleanSid) {
         upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
@@ -5018,7 +5684,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       const tombstones = [
         ...readAgentTombstones(cas, paths.forgottenFile),
-        ...(sharePublicFacts ? readAgentTombstones(cas, topology.sharedForgottenFile) : []),
+        ...(liveSharePublicFacts ? readAgentTombstones(cas, topology.sharedForgottenFile) : []),
       ]
       if (isBlockedByTombstone(cleanText, [srcAnchor], tombstones)) {
         return { saved: false, rejectedReason: 'blocked_by_tombstone' }
@@ -5046,7 +5712,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       const existingIds = new Set<string>()
       for (const f of [topology.sharedFactsFile, ...Object.values(paths.itemFiles)]) {
         if (!existsSync(f)) continue
-        const parsed = parseAtomicDocument(cas.read(f).content)
+        const parsed = parseAtomicDocument(cas.peek(f).content)
         for (const node of parsed.nodes) {
           if (node.kind === 'atomic') existingIds.add(node.item.id)
         }
@@ -5107,12 +5773,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       let carriedExtraMeta: Readonly<Record<string, string>> | undefined
 
       if (opts.supersedesItemId?.trim()) {
-        const located = resolveActiveSupersedeTarget(opts.supersedesItemId)
+        const requestedTargetId = opts.supersedesItemId.trim()
+        const located = resolveActiveSupersedeTarget(requestedTargetId)
         if (!located) {
+          const isSharedTarget =
+            liveSharePublicFacts &&
+            extractAtomicItems(
+              parseAtomicDocument(readFileWithShaReadOnly(topology.sharedFactsFile).content),
+              { includeInvalidated: false },
+            ).some(item => item.id === requestedTargetId)
           return {
             saved: false,
             rejectedReason: 'supersede_target_not_found',
-            hint: `Target private memory item "${opts.supersedesItemId.trim()}" was not found (or is a shared/non-private item). Check itemId via memory_search or omit supersedesItemId to append a new item.`,
+            hint: isSharedTarget
+              ? `Target item "${requestedTargetId}" is a cross-partner shared fact (shared/facts.md), which cannot be overwritten via memory_remember (shared facts are maintained separately via Dreaming or manual editing); do NOT duplicate it into private memory.`
+              : `Target private memory item "${requestedTargetId}" was not found. Check itemId via memory_search or omit supersedesItemId to append a new private item.`,
             didMutateDisk: false,
           }
         }
@@ -5375,7 +6050,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
     const agentId = assertSafeAgentSlug(options?.agentId ?? resolveAgentIdForSession(cleanSid))
     const includeInvalidated = Boolean(options?.includeInvalidated)
-    const includeShared = readVolatile(config.sharePublicFacts, true)
+    const includeShared = isSharePublicFactsEnabled()
     const paths = topology.forAgent(agentId)
 
     const quickNoteTexts = existsSync(paths.quickNotesFile)
@@ -5541,7 +6216,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     ranked.sort((a, b) => b.updatedAt - a.updatedAt || b.sortTie - a.sortTie)
-    return ranked.map(entry => entry.summary)
+    // Re-check live sharing permission after async SQLite query so disabling sharing mid-call never leaks shared items (`R5-P2-01`).
+    const allowSharedAtReturn = isSharePublicFactsEnabled()
+    return ranked
+      .map(entry => entry.summary)
+      .filter(item => allowSharedAtReturn || item.category !== 'shared_facts')
   }
 
   // --- Step 2B-2 Governance, Cascade Deletion, Tombstones & Growth Card Implementations ---
@@ -5557,7 +6236,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       coreInfra?.bumpGeneration(`agent:${agentId}`)
 
       const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-      const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+      const sharePublicFacts = isSharePublicFactsEnabled()
 
       const runSync = (): LinearTurnReplacementResult =>
         executeLinearTurnReplacementSync({
@@ -6191,7 +6870,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST!
       const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
-      const sharePublicFacts = readVolatile(config.sharePublicFacts, true)
+      const sharePublicFacts = isSharePublicFactsEnabled()
 
       let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = null
       for (const targetAgent of affectedAgentIds) {
@@ -6697,7 +7376,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       }
       let resolvedExplicitPersonaFile = opts.explicitPersonaFilePath
       if (!resolvedExplicitPersonaFile) {
-        const existingProps = parseGrowthProposalRecords(cas.read(paths.growthProposalsFile).content)
+        const existingProps = parseGrowthProposalRecords(cas.peek(paths.growthProposalsFile).content)
         const targetProp = existingProps.find(p => p.id === proposalId)
         const rawTargetSpec = (opts.targetRelPath ?? targetProp?.targetRelPath ?? '')
           .trim()
@@ -6842,7 +7521,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
                 ),
               }
             }
-            const stats = await reconcileAgentIndex(agentId, false, false)
+            const stats = await reconcileAgentIndex(agentId, false, false, true)
             const conflictHint =
               conflictFiles.length > 0 ? `\nConflicts isolated: ${conflictFiles.join(', ')}` : ''
             return {
@@ -6908,7 +7587,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
 
           if (trimmed === 'handoff') {
             const paths = topology.forAgent(agentId)
-            const doc = parseHandoffDocument(cas.read(paths.handoffFile).content)
+            const doc = parseHandoffDocument(cas.peek(paths.handoffFile).content)
             if (doc.entries.length === 0) {
               return {
                 kind: 'success',
@@ -7175,7 +7854,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         defineTool({
           name: 'memory_search',
           description:
-            'Search long-term memory items by keywords or proper nouns. Relevant items are already auto-recalled per turn in <apsis-memory-recall>; do NOT repeat the same query keywords unless status="timeout", omitted > 0, or pivoting to a different entity/topic.',
+            'Search long-term memory items by keywords or proper nouns. Automatic recall already runs before EVERY turn; if no <apsis-memory-recall> block appeared (and no status="timeout"), nothing matched the user message—do NOT call this for routine turns unless status="timeout", omitted > 0, or pivoting to a different entity/topic.',
           parameters: {
             query: {
               type: 'string',
@@ -7216,7 +7895,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           },
           isConcurrencySafe: () => true,
           async execute(args, exec) {
-            if (!isMemoryEnabled()) {
+            if (disposed || !isMemoryEnabled()) {
               return { blockedByMode: 'disabled', hits: [] }
             }
             if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
@@ -7226,14 +7905,46 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
               ? resolveAgentIdForSession(exec.agent.session)
               : getDefaultAgentId()
             const lim = Math.max(1, Math.min(10, args.limit ?? 5))
+            const searchStartMs = performance.now()
+            // On-demand `memory_search` is the explicit fallback after a pre-step recall timeout,
+            // so it carries a >= 2500ms interactive deadline while still enforcing hydration & live gates.
+            const toolTimeoutMs = Math.max(
+              2_500,
+              readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+            )
+            const deadlineMs = searchStartMs + toolTimeoutMs
+            const hydrateStatus = await ensureInitialAgentIndexHydrated(agentId, deadlineMs)
+            if (disposed || !isMemoryEnabled()) {
+              return { blockedByMode: 'disabled', hits: [] }
+            }
+            if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
+              return { blockedByMode: 'incognito', hits: [] }
+            }
+            const remainingTimeoutMs = Math.floor(deadlineMs - performance.now())
+            if (hydrateStatus === 'failed' || hydrateStatus === 'timed_out' || remainingTimeoutMs <= 1) {
+              return { hits: [] }
+            }
             const outcome = await getWorkerForAgent(agentId).searchHybrid({
               query: args.query,
-              includeShared: readVolatile(config.sharePublicFacts, true),
+              includeShared: isSharePublicFactsEnabled(),
               limit: lim,
               knownVocatives: getKnownVocativeList(),
+              timeoutMs: remainingTimeoutMs,
             })
+            if (disposed || !isMemoryEnabled()) {
+              return { blockedByMode: 'disabled', hits: [] }
+            }
+            if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
+              return { blockedByMode: 'incognito', hits: [] }
+            }
+            if (outcome.timedOut || performance.now() > deadlineMs) {
+              return { hits: [] }
+            }
+            const filteredHits = isSharePublicFactsEnabled()
+              ? outcome.hits
+              : outcome.hits.filter(h => h.category !== 'shared_facts')
             return {
-              hits: outcome.hits.map(h => ({
+              hits: filteredHits.map(h => ({
                 itemId: h.itemId,
                 text: h.textPreview,
                 sinceDate: h.sinceDate,
@@ -7539,7 +8250,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
               ? resolveAgentIdForSession(exec.agent.session)
               : getDefaultAgentId()
             const paths = topology.forAgent(agentId)
-            const includeShared = readVolatile(config.sharePublicFacts, true)
+            const includeShared = isSharePublicFactsEnabled()
             const candidateFiles = [
               ...(includeShared ? [topology.sharedFactsFile] : []),
               ...Object.values(paths.itemFiles),
@@ -7551,6 +8262,15 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
               for (const node of doc.nodes) {
                 if (node.kind === 'atomic' && node.item.id === args.itemId) {
                   const excerpts = await readOriginTurnExcerpts(node.item.src, agentId)
+                  if (disposed || !isMemoryEnabled()) {
+                    return { found: false, itemId: args.itemId, blockedByMode: 'disabled' }
+                  }
+                  if (exec.agent && getSessionMode(exec.agent.session) === 'incognito') {
+                    return { found: false, itemId: args.itemId, blockedByMode: 'incognito' }
+                  }
+                  if (f === topology.sharedFactsFile && !isSharePublicFactsEnabled()) {
+                    return { found: false, itemId: args.itemId }
+                  }
                   return {
                     found: true,
                     itemId: node.item.id,
@@ -7595,7 +8315,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
             supersedesItemId: {
               type: 'string',
               description:
-                'Optional existing private memory item ID (m_...) superseded/updated by this new statement.',
+                'Optional existing private memory item ID (m_...) superseded/updated by this new statement (private items only — do not pass IDs tagged "shared", which live in the separate shared facts ledger).',
             },
           },
           output: {
@@ -7928,7 +8648,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         !existsSync(paths.sqliteIndexFile) &&
         diskScanned.length > 0
       ) {
-        await reconcileAgentIndex(agentId, false, false)
+        await reconcileAgentIndex(agentId, false, false, true)
       }
       outcome = await memoryService.searchMemory({
         query,
@@ -8117,7 +8837,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     }
 
     const runSync = (): RememberItemResult & { readonly didMutateDisk?: boolean } => {
-      if (!isMemoryEnabled()) {
+      if (disposed || !isMemoryEnabled()) {
         throw conflictError('Memory system is currently disabled; enable memory before remembering new items.')
       }
       const paths = topology.ensureAgentScaffold(agentId)
@@ -8131,7 +8851,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       const existingIds = new Set<string>()
       for (const f of [topology.sharedFactsFile, ...Object.values(paths.itemFiles)]) {
         if (!existsSync(f)) continue
-        const parsed = parseAtomicDocument(cas.read(f).content)
+        const parsed = parseAtomicDocument(cas.peek(f).content)
         for (const node of parsed.nodes) {
           if (node.kind === 'atomic') existingIds.add(node.item.id)
         }
@@ -9398,12 +10118,13 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     const paths = topology.forAgent(agentId)
 
     // Hash-keyed parse caches prevent repeated disk reads/parses on `buildSnapshot()` (`P2`)
+    // Read via `cas.peek()` so read-only snapshot rendering never clobbers pending external watcher diffs (`P2-06`).
     const readCachedHandoff = (): HandoffDocument => {
       const known = cas.getKnownHash(paths.handoffFile)
       if (known !== undefined && st.handoffCache?.sha256 === known) {
         return st.handoffCache.doc
       }
-      const res = cas.read(paths.handoffFile)
+      const res = cas.peek(paths.handoffFile)
       const doc = parseHandoffDocument(res.content)
       st.handoffCache = { sha256: res.sha256, doc }
       return doc
@@ -9414,7 +10135,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       if (known !== undefined && st.proposalsCache?.sha256 === known) {
         return st.proposalsCache.pending
       }
-      const res = cas.read(paths.growthProposalsFile)
+      const res = cas.peek(paths.growthProposalsFile)
       const pending = parseGrowthProposalsMarkdown(res.content).filter(p => p.status === 'pending')
       st.proposalsCache = { sha256: res.sha256, pending }
       return pending
@@ -9428,7 +10149,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       if (known !== undefined && st.soloCache?.sha256 === known) {
         return st.soloCache.summary
       }
-      const res = cas.read(paths.itemFiles.experiences)
+      const res = cas.peek(paths.itemFiles.experiences)
       const summary = buildSoloAwayMicroSummary(res.content)
       st.soloCache = { sha256: res.sha256, summary }
       return summary
@@ -9581,6 +10302,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     getSessionMode,
     getSessionModeReason,
     isMemoryEnabled,
+    isSharePublicFactsEnabled,
     resolveInheritedHandoffMemoryMode,
     setSessionMode,
     lockSessionReadonlyOnFork,
@@ -9589,23 +10311,73 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     reconcileAgentIndex,
     flushQuietMaintenance,
     async searchMemory(opts) {
+      const searchStartMs = performance.now()
+      const isSessionBound = Boolean(opts.sessionId)
+      const makeEmptyResult = (timedOut = false): SearchFtsOutcome => ({
+        hits: [],
+        timedOut,
+        shortCircuitedGreeting: false,
+        elapsedMs: Number((performance.now() - searchStartMs).toFixed(2)),
+      })
+
+      if (disposed) {
+        return makeEmptyResult(false)
+      }
       if (opts.sessionId) {
         const mode = getSessionMode(opts.sessionId)
         if (mode === 'incognito') {
           throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
         }
+        if (!isMemoryEnabled()) {
+          return makeEmptyResult(false)
+        }
       }
+
+      const totalTimeoutMs =
+        opts.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+          ? Math.max(1, Math.floor(opts.timeoutMs))
+          : Math.max(
+              50,
+              readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+            )
+      const searchDeadlineMs = searchStartMs + totalTimeoutMs
       const targetAgent = opts.agentId ?? (opts.sessionId ? resolveAgentIdForSession(opts.sessionId) : undefined)
+      const hydrateStatus = await ensureInitialAgentIndexHydrated(targetAgent, searchDeadlineMs)
+
+      if (disposed) {
+        return makeEmptyResult(false)
+      }
+      if (opts.sessionId) {
+        if (getSessionMode(opts.sessionId) === 'incognito') {
+          throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
+        }
+        if (!isMemoryEnabled()) {
+          return makeEmptyResult(false)
+        }
+      }
+      // Never serve potentially stale/deleted SQLite rows when initial hydration failed (`R4-P1-03`).
+      if (hydrateStatus === 'failed') {
+        return makeEmptyResult(false)
+      }
+
+      const remainingTimeoutMs = Math.floor(searchDeadlineMs - performance.now())
+      if (hydrateStatus === 'timed_out' || remainingTimeoutMs <= 1) {
+        return makeEmptyResult(true)
+      }
+
       const worker = getWorkerForAgent(targetAgent)
       const disableVectorSearch = Boolean(opts.disableVectorSearch) || !isMemoryEnabled()
-      return worker.searchHybrid({
+      const effectiveIncludeShared = isSessionBound
+        ? opts.includeShared !== false && isSharePublicFactsEnabled()
+        : (opts.includeShared ?? isSharePublicFactsEnabled())
+      const outcome = await worker.searchHybrid({
         query: opts.query,
-        includeShared:
-          opts.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true),
+        includeShared: effectiveIncludeShared,
         limit: opts.limit ?? readVolatile(liveCfg().maxRecalledItems ?? config.maxRecalledItems, 3),
         maxTokens: opts.maxTokens ?? 600,
         knownVocatives: opts.knownVocatives ?? getKnownVocativeList(),
-        timeoutMs: opts.timeoutMs ?? readVolatile(liveCfg().recallTimeoutMs ?? config.recallTimeoutMs, 800),
+        ...(opts.excludeItemTexts ? { excludeItemTexts: opts.excludeItemTexts } : {}),
+        timeoutMs: remainingTimeoutMs,
         ...(opts.bypassGreetingShortCircuit === undefined
           ? {}
           : { bypassGreetingShortCircuit: opts.bypassGreetingShortCircuit }),
@@ -9620,6 +10392,34 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         ...(opts.nowMs === undefined ? {} : { nowMs: opts.nowMs }),
         ...(opts.simulateBlockMs === undefined ? {} : { simulateBlockMs: opts.simulateBlockMs }),
       })
+
+      // Post-search eligibility & single-deadline revalidation (`P1-03`, `P2-05`)!
+      if (disposed) {
+        return makeEmptyResult(false)
+      }
+      if (opts.sessionId) {
+        if (getSessionMode(opts.sessionId) === 'incognito') {
+          throw new SessionMemoryPermissionError(opts.sessionId, 'incognito', 'read')
+        }
+        if (!isMemoryEnabled()) {
+          return makeEmptyResult(false)
+        }
+      }
+      if (!outcome.timedOut && performance.now() > searchDeadlineMs) {
+        return makeEmptyResult(true)
+      }
+      const allowSharedPostSearch = isSessionBound
+        ? opts.includeShared !== false && isSharePublicFactsEnabled()
+        : (opts.includeShared ?? isSharePublicFactsEnabled())
+      const finalHits = allowSharedPostSearch
+        ? outcome.hits
+        : outcome.hits.filter(h => h.category !== 'shared_facts')
+
+      return {
+        ...outcome,
+        hits: finalHits,
+        elapsedMs: Number((performance.now() - searchStartMs).toFixed(2)),
+      }
     },
     buildFrozenMemoryForAgent(agentId, opts) {
       if (!isMemoryEnabled()) return ''
@@ -9628,16 +10428,16 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       }
       const safeAgentId = assertSafeAgentSlug(agentId)
       const paths = topology.ensureAgentScaffold(safeAgentId)
-      const includeShared =
-        opts?.includeShared ?? readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
-      const sharedMarkdown = includeShared ? cas.read(topology.sharedFactsFile).content : ''
-      const coreMarkdown = cas.read(paths.coreFile).content
-      const handoffDoc = parseHandoffDocument(cas.read(paths.handoffFile).content)
+      const includeShared = opts?.includeShared !== false && isSharePublicFactsEnabled()
+      // Read via `cas.peek()` so read-only frozen memory builds never swallow pending external watcher diffs (`P2-06`).
+      const sharedMarkdown = includeShared ? cas.peek(topology.sharedFactsFile).content : ''
+      const coreMarkdown = cas.peek(paths.coreFile).content
+      const handoffDoc = parseHandoffDocument(cas.peek(paths.handoffFile).content)
       const soloAwaySummary = readVolatile(
         liveCfg().enableAwaySoloSummary ?? config.enableAwaySoloSummary,
         true,
       )
-        ? buildSoloAwayMicroSummary(cas.read(paths.itemFiles.experiences).content)
+        ? buildSoloAwayMicroSummary(cas.peek(paths.itemFiles.experiences).content)
         : null
       const mode: 'write' | 'readonly' = opts?.sessionMode ?? 'readonly'
       return buildFrozenMemoryPromptSection({
@@ -9647,7 +10447,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         currentSessionId: opts?.sessionId ?? 'group-chat',
         soloAwaySummary,
         maxCoreLines: 200,
-        maxSharedItems: 80,
+        maxSharedItems: 12,
         includeUsageGuide: opts?.includeUsageGuide ?? false,
         sessionMode: mode,
       })
@@ -9717,14 +10517,49 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
     try {
       if (disposed) return
       const enabledNow = isMemoryEnabled()
+      const shareNow = isSharePublicFactsEnabled()
+      if (
+        lastObservedEnabledState !== enabledNow ||
+        lastObservedSharePublicFactsState !== shareNow
+      ) {
+        frozenPromptCache.clear()
+      }
+      lastObservedSharePublicFactsState = shareNow
       const flippedBackOn = !wasMemoryEnabledForEmbedding && enabledNow
       wasMemoryEnabledForEmbedding = enabledNow
       syncEnabledGovernanceMeta()
-      if (
-        !enabledNow ||
-        !readVolatile(liveCfg().autoDreamOnIdle ?? config.autoDreamOnIdle, true)
-      ) {
+      if (!enabledNow || !isAutoDreamOnIdleEnabled()) {
         cancelAllIdleDreamTimers()
+        const cancelledAgents = new Map<string, number | undefined>()
+        for (const entry of [...pendingDreamTasks]) {
+          if (entry.isBackgroundAuto || !enabledNow) {
+            try {
+              const cancelled = entry.handle.cancel(
+                !enabledNow ? 'Memory disabled' : 'Auto Dreaming disabled',
+              )
+              if (cancelled) {
+                pendingDreamTasks.delete(entry)
+                cancelledAgents.set(entry.agentId, entry.prevLastCompletedAt)
+              }
+            } catch {
+              // Best-effort cancellation on volatile toggle-off
+            }
+          }
+        }
+        for (const [cancelledAgentId, prevLastCompletedAt] of cancelledAgents.entries()) {
+          const stillHasPending = [...pendingDreamTasks].some(e => e.agentId === cancelledAgentId)
+          if (!stillHasPending) {
+            const curSt = ensureAgentState(cancelledAgentId)
+            if (curSt.dreaming.state === 'queued') {
+              const resetSt = bumpAgentRevision(cancelledAgentId)
+              resetSt.dreaming = {
+                state: 'idle',
+                ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+              }
+              emitChange()
+            }
+          }
+        }
       }
       const embedCfg = getEffectiveEmbeddingConfig()
       const embedSig = JSON.stringify(embedCfg)
@@ -9783,7 +10618,18 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         // Best-effort cancellation on plugin teardown
       }
     }
+    for (const entry of [...pendingDreamTasks]) {
+      try {
+        entry.handle.cancel('Memory plugin disposed')
+      } catch {
+        // Best-effort cancellation on plugin teardown
+      }
+    }
     pendingImportTasks.clear()
+    pendingDreamTasks.clear()
+    hydratedAgentIds.clear()
+    inFlightInitialHydrate.clear()
+    nonActionableColdSkipCache.clear()
     pendingEmbeddingBackfillAgents.clear()
     workerEmbeddingGenerations.clear()
     persistedSessionModeLogKeys.clear()
@@ -9795,6 +10641,9 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       clearTimeout(timer)
     }
     idleDreamTimers.clear()
+    activeOpenTurnSessions.clear()
+    pendingIdleDreamGenByAgent.clear()
+    continuationRoundsByAgent.clear()
     for (const timer of pendingDerivedRepairTimers.values()) {
       clearTimeout(timer)
     }

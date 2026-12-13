@@ -44,6 +44,8 @@ export interface SearchFtsOptions {
   readonly minCoverage?: number
   readonly minVectorSimilarity?: number
   readonly knownVocatives?: readonly string[]
+  /** Already-recalled `(itemId -> shownText | null)` map to exclude BEFORE limit/token packing & `omitted` counting. */
+  readonly excludeItemTexts?: Readonly<Record<string, string | null>>
   /** Skip trivial greeting/ack short-circuit (for interactive Memory Page search ONLY, never auto-recall). */
   readonly bypassGreetingShortCircuit?: boolean
   /** Whether to wait for local ONNX download if not yet cached (`false` on foreground `800ms` hot path). */
@@ -489,6 +491,10 @@ export class MemoryIndexWorkerClient {
     readonly todayDate: string
     readonly forceFull?: boolean
     readonly persistNormalizedManualTags?: boolean
+    /** When `false` (or callback returns `false`), never write normalized tags back to `shared/facts.md` (`P1-01`). */
+    readonly allowPersistSharedTags?: boolean | (() => boolean)
+    /** When `true`, read via `cas.peek()` so read-only hydration never swallows pending external watcher diffs (`P2-06`). */
+    readonly preserveCasWatcherHashes?: boolean
     /** Whether to synchronously await embedding backfill when local model is already cached. */
     readonly syncEmbeddingsIfCached?: boolean
   }): Promise<{
@@ -550,7 +556,11 @@ export class MemoryIndexWorkerClient {
       const relPath = toPosixRelPath(options.topology.memoryRootDir, entry.absPath)
       allRelPaths.add(relPath)
 
-      const readRes = options.cas.read(entry.absPath)
+      // Read synchronously via `cas.peek()` (never `fs.promises.readFile`) so no Windows NTFS handle
+      // remains open across event-loop ticks where `renameSyncWithRetry` (`Atomics.wait`) could self-deadlock with `EPERM`.
+      const readRes = options.preserveCasWatcherHashes
+        ? options.cas.peek(entry.absPath)
+        : options.cas.read(entry.absPath)
       if (!readRes.exists || !readRes.sha256) continue
 
       const doc = parseAtomicDocument(readRes.content)
@@ -589,7 +599,11 @@ export class MemoryIndexWorkerClient {
         normalizedManualItems += norm.newlyTaggedItems.length
         file.doc = norm.doc
 
-        if (persistTags) {
+        const canPersistSharedTagsNow =
+          typeof options.allowPersistSharedTags === 'function'
+            ? options.allowPersistSharedTags()
+            : options.allowPersistSharedTags !== false
+        if (persistTags && (file.scope !== 'shared' || canPersistSharedTagsNow)) {
           const nextContent = serializeAtomicDocument(file.doc)
           try {
             file.sha256 = options.cas.write(file.absPath, nextContent, file.sha256)
@@ -681,7 +695,8 @@ export class MemoryIndexWorkerClient {
       }
     }
 
-    const timeoutMs = Math.max(50, options.timeoutMs ?? 800)
+    // Honor exact remaining deadline slices from callers without artificially bumping back to 50ms (`P2-05`).
+    const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 800))
     try {
       const data = await this.sendRpc<HybridSearchResponseData>(
         {
@@ -697,6 +712,9 @@ export class MemoryIndexWorkerClient {
           ...(options.knownVocatives === undefined
             ? {}
             : { knownVocatives: options.knownVocatives }),
+          ...(options.excludeItemTexts === undefined
+            ? {}
+            : { excludeItemTexts: options.excludeItemTexts }),
           ...(options.bypassGreetingShortCircuit === undefined
             ? {}
             : { bypassGreetingShortCircuit: options.bypassGreetingShortCircuit }),
@@ -758,7 +776,8 @@ export class MemoryIndexWorkerClient {
       }
     }
 
-    const timeoutMs = Math.max(50, options.timeoutMs ?? 800)
+    // Honor exact remaining deadline slices from callers without artificially bumping back to 50ms (`P2-05`).
+    const timeoutMs = Math.max(1, Math.floor(options.timeoutMs ?? 800))
     try {
       const hits = await this.sendRpc<RecalledItemSummary[]>(
         {
@@ -770,6 +789,9 @@ export class MemoryIndexWorkerClient {
           ...(options.knownVocatives === undefined
             ? {}
             : { knownVocatives: options.knownVocatives }),
+          ...(options.excludeItemTexts === undefined
+            ? {}
+            : { excludeItemTexts: options.excludeItemTexts }),
           ...(options.simulateBlockMs === undefined
             ? {}
             : { simulateBlockMs: options.simulateBlockMs }),

@@ -56,6 +56,7 @@ import type {
 export interface OptionalGroupMemoryProvider {
   readonly isDisposed?: boolean
   isMemoryEnabled?(): boolean
+  isSharePublicFactsEnabled?(): boolean
   getSessionMode?(sessionOrId: Session | string): 'write' | 'readonly' | 'incognito'
   setSessionMode?(sessionOrId: Session | string, mode: 'write' | 'readonly' | 'incognito'): void
   deleteSessionCascade?(
@@ -1470,6 +1471,63 @@ export class GroupOrchestrator {
     let frozenMemoryPrompt = ''
     let turnRecallMsg: UserMessage | null = null
     let recallBadges: readonly GroupRecallSummaryBadge[] = []
+    let rawRecalledHits: readonly {
+      readonly itemId: string
+      readonly textPreview?: string
+      readonly text?: string
+      readonly sinceDate?: string
+      readonly sourceKind?: string
+      readonly category?: string
+    }[] = []
+    const isGroupSharedFactsAllowed = (): boolean =>
+      this.deps.getSharePublicFactsInGroup() &&
+      (memorySvc?.isSharePublicFactsEnabled ? memorySvc.isSharePublicFactsEnabled() : true)
+
+    const applyLiveGroupMemoryPolicy = (): void => {
+      if (!memorySvc) return
+      const liveMemoryAllowed =
+        !memorySvc.isDisposed &&
+        memorySvc.isMemoryEnabled?.() !== false &&
+        runCtx.memoryMode !== 'incognito' &&
+        (memorySvc.getSessionMode?.(runCtx.session) ?? 'readonly') !== 'incognito'
+      if (!liveMemoryAllowed) {
+        frozenMemoryPrompt = ''
+        turnRecallMsg = null
+        recallBadges = []
+        return
+      }
+      const liveIncludeShared = isGroupSharedFactsAllowed()
+      if (!liveIncludeShared) {
+        try {
+          frozenMemoryPrompt =
+            memorySvc.buildFrozenMemoryForAgent?.(speaker.agentId, {
+              sessionId: sid,
+              includeShared: false,
+              includeUsageGuide: false,
+              sessionMode: 'readonly',
+            }) ?? ''
+        } catch (err) {
+          this.deps.onError('group-chat:frozen-memory', err)
+          frozenMemoryPrompt = ''
+        }
+      }
+      const eligibleHits = liveIncludeShared
+        ? rawRecalledHits
+        : rawRecalledHits.filter(h => h.category !== 'shared_facts')
+      if (eligibleHits.length > 0) {
+        const built = buildSpeakerPrivateRecallMessage(speaker.agentId, eligibleHits)
+        if (built) {
+          turnRecallMsg = built.message
+          recallBadges = built.badges
+        } else {
+          turnRecallMsg = null
+          recallBadges = []
+        }
+      } else {
+        turnRecallMsg = null
+        recallBadges = []
+      }
+    }
 
     if (memorySvc && !memorySvc.isDisposed && memorySvc.isMemoryEnabled?.() !== false) {
       const memMode =
@@ -1477,7 +1535,7 @@ export class GroupOrchestrator {
           ? 'incognito'
           : (memorySvc.getSessionMode?.(runCtx.session) ?? 'readonly')
       if (memMode !== 'incognito') {
-        const includeShared = this.deps.getSharePublicFactsInGroup()
+        const includeShared = isGroupSharedFactsAllowed()
         try {
           frozenMemoryPrompt =
             memorySvc.buildFrozenMemoryForAgent?.(speaker.agentId, {
@@ -1525,13 +1583,7 @@ export class GroupOrchestrator {
                 allowDownloadWait: false,
                 timeoutMs: 800,
               })
-              if (outcome.hits.length > 0) {
-                const built = buildSpeakerPrivateRecallMessage(speaker.agentId, outcome.hits)
-                if (built) {
-                  turnRecallMsg = built.message
-                  recallBadges = built.badges
-                }
-              }
+              rawRecalledHits = outcome.hits
             } catch (err) {
               this.deps.onError('group-chat:turn-recall', err)
             } finally {
@@ -1543,6 +1595,9 @@ export class GroupOrchestrator {
           }
         }
       }
+
+      // Revalidate memory/sharing/incognito eligibility AFTER async recall (`P1-03`)!
+      applyLiveGroupMemoryPolicy()
     }
 
     if (signal.aborted) return { status: 'aborted' }
@@ -1550,6 +1605,9 @@ export class GroupOrchestrator {
     // Resolve member model capabilities (inputModalities for G-P2-02, contextWindow for G-P1-03)
     const modelInfo = await this.resolveModelInfoSafe(route.provider, route.model, signal)
     if (signal.aborted) return { status: 'aborted' }
+
+    // Final eligibility revalidation right before speaker projection in case settings toggled during `resolveModelInfoSafe` (`P1-03`)!
+    applyLiveGroupMemoryPolicy()
 
     const buildProjected = (): ProjectedSpeakerRequest => {
       const liveHideHumanIdentity = Boolean(
@@ -1640,16 +1698,13 @@ export class GroupOrchestrator {
         ctrl.phase = 'compacting'
         this.emitRelayPhase(sid)
         try {
-          const compactRes = await this.deps.autoCompactSession({
+          await this.deps.autoCompactSession({
             runCtx,
             turn,
             keepRecentMessages: 4,
             signal,
           })
           if (signal.aborted) return { status: 'aborted' }
-          if (compactRes.compacted) {
-            projected = buildProjected()
-          }
         } catch (err) {
           if (signal.aborted) return { status: 'aborted' }
           this.deps.onError('group-chat:auto-compact', err)
@@ -1659,6 +1714,10 @@ export class GroupOrchestrator {
             this.emitRelayPhase(sid)
           }
         }
+        // Always revalidate live memory/sharing permissions and rebuild projection after any
+        // proactive compaction await (even if compaction returned `false` or threw) (`R5-P1-02`).
+        applyLiveGroupMemoryPolicy()
+        projected = buildProjected()
       }
     }
 
@@ -1892,6 +1951,8 @@ export class GroupOrchestrator {
               })
               if (signal.aborted) return { status: 'aborted' }
               if (compactRes.compacted) {
+                // Revalidate live memory/sharing permissions after overflow compaction before retry (`R5-P1-02`).
+                applyLiveGroupMemoryPolicy()
                 projected = buildProjected()
                 this.deps.onSpeakerRequestBuilt?.({
                   sessionId: sid,

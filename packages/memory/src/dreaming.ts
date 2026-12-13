@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { writeJsonAtomicSync, type ModelRouteConfig } from '@apsis-ai/core-infra'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import { pluginRecordOf, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type { CasFileStore } from './cas-fs.js'
+import { readFileWithShaReadOnly, type CasFileStore } from './cas-fs.js'
 import {
   archiveExpiredInvalidatedItemsSync,
   isUserConversationReplacementEvent,
@@ -15,6 +15,7 @@ import {
   parseGrowthProposalRecords,
   serializeGrowthProposalRecords,
 } from './growth-cards.js'
+import { isAuthenticHumanUserSourceKind } from './handoff.js'
 import { computeJournalDate, type MemoryStorageTopology } from './layout.js'
 import {
   appendAtomicItems,
@@ -65,6 +66,9 @@ export interface DreamSessionInput {
   readonly turns?: readonly DreamSessionTurn[]
   /** Optional read-only `<compacted-summary>` background context (strictly forbidden as sole source!). */
   readonly compactedSummaries?: readonly string[]
+  /** Optional frozen user identity captured for this specific session (never live global persona on legacy sessions). */
+  readonly userDisplayName?: string
+  readonly userBio?: string
 }
 
 export type DreamOperation =
@@ -153,12 +157,26 @@ export interface RunDreamingOptions {
   readonly selfCognitionModel?: SelfModelSelectionRef
   readonly agentPrimaryModel?: ModelRouteConfig | null
   readonly agentPersonaPrompt?: string
+  /** Human-readable display name and brief bio of the partner whose memory is being consolidated. */
+  readonly agentDisplayName?: string
+  readonly agentBio?: string
+  /** Human-readable display name and brief bio of the active user. */
+  readonly userDisplayName?: string
+  readonly userBio?: string
   readonly sharePublicFacts?: boolean
+  /** Optional live getter re-checked atomically at commit time so mid-Dreaming toggle-off never writes `shared/facts.md`. */
+  readonly isSharePublicFactsEnabled?: () => boolean
   readonly journalRolloverHour?: number
   /** Cap recent incremental sessions cross-checked per run (`K = 3` default per Spec §4.2.2). */
   readonly maxSessionsPerRun?: number
   /** Single-run Token budget watergate (`24,000` default per Spec §4.2.2). */
   readonly maxTokensPerRun?: number
+  /**
+   * True when `maxTokensPerRun` represents a partial remainder carried over from earlier sessions
+   * in a multi-session historical import rather than a fresh run's full budget (`R5-P1-04`):
+   * prevents clipping an ordinary Turn 1 to fit a tiny remainder and permanently advancing its watermark.
+   */
+  readonly isBudgetRemainder?: boolean
   /** Auto-archive invalidated items older than N days into `items/archive/*.md` (`30` default per Spec §3.2.2). */
   readonly archiveInvalidatedAfterDays?: number
   readonly signal?: AbortSignal
@@ -184,6 +202,8 @@ export interface RunDreamingResult {
   readonly failedParseCount?: number
   /** Remaining dirty sessions / unconsumed turns needing a follow-up Dreaming pass (`CR-P1-2`). */
   readonly remainingBacklogSessions?: number
+  /** True when `shared/facts.md` was mutated during commit (so sibling partner indexes should reconcile). */
+  readonly sharedFactsMutated?: boolean
 }
 
 /**
@@ -193,25 +213,53 @@ export interface RunDreamingResult {
 const LANGUAGE_PRESERVATION_RULE =
   'LANGUAGE: Write every memory item, journal paragraph, and growth proposal in the same language and script as the input conversation. Never translate. Names, identifiers, code, and quoted text stay verbatim.'
 
-const DREAMING_SYSTEM_PROMPT = `You are the offline memory consolidation engine ("Dreaming") for an AI agent.
-Your job is to inspect authentic incremental conversation turns alongside existing atomic memory items, and output ONLY a valid JSON object containing structured deterministic operations. Never output Markdown prose outside JSON.
+const DREAMING_SYSTEM_PROMPT = `You are the offline memory consolidation engine ("Dreaming") preparing long-term notes for an AI partner to read in FUTURE blank sessions.
+Inspect <memory-context>, <existing-active-items>, and <primary-incremental-turns>, then output ONLY a valid JSON object matching the schema below. Never output Markdown prose outside JSON.
 
 ${LANGUAGE_PRESERVATION_RULE}
 
-CORE EXTRACTION & CONSOLIDATION RULES:
-1. ATOMIC SINGLE-FACET ITEMS: Each memory item must be ONE concise, self-contained sentence about ONE subject and ONE facet (e.g. hardware spec, beverage preference, recurring schedule, project rule). Never join unrelated facts into one bullet, and never invent arithmetic.
-2. SELECTIVITY (FUTURE RECALL TEST): Ask "Would this still matter in future sessions?" Skip trivial greetings, bare acknowledgements, transient debugging scratchpad logs, and generic one-off boilerplate Q&A.
-3. THREE-WAY ATTRIBUTION & ROUTING:
-   - "shared_facts": Objective environment, OS, hardware, toolchain, or shared project facts stated/confirmed by the user.
-   - "facts_and_prefs": Durable user preferences, habits, personal relationships, constraints, or the agent's own stable aesthetic/craft preferences (use first-person perspective in the conversation's language when about the agent itself).
-   - "experiences": Meaningful joint milestones, breakthroughs, or solo explorations.
-   - "observations": Tentative patterns noticed once ("proof:1") or agent hypotheses needing repeated multi-session confirmation.
-   - "passersby": Brief Tier-2 mentions of peripheral acquaintances or their pets.
-4. TEMPORAL RESOLUTION: Resolve relative time expressions (e.g. yesterday, last night, today, next week, in whatever language the conversation uses) into concrete YYYY-MM-DD dates anchored to the provided Session Date.
-5. STATE SUPERSEDING (NO FENCE-SITTING): When a new turn updates, reverses, or replaces an existing item (e.g. upgraded Node version, changed shortcut key, switched preference from light theme to dark theme), emit "supersede_item" citing the old item's exact "oldItemId" and providing the updated "newText" — NEVER leave contradictory old and new facts active side by side!
-6. EVIDENCE PROOF COUNTING: When a turn independently confirms an existing item or observation without changing its meaning, emit "increment_proof" citing its exact "itemId" (do NOT create a duplicate item). If an observation now has strong repeated evidence, set "promoteTo": "facts_and_prefs".
-7. SECONDARY SUMMARY RESTRICTION: Any <secondary-compacted-context> block is read-only background context ONLY. NEVER extract or cite items from <secondary-compacted-context>; every operation MUST cite concrete "turnNumbers" (integers) from <primary-incremental-turns>.
-8. PERSONA BOUNDARY: Never mutate core persona rules directly. If a meaningful mutual evolution in persona/style emerges, emit "propose_growth_card".
+CORE MENTAL MODEL — RESTRAINT, ATTRIBUTION & PURPOSE:
+- You are writing durable memory notes that will still help in brand-new sessions weeks later.
+- Selectivity is a virtue: when a conversation contains only casual small talk, one-off factual Q&A, temporary troubleshooting steps, or discussion about the current chat window/mode/tools, returning {"operations": []} is the BEST output.
+- Speaker attribution: record a user fact, preference, or settled decision ONLY when the user explicitly stated, chose, or confirmed it. Tentative suggestions, examples, or proposals offered by the partner that the user has not yet endorsed are NOT settled user preferences or shared facts.
+- One place per insight: store each durable takeaway in at most ONE fitting category (do not repeat the same point across facts_and_prefs, experiences, and journal, and do not mirror a user's style preference into a duplicate first-person partner habit).
+- Each memory item must be ONE concise, self-contained sentence about ONE facet that makes complete sense out of context.
+
+WHERE EACH CATEGORY BELONGS & WHO READS IT:
+1. "shared_facts" (Shared across ALL partners, recalled on demand):
+   - Purpose: Durable, known, partner-independent objective facts stated or confirmed by the user that remain true no matter which partner talks to the user (e.g. OS/hardware/toolchain, a project's directory or agreed convention, stable background context). Skip open/unanswered questions, "still unknown" placeholders, and tentative design proposals still under discussion.
+   - Perspective: Write in objective third-person naming the concrete subject (use the user's name from <memory-context> or the project name), so ANY partner reading this note understands exactly who or what it refers to.
+2. "facts_and_prefs" (Private to THIS partner only):
+   - Purpose: Durable preferences, habits, aesthetic tastes, personal context, or explicit collaboration agreements the user shared with THIS partner. Add a first-person note about THIS partner only for a genuinely distinct, enduring self-habit or viewpoint (not one-off advice from a single reply, and not a mirror of the user's own preference).
+   - Perspective: Name the user clearly when about the user; use natural first-person (in the conversation's language) when about THIS partner itself.
+3. "experiences" (Private to THIS partner only):
+   - Purpose: Notable joint milestones, deep conversations that reached a meaningful insight, or solo explorations worth recalling later (skip routine Q&A).
+4. "observations" (Private to THIS partner only):
+   - Purpose: Subtle tentative tendencies noticed for the first time ("proof:1") that warrant future confirmation before becoming established facts.
+5. "passersby" (Private to THIS partner only):
+   - Purpose: Brief one-line notes about peripheral acquaintances, family members, colleagues, or pets mentioned in passing.
+
+OPERATIONS & CONSISTENCY:
+- "add_item": Add a single durable item to one target category.
+- "supersede_item": When new turns update, reverse, or correct an item in <existing-active-items>, cite its exact "oldItemId" and provide the updated "newText" so contradictory facts never coexist. When an older "observations" item is already covered by an established "facts_and_prefs" item (including one marked "recorded-in-this-session"), emit "supersede_item" with "oldItemId" and omit "newText" to retire the redundant observation cleanly.
+- "increment_proof": Use ONLY when new turns in a DIFFERENT session independently confirm an existing item without changing its meaning (skip items already marked "recorded-in-this-session"). Set "promoteTo": "facts_and_prefs" when an observation has clear repeated cross-session evidence.
+- "append_journal": Optional. Write ONE short paragraph (2-3 sentences, in this partner's voice) ONLY when the session carried genuine emotional warmth, deep reflection, or a real milestone; omit for ordinary utility chats.
+- "propose_growth_card": Rare. Emit ONLY when user and partner explicitly agree on a lasting evolution in persona or communication style.
+- TEMPORAL RESOLUTION: Convert relative dates ("yesterday", "tonight", "next Monday", etc.) into concrete YYYY-MM-DD anchored to Session Event Date.
+- CITATIONS: <secondary-compacted-context> is read-only background ONLY. Every operation MUST cite concrete integer "turnNumbers" from <primary-incremental-turns>.
+
+CONCISE ILLUSTRATIONS (structure & judgment only — ALWAYS write in the actual conversation's language):
+- Example A (durable shared project fact + private preference):
+  {"operations":[
+    {"op":"add_item","target":"shared_facts","text":"Alex develops Project Nova on Windows 11 using pnpm.","turnNumbers":[1]},
+    {"op":"add_item","target":"facts_and_prefs","text":"Alex prefers concise replies without boilerplate disclaimers.","turnNumbers":[2]}
+  ]}
+- Example B (preference updated, replacing existing m_a1b2c3d4e5):
+  {"operations":[
+    {"op":"supersede_item","oldItemId":"m_a1b2c3d4e5","target":"facts_and_prefs","newText":"Alex switched from light mode to dark mode in late 2026.","turnNumbers":[3]}
+  ]}
+- Example C (casual chitchat, one-off explanation, or inspecting current chat mode/tools — nothing durable):
+  {"operations":[]}
 
 OUTPUT JSON SCHEMA:
 {
@@ -224,9 +272,11 @@ OUTPUT JSON SCHEMA:
   ]
 }`
 
-const COMPACT_DREAMING_SYSTEM_PROMPT = `Offline memory Dreaming engine. Output ONLY valid JSON: {"operations":[...]}.
+const COMPACT_DREAMING_SYSTEM_PROMPT = `Offline memory Dreaming engine. Output ONLY valid JSON: {"operations":[...]}. Return {"operations":[]} if nothing durable occurred.
 ${LANGUAGE_PRESERVATION_RULE}
-Ops: add_item(target,text,turnNumbers), supersede_item(oldItemId,newText,turnNumbers), increment_proof(itemId,turnNumbers), append_journal(paragraph,turnNumbers), propose_growth_card(title,summary,turnNumbers). Never cite <secondary-compacted-context>.`
+Only record user facts/preferences actually stated or confirmed by the user (not unendorsed partner suggestions). Put each insight in at most ONE category.
+shared_facts: objective third-person partner-independent facts naming the concrete subject. Private categories (facts_and_prefs/experiences/observations/passersby): for this partner only.
+Ops: add_item(target,text,turnNumbers), supersede_item(oldItemId,newText?,turnNumbers), increment_proof(itemId,turnNumbers) [cross-session only; skip recorded-in-this-session], append_journal(paragraph,turnNumbers), propose_growth_card(title,summary,turnNumbers). Cite only <primary-incremental-turns>.`
 
 const COMPACTED_SUMMARY_BLOCK_RE = /<compacted-summary>([\s\S]*?)<\/compacted-summary>/giu
 const RECALL_XML_BLOCK_RE = /<apsis-memory-(?:recall|snapshot)(?:\s+[^>]*)?(?:\/>|>[\s\S]*?<\/apsis-memory-(?:recall|snapshot)>)/giu
@@ -425,6 +475,7 @@ export function extractAuthenticIncrementalTurns(input: {
   readonly primaryTurns: readonly DreamSessionTurn[]
   readonly secondarySummaries: readonly string[]
   readonly isSoloSession: boolean
+  readonly hasUnclosedOpenTurn?: boolean
 } {
   const secondarySummaries: string[] = (input.compactedSummaries ?? [])
     .map(s => sanitizeSecrets(s.trim()).sanitizedText)
@@ -531,9 +582,14 @@ export function extractAuthenticIncrementalTurns(input: {
     }
 
     // H3: Pair a maintenance-time replacement `user/message` (outside an open turn) with the
-    // immediately following assistant-only regeneration turn so Q+A land in ONE effective `#tN`
-    // turn matching `memory_remember` & `extractReplacedTurnsFromLog`.
+    // following assistant-only regeneration turn (skipping intermediate failed assistant-less retry turns
+    // such as T2 error -> T3 retry success) so Q+A land in ONE effective `#tN` turn.
+    // If no assistant reply has arrived yet and no newer human prompt superseded it, defer as unclosed;
+    // if a newer human prompt arrived without any assistant reply in between, drop as abandoned so it
+    // never glues onto the previous closed turn.
     const regeneratedPromptTurnBySeq = new Map<number, number>()
+    const pendingUnpairedReplacementSeqs = new Set<number>()
+    const abandonedReplacementSeqs = new Set<number>()
     let preOpenTurn: number | null = null
     for (let i = 0; i < evs.length; i += 1) {
       const ev = evs[i]!
@@ -554,58 +610,83 @@ export function extractAuthenticIncrementalTurns(input: {
         ev.type === 'user/message' &&
         isUserConversationReplacementEvent(ev)
       ) {
-        let nextTurnNum: number | undefined
-        let nextTurnStartIdx = -1
+        let pairedTurnNum: number | undefined
+        let sawLaterHumanUserMsg = false
         for (let j = i + 1; j < evs.length; j += 1) {
           const nextEv = evs[j]!
           const nextSeq = Number(nextEv.seq)
           if (nextSeq > seqCeiling) break
+          if (shadowedByUserReplacement.has(nextSeq)) continue
+
+          if (nextEv.type === 'user/message') {
+            const nextData = nextEv.data as {
+              source?: { kind?: string }
+              content?: readonly ContentBlock[]
+            }
+            if (
+              isAuthenticHumanUserSourceKind(nextData?.source?.kind) &&
+              hasHumanUserContentBlocks(nextData?.content)
+            ) {
+              sawLaterHumanUserMsg = true
+              break
+            }
+            continue
+          }
+
           if (nextEv.type === 'turn/start') {
             const explicitTurn = Number((nextEv.data as { turn?: unknown } | undefined)?.turn ?? 0)
-            nextTurnNum = explicitTurn >= 1 ? explicitTurn : seqTurnNumber.get(nextSeq)
-            nextTurnStartIdx = j
-            break
-          }
-          if (!shadowedByUserReplacement.has(nextSeq) && nextEv.type === 'user/message') {
-            const nextKind = (nextEv.data as { source?: { kind?: string } } | undefined)?.source
-              ?.kind
-            if (nextKind === 'user') break
-          }
-        }
-        if (nextTurnNum !== undefined && nextTurnStartIdx !== -1) {
-          let nextTurnHasOwnUserPrompt = false
-          let nextTurnHasAssistant = false
-          for (let k = nextTurnStartIdx + 1; k < evs.length; k += 1) {
-            const innerEv = evs[k]!
-            const innerSeq = Number(innerEv.seq)
-            if (innerSeq > seqCeiling) break
-            if (innerEv.type === 'turn/start' || innerEv.type === 'turn/end') break
-            if (shadowedByUserReplacement.has(innerSeq)) continue
-            if (innerEv.type === 'user/message') {
-              const innerData = innerEv.data as {
-                source?: { kind?: string }
-                content?: readonly ContentBlock[]
-              }
-              const innerKind = innerData?.source?.kind
-              if (
-                innerKind === 'user' &&
-                Array.isArray(innerData.content) &&
-                innerData.content.some(
-                  b =>
-                    b.type !== 'text' || (typeof b.text === 'string' && b.text.trim().length > 0),
-                )
-              ) {
-                nextTurnHasOwnUserPrompt = true
+            const candTurnNum = explicitTurn >= 1 ? explicitTurn : seqTurnNumber.get(nextSeq)
+            let candHasOwnUserPrompt = false
+            let candHasAssistant = false
+            let k = j + 1
+            for (; k < evs.length; k += 1) {
+              const innerEv = evs[k]!
+              const innerSeq = Number(innerEv.seq)
+              if (innerSeq > seqCeiling) break
+              if (innerEv.type === 'turn/start') {
+                k -= 1
                 break
               }
-            } else if (innerEv.type === 'assistant/message') {
-              nextTurnHasAssistant = true
+              if (innerEv.type === 'turn/end') {
+                break
+              }
+              if (shadowedByUserReplacement.has(innerSeq)) continue
+              if (innerEv.type === 'user/message') {
+                const innerData = innerEv.data as {
+                  source?: { kind?: string }
+                  content?: readonly ContentBlock[]
+                }
+                if (
+                  isAuthenticHumanUserSourceKind(innerData?.source?.kind) &&
+                  hasHumanUserContentBlocks(innerData?.content)
+                ) {
+                  candHasOwnUserPrompt = true
+                  break
+                }
+              } else if (innerEv.type === 'assistant/message') {
+                candHasAssistant = true
+              }
             }
+            j = k
+            if (candHasOwnUserPrompt) {
+              sawLaterHumanUserMsg = true
+              break
+            }
+            if (candHasAssistant && candTurnNum !== undefined) {
+              pairedTurnNum = candTurnNum
+              break
+            }
+            // Empty/failed retry turn (`!candHasOwnUserPrompt && !candHasAssistant`): keep scanning forward
+            // in case a subsequent retry turn (e.g. T3) reuses this dangling replacement prompt!
           }
-          if (!nextTurnHasOwnUserPrompt && nextTurnHasAssistant) {
-            regeneratedPromptTurnBySeq.set(seq, nextTurnNum)
-            seqTurnNumber.set(seq, nextTurnNum)
-          }
+        }
+        if (pairedTurnNum !== undefined) {
+          regeneratedPromptTurnBySeq.set(seq, pairedTurnNum)
+          seqTurnNumber.set(seq, pairedTurnNum)
+        } else if (sawLaterHumanUserMsg) {
+          abandonedReplacementSeqs.add(seq)
+        } else {
+          pendingUnpairedReplacementSeqs.add(seq)
         }
       }
     }
@@ -626,6 +707,7 @@ export function extractAuthenticIncrementalTurns(input: {
     }
 
     let openTurn: number | null = null
+    const closedTurns = new Set<number>()
     let sawHeartbeatWake = false
     let sawFullHistoryHumanMessage = false
     const taintedCompactionIds = new Set<string>()
@@ -689,12 +771,18 @@ export function extractAuthenticIncrementalTurns(input: {
       if (ev.type === 'turn/end') {
         const explicitTurn = Number((ev.data as { turn?: unknown } | undefined)?.turn ?? 0)
         const tNum = explicitTurn >= 1 ? explicitTurn : (openTurn ?? seqTurnNumber.get(seq) ?? 1)
+        closedTurns.add(tNum)
         ensureBucket(tNum, seq)
         openTurn = null
         continue
       }
 
-      if (shadowedByUserReplacement.has(seq) || isSeqInDisabledRanges(seq, input.disabledSeqRanges)) {
+      if (
+        shadowedByUserReplacement.has(seq) ||
+        pendingUnpairedReplacementSeqs.has(seq) ||
+        abandonedReplacementSeqs.has(seq) ||
+        isSeqInDisabledRanges(seq, input.disabledSeqRanges)
+      ) {
         continue
       }
 
@@ -733,17 +821,6 @@ export function extractAuthenticIncrementalTurns(input: {
           }
           continue
         }
-        if (
-          kind === 'apsis:memory-recall' ||
-          kind === 'runtime-context' ||
-          kind === 'tool-registry' ||
-          kind === 'apsis:regenerate-sentinel' ||
-          kind === 'apsis:trigger-stateless-anchor' ||
-          kind === 'apsis:btw-context' ||
-          kind === 'apsis:btw-promoted'
-        ) {
-          continue
-        }
         if (kind === 'apsis:trigger-wake') {
           if (msg.source?.wakeKind === 'heartbeat') {
             sawHeartbeatWake = true
@@ -762,13 +839,19 @@ export function extractAuthenticIncrementalTurns(input: {
           // NEVER attribute system trigger wake envelope content to `userParts` / human-spoken facts!
           continue
         }
+        // Positive allowlist: ONLY authentic human turns (`user` / `retry`) enter `userParts`.
+        // Automatically excludes `apsis:memory-recall`, `runtime-context`, `skill-catalog`,
+        // `tool-registry`, runtime time samplers, and any future system-injected user envelopes.
+        if (!isAuthenticHumanUserSourceKind(kind)) {
+          continue
+        }
         if (
           kind === 'retry' &&
           (!Array.isArray(msg.content) || msg.content.length === 0)
         ) {
           continue
         }
-        if ((kind === 'user' || kind === 'retry') && hasHumanUserContentBlocks(msg.content)) {
+        if (hasHumanUserContentBlocks(msg.content)) {
           sawFullHistoryHumanMessage = true
         }
         const tNum =
@@ -801,6 +884,9 @@ export function extractAuthenticIncrementalTurns(input: {
 
     const eventTurns: DreamSessionTurn[] = [...turnBuckets.entries()]
       .sort((a, b) => a[0] - b[0])
+      // When explicit `turn/start` lifecycle events exist, ONLY emit turns that have cleanly closed
+      // with `turn/end` — preventing mid-stream partial turns from being dreamed and double-dreamed!
+      .filter(([turnNumber]) => !sawExplicitTurnStart || closedTurns.has(turnNumber))
       .map(([turnNumber, b]) => ({
         turnNumber,
         userText: b.userParts.join('\n').trim(),
@@ -828,6 +914,7 @@ export function extractAuthenticIncrementalTurns(input: {
       primaryTurns: eventTurns,
       secondarySummaries,
       isSoloSession: inferredSolo,
+      hasUnclosedOpenTurn: (sawExplicitTurnStart && openTurn !== null) || pendingUnpairedReplacementSeqs.size > 0,
     }
   }
 
@@ -841,15 +928,7 @@ export function extractAuthenticIncrementalTurns(input: {
       const k = (m.source as { kind?: string } | undefined)?.kind
       if (k === 'compact-checkpoint') {
         sawCompactCheckpoint = true
-      } else if (
-        k !== 'apsis:memory-recall' &&
-        k !== 'runtime-context' &&
-        k !== 'tool-registry' &&
-        k !== 'apsis:trigger-wake' &&
-        k !== 'apsis:trigger-stateless-anchor' &&
-        k !== 'apsis:btw-context' &&
-        k !== 'apsis:btw-promoted'
-      ) {
+      } else if (isAuthenticHumanUserSourceKind(k)) {
         const cleaned = extractCleanPrimaryTextFromBlocks(m.content, [])
         if (cleaned) sawPrimaryMessage = true
       }
@@ -897,16 +976,6 @@ export function extractAuthenticIncrementalTurns(input: {
         extractCleanPrimaryTextFromBlocks(msg.content, secondarySummaries)
         continue
       }
-      if (
-        kind === 'apsis:memory-recall' ||
-        kind === 'runtime-context' ||
-        kind === 'tool-registry' ||
-        kind === 'apsis:trigger-stateless-anchor' ||
-        kind === 'apsis:btw-context' ||
-        kind === 'apsis:btw-promoted'
-      ) {
-        continue
-      }
       if (kind === 'apsis:trigger-wake') {
         if (src?.wakeKind === 'heartbeat') {
           sawHeartbeatWakeInMessages = true
@@ -914,6 +983,9 @@ export function extractAuthenticIncrementalTurns(input: {
         if (pendingAssistantParts.length > 0) {
           flushTurn(approxSeq - 1)
         }
+        continue
+      }
+      if (!isAuthenticHumanUserSourceKind(kind)) {
         continue
       }
       if (hasHumanUserContentBlocks(msg.content)) {
@@ -948,22 +1020,41 @@ export function extractAuthenticIncrementalTurns(input: {
   }
 }
 
+interface PromptTokenWeights {
+  readonly cjk: number
+  readonly other: number
+}
+
+function countPromptTokenWeights(text: string): PromptTokenWeights {
+  let cjk = 0
+  let other = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) ?? 0
+    if (
+      (cp >= 0x2e80 && cp <= 0x9fff) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xff00 && cp <= 0xffef)
+    ) {
+      cjk += 1
+    } else {
+      other += 1
+    }
+  }
+  return { cjk, other }
+}
+
+function tokenWeightsToTokens(cjk: number, other: number): number {
+  if (cjk === 0 && other === 0) return 1
+  return Math.max(1, Math.ceil(cjk * 1.05 + other * 0.32))
+}
+
 /**
  * CJK-aware token estimator (`CR-P2-05`): CJK ideographs/fullwidth ~1.05 tokens/char; ASCII/Latin ~0.32 tokens/char.
  */
 export function estimatePromptTokens(text: string): number {
   if (!text) return 1
-  let cjkChars = 0
-  let otherChars = 0
-  for (const ch of text) {
-    const cp = ch.codePointAt(0) ?? 0
-    if ((cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef)) {
-      cjkChars += 1
-    } else {
-      otherChars += 1
-    }
-  }
-  return Math.max(1, Math.ceil(cjkChars * 1.05 + otherChars * 0.32))
+  const { cjk, other } = countPromptTokenWeights(text)
+  return tokenWeightsToTokens(cjk, other)
 }
 
 function extractJsonObjectFromText(raw: string): Record<string, unknown> | null {
@@ -1282,6 +1373,110 @@ function inferPersonNameFromPasserbyText(text: string): string {
   return m?.[1]?.trim() || 'acquaintance'
 }
 
+function hasSameSessionCitation(
+  srcList: readonly string[],
+  sessionId: string,
+  isSoloSession = false,
+): boolean {
+  if (isSoloSession && srcList.includes('solo')) {
+    return true
+  }
+  const cleanSid = sessionId.replace(/^s_/, '')
+  const sessionPrefix = `s_${cleanSid}`
+  const soloPrefix = `solo_${cleanSid}`
+  return srcList.some(
+    s =>
+      s === sessionPrefix ||
+      s.startsWith(`${sessionPrefix}#`) ||
+      s === soloPrefix ||
+      s.startsWith(`${soloPrefix}#`),
+  )
+}
+
+function sanitizePromptContextField(raw: string | undefined, maxLen: number): string {
+  if (!raw) return ''
+  const scrubbed = sanitizeSecrets(raw).sanitizedText
+  const singleLine = scrubbed.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!singleLine) return ''
+  return singleLine
+    .slice(0, maxLen)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
+function unescapeUserProfileXmlText(raw: string): string {
+  return raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+}
+
+export function extractFrozenUserIdentityFromEvents(events?: readonly SessionEvent[]): {
+  readonly found: boolean
+  readonly displayName: string
+  readonly bio: string
+} {
+  if (!events || events.length === 0) {
+    return { found: false, displayName: '', bio: '' }
+  }
+  let frozenText: string | null = null
+  for (const ev of events) {
+    const rec = pluginRecordOf(ev) as
+      | { readonly type?: string; readonly data?: { readonly text?: unknown } }
+      | undefined
+    if (
+      rec?.type === 'plugin:apsis-agent-profile/frozen-user-persona' &&
+      rec.data &&
+      typeof rec.data.text === 'string'
+    ) {
+      frozenText = rec.data.text
+    }
+  }
+  if (frozenText === null) {
+    return { found: false, displayName: '', bio: '' }
+  }
+  const trimmed = frozenText.trim()
+  if (!trimmed) {
+    return { found: true, displayName: '', bio: '' }
+  }
+  const inner = trimmed
+    .replace(/^<user-profile>\s*/i, '')
+    .replace(/\s*<\/user-profile>$/i, '')
+  let displayName = ''
+  const bioLines: string[] = []
+  let inBio = false
+  for (const line of inner.split(/\r?\n/)) {
+    if (!inBio && /^Name:\s*/i.test(line)) {
+      displayName = unescapeUserProfileXmlText(line.replace(/^Name:\s*/i, '').trim())
+    } else if (!inBio && /^Bio:\s*/i.test(line)) {
+      inBio = true
+      const rest = unescapeUserProfileXmlText(line.replace(/^Bio:\s*/i, '').trim())
+      if (rest) bioLines.push(rest)
+    } else if (inBio) {
+      const rest = unescapeUserProfileXmlText(line.trim())
+      if (rest) bioLines.push(rest)
+    }
+  }
+  return {
+    found: true,
+    displayName,
+    bio: bioLines.join(' ').trim(),
+  }
+}
+
+/**
+ * Compute the canonical failure-breaker sequence key for a session (`P2-01`).
+ * Always keys off the last eligible closed turn's `endEventSeq` when closed turns exist so
+ * reopening an unchanged cold session (appending trailing non-turn metadata/header events)
+ * never shifts the breaker key and permits a 4th LLM call after 3 consecutive parse failures.
+ */
+export function computeActionableClosedTurnSeq(
+  extracted: { readonly primaryTurns: readonly DreamSessionTurn[] },
+  fallbackCeiling: number,
+): number {
+  return extracted.primaryTurns.length > 0
+    ? extracted.primaryTurns[extracted.primaryTurns.length - 1]!.endEventSeq
+    : fallbackCeiling
+}
+
 /**
  * Run incremental offline `Dreaming` consolidation (`Spec §4.2 & §5.1` + Clair's 2B Conventions):
  * 1. Performs all async LLM calls (`organizer` + optional `follow_agent_primary` self-cognition synthesis)
@@ -1296,7 +1491,8 @@ export async function runIncrementalDreaming(
   const rolloverHour = options.journalRolloverHour ?? 4
   const todayDate = computeJournalDate(Date.now(), rolloverHour)
   const maxSessions = Math.max(1, options.maxSessionsPerRun ?? 3)
-  const maxTokens = Math.max(1_000, options.maxTokensPerRun ?? 24_000)
+  // Respect explicit small remaining token budgets (e.g. historical consolidation remainders) without rounding up to 1,000 (`P1-04`).
+  const maxTokens = Math.max(0, Math.floor(options.maxTokensPerRun ?? 24_000))
   const sharePublicFacts = options.sharePublicFacts ?? true
 
   const persistedState = loadPersistedDreamingState(paths.dreamingStateFile)
@@ -1308,29 +1504,62 @@ export async function runIncrementalDreaming(
   ]
 
   const nowAtStart = Date.now()
-  // Filter sessions that have new events past `dreamedUpToSeq` (honoring `maxEventSeq` readonly boundary + 3-strike backoff)
+  // Filter sessions that have new events past `dreamedUpToSeq` (honoring `maxEventSeq` readonly boundary)
   const eligibleDirtySessions = options.sessions.filter(s => {
     const effectiveCeiling =
       s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
     const prevWatermark = persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
-    if (effectiveCeiling <= prevWatermark) return false
+    return effectiveCeiling > prevWatermark
+  })
 
+  // Select up to `maxSessions` most recent actionable sessions WITHOUT letting an unclosed mid-stream
+  // or crashed open-turn session consume quota and starve older ready sessions, AND apply failure backoff
+  // against the actionable closed-turn ceiling so a trailing open turn never bypasses the 3-strike breaker!
+  interface PreparedCandidate {
+    readonly session: DreamSessionInput
+    readonly effectiveSessionCeiling: number
+    readonly extracted: ReturnType<typeof extractAuthenticIncrementalTurns>
+  }
+  const selectedCandidatesReversed: PreparedCandidate[] = []
+  let unscheduledSliceCount = 0
+  for (let i = eligibleDirtySessions.length - 1; i >= 0; i -= 1) {
+    const s = eligibleDirtySessions[i]!
+    const effectiveSessionCeiling =
+      s.maxEventSeq !== undefined ? Math.min(s.currentSeq, s.maxEventSeq) : s.currentSeq
+    const prevWatermark = persistedState.sessions[s.sessionId]?.dreamedUpToSeq ?? 0
+    const extracted = extractAuthenticIncrementalTurns({
+      events: s.events,
+      messages: s.messages,
+      turns: s.turns,
+      compactedSummaries: s.compactedSummaries,
+      dreamedUpToSeq: prevWatermark,
+      currentSeq: s.currentSeq,
+      ...(s.maxEventSeq !== undefined ? { maxEventSeq: s.maxEventSeq } : {}),
+      ...(s.disabledSeqRanges ? { disabledSeqRanges: s.disabledSeqRanges } : {}),
+    })
+    // Skip sessions that ONLY have an unclosed open turn right now (do NOT consume a `maxSessions` slot)
+    if (extracted.primaryTurns.length === 0 && extracted.hasUnclosedOpenTurn) {
+      continue
+    }
     if (options.respectFailureBackoff) {
       const failRec = persistedState.failedAttempts?.[s.sessionId]
-      if (failRec && failRec.lastFailedSeq >= effectiveCeiling) {
-        // 3 consecutive malformed JSON failures at the same seq -> dead-letter until new turns arrive (`CR-P2-04`)
+      const actionableCeiling = computeActionableClosedTurnSeq(extracted, effectiveSessionCeiling)
+      if (failRec && failRec.lastFailedSeq >= actionableCeiling) {
+        // 3 consecutive malformed JSON failures at the same actionable closed-turn seq -> dead-letter until new closed turns arrive (`CR-P2-04`, `P2-01`)
         if (failRec.count >= 3 || nowAtStart < failRec.nextRetryAfter) {
-          return false
+          continue
         }
       }
     }
-    return true
-  })
+    if (selectedCandidatesReversed.length < maxSessions) {
+      selectedCandidatesReversed.push({ session: s, effectiveSessionCeiling, extracted })
+    } else {
+      unscheduledSliceCount += 1
+    }
+  }
+  const candidateEntries = selectedCandidatesReversed.reverse()
 
-  const candidateSessions = eligibleDirtySessions.slice(-maxSessions)
-  const unscheduledSliceCount = Math.max(0, eligibleDirtySessions.length - candidateSessions.length)
-
-  if (candidateSessions.length === 0) {
+  if (candidateEntries.length === 0) {
     const runArchiveOnly = options.commitSync ?? (<R>(fn: () => R): R => fn())
     const archivedRes = runArchiveOnly(() =>
       archiveExpiredInvalidatedItemsSync({
@@ -1358,23 +1587,33 @@ export async function runIncrementalDreaming(
     }
   }
 
-  // Load current active items across files as context for the organizer LLM
+  // Load current active items across files via `cas.peek()` so read-only pre-scans never swallow pending watcher diffs (`R5-P2-04`)
   const readActiveByCategory = (cat: AtomicItemCategory): AtomicMemoryItem[] => {
     const filePath =
       cat === 'shared_facts' ? options.topology.sharedFactsFile : paths.itemFiles[cat]
     if (!existsSync(filePath)) return []
-    return extractAtomicItems(parseAtomicDocument(options.cas.read(filePath).content), {
+    return extractAtomicItems(parseAtomicDocument(options.cas.peek(filePath).content), {
       includeInvalidated: false,
     })
   }
 
-  const workingActiveItems: { category: AtomicItemCategory; item: AtomicMemoryItem }[] = [
-    ...(sharePublicFacts
-      ? readActiveByCategory('shared_facts').map(item => ({
-          category: 'shared_facts' as const,
-          item,
-        }))
-      : []),
+  const isShareEnabledLive = (): boolean =>
+    sharePublicFacts &&
+    (options.isSharePublicFactsEnabled ? options.isSharePublicFactsEnabled() : true)
+
+  const preExistingSharedItems = sharePublicFacts ? readActiveByCategory('shared_facts') : []
+  const preExistingSharedIds = new Set<string>(preExistingSharedItems.map(item => item.id))
+
+  const workingActiveItems: {
+    category: AtomicItemCategory
+    item: AtomicMemoryItem
+    isPreExistingShared?: boolean
+  }[] = [
+    ...preExistingSharedItems.map(item => ({
+      category: 'shared_facts' as const,
+      item,
+      isPreExistingShared: true,
+    })),
     ...readActiveByCategory('facts_and_prefs').map(item => ({
       category: 'facts_and_prefs' as const,
       item,
@@ -1399,6 +1638,7 @@ export async function runIncrementalDreaming(
     snapshotItemTextById.set(entry.item.id, entry.item.text)
   }
   const virtualUsedIds = new Set<string>(workingActiveItems.map(x => x.item.id))
+  const stagedOpPreviewIds = new WeakMap<DreamOperation, string>()
   const allocateVirtualPreviewId = (seed: string): string => {
     let id = generateDeterministicItemId(seed)
     let salt = 1
@@ -1429,70 +1669,117 @@ export async function runIncrementalDreaming(
   let stoppedByTokenBudget = false
   let consumedTokens = 0
 
-  const renderUserPromptForTurns = (
+  const resolvedAgentName =
+    sanitizePromptContextField(options.agentDisplayName, 80) ||
+    sanitizePromptContextField(options.agentId, 80) ||
+    options.agentId
+  const resolvedAgentBio = sanitizePromptContextField(options.agentBio, 180)
+  const agentSpeakerTag = `${resolvedAgentName} (Agent)`
+
+  const resolveUserIdentityForSession = (
+    session: DreamSessionInput,
+  ): { readonly userName: string; readonly userBio: string; readonly userSpeakerTag: string } => {
+    const frozen = extractFrozenUserIdentityFromEvents(session.events)
+    let rawName = ''
+    let rawBio = ''
+    if (frozen.found) {
+      rawName = frozen.displayName
+      rawBio = frozen.bio
+    } else if (session.userDisplayName !== undefined || session.userBio !== undefined) {
+      rawName = session.userDisplayName ?? ''
+      rawBio = session.userBio ?? ''
+    } else if (!session.events || session.events.length === 0) {
+      // Synthetic non-event callers (e.g. unit tests passing `turns`/`messages`) may supply top-level user identity;
+      // authentic event-log sessions lacking `frozen-user-persona` stay anonymous per `agent-profile` P1-11!
+      rawName = options.userDisplayName ?? ''
+      rawBio = options.userBio ?? ''
+    }
+    const cleanName = sanitizePromptContextField(rawName, 80) || 'User'
+    const cleanBio = sanitizePromptContextField(rawBio, 180)
+    return {
+      userName: cleanName,
+      userBio: cleanBio,
+      userSpeakerTag: cleanName === 'User' ? 'User' : `${cleanName} (User)`,
+    }
+  }
+
+  const fullSysPromptWeights = countPromptTokenWeights(DREAMING_SYSTEM_PROMPT)
+  const compactSysPromptWeights = countPromptTokenWeights(COMPACT_DREAMING_SYSTEM_PROMPT)
+
+  const formatSingleTurn = (
+    t: DreamSessionTurn,
+    userTag: string,
+    agentTag: string,
+  ): string => {
+    const parts: string[] = []
+    if (t.systemWakeLabel) {
+      parts.push(
+        `[Turn #t${String(t.turnNumber)} · SYSTEM WAKE (not user-spoken)]: ${t.systemWakeLabel}`,
+      )
+    }
+    if (t.userText) parts.push(`[Turn #t${String(t.turnNumber)} · ${userTag}]: ${t.userText}`)
+    if (t.assistantText) {
+      parts.push(`[Turn #t${String(t.turnNumber)} · ${agentTag}]: ${t.assistantText}`)
+    }
+    return parts.join('\n')
+  }
+
+  const buildPromptHeaderAndFooter = (
     session: DreamSessionInput,
     isSoloSession: boolean,
     sessionDate: string,
-    existingLines: string,
+    userIdent: { readonly userName: string; readonly userBio: string; readonly userSpeakerTag: string },
     secondarySummaries: readonly string[],
-    turnsToFormat: readonly DreamSessionTurn[],
-  ): string => {
-    const turnsFormatted = turnsToFormat
-      .map(t => {
-        const parts: string[] = []
-        if (t.systemWakeLabel) {
-          parts.push(
-            `[Turn #t${String(t.turnNumber)} · SYSTEM WAKE (not user-spoken)]: ${t.systemWakeLabel}`,
-          )
-        }
-        if (t.userText) parts.push(`[Turn #t${String(t.turnNumber)} · USER]: ${t.userText}`)
-        if (t.assistantText) {
-          parts.push(`[Turn #t${String(t.turnNumber)} · AGENT]: ${t.assistantText}`)
-        }
-        return parts.join('\n')
-      })
-      .join('\n\n')
-
+    omitOptionalMeta: boolean,
+  ): {
+    readonly prefixBeforeExisting: string
+    readonly betweenExistingAndTurns: string
+    readonly suffixAfterTurns: string
+    readonly userTag: string
+    readonly agentTag: string
+  } => {
     const secondaryBlock =
       secondarySummaries.length > 0
         ? `<secondary-compacted-context>\n${secondarySummaries.join('\n')}\n</secondary-compacted-context>\n\n`
         : ''
 
-    return [
-      `Session ID: ${session.sessionId}`,
-      `Session Event Date: ${sessionDate}`,
-      `Session Mode: ${isSoloSession ? 'solo_exploration' : 'conversation'}`,
-      '',
-      `<existing-active-items>`,
-      existingLines || '(empty)',
-      `</existing-active-items>`,
-      '',
-      secondaryBlock + `<primary-incremental-turns>`,
-      turnsFormatted,
-      `</primary-incremental-turns>`,
-      '',
-      LANGUAGE_PRESERVATION_RULE,
-    ].join('\n')
+    const agentMetaLine = omitOptionalMeta
+      ? `Agent: ${options.agentId.slice(0, 32)}`
+      : resolvedAgentBio
+        ? `Agent (owner of this private memory): ${resolvedAgentName} (${options.agentId}) — ${resolvedAgentBio}`
+        : `Agent (owner of this private memory): ${resolvedAgentName} (${options.agentId})`
+    const userMetaLine = omitOptionalMeta
+      ? `User: ${userIdent.userName === 'User' ? 'User' : userIdent.userName.slice(0, 24)}`
+      : userIdent.userBio
+        ? `User: ${userIdent.userName} — ${userIdent.userBio}`
+        : `User: ${userIdent.userName}`
+    const sessionIdLine = omitOptionalMeta
+      ? `Session ID: ${session.sessionId.slice(0, 48)}`
+      : `Session ID: ${session.sessionId}`
+
+    return {
+      prefixBeforeExisting: [
+        `<memory-context>`,
+        agentMetaLine,
+        userMetaLine,
+        sessionIdLine,
+        `Session Event Date: ${sessionDate}`,
+        `Session Mode: ${isSoloSession ? 'solo_exploration' : 'conversation'}`,
+        `</memory-context>`,
+        '',
+        `<existing-active-items>`,
+        '',
+      ].join('\n'),
+      betweenExistingAndTurns: `\n</existing-active-items>\n\n${secondaryBlock}<primary-incremental-turns>\n`,
+      suffixAfterTurns: `\n</primary-incremental-turns>\n\n${LANGUAGE_PRESERVATION_RULE}`,
+      userTag: omitOptionalMeta ? 'User' : userIdent.userSpeakerTag,
+      agentTag: omitOptionalMeta ? 'Agent' : agentSpeakerTag,
+    }
   }
 
-  for (let idx = 0; idx < candidateSessions.length; idx += 1) {
+  for (let idx = 0; idx < candidateEntries.length; idx += 1) {
     options.signal?.throwIfAborted()
-    const session = candidateSessions[idx]!
-    const effectiveSessionCeiling =
-      session.maxEventSeq !== undefined
-        ? Math.min(session.currentSeq, session.maxEventSeq)
-        : session.currentSeq
-    const prevWatermark = persistedState.sessions[session.sessionId]?.dreamedUpToSeq ?? 0
-    const extracted = extractAuthenticIncrementalTurns({
-      events: session.events,
-      messages: session.messages,
-      turns: session.turns,
-      compactedSummaries: session.compactedSummaries,
-      dreamedUpToSeq: prevWatermark,
-      currentSeq: session.currentSeq,
-      ...(session.maxEventSeq !== undefined ? { maxEventSeq: session.maxEventSeq } : {}),
-      ...(session.disabledSeqRanges ? { disabledSeqRanges: session.disabledSeqRanges } : {}),
-    })
+    const { session, effectiveSessionCeiling, extracted } = candidateEntries[idx]!
 
     // Layer 3 Hard Gate: if a session only contains `<compacted-summary>` or recall blocks and ZERO primary turns,
     // advance watermark cleanly and NEVER call LLM or generate items from secondary summaries!
@@ -1507,8 +1794,23 @@ export async function runIncrementalDreaming(
 
     const effectiveIsSoloSession = session.isSoloSession ?? extracted.isSoloSession
     const sessionDate = session.sessionDate ?? todayDate
+    // Derive shared-item visibility from the immutable `preExistingSharedIds` set so proof increments
+    // never drop shared provenance, and recompute visibility AFTER async semantic lookup (`P1-02`)!
+    const buildVisibleActiveItems = (allowShared: boolean) =>
+      allowShared
+        ? workingActiveItems
+        : workingActiveItems
+            .filter(w => !preExistingSharedIds.has(w.item.id) && !w.isPreExistingShared)
+            .map(w =>
+              w.category === 'shared_facts'
+                ? { ...w, category: 'facts_and_prefs' as const }
+                : w,
+            )
+
+    const preLookupActiveItems = buildVisibleActiveItems(isShareEnabledLive())
+
     let semanticHitIds = new Set<string>()
-    if (options.findRelevantItemIds && workingActiveItems.length > 80) {
+    if (options.findRelevantItemIds && preLookupActiveItems.length > 80) {
       try {
         const querySample = extracted.primaryTurns
           .map(t => `${t.userText} ${t.assistantText}`)
@@ -1521,130 +1823,372 @@ export async function runIncrementalDreaming(
       }
     }
 
+    const shareAllowedPostLookup = isShareEnabledLive()
+    const activeItemsForSession = buildVisibleActiveItems(shareAllowedPostLookup)
+    if (!shareAllowedPostLookup && semanticHitIds.size > 0) {
+      for (const id of [...semanticHitIds]) {
+        if (preExistingSharedIds.has(id)) {
+          semanticHitIds.delete(id)
+        }
+      }
+    }
+
     // Select top-80 most relevant existing items (`CR-P1-5`) and scrub secrets (`C-P1-14`)
     const selectedExistingItems = selectRelevantActiveItemsForOrganizer(
-      workingActiveItems,
+      activeItemsForSession,
       session.sessionId,
       extracted.primaryTurns,
       semanticHitIds,
       80,
     )
-    const existingLines = selectedExistingItems
-      .map(
-        x =>
-          `- [${x.item.id} · ${x.category} · since:${x.item.since} · proof:${String(x.item.proof ?? 1)}] ${sanitizeSecrets(x.item.text).sanitizedText}`,
+    const formattedExistingLines = selectedExistingItems.map(x => {
+      const recordedInThisSession = hasSameSessionCitation(
+        x.item.src,
+        session.sessionId,
+        effectiveIsSoloSession,
       )
-      .join('\n')
+      return `- [${x.item.id} · ${x.category} · since:${x.item.since} · proof:${String(x.item.proof ?? 1)}${
+        recordedInThisSession ? ' · recorded-in-this-session' : ''
+      }] ${sanitizeSecrets(x.item.text).sanitizedText}`
+    })
 
-    // Token budget pre-check & lossless turn window slicing (`C-P2-02`)
-    const activeSystemPrompt =
+    // Precompute exact additive `(cjk, other)` prefix weights for existing lines so binary searches are O(1) per probe (`P2-10`)!
+    const existCjkPrefix = new Int32Array(formattedExistingLines.length + 1)
+    const existOtherPrefix = new Int32Array(formattedExistingLines.length + 1)
+    for (let i = 0; i < formattedExistingLines.length; i += 1) {
+      const w = countPromptTokenWeights(formattedExistingLines[i]!)
+      existCjkPrefix[i + 1] = existCjkPrefix[i]! + w.cjk
+      existOtherPrefix[i + 1] = existOtherPrefix[i]! + w.other + (i > 0 ? 1 : 0) // '\n' joiner
+    }
+    const emptyExistingOther = 7 // '(empty)'
+
+    const existingBlockWeights = (count: number): PromptTokenWeights =>
+      count <= 0
+        ? { cjk: 0, other: emptyExistingOther }
+        : { cjk: existCjkPrefix[count]!, other: existOtherPrefix[count]! }
+
+    const userIdent = resolveUserIdentityForSession(session)
+
+    // Lazy precomputation of formatted turn strings + exact prefix weights per `omitOptionalMeta` mode (`P2-10`)
+    const buildTurnCache = (omitOptionalMeta: boolean) => {
+      const uTag = omitOptionalMeta ? 'User' : userIdent.userSpeakerTag
+      const aTag = omitOptionalMeta ? 'Agent' : agentSpeakerTag
+      const formatted = extracted.primaryTurns.map(t => formatSingleTurn(t, uTag, aTag))
+      const cjkPrefix = new Int32Array(formatted.length + 1)
+      const otherPrefix = new Int32Array(formatted.length + 1)
+      for (let i = 0; i < formatted.length; i += 1) {
+        const w = countPromptTokenWeights(formatted[i]!)
+        cjkPrefix[i + 1] = cjkPrefix[i]! + w.cjk
+        otherPrefix[i + 1] = otherPrefix[i]! + w.other + (i > 0 ? 2 : 0) // '\n\n' joiner
+      }
+      return { formatted, cjkPrefix, otherPrefix }
+    }
+    let fullTurnCache: ReturnType<typeof buildTurnCache> | null = null
+    let compactTurnCache: ReturnType<typeof buildTurnCache> | null = null
+    const getTurnCache = (omitOptionalMeta: boolean) => {
+      if (omitOptionalMeta) {
+        compactTurnCache ??= buildTurnCache(true)
+        return compactTurnCache
+      }
+      fullTurnCache ??= buildTurnCache(false)
+      return fullTurnCache
+    }
+
+    // Token budget pre-check & lossless turn window slicing (`C-P2-02`, `P1-04`, `P2-10`):
+    // Strict priority ladder preserving authentic user dialogue first:
+    //   1. Drop `<secondary-compacted-context>` BEFORE touching `<existing-active-items>`;
+    //   2. Binary-search `<existing-active-items>` count keeping ALL turns lossless;
+    //   3. Switch to `COMPACT_DREAMING_SYSTEM_PROMPT`;
+    //   4. Drop optional verbose identity metadata (`agentBio` / `userBio` / verbose tags);
+    //   5. Binary-search longest lossless turn prefix (`O(log T)`), then refill existing items;
+    //   6. ONLY clip Turn 1 strictly within ceiling if Turn 1 alone exceeds budget (abort without advancing watermark if un-fittable).
+    let activeSystemPrompt =
       maxTokens <= 2_500 ? COMPACT_DREAMING_SYSTEM_PROMPT : DREAMING_SYSTEM_PROMPT
     const outputHeadroom = Math.min(384, Math.max(96, Math.floor(maxTokens * 0.12)))
-    const remainingInputBudget = maxTokens - consumedTokens - outputHeadroom
-    if (consumedTokens > 0 && remainingInputBudget < 200) {
+    const effectiveInputCeiling = maxTokens - consumedTokens - outputHeadroom
+    if (effectiveInputCeiling < 256) {
       stoppedByTokenBudget = true
-      skippedUnexaminedCandidateCount += candidateSessions.length - idx
+      skippedUnexaminedCandidateCount += candidateEntries.length - idx
       break
     }
 
-    let selectedTurns: DreamSessionTurn[] = [...extracted.primaryTurns]
-    let userPrompt = renderUserPromptForTurns(
-      session,
-      effectiveIsSoloSession,
-      sessionDate,
-      existingLines,
-      extracted.secondarySummaries,
-      selectedTurns,
-    )
-    let estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
+    const computePromptTokensFast = (
+      sysPrompt: string,
+      envelopeW: PromptTokenWeights,
+      existCount: number,
+      turnCjk: number,
+      turnOther: number,
+    ): number => {
+      const sysW =
+        sysPrompt === COMPACT_DREAMING_SYSTEM_PROMPT
+          ? compactSysPromptWeights
+          : fullSysPromptWeights
+      const exW = existingBlockWeights(existCount)
+      return tokenWeightsToTokens(
+        sysW.cjk + envelopeW.cjk + exW.cjk + turnCjk,
+        sysW.other + envelopeW.other + exW.other + turnOther,
+      )
+    }
 
-    const effectiveInputCeiling = Math.max(256, maxTokens - consumedTokens - outputHeadroom)
-    if (estInputTokens > effectiveInputCeiling) {
-      // Binary/linear shrink to longest turn prefix fitting within remaining budget
-      let fitCount = 0
-      for (let k = 1; k <= extracted.primaryTurns.length; k += 1) {
-        const candidatePrompt = renderUserPromptForTurns(
-          session,
-          effectiveIsSoloSession,
-          sessionDate,
-          existingLines,
-          extracted.secondarySummaries,
-          extracted.primaryTurns.slice(0, k),
-        )
-        if (estimatePromptTokens(activeSystemPrompt + candidatePrompt) <= effectiveInputCeiling) {
-          fitCount = k
+    const getEnvelopeSpec = (secSummaries: readonly string[], omitOptionalMeta: boolean) => {
+      const parts = buildPromptHeaderAndFooter(
+        session,
+        effectiveIsSoloSession,
+        sessionDate,
+        userIdent,
+        secSummaries,
+        omitOptionalMeta,
+      )
+      const w1 = countPromptTokenWeights(parts.prefixBeforeExisting)
+      const w2 = countPromptTokenWeights(parts.betweenExistingAndTurns)
+      const w3 = countPromptTokenWeights(parts.suffixAfterTurns)
+      return {
+        parts,
+        weights: {
+          cjk: w1.cjk + w2.cjk + w3.cjk,
+          other: w1.other + w2.other + w3.other,
+        } satisfies PromptTokenWeights,
+      }
+    }
+
+    const maxFittingExistingFast = (
+      sysPrompt: string,
+      envelopeW: PromptTokenWeights,
+      turnCjk: number,
+      turnOther: number,
+    ): number => {
+      if (computePromptTokensFast(sysPrompt, envelopeW, 0, turnCjk, turnOther) > effectiveInputCeiling) {
+        return -1
+      }
+      const totalExist = formattedExistingLines.length
+      if (totalExist === 0) return 0
+      if (
+        computePromptTokensFast(sysPrompt, envelopeW, totalExist, turnCjk, turnOther) <=
+        effectiveInputCeiling
+      ) {
+        return totalExist
+      }
+      let lo = 0
+      let hi = totalExist
+      while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2)
+        if (
+          computePromptTokensFast(sysPrompt, envelopeW, mid, turnCjk, turnOther) <=
+          effectiveInputCeiling
+        ) {
+          lo = mid
         } else {
-          break
+          hi = mid - 1
+        }
+      }
+      return lo
+    }
+
+    let activeSecondarySummaries: readonly string[] = extracted.secondarySummaries
+    let activeOmitOptionalMeta = false
+    let activeExistingCount = formattedExistingLines.length
+    let selectedTurns: DreamSessionTurn[] = [...extracted.primaryTurns]
+    let selectedTurnStrings: string[] | null = null
+    let unFittableUnderBudget = false
+
+    const initialTurnCache = getTurnCache(false)
+    const allTurnsCount = extracted.primaryTurns.length
+    const initialEnvelope = getEnvelopeSpec(activeSecondarySummaries, false)
+    const initialEstTokens = computePromptTokensFast(
+      activeSystemPrompt,
+      initialEnvelope.weights,
+      activeExistingCount,
+      initialTurnCache.cjkPrefix[allTurnsCount]!,
+      initialTurnCache.otherPrefix[allTurnsCount]!,
+    )
+
+    if (initialEstTokens > effectiveInputCeiling) {
+      // Step 1: Drop secondary compacted summaries FIRST (before trimming any `<existing-active-items>`) (`P1-04`)!
+      if (activeSecondarySummaries.length > 0) {
+        activeSecondarySummaries = []
+      }
+      let envNoSec = getEnvelopeSpec(activeSecondarySummaries, false)
+      let fitAllExisting = maxFittingExistingFast(
+        activeSystemPrompt,
+        envNoSec.weights,
+        initialTurnCache.cjkPrefix[allTurnsCount]!,
+        initialTurnCache.otherPrefix[allTurnsCount]!,
+      )
+
+      // Step 2: Switch to compact system prompt if all turns still exceed ceiling with 0 existing items
+      if (fitAllExisting < 0 && activeSystemPrompt !== COMPACT_DREAMING_SYSTEM_PROMPT) {
+        activeSystemPrompt = COMPACT_DREAMING_SYSTEM_PROMPT
+        fitAllExisting = maxFittingExistingFast(
+          activeSystemPrompt,
+          envNoSec.weights,
+          initialTurnCache.cjkPrefix[allTurnsCount]!,
+          initialTurnCache.otherPrefix[allTurnsCount]!,
+        )
+      }
+
+      // Step 3: Drop optional verbose identity metadata (`agentBio` / `userBio` / verbose tags) before slicing turns (`P1-04`)!
+      if (fitAllExisting < 0) {
+        const compactEnv = getEnvelopeSpec(activeSecondarySummaries, true)
+        const compactTurns = getTurnCache(true)
+        const fitCompactAll = maxFittingExistingFast(
+          activeSystemPrompt,
+          compactEnv.weights,
+          compactTurns.cjkPrefix[allTurnsCount]!,
+          compactTurns.otherPrefix[allTurnsCount]!,
+        )
+        if (fitCompactAll >= 0) {
+          activeOmitOptionalMeta = true
+          envNoSec = compactEnv
+          fitAllExisting = fitCompactAll
         }
       }
 
-      if (fitCount === 0) {
-        if (consumedTokens > 0) {
-          // Defer to next run where full `maxTokens` budget is available
-          stoppedByTokenBudget = true
-          skippedUnexaminedCandidateCount += candidateSessions.length - idx
-          break
-        }
-        // Single giant turn exceeds `maxTokens` on a fresh budget: clip turn text to fit CJK/ASCII budget without deadlocking!
-        const firstTurn = extracted.primaryTurns[0]!
-        const emptyEnvelopePrompt = renderUserPromptForTurns(
-          session,
-          effectiveIsSoloSession,
-          sessionDate,
-          existingLines,
-          [],
-          [{ ...firstTurn, userText: 'x', assistantText: '' }],
-        )
-        const envelopeTokens = estimatePromptTokens(activeSystemPrompt + emptyEnvelopePrompt)
-        const availableTurnTokens = Math.max(48, effectiveInputCeiling - envelopeTokens)
-        const maxTurnChars = Math.max(48, Math.floor(availableTurnTokens * 0.92))
-        const clippedUser = firstTurn.userText.slice(0, Math.ceil(maxTurnChars * 0.7))
-        const remChars = Math.max(0, maxTurnChars - clippedUser.length)
-        const clippedAssistant = firstTurn.assistantText.slice(0, remChars)
-        selectedTurns = [
-          {
-            ...firstTurn,
-            userText: clippedUser,
-            assistantText: clippedAssistant,
-          },
-        ]
-        userPrompt = renderUserPromptForTurns(
-          session,
-          effectiveIsSoloSession,
-          sessionDate,
-          existingLines,
-          [],
-          selectedTurns,
-        )
-        estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
-        stoppedByTokenBudget = true
-        if (extracted.primaryTurns.length > 1) {
-          partialTurnSlicedSessions += 1
-        }
+      if (fitAllExisting >= 0) {
+        activeExistingCount = fitAllExisting
       } else {
-        selectedTurns = extracted.primaryTurns.slice(0, fitCount)
-        userPrompt = renderUserPromptForTurns(
-          session,
-          effectiveIsSoloSession,
-          sessionDate,
-          existingLines,
-          extracted.secondarySummaries,
-          selectedTurns,
-        )
-        estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
-        if (fitCount < extracted.primaryTurns.length) {
-          stoppedByTokenBudget = true
-          partialTurnSlicedSessions += 1
+        // Step 4: Binary-search longest lossless turn prefix (`O(log T)`) with compact prompt & minimal metadata (`P2-10`)!
+        activeOmitOptionalMeta = true
+        const compactEnv = getEnvelopeSpec(activeSecondarySummaries, true)
+        const compactTurns = getTurnCache(true)
+        let loT = 0
+        let hiT = allTurnsCount
+        while (loT < hiT) {
+          const midT = Math.ceil((loT + hiT) / 2)
+          if (
+            computePromptTokensFast(
+              activeSystemPrompt,
+              compactEnv.weights,
+              0,
+              compactTurns.cjkPrefix[midT]!,
+              compactTurns.otherPrefix[midT]!,
+            ) <= effectiveInputCeiling
+          ) {
+            loT = midT
+          } else {
+            hiT = midT - 1
+          }
+        }
+        const fitCount = loT
+
+        if (fitCount === 0) {
+          if (consumedTokens > 0 || options.isBudgetRemainder) {
+            stoppedByTokenBudget = true
+            skippedUnexaminedCandidateCount += candidateEntries.length - idx
+            break
+          }
+          // Step 5: Single giant turn ALONE exceeds ceiling even with compact prompt, minimal metadata & 0 existing items ->
+          // binary-search clipped character count strictly within `effectiveInputCeiling`!
+          activeExistingCount = 0
+          activeSecondarySummaries = []
+          const firstTurn = extracted.primaryTurns[0]!
+          const totalTurnChars = firstTurn.userText.length + firstTurn.assistantText.length
+          const buildClippedTurn = (maxChars: number): DreamSessionTurn => {
+            const clippedUser = firstTurn.userText.slice(0, Math.ceil(maxChars * 0.7))
+            const remChars = Math.max(0, maxChars - clippedUser.length)
+            const clippedAssistant = firstTurn.assistantText.slice(0, remChars)
+            return {
+              ...firstTurn,
+              userText: clippedUser,
+              assistantText: clippedAssistant,
+            }
+          }
+          const clippedTurnFits = (maxChars: number): boolean => {
+            const candTurn = buildClippedTurn(maxChars)
+            const candStr = formatSingleTurn(candTurn, compactEnv.parts.userTag, compactEnv.parts.agentTag)
+            const candW = countPromptTokenWeights(candStr)
+            return (
+              computePromptTokensFast(
+                activeSystemPrompt,
+                compactEnv.weights,
+                0,
+                candW.cjk,
+                candW.other,
+              ) <= effectiveInputCeiling
+            )
+          }
+
+          const minUsableChars = Math.min(16, totalTurnChars)
+          if (minUsableChars === 0 || !clippedTurnFits(minUsableChars)) {
+            unFittableUnderBudget = true
+          } else {
+            let loC = minUsableChars
+            let hiC = totalTurnChars
+            while (loC < hiC) {
+              const midC = Math.ceil((loC + hiC) / 2)
+              if (clippedTurnFits(midC)) {
+                loC = midC
+              } else {
+                hiC = midC - 1
+              }
+            }
+            const clipped = buildClippedTurn(loC)
+            selectedTurns = [clipped]
+            selectedTurnStrings = [
+              formatSingleTurn(clipped, compactEnv.parts.userTag, compactEnv.parts.agentTag),
+            ]
+            stoppedByTokenBudget = true
+            if (extracted.primaryTurns.length > 1) {
+              partialTurnSlicedSessions += 1
+            }
+          }
+        } else {
+          selectedTurns = extracted.primaryTurns.slice(0, fitCount)
+          activeExistingCount = Math.max(
+            0,
+            maxFittingExistingFast(
+              activeSystemPrompt,
+              compactEnv.weights,
+              compactTurns.cjkPrefix[fitCount]!,
+              compactTurns.otherPrefix[fitCount]!,
+            ),
+          )
+          if (fitCount < extracted.primaryTurns.length) {
+            stoppedByTokenBudget = true
+            partialTurnSlicedSessions += 1
+          }
         }
       }
     }
 
+    if (unFittableUnderBudget) {
+      // Strictly refuse to invoke LLM or advance watermark when even minimal prompt cannot fit `effectiveInputCeiling` (`P1-04`).
+      stoppedByTokenBudget = true
+      skippedUnexaminedCandidateCount += candidateEntries.length - idx
+      break
+    }
+
+    const finalEnv = getEnvelopeSpec(activeSecondarySummaries, activeOmitOptionalMeta)
+    const finalExistingBlock =
+      activeExistingCount > 0
+        ? formattedExistingLines.slice(0, activeExistingCount).join('\n')
+        : '(empty)'
+    const finalTurnsBlock = (
+      selectedTurnStrings ??
+      getTurnCache(activeOmitOptionalMeta).formatted.slice(0, selectedTurns.length)
+    ).join('\n\n')
+    const userPrompt =
+      finalEnv.parts.prefixBeforeExisting +
+      finalExistingBlock +
+      finalEnv.parts.betweenExistingAndTurns +
+      finalTurnsBlock +
+      finalEnv.parts.suffixAfterTurns
+    const estInputTokens = estimatePromptTokens(activeSystemPrompt + userPrompt)
+    if (estInputTokens > effectiveInputCeiling) {
+      stoppedByTokenBudget = true
+      skippedUnexaminedCandidateCount += candidateEntries.length - idx
+      break
+    }
+
+    const actionableSessionCeiling = computeActionableClosedTurnSeq(
+      extracted,
+      effectiveSessionCeiling,
+    )
     const watermarkTargetSeq =
-      selectedTurns.length < extracted.primaryTurns.length
+      selectedTurns.length < extracted.primaryTurns.length || extracted.hasUnclosedOpenTurn
         ? selectedTurns[selectedTurns.length - 1]!.endEventSeq
         : effectiveSessionCeiling
 
-    options.onProgress?.(idx, candidateSessions.length, `consolidating:${session.sessionId}`)
+    options.onProgress?.(idx, candidateEntries.length, `consolidating:${session.sessionId}`)
 
     const llmRes = await options.invokeLlm({
       category: 'memory:dreaming',
@@ -1660,15 +2204,16 @@ export async function runIncrementalDreaming(
     }
 
     // Hold session watermark if LLM output failed top-level JSON validation or all ops were invalid (`C-P1-09`, `CR-P2-04`, `R2-P2-09`)
+    // Record `actionableSessionCeiling` (NOT sliced `watermarkTargetSeq`) so budget-sliced failures still honor backoff & 3-strike breaker (`P2-01`)!
     const parsedOps = parseDreamOperations(llmRes.text)
     totalDroppedInvalidOpCount += parsedOps.droppedInvalidCount
     if (!parsedOps.ok) {
       failedParseSessions.push({
         sessionId: session.sessionId,
-        failedSeq: effectiveSessionCeiling,
+        failedSeq: actionableSessionCeiling,
       })
       if (stoppedByTokenBudget) {
-        skippedUnexaminedCandidateCount += Math.max(0, candidateSessions.length - idx - 1)
+        skippedUnexaminedCandidateCount += Math.max(0, candidateEntries.length - idx - 1)
         break
       }
       continue
@@ -1676,6 +2221,7 @@ export async function runIncrementalDreaming(
 
     const ops = parsedOps.operations
     const validTurnSet = new Set(selectedTurns.map(t => t.turnNumber))
+    const shareAllowedAtStaging = isShareEnabledLive()
 
     // Fold planned operations into `workingActiveItems` immediately so subsequent sessions in the same batch
     // see up-to-date IDs and texts (`C-P1-10`)!
@@ -1690,10 +2236,11 @@ export async function runIncrementalDreaming(
 
       if (op.op === 'add_item') {
         const targetCat: AtomicItemCategory =
-          op.target === 'shared_facts' && !sharePublicFacts ? 'facts_and_prefs' : op.target
+          op.target === 'shared_facts' && !shareAllowedAtStaging ? 'facts_and_prefs' : op.target
         const cleanText = sanitizeSecrets(op.text.replace(/\r?\n/g, ' ').trim()).sanitizedText
         if (!cleanText || isBlockedByTombstone(cleanText, [srcAnchor], tombstones)) continue
         const previewId = allocateVirtualPreviewId(`${srcAnchor}:${targetCat}:${cleanText}`)
+        stagedOpPreviewIds.set(op, previewId)
         workingActiveItems.push({
           category: targetCat,
           item: {
@@ -1702,6 +2249,7 @@ export async function runIncrementalDreaming(
             src: [srcAnchor],
             proof: 1,
             since: sessionDate,
+            ...(op.topic ? { extraMeta: { topic: op.topic } } : {}),
           },
         })
       } else if (op.op === 'supersede_item') {
@@ -1717,12 +2265,17 @@ export async function runIncrementalDreaming(
         if (newCleanText) {
           const destCatRaw = op.target ?? oldEntry.category
           const destCat: AtomicItemCategory =
-            destCatRaw === 'shared_facts' && !sharePublicFacts ? 'facts_and_prefs' : destCatRaw
+            destCatRaw === 'shared_facts' && !shareAllowedAtStaging ? 'facts_and_prefs' : destCatRaw
           const previewId = allocateVirtualPreviewId(
             `${srcAnchor}:sup:${oldEntry.item.id}:${newCleanText}`,
           )
+          stagedOpPreviewIds.set(op, previewId)
+          const hasSharedAncestry = Boolean(
+            oldEntry.isPreExistingShared || preExistingSharedIds.has(oldEntry.item.id),
+          )
           workingActiveItems.push({
             category: destCat,
+            ...(hasSharedAncestry ? { isPreExistingShared: true } : {}),
             item: {
               id: previewId,
               text: newCleanText,
@@ -1738,13 +2291,27 @@ export async function runIncrementalDreaming(
         const foundIdx = workingActiveItems.findIndex(w => w.item.id === op.itemId)
         if (foundIdx !== -1) {
           const prev = workingActiveItems[foundIdx]!
+          if (hasSameSessionCitation(prev.item.src, session.sessionId, effectiveIsSoloSession)) {
+            continue
+          }
           const mergedSrc = [...new Set([...prev.item.src, srcAnchor])]
+          const nextProof = Math.max(
+            (prev.item.proof ?? 1) + (mergedSrc.length > prev.item.src.length ? 1 : 0),
+            mergedSrc.length,
+          )
+          if (nextProof === (prev.item.proof ?? 1) && mergedSrc.length === prev.item.src.length) {
+            continue
+          }
           workingActiveItems[foundIdx] = {
+            ...prev,
             category: prev.category,
+            ...(prev.isPreExistingShared || preExistingSharedIds.has(prev.item.id)
+              ? { isPreExistingShared: true }
+              : {}),
             item: {
               ...prev.item,
               src: mergedSrc,
-              proof: Math.max((prev.item.proof ?? 1) + 1, mergedSrc.length),
+              proof: nextProof,
             },
           }
         }
@@ -1761,7 +2328,7 @@ export async function runIncrementalDreaming(
     })
 
     if (stoppedByTokenBudget) {
-      skippedUnexaminedCandidateCount += Math.max(0, candidateSessions.length - idx - 1)
+      skippedUnexaminedCandidateCount += Math.max(0, candidateEntries.length - idx - 1)
       break
     }
   }
@@ -1778,6 +2345,7 @@ export async function runIncrementalDreaming(
   )
 
   let synthesizedSelfNarrative: string | null = null
+  let synthesizedSelfInputSnapshot: readonly string[] | null = null
   if (hasSelfItemAdditions && consumedTokens < maxTokens) {
     options.signal?.throwIfAborted()
     const selfCfg = options.selfCognitionModel ?? {
@@ -1790,36 +2358,74 @@ export async function runIncrementalDreaming(
         ? { provider: selfCfg.provider.trim(), model: selfCfg.model.trim() }
         : options.agentPrimaryModel ?? undefined
 
-    const previewSelfTexts = [
-      ...workingActiveItems
-        .filter(
-          x =>
-            x.category === 'facts_and_prefs' &&
-            (x.item.extraMeta?.topic === 'self' || firstPersonSelfRe.test(x.item.text.trim())),
-        )
-        .map(x => `- ${sanitizeSecrets(x.item.text).sanitizedText}`),
-    ]
+    const seenSelfNorms = new Set<string>()
+    const previewSelfEntries: { readonly cleanText: string; readonly normKey: string }[] = []
+    for (const x of workingActiveItems) {
+      if (
+        x.category === 'facts_and_prefs' &&
+        (x.item.extraMeta?.topic === 'self' || firstPersonSelfRe.test(x.item.text.trim()))
+      ) {
+        const clean = sanitizeSecrets(x.item.text).sanitizedText
+        const normKey = normalizeTextForExactDedup(clean)
+        if (!normKey || seenSelfNorms.has(normKey)) continue
+        seenSelfNorms.add(normKey)
+        previewSelfEntries.push({ cleanText: clean, normKey })
+      }
+    }
 
-    if (previewSelfTexts.length > 0) {
-      try {
-        const personaHeader = options.agentPersonaPrompt?.trim()
-          ? `Persona Voice Reference:\n${options.agentPersonaPrompt.trim().slice(0, 1500)}\n\n`
-          : ''
-        const selfRes = await options.invokeLlm({
-          category: 'memory:self-cognition',
-          role: 'self_cognition',
-          ...(explicitRoute ? { explicitRoute } : {}),
-          system: `${personaHeader}Synthesize the following first-person self-cognition memory items into one concise, natural first-person paragraph (2-4 sentences) preserving the speaker's authentic tone and language. Output plain text only, no headings or HTML comments.\n${LANGUAGE_PRESERVATION_RULE}`,
-          prompt: previewSelfTexts.join('\n'),
-          ...(options.signal ? { signal: options.signal } : {}),
-        })
-        consumedTokens += selfRes.totalTokens ?? estimatePromptTokens(selfRes.text)
-        if (selfRes.text.trim().length >= 8) {
-          synthesizedSelfNarrative = sanitizeSecrets(selfRes.text.trim()).sanitizedText
+    if (previewSelfEntries.length > 0) {
+      // Explicitly budget self-cognition synthesis input within remaining `maxTokens` (`R4-P1-02`)!
+      const selfOutputHeadroom = Math.min(192, Math.max(64, Math.floor(maxTokens * 0.1)))
+      const selfInputCeiling = maxTokens - consumedTokens - selfOutputHeadroom
+      const baseSelfSystem = `Synthesize the following first-person self-cognition memory items into one concise, natural first-person paragraph (2-4 sentences) preserving the speaker's authentic tone and language. Output plain text only, no headings or HTML comments.\n${LANGUAGE_PRESERVATION_RULE}`
+      const personaHeader = options.agentPersonaPrompt?.trim()
+        ? `Persona Voice Reference:\n${options.agentPersonaPrompt.trim().slice(0, 1500)}\n\n`
+        : ''
+      const selfPrompt = previewSelfEntries.map(e => `- ${e.cleanText}`).join('\n')
+
+      let chosenSelfSystem: string | null = null
+      let estSelfInputTokens = 0
+      if (selfInputCeiling >= 96) {
+        const withPersonaSystem = `${personaHeader}${baseSelfSystem}`
+        const withPersonaEst = estimatePromptTokens(withPersonaSystem + selfPrompt)
+        if (withPersonaEst <= selfInputCeiling) {
+          chosenSelfSystem = withPersonaSystem
+          estSelfInputTokens = withPersonaEst
+        } else {
+          const withoutPersonaEst = estimatePromptTokens(baseSelfSystem + selfPrompt)
+          if (withoutPersonaEst <= selfInputCeiling) {
+            chosenSelfSystem = baseSelfSystem
+            estSelfInputTokens = withoutPersonaEst
+          }
         }
-      } catch {
-        // Fallback to clean deterministic derived bullets if primary/self model is unavailable
-        synthesizedSelfNarrative = null
+      }
+
+      if (chosenSelfSystem !== null) {
+        try {
+          const selfRes = await options.invokeLlm({
+            category: 'memory:self-cognition',
+            role: 'self_cognition',
+            ...(explicitRoute ? { explicitRoute } : {}),
+            system: chosenSelfSystem,
+            prompt: selfPrompt,
+            ...(options.signal ? { signal: options.signal } : {}),
+          })
+          consumedTokens +=
+            selfRes.totalTokens ?? estSelfInputTokens + estimatePromptTokens(selfRes.text)
+          if (consumedTokens >= maxTokens) {
+            stoppedByTokenBudget = true
+          }
+          if (selfRes.text.trim().length >= 8) {
+            synthesizedSelfNarrative = sanitizeSecrets(selfRes.text.trim()).sanitizedText
+            // Snapshot exact sanitized strings (not lossy punctuation-stripped dedup keys) so changes like
+            // `1.5 seconds` -> `15 seconds` during synthesis invalidate the stale narrative (`R5-P2-05`).
+            synthesizedSelfInputSnapshot = previewSelfEntries.map(e => e.cleanText.trim()).sort()
+          }
+        } catch {
+          // Fallback to clean deterministic derived bullets if primary/self model is unavailable
+          synthesizedSelfNarrative = null
+          synthesizedSelfInputSnapshot = null
+        }
       }
     }
   }
@@ -1828,6 +2434,9 @@ export async function runIncrementalDreaming(
   const runCommit = options.commitSync ?? (<R>(fn: () => R): R => fn())
 
   return runCommit(() => {
+    const canWriteSharedAtCommit =
+      sharePublicFacts &&
+      (options.isSharePublicFactsEnabled ? options.isSharePublicFactsEnabled() : true)
     let addedCount = 0
     let supersededCount = 0
     let proofIncrementedCount = 0
@@ -1851,15 +2460,50 @@ export async function runIncrementalDreaming(
     >()
 
     const usedIds = new Set<string>()
-    const activeNormalizedTexts = new Set<string>()
+    const activeNormalizedTextToIds = new Map<string, Set<string>>()
+    const addActiveNorm = (text: string, id: string): void => {
+      const key = normalizeTextForExactDedup(text)
+      if (!key) return
+      let ids = activeNormalizedTextToIds.get(key)
+      if (!ids) {
+        ids = new Set<string>()
+        activeNormalizedTextToIds.set(key, ids)
+      }
+      ids.add(id)
+    }
+    const removeActiveNorm = (text: string, id: string): void => {
+      const key = normalizeTextForExactDedup(text)
+      if (!key) return
+      const ids = activeNormalizedTextToIds.get(key)
+      if (!ids) return
+      ids.delete(id)
+      if (ids.size === 0) {
+        activeNormalizedTextToIds.delete(key)
+      }
+    }
 
     for (const [cat, filePath] of Object.entries(categoryPaths) as [AtomicItemCategory, string][]) {
-      const readRes = options.cas.read(filePath)
+      // When `sharePublicFacts` is OFF (at start OR toggled off before commit), keep `shared/facts.md`
+      // strictly read-only for ID collision checks and NEVER load it into `docsByCategory`!
+      if (cat === 'shared_facts' && !canWriteSharedAtCommit) {
+        const roShared = readFileWithShaReadOnly(filePath)
+        if (roShared.exists) {
+          for (const item of extractAtomicItems(parseAtomicDocument(roShared.content), {
+            includeInvalidated: true,
+          })) {
+            usedIds.add(item.id)
+          }
+        }
+        continue
+      }
+      // Read via `cas.peek()` so no-op Dreaming or untouched ledgers never swallow pending external watcher diffs (`R5-P2-04`);
+      // mutated ledgers still enforce CAS `initialSha` and update `knownHashes` inside `cas.write()`.
+      const readRes = options.cas.peek(filePath)
       const doc = parseAtomicDocument(readRes.content)
       for (const item of extractAtomicItems(doc, { includeInvalidated: true })) {
         usedIds.add(item.id)
         if (!item.invalidAt) {
-          activeNormalizedTexts.add(normalizeTextForExactDedup(item.text))
+          addActiveNorm(item.text, item.id)
         }
       }
       docsByCategory.set(cat, {
@@ -1914,29 +2558,74 @@ export async function runIncrementalDreaming(
       return item.text !== preText
     }
 
-    // PASS 1 (`CR-P1-6`): Pre-scan every planned session batch for concurrent manual-edit conflicts!
-    // If ANY op in a session batch touches an externally edited item, skip the ENTIRE session batch atomically
-    // so sibling ops (`append_journal`, `add_item`) are NEVER written twice on the deferred retry run!
+    // PASS 1 (`CR-P1-6` & `P1-02`): Pre-scan every planned session batch for concurrent manual-edit conflicts
+    // OR mid-run shared-facts toggle-off touching pre-existing `shared/facts.md` items (plus any downstream
+    // batch referencing a staged ID from a deferred batch). Defer affected batches atomically so sibling ops
+    // (`append_journal`, `add_item`) are NEVER written twice and updates are never silently lost on retry.
+    const allStagedPreviewIds = new Set<string>()
     for (const batch of plannedBatches) {
-      let hasManualConflict = false
+      for (const op of batch.ops) {
+        const previewId = stagedOpPreviewIds.get(op)
+        if (previewId) allStagedPreviewIds.add(previewId)
+      }
+    }
+    const deferredStagedPreviewIds = new Set<string>()
+    const unresolvedStagedPreviewIds = new Set<string>()
+    for (const batch of plannedBatches) {
+      let hasBatchConflict = false
       for (const op of batch.ops) {
         if (op.op === 'supersede_item') {
+          if (
+            deferredStagedPreviewIds.has(op.oldItemId) ||
+            (!canWriteSharedAtCommit && preExistingSharedIds.has(op.oldItemId))
+          ) {
+            hasBatchConflict = true
+            break
+          }
           const located = findItemAcrossCategories(op.oldItemId)
           if (located && wasExternallyEditedDuringInference(located.item)) {
-            hasManualConflict = true
+            hasBatchConflict = true
             break
           }
         } else if (op.op === 'increment_proof') {
+          if (
+            deferredStagedPreviewIds.has(op.itemId) ||
+            (!canWriteSharedAtCommit && preExistingSharedIds.has(op.itemId))
+          ) {
+            hasBatchConflict = true
+            break
+          }
           const located = findItemAcrossCategories(op.itemId)
           if (located && wasExternallyEditedDuringInference(located.item)) {
-            hasManualConflict = true
+            hasBatchConflict = true
             break
           }
         }
       }
-      if (hasManualConflict) {
+      if (hasBatchConflict) {
         deferredByManualEditSessionIds.add(batch.session.sessionId)
+        for (const op of batch.ops) {
+          const previewId = stagedOpPreviewIds.get(op)
+          if (previewId) deferredStagedPreviewIds.add(previewId)
+        }
       }
+    }
+
+    const resolveUnambiguousDedupTarget = (
+      normKey: string,
+      expectedScope: 'shared' | 'private',
+    ): string | null => {
+      const candidateIds = activeNormalizedTextToIds.get(normKey)
+      if (!candidateIds || candidateIds.size !== 1) return null
+      const [onlyId] = candidateIds
+      if (!onlyId) return null
+      const located = findItemAcrossCategories(onlyId)
+      if (!located || wasExternallyEditedDuringInference(located.item)) return null
+      // Never redirect a private staged preview to a shared canonical item (or vice versa) (`R5-P1-03`).
+      const actualScope: 'shared' | 'private' =
+        located.category === 'shared_facts' ? 'shared' : 'private'
+      if (actualScope !== expectedScope) return null
+      return located.item.id
     }
 
     // PASS 2: Apply ONLY non-conflicting batches atomically!
@@ -1944,6 +2633,41 @@ export async function runIncrementalDreaming(
       if (deferredByManualEditSessionIds.has(batch.session.sessionId)) {
         continue
       }
+      // Pre-flight check (`R4-P1-01`): verify every cross-batch staged preview reference in this batch resolves
+      // to an unambiguous, live, un-edited item BEFORE applying any op of this batch!
+      let batchHasUnresolvableStagedRef = false
+      const intraBatchPreviewIds = new Set<string>()
+      for (const op of batch.ops) {
+        if (op.op === 'supersede_item' || op.op === 'increment_proof') {
+          const refId = op.op === 'supersede_item' ? op.oldItemId : op.itemId
+          if (
+            deferredStagedPreviewIds.has(refId) ||
+            unresolvedStagedPreviewIds.has(refId)
+          ) {
+            batchHasUnresolvableStagedRef = true
+            break
+          }
+          if (allStagedPreviewIds.has(refId) && !intraBatchPreviewIds.has(refId)) {
+            const resolvedId = resolveChainedTargetId(refId)
+            const located = findItemAcrossCategories(resolvedId)
+            if (!located || wasExternallyEditedDuringInference(located.item)) {
+              batchHasUnresolvableStagedRef = true
+              break
+            }
+          }
+        }
+        const prodId = stagedOpPreviewIds.get(op)
+        if (prodId) intraBatchPreviewIds.add(prodId)
+      }
+      if (batchHasUnresolvableStagedRef) {
+        deferredByManualEditSessionIds.add(batch.session.sessionId)
+        for (const op of batch.ops) {
+          const previewId = stagedOpPreviewIds.get(op)
+          if (previewId) deferredStagedPreviewIds.add(previewId)
+        }
+        continue
+      }
+
       for (const op of batch.ops) {
         const srcAnchor = buildDeterministicSrcTag(
           batch.session.sessionId,
@@ -1954,18 +2678,38 @@ export async function runIncrementalDreaming(
         if (!srcAnchor) continue
 
         if (op.op === 'add_item') {
+          const stagedPreviewId = stagedOpPreviewIds.get(op)
           const targetCat: AtomicItemCategory =
-            op.target === 'shared_facts' && !sharePublicFacts ? 'facts_and_prefs' : op.target
+            op.target === 'shared_facts' && !canWriteSharedAtCommit ? 'facts_and_prefs' : op.target
           const cleanText = sanitizeSecrets(op.text.replace(/\r?\n/g, ' ').trim()).sanitizedText
-          if (!cleanText) continue
+          if (!cleanText) {
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
+            continue
+          }
 
           if (isBlockedByTombstone(cleanText, [srcAnchor], tombstones)) {
             blockedByTombstoneCount += 1
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
             continue
           }
 
           const normKey = normalizeTextForExactDedup(cleanText)
-          if (!normKey || activeNormalizedTexts.has(normKey)) {
+          if (!normKey) {
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
+            continue
+          }
+          if (activeNormalizedTextToIds.has(normKey)) {
+            // Establish scope-preserving canonical redirect on unambiguous dedup (`R4-P1-01`, `R5-P1-03`).
+            if (stagedPreviewId) {
+              const expectedScope: 'shared' | 'private' =
+                targetCat === 'shared_facts' ? 'shared' : 'private'
+              const canonicalId = resolveUnambiguousDedupTarget(normKey, expectedScope)
+              if (canonicalId) {
+                supersededRedirectMap.set(stagedPreviewId, canonicalId)
+              } else {
+                unresolvedStagedPreviewIds.add(stagedPreviewId)
+              }
+            }
             continue
           }
 
@@ -1986,6 +2730,9 @@ export async function runIncrementalDreaming(
           extraMeta.origin = 'dreaming'
 
           const newId = allocateUniqueId(`${srcAnchor}:${targetCat}:${cleanText}`)
+          if (stagedPreviewId && stagedPreviewId !== newId) {
+            supersededRedirectMap.set(stagedPreviewId, newId)
+          }
           const bucket = docsByCategory.get(targetCat)!
           bucket.doc = appendAtomicItems(bucket.doc, [
             {
@@ -1998,23 +2745,29 @@ export async function runIncrementalDreaming(
             },
           ])
           bucket.dirty = true
-          activeNormalizedTexts.add(normKey)
+          addActiveNorm(cleanText, newId)
           mutatedInCommitIds.add(newId)
           addedCount += 1
           itemsMutated = true
         } else if (op.op === 'supersede_item') {
+          const stagedPreviewId = stagedOpPreviewIds.get(op)
           const effectiveOldId = resolveChainedTargetId(op.oldItemId)
           const located = findItemAcrossCategories(effectiveOldId)
-          if (!located) continue
+          if (!located) {
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
+            continue
+          }
 
           // Spec §3.2 (`C-P1-11`): Manual edits ALWAYS win — if user edited this item while LLM was running, yield!
           if (wasExternallyEditedDuringInference(located.item)) {
             deferredByManualEditSessionIds.add(batch.session.sessionId)
+            if (stagedPreviewId) deferredStagedPreviewIds.add(stagedPreviewId)
             continue
           }
 
           // Hindsight `stated_after` temporal guard: older backfilled session cannot overwrite a newer belief!
           if (batch.sessionDate < located.item.since) {
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
             continue
           }
 
@@ -2023,6 +2776,7 @@ export async function runIncrementalDreaming(
             : ''
           if (newCleanText && isBlockedByTombstone(newCleanText, [srcAnchor], tombstones)) {
             blockedByTombstoneCount += 1
+            if (stagedPreviewId) unresolvedStagedPreviewIds.add(stagedPreviewId)
             continue
           }
 
@@ -2032,7 +2786,7 @@ export async function runIncrementalDreaming(
             ...oldBucket.doc,
             nodes: oldBucket.doc.nodes.map((node): AtomicDocNode => {
               if (node.kind === 'atomic' && node.item.id === effectiveOldId) {
-                activeNormalizedTexts.delete(normalizeTextForExactDedup(node.item.text))
+                removeActiveNorm(node.item.text, node.item.id)
                 return {
                   kind: 'atomic',
                   item: {
@@ -2053,10 +2807,13 @@ export async function runIncrementalDreaming(
           if (newCleanText) {
             const destCatRaw = op.target ?? located.category
             const destCat: AtomicItemCategory =
-              destCatRaw === 'shared_facts' && !sharePublicFacts ? 'facts_and_prefs' : destCatRaw
+              destCatRaw === 'shared_facts' && !canWriteSharedAtCommit ? 'facts_and_prefs' : destCatRaw
             const normNew = normalizeTextForExactDedup(newCleanText)
-            if (normNew && !activeNormalizedTexts.has(normNew)) {
+            if (normNew && !activeNormalizedTextToIds.has(normNew)) {
               const newId = allocateUniqueId(`${srcAnchor}:sup:${effectiveOldId}:${newCleanText}`)
+              if (stagedPreviewId && stagedPreviewId !== newId) {
+                supersededRedirectMap.set(stagedPreviewId, newId)
+              }
               const destBucket = docsByCategory.get(destCat)!
               destBucket.doc = appendAtomicItems(destBucket.doc, [
                 {
@@ -2070,11 +2827,22 @@ export async function runIncrementalDreaming(
                 },
               ])
               destBucket.dirty = true
-              activeNormalizedTexts.add(normNew)
+              addActiveNorm(newCleanText, newId)
               mutatedInCommitIds.add(newId)
               supersededRedirectMap.set(op.oldItemId, newId)
               supersededRedirectMap.set(effectiveOldId, newId)
               addedCount += 1
+            } else if (normNew && stagedPreviewId) {
+              const expectedScope: 'shared' | 'private' =
+                destCat === 'shared_facts' ? 'shared' : 'private'
+              const canonicalId = resolveUnambiguousDedupTarget(normNew, expectedScope)
+              if (canonicalId) {
+                supersededRedirectMap.set(stagedPreviewId, canonicalId)
+                supersededRedirectMap.set(op.oldItemId, canonicalId)
+                supersededRedirectMap.set(effectiveOldId, canonicalId)
+              } else {
+                unresolvedStagedPreviewIds.add(stagedPreviewId)
+              }
             }
           }
         } else if (op.op === 'increment_proof') {
@@ -2084,6 +2852,18 @@ export async function runIncrementalDreaming(
 
           if (wasExternallyEditedDuringInference(located.item)) {
             deferredByManualEditSessionIds.add(batch.session.sessionId)
+            continue
+          }
+
+          // Cross-session proof discipline: an item already citing this same session (e.g. saved mid-session
+          // via `memory_remember`, or solo journal already tagged `solo`) must not inflate `proof` again.
+          if (
+            hasSameSessionCitation(
+              located.item.src,
+              batch.session.sessionId,
+              batch.isSoloSession,
+            )
+          ) {
             continue
           }
 
@@ -2108,7 +2888,11 @@ export async function runIncrementalDreaming(
 
           const srcBucket = docsByCategory.get(located.category)!
           if (shouldPromoteObservation || shouldPromotePasserbyToTier1) {
-            const destCat = op.promoteTo ?? 'facts_and_prefs'
+            const destCatRaw: AtomicItemCategory = op.promoteTo ?? 'facts_and_prefs'
+            const destCat: AtomicItemCategory =
+              (destCatRaw as string) === 'shared_facts' && !canWriteSharedAtCommit
+                ? 'facts_and_prefs'
+                : destCatRaw
             srcBucket.doc = {
               ...srcBucket.doc,
               nodes: srcBucket.doc.nodes.filter(
@@ -2270,13 +3054,35 @@ export async function runIncrementalDreaming(
       const activeExp = extractAtomicItems(docsByCategory.get('experiences')!.doc, {
         includeInvalidated: false,
       })
+      // Validate pre-commit self-cognition synthesis against ACTUALLY committed self facts (`R4-P1-02`);
+      // if any batch was deferred or diverged during commit, discard stale synthesis rather than persisting deferred text!
+      let validatedSelfNarrative: string | null = null
+      if (synthesizedSelfNarrative !== null && synthesizedSelfInputSnapshot !== null) {
+        const committedSelfExact = [
+          ...new Set(
+            activeFacts
+              .filter(
+                item =>
+                  item.extraMeta?.topic === 'self' || firstPersonSelfRe.test(item.text.trim()),
+              )
+              .map(item => sanitizeSecrets(item.text).sanitizedText.trim())
+              .filter(Boolean),
+          ),
+        ].sort()
+        const matchesCommitted =
+          committedSelfExact.length === synthesizedSelfInputSnapshot.length &&
+          committedSelfExact.every((text, i) => text === synthesizedSelfInputSnapshot![i])
+        if (matchesCommitted) {
+          validatedSelfNarrative = synthesizedSelfNarrative
+        }
+      }
       regenerateAgentDerivedPagesSync({
         paths,
         cas: options.cas,
         todayDate,
         activeFacts,
         activeExperiences: activeExp,
-        synthesizedSelfNarrative,
+        synthesizedSelfNarrative: validatedSelfNarrative,
       })
     }
 
@@ -2351,6 +3157,7 @@ export async function runIncrementalDreaming(
       droppedInvalidOpCount: totalDroppedInvalidOpCount,
       failedParseCount: failedParseSessions.length,
       remainingBacklogSessions,
+      sharedFactsMutated: Boolean(docsByCategory.get('shared_facts')?.dirty),
     }
   })
 }

@@ -187,28 +187,24 @@ export function formatLocalTimestampWithOffset(isoString: string): string {
 }
 
 /**
- * Deterministic source-filter that strips injected transient recall blocks (`apsis:memory-recall`),
- * runtime contexts, compaction checkpoints, and background system trigger envelopes before
- * extracting session handoff or Dreaming input.
+ * Strict positive allowlist for authentic human-authored DSH `UserMessage` sources.
+ * Any internal/plugin-injected `user` envelope (runtime time samplers, `runtime-context`,
+ * `skill-catalog`, `tool-registry`, `apsis:memory-recall`, `compact-checkpoint`, trigger wakes,
+ * or future DSH system envelopes) is automatically excluded without maintaining an endless denylist.
+ */
+export function isAuthenticHumanUserSourceKind(kind: string | undefined): boolean {
+  return kind === 'user' || kind === 'retry'
+}
+
+/**
+ * Deterministic source-filter that retains ONLY authentic human conversation turns and assistant
+ * replies before extracting session handoff or Dreaming input.
  */
 export function filterAuthenticConversationMessages(messages: readonly Message[]): Message[] {
   return messages.filter(msg => {
     if (msg.role === 'user') {
       const kind = (msg.source as { kind?: string } | undefined)?.kind
-      if (
-        kind === 'apsis:memory-recall' ||
-        kind === 'runtime-context' ||
-        kind === 'compact-checkpoint' ||
-        kind === 'tool-registry' ||
-        kind === 'skill-catalog' ||
-        kind === 'apsis:regenerate-sentinel' ||
-        kind === 'apsis:trigger-stateless-anchor' ||
-        kind === 'apsis:trigger-wake' ||
-        kind === 'apsis:btw-context' ||
-        kind === 'apsis:btw-promoted'
-      ) {
-        return false
-      }
+      return isAuthenticHumanUserSourceKind(kind)
     }
     return true
   })
@@ -350,12 +346,34 @@ export interface FrozenMemoryPromptInput {
 export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): string {
   const sections: string[] = []
   const maxCoreLines = Math.max(20, input.maxCoreLines ?? 200)
-  const maxSharedItems = Math.max(10, input.maxSharedItems ?? 80)
+  const maxSharedItems = Math.max(1, input.maxSharedItems ?? 12)
 
   if (input.sharedFactsMarkdown) {
+    const isPinned = (meta?: Readonly<Record<string, string>>): boolean =>
+      meta?.pinned === 'true' || meta?.pinned === '1'
+    const isManualSharedFact = (item: {
+      readonly src: readonly string[]
+      readonly extraMeta?: Readonly<Record<string, string>>
+    }): boolean =>
+      item.extraMeta?.origin === 'manual' ||
+      item.extraMeta?.origin === 'remember' ||
+      item.src.includes('manual')
+
+    // Keep the always-on cross-agent prompt header lean: only pinned, user-authored (`manual` / UI `remember`),
+    // or multi-session confirmed (`proof >= 2`) shared facts belong in every partner's frozen header.
+    // Single-observation Dreaming shared facts stay indexed and surface on demand via `<apsis-memory-recall>`.
     const activeShared = extractAtomicItems(parseAtomicDocument(input.sharedFactsMarkdown), {
       includeInvalidated: false,
-    }).slice(0, maxSharedItems)
+    })
+      .filter(item => isPinned(item.extraMeta) || isManualSharedFact(item) || (item.proof ?? 1) >= 2)
+      .sort(
+        (a, b) =>
+          Number(isPinned(b.extraMeta)) - Number(isPinned(a.extraMeta)) ||
+          Number(isManualSharedFact(b)) - Number(isManualSharedFact(a)) ||
+          (b.proof ?? 1) - (a.proof ?? 1) ||
+          b.since.localeCompare(a.since),
+      )
+      .slice(0, maxSharedItems)
     if (activeShared.length > 0) {
       sections.push(
         `### Shared Environment & Project Facts\n${activeShared.map(i => `- ${i.text}`).join('\n')}`,
@@ -409,7 +427,8 @@ export function buildFrozenMemoryPromptSection(input: FrozenMemoryPromptInput): 
     sections.push(
       [
         '### Memory Recall & Tool Discipline',
-        '- Relevant items are auto-injected before each turn in `<apsis-memory-recall>`; NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall status="timeout">` is present, `<apsis-memory-recall omitted="N">` shows `N > 0`, or you need to look up a different proper noun/topic not mentioned in the message.',
+        '- Automatic memory recall runs before EVERY user turn and injects any matching items in `<apsis-memory-recall>`. If a turn has NO `<apsis-memory-recall>` block (and no `status="timeout"`), automatic recall ALREADY checked your memory and found nothing new matching this message—answer directly without probing memory.',
+        '- NEVER call `memory_search` repeating keywords/concepts from the current user message unless `<apsis-memory-recall status="timeout">` is present, `<apsis-memory-recall omitted="N">` shows `N > 0`, or the user explicitly asks to search a different proper noun/topic not already surfaced.',
         '- Call `memory_read_origin` only when verbatim turn excerpts (`#tN`) behind a specific `m_...` ID are needed.',
         writeDiscipline,
       ].join('\n'),

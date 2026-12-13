@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   rmSync,
   statSync,
   watch,
@@ -113,6 +114,29 @@ export class CasFileStore {
     } catch (err) {
       if (isEnoent(err)) {
         this.knownHashes.delete(abs)
+        return { exists: false, content: '', sha256: null }
+      }
+      throw err
+    }
+  }
+
+  /**
+   * Read UTF-8 text and compute its SHA-256 WITHOUT mutating `knownHashes`, so read-only
+   * inspections (such as cold-partner initial hydration) never swallow pending external edits
+   * before `MemoryFileWatcher`'s debounce timer fires (`P2-06`).
+   */
+  peek(filePath: string): CasReadResult {
+    const abs = resolve(filePath)
+    if (!existsSync(abs)) {
+      return { exists: false, content: '', sha256: null }
+    }
+    try {
+      const raw = readUtf8SyncWithRetry(abs, this.retryOptions)
+      const content = normalizeLf(raw)
+      const sha256 = sha256Utf8(content)
+      return { exists: true, content, sha256 }
+    } catch (err) {
+      if (isEnoent(err)) {
         return { exists: false, content: '', sha256: null }
       }
       throw err
@@ -277,6 +301,18 @@ export class CasFileStore {
     this.knownHashes.set(resolve(filePath), sha256)
   }
 
+  /**
+   * Seed a baseline hash ONLY when no hash is currently tracked for `filePath`,
+   * establishing deletion/change detection at watcher startup without ever overwriting
+   * an existing hash or swallowing a pending external edit (`R5-P1-06`).
+   */
+  seedKnownHashIfAbsent(filePath: string, sha256: string): void {
+    const abs = resolve(filePath)
+    if (!this.knownHashes.has(abs)) {
+      this.knownHashes.set(abs, sha256)
+    }
+  }
+
   forgetHash(filePath: string): void {
     this.knownHashes.delete(resolve(filePath))
   }
@@ -314,6 +350,37 @@ export class MemoryFileWatcher {
     return !this.disposed && this.watchSupported && this.watchers.length > 0
   }
 
+  private seedExistingBaselines(rootDir: string): void {
+    const walk = (dir: string): void => {
+      let entries: import('node:fs').Dirent[]
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.name === '.snapshots' || entry.name.endsWith('.tmp')) continue
+        const full = resolve(dir, entry.name)
+        if (entry.isDirectory()) {
+          walk(full)
+        } else if (
+          entry.isFile() &&
+          (extname(entry.name).toLowerCase() === '.md' || entry.name.endsWith('.forgotten.jsonl'))
+        ) {
+          try {
+            const snap = this.options.cas.peek(full)
+            if (snap.exists && snap.sha256) {
+              this.options.cas.seedKnownHashIfAbsent(full, snap.sha256)
+            }
+          } catch {
+            // Skip transient unreadable files during baseline scan
+          }
+        }
+      }
+    }
+    walk(rootDir)
+  }
+
   start(): void {
     if (this.disposed || this.watchers.length > 0) return
 
@@ -322,6 +389,7 @@ export class MemoryFileWatcher {
       const absDir = resolve(dir)
       try {
         mkdirSync(absDir, { recursive: true })
+        this.seedExistingBaselines(absDir)
         const watcher = watch(absDir, { recursive: true }, (_eventType, relFilename) => {
           if (this.disposed || !relFilename) return
           const relStr = String(relFilename)
@@ -397,7 +465,18 @@ export class MemoryFileWatcher {
         }
 
         const diff = this.options.cas.inspectExternalChange(absPath)
-        if (!diff.changed) return
+        if (!diff.changed) {
+          // Even if CAS lacked a prior hash for an existing file loaded via read-only `peek()`,
+          // an OS deletion event on a tracked `.md` / `.forgotten.jsonl` file must still reconcile SQLite (`R5-P1-06`).
+          if (!existsSync(absPath)) {
+            this.dispatchSafe({
+              filePath: absPath,
+              deleted: true,
+              isConflictCopy: false,
+            })
+          }
+          return
+        }
 
         if (diff.deleted) {
           this.dispatchSafe({

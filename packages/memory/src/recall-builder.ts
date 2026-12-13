@@ -59,7 +59,8 @@ export function buildMemoryRecallUserMessage(input: BuildRecallUserMessageInput)
   const keptHits: RecalledItemSummary[] = []
 
   for (const hit of input.hits) {
-    const line = `- [${hit.itemId} · since:${hit.sinceDate}] ${hit.textPreview}`
+    const scopeTag = hit.category === 'shared_facts' ? ' · shared' : ''
+    const line = `- [${hit.itemId}${scopeTag} · since:${hit.sinceDate}] ${hit.textPreview}`
     if (charCount + line.length > maxChars && keptHits.length > 0) {
       truncated = true
       break

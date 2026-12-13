@@ -67,6 +67,8 @@ export interface HybridSearchDiagnostics {
   readonly crossCheckDropped: number
   /** Total distinct (non-twin) qualifying candidates before `limit` / `maxTokens` packing. */
   readonly distinctCandidates?: number
+  /** Qualifying candidates skipped because the exact same item text was already recalled in this session. */
+  readonly excludedAlreadyInSessionCount?: number
   readonly topNearMissVec?: {
     readonly itemId: string
     readonly similarity: number
@@ -135,6 +137,7 @@ export type IndexWorkerRequest =
       readonly limit: number
       readonly minCoverage?: number
       readonly knownVocatives?: readonly string[]
+      readonly excludeItemTexts?: Readonly<Record<string, string | null>>
       readonly simulateBlockMs?: number
     }
   | {
@@ -147,6 +150,7 @@ export type IndexWorkerRequest =
       readonly minFtsCoverage?: number
       readonly minVectorSimilarity?: number
       readonly knownVocatives?: readonly string[]
+      readonly excludeItemTexts?: Readonly<Record<string, string | null>>
       readonly bypassGreetingShortCircuit?: boolean
       readonly allowDownloadWait?: boolean
       readonly disableVectorSearch?: boolean
@@ -443,6 +447,15 @@ function bootIndexWorker(init: WorkerInitData): void {
   const lookupVocabTermStmt = db.prepare(
     `SELECT doc FROM memory_items_fts_vocab WHERE term = ?`,
   )
+  const lookupExactPhraseDocsStmt = db.prepare(`
+    SELECT m.segmented_text
+    FROM memory_items_fts
+    JOIN memory_items m
+      ON m.file_rel_path = memory_items_fts.file_rel_path
+     AND m.id = memory_items_fts.id
+    WHERE memory_items_fts MATCH ?
+      AND m.invalid_at IS NULL
+  `)
 
   interface CachedVectorEntry {
     readonly scope: 'shared' | 'agent'
@@ -687,14 +700,11 @@ function bootIndexWorker(init: WorkerInitData): void {
   }
 
   /**
-   * Refine `'cjk_run'` units dynamically using corpus `fts5vocab` document frequencies + Hindsight's
-   * `bm25_max_query_terms = 16` IDF-selective cap:
-   * - Splits leading 2-char high-DF background entities (`[团子] + [显卡]`, `[小明] + [显卡]`) even when
-   *   the caller did not pre-register the user's name in `knownVocatives`!
+   * Split leading 2-char high-DF background entities (`[团子] + [显卡]`, `[小明] + [显卡]`) dynamically
+   * via `fts5vocab` without truncating out-of-corpus query units from coverage denominators.
    */
-  const refineUnitsWithVocab = (
+  const splitHighDfCjkUnits = (
     rawUnits: readonly QueryConceptUnit[],
-    getTokenDf: (term: string) => number,
     isHighDfToken: (term: string) => boolean,
   ): QueryConceptUnit[] => {
     const splitUnits: QueryConceptUnit[] = []
@@ -730,18 +740,52 @@ function bootIndexWorker(init: WorkerInitData): void {
       splitUnits.push(unit)
     }
 
-    if (splitUnits.length <= BM25_MAX_QUERY_UNITS) {
-      return splitUnits
-    }
+    return splitUnits
+  }
 
-    // Hindsight `bm25_term_selection.py`: keep the 16 units with lowest corpus DF, preserving original order
-    const indexed = splitUnits.map((u, idx) => {
-      const minDf = Math.min(...u.tokens.map(t => getTokenDf(t)))
-      return { u, idx, minDf }
-    })
-    indexed.sort((a, b) => a.minDf - b.minDf || a.idx - b.idx)
-    const keptIndices = new Set(indexed.slice(0, BM25_MAX_QUERY_UNITS).map(x => x.idx))
+  /**
+   * Hindsight `bm25_term_selection.py` (`bm25_max_query_terms = 16`):
+   * Select ONLY units that have at least one in-corpus token (`df > 0`), ranked by lowest positive DF
+   * (highest IDF) ascending, so out-of-corpus (`df === 0`) words in long multi-topic messages NEVER
+   * evict real matching keywords from the SQLite FTS5 `MATCH` expression!
+   */
+  const selectActiveMatchUnits = (
+    splitUnits: readonly QueryConceptUnit[],
+    getTokenDf: (term: string) => number,
+  ): QueryConceptUnit[] => {
+    const positiveIndexed: { u: QueryConceptUnit; idx: number; minPosDf: number }[] = []
+    for (let idx = 0; idx < splitUnits.length; idx += 1) {
+      const u = splitUnits[idx]!
+      let minPosDf = Infinity
+      for (const t of u.tokens) {
+        const df = getTokenDf(t)
+        if (df > 0 && df < minPosDf) {
+          minPosDf = df
+        }
+      }
+      if (minPosDf < Infinity) {
+        positiveIndexed.push({ u, idx, minPosDf })
+      }
+    }
+    if (positiveIndexed.length <= BM25_MAX_QUERY_UNITS) {
+      return positiveIndexed.map(x => x.u)
+    }
+    positiveIndexed.sort((a, b) => a.minPosDf - b.minPosDf || a.idx - b.idx)
+    const keptIndices = new Set(positiveIndexed.slice(0, BM25_MAX_QUERY_UNITS).map(x => x.idx))
     return splitUnits.filter((_, idx) => keptIndices.has(idx))
+  }
+
+  const isRowExcludedBySessionMap = (
+    row: CandidateRow,
+    excludeMap?: Readonly<Record<string, string | null>>,
+  ): boolean => {
+    if (!excludeMap || !Object.prototype.hasOwnProperty.call(excludeMap, row.id)) {
+      return false
+    }
+    const shownText = excludeMap[row.id]
+    // Only exclude when the exact text version is already visible in this session;
+    // in-place edits (`shownText !== row.text`) MUST resurface the updated memory!
+    return shownText === null || shownText === row.text
   }
 
   const runGatedFtsArm = (
@@ -751,6 +795,8 @@ function bootIndexWorker(init: WorkerInitData): void {
     minCoverage = 0.34,
     knownVocatives?: readonly string[],
     bypassGreetingShortCircuit = false,
+    excludeItemTexts?: Readonly<Record<string, string | null>>,
+    excludedDocKeys?: Set<string>,
   ): FtsScoredCandidate[] => {
     const prepared = prepareFtsSearchQuery(rawQuery, knownVocatives, {
       bypassGreetingShortCircuit,
@@ -765,11 +811,34 @@ function bootIndexWorker(init: WorkerInitData): void {
     if (totalFtsDocs === 0) return []
 
     const tokenDfCache = new Map<string, number>()
+    const lookupExactVocabDf = (vocabTerm: string): number => {
+      const row = lookupVocabTermStmt.get(vocabTerm) as { doc?: number } | undefined
+      return Number(row?.doc ?? 0)
+    }
     const getTokenDf = (term: string): number => {
       const hit = tokenDfCache.get(term)
       if (hit !== undefined) return hit
-      const row = lookupVocabTermStmt.get(term) as { doc?: number } | undefined
-      const df = Number(row?.doc ?? 0)
+      let df = lookupExactVocabDf(term)
+      if (df === 0) {
+        // FTS5 `unicode61` folds diacritics and splits compound/fullwidth tokens (e.g. `DSH_HOME`,
+        // `Node.js`, `v4.1`, `Việt_Nam`, `ＡＰＳＩＳ_HOME`, `v４.１`) via SQLite's own C tokenizer rules
+        // rather than JS NFKD. Query FTS5 directly with a quoted phrase and count active docs whose
+        // `segmented_text` actually contains `term` verbatim, giving exact DF without JS/SQLite drift (`P2-07`).
+        try {
+          const phraseRows = lookupExactPhraseDocsStmt.all(
+            `"${term.replace(/"/g, '""')}"`,
+          ) as { segmented_text: string }[]
+          let exactDocs = 0
+          for (const pr of phraseRows) {
+            if (pr.segmented_text.split(' ').includes(term)) {
+              exactDocs += 1
+            }
+          }
+          df = exactDocs
+        } catch {
+          df = 0
+        }
+      }
       tokenDfCache.set(term, df)
       return df
     }
@@ -778,15 +847,33 @@ function bootIndexWorker(init: WorkerInitData): void {
       return df >= 3 && totalFtsDocs >= 4 && df / totalFtsDocs >= 0.3
     }
 
-    const conceptUnits = refineUnitsWithVocab(prepared.conceptUnits, getTokenDf, isHighDfToken)
+    const conceptUnits = splitHighDfCjkUnits(prepared.conceptUnits, isHighDfToken)
     if (conceptUnits.length === 0) return []
 
+    const matchUnits = selectActiveMatchUnits(conceptUnits, getTokenDf)
+    if (matchUnits.length === 0) return []
+
     const activeTerms = new Set<string>()
-    for (const u of conceptUnits) {
-      for (const t of u.tokens) activeTerms.add(t)
+    for (const u of matchUnits) {
+      for (const t of u.tokens) {
+        if (getTokenDf(t) > 0) activeTerms.add(t)
+      }
     }
-    const matchExpr = [...activeTerms].map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ')
+    const activeTermsList = [...activeTerms]
+    const matchExpr = activeTermsList.map(t => `"${t.replace(/"/g, '""')}"`).join(' OR ')
     if (!matchExpr) return []
+
+    // Filter exact segmented tokens inside SQLite BEFORE `LIMIT` so FTS5 `unicode61` separator-folded
+    // false positives (e.g. 30 shorter `Việt Nam` docs masking the sole `Việt_Nam` hit) never crowd out
+    // true matches, AND page candidates across offsets if excluded/low-coverage rows fill page 1 (`P2-07`)!
+    const exactTokenSqlClause =
+      activeTermsList.length > 0 && activeTermsList.length <= 100
+        ? `AND (${activeTermsList.map(() => `instr(' ' || m.segmented_text || ' ', ?) > 0`).join(' OR ')})`
+        : ''
+    const exactTokenParams =
+      activeTermsList.length > 0 && activeTermsList.length <= 100
+        ? activeTermsList.map(t => ` ${t} `)
+        : []
 
     const sql = includeShared
       ? `
@@ -806,8 +893,9 @@ function bootIndexWorker(init: WorkerInitData): void {
          AND m.id = memory_items_fts.id
         WHERE memory_items_fts MATCH ?
           AND m.invalid_at IS NULL
+          ${exactTokenSqlClause}
         ORDER BY raw_bm25 ASC
-        LIMIT ?
+        LIMIT ? OFFSET ?
       `
       : `
         SELECT
@@ -827,14 +915,15 @@ function bootIndexWorker(init: WorkerInitData): void {
         WHERE memory_items_fts MATCH ?
           AND m.invalid_at IS NULL
           AND m.scope = 'agent'
+          ${exactTokenSqlClause}
         ORDER BY raw_bm25 ASC
-        LIMIT ?
+        LIMIT ? OFFSET ?
       `
 
-    const rows = db.prepare(sql).all(matchExpr, Math.max(candidateCap, 25)) as unknown as (CandidateRow & {
-      raw_bm25: number
-    })[]
-    if (rows.length === 0) return []
+    const excludedCount = excludeItemTexts ? Object.keys(excludeItemTexts).length : 0
+    const pageLimit = Math.max(candidateCap * 2, 64) + excludedCount * 2
+    const maxPages = 16
+    const preparedQueryStmt = db.prepare(sql)
 
     const multiCharContentUnits = conceptUnits.filter(
       u => u.kind !== 'single_cjk' && !u.tokens.every(isHighDfToken),
@@ -842,69 +931,91 @@ function bootIndexWorker(init: WorkerInitData): void {
     const out: FtsScoredCandidate[] = []
     const seen = new Set<string>()
 
-    for (const row of rows) {
-      const key = `${row.id}::${row.text}`
-      if (seen.has(key)) continue
+    for (let page = 0; page < maxPages; page += 1) {
+      const offset = page * pageLimit
+      const rows = preparedQueryStmt.all(
+        matchExpr,
+        ...exactTokenParams,
+        pageLimit,
+        offset,
+      ) as unknown as (CandidateRow & {
+        raw_bm25: number
+      })[]
+      if (rows.length === 0) break
 
-      const docTokenSet = new Set(row.segmented_text.split(' '))
-      let totalQueryWeight = 0
-      let matchedWeight = 0
-      let matchedUnitsCount = 0
-      let nonHighDfMatchedUnits = 0
-      let matchedMultiCharUnits = 0
-      let hasNonHighDfTokenHit = false
-      let lastMatchedKind = ''
+      for (const row of rows) {
+        const key = `${row.id}::${row.text}`
+        if (seen.has(key)) continue
 
-      for (const unit of conceptUnits) {
-        const unitAllHighDf = unit.tokens.every(isHighDfToken)
-        const unitWeight = unitAllHighDf ? 0.25 : unit.kind === 'single_cjk' ? 0.85 : 1.0
-        totalQueryWeight += unitWeight
+        const docTokenSet = new Set(row.segmented_text.split(' '))
+        let totalQueryWeight = 0
+        let matchedWeight = 0
+        let matchedUnitsCount = 0
+        let nonHighDfMatchedUnits = 0
+        let matchedMultiCharUnits = 0
+        let hasNonHighDfTokenHit = false
+        let lastMatchedKind = ''
 
-        const hitTokens = unit.tokens.filter(tok => docTokenSet.has(tok))
-        if (hitTokens.length === 0) continue
+        for (const unit of conceptUnits) {
+          const unitAllHighDf = unit.tokens.every(isHighDfToken)
+          const unitWeight = unitAllHighDf ? 0.25 : unit.kind === 'single_cjk' ? 0.85 : 1.0
+          totalQueryWeight += unitWeight
 
-        let unitFraction = 1.0
-        if (unit.kind === 'cjk_run') {
-          unitFraction = hitTokens.length / unit.tokens.length
-          if (unitFraction < 0.5) continue
-        }
+          const hitTokens = unit.tokens.filter(tok => docTokenSet.has(tok))
+          if (hitTokens.length === 0) continue
 
-        matchedUnitsCount += 1
-        lastMatchedKind = unit.kind
-        matchedWeight += unitWeight * unitFraction
+          let unitFraction = 1.0
+          if (unit.kind === 'cjk_run') {
+            unitFraction = hitTokens.length / unit.tokens.length
+            if (unitFraction < 0.5) continue
+          }
 
-        if (hitTokens.some(tok => !isHighDfToken(tok))) {
-          hasNonHighDfTokenHit = true
-          nonHighDfMatchedUnits += 1
-          if (unit.kind !== 'single_cjk') {
-            matchedMultiCharUnits += 1
+          matchedUnitsCount += 1
+          lastMatchedKind = unit.kind
+          matchedWeight += unitWeight * unitFraction
+
+          if (hitTokens.some(tok => !isHighDfToken(tok))) {
+            hasNonHighDfTokenHit = true
+            nonHighDfMatchedUnits += 1
+            if (unit.kind !== 'single_cjk') {
+              matchedMultiCharUnits += 1
+            }
           }
         }
+
+        if (matchedUnitsCount === 0 || (!bypassGreetingShortCircuit && !hasNonHighDfTokenHit)) continue
+        if (!bypassGreetingShortCircuit && matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
+
+        const coverage = totalQueryWeight > 0 ? matchedWeight / totalQueryWeight : 0
+        const multiUnitPass =
+          nonHighDfMatchedUnits >= 2 || (matchedUnitsCount >= 2 && coverage >= 0.24)
+        if (coverage < minCoverage && !multiUnitPass) {
+          continue
+        }
+
+        const bm25Magnitude = Math.abs(Number(row.raw_bm25) || 0)
+        const bm25Norm = bm25Magnitude / (bm25Magnitude + 2.0)
+        const ftsScore = coverage * 0.72 + bm25Norm * 0.28
+
+        seen.add(key)
+        if (isRowExcludedBySessionMap(row, excludeItemTexts)) {
+          excludedDocKeys?.add(`${row.file_rel_path}::${row.id}`)
+          continue
+        }
+        out.push({
+          row,
+          ftsScore,
+          nonHighDfMatchedUnits,
+          unmatchedMultiCharUnits: Math.max(0, multiCharContentUnits - matchedMultiCharUnits),
+        })
       }
 
-      if (matchedUnitsCount === 0 || (!bypassGreetingShortCircuit && !hasNonHighDfTokenHit)) continue
-      if (!bypassGreetingShortCircuit && matchedUnitsCount === 1 && lastMatchedKind === 'single_cjk') continue
-
-      const coverage = totalQueryWeight > 0 ? matchedWeight / totalQueryWeight : 0
-      const multiUnitPass =
-        nonHighDfMatchedUnits >= 2 || (matchedUnitsCount >= 2 && coverage >= 0.24)
-      if (coverage < minCoverage && !multiUnitPass) {
-        continue
+      if (out.length >= candidateCap || rows.length < pageLimit) {
+        break
       }
-
-      const bm25Magnitude = Math.abs(Number(row.raw_bm25) || 0)
-      const bm25Norm = bm25Magnitude / (bm25Magnitude + 2.0)
-      const ftsScore = coverage * 0.72 + bm25Norm * 0.28
-
-      seen.add(key)
-      out.push({
-        row,
-        ftsScore,
-        nonHighDfMatchedUnits,
-        unmatchedMultiCharUnits: Math.max(0, multiCharContentUnits - matchedMultiCharUnits),
-      })
     }
 
+    if (out.length === 0) return []
     out.sort((a, b) => b.ftsScore - a.ftsScore)
     return out.slice(0, candidateCap)
   }
@@ -1014,6 +1125,8 @@ function bootIndexWorker(init: WorkerInitData): void {
     candidateCap: number,
     minSimilarity = 0.58,
     allowDownloadWait = false,
+    excludeItemTexts?: Readonly<Record<string, string | null>>,
+    excludedDocKeys?: Set<string>,
   ): Promise<{
     candidates: VectorScoredCandidate[]
     docVectorsByKey: ReadonlyMap<string, Float32Array>
@@ -1078,6 +1191,10 @@ function bootIndexWorker(init: WorkerInitData): void {
         continue
       }
       seen.add(key)
+      if (isRowExcludedBySessionMap(row, excludeItemTexts)) {
+        excludedDocKeys?.add(`${row.file_rel_path}::${row.id}`)
+        continue
+      }
       hits.push({ row, similarity: sim, vec: docVec })
     }
 
@@ -1101,12 +1218,15 @@ function bootIndexWorker(init: WorkerInitData): void {
     readonly minFtsCoverage: number
     readonly minVectorSimilarity: number
     readonly knownVocatives?: readonly string[]
+    readonly excludeItemTexts?: Readonly<Record<string, string | null>>
     readonly bypassGreetingShortCircuit?: boolean
     readonly allowDownloadWait: boolean
     readonly disableVectorSearch?: boolean
     readonly nowMs: number
   }): Promise<HybridSearchResponseData> => {
-    const candidateCap = Math.max(opts.limit * 6, 24)
+    const effectiveLimit = Math.max(1, Math.floor(opts.limit))
+    const candidateCap = Math.min(Math.max(80, effectiveLimit * 2), Math.max(effectiveLimit * 4, 24))
+    const excludedDocKeys = new Set<string>()
     const rawFtsCandidates = runGatedFtsArm(
       opts.query,
       opts.includeShared,
@@ -1114,6 +1234,8 @@ function bootIndexWorker(init: WorkerInitData): void {
       opts.minFtsCoverage,
       opts.knownVocatives,
       Boolean(opts.bypassGreetingShortCircuit),
+      opts.excludeItemTexts,
+      excludedDocKeys,
     )
     const vecOutcome = opts.disableVectorSearch
       ? {
@@ -1127,6 +1249,8 @@ function bootIndexWorker(init: WorkerInitData): void {
           candidateCap,
           opts.minVectorSimilarity,
           opts.allowDownloadWait,
+          opts.excludeItemTexts,
+          excludedDocKeys,
         )
     const vecCandidates = vecOutcome.candidates
 
@@ -1146,11 +1270,13 @@ function bootIndexWorker(init: WorkerInitData): void {
           })
         : rawFtsCandidates
 
+    const excludedAlreadyInSessionCount = excludedDocKeys.size
     const diagnostics: HybridSearchDiagnostics = {
       ftsCandidates: ftsCandidates.length,
       vecCandidates: vecCandidates.length,
       vectorReady: vecOutcome.queryVec !== null,
       crossCheckDropped: Math.max(0, rawFtsCandidates.length - ftsCandidates.length),
+      ...(excludedAlreadyInSessionCount > 0 ? { excludedAlreadyInSessionCount } : {}),
       ...(vecOutcome.topBelowThreshold ? { topNearMissVec: vecOutcome.topBelowThreshold } : {}),
     }
 
@@ -1158,7 +1284,10 @@ function bootIndexWorker(init: WorkerInitData): void {
     if (ftsCandidates.length === 0 && vecCandidates.length === 0) {
       return {
         hits: [],
-        diagnostics,
+        diagnostics: {
+          ...diagnostics,
+          distinctCandidates: 0,
+        },
         ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
       }
     }
@@ -1229,6 +1358,17 @@ function bootIndexWorker(init: WorkerInitData): void {
     }
 
     const pool = [...mergedMap.values()].sort((a, b) => b.finalScore - a.finalScore)
+
+    if (pool.length === 0) {
+      return {
+        hits: [],
+        diagnostics: {
+          ...diagnostics,
+          distinctCandidates: 0,
+        },
+        ...(vecOutcome.apiUsage ? { apiUsage: vecOutcome.apiUsage } : {}),
+      }
+    }
 
     // MMR Diversity + Near-Duplicate Twin Suppression (`>= 0.88`) + Hindsight Skip-Not-Break Token Packing (`<= 600` tokens)
     const selected: MergedEntry[] = []
@@ -1441,6 +1581,8 @@ function bootIndexWorker(init: WorkerInitData): void {
           Math.max(msg.limit * 3, 10),
           msg.minCoverage ?? 0.34,
           msg.knownVocatives,
+          false,
+          msg.excludeItemTexts,
         )
         return scored.slice(0, Math.max(1, msg.limit)).map(c => {
           const srcList = c.row.src_raw.split(',').filter(Boolean)
@@ -1467,6 +1609,7 @@ function bootIndexWorker(init: WorkerInitData): void {
           minFtsCoverage: msg.minFtsCoverage ?? 0.34,
           minVectorSimilarity: msg.minVectorSimilarity ?? 0.58,
           ...(msg.knownVocatives ? { knownVocatives: msg.knownVocatives } : {}),
+          ...(msg.excludeItemTexts ? { excludeItemTexts: msg.excludeItemTexts } : {}),
           ...(msg.bypassGreetingShortCircuit
             ? { bypassGreetingShortCircuit: msg.bypassGreetingShortCircuit }
             : {}),

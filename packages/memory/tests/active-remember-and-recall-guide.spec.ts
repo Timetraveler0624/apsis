@@ -10,7 +10,12 @@ import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import ApsisMemory, { extractAtomicItems, parseAtomicDocument } from '../src/index.js'
+import ApsisMemory, {
+  appendAtomicItems,
+  extractAtomicItems,
+  parseAtomicDocument,
+  serializeAtomicDocument,
+} from '../src/index.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(here, '../../..')
@@ -347,6 +352,35 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(tombBlocked.saved).toBe(false)
       expect(tombBlocked.rejectedReason).toBe('blocked_by_tombstone')
 
+      // E2. Superseding a cross-partner `shared/facts.md` item via `memory_remember` returns an honest no-duplicate hint
+      await say(mainAgent, '桌面壳确定采用 Electron 与原生 IPC 了。')
+      const curShared = mem.cas.read(mem.topology.sharedFactsFile)
+      const seededShared = appendAtomicItems(parseAtomicDocument(curShared.content), [
+        {
+          id: 'm_shared_elec',
+          text: 'Apsis 桌面壳采用 Electron 与原生 IPC。',
+          src: ['s_prior#t1'],
+          proof: 1,
+          since: '2026-12-12',
+        },
+      ])
+      mem.cas.write(
+        mem.topology.sharedFactsFile,
+        serializeAtomicDocument(seededShared),
+        curShared.sha256,
+      )
+      const sharedSupersedeOut = (await rememberTool.execute(
+        {
+          text: 'Apsis 桌面壳已确认使用 Electron 与原生 IPC。',
+          supersedesItemId: 'm_shared_elec',
+        },
+        { agent: mainAgent } as any,
+      )) as { saved: boolean; rejectedReason?: string; hint?: string }
+      expect(sharedSupersedeOut.saved).toBe(false)
+      expect(sharedSupersedeOut.rejectedReason).toBe('supersede_target_not_found')
+      expect(sharedSupersedeOut.hint).toContain('shared/facts.md')
+      expect(sharedSupersedeOut.hint).toContain('do NOT duplicate')
+
       // F. Global `enabled: false` blocks all 3 tools cleanly
       memScope.update({
         memoryRootDir: mem.topology.memoryRootDir,
@@ -464,7 +498,9 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       expect(recallWith2.content[0].text).not.toContain('omitted=')
       expect(recallWith2.source.references[0].omittedMessages).toBe(0)
 
-      // Add 2 more distinct items matching "星回架构" (4 total > `maxRecalledItems: 2`) -> `<apsis-memory-recall omitted="2">`!
+      // Add 2 more distinct items matching "星回架构" (4 total > `maxRecalledItems: 2`).
+      // In the SAME session, Turn 2 deduplicates the 2 items already surfaced in Turn 1 and delivers
+      // the 2 brand-new items cleanly without falsely claiming `omitted="2"`:
       await mem.rememberItem({
         agentId: 'liora',
         sessionId: 'guide-write-01',
@@ -479,13 +515,30 @@ describe('Active Memory Write (`memory_remember`) & Anti-Duplicate Recall Discip
       })
 
       await say(writeAgent, '请列出星回架构的要点')
-      const reqWith4 = llmRequests.at(-1)
-      const recallWith4 = (reqWith4?.messages ?? []).findLast(
+      const reqWith4SameSession = llmRequests.at(-1)
+      const recallWith4SameSession = (reqWith4SameSession?.messages ?? []).findLast(
         (m: any) => m.source?.kind === 'apsis:memory-recall',
       )
-      expect(recallWith4).toBeDefined()
-      expect(recallWith4.content[0].text).toContain('<apsis-memory-recall omitted="2">')
-      expect(recallWith4.source.references[0].omittedMessages).toBe(2)
+      expect(recallWith4SameSession).toBeDefined()
+      expect(recallWith4SameSession.content[0].text).toContain('星回架构第三条')
+      expect(recallWith4SameSession.content[0].text).toContain('星回架构第四条')
+      expect(recallWith4SameSession.content[0].text).not.toContain('omitted=')
+      expect(recallWith4SameSession.source.references[0].omittedMessages).toBe(0)
+
+      // In a FRESH session where none of the 4 items have been recalled yet, `maxRecalledItems: 2`
+      // surfaces `<apsis-memory-recall omitted="2">` accurately!
+      const { agent: freshAgent } = await ctx.agents.create({
+        sessionId: brandString<SessionId>('guide-fresh-omitted-01'),
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await say(freshAgent, '请列出星回架构的要点')
+      const reqWith4Fresh = llmRequests.at(-1)
+      const recallWith4Fresh = (reqWith4Fresh?.messages ?? []).findLast(
+        (m: any) => m.source?.kind === 'apsis:memory-recall',
+      )
+      expect(recallWith4Fresh).toBeDefined()
+      expect(recallWith4Fresh.content[0].text).toContain('<apsis-memory-recall omitted="2">')
+      expect(recallWith4Fresh.source.references[0].omittedMessages).toBe(2)
     } finally {
       await ctx.fiber.dispose()
     }

@@ -15,9 +15,10 @@ import {
   type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { SessionStore, pluginRecordOf, type SessionId } from '@deepseek-ai/dsh-session'
+import { Session, SessionStore, pluginRecordOf, type SessionId } from '@deepseek-ai/dsh-session'
 import CoreInfraPlugin from '@apsis-ai/core-infra'
 import AgentProfilePlugin from '@apsis-ai/agent-profile'
+import { GroupOrchestrator } from '../src/orchestrator.js'
 import GroupChatPlugin, {
   buildNeutralGroupTranscript,
   compactGroupSession,
@@ -670,6 +671,132 @@ describe('GroupChatPlugin Live Orchestration: maxRelayHops Cap, Instant Brake & 
       expect(turn2.spokenAgentIds.length).toBeLessThan(2)
     } finally {
       await ctx.fiber.dispose()
+    }
+  })
+
+  it('R5-P1-02: revalidates sharing & strips shared frozen memory and recall after proactive (false/throw) and overflow compaction awaits', async () => {
+    for (const mode of ['proactive_false', 'proactive_throw', 'overflow_retry'] as const) {
+      const ctx = new Context()
+      ctx.plugin(LlmRuntime)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      try {
+        let shareOn = true
+        let streamAttempt = 0
+        const outboundReqs: GenerateOptions[] = []
+        const adapter = new ScriptedGroupAdapter(async function* (options) {
+          streamAttempt += 1
+          outboundReqs.push(options)
+          if (mode === 'overflow_retry' && streamAttempt === 1) {
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'CONTEXT_LENGTH_EXCEEDED',
+                  message: 'maximum context length exceeded',
+                },
+              },
+            }
+            return
+          }
+          yield { type: 'text-delta', text: '收到。' }
+          yield {
+            type: 'finish',
+            reason: { kind: 'stop' },
+            usage: { inputTokens: 20, outputTokens: 5 },
+          }
+        })
+        ctx.llm.registerAdapter(['mock'], adapter)
+        ;(
+          ctx.llm as unknown as {
+            resolveModelInfo?: () => Promise<{ context: { contextWindow: number }; defaultMaxTokens: number }>
+          }
+        ).resolveModelInfo = async () => ({
+          context: { contextWindow: mode === 'overflow_retry' ? 200_000 : 200 },
+          defaultMaxTokens: 32,
+        })
+        let compactInvoked = false
+
+        const orchestrator = new GroupOrchestrator({
+          getLlm: () => ctx.llm,
+          getRosterMembers: () => [
+            { agentId: 'liora', displayName: '洛洛', bio: 'Partner', enabled: true },
+          ],
+          readPersonaPrompt: () => 'You are Liora.',
+          resolveModelForMember: () => ({ provider: 'mock', model: 'm1' }),
+          getOptionalMemory: () => ({
+            isDisposed: false,
+            isMemoryEnabled: () => true,
+            isSharePublicFactsEnabled: () => shareOn,
+            getSessionMode: () => 'readonly',
+            buildFrozenMemoryForAgent: (_aid, opts) =>
+              opts?.includeShared
+                ? '<apsis-memory-snapshot>\n## Shared Facts\n- SHARED_SECRET_FROZEN\n## Core\n- PRIVATE_CORE_OK\n</apsis-memory-snapshot>'
+                : '<apsis-memory-snapshot>\n## Core\n- PRIVATE_CORE_OK\n</apsis-memory-snapshot>',
+            searchMemory: async () => ({
+              hits: [
+                {
+                  itemId: 'm_sh',
+                  category: 'shared_facts',
+                  sinceDate: '2026-12-12',
+                  textPreview: 'SHARED_SECRET_RECALL',
+                },
+                {
+                  itemId: 'm_pr',
+                  category: 'facts_and_prefs',
+                  sinceDate: '2026-12-12',
+                  textPreview: 'PRIVATE_RECALL_OK',
+                },
+              ],
+              timedOut: false,
+            }),
+          }),
+          getJudgeInvoker: () => undefined,
+          getHumanDisplayName: () => '团子',
+          getInterruptActiveStreamOnUserMessage: () => true,
+          getEnablePerTurnMemoryRecall: () => true,
+          getSharePublicFactsInGroup: () => shareOn,
+          autoCompactSession: async () => {
+            compactInvoked = true
+            // Flip sharing OFF during compaction await!
+            shareOn = false
+            if (mode === 'proactive_throw') {
+              throw new Error('simulated compaction error')
+            }
+            return { compacted: mode === 'overflow_retry' }
+          },
+          getAutoCompactionThresholdRatio: () => 0.15,
+          onRelayStateChange: () => {},
+          onSpeakerMessageCommitted: () => {},
+          onError: () => {},
+        })
+
+        const sess = Session.create(brandString<SessionId>(`grp-r5-${mode}`))
+        await orchestrator.runHumanTurn(
+          {
+            session: sess,
+            groupId: `grp-r5-${mode}`,
+            memberAgentIds: ['liora'],
+            routingMode: 'mention_only',
+            maxRelayHops: 1,
+            memoryMode: 'readonly',
+            speakerByMessageId: new Map(),
+            humanSpeakerByMessageId: new Map(),
+          },
+          `@liora ${'很长的上下文消息触发主动压缩阈值测试。'.repeat(20)}`,
+        )
+
+        expect(compactInvoked).toBe(true)
+        const finalReq = outboundReqs.at(-1)!
+        expect(finalReq).toBeDefined()
+        const serializedReq = JSON.stringify({ system: finalReq.system, messages: finalReq.messages })
+        expect(serializedReq).not.toContain('SHARED_SECRET_FROZEN')
+        expect(serializedReq).not.toContain('SHARED_SECRET_RECALL')
+        expect(serializedReq).toContain('PRIVATE_CORE_OK')
+        expect(serializedReq).toContain('PRIVATE_RECALL_OK')
+      } finally {
+        await ctx.fiber.dispose()
+      }
     }
   })
 })

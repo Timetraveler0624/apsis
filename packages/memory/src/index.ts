@@ -912,11 +912,20 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   >()
   const pendingImportTasks = new Set<{ cancel(reason?: string): boolean }>()
+  type DreamingLastOutcome = Pick<
+    DreamingStatusView,
+    'lastCompletedAt' | 'processedSessions' | 'updatedItemsCount'
+  >
+  const carryLastDreamingOutcome = (prev: DreamingStatusView | undefined): DreamingLastOutcome => ({
+    ...(prev?.lastCompletedAt === undefined ? {} : { lastCompletedAt: prev.lastCompletedAt }),
+    ...(prev?.processedSessions === undefined ? {} : { processedSessions: prev.processedSessions }),
+    ...(prev?.updatedItemsCount === undefined ? {} : { updatedItemsCount: prev.updatedItemsCount }),
+  })
   const pendingDreamTasks = new Set<{
     readonly handle: { cancel(reason?: string): boolean }
     readonly isBackgroundAuto: boolean
     readonly agentId: string
-    readonly prevLastCompletedAt?: number
+    readonly prevOutcome: DreamingLastOutcome
   }>()
   const isSharePublicFactsEnabled = (): boolean =>
     readVolatile(liveCfg().sharePublicFacts ?? config.sharePublicFacts, true)
@@ -1532,6 +1541,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               label: `Repair derived pages for ${agentId}`,
               scopeKey: `agent:${agentId}`,
               priority: 'low',
+              visibility: 'internal',
               preemptible: true,
               async run(taskCtx) {
                 taskCtx.commit(repairDerivedSync)
@@ -1663,6 +1673,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Persist manual edits & item IDs for ${agentId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'low',
+          visibility: 'internal',
           preemptible: true,
           async run() {
             await flushQuietMaintenance(agentId)
@@ -4585,9 +4596,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const resetSt = ensureAgentState(agentId)
           resetSt.dreaming = {
             state: 'idle',
-            ...(resetSt.dreaming.lastCompletedAt === undefined
-              ? {}
-              : { lastCompletedAt: resetSt.dreaming.lastCompletedAt }),
+            ...carryLastDreamingOutcome(resetSt.dreaming),
           }
           emitChange()
         }
@@ -4602,9 +4611,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const resetSt = ensureAgentState(agentId)
         resetSt.dreaming = {
           state: 'idle',
-          ...(resetSt.dreaming.lastCompletedAt === undefined
-            ? {}
-            : { lastCompletedAt: resetSt.dreaming.lastCompletedAt }),
+          ...carryLastDreamingOutcome(resetSt.dreaming),
         }
         emitChange()
         return makeEmptyDreamResult()
@@ -4639,9 +4646,11 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
 
       const st = ensureAgentState(agentId)
+      const prevOutcome = carryLastDreamingOutcome(st.dreaming)
       st.dreaming = {
         state: 'running',
         progress: { done: 0, total: sessions.length, phase: 'starting' },
+        ...prevOutcome,
       }
       bumpAgentRevision(agentId)
       emitChange()
@@ -4698,6 +4707,7 @@ export function apply(ctx: Context, config: Config = {}): void {
             st.dreaming = {
               state: 'running',
               progress: { done, total, phase },
+              ...prevOutcome,
             }
             emitChange()
           },
@@ -4751,12 +4761,26 @@ export function apply(ctx: Context, config: Config = {}): void {
           },
         })
 
+        const updatedItemsCount =
+          res.addedCount +
+          res.supersededCount +
+          res.proofIncrementedCount +
+          res.journalAppendedCount +
+          res.growthProposalsCount
+
         const doneSt = bumpAgentRevision(agentId)
-        doneSt.dreaming = {
-          state: 'idle',
-          lastCompletedAt: Date.now(),
-          processedSessions: res.processedSessions,
-        }
+        doneSt.dreaming =
+          res.processedSessions > 0
+            ? {
+                state: 'idle',
+                lastCompletedAt: Date.now(),
+                processedSessions: res.processedSessions,
+                updatedItemsCount,
+              }
+            : {
+                state: 'idle',
+                ...prevOutcome,
+              }
         if (!disposed) {
           emitChange()
         }
@@ -4802,9 +4826,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const resetSt = bumpAgentRevision(agentId)
           resetSt.dreaming = {
             state: 'idle',
-            ...(st.dreaming.lastCompletedAt === undefined
-              ? {}
-              : { lastCompletedAt: st.dreaming.lastCompletedAt }),
+            ...prevOutcome,
           }
           emitChange()
           return makeEmptyDreamResult()
@@ -4823,9 +4845,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         const resetSt = bumpAgentRevision(agentId)
         resetSt.dreaming = {
           state: 'idle',
-          ...(st.dreaming.lastCompletedAt === undefined
-            ? {}
-            : { lastCompletedAt: st.dreaming.lastCompletedAt }),
+          ...prevOutcome,
         }
         emitChange()
         throw err
@@ -4836,11 +4856,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (disposed || (isBackgroundAuto && !isAutoDreamOnIdleEnabled())) {
         return makeEmptyDreamResult()
       }
-      const prevLastCompletedAt = ensureAgentState(agentId).dreaming.lastCompletedAt
+      const prevOutcome = carryLastDreamingOutcome(ensureAgentState(agentId).dreaming)
       const st = bumpAgentRevision(agentId)
       st.dreaming = {
         state: 'queued',
-        ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+        ...prevOutcome,
       }
       emitChange()
 
@@ -4849,6 +4869,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         label: `Dreaming consolidation for ${agentId}`,
         scopeKey: `agent:${agentId}`,
         priority: 'low',
+        visibility: 'user',
         preemptible: true,
         async run(taskCtx) {
           return executeCore(taskCtx.signal, fn => taskCtx.commit(fn))
@@ -4858,7 +4879,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         handle,
         isBackgroundAuto,
         agentId,
-        ...(prevLastCompletedAt === undefined ? {} : { prevLastCompletedAt }),
+        prevOutcome,
       }
       const resetQueuedIfNoLongerPending = (): void => {
         if (disposed) return
@@ -4870,7 +4891,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           const resetSt = bumpAgentRevision(agentId)
           resetSt.dreaming = {
             state: 'idle',
-            ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+            ...prevOutcome,
           }
           emitChange()
         }
@@ -5437,6 +5458,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Refresh HANDOFF.md for session ${sid.slice(0, 8)}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             taskCtx.commit(() => {
@@ -5518,6 +5540,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Persist quick note for ${agentId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runSync)
@@ -5936,6 +5959,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         label: `Persist active memory item for ${agentId}`,
         scopeKey: `agent:${agentId}`,
         priority: 'high',
+        visibility: 'internal',
         preemptible: false,
         async run(taskCtx) {
           return taskCtx.commit(runSync)
@@ -6259,6 +6283,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Invalidate replaced turns for ${cleanSid.slice(0, 8)}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runSync)
@@ -6890,6 +6915,7 @@ export function apply(ctx: Context, config: Config = {}): void {
               label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
               scopeKey: `agent:${targetAgent}`,
               priority: 'high',
+              visibility: 'internal',
               preemptible: false,
               async run(taskCtx) {
                 return taskCtx.commit(runCascadeCommit)
@@ -7085,6 +7111,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Forget memory item ${itemId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runForgetCommit)
@@ -7146,6 +7173,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           label: `Archive expired invalidated items for ${agentId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'low',
+          visibility: 'internal',
           preemptible: true,
           async run(taskCtx) {
             return taskCtx.commit(runArchive)
@@ -7339,6 +7367,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           label: `Apply agent evaluation to growth proposal ${proposalId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runApplyEvaluation)
@@ -7410,6 +7439,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           label: `Review growth proposal ${proposalId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runReview)
@@ -7460,6 +7490,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           label: `Rollback persona version ${versionId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runRollback)
@@ -9003,6 +9034,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           label: 'Persist shared memory fact',
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runSync)
@@ -9375,6 +9407,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
           label: `Update memory item ${targetItemId}`,
           scopeKey: `agent:${agentId}`,
           priority: 'high',
+          visibility: 'internal',
           preemptible: false,
           async run(taskCtx) {
             return taskCtx.commit(runSync)
@@ -9754,6 +9787,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
         label: `Import memory bundle for ${targetId}`,
         scopeKey: 'apsis-memory:import',
         priority: 'high',
+        visibility: 'internal',
         preemptible: false,
         async run(taskCtx) {
           assertActiveForImport()
@@ -9937,6 +9971,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
             label: `Create growth draft for ${targetAgent}`,
             scopeKey: `agent:${targetAgent}`,
             priority: 'high',
+            visibility: 'internal',
             preemptible: false,
             async run(taskCtx) {
               return taskCtx.commit(() => proposeUserGrowthDraft(draftInput))
@@ -10530,7 +10565,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
       syncEnabledGovernanceMeta()
       if (!enabledNow || !isAutoDreamOnIdleEnabled()) {
         cancelAllIdleDreamTimers()
-        const cancelledAgents = new Map<string, number | undefined>()
+        const cancelledAgents = new Map<string, DreamingLastOutcome>()
         for (const entry of [...pendingDreamTasks]) {
           if (entry.isBackgroundAuto || !enabledNow) {
             try {
@@ -10539,14 +10574,14 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
               )
               if (cancelled) {
                 pendingDreamTasks.delete(entry)
-                cancelledAgents.set(entry.agentId, entry.prevLastCompletedAt)
+                cancelledAgents.set(entry.agentId, entry.prevOutcome)
               }
             } catch {
               // Best-effort cancellation on volatile toggle-off
             }
           }
         }
-        for (const [cancelledAgentId, prevLastCompletedAt] of cancelledAgents.entries()) {
+        for (const [cancelledAgentId, prevOutcome] of cancelledAgents.entries()) {
           const stillHasPending = [...pendingDreamTasks].some(e => e.agentId === cancelledAgentId)
           if (!stillHasPending) {
             const curSt = ensureAgentState(cancelledAgentId)
@@ -10554,7 +10589,7 @@ Write both "feedback" and "revisedContent" (when provided) in the exact same lan
               const resetSt = bumpAgentRevision(cancelledAgentId)
               resetSt.dreaming = {
                 state: 'idle',
-                ...(prevLastCompletedAt === undefined ? {} : { lastCompletedAt: prevLastCompletedAt }),
+                ...prevOutcome,
               }
               emitChange()
             }

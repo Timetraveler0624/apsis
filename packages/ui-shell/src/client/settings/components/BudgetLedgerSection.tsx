@@ -3,6 +3,10 @@ import type {
   ApsisUsageBucketLike,
   ApsisUsageRecordLike,
 } from '../../chat/apsis-stores.js'
+import {
+  formatBackgroundTaskLabel,
+  resolveKnownTaskKindLabel,
+} from '../../chat/background-task-policy.js'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
 import opsCss from './OpsSections.module.css'
 import {
@@ -41,8 +45,10 @@ const USAGE_CATEGORY_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> =
 }
 
 export function formatUsageCategoryLabel(category: string, t: ShellTranslate): string {
-  const key = USAGE_CATEGORY_LABEL_KEYS[category.trim()]
-  return key ? t(key) : category
+  const trimmed = category.trim()
+  const key = USAGE_CATEGORY_LABEL_KEYS[trimmed]
+  if (key) return t(key)
+  return resolveKnownTaskKindLabel(trimmed, t) ?? category
 }
 
 function formatInt(value: number): string {
@@ -692,55 +698,67 @@ export function BudgetLedgerSection({
               <SettingsEmptyState message={t('settings.budget.scheduler.emptyQueue')} />
             ) : (
               <ul className={opsCss.taskList}>
-                {(scheduler?.runningTasks ?? []).map(task => (
-                  <li key={task.id} className={opsCss.taskItem}>
-                    <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>
-                        {task.label || formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                      <span className={opsCss.taskSub} title={task.kind}>
-                        {formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                    </div>
-                    <SettingsBadge tone="neutral" dot>
-                      {t('chat.process.status.running')}
-                    </SettingsBadge>
-                  </li>
-                ))}
-                {(scheduler?.queuedTasks ?? []).map(task => (
-                  <li key={task.id} className={opsCss.taskItem}>
-                    <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>
-                        {task.label || formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                      <span className={opsCss.taskSub} title={task.kind}>
-                        {formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                    </div>
-                    <SettingsBadge>{t('settings.plugins.list.phase.pending')}</SettingsBadge>
-                  </li>
-                ))}
-                {(scheduler?.recentFinishedTasks ?? []).slice(0, 5).map(task => (
-                  <li key={task.id} className={opsCss.taskItem}>
-                    <div className={opsCss.taskMeta}>
-                      <span className={opsCss.taskTitle}>
-                        {task.label || formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                      <span className={opsCss.taskSub} title={task.kind}>
-                        {formatUsageCategoryLabel(task.kind, t)}
-                      </span>
-                    </div>
-                    <SettingsBadge
-                      tone={task.status === 'failed' ? 'danger' : 'neutral'}
-                    >
-                      {task.status === 'completed'
-                        ? t('settings.budget.records.statusOk')
-                        : task.status === 'failed'
-                          ? t('settings.budget.records.statusError')
-                          : t('settings.budget.records.statusAborted')}
-                    </SettingsBadge>
-                  </li>
-                ))}
+                {(scheduler?.runningTasks ?? []).map(task => {
+                  const titleText = formatBackgroundTaskLabel(task, t)
+                  const subText = formatUsageCategoryLabel(task.kind, t)
+                  return (
+                    <li key={task.id} className={opsCss.taskItem}>
+                      <div className={opsCss.taskMeta}>
+                        <span className={opsCss.taskTitle}>{titleText}</span>
+                        {subText !== titleText && (
+                          <span className={opsCss.taskSub} title={task.kind}>
+                            {subText}
+                          </span>
+                        )}
+                      </div>
+                      <SettingsBadge tone="neutral" dot>
+                        {t('chat.process.status.running')}
+                      </SettingsBadge>
+                    </li>
+                  )
+                })}
+                {(scheduler?.queuedTasks ?? []).map(task => {
+                  const titleText = formatBackgroundTaskLabel(task, t)
+                  const subText = formatUsageCategoryLabel(task.kind, t)
+                  return (
+                    <li key={task.id} className={opsCss.taskItem}>
+                      <div className={opsCss.taskMeta}>
+                        <span className={opsCss.taskTitle}>{titleText}</span>
+                        {subText !== titleText && (
+                          <span className={opsCss.taskSub} title={task.kind}>
+                            {subText}
+                          </span>
+                        )}
+                      </div>
+                      <SettingsBadge>{t('settings.plugins.list.phase.pending')}</SettingsBadge>
+                    </li>
+                  )
+                })}
+                {(scheduler?.recentFinishedTasks ?? []).slice(0, 5).map(task => {
+                  const titleText = formatBackgroundTaskLabel(task, t)
+                  const subText = formatUsageCategoryLabel(task.kind, t)
+                  return (
+                    <li key={task.id} className={opsCss.taskItem}>
+                      <div className={opsCss.taskMeta}>
+                        <span className={opsCss.taskTitle}>{titleText}</span>
+                        {subText !== titleText && (
+                          <span className={opsCss.taskSub} title={task.kind}>
+                            {subText}
+                          </span>
+                        )}
+                      </div>
+                      <SettingsBadge
+                        tone={task.status === 'failed' ? 'danger' : 'neutral'}
+                      >
+                        {task.status === 'completed'
+                          ? t('settings.budget.records.statusOk')
+                          : task.status === 'failed'
+                            ? t('settings.budget.records.statusError')
+                            : t('settings.budget.records.statusAborted')}
+                      </SettingsBadge>
+                    </li>
+                  )
+                })}
               </ul>
             )}
 

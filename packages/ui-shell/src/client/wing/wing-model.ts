@@ -11,6 +11,7 @@ import {
   type ApsisSessionMemoryItemLike,
   type ApsisSessionModeKind,
 } from '../chat/apsis-stores.js'
+import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
 import {
   extractRecallPreviewsFromContent,
   parseMemoryRecallSource,
@@ -1148,6 +1149,7 @@ export function aggregateSubagentsAndTasks(input: {
     if (!Array.isArray(list)) return
     for (const task of list) {
       if (!task || typeof task !== 'object') continue
+      if (isInternalBackgroundTask(task)) continue
       const taskId = nonEmptyString(task.id)
       const taskKind = nonEmptyString(task.kind) ?? 'task'
       const dedupeKey = taskId ?? `${status}:${taskKind}:${nonEmptyString(task.label) ?? ''}`

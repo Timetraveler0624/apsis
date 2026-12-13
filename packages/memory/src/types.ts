@@ -501,6 +501,8 @@ export interface DreamingStatusView {
   readonly progress?: DreamingProgressView
   readonly lastCompletedAt?: number
   readonly processedSessions?: number
+  /** Total memory items, journal blocks, or growth proposals created/updated in the last completed run. */
+  readonly updatedItemsCount?: number
 }
 
 export interface MemoryIndexStats {

@@ -48,6 +48,8 @@ export interface ModelSlotView {
 
 export type BackgroundTaskPriority = 'high' | 'normal' | 'low'
 
+export type BackgroundTaskVisibility = 'user' | 'internal'
+
 export type BackgroundTaskPreemptPolicy = 'requeue' | 'cancel'
 
 export type BackgroundTaskTerminalStatus =
@@ -68,6 +70,8 @@ export interface BackgroundTaskSummary {
   readonly scopeKey: string
   readonly expectedGeneration: number
   readonly priority: BackgroundTaskPriority
+  /** Distinguishes user-facing background jobs from silent internal housekeeping/mutex tasks. @default 'user' */
+  readonly visibility?: BackgroundTaskVisibility
   readonly preemptible: boolean
   readonly preemptCount: number
   readonly committed: boolean
@@ -81,6 +85,8 @@ export interface CompletedTaskRecord {
   readonly label: string
   readonly scopeKey: string
   readonly expectedGeneration: number
+  /** Distinguishes user-facing background jobs from silent internal housekeeping/mutex tasks. @default 'user' */
+  readonly visibility?: BackgroundTaskVisibility
   readonly status: BackgroundTaskTerminalStatus
   readonly preemptCount: number
   readonly enqueuedAt: number

@@ -1212,4 +1212,55 @@ describe('Phase 3 Review Batch 1: Budget Isolation (§5-②), Reasoning Token Ac
       rmSync(tempDir, { recursive: true, force: true })
     }
   })
+
+  it('[M0] propagates task visibility ("user" default vs "internal") into running, queued, and recentFinishedTasks snapshots', async () => {
+    const scheduler = new BackgroundTaskScheduler({
+      getYieldCooldownMs: () => 0,
+      getMaxConcurrent: () => 1,
+    })
+
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+
+    try {
+      const internalRunning = scheduler.enqueue({
+        kind: 'memory:normalize-tags',
+        label: 'Persist manual edits & item IDs for default',
+        scopeKey: 'agent:default',
+        visibility: 'internal',
+        run: async () => {
+          await firstGate
+          return 'internal-done'
+        },
+      })
+      const userQueued = scheduler.enqueue({
+        kind: 'memory:dreaming',
+        label: 'Dreaming consolidation for default',
+        scopeKey: 'agent:default',
+        run: async () => 'user-done',
+      })
+
+      await sleep(10)
+      const midSnap = scheduler.getSnapshot()
+      expect(midSnap.runningTasks).toHaveLength(1)
+      expect(midSnap.runningTasks[0]?.visibility).toBe('internal')
+      expect(midSnap.queuedTasks).toHaveLength(1)
+      expect(midSnap.queuedTasks[0]?.visibility).toBe('user')
+
+      releaseFirst()
+      expect(await internalRunning.result).toBe('internal-done')
+      expect(await userQueued.result).toBe('user-done')
+
+      const doneSnap = scheduler.getSnapshot()
+      const userRec = doneSnap.recentFinishedTasks.find(t => t.id === userQueued.id)
+      const internalRec = doneSnap.recentFinishedTasks.find(t => t.id === internalRunning.id)
+      expect(userRec?.visibility).toBe('user')
+      expect(internalRec?.visibility).toBe('internal')
+    } finally {
+      releaseFirst()
+      await scheduler.dispose()
+    }
+  })
 })

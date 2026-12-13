@@ -9,6 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
+import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
 import {
   classifyApsisPresetModeKind,
   createApsisStoreHooks,
@@ -2382,7 +2383,9 @@ export function useSpatialShellBridge({
   // Bottom tri-state ambient aura (non-intrusive danger > warn > done > idle)
   const prevRunningTasksRef = useRef(0)
   const [doneFlashActive, setDoneFlashActive] = useState(false)
-  const runningTasksCount = coreInfraSnapshot?.scheduler?.runningTasks?.length ?? 0
+  const runningTasksCount = (coreInfraSnapshot?.scheduler?.runningTasks ?? []).filter(
+    task => !isInternalBackgroundTask(task),
+  ).length
 
   useEffect(() => {
     const prev = prevRunningTasksRef.current

@@ -1,6 +1,10 @@
 import { useCallback, useRef, useSyncExternalStore } from 'react'
 import type { ApsisShellLocaleKey } from '../i18n.js'
 import type { HostObservable } from '../shell/layout-store.js'
+import {
+  isInternalBackgroundTask,
+  type ApsisBackgroundTaskVisibilityLike,
+} from './background-task-policy.js'
 
 export type { HostObservable } from '../shell/layout-store.js'
 
@@ -91,6 +95,7 @@ export interface ApsisBackgroundTaskSummaryLike {
   readonly label?: string
   readonly scopeKey?: string
   readonly priority?: 'high' | 'normal' | 'low'
+  readonly visibility?: ApsisBackgroundTaskVisibilityLike
   readonly enqueuedAt?: number
   readonly startedAt?: number
 }
@@ -102,6 +107,7 @@ export interface ApsisCompletedTaskRecordLike {
   readonly kind: string
   readonly label?: string
   readonly scopeKey?: string
+  readonly visibility?: ApsisBackgroundTaskVisibilityLike
   readonly status: ApsisCompletedTaskStatus
   readonly enqueuedAt?: number
   readonly startedAt?: number
@@ -270,6 +276,7 @@ export interface ApsisDreamingStatusLike {
   readonly progress?: ApsisDreamingProgressLike
   readonly lastCompletedAt?: number
   readonly processedSessions?: number
+  readonly updatedItemsCount?: number
 }
 
 export interface ApsisGrowthProposalSummaryLike {
@@ -2114,6 +2121,7 @@ export interface ResolvedBackgroundActivityView {
   readonly dreamingState: 'idle' | 'queued' | 'running'
   readonly dreamingProgress?: ApsisDreamingProgressLike
   readonly runningTaskLabels: readonly string[]
+  readonly runningTasks?: readonly ApsisBackgroundTaskSummaryLike[]
   readonly hasSnapshot: boolean
 }
 
@@ -2126,8 +2134,12 @@ export function resolveBackgroundActivityView(
   agentId?: string | null,
 ): ResolvedBackgroundActivityView {
   const scheduler = coreInfraSnapshot?.scheduler
-  const runningTasks = Array.isArray(scheduler?.runningTasks) ? scheduler.runningTasks : []
-  const queuedTasks = Array.isArray(scheduler?.queuedTasks) ? scheduler.queuedTasks : []
+  const runningTasks = Array.isArray(scheduler?.runningTasks)
+    ? scheduler.runningTasks.filter(task => !isInternalBackgroundTask(task))
+    : []
+  const queuedTasks = Array.isArray(scheduler?.queuedTasks)
+    ? scheduler.queuedTasks.filter(task => !isInternalBackgroundTask(task))
+    : []
 
   const runningCount = runningTasks.length
   const queuedCount = queuedTasks.length
@@ -2175,6 +2187,7 @@ export function resolveBackgroundActivityView(
     dreamingState,
     ...(dreamingProgress ? { dreamingProgress } : {}),
     runningTaskLabels,
+    runningTasks,
     hasSnapshot: Boolean(coreInfraSnapshot || memorySnapshot),
   }
 }

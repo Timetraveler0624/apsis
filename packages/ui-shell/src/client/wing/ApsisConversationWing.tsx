@@ -13,6 +13,7 @@ import {
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import { formatBackgroundTaskLabel } from '../chat/background-task-policy.js'
 import type {
   ParsedMemoryCategory,
   ParsedMemorySourceKind,
@@ -783,6 +784,10 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
               : styles.statusDot
           const taskStatusText =
             item.status === 'running' ? t('chat.process.status.running') : queuedLabel
+          const displayLabel = formatBackgroundTaskLabel(
+            { kind: item.taskKind, label: item.label },
+            t,
+          )
 
           return (
             <li
@@ -795,10 +800,10 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                 <span className={styles.rowLead}>
                   <span className={taskDotClass} aria-hidden="true" />
                   <span className={styles.rowTextCol}>
-                    <span className={styles.rowPrimary} title={item.label}>
-                      {item.label}
+                    <span className={styles.rowPrimary} title={displayLabel}>
+                      {displayLabel}
                     </span>
-                    {item.taskKind !== item.label ? (
+                    {item.taskKind !== displayLabel && item.taskKind === item.label ? null : item.taskKind !== displayLabel ? (
                       <span className={styles.rowSecondary} title={item.taskKind}>
                         {item.taskKind}
                       </span>

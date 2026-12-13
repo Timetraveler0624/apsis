@@ -12,6 +12,7 @@ import type {
   BackgroundTaskPriority,
   BackgroundTaskSummary,
   BackgroundTaskTerminalStatus,
+  BackgroundTaskVisibility,
   CompletedTaskRecord,
   SchedulerSnapshot,
 } from './types.js'
@@ -63,6 +64,8 @@ export interface EnqueueBackgroundTaskInput<T> {
   readonly scopeKey?: string
   readonly expectedGeneration?: number
   readonly priority?: BackgroundTaskPriority
+  /** Controls whether the task should surface in user-facing notifications/pills (`'user'`) or stay silent plumbing (`'internal'`). @default 'user' */
+  readonly visibility?: BackgroundTaskVisibility
   /** Whether active foreground conversation should immediately preempt this task. @default true */
   readonly preemptible?: boolean
   /** Behavior when preempted by foreground activity. @default 'requeue' */
@@ -89,6 +92,7 @@ interface InternalTaskEntry<T = unknown> {
   readonly scopeKey: string
   readonly expectedGeneration: number
   readonly priority: BackgroundTaskPriority
+  readonly visibility: BackgroundTaskVisibility
   readonly preemptible: boolean
   readonly onPreempt: BackgroundTaskPreemptPolicy
   readonly maxPreemptRequeues: number
@@ -255,6 +259,7 @@ export class BackgroundTaskScheduler {
 
     const id = input.id ?? `task_${randomUUID().slice(0, 8)}`
     const scopeKey = input.scopeKey ?? 'global'
+    const visibility: BackgroundTaskVisibility = input.visibility ?? 'user'
     const currentGen = this.getGeneration(scopeKey)
     const expectedGeneration = input.expectedGeneration ?? currentGen
     const now = Date.now()
@@ -277,6 +282,7 @@ export class BackgroundTaskScheduler {
         label: input.label,
         scopeKey,
         expectedGeneration,
+        visibility,
         status: 'stale_aborted',
         preemptCount: 0,
         enqueuedAt: now,
@@ -303,6 +309,7 @@ export class BackgroundTaskScheduler {
         label: input.label,
         scopeKey,
         expectedGeneration,
+        visibility,
         status: 'cancelled',
         preemptCount: 0,
         enqueuedAt: now,
@@ -327,6 +334,7 @@ export class BackgroundTaskScheduler {
       scopeKey,
       expectedGeneration,
       priority: input.priority ?? 'normal',
+      visibility,
       preemptible: input.preemptible ?? true,
       onPreempt: input.onPreempt ?? 'requeue',
       maxPreemptRequeues: input.maxPreemptRequeues ?? 16,
@@ -740,6 +748,7 @@ export class BackgroundTaskScheduler {
       label: entry.label,
       scopeKey: entry.scopeKey,
       expectedGeneration: entry.expectedGeneration,
+      visibility: entry.visibility,
       status,
       preemptCount: entry.preemptCount,
       enqueuedAt: entry.enqueuedAt,
@@ -771,6 +780,7 @@ export class BackgroundTaskScheduler {
       scopeKey: entry.scopeKey,
       expectedGeneration: entry.expectedGeneration,
       priority: entry.priority,
+      visibility: entry.visibility,
       preemptible: entry.preemptible,
       preemptCount: entry.preemptCount,
       committed: entry.committed,

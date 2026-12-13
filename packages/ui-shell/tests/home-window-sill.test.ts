@@ -8,14 +8,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createShellTranslator } from '../src/client/i18n.js'
 import {
   createApsisStoreHooks,
+  formatBackgroundTaskLabel,
   readApsisClients,
+  resolveBackgroundActivityView,
   type ApsisAgentProfileSnapshotLike,
   type ApsisCoreInfraSnapshotLike,
   type ApsisGroupChatSnapshotLike,
   type ApsisMemorySnapshotLike,
   type ApsisModePresetViewLike,
   type HostObservable,
-} from '../src/client/chat/apsis-stores.js'
+} from '../src/client/chat/index.js'
+import { aggregateSubagentsAndTasks } from '../src/client/wing/wing-model.js'
 import {
   ApsisLeftRail,
   buildCharacterNavItems,
@@ -2268,5 +2271,181 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       })
       envStore.dispose()
     })
+  })
+
+  it('[M0] silences internal housekeeping tasks & zero-update dreaming on Home/Header/Presence/Wing and localizes known task failures', () => {
+    const nowMs = 1_760_000_000_000
+    const memorySnap: ApsisMemorySnapshotLike = {
+      agents: {
+        // 0 processed sessions -> MUST stay silent on Home
+        a_empty: {
+          dreaming: {
+            state: 'idle',
+            lastCompletedAt: nowMs - 30_000,
+            processedSessions: 0,
+          },
+        },
+        // Scanned 2 chitchat sessions with 0 memory updates -> MUST stay silent on Home
+        a_noop: {
+          dreaming: {
+            state: 'idle',
+            lastCompletedAt: nowMs - 20_000,
+            processedSessions: 2,
+            updatedItemsCount: 0,
+          },
+        },
+        // Real productive Dreaming -> MUST surface cleanly on Home
+        a_prod: {
+          dreaming: {
+            state: 'idle',
+            lastCompletedAt: nowMs - 10_000,
+            processedSessions: 2,
+            updatedItemsCount: 3,
+          },
+        },
+      },
+    }
+    const coreInfraSnap: ApsisCoreInfraSnapshotLike = {
+      scheduler: {
+        foregroundBusy: false,
+        yieldCooldownActive: false,
+        runningTasks: [
+          {
+            id: 'run_norm',
+            kind: 'memory:normalize-tags',
+            label: 'Persist manual edits & item IDs for default',
+            scopeKey: 'agent:a_empty',
+            visibility: 'internal',
+          },
+          {
+            id: 'run_handoff_legacy',
+            kind: 'memory:handoff',
+            label: 'Refresh HANDOFF.md for session abcd1234',
+            scopeKey: 'agent:a_noop',
+          },
+        ],
+        queuedTasks: [
+          {
+            id: 'q_custom_internal',
+            kind: 'custom:housekeeping',
+            label: 'Internal GC sweep',
+            visibility: 'internal',
+          },
+        ],
+        recentFinishedTasks: [
+          // Exact screenshot offender (with and without explicit visibility)
+          {
+            id: 't_norm_tags',
+            kind: 'memory:normalize-tags',
+            label: 'Persist manual edits & item IDs for default',
+            scopeKey: 'agent:a_empty',
+            status: 'completed',
+            finishedAt: nowMs - 60_000,
+          },
+          {
+            id: 't_handoff_done',
+            kind: 'memory:handoff',
+            label: 'Refresh HANDOFF.md for session 12345678',
+            scopeKey: 'agent:a_empty',
+            visibility: 'internal',
+            status: 'completed',
+            finishedAt: nowMs - 55_000,
+          },
+          {
+            id: 't_remember_done',
+            kind: 'memory:remember',
+            label: 'Persist active memory item for default',
+            scopeKey: 'agent:a_empty',
+            visibility: 'internal',
+            status: 'completed',
+            finishedAt: nowMs - 50_000,
+          },
+          {
+            id: 't_internal_failed',
+            kind: 'memory:normalize-tags',
+            label: 'Persist manual edits & item IDs for default',
+            scopeKey: 'agent:a_empty',
+            visibility: 'internal',
+            status: 'failed',
+            errorMessage: 'Transient lock',
+            finishedAt: nowMs - 45_000,
+          },
+          // Completed dreaming for a_noop MUST NOT leak through raw scheduler list even though view.dreaming stayed quiet
+          {
+            id: 't_dream_noop_done',
+            kind: 'memory:dreaming',
+            label: 'Dreaming consolidation for a_noop',
+            scopeKey: 'agent:a_noop',
+            visibility: 'user',
+            status: 'completed',
+            finishedAt: nowMs - 19_000,
+          },
+          // Failed dreaming MUST still surface with clean natural Chinese label (not raw English)
+          {
+            id: 't_dream_fail',
+            kind: 'memory:dreaming',
+            label: 'Dreaming consolidation for a_prod',
+            scopeKey: 'agent:a_prod',
+            visibility: 'user',
+            status: 'failed',
+            errorMessage: 'API key expired',
+            finishedAt: nowMs - 5_000,
+          },
+        ],
+      },
+    }
+
+    const derived = deriveAwaySummaryItems(
+      memorySnap,
+      tZh,
+      new Map([
+        ['a_empty', 'Assistant'],
+        ['a_noop', '顾舟'],
+        ['a_prod', '林屿'],
+      ]),
+      { coreInfraSnapshot: coreInfraSnap, nowMs, maxItems: 10 },
+    )
+
+    expect(derived.map(i => i.id)).toEqual(['dreaming-done:a_prod', 'task:t_dream_fail'])
+    expect(derived[0]?.text).toBe(tZh('home.away.dreamingDoneWithCount', { count: 2 }))
+    expect(derived[1]?.text).toBe(
+      tZh('home.away.taskFailed', { label: tZh('settings.budget.category.memoryDreaming') }),
+    )
+    expect(derived[1]?.text).not.toContain('Dreaming consolidation')
+    expect(derived[1]?.detail).toBe('API key expired')
+
+    // Header pill must ignore internal running/queued tasks
+    const bgView = resolveBackgroundActivityView(coreInfraSnap, memorySnap, 'a_empty')
+    expect(bgView.isActive).toBe(false)
+    expect(bgView.runningCount).toBe(0)
+    expect(bgView.queuedCount).toBe(0)
+
+    // Character presence must not flicker to 'solo' from internal housekeeping tasks
+    expect(resolveCharacterPresence('a_empty', [], memorySnap, coreInfraSnap, { nowMs })).toBe('sleep')
+    expect(resolveCharacterPresence('a_noop', [], memorySnap, coreInfraSnap, { nowMs })).toBe('sleep')
+
+    // Wing background tasks must omit internal housekeeping tasks
+    const wingTasks = aggregateSubagentsAndTasks({
+      sessionId: 's_1',
+      sessions: [],
+      coreInfraSnapshot: coreInfraSnap,
+      memorySnapshot: memorySnap,
+      agentId: 'a_empty',
+    })
+    expect(wingTasks).toEqual([])
+
+    // Known machine task kinds localize cleanly for ops/failure views
+    expect(
+      formatBackgroundTaskLabel(
+        { kind: 'memory:normalize-tags', label: 'Persist manual edits & item IDs for default' },
+        tZh,
+      ),
+    ).toBe(tZh('settings.budget.taskKind.memoryNormalizeTags'))
+    expect(
+      formatBackgroundTaskLabel(
+        { kind: 'memory:handoff', label: 'Refresh HANDOFF.md for session abcd1234' },
+        tEn,
+      ),
+    ).toBe(tEn('settings.budget.taskKind.memoryHandoff'))
   })
 })

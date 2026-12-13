@@ -14,6 +14,8 @@ import {
   type ApsisTriggersSnapshotLike,
 } from '../chat/apsis-stores.js'
 
+import { isInternalBackgroundTask } from '../chat/background-task-policy.js'
+
 export type CharacterPresenceState = 'busy' | 'awake' | 'solo' | 'sleep'
 
 export type SessionGroupMode = 'time' | 'workspace'
@@ -433,6 +435,7 @@ export function resolveCharacterPresence(
 
   const runningTasks = coreInfraSnapshot?.scheduler?.runningTasks ?? []
   for (const task of runningTasks) {
+    if (isInternalBackgroundTask(task)) continue
     if (matchesAgentScopeKey(task.scopeKey, targetId, ownedSessionIds)) {
       return 'solo'
     }

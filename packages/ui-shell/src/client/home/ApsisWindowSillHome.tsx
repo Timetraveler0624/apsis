@@ -32,6 +32,11 @@ import {
   type ResolvedSessionMemoryView,
 } from '../chat/apsis-stores.js'
 import {
+  formatBackgroundTaskLabel,
+  isDreamingTaskKind,
+  isInternalBackgroundTask,
+} from '../chat/background-task-policy.js'
+import {
   useSessionMemoryController,
   type HeaderSlotFactoryDeps,
   type SessionSlotRuntimeProps,
@@ -381,28 +386,38 @@ export function deriveAwaySummaryItems(
         view.dreaming.lastCompletedAt > 0 &&
         (!hasExplicitAwaySince || view.dreaming.lastCompletedAt >= options!.awaySince!)
       ) {
-        dreamingAgentIds.add(agentId)
-        const processed =
+        const hasZeroProcessed =
           typeof view.dreaming.processedSessions === 'number' &&
           Number.isFinite(view.dreaming.processedSessions) &&
-          view.dreaming.processedSessions > 0
-            ? Math.floor(view.dreaming.processedSessions)
-            : undefined
-        items.push({
-          order: seq++,
-          item: {
-            id: `dreaming-done:${agentId}`,
-            kind: 'dreaming',
-            agentId,
-            ...(agentName ? { agentName } : {}),
-            text:
-              processed !== undefined
-                ? t('home.away.dreamingDoneWithCount', { count: processed })
-                : t('home.away.dreamingDone'),
-            timestamp: view.dreaming.lastCompletedAt,
-            ...(processed !== undefined ? { processedSessions: processed } : {}),
-          },
-        })
+          view.dreaming.processedSessions <= 0
+        const hasZeroUpdates =
+          typeof view.dreaming.updatedItemsCount === 'number' &&
+          Number.isFinite(view.dreaming.updatedItemsCount) &&
+          view.dreaming.updatedItemsCount <= 0
+        if (!hasZeroProcessed && !hasZeroUpdates) {
+          dreamingAgentIds.add(agentId)
+          const processed =
+            typeof view.dreaming.processedSessions === 'number' &&
+            Number.isFinite(view.dreaming.processedSessions) &&
+            view.dreaming.processedSessions > 0
+              ? Math.floor(view.dreaming.processedSessions)
+              : undefined
+          items.push({
+            order: seq++,
+            item: {
+              id: `dreaming-done:${agentId}`,
+              kind: 'dreaming',
+              agentId,
+              ...(agentName ? { agentName } : {}),
+              text:
+                processed !== undefined
+                  ? t('home.away.dreamingDoneWithCount', { count: processed })
+                  : t('home.away.dreamingDone'),
+              timestamp: view.dreaming.lastCompletedAt,
+              ...(processed !== undefined ? { processedSessions: processed } : {}),
+            },
+          })
+        }
       }
 
       const proposals = Array.isArray(view.pendingGrowthProposals)
@@ -438,24 +453,18 @@ export function deriveAwaySummaryItems(
         continue
       }
 
-      const parsedScope = parseTaskScopeKey(task.scopeKey)
-      // Only deduplicate succeeded dreaming tasks against `view.dreaming`; always preserve failed tasks!
-      const isCompletedDreamingTask =
-        task.status === 'completed' &&
-        typeof task.kind === 'string' &&
-        task.kind.toLowerCase().includes('dream')
-      if (
-        isCompletedDreamingTask &&
-        (dreamingAgentIds.has(parsedScope.agentId) ||
-          (!parsedScope.agentId && dreamingAgentIds.size > 0))
-      ) {
+      if (isInternalBackgroundTask(task)) {
         continue
       }
 
-      const label =
-        typeof task.label === 'string' && task.label.trim().length > 0
-          ? task.label.trim()
-          : task.kind
+      const parsedScope = parseTaskScopeKey(task.scopeKey)
+      // Completed dreaming runs are represented exclusively via `view.dreaming` (only when they
+      // actually processed sessions and produced memory updates). Failed dreaming tasks still surface!
+      if (task.status === 'completed' && isDreamingTaskKind(task.kind)) {
+        continue
+      }
+
+      const label = formatBackgroundTaskLabel(task, t)
       const agentName = parsedScope.agentId ? agentNames?.get(parsedScope.agentId) : undefined
 
       items.push({

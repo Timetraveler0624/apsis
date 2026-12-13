@@ -104,6 +104,15 @@ export {
 } from './apsis-stores.js'
 
 export {
+  formatBackgroundTaskLabel,
+  isDreamingTaskKind,
+  isInternalBackgroundTask,
+  resolveKnownTaskKindLabel,
+  type ApsisBackgroundTaskVisibilityLike,
+  type BackgroundTaskPolicyInput,
+} from './background-task-policy.js'
+
+export {
   buildProcessSummary,
   classifyProcessStep,
   extractRecallPreviewsFromContent,

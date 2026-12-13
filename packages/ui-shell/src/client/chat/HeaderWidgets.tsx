@@ -43,6 +43,7 @@ import {
   type ResolvedSessionMemoryView,
   type ResolvedWebStatusView,
 } from './apsis-stores.js'
+import { formatBackgroundTaskLabel } from './background-task-policy.js'
 import styles from './HeaderWidgets.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
@@ -1079,15 +1080,21 @@ export function ApsisHeaderStatusUtilities({
                 <span>{bgLabel}</span>
               </div>
               <div className={styles.infoLine}>{bgTooltip}</div>
-              {background.runningTaskLabels.length > 0 && (
+              {(background.runningTasks && background.runningTasks.length > 0) ||
+              background.runningTaskLabels.length > 0 ? (
                 <ul className={styles.taskList}>
-                  {background.runningTaskLabels.map((label, idx) => (
-                    <li key={`${label}-${String(idx)}`} className={styles.taskRow}>
-                      {label}
-                    </li>
-                  ))}
+                  {(background.runningTasks && background.runningTasks.length > 0
+                    ? background.runningTasks.map(task => formatBackgroundTaskLabel(task, t))
+                    : background.runningTaskLabels
+                  )
+                    .filter(label => label.length > 0)
+                    .map((label, idx) => (
+                      <li key={`${label}-${String(idx)}`} className={styles.taskRow}>
+                        {label}
+                      </li>
+                    ))}
                 </ul>
-              )}
+              ) : null}
             </div>
           </AnchoredPortalPopover>
         </>

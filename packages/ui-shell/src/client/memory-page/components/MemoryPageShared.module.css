@@ -128,9 +128,7 @@
     width: min(var(--apsis-memory-drawer-w), 92vw);
     max-width: 100%;
     height: 100%;
-    background: var(--apsis-popover-fill);
-    backdrop-filter: var(--apsis-glass-filter);
-    -webkit-backdrop-filter: var(--apsis-glass-filter);
+    background: var(--apsis-surface-2);
     border-left: var(--apsis-line-width) solid var(--apsis-line-2);
     box-shadow: var(--apsis-shadow-float);
     color: var(--apsis-text);
@@ -387,6 +385,7 @@
     border: 0;
     margin: 0;
     width: 100%;
+    flex: none;
     min-width: 0;
     overflow: hidden;
     padding: var(--apsis-space-2);
@@ -434,12 +433,13 @@
   .fileListPath {
     font-family: var(--apsis-font-mono);
     font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-tight);
+    line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     min-width: 0;
+    max-width: 100%;
   }
 
   .filePreviewPane {

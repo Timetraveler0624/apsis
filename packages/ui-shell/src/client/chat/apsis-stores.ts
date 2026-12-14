@@ -837,7 +837,7 @@ export interface ApsisGetAgentProfileResultLike {
 }
 
 export interface ApsisCreateAgentProfileInputLike {
-  readonly agentId: string
+  readonly agentId?: string
   readonly displayName: string
   readonly avatar?: string
   readonly accentColor?: string

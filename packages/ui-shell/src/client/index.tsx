@@ -2012,6 +2012,12 @@ export function apply(ctx: ClientContextLike): void {
             onCardModeChange: mode => {
               layoutStore.setRightbarCardMode(mode)
             },
+            onOpenPartnerMemory: agentId => {
+              openMemoryPagePanel({
+                ...(agentId ? { agentId } : {}),
+                tab: 'memories',
+              })
+            },
             renderSideQuestionSlot: renderWingSideQuestionSlot,
           })
           return () => ctrl.dispose()
@@ -2031,6 +2037,12 @@ export function apply(ctx: ClientContextLike): void {
         getViewportWidth: () => layoutStore.getState().appWidth,
         onCardModeChange: mode => {
           layoutStore.setRightbarCardMode(mode)
+        },
+        onOpenPartnerMemory: agentId => {
+          openMemoryPagePanel({
+            ...(agentId ? { agentId } : {}),
+            tab: 'memories',
+          })
         },
         renderSideQuestionSlot: renderWingSideQuestionSlot,
       })

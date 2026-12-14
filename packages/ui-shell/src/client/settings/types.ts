@@ -717,6 +717,20 @@ export interface ApsisDesktopPickDirectoryResult {
   readonly error?: string
 }
 
+export interface ApsisDesktopPickFileFilter {
+  readonly name: string
+  readonly extensions: readonly string[]
+}
+
+export interface ApsisDesktopPickFileOptions {
+  readonly title?: string
+  readonly defaultPath?: string
+  readonly buttonLabel?: string
+  readonly filters?: readonly ApsisDesktopPickFileFilter[]
+}
+
+export type ApsisDesktopPickFileResult = ApsisDesktopPickDirectoryResult
+
 export interface ApsisDesktopNavigateSessionPayload {
   readonly id?: string
   readonly sessionId: string
@@ -731,6 +745,9 @@ export interface ApsisDesktopBridgeLike {
   pickDirectory?(
     options?: ApsisDesktopPickDirectoryOptions,
   ): Promise<ApsisDesktopPickDirectoryResult>
+  pickFile?(
+    options?: ApsisDesktopPickFileOptions,
+  ): Promise<ApsisDesktopPickFileResult>
   onNavigateSession?(
     callback: (payload: ApsisDesktopNavigateSessionPayload) => void,
   ): () => void

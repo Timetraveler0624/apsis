@@ -37,13 +37,14 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 const PAGE_LIMIT = 50
 const TRANSIENT_NOTICE_DISMISS_MS = 3500
 
-type CategoryFilter = 'all' | 'facts_and_prefs' | 'experiences' | 'observations'
+type CategoryFilter = 'all' | 'facts_and_prefs' | 'experiences' | 'observations' | 'passersby'
 type AgentRememberCategory = Exclude<ApsisRememberActionCategory, 'shared_facts'>
 
 export interface MemoryBrowserTabProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly agentId: string
   readonly t: ShellTranslate
+  readonly onDirtyChange?: (dirty: boolean) => void
 }
 
 interface NoticeState {
@@ -51,7 +52,12 @@ interface NoticeState {
   readonly message: string
 }
 
-export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps): ReactNode {
+export function MemoryBrowserTab({
+  adapter,
+  agentId,
+  t,
+  onDirtyChange,
+}: MemoryBrowserTabProps): ReactNode {
   const state = useMemoryPageState(adapter)
   const { memoryAvailable, memoryEnabled, memorySnapshot } = state
   const revision = memorySnapshot?.revision ?? 0
@@ -109,6 +115,18 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
 
   // Raw files inspector drawer
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false)
+
+  // Report unsaved add/edit draft to ApsisMemoryPage navigation guard
+  const hasUnsavedDraft =
+    (addOpen && addText.trim().length > 0) ||
+    (editingItem !== null &&
+      (editText.trim() !== editingItem.text.trim() || editPinned !== editingItem.pinned))
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedDraft)
+    return () => {
+      onDirtyChange?.(false)
+    }
+  }, [hasUnsavedDraft, onDirtyChange])
 
   // Auto-dismiss transient success/info notices after 3500ms; keep warn/danger persistent
   useEffect(() => {
@@ -598,6 +616,7 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
       if (editingItem?.itemId === target.itemId) {
         cancelEdit()
       }
+      setNotice({ tone: 'info', message: t('memoryPage.memories.forgottenMovedNotice') })
       await refreshActiveView()
     } catch (err) {
       setNotice({ tone: 'danger', message: formatErrorMessage(err) })
@@ -617,43 +636,58 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
   const activeError = isSearchMode ? searchError : listError
 
   const indexStats = agentView?.indexStats
+  const hasAnyStoredMemories = indexStats
+    ? indexStats.activeItemCount > 0 || (indexStats.invalidatedItemCount ?? 0) > 0
+    : displayedItems.length > 0
+  const isFreshEmpty =
+    !isSearchMode &&
+    categoryFilter === 'all' &&
+    !includeInvalidated &&
+    !includeArchived &&
+    !isLoading &&
+    displayedItems.length === 0 &&
+    !hasAnyStoredMemories
 
   return (
     <div className={css.root} data-testid="memory-browser-tab">
       {/* Toolbar */}
       <div className={css.toolbar}>
         <div className={css.toolbarPrimaryRow}>
-          <form className={css.searchForm} onSubmit={handleSearchSubmit}>
-            <div className={css.queryFieldWrap}>
-              <SettingsInput
-                type="search"
-                value={searchDraft}
-                placeholder={t('memoryPage.memories.searchPlaceholder')}
-                aria-label={t('memoryPage.memories.searchPlaceholder')}
-                data-testid="memory-search-input"
-                onChange={event => setSearchDraft(event.target.value)}
-              />
-            </div>
-            <SettingsButton
-              type="submit"
-              size="sm"
-              variant="default"
-              disabled={searchLoading || !searchDraft.trim()}
-              data-testid="memory-search-submit"
-            >
-              {t('memoryPage.memories.searchAction')}
-            </SettingsButton>
-            {(isSearchMode || searchDraft.trim().length > 0) && (
+          {!isFreshEmpty ? (
+            <form className={css.searchForm} onSubmit={handleSearchSubmit}>
+              <div className={css.queryFieldWrap}>
+                <SettingsInput
+                  type="search"
+                  value={searchDraft}
+                  placeholder={t('memoryPage.memories.searchPlaceholder')}
+                  aria-label={t('memoryPage.memories.searchPlaceholder')}
+                  data-testid="memory-search-input"
+                  onChange={event => setSearchDraft(event.target.value)}
+                />
+              </div>
               <SettingsButton
+                type="submit"
                 size="sm"
-                variant="ghost"
-                onClick={handleClearSearch}
-                data-testid="memory-search-clear"
+                variant="default"
+                disabled={searchLoading || !searchDraft.trim()}
+                data-testid="memory-search-submit"
               >
-                {t('memoryPage.memories.clearSearch')}
+                {t('memoryPage.memories.searchAction')}
               </SettingsButton>
-            )}
-          </form>
+              {(isSearchMode || searchDraft.trim().length > 0) && (
+                <SettingsButton
+                  size="sm"
+                  variant="ghost"
+                  onClick={handleClearSearch}
+                  data-testid="memory-search-clear"
+                >
+                  {t('memoryPage.memories.clearSearch')}
+                </SettingsButton>
+              )}
+            </form>
+          ) : (
+            <div />
+          )}
 
           <div className={css.toolbarActions}>
             <SettingsButton
@@ -680,66 +714,73 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
           </div>
         </div>
 
-        <div className={css.toolbarFilterRow}>
-          {!isSearchMode && (
-            <SettingsSegment<CategoryFilter>
-              compact
-              value={categoryFilter}
-              ariaLabel={t('memoryPage.memories.addCategory')}
-              options={[
-                { value: 'all', label: t('memoryPage.memories.filterAll') },
-                {
-                  value: 'facts_and_prefs',
-                  label: t('memoryPage.memories.category.facts_and_prefs'),
-                },
-                {
-                  value: 'experiences',
-                  label: t('memoryPage.memories.category.experiences'),
-                },
-                {
-                  value: 'observations',
-                  label: t('memoryPage.memories.category.observations'),
-                },
-              ]}
-              onChange={next => setCategoryFilter(next)}
-            />
-          )}
-
-          <div className={css.filterChips}>
-            {isSearchMode && (
-              <button
-                type="button"
-                aria-pressed={includeSharedInSearch}
-                className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
-                onClick={() => setIncludeSharedInSearch(prev => !prev)}
-              >
-                {t('memoryPage.memories.includeShared')}
-              </button>
-            )}
-            <button
-              type="button"
-              aria-pressed={includeInvalidated}
-              className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
-              data-testid="memory-filter-invalidated"
-              onClick={() => setIncludeInvalidated(prev => !prev)}
-            >
-              {t('memoryPage.memories.includeInvalidated')}
-            </button>
+        {!isFreshEmpty && (
+          <div className={css.toolbarFilterRow}>
             {!isSearchMode && (
+              <SettingsSegment<CategoryFilter>
+                compact
+                value={categoryFilter}
+                ariaLabel={t('memoryPage.memories.addCategory')}
+                options={[
+                  { value: 'all', label: t('memoryPage.memories.filterAll') },
+                  {
+                    value: 'facts_and_prefs',
+                    label: t('memoryPage.memories.category.facts_and_prefs'),
+                  },
+                  {
+                    value: 'experiences',
+                    label: t('memoryPage.memories.category.experiences'),
+                  },
+                  {
+                    value: 'observations',
+                    label: t('memoryPage.memories.category.observations'),
+                  },
+                  {
+                    value: 'passersby',
+                    label: t('memoryPage.memories.category.passersby'),
+                  },
+                ]}
+                onChange={next => setCategoryFilter(next)}
+              />
+            )}
+
+            <div className={css.filterChips}>
+              {isSearchMode && (
+                <button
+                  type="button"
+                  aria-pressed={includeSharedInSearch}
+                  className={cx(css.toggleChip, includeSharedInSearch && css.toggleChipActive)}
+                  onClick={() => setIncludeSharedInSearch(prev => !prev)}
+                >
+                  {t('memoryPage.memories.includeShared')}
+                </button>
+              )}
               <button
                 type="button"
-                aria-pressed={includeArchived}
-                className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
-                data-testid="memory-filter-archived"
-                onClick={() => setIncludeArchived(prev => !prev)}
+                aria-pressed={includeInvalidated}
+                title={t('memoryPage.memories.includeInvalidatedHint')}
+                className={cx(css.toggleChip, includeInvalidated && css.toggleChipActive)}
+                data-testid="memory-filter-invalidated"
+                onClick={() => setIncludeInvalidated(prev => !prev)}
               >
-                {t('memoryPage.memories.includeArchived')}
+                {t('memoryPage.memories.includeInvalidated')}
               </button>
-            )}
+              {!isSearchMode && (
+                <button
+                  type="button"
+                  aria-pressed={includeArchived}
+                  className={cx(css.toggleChip, includeArchived && css.toggleChipActive)}
+                  data-testid="memory-filter-archived"
+                  onClick={() => setIncludeArchived(prev => !prev)}
+                >
+                  {t('memoryPage.memories.includeArchived')}
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        )}
 
-        {(indexStats || (isSearchMode && searchResult)) && (
+        {!isFreshEmpty && (indexStats || (isSearchMode && searchResult)) && (
           <div className={css.statsLine}>
             {isSearchMode && searchResult ? (
               <span>
@@ -908,13 +949,26 @@ export function MemoryBrowserTab({ adapter, agentId, t }: MemoryBrowserTabProps)
           </div>
         ) : displayedItems.length === 0 ? (
           <div className={css.emptyCardBody} data-testid="memory-items-empty">
-            <p className={css.emptyTitle}>{t('memoryPage.memories.emptyTitle')}</p>
+            <p className={css.emptyTitle}>
+              {isFreshEmpty
+                ? t('memoryPage.memories.emptyFreshTitle')
+                : t('memoryPage.memories.emptyTitle')}
+            </p>
             <p className={css.emptyDesc}>{t('memoryPage.memories.emptyDesc')}</p>
-            {isSearchMode && (
+            {isSearchMode ? (
               <SettingsButton size="sm" variant="default" onClick={handleClearSearch}>
                 {t('memoryPage.memories.clearSearch')}
               </SettingsButton>
-            )}
+            ) : isFreshEmpty && !includeArchived ? (
+              <SettingsButton
+                size="sm"
+                variant="ghost"
+                data-testid="memory-empty-view-archived"
+                onClick={() => setIncludeArchived(true)}
+              >
+                {t('memoryPage.memories.includeArchived')}
+              </SettingsButton>
+            ) : null}
           </div>
         ) : (
           <div className={css.listRows}>

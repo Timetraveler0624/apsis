@@ -745,15 +745,12 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(closeBtn.hasAttribute('data-apsis-page-close')).toBe(true)
       expect(closeBtn.getAttribute('title')).toBe(tEn('memoryPage.backToChat'))
 
-      // Default tab is 'profile' and tab bar order is profile -> memories -> settings
+      // Default tab is 'profile' and M5 streamlined tab bar order is profile -> memories
       const tabIds = container
         .querySelectorAll('[role="tab"]')
         .map(tab => tab.getAttribute('data-testid'))
-      expect(tabIds).toEqual([
-        'memory-tab-profile',
-        'memory-tab-memories',
-        'memory-tab-settings',
-      ])
+      expect(tabIds).toEqual(['memory-tab-profile', 'memory-tab-memories'])
+      expect(container.querySelector('[data-testid="memory-tab-settings"]')).toBeNull()
       expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
 
       // Pending agent_to_user growth suggestion badges on left roster (user_to_agent removed in M4)
@@ -780,13 +777,6 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
         await flushMicrotasks()
       })
       expect(container.querySelector('[data-testid="memory-item-m_nov0010a1b"]')).not.toBeNull()
-
-      // Switch to Settings tab
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="agent-settings-tab"]')).not.toBeNull()
 
       // Switch to My Identities (User Personas) view
       await act(async () => {
@@ -947,7 +937,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       })
       expect(container.querySelector('[data-testid="memory-browser-tab"]')).not.toBeNull()
 
-      // 3. Deep-link to Atlas -> Settings tab
+      // 3. Legacy deep-link to Atlas -> Settings tab resolves cleanly to Profile tab (M5)
       await act(async () => {
         deepLink.push({ target: { agentId: 'atlas', tab: 'settings' }, seq: 3 })
         await flushMicrotasks()
@@ -955,7 +945,7 @@ describe('ApsisMemoryPage — Shell, Master Toggle, Navigation & Deep Links', ()
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
         'Atlas',
       )
-      expect(container.querySelector('[data-testid="agent-settings-tab"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
 
       // 4. Deep-link to Default -> Home 'solo' -> Memories
       await act(async () => {
@@ -1511,7 +1501,11 @@ describe('SharedMaintenanceView — Pure Shared Memory Browser (search, add, edi
         container.querySelector('[data-testid="shared-fact-search-clear"]')!.click()
       })
 
-      // Add a new shared fact
+      // Add a new shared fact (toggle inline add card first — M5)
+      expect(container.querySelector('[data-testid="shared-fact-add-input"]')).toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="shared-fact-add-toggle"]')!.click()
+      })
       const addInput = container.querySelector('[data-testid="shared-fact-add-input"]')!
       act(() => {
         changeInputValue(addInput, 'All packages enforce strict TypeScript and NodeNext ESM.')
@@ -1649,12 +1643,11 @@ describe('SharedMaintenanceView — Pure Shared Memory Browser (search, add, edi
 // ---------------------------------------------------------------------------
 
 describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Presets, Delete & Creator', () => {
-  it('loads default profile, updates identity/homeGreeting/accent/model, and manages SOUL.md history rollback', async () => {
+  it('loads default profile, updates identity/homeGreeting/accent/model + SOUL.md via unified Save, and manages history rollback', async () => {
     await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const updateSpy = vi.spyOn(adapter.profiles, 'updateProfile')
       const rollbackPersonaSpy = vi.spyOn(adapter.profiles, 'rollbackPersonaVersion')
-      const rollbackBundleSpy = vi.spyOn(adapter.profiles, 'rollbackCustomBundle')
 
       await act(async () => {
         root.render(
@@ -1667,16 +1660,34 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         await flushMicrotasks()
       })
 
-      // Loaded profile + SOUL.md content on Profile tab
+      // Loaded profile + SOUL.md content on Profile tab; secondary options collapsed by default
       const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
       expect(nameInput.value).toBe('Default Assistant')
       const personaEditor = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
       expect(personaEditor.value).toContain('# Default Assistant — SOUL.md')
+      expect(container.querySelector('[data-testid="agent-profile-more-options"]')).toBeNull()
+      // Single unified Save button (no duplicate agent-persona-save button)
+      expect(container.querySelector('[data-testid="agent-persona-save"]')).toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-save"]')!.disabled).toBe(true)
 
-      // Edit identity fields: displayName, homeGreeting (check 160-char counter), bio, swatch/hex
+      // Expand ▸ More options to edit bio, homeGreeting, accent, and primary model
+      const moreToggle = container
+        .querySelector('[data-testid="agent-profile-tab"]')!
+        .querySelectorAll('button[aria-expanded]')
+        .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
+      act(() => {
+        moreToggle.click()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-more-options"]')).not.toBeNull()
+      // Default partner delete trigger is protected inside More options
+      expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
+        true,
+      )
+
       const greetingInput = container.querySelector('[data-testid="agent-profile-home-greeting"]')!
       const bioInput = container.querySelector('[data-testid="agent-profile-bio"]')!
       const accentInput = container.querySelector('[data-testid="agent-profile-accent-input"]')!
+      const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
 
       act(() => {
         changeInputValue(nameInput, 'Workspace Lead')
@@ -1690,11 +1701,17 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
       expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).not.toBeNull()
       expect(container.querySelector('[data-testid="agent-profile-save"]')!.disabled).toBe(true)
 
-      // Pick calm preset swatch & save Profile card
+      // Pick calm preset swatch + primary model + edit managed SOUL.md -> single unified Save commits both!
       act(() => {
         container.querySelector('[data-testid="agent-profile-swatch-sage"]')!.click()
+        changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
+        changeInputValue(personaEditor, '# Workspace Lead — Updated SOUL.md\n\n- Keep diffs minimal.')
       })
       expect(container.querySelector('[data-testid="agent-profile-accent-error"]')).toBeNull()
+      // Live status badge reflects Unsaved state while persona draft is dirty
+      expect(
+        container.querySelector('[data-testid="agent-profile-persona-card"]')?.textContent,
+      ).toContain(tEn('agentProfile.persona.status.editing'))
 
       await act(async () => {
         container.querySelector('[data-testid="agent-profile-save"]')!.click()
@@ -1706,25 +1723,20 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
           displayName: 'Workspace Lead',
           homeGreeting: 'Calm evening studio ready.',
           bio: 'Focused on architecture and strict verification.',
+          primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
         }),
       )
+      expect(personaEditor.value).toContain('# Workspace Lead — Updated SOUL.md')
       expect(container.querySelector('[data-testid="agent-profile-saved-badge"]')).not.toBeNull()
 
-      // Edit managed SOUL.md -> Save -> Open Version History -> Preview -> Confirm Rollback
-      act(() => {
-        changeInputValue(personaEditor, '# Workspace Lead — Updated SOUL.md\n\n- Keep diffs minimal.')
-      })
-      await act(async () => {
-        container.querySelector('[data-testid="agent-persona-save"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(personaEditor.value).toContain('# Workspace Lead — Updated SOUL.md')
-
+      // Open Version History -> Preview -> Confirm Rollback (no raw v-* hash exposed in row text)
       await act(async () => {
         container.querySelector('[data-testid="agent-persona-history-toggle"]')!.click()
         await flushMicrotasks()
       })
-      expect(container.querySelector('[data-testid="agent-persona-history-panel"]')).not.toBeNull()
+      const historyPanel = container.querySelector('[data-testid="agent-persona-history-panel"]')!
+      expect(historyPanel).not.toBeNull()
+      expect(historyPanel.textContent).not.toContain('v-1764500000-c3d4')
 
       // Preview historical version v-1764500000-c3d4
       await act(async () => {
@@ -1747,56 +1759,10 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
       expect(
         container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
       ).toContain('General-purpose engineering assistant')
-
-      // Switch to Settings tab -> check default delete protected, update mode + model, rollback custom preset backup
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(container.querySelector('[data-testid="agent-profile-delete-trigger"]')!.disabled).toBe(
-        true,
-      )
-      const modelSelect = container.querySelector('[data-testid="agent-profile-primary-model"]')!
-      const chatModeRadio = container
-        .querySelector('[data-testid="agent-profile-defaults-card"]')!
-        .querySelectorAll('button[role="radio"]')
-        .find(b => b.textContent === tEn('chat.mode.chat'))!
-      act(() => {
-        chatModeRadio.click()
-        changeSelectValue(modelSelect, 'anthropic::claude-sonnet-4-5')
-      })
-      await act(async () => {
-        container.querySelector('[data-testid="agent-profile-defaults-save"]')!.click()
-        await flushMicrotasks()
-      })
-      expect(updateSpy).toHaveBeenLastCalledWith(
-        'default',
-        expect.objectContaining({
-          defaultMode: 'chat',
-          primaryModel: { provider: 'anthropic', model: 'claude-sonnet-4-5' },
-        }),
-      )
-      expect(container.querySelector('[data-testid="agent-settings-saved-badge"]')).not.toBeNull()
-
-      // Expand Custom Mode Presets & Bundle Backups -> confirm rollback
-      const presetsCard = container.querySelector('[data-testid="agent-profile-presets-card"]')!
-      act(() => {
-        presetsCard.querySelector('button[aria-expanded]')!.click()
-      })
-      act(() => {
-        container.querySelector('[data-testid="agent-bundle-rollback-cbk-20261130-01"]')!.click()
-      })
-      await act(async () => {
-        container
-          .querySelector('[data-testid="agent-bundle-rollback-confirm-cbk-20261130-01"]')!
-          .click()
-        await flushMicrotasks()
-      })
-      expect(rollbackBundleSpy).toHaveBeenCalledWith('cbk-20261130-01')
     })
   })
 
-  it('displays external persona cached_fallback + AGENTS.md overlap warning on atlas, refreshes & unlinks, and deletes non-default nova with slug confirmation', async () => {
+  it('displays external persona cached_fallback + AGENTS.md overlap warning on atlas, defaults unlink copy OFF, and deletes non-default nova inside More options', async () => {
     await withMountedDom(async ({ container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const refreshExtSpy = vi.spyOn(adapter.profiles, 'refreshExternalPersona')
@@ -1827,7 +1793,14 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
       expect(refreshExtSpy).toHaveBeenCalledWith('atlas')
       expect(personaCard.textContent).toContain(tEn('agentProfile.persona.status.ready'))
 
-      // Unlink external persona copying cached text to managed SOUL.md
+      // Safe unlink default: copy checkbox is UNCHECKED by default; check it explicitly to copy cached text
+      const unlinkCopyBox = container.querySelector('[data-testid="agent-persona-unlink-copy"]')!
+      expect(unlinkCopyBox.checked).toBe(false)
+      act(() => {
+        unlinkCopyBox.click()
+      })
+      expect(unlinkCopyBox.checked).toBe(true)
+
       await act(async () => {
         container.querySelector('[data-testid="agent-persona-unlink-external"]')!.click()
         await flushMicrotasks()
@@ -1837,14 +1810,17 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
       ).toContain('Workspace Engineering Rules (AGENTS.md)')
 
-      // Switch to non-default Nova -> Settings tab -> Danger Zone requires typed slug confirmation
+      // Switch to non-default Nova -> Expand ▸ More options -> Danger Zone requires typed slug confirmation
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
         await flushMicrotasks()
       })
-      await act(async () => {
-        container.querySelector('[data-testid="memory-tab-settings"]')!.click()
-        await flushMicrotasks()
+      const novaMoreToggle = container
+        .querySelector('[data-testid="agent-profile-tab"]')!
+        .querySelectorAll('button[aria-expanded]')
+        .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
+      act(() => {
+        novaMoreToggle.click()
       })
       const deleteTrigger = container.querySelector('[data-testid="agent-profile-delete-trigger"]')!
       expect(deleteTrigger.disabled).toBe(false)
@@ -1880,7 +1856,7 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
     })
   })
 
-  it('validates immutable slug in AgentCreateView, creates a new profile, and calls onCreated', async () => {
+  it('keeps AgentCreateView minimal on first screen, validates optional slug in More options, and auto-generates slug when left blank', async () => {
     await withMountedDom(async ({ container, root, changeInputValue, changeSelectValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const onCreated = vi.fn()
@@ -1898,13 +1874,24 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         await flushMicrotasks()
       })
 
+      // First screen asks ONLY for Name + Persona; secondary fields collapsed inside ▸ More options
       const nameInput = container.querySelector('[data-testid="agent-create-display-name"]')!
+      const personaInput = container.querySelector('[data-testid="agent-create-persona-content"]')!
+      const submitBtn = container.querySelector('[data-testid="agent-create-submit"]')!
+      expect(container.querySelector('[data-testid="agent-create-more-options"]')).toBeNull()
+
+      // Expand ▸ More options for optional slug/bio/greeting/accent/model
+      const createMoreToggle = container
+        .querySelector('[data-testid="agent-create-view"]')!
+        .querySelectorAll('button[aria-expanded]')
+        .find(b => b.textContent?.includes(tEn('agentProfile.moreToggle')))!
+      act(() => {
+        createMoreToggle.click()
+      })
       const slugInput = container.querySelector('[data-testid="agent-create-slug"]')!
       const greetingInput = container.querySelector('[data-testid="agent-create-home-greeting"]')!
       const bioInput = container.querySelector('[data-testid="agent-create-bio"]')!
       const modelSelect = container.querySelector('[data-testid="agent-create-primary-model"]')!
-      const personaInput = container.querySelector('[data-testid="agent-create-persona-content"]')!
-      const submitBtn = container.querySelector('[data-testid="agent-create-submit"]')!
 
       // Invalid slug surfaces validation error & disables submit
       act(() => {
@@ -1934,11 +1921,49 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         await flushMicrotasks()
       })
 
-      expect(onCreated).toHaveBeenCalledWith('kestrel')
+      expect(onCreated).toHaveBeenCalledWith('kestrel', { displayName: 'Kestrel' })
       const created = adapter.state.getSnapshot().profiles.find(p => p.agentId === 'kestrel')
       expect(created?.displayName).toBe('Kestrel')
       expect(created?.homeGreeting).toBe('Ready for fast diagnostics.')
       expect(created?.primaryModel).toEqual({ provider: 'openai', model: 'gpt-4.1-mini' })
+    })
+
+    // Blank slug with pure Chinese name auto-generates a valid slug without forcing More options open
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const onCreated = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(AgentCreateView, {
+            adapter,
+            t: tZh,
+            onCreated,
+            onCancel: vi.fn(),
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-create-display-name"]')!
+      const personaInput = container.querySelector('[data-testid="agent-create-persona-content"]')!
+      const submitBtn = container.querySelector('[data-testid="agent-create-submit"]')!
+
+      act(() => {
+        changeInputValue(nameInput, '沈墨')
+        changeInputValue(personaInput, '一位安静细心的文字编辑。')
+      })
+      expect(submitBtn.disabled).toBe(false)
+
+      await act(async () => {
+        submitBtn.click()
+        await flushMicrotasks()
+      })
+
+      expect(onCreated).toHaveBeenCalledTimes(1)
+      const [generatedId, meta] = onCreated.mock.calls[0] as [string, { displayName: string }]
+      expect(generatedId).toMatch(/^[a-z0-9][a-z0-9_-]{0,47}$/)
+      expect(meta).toEqual({ displayName: '沈墨' })
     })
   })
 })
@@ -2449,13 +2474,22 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
           container.querySelector('[data-testid="user-persona-form-submit"]')!.click()
         })
 
-        // Switch to Persona B before Persona A's save resolves
+        // Switch to Persona B before Persona A's save resolves (Save starts disabled until dirty — M5)
         act(() => {
           container.querySelector('[data-testid="user-persona-edit-night-reader"]')!.click()
         })
         expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
           'Night Reader',
         )
+        expect(container.querySelector('[data-testid="user-persona-form-submit"]')!.disabled).toBe(
+          true,
+        )
+        act(() => {
+          changeInputValue(
+            container.querySelector('[data-testid="user-persona-name-input"]')!,
+            'Night Reader Edited',
+          )
+        })
         expect(container.querySelector('[data-testid="user-persona-form-submit"]')!.disabled).toBe(
           false,
         )
@@ -2471,7 +2505,7 @@ describe('UserPersonasView — CRUD, Default Toggle, Avatar Deferred Error & Del
         })
         expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
         expect(container.querySelector('[data-testid="user-persona-name-input"]')!.value).toBe(
-          'Night Reader',
+          'Night Reader Edited',
         )
       } finally {
         g.createImageBitmap = prevCreateImageBitmap
@@ -2584,12 +2618,18 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       ).toBe(false)
       expect(sharedView.textContent).not.toContain('墓碑')
 
-      // 4. Agent Create View: calm default #88C0D0, no avatarHint, no duplicated homeGreeting copy
+      // 4. Agent Create View: calm default #88C0D0 inside More options, no avatarHint, no duplicated homeGreeting copy
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
         await flushMicrotasks()
       })
       const createView = container.querySelector('[data-testid="agent-create-view"]')!
+      const createMoreBtn = createView
+        .querySelectorAll('button[aria-expanded]')
+        .find(b => b.textContent?.includes(tZh('agentProfile.moreToggle')))!
+      act(() => {
+        createMoreBtn.click()
+      })
       expect(
         createView.querySelector('[data-testid="agent-create-accent-input"]')?.value,
       ).toBe('#88C0D0')
@@ -2642,7 +2682,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
 
       const textareaBefore = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
       const lenBefore = textareaBefore.value.length
-      const saveBtnBefore = container.querySelector('[data-testid="agent-persona-save"]')!
+      const saveBtnBefore = container.querySelector('[data-testid="agent-profile-save"]')!
       expect(saveBtnBefore.disabled).toBe(true)
 
       // Expand suggestions banner & accept the SOUL.md proposal
@@ -2661,7 +2701,7 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       })
 
       const textareaAfter = container.querySelector('[data-testid="agent-persona-managed-editor"]')!
-      const saveBtnAfter = container.querySelector('[data-testid="agent-persona-save"]')!
+      const saveBtnAfter = container.querySelector('[data-testid="agent-profile-save"]')!
       expect(textareaAfter.value.length).toBeGreaterThan(lenBefore)
       expect(saveBtnAfter.disabled).toBe(true)
 
@@ -2699,6 +2739,168 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       expect(
         container.querySelector(`[data-testid="shared-fact-forget-confirm-${itemId}"]`),
       ).toBeNull()
+    })
+  })
+
+  it('M5 regressions: unsaved-change leave modal, fresh 0-item memory clean state, passersby filter, and empty identity quick CTA', async () => {
+    // 1. Unsaved changes in AgentProfileTab prompt confirm modal before switching partners or closing
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const onClose = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'profile' },
+            onClose,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Default Unsaved')
+      })
+
+      // Attempting to switch to Nova intercepts with unsaved modal
+      act(() => {
+        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+      })
+      const modal = container.querySelector('[data-testid="memory-page-unsaved-modal"]')
+      expect(modal).not.toBeNull()
+
+      // Stay keeps us on Default with unsaved draft intact
+      const stayBtn = modal!
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.common.unsavedStay'))!
+      act(() => {
+        stayBtn.click()
+      })
+      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).toBeNull()
+      expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
+        'Default Assistant',
+      )
+
+      // Click Nova again and discard -> switches cleanly
+      act(() => {
+        container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
+      })
+      const discardBtn = container
+        .querySelector('[data-testid="memory-page-unsaved-modal"]')!
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.common.unsavedDiscard'))!
+      await act(async () => {
+        discardBtn.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(
+        'Nova',
+      )
+
+      // Passersby filter option is present on Memories tab when partner has memories
+      await act(async () => {
+        container.querySelector('[data-testid="memory-tab-memories"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(
+        container
+          .querySelectorAll('button[role="radio"]')
+          .some(b => b.textContent === tZh('memoryPage.memories.category.passersby')),
+      ).toBe(true)
+    })
+
+    // 2. Empty scenario: 0-item memories hides search/filter toolbar noise; empty identities shows 未设置 & inline CTA
+    await withMountedDom(async ({ container, root }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh', scenario: 'empty' })
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'default', tab: 'memories' },
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      expect(container.querySelector('[data-testid="memory-items-empty"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="memory-search-input"]')).toBeNull()
+      expect(
+        container
+          .querySelectorAll('button[role="radio"]')
+          .some(b => b.textContent === tZh('memoryPage.memories.category.passersby')),
+      ).toBe(false)
+
+      // Left rail shows 未设置 rather than duplicating 我的身份
+      const navIdentities = container.querySelector('[data-testid="memory-nav-user-personas"]')!
+      expect(navIdentities.textContent).toContain(tZh('memoryPage.nav.identities'))
+
+      // Navigate to My Identities -> inline empty CTA opens create form with "set default" pre-checked
+      await act(async () => {
+        navIdentities.click()
+        await flushMicrotasks()
+      })
+      const emptyCta = container.querySelector('[data-testid="user-persona-empty-create-btn"]')!
+      expect(emptyCta).not.toBeNull()
+      act(() => {
+        emptyCta.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-form"]')).not.toBeNull()
+      expect(container.querySelector('[data-testid="user-persona-create-btn"]')).toBeNull()
+    })
+
+    // 3. M5 Codex regressions: deep-link respects unsaved modal (#6) & unlink clears residual external path (#8)
+    await withMountedDom(async ({ container, root, changeInputValue }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const deepLink = createDeepLinkSubject()
+      const linkSpy = vi.spyOn(adapter.profiles, 'linkExternalPersona')
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'atlas', tab: 'profile' },
+            deepLink: deepLink.observable,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // Unlink Atlas external persona -> residual externalPathDraft is cleared so editing name + Save never re-links it
+      await act(async () => {
+        container.querySelector('[data-testid="agent-persona-unlink-external"]')!.click()
+        await flushMicrotasks()
+      })
+      const nameInput = container.querySelector('[data-testid="agent-profile-display-name"]')!
+      act(() => {
+        changeInputValue(nameInput, 'Atlas Unlinked')
+      })
+
+      // Pushing a deep link while dirty opens the unsaved confirmation modal instead of dropping the draft
+      await act(async () => {
+        deepLink.push({ target: { agentId: 'nova', tab: 'memories' }, seq: 1 })
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-testid="memory-page-unsaved-modal"]')).not.toBeNull()
+
+      // Stay and save -> updateProfile succeeds without triggering linkExternalPersona
+      const stayBtn = container
+        .querySelector('[data-testid="memory-page-unsaved-modal"]')!
+        .querySelectorAll('button')
+        .find(b => b.textContent === tZh('memoryPage.common.unsavedStay'))!
+      act(() => {
+        stayBtn.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="agent-profile-save"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(linkSpy).not.toHaveBeenCalled()
     })
   })
 })

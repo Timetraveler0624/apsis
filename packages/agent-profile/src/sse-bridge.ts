@@ -89,7 +89,7 @@ const skillFilterSchema = z.object({
 })
 
 const createProfileInputSchema = z.object({
-  agentId: z.string().required(),
+  agentId: z.string(),
   displayName: z.string().required(),
   avatar: z.string(),
   accentColor: z.string(),

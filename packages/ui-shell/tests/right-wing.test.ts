@@ -2536,4 +2536,41 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       clearForgottenMemoryStoreForTest()
     }
   })
+
+  it('M5: renders subtle Manage button in Memory section header and compact single-line meta with short confirm labels', () => {
+    const tZh = createShellTranslator('zh')
+    const data: WingConversationData = {
+      ...EMPTY_WING_CONVERSATION_DATA,
+      memory: {
+        recalled: [
+          {
+            itemId: 'm_wing_1',
+            agentId: 'guzhou',
+            text: '偏好直白简洁的界面文案，讨厌冗余修饰。',
+            category: 'facts_and_prefs',
+            sourceKind: 'session',
+            sinceDate: '2026-12-14',
+            recallCount: 1,
+            categoryExplicit: true,
+            hasPreviewText: true,
+          },
+        ],
+        saved: [],
+      },
+    }
+
+    const html = renderToStaticMarkup(
+      createElement(ApsisConversationWing, {
+        sessionId: 'sess-wing-m5',
+        data,
+        t: tZh,
+        onForgetMemory: async () => ({ found: true }),
+        onOpenPartnerMemory: () => {},
+      }),
+    )
+
+    expect(html).toContain('data-wing-action="manage-memory"')
+    expect(html).toContain(`>${tZh('wing.section.memoryManage')}<`)
+    expect(html).toContain('title="历史会话 · 事实与偏好 · 2026-12-14"')
+  })
 })

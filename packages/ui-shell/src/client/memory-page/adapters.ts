@@ -3391,16 +3391,32 @@ export function createMockMemoryPageAdapter(
       },
 
       async createProfile(input: ApsisCreateAgentProfileInputLike): Promise<ApsisAgentProfileSummaryLike> {
-        const slug = input.agentId.trim()
-        if (!isValidAgentSlug(slug)) {
-          throw createCodedError(`Invalid agentId "${input.agentId}".`, 'APSIS_AGENT_BAD_REQUEST', 400)
-        }
-        if (agents.has(slug)) {
-          throw createCodedError(`Agent "${slug}" already exists.`, 'APSIS_AGENT_CONFLICT', 409)
-        }
         const displayName = input.displayName.trim()
         if (!displayName) {
           throw createCodedError('displayName is required.', 'APSIS_AGENT_BAD_REQUEST', 400)
+        }
+        const rawSlug = typeof input.agentId === 'string' ? input.agentId.trim() : ''
+        let slug = rawSlug
+        if (!slug) {
+          const stem = displayName
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 32)
+          if (stem && isValidAgentSlug(stem) && stem !== 'default' && stem !== 'shared' && !agents.has(stem)) {
+            slug = stem
+          } else {
+            const prefix = stem && isValidAgentSlug(stem) && stem !== 'default' && stem !== 'shared' ? stem : 'agent'
+            let n = idSeq + 1
+            while (agents.has(`${prefix}-${String(n)}`)) n += 1
+            slug = `${prefix}-${String(n)}`
+          }
+        }
+        if (!isValidAgentSlug(slug)) {
+          throw createCodedError(`Invalid agentId "${String(input.agentId)}".`, 'APSIS_AGENT_BAD_REQUEST', 400)
+        }
+        if (agents.has(slug)) {
+          throw createCodedError(`Agent "${slug}" already exists.`, 'APSIS_AGENT_CONFLICT', 409)
         }
 
         idSeq += 1

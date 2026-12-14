@@ -40,6 +40,7 @@ const TRANSIENT_NOTICE_DISMISS_MS = 3500
 export interface SharedMaintenanceViewProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly t: ShellTranslate
+  readonly onDirtyChange?: (dirty: boolean) => void
 }
 
 interface NoticeState {
@@ -53,7 +54,11 @@ interface NoticeState {
  * Maintenance utilities (Dreaming, backfill, bundle export/import, conflicts, forgotten records & traces)
  * live under「设置 → 记忆 → 高级维护」.
  */
-export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps): ReactNode {
+export function SharedMaintenanceView({
+  adapter,
+  t,
+  onDirtyChange,
+}: SharedMaintenanceViewProps): ReactNode {
   const state = useMemoryPageState(adapter)
   const { memoryAvailable, memoryEnabled, memorySnapshot } = state
   const revision = memorySnapshot?.revision ?? 0
@@ -75,7 +80,8 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
   const [factsLoadingMore, setFactsLoadingMore] = useState(false)
   const [factsError, setFactsError] = useState<string | null>(null)
 
-  // Add shared fact form
+  // Add shared fact collapsible inline card (matches partner MemoryBrowserTab, avoids twin inputs)
+  const [addOpen, setAddOpen] = useState(false)
   const [addText, setAddText] = useState('')
   const [addBusy, setAddBusy] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
@@ -86,6 +92,16 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
   const [editBusy, setEditBusy] = useState(false)
   const [editError, setEditError] = useState<string | null>(null)
   const [editCasConflict, setEditCasConflict] = useState(false)
+
+  const hasUnsavedDraft =
+    (addOpen && addText.trim().length > 0) ||
+    (editingItem !== null && editText.trim() !== editingItem.text.trim())
+  useEffect(() => {
+    onDirtyChange?.(hasUnsavedDraft)
+    return () => {
+      onDirtyChange?.(false)
+    }
+  }, [hasUnsavedDraft, onDirtyChange])
 
   // Inline 2-click forget confirmation (frozen snapshot prevents stale CAS overwrite across SSE refreshes)
   const [confirmingForget, setConfirmingForget] = useState<{
@@ -285,6 +301,7 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
         setNotice({ tone: 'success', message: t('memoryPage.common.saved') })
       }
       setAddText('')
+      setAddOpen(false)
       triggerRefreshActiveView()
     } catch (err) {
       setNotice({ tone: 'danger', message: formatErrorMessage(err) })
@@ -418,6 +435,7 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
       if (editingItem?.itemId === target.itemId) {
         cancelEdit()
       }
+      setNotice({ tone: 'info', message: t('memoryPage.memories.forgottenMovedNotice') })
       triggerRefreshActiveView()
     } catch (err) {
       setNotice({ tone: 'danger', message: formatErrorMessage(err) })
@@ -442,74 +460,109 @@ export function SharedMaintenanceView({ adapter, t }: SharedMaintenanceViewProps
         subtitle={t('memoryPage.shared.subtitle')}
       />
 
-      {/* Search & Add Toolbar */}
+      {/* Search & Add Toolbar (mirrors partner MemoryBrowserTab — no stacked twin inputs) */}
       <div className={css.toolbar}>
-        <form className={css.searchForm} onSubmit={handleSearchSubmit}>
-          <div className={css.addInputWrap}>
-            <SettingsInput
-              type="search"
-              value={searchDraft}
-              placeholder={t('memoryPage.shared.searchPlaceholder')}
-              aria-label={t('memoryPage.shared.searchPlaceholder')}
-              data-testid="shared-fact-search-input"
-              onChange={event => setSearchDraft(event.target.value)}
-            />
-          </div>
-          <SettingsButton
-            type="submit"
-            size="sm"
-            variant="default"
-            disabled={searchLoading || !searchDraft.trim()}
-            data-testid="shared-fact-search-submit"
-          >
-            {t('memoryPage.memories.searchAction')}
-          </SettingsButton>
-          {(isSearchMode || searchDraft.trim().length > 0) && (
-            <SettingsButton
-              size="sm"
-              variant="ghost"
-              data-testid="shared-fact-search-clear"
-              onClick={handleClearSearch}
-            >
-              {t('memoryPage.memories.clearSearch')}
-            </SettingsButton>
+        <div className={css.toolbarPrimaryRow}>
+          {isSearchMode || factsTotal > 0 || facts.length > 0 ? (
+            <form className={css.searchForm} onSubmit={handleSearchSubmit}>
+              <div className={css.addInputWrap}>
+                <SettingsInput
+                  type="search"
+                  value={searchDraft}
+                  placeholder={t('memoryPage.shared.searchPlaceholder')}
+                  aria-label={t('memoryPage.shared.searchPlaceholder')}
+                  data-testid="shared-fact-search-input"
+                  onChange={event => setSearchDraft(event.target.value)}
+                />
+              </div>
+              <SettingsButton
+                type="submit"
+                size="sm"
+                variant="default"
+                disabled={searchLoading || !searchDraft.trim()}
+                data-testid="shared-fact-search-submit"
+              >
+                {t('memoryPage.memories.searchAction')}
+              </SettingsButton>
+              {(isSearchMode || searchDraft.trim().length > 0) && (
+                <SettingsButton
+                  size="sm"
+                  variant="ghost"
+                  data-testid="shared-fact-search-clear"
+                  onClick={handleClearSearch}
+                >
+                  {t('memoryPage.memories.clearSearch')}
+                </SettingsButton>
+              )}
+            </form>
+          ) : (
+            <div />
           )}
-        </form>
 
-        <form className={css.addForm} onSubmit={event => void handleAddFact(event)}>
-          <div className={css.addInputWrap}>
-            <SettingsInput
-              disabled={!memoryEnabled || addBusy}
-              value={addText}
-              placeholder={t('memoryPage.shared.addPlaceholder')}
-              aria-label={t('memoryPage.shared.addPlaceholder')}
-              data-testid="shared-fact-add-input"
-              onChange={event => setAddText(event.target.value)}
-            />
-          </div>
           <SettingsButton
-            type="submit"
             size="sm"
-            variant={addText.trim() ? 'primary' : 'default'}
-            disabled={!memoryEnabled || addBusy || !addText.trim()}
-            data-testid="shared-fact-add-submit"
+            variant={addOpen ? 'default' : 'primary'}
+            disabled={!memoryEnabled}
+            title={!memoryEnabled ? t('memoryPage.memories.addDisabledHint') : undefined}
+            data-testid="shared-fact-add-toggle"
+            onClick={() => setAddOpen(prev => !prev)}
           >
-            {addBusy ? t('memoryPage.common.saving') : t('memoryPage.memories.addSubmit')}
+            {t('memoryPage.memories.addButton')}
           </SettingsButton>
-        </form>
-
-        {!memoryEnabled && (
-          <p className={css.subtleHint}>{t('memoryPage.memories.addDisabledHint')}</p>
-        )}
-
-        <div className={css.statsLine}>
-          <span>
-            {isSearchMode
-              ? t('memoryPage.common.count', { count: displayedFacts.length })
-              : t('memoryPage.common.count', { count: factsTotal || facts.length })}
-          </span>
         </div>
+
+        {(isSearchMode || factsTotal > 0 || facts.length > 0) && (
+          <div className={css.statsLine}>
+            <span>
+              {isSearchMode
+                ? t('memoryPage.common.count', { count: displayedFacts.length })
+                : t('memoryPage.common.count', { count: factsTotal || facts.length })}
+            </span>
+          </div>
+        )}
       </div>
+
+      {addOpen && (
+        <SettingsCard title={t('memoryPage.memories.addTitle')} data-testid="shared-fact-add-panel">
+          {!memoryEnabled ? (
+            <SettingsBanner tone="warn">{t('memoryPage.memories.addDisabledHint')}</SettingsBanner>
+          ) : (
+            <form className={css.addCardForm} onSubmit={event => void handleAddFact(event)}>
+              <MemoryTextarea
+                rows={3}
+                disabled={addBusy}
+                value={addText}
+                placeholder={t('memoryPage.shared.addPlaceholder')}
+                aria-label={t('memoryPage.shared.addPlaceholder')}
+                data-testid="shared-fact-add-input"
+                onChange={event => setAddText(event.target.value)}
+              />
+              <div className={css.inlineEditorActions}>
+                <SettingsButton
+                  size="sm"
+                  variant="ghost"
+                  disabled={addBusy}
+                  onClick={() => {
+                    setAddOpen(false)
+                    setAddText('')
+                  }}
+                >
+                  {t('memoryPage.common.cancel')}
+                </SettingsButton>
+                <SettingsButton
+                  type="submit"
+                  size="sm"
+                  variant="primary"
+                  disabled={addBusy || !addText.trim()}
+                  data-testid="shared-fact-add-submit"
+                >
+                  {addBusy ? t('memoryPage.common.saving') : t('memoryPage.memories.addSubmit')}
+                </SettingsButton>
+              </div>
+            </form>
+          )}
+        </SettingsCard>
+      )}
 
       {notice && (
         <SettingsBanner

@@ -896,6 +896,82 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       // Rollback restores exact original external `Liora_AGENTS.md`!
       await ctx.apsisMemory.rollbackPersonaVersion(appliedRes.backupVersion!.versionId, 'liora')
       expect(readFileSync(extPersonaFile, 'utf8')).toBe('# 洛洛\n初始外部人设正文。\n')
+
+      // 6. M5: Auto-generated agentId when omitted/blank (Chinese & ASCII collision handling)
+      const autoCnResp = await fetch(`${baseUrl}/api/apsis/agents/actions`, {
+        method: 'POST',
+        headers: {
+          'x-apsis-token': 'ok-token',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          action: 'create_profile',
+          input: {
+            displayName: '沈墨',
+            initialPersonaContent: '克制温和的建筑摄影师。',
+          },
+        }),
+      })
+      expect(autoCnResp.status).toBe(200)
+      const autoCnJson = (await autoCnResp.json()) as { result: { agentId: string; displayName: string; defaultMode: string } }
+      expect(autoCnJson.result.agentId).toMatch(/^agent-[a-f0-9]{6}$/)
+      expect(autoCnJson.result.displayName).toBe('沈墨')
+      expect(autoCnJson.result.defaultMode).toBe('chat')
+
+      const autoAscii1 = ctx.apsisAgentProfile.createProfile({ displayName: 'Nova' })
+      expect(autoAscii1.agentId).toBe('nova')
+      const autoAscii2 = ctx.apsisAgentProfile.createProfile({ displayName: 'Nova', agentId: '   ' })
+      expect(autoAscii2.agentId).toMatch(/^nova-[a-f0-9]{6}$/)
+
+      // 7. M5: Selecting chat/task mode on a blank session persists `defaultMode` onto the bound partner
+      const blankBundle = createMockSessionAndAgent({
+        id: 's_mode_persist',
+        cwd: root,
+        presetId: 'apsis-chat',
+      })
+      await ctx.apsisAgentProfile.bindSessionToAgent(blankBundle.session, autoCnJson.result.agentId)
+      expect(ctx.apsisAgentProfile.getProfile(autoCnJson.result.agentId)?.defaultMode).toBe('chat')
+
+      await ctx.apsisAgentProfile.selectSessionMode(blankBundle.session, 'task')
+      expect(ctx.apsisAgentProfile.getProfile(autoCnJson.result.agentId)?.defaultMode).toBe('task')
+
+      await ctx.apsisAgentProfile.selectSessionMode(blankBundle.session, 'creator')
+      expect(ctx.apsisAgentProfile.getProfile(autoCnJson.result.agentId)?.defaultMode).toBe('task')
+
+      await ctx.apsisAgentProfile.selectSessionMode(blankBundle.session, 'chat')
+      expect(ctx.apsisAgentProfile.getProfile(autoCnJson.result.agentId)?.defaultMode).toBe('chat')
+
+      // 8. M5 Codex P1-1 regression: deleting Nova then auto-creating "Nova" avoids reusing preserved agents/nova & memory/agents/nova dirs
+      ctx.apsisAgentProfile.writeManagedPersona('nova', '# Original Nova Soul')
+      ctx.apsisAgentProfile.deleteProfile('nova')
+      const novaMemoryDir = join(dshHome, 'memory', 'agents', 'nova')
+      mkdirSync(novaMemoryDir, { recursive: true })
+      const recreatedNova = ctx.apsisAgentProfile.createProfile({ displayName: 'Nova' })
+      expect(recreatedNova.agentId).not.toBe('nova')
+      expect(recreatedNova.agentId).toMatch(/^nova-[a-f0-9]{6}$/)
+      expect(readFileSync(join(dshHome, 'agents', 'nova', 'SOUL.md'), 'utf8')).toBe(
+        '# Original Nova Soul',
+      )
+
+      // 9. M5 Codex P2-5 regression: failed session.append must NOT mutate partner defaultMode
+      const failingBundle = createMockSessionAndAgent({
+        id: 's_mode_fail_append',
+        cwd: root,
+        presetId: 'apsis-chat',
+      })
+      await ctx.apsisAgentProfile.bindSessionToAgent(
+        failingBundle.session,
+        autoCnJson.result.agentId,
+      )
+      const origAppend = failingBundle.session.append.bind(failingBundle.session)
+      failingBundle.session.append = ((kind: string, payload: unknown) => {
+        if (kind === 'agent-preset/selected') {
+          throw new Error('simulated append failure')
+        }
+        return origAppend(kind, payload)
+      }) as typeof failingBundle.session.append
+      await ctx.apsisAgentProfile.selectSessionMode(failingBundle.session, 'task')
+      expect(ctx.apsisAgentProfile.getProfile(autoCnJson.result.agentId)?.defaultMode).toBe('chat')
     } finally {
       await ctx.fiber.dispose()
       await new Promise<void>(resolveClose => httpServer.close(() => resolveClose()))

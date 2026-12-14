@@ -8,6 +8,7 @@ import {
   createActiveNotificationTracker,
   createDesktopDirectoryPicker,
   createDesktopDirectoryPickerIpcHandler,
+  createDesktopFilePickerIpcHandler,
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
   createDesktopSaveTextFileIpcHandler,
@@ -32,6 +33,7 @@ import {
   DESKTOP_NOTIFY_IPC_TYPE,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_PICK_FILE_CHANNEL,
   DESKTOP_PREFS_FILENAME,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
@@ -51,6 +53,7 @@ import {
   normalizeAndValidateAccelerator,
   normalizeDesktopNotificationMessage,
   normalizePickDirectoryOptions,
+  normalizePickFileOptions,
   normalizeSaveTextFileOptions,
   normalizeTitleBarOverlayUpdate,
   readDesktopPrefs,
@@ -1415,5 +1418,70 @@ describe('W-04 frameless immersive titlebar chrome & dynamic overlay sync', () =
     expect(macBgCalls).toEqual(['#1a1920'])
     expect(macCtrl.getState().backgroundColor).toBe('#1a1920')
     expect(DEFAULT_DESKTOP_WINDOW_BG_COLOR).toBe('#2e3440')
+  })
+})
+
+describe('apps/desktop native pickFile IPC helper (M5)', () => {
+  it('sanitizes file picker options, filters extensions, and enforces sender/single-flight guards', async () => {
+    expect(DESKTOP_PICK_FILE_CHANNEL).toBe('apsis:desktop:pick-file')
+
+    const clean = normalizePickFileOptions({
+      title: '  Select\u0000 Markdown  ',
+      defaultPath: 'D:\\docs\\persona.md',
+      buttonLabel: 'Choose',
+      filters: [
+        { name: 'Markdown', extensions: ['.MD', 'markdown', '../evil'] },
+        { name: 'Invalid', extensions: ['!!!'] },
+      ],
+    })
+    expect(clean).toEqual({
+      title: 'Select Markdown',
+      defaultPath: 'D:\\docs\\persona.md',
+      buttonLabel: 'Choose',
+      filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }],
+    })
+
+    // UNC & scheme defaultPath must be stripped safely
+    expect(normalizePickFileOptions({ defaultPath: '\\\\evil\\share\\a.md' })).toEqual({})
+    expect(normalizePickFileOptions({ defaultPath: 'file:///C:/a.md' })).toEqual({})
+
+    let resolveDialog: ((v: { canceled: boolean; filePaths: string[] }) => void) | null = null
+    const seenOpts: unknown[] = []
+    const handler = createDesktopFilePickerIpcHandler({
+      isTrustedSender: event => event === 'trusted',
+      isWindowAvailable: () => true,
+      showOpenDialog: async opts => {
+        seenOpts.push(opts)
+        return new Promise(resolve => {
+          resolveDialog = resolve
+        })
+      },
+    })
+
+    // Untrusted sender rejected
+    const denied = await handler.handle('untrusted', {})
+    expect(denied.ok).toBe(false)
+    expect(denied.error).toBe('Untrusted sender')
+
+    // Single-flight guard blocks concurrent clicks
+    const firstPromise = handler.handle('trusted', {
+      title: '选择人设文件',
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    })
+    expect(handler.isBusy()).toBe(true)
+    const secondRes = await handler.handle('trusted', {})
+    expect(secondRes.ok).toBe(false)
+    expect(secondRes.error).toMatch(/already open/i)
+
+    resolveDialog!({ canceled: false, filePaths: ['D:\\docs\\SOUL.md'] })
+    const firstRes = await firstPromise
+    expect(firstRes).toEqual({ ok: true, canceled: false, path: 'D:\\docs\\SOUL.md' })
+    expect(handler.isBusy()).toBe(false)
+    expect(seenOpts).toHaveLength(1)
+    expect(seenOpts[0]).toEqual({
+      properties: ['openFile'],
+      title: '选择人设文件',
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    })
   })
 })

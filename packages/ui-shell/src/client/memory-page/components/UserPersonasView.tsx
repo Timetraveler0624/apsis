@@ -45,6 +45,7 @@ const TRANSIENT_NOTICE_DISMISS_MS = 3500
 export interface UserPersonasViewProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly t: ShellTranslate
+  readonly onDirtyChange?: (dirty: boolean) => void
 }
 
 interface EditFormBaseline {
@@ -83,7 +84,11 @@ function mapAvatarError(err: unknown, t: ShellTranslate): string {
   return formatErrorMessage(err)
 }
 
-export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNode {
+export function UserPersonasView({
+  adapter,
+  t,
+  onDirtyChange,
+}: UserPersonasViewProps): ReactNode {
   const state = useMemoryPageState(adapter)
   const { profilesAvailable, userPersonas, activeUserPersonaId } = state
 
@@ -91,6 +96,7 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
   const [displayName, setDisplayName] = useState('')
   const [slug, setSlug] = useState('')
   const [bio, setBio] = useState('')
+  const [setDefaultOnCreate, setSetDefaultOnCreate] = useState(true)
   const [existingAvatar, setExistingAvatar] = useState<string | undefined>(undefined)
   const [preparedAvatar, setPreparedAvatar] = useState<PreparedAvatarPayload | null>(null)
   const [avatarCleared, setAvatarCleared] = useState(false)
@@ -169,6 +175,7 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
     formSessionRef.current += 1
     avatarDecodeSeqRef.current += 1
     resetFormState()
+    setSetDefaultOnCreate(userPersonas.length === 0)
     setFormMode({ kind: 'create' })
   }
 
@@ -231,12 +238,40 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
 
   const trimmedName = displayName.trim()
   const trimmedSlug = slug.trim()
+  const trimmedBioValue = bio.trim()
   const isNameValid = trimmedName.length >= 1 && trimmedName.length <= MAX_DISPLAY_NAME_LENGTH
   const isSlugValid =
     formMode?.kind !== 'create' || trimmedSlug.length === 0 || isValidAgentSlug(trimmedSlug)
   const isBioValid = bio.length <= MAX_BIO_LENGTH
+  const isEditDirty =
+    formMode?.kind === 'edit' &&
+    (trimmedName !== formMode.initial.displayName ||
+      trimmedBioValue !== formMode.initial.bio ||
+      preparedAvatar !== null ||
+      (avatarCleared && formMode.initial.avatar !== undefined))
+  const isCreateDirty =
+    formMode?.kind === 'create' &&
+    (trimmedName.length > 0 ||
+      trimmedSlug.length > 0 ||
+      trimmedBioValue.length > 0 ||
+      preparedAvatar !== null)
+  const isFormDirty = isEditDirty || isCreateDirty
+
+  useEffect(() => {
+    onDirtyChange?.(isFormDirty)
+    return () => {
+      onDirtyChange?.(false)
+    }
+  }, [isFormDirty, onDirtyChange])
+
   const canSubmit =
-    profilesAvailable && isNameValid && isSlugValid && isBioValid && !submitting && !avatarBusy
+    profilesAvailable &&
+    isNameValid &&
+    isSlugValid &&
+    isBioValid &&
+    (formMode?.kind !== 'edit' || isEditDirty) &&
+    !submitting &&
+    !avatarBusy
 
   const previewAvatarSrc = preparedAvatar
     ? preparedAvatar.dataUrl
@@ -269,6 +304,17 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
         })
         if (isStale()) return
 
+        // Complete committed create side effects (set default + avatar upload) even if user switches form cards mid-flight;
+        // only gate UI state mutations with isStale() so another open form is never clobbered.
+        let defaultFailed = false
+        if (setDefaultOnCreate) {
+          try {
+            await adapter.profiles.setActiveUserPersona(created.personaId)
+          } catch {
+            defaultFailed = true
+          }
+        }
+
         if (avatarToUpload) {
           try {
             await adapter.profiles.uploadUserAvatar({
@@ -278,7 +324,11 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
             })
             if (isStale()) return
             closeForm()
-            setNotice({ tone: 'success', message: t('memoryPage.identities.created') })
+            setNotice(
+              defaultFailed
+                ? { tone: 'warn', message: t('memoryPage.identities.defaultDeferredError') }
+                : { tone: 'success', message: t('memoryPage.identities.created') },
+            )
           } catch (uploadErr) {
             if (isStale()) return
             const detail = mapAvatarError(uploadErr, t)
@@ -300,10 +350,18 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
             setAvatarDeferredWarning(
               `${t('memoryPage.identities.avatarDeferredError')} (${detail})`,
             )
+            if (defaultFailed) {
+              setNotice({ tone: 'warn', message: t('memoryPage.identities.defaultDeferredError') })
+            }
           }
         } else {
+          if (isStale()) return
           closeForm()
-          setNotice({ tone: 'success', message: t('memoryPage.identities.created') })
+          setNotice(
+            defaultFailed
+              ? { tone: 'warn', message: t('memoryPage.identities.defaultDeferredError') }
+              : { tone: 'success', message: t('memoryPage.identities.created') },
+          )
         }
       } else {
         const targetId = formMode.personaId
@@ -448,15 +506,17 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
         title={t('memoryPage.identities.title')}
         subtitle={t('memoryPage.identities.subtitle')}
         actions={
-          <SettingsButton
-            size="sm"
-            variant={formMode ? 'default' : 'primary'}
-            disabled={submitting}
-            data-testid="user-persona-create-btn"
-            onClick={openCreateForm}
-          >
-            {t('memoryPage.identities.create')}
-          </SettingsButton>
+          !formMode && userPersonas.length > 0 ? (
+            <SettingsButton
+              size="sm"
+              variant="primary"
+              disabled={submitting}
+              data-testid="user-persona-create-btn"
+              onClick={openCreateForm}
+            >
+              {t('memoryPage.identities.create')}
+            </SettingsButton>
+          ) : undefined
         }
       />
 
@@ -485,7 +545,7 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
           title={
             formMode.kind === 'create'
               ? t('memoryPage.identities.create')
-              : t('memoryPage.identities.edit')
+              : t('memoryPage.identities.editTitle', { name: formMode.initial.displayName })
           }
           data-testid="user-persona-form-card"
         >
@@ -654,6 +714,20 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
               }
             />
 
+            {formMode.kind === 'create' && (
+              <label className={css.checkboxLabel}>
+                <input
+                  type="checkbox"
+                  className={css.checkbox}
+                  checked={setDefaultOnCreate}
+                  disabled={submitting}
+                  data-testid="user-persona-default-on-create"
+                  onChange={e => setSetDefaultOnCreate(e.target.checked)}
+                />
+                <span>{t('memoryPage.identities.setDefaultOnCreate')}</span>
+              </label>
+            )}
+
             <div className={css.formFooter}>
               <SettingsButton
                 size="sm"
@@ -686,11 +760,21 @@ export function UserPersonasView({ adapter, t }: UserPersonasViewProps): ReactNo
           <div className={css.emptyCard} data-testid="user-personas-empty">
             <h3 className={css.emptyTitle}>{t('memoryPage.identities.emptyTitle')}</h3>
             <p className={css.emptyDesc}>{t('memoryPage.identities.empty')}</p>
+            <SettingsButton
+              size="sm"
+              variant="primary"
+              data-testid="user-persona-empty-create-btn"
+              onClick={openCreateForm}
+            >
+              {t('memoryPage.identities.create')}
+            </SettingsButton>
           </div>
         )
       ) : (
         <div className={css.personaList} data-testid="user-personas-list">
-          {userPersonas.map(persona => {
+          {userPersonas
+            .filter(persona => !(formMode?.kind === 'edit' && formMode.personaId === persona.personaId))
+            .map(persona => {
             const isActive = persona.personaId === activeUserPersonaId
             const isBusy = busyPersonaId === persona.personaId
 

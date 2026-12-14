@@ -938,11 +938,9 @@ describe('Step 5B Triggers Settings & Partner Profile Linkage', () => {
     })
   })
 
-  it('renders partner-scoped Triggers card on AgentProfileTab with inline toggle and settings deep-link', async () => {
-    const deepLinkedAgents: string[] = []
+  it('keeps Triggers centralized in Settings → Automation without duplicating a Triggers card on Partner Profile (M5)', async () => {
     const memAdapter: ApsisMemoryPageAdapter = createMockMemoryPageAdapter({
       scenario: 'default',
-      openTriggersSettings: agentId => deepLinkedAgents.push(agentId),
     })
     activeDisposers.push(() => memAdapter.dispose())
 
@@ -956,39 +954,10 @@ describe('Step 5B Triggers Settings & Partner Profile Linkage', () => {
       })
       await flushMicrotasks()
 
-      // Switch to Partner Settings tab (where partner triggers now live)
-      const settingsTabBtn = container.querySelector('[data-testid="memory-tab-settings"]')
-      expect(settingsTabBtn).not.toBeNull()
-      act(() => {
-        settingsTabBtn!.click()
-      })
-      await flushMicrotasks()
-
-      const triggersCard = container.querySelector('[data-testid="agent-profile-triggers-card"]')
-      expect(triggersCard).not.toBeNull()
-
-      // Partner 1 has 'trig_profile_hb_1' (enabled: true); toggle it inline
-      const inlineToggle = container.querySelector(
-        '[data-testid="agent-profile-trigger-toggle-trig_profile_hb_1"]',
-      )
-      expect(inlineToggle).not.toBeNull()
-      act(() => {
-        inlineToggle!.click()
-      })
-      await flushMicrotasks()
-      const updatedRule = memAdapter.state
-        .getSnapshot()
-        .triggersSnapshot?.rules.find(r => r.id === 'trig_profile_hb_1')
-      expect(updatedRule?.enabled).toBe(false)
-
-      // Deep-link button invokes openTriggersSettings with selected agentId
-      const manageBtn = container.querySelector('[data-testid="agent-profile-manage-triggers"]')
-      expect(manageBtn).not.toBeNull()
-      act(() => {
-        manageBtn!.click()
-      })
-      expect(deepLinkedAgents).toHaveLength(1)
-      expect(deepLinkedAgents[0]).toBeTruthy()
+      // M5 consolidated partner tabs to Profile | Memories only — no redundant Settings/Triggers tab
+      expect(container.querySelector('[data-testid="memory-tab-settings"]')).toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-triggers-card"]')).toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-tab"]')).not.toBeNull()
     })
   })
 })
@@ -2332,40 +2301,17 @@ describe('Step 5B Hardening Regressions', () => {
     expect(caught?.status).toBe(409)
     unsub()
 
-    // AgentProfileTab displays inline error when toggleTriggerRule rejects
+    // Partner Profile no longer duplicates Triggers (centralized in Settings → Automation)
     const memAdapter = createMockMemoryPageAdapter({ scenario: 'default' })
     activeDisposers.push(() => memAdapter.dispose())
-    const failingAdapter: ApsisMemoryPageAdapter = {
-      ...memAdapter,
-      toggleTriggerRule: async () => {
-        throw new Error('Toggle denied by policy')
-      },
-    }
-
     await withMountedDom(async ({ container, root }) => {
       act(() => {
-        root.render(createElement(ApsisMemoryPage, { adapter: failingAdapter }))
+        root.render(createElement(ApsisMemoryPage, { adapter: memAdapter }))
       })
       await flushMicrotasks()
 
-      const settingsTab = container.querySelector('[data-testid="memory-tab-settings"]')
-      act(() => {
-        settingsTab!.click()
-      })
-      await flushMicrotasks()
-
-      const toggle = container.querySelector(
-        '[data-testid="agent-profile-trigger-toggle-trig_profile_hb_1"]',
-      )
-      expect(toggle).not.toBeNull()
-      act(() => {
-        toggle!.click()
-      })
-      await flushMicrotasks()
-
-      const errBanner = container.querySelector('[data-testid="agent-profile-triggers-error"]')
-      expect(errBanner).not.toBeNull()
-      expect(errBanner!.textContent).toContain('Toggle denied by policy')
+      expect(container.querySelector('[data-testid="memory-tab-settings"]')).toBeNull()
+      expect(container.querySelector('[data-testid="agent-profile-triggers-card"]')).toBeNull()
     })
   })
 

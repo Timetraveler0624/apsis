@@ -14,12 +14,28 @@
     min-width: 0;
   }
 
-  .searchForm,
-  .addForm {
+  .toolbarPrimaryRow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .searchForm {
     display: flex;
     align-items: center;
     gap: var(--apsis-space-2);
+    flex: 1 1 var(--apsis-settings-field-min-w);
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .addCardForm {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
     min-width: 0;
   }
 

@@ -152,12 +152,11 @@ export type {
 // Navigation, Tabs & Deep-Link Resolution
 // ---------------------------------------------------------------------------
 
-export type MemoryPageTab = 'profile' | 'memories' | 'settings'
+export type MemoryPageTab = 'profile' | 'memories'
 
 export const MEMORY_PAGE_TABS: readonly MemoryPageTab[] = Object.freeze([
   'profile',
   'memories',
-  'settings',
 ])
 
 export type MemoryPageNavSelection =
@@ -168,22 +167,30 @@ export type MemoryPageNavSelection =
 
 export interface MemoryPageDeepLinkTarget {
   readonly agentId?: string
-  /** Supports current 3-tab IDs plus legacy `'growth'` / `'dreaming'` deep links cleanly. */
-  readonly tab?: MemoryPageTab | 'growth' | 'dreaming'
+  /** Supports current 2-tab IDs plus legacy `'settings'` / `'growth'` / `'dreaming'` deep links cleanly. */
+  readonly tab?: MemoryPageTab | 'settings' | 'growth' | 'dreaming'
   readonly kind?: string
 }
 
 export function isMemoryPageTab(value: unknown): value is MemoryPageTab {
-  return value === 'profile' || value === 'memories' || value === 'settings'
+  return value === 'profile' || value === 'memories'
 }
 
 function inferTabFromDeepLink(target: MemoryPageDeepLinkTarget | null | undefined): MemoryPageTab {
   if (isMemoryPageTab(target?.tab)) return target.tab
-  if (target?.tab === 'growth') return 'profile'
+  if (target?.tab === 'growth' || target?.tab === 'settings') return 'profile'
   if (target?.tab === 'dreaming') return 'memories'
   const rawKind = typeof target?.kind === 'string' ? target.kind.trim().toLowerCase() : ''
-  if (rawKind === 'growth' || rawKind === 'profile' || rawKind === 'persona') return 'profile'
-  if (rawKind === 'settings' || rawKind === 'defaults' || rawKind === 'triggers') return 'settings'
+  if (
+    rawKind === 'growth' ||
+    rawKind === 'profile' ||
+    rawKind === 'persona' ||
+    rawKind === 'settings' ||
+    rawKind === 'defaults' ||
+    rawKind === 'triggers'
+  ) {
+    return 'profile'
+  }
   if (
     rawKind === 'solo' ||
     rawKind === 'memories' ||

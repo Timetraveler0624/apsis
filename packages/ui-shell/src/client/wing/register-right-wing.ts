@@ -197,6 +197,8 @@ export interface RegisterRightWingOptions {
   readonly autoOpenBreakpoint?: number
   /** Storage inspected for `dsh.sidebar-right.v1.<sessionId>` (defaults to `localStorage`). */
   readonly storage?: Pick<StorageLike, 'getItem'> | null
+  /** Optional jump handler to open the active partner's Memory page directly. */
+  readonly onOpenPartnerMemory?: (agentId?: string) => void
   /** Optional shell layout store used to detect manual drag-resize width & fullscreen state. */
   readonly layoutStore?: Pick<ApsisLayoutStore, 'state' | 'getState'>
   /** Explicit predicate overriding manual-width detection. */
@@ -1066,6 +1068,13 @@ function createApsisContextTabSlot(deps: {
       sessionWritable && memoryClient && typeof memoryClient.forgetItem === 'function',
     )
 
+    // Only show "Manage" jump when target partner actually exists (avoids silently opening a different partner for deleted-agent old sessions)
+    const partnerTargetValid = Boolean(
+      resolvedAgent.agentId &&
+        (!agentsSnapshot?.profiles ||
+          agentsSnapshot.profiles.some(profile => profile.agentId === resolvedAgent.agentId)),
+    )
+
     return createElement(ApsisConversationWing, {
       data,
       sessionId,
@@ -1075,6 +1084,12 @@ function createApsisContextTabSlot(deps: {
         : {}),
       onOpenTools: handleOpenTools,
       ...(canForget ? { onForgetMemory: handleForgetMemory } : {}),
+      ...(deps.options.onOpenPartnerMemory && partnerTargetValid
+        ? {
+            onOpenPartnerMemory: () =>
+              deps.options.onOpenPartnerMemory?.(resolvedAgent.agentId ?? undefined),
+          }
+        : {}),
       memoryLoading,
       memoryError,
       onRetryLoadMemory: handleRetryLoadMemory,

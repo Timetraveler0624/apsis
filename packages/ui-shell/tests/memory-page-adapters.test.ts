@@ -156,7 +156,7 @@ describe('memory-page types & pure helpers', () => {
   ]
 
   it('resolves deep links for user-personas, shared, create-agent, explicit tab, away kinds, and fallbacks', () => {
-    expect(MEMORY_PAGE_TABS).toEqual(['profile', 'memories', 'settings'])
+    expect(MEMORY_PAGE_TABS).toEqual(['profile', 'memories'])
 
     expect(resolveMemoryPageDeepLink({ kind: 'user-personas' }, profiles, 'nova')).toEqual({
       kind: 'user-personas',
@@ -177,12 +177,13 @@ describe('memory-page types & pure helpers', () => {
       agentId: 'atlas',
       tab: 'profile',
     })
+    // Legacy 'settings' tab alias falls back cleanly to 'profile' after M5 tab consolidation
     expect(
       resolveMemoryPageDeepLink({ agentId: 'atlas', tab: 'settings' }, profiles, 'default'),
     ).toEqual({
       kind: 'agent',
       agentId: 'atlas',
-      tab: 'settings',
+      tab: 'profile',
     })
     expect(
       resolveMemoryPageDeepLink({ agentId: 'nova', kind: 'growth' }, profiles, 'default'),

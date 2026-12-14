@@ -76,6 +76,76 @@ function traceKindLabelKey(kind: ApsisMemoryTraceEventKind): ApsisShellLocaleKey
   }
 }
 
+const TRACE_ACTION_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> = {
+  run_dreaming: 'memoryPage.dreaming.traces.action.run_dreaming',
+  forget_item: 'memoryPage.dreaming.traces.action.forget_item',
+  remember: 'memoryPage.dreaming.traces.action.remember',
+  remember_item: 'memoryPage.dreaming.traces.action.remember',
+  memory_remember: 'memoryPage.dreaming.traces.action.remember',
+  update_item: 'memoryPage.dreaming.traces.action.update_item',
+  update_memory_item: 'memoryPage.dreaming.traces.action.update_item',
+  recall: 'memoryPage.dreaming.traces.action.recall',
+  recall_context: 'memoryPage.dreaming.traces.action.recall',
+  pre_step: 'memoryPage.dreaming.traces.action.recall',
+  pre_step_recall: 'memoryPage.dreaming.traces.action.recall',
+  search: 'memoryPage.dreaming.traces.action.search',
+  consolidate_historical: 'memoryPage.dreaming.traces.action.consolidate_historical',
+  consolidate_historical_sessions: 'memoryPage.dreaming.traces.action.consolidate_historical',
+  export_bundle: 'memoryPage.dreaming.traces.action.export_bundle',
+  memory_export_bundle: 'memoryPage.dreaming.traces.action.export_bundle',
+  import_bundle: 'memoryPage.dreaming.traces.action.import_bundle',
+  memory_import_bundle: 'memoryPage.dreaming.traces.action.import_bundle',
+  delete_session_cascade: 'memoryPage.dreaming.traces.action.delete_session',
+  read: 'memoryPage.dreaming.traces.action.read_file',
+  btw_session_promoted: 'memoryPage.dreaming.traces.action.session_mode',
+  fork_mode_locked: 'memoryPage.dreaming.traces.action.session_mode',
+  fork_readonly_locked: 'memoryPage.dreaming.traces.action.session_mode',
+}
+
+const TRACE_OUTCOME_LABEL_KEYS: Readonly<Record<string, ApsisShellLocaleKey>> = {
+  completed: 'memoryPage.dreaming.traces.outcome.completed',
+  updated: 'memoryPage.dreaming.traces.outcome.updated',
+  updated_degraded: 'memoryPage.dreaming.traces.outcome.updated',
+  exported: 'memoryPage.dreaming.traces.outcome.exported',
+  imported: 'memoryPage.dreaming.traces.outcome.imported',
+  imported_with_reconcile_errors: 'memoryPage.dreaming.traces.outcome.imported',
+  purged: 'memoryPage.dreaming.traces.outcome.purged',
+  readonly: 'memoryPage.dreaming.traces.outcome.readonly',
+  stopped_by_budget: 'memoryPage.dreaming.traces.outcome.budget_stopped',
+  stopped_by_daily_budget: 'memoryPage.dreaming.traces.outcome.budget_stopped',
+  tombstoned: 'memoryPage.dreaming.traces.outcome.tombstoned',
+  skipped: 'memoryPage.dreaming.traces.outcome.skipped',
+  saved: 'memoryPage.dreaming.traces.outcome.saved',
+  deduplicated: 'memoryPage.dreaming.traces.outcome.deduplicated',
+  failed: 'memoryPage.dreaming.traces.outcome.failed',
+  aborted_or_failed: 'memoryPage.dreaming.traces.outcome.failed',
+  hydration_failed: 'memoryPage.dreaming.traces.outcome.failed',
+  error: 'memoryPage.dreaming.traces.outcome.error',
+  hit: 'memoryPage.dreaming.traces.outcome.hit',
+  miss: 'memoryPage.dreaming.traces.outcome.miss',
+}
+
+function formatTraceActionLabel(raw: string, t: ShellTranslate): string {
+  const key = TRACE_ACTION_LABEL_KEYS[raw.trim().toLowerCase()]
+  return key ? t(key) : raw
+}
+
+function formatTraceOutcomeLabel(raw: string, t: ShellTranslate): string {
+  const trimmed = raw.trim()
+  const lower = trimmed.toLowerCase()
+  const exactKey = TRACE_OUTCOME_LABEL_KEYS[lower]
+  if (exactKey) return t(exactKey)
+  const colonIdx = trimmed.indexOf(':')
+  if (colonIdx > 0) {
+    const prefixKey = TRACE_OUTCOME_LABEL_KEYS[trimmed.slice(0, colonIdx).trim().toLowerCase()]
+    const detail = trimmed.slice(colonIdx + 1).trim()
+    if (prefixKey) {
+      return detail ? `${t(prefixKey)} · ${detail}` : t(prefixKey)
+    }
+  }
+  return raw
+}
+
 export interface MemoryMaintenancePanelProps {
   readonly memoryAdapter: SettingsMemorySectionAdapter
   readonly state: SettingsMemoryState
@@ -198,6 +268,7 @@ function PartnerMaintenanceBody({
   // 1. Manual Dreaming + Last Error state
   const [runBusy, setRunBusy] = useState(false)
   const [runError, setRunError] = useState<string | null>(null)
+  const [runNotice, setRunNotice] = useState<NoticeState | null>(null)
   const [clearErrBusy, setClearErrBusy] = useState(false)
 
   // 2. Historical Backfill state
@@ -354,9 +425,62 @@ function PartnerMaintenanceBody({
     if (!memoryEnabled || runBusy || !memoryAdapter.runDreaming) return
     setRunBusy(true)
     setRunError(null)
+    setRunNotice(null)
     try {
-      await memoryAdapter.runDreaming(selectedAgentId)
+      const rawRes = await memoryAdapter.runDreaming(selectedAgentId)
       await loadTraces()
+      if (!mountedRef.current) return
+      const rec =
+        rawRes && typeof rawRes === 'object' ? (rawRes as Record<string, unknown>) : null
+      const num = (key: string): number => (typeof rec?.[key] === 'number' ? (rec[key] as number) : 0)
+      const processed = num('processedSessions')
+      const componentUpdates =
+        num('addedCount') +
+        num('supersededCount') +
+        num('proofIncrementedCount') +
+        num('promotedCount') +
+        num('journalAppendedCount') +
+        num('growthProposalsCount') +
+        num('archivedExpiredCount')
+      const updated =
+        componentUpdates > 0
+          ? componentUpdates
+          : typeof rec?.updatedItemsCount === 'number'
+            ? rec.updatedItemsCount
+            : typeof rec?.appliedOperations === 'number'
+              ? rec.appliedOperations
+              : 0
+      const failedParse = num('failedParseCount')
+      const remainingBacklog = num('remainingBacklogSessions')
+      const stoppedByBudget = rec?.stoppedByTokenBudget === true
+
+      if (processed <= 0) {
+        if (failedParse > 0 || stoppedByBudget || remainingBacklog > 0) {
+          setRunNotice({
+            tone: 'warn',
+            message: t('memoryPage.dreaming.runIncompleteNotice', {
+              remaining: Math.max(remainingBacklog, failedParse),
+            }),
+          })
+        } else {
+          setRunNotice({ tone: 'info', message: t('memoryPage.dreaming.runNoPending') })
+        }
+      } else if (updated > 0) {
+        setRunNotice({
+          tone: 'success',
+          message: t('memoryPage.dreaming.runCompletedWithUpdates', {
+            sessions: processed,
+            updated,
+          }),
+        })
+      } else {
+        setRunNotice({
+          tone: 'info',
+          message: t('memoryPage.dreaming.runCompletedNoChanges', {
+            sessions: processed,
+          }),
+        })
+      }
     } catch (err) {
       if (mountedRef.current) setRunError(formatErrorMessage(err))
     } finally {
@@ -764,6 +888,11 @@ function PartnerMaintenanceBody({
           />
         )}
 
+        {runNotice && (
+          <SettingsBanner tone={runNotice.tone} data-testid="maintenance-run-dreaming-notice">
+            {runNotice.message}
+          </SettingsBanner>
+        )}
         {runError && <SettingsBanner tone="danger">{runError}</SettingsBanner>}
       </SettingsCard>
 
@@ -911,7 +1040,11 @@ function PartnerMaintenanceBody({
                   mono
                   disabled={exportBusy}
                   value={exportDir}
-                  placeholder={t('memoryPage.bundle.dirPlaceholder')}
+                  placeholder={
+                    canPickDir
+                      ? t('memoryPage.bundle.dirPlaceholder')
+                      : t('memoryPage.bundle.dirPlaceholderManual')
+                  }
                   className={css.flexInput}
                   data-testid="bundle-export-dir-input"
                   onChange={e => {
@@ -981,7 +1114,11 @@ function PartnerMaintenanceBody({
                   mono
                   disabled={!memoryEnabled || importBusy}
                   value={importDir}
-                  placeholder={t('memoryPage.bundle.sourceDirPlaceholder')}
+                  placeholder={
+                    canPickDir
+                      ? t('memoryPage.bundle.sourceDirPlaceholder')
+                      : t('memoryPage.bundle.sourceDirPlaceholderManual')
+                  }
                   className={css.flexInput}
                   data-testid="bundle-import-dir-input"
                   onChange={e => {
@@ -1235,8 +1372,16 @@ function PartnerMaintenanceBody({
                     <SettingsBadge tone={trace.kind === 'error' ? 'danger' : 'neutral'}>
                       {t(traceKindLabelKey(trace.kind))}
                     </SettingsBadge>
-                    {trace.action && <code className={css.monoText}>{trace.action}</code>}
-                    {trace.outcome && <span className={css.metaMuted}>{trace.outcome}</span>}
+                    {trace.action && (
+                      <span className={css.metaMuted} title={trace.action}>
+                        {formatTraceActionLabel(trace.action, t)}
+                      </span>
+                    )}
+                    {trace.outcome && (
+                      <span className={css.metaMuted} title={trace.outcome}>
+                        {formatTraceOutcomeLabel(trace.outcome, t)}
+                      </span>
+                    )}
                   </div>
                   <div className={css.inlineActions}>
                     {typeof trace.elapsedMs === 'number' && (

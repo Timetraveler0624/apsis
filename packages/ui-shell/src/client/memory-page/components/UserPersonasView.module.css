@@ -66,6 +66,23 @@
     color: var(--apsis-text-faint);
   }
 
+  .checkboxLabel {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-dim);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .checkbox {
+    margin: 0;
+    accent-color: var(--apsis-link);
+    cursor: pointer;
+  }
+
   .formFooter {
     display: flex;
     align-items: center;

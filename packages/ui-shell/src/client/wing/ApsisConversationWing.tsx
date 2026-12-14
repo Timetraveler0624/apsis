@@ -279,6 +279,7 @@ export interface ApsisConversationWingProps {
   readonly onOpenSubagent?: (sessionId: string) => void
   readonly onOpenMedia?: (item: WingMediaAttachmentItem) => void
   readonly onJumpToHandoffSource?: (fromSessionId: string) => void
+  readonly onOpenPartnerMemory?: () => void
   readonly expandedSections?: Partial<Readonly<Record<WingSectionId, boolean>>>
   readonly onToggleSection?: (sectionId: WingSectionId, expanded: boolean) => void
   /** Reserved Phase 5 `/btw` side-question extension mount point. */
@@ -338,6 +339,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
   onOpenSubagent,
   onOpenMedia,
   onJumpToHandoffSource,
+  onOpenPartnerMemory,
   expandedSections,
   onToggleSection,
   sideQuestionSlot,
@@ -578,24 +580,13 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                       onToggle={() => handleToggleMemoryText(textKey)}
                     />
                     <div className={styles.memoFooter}>
-                      <div className={styles.memoMeta}>
-                        <span>{sourceLabel}</span>
-                        {categoryLabel ? (
-                          <>
-                            <span className={styles.metaSep} aria-hidden="true">
-                              ·
-                            </span>
-                            <span>{categoryLabel}</span>
-                          </>
-                        ) : null}
-                        {item.sinceDate ? (
-                          <>
-                            <span className={styles.metaSep} aria-hidden="true">
-                              ·
-                            </span>
-                            <span>{item.sinceDate}</span>
-                          </>
-                        ) : null}
+                      <div
+                        className={styles.memoMeta}
+                        title={[sourceLabel, categoryLabel, item.sinceDate].filter(Boolean).join(' · ')}
+                      >
+                        <span className={styles.memoMetaText}>
+                          {[sourceLabel, categoryLabel, item.sinceDate].filter(Boolean).join(' · ')}
+                        </span>
                       </div>
                       {canForgetRecalled ? (
                         <div className={styles.forgetActions}>
@@ -615,7 +606,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                                   )
                                 }}
                               >
-                                {t('chat.recall.forgetConfirm')}
+                                {t('wing.section.memoryForgetConfirmShort')}
                               </button>
                               <button
                                 type="button"
@@ -736,24 +727,13 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                         onToggle={() => handleToggleMemoryText(textKey)}
                       />
                       <div className={styles.memoFooter}>
-                        <div className={styles.memoMeta}>
-                          <span>{sourceLabel}</span>
-                          {categoryLabel ? (
-                            <>
-                              <span className={styles.metaSep} aria-hidden="true">
-                                ·
-                              </span>
-                              <span>{categoryLabel}</span>
-                            </>
-                          ) : null}
-                          {item.sinceDate ? (
-                            <>
-                              <span className={styles.metaSep} aria-hidden="true">
-                                ·
-                              </span>
-                              <span>{item.sinceDate}</span>
-                            </>
-                          ) : null}
+                        <div
+                          className={styles.memoMeta}
+                          title={[sourceLabel, categoryLabel, item.sinceDate].filter(Boolean).join(' · ')}
+                        >
+                          <span className={styles.memoMetaText}>
+                            {[sourceLabel, categoryLabel, item.sinceDate].filter(Boolean).join(' · ')}
+                          </span>
                         </div>
                         {onForgetMemory && (
                           <div className={styles.forgetActions}>
@@ -773,7 +753,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                                     )
                                   }}
                                 >
-                                  {t('chat.recall.forgetConfirm')}
+                                  {t('wing.section.memoryForgetConfirmShort')}
                                 </button>
                                 <button
                                   type="button"
@@ -1309,26 +1289,39 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                   data-wing-section={section.id}
                   data-expanded={expanded ? 'true' : 'false'}
                 >
-                  <button
-                    type="button"
-                    id={headerId}
-                    className={styles.sectionHeader}
-                    aria-expanded={expanded}
-                    aria-controls={panelId}
-                    onClick={() => handleToggleSection(section.id)}
-                  >
-                    <span className={styles.sectionHeaderLead}>
-                      {CHEVRON_RIGHT_ICON}
-                      <span className={styles.sectionTitle}>{titleText}</span>
-                    </span>
-                    <span
-                      className={styles.countBadge}
-                      data-wing-badge-count={section.count}
-                      aria-hidden="true"
+                  <div className={styles.sectionHeaderRow}>
+                    <button
+                      type="button"
+                      id={headerId}
+                      className={styles.sectionHeader}
+                      aria-expanded={expanded}
+                      aria-controls={panelId}
+                      onClick={() => handleToggleSection(section.id)}
                     >
-                      {section.count}
-                    </span>
-                  </button>
+                      <span className={styles.sectionHeaderLead}>
+                        {CHEVRON_RIGHT_ICON}
+                        <span className={styles.sectionTitle}>{titleText}</span>
+                      </span>
+                      <span
+                        className={styles.countBadge}
+                        data-wing-badge-count={section.count}
+                        aria-hidden="true"
+                      >
+                        {section.count}
+                      </span>
+                    </button>
+                    {section.id === 'memory' && onOpenPartnerMemory && (
+                      <button
+                        type="button"
+                        className={styles.sectionManageBtn}
+                        title={t('wing.section.memoryManageTitle')}
+                        data-wing-action="manage-memory"
+                        onClick={onOpenPartnerMemory}
+                      >
+                        {t('wing.section.memoryManage')}
+                      </button>
+                    )}
+                  </div>
 
                   {expanded && (
                     <div

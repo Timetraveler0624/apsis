@@ -186,7 +186,16 @@
     border-top: var(--apsis-line-width) solid var(--apsis-line-1);
   }
 
+  .sectionHeaderRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
   .sectionHeader {
+    flex: 1 1 auto;
+    min-width: 0;
     appearance: none;
     border: 0;
     margin: 0;
@@ -263,6 +272,35 @@
     align-items: center;
     justify-content: center;
     flex: none;
+  }
+
+  .sectionManageBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-faint);
+    cursor: pointer;
+    flex: none;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .sectionManageBtn:hover,
+  .sectionManageBtn:focus-visible {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-dim);
+  }
+
+  .sectionManageBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
   }
 
   .sectionPanel {
@@ -372,12 +410,20 @@
 
   .memoMeta {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: var(--apsis-space-1);
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-faint);
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .memoMetaText {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     min-width: 0;
   }
 

@@ -32,6 +32,7 @@ import { MemoryBrowserTab } from './MemoryBrowserTab.js'
 import {
   AgentAvatarBadge,
   formatErrorMessage,
+  MemoryConfirmModal,
   useMemoryPageState,
   useMemoryPageTranslator,
 } from './MemoryPageShared.js'
@@ -62,7 +63,6 @@ const NULL_SNAP = (): MemoryPageDeepLinkEnvelope | null => null
 const TAB_LABEL_KEYS: Readonly<Record<MemoryPageTab, ApsisShellLocaleKey>> = {
   profile: 'memoryPage.tab.profile',
   memories: 'memoryPage.tab.memories',
-  settings: 'memoryPage.tab.settings',
 }
 
 const SAFE_APSIS_VAR_RE = /^var\(--apsis-[a-z0-9-]+\)$/i
@@ -93,8 +93,6 @@ export function ApsisMemoryPage({
   const state = useMemoryPageState(adapter)
   const t = useMemoryPageTranslator(adapter, explicitT)
 
-  usePageEscapeToClose(onClose)
-
   const subscribeDeepLink = useCallback(
     (listener: () => void) => (deepLink ? deepLink.subscribe(listener) : NOOP_SUB()),
     [deepLink],
@@ -122,7 +120,19 @@ export function ApsisMemoryPage({
     if (!deepLinkSnap) return
     if (deepLinkSnap.seq !== lastDeepLinkSeqRef.current) {
       lastDeepLinkSeqRef.current = deepLinkSnap.seq
-      setSelection(resolveMemoryPageDeepLink(deepLinkSnap.target, state.profiles, state.activeAgentId))
+      const nextSelection = resolveMemoryPageDeepLink(
+        deepLinkSnap.target,
+        state.profiles,
+        state.activeAgentId,
+      )
+      if (activeViewDirtyRef.current) {
+        setPendingNavAction(() => () => {
+          setActiveViewDirty(false)
+          setSelection(nextSelection)
+        })
+      } else {
+        setSelection(nextSelection)
+      }
     }
     if (deepLinkSnap.seq !== lastConsumedDeepLinkSeqRef.current) {
       lastConsumedDeepLinkSeqRef.current = deepLinkSnap.seq
@@ -134,6 +144,15 @@ export function ApsisMemoryPage({
     readonly agentId: string
     readonly message: string
   } | null>(null)
+  const [createdNotice, setCreatedNotice] = useState<{
+    readonly agentId: string
+    readonly name: string
+  } | null>(null)
+  const [activeViewDirty, setActiveViewDirty] = useState(false)
+  const activeViewDirtyRef = useRef(false)
+  activeViewDirtyRef.current = activeViewDirty
+  const [pendingNavAction, setPendingNavAction] = useState<(() => void) | null>(null)
+  const detailPaneRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!pendingAvatarWarning) return
@@ -141,6 +160,38 @@ export function ApsisMemoryPage({
       setPendingAvatarWarning(null)
     }
   }, [selection, pendingAvatarWarning])
+
+  useEffect(() => {
+    if (!createdNotice) return
+    if (selection.kind !== 'agent' || selection.agentId !== createdNotice.agentId) {
+      setCreatedNotice(null)
+      return
+    }
+    const timer = setTimeout(() => {
+      setCreatedNotice(prev => (prev === createdNotice ? null : prev))
+    }, 3500)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [selection, createdNotice])
+
+  // Always reset detail pane scroll position to top when switching partner, tab, or view
+  useEffect(() => {
+    if (detailPaneRef.current) {
+      detailPaneRef.current.scrollTop = 0
+    }
+  }, [selection])
+
+  const requestNavigate = useCallback(
+    (action: () => void) => {
+      if (activeViewDirty) {
+        setPendingNavAction(() => action)
+        return
+      }
+      action()
+    },
+    [activeViewDirty],
+  )
 
   // Keep selected agent valid if the roster changes (e.g. deleted from another window or refresh)
   useEffect(() => {
@@ -214,46 +265,77 @@ export function ApsisMemoryPage({
     [state.activeUserPersonaId, state.userPersonas],
   )
 
-  const handleSelectAgent = useCallback((agentId: string) => {
-    setSelection(prev => ({
-      kind: 'agent',
-      agentId,
-      tab: prev.kind !== 'agent' || prev.agentId !== agentId ? 'profile' : prev.tab,
-    }))
-  }, [])
+  const handleSelectAgent = useCallback(
+    (agentId: string) => {
+      if (selection.kind === 'agent' && selection.agentId === agentId) return
+      requestNavigate(() => {
+        setActiveViewDirty(false)
+        setSelection({ kind: 'agent', agentId, tab: 'profile' })
+      })
+    },
+    [requestNavigate, selection],
+  )
 
-  const handleSelectTab = useCallback((tab: MemoryPageTab) => {
-    setSelection(prev =>
-      prev.kind === 'agent'
-        ? { kind: 'agent', agentId: prev.agentId, tab }
-        : { kind: 'agent', agentId: fallbackAgentId, tab },
-    )
-  }, [fallbackAgentId])
+  const handleSelectTab = useCallback(
+    (tab: MemoryPageTab) => {
+      if (selection.kind === 'agent' && selection.tab === tab) return
+      requestNavigate(() => {
+        setActiveViewDirty(false)
+        setSelection(prev =>
+          prev.kind === 'agent'
+            ? { kind: 'agent', agentId: prev.agentId, tab }
+            : { kind: 'agent', agentId: fallbackAgentId, tab },
+        )
+      })
+    },
+    [fallbackAgentId, requestNavigate, selection],
+  )
 
   const handleAgentDeleted = useCallback(
     (nextFallbackId: string) => {
       const targetId = nextFallbackId.trim() || fallbackAgentId
+      setActiveViewDirty(false)
       setSelection({ kind: 'agent', agentId: targetId, tab: 'profile' })
     },
     [fallbackAgentId],
   )
 
   const handleAgentCreated = useCallback(
-    (newAgentId: string, meta?: { readonly avatarError?: string }) => {
+    (newAgentId: string, meta?: { readonly displayName?: string; readonly avatarError?: string }) => {
       const avatarError = meta?.avatarError?.trim()
       if (avatarError) {
         setPendingAvatarWarning({ agentId: newAgentId, message: avatarError })
       } else {
         setPendingAvatarWarning(null)
       }
+      setCreatedNotice({
+        agentId: newAgentId,
+        name: meta?.displayName?.trim() || newAgentId,
+      })
+      setActiveViewDirty(false)
       setSelection({ kind: 'agent', agentId: newAgentId, tab: 'profile' })
     },
     [],
   )
 
   const handleCancelCreate = useCallback(() => {
-    setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'profile' })
-  }, [fallbackAgentId])
+    requestNavigate(() => {
+      setActiveViewDirty(false)
+      setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'profile' })
+    })
+  }, [fallbackAgentId, requestNavigate])
+
+  const handleRequestClose = useCallback(() => {
+    if (!onClose) return
+    requestNavigate(() => {
+      setActiveViewDirty(false)
+      onClose()
+    })
+  }, [onClose, requestNavigate])
+
+  usePageEscapeToClose(
+    onClose && pendingNavAction === null ? handleRequestClose : undefined,
+  )
 
   return (
     <div
@@ -327,7 +409,13 @@ export function ApsisMemoryPage({
                 css.createNavBtn,
                 selection.kind === 'create-agent' && css.navItemActive,
               )}
-              onClick={() => setSelection({ kind: 'create-agent' })}
+              onClick={() => {
+                if (selection.kind === 'create-agent') return
+                requestNavigate(() => {
+                  setActiveViewDirty(false)
+                  setSelection({ kind: 'create-agent' })
+                })
+              }}
             >
               <svg
                 className={css.navIcon}
@@ -361,7 +449,13 @@ export function ApsisMemoryPage({
                   : t('memoryPage.identities.noDefaultNote')
               }
               className={cx(css.navItem, selection.kind === 'user-personas' && css.navItemActive)}
-              onClick={() => setSelection({ kind: 'user-personas' })}
+              onClick={() => {
+                if (selection.kind === 'user-personas') return
+                requestNavigate(() => {
+                  setActiveViewDirty(false)
+                  setSelection({ kind: 'user-personas' })
+                })
+              }}
             >
               {activeUserPersona ? (
                 <AgentAvatarBadge
@@ -385,9 +479,13 @@ export function ApsisMemoryPage({
                 </svg>
               )}
               <span className={css.agentName}>
-                {activeUserPersona ? activeUserPersona.displayName : t('memoryPage.nav.identities')}
+                {activeUserPersona
+                  ? activeUserPersona.displayName
+                  : state.userPersonas.length > 0
+                    ? state.userPersonas[0]!.displayName
+                    : t('memoryPage.nav.identities')}
               </span>
-              {!activeUserPersona && state.userPersonas.length > 0 && (
+              {!activeUserPersona && state.userPersonas.length > 1 && (
                 <span className={css.navCountPill} data-testid="memory-nav-identities-count">
                   {state.userPersonas.length}
                 </span>
@@ -403,7 +501,13 @@ export function ApsisMemoryPage({
             data-testid="memory-nav-shared"
             data-active={selection.kind === 'shared' ? 'true' : 'false'}
             className={cx(css.navItem, selection.kind === 'shared' && css.navItemActive)}
-            onClick={() => setSelection({ kind: 'shared' })}
+            onClick={() => {
+              if (selection.kind === 'shared') return
+              requestNavigate(() => {
+                setActiveViewDirty(false)
+                setSelection({ kind: 'shared' })
+              })
+            }}
           >
             <svg
               className={css.navIcon}
@@ -424,7 +528,7 @@ export function ApsisMemoryPage({
       </aside>
 
       {/* Right Detail Pane */}
-      <main className={css.detailPane}>
+      <main ref={detailPaneRef} className={css.detailPane}>
         <div className={cx(css.detailInner, onClose && css.detailInnerWithClose)}>
           {toggleError && (
             <SettingsBanner tone="danger" data-testid="memory-page-toggle-error">
@@ -524,10 +628,28 @@ export function ApsisMemoryPage({
                     adapter={adapter}
                     agentId={selection.agentId}
                     t={t}
+                    onDirtyChange={setActiveViewDirty}
                   />
                 )}
                 {selection.tab === 'profile' && (
                   <>
+                    {createdNotice && createdNotice.agentId === selection.agentId && (
+                      <SettingsBanner
+                        tone="success"
+                        data-testid="memory-page-created-notice"
+                        action={
+                          <SettingsButton
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setCreatedNotice(null)}
+                          >
+                            {t('memoryPage.memories.dismissNotice')}
+                          </SettingsButton>
+                        }
+                      >
+                        {t('agentProfile.create.createdNotice', { name: createdNotice.name })}
+                      </SettingsBanner>
+                    )}
                     {pendingAvatarWarning &&
                       pendingAvatarWarning.agentId === selection.agentId && (
                         <SettingsBanner
@@ -559,27 +681,19 @@ export function ApsisMemoryPage({
                       key={`${selection.agentId}:profile`}
                       adapter={adapter}
                       agentId={selection.agentId}
-                      section="profile"
                       t={t}
                       onAgentDeleted={handleAgentDeleted}
+                      onDirtyChange={setActiveViewDirty}
                     />
                   </>
-                )}
-                {selection.tab === 'settings' && (
-                  <AgentProfileTab
-                    key={`${selection.agentId}:settings`}
-                    adapter={adapter}
-                    agentId={selection.agentId}
-                    section="settings"
-                    t={t}
-                    onAgentDeleted={handleAgentDeleted}
-                  />
                 )}
               </div>
             </>
           )}
 
-          {selection.kind === 'user-personas' && <UserPersonasView adapter={adapter} t={t} />}
+          {selection.kind === 'user-personas' && (
+            <UserPersonasView adapter={adapter} t={t} onDirtyChange={setActiveViewDirty} />
+          )}
 
           {selection.kind === 'create-agent' && (
             <AgentCreateView
@@ -587,10 +701,17 @@ export function ApsisMemoryPage({
               t={t}
               onCreated={handleAgentCreated}
               onCancel={handleCancelCreate}
+              onDirtyChange={setActiveViewDirty}
             />
           )}
 
-          {selection.kind === 'shared' && <SharedMaintenanceView adapter={adapter} t={t} />}
+          {selection.kind === 'shared' && (
+            <SharedMaintenanceView
+              adapter={adapter}
+              t={t}
+              onDirtyChange={setActiveViewDirty}
+            />
+          )}
         </div>
       </main>
 
@@ -598,10 +719,27 @@ export function ApsisMemoryPage({
         <ApsisPageCloseButton
           className={css.pageCloseSlot}
           label={t('memoryPage.backToChat')}
-          onClose={onClose}
+          onClose={handleRequestClose}
           data-testid="memory-page-close"
         />
       )}
+
+      <MemoryConfirmModal
+        open={pendingNavAction !== null}
+        title={t('memoryPage.common.unsavedTitle')}
+        description={t('memoryPage.common.unsavedDesc')}
+        confirmLabel={t('memoryPage.common.unsavedDiscard')}
+        cancelLabel={t('memoryPage.common.unsavedStay')}
+        confirmVariant="danger"
+        data-testid="memory-page-unsaved-modal"
+        onCancel={() => setPendingNavAction(null)}
+        onConfirm={() => {
+          const next = pendingNavAction
+          setPendingNavAction(null)
+          setActiveViewDirty(false)
+          next?.()
+        }}
+      />
     </div>
   )
 }

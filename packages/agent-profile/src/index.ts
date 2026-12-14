@@ -1486,30 +1486,56 @@ export function apply(ctx: Context, config: Config = {}): void {
     frozenModeGuidanceBySession.delete(sid)
     persistedFrozenModeGuidanceSessions.delete(sid)
 
+    const isGroup = isSharedGroupSession(session)
+    // Capture ownership BEFORE any await so concurrent bindSessionToAgent never misattributes this mode switch
+    const initialBoundAgentId = isGroup ? null : resolveAgentIdForSession(session)
+
+    const persistModeForSessionAgent = (modeKind: SessionModeKind): void => {
+      if (isGroup || !initialBoundAgentId) return
+      if (modeKind !== 'chat' && modeKind !== 'task') return
+      try {
+        if (resolveAgentIdForSession(session) !== initialBoundAgentId) return
+        const currentProfile = store.getProfile(initialBoundAgentId)
+        if (currentProfile && currentProfile.defaultMode !== modeKind) {
+          store.updateProfile(initialBoundAgentId, { defaultMode: modeKind })
+        }
+      } catch {
+        // Best-effort preference persistence; never fail mode switching
+      }
+    }
+
     const presetsSvc = getPresetsSvc()
     if (presetsSvc && liveAgent) {
       const committed = await presetsSvc.select(liveAgent, targetPresetId)
+      const committedKind = classifyPresetModeKind(committed)
+      persistModeForSessionAgent(committedKind)
       await refreshPresetsCache()
       emitChange()
       return {
         sessionId: sid,
         presetId: committed,
-        modeKind: classifyPresetModeKind(committed),
+        modeKind: committedKind,
       }
     }
 
+    let appendedOk = true
     if (typeof (session as { append?: unknown }).append === 'function') {
       try {
         session.append('agent-preset/selected', { agentPreset: targetPresetId })
       } catch {
-        // Stub session without full event map
+        // Stub session without full event map or failed write: do not persist partner defaultMode
+        appendedOk = false
       }
+    }
+    const targetKind = classifyPresetModeKind(targetPresetId)
+    if (appendedOk) {
+      persistModeForSessionAgent(targetKind)
     }
     emitChange()
     return {
       sessionId: sid,
       presetId: targetPresetId,
-      modeKind: classifyPresetModeKind(targetPresetId),
+      modeKind: targetKind,
     }
   }
 

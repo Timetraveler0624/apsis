@@ -2934,11 +2934,70 @@ describe('M4 Memory Settings Consolidation & Maintenance Panel', () => {
       expect(panel.textContent).not.toContain('墓碑')
       expect(panel.textContent).toContain('已遗忘记录')
 
-      // Traces must be sorted newest-first (recall_context is 10m ago, run_dreaming is 45m ago)
+      // Traces must be sorted newest-first and display localized action/outcome labels (raw names preserved in title)
       const firstTrace = panel.querySelector('[data-testid="maintenance-trace-row-0"]')!
       const secondTrace = panel.querySelector('[data-testid="maintenance-trace-row-1"]')!
-      expect(firstTrace.textContent).toContain('recall_context')
-      expect(secondTrace.textContent).toContain('run_dreaming')
+      expect(firstTrace.textContent).toContain(tZh('memoryPage.dreaming.traces.action.recall'))
+      expect(secondTrace.textContent).toContain(
+        tZh('memoryPage.dreaming.traces.action.run_dreaming'),
+      )
+      expect(secondTrace.textContent).toContain(
+        tZh('memoryPage.dreaming.traces.outcome.completed'),
+      )
+      expect(firstTrace.querySelector('[title="recall_context"]')).not.toBeNull()
+      expect(secondTrace.querySelector('[title="run_dreaming"]')).not.toBeNull()
+
+      // Manual runDreaming surfaces explicit feedback banner across real backend result shapes (#17)
+      const runDreamingSpy = vi
+        .spyOn(adapter.memory, 'runDreaming')
+        .mockResolvedValueOnce({
+          processedSessions: 0,
+          addedCount: 0,
+          supersededCount: 0,
+          failedParseCount: 0,
+          remainingBacklogSessions: 0,
+          refreshedDerivedPages: [],
+        })
+        .mockResolvedValueOnce({
+          processedSessions: 1,
+          addedCount: 2,
+          supersededCount: 1,
+          proofIncrementedCount: 0,
+          promotedCount: 0,
+          journalAppendedCount: 0,
+          growthProposalsCount: 0,
+          archivedExpiredCount: 0,
+          refreshedDerivedPages: [],
+        })
+        .mockResolvedValueOnce({
+          processedSessions: 0,
+          addedCount: 0,
+          failedParseCount: 1,
+          remainingBacklogSessions: 2,
+          refreshedDerivedPages: [],
+        })
+      await act(async () => {
+        container.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(runDreamingSpy).toHaveBeenCalledTimes(1)
+      expect(panel.textContent).toContain(tZh('memoryPage.dreaming.runNoPending'))
+
+      await act(async () => {
+        container.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(panel.textContent).toContain(
+        tZh('memoryPage.dreaming.runCompletedWithUpdates', { sessions: 1, updated: 3 }),
+      )
+
+      await act(async () => {
+        container.querySelector('[data-testid="maintenance-run-dreaming-btn"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(panel.textContent).toContain(
+        tZh('memoryPage.dreaming.runIncompleteNotice', { remaining: 2 }),
+      )
 
       // Toggle global memory OFF -> disables embedding backend select AND reflects paused state in maintenance
       await act(async () => {

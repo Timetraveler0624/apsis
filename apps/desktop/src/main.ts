@@ -23,6 +23,7 @@ import {
   computeNextZoomFactor,
   createActiveNotificationTracker,
   createDesktopDirectoryPickerIpcHandler,
+  createDesktopFilePickerIpcHandler,
   createDesktopHotkeyManager,
   createDesktopNavigationBridge,
   createDesktopSaveTextFileIpcHandler,
@@ -44,6 +45,7 @@ import {
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_PICK_FILE_CHANNEL,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
@@ -75,6 +77,7 @@ export {
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
   DESKTOP_PEEK_NAV_CHANNEL,
   DESKTOP_PICK_DIRECTORY_CHANNEL,
+  DESKTOP_PICK_FILE_CHANNEL,
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
@@ -730,6 +733,39 @@ async function bootstrapDesktop(): Promise<void> {
     directoryPickerHandler.handle(event, rawOptions),
   )
 
+  const filePickerHandler = createDesktopFilePickerIpcHandler({
+    isTrustedSender: (event) =>
+      isTrustedMainFrameSender(event as Electron.IpcMainInvokeEvent),
+    isWindowAvailable: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+    showOpenDialog: async (dialogOptions) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        throw new Error('Main window is not available.')
+      }
+      const res = await dialog.showOpenDialog(mainWindow, {
+        properties: [...dialogOptions.properties],
+        ...(dialogOptions.title !== undefined ? { title: dialogOptions.title } : {}),
+        ...(dialogOptions.defaultPath !== undefined ? { defaultPath: dialogOptions.defaultPath } : {}),
+        ...(dialogOptions.buttonLabel !== undefined ? { buttonLabel: dialogOptions.buttonLabel } : {}),
+        ...(dialogOptions.filters !== undefined
+          ? {
+              filters: dialogOptions.filters.map(f => ({
+                name: f.name,
+                extensions: [...f.extensions],
+              })),
+            }
+          : {}),
+      })
+      return {
+        canceled: res.canceled,
+        filePaths: res.filePaths,
+      }
+    },
+  })
+
+  ipcMain.handle(DESKTOP_PICK_FILE_CHANNEL, (event, rawOptions: unknown) =>
+    filePickerHandler.handle(event, rawOptions),
+  )
+
   const saveTextFileHandler = createDesktopSaveTextFileIpcHandler({
     isTrustedSender: (event) =>
       isTrustedMainFrameSender(event as Electron.IpcMainInvokeEvent),
@@ -1067,6 +1103,7 @@ async function bootstrapDesktop(): Promise<void> {
         initial,
         invalidRejected: invalidRes && invalidRes.ok === false && typeof invalidRes.error === 'string',
         hasPickDirectory: typeof api.pickDirectory === 'function',
+        hasPickFile: typeof api.pickFile === 'function',
         hasSaveTextFile: typeof api.saveTextFile === 'function',
         hasWriteClipboardText: typeof api.writeClipboardText === 'function',
         invalidSaveRejected: invalidSaveRes && invalidSaveRes.ok === false,
@@ -1091,6 +1128,7 @@ async function bootstrapDesktop(): Promise<void> {
       initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
       invalidRejected?: boolean
       hasPickDirectory?: boolean
+      hasPickFile?: boolean
       hasSaveTextFile?: boolean
       hasWriteClipboardText?: boolean
       invalidSaveRejected?: boolean

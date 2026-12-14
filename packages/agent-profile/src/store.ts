@@ -246,6 +246,31 @@ export function assertSafeUserPersonaSlug(raw: string): string {
   return trimmed
 }
 
+function generateSafeAgentSlug(displayName: string, existingIds: ReadonlySet<string>): string {
+  const stem = displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  const reserved = new Set(['default', 'shared'])
+  const baseIsValid =
+    stem.length > 0 &&
+    SAFE_AGENT_SLUG_RE.test(stem) &&
+    !isWindowsReservedDeviceName(stem) &&
+    !reserved.has(stem)
+  if (baseIsValid && !existingIds.has(stem)) {
+    return assertSafeAgentSlug(stem)
+  }
+  const prefix = baseIsValid ? stem : 'agent'
+  for (let i = 0; i < 32; i += 1) {
+    const candidate = `${prefix}-${randomBytes(3).toString('hex')}`
+    if (!existingIds.has(candidate) && SAFE_AGENT_SLUG_RE.test(candidate)) {
+      return assertSafeAgentSlug(candidate)
+    }
+  }
+  return assertSafeAgentSlug(`agent-${String(Date.now())}-${randomBytes(2).toString('hex')}`)
+}
+
 function generateSafeUserPersonaSlug(displayName: string, existingIds: ReadonlySet<string>): string {
   const stem = displayName
     .toLowerCase()
@@ -1797,24 +1822,46 @@ export class AgentProfileStore {
     return found
   }
 
-  createProfile(input: CreateAgentProfileInput): AgentProfileRecord {
-    const agentId = assertSafeAgentSlug(input.agentId)
-    this.assertWritable()
-    const state = this.ensureBootstrapped()
-    if (state.profiles.some(p => p.agentId === agentId)) {
-      throw new AgentProfileError(
-        `Agent profile "${agentId}" already exists (agentId is immutable; use updateProfile to edit metadata).`,
-        'APSIS_AGENT_CONFLICT',
-        409,
-      )
+  private collectOccupiedAutoSlugIds(state: PersistedAgentProfilesFile): Set<string> {
+    const occupied = new Set<string>(state.profiles.map(p => p.agentId.toLowerCase()))
+    const scanDirs = [this.agentsRootDir, join(this.dshHomeDir, 'memory', 'agents')]
+    for (const dir of scanDirs) {
+      try {
+        if (!existsSync(dir)) continue
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory()) {
+            occupied.add(entry.name.toLowerCase())
+          }
+        }
+      } catch {
+        // Best-effort directory scan; never block creation on unreadable sibling dirs
+      }
     }
+    return occupied
+  }
 
+  createProfile(input: CreateAgentProfileInput): AgentProfileRecord {
     const displayName = input.displayName.trim().slice(0, 80)
     if (!displayName) {
       throw new AgentProfileError(
         'displayName must be a non-empty string.',
         'APSIS_AGENT_BAD_REQUEST',
         400,
+      )
+    }
+
+    this.assertWritable()
+    const state = this.ensureBootstrapped()
+    const existingIds = new Set(state.profiles.map(p => p.agentId))
+    const rawAgentId = typeof input.agentId === 'string' ? input.agentId.trim() : ''
+    const agentId = rawAgentId
+      ? assertSafeAgentSlug(rawAgentId)
+      : generateSafeAgentSlug(displayName, this.collectOccupiedAutoSlugIds(state))
+    if (existingIds.has(agentId)) {
+      throw new AgentProfileError(
+        `Agent profile "${agentId}" already exists (agentId is immutable; use updateProfile to edit metadata).`,
+        'APSIS_AGENT_CONFLICT',
+        409,
       )
     }
 

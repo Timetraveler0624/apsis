@@ -15,18 +15,14 @@ import {
   SettingsBadge,
   SettingsBanner,
   SettingsButton,
-  SettingsCard,
   SettingsDisclosure,
   SettingsEmptyState,
   SettingsInput,
-  SettingsRow,
-  SettingsSectionHeader,
   SettingsSegment,
   SettingsSelect,
-  SettingsToggle,
-  settingsControlsCss,
   type SettingsBadgeProps,
 } from '../../settings/components/SettingsControls.js'
+import type { ApsisDesktopBridgeLike } from '../../settings/types.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
@@ -39,7 +35,6 @@ import {
 import {
   hasAgentsMdOverlapWarning,
   normalizePersonaStatus,
-  type ApsisAgentDefaultMode,
   type ApsisAgentProfileSummaryLike,
   type ApsisGrowthProposalSummaryLike,
   type ApsisManagedPersonaVersionDetailLike,
@@ -49,19 +44,16 @@ import {
   type ApsisModelRouteConfigLike,
   type ApsisPersonaStatusState,
   type ApsisPersonaVersionBackupSummaryLike,
-  type ApsisSkillFilterLike,
   type ApsisUpdateAgentProfileInputLike,
 } from '../types.js'
 import css from './AgentProfileTab.module.css'
 
-export type AgentProfileSectionMode = 'profile' | 'settings' | 'all'
-
 export interface AgentProfileTabProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly agentId: string
-  readonly section?: AgentProfileSectionMode
   readonly t: ShellTranslate
   readonly onAgentDeleted?: (fallbackAgentId: string) => void
+  readonly onDirtyChange?: (dirty: boolean) => void
 }
 
 const MAX_HOME_GREETING_LENGTH = 160
@@ -117,22 +109,6 @@ function parseModelRoute(serialized: string): ApsisModelRouteConfigLike | null {
   const model = serialized.slice(sepIdx + MODEL_VALUE_SEPARATOR.length).trim()
   if (!provider || !model) return null
   return { provider, model }
-}
-
-function parseSkillList(raw: string): readonly string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const part of raw.split(/[,，\n]/)) {
-    const trimmed = part.trim()
-    if (!trimmed || seen.has(trimmed)) continue
-    seen.add(trimmed)
-    out.push(trimmed)
-  }
-  return out
-}
-
-function formatSkillList(list: readonly string[] | undefined): string {
-  return list && list.length > 0 ? list.join(', ') : ''
 }
 
 function formatActionError(err: unknown, t: ShellTranslate): string {
@@ -208,31 +184,12 @@ function versionReasonLabelKey(reason: ApsisManagedPersonaVersionReason): ApsisS
   }
 }
 
-function modeKindLabelKey(modeKind: string): ApsisShellLocaleKey {
-  switch (modeKind) {
-    case 'chat':
-      return 'chat.mode.chat'
-    case 'task':
-      return 'chat.mode.task'
-    case 'creator':
-      return 'chat.mode.creator'
-    case 'custom':
-      return 'chat.mode.custom'
-    default:
-      return 'chat.mode.legacy'
-  }
-}
-
 interface ProfileFormBaseline {
   readonly displayName: string
   readonly bio: string
   readonly homeGreeting: string
   readonly accentColor: string
-  readonly defaultMode: ApsisAgentDefaultMode
-  readonly defaultWorkspace: string
   readonly primaryModelKey: string
-  readonly chatAllowedSkills: string
-  readonly blockedSkills: string
 }
 
 function extractProfileBaseline(profile: ApsisAgentProfileSummaryLike): ProfileFormBaseline {
@@ -241,11 +198,7 @@ function extractProfileBaseline(profile: ApsisAgentProfileSummaryLike): ProfileF
     bio: (profile.bio ?? '').trim(),
     homeGreeting: sanitizeHomeGreeting(profile.homeGreeting ?? '').trim(),
     accentColor: (profile.accentColor ?? '').trim().toUpperCase(),
-    defaultMode: profile.defaultMode ?? 'task',
-    defaultWorkspace: (profile.defaultWorkspace ?? '').trim(),
     primaryModelKey: serializeModelRoute(profile.primaryModel),
-    chatAllowedSkills: parseSkillList(formatSkillList(profile.skillFilter?.chatAllowedSkills)).join(','),
-    blockedSkills: parseSkillList(formatSkillList(profile.skillFilter?.blockedSkills)).join(','),
   }
 }
 
@@ -255,11 +208,7 @@ function baselinesEqual(a: ProfileFormBaseline, b: ProfileFormBaseline): boolean
     a.bio === b.bio &&
     a.homeGreeting === b.homeGreeting &&
     a.accentColor === b.accentColor &&
-    a.defaultMode === b.defaultMode &&
-    a.defaultWorkspace === b.defaultWorkspace &&
-    a.primaryModelKey === b.primaryModelKey &&
-    a.chatAllowedSkills === b.chatAllowedSkills &&
-    a.blockedSkills === b.blockedSkills
+    a.primaryModelKey === b.primaryModelKey
   )
 }
 
@@ -287,12 +236,10 @@ function mergeUpdatedProfilePreservingStatus(
 export function AgentProfileTab({
   adapter,
   agentId,
-  section = 'all',
   t,
   onAgentDeleted,
+  onDirtyChange,
 }: AgentProfileTabProps): ReactNode {
-  const showProfileSections = section === 'profile' || section === 'all'
-  const showSettingsSections = section === 'settings' || section === 'all'
   const state = useSyncExternalStore(
     adapter.state.subscribe,
     adapter.state.getSnapshot,
@@ -309,7 +256,10 @@ export function AgentProfileTab({
     [state.profiles, agentId],
   )
 
-  // Loaded profile & persona state
+  const desktopBridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
+  const canPickFile = typeof desktopBridge?.pickFile === 'function'
+
+  // Loaded profile & baseline
   const [loadedProfile, setLoadedProfile] = useState<ApsisAgentProfileSummaryLike | null>(null)
   const [detailLoadedForAgentId, setDetailLoadedForAgentId] = useState<string | null>(null)
   const [profileBaseline, setProfileBaseline] = useState<ProfileFormBaseline | null>(null)
@@ -317,27 +267,24 @@ export function AgentProfileTab({
   const [loadingProfile, setLoadingProfile] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
 
-  // Section 1 & 2 editable drafts
+  // Editable profile drafts
   const [displayNameDraft, setDisplayNameDraft] = useState('')
   const [bioDraft, setBioDraft] = useState('')
   const [homeGreetingDraft, setHomeGreetingDraft] = useState('')
   const [accentDraft, setAccentDraft] = useState('')
-  const [defaultModeDraft, setDefaultModeDraft] = useState<ApsisAgentDefaultMode>('task')
-  const [defaultWorkspaceDraft, setDefaultWorkspaceDraft] = useState('')
   const [primaryModelKeyDraft, setPrimaryModelKeyDraft] = useState('')
-  const [chatAllowedSkillsDraft, setChatAllowedSkillsDraft] = useState('')
-  const [blockedSkillsDraft, setBlockedSkillsDraft] = useState('')
 
   // Avatar state
   const [avatarImgFailed, setAvatarImgFailed] = useState(false)
   const [avatarError, setAvatarError] = useState<string | null>(null)
 
-  // Section 3 persona & version history state
+  // Persona & history state
   const [personaTrackTab, setPersonaTrackTab] = useState<'managed' | 'external'>('managed')
   const [savedPersonaContent, setSavedPersonaContent] = useState('')
   const [personaDraft, setPersonaDraft] = useState('')
   const [externalPathDraft, setExternalPathDraft] = useState('')
-  const [copyCachedToManaged, setCopyCachedToManaged] = useState(true)
+  const [copyCachedToManaged, setCopyCachedToManaged] = useState(false)
+  const [pickingFile, setPickingFile] = useState(false)
   const [versions, setVersions] = useState<readonly ApsisManagedPersonaVersionSummaryLike[]>([])
   const [versionsLoading, setVersionsLoading] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -347,57 +294,21 @@ export function AgentProfileTab({
   const [loadingVersionDetail, setLoadingVersionDetail] = useState(false)
   const [confirmRollbackVersionId, setConfirmRollbackVersionId] = useState<string | null>(null)
 
-  // Lightweight AI persona growth suggestions banner (shown on `profile` ONLY when >= 1 pending agent_to_user item)
+  // AI persona suggestions banner (hidden when 0)
   const [suggestionsExpanded, setSuggestionsExpanded] = useState(false)
   const [growthBackups, setGrowthBackups] = useState<readonly ApsisPersonaVersionBackupSummaryLike[]>([])
   const [confirmRollbackGrowthId, setConfirmRollbackGrowthId] = useState<string | null>(null)
 
-  // Section 4 custom bundle rollback confirmation
-  const [confirmRollbackBackupId, setConfirmRollbackBackupId] = useState<string | null>(null)
-
-  // Section 5 danger zone delete confirmation
+  // Danger zone delete confirmation
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
   const [deleteConfirmSlug, setDeleteConfirmSlug] = useState('')
 
-  // Operation feedback & busy locks
+  // Busy & feedback state
   const [busyAction, setBusyAction] = useState<string | null>(null)
-  const [togglingTriggerIds, setTogglingTriggerIds] = useState<ReadonlySet<string>>(
-    () => new Set<string>(),
-  )
-  const [triggerToggleError, setTriggerToggleError] = useState<string | null>(null)
-
-  useEffect(() => {
-    setTriggerToggleError(null)
-  }, [agentId])
-
-  const handleTogglePartnerTrigger = useCallback(
-    async (ruleId: string, nextEnabled: boolean) => {
-      if (!adapter.toggleTriggerRule) return
-      setTriggerToggleError(null)
-      setTogglingTriggerIds(prev => {
-        const next = new Set(prev)
-        next.add(ruleId)
-        return next
-      })
-      try {
-        await adapter.toggleTriggerRule(ruleId, nextEnabled)
-      } catch (err) {
-        setTriggerToggleError(formatActionError(err, t))
-      } finally {
-        setTogglingTriggerIds(prev => {
-          if (!prev.has(ruleId)) return prev
-          const next = new Set(prev)
-          next.delete(ruleId)
-          return next
-        })
-      }
-    },
-    [adapter, t],
-  )
   const [actionError, setActionError] = useState<string | null>(null)
-  const [savedNotice, setSavedNotice] = useState<'profile' | 'settings' | 'persona' | null>(null)
+  const [savedNoticeVisible, setSavedNoticeVisible] = useState(false)
 
-  // Monotonic request & lifecycle refs
+  // Lifecycle & scroll refs
   const mountedRef = useRef(true)
   const currentAgentIdRef = useRef(agentId)
   currentAgentIdRef.current = agentId
@@ -407,6 +318,8 @@ export function AgentProfileTab({
   const catalogRequestedRef = useRef(false)
   const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
+  const historyPanelRef = useRef<HTMLDivElement | null>(null)
+  const versionDetailRef = useRef<HTMLDivElement | null>(null)
   const loadedProfileRef = useRef<ApsisAgentProfileSummaryLike | null>(loadedProfile)
   loadedProfileRef.current = loadedProfile
   const snapshotProfileRef = useRef<ApsisAgentProfileSummaryLike | null>(snapshotProfile)
@@ -421,28 +334,25 @@ export function AgentProfileTab({
     readonly agentId: string
     readonly base: ProfileFormBaseline
     readonly avatar?: string
+    readonly personaKey: string
   } | null>(null)
+  const serializePersonaSourceKey = (
+    src: ApsisAgentProfileSummaryLike['personaSource'],
+  ): string =>
+    src?.kind === 'external' ? `external:${(src.filePath ?? '').trim()}` : 'managed'
   const draftsRef = useRef({
     displayNameDraft,
     bioDraft,
     homeGreetingDraft,
     accentDraft,
-    defaultModeDraft,
-    defaultWorkspaceDraft,
     primaryModelKeyDraft,
-    chatAllowedSkillsDraft,
-    blockedSkillsDraft,
   })
   draftsRef.current = {
     displayNameDraft,
     bioDraft,
     homeGreetingDraft,
     accentDraft,
-    defaultModeDraft,
-    defaultWorkspaceDraft,
     primaryModelKeyDraft,
-    chatAllowedSkillsDraft,
-    blockedSkillsDraft,
   }
 
   // Accessibility IDs
@@ -450,10 +360,7 @@ export function AgentProfileTab({
   const bioId = useId()
   const greetingId = useId()
   const customHexId = useId()
-  const workspaceId = useId()
   const primaryModelId = useId()
-  const chatAllowedSkillsId = useId()
-  const blockedSkillsId = useId()
   const managedPersonaId = useId()
   const externalPathId = useId()
   const deleteConfirmId = useId()
@@ -468,14 +375,14 @@ export function AgentProfileTab({
     }
   }, [])
 
-  const flashSavedNotice = useCallback((kind: 'profile' | 'settings' | 'persona') => {
+  const flashSavedNotice = useCallback(() => {
     if (savedNoticeTimerRef.current !== null) {
       clearTimeout(savedNoticeTimerRef.current)
     }
-    setSavedNotice(kind)
+    setSavedNoticeVisible(true)
     savedNoticeTimerRef.current = setTimeout(() => {
       if (mountedRef.current) {
-        setSavedNotice(prev => (prev === kind ? null : prev))
+        setSavedNoticeVisible(false)
       }
     }, SAVED_NOTICE_DURATION_MS)
   }, [])
@@ -485,11 +392,7 @@ export function AgentProfileTab({
     setBioDraft(profile.bio ?? '')
     setHomeGreetingDraft(sanitizeHomeGreeting(profile.homeGreeting ?? ''))
     setAccentDraft(profile.accentColor ?? '')
-    setDefaultModeDraft(profile.defaultMode ?? 'task')
-    setDefaultWorkspaceDraft(profile.defaultWorkspace ?? '')
     setPrimaryModelKeyDraft(serializeModelRoute(profile.primaryModel))
-    setChatAllowedSkillsDraft(formatSkillList(profile.skillFilter?.chatAllowedSkills))
-    setBlockedSkillsDraft(formatSkillList(profile.skillFilter?.blockedSkills))
     const nextTrack = profile.personaSource?.kind === 'external' ? 'external' : 'managed'
     setPersonaTrackTab(nextTrack)
     setExternalPathDraft(
@@ -537,6 +440,9 @@ export function AgentProfileTab({
                 ? extractProfileBaseline(snap)
                 : nextBaseline,
             avatar: snap && snap.agentId === targetAgentId ? snap.avatar : result.profile.avatar,
+            personaKey: serializePersonaSourceKey(
+              snap && snap.agentId === targetAgentId ? snap.personaSource : result.profile.personaSource,
+            ),
           }
         } else if (options.syncPersonaDraftIfClean) {
           if (wasPersonaClean) {
@@ -578,7 +484,7 @@ export function AgentProfileTab({
         setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, result.profile))
         setDetailLoadedForAgentId(targetAgentId)
       } catch {
-        // Keep preserved personaStatus on best-effort detail refresh failure.
+        // Keep preserved personaStatus on best-effort refresh failure.
       }
     },
     [adapter.profiles],
@@ -598,7 +504,7 @@ export function AgentProfileTab({
         setVersions(list)
         setGrowthBackups(gBackups)
       } catch {
-        // Leave prior version list intact if background refresh fails.
+        // Leave prior version list intact.
       } finally {
         if (mountedRef.current && currentAgentIdRef.current === targetAgentId) {
           setVersionsLoading(false)
@@ -608,7 +514,7 @@ export function AgentProfileTab({
     [adapter.memory, adapter.profiles, state.memoryAvailable],
   )
 
-  // Reset per-agent UI state and load fresh profile + versions on agentId switch.
+  // Reset per-agent UI state on agentId switch
   useEffect(() => {
     versionDetailSeqRef.current += 1
     statusRefreshSeqRef.current += 1
@@ -620,7 +526,7 @@ export function AgentProfileTab({
     setActionError(null)
     setAvatarError(null)
     setAvatarImgFailed(false)
-    setSavedNotice(null)
+    setSavedNoticeVisible(false)
     setHistoryOpen(false)
     setSelectedVersionId(null)
     setSelectedVersionDetail(null)
@@ -628,10 +534,9 @@ export function AgentProfileTab({
     setConfirmRollbackGrowthId(null)
     setSuggestionsExpanded(false)
     setGrowthBackups([])
-    setConfirmRollbackBackupId(null)
     setDeleteConfirmOpen(false)
     setDeleteConfirmSlug('')
-    setCopyCachedToManaged(true)
+    setCopyCachedToManaged(false)
 
     if (!state.profilesAvailable) {
       setLoadingProfile(false)
@@ -640,8 +545,20 @@ export function AgentProfileTab({
     void loadAgentData(agentId, { hydrateForm: true })
   }, [agentId, loadAgentData, state.profilesAvailable])
 
-  // Merge non-dirty external snapshot updates (e.g. from another window) while preserving
-  // active user drafts and surfacing a non-destructive conflict banner on same-field edits.
+  // Smoothly scroll version history & preview into view when expanded
+  useEffect(() => {
+    if (historyOpen) {
+      historyPanelRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [historyOpen])
+
+  useEffect(() => {
+    if (selectedVersionDetail) {
+      versionDetailRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [selectedVersionDetail])
+
+  // Merge non-dirty external snapshot updates without clobbering active edits
   useEffect(() => {
     if (
       !snapshotProfile ||
@@ -666,18 +583,22 @@ export function AgentProfileTab({
     }
 
     const nextSnapBase = extractProfileBaseline(snapshotProfile)
+    const nextPersonaKey = serializePersonaSourceKey(snapshotProfile.personaSource)
     const prevObserved = lastObservedSnapshotRef.current
     if (!prevObserved || prevObserved.agentId !== agentId) {
       lastObservedSnapshotRef.current = {
         agentId,
         base: nextSnapBase,
         avatar: snapshotProfile.avatar,
+        personaKey: nextPersonaKey,
       }
       return
     }
+    const personaSourceChanged = prevObserved.personaKey !== nextPersonaKey
     if (
       baselinesEqual(prevObserved.base, nextSnapBase) &&
-      prevObserved.avatar === snapshotProfile.avatar
+      prevObserved.avatar === snapshotProfile.avatar &&
+      !personaSourceChanged
     ) {
       return
     }
@@ -686,6 +607,7 @@ export function AgentProfileTab({
       agentId,
       base: nextSnapBase,
       avatar: snapshotProfile.avatar,
+      personaKey: nextPersonaKey,
     }
 
     setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, snapshotProfile))
@@ -696,15 +618,27 @@ export function AgentProfileTab({
       bio: d.bioDraft.trim(),
       homeGreeting: sanitizeHomeGreeting(d.homeGreetingDraft).trim(),
       accentColor: d.accentDraft.trim().toUpperCase(),
-      defaultMode: d.defaultModeDraft,
-      defaultWorkspace: d.defaultWorkspaceDraft.trim(),
       primaryModelKey: d.primaryModelKeyDraft,
-      chatAllowedSkills: parseSkillList(d.chatAllowedSkillsDraft).join(','),
-      blockedSkills: parseSkillList(d.blockedSkillsDraft).join(','),
     }
 
     let hadConflict = false
     let baselineChanged = false
+
+    if (personaSourceChanged) {
+      const localPersonaDirty = personaDraftRef.current !== savedPersonaContentRef.current
+      if (localPersonaDirty) {
+        hadConflict = true
+      } else {
+        const nextTrack = snapshotProfile.personaSource?.kind === 'external' ? 'external' : 'managed'
+        setPersonaTrackTab(nextTrack)
+        setExternalPathDraft(
+          snapshotProfile.personaSource?.kind === 'external'
+            ? (snapshotProfile.personaSource.filePath ?? '')
+            : '',
+        )
+        void loadAgentData(agentId, { hydrateForm: false, syncPersonaDraftIfClean: true })
+      }
+    }
 
     const applyField = <K extends keyof ProfileFormBaseline>(
       key: K,
@@ -726,18 +660,8 @@ export function AgentProfileTab({
       setHomeGreetingDraft(sanitizeHomeGreeting(snapshotProfile.homeGreeting ?? '')),
     )
     applyField('accentColor', () => setAccentDraft(snapshotProfile.accentColor ?? ''))
-    applyField('defaultMode', () => setDefaultModeDraft(snapshotProfile.defaultMode ?? 'task'))
-    applyField('defaultWorkspace', () =>
-      setDefaultWorkspaceDraft(snapshotProfile.defaultWorkspace ?? ''),
-    )
     applyField('primaryModelKey', () =>
       setPrimaryModelKeyDraft(serializeModelRoute(snapshotProfile.primaryModel)),
-    )
-    applyField('chatAllowedSkills', () =>
-      setChatAllowedSkillsDraft(formatSkillList(snapshotProfile.skillFilter?.chatAllowedSkills)),
-    )
-    applyField('blockedSkills', () =>
-      setBlockedSkillsDraft(formatSkillList(snapshotProfile.skillFilter?.blockedSkills)),
     )
 
     if (baselineChanged) {
@@ -748,7 +672,7 @@ export function AgentProfileTab({
     }
   }, [agentId, busyAction, detailLoadedForAgentId, snapshotProfile])
 
-  // Load model catalog once when idle.
+  // Load model catalog once
   useEffect(() => {
     if (state.modelCatalogStatus === 'idle' && !catalogRequestedRef.current) {
       catalogRequestedRef.current = true
@@ -761,7 +685,6 @@ export function AgentProfileTab({
   const effectiveProfile: ApsisAgentProfileSummaryLike | null =
     loadedProfile && loadedProfile.agentId === agentId ? loadedProfile : snapshotProfile
 
-  // Reset image load error whenever the avatar source URL changes.
   useEffect(() => {
     setAvatarImgFailed(false)
   }, [effectiveProfile?.avatar])
@@ -771,6 +694,10 @@ export function AgentProfileTab({
   const isDetailLoaded = detailLoadedForAgentId === agentId && profileBaseline !== null
   const persistedTrack: 'managed' | 'external' =
     effectiveProfile?.personaSource?.kind === 'external' ? 'external' : 'managed'
+  const savedExternalPath =
+    effectiveProfile?.personaSource?.kind === 'external'
+      ? (effectiveProfile.personaSource.filePath ?? '').trim()
+      : ''
 
   const personaStatus = useMemo(
     () =>
@@ -780,10 +707,20 @@ export function AgentProfileTab({
       ),
     [effectiveProfile?.personaSource, effectiveProfile?.personaStatus],
   )
-  const statusBadge = personaStatusBadgeMeta(personaStatus.state)
   const hasOverlapWarning = hasAgentsMdOverlapWarning(personaStatus)
 
-  // Dirty & validation tracking across Section 1 (identity) and Section 2 (runtime defaults)
+  // Only allow optional "copy external content" when the external file actually has readable content
+  const canCopyExternalOnUnlink =
+    persistedTrack === 'external' &&
+    (personaStatus.state === 'ready' || personaStatus.state === 'cached_fallback') &&
+    savedPersonaContent.trim().length > 0
+
+  useEffect(() => {
+    if (!canCopyExternalOnUnlink && copyCachedToManaged) {
+      setCopyCachedToManaged(false)
+    }
+  }, [canCopyExternalOnUnlink, copyCachedToManaged])
+
   const dirtyFields = useMemo(() => {
     if (!isDetailLoaded || !profileBaseline) {
       return {
@@ -791,19 +728,10 @@ export function AgentProfileTab({
         bio: false,
         homeGreeting: false,
         accentColor: false,
-        defaultMode: false,
-        defaultWorkspace: false,
         primaryModel: false,
-        chatAllowedSkills: false,
-        blockedSkills: false,
-        skillFilter: false,
       }
     }
     const normalizedAccent = normalizeHexColor(accentDraft)
-    const chatAllowedDirty =
-      parseSkillList(chatAllowedSkillsDraft).join(',') !== profileBaseline.chatAllowedSkills
-    const blockedDirty =
-      parseSkillList(blockedSkillsDraft).join(',') !== profileBaseline.blockedSkills
     return {
       displayName: displayNameDraft.trim() !== profileBaseline.displayName,
       bio: bioDraft.trim() !== profileBaseline.bio,
@@ -812,20 +740,11 @@ export function AgentProfileTab({
       accentColor:
         normalizedAccent !== null &&
         normalizedAccent.toUpperCase() !== profileBaseline.accentColor,
-      defaultMode: defaultModeDraft !== profileBaseline.defaultMode,
-      defaultWorkspace: defaultWorkspaceDraft.trim() !== profileBaseline.defaultWorkspace,
       primaryModel: primaryModelKeyDraft !== profileBaseline.primaryModelKey,
-      chatAllowedSkills: chatAllowedDirty,
-      blockedSkills: blockedDirty,
-      skillFilter: chatAllowedDirty || blockedDirty,
     }
   }, [
     accentDraft,
     bioDraft,
-    blockedSkillsDraft,
-    chatAllowedSkillsDraft,
-    defaultModeDraft,
-    defaultWorkspaceDraft,
     displayNameDraft,
     homeGreetingDraft,
     isDetailLoaded,
@@ -833,35 +752,48 @@ export function AgentProfileTab({
     profileBaseline,
   ])
 
-  const section1Dirty =
+  const profileFieldsDirty =
     dirtyFields.displayName ||
     dirtyFields.bio ||
     dirtyFields.homeGreeting ||
-    dirtyFields.accentColor
-  const section2Dirty =
-    dirtyFields.defaultMode ||
-    dirtyFields.defaultWorkspace ||
-    dirtyFields.primaryModel ||
-    dirtyFields.skillFilter
+    dirtyFields.accentColor ||
+    dirtyFields.primaryModel
+
+  const isPersonaDirty =
+    isDetailLoaded &&
+    persistedTrack === 'managed' &&
+    personaDraft !== savedPersonaContent
+
+  const isExternalPathDirty =
+    isDetailLoaded &&
+    personaTrackTab === 'external' &&
+    externalPathDraft.trim().length > 0 &&
+    (persistedTrack !== 'external' || externalPathDraft.trim() !== savedExternalPath)
+
+  const hasAnyUnsavedChanges = profileFieldsDirty || isPersonaDirty || isExternalPathDirty
+
+  useEffect(() => {
+    onDirtyChange?.(hasAnyUnsavedChanges)
+    return () => {
+      onDirtyChange?.(false)
+    }
+  }, [hasAnyUnsavedChanges, onDirtyChange])
 
   const isDisplayNameValid = displayNameDraft.trim().length > 0
   const isAccentValid = accentDraft.trim().length === 0 || isValidHexColor(accentDraft)
-  const canSaveIdentity =
+  const canSaveAll =
     isDetailLoaded &&
     Boolean(effectiveProfile) &&
-    (section === 'all' ? section1Dirty || section2Dirty : section1Dirty) &&
+    hasAnyUnsavedChanges &&
+    !externalConflict &&
     isDisplayNameValid &&
     isAccentValid &&
     busyAction === null
-  const canSaveSettings =
-    isDetailLoaded && Boolean(effectiveProfile) && section2Dirty && busyAction === null
 
   const pendingGrowthSuggestions = useMemo<readonly ApsisGrowthProposalSummaryLike[]>(() => {
     const raw = state.memorySnapshot?.agents?.[agentId]?.pendingGrowthProposals ?? []
     return raw.filter(p => p.status === 'pending' && p.direction !== 'user_to_agent')
   }, [agentId, state.memorySnapshot?.agents])
-
-  const isPersonaDirty = personaDraft !== savedPersonaContent
 
   const hasSelectedModelInCatalog = useMemo(() => {
     if (!primaryModelKeyDraft) return true
@@ -965,144 +897,6 @@ export function AgentProfileTab({
     }
   }
 
-  const handleSaveProfile = async (scope: 'identity' | 'settings' | 'all' = 'all'): Promise<void> => {
-    const allowed = scope === 'settings' ? canSaveSettings : canSaveIdentity
-    if (!effectiveProfile || !allowed) return
-    const targetAgent = agentId
-
-    const includeIdentity = scope === 'identity' || scope === 'all'
-    const includeSettings = scope === 'settings' || scope === 'all'
-
-    const trimmedName = displayNameDraft.trim()
-    const trimmedGreeting = sanitizeHomeGreeting(homeGreetingDraft).trim()
-    const normalizedAccent = normalizeHexColor(accentDraft)
-    const trimmedWorkspace = defaultWorkspaceDraft.trim()
-    const parsedModel = parseModelRoute(primaryModelKeyDraft)
-    const allowedSkills = parseSkillList(chatAllowedSkillsDraft)
-    const blockedSkills = parseSkillList(blockedSkillsDraft)
-    const nextSkillFilter: ApsisSkillFilterLike | null =
-      allowedSkills.length > 0 || blockedSkills.length > 0
-        ? {
-            ...(allowedSkills.length > 0 ? { chatAllowedSkills: allowedSkills } : {}),
-            ...(blockedSkills.length > 0 ? { blockedSkills } : {}),
-          }
-        : null
-
-    // [P1-13] Send ONLY fields the user actually modified within the active card scope.
-    const patch: ApsisUpdateAgentProfileInputLike = {
-      ...(includeIdentity && dirtyFields.displayName ? { displayName: trimmedName } : {}),
-      ...(includeIdentity && dirtyFields.bio ? { bio: bioDraft.trim() } : {}),
-      ...(includeIdentity && dirtyFields.homeGreeting
-        ? { homeGreeting: trimmedGreeting.length > 0 ? trimmedGreeting : null }
-        : {}),
-      ...(includeIdentity && dirtyFields.accentColor && normalizedAccent
-        ? { accentColor: normalizedAccent }
-        : {}),
-      ...(includeSettings && dirtyFields.defaultMode ? { defaultMode: defaultModeDraft } : {}),
-      ...(includeSettings && dirtyFields.defaultWorkspace
-        ? { defaultWorkspace: trimmedWorkspace.length > 0 ? trimmedWorkspace : null }
-        : {}),
-      ...(includeSettings && dirtyFields.primaryModel ? { primaryModel: parsedModel } : {}),
-      ...(includeSettings && dirtyFields.skillFilter ? { skillFilter: nextSkillFilter } : {}),
-    }
-
-    if (Object.keys(patch).length === 0) return
-
-    setActionError(null)
-    const actionKey = scope === 'settings' ? 'save-settings' : 'save-profile'
-    setBusyAction(actionKey)
-
-    try {
-      const updated = await adapter.profiles.updateProfile(targetAgent, patch)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      const merged = mergeUpdatedProfilePreservingStatus(loadedProfileRef.current, updated)
-      const savedBase = extractProfileBaseline(merged)
-      setLoadedProfile(merged)
-      setProfileBaseline(savedBase)
-      setExternalConflict(false)
-      hydrateDraftsFromProfile(merged)
-      lastObservedSnapshotRef.current = {
-        agentId: targetAgent,
-        base: savedBase,
-        avatar: merged.avatar,
-      }
-      flashSavedNotice(scope === 'settings' ? 'settings' : 'profile')
-      void refreshProfileStatusSilently(targetAgent)
-    } catch (err) {
-      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === actionKey ? null : prev))
-      }
-    }
-  }
-
-  const handleReviewSuggestion = async (
-    proposal: ApsisGrowthProposalSummaryLike,
-    decision: 'accept' | 'reject',
-  ): Promise<void> => {
-    const proposalId = proposal.id?.trim()
-    if (!proposalId || !state.memoryAvailable || !state.memoryEnabled) return
-    const targetAgent = agentId
-    setActionError(null)
-    const actionKey = `review-suggestion:${proposalId}`
-    setBusyAction(actionKey)
-    try {
-      await adapter.memory.reviewGrowthProposal(proposalId, {
-        agentId: targetAgent,
-        decision,
-        ...(decision === 'accept'
-          ? { targetRelPath: proposal.targetRelPath?.trim() || 'cognition/self.md' }
-          : {}),
-      })
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      if (decision === 'accept') {
-        await Promise.all([
-          loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
-          refreshPersonaVersions(targetAgent),
-        ])
-        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-        flashSavedNotice('persona')
-      }
-    } catch (err) {
-      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === actionKey ? null : prev))
-      }
-    }
-  }
-
-  const handleRollbackGrowthBackup = async (versionId: string): Promise<void> => {
-    const targetAgent = agentId
-    setActionError(null)
-    const actionKey = `rollback-growth:${versionId}`
-    setBusyAction(actionKey)
-    try {
-      await adapter.memory.rollbackGrowthPersonaVersion(versionId, targetAgent)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      setConfirmRollbackGrowthId(null)
-      await Promise.all([
-        loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
-        refreshPersonaVersions(targetAgent),
-      ])
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      flashSavedNotice('persona')
-    } catch (err) {
-      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === actionKey ? null : prev))
-      }
-    }
-  }
-
   const applyPersonaReadResult = useCallback(
     (
       targetAgent: string,
@@ -1112,12 +906,23 @@ export function AgentProfileTab({
         readonly status: ApsisAgentProfileSummaryLike['personaStatus']
       },
     ) => {
+      // Invalidate any earlier silent status refresh so stale responses never clobber new persona state
+      statusRefreshSeqRef.current += 1
       setSavedPersonaContent(res.content)
       setPersonaDraft(res.content)
       const nextTrack = res.source?.kind === 'external' ? 'external' : 'managed'
       setPersonaTrackTab(nextTrack)
+      setCopyCachedToManaged(false)
       if (res.source?.kind === 'external') {
         setExternalPathDraft(res.source.filePath ?? '')
+      } else {
+        setExternalPathDraft('')
+      }
+      if (lastObservedSnapshotRef.current && lastObservedSnapshotRef.current.agentId === targetAgent) {
+        lastObservedSnapshotRef.current = {
+          ...lastObservedSnapshotRef.current,
+          personaKey: serializePersonaSourceKey(res.source),
+        }
       }
       setLoadedProfile(prev => {
         const base =
@@ -1134,30 +939,125 @@ export function AgentProfileTab({
     [snapshotProfile],
   )
 
-  const handleSaveManagedPersona = async (): Promise<void> => {
+  // Single unified Save button: commits modified profile metadata and/or persona edits together
+  const handleSaveAll = async (): Promise<void> => {
+    if (!effectiveProfile || !canSaveAll) return
     const targetAgent = agentId
+
+    const trimmedName = displayNameDraft.trim()
+    const trimmedGreeting = sanitizeHomeGreeting(homeGreetingDraft).trim()
+    const normalizedAccent = normalizeHexColor(accentDraft)
+    const parsedModel = parseModelRoute(primaryModelKeyDraft)
+
+    const patch: ApsisUpdateAgentProfileInputLike = {
+      ...(dirtyFields.displayName ? { displayName: trimmedName } : {}),
+      ...(dirtyFields.bio ? { bio: bioDraft.trim() } : {}),
+      ...(dirtyFields.homeGreeting
+        ? { homeGreeting: trimmedGreeting.length > 0 ? trimmedGreeting : null }
+        : {}),
+      ...(dirtyFields.accentColor && normalizedAccent ? { accentColor: normalizedAccent } : {}),
+      ...(dirtyFields.primaryModel ? { primaryModel: parsedModel } : {}),
+    }
+
+    const shouldSaveProfile = Object.keys(patch).length > 0
+    const shouldSaveManagedPersona = isPersonaDirty && personaTrackTab === 'managed'
+    const shouldLinkExternal = isExternalPathDirty && personaTrackTab === 'external'
+
+    if (!shouldSaveProfile && !shouldSaveManagedPersona && !shouldLinkExternal) return
+
     setActionError(null)
-    setBusyAction('save-persona')
+    setBusyAction('save-all')
+
     try {
-      const res = await adapter.profiles.writeManagedPersona(targetAgent, personaDraft)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      applyPersonaReadResult(targetAgent, res)
-      flashSavedNotice('persona')
-      void refreshPersonaVersions(targetAgent)
+      if (shouldSaveProfile) {
+        const updated = await adapter.profiles.updateProfile(targetAgent, patch)
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        const merged = mergeUpdatedProfilePreservingStatus(loadedProfileRef.current, updated)
+        const savedBase = extractProfileBaseline(merged)
+        setLoadedProfile(merged)
+        setProfileBaseline(savedBase)
+        setExternalConflict(false)
+        setDisplayNameDraft(merged.displayName ?? '')
+        setBioDraft(merged.bio ?? '')
+        setHomeGreetingDraft(sanitizeHomeGreeting(merged.homeGreeting ?? ''))
+        setAccentDraft(merged.accentColor ?? '')
+        setPrimaryModelKeyDraft(serializeModelRoute(merged.primaryModel))
+        lastObservedSnapshotRef.current = {
+          agentId: targetAgent,
+          base: savedBase,
+          avatar: merged.avatar,
+          personaKey: serializePersonaSourceKey(merged.personaSource),
+        }
+      }
+
+      if (shouldSaveManagedPersona) {
+        const res = await adapter.profiles.writeManagedPersona(targetAgent, personaDraft)
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        applyPersonaReadResult(targetAgent, res)
+        void refreshPersonaVersions(targetAgent)
+      } else if (shouldLinkExternal) {
+        const res = await adapter.profiles.linkExternalPersona(
+          targetAgent,
+          externalPathDraft.trim(),
+        )
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        applyPersonaReadResult(targetAgent, res)
+        setHistoryOpen(false)
+        setSelectedVersionId(null)
+        setSelectedVersionDetail(null)
+      }
+
+      flashSavedNotice()
+      if (shouldSaveProfile) {
+        void refreshProfileStatusSilently(targetAgent)
+      }
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
       }
     } finally {
       if (mountedRef.current) {
-        setBusyAction(prev => (prev === 'save-persona' ? null : prev))
+        setBusyAction(prev => (prev === 'save-all' ? null : prev))
+      }
+    }
+  }
+
+  const handlePickExternalFile = async (): Promise<void> => {
+    if (!desktopBridge?.pickFile || pickingFile || busyAction !== null) return
+    setPickingFile(true)
+    setActionError(null)
+    try {
+      const res = await desktopBridge.pickFile({
+        title: t('agentProfile.persona.browseFileTitle'),
+        defaultPath: externalPathDraft.trim() || undefined,
+        filters: [{ name: t('agentProfile.persona.browseFileFilter'), extensions: ['md', 'markdown'] }],
+      })
+      if (!mountedRef.current) return
+      if (res.ok && !res.canceled && res.path) {
+        setExternalPathDraft(res.path)
+      } else if (!res.ok && res.error) {
+        setActionError(res.error)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setActionError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setPickingFile(false)
       }
     }
   }
 
   const handleLinkExternalPersona = async (): Promise<void> => {
     const pathValue = externalPathDraft.trim()
-    if (!pathValue) return
+    if (!pathValue || externalConflict) return
+    if (profileFieldsDirty) {
+      if (canSaveAll) {
+        await handleSaveAll()
+      }
+      return
+    }
     const targetAgent = agentId
     setActionError(null)
     setBusyAction('link-external')
@@ -1168,6 +1068,7 @@ export function AgentProfileTab({
       setHistoryOpen(false)
       setSelectedVersionId(null)
       setSelectedVersionDetail(null)
+      flashSavedNotice()
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1200,13 +1101,16 @@ export function AgentProfileTab({
 
   const handleUnlinkExternalPersona = async (): Promise<void> => {
     const targetAgent = agentId
+    const shouldCopy = canCopyExternalOnUnlink && copyCachedToManaged
     setActionError(null)
     setBusyAction('unlink-external')
     try {
-      const res = await adapter.profiles.unlinkExternalPersona(targetAgent, copyCachedToManaged)
+      const res = await adapter.profiles.unlinkExternalPersona(targetAgent, shouldCopy)
       if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
       applyPersonaReadResult(targetAgent, res)
+      setCopyCachedToManaged(false)
       void refreshPersonaVersions(targetAgent)
+      flashSavedNotice()
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
         setActionError(formatActionError(err, t))
@@ -1214,6 +1118,70 @@ export function AgentProfileTab({
     } finally {
       if (mountedRef.current) {
         setBusyAction(prev => (prev === 'unlink-external' ? null : prev))
+      }
+    }
+  }
+
+  const handleReviewSuggestion = async (
+    proposal: ApsisGrowthProposalSummaryLike,
+    decision: 'accept' | 'reject',
+  ): Promise<void> => {
+    const proposalId = proposal.id?.trim()
+    if (!proposalId || !state.memoryAvailable || !state.memoryEnabled) return
+    const targetAgent = agentId
+    setActionError(null)
+    const actionKey = `review-suggestion:${proposalId}`
+    setBusyAction(actionKey)
+    try {
+      await adapter.memory.reviewGrowthProposal(proposalId, {
+        agentId: targetAgent,
+        decision,
+        ...(decision === 'accept'
+          ? { targetRelPath: proposal.targetRelPath?.trim() || 'cognition/self.md' }
+          : {}),
+      })
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      if (decision === 'accept') {
+        await Promise.all([
+          loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
+          refreshPersonaVersions(targetAgent),
+        ])
+        if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+        flashSavedNotice()
+      }
+    } catch (err) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+        setActionError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(prev => (prev === actionKey ? null : prev))
+      }
+    }
+  }
+
+  const handleRollbackGrowthBackup = async (versionId: string): Promise<void> => {
+    const targetAgent = agentId
+    setActionError(null)
+    const actionKey = `rollback-growth:${versionId}`
+    setBusyAction(actionKey)
+    try {
+      await adapter.memory.rollbackGrowthPersonaVersion(versionId, targetAgent)
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      setConfirmRollbackGrowthId(null)
+      await Promise.all([
+        loadAgentData(targetAgent, { hydrateForm: false, syncPersonaDraftIfClean: true }),
+        refreshPersonaVersions(targetAgent),
+      ])
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      flashSavedNotice()
+    } catch (err) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+        setActionError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(prev => (prev === actionKey ? null : prev))
       }
     }
   }
@@ -1263,7 +1231,7 @@ export function AgentProfileTab({
       if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
       applyPersonaReadResult(targetAgent, res.persona)
       setConfirmRollbackVersionId(null)
-      flashSavedNotice('persona')
+      flashSavedNotice()
       void refreshPersonaVersions(targetAgent)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
@@ -1272,41 +1240,6 @@ export function AgentProfileTab({
     } finally {
       if (mountedRef.current) {
         setBusyAction(prev => (prev === `rollback-version:${versionId}` ? null : prev))
-      }
-    }
-  }
-
-  const handleBackupCustomBundle = async (bundleId: string): Promise<void> => {
-    setActionError(null)
-    setBusyAction(`backup-bundle:${bundleId}`)
-    try {
-      await adapter.profiles.backupCustomBundle(bundleId)
-    } catch (err) {
-      if (mountedRef.current) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === `backup-bundle:${bundleId}` ? null : prev))
-      }
-    }
-  }
-
-  const handleRollbackCustomBundle = async (backupId: string): Promise<void> => {
-    setActionError(null)
-    setBusyAction(`rollback-bundle:${backupId}`)
-    try {
-      await adapter.profiles.rollbackCustomBundle(backupId)
-      if (mountedRef.current) {
-        setConfirmRollbackBackupId(null)
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === `rollback-bundle:${backupId}` ? null : prev))
       }
     }
   }
@@ -1321,6 +1254,7 @@ export function AgentProfileTab({
       if (!mountedRef.current) return
       setDeleteConfirmOpen(false)
       setDeleteConfirmSlug('')
+      onDirtyChange?.(false)
       onAgentDeleted?.(res.activeAgentId)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
@@ -1337,15 +1271,9 @@ export function AgentProfileTab({
   // Render guards
   // -------------------------------------------------------------------------
 
-  const sectionTitle =
-    section === 'settings' ? t('agentProfile.settings.title') : t('agentProfile.title')
-  const sectionSubtitle =
-    section === 'settings' ? t('agentProfile.settings.subtitle') : t('agentProfile.subtitle')
-
   if (!state.profilesAvailable) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         <SettingsEmptyState message={t('memoryPage.unavailable.profiles')} />
       </div>
     )
@@ -1354,7 +1282,6 @@ export function AgentProfileTab({
   if (loadingProfile && !effectiveProfile) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         <SettingsEmptyState message={t('memoryPage.common.loading')} />
       </div>
     )
@@ -1363,7 +1290,6 @@ export function AgentProfileTab({
   if (!effectiveProfile) {
     return (
       <div className={css.root} data-testid="agent-profile-tab">
-        <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
         {loadError && (
           <SettingsBanner
             tone="danger"
@@ -1391,16 +1317,25 @@ export function AgentProfileTab({
     agentId,
   )
   const displayCharCount =
-    personaTrackTab === 'managed' ? personaDraft.length : personaStatus.charCount
+    personaTrackTab === 'managed' && persistedTrack === 'managed'
+      ? personaDraft.length
+      : personaStatus.charCount
+
+  // Honest status badge: reflect live draft state instead of stale "Empty · 27 chars"
+  const liveStatusBadge: {
+    readonly tone: SettingsBadgeProps['tone']
+    readonly labelKey: ApsisShellLocaleKey
+  } =
+    personaTrackTab === 'managed' && persistedTrack === 'managed'
+      ? isPersonaDirty
+        ? { tone: 'warn', labelKey: 'agentProfile.persona.status.editing' }
+        : personaDraft.trim().length > 0
+          ? { tone: 'neutral', labelKey: 'agentProfile.persona.status.ready' }
+          : { tone: 'neutral', labelKey: 'agentProfile.persona.status.empty' }
+      : personaStatusBadgeMeta(personaStatus.state)
 
   return (
-    <div
-      className={css.root}
-      data-testid={section === 'settings' ? 'agent-settings-tab' : 'agent-profile-tab'}
-      data-agent-id={agentId}
-    >
-      <SettingsSectionHeader title={sectionTitle} subtitle={sectionSubtitle} />
-
+    <div className={css.root} data-testid="agent-profile-tab" data-agent-id={agentId}>
       {loadError && (
         <SettingsBanner
           tone="danger"
@@ -1439,8 +1374,8 @@ export function AgentProfileTab({
         </SettingsBanner>
       )}
 
-      {/* ── Lightweight Conditional AI Persona Suggestions Strip (0 items = invisible) ── */}
-      {showProfileSections && pendingGrowthSuggestions.length > 0 && (
+      {/* ── Conditional AI Persona Suggestions Strip (hidden when 0) ── */}
+      {pendingGrowthSuggestions.length > 0 && (
         <section
           className={css.suggestionBanner}
           data-testid="agent-profile-growth-suggestions"
@@ -1483,9 +1418,7 @@ export function AgentProfileTab({
                     data-testid={`agent-growth-suggestion-${pid}`}
                   >
                     <div className={css.suggestionItemHead}>
-                      <span className={css.suggestionItemTitle}>
-                        {proposal.title || pid}
-                      </span>
+                      <span className={css.suggestionItemTitle}>{proposal.title || pid}</span>
                       {proposal.createdAt && (
                         <span className={css.metaText}>
                           {formatDateTime(proposal.createdAt, locale)}
@@ -1528,92 +1461,58 @@ export function AgentProfileTab({
         </section>
       )}
 
-      {/* ── Section 1: Identity & Home Presence Card ── */}
-      {showProfileSections && (
-      <SettingsCard data-testid="agent-profile-identity-card">
-        <div className={css.identityHeader}>
-          <div
-            className={cx(css.avatarPreview, !showAvatarImage && css.avatarPreviewTinted)}
+      {/* ── Core 1: Compact Avatar + Name + Active toggle ── */}
+      <div className={css.fieldGroup} data-testid="agent-profile-identity-card">
+        <label className={css.fieldLabel} htmlFor={displayNameId}>
+          {t('agentProfile.field.displayName')}
+        </label>
+        <div className={css.topRow}>
+          <input
+            ref={avatarInputRef}
+            type="file"
+            accept={AVATAR_ACCEPT_ATTRIBUTE}
+            className={css.hiddenFileInput}
+            data-testid="agent-profile-avatar-input"
+            onChange={e => void handleAvatarFileChange(e)}
+          />
+          <button
+            type="button"
+            className={cx(css.avatarBtn, !showAvatarImage && css.avatarPreviewTinted)}
             style={!showAvatarImage ? avatarTintStyle : undefined}
-            data-testid="agent-profile-avatar-preview"
+            disabled={busyAction !== null}
+            title={
+              effectiveProfile.avatar
+                ? t('agentProfile.field.avatarReplace')
+                : t('agentProfile.field.avatarUpload')
+            }
+            aria-label={
+              effectiveProfile.avatar
+                ? t('agentProfile.field.avatarReplace')
+                : t('agentProfile.field.avatarUpload')
+            }
+            data-testid="agent-profile-avatar-upload"
+            onClick={() => avatarInputRef.current?.click()}
           >
             {showAvatarImage ? (
               <img
                 src={effectiveProfile.avatar}
                 alt={effectiveProfile.displayName}
                 className={css.avatarImg}
+                data-testid="agent-profile-avatar-preview"
                 onError={() => setAvatarImgFailed(true)}
               />
             ) : (
-              <span className={css.avatarGlyph} aria-hidden="true">
+              <span
+                className={css.avatarGlyph}
+                aria-hidden="true"
+                data-testid="agent-profile-avatar-preview"
+              >
                 {glyphText}
               </span>
             )}
-          </div>
+          </button>
 
-          <div className={css.identityMeta}>
-            {!isActiveAgent && (
-              <div className={css.identityTopRow}>
-                <SettingsButton
-                  size="sm"
-                  variant="default"
-                  disabled={busyAction !== null}
-                  data-testid="agent-profile-set-active"
-                  onClick={() => void handleSetActive()}
-                >
-                  {t('agentProfile.action.setActive')}
-                </SettingsButton>
-              </div>
-            )}
-
-            <div className={css.avatarActions}>
-              <input
-                ref={avatarInputRef}
-                type="file"
-                accept={AVATAR_ACCEPT_ATTRIBUTE}
-                className={css.hiddenFileInput}
-                data-testid="agent-profile-avatar-input"
-                onChange={e => void handleAvatarFileChange(e)}
-              />
-              <SettingsButton
-                size="sm"
-                variant="default"
-                disabled={busyAction !== null}
-                data-testid="agent-profile-avatar-upload"
-                onClick={() => avatarInputRef.current?.click()}
-              >
-                {busyAction === 'upload-avatar'
-                  ? t('agentProfile.field.avatarUploading')
-                  : effectiveProfile.avatar
-                    ? t('agentProfile.field.avatarReplace')
-                    : t('agentProfile.field.avatarUpload')}
-              </SettingsButton>
-              {effectiveProfile.avatar && (
-                <SettingsButton
-                  size="sm"
-                  variant="ghost"
-                  disabled={busyAction !== null}
-                  data-testid="agent-profile-avatar-clear"
-                  onClick={() => void handleClearAvatar()}
-                >
-                  {t('agentProfile.field.avatarClear')}
-                </SettingsButton>
-              )}
-            </div>
-
-            {avatarError && (
-              <p className={css.fieldError} role="alert" data-testid="agent-profile-avatar-error">
-                {avatarError}
-              </p>
-            )}
-          </div>
-        </div>
-
-        <SettingsRow
-          label={t('agentProfile.field.displayName')}
-          htmlFor={displayNameId}
-          stacked
-          control={
+          <div className={css.nameInputWrap}>
             <SettingsInput
               id={displayNameId}
               value={displayNameDraft}
@@ -1622,349 +1521,74 @@ export function AgentProfileTab({
               data-testid="agent-profile-display-name"
               onChange={e => setDisplayNameDraft(e.target.value)}
             />
-          }
-        />
+          </div>
 
-        <SettingsRow
-          label={t('agentProfile.field.bio')}
-          htmlFor={bioId}
-          stacked
-          control={
-            <textarea
-              id={bioId}
-              className={css.textarea}
-              rows={3}
-              value={bioDraft}
-              disabled={busyAction !== null}
-              placeholder={t('agentProfile.field.bioPlaceholder')}
-              data-testid="agent-profile-bio"
-              onChange={e => setBioDraft(e.target.value)}
-            />
-          }
-        />
-
-        <SettingsRow
-          label={t('agentProfile.field.homeGreeting')}
-          htmlFor={greetingId}
-          stacked
-          control={
-            <div className={css.greetingControl}>
-              <SettingsInput
-                id={greetingId}
-                value={homeGreetingDraft}
-                maxLength={MAX_HOME_GREETING_LENGTH}
+          <div className={css.topActions}>
+            {effectiveProfile.avatar && (
+              <SettingsButton
+                size="sm"
+                variant="ghost"
                 disabled={busyAction !== null}
-                placeholder={t('agentProfile.field.homeGreetingPlaceholder')}
-                data-testid="agent-profile-home-greeting"
-                onChange={e => setHomeGreetingDraft(sanitizeHomeGreeting(e.target.value))}
-              />
-              <div className={css.counterLine} data-testid="agent-profile-greeting-counter">
-                {t('agentProfile.field.homeGreetingCounter', {
-                  count: homeGreetingDraft.length,
-                  max: MAX_HOME_GREETING_LENGTH,
-                })}
-              </div>
-            </div>
-          }
-        />
-
-        <SettingsRow
-          label={t('agentProfile.field.accentColor')}
-          htmlFor={customHexId}
-          stacked
-          control={
-            <div className={css.accentControl}>
-              <div className={css.swatchRow}>
-                <div
-                  className={css.swatchGroup}
-                  role="radiogroup"
-                  aria-label={t('agentProfile.field.accentColor')}
-                >
-                  {AGENT_ACCENT_PRESETS.map(preset => {
-                    const isSelected = selectedPresetHex === normalizeHexColor(preset.hex)
-                    const swatchStyle = {
-                      '--apsis-swatch-color': `var(${preset.tokenVar})`,
-                    } as CSSProperties
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        aria-label={t(preset.labelKey)}
-                        title={t(preset.labelKey)}
-                        disabled={busyAction !== null}
-                        className={cx(css.swatchBtn, isSelected && css.swatchBtnActive)}
-                        style={swatchStyle}
-                        data-testid={`agent-profile-swatch-${preset.id}`}
-                        onClick={() => setAccentDraft(preset.hex)}
-                      />
-                    )
-                  })}
-                </div>
-
-                <div className={css.customHexWrap}>
-                  <span
-                    className={css.customHexDot}
-                    style={customDotStyle}
-                    aria-hidden="true"
-                  />
-                  <SettingsInput
-                    id={customHexId}
-                    mono
-                    maxLength={7}
-                    value={accentDraft}
-                    disabled={busyAction !== null}
-                    placeholder={t('agentProfile.field.accentCustomPlaceholder')}
-                    className={css.customHexInput}
-                    data-testid="agent-profile-accent-input"
-                    onChange={e => setAccentDraft(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              {!isAccentValid && (
-                <p className={css.fieldError} role="alert" data-testid="agent-profile-accent-error">
-                  {t('agentProfile.field.accentInvalid')}
-                </p>
-              )}
-            </div>
-          }
-        />
-
-        <div className={css.cardFooter}>
-          <div className={css.footerStatus}>
-            {savedNotice === 'profile' && (
-              <span data-testid="agent-profile-saved-badge">
-                <SettingsBadge tone="success" dot>
-                  {t('memoryPage.common.saved')}
-                </SettingsBadge>
-              </span>
+                data-testid="agent-profile-avatar-clear"
+                onClick={() => void handleClearAvatar()}
+              >
+                {t('agentProfile.field.avatarClear')}
+              </SettingsButton>
+            )}
+            {!isActiveAgent && (
+              <SettingsButton
+                size="sm"
+                variant="default"
+                disabled={busyAction !== null}
+                data-testid="agent-profile-set-active"
+                onClick={() => void handleSetActive()}
+              >
+                {t('agentProfile.action.setActive')}
+              </SettingsButton>
             )}
           </div>
-          <div className={css.actionGroup}>
-            <SettingsButton
-              variant={canSaveIdentity ? 'primary' : 'default'}
-              disabled={!canSaveIdentity}
-              data-testid="agent-profile-save"
-              onClick={() => void handleSaveProfile(section === 'all' ? 'all' : 'identity')}
-            >
-              {busyAction === 'save-profile'
-                ? t('memoryPage.common.saving')
-                : t('agentProfile.action.saveProfile')}
-            </SettingsButton>
-          </div>
         </div>
-      </SettingsCard>
-      )}
+        {avatarError && (
+          <p className={css.fieldError} role="alert" data-testid="agent-profile-avatar-error">
+            {avatarError}
+          </p>
+        )}
+      </div>
 
-      {/* ── Section 2: Defaults & Model Card ── */}
-      {showSettingsSections && (
-      <SettingsCard data-testid="agent-profile-defaults-card">
-        <SettingsRow
-          label={t('agentProfile.field.defaultMode')}
-          control={
-            <SettingsSegment<ApsisAgentDefaultMode>
-              value={defaultModeDraft}
-              disabled={busyAction !== null}
-              ariaLabel={t('agentProfile.field.defaultMode')}
-              options={[
-                { value: 'chat', label: t('chat.mode.chat') },
-                { value: 'task', label: t('chat.mode.task') },
-              ]}
-              onChange={setDefaultModeDraft}
-            />
-          }
-        />
-
-        <SettingsRow
-          label={t('agentProfile.field.defaultWorkspace')}
-          htmlFor={workspaceId}
-          stacked
-          control={
-            <SettingsInput
-              id={workspaceId}
-              mono
-              value={defaultWorkspaceDraft}
-              disabled={busyAction !== null}
-              placeholder={t('agentProfile.field.defaultWorkspacePlaceholder')}
-              data-testid="agent-profile-workspace"
-              onChange={e => setDefaultWorkspaceDraft(e.target.value)}
-            />
-          }
-        />
-
-        <SettingsRow
-          label={t('agentProfile.field.primaryModel')}
-          description={
-            state.modelCatalogStatus === 'loading'
-              ? t('agentProfile.field.primaryModelLoading')
-              : undefined
-          }
-          htmlFor={primaryModelId}
-          stacked
-          control={
-            <SettingsSelect
-              id={primaryModelId}
-              value={primaryModelKeyDraft}
-              disabled={busyAction !== null}
-              aria-label={t('agentProfile.field.primaryModel')}
-              data-testid="agent-profile-primary-model"
-              onChange={e => setPrimaryModelKeyDraft(e.target.value)}
-            >
-              <option value="">{t('agentProfile.field.primaryModelFollowDefault')}</option>
-              {fallbackModelRoute && (
-                <option value={primaryModelKeyDraft}>
-                  {`${fallbackModelRoute.provider} / ${fallbackModelRoute.model}`}
-                </option>
-              )}
-              {state.modelCatalogGroups.map(group => (
-                <optgroup key={group.id} label={group.name}>
-                  {group.models.map(model => {
-                    const value = `${group.id}${MODEL_VALUE_SEPARATOR}${model.id}`
-                    return (
-                      <option key={value} value={value}>
-                        {`${group.id} / ${model.id}`}
-                      </option>
-                    )
-                  })}
-                </optgroup>
-              ))}
-            </SettingsSelect>
-          }
-        />
-
-        <SettingsDisclosure label={t('settings.common.advancedToggle')}>
-          <div className={settingsControlsCss.fieldGrid}>
-            <div className={settingsControlsCss.fieldCell}>
-              <label className={settingsControlsCss.fieldCellLabel} htmlFor={chatAllowedSkillsId}>
-                <code className={css.fieldKey}>chatAllowedSkills</code>
-              </label>
-              <SettingsInput
-                id={chatAllowedSkillsId}
-                mono
-                value={chatAllowedSkillsDraft}
-                disabled={busyAction !== null}
-                aria-label="chatAllowedSkills"
-                data-testid="agent-profile-chat-allowed-skills"
-                onChange={e => setChatAllowedSkillsDraft(e.target.value)}
-              />
-            </div>
-
-            <div className={settingsControlsCss.fieldCell}>
-              <label className={settingsControlsCss.fieldCellLabel} htmlFor={blockedSkillsId}>
-                <code className={css.fieldKey}>blockedSkills</code>
-              </label>
-              <SettingsInput
-                id={blockedSkillsId}
-                mono
-                value={blockedSkillsDraft}
-                disabled={busyAction !== null}
-                aria-label="blockedSkills"
-                data-testid="agent-profile-blocked-skills"
-                onChange={e => setBlockedSkillsDraft(e.target.value)}
-              />
-            </div>
-          </div>
-        </SettingsDisclosure>
-
-        <div className={css.cardFooter}>
-          <div className={css.footerStatus}>
-            {savedNotice === 'settings' && (
-              <span data-testid="agent-settings-saved-badge">
-                <SettingsBadge tone="success" dot>
-                  {t('memoryPage.common.saved')}
-                </SettingsBadge>
-              </span>
-            )}
-          </div>
-          <div className={css.actionGroup}>
-            <SettingsButton
-              variant={canSaveSettings ? 'primary' : 'default'}
-              disabled={!canSaveSettings}
-              data-testid="agent-profile-defaults-save"
-              onClick={() => void handleSaveProfile('settings')}
-            >
-              {busyAction === 'save-settings'
-                ? t('memoryPage.common.saving')
-                : t('agentProfile.action.saveSettings')}
-            </SettingsButton>
-          </div>
-        </div>
-      </SettingsCard>
-      )}
-
-      {/* ── Section 2B: Partner-Linked Autonomous Triggers Card ── */}
-      {showSettingsSections && (() => {
-        const partnerTriggers = (state.triggersSnapshot?.rules ?? []).filter(
-          rule => rule.agentId === agentId,
-        )
-        return (
-          <SettingsCard
-            title={t('agentProfile.triggers.title')}
-            description={t('agentProfile.triggers.desc')}
-            actions={
-              adapter.openTriggersSettings && (
-                <SettingsButton
-                  size="sm"
-                  data-testid="agent-profile-manage-triggers"
-                  onClick={() => adapter.openTriggersSettings?.(agentId)}
-                >
-                  {t('agentProfile.triggers.manageInSettings')}
-                </SettingsButton>
-              )
+      {/* ── Core 2: Persona Editor (Custom / Link External Markdown) ── */}
+      <div className={css.fieldGroup} data-testid="agent-profile-persona-card">
+        <div className={css.fieldHeader}>
+          <div
+            className={css.personaHeadLeft}
+            title={
+              personaStatus.targetFilePath
+                ? t('agentProfile.persona.targetFile', { path: personaStatus.targetFilePath })
+                : undefined
             }
-            data-testid="agent-profile-triggers-card"
           >
-            {triggerToggleError && (
-              <SettingsBanner tone="danger" data-testid="agent-profile-triggers-error">
-                {triggerToggleError}
-              </SettingsBanner>
+            <label
+              className={css.fieldLabel}
+              htmlFor={personaTrackTab === 'managed' ? managedPersonaId : externalPathId}
+            >
+              {t('agentProfile.persona.title')}
+            </label>
+            <SettingsBadge tone={liveStatusBadge.tone} dot>
+              {t(liveStatusBadge.labelKey)}
+            </SettingsBadge>
+            <span className={css.metaText} data-testid="agent-persona-char-count">
+              {t('memoryPage.common.charsCount', { count: displayCharCount })}
+            </span>
+            {personaTrackTab === 'external' && personaStatus.lastSyncedAt && (
+              <span className={css.metaText}>
+                {t('agentProfile.persona.lastSynced', {
+                  time: formatDateTime(personaStatus.lastSyncedAt, locale),
+                })}
+              </span>
             )}
-            {state.triggersAvailable === false ? (
-              <SettingsEmptyState message={t('agentProfile.triggers.unavailable')} />
-            ) : partnerTriggers.length === 0 ? (
-              <SettingsEmptyState message={t('agentProfile.triggers.empty')} />
-            ) : (
-              partnerTriggers.map(rule => (
-                <SettingsRow
-                  key={rule.id}
-                  label={rule.name}
-                  description={
-                    rule.nextRunAt
-                      ? t('triggers.rules.nextRun', {
-                          time: formatDateTime(rule.nextRunAt, locale),
-                        })
-                      : rule.lastSummary ?? t(`triggers.kind.${rule.kind}` as ApsisShellLocaleKey)
-                  }
-                  control={
-                    <SettingsToggle
-                      checked={rule.enabled}
-                      disabled={
-                        !adapter.toggleTriggerRule ||
-                        busyAction !== null ||
-                        togglingTriggerIds.has(rule.id)
-                      }
-                      ariaLabel={rule.name}
-                      data-testid={`agent-profile-trigger-toggle-${rule.id}`}
-                      onChange={next => {
-                        void handleTogglePartnerTrigger(rule.id, next)
-                      }}
-                    />
-                  }
-                />
-              ))
-            )}
-          </SettingsCard>
-        )
-      })()}
+          </div>
 
-      {/* ── Section 3: Persona Source (SOUL.md vs External .md) Card ── */}
-      {showProfileSections && (
-      <SettingsCard
-        title={t('agentProfile.persona.title')}
-        actions={
           <SettingsSegment<'managed' | 'external'>
+            compact
             value={personaTrackTab}
             disabled={busyAction !== null}
             ariaLabel={t('agentProfile.persona.title')}
@@ -1974,57 +1598,35 @@ export function AgentProfileTab({
             ]}
             onChange={setPersonaTrackTab}
           />
-        }
-        data-testid="agent-profile-persona-card"
-      >
-        <div className={css.personaMetaStrip}>
-          <div className={css.personaMetaGroup}>
-            <SettingsBadge tone={statusBadge.tone} dot>
-              {t(statusBadge.labelKey)}
-            </SettingsBadge>
-            <span className={css.metaText} data-testid="agent-persona-char-count">
-              {t('memoryPage.common.charsCount', { count: displayCharCount })}
-            </span>
-          </div>
-          <div className={css.personaMetaGroup}>
-            {personaStatus.targetFilePath && (
-              <span className={css.metaMono}>
-                {t('agentProfile.persona.targetFile', { path: personaStatus.targetFilePath })}
-              </span>
-            )}
-            {personaStatus.lastSyncedAt && (
-              <span className={css.metaText}>
-                {t('agentProfile.persona.lastSynced', {
-                  time: formatDateTime(personaStatus.lastSyncedAt, locale),
-                })}
-              </span>
-            )}
-          </div>
         </div>
 
         {personaTrackTab === 'managed' ? (
           <>
             {persistedTrack === 'external' && (
               <div className={css.unlinkBar} data-testid="agent-persona-switch-to-managed">
-                <label className={css.checkboxLabel}>
-                  <input
-                    type="checkbox"
-                    className={css.checkbox}
-                    checked={copyCachedToManaged}
-                    disabled={busyAction !== null}
-                    onChange={e => setCopyCachedToManaged(e.target.checked)}
-                  />
-                  <span>{t('agentProfile.persona.unlinkKeepCopy')}</span>
-                </label>
+                {canCopyExternalOnUnlink ? (
+                  <label className={css.checkboxLabel}>
+                    <input
+                      type="checkbox"
+                      className={css.checkbox}
+                      checked={copyCachedToManaged}
+                      disabled={busyAction !== null}
+                      data-testid="agent-persona-unlink-copy"
+                      onChange={e => setCopyCachedToManaged(e.target.checked)}
+                    />
+                    <span>{t('agentProfile.persona.unlinkCopyCheckbox')}</span>
+                  </label>
+                ) : (
+                  <span className={css.metaText}>{t('agentProfile.persona.unlinkPlain')}</span>
+                )}
                 <SettingsButton
                   size="sm"
                   variant="default"
                   disabled={busyAction !== null}
+                  data-testid="agent-persona-unlink-external"
                   onClick={() => void handleUnlinkExternalPersona()}
                 >
-                  {copyCachedToManaged
-                    ? t('agentProfile.persona.unlinkKeepCopy')
-                    : t('agentProfile.persona.unlinkPlain')}
+                  {t('agentProfile.persona.unlinkSwitchAction')}
                 </SettingsButton>
               </div>
             )}
@@ -2033,248 +1635,12 @@ export function AgentProfileTab({
               id={managedPersonaId}
               className={css.personaEditor}
               value={personaDraft}
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || persistedTrack === 'external'}
               aria-label={t('agentProfile.persona.modeManaged')}
               placeholder={t('agentProfile.persona.managedPlaceholder')}
               data-testid="agent-persona-managed-editor"
               onChange={e => setPersonaDraft(e.target.value)}
             />
-
-            <div className={css.cardFooter}>
-              <div className={css.footerStatus}>
-                {savedNotice === 'persona' && (
-                  <SettingsBadge tone="success" dot>
-                    {t('memoryPage.common.saved')}
-                  </SettingsBadge>
-                )}
-              </div>
-
-              <div className={css.actionGroup}>
-                <SettingsButton
-                  size="sm"
-                  variant="default"
-                  disabled={busyAction !== null}
-                  data-testid="agent-persona-history-toggle"
-                  onClick={() => {
-                    const next = !historyOpen
-                    setHistoryOpen(next)
-                    if (next) {
-                      void refreshPersonaVersions(agentId)
-                    }
-                  }}
-                >
-                  {t('agentProfile.persona.historyButton', { count: versions.length })}
-                </SettingsButton>
-
-                <SettingsButton
-                  variant={
-                    (isPersonaDirty || persistedTrack !== 'managed') && !canSaveIdentity
-                      ? 'primary'
-                      : 'default'
-                  }
-                  disabled={
-                    busyAction !== null || (!isPersonaDirty && persistedTrack === 'managed')
-                  }
-                  data-testid="agent-persona-save"
-                  onClick={() => void handleSaveManagedPersona()}
-                >
-                  {busyAction === 'save-persona'
-                    ? t('memoryPage.common.saving')
-                    : t('agentProfile.persona.saveManaged')}
-                </SettingsButton>
-              </div>
-            </div>
-
-            {historyOpen && (
-              <div className={css.historyPanel} data-testid="agent-persona-history-panel">
-                <div className={css.historyHeader}>
-                  <h4 className={css.subHeading}>{t('agentProfile.persona.historyTitle')}</h4>
-                  <SettingsButton
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setHistoryOpen(false)}
-                  >
-                    {t('memoryPage.common.close')}
-                  </SettingsButton>
-                </div>
-
-                {versionsLoading && versions.length === 0 ? (
-                  <SettingsEmptyState message={t('memoryPage.common.loading')} />
-                ) : versions.length === 0 ? (
-                  <SettingsEmptyState message={t('agentProfile.persona.historyEmpty')} />
-                ) : (
-                  <ul className={css.historyList}>
-                    {versions.map(version => {
-                      const isSelected = selectedVersionId === version.versionId
-                      return (
-                        <li
-                          key={version.versionId}
-                          className={cx(css.historyItem, isSelected && css.historyItemSelected)}
-                        >
-                          <div className={css.historyItemMain}>
-                            <div className={css.historyItemMeta}>
-                              <SettingsBadge tone="neutral">
-                                {t(versionReasonLabelKey(version.reason))}
-                              </SettingsBadge>
-                              <span className={css.metaText}>
-                                {formatDateTime(version.createdAt, locale)}
-                              </span>
-                              <span className={css.metaText}>
-                                {t('memoryPage.common.charsCount', { count: version.charCount })}
-                              </span>
-                            </div>
-                            <span className={css.historyPreviewText}>
-                              {version.preview || t('memoryPage.common.empty')}
-                            </span>
-                          </div>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={busyAction !== null}
-                            data-testid={`agent-persona-version-${version.versionId}`}
-                            onClick={() => void handleSelectVersion(version.versionId)}
-                          >
-                            {t('agentProfile.persona.historyPreview')}
-                          </SettingsButton>
-                        </li>
-                      )
-                    })}
-                  </ul>
-                )}
-
-                {loadingVersionDetail && (
-                  <SettingsEmptyState message={t('memoryPage.common.loading')} />
-                )}
-
-                {!loadingVersionDetail && selectedVersionDetail && (
-                  <div className={css.versionDetailPane} data-testid="agent-persona-version-detail">
-                    <div className={css.versionDetailHeader}>
-                      <div className={css.personaMetaGroup}>
-                        <code className={css.slugBadge}>
-                          {selectedVersionDetail.version.versionId}
-                        </code>
-                        <span className={css.metaText}>
-                          {formatDateTime(selectedVersionDetail.version.createdAt, locale)}
-                        </span>
-                        <span className={css.metaText}>
-                          {t('memoryPage.common.charsCount', {
-                            count: selectedVersionDetail.version.charCount,
-                          })}
-                        </span>
-                      </div>
-
-                      {confirmRollbackVersionId !== selectedVersionDetail.version.versionId && (
-                        <SettingsButton
-                          size="sm"
-                          variant="default"
-                          disabled={busyAction !== null}
-                          data-testid="agent-persona-version-rollback-trigger"
-                          onClick={() =>
-                            setConfirmRollbackVersionId(selectedVersionDetail.version.versionId)
-                          }
-                        >
-                          {t('agentProfile.persona.historyRollback')}
-                        </SettingsButton>
-                      )}
-                    </div>
-
-                    {confirmRollbackVersionId === selectedVersionDetail.version.versionId && (
-                      <div className={css.confirmBar} role="alert">
-                        <span>
-                          {t('agentProfile.persona.historyConfirmRollback', {
-                            versionId: selectedVersionDetail.version.versionId,
-                          })}
-                        </span>
-                        <div className={css.actionGroup}>
-                          <SettingsButton
-                            size="sm"
-                            variant="default"
-                            disabled={busyAction !== null}
-                            data-testid="agent-persona-version-rollback-confirm"
-                            onClick={() =>
-                              void handleRollbackPersonaVersion(
-                                selectedVersionDetail.version.versionId,
-                              )
-                            }
-                          >
-                            {t('memoryPage.common.confirm')}
-                          </SettingsButton>
-                          <SettingsButton
-                            size="sm"
-                            variant="ghost"
-                            disabled={busyAction !== null}
-                            onClick={() => setConfirmRollbackVersionId(null)}
-                          >
-                            {t('memoryPage.common.cancel')}
-                          </SettingsButton>
-                        </div>
-                      </div>
-                    )}
-
-                    <pre className={css.readonlyPreview}>
-                      {selectedVersionDetail.content || t('memoryPage.common.empty')}
-                    </pre>
-                  </div>
-                )}
-
-                {growthBackups.length > 0 && (
-                  <div className={css.presetSubSection}>
-                    <h4 className={css.subHeading}>{t('memoryPage.growth.versions.title')}</h4>
-                    <ul className={css.flatList}>
-                      {growthBackups.map(backup => {
-                        const isConfirming = confirmRollbackGrowthId === backup.versionId
-                        return (
-                          <li key={backup.versionId} className={css.flatRow}>
-                            <div className={css.flatRowMain}>
-                              <div className={css.flatRowTitleLine}>
-                                <code className={css.slugBadge}>{backup.versionId}</code>
-                                <span className={css.metaText}>{backup.targetRelPath}</span>
-                                <span className={css.metaText}>
-                                  {formatDateTime(backup.createdAt, locale)}
-                                </span>
-                              </div>
-                            </div>
-                            <div className={css.actionGroup}>
-                              {isConfirming ? (
-                                <>
-                                  <SettingsButton
-                                    size="sm"
-                                    variant="default"
-                                    disabled={busyAction !== null}
-                                    data-testid={`agent-growth-rollback-confirm-${backup.versionId}`}
-                                    onClick={() => void handleRollbackGrowthBackup(backup.versionId)}
-                                  >
-                                    {t('memoryPage.common.confirm')}
-                                  </SettingsButton>
-                                  <SettingsButton
-                                    size="sm"
-                                    variant="ghost"
-                                    disabled={busyAction !== null}
-                                    onClick={() => setConfirmRollbackGrowthId(null)}
-                                  >
-                                    {t('memoryPage.common.cancel')}
-                                  </SettingsButton>
-                                </>
-                              ) : (
-                                <SettingsButton
-                                  size="sm"
-                                  variant="ghost"
-                                  disabled={busyAction !== null}
-                                  data-testid={`agent-growth-rollback-${backup.versionId}`}
-                                  onClick={() => setConfirmRollbackGrowthId(backup.versionId)}
-                                >
-                                  {t('memoryPage.growth.versions.rollback')}
-                                </SettingsButton>
-                              )}
-                            </div>
-                          </li>
-                        )
-                      })}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
           </>
         ) : (
           <>
@@ -2287,33 +1653,42 @@ export function AgentProfileTab({
               </SettingsBanner>
             )}
 
-            <SettingsRow
-              label={t('agentProfile.persona.externalPathLabel')}
-              htmlFor={externalPathId}
-              stacked
-              control={
-                <div className={css.externalPathRow}>
-                  <SettingsInput
-                    id={externalPathId}
-                    mono
-                    value={externalPathDraft}
-                    disabled={busyAction !== null}
-                    placeholder={t('agentProfile.persona.externalPathPlaceholder')}
-                    className={css.externalPathInput}
-                    data-testid="agent-persona-external-path"
-                    onChange={e => setExternalPathDraft(e.target.value)}
-                  />
-                  <SettingsButton
-                    variant="default"
-                    disabled={busyAction !== null || externalPathDraft.trim().length === 0}
-                    data-testid="agent-persona-link-external"
-                    onClick={() => void handleLinkExternalPersona()}
-                  >
-                    {t('agentProfile.persona.linkExternal')}
-                  </SettingsButton>
-                </div>
-              }
-            />
+            <div className={css.externalPathRow}>
+              <SettingsInput
+                id={externalPathId}
+                mono
+                value={externalPathDraft}
+                disabled={busyAction !== null}
+                placeholder={
+                  canPickFile
+                    ? t('agentProfile.persona.externalPathPlaceholder')
+                    : t('agentProfile.persona.externalPathPlaceholderManual')
+                }
+                className={css.externalPathInput}
+                data-testid="agent-persona-external-path"
+                onChange={e => setExternalPathDraft(e.target.value)}
+              />
+              {canPickFile && (
+                <SettingsButton
+                  size="sm"
+                  variant="default"
+                  disabled={busyAction !== null || pickingFile}
+                  data-testid="agent-persona-external-browse"
+                  onClick={() => void handlePickExternalFile()}
+                >
+                  {t('agentProfile.persona.browseFileBtn')}
+                </SettingsButton>
+              )}
+              <SettingsButton
+                size="sm"
+                variant="default"
+                disabled={busyAction !== null || externalPathDraft.trim().length === 0}
+                data-testid="agent-persona-link-external"
+                onClick={() => void handleLinkExternalPersona()}
+              >
+                {t('agentProfile.persona.linkExternal')}
+              </SettingsButton>
+            </div>
 
             {persistedTrack === 'external' && (
               <>
@@ -2331,20 +1706,22 @@ export function AgentProfileTab({
                   </div>
 
                   <div className={css.actionGroup}>
-                    <label className={css.checkboxLabel}>
-                      <input
-                        type="checkbox"
-                        className={css.checkbox}
-                        checked={copyCachedToManaged}
-                        disabled={busyAction !== null}
-                        data-testid="agent-persona-unlink-copy"
-                        onChange={e => setCopyCachedToManaged(e.target.checked)}
-                      />
-                      <span>{t('agentProfile.persona.unlinkCopyCheckbox')}</span>
-                    </label>
+                    {canCopyExternalOnUnlink && (
+                      <label className={css.checkboxLabel}>
+                        <input
+                          type="checkbox"
+                          className={css.checkbox}
+                          checked={copyCachedToManaged}
+                          disabled={busyAction !== null}
+                          data-testid="agent-persona-unlink-copy"
+                          onChange={e => setCopyCachedToManaged(e.target.checked)}
+                        />
+                        <span>{t('agentProfile.persona.unlinkCopyCheckbox')}</span>
+                      </label>
+                    )}
                     <SettingsButton
                       size="sm"
-                      variant="default"
+                      variant="ghost"
                       disabled={busyAction !== null}
                       data-testid="agent-persona-unlink-external"
                       onClick={() => void handleUnlinkExternalPersona()}
@@ -2363,200 +1740,468 @@ export function AgentProfileTab({
             )}
           </>
         )}
-      </SettingsCard>
-      )}
 
-      {/* ── Section 4: Custom Mode Presets & Bundle Backups (Collapsed by Default) ── */}
-      {showSettingsSections && (
-      <SettingsCard
-        title={t('agentProfile.presets.title')}
-        description={t('agentProfile.presets.subtitle')}
-        data-testid="agent-profile-presets-card"
-      >
-        <SettingsDisclosure label={t('settings.common.advancedToggle')} defaultOpen={false}>
-          <div className={css.presetSubSection}>
-            {state.availablePresets.length === 0 ? (
-              <SettingsEmptyState message={t('agentProfile.presets.empty')} />
-            ) : (
-              <ul className={css.flatList}>
-                {state.availablePresets.map(preset => (
-                  <li key={preset.presetId} className={css.flatRow}>
-                    <div className={css.flatRowMain}>
-                      <div className={css.flatRowTitleLine}>
-                        <span className={css.flatRowTitle}>{preset.name || preset.presetId}</span>
-                        <code className={css.slugBadge}>{preset.presetId}</code>
-                        <SettingsBadge tone="neutral">
-                          {t(modeKindLabelKey(preset.modeKind))}
-                        </SettingsBadge>
-                        {preset.isDefault && (
-                          <SettingsBadge tone="neutral">
-                            {t('memoryPage.common.activeBadge')}
-                          </SettingsBadge>
-                        )}
-                        {preset.broken && (
-                          <SettingsBadge tone="danger">
-                            {t('agentProfile.presets.brokenBadge')}
-                          </SettingsBadge>
-                        )}
-                      </div>
-                      {preset.description && (
-                        <span className={css.metaText}>{preset.description}</span>
-                      )}
-                      {preset.broken && <span className={css.fieldError}>{preset.broken}</span>}
-                    </div>
-
-                    {preset.modeKind === 'custom' && (
-                      <SettingsButton
-                        size="sm"
-                        variant="ghost"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleBackupCustomBundle(preset.presetId)}
-                      >
-                        {t('agentProfile.presets.backupAction')}
-                      </SettingsButton>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className={css.presetSubSection}>
-            <h4 className={css.subHeading}>{t('agentProfile.presets.backupsTitle')}</h4>
-            {state.customBundleBackups.length === 0 ? (
-              <SettingsEmptyState message={t('agentProfile.presets.backupsEmpty')} />
-            ) : (
-              <ul className={css.flatList}>
-                {state.customBundleBackups.map(backup => {
-                  const isConfirming = confirmRollbackBackupId === backup.backupId
-                  return (
-                    <li key={backup.backupId} className={css.flatRow}>
-                      <div className={css.flatRowMain}>
-                        <div className={css.flatRowTitleLine}>
-                          <span className={css.flatRowTitle}>{backup.bundleId}</span>
-                          <code className={css.slugBadge}>{backup.backupId}</code>
-                          <span className={css.metaText}>
-                            {formatDateTime(backup.createdAt, locale)}
-                          </span>
-                        </div>
-                        {backup.note && <span className={css.metaText}>{backup.note}</span>}
-                      </div>
-
-                      <div className={css.actionGroup}>
-                        {isConfirming ? (
-                          <>
-                            <SettingsButton
-                              size="sm"
-                              variant="default"
-                              disabled={busyAction !== null}
-                              data-testid={`agent-bundle-rollback-confirm-${backup.backupId}`}
-                              onClick={() => void handleRollbackCustomBundle(backup.backupId)}
-                            >
-                              {t('memoryPage.common.confirm')}
-                            </SettingsButton>
-                            <SettingsButton
-                              size="sm"
-                              variant="ghost"
-                              disabled={busyAction !== null}
-                              onClick={() => setConfirmRollbackBackupId(null)}
-                            >
-                              {t('memoryPage.common.cancel')}
-                            </SettingsButton>
-                          </>
-                        ) : (
-                          <SettingsButton
-                            size="sm"
-                            variant="default"
-                            disabled={busyAction !== null}
-                            data-testid={`agent-bundle-rollback-${backup.backupId}`}
-                            onClick={() => setConfirmRollbackBackupId(backup.backupId)}
-                          >
-                            {t('agentProfile.presets.rollbackBackup')}
-                          </SettingsButton>
-                        )}
-                      </div>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-          </div>
-        </SettingsDisclosure>
-      </SettingsCard>
-      )}
-
-      {/* ── Section 5: Danger Zone (Compact Footer Row) ── */}
-      {showSettingsSections && (
-      <SettingsCard data-testid="agent-profile-danger-zone">
-        <SettingsRow
-          label={t('agentProfile.danger.title')}
-          description={
-            isDefaultAgent
-              ? t('agentProfile.danger.defaultProtected')
-              : t('agentProfile.danger.desc')
-          }
-          control={
-            <SettingsButton
-              size="sm"
-              variant="danger"
-              disabled={isDefaultAgent || busyAction !== null}
-              data-testid="agent-profile-delete-trigger"
-              onClick={() => {
-                setDeleteConfirmOpen(prev => !prev)
-                setDeleteConfirmSlug('')
-              }}
-            >
-              {t('agentProfile.danger.deleteButton')}
-            </SettingsButton>
-          }
-        />
-
-        {deleteConfirmOpen && !isDefaultAgent && (
-          <div className={css.dangerConfirmBox} role="alert" data-testid="agent-profile-delete-confirm">
-            <p className={css.dangerConfirmTitle}>
-              {t('agentProfile.danger.confirmTitle', { name: effectiveProfile.displayName })}
-            </p>
-            <p className={css.dangerConfirmDesc}>{t('agentProfile.danger.desc')}</p>
-            <p className={css.dangerConfirmDesc}>
-              {t('agentProfile.danger.confirmDesc', { agentId })}
-            </p>
-            <div className={css.dangerConfirmControls}>
-              <SettingsInput
-                id={deleteConfirmId}
-                mono
-                value={deleteConfirmSlug}
-                disabled={busyAction !== null}
-                aria-label={t('agentProfile.danger.confirmDesc', { agentId })}
-                placeholder={t('agentProfile.danger.confirmPlaceholder', { agentId })}
-                className={css.dangerConfirmInput}
-                data-testid="agent-profile-delete-input"
-                onChange={e => setDeleteConfirmSlug(e.target.value)}
-              />
-              <SettingsButton
-                size="sm"
-                variant="danger"
-                disabled={deleteConfirmSlug.trim() !== agentId || busyAction !== null}
-                data-testid="agent-profile-delete-submit"
-                onClick={() => void handleDeleteAgent()}
-              >
-                {t('agentProfile.danger.confirmSubmit')}
-              </SettingsButton>
+        {/* ── Single Unified Save & History Footer ── */}
+        <div className={css.saveFooter}>
+          <div className={css.footerLeft}>
+            {((personaTrackTab === 'managed' && persistedTrack === 'managed') ||
+              growthBackups.length > 0) && (
               <SettingsButton
                 size="sm"
                 variant="ghost"
                 disabled={busyAction !== null}
+                data-testid="agent-persona-history-toggle"
                 onClick={() => {
-                  setDeleteConfirmOpen(false)
+                  const next = !historyOpen
+                  setHistoryOpen(next)
+                  if (next) {
+                    void refreshPersonaVersions(agentId)
+                  }
+                }}
+              >
+                {t('agentProfile.persona.historyButton', {
+                  count:
+                    personaTrackTab === 'managed' && persistedTrack === 'managed'
+                      ? versions.length + growthBackups.length
+                      : growthBackups.length,
+                })}
+              </SettingsButton>
+            )}
+            {savedNoticeVisible && (
+              <span data-testid="agent-profile-saved-badge">
+                <SettingsBadge tone="success" dot>
+                  {t('memoryPage.common.saved')}
+                </SettingsBadge>
+              </span>
+            )}
+          </div>
+
+          <div className={css.actionGroup}>
+            <SettingsButton
+              variant={canSaveAll ? 'primary' : 'default'}
+              disabled={!canSaveAll}
+              data-testid="agent-profile-save"
+              onClick={() => void handleSaveAll()}
+            >
+              {busyAction === 'save-all'
+                ? t('memoryPage.common.saving')
+                : t('agentProfile.action.saveProfile')}
+            </SettingsButton>
+          </div>
+        </div>
+
+        {/* ── Inline Version History (auto-scrolls into view) ── */}
+        {historyOpen &&
+          ((personaTrackTab === 'managed' && persistedTrack === 'managed') ||
+            growthBackups.length > 0) && (
+          <div
+            ref={historyPanelRef}
+            className={css.historyPanel}
+            data-testid="agent-persona-history-panel"
+          >
+            <div className={css.historyHeader}>
+              <h4 className={css.subHeading}>{t('agentProfile.persona.historyTitle')}</h4>
+              <SettingsButton size="sm" variant="ghost" onClick={() => setHistoryOpen(false)}>
+                {t('memoryPage.common.close')}
+              </SettingsButton>
+            </div>
+
+            {personaTrackTab === 'managed' && persistedTrack === 'managed' ? (
+              versionsLoading && versions.length === 0 ? (
+                <SettingsEmptyState message={t('memoryPage.common.loading')} />
+              ) : versions.length === 0 && growthBackups.length === 0 ? (
+                <SettingsEmptyState message={t('agentProfile.persona.historyEmpty')} />
+              ) : versions.length > 0 ? (
+                <ul className={css.historyList}>
+                {versions.map(version => {
+                  const isSelected = selectedVersionId === version.versionId
+                  return (
+                    <li
+                      key={version.versionId}
+                      title={version.versionId}
+                      className={cx(css.historyItem, isSelected && css.historyItemSelected)}
+                    >
+                      <div className={css.historyItemMain}>
+                        <div className={css.historyItemMeta}>
+                          <SettingsBadge tone="neutral">
+                            {t(versionReasonLabelKey(version.reason))}
+                          </SettingsBadge>
+                          <span className={css.metaText}>
+                            {formatDateTime(version.createdAt, locale)}
+                          </span>
+                          <span className={css.metaText}>
+                            {t('memoryPage.common.charsCount', { count: version.charCount })}
+                          </span>
+                        </div>
+                        <span className={css.historyPreviewText}>
+                          {version.preview || t('memoryPage.common.empty')}
+                        </span>
+                      </div>
+                      <SettingsButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={busyAction !== null}
+                        data-testid={`agent-persona-version-${version.versionId}`}
+                        onClick={() => void handleSelectVersion(version.versionId)}
+                      >
+                        {t('agentProfile.persona.historyPreview')}
+                      </SettingsButton>
+                    </li>
+                  )
+                })}
+              </ul>
+              ) : null
+            ) : null}
+
+            {loadingVersionDetail && (
+              <SettingsEmptyState message={t('memoryPage.common.loading')} />
+            )}
+
+            {!loadingVersionDetail && selectedVersionDetail && (
+              <div
+                ref={versionDetailRef}
+                className={css.versionDetailPane}
+                data-testid="agent-persona-version-detail"
+              >
+                <div className={css.versionDetailHeader}>
+                  <div
+                    className={css.personaHeadLeft}
+                    title={selectedVersionDetail.version.versionId}
+                  >
+                    <SettingsBadge tone="neutral">
+                      {t(versionReasonLabelKey(selectedVersionDetail.version.reason))}
+                    </SettingsBadge>
+                    <span className={css.metaText}>
+                      {formatDateTime(selectedVersionDetail.version.createdAt, locale)}
+                    </span>
+                    <span className={css.metaText}>
+                      {t('memoryPage.common.charsCount', {
+                        count: selectedVersionDetail.version.charCount,
+                      })}
+                    </span>
+                  </div>
+
+                  {confirmRollbackVersionId !== selectedVersionDetail.version.versionId && (
+                    <SettingsButton
+                      size="sm"
+                      variant="default"
+                      disabled={busyAction !== null}
+                      data-testid="agent-persona-version-rollback-trigger"
+                      onClick={() =>
+                        setConfirmRollbackVersionId(selectedVersionDetail.version.versionId)
+                      }
+                    >
+                      {t('agentProfile.persona.historyRollback')}
+                    </SettingsButton>
+                  )}
+                </div>
+
+                {confirmRollbackVersionId === selectedVersionDetail.version.versionId && (
+                  <div className={css.confirmBar} role="alert">
+                    <span>
+                      {t(
+                        isPersonaDirty
+                          ? 'agentProfile.persona.historyConfirmRollbackDirty'
+                          : 'agentProfile.persona.historyConfirmRollback',
+                        {
+                          time: formatDateTime(selectedVersionDetail.version.createdAt, locale),
+                        },
+                      )}
+                    </span>
+                    <div className={css.actionGroup}>
+                      <SettingsButton
+                        size="sm"
+                        variant="default"
+                        disabled={busyAction !== null}
+                        data-testid="agent-persona-version-rollback-confirm"
+                        onClick={() =>
+                          void handleRollbackPersonaVersion(selectedVersionDetail.version.versionId)
+                        }
+                      >
+                        {t('memoryPage.common.confirm')}
+                      </SettingsButton>
+                      <SettingsButton
+                        size="sm"
+                        variant="ghost"
+                        disabled={busyAction !== null}
+                        onClick={() => setConfirmRollbackVersionId(null)}
+                      >
+                        {t('memoryPage.common.cancel')}
+                      </SettingsButton>
+                    </div>
+                  </div>
+                )}
+
+                <pre className={css.readonlyPreview}>
+                  {selectedVersionDetail.content || t('memoryPage.common.empty')}
+                </pre>
+              </div>
+            )}
+
+            {growthBackups.length > 0 && (
+              <div className={css.fieldGroup}>
+                <h4 className={css.subHeading}>{t('memoryPage.growth.versions.title')}</h4>
+                <ul className={css.flatList}>
+                  {growthBackups.map(backup => {
+                    const isConfirming = confirmRollbackGrowthId === backup.versionId
+                    return (
+                      <li key={backup.versionId} title={backup.versionId} className={css.flatRow}>
+                        <div className={css.flatRowMain}>
+                          <span className={css.metaText}>{backup.targetRelPath}</span>
+                          <span className={css.metaText}>
+                            {formatDateTime(backup.createdAt, locale)}
+                          </span>
+                        </div>
+                        <div className={css.actionGroup}>
+                          {isConfirming ? (
+                            <>
+                              <SettingsButton
+                                size="sm"
+                                variant="default"
+                                disabled={busyAction !== null}
+                                data-testid={`agent-growth-rollback-confirm-${backup.versionId}`}
+                                onClick={() => void handleRollbackGrowthBackup(backup.versionId)}
+                              >
+                                {t('memoryPage.common.confirm')}
+                              </SettingsButton>
+                              <SettingsButton
+                                size="sm"
+                                variant="ghost"
+                                disabled={busyAction !== null}
+                                onClick={() => setConfirmRollbackGrowthId(null)}
+                              >
+                                {t('memoryPage.common.cancel')}
+                              </SettingsButton>
+                            </>
+                          ) : (
+                            <SettingsButton
+                              size="sm"
+                              variant="ghost"
+                              disabled={busyAction !== null}
+                              data-testid={`agent-growth-rollback-${backup.versionId}`}
+                              onClick={() => setConfirmRollbackGrowthId(backup.versionId)}
+                            >
+                              {t('memoryPage.growth.versions.rollback')}
+                            </SettingsButton>
+                          )}
+                        </div>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ── Collapsible Secondary Options (compact, no heavy per-row dividers) ── */}
+      <SettingsDisclosure label={t('agentProfile.moreToggle')} defaultOpen={false}>
+        <div className={css.moreBody} data-testid="agent-profile-more-options">
+          {/* Bio */}
+          <div className={css.fieldGroup}>
+            <label className={css.fieldLabel} htmlFor={bioId}>
+              {t('agentProfile.field.bio')}
+            </label>
+            <textarea
+              id={bioId}
+              className={css.textarea}
+              rows={2}
+              value={bioDraft}
+              disabled={busyAction !== null}
+              placeholder={t('agentProfile.field.bioPlaceholder')}
+              data-testid="agent-profile-bio"
+              onChange={e => setBioDraft(e.target.value)}
+            />
+          </div>
+
+          {/* Home Greeting */}
+          <div className={css.fieldGroup}>
+            <div className={css.fieldHeader}>
+              <label className={css.fieldLabel} htmlFor={greetingId}>
+                {t('agentProfile.field.homeGreeting')}
+              </label>
+              <span className={css.counterLine} data-testid="agent-profile-greeting-counter">
+                {t('agentProfile.field.homeGreetingCounter', {
+                  count: homeGreetingDraft.length,
+                  max: MAX_HOME_GREETING_LENGTH,
+                })}
+              </span>
+            </div>
+            <SettingsInput
+              id={greetingId}
+              value={homeGreetingDraft}
+              maxLength={MAX_HOME_GREETING_LENGTH}
+              disabled={busyAction !== null}
+              placeholder={t('agentProfile.field.homeGreetingPlaceholder')}
+              data-testid="agent-profile-home-greeting"
+              onChange={e => setHomeGreetingDraft(sanitizeHomeGreeting(e.target.value))}
+            />
+          </div>
+
+          {/* Accent Color */}
+          <div className={css.fieldGroup}>
+            <label className={css.fieldLabel} htmlFor={customHexId}>
+              {t('agentProfile.field.accentColor')}
+            </label>
+            <div className={css.swatchRow}>
+              <div
+                className={css.swatchGroup}
+                role="radiogroup"
+                aria-label={t('agentProfile.field.accentColor')}
+              >
+                {AGENT_ACCENT_PRESETS.map(preset => {
+                  const isSelected = selectedPresetHex === normalizeHexColor(preset.hex)
+                  const swatchStyle = {
+                    '--apsis-swatch-color': `var(${preset.tokenVar})`,
+                  } as CSSProperties
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isSelected}
+                      aria-label={t(preset.labelKey)}
+                      title={t(preset.labelKey)}
+                      disabled={busyAction !== null}
+                      className={cx(css.swatchBtn, isSelected && css.swatchBtnActive)}
+                      style={swatchStyle}
+                      data-testid={`agent-profile-swatch-${preset.id}`}
+                      onClick={() => setAccentDraft(preset.hex)}
+                    />
+                  )
+                })}
+              </div>
+
+              <div className={css.customHexWrap}>
+                <span className={css.customHexDot} style={customDotStyle} aria-hidden="true" />
+                <SettingsInput
+                  id={customHexId}
+                  mono
+                  maxLength={7}
+                  value={accentDraft}
+                  disabled={busyAction !== null}
+                  placeholder={t('agentProfile.field.accentCustomPlaceholder')}
+                  className={css.customHexInput}
+                  data-testid="agent-profile-accent-input"
+                  onChange={e => setAccentDraft(e.target.value)}
+                />
+              </div>
+            </div>
+            {!isAccentValid && (
+              <p className={css.fieldError} role="alert" data-testid="agent-profile-accent-error">
+                {t('agentProfile.field.accentInvalid')}
+              </p>
+            )}
+          </div>
+
+          {/* Model (friendly model names) */}
+          <div className={css.fieldGroup}>
+            <label className={css.fieldLabel} htmlFor={primaryModelId}>
+              {t('agentProfile.field.primaryModel')}
+            </label>
+            <SettingsSelect
+              id={primaryModelId}
+              value={primaryModelKeyDraft}
+              disabled={busyAction !== null}
+              aria-label={t('agentProfile.field.primaryModel')}
+              data-testid="agent-profile-primary-model"
+              onChange={e => setPrimaryModelKeyDraft(e.target.value)}
+            >
+              <option value="">{t('agentProfile.field.primaryModelFollowDefault')}</option>
+              {fallbackModelRoute && (
+                <option value={primaryModelKeyDraft}>{fallbackModelRoute.model}</option>
+              )}
+              {state.modelCatalogGroups.map(group => (
+                <optgroup key={group.id} label={group.name}>
+                  {group.models.map(model => {
+                    const value = `${group.id}${MODEL_VALUE_SEPARATOR}${model.id}`
+                    return (
+                      <option key={value} value={value}>
+                        {model.name || model.id}
+                      </option>
+                    )
+                  })}
+                </optgroup>
+              ))}
+            </SettingsSelect>
+          </div>
+
+          {/* Danger Zone: Delete Partner */}
+          <div className={css.dangerSection} data-testid="agent-profile-danger-zone">
+            <div className={css.dangerRow}>
+              <div className={css.dangerText}>
+                <span className={css.fieldLabel}>{t('agentProfile.danger.title')}</span>
+                <span className={css.metaText}>
+                  {isDefaultAgent
+                    ? t('agentProfile.danger.defaultProtected')
+                    : t('agentProfile.danger.desc')}
+                </span>
+              </div>
+              <SettingsButton
+                size="sm"
+                variant="danger"
+                disabled={isDefaultAgent || busyAction !== null}
+                data-testid="agent-profile-delete-trigger"
+                onClick={() => {
+                  setDeleteConfirmOpen(prev => !prev)
                   setDeleteConfirmSlug('')
                 }}
               >
-                {t('memoryPage.common.cancel')}
+                {t('agentProfile.danger.deleteButton')}
               </SettingsButton>
             </div>
+
+            {deleteConfirmOpen && !isDefaultAgent && (
+              <div
+                className={css.dangerConfirmBox}
+                role="alert"
+                data-testid="agent-profile-delete-confirm"
+              >
+                <p className={css.dangerConfirmTitle}>
+                  {t('agentProfile.danger.confirmTitle', { name: effectiveProfile.displayName })}
+                </p>
+                <p className={css.dangerConfirmDesc}>
+                  {t('agentProfile.danger.confirmDesc', { agentId })}
+                </p>
+                <div className={css.dangerConfirmControls}>
+                  <SettingsInput
+                    id={deleteConfirmId}
+                    mono
+                    value={deleteConfirmSlug}
+                    disabled={busyAction !== null}
+                    aria-label={t('agentProfile.danger.confirmDesc', { agentId })}
+                    placeholder={t('agentProfile.danger.confirmPlaceholder', { agentId })}
+                    className={css.dangerConfirmInput}
+                    data-testid="agent-profile-delete-input"
+                    onChange={e => setDeleteConfirmSlug(e.target.value)}
+                  />
+                  <SettingsButton
+                    size="sm"
+                    variant="danger"
+                    disabled={deleteConfirmSlug.trim() !== agentId || busyAction !== null}
+                    data-testid="agent-profile-delete-submit"
+                    onClick={() => void handleDeleteAgent()}
+                  >
+                    {t('agentProfile.danger.confirmSubmit')}
+                  </SettingsButton>
+                  <SettingsButton
+                    size="sm"
+                    variant="ghost"
+                    disabled={busyAction !== null}
+                    onClick={() => {
+                      setDeleteConfirmOpen(false)
+                      setDeleteConfirmSlug('')
+                    }}
+                  >
+                    {t('memoryPage.common.cancel')}
+                  </SettingsButton>
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </SettingsCard>
-      )}
+        </div>
+      </SettingsDisclosure>
     </div>
   )
 }

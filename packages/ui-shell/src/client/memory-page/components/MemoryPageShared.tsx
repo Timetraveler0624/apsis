@@ -690,12 +690,21 @@ export function MemoryFileInspectorDrawer({
       })
   }, [adapter, agentId, open, selectedRelPath])
 
+  const formatDisplayRelPath = (relPath: string): string => {
+    const agentPrefix = agentId ? `agents/${agentId}/` : ''
+    return agentPrefix && relPath.startsWith(agentPrefix)
+      ? relPath.slice(agentPrefix.length)
+      : relPath
+  }
+
   const previewNode = (
     <div className={css.filePreviewPane}>
       {selectedRelPath ? (
         <>
           <div className={css.filePreviewMeta}>
-            <span className={css.filePreviewPath}>{selectedRelPath}</span>
+            <span className={css.filePreviewPath} title={selectedRelPath}>
+              {formatDisplayRelPath(selectedRelPath)}
+            </span>
             {fileData && (
               <span>
                 {formatMemoryTimestamp(fileData.mtimeMs)}
@@ -711,6 +720,8 @@ export function MemoryFileInspectorDrawer({
             <SettingsEmptyState message={t('memoryPage.common.loading')} />
           ) : fileError ? (
             <SettingsBanner tone="danger">{fileError}</SettingsBanner>
+          ) : (fileData?.content ?? '').trim().length === 0 ? (
+            <SettingsEmptyState message={t('memoryPage.memories.filesDrawer.emptyFile')} />
           ) : (
             <pre className={css.filePreviewCode}>{fileData?.content ?? ''}</pre>
           )}
@@ -747,6 +758,7 @@ export function MemoryFileInspectorDrawer({
           <div className={css.fileListPane} role="listbox" aria-label={t('memoryPage.memories.filesDrawer.title')}>
             {files.map(entry => {
               const active = entry.relPath === selectedRelPath
+              const displayPath = formatDisplayRelPath(entry.relPath)
               return (
                 <button
                   key={entry.relPath}
@@ -759,7 +771,7 @@ export function MemoryFileInspectorDrawer({
                 >
                   <span className={css.fileListKind}>{t(memoryFileKindLabelKey(entry.kind))}</span>
                   <span className={css.fileListPath} title={entry.relPath}>
-                    {entry.relPath}
+                    {displayPath}
                   </span>
                 </button>
               )

@@ -2,15 +2,30 @@
   .root {
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-settings-section-gap);
+    gap: var(--apsis-space-4);
     width: 100%;
     min-width: 0;
+  }
+
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+  }
+
+  .title {
+    margin: 0;
+    font-size: var(--apsis-type-xl);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
   }
 
   .form {
     display: flex;
     flex-direction: column;
-    gap: var(--apsis-settings-section-gap);
+    gap: var(--apsis-space-4);
     width: 100%;
     min-width: 0;
   }
@@ -19,68 +34,35 @@
     display: none;
   }
 
-  /* ── Avatar picker strip ── */
-  .avatarRow {
-    display: flex;
-    align-items: center;
-    gap: var(--apsis-space-4);
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .avatarPreview {
-    position: relative;
-    width: var(--apsis-memory-avatar-lg);
-    height: var(--apsis-memory-avatar-lg);
-    border-radius: var(--apsis-radius-full);
-    display: grid;
-    place-items: center;
-    overflow: hidden;
-    flex: none;
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
-    color: var(--apsis-text-strong);
-    font-family: var(--apsis-font-sans);
-    font-size: var(--apsis-type-h2);
-    font-weight: var(--apsis-weight-medium);
-    line-height: 1;
-    user-select: none;
-  }
-
-  .avatarPreviewTinted {
-    background: linear-gradient(
-      145deg,
-      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-2)) 28%, var(--apsis-surface-3)),
-      var(--apsis-surface-2)
-    );
-    box-shadow: inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-2)) 42%, var(--apsis-line-2));
-  }
-
-  .avatarImg {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  .avatarGlyph {
-    line-height: 1;
-    letter-spacing: var(--apsis-tracking-meta);
-  }
-
-  .avatarMeta {
+  /* ── Compact borderless field groups ── */
+  .fieldGroup {
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
-    flex: 1 1 var(--apsis-settings-field-min-w);
+    width: 100%;
     min-width: 0;
   }
 
-  .avatarActions {
+  .fieldHeader {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: var(--apsis-space-2);
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .fieldLabel {
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-strong);
+  }
+
+  .fieldHint {
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-muted);
   }
 
   .fieldError {
@@ -108,7 +90,88 @@
     color: var(--apsis-text-faint);
   }
 
-  /* ── Textarea & starter SOUL.md editor ── */
+  /* ── Path row with native file picker ── */
+  .pathRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  .pathInput {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* ── Compact collapsible "More options" stack (no heavy per-row dividers) ── */
+  .moreBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+    padding-top: var(--apsis-space-2);
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* ── Avatar strip inside More options ── */
+  .avatarRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .avatarPreview {
+    position: relative;
+    width: var(--apsis-memory-avatar-md);
+    height: var(--apsis-memory-avatar-md);
+    border-radius: var(--apsis-radius-full);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    flex: none;
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    color: var(--apsis-text-strong);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    line-height: 1;
+    user-select: none;
+  }
+
+  .avatarPreviewTinted {
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-2)) 28%, var(--apsis-surface-3)),
+      var(--apsis-surface-2)
+    );
+    box-shadow: inset 0 0 0 var(--apsis-line-width)
+      color-mix(in srgb, var(--apsis-char-accent, var(--apsis-agent-accent-2)) 42%, var(--apsis-line-2));
+  }
+
+  .avatarImg {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .avatarGlyph {
+    line-height: 1;
+    letter-spacing: var(--apsis-tracking-meta);
+  }
+
+  .avatarActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+  }
+
+  /* ── Textarea & persona editor ── */
   .textarea {
     appearance: none;
     border: 0;
@@ -185,15 +248,7 @@
     cursor: not-allowed;
   }
 
-  /* ── Accent color picker (8 calm swatches + custom #RRGGBB) ── */
-  .accentControl {
-    display: flex;
-    flex-direction: column;
-    gap: var(--apsis-space-2);
-    width: 100%;
-    min-width: 0;
-  }
-
+  /* ── Accent color picker ── */
   .swatchRow {
     display: flex;
     align-items: center;

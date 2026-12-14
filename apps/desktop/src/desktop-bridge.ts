@@ -39,6 +39,7 @@ export const DESKTOP_HOTKEY_GET_CHANNEL = 'apsis:desktop:hotkey:get'
 export const DESKTOP_HOTKEY_SET_CHANNEL = 'apsis:desktop:hotkey:set'
 export const DESKTOP_HOTKEY_RESET_CHANNEL = 'apsis:desktop:hotkey:reset'
 export const DESKTOP_PICK_DIRECTORY_CHANNEL = 'apsis:desktop:pick-directory'
+export const DESKTOP_PICK_FILE_CHANNEL = 'apsis:desktop:pick-file'
 export const DESKTOP_SAVE_TEXT_FILE_CHANNEL = 'apsis:desktop:save-text-file'
 export const DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL = 'apsis:desktop:write-clipboard-text'
 export const DESKTOP_NOTIFY_IPC_TYPE = 'apsis:desktop:notify'
@@ -100,6 +101,15 @@ export interface DesktopPickDirectoryResult {
   readonly path: string | null
   readonly error?: string
 }
+
+export interface DesktopPickFileOptions {
+  readonly title?: string
+  readonly defaultPath?: string
+  readonly buttonLabel?: string
+  readonly filters?: readonly DesktopSaveFileFilter[]
+}
+
+export type DesktopPickFileResult = DesktopPickDirectoryResult
 
 export interface DesktopPrefs {
   readonly globalHotkey?: string | null
@@ -870,6 +880,150 @@ export function createDesktopDirectoryPickerIpcHandler(
       }
     }
     return picker.pickDirectory(rawOptions)
+  }
+
+  return {
+    handle,
+    isBusy: picker.isBusy,
+  }
+}
+
+export function normalizePickFileOptions(raw: unknown): DesktopPickFileOptions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {}
+  }
+  const record = raw as Record<string, unknown>
+  const title = sanitizeOptionalDialogText(record.title, MAX_PICK_DIRECTORY_TITLE_LENGTH)
+  const defaultPath = sanitizeOptionalDefaultDirectoryPath(record.defaultPath)
+  const buttonLabel = sanitizeOptionalDialogText(
+    record.buttonLabel,
+    MAX_PICK_DIRECTORY_BUTTON_LABEL_LENGTH,
+  )
+  const filters = normalizeSaveFileFilters(record.filters)
+  return {
+    ...(title !== undefined ? { title } : {}),
+    ...(defaultPath !== undefined ? { defaultPath } : {}),
+    ...(buttonLabel !== undefined ? { buttonLabel } : {}),
+    ...(filters !== undefined ? { filters } : {}),
+  }
+}
+
+export interface OpenFileDialogOptions extends DesktopPickFileOptions {
+  readonly properties: readonly ('openFile')[]
+}
+
+export interface CreateDesktopFilePickerOptions {
+  readonly showOpenDialog: (
+    options: OpenFileDialogOptions,
+  ) => Promise<OpenDirectoryDialogReturnValue>
+}
+
+export interface DesktopFilePicker {
+  pickFile(rawOptions?: unknown): Promise<DesktopPickFileResult>
+  isBusy(): boolean
+}
+
+export function createDesktopFilePicker(
+  options: CreateDesktopFilePickerOptions,
+): DesktopFilePicker {
+  let inFlight = false
+
+  const pickFile = async (rawOptions?: unknown): Promise<DesktopPickFileResult> => {
+    if (inFlight) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'File picker is already open.',
+      }
+    }
+
+    const normalized = normalizePickFileOptions(rawOptions)
+    inFlight = true
+    try {
+      const dialogResult = await options.showOpenDialog({
+        properties: ['openFile'],
+        ...normalized,
+      })
+      const firstPath =
+        !dialogResult.canceled &&
+        Array.isArray(dialogResult.filePaths) &&
+        typeof dialogResult.filePaths[0] === 'string' &&
+        dialogResult.filePaths[0].trim().length > 0
+          ? dialogResult.filePaths[0]
+          : null
+
+      if (dialogResult.canceled || firstPath === null) {
+        return {
+          ok: true,
+          canceled: true,
+          path: null,
+        }
+      }
+
+      return {
+        ok: true,
+        canceled: false,
+        path: firstPath,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error:
+          err instanceof Error && err.message.trim().length > 0
+            ? err.message
+            : String(err || 'Failed to open file picker.'),
+      }
+    } finally {
+      inFlight = false
+    }
+  }
+
+  return {
+    pickFile,
+    isBusy: () => inFlight,
+  }
+}
+
+export interface CreateDesktopFilePickerIpcHandlerOptions
+  extends CreateDesktopFilePickerOptions {
+  readonly isTrustedSender: (event: unknown) => boolean
+  readonly isWindowAvailable?: () => boolean
+}
+
+export function createDesktopFilePickerIpcHandler(
+  options: CreateDesktopFilePickerIpcHandlerOptions,
+): {
+  readonly handle: (event: unknown, rawOptions?: unknown) => Promise<DesktopPickFileResult>
+  readonly isBusy: () => boolean
+} {
+  const picker = createDesktopFilePicker({
+    showOpenDialog: options.showOpenDialog,
+  })
+
+  const handle = async (
+    event: unknown,
+    rawOptions?: unknown,
+  ): Promise<DesktopPickFileResult> => {
+    if (!options.isTrustedSender(event)) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Untrusted sender',
+      }
+    }
+    if (options.isWindowAvailable && !options.isWindowAvailable()) {
+      return {
+        ok: false,
+        canceled: true,
+        path: null,
+        error: 'Main window is not available.',
+      }
+    }
+    return picker.pickFile(rawOptions)
   }
 
   return {

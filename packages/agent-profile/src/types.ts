@@ -172,7 +172,8 @@ export interface PersistedAgentProfilesFile {
 
 /** Input for creating a new Agent Profile. */
 export interface CreateAgentProfileInput {
-  readonly agentId: string
+  /** Optional safe slug; when omitted or blank, auto-generated from `displayName`. */
+  readonly agentId?: string
   readonly displayName: string
   readonly avatar?: string
   readonly accentColor?: string

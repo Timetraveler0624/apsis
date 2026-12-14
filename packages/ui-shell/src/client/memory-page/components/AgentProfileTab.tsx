@@ -22,7 +22,7 @@ import {
   SettingsSelect,
   type SettingsBadgeProps,
 } from '../../settings/components/SettingsControls.js'
-import type { ApsisDesktopBridgeLike } from '../../settings/types.js'
+import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
@@ -256,8 +256,7 @@ export function AgentProfileTab({
     [state.profiles, agentId],
   )
 
-  const desktopBridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
-  const canPickFile = typeof desktopBridge?.pickFile === 'function'
+  const canPickFile = canPickLocalFile()
 
   // Loaded profile & baseline
   const [loadedProfile, setLoadedProfile] = useState<ApsisAgentProfileSummaryLike | null>(null)
@@ -1023,11 +1022,11 @@ export function AgentProfileTab({
   }
 
   const handlePickExternalFile = async (): Promise<void> => {
-    if (!desktopBridge?.pickFile || pickingFile || busyAction !== null) return
+    if (!canPickFile || pickingFile || busyAction !== null) return
     setPickingFile(true)
     setActionError(null)
     try {
-      const res = await desktopBridge.pickFile({
+      const res = await pickLocalFile({
         title: t('agentProfile.persona.browseFileTitle'),
         defaultPath: externalPathDraft.trim() || undefined,
         filters: [{ name: t('agentProfile.persona.browseFileFilter'), extensions: ['md', 'markdown'] }],
@@ -1045,37 +1044,6 @@ export function AgentProfileTab({
     } finally {
       if (mountedRef.current) {
         setPickingFile(false)
-      }
-    }
-  }
-
-  const handleLinkExternalPersona = async (): Promise<void> => {
-    const pathValue = externalPathDraft.trim()
-    if (!pathValue || externalConflict) return
-    if (profileFieldsDirty) {
-      if (canSaveAll) {
-        await handleSaveAll()
-      }
-      return
-    }
-    const targetAgent = agentId
-    setActionError(null)
-    setBusyAction('link-external')
-    try {
-      const res = await adapter.profiles.linkExternalPersona(targetAgent, pathValue)
-      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
-      applyPersonaReadResult(targetAgent, res)
-      setHistoryOpen(false)
-      setSelectedVersionId(null)
-      setSelectedVersionDetail(null)
-      flashSavedNotice()
-    } catch (err) {
-      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(prev => (prev === 'link-external' ? null : prev))
       }
     }
   }
@@ -1332,7 +1300,9 @@ export function AgentProfileTab({
         : personaDraft.trim().length > 0
           ? { tone: 'neutral', labelKey: 'agentProfile.persona.status.ready' }
           : { tone: 'neutral', labelKey: 'agentProfile.persona.status.empty' }
-      : personaStatusBadgeMeta(personaStatus.state)
+      : isExternalPathDirty
+        ? { tone: 'warn', labelKey: 'agentProfile.persona.status.editing' }
+        : personaStatusBadgeMeta(personaStatus.state)
 
   return (
     <div className={css.root} data-testid="agent-profile-tab" data-agent-id={agentId}>
@@ -1679,15 +1649,6 @@ export function AgentProfileTab({
                   {t('agentProfile.persona.browseFileBtn')}
                 </SettingsButton>
               )}
-              <SettingsButton
-                size="sm"
-                variant="default"
-                disabled={busyAction !== null || externalPathDraft.trim().length === 0}
-                data-testid="agent-persona-link-external"
-                onClick={() => void handleLinkExternalPersona()}
-              >
-                {t('agentProfile.persona.linkExternal')}
-              </SettingsButton>
             </div>
 
             {persistedTrack === 'external' && (

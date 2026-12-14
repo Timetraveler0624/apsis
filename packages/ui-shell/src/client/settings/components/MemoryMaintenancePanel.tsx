@@ -19,8 +19,11 @@ import {
   extractAmbiguousBundleSlugs,
   isAmbiguousBundleAgentError,
 } from '../../memory-page/types.js'
+import {
+  canPickLocalDirectory,
+  pickLocalDirectory,
+} from '../../shared/local-path-picker.js'
 import type {
-  ApsisDesktopBridgeLike,
   SettingsMemorySectionAdapter,
   SettingsMemoryState,
 } from '../types.js'
@@ -417,8 +420,7 @@ function PartnerMaintenanceBody({
   const exportDirId = useId()
   const importDirId = useId()
   const importSourceId = useId()
-  const desktopBridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
-  const canPickDir = typeof desktopBridge?.pickDirectory === 'function'
+  const canPickDir = canPickLocalDirectory()
 
   // Handlers
   const handleRunDreamingNow = async (): Promise<void> => {
@@ -623,11 +625,10 @@ function PartnerMaintenanceBody({
   }
 
   const handlePickDir = async (target: 'export' | 'import'): Promise<void> => {
-    const bridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
-    if (typeof bridge?.pickDirectory !== 'function') return
+    if (!canPickDir) return
     try {
       const current = target === 'export' ? exportDir.trim() : importDir.trim()
-      const res = await bridge.pickDirectory({
+      const res = await pickLocalDirectory({
         title:
           target === 'export'
             ? t('memoryPage.bundle.dirLabel')

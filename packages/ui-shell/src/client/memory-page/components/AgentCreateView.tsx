@@ -19,7 +19,7 @@ import {
   SettingsSegment,
   SettingsSelect,
 } from '../../settings/components/SettingsControls.js'
-import type { ApsisDesktopBridgeLike } from '../../settings/types.js'
+import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
@@ -162,8 +162,7 @@ export function AgentCreateView({
   const starterPersonaId = useId()
   const externalPathId = useId()
 
-  const desktopBridge = (globalThis as { apsisDesktop?: ApsisDesktopBridgeLike }).apsisDesktop
-  const canPickFile = typeof desktopBridge?.pickFile === 'function'
+  const canPickFile = canPickLocalFile()
 
   useEffect(() => {
     mountedRef.current = true
@@ -248,11 +247,11 @@ export function AgentCreateView({
   }
 
   const handlePickExternalFile = async (): Promise<void> => {
-    if (!desktopBridge?.pickFile || pickingFile || submitting) return
+    if (!canPickFile || pickingFile || submitting) return
     setPickingFile(true)
     setSubmitError(null)
     try {
-      const res = await desktopBridge.pickFile({
+      const res = await pickLocalFile({
         title: t('agentProfile.persona.browseFileTitle'),
         defaultPath: externalFilePath.trim() || undefined,
         filters: [{ name: t('agentProfile.persona.browseFileFilter'), extensions: ['md', 'markdown'] }],

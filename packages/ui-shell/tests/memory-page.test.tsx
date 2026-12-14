@@ -2901,6 +2901,56 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
         await flushMicrotasks()
       })
       expect(linkSpy).not.toHaveBeenCalled()
+
+      // 4. Browser-mode native file picker: browse button is visible without window.apsisDesktop,
+      // calls POST /api/apsis/core-infra/pick-path, populates path, and saves via the single unified Save button
+      const origFetch = globalThis.fetch
+      const mockFetch = vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          canceled: false,
+          path: 'D:\\docs\\picked-persona.md',
+        }),
+      }))
+      globalThis.fetch = mockFetch as unknown as typeof fetch
+      try {
+        // Switch persona segment to "关联外部 Markdown"
+        const extSegmentBtn = container
+          .querySelector('[data-testid="agent-profile-persona-card"]')!
+          .querySelectorAll('button[role="radio"]')
+          .find(b => b.textContent === tZh('agentProfile.persona.modeExternal'))!
+        act(() => {
+          extSegmentBtn.click()
+        })
+
+        // No duplicate "关联" button alongside unified "保存"
+        expect(container.querySelector('[data-testid="agent-persona-link-external"]')).toBeNull()
+        const browseBtn = container.querySelector('[data-testid="agent-persona-external-browse"]')!
+        expect(browseBtn).not.toBeNull()
+
+        await act(async () => {
+          browseBtn.click()
+          await flushMicrotasks()
+        })
+        expect(mockFetch).toHaveBeenCalledWith(
+          '/api/apsis/core-infra/pick-path',
+          expect.objectContaining({ method: 'POST' }),
+        )
+        expect(
+          container.querySelector('[data-testid="agent-persona-external-path"]')!.value,
+        ).toBe('D:\\docs\\picked-persona.md')
+
+        // Unified Save links the picked external file
+        await act(async () => {
+          container.querySelector('[data-testid="agent-profile-save"]')!.click()
+          await flushMicrotasks()
+        })
+        expect(linkSpy).toHaveBeenCalledWith('atlas', 'D:\\docs\\picked-persona.md')
+      } finally {
+        globalThis.fetch = origFetch
+      }
     })
   })
 })

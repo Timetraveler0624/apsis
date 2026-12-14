@@ -1,0 +1,231 @@
+import { EventEmitter } from 'node:events'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  APSIS_CORE_PICK_PATH_ENDPOINT,
+  buildWin32FileFilter,
+  mountNativePathPickerRoute,
+  normalizePickLocalPathRequest,
+  pickNativeLocalPath,
+  type NativePathPickerCommandRunner,
+} from '../src/native-path-picker.js'
+
+function createMockReq(options: {
+  method?: string
+  contentType?: string
+  body?: unknown
+  rawBody?: string
+}): IncomingMessage {
+  const ee = new EventEmitter() as IncomingMessage & EventEmitter
+  ee.method = options.method ?? 'POST'
+  ee.url = APSIS_CORE_PICK_PATH_ENDPOINT
+  ee.headers = {
+    ...(options.contentType !== undefined
+      ? { 'content-type': options.contentType }
+      : { 'content-type': 'application/json' }),
+  }
+  queueMicrotask(() => {
+    const payload =
+      options.rawBody !== undefined
+        ? options.rawBody
+        : options.body !== undefined
+          ? JSON.stringify(options.body)
+          : ''
+    if (payload.length > 0) {
+      ee.emit('data', Buffer.from(payload, 'utf8'))
+    }
+    ee.emit('end')
+  })
+  return ee
+}
+
+function createMockRes(): {
+  readonly res: ServerResponse & EventEmitter
+  readonly getStatus: () => number
+  readonly getJson: () => Record<string, unknown>
+} {
+  const ee = new EventEmitter() as ServerResponse & EventEmitter
+  let status = 200
+  let raw = ''
+  ee.writableEnded = false
+  ee.destroyed = false
+  ee.writeHead = ((code: number) => {
+    status = code
+    return ee
+  }) as unknown as ServerResponse['writeHead']
+  ee.setHeader = vi.fn() as unknown as ServerResponse['setHeader']
+  ee.end = ((chunk?: string | Buffer) => {
+    if (chunk !== undefined) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+    }
+    ee.writableEnded = true
+    return ee
+  }) as unknown as ServerResponse['end']
+  return {
+    res: ee,
+    getStatus: () => status,
+    getJson: () => (raw ? (JSON.parse(raw) as Record<string, unknown>) : {}),
+  }
+}
+
+describe('native-path-picker', () => {
+  it('normalizes and sanitizes picker requests and builds safe Win32 filters', () => {
+    const normalized = normalizePickLocalPathRequest({
+      kind: 'file',
+      title: '选择|人设\n文件',
+      defaultPath: '  D:\\docs\\persona.md  ',
+      filters: [
+        { name: 'Markdown|Docs', extensions: ['.MD', 'markdown', '../bad', 'txt;rm -rf'] },
+      ],
+    })
+
+    expect(normalized.kind).toBe('file')
+    expect(normalized.title).toBe('选择 人设 文件')
+    expect(normalized.defaultPath).toBe('D:\\docs\\persona.md')
+    expect(normalized.filters).toEqual([
+      { name: 'Markdown Docs', extensions: ['md', 'markdown'] },
+    ])
+    expect(buildWin32FileFilter(normalized.filters)).toBe(
+      'Markdown Docs (*.md;*.markdown)|*.md;*.markdown|All files (*.*)|*.*',
+    )
+
+    expect(() => normalizePickLocalPathRequest({ kind: 'symlink' })).toThrow(/kind/)
+  })
+
+  it('picks files on win32 via env-isolated PowerShell OpenFileDialog and handles UTF-8 paths and cancel', async () => {
+    const calls: Array<{ command: string; args: readonly string[]; env?: NodeJS.ProcessEnv }> = []
+    const runner: NativePathPickerCommandRunner = async (command, args, opts) => {
+      calls.push({ command, args, env: opts.env })
+      return {
+        stdout: 'D:\\workspace\\Liora_home\\AGENTS.md\r\n',
+        stderr: '',
+        exitCode: 0,
+      }
+    }
+
+    const picked = await pickNativeLocalPath(
+      {
+        kind: 'file',
+        title: '选择 Markdown 文件',
+        filters: [{ name: 'Markdown', extensions: ['md', 'markdown'] }],
+      },
+      undefined,
+      { platform: 'win32', runCommand: runner },
+    )
+    expect(picked).toEqual({
+      ok: true,
+      canceled: false,
+      path: 'D:\\workspace\\Liora_home\\AGENTS.md',
+    })
+    expect(calls[0]?.command).toBe('powershell.exe')
+    expect(calls[0]?.env?.APSIS_PICK_KIND).toBe('file')
+    expect(calls[0]?.env?.APSIS_PICK_FILTER).toContain('*.md;*.markdown')
+
+    const canceled = await pickNativeLocalPath(
+      { kind: 'file' },
+      undefined,
+      {
+        platform: 'win32',
+        runCommand: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      },
+    )
+    expect(canceled).toEqual({ ok: true, canceled: true })
+  })
+
+  it('prefers host DSH native directoryPicker for kind=directory when available', async () => {
+    const hostPick = vi.fn(async () => 'D:\\backups\\apsis-memory')
+    const runner = vi.fn()
+    const res = await pickNativeLocalPath(
+      { kind: 'directory', title: '选择目录' },
+      undefined,
+      {
+        platform: 'win32',
+        runCommand: runner,
+        getDirectoryPicker: () => ({
+          capability: () => ({ kind: 'native', pick: hostPick }),
+        }),
+      },
+    )
+
+    expect(res).toEqual({ ok: true, canceled: false, path: 'D:\\backups\\apsis-memory' })
+    expect(hostPick).toHaveBeenCalledTimes(1)
+    expect(runner).not.toHaveBeenCalled()
+  })
+
+  it('enforces auth, single in-flight lock (409), and res-close cancellation on HTTP route', async () => {
+    let registeredHandler:
+      | ((req: IncomingMessage, res: ServerResponse) => void | Promise<void>)
+      | undefined
+    let releasePicker!: (value: { stdout: string; stderr: string; exitCode: number }) => void
+    let abortedSignal: AbortSignal | undefined
+
+    const dispose = mountNativePathPickerRoute({
+      webServer: {
+        register(route) {
+          registeredHandler = route.handler
+          return () => {
+            registeredHandler = undefined
+          }
+        },
+      },
+      rejectUnauthorized: req => (req.headers['content-type'] === 'unauth' ? 401 : undefined),
+      internals: {
+        platform: 'win32',
+        runCommand: (_cmd, _args, opts) => {
+          abortedSignal = opts.signal
+          return new Promise((resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted')
+              err.name = 'AbortError'
+              reject(err)
+            })
+            releasePicker = resolve
+          })
+        },
+      },
+    })
+
+    try {
+      expect(registeredHandler).toBeDefined()
+
+      // 1. Unauthorized rejected fail-closed
+      const unauthRes = createMockRes()
+      await registeredHandler!(
+        createMockReq({ contentType: 'unauth', body: { kind: 'file' } }),
+        unauthRes.res,
+      )
+      expect(unauthRes.getStatus()).toBe(401)
+
+      // 2. Concurrent second pick returns 409 APSIS_PICKER_BUSY
+      const firstRes = createMockRes()
+      const firstPromise = Promise.resolve(
+        registeredHandler!(createMockReq({ body: { kind: 'file' } }), firstRes.res),
+      )
+      await new Promise(r => setTimeout(r, 10))
+
+      const secondRes = createMockRes()
+      await registeredHandler!(createMockReq({ body: { kind: 'file' } }), secondRes.res)
+      expect(secondRes.getStatus()).toBe(409)
+      expect(secondRes.getJson().code).toBe('APSIS_PICKER_BUSY')
+
+      // 3. First resolves cleanly
+      releasePicker({ stdout: 'D:\\docs\\soul.md', stderr: '', exitCode: 0 })
+      await firstPromise
+      expect(firstRes.getStatus()).toBe(200)
+      expect(firstRes.getJson()).toEqual({ ok: true, canceled: false, path: 'D:\\docs\\soul.md' })
+
+      // 4. Client disconnect (res.close before end) aborts active picker cleanly
+      const abortRes = createMockRes()
+      const abortPromise = Promise.resolve(
+        registeredHandler!(createMockReq({ body: { kind: 'file' } }), abortRes.res),
+      )
+      await new Promise(r => setTimeout(r, 10))
+      expect(abortedSignal?.aborted).toBe(false)
+      abortRes.res.emit('close')
+      await abortPromise
+      expect(abortedSignal?.aborted).toBe(true)
+    } finally {
+      dispose()
+    }
+  })
+})

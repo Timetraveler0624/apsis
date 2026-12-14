@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { ApsisShellLocaleKey } from '../../i18n.js'
+import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
 import type {
   SettingsBrowserCdpTestResult,
   SettingsBrowserFormValues,
@@ -87,6 +88,8 @@ export function BrowserSection({ adapter, t: explicitT }: SettingsSectionProps):
   const [viewportWidthDraft, setViewportWidthDraft] = useState(String(formValues.viewportWidth))
   const [viewportHeightDraft, setViewportHeightDraft] = useState(String(formValues.viewportHeight))
   const [executablePathDraft, setExecutablePathDraft] = useState(formValues.executablePath)
+  const [pickingExecutable, setPickingExecutable] = useState(false)
+  const canPickFile = canPickLocalFile()
   const [customCdpUrlDraft, setCustomCdpUrlDraft] = useState(formValues.customCdpUrl)
 
   const [busyTarget, setBusyTarget] = useState<string | null>(null)
@@ -444,15 +447,42 @@ export function BrowserSection({ adapter, t: explicitT }: SettingsSectionProps):
                 <label className={settingsControlsCss.fieldCellLabel} htmlFor={executablePathId}>
                   {t('settings.browser.executablePath')}
                 </label>
-                <SettingsInput
-                  id={executablePathId}
-                  mono
-                  disabled={readOnly || busyTarget !== null}
-                  placeholder={t('settings.browser.executablePathPlaceholder')}
-                  data-testid="settings-browser-executable-path"
-                  value={executablePathDraft}
-                  onChange={e => setExecutablePathDraft(e.target.value)}
-                />
+                <div className={opsCss.inlineInputRow}>
+                  <SettingsInput
+                    id={executablePathId}
+                    mono
+                    className={opsCss.flexInput}
+                    disabled={readOnly || busyTarget !== null}
+                    placeholder={t('settings.browser.executablePathPlaceholder')}
+                    data-testid="settings-browser-executable-path"
+                    value={executablePathDraft}
+                    onChange={e => setExecutablePathDraft(e.target.value)}
+                  />
+                  {canPickFile && (
+                    <SettingsButton
+                      size="sm"
+                      variant="default"
+                      disabled={readOnly || busyTarget !== null || pickingExecutable}
+                      data-testid="settings-browser-executable-browse"
+                      onClick={() => {
+                        if (pickingExecutable) return
+                        setPickingExecutable(true)
+                        void pickLocalFile({
+                          title: t('settings.browser.executablePath'),
+                          defaultPath: executablePathDraft.trim() || undefined,
+                        })
+                          .then(res => {
+                            if (res.ok && !res.canceled && res.path) {
+                              setExecutablePathDraft(res.path)
+                            }
+                          })
+                          .finally(() => setPickingExecutable(false))
+                      }}
+                    >
+                      {t('agentProfile.persona.browseFileBtn')}
+                    </SettingsButton>
+                  )}
+                </div>
               </div>
 
               <div className={settingsControlsCss.fieldCell}>

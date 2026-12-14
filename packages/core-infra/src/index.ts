@@ -26,6 +26,10 @@ import {
   type BackgroundTaskHandle,
   type EnqueueBackgroundTaskInput,
 } from './scheduler.js'
+import {
+  mountNativePathPickerRoute,
+  type HostDirectoryPickerLike,
+} from './native-path-picker.js'
 import { mountCoreInfraWebRoutes, type CoreInfraWebBridgeHandle } from './sse-bridge.js'
 import type {
   ApsisCoreInfraSnapshot,
@@ -56,6 +60,7 @@ export * from './errors.js'
 export * from './fs-atomic.js'
 export * from './http-action.js'
 export * from './model-slots.js'
+export * from './native-path-picker.js'
 export * from './path-guard.js'
 export * from './scheduler.js'
 export * from './sse-bridge.js'
@@ -488,11 +493,22 @@ export function apply(ctx: Context, config: Config = {}): void {
         onInternalError: err => reportError('core-infra:ui-mode', err),
       })
 
+      const disposeNativePickerRoute = mountNativePathPickerRoute({
+        webServer: child.webServer,
+        rejectUnauthorized,
+        getDirectoryPicker: () =>
+          (ctx as unknown as { get(k: 'directoryPicker'): HostDirectoryPickerLike | undefined }).get(
+            'directoryPicker',
+          ),
+        onInternalError: err => reportError('core-infra:pick-path', err),
+      })
+
       for (const [topic, producer] of externalTopics.entries()) {
         bridgeDisposers.set(topic, sseBridge.registerTopic(topic, producer))
       }
 
       return () => {
+        disposeNativePickerRoute()
         disposeUiModeRoute()
         bridgeDisposers.clear()
         sseBridge?.dispose()

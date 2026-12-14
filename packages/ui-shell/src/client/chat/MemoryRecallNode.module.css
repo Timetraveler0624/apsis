@@ -105,10 +105,11 @@
 
   .body {
     margin: var(--apsis-space-1) 0 var(--apsis-space-2);
-    padding: var(--apsis-disclosure-card-pad);
-    border-radius: var(--apsis-disclosure-card-radius);
-    background: var(--apsis-disclosure-card-bg);
-    box-shadow: var(--apsis-disclosure-card-ring);
+    padding: var(--apsis-disclosure-frameless-pad);
+    border-left: var(--apsis-line-width) solid var(--apsis-line-1);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);

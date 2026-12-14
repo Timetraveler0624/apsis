@@ -335,9 +335,15 @@
   --apsis-disclosure-card-ring:   inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-disclosure-card-pad:    10px 14px;
   --apsis-disclosure-card-radius: var(--apsis-radius-md);
-  --apsis-disclosure-body-pad:    var(--apsis-disclosure-card-pad);
+  --apsis-disclosure-frameless-pad: 4px 0 8px 14px;
+  --apsis-tool-veil-bg:           color-mix(in srgb, var(--apsis-p-shade) 14%, transparent);
+  --apsis-disclosure-body-pad:    var(--apsis-disclosure-frameless-pad);
   --apsis-disclosure-dur:         220ms;
   --apsis-disclosure-shift:       4px;
+  --apsis-live-orbit-size:        16px;
+  --apsis-live-orbit-dur:         2.2s;
+  --apsis-live-shimmer-dur:       2.6s;
+  --apsis-live-shimmer-grad:      linear-gradient(108deg, var(--apsis-text-muted) 28%, var(--apsis-text-strong) 50%, var(--apsis-text-muted) 72%);
   --apsis-think-ink:              color-mix(in srgb, var(--apsis-p-ink-dim) 86%, var(--apsis-p-ink-muted));
   --apsis-think-strong:           var(--apsis-p-ink-dim);
   --apsis-tool-header-pad:        8px 12px;

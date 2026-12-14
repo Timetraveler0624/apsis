@@ -1,10 +1,30 @@
 @layer apsis-base {
+  @keyframes apsisLiveOrbitGlide {
+    from {
+      stroke-dashoffset: 0;
+    }
+
+    to {
+      stroke-dashoffset: -100;
+    }
+  }
+
+  @keyframes apsisLiveLabelShimmer {
+    0% {
+      background-position: 160% 50%;
+    }
+
+    100% {
+      background-position: -60% 50%;
+    }
+  }
+
   .liveRow {
     display: inline-flex;
     align-items: center;
-    gap: var(--apsis-space-2);
+    gap: var(--apsis-chip-gap);
     padding: var(--apsis-step-row-pad);
-    min-height: var(--apsis-orb-size);
+    min-height: var(--apsis-disclosure-header-h);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-sm);
     line-height: var(--apsis-leading-ui);
@@ -14,6 +34,37 @@
 
   .liveRowTail {
     margin-top: var(--apsis-space-1);
+  }
+
+  .liveOrbitWrap {
+    width: var(--apsis-live-orbit-size);
+    height: var(--apsis-live-orbit-size);
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    color: var(--apsis-text-dim);
+  }
+
+  .liveOrbitIcon {
+    width: 100%;
+    height: 100%;
+    display: block;
+    overflow: visible;
+  }
+
+  .liveOrbitTrack {
+    opacity: 0.34;
+  }
+
+  .liveOrbitArc {
+    stroke-dasharray: 28 72;
+    stroke-dashoffset: 0;
+    color: var(--apsis-text-strong);
+    animation: apsisLiveOrbitGlide var(--apsis-live-orbit-dur) linear infinite;
+  }
+
+  .liveOrbitCore {
+    opacity: 0.72;
   }
 
   .tailAnchor {
@@ -30,6 +81,25 @@
     color: var(--apsis-text-dim);
     font-weight: var(--apsis-weight-regular);
     letter-spacing: var(--apsis-tracking-meta);
+    background-image: var(--apsis-live-shimmer-grad);
+    background-size: 240% 100%;
+    background-position: 160% 50%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: apsisLiveLabelShimmer var(--apsis-live-shimmer-dur) linear infinite;
+  }
+
+  .liveRow[data-apsis-reduced-motion='true'] .liveOrbitArc,
+  :global([data-apsis-motion='off']) .liveOrbitArc {
+    animation: none;
+  }
+
+  .liveRow[data-apsis-reduced-motion='true'] .liveLabel,
+  :global([data-apsis-motion='off']) .liveLabel {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
   }
 
   /* Frameless muted single-line summary button aligned cleanly on the prose left edge */
@@ -111,6 +181,16 @@
   @media (prefers-reduced-motion: reduce) {
     .chevron {
       transition-duration: 0ms;
+    }
+
+    .liveOrbitArc {
+      animation: none;
+    }
+
+    .liveLabel {
+      animation: none;
+      background-image: none;
+      -webkit-text-fill-color: currentColor;
     }
   }
 }

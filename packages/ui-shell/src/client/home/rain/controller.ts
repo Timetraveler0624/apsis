@@ -672,7 +672,9 @@ export class RainEngineController {
   }
 
   private targetFrameMs(): number {
-    return this.quality === 'low' ? 1000 / 30.0 : 1000 / 60.0
+    // High tier tracks native display VSync (60/120/144/165/240Hz+) uncapped;
+    // low tier (integrated GPU / subtle motion / battery-friendly) holds a gentle 30fps ceiling.
+    return this.quality === 'low' ? 1000 / 30.0 : 0
   }
 
   private densityScaleForTier(): number {
@@ -1447,21 +1449,27 @@ export class RainEngineController {
 
     const rawDeltaMs = now - this.lastTs
     this.lastTs = now
-    this.frameAccum += Math.min(rawDeltaMs, 100)
 
     const targetMs = this.targetFrameMs()
-    if (this.frameAccum < targetMs - 1.2) {
-      this.rafId = requestAnimationFrame(this.tick)
-      return
+    if (targetMs > 0) {
+      this.frameAccum += Math.min(rawDeltaMs, 100)
+      if (this.frameAccum < targetMs - 1.2) {
+        this.rafId = requestAnimationFrame(this.tick)
+        return
+      }
+      this.frameAccum = Math.min(this.frameAccum - targetMs, targetMs)
+      if (this.frameAccum < 0) this.frameAccum = 0
+    } else {
+      this.frameAccum = 0
     }
-    this.frameAccum = Math.min(this.frameAccum - targetMs, targetMs)
-    if (this.frameAccum < 0) this.frameAccum = 0
 
     const actualFrameMs = this.lastRenderedTs
       ? now - this.lastRenderedTs
-      : targetMs
+      : targetMs > 0
+        ? targetMs
+        : 1000 / 60.0
     this.lastRenderedTs = now
-    const dtSec = Math.min(Math.max(actualFrameMs / 1000, 0.001), 0.06)
+    const dtSec = Math.min(Math.max(actualFrameMs / 1000, 0.0005), 0.06)
 
     const t0 = performance.now()
 
@@ -1565,6 +1573,9 @@ export class RainEngineController {
               ? this.autoBench.sumGpu / this.autoBench.gpuSamples
               : 0
           const benchTargetMs = this.targetFrameMs()
+          // High tier runs uncapped at native monitor refresh (60/120/144/240Hz+):
+          // only downgrade when real frame cadence drops below ~41fps (24.5ms) or
+          // GPU/CPU frame budget genuinely saturates, never on harmless high-Hz fluctuations.
           const highIntervalCeiling = Math.max(24.5, benchTargetMs * 1.45)
           const lowIntervalCeiling = Math.max(46.0, benchTargetMs * 1.45)
           this.autoBench.active = false

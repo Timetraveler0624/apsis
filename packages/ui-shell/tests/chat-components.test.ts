@@ -546,8 +546,8 @@ describe('HeaderWidgets: ApsisHeaderAgentPill, ApsisHeaderMemoryControl & ApsisH
   })
 })
 
-describe('TurnProcessNode: live 22px orb, §5 prose streaming mutex & Stage 2 summary', () => {
-  it('renders live 22px warm-white orb with data-apsis-live-orb="true" while running before prose starts', () => {
+describe('TurnProcessNode: Option A linear orbit status, §5 prose streaming mutex & Stage 2 summary', () => {
+  it('renders live linear orbital SVG + shimmering label with data-apsis-live-orb="true" while running before prose starts', () => {
     const html = renderToStaticMarkup(
       createElement(ApsisTurnProcessView, {
         status: 'running',
@@ -560,10 +560,10 @@ describe('TurnProcessNode: live 22px orb, §5 prose streaming mutex & Stage 2 su
     )
     expect(html).toContain('data-apsis-turn-process="live"')
     expect(html).toContain('data-apsis-live-orb="true"')
-    expect(html).toContain('data-apsis-orb="true"')
-    expect(html).toContain('data-apsis-orb-palette="warm-white"')
-    expect(html).toContain('data-apsis-orb-size="22"')
-    expect(html).toContain('data-apsis-orb-state="searching"')
+    expect(html).toContain('data-apsis-live-orbit="true"')
+    expect(html).toContain('data-apsis-live-phase="searching"')
+    expect(html).not.toContain('data-apsis-orb="true"')
+    expect(html).toContain('<svg')
     expect(html).toContain('联网检索')
   })
 

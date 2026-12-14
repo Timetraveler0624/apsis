@@ -1909,7 +1909,7 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
     }
   })
 
-  it('keeps focus ambientMode running at native 60fps cadence (never throttled to 30fps)', () => {
+  it('runs high-tier rain uncapped at native monitor refresh rates (60/144/240Hz) in both home and focus modes', () => {
     const prevRaf = globalThis.requestAnimationFrame
     const prevCaf = globalThis.cancelAnimationFrame
     const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
@@ -1939,15 +1939,26 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
 
       renderFrameSpy.mockClear()
       let now = 1000
-      // Prime first frame timestamp, then drive 10 consecutive 60fps frames (16.67ms each)
-      for (let i = 0; i <= 10; i++) {
+      // Prime first frame timestamp, then drive 12 consecutive 144Hz frames (~6.944ms each)
+      for (let i = 0; i <= 12; i++) {
         const next = rafQueue.shift()
         expect(next).toBeDefined()
         next!.cb(now)
-        now += 16.67
+        now += 1000 / 144
       }
-      // Every 16.67ms tick after the priming frame must render (10 frames, NOT 5 throttled 30fps frames)
-      expect(renderFrameSpy).toHaveBeenCalledTimes(10)
+      // Every 144Hz tick after the priming frame must render (never throttled to 60fps or 30fps)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(12)
+
+      // Drive 8 consecutive 240Hz frames (~4.167ms each) in home mode
+      controller.updateConfig({ ambientMode: 'home' })
+      renderFrameSpy.mockClear()
+      for (let i = 0; i < 8; i++) {
+        const next = rafQueue.shift()
+        expect(next).toBeDefined()
+        next!.cb(now)
+        now += 1000 / 240
+      }
+      expect(renderFrameSpy).toHaveBeenCalledTimes(8)
       controller.destroy()
     } finally {
       renderFrameSpy.mockRestore()

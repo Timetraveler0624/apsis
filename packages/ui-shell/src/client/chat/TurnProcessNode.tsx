@@ -8,7 +8,7 @@ import {
   useState,
 } from 'react'
 import { createPortal } from 'react-dom'
-import { ApsisThinkingOrb, type ApsisOrbState } from '../fx/index.js'
+import { type ApsisOrbState } from '../fx/index.js'
 import {
   createShellTranslator,
   detectDocumentLocale,
@@ -187,6 +187,37 @@ export function sameDerivedLiveTurnPhase(
 // Pure Presentational Component: ApsisTurnProcessView (reusable by Showcase)
 // ---------------------------------------------------------------------------
 
+const LIVE_ORBIT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.25"
+    strokeLinecap="round"
+    className={styles.liveOrbitIcon}
+    aria-hidden="true"
+  >
+    <ellipse
+      cx="8"
+      cy="8"
+      rx="6.1"
+      ry="3.1"
+      transform="rotate(-26 8 8)"
+      className={styles.liveOrbitTrack}
+    />
+    <ellipse
+      cx="8"
+      cy="8"
+      rx="6.1"
+      ry="3.1"
+      pathLength={100}
+      transform="rotate(-26 8 8)"
+      className={styles.liveOrbitArc}
+    />
+    <circle cx="8" cy="8" r="1.25" fill="currentColor" stroke="none" className={styles.liveOrbitCore} />
+  </svg>
+)
+
 const CHEVRON_RIGHT_ICON = (
   <svg
     viewBox="0 0 16 16"
@@ -279,19 +310,17 @@ export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
         className={liveClassName}
         data-apsis-turn-process="live"
         data-apsis-live-orb="true"
+        data-apsis-live-orbit="true"
+        data-apsis-live-phase={orbState}
         data-apsis-live-orb-placement={placement}
+        data-apsis-reduced-motion={reducedMotion ? 'true' : undefined}
         data-turn-process={turn}
         role="status"
         aria-live="polite"
       >
-        <ApsisThinkingOrb
-          active
-          state={orbState}
-          palette="warm-white"
-          size={22}
-          reducedMotion={reducedMotion}
-          aria-label={liveLabel}
-        />
+        <span className={styles.liveOrbitWrap} aria-hidden="true">
+          {LIVE_ORBIT_ICON}
+        </span>
         <span className={styles.liveLabel}>{liveLabel}</span>
       </div>
     )

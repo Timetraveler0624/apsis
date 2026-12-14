@@ -375,18 +375,18 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true']"),
     ).toMatchObject({ order: '-1' })
 
-    // Right-positioned, left-aligned-text user & steering messages with restrained soft glass cushion (W-30)
+    // Right-positioned, left-aligned-text zero-decoration frameless user & steering messages (W-30)
     for (const kind of ['user', 'steering'] as const) {
       const userBubble = getDeclMap(`[data-apsis-root-shell] [data-chat-flow-kind='${kind}'] [data-message-bubble]`)
       expect(userBubble).toMatchObject({
-        background: 'var(--apsis-user-bubble-fill)',
+        background: 'transparent',
         border: 'none',
-        'box-shadow': 'var(--apsis-user-bubble-ring)',
-        'border-radius': 'var(--apsis-user-bubble-radius)',
+        'box-shadow': 'none',
+        'border-radius': '0',
         color: 'var(--apsis-text)',
         'max-width': 'var(--apsis-user-max)',
         'text-align': 'left',
-        padding: 'var(--apsis-user-bubble-pad)',
+        padding: '0',
       })
     }
 
@@ -837,8 +837,8 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'mask-image': 'none',
     })
 
-    // Expanded reasoning rows stay frameless & transparent at the header (no opaque black bar)
-    // while wrapping the thinking body in the unified disclosure card surface
+    // Expanded reasoning rows stay frameless & transparent at both header and body
+    // (no opaque black bar, no box card; quiet 1px left hairline aligns with process timeline)
     expect(
       getDeclMap("[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header]"),
     ).toMatchObject({
@@ -849,10 +849,22 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     expect(
       getDeclMap("[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header])"),
     ).toMatchObject({
-      background: 'var(--apsis-disclosure-card-bg)',
-      'box-shadow': 'var(--apsis-disclosure-card-ring)',
-      'border-radius': 'var(--apsis-disclosure-card-radius)',
+      background: 'transparent',
+      'box-shadow': 'none',
+      'border-radius': '0',
       'font-size': 'var(--apsis-type-sm)',
+    })
+    // Terminal & Diff retain a borderless subtle dark veil; other tool bodies remain cardless
+    expect(getDeclMap('[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff])')).toMatchObject({
+      background: 'var(--apsis-tool-veil-bg)',
+      border: 'none',
+      'box-shadow': 'none',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-tool] :is([data-read], [data-search], [data-web])')).toMatchObject({
+      background: 'transparent',
+      border: 'none',
+      'box-shadow': 'none',
+      'border-radius': '0',
     })
 
     // Code blocks preserve identifiers with horizontal scroll when wrap is off/absent,

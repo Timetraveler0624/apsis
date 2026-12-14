@@ -308,8 +308,8 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   background: var(--apsis-table-row-hover);
 }
 
-/* 11. Right-seated user & steering messages with restrained soft glass cushion (right-aligned block,
- *     left-aligned multiline text) plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
+/* 11. Right-seated zero-decoration frameless user & steering messages (right-aligned block,
+ *     left-aligned multiline text, no bubble box) plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
  *     `MessageItem.module.css:3-21, 355-375`, `UserContent.tsx:22-58`,
  *     `ui-primitives/src/UserMessageBubble.module.css:1-11`, `ChatFlow.tsx:73-99`). */
 [data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-bubble]),
@@ -325,11 +325,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-submission-echo] [data-message-bubble],
 [data-apsis-root-shell] [data-pending-steering] [data-message-bubble] {
   max-width: var(--apsis-user-max);
-  padding: var(--apsis-user-bubble-pad);
+  padding: 0;
   border: none;
-  border-radius: var(--apsis-user-bubble-radius);
-  background: var(--apsis-user-bubble-fill);
-  box-shadow: var(--apsis-user-bubble-ring);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--apsis-text);
   font-size: var(--apsis-type-body);
   font-weight: var(--apsis-weight-regular);
@@ -425,18 +425,36 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   overflow-wrap: anywhere;
 }
 
-[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff], [data-read], [data-search], [data-web]),
-[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):has(> div > span:nth-child(2)),
-[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):is([data-inspect], [data-compact], [data-caption]) {
-  --dsl-terminal-radius: var(--apsis-step-detail-radius);
-  --dsl-search-radius: var(--apsis-step-detail-radius);
+[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff]) {
+  --dsl-terminal-radius: var(--apsis-radius-sm);
   margin: var(--apsis-space-1) 0 var(--apsis-space-2);
-  background: var(--apsis-step-detail-bg);
+  background: var(--apsis-tool-veil-bg);
   border: none;
-  border-radius: var(--apsis-step-detail-radius);
-  box-shadow: var(--apsis-step-detail-ring);
+  border-radius: var(--apsis-radius-sm);
+  box-shadow: none;
   font-size: var(--apsis-type-code);
   line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-tool] :is([data-read], [data-search], [data-web]),
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):has(> div > span:nth-child(2)),
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):is([data-inspect], [data-compact], [data-caption]) {
+  --dsl-search-radius: var(--apsis-font-delta-zero);
+  margin: var(--apsis-space-1) 0 var(--apsis-space-2);
+  padding-left: var(--apsis-space-3);
+  background: transparent;
+  border: none;
+  border-left: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: 0;
+  box-shadow: none;
+  font-size: var(--apsis-type-code);
+  line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-tool] [data-search] > div:first-child {
+  background: transparent;
+  border-radius: 0;
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
 }
 
 [data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div > span[aria-hidden] {
@@ -445,7 +463,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-tool] [data-terminal][data-body] [data-terminal-banner] {
-  background: var(--apsis-code-header-fill);
+  background: transparent;
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
   padding: var(--apsis-tool-header-pad);
 }
@@ -460,10 +478,10 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-tool] [data-search] + div {
   margin-top: var(--apsis-space-1);
-  padding: var(--apsis-space-2) var(--apsis-space-3);
-  border-radius: var(--apsis-radius-sm);
-  background: var(--apsis-fill-1);
-  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  padding: var(--apsis-space-1) 0 0 var(--apsis-space-3);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--apsis-text-muted);
   font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
   font-size: var(--apsis-type-xs);
@@ -631,10 +649,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 
 [data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) {
   margin: var(--apsis-space-1) 0 var(--apsis-space-2);
-  padding: var(--apsis-disclosure-card-pad);
-  border-radius: var(--apsis-disclosure-card-radius);
-  background: var(--apsis-disclosure-card-bg);
-  box-shadow: var(--apsis-disclosure-card-ring);
+  padding: var(--apsis-disclosure-frameless-pad);
+  border-left: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--apsis-think-ink);
   font-size: var(--apsis-type-sm);
   line-height: var(--apsis-leading-snug);

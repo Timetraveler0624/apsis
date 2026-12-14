@@ -599,7 +599,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd)",
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not([data-variant='think'] *)",
       ),
     ).toMatchObject({
       'font-weight': 'var(--apsis-weight-regular)',
@@ -607,14 +607,14 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *)",
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *):not([data-variant='think'] *)",
       ),
     ).toMatchObject({
       color: 'var(--apsis-text)',
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th)",
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th):not([data-variant='think'] *)",
       ),
     ).toMatchObject({
       'font-weight': 'var(--apsis-weight-bold)',
@@ -804,7 +804,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
   })
 
-  it('implements W-30 uncapped process flow, translucent thinking sticky header, generic ioCard polish, and no-workspace preset suppression', () => {
+  it('implements W-30 uncapped process flow, transparent header, unified disclosure card & typography, and no-workspace preset suppression', () => {
     const findRule = (selector: string): ParsedCssRule | undefined =>
       rules.find(rule => rule.selectors.includes(selector))
 
@@ -813,6 +813,15 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
       return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
     }
+
+    // Conversation header stays fully transparent even when view tabs are present (no opaque slab)
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs])"),
+    ).toMatchObject({
+      background: 'transparent',
+      'backdrop-filter': 'none',
+      'border-bottom': 'none',
+    })
 
     // Uncapped step-process body (no nested 400px inner scrollbar) + smooth reveal animation
     const stepBodies = rules.filter(rule =>
@@ -828,12 +837,22 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'mask-image': 'none',
     })
 
-    // Translucent frosted sticky header for expanded reasoning rows (no opaque bg-base slab)
+    // Expanded reasoning rows stay frameless & transparent at the header (no opaque black bar)
+    // while wrapping the thinking body in the unified disclosure card surface
     expect(
       getDeclMap("[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header]"),
     ).toMatchObject({
-      background: 'var(--apsis-disclosure-sticky-bg)',
-      'backdrop-filter': 'var(--apsis-glass-filter)',
+      position: 'static',
+      background: 'transparent',
+      'backdrop-filter': 'none',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header])"),
+    ).toMatchObject({
+      background: 'var(--apsis-disclosure-card-bg)',
+      'box-shadow': 'var(--apsis-disclosure-card-ring)',
+      'border-radius': 'var(--apsis-disclosure-card-radius)',
+      'font-size': 'var(--apsis-type-sm)',
     })
 
     // Code blocks preserve identifiers with horizontal scroll when wrap is off/absent,
@@ -855,12 +874,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       'overflow-wrap': 'anywhere',
     })
 
-    // Sticky headers sit below the soft top scroll fade so mask never dims them (`P2-08`)
-    expect(
-      getDeclMap("[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header]"),
-    ).toMatchObject({
-      top: 'var(--apsis-scroll-top-fade)',
-    })
+    // Sticky code block banners sit below the soft top scroll fade so mask never dims them (`P2-08`)
     expect(getDeclMap('[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content])')).toMatchObject({
       top: 'var(--apsis-scroll-top-fade)',
     })

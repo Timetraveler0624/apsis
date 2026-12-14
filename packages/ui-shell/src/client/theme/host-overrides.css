@@ -208,8 +208,20 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   --dsh-chat-flow-gap: var(--apsis-turn-intra-gap);
 }
 
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process']:not([hidden]) + :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]):not([data-submission-echo]):not([data-pending-steering]),
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process']:not([hidden]) + [hidden] + :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]):not([data-submission-echo]):not([data-pending-steering]) {
+  --dsh-chat-flow-gap: var(--apsis-turn-process-gap);
+  margin-top: var(--apsis-turn-process-gap);
+}
+
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-chat-flow-kind='turn-process'], [data-turn-process-member], [data-step-process]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]) {
-  --dsh-chat-flow-gap: var(--apsis-space-3);
+  --dsh-chat-flow-gap: var(--apsis-turn-prose-gap);
+}
+
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]) + :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]),
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]):has(:not([hidden]) > [data-variant='think']) {
+  --dsh-chat-flow-gap: var(--apsis-step-gap);
+  margin-top: var(--apsis-step-gap);
 }
 
 [data-apsis-root-shell] {
@@ -226,24 +238,24 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   line-height: var(--apsis-leading-body);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd) {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not([data-variant='think'] *) {
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:has(+ p) {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:has(+ p):not([data-variant='think'] *) {
   margin-bottom: 0;
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p + p {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:not([data-variant='think'] *) + p:not([data-variant='think'] *) {
   margin-top: var(--apsis-para-gap);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *) {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *):not([data-variant='think'] *) {
   color: var(--apsis-text);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th) {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th):not([data-variant='think'] *) {
   font-weight: var(--apsis-weight-bold);
   color: var(--apsis-text-strong);
 }
@@ -418,6 +430,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):is([data-inspect], [data-compact], [data-caption]) {
   --dsl-terminal-radius: var(--apsis-step-detail-radius);
   --dsl-search-radius: var(--apsis-step-detail-radius);
+  margin: var(--apsis-space-1) 0 var(--apsis-space-2);
   background: var(--apsis-step-detail-bg);
   border: none;
   border-radius: var(--apsis-step-detail-radius);
@@ -475,12 +488,27 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   color: var(--apsis-text);
 }
 
-/* 13. Natural main-scroll process timeline (uncapped `[data-step-process-body]`), aligned disclosure headers,
- *     translucent sticky thinking header, smooth reveal motion, and quiet left 1px hairline guide
+/* 13. Natural main-scroll Codex-clean process timeline (uncapped `[data-step-process-body]`),
+ *     unified 13px secondary typography axis across all process rows, transparent frameless thinking header
+ *     (no opaque sticky slab), unified restrained expanded detail card for thinking/tool/memory/context,
+ *     smooth reveal motion, and single-tier quiet left 1px hairline guide
  *     (`ui-chat/src/client/chat/ChatNodeSeat.tsx:153-165`, `ChatGroupSeat.tsx:191-206`, `ChatGroupSeat.module.css:102-155`,
- *     `ReasoningRow.tsx:70-110`, `ReasoningRow.module.css:17-50`, `ui-tool/src/client/tool/components/ToolRow.tsx:460-478`,
- *     `ui-primitives/src/DisclosureRow.tsx:87-122`, `DisclosureRow.module.css:30-50`,
+ *     `ReasoningRow.tsx:70-110`, `ReasoningRow.module.css:6-77`, `ui-tool/src/client/tool/components/ToolRow.tsx:460-478`,
+ *     `ui-primitives/src/DisclosureRow.tsx:87-122`, `DisclosureRow.module.css:30-109`,
  *     `TurnProcessNodeView.module.css:1-18`, `MessageItem.tsx:383-394`, `MessageItem.module.css:41-45`). */
+[data-apsis-root-shell] :is(
+  [data-chat-flow-kind='turn-process'],
+  [data-turn-process-member],
+  [data-step-process],
+  [data-variant='think'],
+  [data-tool]
+) {
+  --dsh-content-font-size: var(--apsis-type-sm);
+  --dsh-content-font-size-secondary: var(--apsis-type-sm);
+  --dsh-content-font-delta: var(--apsis-font-delta-zero);
+  --dsh-content-font-delta-secondary: var(--apsis-font-delta-zero);
+}
+
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]),
 [data-apsis-root-shell] [data-step-process-body]:not([hidden]) {
   position: relative;
@@ -488,6 +516,8 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-step-process-body]:not([hidden]) {
+  --dsh-chat-flow-gap: var(--apsis-step-gap);
+  margin-top: var(--apsis-space-1);
   max-height: none;
   overflow: visible;
   scrollbar-gutter: auto;
@@ -496,10 +526,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
 }
 
-[data-apsis-root-shell] [data-step-process] > div > button[aria-expanded] {
+[data-apsis-root-shell] [data-step-process] > div > button[aria-expanded],
+[data-apsis-root-shell] [data-step-process] > div > button[aria-expanded='true'] {
   min-height: var(--apsis-disclosure-header-h);
   padding: var(--apsis-disclosure-header-pad);
-  margin-inline: calc(var(--apsis-space-2) * -1);
+  margin-inline: var(--apsis-disclosure-header-offset);
   border-radius: var(--apsis-radius-sm);
   font-size: var(--apsis-type-sm);
   line-height: var(--apsis-leading-ui);
@@ -517,7 +548,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before {
   content: '';
   position: absolute;
-  left: var(--apsis-space-1);
+  left: var(--apsis-step-line-left);
   top: 0;
   bottom: calc(var(--apsis-space-1) * -1);
   width: var(--apsis-line-width);
@@ -537,7 +568,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-step-process-body]:not([hidden])::before {
   content: '';
   position: absolute;
-  left: var(--apsis-space-1);
+  left: var(--apsis-step-line-left);
   top: var(--apsis-space-1);
   bottom: var(--apsis-space-1);
   width: var(--apsis-line-width);
@@ -550,19 +581,33 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   background: transparent;
   border: none;
   box-shadow: none;
+  color: var(--apsis-text-muted);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
+}
+
+[data-apsis-root-shell] [data-variant='think']:not([data-expanded]) {
+  contain: none;
+  height: auto;
 }
 
 [data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] {
+  box-sizing: border-box;
   min-height: var(--apsis-disclosure-header-h);
   height: auto;
   padding: var(--apsis-disclosure-header-pad);
-  margin-inline: calc(var(--apsis-space-2) * -1);
+  margin-inline: var(--apsis-disclosure-header-offset);
   border-radius: var(--apsis-radius-sm);
   font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
   color: var(--apsis-text-muted);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
     color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] span {
+  line-height: var(--apsis-leading-ui);
 }
 
 [data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row][data-expandable]:hover {
@@ -576,16 +621,20 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header] {
-  top: var(--apsis-scroll-top-fade);
-  background: var(--apsis-disclosure-sticky-bg);
-  -webkit-backdrop-filter: var(--apsis-glass-filter);
-  backdrop-filter: var(--apsis-glass-filter);
+  position: static;
+  top: auto;
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
   border-radius: var(--apsis-radius-sm);
 }
 
 [data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) {
-  padding-top: var(--apsis-space-1);
-  padding-bottom: var(--apsis-space-2);
+  margin: var(--apsis-space-1) 0 var(--apsis-space-2);
+  padding: var(--apsis-disclosure-card-pad);
+  border-radius: var(--apsis-disclosure-card-radius);
+  background: var(--apsis-disclosure-card-bg);
+  box-shadow: var(--apsis-disclosure-card-ring);
   color: var(--apsis-think-ink);
   font-size: var(--apsis-type-sm);
   line-height: var(--apsis-leading-snug);
@@ -596,6 +645,14 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   color: var(--apsis-think-ink);
   font-size: var(--apsis-type-sm);
   line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p:has(+ p) {
+  margin-bottom: 0;
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p + p {
+  margin-top: var(--apsis-space-2);
 }
 
 [data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) :is(strong, b, h1, h2, h3, h4) {
@@ -802,10 +859,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   outline-offset: var(--apsis-focus-ring-offset);
 }
 
-/* 17. Transparent refined Conversation Header aligned with `--apsis-head-h`
+/* 17. Fully transparent refined Conversation Header aligned with `--apsis-head-h`
  *     (`ui-conversation/src/client/skeleton/ConversationHeader.tsx:18-27`, `ConversationSession.tsx:147-255`,
  *     `ConversationRoot.module.css:23-108, 212-298`): preserves `--dsh-frame-leading-clearance` (`padding-left: 20px`),
- *     `.titleCluster`, and `[data-conversation-header-corner]`; keeps active tabs off champagne (§3 single warm point). */
+ *     `.titleCluster`, and `[data-conversation-header-corner]`; melts seamlessly into the live rain backdrop
+ *     (scrolled content already fades softly beneath via Rule 2d) and keeps active tabs off champagne (§3). */
 [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag] {
   background: transparent;
   min-height: var(--apsis-head-h);
@@ -817,16 +875,10 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
   padding: var(--apsis-space-3) var(--apsis-head-pad-x) 0 var(--apsis-space-5);
   align-items: start;
-  background: var(--apsis-header-bar-fill);
-  -webkit-backdrop-filter: var(--apsis-glass-filter);
-  backdrop-filter: var(--apsis-glass-filter);
-  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
-}
-
-@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
-  [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
-    background: var(--apsis-surface-1);
-  }
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-bottom: none;
 }
 
 [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag] nav {

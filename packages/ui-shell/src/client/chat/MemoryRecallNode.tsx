@@ -106,6 +106,12 @@ function useSmoothDisclosure(open: boolean): {
 
 const KNOWN_CONTEXT_LABELS: Readonly<Record<string, { readonly zh: string; readonly en: string }>> = {
   'runtime-context': { zh: '运行环境', en: 'Runtime context' },
+  'working-directory:current': { zh: '当前工作目录', en: 'Working directory' },
+  'working-directory': { zh: '工作目录', en: 'Working directory' },
+  'sandbox:policy': { zh: '沙箱策略', en: 'Sandbox policy' },
+  'approval:policy': { zh: '审批策略', en: 'Approval policy' },
+  'harness:source': { zh: '运行核心来源', en: 'Harness source' },
+  'app:web-surface': { zh: '界面宿主', en: 'Web surface' },
   'time-context': { zh: '时间上下文', en: 'Time context' },
   'agent-instructions': { zh: '指令配置', en: 'Agent instructions' },
   'workspace-instructions': { zh: '工作区说明', en: 'Workspace instructions' },
@@ -1064,20 +1070,28 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
             </>
           ) : renderedForm === 'snapshot' && snapshot ? (
             <>
-              <p className={styles.contextCaption} data-context-snapshot-supersedes="">
-                {isEn ? 'Supersedes earlier snapshots' : '此快照已覆盖早先状态'}
-              </p>
               <dl className={styles.sectionList} data-context-sections="">
-                {snapshot.map((section, idx) => (
-                  <div key={`${section.name}-${String(idx)}`} className={styles.sectionRow}>
-                    <dt className={styles.sectionName}>{section.name}</dt>
-                    <dd className={styles.sectionText}>
-                      {boundFallbackText(section.text, isEn)}
-                    </dd>
-                  </div>
-                ))}
+                {snapshot.map((section, idx) => {
+                  const displaySectionName = humanizeContextLabel(section.name, isEn)
+                  const redundantSingleLabel =
+                    snapshot.length === 1 &&
+                    displaySectionName.trim().toLowerCase() === title.trim().toLowerCase()
+                  return (
+                    <div key={`${section.name}-${String(idx)}`} className={styles.sectionRow}>
+                      {!redundantSingleLabel && (
+                        <dt className={styles.sectionName}>{displaySectionName}</dt>
+                      )}
+                      <dd className={styles.sectionText}>
+                        {boundFallbackText(section.text, isEn)}
+                      </dd>
+                    </div>
+                  )
+                })}
               </dl>
               {renderContentRuns(nonTextContentRuns, isEn)}
+              <p className={styles.snapshotFootnote} data-context-snapshot-supersedes="">
+                {isEn ? 'Supersedes earlier snapshots' : '此快照已覆盖早先状态'}
+              </p>
             </>
           ) : renderedForm === 'recall' && references.length > 0 ? (
             <>

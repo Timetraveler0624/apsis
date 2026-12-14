@@ -187,22 +187,6 @@ export function sameDerivedLiveTurnPhase(
 // Pure Presentational Component: ApsisTurnProcessView (reusable by Showcase)
 // ---------------------------------------------------------------------------
 
-const PROCESS_LEAD_ICON = (
-  <svg
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.4"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    className={styles.leadIcon}
-    aria-hidden="true"
-  >
-    <path d="M8 2.5v2.2M8 11.3v2.2M2.5 8h2.2M11.3 8h2.2" />
-    <circle cx="8" cy="8" r="2.1" />
-  </svg>
-)
-
 const CHEVRON_RIGHT_ICON = (
   <svg
     viewBox="0 0 16 16"
@@ -366,7 +350,6 @@ export const ApsisTurnProcessView = memo(function ApsisTurnProcessView({
           onToggle?.(!open)
         }}
       >
-        {PROCESS_LEAD_ICON}
         <span className={styles.summaryText}>{displayLabel}</span>
         {canToggle ? CHEVRON_RIGHT_ICON : null}
       </button>

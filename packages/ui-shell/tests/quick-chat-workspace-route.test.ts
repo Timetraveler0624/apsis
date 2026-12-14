@@ -290,5 +290,37 @@ describe('quick-chat workspace route & UX-0 no-workspace / context label polish'
       }),
     )
     expect(customHtml).toContain('my-custom-context')
+
+    const snapshotHtml = renderToStaticMarkup(
+      createElement(ApsisContextFallbackRow, {
+        defaultOpen: true,
+        data: {
+          source: {
+            kind: 'time-context',
+            form: 'snapshot',
+            sections: [{ name: 'time-context', text: '2026-12-14T23:30+08:00' }],
+          },
+        },
+        t: tZh,
+      }),
+    )
+    expect(snapshotHtml).toContain('时间上下文')
+    expect(snapshotHtml).not.toContain('>time-context<')
+
+    const cwdSnapshotHtml = renderToStaticMarkup(
+      createElement(ApsisContextFallbackRow, {
+        defaultOpen: true,
+        data: {
+          source: {
+            kind: 'runtime-context',
+            form: 'snapshot',
+            sections: [{ name: 'working-directory:current', text: 'D:\\downloads' }],
+          },
+        },
+        t: tZh,
+      }),
+    )
+    expect(cwdSnapshotHtml).toContain('当前工作目录')
+    expect(cwdSnapshotHtml).not.toContain('working-directory:current')
   })
 })

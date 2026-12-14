@@ -72,7 +72,7 @@ export interface RainEngineControllerConfig {
   readonly boostBg?: boolean
   readonly seed?: number
   readonly cleanZoneSelector?: string
-  /** Spatial presentation mode: `'home'` keeps full-speed parallax rain; `'focus'` keeps rain live with zero-jump gentle cadence, centered parallax rest, and reading-column drop clearance. Defaults to `'home'`. */
+  /** Spatial presentation mode: `'home'` keeps full parallax rain; `'focus'` keeps rain live at full native FPS with gentle density, centered parallax rest, and reading-column drop clearance. Defaults to `'home'`. */
   readonly ambientMode?: RainAmbientMode
   /** When false, controller hibernates at 0fps (pauses rAF, video, and observers while keeping WebGL2 shaders/FBOs warm). Defaults to true. */
   readonly active?: boolean
@@ -672,9 +672,6 @@ export class RainEngineController {
   }
 
   private targetFrameMs(): number {
-    if (this.ambientMode === 'focus') {
-      return this.quality === 'low' ? 1000 / 24.0 : 1000 / 30.0
-    }
     return this.quality === 'low' ? 1000 / 30.0 : 1000 / 60.0
   }
 
@@ -1244,7 +1241,7 @@ export class RainEngineController {
         this.mouseTarget.x = 0
         this.mouseTarget.y = 0
       }
-      // Reset any in-progress auto-benchmark window so mixed 60fps/30fps intervals never skew downgrade math.
+      // Reset any in-progress auto-benchmark window so posture transition work never skews downgrade math.
       if (this.autoBench.active) {
         this.resetAutoBench(true)
       }

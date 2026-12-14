@@ -1908,4 +1908,51 @@ describe('UnifiedBackdropProvider lifecycle and audit regression checks', () => 
       globalThis.cancelAnimationFrame = prevCaf
     }
   })
+
+  it('keeps focus ambientMode running at native 60fps cadence (never throttled to 30fps)', () => {
+    const prevRaf = globalThis.requestAnimationFrame
+    const prevCaf = globalThis.cancelAnimationFrame
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = []
+    let nextRafId = 1
+
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      const id = nextRafId++
+      rafQueue.push({ id, cb })
+      return id
+    }) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => {
+      const idx = rafQueue.findIndex(item => item.id === id)
+      if (idx !== -1) rafQueue.splice(idx, 1)
+    }) as typeof cancelAnimationFrame
+
+    const renderFrameSpy = vi.spyOn(RainRenderer.prototype, 'renderFrame')
+    try {
+      const tracker = createMockWebGL2Tracker('NVIDIA GeForce RTX 4070', 1360, 860)
+      const controller = new RainEngineController(tracker.canvas, {
+        backdropSource: 'procedural',
+        qualityPreference: 'high',
+        weatherKind: 'rain',
+        rainEnabled: true,
+        ambientMode: 'focus',
+        seed: 2026,
+      })
+
+      renderFrameSpy.mockClear()
+      let now = 1000
+      // Prime first frame timestamp, then drive 10 consecutive 60fps frames (16.67ms each)
+      for (let i = 0; i <= 10; i++) {
+        const next = rafQueue.shift()
+        expect(next).toBeDefined()
+        next!.cb(now)
+        now += 16.67
+      }
+      // Every 16.67ms tick after the priming frame must render (10 frames, NOT 5 throttled 30fps frames)
+      expect(renderFrameSpy).toHaveBeenCalledTimes(10)
+      controller.destroy()
+    } finally {
+      renderFrameSpy.mockRestore()
+      globalThis.requestAnimationFrame = prevRaf
+      globalThis.cancelAnimationFrame = prevCaf
+    }
+  })
 })

@@ -292,13 +292,14 @@
   /* ── 单聊对话屏表面与过程时间线（第 1 批无外框排版定案）──────── */
   --apsis-step-line-color:        var(--apsis-line-2);
   --apsis-step-indent:            18px;
-  --apsis-step-gap:               6px;
-  --apsis-step-row-pad:           4px 0;
+  --apsis-step-line-left:         6px;
+  --apsis-step-gap:               4px;
+  --apsis-step-row-pad:           2px 0;
   --apsis-step-dot:               6px;
-  --apsis-step-detail-bg:         var(--apsis-code-block-fill);
-  --apsis-step-detail-pad:        10px 12px;
-  --apsis-step-detail-radius:     var(--apsis-radius-md);
-  --apsis-step-detail-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-step-detail-bg:         var(--apsis-disclosure-card-bg);
+  --apsis-step-detail-pad:        var(--apsis-disclosure-card-pad);
+  --apsis-step-detail-radius:     var(--apsis-disclosure-card-radius);
+  --apsis-step-detail-ring:       var(--apsis-disclosure-card-ring);
   --apsis-code-header-fill:       color-mix(in srgb, var(--apsis-p-light) 4.5%, transparent);
   --apsis-code-block-pad:         14px 16px;
   --apsis-code-block-radius:      var(--apsis-radius-md);
@@ -312,8 +313,9 @@
   /* ── W-30 主聊天窗与折叠信息链精修令牌 ── */
   --apsis-turn-gap:               36px;
   --apsis-turn-intra-gap:         14px;
+  --apsis-turn-process-gap:       6px;
+  --apsis-turn-prose-gap:         16px;
   --apsis-scroll-top-fade:        24px;
-  --apsis-header-bar-fill:        color-mix(in srgb, var(--apsis-p-base) 72%, transparent);
   --apsis-user-bubble-fill:       color-mix(in srgb, var(--apsis-p-tint) 34%, transparent);
   --apsis-user-bubble-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-user-bubble-pad:        10px 15px;
@@ -324,11 +326,17 @@
   --apsis-table-head-fill:        color-mix(in srgb, var(--apsis-p-light) 4%, transparent);
   --apsis-table-row-hover:        color-mix(in srgb, var(--apsis-p-light) 2.5%, transparent);
   --apsis-table-cell-pad:         9px 12px;
-  --apsis-disclosure-header-h:    30px;
-  --apsis-disclosure-header-pad:  4px 8px;
+  --apsis-disclosure-header-h:    26px;
+  --apsis-disclosure-header-pad:  2px 6px;
+  --apsis-disclosure-header-offset: -6px;
+  --apsis-font-delta-zero:        0px;
   --apsis-disclosure-sticky-bg:   color-mix(in srgb, var(--apsis-p-base) 82%, transparent);
-  --apsis-disclosure-body-pad:    10px 14px;
-  --apsis-disclosure-dur:         260ms;
+  --apsis-disclosure-card-bg:     color-mix(in srgb, var(--apsis-p-shade) 18%, var(--apsis-fill-1));
+  --apsis-disclosure-card-ring:   inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-disclosure-card-pad:    10px 14px;
+  --apsis-disclosure-card-radius: var(--apsis-radius-md);
+  --apsis-disclosure-body-pad:    var(--apsis-disclosure-card-pad);
+  --apsis-disclosure-dur:         220ms;
   --apsis-disclosure-shift:       4px;
   --apsis-think-ink:              color-mix(in srgb, var(--apsis-p-ink-dim) 86%, var(--apsis-p-ink-muted));
   --apsis-think-strong:           var(--apsis-p-ink-dim);

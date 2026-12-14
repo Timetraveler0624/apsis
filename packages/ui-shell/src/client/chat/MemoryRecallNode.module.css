@@ -11,10 +11,10 @@
     appearance: none;
     border: 0;
     margin: 0;
-    margin-inline: calc(var(--apsis-space-2) * -1);
+    margin-inline: var(--apsis-disclosure-header-offset);
     background: transparent;
     align-self: flex-start;
-    max-width: calc(100% + var(--apsis-space-4));
+    max-width: calc(100% + var(--apsis-space-3));
     min-height: var(--apsis-disclosure-header-h);
     display: inline-flex;
     align-items: center;
@@ -104,10 +104,11 @@
   }
 
   .body {
-    padding: var(--apsis-disclosure-body-pad);
-    border-radius: var(--apsis-summary-card-radius);
-    background: var(--apsis-summary-card-fill);
-    box-shadow: var(--apsis-summary-card-ring);
+    margin: var(--apsis-space-1) 0 var(--apsis-space-2);
+    padding: var(--apsis-disclosure-card-pad);
+    border-radius: var(--apsis-disclosure-card-radius);
+    background: var(--apsis-disclosure-card-bg);
+    box-shadow: var(--apsis-disclosure-card-ring);
     display: flex;
     flex-direction: column;
     gap: var(--apsis-space-2);
@@ -394,6 +395,14 @@
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .snapshotFootnote {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
     overflow-wrap: anywhere;
   }
 

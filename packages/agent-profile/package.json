@@ -72,6 +72,7 @@
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/dsh-working-directory": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
+    "pinyin-pro": "^3.29.5",
     "react": "catalog:",
     "react-dom": "catalog:"
   },

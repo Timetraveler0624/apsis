@@ -20,6 +20,12 @@
     min-width: 0;
   }
 
+  .avatarAnchor {
+    position: relative;
+    flex: none;
+    display: inline-flex;
+  }
+
   .avatarBtn {
     appearance: none;
     border: 0;
@@ -714,7 +720,13 @@
     .swatchBtn,
     .textarea,
     .personaEditor,
-    .avatarBtn {
+    .avatarAnchor {
+    position: relative;
+    flex: none;
+    display: inline-flex;
+  }
+
+  .avatarBtn {
       transition: none;
     }
   }

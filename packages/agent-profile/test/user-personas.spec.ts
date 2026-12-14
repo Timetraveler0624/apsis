@@ -301,7 +301,9 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     const autoAsciiDup = store.createUserPersona({ displayName: 'Night Owl!!' })
     expect(autoAsciiDup.personaId).toMatch(/^night-owl-[a-f0-9]{6}$/)
     const autoCjk = store.createUserPersona({ displayName: '团子' })
-    expect(autoCjk.personaId).toMatch(/^persona-[a-f0-9]{6}$/)
+    expect(autoCjk.personaId).toBe('tuanzi')
+    const autoSymbol = store.createUserPersona({ displayName: '✨' })
+    expect(autoSymbol.personaId).toMatch(/^persona-[a-f0-9]{6}$/)
 
     // profiles.json remains strictly untouched at schemaVersion 1
     expect(readFileSync(store.profilesFilePath, 'utf8')).toBe(profilesBefore)
@@ -312,7 +314,7 @@ describe('Multi-Set User Personas (@apsis-ai/agent-profile)', () => {
     }
     expect(persistedRaw.schemaVersion).toBe(1)
     expect(persistedRaw.activeUserPersonaId).toBeNull()
-    expect(persistedRaw.userPersonas.length).toBe(4)
+    expect(persistedRaw.userPersonas.length).toBe(5)
 
     // Validation boundaries & errors
     expect(() =>

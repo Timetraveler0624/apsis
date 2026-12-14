@@ -19,12 +19,14 @@ import {
   SettingsSegment,
   SettingsSelect,
 } from '../../settings/components/SettingsControls.js'
+import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
+import { AvatarPickerPopover } from '../../shared/AvatarPickerPopover.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
-  computeAvatarInitial,
   DEFAULT_AGENT_ACCENT_HEX,
   isValidHexColor,
   normalizeHexColor,
@@ -60,10 +62,6 @@ function cx(...parts: readonly (string | false | null | undefined)[]): string {
 
 function sanitizeHomeGreeting(raw: string): string {
   return raw.replace(/[\r\n]+/g, ' ').slice(0, MAX_HOME_GREETING_LENGTH)
-}
-
-function computeAvatarGlyph(displayName: string, agentId: string): string {
-  return computeAvatarInitial(displayName, agentId)
 }
 
 function resolveAccentCssValue(rawColor: string | undefined): string | undefined {
@@ -137,8 +135,11 @@ export function AgentCreateView({
   // Collapsible secondary fields
   const [agentId, setAgentId] = useState('')
   const [preparedAvatar, setPreparedAvatar] = useState<PreparedAvatarPayload | null>(null)
+  const [presetAvatar, setPresetAvatar] = useState<string | null>(null)
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false)
   const [avatarBusy, setAvatarBusy] = useState(false)
   const [avatarError, setAvatarError] = useState<string | null>(null)
+  const avatarAnchorRef = useRef<HTMLButtonElement | null>(null)
   const [accentColor, setAccentColor] = useState(DEFAULT_ACCENT_HEX)
   const [homeGreeting, setHomeGreeting] = useState('')
   const [bio, setBio] = useState('')
@@ -196,7 +197,8 @@ export function AgentCreateView({
     homeGreeting.trim().length > 0 ||
     accentColor.trim().toUpperCase() !== DEFAULT_AGENT_ACCENT_HEX ||
     primaryModelKey.length > 0 ||
-    preparedAvatar !== null
+    preparedAvatar !== null ||
+    presetAvatar !== null
 
   useEffect(() => {
     onDirtyChange?.(isDirty)
@@ -235,6 +237,7 @@ export function AgentCreateView({
       const prepared = await prepareAvatarUploadPayload(file)
       if (!mountedRef.current) return
       setPreparedAvatar(prepared)
+      setPresetAvatar(null)
     } catch (err) {
       if (mountedRef.current) {
         setAvatarError(mapAvatarError(err, t))
@@ -289,6 +292,7 @@ export function AgentCreateView({
     const input: ApsisCreateAgentProfileInputLike = {
       ...(trimmedSlug ? { agentId: trimmedSlug } : {}),
       displayName: trimmedName,
+      ...(!preparedAvatar && presetAvatar ? { avatar: presetAvatar } : {}),
       ...(normalizedAccent ? { accentColor: normalizedAccent } : {}),
       ...(trimmedBio ? { bio: trimmedBio } : {}),
       ...(sanitizedGreeting ? { homeGreeting: sanitizedGreeting } : {}),
@@ -467,59 +471,69 @@ export function AgentCreateView({
             <div className={css.fieldGroup}>
               <span className={css.fieldLabel}>{t('agentProfile.field.avatar')}</span>
               <div className={css.avatarRow}>
-                <div
-                  className={cx(css.avatarPreview, !preparedAvatar && css.avatarPreviewTinted)}
-                  style={!preparedAvatar ? avatarTintStyle : undefined}
-                  data-testid="agent-create-avatar-preview"
-                >
-                  {preparedAvatar ? (
-                    <img
-                      src={preparedAvatar.dataUrl}
-                      alt={trimmedName || t('agentProfile.field.avatar')}
-                      className={css.avatarImg}
-                    />
-                  ) : (
-                    <span className={css.avatarGlyph} aria-hidden="true">
-                      {computeAvatarGlyph(displayName, agentId)}
-                    </span>
-                  )}
-                </div>
-                <div className={css.avatarActions}>
-                  <input
-                    ref={avatarInputRef}
-                    type="file"
-                    accept={AVATAR_ACCEPT_ATTRIBUTE}
-                    className={css.hiddenFileInput}
-                    data-testid="agent-create-avatar-input"
-                    onChange={e => void handleAvatarFileChange(e)}
-                  />
-                  <SettingsButton
-                    size="sm"
-                    variant="default"
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept={AVATAR_ACCEPT_ATTRIBUTE}
+                  className={css.hiddenFileInput}
+                  data-testid="agent-create-avatar-input"
+                  onChange={e => void handleAvatarFileChange(e)}
+                />
+                <div className={css.avatarAnchor}>
+                  <button
+                    ref={avatarAnchorRef}
+                    type="button"
+                    className={cx(css.avatarPreview, !preparedAvatar && css.avatarPreviewTinted)}
+                    style={!preparedAvatar ? avatarTintStyle : undefined}
                     disabled={submitting || avatarBusy}
+                    title={t('avatarPicker.title')}
+                    aria-label={t('avatarPicker.title')}
+                    aria-expanded={avatarPickerOpen}
+                    aria-haspopup="dialog"
                     data-testid="agent-create-avatar-upload"
-                    onClick={() => avatarInputRef.current?.click()}
+                    onClick={() => setAvatarPickerOpen(prev => !prev)}
                   >
-                    {avatarBusy
-                      ? t('agentProfile.field.avatarUploading')
-                      : preparedAvatar
-                        ? t('agentProfile.field.avatarReplace')
-                        : t('agentProfile.field.avatarUpload')}
-                  </SettingsButton>
-                  {preparedAvatar && (
-                    <SettingsButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={submitting || avatarBusy}
-                      data-testid="agent-create-avatar-clear"
-                      onClick={() => {
-                        setPreparedAvatar(null)
-                        setAvatarError(null)
-                      }}
-                    >
-                      {t('agentProfile.field.avatarClear')}
-                    </SettingsButton>
-                  )}
+                    {preparedAvatar ? (
+                      <img
+                        src={preparedAvatar.dataUrl}
+                        alt={trimmedName || t('agentProfile.field.avatar')}
+                        className={css.avatarImg}
+                        data-testid="agent-create-avatar-preview"
+                      />
+                    ) : (
+                      <span
+                        className={css.avatarGlyph}
+                        aria-hidden="true"
+                        data-testid="agent-create-avatar-preview"
+                      >
+                        {renderNonImageAvatarGlyph(displayName, presetAvatar, {
+                          fallback: agentId,
+                          iconSize: 18,
+                        })}
+                      </span>
+                    )}
+                  </button>
+                  <AvatarPickerPopover
+                    open={avatarPickerOpen}
+                    currentAvatar={preparedAvatar ? preparedAvatar.dataUrl : presetAvatar}
+                    accentCss={liveAccentCss}
+                    anchorRef={avatarAnchorRef}
+                    busy={submitting || avatarBusy}
+                    t={t}
+                    data-testid="agent-create-avatar-picker"
+                    onSelectPreset={val => {
+                      setPresetAvatar(val)
+                      setPreparedAvatar(null)
+                      setAvatarError(null)
+                    }}
+                    onUploadClick={() => avatarInputRef.current?.click()}
+                    onClear={() => {
+                      setPreparedAvatar(null)
+                      setPresetAvatar(null)
+                      setAvatarError(null)
+                    }}
+                    onClose={() => setAvatarPickerOpen(false)}
+                  />
                 </div>
               </div>
               {avatarError && (
@@ -659,11 +673,17 @@ export function AgentCreateView({
               </SettingsSelect>
             </div>
 
-            {/* Optional Slug (auto-generated when left blank) */}
+            {/* Optional Slug (auto-generated via pinyin/ASCII when left blank) */}
             <div className={css.fieldGroup}>
-              <label className={css.fieldLabel} htmlFor={agentIdInputId}>
-                {t('agentProfile.field.agentId')}
-              </label>
+              <div className={css.labelWithHelp}>
+                <label className={css.fieldLabel} htmlFor={agentIdInputId}>
+                  {t('agentProfile.field.agentId')}
+                </label>
+                <FieldHelpTip
+                  text={t('agentProfile.field.agentIdImmutableHint')}
+                  data-testid="agent-create-slug-help"
+                />
+              </div>
               <div className={css.fieldStack}>
                 <SettingsInput
                   id={agentIdInputId}

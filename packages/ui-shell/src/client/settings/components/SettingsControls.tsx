@@ -108,7 +108,7 @@ export function SettingsCard({
 }
 
 export interface SettingsRowProps {
-  readonly label: string
+  readonly label: ReactNode
   readonly description?: string
   readonly htmlFor?: string
   readonly control: ReactNode

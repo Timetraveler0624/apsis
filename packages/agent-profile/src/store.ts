@@ -31,6 +31,7 @@ import {
   writeUtf8AtomicSync,
 } from '@apsis-ai/core-infra'
 import { isSkillName } from '@deepseek-ai/dsh-skill'
+import { pinyin } from 'pinyin-pro'
 import type {
   AgentDefaultMode,
   AgentProfileRecord,
@@ -246,12 +247,51 @@ export function assertSafeUserPersonaSlug(raw: string): string {
   return trimmed
 }
 
-function generateSafeAgentSlug(displayName: string, existingIds: ReadonlySet<string>): string {
-  const stem = displayName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
+/**
+ * Convert a human display name (Chinese, Latin, or mixed) into a clean ASCII slug stem:
+ * - Contiguous Chinese characters become compact pinyin (`沈墨` -> `shenmo`, `绿茶` -> `lvcha`)
+ * - Mixed segments join cleanly with hyphens (`洛洛 Liora` -> `luoluo-liora`)
+ * - Pure symbols/emoji return `''` so callers fall back to `agent-<hex>` / `persona-<hex>`.
+ */
+function romanizeDisplayNameToStem(displayName: string): string {
+  const parts = pinyin(displayName, {
+    toneType: 'none',
+    type: 'array',
+    nonZh: 'consecutive',
+    v: true,
+  })
+  const groups: string[] = []
+  let zhRun = ''
+  for (const rawPart of parts) {
+    if (/^[a-z]+$/i.test(rawPart)) {
+      zhRun += rawPart.toLowerCase()
+    } else {
+      if (zhRun) {
+        groups.push(zhRun)
+        zhRun = ''
+      }
+      const cleaned = rawPart
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+      if (cleaned) {
+        groups.push(cleaned)
+      }
+    }
+  }
+  if (zhRun) {
+    groups.push(zhRun)
+  }
+  return groups
+    .join('-')
+    .replace(/-+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 32)
+    .replace(/-+$/g, '')
+}
+
+function generateSafeAgentSlug(displayName: string, existingIds: ReadonlySet<string>): string {
+  const stem = romanizeDisplayNameToStem(displayName)
   const reserved = new Set(['default', 'shared'])
   const baseIsValid =
     stem.length > 0 &&
@@ -272,11 +312,7 @@ function generateSafeAgentSlug(displayName: string, existingIds: ReadonlySet<str
 }
 
 function generateSafeUserPersonaSlug(displayName: string, existingIds: ReadonlySet<string>): string {
-  const stem = displayName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32)
+  const stem = romanizeDisplayNameToStem(displayName)
   const baseIsValid =
     stem.length > 0 && SAFE_AGENT_SLUG_RE.test(stem) && !isWindowsReservedDeviceName(stem)
   if (baseIsValid && !existingIds.has(stem)) {

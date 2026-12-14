@@ -2953,4 +2953,140 @@ describe('Partners & Memory — M4 Clean Information Architecture Invariants', (
       }
     })
   })
+
+  it('M5 polish: AvatarPickerPopover preset icons/emoji/random/reset/Escape & FieldHelpTip slug tooltips', async () => {
+    await withMountedDom(async ({ container, root, changeInputValue, dispatchWindowKeyDown }) => {
+      const adapter = makeMemoryAdapter({ initialLocale: 'zh' })
+      const updateSpy = vi.spyOn(adapter.profiles, 'updateProfile')
+      const createSpy = vi.spyOn(adapter.profiles, 'createProfile')
+      const onCloseSpy = vi.fn()
+
+      await act(async () => {
+        root.render(
+          createElement(ApsisMemoryPage, {
+            adapter,
+            initialSelection: { kind: 'agent', agentId: 'atlas', tab: 'profile' },
+            onClose: onCloseSpy,
+            t: tZh,
+          }),
+        )
+        await flushMicrotasks()
+      })
+
+      // 1. AgentProfileTab: click avatar -> open popover -> pick Lucide preset icon
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-avatar-upload"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-avatar-popover"]')).not.toBeNull()
+
+      await act(async () => {
+        container.querySelector('[data-testid="avatar-preset-icon-cat"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('atlas', { avatar: 'icon:cat' })
+      expect(container.querySelector('[data-testid="agent-profile-avatar-popover"]')).toBeNull()
+      expect(
+        container
+          .querySelector('[data-testid="agent-profile-avatar-preview"]')!
+          .querySelector('[data-avatar-icon="cat"]'),
+      ).not.toBeNull()
+
+      // 2. Reopen -> switch to Emoji tab -> filter by Chinese keyword -> pick emoji -> Escape isolation
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-avatar-upload"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="avatar-picker-tab-emoji"]')!.click()
+      })
+      const emojiSearch = container.querySelector('[data-testid="avatar-picker-emoji-search"]')!
+      act(() => {
+        changeInputValue(emojiSearch, '猫')
+      })
+      expect(container.querySelector('[data-testid="avatar-preset-emoji-🐱"]')).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="avatar-preset-emoji-🐱"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('atlas', { avatar: '🐱' })
+      expect(container.querySelector('[data-testid="agent-profile-avatar-preview"]')!.textContent).toBe('🐱')
+
+      // Reopen -> press Escape closes ONLY popover, does NOT trigger outer onClose
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-avatar-upload"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="agent-profile-avatar-popover"]')).not.toBeNull()
+      act(() => {
+        dispatchWindowKeyDown({ key: 'Escape' })
+      })
+      expect(container.querySelector('[data-testid="agent-profile-avatar-popover"]')).toBeNull()
+      expect(onCloseSpy).not.toHaveBeenCalled()
+
+      // Reopen -> click reset icon clears avatar to null
+      act(() => {
+        container.querySelector('[data-testid="agent-profile-avatar-upload"]')!.click()
+      })
+      await act(async () => {
+        container.querySelector('[data-testid="avatar-picker-reset"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(updateSpy).toHaveBeenCalledWith('atlas', { avatar: null })
+
+      // 3. AgentCreateView: expand More Options -> ? tooltip visible & preset icon passes avatar in createProfile
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-create-agent"]')!.click()
+        await flushMicrotasks()
+      })
+      const disclosureBtn = container.querySelector('[data-testid="agent-create-view"] button[aria-expanded]')!
+      act(() => {
+        disclosureBtn.click()
+      })
+      expect(container.querySelector('[data-testid="agent-create-slug-help"]')).not.toBeNull()
+
+      act(() => {
+        changeInputValue(container.querySelector('[data-testid="agent-create-display-name"]')!, '星澜')
+      })
+      act(() => {
+        container.querySelector('[data-testid="agent-create-avatar-upload"]')!.click()
+      })
+      act(() => {
+        container.querySelector('[data-testid="avatar-preset-icon-orbit"]')!.click()
+      })
+      expect(
+        container
+          .querySelector('[data-testid="agent-create-avatar-preview"]')!
+          .querySelector('[data-avatar-icon="orbit"]'),
+      ).not.toBeNull()
+      await act(async () => {
+        container.querySelector('[data-testid="agent-create-submit"]')!.click()
+        await flushMicrotasks()
+      })
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          displayName: '星澜',
+          avatar: 'icon:orbit',
+        }),
+      )
+
+      // 4. UserPersonasView: create form exposes ? tooltip + AvatarPickerPopover
+      await act(async () => {
+        container.querySelector('[data-testid="memory-nav-user-personas"]')!.click()
+        await flushMicrotasks()
+      })
+      const openCreateBtn =
+        container.querySelector('[data-testid="user-persona-create-btn"]') ??
+        container.querySelector('[data-testid="user-persona-empty-create-btn"]')
+      act(() => {
+        openCreateBtn!.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-slug-help"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="user-persona-avatar-upload"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-avatar-popover"]')).not.toBeNull()
+      act(() => {
+        container.querySelector('[data-testid="avatar-preset-icon-sparkles"]')!.click()
+      })
+      expect(container.querySelector('[data-testid="user-persona-avatar-popover"]')).toBeNull()
+    })
+  })
 })

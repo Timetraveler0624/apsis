@@ -99,26 +99,46 @@ export const AGENT_ACCENT_PRESETS: readonly AgentAccentPreset[] = Object.freeze(
 export const DEFAULT_AGENT_ACCENT_HEX: string = AGENT_ACCENT_PRESETS[1]!.hex
 
 const SAFE_AVATAR_IMAGE_SRC_RE = /^(?:\/|https?:\/\/|data:image\/)/i
+const PRESET_ICON_PREFIX = 'icon:'
+
+function firstGrapheme(text: string): string {
+  const IntlWithSegmenter = Intl as unknown as {
+    Segmenter?: new (
+      locales?: string,
+      options?: { granularity?: 'grapheme' },
+    ) => { segment(input: string): Iterable<{ segment: string }> }
+  }
+  if (typeof IntlWithSegmenter.Segmenter === 'function') {
+    const seg = new IntlWithSegmenter.Segmenter(undefined, { granularity: 'grapheme' })
+    for (const part of seg.segment(text)) {
+      if (part.segment) return part.segment
+    }
+  }
+  return Array.from(text)[0] ?? ''
+}
 
 /**
  * Computes a unified single-character avatar fallback initial:
- * first CJK/symbol character or uppercase first Latin character (never 2+ chars).
+ * first CJK/emoji grapheme cluster or uppercase first Latin character (never 2+ chars).
  */
 export function computeAvatarInitial(
   displayName?: string,
   fallback?: string,
   rawAvatar?: string,
 ): string {
+  const trimmedAvatar = typeof rawAvatar === 'string' ? rawAvatar.trim() : ''
   const nonImageAvatar =
-    typeof rawAvatar === 'string' && !SAFE_AVATAR_IMAGE_SRC_RE.test(rawAvatar.trim())
-      ? rawAvatar
+    trimmedAvatar &&
+    !SAFE_AVATAR_IMAGE_SRC_RE.test(trimmedAvatar) &&
+    !trimmedAvatar.startsWith(PRESET_ICON_PREFIX)
+      ? trimmedAvatar
       : ''
   for (const candidate of [nonImageAvatar, displayName ?? '', fallback ?? '']) {
     const trimmed = candidate.trim()
     if (!trimmed) continue
-    const first = Array.from(trimmed)[0]
+    const first = firstGrapheme(trimmed)
     if (!first) continue
-    return first.toUpperCase()
+    return /^[a-z]$/.test(first) ? first.toUpperCase() : first
   }
   return '·'
 }

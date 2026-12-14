@@ -1,0 +1,69 @@
+@layer apsis-base {
+  .wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    vertical-align: middle;
+  }
+
+  .trigger {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-space-4);
+    height: var(--apsis-space-4);
+    border-radius: var(--apsis-radius-full);
+    background: transparent;
+    color: var(--apsis-text-faint);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: help;
+    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .trigger:hover,
+  .trigger:focus-visible {
+    color: var(--apsis-text-strong);
+  }
+
+  .trigger:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .bubble {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + var(--apsis-space-2));
+    transform: translateX(-50%);
+    z-index: var(--apsis-z-tooltip);
+    width: max-content;
+    max-width: calc(var(--apsis-space-12) * 5);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-surface-3);
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+      var(--apsis-glass-elevation);
+    color: var(--apsis-text);
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-ui);
+    white-space: normal;
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      visibility var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .wrap:hover .bubble,
+  .wrap:focus-within .bubble,
+  .bubbleOpen {
+    opacity: 1;
+    visibility: visible;
+  }
+}

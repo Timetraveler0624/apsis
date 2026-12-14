@@ -18,6 +18,8 @@ import {
   SettingsRow,
   SettingsSectionHeader,
 } from '../../settings/components/SettingsControls.js'
+import { AvatarPickerPopover } from '../../shared/AvatarPickerPopover.js'
+import { FieldHelpTip } from '../../shared/FieldHelpTip.js'
 import {
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
@@ -99,7 +101,9 @@ export function UserPersonasView({
   const [setDefaultOnCreate, setSetDefaultOnCreate] = useState(true)
   const [existingAvatar, setExistingAvatar] = useState<string | undefined>(undefined)
   const [preparedAvatar, setPreparedAvatar] = useState<PreparedAvatarPayload | null>(null)
+  const [presetAvatar, setPresetAvatar] = useState<string | null>(null)
   const [avatarCleared, setAvatarCleared] = useState(false)
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false)
   const [avatarBusy, setAvatarBusy] = useState(false)
   const [avatarError, setAvatarError] = useState<string | null>(null)
   const [avatarDeferredWarning, setAvatarDeferredWarning] = useState<string | null>(null)
@@ -120,6 +124,7 @@ export function UserPersonasView({
   const formSessionRef = useRef(0)
   const avatarDecodeSeqRef = useRef(0)
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
+  const avatarAnchorRef = useRef<HTMLDivElement | null>(null)
 
   const displayNameId = useId()
   const slugId = useId()
@@ -151,7 +156,9 @@ export function UserPersonasView({
     setBio('')
     setExistingAvatar(undefined)
     setPreparedAvatar(null)
+    setPresetAvatar(null)
     setAvatarCleared(false)
+    setAvatarPickerOpen(false)
     setAvatarBusy(false)
     setAvatarError(null)
     setAvatarDeferredWarning(null)
@@ -224,6 +231,7 @@ export function UserPersonasView({
       const prepared = await prepareAvatarUploadPayload(file)
       if (!isCurrentDecode()) return
       setPreparedAvatar(prepared)
+      setPresetAvatar(null)
       setAvatarCleared(false)
     } catch (err) {
       if (isCurrentDecode()) {
@@ -243,18 +251,23 @@ export function UserPersonasView({
   const isSlugValid =
     formMode?.kind !== 'create' || trimmedSlug.length === 0 || isValidAgentSlug(trimmedSlug)
   const isBioValid = bio.length <= MAX_BIO_LENGTH
+  const hasPresetAvatarChange =
+    presetAvatar !== null &&
+    presetAvatar !== (formMode?.kind === 'edit' ? formMode.initial.avatar : undefined)
   const isEditDirty =
     formMode?.kind === 'edit' &&
     (trimmedName !== formMode.initial.displayName ||
       trimmedBioValue !== formMode.initial.bio ||
       preparedAvatar !== null ||
+      hasPresetAvatarChange ||
       (avatarCleared && formMode.initial.avatar !== undefined))
   const isCreateDirty =
     formMode?.kind === 'create' &&
     (trimmedName.length > 0 ||
       trimmedSlug.length > 0 ||
       trimmedBioValue.length > 0 ||
-      preparedAvatar !== null)
+      preparedAvatar !== null ||
+      presetAvatar !== null)
   const isFormDirty = isEditDirty || isCreateDirty
 
   useEffect(() => {
@@ -275,9 +288,11 @@ export function UserPersonasView({
 
   const previewAvatarSrc = preparedAvatar
     ? preparedAvatar.dataUrl
-    : avatarCleared
-      ? undefined
-      : existingAvatar
+    : presetAvatar !== null
+      ? presetAvatar
+      : avatarCleared
+        ? undefined
+        : existingAvatar
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
@@ -301,6 +316,7 @@ export function UserPersonasView({
           displayName: trimmedName,
           ...(trimmedBio ? { bio: trimmedBio } : {}),
           ...(trimmedSlug ? { personaId: trimmedSlug } : {}),
+          ...(presetAvatar && !avatarToUpload ? { avatar: presetAvatar } : {}),
         })
         if (isStale()) return
 
@@ -376,8 +392,12 @@ export function UserPersonasView({
         if (trimmedBio !== formMode.initial.bio) {
           patch.bio = trimmedBio
         }
-        if (avatarCleared && !avatarToUpload && formMode.initial.avatar !== undefined) {
-          patch.avatar = null
+        if (!avatarToUpload) {
+          if (presetAvatar !== null && presetAvatar !== formMode.initial.avatar) {
+            patch.avatar = presetAvatar
+          } else if (avatarCleared && formMode.initial.avatar !== undefined) {
+            patch.avatar = null
+          }
         }
 
         let updated: ApsisUserPersonaRecordLike | null = null
@@ -409,6 +429,7 @@ export function UserPersonasView({
                 },
               })
               setExistingAvatar(updated.avatar)
+              setPresetAvatar(null)
               setAvatarCleared(false)
             }
             setAvatarError(mapAvatarError(uploadErr, t))
@@ -569,51 +590,63 @@ export function UserPersonasView({
           >
             {/* Avatar Picker */}
             <div className={css.avatarRow}>
-              <AgentAvatarBadge
-                displayName={trimmedName || trimmedSlug || 'U'}
-                avatar={previewAvatarSrc}
-                size="lg"
-              />
-              <div className={css.avatarMeta}>
-                <div className={css.avatarActions}>
-                  <input
-                    ref={avatarInputRef}
-                    type="file"
-                    accept={AVATAR_ACCEPT_ATTRIBUTE}
-                    className={css.hiddenFileInput}
-                    data-testid="user-persona-avatar-input"
-                    onChange={e => void handleAvatarFileChange(e)}
+              <div className={css.avatarAnchor} ref={avatarAnchorRef}>
+                <input
+                  ref={avatarInputRef}
+                  type="file"
+                  accept={AVATAR_ACCEPT_ATTRIBUTE}
+                  className={css.hiddenFileInput}
+                  data-testid="user-persona-avatar-input"
+                  onChange={e => void handleAvatarFileChange(e)}
+                />
+                <button
+                  type="button"
+                  className={css.avatarTriggerBtn}
+                  disabled={submitting || avatarBusy}
+                  aria-expanded={avatarPickerOpen}
+                  aria-haspopup="dialog"
+                  title={t('avatarPicker.title')}
+                  aria-label={t('avatarPicker.title')}
+                  data-testid="user-persona-avatar-upload"
+                  onClick={() => setAvatarPickerOpen(prev => !prev)}
+                >
+                  <AgentAvatarBadge
+                    displayName={trimmedName || trimmedSlug || 'U'}
+                    avatar={previewAvatarSrc}
+                    size="lg"
                   />
-                  <SettingsButton
-                    size="sm"
-                    variant="default"
-                    disabled={submitting || avatarBusy}
-                    data-testid="user-persona-avatar-upload"
-                    onClick={() => avatarInputRef.current?.click()}
-                  >
-                    {avatarBusy
-                      ? t('memoryPage.identities.avatarUploading')
-                      : previewAvatarSrc
-                        ? t('memoryPage.identities.avatarReplace')
-                        : t('memoryPage.identities.avatarUpload')}
-                  </SettingsButton>
-                  {previewAvatarSrc && (
-                    <SettingsButton
-                      size="sm"
-                      variant="ghost"
-                      disabled={submitting || avatarBusy}
-                      data-testid="user-persona-avatar-clear"
-                      onClick={() => {
-                        setPreparedAvatar(null)
-                        setAvatarCleared(true)
-                        setAvatarError(null)
-                      }}
-                    >
-                      {t('memoryPage.identities.avatarClear')}
-                    </SettingsButton>
-                  )}
-                </div>
-                {avatarError && (
+                </button>
+                <AvatarPickerPopover
+                  open={avatarPickerOpen}
+                  currentAvatar={previewAvatarSrc}
+                  anchorRef={avatarAnchorRef}
+                  busy={submitting || avatarBusy}
+                  t={t}
+                  data-testid="user-persona-avatar-popover"
+                  onSelectPreset={val => {
+                    setPreparedAvatar(null)
+                    setPresetAvatar(val)
+                    setAvatarCleared(false)
+                    setAvatarError(null)
+                  }}
+                  onUploadClick={() => {
+                    avatarInputRef.current?.click()
+                  }}
+                  onClear={
+                    previewAvatarSrc
+                      ? () => {
+                          setPreparedAvatar(null)
+                          setPresetAvatar(null)
+                          setAvatarCleared(true)
+                          setAvatarError(null)
+                        }
+                      : undefined
+                  }
+                  onClose={() => setAvatarPickerOpen(false)}
+                />
+              </div>
+              {avatarError && (
+                <div className={css.avatarMeta}>
                   <p
                     className={css.fieldError}
                     role="alert"
@@ -621,8 +654,8 @@ export function UserPersonasView({
                   >
                     {avatarError}
                   </p>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
             <SettingsRow
@@ -662,7 +695,15 @@ export function UserPersonasView({
 
             {formMode.kind === 'create' && (
               <SettingsRow
-                label={t('memoryPage.identities.slug')}
+                label={
+                  <span className={css.labelWithHelp}>
+                    <span>{t('memoryPage.identities.slug')}</span>
+                    <FieldHelpTip
+                      text={t('agentProfile.field.agentIdImmutableHint')}
+                      data-testid="user-persona-slug-help"
+                    />
+                  </span>
+                }
                 htmlFor={slugId}
                 stacked
                 control={

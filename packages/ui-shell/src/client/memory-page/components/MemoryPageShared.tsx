@@ -21,7 +21,8 @@ import {
   SettingsEmptyState,
   SettingsInput,
 } from '../../settings/components/SettingsControls.js'
-import { computeAvatarInitial, normalizeHexColor } from '../avatar-utils.js'
+import { normalizeHexColor } from '../avatar-utils.js'
+import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
 import type {
   ApsisAtomicItemCategory,
   ApsisMemoryFileEntryLike,
@@ -217,7 +218,7 @@ export function AgentAvatarBadge({
   )
 
   const glyph = useMemo(
-    () => computeAvatarInitial(displayName, undefined, trimmedAvatar),
+    () => renderNonImageAvatarGlyph(displayName, trimmedAvatar),
     [displayName, trimmedAvatar],
   )
 

@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
+import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
 import { formatSingleAvatarInitial, type NavigationCharacterItem } from './session-model.js'
 import { WorkshopPanelFallbackIcon, type WorkshopPanelItem } from './workshop-panels.js'
 import css from './ApsisLeftRail.module.css'
@@ -518,7 +519,8 @@ export function ApsisLeftRail({
                   />
                 ) : (
                   <span className={css.avatarText} aria-hidden="true">
-                    {avatarGlyph(char.displayName, char.avatar)}
+                    {renderPresetAvatarIcon(char.avatar, { size: 15 }) ??
+                      avatarGlyph(char.displayName, char.avatar)}
                   </span>
                 )}
                 <span

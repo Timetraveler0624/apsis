@@ -22,12 +22,13 @@ import {
   SettingsSelect,
   type SettingsBadgeProps,
 } from '../../settings/components/SettingsControls.js'
+import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
+import { AvatarPickerPopover } from '../../shared/AvatarPickerPopover.js'
 import { canPickLocalFile, pickLocalFile } from '../../shared/local-path-picker.js'
 import {
   AGENT_ACCENT_PRESETS,
   AVATAR_ACCEPT_ATTRIBUTE,
   AvatarProcessingError,
-  computeAvatarInitial,
   isValidHexColor,
   normalizeHexColor,
   prepareAvatarUploadPayload,
@@ -72,14 +73,6 @@ function isImageAvatarUrl(avatar: string | undefined): boolean {
     avatar.startsWith('https://') ||
     avatar.startsWith('data:image/')
   )
-}
-
-function computeAvatarGlyph(
-  displayName: string | undefined,
-  avatar: string | undefined,
-  agentId: string,
-): string {
-  return computeAvatarInitial(displayName, agentId, avatar)
 }
 
 function resolveAccentCssValue(rawColor: string | undefined): string | undefined {
@@ -276,6 +269,7 @@ export function AgentProfileTab({
   // Avatar state
   const [avatarImgFailed, setAvatarImgFailed] = useState(false)
   const [avatarError, setAvatarError] = useState<string | null>(null)
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false)
 
   // Persona & history state
   const [personaTrackTab, setPersonaTrackTab] = useState<'managed' | 'external'>('managed')
@@ -317,6 +311,7 @@ export function AgentProfileTab({
   const catalogRequestedRef = useRef(false)
   const savedNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const avatarInputRef = useRef<HTMLInputElement | null>(null)
+  const avatarAnchorRef = useRef<HTMLDivElement | null>(null)
   const historyPanelRef = useRef<HTMLDivElement | null>(null)
   const versionDetailRef = useRef<HTMLDivElement | null>(null)
   const loadedProfileRef = useRef<ApsisAgentProfileSummaryLike | null>(loadedProfile)
@@ -525,6 +520,7 @@ export function AgentProfileTab({
     setActionError(null)
     setAvatarError(null)
     setAvatarImgFailed(false)
+    setAvatarPickerOpen(false)
     setSavedNoticeVisible(false)
     setHistoryOpen(false)
     setSelectedVersionId(null)
@@ -870,6 +866,28 @@ export function AgentProfileTab({
     } finally {
       if (mountedRef.current) {
         setBusyAction(prev => (prev === 'upload-avatar' ? null : prev))
+      }
+    }
+  }
+
+  const handleSelectPresetAvatar = async (presetValue: string): Promise<void> => {
+    const targetAgent = agentId
+    setAvatarError(null)
+    setActionError(null)
+    setBusyAction('select-avatar')
+    try {
+      const updated = await adapter.profiles.updateProfile(targetAgent, { avatar: presetValue })
+      if (!mountedRef.current || currentAgentIdRef.current !== targetAgent) return
+      setLoadedProfile(prev => mergeUpdatedProfilePreservingStatus(prev, updated))
+      setAvatarImgFailed(false)
+      void refreshProfileStatusSilently(targetAgent)
+    } catch (err) {
+      if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
+        setAvatarError(formatActionError(err, t))
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(prev => (prev === 'select-avatar' ? null : prev))
       }
     }
   }
@@ -1279,10 +1297,10 @@ export function AgentProfileTab({
   }
 
   const showAvatarImage = isImageAvatarUrl(effectiveProfile.avatar) && !avatarImgFailed
-  const glyphText = computeAvatarGlyph(
+  const avatarGlyph = renderNonImageAvatarGlyph(
     displayNameDraft || effectiveProfile.displayName,
     effectiveProfile.avatar,
-    agentId,
+    { fallback: agentId, iconSize: 22 },
   )
   const displayCharCount =
     personaTrackTab === 'managed' && persistedTrack === 'managed'
@@ -1437,50 +1455,69 @@ export function AgentProfileTab({
           {t('agentProfile.field.displayName')}
         </label>
         <div className={css.topRow}>
-          <input
-            ref={avatarInputRef}
-            type="file"
-            accept={AVATAR_ACCEPT_ATTRIBUTE}
-            className={css.hiddenFileInput}
-            data-testid="agent-profile-avatar-input"
-            onChange={e => void handleAvatarFileChange(e)}
-          />
-          <button
-            type="button"
-            className={cx(css.avatarBtn, !showAvatarImage && css.avatarPreviewTinted)}
-            style={!showAvatarImage ? avatarTintStyle : undefined}
-            disabled={busyAction !== null}
-            title={
-              effectiveProfile.avatar
-                ? t('agentProfile.field.avatarReplace')
-                : t('agentProfile.field.avatarUpload')
-            }
-            aria-label={
-              effectiveProfile.avatar
-                ? t('agentProfile.field.avatarReplace')
-                : t('agentProfile.field.avatarUpload')
-            }
-            data-testid="agent-profile-avatar-upload"
-            onClick={() => avatarInputRef.current?.click()}
-          >
-            {showAvatarImage ? (
-              <img
-                src={effectiveProfile.avatar}
-                alt={effectiveProfile.displayName}
-                className={css.avatarImg}
-                data-testid="agent-profile-avatar-preview"
-                onError={() => setAvatarImgFailed(true)}
-              />
-            ) : (
-              <span
-                className={css.avatarGlyph}
-                aria-hidden="true"
-                data-testid="agent-profile-avatar-preview"
-              >
-                {glyphText}
-              </span>
-            )}
-          </button>
+          <div className={css.avatarAnchor} ref={avatarAnchorRef}>
+            <input
+              ref={avatarInputRef}
+              type="file"
+              accept={AVATAR_ACCEPT_ATTRIBUTE}
+              className={css.hiddenFileInput}
+              data-testid="agent-profile-avatar-input"
+              onChange={e => void handleAvatarFileChange(e)}
+            />
+            <button
+              type="button"
+              className={cx(css.avatarBtn, !showAvatarImage && css.avatarPreviewTinted)}
+              style={!showAvatarImage ? avatarTintStyle : undefined}
+              disabled={busyAction !== null}
+              aria-expanded={avatarPickerOpen}
+              aria-haspopup="dialog"
+              title={t('avatarPicker.title')}
+              aria-label={t('avatarPicker.title')}
+              data-testid="agent-profile-avatar-upload"
+              onClick={() => setAvatarPickerOpen(prev => !prev)}
+            >
+              {showAvatarImage ? (
+                <img
+                  src={effectiveProfile.avatar}
+                  alt={effectiveProfile.displayName}
+                  className={css.avatarImg}
+                  data-testid="agent-profile-avatar-preview"
+                  onError={() => setAvatarImgFailed(true)}
+                />
+              ) : (
+                <span
+                  className={css.avatarGlyph}
+                  aria-hidden="true"
+                  data-testid="agent-profile-avatar-preview"
+                >
+                  {avatarGlyph}
+                </span>
+              )}
+            </button>
+            <AvatarPickerPopover
+              open={avatarPickerOpen}
+              currentAvatar={effectiveProfile.avatar}
+              accentCss={liveAccentCss}
+              anchorRef={avatarAnchorRef}
+              busy={busyAction !== null}
+              t={t}
+              data-testid="agent-profile-avatar-popover"
+              onSelectPreset={val => {
+                void handleSelectPresetAvatar(val)
+              }}
+              onUploadClick={() => {
+                avatarInputRef.current?.click()
+              }}
+              onClear={
+                effectiveProfile.avatar
+                  ? () => {
+                      void handleClearAvatar()
+                    }
+                  : undefined
+              }
+              onClose={() => setAvatarPickerOpen(false)}
+            />
+          </div>
 
           <div className={css.nameInputWrap}>
             <SettingsInput
@@ -1493,19 +1530,8 @@ export function AgentProfileTab({
             />
           </div>
 
-          <div className={css.topActions}>
-            {effectiveProfile.avatar && (
-              <SettingsButton
-                size="sm"
-                variant="ghost"
-                disabled={busyAction !== null}
-                data-testid="agent-profile-avatar-clear"
-                onClick={() => void handleClearAvatar()}
-              >
-                {t('agentProfile.field.avatarClear')}
-              </SettingsButton>
-            )}
-            {!isActiveAgent && (
+          {!isActiveAgent && (
+            <div className={css.topActions}>
               <SettingsButton
                 size="sm"
                 variant="default"
@@ -1515,8 +1541,8 @@ export function AgentProfileTab({
               >
                 {t('agentProfile.action.setActive')}
               </SettingsButton>
-            )}
-          </div>
+            </div>
+          )}
         </div>
         {avatarError && (
           <p className={css.fieldError} role="alert" data-testid="agent-profile-avatar-error">

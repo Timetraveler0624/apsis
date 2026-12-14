@@ -15,6 +15,7 @@ import {
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
 import {
   normalizeApsisSessionId,
   resolveSessionAgentView,
@@ -866,7 +867,10 @@ function PresenceCharacterPill({
           {isImageAvatar(character.avatar) ? (
             <img src={character.avatar} alt="" className={css.charAvatarImg} aria-hidden="true" />
           ) : (
-            <span aria-hidden="true">{avatarGlyph(character.displayName, character.avatar)}</span>
+            <span aria-hidden="true">
+              {renderPresetAvatarIcon(character.avatar, { size: 16 }) ??
+                avatarGlyph(character.displayName, character.avatar)}
+            </span>
           )}
           <span
             className={css.presenceDot}

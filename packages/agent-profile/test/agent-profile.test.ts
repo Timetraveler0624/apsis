@@ -914,9 +914,16 @@ describe('Step 3A · Loose @apsis-ai/memory Integration & HTTP/SSE `agents` Brid
       })
       expect(autoCnResp.status).toBe(200)
       const autoCnJson = (await autoCnResp.json()) as { result: { agentId: string; displayName: string; defaultMode: string } }
-      expect(autoCnJson.result.agentId).toMatch(/^agent-[a-f0-9]{6}$/)
+      expect(autoCnJson.result.agentId).toBe('shenmo')
       expect(autoCnJson.result.displayName).toBe('沈墨')
       expect(autoCnJson.result.defaultMode).toBe('chat')
+
+      const autoCnGreen = ctx.apsisAgentProfile.createProfile({ displayName: '绿茶' })
+      expect(autoCnGreen.agentId).toBe('lvcha')
+      const autoMixed = ctx.apsisAgentProfile.createProfile({ displayName: '林屿 Lin' })
+      expect(autoMixed.agentId).toBe('linyu-lin')
+      const autoSymbolOnly = ctx.apsisAgentProfile.createProfile({ displayName: '✨' })
+      expect(autoSymbolOnly.agentId).toMatch(/^agent-[a-f0-9]{6}$/)
 
       const autoAscii1 = ctx.apsisAgentProfile.createProfile({ displayName: 'Nova' })
       expect(autoAscii1.agentId).toBe('nova')

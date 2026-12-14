@@ -22,9 +22,43 @@
   .avatarRow {
     display: flex;
     align-items: center;
-    gap: var(--apsis-space-4);
+    gap: var(--apsis-space-3);
     flex-wrap: wrap;
     min-width: 0;
+  }
+
+  .avatarAnchor {
+    position: relative;
+    flex: none;
+    display: inline-flex;
+  }
+
+  .avatarTriggerBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    border-radius: var(--apsis-radius-full);
+    background: transparent;
+    cursor: pointer;
+    display: inline-flex;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .avatarTriggerBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .avatarTriggerBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+  }
+
+  .labelWithHelp {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
   }
 
   .avatarMeta {

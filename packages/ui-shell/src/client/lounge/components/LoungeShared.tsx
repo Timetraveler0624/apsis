@@ -16,6 +16,7 @@ import {
   type ShellTranslate,
 } from '../../i18n.js'
 import { normalizeHexColor } from '../../memory-page/avatar-utils.js'
+import { renderNonImageAvatarGlyph } from '../../shared/avatar-presets.js'
 import { SettingsButton, SettingsToggle } from '../../settings/components/SettingsControls.js'
 import {
   isGroupBusyError,
@@ -267,6 +268,13 @@ export function LoungeAvatarBadge({
   )
 
   const initial = useMemo(() => getLoungeAvatarInitial(displayName), [displayName])
+  const glyphContent = useMemo(
+    () =>
+      trimmedAvatar
+        ? renderNonImageAvatarGlyph(displayName, trimmedAvatar, { iconSize: '56%' })
+        : initial,
+    [displayName, trimmedAvatar, initial],
+  )
 
   return (
     <span
@@ -284,7 +292,7 @@ export function LoungeAvatarBadge({
           onError={() => setFailedSrc(trimmedAvatar)}
         />
       ) : (
-        <span className={css.avatarGlyph}>{initial}</span>
+        <span className={css.avatarGlyph}>{glyphContent}</span>
       )}
     </span>
   )

@@ -1,9 +1,10 @@
-import { memo, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, type ReactNode, type TransitionEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   createShellTranslator,
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import { useEffectiveMotionLevel } from '../motion/index.js'
 import {
   resolveSessionMemoryView,
   type ApsisMemoryClientLike,
@@ -33,6 +34,100 @@ import styles from './MemoryRecallNode.module.css'
 
 const MAX_FALLBACK_TEXT_CHARS = 20_000
 const MAX_CATALOG_ENTRIES = 200
+const DISCLOSURE_UNMOUNT_MS = 280
+
+function inertProp(active: boolean): Record<string, string | undefined> {
+  return active ? { inert: '' } : {}
+}
+
+function isMotionReducedNow(motionOff: boolean): boolean {
+  if (motionOff) return true
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function useSmoothDisclosure(open: boolean): {
+  readonly mounted: boolean
+  readonly expanded: boolean
+  readonly handleTransitionEnd: (event: TransitionEvent<HTMLDivElement>) => void
+} {
+  const motionLevel = useEffectiveMotionLevel()
+  const motionOff = motionLevel === 'off'
+  const [mounted, setMounted] = useState(open)
+  const [expanded, setExpanded] = useState(open)
+
+  useEffect(() => {
+    const reduced = isMotionReducedNow(motionOff)
+    if (open) {
+      setMounted(true)
+      if (reduced || typeof requestAnimationFrame !== 'function') {
+        setExpanded(true)
+        return
+      }
+      let raf2 = 0
+      const raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          setExpanded(true)
+        })
+      })
+      return () => {
+        cancelAnimationFrame(raf1)
+        if (raf2) cancelAnimationFrame(raf2)
+      }
+    }
+
+    setExpanded(false)
+    if (reduced) {
+      setMounted(false)
+      return
+    }
+    const timer = setTimeout(() => {
+      setMounted(false)
+    }, DISCLOSURE_UNMOUNT_MS)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [open, motionOff])
+
+  const handleTransitionEnd = useCallback(
+    (event: TransitionEvent<HTMLDivElement>) => {
+      if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows' && !open) {
+        setMounted(false)
+      }
+    },
+    [open],
+  )
+
+  return { mounted, expanded, handleTransitionEnd }
+}
+
+const KNOWN_CONTEXT_LABELS: Readonly<Record<string, { readonly zh: string; readonly en: string }>> = {
+  'runtime-context': { zh: '运行环境', en: 'Runtime context' },
+  'time-context': { zh: '时间上下文', en: 'Time context' },
+  'agent-instructions': { zh: '指令配置', en: 'Agent instructions' },
+  'workspace-instructions': { zh: '工作区说明', en: 'Workspace instructions' },
+  'session-instructions': { zh: '会话规则', en: 'Session instructions' },
+  'file-reference': { zh: '引用文件', en: 'File reference' },
+  'session-reference': { zh: '引用会话', en: 'Session reference' },
+  'tmux-context': { zh: '终端会话上下文', en: 'Terminal session context' },
+  'harness-dev-context': { zh: '开发环境上下文', en: 'Dev environment context' },
+  'environment-snapshot': { zh: '环境快照', en: 'Environment snapshot' },
+  'tool-catalog': { zh: '工具目录', en: 'Tool catalog' },
+  'system-context': { zh: '系统上下文', en: 'System context' },
+  'git-context': { zh: '仓库上下文', en: 'Repository context' },
+  'project-context': { zh: '项目上下文', en: 'Project context' },
+  'workspace-context': { zh: '工作区上下文', en: 'Workspace context' },
+}
+
+function humanizeContextLabel(raw: string, isEn: boolean): string {
+  const normalized = raw.trim().toLowerCase()
+  const known = KNOWN_CONTEXT_LABELS[normalized]
+  if (known) return isEn ? known.en : known.zh
+  return raw
+}
 
 type RecallForgetOutcomeStatus = ForgottenMemoryStatus
 
@@ -156,11 +251,23 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
   const t = providedT ?? fallbackT
   const forgottenStoreVersion = useForgottenMemoryVersion()
   const [open, setOpen] = useState(defaultOpen)
+  const disclosure = useSmoothDisclosure(open)
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null)
   const [forgettingKeys, setForgettingKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [forgetErrors, setForgetErrors] = useState<Readonly<Record<string, string>>>({})
   const isMountedRef = useRef(true)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
   const panelId = useId()
+
+  useEffect(() => {
+    if (!open && typeof document !== 'undefined') {
+      const active = document.activeElement
+      if (active && panelRef.current?.contains(active)) {
+        triggerRef.current?.focus()
+      }
+    }
+  }, [open])
 
   useEffect(() => {
     isMountedRef.current = true
@@ -276,6 +383,7 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
       data-recall-count={activeItemCount}
     >
       <button
+        ref={triggerRef}
         type="button"
         className={styles.headerBtn}
         disabled={!hasDetails}
@@ -307,8 +415,17 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
         {hasDetails ? CHEVRON_RIGHT_ICON : null}
       </button>
 
-      {open && hasDetails && (
-        <div id={panelId} className={styles.body} data-context-injection-body="">
+      {disclosure.mounted && hasDetails && (
+        <div
+          ref={panelRef}
+          className={styles.collapseGrid}
+          data-expanded={disclosure.expanded ? 'true' : 'false'}
+          aria-hidden={!open || undefined}
+          {...inertProp(!open)}
+          onTransitionEnd={disclosure.handleTransitionEnd}
+        >
+          <div className={styles.collapseInner}>
+            <div id={panelId} className={styles.body} data-context-injection-body="">
           {recall.items.length > 0 ? (
             <ul className={styles.itemList}>
               {recall.items.map(item => {
@@ -456,6 +573,8 @@ export const ApsisMemoryRecallCard = memo(function ApsisMemoryRecallCard({
               ))}
             </ul>
           )}
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -759,7 +878,19 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
   const t = providedT ?? fallbackT
   const isEn = isEnglishTranslator(t)
   const [open, setOpen] = useState(defaultOpen)
+  const disclosure = useSmoothDisclosure(open)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const panelRef = useRef<HTMLDivElement | null>(null)
   const panelId = useId()
+
+  useEffect(() => {
+    if (!open && typeof document !== 'undefined') {
+      const active = document.activeElement
+      if (active && panelRef.current?.contains(active)) {
+        triggerRef.current?.focus()
+      }
+    }
+  }, [open])
 
   const sourceRec = asPlainRecord(data.source)
   const sourceKind = typeof sourceRec?.kind === 'string' ? sourceRec.kind.trim() : ''
@@ -820,11 +951,12 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
     [contentRuns],
   )
 
-  const title =
+  const rawTitle =
     (typeof data.producer?.label === 'string' && data.producer.label.trim()) ||
     sourceKind ||
     (typeof data.form === 'string' && data.form.trim()) ||
     t('chat.process.step.tool')
+  const title = humanizeContextLabel(rawTitle, isEn)
 
   const catalogUpdate = sourceRec?.update === true
   const instructionsBaseline = sourceRec?.baseline === true
@@ -847,6 +979,7 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
       data-open={open ? 'true' : 'false'}
     >
       <button
+        ref={triggerRef}
         type="button"
         className={styles.headerBtn}
         disabled={!hasBody}
@@ -866,13 +999,22 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
         {hasBody ? CHEVRON_RIGHT_ICON : null}
       </button>
 
-      {open && hasBody && (
+      {disclosure.mounted && hasBody && (
         <div
-          id={panelId}
-          className={styles.body}
-          data-context-injection-body=""
-          data-context-form={renderedForm ?? undefined}
+          ref={panelRef}
+          className={styles.collapseGrid}
+          data-expanded={disclosure.expanded ? 'true' : 'false'}
+          aria-hidden={!open || undefined}
+          {...inertProp(!open)}
+          onTransitionEnd={disclosure.handleTransitionEnd}
         >
+          <div className={styles.collapseInner}>
+            <div
+              id={panelId}
+              className={styles.body}
+              data-context-injection-body=""
+              data-context-form={renderedForm ?? undefined}
+            >
           {renderedForm === 'instructions' && instructions ? (
             <>
               <ul className={styles.fileList} data-context-files="">
@@ -972,6 +1114,8 @@ export const ApsisContextFallbackRow = memo(function ApsisContextFallbackRow({
               ) : null}
             </>
           )}
+            </div>
+          </div>
         </div>
       )}
     </div>

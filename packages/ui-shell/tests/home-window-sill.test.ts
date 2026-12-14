@@ -1333,9 +1333,10 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
     const clientEntrySource = readFileSync(resolve(pkgRoot, 'src/client/index.tsx'), 'utf8')
     expect(clientEntrySource).toContain('const windowEnvironmentStore = createWindowEnvironmentStore()')
     expect(clientEntrySource).toContain('<WindowEnvironmentProvider store={windowEnvironmentStore}>')
-    expect(clientEntrySource).toContain(
-      '<ApsisRainGlassCanvas environmentStore={environmentStore} active={isHomePosture} />',
-    )
+    expect(clientEntrySource).toContain('<ApsisRainGlassCanvas')
+    expect(clientEntrySource).toContain('environmentStore={environmentStore}')
+    expect(clientEntrySource).toContain('active={isWindowBackdropActive}')
+    expect(clientEntrySource).toContain("ambientMode={isHomePosture ? 'home' : 'focus'}")
     expect(clientEntrySource).toContain(
       '<ApsisWindowEnvironmentPopover environmentStore={environmentStore} t={t} />',
     )
@@ -2447,5 +2448,23 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
         tEn,
       ),
     ).toBe(tEn('settings.budget.taskKind.memoryHandoff'))
+  })
+
+  it('W-30: renders the 2-choice no-workspace unlock strip on empty cold-start hero', () => {
+    const html = renderToStaticMarkup(
+      createElement(ApsisWindowSillHome, {
+        variant: 'framed',
+        characters: [],
+        noWorkspaceEmptyState: true,
+        onQuickStartChat: () => {},
+        onPickWorkspaceFolder: () => {},
+        t: tZh,
+      }),
+    )
+    expect(html).toContain('data-apsis-empty-workspace-guide="true"')
+    expect(html).toContain('data-apsis-quick-start-chat="true"')
+    expect(html).toContain('data-apsis-pick-workspace="true"')
+    expect(html).toContain(tZh('home.noWorkspace.quickChat'))
+    expect(html).toContain(tZh('home.noWorkspace.pickFolder'))
   })
 })

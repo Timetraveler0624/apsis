@@ -341,10 +341,12 @@ export interface ApsisShellViewProps {
   readonly bottomContent?: ReactNode
   readonly leadingContent?: ReactNode
   readonly overlayContent?: ReactNode
-  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` in home posture (Batch 3 rain canvas seam). */
+  /** Optional full-bleed background layer mounted between `.far` and `.shellGrid` in home (and optionally focus) posture (Batch 3 rain canvas seam). */
   readonly homeBackgroundSlot?: ReactNode
-  /** When true, keeps `homeBackgroundSlot` mounted & hidden (`display: none`) across non-home postures so the WebGL2 rain canvas hibernates at 0fps instead of cold-rebuilding on every Home return. */
+  /** When true, keeps `homeBackgroundSlot` mounted & hidden (`display: none`) across inactive postures so the WebGL2 rain canvas hibernates at 0fps instead of cold-rebuilding on every return. */
   readonly homeBackgroundKeepAlive?: boolean
+  /** When true, keeps `homeBackgroundSlot` visible & live during `'focus'` posture underneath the centered reading scrim for zero-jump Home <-> Chat window continuity (W-30 Option A). */
+  readonly homeBackgroundInFocus?: boolean
   /** Optional discreet top-right home overlay (e.g. Window Environment Popover), mounted ONLY in home posture. */
   readonly homeOverlaySlot?: ReactNode
   /** Optional bottom-edge ambient aura slot (non-toast tri-state feedback). */
@@ -428,6 +430,7 @@ export function ApsisShellView({
   overlayContent,
   homeBackgroundSlot,
   homeBackgroundKeepAlive = false,
+  homeBackgroundInFocus = false,
   homeOverlaySlot,
   bottomAuraContent,
   edgeOutlineContent,
@@ -1323,6 +1326,7 @@ export function ApsisShellView({
       className={css.app}
       data-apsis-root-shell="active"
       data-apsis-theme={theme}
+      data-apsis-motion={motionLevel}
       data-apsis-desktop-frameless={desktopFrameless ? 'true' : undefined}
       data-apsis-posture={effectivePosture}
       data-apsis-spatial-rail={isSpatialRail ? 'true' : undefined}
@@ -1382,6 +1386,35 @@ export function ApsisShellView({
             />
           ))}
         </div>
+        <div className={css.farGrain} />
+      </div>
+
+      {/* Batch 3 / W-30 full-bleed background slot (WebGL2 rain glass canvas — live in home & optionally focus for zero-jump continuity; hibernated at 0fps via display:none when inactive) */}
+      {(() => {
+        const homeBgActive =
+          effectivePosture === 'home' || (homeBackgroundInFocus && effectivePosture === 'focus')
+        if ((!homeBgActive && !homeBackgroundKeepAlive) || homeBackgroundSlot === undefined || homeBackgroundSlot === null) {
+          return null
+        }
+        return (
+          <div
+            className={cx(
+              css.homeBgHost,
+              !homeBgActive && css.homeBgHostHidden,
+            )}
+            data-apsis-slot="home-background"
+            data-apsis-home-bg-state={homeBgActive ? 'active' : 'hibernated'}
+            hidden={!homeBgActive}
+            aria-hidden="true"
+          >
+            {homeBackgroundSlot}
+          </div>
+        )
+      })()}
+
+      {/* Focus reading veil & gentle peripheral vignette layered ABOVE both .far and .homeBgHost so live window scenery stays calm and readable behind chat prose */}
+      <div className={css.scrimLayer} aria-hidden="true" data-apsis-scrim-layer="true">
+        <div className={css.focusVignette} />
         <div
           className={css.farScrim}
           data-apsis-far-scrim="true"
@@ -1390,26 +1423,7 @@ export function ApsisShellView({
             width: `calc(${geometry.readColW}px + var(--apsis-far-scrim-extra))`,
           }}
         />
-        <div className={css.farGrain} />
       </div>
-
-      {/* Batch 3 full-bleed background slot (WebGL2 rain glass canvas — visible on home posture; hibernated at 0fps via display:none when keep-alive is enabled) */}
-      {(effectivePosture === 'home' || homeBackgroundKeepAlive) &&
-        homeBackgroundSlot !== undefined &&
-        homeBackgroundSlot !== null && (
-          <div
-            className={cx(
-              css.homeBgHost,
-              effectivePosture !== 'home' && css.homeBgHostHidden,
-            )}
-            data-apsis-slot="home-background"
-            data-apsis-home-bg-state={effectivePosture === 'home' ? 'active' : 'hibernated'}
-            hidden={effectivePosture !== 'home'}
-            aria-hidden="true"
-          >
-            {homeBackgroundSlot}
-          </div>
-        )}
 
       {/* Optional bottom-edge tri-state ambient aura mount */}
       {bottomAuraContent !== undefined && bottomAuraContent !== null && (

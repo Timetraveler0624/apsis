@@ -32,16 +32,18 @@
     letter-spacing: var(--apsis-tracking-meta);
   }
 
-  /* Frameless muted single-line summary button (zero card / fill / border) */
+  /* Frameless muted single-line summary button aligned with disclosure headers */
   .summaryBtn {
     appearance: none;
     border: 0;
     margin: 0;
+    margin-inline: calc(var(--apsis-space-2) * -1);
     background: transparent;
     display: inline-flex;
     align-items: center;
     gap: var(--apsis-chip-gap);
-    padding: var(--apsis-step-row-pad);
+    min-height: var(--apsis-disclosure-header-h);
+    padding: var(--apsis-disclosure-header-pad);
     border-radius: var(--apsis-radius-sm);
     font-family: var(--apsis-font-sans);
     font-size: var(--apsis-type-sm);
@@ -52,6 +54,19 @@
     transition:
       color var(--apsis-dur-fast) var(--apsis-ease-out),
       background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .leadIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    color: var(--apsis-text-faint);
+    flex: none;
+    display: block;
+    transition: color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .summaryBtn:hover:not(:disabled) .leadIcon {
+    color: var(--apsis-text-muted);
   }
 
   .summaryBtn:hover:not(:disabled) {

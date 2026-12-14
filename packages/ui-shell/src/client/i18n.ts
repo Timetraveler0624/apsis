@@ -118,6 +118,11 @@ export const APSIS_SHELL_ZH = {
   // Batch 1: Composer, attachments, reasoning, context meter, empty/loading/error states
   'chat.composer.placeholder': '输入消息…',
   'home.composer.placeholderChat': '聊点什么，或输入 / 调用指令',
+  'home.noWorkspace.hint': '还没有打开工作区，选个起步方式就可以开始',
+  'home.noWorkspace.quickChat': '直接开始对话',
+  'home.noWorkspace.pickFolder': '选择文件夹',
+  'home.noWorkspace.preparing': '正在准备…',
+  'home.noWorkspace.error': '暂时无法创建默认对话空间，请尝试直接选择文件夹',
   'chat.composer.attach.trigger': '添加附件',
   'chat.composer.attach.uploadFile': '上传文件',
   'chat.composer.attach.uploadImage': '上传图片',
@@ -2197,6 +2202,11 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   // Batch 1: Composer, attachments, reasoning, context meter, empty/loading/error states
   'chat.composer.placeholder': 'Type a message…',
   'home.composer.placeholderChat': 'Say something, or type / for commands',
+  'home.noWorkspace.hint': 'No workspace is open yet — pick how to start',
+  'home.noWorkspace.quickChat': 'Start chatting',
+  'home.noWorkspace.pickFolder': 'Choose folder',
+  'home.noWorkspace.preparing': 'Preparing…',
+  'home.noWorkspace.error': 'Could not create the default chat space — please choose a folder instead',
   'chat.composer.attach.trigger': 'Attach',
   'chat.composer.attach.uploadFile': 'Upload file',
   'chat.composer.attach.uploadImage': 'Upload image',

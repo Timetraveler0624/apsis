@@ -151,8 +151,9 @@
   --apsis-far-bokeh-1:       var(--apsis-p-bokeh-1);   /* 冷白 */
   --apsis-far-bokeh-2:       var(--apsis-p-bokeh-2);   /* 冷蓝 */
   --apsis-far-bokeh-3:       color-mix(in srgb, var(--apsis-p-bokeh-3) 32%, var(--apsis-p-bokeh-2));   /* 降饱和收拢至冷蓝灰，避免偏橙光斑与香槟暖点竞争 */
-  --apsis-far-scrim:         linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--apsis-p-base) 78%, transparent) 16%, color-mix(in srgb, var(--apsis-p-base) 86%, transparent) 50%, color-mix(in srgb, var(--apsis-p-base) 78%, transparent) 84%, transparent 100%);
-  --apsis-far-scrim-extra:   280px;  /* 阅读栏背后的压暗区：宽 = 栏宽 + 280，中心对齐阅读栏 */
+  --apsis-far-scrim:         linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--apsis-p-base) 56%, transparent) 16%, color-mix(in srgb, var(--apsis-p-base) 68%, transparent) 50%, color-mix(in srgb, var(--apsis-p-base) 56%, transparent) 84%, transparent 100%);
+  --apsis-far-scrim-extra:   320px;  /* 阅读栏背后的压暗柔纱：宽 = 栏宽 + 320，中心对齐阅读栏 */
+  --apsis-focus-backdrop-vignette: radial-gradient(76% 70% at 50% 46%, color-mix(in srgb, var(--apsis-p-base) 12%, transparent) 0%, color-mix(in srgb, var(--apsis-p-base) 38%, transparent) 100%);
   --apsis-far-grain:         .05;    /* 颗粒层的不透明度，mix-blend-mode: overlay */
 
   /* ── 中景 · 玻璃（探针 03 C 晶面）────────────────────────────
@@ -298,16 +299,40 @@
   --apsis-step-detail-pad:        10px 12px;
   --apsis-step-detail-radius:     var(--apsis-radius-md);
   --apsis-step-detail-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-  --apsis-code-header-fill:       color-mix(in srgb, var(--apsis-p-light) 3%, transparent);
-  --apsis-code-block-pad:         12px 14px;
+  --apsis-code-header-fill:       color-mix(in srgb, var(--apsis-p-light) 4.5%, transparent);
+  --apsis-code-block-pad:         14px 16px;
   --apsis-code-block-radius:      var(--apsis-radius-md);
-  --apsis-code-block-ring:        inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-code-block-ring:        inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
   --apsis-diff-added-text:        var(--apsis-p-success);
   --apsis-diff-deleted-text:      var(--apsis-p-danger);
   --apsis-summary-card-fill:      var(--apsis-fill-1);
   --apsis-summary-card-ring:      inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-summary-card-pad:       10px 14px;
   --apsis-summary-card-radius:    var(--apsis-radius-md);
+  /* ── W-30 主聊天窗与折叠信息链精修令牌 ── */
+  --apsis-turn-gap:               36px;
+  --apsis-turn-intra-gap:         14px;
+  --apsis-scroll-top-fade:        24px;
+  --apsis-header-bar-fill:        color-mix(in srgb, var(--apsis-p-base) 72%, transparent);
+  --apsis-user-bubble-fill:       color-mix(in srgb, var(--apsis-p-tint) 34%, transparent);
+  --apsis-user-bubble-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-user-bubble-pad:        10px 15px;
+  --apsis-user-bubble-radius:     16px 16px 4px 16px;
+  --apsis-blockquote-fill:        color-mix(in srgb, var(--apsis-p-light) 3%, transparent);
+  --apsis-blockquote-pad:         10px 16px;
+  --apsis-blockquote-border-w:    3px;
+  --apsis-table-head-fill:        color-mix(in srgb, var(--apsis-p-light) 4%, transparent);
+  --apsis-table-row-hover:        color-mix(in srgb, var(--apsis-p-light) 2.5%, transparent);
+  --apsis-table-cell-pad:         9px 12px;
+  --apsis-disclosure-header-h:    30px;
+  --apsis-disclosure-header-pad:  4px 8px;
+  --apsis-disclosure-sticky-bg:   color-mix(in srgb, var(--apsis-p-base) 82%, transparent);
+  --apsis-disclosure-body-pad:    10px 14px;
+  --apsis-disclosure-dur:         260ms;
+  --apsis-disclosure-shift:       4px;
+  --apsis-think-ink:              color-mix(in srgb, var(--apsis-p-ink-dim) 86%, var(--apsis-p-ink-muted));
+  --apsis-think-strong:           var(--apsis-p-ink-dim);
+  --apsis-tool-header-pad:        8px 12px;
   --apsis-mem-ghost-ink:          var(--apsis-text-faint);
   --apsis-mem-ghost-hover-ink:    var(--apsis-text-dim);
   --apsis-mem-readonly-fill:      var(--apsis-fill-2);
@@ -328,16 +353,16 @@
   --apsis-chip-gap:               6px;
   --apsis-jump-latest-size:       32px;
   --apsis-composer-ring-pad:      10px;
-  --apsis-composer-seat-fade-h:   var(--apsis-space-4);
-  --apsis-composer-seat-base:     color-mix(in srgb, var(--apsis-p-base) 74%, var(--apsis-p-base-bottom));
-  --apsis-composer-seat-base-bottom: color-mix(in srgb, var(--apsis-p-base) 62%, var(--apsis-p-base-bottom));
+  --apsis-composer-seat-fade-h:   var(--apsis-space-8);
+  --apsis-composer-seat-base:     color-mix(in srgb, var(--apsis-p-base) 76%, var(--apsis-p-base-bottom));
+  --apsis-composer-seat-base-bottom: color-mix(in srgb, var(--apsis-p-base) 66%, var(--apsis-p-base-bottom));
   --apsis-composer-seat-veil:     linear-gradient(
                                     180deg,
                                     transparent 0px,
-                                    color-mix(in srgb, var(--apsis-composer-seat-base) 16%, transparent) calc(var(--apsis-composer-seat-fade-h) * 0.45),
-                                    color-mix(in srgb, var(--apsis-composer-seat-base) 54%, transparent) var(--apsis-composer-seat-fade-h),
-                                    color-mix(in srgb, var(--apsis-composer-seat-base) 90%, transparent) calc(var(--apsis-composer-seat-fade-h) * 1.55),
-                                    var(--apsis-composer-seat-base) calc(var(--apsis-composer-seat-fade-h) * 2),
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 22%, transparent) calc(var(--apsis-composer-seat-fade-h) * 0.42),
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 68%, transparent) calc(var(--apsis-composer-seat-fade-h) * 0.92),
+                                    color-mix(in srgb, var(--apsis-composer-seat-base) 94%, transparent) calc(var(--apsis-composer-seat-fade-h) * 1.45),
+                                    var(--apsis-composer-seat-base) calc(var(--apsis-composer-seat-fade-h) * 1.9),
                                     var(--apsis-composer-seat-base-bottom) 100%
                                   );
   --apsis-composer-seat-veil-mask: linear-gradient(
@@ -377,9 +402,9 @@
   --apsis-code-fill:         var(--apsis-fill-3);   /* 行内代码 */
   --apsis-code-pad:          1px 6px;
   --apsis-code-scale:        .88em;
-  --apsis-code-block-fill:   color-mix(in srgb, var(--apsis-p-shade) 18%, transparent);   /* 待样张：比卡片沉一点 */
-  --apsis-diff-added:        color-mix(in srgb, var(--apsis-p-success) 14%, transparent); /* 待样张 */
-  --apsis-diff-deleted:      color-mix(in srgb, var(--apsis-p-danger) 14%, transparent);  /* 待样张 */
+  --apsis-code-block-fill:   color-mix(in srgb, var(--apsis-p-shade) 28%, transparent);   /* W-30: 沉实代码块底衬，压住半透柔纱不发飘 */
+  --apsis-diff-added:        color-mix(in srgb, var(--apsis-p-success) 16%, transparent);
+  --apsis-diff-deleted:      color-mix(in srgb, var(--apsis-p-danger) 16%, transparent);
 
   /* ── 滚动条（待样张）──────────────────────────────────────── */
   --apsis-scrollbar:         color-mix(in srgb, var(--apsis-p-light) 10%, transparent);
@@ -403,16 +428,19 @@
   --apsis-type-code-default: 13px;
   --apsis-type-body:         var(--apsis-body-font-size-override, var(--apsis-type-body-default));     /* 正文 */
   --apsis-type-code:         var(--apsis-code-font-size-override, var(--apsis-type-code-default));     /* 代码 */
-  --apsis-type-h3:           17px;     /* 待样张：消息里的 Markdown 标题 */
-  --apsis-type-h2:           19px;     /* 待样张 */
-  --apsis-type-h1:           22px;     /* 待样张 */
+  --apsis-type-h4:           var(--apsis-type-body);                                                   /* Markdown H4（不倒挂小于正文） */
+  --apsis-type-h3:           calc(var(--apsis-type-body) + 1px);                                       /* Markdown H3（默认 17px） */
+  --apsis-type-h2:           calc(var(--apsis-type-body) + 3px);                                       /* Markdown H2（默认 19px） */
+  --apsis-type-h1:           calc(var(--apsis-type-body) + 6px);                                       /* Markdown H1（默认 22px） */
+  --apsis-type-md-table:     calc(var(--apsis-type-body) - 2px);                                       /* Markdown 表格（默认 14px） */
+  --apsis-type-md-inline-code: calc(var(--apsis-type-body) * 0.875);                                   /* Markdown 行内代码（默认 14px） */
   --apsis-type-wordmark:     17px;     /* 侧栏左上的 apsis. 字标 */
   /* 首屏问候大字的字号第 6 批定 */
 
   --apsis-leading-body:      1.75;     /* 正文 */
-  --apsis-leading-snug:      1.6;      /* 右栏条目 */
+  --apsis-leading-snug:      1.6;      /* 右栏条目、表格、代码块 */
   --apsis-leading-ui:        1.5;      /* 行、菜单、控件 */
-  --apsis-leading-tight:     1.3;      /* 待样张：标题 */
+  --apsis-leading-tight:     1.35;     /* 标题 */
 
   --apsis-weight-regular:    400;
   --apsis-weight-medium:     500;      /* 字标 */
@@ -478,7 +506,7 @@
   /* 消息（探针 05 C 角色卡片） */
   --apsis-msg-gap:           24px;     /* 消息之间 */
   --apsis-msg-meta-gap:      4px;      /* 名字行到卡片 */
-  --apsis-para-gap:          10px;     /* 段落之间 */
+  --apsis-para-gap:          12px;     /* 段落之间 */
   --apsis-card-fill:         var(--apsis-fill-1);
   --apsis-card-ring:         inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
   --apsis-card-pad:          14px 18px;
@@ -991,6 +1019,26 @@
     --apsis-beam-fade-in:       0ms;
     --apsis-beam-fade-out:      0ms;
     --apsis-atlas-zoom-dur:     0ms;
+    --apsis-disclosure-dur:     0ms;
+  }
+}
+
+/* 应用内「关闭动效」设置（data-apsis-motion='off'）：与系统 reduced-motion 同步归零展开收起与入场动画时长 */
+[data-apsis-root-shell][data-apsis-motion='off'] {
+  --apsis-dur-base:           0ms;
+  --apsis-dur-slow:           0ms;
+  --apsis-disclosure-dur:     0ms;
+}
+
+/* 展开详情丝滑入场关键帧（供 host-overrides.css 中 DSH 原生 DisclosureRow / ReasoningRow / ToolRow 复用） */
+@keyframes apsisDisclosureReveal {
+  from {
+    opacity: 0;
+    transform: translateY(calc(var(--apsis-disclosure-shift) * -1));
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 

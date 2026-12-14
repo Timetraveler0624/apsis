@@ -897,20 +897,25 @@ function ConnectedApsisShellBody({
     return sessionActionsBridge.connect(spatialBridge.sessionActionHandlers)
   }, [sessionActionsBridge, spatialBridge.sessionActionHandlers])
 
-  // Lazy-mount WebGL2 rain glass on first Home posture visit and keep shaders/FBOs/warmed
-  // droplets hibernated at 0fps when leaving Home so closing full-page panels or returning
-  // to Home resumes on frame 0 without a ~400-500ms cold WebGL2 rebuild + 400-step warmup.
+  // Mount WebGL2 rain glass once Home or Focus is visited and keep it continuously alive across
+  // Home <-> Focus transitions (W-30 Option A: zero-jump window continuity, with quiet focus-mode
+  // cadence & reading-column drop clearance), hibernating at 0fps only on Page / Atlas postures.
   const isHomePosture = layoutState.posture === 'home'
-  const [rainHasMounted, setRainHasMounted] = useState(isHomePosture)
-  if (isHomePosture && !rainHasMounted) {
+  const isWindowBackdropActive = isHomePosture || layoutState.posture === 'focus'
+  const [rainHasMounted, setRainHasMounted] = useState(isWindowBackdropActive)
+  if (isWindowBackdropActive && !rainHasMounted) {
     setRainHasMounted(true)
   }
   const homeBackgroundSlot = useMemo(
     () =>
       rainHasMounted ? (
-        <ApsisRainGlassCanvas environmentStore={environmentStore} active={isHomePosture} />
+        <ApsisRainGlassCanvas
+          environmentStore={environmentStore}
+          active={isWindowBackdropActive}
+          ambientMode={isHomePosture ? 'home' : 'focus'}
+        />
       ) : null,
-    [rainHasMounted, isHomePosture, environmentStore],
+    [rainHasMounted, isWindowBackdropActive, isHomePosture, environmentStore],
   )
   const homeOverlaySlot = useMemo(
     () =>
@@ -1081,6 +1086,7 @@ function ConnectedApsisShellBody({
         overlayContent={overlayContent}
         homeBackgroundSlot={homeBackgroundSlot}
         homeBackgroundKeepAlive={rainHasMounted}
+        homeBackgroundInFocus
         homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}

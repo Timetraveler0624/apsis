@@ -210,7 +210,7 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
       "[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay]))",
     )
     expect(hostOverridesCss).toContain(
-      'mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6))',
+      'mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade))',
     )
     // Verify floating/fullscreen/exiting rightbar overrides `--dsh-dockkit-dock-layer` directly on `[data-sidebar-right-panel]`.
     expect(hostOverridesCss).toContain("[data-apsis-rightbar-surface='float'] [data-sidebar-right-panel]")
@@ -224,6 +224,14 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     expect(hostOverridesCss).toContain('background: var(--apsis-selection)')
     expect(hostOverridesCss).toContain('[data-apsis-root-shell] [data-option-line]')
     expect(hostOverridesCss).toContain('--dsw-alias-button-info-fill: var(--apsis-text)')
+    // W-30: All 102 Markdown font tokens are mapped cleanly onto responsive Apsis body/code scales (no 11px code / 14px body crush).
+    expect(DSW_TOKEN_MAPPINGS['--dsw-font-markdown-base-font-size']).toBe('var(--apsis-type-body)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-font-markdown-h1-font-size']).toBe('var(--apsis-type-h1)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-font-markdown-h4-font-size']).toBe('var(--apsis-type-h4)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-font-markdown-code-block-font-size']).toBe('var(--apsis-type-code)')
+    expect(DSW_TOKEN_MAPPINGS['--dsw-font-markdown-code-block-small-font-size']).toBe('var(--apsis-type-code)')
+    expect(DSW_TOKEN_WHITELIST['--dsw-font-markdown-base']).toBeUndefined()
+
     // Token hygiene: no hardcoded hex/rgb/px/ms/s literals in host-overrides.css.
     expect(hostOverridesCss).not.toMatch(/#[0-9a-f]{3,8}\b/iu)
     expect(hostOverridesCss).not.toMatch(/\brgba?\(/iu)

@@ -547,6 +547,28 @@ describe('Step 5E-3 — W-27 Keep-Alive Rain Glass, W-28 Atomic Home Switch, W-2
       expect(html).toContain('hidden=""')
     }
 
+    // W-30 Option A: when homeBackgroundInFocus is enabled, focus posture keeps the live window backdrop
+    // active under the centered reading scrim while page & atlas still hibernate cleanly at 0fps.
+    store.setPosture('focus')
+    const focusLiveHtml = renderToStaticMarkup(
+      createElement(ApsisShellView, {
+        geometry: resolveShellGeometry(store.getState()),
+        drawerOpen: false,
+        railContent: createElement('div', null, 'RAIL'),
+        mainContent: createElement('div', null, 'MAIN'),
+        homeBackgroundSlot: createElement('canvas', { 'data-rain-canvas': 'live-focus' }),
+        homeBackgroundKeepAlive: true,
+        homeBackgroundInFocus: true,
+        t: tZh,
+      }),
+    )
+    expect(focusLiveHtml).toContain('data-apsis-slot="home-background"')
+    expect(focusLiveHtml).toContain('data-apsis-home-bg-state="active"')
+    expect(focusLiveHtml).not.toContain('hidden=""')
+    expect(focusLiveHtml.indexOf('data-apsis-slot="home-background"')).toBeLessThan(
+      focusLiveHtml.indexOf('data-apsis-scrim-layer="true"'),
+    )
+
     // W-27 persistent conversation keep-alive under .pageShell: when `pageContent` is passed,
     // `mainContent` stays mounted & inert in `[data-apsis-main-conversation-layer="true"]` so
     // closing full-page panels never cold-remounts Lexical / MetalFx / GooeyGroup.

@@ -15,6 +15,7 @@ import { useEffectiveMotionLevel } from '../../motion/springEngine.js'
 import { DEFAULT_BACKDROP_BASE_URL } from './backdrop.js'
 import {
   RainEngineController,
+  type RainAmbientMode,
   type RainControllerStatus,
 } from './controller.js'
 import {
@@ -60,6 +61,8 @@ export interface ApsisRainGlassCanvasProps {
   readonly seed?: number
   /** Selector for the greeting clean-zone element (defaults to `[data-apsis-home-greeting="true"]`). */
   readonly cleanZoneSelector?: string
+  /** Spatial ambiance mode (`'home'` full parallax vs `'focus'` quiet reading cadence with centered drop clearance). Defaults to `'home'`. */
+  readonly ambientMode?: RainAmbientMode
   /** When false, hibernates at 0fps (pauses rAF, video, and clock sync) while keeping WebGL2 shaders/FBOs warm. Defaults to true. */
   readonly active?: boolean
   readonly onPerfSample?: (perf: RainPerfSnapshot) => void
@@ -96,6 +99,7 @@ export function ApsisRainGlassCanvas({
   boostBg = true,
   seed,
   cleanZoneSelector,
+  ambientMode = 'home',
   active = true,
   onPerfSample,
   onStatusChange,
@@ -195,6 +199,7 @@ export function ApsisRainGlassCanvas({
         boostBg,
         seed,
         cleanZoneSelector,
+        ambientMode,
         active,
         onPerfSample: (perf) => {
           onPerfSampleRef.current?.(perf)
@@ -258,6 +263,7 @@ export function ApsisRainGlassCanvas({
       streaksEnabled,
       dispersionEnabled,
       boostBg,
+      ambientMode,
     })
   }, [
     resolvedTime,
@@ -279,6 +285,7 @@ export function ApsisRainGlassCanvas({
     streaksEnabled,
     dispersionEnabled,
     boostBg,
+    ambientMode,
   ])
 
   // Gracefully fade the rain glass in once the first real backdrop frame is painted
@@ -319,6 +326,7 @@ export function ApsisRainGlassCanvas({
       className={cx(css.host, hideCanvas && css.hostHidden, className)}
       data-apsis-rain-canvas="true"
       data-rain-active={active ? 'true' : 'false'}
+      data-ambient-mode={ambientMode}
       data-webgl-available={!webglReady || Boolean(status?.contextLost) ? 'false' : 'true'}
       data-rain-enabled={resolvedRainEnabled ? 'true' : 'false'}
       data-backdrop-source={status?.resolvedBackdrop ?? resolvedSource}

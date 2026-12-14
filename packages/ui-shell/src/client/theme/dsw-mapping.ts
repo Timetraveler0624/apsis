@@ -56,6 +56,50 @@ function buildUiFontMappings(): Record<string, string> {
   return entries
 }
 
+interface MarkdownFontSpec {
+  readonly suffix: string
+  readonly family: 'var(--dsw-font-family)' | 'var(--ds-font-family-code)'
+  readonly weight: string
+  readonly size: string
+  readonly leading: string
+  readonly style?: 'normal' | 'italic'
+}
+
+const MARKDOWN_FONT_SPECS: readonly MarkdownFontSpec[] = [
+  { suffix: 'h1', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-bold)', size: 'var(--apsis-type-h1)', leading: 'var(--apsis-leading-tight)' },
+  { suffix: 'h2', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-bold)', size: 'var(--apsis-type-h2)', leading: 'var(--apsis-leading-tight)' },
+  { suffix: 'h3', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-strong)', size: 'var(--apsis-type-h3)', leading: 'var(--apsis-leading-ui)' },
+  { suffix: 'h4', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-strong)', size: 'var(--apsis-type-h4)', leading: 'var(--apsis-leading-ui)' },
+  { suffix: 'base', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-body)', leading: 'var(--apsis-leading-body)' },
+  { suffix: 'base-strong', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-bold)', size: 'var(--apsis-type-body)', leading: 'var(--apsis-leading-body)' },
+  { suffix: 'base-italic', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-body)', leading: 'var(--apsis-leading-body)', style: 'italic' },
+  { suffix: 'base-strong-italic', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-bold)', size: 'var(--apsis-type-body)', leading: 'var(--apsis-leading-body)', style: 'italic' },
+  { suffix: 'table', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-md-table)', leading: 'var(--apsis-leading-snug)' },
+  { suffix: 'table-head', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-strong)', size: 'var(--apsis-type-md-table)', leading: 'var(--apsis-leading-snug)' },
+  { suffix: 'small', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-sm)', leading: 'var(--apsis-leading-snug)' },
+  { suffix: 'small-strong', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-strong)', size: 'var(--apsis-type-sm)', leading: 'var(--apsis-leading-snug)' },
+  { suffix: 'small-italic', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-sm)', leading: 'var(--apsis-leading-snug)', style: 'italic' },
+  { suffix: 'small-strong-italic', family: 'var(--dsw-font-family)', weight: 'var(--apsis-weight-strong)', size: 'var(--apsis-type-sm)', leading: 'var(--apsis-leading-snug)', style: 'italic' },
+  { suffix: 'code', family: 'var(--ds-font-family-code)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-md-inline-code)', leading: 'var(--apsis-leading-ui)' },
+  { suffix: 'code-block', family: 'var(--ds-font-family-code)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-code)', leading: 'var(--apsis-leading-snug)' },
+  { suffix: 'code-block-small', family: 'var(--ds-font-family-code)', weight: 'var(--apsis-weight-regular)', size: 'var(--apsis-type-code)', leading: 'var(--apsis-leading-snug)' },
+] as const
+
+function buildMarkdownFontMappings(): Record<string, string> {
+  const entries: Record<string, string> = {}
+  for (const { suffix, family, weight, size, leading, style = 'normal' } of MARKDOWN_FONT_SPECS) {
+    const base = `--dsw-font-markdown-${suffix}`
+    const stylePrefix = style === 'italic' ? 'italic ' : ''
+    entries[base] = `${stylePrefix}${weight} ${size}/${leading} ${family}`
+    entries[`${base}-font-family`] = family
+    entries[`${base}-font-weight`] = weight
+    entries[`${base}-line-height`] = leading
+    entries[`${base}-font-size`] = size
+    entries[`${base}-font-style`] = style
+  }
+  return entries
+}
+
 /**
  * All `--dsw-*` (and companion) tokens mapped onto `document.body.style` via `ctx.theme.overrideTokens`.
  */
@@ -227,6 +271,7 @@ export const DSW_TOKEN_MAPPINGS: Readonly<Record<string, string>> = Object.freez
   '--dsw-font-family': 'var(--dsh-font-family-text, var(--apsis-font-sans)), var(--apsis-font-sans)',
   '--dsw-font-family-brand': 'var(--apsis-font-sans)',
   ...buildUiFontMappings(),
+  ...buildMarkdownFontMappings(),
 
   // ── Companion Tokens (non-`--dsw-*` / undeclared-in-ui-theme tokens consumed by client CSS) ─
   '--ds-font-family-code': 'var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono)',
@@ -343,52 +388,10 @@ const STATIC_PALETTE_TOKENS: readonly string[] = [
   '--dsw-static-violet-600',
 ] as const
 
-const MARKDOWN_FONT_REASON =
-  '沿用宿主值：保留宿主基于 --dsh-content-font-size / --dsh-code-font-size 的 calc() 动态字号公式以实时响应用户字号设置，字体族自动继承已映射的 --dsw-font-family / --ds-font-family-code'
-
-const MARKDOWN_FONT_BASES: readonly string[] = [
-  '--dsw-font-markdown-h1',
-  '--dsw-font-markdown-h2',
-  '--dsw-font-markdown-h3',
-  '--dsw-font-markdown-h4',
-  '--dsw-font-markdown-base',
-  '--dsw-font-markdown-base-strong',
-  '--dsw-font-markdown-base-italic',
-  '--dsw-font-markdown-base-strong-italic',
-  '--dsw-font-markdown-table',
-  '--dsw-font-markdown-table-head',
-  '--dsw-font-markdown-small',
-  '--dsw-font-markdown-small-strong',
-  '--dsw-font-markdown-small-italic',
-  '--dsw-font-markdown-small-strong-italic',
-  '--dsw-font-markdown-code',
-  '--dsw-font-markdown-code-block',
-  '--dsw-font-markdown-code-block-small',
-] as const
-
-const FONT_SUBPROPS = [
-  '',
-  '-font-family',
-  '-font-weight',
-  '-line-height',
-  '-font-size',
-  '-font-style',
-] as const
-
 function buildWhitelistEntries(tokens: readonly string[], reason: string): Record<string, string> {
   const entries: Record<string, string> = {}
   for (const token of tokens) {
     entries[token] = reason
-  }
-  return entries
-}
-
-function buildMarkdownFontWhitelist(): Record<string, string> {
-  const entries: Record<string, string> = {}
-  for (const base of MARKDOWN_FONT_BASES) {
-    for (const sub of FONT_SUBPROPS) {
-      entries[`${base}${sub}`] = MARKDOWN_FONT_REASON
-    }
   }
   return entries
 }
@@ -399,9 +402,6 @@ function buildMarkdownFontWhitelist(): Record<string, string> {
 export const DSW_TOKEN_WHITELIST: Readonly<Record<string, string>> = Object.freeze({
   // 82 static palette steps
   ...buildWhitelistEntries(STATIC_PALETTE_TOKENS, STATIC_PALETTE_REASON),
-
-  // 102 dynamic Markdown font tokens
-  ...buildMarkdownFontWhitelist(),
 
   // Modal / drop / photo masks & mask blur
   '--dsw-alias-bg-mask-1': '沿用宿主值：模态弹窗暗幕遮罩，Apsis 令牌表未定义独立遮罩阶梯，沿用深色宿主暗幕',

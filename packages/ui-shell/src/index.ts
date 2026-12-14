@@ -21,6 +21,10 @@ import {
 } from './brand-route.js'
 import { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
 import {
+  APSIS_QUICK_CHAT_WORKSPACE_ROUTE_PATH,
+  mountQuickChatWorkspaceWebRoute,
+} from './quick-chat-workspace-route.js'
+import {
   APSIS_SESSION_MARKDOWN_ROUTE_PATH,
   mountSessionMarkdownWebRoute,
 } from './session-markdown.js'
@@ -65,6 +69,17 @@ export {
   type ApsisBrandResourceOptions,
 } from './brand-route.js'
 export { APSIS_FONTS_ROUTE_PREFIX, createApsisFontsResource } from './fonts-route.js'
+export {
+  APSIS_QUICK_CHAT_WORKSPACE_ROUTE_PATH,
+  QUICK_CHAT_WORKSPACE_LEAF,
+  QuickChatPathBoundaryError,
+  ensureContainedQuickChatWorkspaceDir,
+  mountQuickChatWorkspaceWebRoute,
+  resolveQuickChatProfileBaseDir,
+  resolveQuickChatWorkspaceDir,
+  type MountQuickChatWorkspaceWebRouteOptions,
+  type ResolveQuickChatWorkspaceDirOptions,
+} from './quick-chat-workspace-route.js'
 export {
   APSIS_SESSION_MARKDOWN_ROUTE_PATH,
   extractBoundAgentIdFromEvents,
@@ -312,6 +327,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         lookupContext: ctxAny,
       })
     }, `apsis-ui-shell: session markdown route (${APSIS_SESSION_MARKDOWN_ROUTE_PATH})`)
+
+    child.effect(() => {
+      return mountQuickChatWorkspaceWebRoute({
+        webServer: child.webServer,
+        rejectUnauthorized,
+        ...(profileCtx?.dir ? { profileDir: profileCtx.dir } : {}),
+      })
+    }, `apsis-ui-shell: quick-chat workspace route (${APSIS_QUICK_CHAT_WORKSPACE_ROUTE_PATH})`)
   })
 
   ctx.effect(() => {

@@ -153,6 +153,12 @@ export interface ApsisWindowSillHomeProps {
   readonly onOpenWorkspacePicker?: () => void
   /** Optional handler when clicking an away row. Returning `false` falls back to the built-in detail popover. */
   readonly onSelectAwayItem?: (item: AwaySummaryItem) => boolean | void
+  /** When true (no workspace registered & no active session), shows a calm 2-choice unlock strip above the composer. */
+  readonly noWorkspaceEmptyState?: boolean
+  readonly noWorkspacePending?: boolean
+  readonly noWorkspaceError?: string | null
+  readonly onQuickStartChat?: () => void | Promise<void>
+  readonly onPickWorkspaceFolder?: () => void | Promise<void>
   /** Reserved full-bleed background mount (e.g. WebGL2 rain-on-glass canvas). */
   readonly backgroundSlot?: ReactNode
   /** Optional embedded composer slot placed right below the primary control strip. */
@@ -1042,6 +1048,11 @@ export function ApsisWindowSillHome({
   onSelectCustomPreset,
   onOpenWorkspacePicker,
   onSelectAwayItem,
+  noWorkspaceEmptyState = false,
+  noWorkspacePending = false,
+  noWorkspaceError = null,
+  onQuickStartChat,
+  onPickWorkspaceFolder,
   backgroundSlot,
   composerSlot,
   composerSubTraySlot,
@@ -1235,6 +1246,48 @@ export function ApsisWindowSillHome({
                 t={t}
               />
             ))}
+          </div>
+        )}
+
+        {/* No-workspace cold-start unlock strip: lets users start chatting immediately or pick a folder */}
+        {noWorkspaceEmptyState && (onQuickStartChat || onPickWorkspaceFolder) && (
+          <div className={css.noWorkspaceStrip} data-apsis-empty-workspace-guide="true">
+            <p className={css.noWorkspaceHint}>{t('home.noWorkspace.hint')}</p>
+            <div className={css.noWorkspaceActions}>
+              {onQuickStartChat && (
+                <button
+                  type="button"
+                  className={css.noWorkspacePrimaryBtn}
+                  data-apsis-quick-start-chat="true"
+                  disabled={noWorkspacePending}
+                  onClick={() => {
+                    void onQuickStartChat()
+                  }}
+                >
+                  {noWorkspacePending
+                    ? t('home.noWorkspace.preparing')
+                    : t('home.noWorkspace.quickChat')}
+                </button>
+              )}
+              {onPickWorkspaceFolder && (
+                <button
+                  type="button"
+                  className={css.noWorkspaceSecondaryBtn}
+                  data-apsis-pick-workspace="true"
+                  disabled={noWorkspacePending}
+                  onClick={() => {
+                    void onPickWorkspaceFolder()
+                  }}
+                >
+                  {t('home.noWorkspace.pickFolder')}
+                </button>
+              )}
+            </div>
+            {noWorkspaceError ? (
+              <p className={css.noWorkspaceError} role="alert">
+                {noWorkspaceError}
+              </p>
+            ) : null}
           </div>
         )}
 
@@ -1480,6 +1533,8 @@ export interface HeroFrameSlotRuntimeProps {
 }
 
 export interface HeroHostWorkspacesSnapshotLike {
+  readonly phase?: string
+  readonly items?: readonly unknown[]
   readonly archivedSessionIds?: readonly string[]
   readonly pinnedSessionIds?: readonly string[]
 }
@@ -1555,25 +1610,38 @@ function readHostSessionsSnapshotFromCtx(
   }
 }
 
+function resolveOptionalCtxService(
+  ctx: ApsisServiceLookupLike | undefined,
+  name: string,
+): unknown {
+  if (!ctx) return undefined
+  const rootCtx = (ctx as { readonly root?: ApsisServiceLookupLike }).root
+  for (const candidate of [ctx, rootCtx]) {
+    if (!candidate || typeof candidate.get !== 'function') continue
+    try {
+      const value = candidate.get(name)
+      if (value !== undefined) return value
+    } catch {
+      // Ignore Cordis uninjected access errors.
+    }
+  }
+  return undefined
+}
+
 function getHostWorkspacesListObservable(
   ctx: ApsisServiceLookupLike | undefined,
 ): HostObservable<HeroHostWorkspacesSnapshotLike> | undefined {
-  if (!ctx || typeof ctx.get !== 'function') return undefined
-  try {
-    const wsSvc = ctx.get('workspaces') as
-      | { readonly list?: HostObservable<HeroHostWorkspacesSnapshotLike> }
-      | undefined
-    if (
-      wsSvc?.list &&
-      typeof wsSvc.list.getSnapshot === 'function' &&
-      typeof wsSvc.list.subscribe === 'function'
-    ) {
-      return wsSvc.list
-    }
-    return undefined
-  } catch {
-    return undefined
+  const wsSvc = resolveOptionalCtxService(ctx, 'workspaces') as
+    | { readonly list?: HostObservable<HeroHostWorkspacesSnapshotLike> }
+    | undefined
+  if (
+    wsSvc?.list &&
+    typeof wsSvc.list.getSnapshot === 'function' &&
+    typeof wsSvc.list.subscribe === 'function'
+  ) {
+    return wsSvc.list
   }
+  return undefined
 }
 
 function toNavigationSessionsFromHost(
@@ -1639,16 +1707,64 @@ export function createApsisHeroFrameSlot(
     const triggersSnapshot = useTriggersHook ? useTriggersHook() : null
     const btwSnapshot = useBtwHook ? useBtwHook() : null
     const [bindingPending, setBindingPending] = useState(false)
+    const [emptyWorkspacePending, setEmptyWorkspacePending] = useState(false)
+    const [emptyWorkspaceError, setEmptyWorkspaceError] = useState<string | null>(null)
+    const [serviceRev, setServiceRev] = useState(0)
+    const mountedRef = useRef(true)
+    const emptyWorkspaceLockRef = useRef(false)
+    const emptyWorkspaceOpSeqRef = useRef(0)
+    const emptyWorkspaceAbortRef = useRef<AbortController | null>(null)
+
+    useEffect(() => {
+      mountedRef.current = true
+      return () => {
+        mountedRef.current = false
+        emptyWorkspaceOpSeqRef.current += 1
+        emptyWorkspaceAbortRef.current?.abort()
+        emptyWorkspaceAbortRef.current = null
+      }
+    }, [])
+
+    useEffect(() => {
+      const disposers: (() => void)[] = []
+      try {
+        const ctxWithEvents = deps.ctx as
+          | (ApsisServiceLookupLike & {
+              readonly on?: (event: string, listener: () => void) => () => void
+              readonly root?: { readonly on?: (event: string, listener: () => void) => () => void }
+            })
+          | undefined
+        const bump = (): void => {
+          setServiceRev(prev => prev + 1)
+        }
+        if (typeof ctxWithEvents?.on === 'function') {
+          const d = ctxWithEvents.on('internal/service', bump)
+          if (typeof d === 'function') disposers.push(d)
+        }
+        if (typeof ctxWithEvents?.root?.on === 'function' && ctxWithEvents.root !== ctxWithEvents) {
+          const d = ctxWithEvents.root.on('internal/service', bump)
+          if (typeof d === 'function') disposers.push(d)
+        }
+        // Close any render -> effect race if workspaces registered before listeners attached.
+        if (getHostWorkspacesListObservable(deps.ctx)) {
+          setServiceRev(prev => (prev === 0 ? 1 : prev))
+        }
+      } catch {
+        // Ignore unavailable event bus.
+      }
+      return () => {
+        for (const d of disposers) d()
+      }
+    }, [])
 
     // Subscribe to DSH global `useSessions` (available on every root-scoped slot) or `ctx.sessions.list`
     // so the active blank session ID and live presence stay accurate without needing `sessionId` prop.
     const hookSessionsSnapshot =
       typeof useSessions === 'function' ? useSessions(state => state) : undefined
-    const ctxSessionsObs = useMemo(
-      () =>
-        typeof useSessions === 'function' ? undefined : getHostSessionsListObservable(deps.ctx),
-      [useSessions],
-    )
+    const ctxSessionsObs = useMemo(() => {
+      void serviceRev
+      return typeof useSessions === 'function' ? undefined : getHostSessionsListObservable(deps.ctx)
+    }, [useSessions, serviceRev])
     const subscribeCtxSessions = useCallback(
       (listener: () => void) =>
         ctxSessionsObs ? ctxSessionsObs.subscribe(listener) : NOOP_SUBSCRIBE(listener),
@@ -1682,7 +1798,10 @@ export function createApsisHeroFrameSlot(
       getNavStoreSnapshot,
     )
 
-    const ctxWorkspacesObs = useMemo(() => getHostWorkspacesListObservable(deps.ctx), [])
+    const ctxWorkspacesObs = useMemo(() => {
+      void serviceRev
+      return getHostWorkspacesListObservable(deps.ctx)
+    }, [serviceRev])
     const subscribeCtxWorkspaces = useCallback(
       (listener: () => void) =>
         ctxWorkspacesObs ? ctxWorkspacesObs.subscribe(listener) : NOOP_SUBSCRIBE(listener),
@@ -1819,12 +1938,234 @@ export function createApsisHeroFrameSlot(
 
     const activeMode = normalizeWindowSillMode(activeAgent.modeKind)
 
+    const prevSessionIdRef = useRef<string | undefined>(resolvedSessionId)
+    useEffect(() => {
+      if (prevSessionIdRef.current !== resolvedSessionId) {
+        prevSessionIdRef.current = resolvedSessionId
+        // Invalidate any in-flight empty-workspace action if the user navigated to a session.
+        if (resolvedSessionId) {
+          emptyWorkspaceOpSeqRef.current += 1
+          emptyWorkspaceAbortRef.current?.abort()
+          emptyWorkspaceAbortRef.current = null
+        }
+      }
+    }, [resolvedSessionId])
+
+    const activeSessionSummary = resolvedSessionId
+      ? hostSessionsSnapshot?.byId?.[resolvedSessionId]
+      : undefined
+    // Show the calm 2-choice guide whenever the Host workspace list is settled and empty,
+    // including the post-deletion state where a retained blank session lost its owning workspace.
+    const isNoWorkspaceEmptyState = Boolean(
+      ctxWorkspacesSnapshot !== undefined &&
+        (ctxWorkspacesSnapshot.phase === undefined || ctxWorkspacesSnapshot.phase === 'ready') &&
+        Array.isArray(ctxWorkspacesSnapshot.items) &&
+        ctxWorkspacesSnapshot.items.length === 0 &&
+        (!resolvedSessionId || activeSessionSummary === undefined || activeSessionSummary.blank !== false),
+    )
+
+    const triggerFallbackWorkspacePickerButton = useCallback((): boolean => {
+      if (typeof document === 'undefined') return false
+      const btn = document.querySelector<HTMLButtonElement>(
+        "[data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] button[aria-haspopup='menu']",
+      )
+      if (!btn || btn.disabled) return false
+      btn.click()
+      return true
+    }, [])
+
+    const beginEmptyWorkspaceOp = useCallback(() => {
+      emptyWorkspaceLockRef.current = true
+      const opId = ++emptyWorkspaceOpSeqRef.current
+      emptyWorkspaceAbortRef.current?.abort()
+      const abortController = typeof AbortController === 'function' ? new AbortController() : null
+      emptyWorkspaceAbortRef.current = abortController
+      const layoutSvc = resolveOptionalCtxService(deps.ctx, 'layout') as
+        | { beginNavigation?(): AbortSignal }
+        | undefined
+      const navSignal =
+        typeof layoutSvc?.beginNavigation === 'function' ? layoutSvc.beginNavigation() : undefined
+      const isStillValid = (): boolean =>
+        mountedRef.current &&
+        emptyWorkspaceOpSeqRef.current === opId &&
+        !(abortController?.signal.aborted ?? false) &&
+        !(navSignal?.aborted ?? false)
+      return { opId, abortController, isStillValid }
+    }, [])
+
+    const finishEmptyWorkspaceOp = useCallback((opId: number) => {
+      if (emptyWorkspaceOpSeqRef.current === opId) {
+        emptyWorkspaceAbortRef.current = null
+      }
+      emptyWorkspaceLockRef.current = false
+      if (mountedRef.current) {
+        setEmptyWorkspacePending(false)
+      }
+    }, [])
+
+    const handleQuickStartChat = useCallback(async () => {
+      if (emptyWorkspaceLockRef.current) return
+      const { opId, abortController, isStillValid } = beginEmptyWorkspaceOp()
+      setEmptyWorkspacePending(true)
+      setEmptyWorkspaceError(null)
+      try {
+        const uiWorkspace = resolveOptionalCtxService(deps.ctx, 'uiWorkspace') as
+          | {
+              openWorkspace?(
+                workspaceId: string,
+                beforeOpen?: (sessionId: string) => void,
+                options?: { readonly agentPreset?: string },
+              ): Promise<void>
+            }
+          | undefined
+        const workspacesSvc = resolveOptionalCtxService(deps.ctx, 'workspaces') as
+          | {
+              create?(input: { readonly path: string }): Promise<
+                | { readonly workspaceId?: string; readonly workspace?: { readonly workspaceId?: string } }
+                | undefined
+              >
+            }
+          | undefined
+        if (
+          typeof workspacesSvc?.create !== 'function' ||
+          typeof uiWorkspace?.openWorkspace !== 'function' ||
+          typeof fetch !== 'function'
+        ) {
+          if (!triggerFallbackWorkspacePickerButton() && isStillValid()) {
+            setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          }
+          return
+        }
+
+        // Strict profile-isolated Host route: never silently fall back to OS home directory (`~/apsis-chat`).
+        const resp = await fetch('/api/apsis/ui-shell/workspaces/quick-chat', {
+          method: 'POST',
+          credentials: 'same-origin',
+          ...(abortController ? { signal: abortController.signal } : {}),
+        })
+        if (!isStillValid()) return
+
+        if (resp.status === 404) {
+          // Legacy host without quick-chat route -> let user pick a folder explicitly.
+          if (!triggerFallbackWorkspacePickerButton() && isStillValid()) {
+            setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          }
+          return
+        }
+        if (!resp.ok) {
+          if (isStillValid()) setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          return
+        }
+
+        const payload = (await resp.json()) as { readonly ok?: boolean; readonly path?: unknown }
+        if (!isStillValid()) return
+        const targetPath =
+          payload?.ok === true && typeof payload.path === 'string' ? payload.path.trim() : ''
+        if (!targetPath) {
+          if (isStillValid()) setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          return
+        }
+
+        const created = await workspacesSvc.create({ path: targetPath })
+        if (!isStillValid()) return
+        const workspaceId = created?.workspaceId ?? created?.workspace?.workspaceId
+        if (!workspaceId) {
+          if (isStillValid()) setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          return
+        }
+        await uiWorkspace.openWorkspace(workspaceId, undefined, { agentPreset: 'apsis-chat' })
+      } catch {
+        if (isStillValid()) {
+          setEmptyWorkspaceError(t('home.noWorkspace.error'))
+        }
+      } finally {
+        finishEmptyWorkspaceOp(opId)
+      }
+    }, [beginEmptyWorkspaceOp, finishEmptyWorkspaceOp, t, triggerFallbackWorkspacePickerButton])
+
+    const handlePickWorkspaceFolder = useCallback(async () => {
+      if (emptyWorkspaceLockRef.current) return
+      const { opId, isStillValid } = beginEmptyWorkspaceOp()
+      setEmptyWorkspacePending(true)
+      setEmptyWorkspaceError(null)
+      try {
+        const uiWorkspace = resolveOptionalCtxService(deps.ctx, 'uiWorkspace') as
+          | {
+              pickDirectory?(): Promise<string | null>
+              openWorkspace?(
+                workspaceId: string,
+                beforeOpen?: (sessionId: string) => void,
+                options?: { readonly agentPreset?: string },
+              ): Promise<void>
+            }
+          | undefined
+        const workspacesSvc = resolveOptionalCtxService(deps.ctx, 'workspaces') as
+          | {
+              create?(input: { readonly path: string }): Promise<
+                | { readonly workspaceId?: string; readonly workspace?: { readonly workspaceId?: string } }
+                | undefined
+              >
+            }
+          | undefined
+
+        if (
+          typeof uiWorkspace?.pickDirectory !== 'function' ||
+          typeof workspacesSvc?.create !== 'function' ||
+          typeof uiWorkspace?.openWorkspace !== 'function'
+        ) {
+          if (!triggerFallbackWorkspacePickerButton() && isStillValid()) {
+            setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          }
+          return
+        }
+
+        // Narrow capability-fallback catch strictly to `pickDirectory()` so real create/open failures show errors instead of reopening the picker.
+        let pickedPath: string | null = null
+        let nativePickerUnavailable = false
+        try {
+          pickedPath = await uiWorkspace.pickDirectory()
+        } catch {
+          nativePickerUnavailable = true
+        }
+        if (!isStillValid()) return
+
+        if (nativePickerUnavailable) {
+          if (!triggerFallbackWorkspacePickerButton() && isStillValid()) {
+            setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          }
+          return
+        }
+
+        if (!pickedPath) return
+        const created = await workspacesSvc.create({ path: pickedPath })
+        if (!isStillValid()) return
+        const workspaceId = created?.workspaceId ?? created?.workspace?.workspaceId
+        if (!workspaceId) {
+          if (isStillValid()) setEmptyWorkspaceError(t('home.noWorkspace.error'))
+          return
+        }
+        await uiWorkspace.openWorkspace(workspaceId, undefined, { agentPreset: 'apsis-task' })
+      } catch {
+        if (isStillValid()) {
+          setEmptyWorkspaceError(t('home.noWorkspace.error'))
+        }
+      } finally {
+        finishEmptyWorkspaceOp(opId)
+      }
+    }, [beginEmptyWorkspaceOp, finishEmptyWorkspaceOp, t, triggerFallbackWorkspacePickerButton])
+
     useIsomorphicLayoutEffect(() => {
       onActiveModeChange?.(activeMode)
     }, [activeMode, onActiveModeChange])
 
     return (
-      <div className={css.heroFrameTop} data-apsis-hero-welcome="true">
+      <div
+        className={css.heroFrameTop}
+        data-apsis-hero-welcome="true"
+        data-has-session={resolvedSessionId ? 'true' : 'false'}
+        data-workspace-count={ctxWorkspacesSnapshot?.items?.length ?? -1}
+        data-workspace-phase={ctxWorkspacesSnapshot?.phase ?? 'none'}
+      >
         <ApsisWindowSillHome
           variant="framed"
           characters={characters}
@@ -1839,6 +2180,11 @@ export function createApsisHeroFrameSlot(
           environmentStore={deps.environmentStore}
           greetingOverride={activeHomeGreeting}
           locked={activeAgent.locked || bindingPending}
+          noWorkspaceEmptyState={isNoWorkspaceEmptyState}
+          noWorkspacePending={emptyWorkspacePending}
+          noWorkspaceError={emptyWorkspaceError}
+          onQuickStartChat={handleQuickStartChat}
+          onPickWorkspaceFolder={handlePickWorkspaceFolder}
           onSelectAgent={handleSelectAgent}
           onOpenSession={deps.onOpenSession}
           onOpenLoungeRoom={deps.onOpenLoungeRoom}

@@ -375,17 +375,18 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       getDeclMap("[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true']"),
     ).toMatchObject({ order: '-1' })
 
-    // Frameless right-positioned, left-aligned-text user & steering messages (Clair #2)
+    // Right-positioned, left-aligned-text user & steering messages with restrained soft glass cushion (W-30)
     for (const kind of ['user', 'steering'] as const) {
       const userBubble = getDeclMap(`[data-apsis-root-shell] [data-chat-flow-kind='${kind}'] [data-message-bubble]`)
       expect(userBubble).toMatchObject({
-        background: 'transparent',
+        background: 'var(--apsis-user-bubble-fill)',
         border: 'none',
-        'box-shadow': 'none',
-        color: 'var(--apsis-text-dim)',
+        'box-shadow': 'var(--apsis-user-bubble-ring)',
+        'border-radius': 'var(--apsis-user-bubble-radius)',
+        color: 'var(--apsis-text)',
         'max-width': 'var(--apsis-user-max)',
         'text-align': 'left',
-        padding: '0',
+        padding: 'var(--apsis-user-bubble-pad)',
       })
     }
 
@@ -612,7 +613,9 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       color: 'var(--apsis-text)',
     })
     expect(
-      getDeclMap("[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :is(strong, b, h1, h2, h3, h4, th)"),
+      getDeclMap(
+        "[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th)",
+      ),
     ).toMatchObject({
       'font-weight': 'var(--apsis-weight-bold)',
       color: 'var(--apsis-text-strong)',
@@ -622,7 +625,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
         "[data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'], [data-submission-echo], [data-pending-steering]) [data-message-bubble] :is(p, li)",
       ),
     ).toMatchObject({
-      color: 'var(--apsis-text-dim)',
+      color: 'var(--apsis-text)',
       'font-weight': 'var(--apsis-weight-regular)',
       'line-height': 'var(--apsis-leading-body)',
     })
@@ -798,6 +801,77 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       background: 'var(--apsis-fill-1)',
       border: 'var(--apsis-line-width) solid var(--apsis-line-2)',
       'border-radius': 'var(--apsis-radius-md)',
+    })
+  })
+
+  it('implements W-30 uncapped process flow, translucent thinking sticky header, generic ioCard polish, and no-workspace preset suppression', () => {
+    const findRule = (selector: string): ParsedCssRule | undefined =>
+      rules.find(rule => rule.selectors.includes(selector))
+
+    const getDeclMap = (selector: string): Record<string, string> => {
+      const rule = findRule(selector)
+      expect(rule, `Missing CSS rule for selector: ${selector}`).toBeDefined()
+      return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
+    }
+
+    // Uncapped step-process body (no nested 400px inner scrollbar) + smooth reveal animation
+    const stepBodies = rules.filter(rule =>
+      rule.selectors.includes('[data-apsis-root-shell] [data-step-process-body]:not([hidden])'),
+    )
+    const uncappedStep = stepBodies.find(rule => rule.body.includes('max-height'))
+    expect(uncappedStep).toBeDefined()
+    expect(
+      Object.fromEntries(parseDeclarations(uncappedStep!.body).map(d => [d.property, d.value])),
+    ).toMatchObject({
+      'max-height': 'none',
+      overflow: 'visible',
+      'mask-image': 'none',
+    })
+
+    // Translucent frosted sticky header for expanded reasoning rows (no opaque bg-base slab)
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header]"),
+    ).toMatchObject({
+      background: 'var(--apsis-disclosure-sticky-bg)',
+      'backdrop-filter': 'var(--apsis-glass-filter)',
+    })
+
+    // Code blocks preserve identifiers with horizontal scroll when wrap is off/absent,
+    // while honoring DSH's `data-code-wrap='true'` wrap toggle (`P2-05`).
+    expect(getDeclMap('[data-apsis-root-shell] .md-code-block [data-code-block-content] pre')).toMatchObject({
+      'word-break': 'normal',
+      'overflow-x': 'auto',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] .md-code-block:not([data-code-wrap='true']) [data-code-block-content] pre"),
+    ).toMatchObject({
+      'white-space': 'pre',
+      'overflow-wrap': 'normal',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] .md-code-block[data-code-wrap='true'] [data-code-block-content] pre"),
+    ).toMatchObject({
+      'white-space': 'pre-wrap',
+      'overflow-wrap': 'anywhere',
+    })
+
+    // Sticky headers sit below the soft top scroll fade so mask never dims them (`P2-08`)
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header]"),
+    ).toMatchObject({
+      top: 'var(--apsis-scroll-top-fade)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content])')).toMatchObject({
+      top: 'var(--apsis-scroll-top-fade)',
+    })
+
+    // Rule 23 hides leaked native agentPreset even in no-workspace hero state
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.hero.agentPreset']",
+      ),
+    ).toMatchObject({
+      display: 'none',
     })
   })
 })

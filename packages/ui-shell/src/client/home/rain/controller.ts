@@ -47,6 +47,8 @@ interface NavigatorWithBattery extends Navigator {
   getBattery?: () => Promise<BatteryManagerLike>
 }
 
+export type RainAmbientMode = 'home' | 'focus'
+
 export interface RainEngineControllerConfig {
   readonly hostEl?: HTMLElement | null
   readonly timeOfDay?: RainTimeOfDay
@@ -70,6 +72,8 @@ export interface RainEngineControllerConfig {
   readonly boostBg?: boolean
   readonly seed?: number
   readonly cleanZoneSelector?: string
+  /** Spatial presentation mode: `'home'` keeps full-speed parallax rain; `'focus'` keeps rain live with zero-jump gentle cadence, centered parallax rest, and reading-column drop clearance. Defaults to `'home'`. */
+  readonly ambientMode?: RainAmbientMode
   /** When false, controller hibernates at 0fps (pauses rAF, video, and observers while keeping WebGL2 shaders/FBOs warm). Defaults to true. */
   readonly active?: boolean
   readonly onPerfSample?: (perf: RainPerfSnapshot) => void
@@ -154,6 +158,7 @@ export class RainEngineController {
   private benchDowngradedTier: RainQualityTier | null = null
   private contextLost = false
   private active = true
+  private ambientMode: RainAmbientMode = 'home'
   private dirtyResizeWhileHibernated = false
   private dirtyThemeWhileHibernated = false
   private dirtyQualityWhileHibernated = false
@@ -177,6 +182,8 @@ export class RainEngineController {
   private readonly mouseSmooth = { x: 0, y: 0 }
 
   private rafId = 0
+  private layoutRefreshRafId = 0
+  private pendingCleanZoneRefresh = false
   private lastTs = 0
   private lastRenderedTs = 0
   private frameAccum = 0
@@ -211,6 +218,8 @@ export class RainEngineController {
   }
 
   private resizeObserver: ResizeObserver | null = null
+  private focusLayoutObserver: ResizeObserver | null = null
+  private observedFocusEl: Element | null = null
   private themeObserver: MutationObserver | null = null
   private batteryRef: BatteryManagerLike | null = null
   private batteryListener: (() => void) | null = null
@@ -252,6 +261,7 @@ export class RainEngineController {
     this.glassClarity = config.glassClarity ?? 0.85
     this.prefersReducedMotion = Boolean(config.prefersReducedMotion)
     this.motionLevel = config.motionLevel ?? 'standard'
+    this.ambientMode = config.ambientMode ?? 'home'
     this.active = config.active ?? true
 
     this.toggles = {
@@ -308,6 +318,7 @@ export class RainEngineController {
       if (
         this.destroyed ||
         !this.active ||
+        this.ambientMode === 'focus' ||
         !this.toggles.parallax ||
         this.isStaticMode()
       ) {
@@ -436,6 +447,7 @@ export class RainEngineController {
       })
       this.resizeObserver.observe(this.hostEl)
     }
+    this.syncFocusLayoutObserver()
 
     if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
       const themeRoot = findThemeRoot(this.hostEl ?? this.canvas)
@@ -548,13 +560,101 @@ export class RainEngineController {
     }
   }
 
-  private measureCleanZone(): RainCleanZoneRect | null {
+  private refreshCleanZoneLayout(): void {
+    if (this.destroyed || this.contextLost) return
+    const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.sim.setLayoutMetrics(
+      tokens.readColW,
+      this.densityScaleForTier(),
+      this.measureCleanZone(tokens.readColW),
+    )
+  }
+
+  private syncFocusLayoutObserver(): void {
+    if (
+      this.destroyed ||
+      !this.active ||
+      this.ambientMode !== 'focus' ||
+      typeof ResizeObserver === 'undefined' ||
+      typeof document === 'undefined'
+    ) {
+      if (this.focusLayoutObserver) {
+        this.focusLayoutObserver.disconnect()
+        this.focusLayoutObserver = null
+      }
+      this.observedFocusEl = null
+      return
+    }
+
+    const target =
+      document.querySelector('[data-chat-flow]') ??
+      document.querySelector("[data-apsis-slot='main']")
+    if (!target) return
+    if (this.observedFocusEl === target && this.focusLayoutObserver) return
+
+    if (!this.focusLayoutObserver) {
+      this.focusLayoutObserver = new ResizeObserver(() => {
+        this.scheduleCleanZoneRefresh()
+      })
+    } else {
+      this.focusLayoutObserver.disconnect()
+    }
+    this.focusLayoutObserver.observe(target)
+    this.observedFocusEl = target
+  }
+
+  private scheduleCleanZoneRefresh(): void {
+    if (this.destroyed || !this.active) return
+    // When the main render loop is already scheduled, coalesce onto the next tick frame
+    // instead of spawning a duplicate parallel rAF (keeps single-rAF invariant intact).
+    if (this.rafId !== 0) {
+      this.pendingCleanZoneRefresh = true
+      return
+    }
+    if (this.layoutRefreshRafId) return
+    if (typeof requestAnimationFrame !== 'function') {
+      this.syncFocusLayoutObserver()
+      this.refreshCleanZoneLayout()
+      return
+    }
+    this.layoutRefreshRafId = requestAnimationFrame(() => {
+      this.layoutRefreshRafId = 0
+      if (this.destroyed || !this.active) return
+      this.syncFocusLayoutObserver()
+      this.refreshCleanZoneLayout()
+    })
+  }
+
+  private measureCleanZone(readColWFallback?: number): RainCleanZoneRect | null {
     if (typeof document === 'undefined') return null
+    const cRect = (this.hostEl ?? this.canvas).getBoundingClientRect()
+    if (this.ambientMode === 'focus') {
+      const flowEl = document.querySelector('[data-chat-flow]')
+      if (flowEl) {
+        const fRect = flowEl.getBoundingClientRect()
+        if (fRect.width >= 320 && fRect.height >= 120) {
+          return {
+            left: fRect.left - cRect.left,
+            top: Math.max(0, cRect.height * 0.06),
+            width: fRect.width,
+            height: Math.max(120, cRect.height * 0.88),
+          }
+        }
+      }
+      const viewW = cRect.width > 2 ? cRect.width : (typeof window !== 'undefined' ? window.innerWidth : 1360)
+      const viewH = cRect.height > 2 ? cRect.height : (typeof window !== 'undefined' ? window.innerHeight : 860)
+      const colW = Math.min(viewW * 0.72, readColWFallback ?? 704)
+      return {
+        left: (viewW - colW) * 0.5,
+        top: viewH * 0.06,
+        width: colW,
+        height: viewH * 0.88,
+      }
+    }
     const greetingEl = document.querySelector(this.cleanZoneSelector)
     if (!greetingEl) return null
     const gRect = greetingEl.getBoundingClientRect()
     if (gRect.width <= 40 || gRect.height <= 16) return null
-    const cRect = (this.hostEl ?? this.canvas).getBoundingClientRect()
     return {
       left: gRect.left - cRect.left,
       top: gRect.top - cRect.top,
@@ -572,6 +672,9 @@ export class RainEngineController {
   }
 
   private targetFrameMs(): number {
+    if (this.ambientMode === 'focus') {
+      return this.quality === 'low' ? 1000 / 24.0 : 1000 / 30.0
+    }
     return this.quality === 'low' ? 1000 / 30.0 : 1000 / 60.0
   }
 
@@ -712,6 +815,11 @@ export class RainEngineController {
       this.effectiveParams.topFeedRate = this.params.topFeedRate * wetSupply
       this.effectiveParams.microDensity = this.params.microDensity * wetSupply
       this.effectiveParams.streakDensity = this.params.streakDensity * wetSupply
+    }
+    if (this.ambientMode === 'focus') {
+      this.effectiveParams.rainRate *= 0.72
+      this.effectiveParams.topFeedRate *= 0.72
+      this.effectiveParams.streakDensity *= 0.65
     }
     return this.effectiveParams
   }
@@ -884,6 +992,12 @@ export class RainEngineController {
     if (!nextActive) {
       this.active = false
       this.stopLoop()
+      this.pendingCleanZoneRefresh = false
+      if (this.layoutRefreshRafId) {
+        cancelAnimationFrame(this.layoutRefreshRafId)
+        this.layoutRefreshRafId = 0
+      }
+      this.syncFocusLayoutObserver()
       if (this.resizeTimer !== null) {
         clearTimeout(this.resizeTimer)
         this.resizeTimer = null
@@ -994,6 +1108,11 @@ export class RainEngineController {
       this.frameAccum = 0
       this.startLoop()
     }
+    // Always refresh cleanZone metrics on wake-up (e.g. returning from display:none page/atlas)
+    // without rebuilding WebGL resources or resetting droplets.
+    this.syncFocusLayoutObserver()
+    this.refreshCleanZoneLayout()
+    this.scheduleCleanZoneRefresh()
     this.emitStatus()
   }
 
@@ -1115,6 +1234,25 @@ export class RainEngineController {
       this.motionLevel = patch.motionLevel
       qualityInputsChanged = true
     }
+    if (
+      patch.ambientMode !== undefined &&
+      patch.ambientMode !== this.ambientMode
+    ) {
+      this.ambientMode = patch.ambientMode
+      if (this.ambientMode === 'focus') {
+        // Ease parallax smoothly back to center without snapping the backdrop.
+        this.mouseTarget.x = 0
+        this.mouseTarget.y = 0
+      }
+      // Reset any in-progress auto-benchmark window so mixed 60fps/30fps intervals never skew downgrade math.
+      if (this.autoBench.active) {
+        this.resetAutoBench(true)
+      }
+      this.syncFocusLayoutObserver()
+      this.refreshCleanZoneLayout()
+      this.scheduleCleanZoneRefresh()
+    }
+
     if (
       patch.parallaxEnabled !== undefined ||
       patch.streaksEnabled !== undefined ||
@@ -1297,6 +1435,12 @@ export class RainEngineController {
       return
     }
 
+    if (this.pendingCleanZoneRefresh) {
+      this.pendingCleanZoneRefresh = false
+      this.syncFocusLayoutObserver()
+      this.refreshCleanZoneLayout()
+    }
+
     if (!this.lastTs) {
       this.lastTs = now
       this.lastRenderedTs = now
@@ -1423,10 +1567,13 @@ export class RainEngineController {
             this.autoBench.gpuSamples > 0
               ? this.autoBench.sumGpu / this.autoBench.gpuSamples
               : 0
+          const benchTargetMs = this.targetFrameMs()
+          const highIntervalCeiling = Math.max(24.5, benchTargetMs * 1.45)
+          const lowIntervalCeiling = Math.max(46.0, benchTargetMs * 1.45)
           this.autoBench.active = false
           if (
             this.quality === 'high' &&
-            (avgInt > 24.5 || avgGpu > 12.0 || avgSub > 10.0)
+            (avgInt > highIntervalCeiling || avgGpu > 12.0 || avgSub > 10.0)
           ) {
             this.benchDowngradedTier = 'low'
             this.resolveAndApplyQuality(true)
@@ -1435,7 +1582,7 @@ export class RainEngineController {
           }
           if (
             this.quality === 'low' &&
-            (avgInt > 46.0 || avgGpu > 26.0 || avgSub > 18.0)
+            (avgInt > lowIntervalCeiling || avgGpu > 26.0 || avgSub > 18.0)
           ) {
             this.benchDowngradedTier = 'static'
             this.resolveAndApplyQuality(true)
@@ -1515,6 +1662,11 @@ export class RainEngineController {
       this.resizeObserver.disconnect()
       this.resizeObserver = null
     }
+    if (this.focusLayoutObserver) {
+      this.focusLayoutObserver.disconnect()
+      this.focusLayoutObserver = null
+    }
+    this.observedFocusEl = null
     if (this.themeObserver) {
       this.themeObserver.disconnect()
       this.themeObserver = null
@@ -1559,6 +1711,10 @@ export class RainEngineController {
     this.destroyed = true
 
     this.stopLoop()
+    if (this.layoutRefreshRafId) {
+      cancelAnimationFrame(this.layoutRefreshRafId)
+      this.layoutRefreshRafId = 0
+    }
     if (this.resizeTimer !== null) {
       clearTimeout(this.resizeTimer)
       this.resizeTimer = null

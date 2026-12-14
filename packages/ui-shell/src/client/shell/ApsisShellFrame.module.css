@@ -66,7 +66,26 @@
     transform: translate(-50%, -50%);
   }
 
+  .scrimLayer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: var(--apsis-z-far);
+    contain: strict;
+    isolation: isolate;
+    overflow: hidden;
+  }
+
+  .focusVignette {
+    position: absolute;
+    inset: 0;
+    background: var(--apsis-focus-backdrop-vignette);
+    opacity: 0;
+    transition: opacity var(--apsis-dur-slow) var(--apsis-ease-out);
+  }
+
   .farScrim {
+    position: absolute;
     top: 0;
     bottom: 0;
     transform: translateX(-50%);
@@ -75,6 +94,7 @@
 
   .app[data-apsis-animating]:not([data-apsis-dragging]):not([data-apsis-suppress-room-transition='true']) .farScrim {
     transition:
+      opacity var(--apsis-dur-slow) var(--apsis-ease-out),
       left var(--apsis-dur-slow) var(--apsis-ease-out),
       width var(--apsis-dur-slow) var(--apsis-ease-out);
   }
@@ -732,9 +752,12 @@
     gap: var(--apsis-space-2);
   }
 
-  /* ── v0.3 Posture far-scrim & full-bleed background / ambient aura seams ── */
+  /* ── v0.3 / W-30 Posture far-scrim, focus depth vignette & full-bleed background seams ── */
   .app[data-apsis-posture='home'] .farScrim,
-  .app[data-apsis-posture='atlas'] .farScrim {
+  .app[data-apsis-posture='atlas'] .farScrim,
+  .app[data-apsis-posture='home'] .focusVignette,
+  .app[data-apsis-posture='atlas'] .focusVignette,
+  .app[data-apsis-posture='page'] .focusVignette {
     opacity: 0;
   }
 
@@ -744,12 +767,17 @@
     pointer-events: none;
   }
 
-  .app[data-apsis-posture='focus'] .farScrim {
+  .app[data-apsis-posture='focus'] .farScrim,
+  .app[data-apsis-posture='focus'] .focusVignette {
     opacity: 1;
   }
 
   .app[data-apsis-posture='page'] .farScrim {
     opacity: 0;
+  }
+
+  .app[data-apsis-posture='atlas'] .scrimLayer {
+    display: none;
   }
 
   .app[data-apsis-animating]:not([data-apsis-dragging]):not([data-apsis-suppress-room-transition='true']) .farScrim {
@@ -1314,6 +1342,7 @@
   @media (prefers-reduced-motion: reduce) {
     .app[data-apsis-animating] .room,
     .app[data-apsis-animating] .farScrim,
+    .focusVignette,
     .app[data-apsis-animating] .side,
     .app[data-apsis-animating] .side.sideCollapsed,
     .app[data-apsis-animating] .dragHandle,

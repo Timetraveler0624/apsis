@@ -73,11 +73,11 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 
 /* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
  *     `ConversationContent.tsx:197-205`):
- *     softly fades scrolled messages below the transparent header instead of hard-clipping the top line;
+ *     softly fades scrolled messages below the header (`--apsis-scroll-top-fade` = 40px) instead of hard-clipping;
  *     excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers. */
 [data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) {
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6));
-  mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-space-6));
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade));
+  mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade));
 }
 
 /* 2b. Native SidebarRoot root & `.scrollFade` (`SidebarRoot.module.css:9-26, 609-616`, `SidebarRoot.tsx:308, 414, 460`):
@@ -189,8 +189,9 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   --dsh-composer-card-max-width: var(--dsh-chat-content-width);
 }
 
-/* 10. Frameless AI prose, transparent reading-column canvas (revealing `.farScrim`), comfortable turn rhythm
- *     (`--apsis-msg-gap`), and 1px Markdown rules (`ui-chat/src/client/chat/ChatView.module.css:82-98, 140-144`,
+/* 10. Frameless AI prose, transparent reading-column canvas (revealing live window backdrop + `.farScrim`),
+ *     asymmetric turn rhythm (`--apsis-turn-gap` inter-turn / `--apsis-turn-intra-gap` intra-turn), and refined
+ *     Markdown typography, blockquotes, inline code, and tables (`ui-chat/src/client/chat/ChatView.module.css:82-98, 140-144`,
  *     `AssistantMarkdown.module.css:9-22`, `ui-primitives/src/markdown/MarkdownText.module.css:150-181, 257-275`). */
 [data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content],
 [data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-scroll],
@@ -198,10 +199,13 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   background: transparent;
 }
 
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='user'],
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='user'] {
+  --dsh-chat-flow-gap: var(--apsis-turn-gap);
+}
+
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process'],
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]) {
-  --dsh-chat-flow-gap: var(--apsis-msg-gap);
+  --dsh-chat-flow-gap: var(--apsis-turn-intra-gap);
 }
 
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-chat-flow-kind='turn-process'], [data-turn-process-member], [data-step-process]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]) {
@@ -217,7 +221,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   border: none;
   box-shadow: none;
   color: var(--apsis-text);
-  font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  font-size: var(--apsis-type-body);
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
 }
@@ -227,11 +231,19 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   line-height: var(--apsis-leading-body);
 }
 
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:has(+ p) {
+  margin-bottom: 0;
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p + p {
+  margin-top: var(--apsis-para-gap);
+}
+
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *) {
   color: var(--apsis-text);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :is(strong, b, h1, h2, h3, h4, th) {
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) :is(strong, b, h1, h2, h3, h4, th) {
   font-weight: var(--apsis-weight-bold);
   color: var(--apsis-text-strong);
 }
@@ -242,26 +254,50 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] blockquote {
-  border-left: calc(var(--apsis-line-width) * 2) solid var(--apsis-line-3);
+  margin: var(--apsis-space-3) 0;
+  padding: var(--apsis-blockquote-pad);
+  border-left: var(--apsis-blockquote-border-w) solid var(--apsis-text-faint);
+  border-radius: 0 var(--apsis-radius-sm) var(--apsis-radius-sm) 0;
+  background: var(--apsis-blockquote-fill);
   color: var(--apsis-text-dim);
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] :not(pre) > code {
+  padding: var(--apsis-code-pad);
   background: var(--apsis-code-fill);
   border: var(--apsis-line-width) solid var(--apsis-line-1);
   border-radius: var(--apsis-radius-xs);
 }
 
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+  overflow: hidden;
+}
+
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table th {
+  padding: var(--apsis-table-cell-pad);
+  background: var(--apsis-table-head-fill);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-2);
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table td {
+  padding: var(--apsis-table-cell-pad);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
 }
 
-/* 11. Frameless right-seated user & steering messages (right-aligned block, left-aligned multiline text)
- *     plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step'] table tbody tr:hover td {
+  background: var(--apsis-table-row-hover);
+}
+
+/* 11. Right-seated user & steering messages with restrained soft glass cushion (right-aligned block,
+ *     left-aligned multiline text) plus 1px attachment chips (`ui-chat/src/client/chat/MessageItem.tsx:220-235, 332-360`,
  *     `MessageItem.module.css:3-21, 355-375`, `UserContent.tsx:22-58`,
  *     `ui-primitives/src/UserMessageBubble.module.css:1-11`, `ChatFlow.tsx:73-99`). */
 [data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering']) [data-slot='conversation.chat.node'] > div > div:has(> [data-message-bubble]),
@@ -277,20 +313,20 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-submission-echo] [data-message-bubble],
 [data-apsis-root-shell] [data-pending-steering] [data-message-bubble] {
   max-width: var(--apsis-user-max);
-  padding: 0;
+  padding: var(--apsis-user-bubble-pad);
   border: none;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--apsis-text-dim);
-  font-size: var(--dsh-content-font-size, var(--apsis-type-body));
+  border-radius: var(--apsis-user-bubble-radius);
+  background: var(--apsis-user-bubble-fill);
+  box-shadow: var(--apsis-user-bubble-ring);
+  color: var(--apsis-text);
+  font-size: var(--apsis-type-body);
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
   text-align: left;
 }
 
 [data-apsis-root-shell] :is([data-chat-flow-kind='user'], [data-chat-flow-kind='steering'], [data-submission-echo], [data-pending-steering]) [data-message-bubble] :is(p, li) {
-  color: var(--apsis-text-dim);
+  color: var(--apsis-text);
   font-weight: var(--apsis-weight-regular);
   line-height: var(--apsis-leading-body);
 }
@@ -305,10 +341,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   border-radius: var(--apsis-radius-md);
 }
 
-/* 12. Standalone content blocks: fenced code blocks & expanded tool/command details
+/* 12. Standalone content blocks: fenced code blocks & expanded tool/command/IO/details cards
  *     (`ui-primitives/src/markdown/CodeBlock.tsx:244-266`, `CodeBlock.module.css:4-96`, `CodeToolbar.tsx:42`,
- *     `TerminalBlock.tsx:235-272`, `TerminalBlock.module.css:21-66`, `DiffBlock.tsx:199`, `ReadBlock.tsx:129`,
- *     `SearchBlock.tsx:244`, `WebBlock.tsx:156, 179`, `ui-tool/src/client/tool/components/ToolRow.module.css:185-204, 370-376`).
+ *     `TerminalBlock.tsx:235-272`, `TerminalBlock.module.css:21-66, 134-146`, `DiffBlock.tsx:199`, `ReadBlock.tsx:129`,
+ *     `SearchBlock.tsx:244`, `WebBlock.tsx:156, 179`, `ui-tool/src/client/tool/components/ToolRow.tsx:345-453`,
+ *     `ToolRow.module.css:185-204, 247-314, 370-376`, `ToolDetails.tsx:120-145`).
  *     Keep `.md-code-block` free of `overflow: hidden` so sticky `[data-code-block-banner]` keeps pinning. */
 [data-apsis-root-shell] .md-code-block {
   --dsl-code-block-background: var(--apsis-code-block-fill);
@@ -319,14 +356,28 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   box-shadow: var(--apsis-code-block-ring);
 }
 
+[data-apsis-root-shell] .md-code-block > div:not([data-code-block-content]) {
+  background: transparent;
+  top: var(--apsis-scroll-top-fade);
+}
+
 [data-apsis-root-shell] .md-code-block [data-code-block-banner] {
-  background: var(--apsis-code-header-fill);
+  background: var(--apsis-disclosure-sticky-bg);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-code-block-radius) var(--apsis-code-block-radius) 0 0;
   color: var(--apsis-text-muted);
   font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
   font-size: var(--apsis-type-xs);
   line-height: var(--apsis-leading-ui);
-  padding: var(--apsis-space-2) var(--apsis-space-3);
+  padding: var(--apsis-tool-header-pad);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] .md-code-block [data-code-block-banner] {
+    background: var(--apsis-surface-2);
+  }
 }
 
 [data-apsis-root-shell] .md-code-block [data-code-block-banner] button {
@@ -346,25 +397,70 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] .md-code-block [data-code-block-content] pre {
   padding: var(--apsis-code-block-pad);
   font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
+  font-size: var(--apsis-type-code);
   line-height: var(--apsis-leading-snug);
+  word-break: normal;
+  overflow-x: auto;
 }
 
-[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff], [data-read], [data-search], [data-web]) {
+[data-apsis-root-shell] .md-code-block:not([data-code-wrap='true']) [data-code-block-content] pre {
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+[data-apsis-root-shell] .md-code-block[data-code-wrap='true'] [data-code-block-content] pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+[data-apsis-root-shell] [data-tool] :is([data-terminal], [data-diff], [data-read], [data-search], [data-web]),
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):has(> div > span:nth-child(2)),
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):is([data-inspect], [data-compact], [data-caption]) {
   --dsl-terminal-radius: var(--apsis-step-detail-radius);
   --dsl-search-radius: var(--apsis-step-detail-radius);
   background: var(--apsis-step-detail-bg);
   border: none;
   border-radius: var(--apsis-step-detail-radius);
   box-shadow: var(--apsis-step-detail-ring);
+  font-size: var(--apsis-type-code);
+  line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div > span[aria-hidden] {
+  height: var(--apsis-line-width);
+  background: var(--apsis-line-1);
 }
 
 [data-apsis-root-shell] [data-tool] [data-terminal][data-body] [data-terminal-banner] {
   background: var(--apsis-code-header-fill);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  padding: var(--apsis-tool-header-pad);
+}
+
+[data-apsis-root-shell] [data-tool] [data-terminal] button {
+  background: transparent;
+}
+
+[data-apsis-root-shell] [data-tool] [data-terminal] button:hover {
+  background: var(--apsis-hover);
+}
+
+[data-apsis-root-shell] [data-tool] [data-search] + div {
+  margin-top: var(--apsis-space-1);
+  padding: var(--apsis-space-2) var(--apsis-space-3);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-1);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  color: var(--apsis-text-muted);
+  font-family: var(--dsh-font-family-code, var(--apsis-font-mono)), var(--apsis-font-mono);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
 }
 
 [data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > button {
+  margin-top: var(--apsis-space-2);
   border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-sm);
   background: var(--apsis-fill-2);
   color: var(--apsis-text-muted);
   font-size: var(--apsis-type-xs);
@@ -379,15 +475,43 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   color: var(--apsis-text);
 }
 
-/* 13. Two-stage expanded process timeline with quiet left 1px hairline guide and compact frameless step rows
+/* 13. Natural main-scroll process timeline (uncapped `[data-step-process-body]`), aligned disclosure headers,
+ *     translucent sticky thinking header, smooth reveal motion, and quiet left 1px hairline guide
  *     (`ui-chat/src/client/chat/ChatNodeSeat.tsx:153-165`, `ChatGroupSeat.tsx:191-206`, `ChatGroupSeat.module.css:102-155`,
- *     `ReasoningRow.tsx:70-110`, `ui-tool/src/client/tool/components/ToolRow.tsx:460-478`,
+ *     `ReasoningRow.tsx:70-110`, `ReasoningRow.module.css:17-50`, `ui-tool/src/client/tool/components/ToolRow.tsx:460-478`,
  *     `ui-primitives/src/DisclosureRow.tsx:87-122`, `DisclosureRow.module.css:30-50`,
  *     `TurnProcessNodeView.module.css:1-18`, `MessageItem.tsx:383-394`, `MessageItem.module.css:41-45`). */
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]),
 [data-apsis-root-shell] [data-step-process-body]:not([hidden]) {
   position: relative;
   padding-left: var(--apsis-step-indent);
+}
+
+[data-apsis-root-shell] [data-step-process-body]:not([hidden]) {
+  max-height: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+  -webkit-mask-image: none;
+  mask-image: none;
+  animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-step-process] > div > button[aria-expanded] {
+  min-height: var(--apsis-disclosure-header-h);
+  padding: var(--apsis-disclosure-header-pad);
+  margin-inline: calc(var(--apsis-space-2) * -1);
+  border-radius: var(--apsis-radius-sm);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
+  color: var(--apsis-text-muted);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-step-process] > div > button[aria-expanded]:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-dim);
 }
 
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before {
@@ -429,10 +553,12 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] :is([data-variant='think'], [data-tool]) [data-disclosure-row] {
-  padding: var(--apsis-step-row-pad);
-  padding-inline: var(--apsis-space-2);
+  min-height: var(--apsis-disclosure-header-h);
+  height: auto;
+  padding: var(--apsis-disclosure-header-pad);
   margin-inline: calc(var(--apsis-space-2) * -1);
   border-radius: var(--apsis-radius-sm);
+  font-size: var(--apsis-type-sm);
   color: var(--apsis-text-muted);
   transition:
     background-color var(--apsis-dur-fast) var(--apsis-ease-out),
@@ -449,13 +575,45 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
 }
 
+[data-apsis-root-shell] [data-variant='think'][data-expanded] [data-open] [data-disclosure-header] {
+  top: var(--apsis-scroll-top-fade);
+  background: var(--apsis-disclosure-sticky-bg);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  border-radius: var(--apsis-radius-sm);
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) {
+  padding-top: var(--apsis-space-1);
+  padding-bottom: var(--apsis-space-2);
+  color: var(--apsis-think-ink);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-snug);
+  animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) :is(p, li) {
+  color: var(--apsis-think-ink);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) :is(strong, b, h1, h2, h3, h4) {
+  color: var(--apsis-think-strong);
+  font-weight: var(--apsis-weight-strong);
+}
+
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) {
+  animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
+}
+
 [data-apsis-root-shell] [data-tool][data-state='error'] [data-disclosure-row] {
   color: var(--apsis-danger);
 }
 
 [data-apsis-root-shell] button[data-turn-process] {
   border-bottom: none;
-  padding: var(--apsis-step-row-pad);
+  padding: var(--apsis-disclosure-header-pad);
   color: var(--apsis-text-muted);
 }
 
@@ -659,7 +817,16 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
   padding: var(--apsis-space-3) var(--apsis-head-pad-x) 0 var(--apsis-space-5);
   align-items: start;
+  background: var(--apsis-header-bar-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
   border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag]:has([data-conversation-tabs]) {
+    background: var(--apsis-surface-1);
+  }
 }
 
 [data-apsis-root-shell] [data-slot='main.conversation'] header[data-window-drag] nav {
@@ -838,13 +1005,21 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 /* 21. Spatial rail floating minimal header capsule (`[data-apsis-spatial-rail='true']`):
- *     softens the active session title cluster into a light frosted capsule while ignoring empty blank-hero headers
- *     (`ui-conversation/src/client/skeleton/ConversationHeader.tsx:18-27`, `ConversationSession.tsx:147-255`). */
+ *     softens the active session title cluster into a frosted crystal capsule over live window scenery
+ *     while ignoring empty blank-hero headers (`ConversationHeader.tsx:18-27`, `ConversationSession.tsx:147-255`). */
 [data-apsis-root-shell][data-apsis-spatial-rail='true'] [data-slot='main.conversation'] header[data-window-drag]:not(:has([data-conversation-tabs])) [data-conversation-header-leading] + div:not(:empty):has(nav, button, [data-slot]) {
   padding: var(--apsis-header-capsule-pad);
   border-radius: var(--apsis-radius-full);
   background: var(--apsis-header-capsule-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
   box-shadow: var(--apsis-header-capsule-ring);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell][data-apsis-spatial-rail='true'] [data-slot='main.conversation'] header[data-window-drag]:not(:has([data-conversation-tabs])) [data-conversation-header-leading] + div:not(:empty):has(nav, button, [data-slot]) {
+    background: var(--apsis-surface-1);
+  }
 }
 
 /* 22. Hide redundant native ContextMeter ring when ApsisContextVial is mounted in `[data-composer-dock]`
@@ -855,10 +1030,12 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   display: none;
 }
 
-/* 23. Hide duplicate native `conversation.hero.agentPreset` chip (`<Menu>` renders a `<span>` wrapping its trigger)
- *     ONLY while Apsis Window-Sill mode row (`[data-apsis-hero-mode-row='true']`) is mounted — preserving cold-start
- *     preset selection when no session exists yet (`ConversationContent.tsx:110-135`, `Menu.tsx:191`, `AgentPresetSeat.tsx:180-204`). */
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-apsis-hero-mode-row='true']):not(:has([data-composer-card])) :is([data-slot='conversation.hero.agentPreset'], span:has(button[aria-haspopup='menu']):not(:has([data-apsis-hero-options='true']))) {
+/* 23. Hide native `conversation.hero.agentPreset` chip (`<Menu>` renders a `<span>` wrapping its trigger)
+ *     inside Apsis Window-Sill Hero (`[data-apsis-hero-frame='true'][data-hero='true']`) — both when Apsis mode row
+ *     is mounted and in the no-workspace cold-start state so native `任务模式 (Task)` never leaks onto the hero
+ *     (`ConversationContent.tsx:110-142`, `Menu.tsx:191`, `AgentPresetSeat.tsx:180-204`). */
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) :is([data-slot='conversation.hero.agentPreset'], span:has(button[aria-haspopup='menu']):not(:has([data-apsis-hero-options='true']))),
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.hero.agentPreset'] {
   display: none;
 }
 

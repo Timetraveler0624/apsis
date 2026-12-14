@@ -143,6 +143,7 @@ export { RainRenderer, type RainRendererOptions } from './renderer.js'
 
 export {
   RainEngineController,
+  type RainAmbientMode,
   type RainControllerStatus,
   type RainEngineControllerConfig,
 } from './controller.js'

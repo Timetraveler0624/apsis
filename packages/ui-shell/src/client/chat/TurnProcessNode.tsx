@@ -460,6 +460,34 @@ export function createApsisTurnProcessSlot(
     const anchorRef = useRef<HTMLSpanElement | null>(null)
     const [tailPortalHost, setTailPortalHost] = useState<HTMLSpanElement | null>(null)
     const shouldMountTailOrb = !isClosed && sessionRunning && !livePhase.isStreamingProse
+    const shouldCollapseTopTurnRow =
+      shouldInspectLive && (tailPortalHost !== null || livePhase.isStreamingProse)
+
+    // Stamp explicit attributes on `[data-chat-flow]` & `[data-chat-flow-kind='turn-process']`
+    // so `host-overrides.css` Rule 14 never attaches subtree `:has(...)` to the 100+ step chat flow.
+    useIsomorphicLayoutEffect(() => {
+      if (!shouldInspectLive) return
+      const anchorEl = anchorRef.current
+      if (!anchorEl || typeof anchorEl.closest !== 'function') return
+      const flowEl = anchorEl.closest<HTMLElement>('[data-chat-flow]')
+      if (!flowEl) return
+      flowEl.setAttribute('data-apsis-flow-running', 'true')
+      return () => {
+        flowEl.removeAttribute('data-apsis-flow-running')
+      }
+    }, [shouldInspectLive])
+
+    useIsomorphicLayoutEffect(() => {
+      if (!shouldCollapseTopTurnRow) return
+      const anchorEl = anchorRef.current
+      if (!anchorEl || typeof anchorEl.closest !== 'function') return
+      const turnProcessEl = anchorEl.closest<HTMLElement>("[data-chat-flow-kind='turn-process']")
+      if (!turnProcessEl) return
+      turnProcessEl.setAttribute('data-apsis-turn-collapse', 'true')
+      return () => {
+        turnProcessEl.removeAttribute('data-apsis-turn-collapse')
+      }
+    }, [shouldCollapseTopTurnRow])
 
     // W-23: Anchor the live Apsis thinking orb at DSH's tail `[data-chat-running]` slot
     // so long multi-step tool chains keep the orbital indicator visible right below the
@@ -522,8 +550,17 @@ export function createApsisTurnProcessSlot(
 
       let observer: MutationObserver | null = null
       if (typeof MutationObserver !== 'undefined') {
-        observer = new MutationObserver(() => {
-          syncTailHost()
+        observer = new MutationObserver((records) => {
+          const relevant = records.some((record) => {
+            const target = record.target
+            if (!target || target.nodeType !== 1) return true
+            const el = target as Element
+            if (typeof el.closest !== 'function') return true
+            return el.closest('[data-step-process-body], [data-tool], [data-variant="think"]') === null
+          })
+          if (relevant) {
+            syncTailHost()
+          }
         })
         observer.observe(flowEl, {
           childList: true,

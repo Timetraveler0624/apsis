@@ -856,6 +856,8 @@ describe('Step 5E-3 — W-27 Keep-Alive Rain Glass, W-28 Atomic Home Switch, W-2
       })
 
       // Live orb is anchored at the tail [data-chat-running] host, NOT duplicated at the top slot
+      expect(flowRoot.getAttribute('data-apsis-flow-running')).toBe('true')
+      expect(topTurnProcess.getAttribute('data-apsis-turn-collapse')).toBe('true')
       expect(runningTail.getAttribute('data-apsis-tail-orb-host')).toBe('true')
       const tailOrb = runningTail.querySelector('[data-apsis-live-orb="true"]')
       expect(tailOrb).not.toBeNull()
@@ -888,6 +890,8 @@ describe('Step 5E-3 — W-27 Keep-Alive Rain Glass, W-28 Atomic Home Switch, W-2
       })
       expect(runningTail.getAttribute('data-apsis-tail-orb-host')).toBeNull()
       expect(runningTail.querySelector('[data-apsis-tail-orb-portal="true"]')).toBeNull()
+      expect(flowRoot.getAttribute('data-apsis-flow-running')).toBe('true')
+      expect(topTurnProcess.getAttribute('data-apsis-turn-collapse')).toBe('true')
       expect(runningTail.querySelector('[data-apsis-live-orb="true"]')).toBeNull()
       const anchor = topNodeHost.querySelector('[data-apsis-turn-running="true"]')
       expect(anchor?.getAttribute('data-apsis-streaming-prose')).toBe('true')
@@ -899,6 +903,8 @@ describe('Step 5E-3 — W-27 Keep-Alive Rain Glass, W-28 Atomic Home Switch, W-2
       })
       expect(runningTail.getAttribute('data-apsis-tail-orb-host')).toBeNull()
       expect(runningTail.querySelector('[data-apsis-tail-orb-portal="true"]')).toBeNull()
+      expect(flowRoot.getAttribute('data-apsis-flow-running')).toBeNull()
+      expect(topTurnProcess.getAttribute('data-apsis-turn-collapse')).toBeNull()
     })
   })
 

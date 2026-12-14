@@ -309,6 +309,13 @@ export function createApsisInputAttachSlot(
       if (!cardEl) return
 
       cardEl.setAttribute('data-apsis-attach-active', 'true')
+      const attachSlotHostEl =
+        anchorRef.current?.parentElement &&
+        anchorRef.current.parentElement.parentElement?.getAttribute?.('data-slot') ===
+          'conversation.input.left'
+          ? anchorRef.current.parentElement
+          : null
+      attachSlotHostEl?.setAttribute('data-apsis-attach-host', 'true')
       syncAvailability(cardEl)
 
       let belowRafId: number | null = null
@@ -448,6 +455,7 @@ export function createApsisInputAttachSlot(
         }
         activeAcceptOverrideRef.current?.restore()
         cardEl.removeAttribute('data-apsis-attach-active')
+        attachSlotHostEl?.removeAttribute('data-apsis-attach-host')
         if (cardEl.style && typeof cardEl.style.removeProperty === 'function') {
           cardEl.style.removeProperty(COMPOSER_BELOW_CSS_VAR)
         }
@@ -951,6 +959,11 @@ export function createApsisComposerFxBridge(
       if (!card) return
 
       card.setAttribute('data-apsis-beam-host', 'true')
+      const conversationContentEl =
+        typeof card.closest === 'function'
+          ? card.closest<HTMLElement>('[data-conversation-content]')
+          : null
+      conversationContentEl?.setAttribute('data-apsis-has-composer-seat', 'true')
 
       let boundSendBtn: HTMLButtonElement | null = null
       let proxyHost: HTMLSpanElement | null = null
@@ -1018,12 +1031,28 @@ export function createApsisComposerFxBridge(
         observer?.disconnect()
         detachSendProxy()
         card.removeAttribute('data-apsis-beam-host')
+        conversationContentEl?.removeAttribute('data-apsis-has-composer-seat')
         setSendBtn(null)
         setSendProxyHost(null)
         setModelTriggerBtn(null)
         setCardEl(null)
       }
     }, [])
+
+    const isBeamStreaming = fxStage.stage === 'streaming'
+    // Stamp explicit `data-apsis-beam-on="true"` onto `[data-composer-seat]` and
+    // `[data-conversation-content]` so Rule 2a / 15 dim the warm pool with zero ancestor `:has()`.
+    useIsomorphicLayoutEffect(() => {
+      if (!cardEl || !isBeamStreaming || typeof cardEl.closest !== 'function') return
+      const seatEl = cardEl.closest<HTMLElement>('[data-composer-seat]')
+      const contentEl = cardEl.closest<HTMLElement>('[data-conversation-content]')
+      seatEl?.setAttribute('data-apsis-beam-on', 'true')
+      contentEl?.setAttribute('data-apsis-beam-on', 'true')
+      return () => {
+        seatEl?.removeAttribute('data-apsis-beam-on')
+        contentEl?.removeAttribute('data-apsis-beam-on')
+      }
+    }, [cardEl, isBeamStreaming])
 
     // Create a fresh RefObject whenever the model trigger element identity changes so
     // ApsisMetalSend re-binds its chromatic reflection target cleanly.

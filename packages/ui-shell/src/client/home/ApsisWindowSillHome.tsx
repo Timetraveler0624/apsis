@@ -2276,12 +2276,163 @@ export function createApsisHeroFrameSlot(
       [chatPlaceholder],
     )
     const hookKey = Number(typeof useSessions === 'function')
+    const heroFrameRef = useRef<HTMLDivElement | null>(null)
+
+    // Stamp explicit attributes onto Hero composer-seat wrappers ONLY while `hero === true`
+    // so `host-overrides.css` Rules 19/20/23 never place `div:has(...)` or ancestor `:has(...)`
+    // onto active chat sessions (100% cleaned up the moment `hero` turns false or unmounts).
+    const useHeroLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+    useHeroLayoutEffect(() => {
+      if (!hero) return
+      const frameEl = heroFrameRef.current
+      if (!frameEl || typeof frameEl.querySelector !== 'function') return
+
+      const stamped = new Map<Element, Set<string>>()
+      const mark = (el: Element, attr: string, value = 'true'): void => {
+        if (el.getAttribute(attr) !== value) {
+          el.setAttribute(attr, value)
+        }
+        let set = stamped.get(el)
+        if (!set) {
+          set = new Set<string>()
+          stamped.set(el, set)
+        }
+        set.add(attr)
+      }
+      const clearStale = (nextMarks: Map<Element, Set<string>>): void => {
+        for (const [el, attrs] of [...stamped]) {
+          const keep = nextMarks.get(el)
+          for (const attr of [...attrs]) {
+            if (!keep?.has(attr)) {
+              el.removeAttribute(attr)
+              attrs.delete(attr)
+            }
+          }
+          if (attrs.size === 0) stamped.delete(el)
+        }
+      }
+      const clearAll = (): void => {
+        for (const [el, attrs] of stamped) {
+          for (const attr of attrs) {
+            el.removeAttribute(attr)
+          }
+        }
+        stamped.clear()
+      }
+
+      const syncHeroDom = (): void => {
+        const nextMarks = new Map<Element, Set<string>>()
+        const record = (el: Element, attr: string, value = 'true'): void => {
+          mark(el, attr, value)
+          let set = nextMarks.get(el)
+          if (!set) {
+            set = new Set<string>()
+            nextMarks.set(el, set)
+          }
+          set.add(attr)
+        }
+
+        const seat = frameEl.querySelector('[data-composer-seat]')
+        if (seat && typeof seat.querySelectorAll === 'function') {
+          // Rule 19: hide native EmptyHero brand wrapper (contains brand mark, not composer card)
+          const brandMark = seat.querySelector("[data-slot='conversation.hero.brand.mark']")
+          let cur: Element | null = brandMark?.parentElement ?? null
+          while (cur && cur !== seat) {
+            if (cur.tagName === 'DIV' && cur.querySelector('[data-composer-card]') === null) {
+              record(cur, 'data-apsis-hero-brand')
+            }
+            cur = cur.parentElement
+          }
+
+          // Rule 20 & 23: identify workspace row, options wrapper, leaked preset span, and card wrapper
+          const wsSlot = seat.querySelector("[data-slot='conversation.hero.workspace']")
+          const wsRow = wsSlot?.parentElement ?? null
+          if (
+            wsRow &&
+            wsRow !== seat &&
+            wsRow.tagName === 'DIV' &&
+            wsRow.querySelector('[data-composer-card]') === null
+          ) {
+            const firstChild = wsRow.firstElementChild
+            const hasLeadingMenuBtn =
+              firstChild !== null &&
+              firstChild.tagName === 'BUTTON' &&
+              firstChild.getAttribute('aria-haspopup') === 'menu'
+            if (hasLeadingMenuBtn) {
+              record(wsRow, 'data-apsis-hero-ws-row')
+              for (const child of Array.from(wsRow.children)) {
+                if (
+                  child.tagName === 'DIV' &&
+                  child.querySelector("[data-apsis-hero-options='true']") !== null
+                ) {
+                  record(child, 'data-apsis-hero-options-wrap')
+                }
+              }
+            }
+            // Hide any leaked native agentPreset wrapper span (Rule 23, both normal & no-workspace)
+            for (const span of Array.from(wsRow.querySelectorAll('span'))) {
+              if (
+                span.querySelector("button[aria-haspopup='menu']") !== null &&
+                span.querySelector("[data-apsis-hero-options='true']") === null
+              ) {
+                record(span, 'data-apsis-hero-preset-wrap')
+              }
+            }
+          }
+
+          const composerBar = seat.querySelector("[data-slot='conversation.composer.bar']")
+          if (composerBar) {
+            for (const child of Array.from(composerBar.children)) {
+              if (
+                child.tagName === 'DIV' &&
+                Array.from(child.children).some((c) => c.hasAttribute('data-composer-card'))
+              ) {
+                record(child, 'data-apsis-hero-card-wrap')
+              }
+            }
+          }
+        }
+
+        // Sync chat-mode flag for placeholder override & workspace chip hiding
+        const optionsEl = frameEl.querySelector("[data-apsis-hero-options='true']")
+        const optionsMode = optionsEl?.getAttribute('data-mode')
+        const effectiveMode = optionsMode ?? frameEl.getAttribute('data-apsis-hero-mode')
+        if (effectiveMode === 'chat') {
+          record(frameEl, 'data-apsis-hero-chat-mode')
+        }
+
+        clearStale(nextMarks)
+      }
+
+      syncHeroDom()
+
+      let observer: MutationObserver | null = null
+      if (typeof MutationObserver !== 'undefined') {
+        observer = new MutationObserver(() => {
+          syncHeroDom()
+        })
+        observer.observe(frameEl, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['data-mode', 'data-apsis-hero-mode'],
+        })
+      }
+
+      return () => {
+        observer?.disconnect()
+        clearAll()
+      }
+    }, [hero, activeMode])
+
     return (
       <div
+        ref={heroFrameRef}
         className={css.heroFrameHoc}
         data-apsis-hero-frame="true"
         data-hero={hero ? 'true' : 'false'}
         data-apsis-hero-mode={hero ? activeMode : undefined}
+        data-apsis-hero-chat-mode={hero && activeMode === 'chat' ? 'true' : undefined}
         data-apsis-chat-placeholder={hero ? chatPlaceholder : undefined}
         style={hero ? heroFrameStyle : undefined}
       >

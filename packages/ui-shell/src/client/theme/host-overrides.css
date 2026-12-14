@@ -1,7 +1,7 @@
 /*
  * Scoped unlayered host-surface overrides for Apsis Phase 4 (Batch 0 & Batch 1).
  *
- * Every rule is strictly gated on `[data-apsis-root-shell]` (or `body:has([data-apsis-root-shell])`)
+ * Every rule is strictly gated on `[data-apsis-root-shell]` (or `body[data-apsis-root-active='true']`)
  * and bundled through `virtual:apsis-styles` (removed automatically on plugin dispose -> zero residue).
  * Zero CSS Module hash class names; zero `0.5px` lines; 100% `tokens.css` semantic variables.
  * Upstream targets and line numbers are tracked in `./HOST_OVERRIDES.md`.
@@ -11,8 +11,8 @@
  *    with 1px `--apsis-line-width` and Apsis glass/float shadows, including body portals (Menu/Modal/Settings). */
 [data-apsis-root-shell],
 [data-apsis-root-shell] *,
-body:has([data-apsis-root-shell]) > :not(#root),
-body:has([data-apsis-root-shell]) > :not(#root) * {
+body[data-apsis-root-active='true'] > :not(#root),
+body[data-apsis-root-active='true'] > :not(#root) * {
   --dsw-elevation-stroke: 0 0 0 var(--apsis-line-width) var(--dsw-elevation-stroke-color);
   --dsw-elevation-panel: var(--dsw-elevation-stroke), var(--apsis-shadow-glass);
   --dsw-elevation-prominent: var(--dsw-elevation-stroke), var(--apsis-shadow-float);
@@ -52,7 +52,7 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   pointer-events: none;
 }
 
-[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]::after {
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not([data-apsis-has-overlay='true']) [data-composer-seat]::after {
   content: '';
   position: absolute;
   left: 50%;
@@ -66,7 +66,7 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
   transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
 }
 
-[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]:has([data-apsis-beam-active='true'])::after {
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not([data-apsis-has-overlay='true']) [data-composer-seat][data-apsis-beam-on='true']::after {
   opacity: var(--apsis-beam-pool-dim);
   transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
 }
@@ -74,8 +74,13 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
 /* 2d. Native ConversationContent active scrollport top fade (`ConversationRoot.module.css:485-500`,
  *     `ConversationContent.tsx:197-205`):
  *     softly fades scrolled messages below the header (`--apsis-scroll-top-fade` = 40px) instead of hard-clipping;
- *     excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers. */
-[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) {
+ *     excludes views with `[data-conversation-composer-overlay]` (e.g. Trajectory) that own fixed headers,
+ *     and isolates the scroll layer (`will-change: scroll-position`) to avoid full-document repaints on 100+ step logs. */
+[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll] {
+  will-change: scroll-position;
+}
+
+[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not([data-apsis-has-overlay='true']) {
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade));
   mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade));
 }
@@ -151,8 +156,8 @@ body:has([data-apsis-root-shell]) > :not(#root) * {
  *    rebind `--dsw-alias-label-caption` inside translucent menu items to `--apsis-text-dim` for AA contrast on glass
  *    without altering input placeholders or sidebar timestamps. */
 [data-apsis-root-shell] [data-menu-material] [role='menuitem'],
-body:has([data-apsis-root-shell]) > :not(#root)[data-menu-material] [role='menuitem'],
-body:has([data-apsis-root-shell]) > :not(#root) [data-menu-material] [role='menuitem'] {
+body[data-apsis-root-active='true'] > :not(#root)[data-menu-material] [role='menuitem'],
+body[data-apsis-root-active='true'] > :not(#root) [data-menu-material] [role='menuitem'] {
   --dsw-alias-label-caption: var(--apsis-text-dim);
 }
 
@@ -161,8 +166,8 @@ body:has([data-apsis-root-shell]) > :not(#root) [data-menu-material] [role='menu
  *    so selected input text uses warm champagne tint instead of default browser blue. */
 [data-apsis-root-shell]::selection,
 [data-apsis-root-shell] ::selection,
-body:has([data-apsis-root-shell]) > :not(#root)::selection,
-body:has([data-apsis-root-shell]) > :not(#root) ::selection {
+body[data-apsis-root-active='true'] > :not(#root)::selection,
+body[data-apsis-root-active='true'] > :not(#root) ::selection {
   background: var(--apsis-selection);
 }
 
@@ -199,6 +204,10 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   background: transparent;
 }
 
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind] {
+  contain: layout style;
+}
+
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='user'] {
   --dsh-chat-flow-gap: var(--apsis-turn-gap);
 }
@@ -219,7 +228,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]) + :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]),
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step']:not([data-turn-process-member]):has(:not([hidden]) > [data-variant='think']) {
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :is([data-step-process], [data-turn-process-member]):not([hidden]):not([data-turn-process-hidden]) + [data-chat-flow-kind='assistant-step'][data-chat-group-part='reasoning']:not([data-turn-process-member]) {
   --dsh-chat-flow-gap: var(--apsis-step-gap);
   margin-top: var(--apsis-step-gap);
 }
@@ -243,12 +252,16 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   line-height: var(--apsis-leading-body);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:has(+ p):not([data-variant='think'] *) {
-  margin-bottom: 0;
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:not([data-variant='think'] *) {
+  margin-block: var(--apsis-para-gap);
 }
 
-[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:not([data-variant='think'] *) + p:not([data-variant='think'] *) {
-  margin-top: var(--apsis-para-gap);
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:first-child:not([data-variant='think'] *) {
+  margin-top: 0;
+}
+
+[data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] p:last-child:not([data-variant='think'] *) {
+  margin-bottom: 0;
 }
 
 [data-apsis-root-shell] [data-chat-flow-kind='assistant-step']:not([data-chat-group-part='reasoning']) [data-slot='conversation.chat.node'] :is(p, li, td, dd):not(blockquote *):not([data-variant='think'] *) {
@@ -437,8 +450,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-tool] :is([data-read], [data-search], [data-web]),
-[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):has(> div > span:nth-child(2)),
-[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]):is([data-inspect], [data-compact], [data-caption]) {
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > div:not([data-terminal]):not([data-diff]):not([data-read]):not([data-search]):not([data-web]) {
   --dsl-search-radius: var(--apsis-font-delta-zero);
   margin: var(--apsis-space-1) 0 var(--apsis-space-2);
   padding-left: var(--apsis-space-3);
@@ -476,9 +488,11 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   background: var(--apsis-hover);
 }
 
+[data-apsis-root-shell] [data-tool] [data-open] > div:not([data-disclosure-header]) > [data-search] + div,
 [data-apsis-root-shell] [data-tool] [data-search] + div {
   margin-top: var(--apsis-space-1);
   padding: var(--apsis-space-1) 0 0 var(--apsis-space-3);
+  border-left: none;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
@@ -544,6 +558,13 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
 }
 
+[data-apsis-root-shell] [data-step-process-body]:not([hidden]) > [data-step-process-content] > div,
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]) > div {
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--apsis-disclosure-header-h);
+  contain: layout style;
+}
+
 [data-apsis-root-shell] [data-step-process] > div > button[aria-expanded],
 [data-apsis-root-shell] [data-step-process] > div > button[aria-expanded='true'] {
   min-height: var(--apsis-disclosure-header-h);
@@ -567,20 +588,15 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   content: '';
   position: absolute;
   left: var(--apsis-step-line-left);
-  top: 0;
-  bottom: calc(var(--apsis-space-1) * -1);
+  top: var(--apsis-space-1);
+  bottom: var(--apsis-space-1);
   width: var(--apsis-line-width);
   background: var(--apsis-step-line-color);
   pointer-events: none;
 }
 
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > :not([data-turn-process-member]) + [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before,
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]):first-child::before {
-  top: var(--apsis-space-1);
-}
-
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]):not(:has(+ [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])))::before {
-  bottom: var(--apsis-space-1);
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden]) + [data-turn-process-member]:not([data-turn-process-hidden]):not([hidden])::before {
+  top: calc(var(--apsis-space-1) * -2);
 }
 
 [data-apsis-root-shell] [data-step-process-body]:not([hidden])::before {
@@ -604,8 +620,9 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   line-height: var(--apsis-leading-ui);
 }
 
-[data-apsis-root-shell] [data-variant='think']:not([data-expanded]) {
-  contain: none;
+[data-apsis-root-shell] [data-variant='think']:not([data-expanded]),
+[data-apsis-root-shell] [data-tool]:not([data-expanded]) {
+  contain: layout style;
   height: auto;
 }
 
@@ -660,18 +677,27 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
 }
 
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) > div > div > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto var(--apsis-disclosure-header-h);
+}
+
 [data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) :is(p, li) {
   color: var(--apsis-think-ink);
   font-size: var(--apsis-type-sm);
   line-height: var(--apsis-leading-snug);
 }
 
-[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p:has(+ p) {
-  margin-bottom: 0;
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p {
+  margin-block: var(--apsis-space-2);
 }
 
-[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p + p {
-  margin-top: var(--apsis-space-2);
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p:first-child {
+  margin-top: 0;
+}
+
+[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) p:last-child {
+  margin-bottom: 0;
 }
 
 [data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) :is(strong, b, h1, h2, h3, h4) {
@@ -704,8 +730,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *     keep the tail slot visible right below the newest running tool row while hiding DSH's native whale/shimmer children
  *     and collapsing the empty top `turn-process` placeholder. During streaming prose (when `ApsisBorderBeam` owns motion)
  *     or inline fallback, hide `[data-chat-running]` so the native whale never reappears. */
-[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true']),
-[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-turn-running='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true']) {
+[data-apsis-root-shell] [data-chat-flow][data-apsis-flow-running='true'] [data-chat-running]:not([data-apsis-tail-orb-host='true']) {
   display: none;
 }
 
@@ -713,7 +738,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   display: none;
 }
 
-[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process']:has([data-apsis-turn-running='true']):not(:has([data-apsis-live-orb='true'])) {
+[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process'][data-apsis-turn-collapse='true'] {
   height: 0;
   margin: 0;
   padding: 0;
@@ -736,7 +761,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *     `InputBar.module.css:54-244`, `ConversationRoot.module.css:447-475`).
  *     STRICT INVARIANT: `[data-composer-card]` MUST remain `overflow: visible` so `[data-composer-overlay]` (`/`)
  *     and upward `liquid-gooey` attach pills are never clipped. */
-[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay]))::before {
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not([data-apsis-has-overlay='true'])::before {
   content: '';
   position: absolute;
   left: 50%;
@@ -751,14 +776,14 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
 }
 
-[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:has([data-apsis-beam-active='true'])::before {
+[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active'][data-apsis-beam-on='true']::before {
   opacity: var(--apsis-beam-pool-dim);
   transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
 }
 
 /* W-22: Suppress the underlying warm-pool layer when the active `[data-composer-seat]::after`
  * owns the continuous champagne pool above the prose veil (prevents double-tint & punched rectangle). */
-[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay])):has([data-composer-seat])::before {
+[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active'] [data-conversation-content][data-content-phase='active']:not([data-apsis-has-overlay='true'])[data-apsis-has-composer-seat='true']::before {
   opacity: 0;
 }
 
@@ -834,7 +859,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 [data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-menu='true'],
-[data-apsis-root-shell] [data-slot='conversation.input.left'] > :has(> [data-apsis-attach-menu='true']) {
+[data-apsis-root-shell] [data-slot='conversation.input.left'] > [data-apsis-attach-host='true'] {
   order: -1;
 }
 
@@ -980,7 +1005,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 
 /* 19. Hide native EmptyHero hardcoded headline & logo ("探索未至之境 预览版") when unified Window-Sill Home owns the hero
  *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:132-166`, `ConversationContent.tsx:165-172`). */
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has([data-slot='conversation.hero.brand.mark']):not(:has([data-composer-card])) {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-brand='true'] {
   display: none;
 }
 
@@ -990,7 +1015,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *     in calm `chat` mode so toggling `chat <-> task/creator/custom` shifts 0px on both axes)
  *     (`ui-conversation/src/client/skeleton/EmptyHero.tsx:38-62`, `ConversationContent.tsx:110-188`,
  *     `ConversationRoot.module.css:419-427, 595-628`). */
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] {
   display: contents;
 }
 
@@ -998,7 +1023,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   display: none;
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true']) {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > [data-apsis-hero-options-wrap='true'] {
   order: -1;
   width: 100%;
   margin-left: 0;
@@ -1012,13 +1037,13 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
   z-index: var(--apsis-z-room);
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > div:has(> [data-composer-card]) {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > [data-apsis-hero-card-wrap='true'] {
   order: 1;
   position: relative;
   z-index: var(--apsis-z-sticky);
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child {
   order: 2;
   align-self: center;
   position: relative;
@@ -1042,31 +1067,31 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
 }
 
 @supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
-  [data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child {
+  [data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child {
     background: var(--apsis-surface-1);
   }
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:hover:not(:disabled),
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child[aria-expanded='true'] {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child:hover:not(:disabled),
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child[aria-expanded='true'] {
   background: var(--apsis-selected);
   color: var(--apsis-text-strong);
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:not([aria-expanded='true']) {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-hero-chat-mode='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child:not([aria-expanded='true']) {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder] {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder][data-apsis-hero-chat-mode='true'] [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder] {
   display: block;
   font-size: 0;
   line-height: 0;
   color: transparent;
 }
 
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before {
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder][data-apsis-hero-chat-mode='true'] [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before {
   content: var(--apsis-hero-chat-placeholder);
   display: block;
   font-size: var(--dsh-content-font-size, var(--apsis-type-md));
@@ -1105,7 +1130,7 @@ body:has([data-apsis-root-shell]) > :not(#root) ::selection {
  *     inside Apsis Window-Sill Hero (`[data-apsis-hero-frame='true'][data-hero='true']`) — both when Apsis mode row
  *     is mounted and in the no-workspace cold-start state so native `任务模式 (Task)` never leaks onto the hero
  *     (`ConversationContent.tsx:110-142`, `Menu.tsx:191`, `AgentPresetSeat.tsx:180-204`). */
-[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) :is([data-slot='conversation.hero.agentPreset'], span:has(button[aria-haspopup='menu']):not(:has([data-apsis-hero-options='true']))),
+[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-preset-wrap='true'],
 [data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.hero.agentPreset'] {
   display: none;
 }

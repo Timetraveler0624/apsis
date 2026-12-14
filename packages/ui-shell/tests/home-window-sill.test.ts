@@ -1320,7 +1320,8 @@ describe('Batch 3 Review Regressions (#33: Shell, Presence, Away & Store Lifecyc
       resolve(pkgRoot, 'src/client/shell/ApsisShellFrame.module.css'),
       'utf8',
     )
-    expect(frameCss).toContain('.main:has([data-sidebar-right-expand]:not(:disabled)) .homeOverlayHost')
+    expect(frameCss).toContain(".homeOverlayHost[data-apsis-home-expand-clearance='true']")
+    expect(frameCss).not.toContain('.main:has(')
     expect(frameCss).toContain(
       ".app[data-apsis-rightbar-mode='collapsed'][data-apsis-has-rightbar='true'] .homeOverlayHost",
     )

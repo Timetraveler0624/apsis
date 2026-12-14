@@ -2257,15 +2257,37 @@ export function useSpatialShellBridge({
 
     syncTitleBinding()
     let observer: MutationObserver | null = null
+    let titleRafId: number | null = null
     if (typeof MutationObserver !== 'undefined') {
-      observer = new MutationObserver(() => {
-        syncTitleBinding()
+      observer = new MutationObserver((records) => {
+        if (bound?.el.isConnected) {
+          const touchesHeader = records.some((record) => {
+            const target = record.target
+            if (!target || target.nodeType !== 1) return true
+            const el = target as Element
+            if (typeof el.closest !== 'function') return true
+            return el.closest('[data-chat-flow]') === null
+          })
+          if (!touchesHeader) return
+        }
+        if (typeof requestAnimationFrame !== 'function') {
+          syncTitleBinding()
+          return
+        }
+        if (titleRafId !== null) return
+        titleRafId = requestAnimationFrame(() => {
+          titleRafId = null
+          syncTitleBinding()
+        })
       })
       observer.observe(mainEl, { childList: true, subtree: true })
     }
 
     return () => {
       observer?.disconnect()
+      if (titleRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(titleRafId)
+      }
       detachBound()
     }
   }, [
@@ -2322,7 +2344,41 @@ export function useSpatialShellBridge({
     const mainEl = shellEl.querySelector<HTMLElement>('[data-apsis-slot="main"]')
     if (!mainEl) return
 
+    const overlayStampedEls = new Set<HTMLElement>()
+
+    const clearOverlayStamped = (): void => {
+      for (const el of overlayStampedEls) {
+        el.removeAttribute('data-apsis-has-overlay')
+      }
+      overlayStampedEls.clear()
+    }
+
+    const syncComposerOverlayAttrs = (): void => {
+      const hasComposerOverlay = Boolean(mainEl.querySelector('[data-conversation-composer-overlay]'))
+      const targets = [
+        mainEl.querySelector<HTMLElement>('[data-phase="active"]'),
+        mainEl.querySelector<HTMLElement>('[data-conversation-content]'),
+        mainEl.querySelector<HTMLElement>('[data-conversation-scroll]'),
+      ].filter((el): el is HTMLElement => el !== null)
+      const targetSet = new Set(targets)
+      for (const prev of [...overlayStampedEls]) {
+        if (!hasComposerOverlay || !targetSet.has(prev)) {
+          prev.removeAttribute('data-apsis-has-overlay')
+          overlayStampedEls.delete(prev)
+        }
+      }
+      if (hasComposerOverlay) {
+        for (const el of targets) {
+          if (el.getAttribute('data-apsis-has-overlay') !== 'true') {
+            el.setAttribute('data-apsis-has-overlay', 'true')
+          }
+          overlayStampedEls.add(el)
+        }
+      }
+    }
+
     const syncMainDom = (): void => {
+      syncComposerOverlayAttrs()
       const pendingOverlayPresent = Boolean(mainEl.querySelector(PENDING_INTERACTION_DOM_SELECTOR))
       setHasDomPendingInteraction(prev => (prev === pendingOverlayPresent ? prev : pendingOverlayPresent))
 
@@ -2352,20 +2408,55 @@ export function useSpatialShellBridge({
     }
 
     syncMainDom()
-    if (typeof MutationObserver === 'undefined') return
+    if (typeof MutationObserver === 'undefined') {
+      return () => {
+        clearOverlayStamped()
+      }
+    }
     let rafId: number | null = null
-    const observer = new MutationObserver(() => {
+    const observer = new MutationObserver((records) => {
+      // Ignore step-disclosure expand/collapse mutations inside long process chains so toggling
+      // any of 100+ steps schedules zero DOM-wide outline scans.
+      const relevant = records.some((record) => {
+        const target = record.target
+        if (!target || target.nodeType !== 1) return true
+        const el = target as Element
+        if (typeof el.closest !== 'function') return true
+        if (
+          record.type === 'attributes' &&
+          (record.attributeName === 'data-conversation-composer-overlay' ||
+            record.attributeName === 'data-pending-interaction')
+        ) {
+          return true
+        }
+        return el.closest('[data-step-process-body], [data-tool], [data-variant="think"]') === null
+      })
+      if (!relevant) return
       if (rafId !== null) return
       rafId = requestAnimationFrame(() => {
         rafId = null
         syncMainDom()
       })
     })
-    observer.observe(mainEl, { childList: true, subtree: true, attributes: true })
+    observer.observe(mainEl, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [
+        'data-chat-flow-kind',
+        'data-chat-turn',
+        'data-apsis-superseded-turn',
+        'data-conversation-composer-overlay',
+        'data-pending-interaction',
+        'data-content-phase',
+        'data-phase',
+      ],
+    })
 
     return () => {
       observer.disconnect()
       if (rafId !== null) cancelAnimationFrame(rafId)
+      clearOverlayStamped()
     }
   }, [shellRef, posture, activeSessionId])
 

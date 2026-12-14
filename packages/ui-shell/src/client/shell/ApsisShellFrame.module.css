@@ -812,7 +812,7 @@
   }
 
   /* Clear DSH's native top-right `[data-sidebar-right-expand]` button inside header[data-window-drag] */
-  .main:has([data-sidebar-right-expand]:not(:disabled)) .homeOverlayHost,
+  .homeOverlayHost[data-apsis-home-expand-clearance='true'],
   .app[data-apsis-rightbar-mode='collapsed'][data-apsis-has-rightbar='true'] .homeOverlayHost {
     right: calc(var(--apsis-head-pad-x) + var(--apsis-icon-btn) + var(--apsis-space-2));
   }

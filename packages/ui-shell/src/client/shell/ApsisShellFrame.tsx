@@ -13,6 +13,10 @@ import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import { DESKTOP_CHROME_SYNC_EVENT } from '../theme/theme-presenter.js'
 import {
+  createUpstreamUniversalHasGuard,
+  type UpstreamUniversalHasGuard,
+} from '../theme/upstream-has-guard.js'
+import {
   computeAtlasFlipTransform,
   formatAtlasFlipCssTransform,
   type AtlasSpatialTransitionState,
@@ -34,6 +38,10 @@ import {
 import css from './ApsisShellFrame.module.css'
 
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
+
+/** Ref-counted live shell mount counter so `document.body[data-apsis-root-active='true']`
+ *  replaces expensive `body:has([data-apsis-root-shell])` ancestor invalidation with zero residue. */
+let activeApsisShellCount = 0
 
 /** Minimum valid measured card height (px) before caching `liveCardRectRef` for fullscreen transitions. */
 const MIN_VALID_CARD_HEIGHT_PX = 40
@@ -444,6 +452,35 @@ export function ApsisShellView({
   const motionLevel = useEffectiveMotionLevel()
   const desktopFrameless = useDesktopFramelessTitlebar()
 
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined' || !document.body) return
+    activeApsisShellCount += 1
+    document.body.setAttribute('data-apsis-root-active', 'true')
+    return () => {
+      activeApsisShellCount = Math.max(0, activeApsisShellCount - 1)
+      if (activeApsisShellCount === 0 && typeof document !== 'undefined' && document.body) {
+        document.body.removeAttribute('data-apsis-root-active')
+      }
+    }
+  }, [])
+
+  const upstreamHasGuardRef = useRef<UpstreamUniversalHasGuard | null>(null)
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === 'undefined') return
+    const guard = createUpstreamUniversalHasGuard(document)
+    upstreamHasGuardRef.current = guard
+    return () => {
+      guard.dispose()
+      if (upstreamHasGuardRef.current === guard) {
+        upstreamHasGuardRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    upstreamHasGuardRef.current?.sync()
+  }, [rightbarMode])
+
   const effectivePosture: ShellPosture = posture ?? geometry.posture ?? 'focus'
   const isSpatialRail = railContent !== undefined || sessionDrawerContent !== undefined
   const effectiveDrawerPinned = isSpatialRail ? Boolean(drawerPinned ?? geometry.drawerPinnedInFlow) : false
@@ -514,6 +551,39 @@ export function ApsisShellView({
   // compositor begins interpolating on frame 0 (zero forced reflow re-render, zero double-rAF wait),
   // with a clean CSS transition fallback for environments without `Element.prototype.animate`.
   const mainSlotRef = useRef<HTMLElement | null>(null)
+  const [homeHasRightbarExpandBtn, setHomeHasRightbarExpandBtn] = useState(false)
+  const showHomeOverlay =
+    effectivePosture === 'home' && homeOverlaySlot !== undefined && homeOverlaySlot !== null
+
+  // Only inspect `[data-sidebar-right-expand]:not(:disabled)` while Home overlay is mounted,
+  // avoiding `.main:has(...)` which would mark `<main>` with Blink subtree `:has()` invalidation in chat!
+  useEffect(() => {
+    if (!showHomeOverlay) {
+      setHomeHasRightbarExpandBtn(false)
+      return
+    }
+    const mainEl = mainSlotRef.current
+    if (!mainEl || typeof mainEl.querySelector !== 'function') {
+      setHomeHasRightbarExpandBtn(false)
+      return
+    }
+    const sync = (): void => {
+      const present = Boolean(mainEl.querySelector('[data-sidebar-right-expand]:not(:disabled)'))
+      setHomeHasRightbarExpandBtn(prev => (prev === present ? prev : present))
+    }
+    sync()
+    if (typeof MutationObserver === 'undefined') return
+    const observer = new MutationObserver(sync)
+    observer.observe(mainEl, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-sidebar-right-expand', 'disabled'],
+    })
+    return () => {
+      observer.disconnect()
+    }
+  }, [showHomeOverlay])
   const atlasLayerRef = useRef<HTMLDivElement | null>(null)
   const expandBackdropRef = useRef<HTMLDivElement | null>(null)
   const shrinkGhostRef = useRef<HTMLDivElement | null>(null)
@@ -1613,10 +1683,12 @@ export function ApsisShellView({
               </div>
             )}
 
-            {effectivePosture === 'home' &&
-              homeOverlaySlot !== undefined &&
-              homeOverlaySlot !== null && (
-                <div className={css.homeOverlayHost} data-apsis-slot="home-overlay">
+            {showHomeOverlay && (
+                <div
+                  className={css.homeOverlayHost}
+                  data-apsis-slot="home-overlay"
+                  data-apsis-home-expand-clearance={homeHasRightbarExpandBtn ? 'true' : undefined}
+                >
                   {homeOverlaySlot}
                 </div>
               )}

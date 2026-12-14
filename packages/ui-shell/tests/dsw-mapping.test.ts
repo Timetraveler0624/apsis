@@ -207,7 +207,7 @@ describe('dsw-mapping 100% coverage & token integrity', () => {
     expect(hostOverridesCss).toContain("[data-apsis-slot='main'] [data-phase='active'] [data-composer-seat]")
     // Verify active conversation scrollport applies a token-sized top mask fade strictly under `[data-apsis-root-shell]`.
     expect(hostOverridesCss).toContain(
-      "[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not(:has([data-conversation-composer-overlay]))",
+      "[data-apsis-root-shell] [data-content-phase='active'] [data-conversation-scroll]:not([data-apsis-has-overlay='true'])",
     )
     expect(hostOverridesCss).toContain(
       'mask-image: linear-gradient(to bottom, transparent 0, var(--apsis-canvas) var(--apsis-scroll-top-fade))',

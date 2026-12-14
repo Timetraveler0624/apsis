@@ -1,13 +1,13 @@
 @property --apsis-beam-angle {
   syntax: '<angle>';
   initial-value: 18deg;
-  inherits: true;
+  inherits: false;
 }
 
 @property --apsis-beam-drift {
   syntax: '<angle>';
   initial-value: 205deg;
-  inherits: true;
+  inherits: false;
 }
 
 @layer apsis-base {
@@ -44,12 +44,18 @@
     pointer-events: none;
     border-radius: inherit;
     opacity: 0;
-    transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+    visibility: hidden;
+    transition:
+      opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out),
+      visibility 0s linear var(--apsis-beam-fade-out);
   }
 
   .shell[data-apsis-beam-active='true'] .underlay {
     opacity: 1;
-    transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+    visibility: visible;
+    transition:
+      opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out),
+      visibility 0s linear 0s;
   }
 
   .haloFar {
@@ -69,8 +75,12 @@
     );
     filter: blur(calc(var(--apsis-beam-spread) * 0.88));
     opacity: calc(var(--apsis-beam-opacity) * 0.92);
-    animation: apsisBeamOrbit var(--apsis-beam-duration) linear infinite;
+    animation: none;
     will-change: opacity;
+  }
+
+  .shell[data-apsis-beam-active='true'] .haloFar {
+    animation: apsisBeamOrbit var(--apsis-beam-duration) linear infinite;
   }
 
   .haloMid {
@@ -90,6 +100,10 @@
     );
     filter: blur(calc(var(--apsis-beam-spread) * 0.42));
     opacity: calc(var(--apsis-beam-opacity) * 0.78);
+    animation: none;
+  }
+
+  .shell[data-apsis-beam-active='true'] .haloMid {
     animation: apsisBeamCounter var(--apsis-beam-duration-slow) linear infinite;
   }
 
@@ -115,12 +129,18 @@
     border-radius: inherit;
     pointer-events: none;
     opacity: 0;
-    transition: opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out);
+    visibility: hidden;
+    transition:
+      opacity var(--apsis-beam-fade-out) var(--apsis-ease-in-out),
+      visibility 0s linear var(--apsis-beam-fade-out);
   }
 
   .shell[data-apsis-beam-active='true'] .rimOverlay {
     opacity: 1;
-    transition: opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out);
+    visibility: visible;
+    transition:
+      opacity var(--apsis-beam-fade-in) var(--apsis-ease-in-out),
+      visibility 0s linear 0s;
   }
 
   .rimSoft {
@@ -146,6 +166,10 @@
     mask-composite: exclude;
     filter: blur(var(--apsis-beam-rim-blur));
     opacity: calc(var(--apsis-beam-opacity) * 0.56);
+    animation: none;
+  }
+
+  .shell[data-apsis-beam-active='true'] .rimSoft {
     animation: apsisBeamOrbit var(--apsis-beam-duration) linear infinite;
   }
 
@@ -207,6 +231,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .shell[data-apsis-beam-active='true'] .haloFar,
+    .shell[data-apsis-beam-active='true'] .haloMid,
+    .shell[data-apsis-beam-active='true'] .rimSoft,
     .haloFar,
     .haloMid,
     .rimSoft {

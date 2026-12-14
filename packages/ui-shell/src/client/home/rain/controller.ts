@@ -220,6 +220,8 @@ export class RainEngineController {
   private resizeObserver: ResizeObserver | null = null
   private focusLayoutObserver: ResizeObserver | null = null
   private observedFocusEl: Element | null = null
+  private lastObservedFocusWidth = -1
+  private cachedReadColW: number | null = null
   private themeObserver: MutationObserver | null = null
   private batteryRef: BatteryManagerLike | null = null
   private batteryListener: (() => void) | null = null
@@ -511,11 +513,12 @@ export class RainEngineController {
       return
     }
     const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.cachedReadColW = tokens.readColW
     this.renderer.setTokens(tokens, this.toggles.boostBg)
     this.sim.setLayoutMetrics(
       tokens.readColW,
       this.densityScaleForTier(),
-      this.measureCleanZone(),
+      this.measureCleanZone(tokens.readColW),
     )
     this.renderer.backdrop.beginCrossFade(
       this.isStaticMode() ? 0 : THEME_CROSSFADE_SEC,
@@ -560,13 +563,18 @@ export class RainEngineController {
     }
   }
 
-  private refreshCleanZoneLayout(): void {
+  private refreshCleanZoneLayout(refreshTokens = false): void {
     if (this.destroyed || this.contextLost) return
-    const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    let readColW = this.cachedReadColW
+    if (refreshTokens || readColW === null) {
+      const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+      readColW = tokens.readColW
+      this.cachedReadColW = readColW
+    }
     this.sim.setLayoutMetrics(
-      tokens.readColW,
+      readColW,
       this.densityScaleForTier(),
-      this.measureCleanZone(tokens.readColW),
+      this.measureCleanZone(readColW),
     )
   }
 
@@ -583,17 +591,33 @@ export class RainEngineController {
         this.focusLayoutObserver = null
       }
       this.observedFocusEl = null
+      this.lastObservedFocusWidth = -1
       return
     }
 
+    // Observe the outer `[data-apsis-slot='main']` container (width changes only on window resize or
+    // rightbar dock toggle) rather than `[data-chat-flow]` whose vertical height changes on every
+    // step expand/collapse and would otherwise trigger forced synchronous layout inside rain ticks.
     const target =
-      document.querySelector('[data-chat-flow]') ??
-      document.querySelector("[data-apsis-slot='main']")
+      document.querySelector("[data-apsis-slot='main']") ??
+      document.querySelector('[data-chat-flow]')
     if (!target) return
     if (this.observedFocusEl === target && this.focusLayoutObserver) return
 
+    this.lastObservedFocusWidth = -1
     if (!this.focusLayoutObserver) {
-      this.focusLayoutObserver = new ResizeObserver(() => {
+      this.focusLayoutObserver = new ResizeObserver((entries) => {
+        const width = entries[0]?.contentRect?.width
+        if (
+          typeof width === 'number' &&
+          this.lastObservedFocusWidth >= 0 &&
+          Math.abs(width - this.lastObservedFocusWidth) < 1
+        ) {
+          return
+        }
+        if (typeof width === 'number') {
+          this.lastObservedFocusWidth = width
+        }
         this.scheduleCleanZoneRefresh()
       })
     } else {
@@ -842,10 +866,11 @@ export class RainEngineController {
     if (this.destroyed || this.contextLost) return
     this.applyWeatherTick(0, true)
     const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.cachedReadColW = tokens.readColW
     this.sim.setLayoutMetrics(
       tokens.readColW,
       this.densityScaleForTier(),
-      this.measureCleanZone(),
+      this.measureCleanZone(tokens.readColW),
     )
     this.sim.reset(this.sim.seed)
     this.renderer.clearPersistentLayers()
@@ -948,11 +973,12 @@ export class RainEngineController {
       return
     }
     const tokens = readThemeBackdropTokens(this.hostEl ?? this.canvas)
+    this.cachedReadColW = tokens.readColW
     this.renderer.setTokens(tokens, this.toggles.boostBg)
     this.sim.setLayoutMetrics(
       tokens.readColW,
       this.densityScaleForTier(),
-      this.measureCleanZone(),
+      this.measureCleanZone(tokens.readColW),
     )
     this.sim.resize(cssW, cssH)
     this.renderer.resize(cssW, cssH, dpr, this.quality)
@@ -1110,7 +1136,7 @@ export class RainEngineController {
     // Always refresh cleanZone metrics on wake-up (e.g. returning from display:none page/atlas)
     // without rebuilding WebGL resources or resetting droplets.
     this.syncFocusLayoutObserver()
-    this.refreshCleanZoneLayout()
+    this.refreshCleanZoneLayout(true)
     this.scheduleCleanZoneRefresh()
     this.emitStatus()
   }

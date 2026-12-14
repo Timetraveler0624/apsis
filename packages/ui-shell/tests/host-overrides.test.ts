@@ -2,6 +2,10 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import {
+  createUpstreamUniversalHasGuard,
+  stripFilesNavigatorUniversalHas,
+} from '../src/client/theme/upstream-has-guard.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const pkgRoot = resolve(__dirname, '..')
@@ -210,8 +214,14 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
   const tokensCss = readFileSync(apsisTokensPath, 'utf8')
   const definedApsisTokens = collectDeclaredCustomProps(tokensCss, '--apsis-')
 
-  it('scopes EVERY selector under [data-apsis-root-shell] or body:has([data-apsis-root-shell]) and stays unlayered', () => {
+  it('scopes EVERY selector under [data-apsis-root-shell] or body[data-apsis-root-active=true] with ZERO ancestor :has() over chat stream', () => {
     expect(strippedCss).not.toContain('@layer')
+    expect(strippedCss).not.toContain('body:has(')
+    expect(strippedCss).not.toContain('[data-chat-flow]:has(')
+    expect(strippedCss).not.toContain('[data-conversation-scroll]:not(:has(')
+    expect(strippedCss).not.toContain("[data-phase='active']:not(:has(")
+    expect(strippedCss).not.toContain(':not(:has([data-composer-card]))')
+    expect(strippedCss).not.toContain('> :has(')
     expect(rules.length).toBeGreaterThan(25)
 
     const unscoped: string[] = []
@@ -219,7 +229,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       for (const selector of rule.selectors) {
         const isRootScoped =
           selector.startsWith('[data-apsis-root-shell]') ||
-          selector.startsWith('body:has([data-apsis-root-shell])')
+          selector.startsWith("body[data-apsis-root-active='true']")
         if (!isRootScoped) {
           unscoped.push(rule.atRule ? `${rule.atRule} -> ${selector}` : selector)
         }
@@ -347,17 +357,17 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       return Object.fromEntries(parseDeclarations(rule?.body ?? '').map(d => [d.property, d.value]))
     }
 
-    // Shared DOM contracts with chat-components (W-23: tail-anchored live orb host & native whale mutex)
+    // Shared DOM contracts with chat-components (W-23: tail-anchored live orb host & native whale mutex, zero ancestor :has)
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-live-orb='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true'])",
+        "[data-apsis-root-shell] [data-chat-flow][data-apsis-flow-running='true'] [data-chat-running]:not([data-apsis-tail-orb-host='true'])",
       ),
     ).toMatchObject({ display: 'none' })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-chat-flow]:has([data-apsis-turn-running='true']) [data-chat-running]:not([data-apsis-tail-orb-host='true'])",
+        "[data-apsis-root-shell] [data-slot='conversation.chat.flow'] > [data-chat-flow-kind='turn-process'][data-apsis-turn-collapse='true']",
       ),
-    ).toMatchObject({ display: 'none' })
+    ).toMatchObject({ height: '0' })
     expect(
       getDeclMap(
         "[data-apsis-root-shell] [data-chat-running][data-apsis-tail-orb-host='true'] > :not([data-apsis-tail-orb-portal='true'])",
@@ -418,14 +428,14 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not(:has([data-conversation-composer-overlay]))::before",
+        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:not([data-apsis-has-overlay='true'])::before",
       ),
     ).toMatchObject({
       background: 'var(--apsis-warm-pool)',
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active']:has([data-apsis-beam-active='true'])::before",
+        "[data-apsis-root-shell] [data-slot='main.conversation'] [data-conversation-content][data-content-phase='active'][data-apsis-beam-on='true']::before",
       ),
     ).toMatchObject({
       opacity: 'var(--apsis-beam-pool-dim)',
@@ -504,10 +514,10 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       "[data-apsis-root-shell] [data-apsis-rightbar-exiting='fullscreen'] [data-sidebar-right-panel]",
     )
 
-    // Rule 20: Hero Option B
+    // Rule 20: Hero Option B (zero ancestor/div :has() -> attribute-driven in ApsisHeroFrameSlot)
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card]))",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true']",
       ),
     ).toMatchObject({ display: 'contents' })
     expect(
@@ -517,7 +527,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     ).toMatchObject({ display: 'none' })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > div:has([data-apsis-hero-options='true'])",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > [data-apsis-hero-options-wrap='true']",
       ),
     ).toMatchObject({
       order: '-1',
@@ -526,7 +536,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > div:has(> [data-composer-card])",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-slot='conversation.composer.bar'] > [data-apsis-hero-card-wrap='true']",
       ),
     ).toMatchObject({
       order: '1',
@@ -534,7 +544,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child",
       ),
     ).toMatchObject({
       order: '2',
@@ -543,7 +553,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'] [data-composer-seat] div:has(> button[aria-haspopup='menu']:first-child):has(> [data-slot='conversation.hero.workspace']):has([data-apsis-hero-options='true'][data-mode='chat']):not(:has([data-composer-card])) > button[aria-haspopup='menu']:first-child:not([aria-expanded='true'])",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-hero-chat-mode='true'] [data-composer-seat] [data-apsis-hero-ws-row='true'] > button[aria-haspopup='menu']:first-child:not([aria-expanded='true'])",
       ),
     ).toMatchObject({
       visibility: 'hidden',
@@ -638,7 +648,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder][data-apsis-hero-chat-mode='true'] [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]",
       ),
     ).toMatchObject({
       display: 'block',
@@ -648,7 +658,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     })
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder]:is(:has([data-apsis-hero-options='true'][data-mode='chat']), [data-apsis-hero-mode='chat']:not(:has([data-apsis-hero-options='true']:not([data-mode='chat'])))) [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before",
+        "[data-apsis-root-shell] [data-apsis-hero-frame='true'][data-hero='true'][data-apsis-chat-placeholder][data-apsis-hero-chat-mode='true'] [data-composer-card] :is([data-composer-input], [contenteditable][data-placeholder]):not([aria-disabled='true']):not([aria-haspopup='menu']) + [data-composer-placeholder]::before",
       ),
     ).toMatchObject({
       content: 'var(--apsis-hero-chat-placeholder)',
@@ -696,7 +706,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     // Unbroken champagne warm pool layered above the prose veil and below the glass composer card
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]::after",
+        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not([data-apsis-has-overlay='true']) [data-composer-seat]::after",
       ),
     ).toMatchObject({
       position: 'absolute',
@@ -712,7 +722,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     // Streaming border-beam dim variant on the warm pool
     expect(
       getDeclMap(
-        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not(:has([data-conversation-composer-overlay])) [data-composer-seat]:has([data-apsis-beam-active='true'])::after",
+        "[data-apsis-root-shell] [data-apsis-slot='main'] [data-phase='active']:not([data-apsis-has-overlay='true']) [data-composer-seat][data-apsis-beam-on='true']::after",
       ),
     ).toMatchObject({
       opacity: 'var(--apsis-beam-pool-dim)',
@@ -891,6 +901,27 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
       top: 'var(--apsis-scroll-top-fade)',
     })
 
+    // Long-session containment & offscreen skipping for 100+ step process timelines & long thinking blocks
+    expect(
+      getDeclMap('[data-apsis-root-shell] [data-step-process-body]:not([hidden]) > [data-step-process-content] > div'),
+    ).toMatchObject({
+      'content-visibility': 'auto',
+      contain: 'layout style',
+    })
+    expect(
+      getDeclMap(
+        "[data-apsis-root-shell] [data-variant='think'] [data-open] > div:not([data-disclosure-header]) > div > div > *",
+      ),
+    ).toMatchObject({
+      'content-visibility': 'auto',
+    })
+    expect(
+      getDeclMap("[data-apsis-root-shell] [data-variant='think']:not([data-expanded])"),
+    ).toMatchObject({
+      contain: 'layout style',
+      height: 'auto',
+    })
+
     // Rule 23 hides leaked native agentPreset even in no-workspace hero state
     expect(
       getDeclMap(
@@ -899,5 +930,48 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     ).toMatchObject({
       display: 'none',
     })
+  })
+})
+
+describe('upstream-has-guard (DSH ui-sidebar-files UniversalBucket :has() mitigation)', () => {
+  it('parks universal-subject [data-files-navigator-row]:has(...) rules while absent, restores when mounted, and leaves zero residue on dispose', () => {
+    const sampleUpstreamCss =
+      '.k-1LKG_page{display:flex}[data-files-navigator-row]:has(>.k-1LKG_navigator.k-1LKG_fill)>:not(.k-1LKG_navigator){visibility:hidden}@media (width<768px){[data-files-navigator-row]:has(>.k-1LKG_navigator:not(.k-1LKG_wholePage))>:not(.k-1LKG_navigator){visibility:hidden}.k-1LKG_separator{display:none}}'
+
+    const stripped = stripFilesNavigatorUniversalHas(sampleUpstreamCss)
+    expect(stripped).toContain('.k-1LKG_page{display:flex}')
+    expect(stripped).toContain('.k-1LKG_separator{display:none}')
+    expect(stripped).not.toContain('[data-files-navigator-row]:has(')
+
+    let navPresent = false
+    const styleEl = {
+      nodeName: 'STYLE',
+      textContent: sampleUpstreamCss,
+      hasAttribute: () => false,
+    } as unknown as HTMLStyleElement
+    const fakeDoc = {
+      head: {
+        querySelectorAll: () => [styleEl],
+      },
+      querySelector: (sel: string) =>
+        sel === '[data-files-navigator-row]' && navPresent ? ({} as Element) : null,
+    } as unknown as Document
+
+    const guard = createUpstreamUniversalHasGuard(fakeDoc)
+    expect(styleEl.textContent).toBe(stripped)
+
+    // Mounting [data-files-navigator-row] restores the exact original CSS byte-for-byte
+    navPresent = true
+    guard.sync()
+    expect(styleEl.textContent).toBe(sampleUpstreamCss)
+
+    // Unmounting parks it again
+    navPresent = false
+    guard.sync()
+    expect(styleEl.textContent).toBe(stripped)
+
+    // dispose() unconditionally restores byte-for-byte (zero residue on hot-disable)
+    guard.dispose()
+    expect(styleEl.textContent).toBe(sampleUpstreamCss)
   })
 })

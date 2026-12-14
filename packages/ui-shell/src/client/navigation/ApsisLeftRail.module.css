@@ -76,7 +76,7 @@
   .indicator::before {
     content: '';
     position: absolute;
-    left: calc((var(--apsis-rail-w) - var(--apsis-rail-btn)) / -2);
+    left: calc((var(--apsis-rail-w) - var(--apsis-rail-btn)) / -2 + var(--apsis-line-width));
     top: calc((var(--apsis-rail-btn) - var(--apsis-rail-indicator-h)) / 2);
     width: var(--apsis-rail-indicator-w);
     height: var(--apsis-rail-indicator-h);
@@ -135,11 +135,11 @@
   }
 
   .iconSvg {
-    width: var(--apsis-icon);
-    height: var(--apsis-icon);
+    width: var(--apsis-rail-icon);
+    height: var(--apsis-rail-icon);
     stroke: currentColor;
     fill: none;
-    stroke-width: 1.6;
+    stroke-width: 1.65;
     stroke-linecap: round;
     stroke-linejoin: round;
   }
@@ -158,7 +158,20 @@
     fill: var(--apsis-warm);
   }
 
-  /* ── Character circular avatar + 4-state presence micro-dot ── */
+  @keyframes apsisRailOrbHaloPulse {
+    0%,
+    100% {
+      opacity: 0.42;
+      transform: scale(0.99);
+    }
+
+    50% {
+      opacity: 0.95;
+      transform: scale(1.03);
+    }
+  }
+
+  /* ── Character 42px circular avatar + running star-core ThinkingOrb morph + 4-state presence micro-dot ── */
   .avatar {
     position: relative;
     width: var(--apsis-rail-avatar);
@@ -166,13 +179,41 @@
     border-radius: var(--apsis-radius-full);
     display: grid;
     place-items: center;
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text);
     font-family: var(--apsis-font-sans);
-    font-size: var(--apsis-type-sm);
+    font-size: var(--apsis-rail-avatar-font);
     font-weight: var(--apsis-weight-regular);
     line-height: 1;
+  }
+
+  .avatar[data-running='true']::before {
+    content: '';
+    position: absolute;
+    inset: var(--apsis-orb-halo-offset);
+    border-radius: var(--apsis-radius-full);
+    border: var(--apsis-line-width) solid var(--apsis-orb-halo-border);
+    box-shadow: var(--apsis-orb-halo-glow);
+    pointer-events: none;
+    animation: apsisRailOrbHaloPulse var(--apsis-orb-halo-dur) ease-in-out infinite;
+  }
+
+  .avatarClip {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--apsis-radius-full);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--apsis-fill-3);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+    transition:
+      background var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      box-shadow var(--apsis-orb-morph-dur) var(--apsis-ease-out);
+  }
+
+  .avatar[data-running='true'] .avatarClip {
+    background: var(--apsis-orb-avatar-core-bg);
   }
 
   .railBtnActive .avatar {
@@ -188,6 +229,41 @@
     color: var(--apsis-text-strong);
   }
 
+  .staticFace {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    transition:
+      opacity var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      transform var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      filter var(--apsis-orb-morph-dur) var(--apsis-ease-out);
+  }
+
+  .avatar[data-running='true'] .staticFace {
+    opacity: 0;
+    transform: scale(0.84);
+    filter: blur(var(--apsis-orb-fade-blur));
+  }
+
+  .orbLayer {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: scale(0.82);
+    pointer-events: none;
+    transition:
+      opacity var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      transform var(--apsis-capsule-expand-dur) var(--apsis-capsule-spring);
+  }
+
+  .avatar[data-running='true'] .orbLayer {
+    opacity: 1;
+    transform: scale(1);
+  }
+
   .avatarImg {
     width: 100%;
     height: 100%;
@@ -197,20 +273,46 @@
   }
 
   .avatarText {
+    font-size: var(--apsis-rail-avatar-font);
     line-height: 1;
     letter-spacing: var(--apsis-tracking-meta);
   }
 
   .presenceDot {
     position: absolute;
-    right: calc(var(--apsis-line-width) * -1);
-    bottom: calc(var(--apsis-line-width) * -1);
+    right: 0;
+    bottom: 0;
     width: var(--apsis-presence-dot);
     height: var(--apsis-presence-dot);
     border-radius: var(--apsis-radius-full);
     border: var(--apsis-line-width) solid var(--apsis-canvas);
     background: var(--apsis-presence-sleep);
     box-sizing: border-box;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .avatar[data-running='true'] .presenceDot {
+    opacity: 0;
+    transform: scale(0.4);
+  }
+
+  :global([data-apsis-motion='off']) .avatar[data-running='true']::before {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .avatar[data-running='true']::before {
+      animation: none;
+    }
+
+    .avatarClip,
+    .staticFace,
+    .orbLayer,
+    .presenceDot {
+      transition-duration: 0ms;
+    }
   }
 
   .presenceDot[data-presence='busy'] {

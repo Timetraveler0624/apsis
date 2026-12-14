@@ -15,6 +15,7 @@ import {
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import { ApsisThinkingOrb } from '../fx/index.js'
 import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
 import {
   normalizeApsisSessionId,
@@ -727,6 +728,7 @@ interface PresenceCharacterPillProps {
   readonly selected: boolean
   readonly locked: boolean
   readonly nowMs: number
+  readonly orbPhaseOffset?: number
   readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
   readonly memorySnapshot?: ApsisMemorySnapshotLike | null
   readonly onSelectAgent?: (agentId: string) => void | Promise<void>
@@ -740,6 +742,7 @@ function PresenceCharacterPill({
   selected,
   locked,
   nowMs,
+  orbPhaseOffset = 0,
   groupChatSnapshot,
   memorySnapshot,
   onSelectAgent,
@@ -840,6 +843,7 @@ function PresenceCharacterPill({
   )
 
   const statusLabel = t(PRESENCE_LOCALE_KEYS[character.presence])
+  const isRunningOrb = character.presence === 'busy'
   const avatarStyle: CSSProperties | undefined = character.accentColor
     ? ({ '--apsis-char-accent': character.accentColor } as CSSProperties)
     : undefined
@@ -847,8 +851,15 @@ function PresenceCharacterPill({
   return (
     <div
       ref={wrapRef}
-      className={cx(css.presenceItem, selected && css.presenceItemSelected)}
+      className={cx(
+        css.presenceItem,
+        selected && css.presenceItemSelected,
+        isRunningOrb && css.presenceItemRunning,
+      )}
       data-apsis-home-char-wrap={character.agentId}
+      data-selected={selected ? 'true' : 'false'}
+      data-running={isRunningOrb ? 'true' : 'false'}
+      data-popover-open={popoverOpen ? 'true' : 'false'}
       onMouseEnter={scheduleHoverOpen}
       onMouseLeave={scheduleHoverClose}
     >
@@ -867,45 +878,73 @@ function PresenceCharacterPill({
         }}
       >
         <span
-          className={cx(css.charAvatar, character.accentColor && css.charAvatarTinted)}
+          className={css.charAvatar}
+          data-running={isRunningOrb ? 'true' : 'false'}
           style={avatarStyle}
         >
-          {isImageAvatar(character.avatar) ? (
-            <img src={character.avatar} alt="" className={css.charAvatarImg} aria-hidden="true" />
-          ) : (
-            <span aria-hidden="true">
-              {renderPresetAvatarIcon(character.avatar, { size: 16 }) ??
-                avatarGlyph(character.displayName, character.avatar)}
+          <span className={cx(css.charAvatarClip, character.accentColor && css.charAvatarTinted)}>
+            <span className={css.staticFace} aria-hidden="true">
+              {isImageAvatar(character.avatar) ? (
+                <img src={character.avatar} alt="" className={css.charAvatarImg} />
+              ) : (
+                <span aria-hidden="true">
+                  {renderPresetAvatarIcon(character.avatar, { size: 22 }) ??
+                    avatarGlyph(character.displayName, character.avatar)}
+                </span>
+              )}
             </span>
-          )}
+            <span className={css.orbLayer} aria-hidden="true">
+              <ApsisThinkingOrb
+                active={isRunningOrb}
+                state="solving"
+                palette="warm-white"
+                size={48}
+                phaseOffset={orbPhaseOffset}
+                aria-label={`${character.displayName} · ${statusLabel}`}
+              />
+            </span>
+          </span>
           <span
             className={css.presenceDot}
             data-presence={character.presence}
             aria-hidden="true"
           />
         </span>
-        <span className={css.presenceInfo}>
-          <span className={css.presenceName}>{character.displayName}</span>
-          <span className={css.presenceStatus}>{statusLabel}</span>
+        <span className={css.capsuleInfoDrawer}>
+          <span
+            className={cx(
+              css.capsuleInfoInner,
+              hasPopoverSessions && css.capsuleInfoInnerWithBadge,
+            )}
+          >
+            <span className={css.presenceInfo}>
+              <span className={css.presenceName}>{character.displayName}</span>
+              <span className={css.presenceStatus}>{statusLabel}</span>
+            </span>
+          </span>
         </span>
       </button>
 
       {hasPopoverSessions && (
-        <button
-          type="button"
-          className={css.presenceCountBtn}
-          data-apsis-home-char-sessions={character.agentId}
-          aria-label={t('home.whosHome.sessionsAria', { name: character.displayName })}
-          aria-expanded={popoverOpen}
-          aria-haspopup="dialog"
-          onClick={event => {
-            event.stopPropagation()
-            clearTimers()
-            setPopoverOpen(prev => !prev)
-          }}
-        >
-          {sessionCount > 1 ? String(sessionCount) : '▾'}
-        </button>
+        <span className={css.capsuleBadgeDrawer}>
+          <span className={css.capsuleBadgeInner}>
+            <button
+              type="button"
+              className={css.presenceCountBtn}
+              data-apsis-home-char-sessions={character.agentId}
+              aria-label={t('home.whosHome.sessionsAria', { name: character.displayName })}
+              aria-expanded={popoverOpen}
+              aria-haspopup="dialog"
+              onClick={event => {
+                event.stopPropagation()
+                clearTimers()
+                setPopoverOpen(prev => !prev)
+              }}
+            >
+              {sessionCount > 1 ? String(sessionCount) : '▾'}
+            </button>
+          </span>
+        </span>
       )}
 
       <AnchoredPrismPopover
@@ -1231,11 +1270,12 @@ export function ApsisWindowSillHome({
             aria-label={t('home.whosHome.title')}
             data-apsis-whos-home="true"
           >
-            {characters.map(char => (
+            {characters.map((char, index) => (
               <PresenceCharacterPill
                 key={char.agentId}
                 character={char}
                 selected={Boolean(activeAgentId && char.agentId === activeAgentId)}
+                orbPhaseOffset={index * 1.9}
                 locked={locked}
                 nowMs={nowMs}
                 groupChatSnapshot={groupChatSnapshot}

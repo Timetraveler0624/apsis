@@ -65,7 +65,20 @@
     text-align: center;
   }
 
-  /* ── "Who's Home" character micro-glow strip + multi-session popover ── */
+  @keyframes apsisHomeOrbHaloPulse {
+    0%,
+    100% {
+      opacity: 0.42;
+      transform: scale(0.99);
+    }
+
+    50% {
+      opacity: 0.95;
+      transform: scale(1.03);
+    }
+  }
+
+  /* ── "Who's Home" 48px circular-to-capsule presence strip (selected stays expanded, others hover-expand) ── */
   .presenceSection {
     display: flex;
     flex-wrap: wrap;
@@ -80,6 +93,8 @@
     isolation: isolate;
     display: inline-flex;
     align-items: center;
+    height: var(--apsis-home-avatar);
+    padding: 0;
     border-radius: var(--apsis-radius-full);
     background: var(--apsis-home-card-fill);
     -webkit-backdrop-filter: var(--apsis-glass-filter);
@@ -103,12 +118,19 @@
       var(--apsis-shadow-glass);
   }
 
+  .presenceItemRunning {
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-orb-halo-border),
+      var(--apsis-shadow-glass);
+  }
+
   .presenceCard {
     position: relative;
     appearance: none;
     border: 0;
     margin: 0;
-    padding: var(--apsis-space-2) var(--apsis-space-4) var(--apsis-space-2) var(--apsis-space-2);
+    padding: 0;
+    height: var(--apsis-home-avatar);
     border-radius: var(--apsis-radius-full);
     background: transparent;
     color: var(--apsis-text);
@@ -116,12 +138,12 @@
     text-align: left;
     display: inline-flex;
     align-items: center;
-    gap: var(--apsis-space-3);
+    gap: 0;
     cursor: pointer;
   }
 
   .presenceCardWithBadge {
-    padding-right: var(--apsis-space-2);
+    padding-right: 0;
   }
 
   .presenceCard:disabled {
@@ -134,10 +156,66 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  /* Smooth 0fr <-> 1fr drawers: selected companion stays expanded; others stay pure 48px circles until hover/focus/popover */
+  .capsuleInfoDrawer,
+  .capsuleBadgeDrawer {
+    display: grid;
+    grid-template-columns: 0fr;
+    opacity: 0;
+    overflow: hidden;
+    transition:
+      grid-template-columns var(--apsis-capsule-expand-dur) var(--apsis-capsule-spring),
+      opacity var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .capsuleInfoInner,
+  .capsuleBadgeInner {
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+    padding: 0;
+    transition: padding var(--apsis-capsule-expand-dur) var(--apsis-capsule-spring);
+  }
+
+  .presenceItem[data-selected='true'] .capsuleInfoDrawer,
+  .presenceItem[data-popover-open='true'] .capsuleInfoDrawer,
+  .presenceItem:hover .capsuleInfoDrawer,
+  .presenceItem:focus-within .capsuleInfoDrawer,
+  .presenceItem[data-selected='true'] .capsuleBadgeDrawer,
+  .presenceItem[data-popover-open='true'] .capsuleBadgeDrawer,
+  .presenceItem:hover .capsuleBadgeDrawer,
+  .presenceItem:focus-within .capsuleBadgeDrawer {
+    grid-template-columns: 1fr;
+    opacity: 1;
+  }
+
+  .presenceItem[data-selected='true'] .capsuleInfoInner,
+  .presenceItem[data-popover-open='true'] .capsuleInfoInner,
+  .presenceItem:hover .capsuleInfoInner,
+  .presenceItem:focus-within .capsuleInfoInner {
+    padding: var(--apsis-home-capsule-info-pad);
+  }
+
+  .presenceItem[data-selected='true'] .capsuleInfoInnerWithBadge,
+  .presenceItem[data-popover-open='true'] .capsuleInfoInnerWithBadge,
+  .presenceItem:hover .capsuleInfoInnerWithBadge,
+  .presenceItem:focus-within .capsuleInfoInnerWithBadge {
+    padding: var(--apsis-home-capsule-info-pad-badge);
+  }
+
+  .presenceItem[data-selected='true'] .capsuleBadgeInner,
+  .presenceItem[data-popover-open='true'] .capsuleBadgeInner,
+  .presenceItem:hover .capsuleBadgeInner,
+  .presenceItem:focus-within .capsuleBadgeInner {
+    padding-right: var(--apsis-space-2);
+  }
+
   .presenceCountBtn {
     appearance: none;
     border: 0;
-    margin: 0 var(--apsis-space-2) 0 0;
+    margin: 0;
     padding: 0 var(--apsis-space-1);
     min-width: var(--apsis-home-count-badge-min-w);
     height: var(--apsis-home-count-badge-h);
@@ -177,17 +255,43 @@
 
   .charAvatar {
     position: relative;
-    width: var(--apsis-avatar);
-    height: var(--apsis-avatar);
+    width: var(--apsis-home-avatar);
+    height: var(--apsis-home-avatar);
     border-radius: var(--apsis-radius-full);
     display: grid;
     place-items: center;
-    background: var(--apsis-fill-3);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
     color: var(--apsis-text-strong);
-    font-size: var(--apsis-type-sm);
+    font-size: var(--apsis-home-avatar-font);
+    line-height: 1;
     font-weight: var(--apsis-weight-regular);
     flex: none;
+  }
+
+  .charAvatar[data-running='true']::before {
+    content: '';
+    position: absolute;
+    inset: var(--apsis-orb-halo-offset);
+    border-radius: var(--apsis-radius-full);
+    border: var(--apsis-line-width) solid var(--apsis-orb-halo-border);
+    box-shadow: var(--apsis-orb-halo-glow);
+    pointer-events: none;
+    animation: apsisHomeOrbHaloPulse var(--apsis-orb-halo-dur) ease-in-out infinite;
+  }
+
+  .charAvatarClip {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--apsis-radius-full);
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    background: var(--apsis-fill-3);
+    transition: background var(--apsis-orb-morph-dur) var(--apsis-ease-out);
+  }
+
+  .charAvatar[data-running='true'] .charAvatarClip {
+    background: var(--apsis-orb-avatar-core-bg);
   }
 
   .charAvatarTinted {
@@ -196,6 +300,46 @@
       color-mix(in srgb, var(--apsis-char-accent, var(--apsis-line-3)) 26%, var(--apsis-surface-3)),
       var(--apsis-surface-2)
     );
+  }
+
+  .staticFace {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    transition:
+      opacity var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      transform var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      filter var(--apsis-orb-morph-dur) var(--apsis-ease-out);
+  }
+
+  .charAvatar[data-running='true'] .staticFace {
+    opacity: 0;
+    transform: scale(0.84);
+    filter: blur(var(--apsis-orb-fade-blur));
+  }
+
+  .orbLayer {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: scale(0.82);
+    pointer-events: none;
+    transition:
+      opacity var(--apsis-orb-morph-dur) var(--apsis-ease-out),
+      transform var(--apsis-capsule-expand-dur) var(--apsis-capsule-spring);
+  }
+
+  .charAvatar[data-running='true'] .orbLayer {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .charAvatarGlyph {
+    font-size: var(--apsis-home-avatar-font);
+    line-height: 1;
   }
 
   .charAvatarImg {
@@ -208,14 +352,22 @@
 
   .presenceDot {
     position: absolute;
-    right: calc(var(--apsis-line-width) * -1);
-    bottom: calc(var(--apsis-line-width) * -1);
+    right: 0;
+    bottom: 0;
     width: var(--apsis-presence-dot);
     height: var(--apsis-presence-dot);
     border-radius: var(--apsis-radius-full);
     border: var(--apsis-line-width) solid var(--apsis-canvas);
     background: var(--apsis-presence-sleep);
     box-sizing: border-box;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .charAvatar[data-running='true'] .presenceDot {
+    opacity: 0;
+    transform: scale(0.4);
   }
 
   .presenceDot[data-presence='busy'] {
@@ -256,6 +408,31 @@
     font-size: var(--apsis-type-xs);
     line-height: var(--apsis-leading-ui);
     color: var(--apsis-text-muted);
+  }
+
+  .presenceItem[data-running='true'] .presenceStatus {
+    color: var(--apsis-warm);
+  }
+
+  :global([data-apsis-motion='off']) .charAvatar[data-running='true']::before {
+    animation: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .charAvatar[data-running='true']::before {
+      animation: none;
+    }
+
+    .capsuleInfoDrawer,
+    .capsuleBadgeDrawer,
+    .capsuleInfoInner,
+    .capsuleBadgeInner,
+    .charAvatarClip,
+    .staticFace,
+    .orbLayer,
+    .presenceDot {
+      transition-duration: 0ms;
+    }
   }
 
   .presencePopover {

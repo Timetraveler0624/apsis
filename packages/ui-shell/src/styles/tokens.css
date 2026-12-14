@@ -263,14 +263,23 @@
   --apsis-beam-rim-blur:          1.4px;
   --apsis-beam-pool-dim:          .36;
 
-  /* ── 思考小球 thinking-orbs（探针 10 团子定案）────────────────
-   * 默认 warm-white（不争香槟暖点），单聊步骤行统一 22px 紧凑尺寸。 */
+  /* ── 思考小球 thinking-orbs（头像级 64 档高清星核 + 1× 清晰增强 + 香槟微环）──
+   * 默认 warm-white（不争香槟暖点），运行中伙伴头像位启用 42/48px 完整 64 级粒子精度。 */
   --apsis-orb-size:               22px;
   --apsis-orb-size-lg:            64px;
   --apsis-orb-warm-white:         var(--apsis-p-ink);
   --apsis-orb-champagne:          var(--apsis-p-warm);
   --apsis-orb-slate:              color-mix(in srgb, var(--apsis-p-ink-muted) 88%, var(--apsis-p-light));
   --apsis-orb-static-dot:         6px;
+  --apsis-orb-avatar-core-bg:     radial-gradient(circle at 46% 42%, color-mix(in srgb, var(--apsis-p-tint) 76%, var(--apsis-p-deep)), color-mix(in srgb, var(--apsis-p-deep) 92%, var(--apsis-p-shade)));
+  --apsis-orb-halo-border:        color-mix(in srgb, var(--apsis-p-warm) 48%, transparent);
+  --apsis-orb-halo-glow:          0 0 14px color-mix(in srgb, var(--apsis-p-warm) 24%, transparent);
+  --apsis-orb-halo-offset:        -2px;
+  --apsis-orb-halo-dur:           2.6s;
+  --apsis-orb-morph-dur:          320ms;
+  --apsis-orb-fade-blur:          4px;
+  --apsis-capsule-expand-dur:     340ms;
+  --apsis-capsule-spring:         cubic-bezier(0.2, 0.9, 0.24, 1);
 
   /* ── + 液态融合附件菜单 liquid-gooey（探针 10 团子定案）────────
    * 轮廓层与文字内容层分离；采用实底 --apsis-surface-3 防止 SVG filter 透字。 */
@@ -577,15 +586,21 @@
   --apsis-z-toast:           300;
   --apsis-z-tooltip:         400;
 
-  /* ── 第 2 批 v0.3 悬浮空间骨架（52px 左角色轨、滑出/可钉抽屉、浮顶轻胶囊、右翼悬浮手风琴、统一窗前首屏）── */
-  --apsis-rail-w:            52px;
+  /* ── 第 2 批 v0.3 悬浮空间骨架（56px 左角色轨 + 42px 放大头像/20px 等比图标、滑出/可钉抽屉、浮顶轻胶囊、右翼悬浮手风琴、统一窗前首屏 48px 头像）── */
+  --apsis-rail-w:            56px;
   --apsis-rail-pad:          8px 6px;
-  --apsis-rail-gap:          6px;
-  --apsis-rail-btn:          38px;
-  --apsis-rail-avatar:       28px;
+  --apsis-rail-gap:          7px;
+  --apsis-rail-btn:          44px;
+  --apsis-rail-icon:         20px;
+  --apsis-rail-avatar:       42px;
+  --apsis-rail-avatar-font:  17px;
+  --apsis-home-avatar:       48px;
+  --apsis-home-avatar-font:  19px;
+  --apsis-home-capsule-info-pad: 0 14px 0 11px;
+  --apsis-home-capsule-info-pad-badge: 0 8px 0 11px;
   --apsis-rail-indicator-w:  3px;
-  --apsis-rail-indicator-h:  20px;
-  --apsis-rail-divider-w:    22px;
+  --apsis-rail-indicator-h:  18px;
+  --apsis-rail-divider-w:    24px;
   --apsis-drawer-w:          276px;
   --apsis-drawer-max-h:      620px;
   --apsis-drawer-pad:        14px 12px 12px;

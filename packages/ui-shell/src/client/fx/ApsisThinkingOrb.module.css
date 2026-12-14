@@ -8,14 +8,6 @@
     height: var(--apsis-orb-render-size, var(--apsis-orb-size));
   }
 
-  .filterDefs {
-    position: absolute;
-    width: 0;
-    height: 0;
-    pointer-events: none;
-    overflow: hidden;
-  }
-
   .orbCanvas {
     width: 100%;
     height: 100%;

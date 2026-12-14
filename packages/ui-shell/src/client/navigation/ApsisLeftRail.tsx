@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { ApsisThinkingOrb } from '../fx/index.js'
 import { animateFlipSlot, cancelSpringSlot, type FlipRectLike } from '../motion/springEngine.js'
 import { renderPresetAvatarIcon } from '../shared/avatar-presets.js'
 import { formatSingleAvatarInitial, type NavigationCharacterItem } from './session-model.js'
@@ -467,9 +468,10 @@ export function ApsisLeftRail({
 
       {/* Middle zone: Characters with 4-state presence dots + Lounge */}
       <div className={css.characterZone} role="group" aria-label={t('home.whosHome.title')}>
-        {characters.map(char => {
+        {characters.map((char, index) => {
           const itemId: LeftRailActiveId = `character:${char.agentId}`
           const isActive = activeId === itemId
+          const isRunningOrb = char.presence === 'busy'
           const statusText = t(presenceLocaleKey(char.presence))
           const fullLabel = `${char.displayName} · ${statusText}`
           const avatarStyle: CSSProperties | undefined = char.accentColor
@@ -507,22 +509,36 @@ export function ApsisLeftRail({
               }}
             >
               <span
-                className={cx(css.avatar, char.accentColor && css.avatarTinted)}
+                className={css.avatar}
+                data-running={isRunningOrb ? 'true' : 'false'}
                 style={avatarStyle}
               >
-                {isImageAvatar(char.avatar) ? (
-                  <img
-                    src={char.avatar}
-                    alt=""
-                    className={css.avatarImg}
-                    aria-hidden="true"
-                  />
-                ) : (
-                  <span className={css.avatarText} aria-hidden="true">
-                    {renderPresetAvatarIcon(char.avatar, { size: 15 }) ??
-                      avatarGlyph(char.displayName, char.avatar)}
+                <span className={cx(css.avatarClip, char.accentColor && css.avatarTinted)}>
+                  <span className={css.staticFace} aria-hidden="true">
+                    {isImageAvatar(char.avatar) ? (
+                      <img
+                        src={char.avatar}
+                        alt=""
+                        className={css.avatarImg}
+                      />
+                    ) : (
+                      <span className={css.avatarText}>
+                        {renderPresetAvatarIcon(char.avatar, { size: 20 }) ??
+                          avatarGlyph(char.displayName, char.avatar)}
+                      </span>
+                    )}
                   </span>
-                )}
+                  <span className={css.orbLayer} aria-hidden="true">
+                    <ApsisThinkingOrb
+                      active={isRunningOrb}
+                      state="solving"
+                      palette="warm-white"
+                      size={42}
+                      phaseOffset={index * 1.9}
+                      aria-label={fullLabel}
+                    />
+                  </span>
+                </span>
                 <span
                   className={css.presenceDot}
                   data-presence={char.presence}

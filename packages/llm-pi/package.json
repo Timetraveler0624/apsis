@@ -1,0 +1,57 @@
+{
+  "name": "@apsis-ai/llm-pi",
+  "description": "Apsis pi-ai-backed multi-provider LLM adapter on @earendil-works/pi-ai@^1.10.0 with protocol-gated catalog hot-refresh, zero-patch Gemini thought_signature replay, and opt-in Google AI Ultra custom OAuth seam",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./types": {
+      "types": "./lib/types.d.ts",
+      "default": "./lib/types.js"
+    },
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "lib",
+    "locale",
+    "src"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "gen-provider-data": "tsx scripts/gen-provider-data.ts",
+    "gen-provider-data:check": "tsx scripts/gen-provider-data.ts --check"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "catalog:",
+    "@deepseek-ai/cordis-plugin-loader": "catalog:",
+    "@deepseek-ai/dsh-attachment": "catalog:",
+    "@deepseek-ai/dsh-authorization": "catalog:",
+    "@deepseek-ai/dsh-brand": "catalog:",
+    "@deepseek-ai/dsh-credentials": "catalog:",
+    "@deepseek-ai/dsh-fs": "catalog:",
+    "@deepseek-ai/dsh-home-paths": "catalog:",
+    "@deepseek-ai/dsh-host-webserver": "catalog:",
+    "@deepseek-ai/dsh-launch-environment": "catalog:",
+    "@deepseek-ai/dsh-llm": "catalog:",
+    "@deepseek-ai/dsh-settings": "catalog:",
+    "@deepseek-ai/dsh-timeout": "catalog:",
+    "@deepseek-ai/dsh-util-values": "catalog:",
+    "@deepseek-ai/schemastery": "catalog:",
+    "@earendil-works/pi-ai": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "tsx": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

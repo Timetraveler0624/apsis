@@ -1704,6 +1704,110 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     adapter.dispose()
   })
 
+  it('reloads model catalog counts live when Host emits llm/models-updated and stops after dispose', async () => {
+    const remoteListeners = new Map<string, Set<() => void>>()
+    let googleModels = [
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash' },
+    ]
+    const modelCatalogSpy = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        groups: [
+          {
+            id: 'google',
+            name: 'Google',
+            models: googleModels,
+          },
+        ],
+      },
+    }))
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        remote: {
+          $on(eventName: string, listener: () => void) {
+            let bucket = remoteListeners.get(eventName)
+            if (!bucket) {
+              bucket = new Set()
+              remoteListeners.set(eventName, bucket)
+            }
+            bucket.add(listener)
+            return () => {
+              bucket?.delete(listener)
+            }
+          },
+          llm: {
+            listProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [{ id: 'google', name: 'Google' }],
+            })),
+            listConfigurableProviders: vi.fn(async () => ({
+              ok: true as const,
+              value: [
+                {
+                  provider: 'google',
+                  displayName: 'Google',
+                  settingsNs: 'llm-pi-ai',
+                  settingsPath: ['providers', 'google'],
+                  declared: false,
+                  defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
+                  nativeAuth: { env: ['GEMINI_API_KEY'] },
+                },
+              ],
+            })),
+            discoverModels: vi.fn(async () => ({ ok: true as const, value: [] })),
+          },
+          session: {
+            modelCatalog: modelCatalogSpy,
+          },
+          credentials: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: { GEMINI_API_KEY: { configured: true, source: 'file', writable: true } },
+            })),
+            set: vi.fn(async () => ({ ok: true as const, value: {} })),
+            unset: vi.fn(async () => ({ ok: true as const, value: {} })),
+          },
+          settings: {
+            describe: vi.fn(async () => ({
+              ok: true as const,
+              value: {
+                writable: true,
+                namespaces: [
+                  {
+                    ns: 'llm-pi-ai',
+                    value: { providers: { google: {} } },
+                    user: { providers: { google: {} } },
+                    base: { providers: {} },
+                    revision: 1,
+                  },
+                ],
+              },
+            })),
+            mutate: vi.fn(async () => ({ ok: true as const, value: { ns: 'llm-pi-ai', value: {}, revision: 2 } })),
+          },
+        },
+      },
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    await adapter.models.load()
+    expect(adapter.models.state.getSnapshot().providers.find(p => p.provider === 'google')?.catalogModelCount).toBe(2)
+
+    googleModels = [...googleModels, { id: 'gemini-3-pro', name: 'Gemini 3 Pro' }]
+    for (const listener of remoteListeners.get('llm/models-updated') ?? []) listener()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(adapter.models.state.getSnapshot().providers.find(p => p.provider === 'google')?.catalogModelCount).toBe(3)
+
+    const callsBeforeDispose = modelCatalogSpy.mock.calls.length
+    adapter.dispose()
+    expect(remoteListeners.get('llm/models-updated')?.size ?? 0).toBe(0)
+    for (const listener of remoteListeners.get('llm/models-updated') ?? []) listener()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(modelCatalogSpy.mock.calls.length).toBe(callsBeforeDispose)
+  })
+
   it('5E-7: wires live browser adapter (form, snapshot, actions, SSE, dispose) and re-localizes plugin metadata on live locale switch', async () => {
     const browserTopic = createTestObservable<unknown>(null)
     const browserFormSet = vi.fn(async () => true)

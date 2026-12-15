@@ -13,7 +13,7 @@ import { isRecord, isSameHttpOrigin, isValidHttpUrl, nonEmptyString, normalizeBa
 
 const FIBER_STATE_ACTIVE = 2
 const LLM_PI_AI_RECORD_SCOPE = 'llm-pi-ai'
-const LLM_PI_AI_PACKAGE = '@deepseek-ai/dsh-llm-pi-ai'
+const LLM_PI_AI_PACKAGES = ['@apsis-ai/llm-pi', '@deepseek-ai/dsh-llm-pi-ai'] as const
 const WEB_DEEPSEEK_API_PACKAGE = '@deepseek-ai/dsh-web-deepseek-api'
 const LLM_DEEPSEEK_API_KEY_PACKAGE = '@deepseek-ai/dsh-llm-deepseek-api-key'
 
@@ -139,8 +139,16 @@ function findActiveLoaderConfig(ctx: Context, packageName: string): Record<strin
   return undefined
 }
 
+function findActivePiAiLoaderConfig(ctx: Context): Record<string, unknown> | undefined {
+  for (const pkg of LLM_PI_AI_PACKAGES) {
+    const cfg = findActiveLoaderConfig(ctx, pkg)
+    if (cfg !== undefined) return cfg
+  }
+  return undefined
+}
+
 export function readPiAiRouteHints(ctx: Context, routeIds: readonly string[]): PiAiRouteHints {
-  const effective = findActiveLoaderConfig(ctx, LLM_PI_AI_PACKAGE)
+  const effective = findActivePiAiLoaderConfig(ctx)
   if (!effective) return {}
   const providersRaw = unwrapVolatile(effective.providers)
   if (!isRecord(providersRaw)) return {}

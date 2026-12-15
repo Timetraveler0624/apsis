@@ -530,6 +530,44 @@ describe('/api/apsis/ui-mode Atomic Switch, Persistence, Rollback & Auth', () =>
     }
   })
 
+  it('falls back to apsis mode on cold inspection of fresh/unpatched or unreadable profiles (P0-1)', async () => {
+    const freshDir = makeTempDir()
+    const freshPatchPath = join(freshDir, 'cordis.patch.yml')
+
+    const coldFreshController = createUiModeController({
+      getProfileContext: () => ({ dir: freshDir, patchPath: freshPatchPath }),
+      getHmr: () => undefined,
+      getLoader: () => undefined,
+    })
+    expect(await coldFreshController.getStatus()).toEqual({
+      ok: true,
+      mode: 'apsis',
+      hotSwitchAvailable: false,
+      overriddenByCliPatch: false,
+    })
+
+    // Unrelated rows without explicit UI mode pair still default to apsis
+    writeFileSync(freshPatchPath, '- id: system-prompt\n  config:\n    foo: bar\n', 'utf8')
+    expect(await coldFreshController.getStatus()).toMatchObject({ ok: true, mode: 'apsis' })
+
+    // Corrupt/unparseable patch file safely falls back to apsis
+    writeFileSync(freshPatchPath, '- [unterminated', 'utf8')
+    expect(await coldFreshController.getStatus()).toMatchObject({ ok: true, mode: 'apsis' })
+
+    // Missing profileContext and loader also defaults to apsis
+    const noProfileController = createUiModeController({
+      getProfileContext: () => undefined,
+      getHmr: () => undefined,
+      getLoader: () => undefined,
+    })
+    expect(await noProfileController.getStatus()).toEqual({
+      ok: true,
+      mode: 'apsis',
+      hotSwitchAvailable: false,
+      overriddenByCliPatch: false,
+    })
+  })
+
   it('rolls back cordis.patch.yml and re-reconciles previous shell when reconcileProfile throws', async () => {
     const dir = makeTempDir()
     const patchPath = join(dir, 'cordis.patch.yml')

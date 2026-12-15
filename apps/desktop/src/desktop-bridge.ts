@@ -1,20 +1,30 @@
+import { createHash } from 'node:crypto'
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 
 export const DESKTOP_APP_NAME = 'Apsis'
-export const DESKTOP_APP_USER_MODEL_ID = 'ai.apsis.desktop'
+export const DESKTOP_DEV_USER_DATA_DIR_NAME = 'Apsis-Dev'
+export const DESKTOP_CUSTOM_USER_DATA_DIR_PREFIX = 'Apsis-Custom'
+export const DESKTOP_APP_USER_MODEL_ID = 'com.apsis.desktop'
+export const DESKTOP_DEV_APP_USER_MODEL_ID = 'com.apsis.desktop.dev'
+export const DESKTOP_CLEAN_APP_USER_MODEL_ID = 'com.apsis.desktop.clean'
+export const DESKTOP_CUSTOM_APP_USER_MODEL_ID = 'com.apsis.desktop.custom'
 export const LEGACY_ELECTRON_DIR_NAME = 'Electron'
 
 export const DEFAULT_DESKTOP_HOTKEY = 'Alt+Shift+S'
+export const DEFAULT_DESKTOP_DEV_HOTKEY = 'Alt+Shift+D'
 export const DESKTOP_PREFS_FILENAME = 'desktop-prefs.json'
 
 export const DEFAULT_DESKTOP_ZOOM_FACTOR = 1.0
@@ -43,6 +53,8 @@ export const DESKTOP_PICK_FILE_CHANNEL = 'apsis:desktop:pick-file'
 export const DESKTOP_SAVE_TEXT_FILE_CHANNEL = 'apsis:desktop:save-text-file'
 export const DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL = 'apsis:desktop:write-clipboard-text'
 export const DESKTOP_NOTIFY_IPC_TYPE = 'apsis:desktop:notify'
+export const DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE = 'apsis:desktop:account-auth-open'
+export const DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE = 'apsis:desktop:account-auth-focus'
 export const DESKTOP_NAVIGATE_SESSION_CHANNEL = 'apsis:desktop:navigate-session'
 export const DESKTOP_CONSUME_NAV_CHANNEL = 'apsis:desktop:consume-pending-navigation'
 export const DESKTOP_PEEK_NAV_CHANNEL = 'apsis:desktop:peek-pending-navigation'
@@ -118,7 +130,7 @@ export interface DesktopPrefs {
 export interface DesktopHotkeyState {
   readonly hotkey: string | null
   readonly registered: boolean
-  readonly defaultHotkey: string
+  readonly defaultHotkey: string | null
   readonly overriddenByFlag: boolean
   readonly platform: NodeJS.Platform
 }
@@ -349,9 +361,9 @@ export function resolveInitialDesktopHotkey(input: {
   readonly hotkeyFlag?: string
   readonly disableHotkey: boolean
   readonly persistedPrefs: DesktopPrefs
-  readonly defaultHotkey?: string
+  readonly defaultHotkey?: string | null
 }): { readonly hotkey: string | null; readonly overriddenByFlag: boolean } {
-  const defaultHotkey = input.defaultHotkey ?? DEFAULT_DESKTOP_HOTKEY
+  const defaultHotkey = input.defaultHotkey === undefined ? DEFAULT_DESKTOP_HOTKEY : input.defaultHotkey
   if (input.disableHotkey) {
     return { hotkey: null, overriddenByFlag: true }
   }
@@ -369,7 +381,7 @@ export interface CreateDesktopHotkeyManagerOptions {
   readonly userDataDir: string
   readonly hotkeyFlag?: string
   readonly disableHotkey: boolean
-  readonly defaultHotkey?: string
+  readonly defaultHotkey?: string | null
   readonly platform?: NodeJS.Platform
   readonly shortcutRegistrar: GlobalShortcutRegistrarLike
   readonly onTrigger: () => void
@@ -388,7 +400,7 @@ export interface DesktopHotkeyManager {
 export function createDesktopHotkeyManager(
   options: CreateDesktopHotkeyManagerOptions,
 ): DesktopHotkeyManager {
-  const defaultHotkey = options.defaultHotkey ?? DEFAULT_DESKTOP_HOTKEY
+  const defaultHotkey = options.defaultHotkey === undefined ? DEFAULT_DESKTOP_HOTKEY : options.defaultHotkey
   const platform = options.platform ?? process.platform
   const writePrefs = options.writePrefs ?? writeDesktopPrefsAtomic
   const persisted = readDesktopPrefs(options.userDataDir)
@@ -1276,16 +1288,389 @@ export function createDesktopWriteClipboardIpcHandler(
   }
 }
 
-export type DesktopRunMode = 'dev' | 'clean' | 'custom'
+export type DesktopRunMode = 'prod' | 'dev' | 'clean' | 'custom'
 export type DesktopZoomAction = 'in' | 'out' | 'reset'
+
+export interface DesktopFlags {
+  readonly mode: DesktopRunMode
+  readonly home?: string
+  readonly port?: number
+  readonly userDataDir?: string
+  readonly hotkeyFlag?: string
+  readonly disableHotkey: boolean
+  readonly quitOnClose: boolean
+  readonly smoke: boolean
+}
+
+export function isDesktopRunMode(value: unknown): value is DesktopRunMode {
+  return value === 'prod' || value === 'dev' || value === 'clean' || value === 'custom'
+}
+
+/**
+ * Extract CLI arguments from `process.argv` cleanly across packaged (`app.isPackaged === true`,
+ * where `argv[1]` is already the first user flag) and unpackaged Electron launches
+ * (`electron ./lib/main.js ...`, where `argv[2]` is the first user flag).
+ */
+export function extractDesktopCliArgv(
+  argv: readonly string[],
+  isPackaged: boolean,
+): readonly string[] {
+  return isPackaged ? argv.slice(1) : argv.slice(2)
+}
+
+const MAX_DESKTOP_DANGLING_SYMLINK_HOPS = 40
+
+function stripDesktopNativeExtendedPrefix(nativePath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(nativePath)) {
+    return `\\\\${nativePath.slice(8)}`
+  }
+  if (/^\\\\\?\\[a-zA-Z]:\\/.test(nativePath)) {
+    return nativePath.slice(4)
+  }
+  return nativePath
+}
+
+function realpathDesktopNative(targetPath: string): string {
+  const raw =
+    typeof realpathSync.native === 'function' ? realpathSync.native(targetPath) : realpathSync(targetPath)
+  return stripDesktopNativeExtendedPrefix(raw)
+}
+
+/**
+ * Resolve a filesystem path to its canonical physical location by walking up to the nearest
+ * existing ancestor (handling symlinks, Windows junctions, 8.3 short names, and dangling symlinks).
+ */
+export function resolveCanonicalDesktopPath(targetPath: string): string {
+  let current = resolve(targetPath)
+  const tailSegments: string[] = []
+  let symlinkHops = 0
+
+  while (true) {
+    try {
+      const real = realpathDesktopNative(current)
+      return tailSegments.length > 0 ? join(real, ...tailSegments.reverse()) : real
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return tailSegments.length > 0 ? join(current, ...tailSegments.reverse()) : current
+      }
+
+      if (symlinkHops < MAX_DESKTOP_DANGLING_SYMLINK_HOPS) {
+        try {
+          if (lstatSync(current).isSymbolicLink()) {
+            const linkTarget = readlinkSync(current)
+            current = resolve(dirname(current), linkTarget)
+            symlinkHops += 1
+            continue
+          }
+        } catch {
+          // Not a readable symlink; walk upward.
+        }
+      }
+
+      const parent = dirname(current)
+      if (parent === current) {
+        return tailSegments.length > 0 ? join(current, ...tailSegments.reverse()) : current
+      }
+      tailSegments.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+function normalizeDesktopComparisonPath(
+  resolvedPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const stripped = resolvedPath.replace(/[\\/]+$/, '')
+  return platform === 'win32' || platform === 'darwin' ? stripped.toLowerCase() : stripped
+}
+
+function normalizeCanonicalDesktopPath(
+  targetPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return normalizeDesktopComparisonPath(resolveCanonicalDesktopPath(targetPath), platform)
+}
+
+function isSameOrSubpathDesktop(candidate: string, base: string, sep: string): boolean {
+  return candidate === base || candidate.startsWith(`${base}${sep}`)
+}
+
+/**
+ * Guardrail: strictly forbid Desktop `userData` overrides (`--user-data-dir`, `APSIS_USER_DATA_DIR`,
+ * or derived paths) from targeting the user's personal upstream `~/.dsh` directory or any descendant
+ * (checking both logical resolved paths and ancestor-canonicalized physical paths).
+ */
+export function assertDesktopPathNotUpstreamDshHome(
+  candidatePath: string,
+  userHomeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): void {
+  const upstreamDshHome = join(userHomeDir, '.dsh')
+  const logicalCandidate = normalizeDesktopComparisonPath(resolve(candidatePath), platform)
+  const logicalUpstream = normalizeDesktopComparisonPath(resolve(upstreamDshHome), platform)
+  const canonicalCandidate = normalizeCanonicalDesktopPath(candidatePath, platform)
+  const canonicalUpstream = normalizeCanonicalDesktopPath(upstreamDshHome, platform)
+  const sep = platform === 'win32' ? '\\' : '/'
+  if (
+    isSameOrSubpathDesktop(logicalCandidate, logicalUpstream, sep) ||
+    isSameOrSubpathDesktop(canonicalCandidate, canonicalUpstream, sep) ||
+    isSameOrSubpathDesktop(canonicalCandidate, logicalUpstream, sep)
+  ) {
+    throw new Error(
+      `[apsis-desktop] Refusing to use "${candidatePath}" as Desktop userData directory: upstream personal "~/.dsh" is strictly off-limits.`,
+    )
+  }
+}
+
+function resolveCanonicalHomeAliasMode(
+  customHome: string,
+  userHomeDir: string = homedir(),
+  platform: NodeJS.Platform = process.platform,
+): 'prod' | 'dev' | null {
+  const canonicalCandidate = normalizeCanonicalDesktopPath(customHome, platform)
+  if (canonicalCandidate === normalizeCanonicalDesktopPath(join(userHomeDir, '.apsis'), platform)) {
+    return 'prod'
+  }
+  if (canonicalCandidate === normalizeCanonicalDesktopPath(join(userHomeDir, '.apsis-dev'), platform)) {
+    return 'dev'
+  }
+  return null
+}
+
+function parseDesktopFlagValue(
+  argv: readonly string[],
+  index: number,
+  flagName: string,
+): { readonly matched: false } | { readonly matched: true; readonly value: string | undefined; readonly nextIndex: number } {
+  const arg = argv[index]!
+  if (arg === flagName) {
+    const next = argv[index + 1]
+    if (next === undefined || next.startsWith('--')) {
+      return { matched: true, value: undefined, nextIndex: index }
+    }
+    return { matched: true, value: next, nextIndex: index + 1 }
+  }
+  const eqPrefix = `${flagName}=`
+  if (arg.startsWith(eqPrefix)) {
+    return { matched: true, value: arg.slice(eqPrefix.length), nextIndex: index }
+  }
+  return { matched: false }
+}
+
+/**
+ * Parse Desktop CLI flags with automatic packaged-mode detection:
+ * - Supports both `--flag value` and `--flag=value` for `--mode`, `--home`, `--port`, `--user-data-dir`, and `--hotkey`.
+ * - Rejects missing or invalid isolation arguments instead of silently falling back to `prod`.
+ * - When `--mode` is omitted, packaged builds default to `'prod'` and unpackaged builds default to `'dev'`.
+ */
+export function parseDesktopFlags(
+  argv: readonly string[],
+  options?: { readonly isPackaged?: boolean },
+): DesktopFlags {
+  let mode: DesktopRunMode = options?.isPackaged === true ? 'prod' : 'dev'
+  let home: string | undefined
+  let port: number | undefined
+  let userDataDir: string | undefined
+  let hotkeyFlag: string | undefined
+  let disableHotkey = false
+  let quitOnClose = false
+  let smoke = false
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!
+    if (arg === '--') {
+      break
+    }
+
+    const modeMatch = parseDesktopFlagValue(argv, i, '--mode')
+    if (modeMatch.matched) {
+      i = modeMatch.nextIndex
+      if (!isDesktopRunMode(modeMatch.value)) {
+        throw new Error(
+          `[apsis-desktop] Invalid --mode "${String(modeMatch.value ?? '')}". Expected "prod", "dev", "clean", or "custom".`,
+        )
+      }
+      mode = modeMatch.value
+      continue
+    }
+
+    const homeMatch = parseDesktopFlagValue(argv, i, '--home')
+    if (homeMatch.matched) {
+      i = homeMatch.nextIndex
+      const trimmed = typeof homeMatch.value === 'string' ? homeMatch.value.trim() : ''
+      if (trimmed.length === 0) {
+        throw new Error('[apsis-desktop] Missing value for --home.')
+      }
+      home = trimmed
+      continue
+    }
+
+    const portMatch = parseDesktopFlagValue(argv, i, '--port')
+    if (portMatch.matched) {
+      i = portMatch.nextIndex
+      const rawPort = typeof portMatch.value === 'string' ? portMatch.value.trim() : ''
+      const parsed = /^\d+$/.test(rawPort) ? Number.parseInt(rawPort, 10) : Number.NaN
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error(`[apsis-desktop] Invalid --port "${String(portMatch.value ?? '')}".`)
+      }
+      port = parsed
+      continue
+    }
+
+    const userDataMatch = parseDesktopFlagValue(argv, i, '--user-data-dir')
+    if (userDataMatch.matched) {
+      i = userDataMatch.nextIndex
+      const trimmed = typeof userDataMatch.value === 'string' ? userDataMatch.value.trim() : ''
+      if (trimmed.length === 0) {
+        throw new Error('[apsis-desktop] Missing value for --user-data-dir.')
+      }
+      userDataDir = resolve(trimmed)
+      continue
+    }
+
+    const hotkeyMatch = parseDesktopFlagValue(argv, i, '--hotkey')
+    if (hotkeyMatch.matched) {
+      i = hotkeyMatch.nextIndex
+      const trimmed = typeof hotkeyMatch.value === 'string' ? hotkeyMatch.value.trim() : ''
+      if (trimmed.length === 0) {
+        throw new Error('[apsis-desktop] Missing value for --hotkey (use --no-hotkey to disable).')
+      }
+      const validated = normalizeAndValidateAccelerator(trimmed)
+      if (!validated.ok) {
+        throw new Error(`[apsis-desktop] Invalid --hotkey "${trimmed}": ${validated.error}`)
+      }
+      hotkeyFlag = validated.accelerator
+      continue
+    }
+
+    if (arg === '--no-hotkey') {
+      disableHotkey = true
+    } else if (arg === '--quit-on-close') {
+      quitOnClose = true
+    } else if (arg === '--smoke') {
+      smoke = true
+    } else if (
+      arg.startsWith('--no-hotkey=') ||
+      arg.startsWith('--quit-on-close=') ||
+      arg.startsWith('--smoke=')
+    ) {
+      const flagName = arg.slice(0, arg.indexOf('='))
+      throw new Error(`[apsis-desktop] Flag "${flagName}" does not accept a value.`)
+    }
+  }
+
+  if (mode === 'custom' && (home === undefined || home.trim().length === 0)) {
+    throw new Error('[apsis-desktop] --home must be provided when --mode is "custom".')
+  }
+
+  return { mode, home, port, userDataDir, hotkeyFlag, disableHotkey, quitOnClose, smoke }
+}
+
+function hashCustomHomeTag(
+  customHome: string,
+  platform: NodeJS.Platform = process.platform,
+  length = 12,
+): string {
+  const canonical = normalizeCanonicalDesktopPath(customHome, platform)
+  return createHash('sha256').update(canonical).digest('hex').slice(0, length)
+}
+
+/**
+ * Resolve a mode-isolated Windows AppUserModelId so `prod`, `dev`, `clean`, and `custom`
+ * instances maintain separate taskbar grouping, jump lists, and OS notification identities.
+ * Custom homes canonicalizing to `~/.apsis` or `~/.apsis-dev` share the corresponding identity,
+ * and symlink/junction aliases hash to the same canonical physical target.
+ */
+export function resolveDesktopAppUserModelId(
+  mode: DesktopRunMode,
+  customHome?: string,
+  platform: NodeJS.Platform = process.platform,
+  userHomeDir: string = homedir(),
+): string {
+  switch (mode) {
+    case 'prod':
+      return DESKTOP_APP_USER_MODEL_ID
+    case 'dev':
+      return DESKTOP_DEV_APP_USER_MODEL_ID
+    case 'clean':
+      return DESKTOP_CLEAN_APP_USER_MODEL_ID
+    case 'custom': {
+      const trimmed = typeof customHome === 'string' ? customHome.trim() : ''
+      if (trimmed.length > 0) {
+        const aliasMode = resolveCanonicalHomeAliasMode(trimmed, userHomeDir, platform)
+        if (aliasMode === 'prod') return DESKTOP_APP_USER_MODEL_ID
+        if (aliasMode === 'dev') return DESKTOP_DEV_APP_USER_MODEL_ID
+        return `${DESKTOP_CUSTOM_APP_USER_MODEL_ID}.${hashCustomHomeTag(trimmed, platform, 8)}`
+      }
+      return DESKTOP_CUSTOM_APP_USER_MODEL_ID
+    }
+  }
+}
+
+/**
+ * Resolve the mode-specific default global summon hotkey so concurrent modes never collide:
+ * - `prod`: `Alt+Shift+S`
+ * - `dev` / `custom`: `Alt+Shift+D`
+ * - `clean`: `null` (unbound by default so clean sandboxes never steal `dev`'s hotkey; explicit `--hotkey` still honored)
+ */
+export function resolveDefaultDesktopHotkey(mode: DesktopRunMode): string | null {
+  switch (mode) {
+    case 'prod':
+      return DEFAULT_DESKTOP_HOTKEY
+    case 'clean':
+      return null
+    case 'dev':
+    case 'custom':
+      return DEFAULT_DESKTOP_DEV_HOTKEY
+  }
+}
+
+/**
+ * Resolve the optional `--port` argument passed to the managed Host worker:
+ * - Explicit `--port` always wins.
+ * - `smoke`, `clean`, and `custom` force ephemeral port `0` to prevent collisions.
+ * - `prod` and `dev` return `undefined` so `@apsis-ai/host` resolves its own isolated default
+ *   (`3181` with busy fallback for `prod`, fixed `3180` for `dev`).
+ */
+export function resolveDesktopHostPort(input: {
+  readonly mode: DesktopRunMode
+  readonly explicitPort?: number
+  readonly smoke: boolean
+}): number | undefined {
+  if (input.explicitPort !== undefined) {
+    return input.explicitPort
+  }
+  if (input.smoke || input.mode === 'clean' || input.mode === 'custom') {
+    return 0
+  }
+  return undefined
+}
+
+export function resolveDesktopModeDisplaySuffix(mode: DesktopRunMode): string {
+  switch (mode) {
+    case 'prod':
+      return ''
+    case 'dev':
+      return ' (Dev)'
+    case 'clean':
+      return ' (Clean)'
+    case 'custom':
+      return ' (Custom)'
+  }
+}
 
 export interface ResolveDesktopUserDataTargetInput {
   readonly mode: DesktopRunMode
   readonly smoke: boolean
   readonly explicitUserDataDir?: string | undefined
+  readonly customHome?: string | undefined
   readonly appDataDir: string
   readonly appName?: string
   readonly tempRootDir?: string
+  readonly userHomeDir?: string
+  readonly platform?: NodeJS.Platform
   readonly createEphemeralDir?: (prefix: string) => string
 }
 
@@ -1297,18 +1682,29 @@ export interface DesktopUserDataTarget {
 }
 
 /**
- * Resolve an isolated `userData` directory for Apsis Desktop so dev/runtime
- * sessions never share Electron's generic `%APPDATA%/Electron` profile (and any
- * stale Chromium `Preferences` / `per_host_zoom_levels` stored there).
+ * Resolve an isolated `userData` directory per Apsis Desktop mode BEFORE
+ * `app.requestSingleInstanceLock()` so `prod`, `dev`, `clean`, and `custom`
+ * run simultaneously with zero lock, cache, localStorage, or prefs collision:
+ * - `prod`: `appData/Apsis` (eligible for one-time legacy `Electron/desktop-prefs.json` migration)
+ * - `dev`: `appData/Apsis-Dev`
+ * - `clean` (or `--smoke`): ephemeral temp directory
+ * - `custom`: canonical physical `customHome` matching `~/.apsis` / `~/.apsis-dev` shares the
+ *   corresponding `Apsis` / `Apsis-Dev` single-instance lock; other targets resolve to
+ *   `appData/Apsis-Custom-<canonicalHash12>` so real paths and junctions/symlinks share one lock.
  */
 export function resolveDesktopUserDataTarget(
   input: ResolveDesktopUserDataTargetInput,
 ): DesktopUserDataTarget {
+  const platform = input.platform ?? process.platform
+  const userHomeDir = input.userHomeDir ?? homedir()
+
   const explicitTrimmed =
     typeof input.explicitUserDataDir === 'string' ? input.explicitUserDataDir.trim() : ''
   if (explicitTrimmed.length > 0) {
+    const resolvedExplicit = resolve(explicitTrimmed)
+    assertDesktopPathNotUpstreamDshHome(resolvedExplicit, userHomeDir, platform)
     return {
-      userDataDir: resolve(explicitTrimmed),
+      userDataDir: resolvedExplicit,
       source: 'explicit',
       isEphemeral: false,
       shouldMigrateLegacyPrefs: false,
@@ -1320,8 +1716,10 @@ export function resolveDesktopUserDataTarget(
     const ephemeralDir = input.createEphemeralDir
       ? input.createEphemeralDir(prefix)
       : mkdtempSync(prefix)
+    const resolvedEphemeral = resolve(ephemeralDir)
+    assertDesktopPathNotUpstreamDshHome(resolvedEphemeral, userHomeDir, platform)
     return {
-      userDataDir: resolve(ephemeralDir),
+      userDataDir: resolvedEphemeral,
       source: 'ephemeral',
       isEphemeral: true,
       shouldMigrateLegacyPrefs: false,
@@ -1329,11 +1727,69 @@ export function resolveDesktopUserDataTarget(
   }
 
   const appName = input.appName?.trim() || DESKTOP_APP_NAME
+  const devDirName =
+    appName === DESKTOP_APP_NAME ? DESKTOP_DEV_USER_DATA_DIR_NAME : `${appName}-Dev`
+
+  if (input.mode === 'prod') {
+    const prodDir = resolve(input.appDataDir, appName)
+    assertDesktopPathNotUpstreamDshHome(prodDir, userHomeDir, platform)
+    return {
+      userDataDir: prodDir,
+      source: 'apsis',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: true,
+    }
+  }
+
+  if (input.mode === 'dev') {
+    const devDir = resolve(input.appDataDir, devDirName)
+    assertDesktopPathNotUpstreamDshHome(devDir, userHomeDir, platform)
+    return {
+      userDataDir: devDir,
+      source: 'apsis',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: false,
+    }
+  }
+
+  const customPrefix =
+    appName === DESKTOP_APP_NAME ? DESKTOP_CUSTOM_USER_DATA_DIR_PREFIX : `${appName}-Custom`
+  const customHomeTrimmed = typeof input.customHome === 'string' ? input.customHome.trim() : ''
+  if (customHomeTrimmed.length > 0) {
+    const aliasMode = resolveCanonicalHomeAliasMode(customHomeTrimmed, userHomeDir, platform)
+    if (aliasMode === 'prod') {
+      const prodDir = resolve(input.appDataDir, appName)
+      assertDesktopPathNotUpstreamDshHome(prodDir, userHomeDir, platform)
+      return {
+        userDataDir: prodDir,
+        source: 'apsis',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: false,
+      }
+    }
+    if (aliasMode === 'dev') {
+      const devDir = resolve(input.appDataDir, devDirName)
+      assertDesktopPathNotUpstreamDshHome(devDir, userHomeDir, platform)
+      return {
+        userDataDir: devDir,
+        source: 'apsis',
+        isEphemeral: false,
+        shouldMigrateLegacyPrefs: false,
+      }
+    }
+  }
+
+  const customDirName =
+    customHomeTrimmed.length > 0
+      ? `${customPrefix}-${hashCustomHomeTag(customHomeTrimmed, platform, 12)}`
+      : customPrefix
+  const customDir = resolve(input.appDataDir, customDirName)
+  assertDesktopPathNotUpstreamDshHome(customDir, userHomeDir, platform)
   return {
-    userDataDir: resolve(input.appDataDir, appName),
+    userDataDir: customDir,
     source: 'apsis',
     isEphemeral: false,
-    shouldMigrateLegacyPrefs: true,
+    shouldMigrateLegacyPrefs: false,
   }
 }
 
@@ -1498,6 +1954,112 @@ export function computeNextZoomFactor(
   const delta = action === 'in' ? DESKTOP_ZOOM_STEP : -DESKTOP_ZOOM_STEP
   const rounded = Math.round((base + delta) * 10) / 10
   return Math.min(MAX_DESKTOP_ZOOM_FACTOR, Math.max(MIN_DESKTOP_ZOOM_FACTOR, rounded))
+}
+
+export type DesktopAccountAuthMessage =
+  | {
+      readonly type: typeof DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE
+      readonly attemptId: string
+      readonly authorizeUrl: string
+    }
+  | {
+      readonly type: typeof DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE
+      readonly attemptId: string
+      readonly phase: 'succeeded' | 'failed' | 'expired'
+    }
+
+const MAX_ACCOUNT_AUTH_URL_LENGTH = 2048
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/**
+ * Allow only `http:` or `https:` URLs to be forwarded to `shell.openExternal(...)`,
+ * blocking `about:blank`, `javascript:`, `file:`, and malformed schemes.
+ */
+export function isSafeExternalBrowserUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string') return false
+  const trimmed = rawUrl.trim()
+  if (trimmed.length === 0 || trimmed.length > MAX_ACCOUNT_AUTH_URL_LENGTH || CONTROL_CHAR_RE.test(trimmed)) {
+    return false
+  }
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Validate a Host-to-Desktop IPC message for DeepSeek official account OAuth browser
+ * launch and window refocus. Restricts `authorizeUrl` strictly to HTTPS (or loopback HTTP
+ * for local development mocks) with the fixed `/dsh/authorize` path and no credentials/fragment.
+ */
+export function normalizeDesktopAccountAuthMessage(raw: unknown): DesktopAccountAuthMessage | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null
+  const record = raw as Record<string, unknown>
+  const attemptId = sanitizeBoundedNotificationText(record.attemptId, MAX_DESKTOP_NOTIFICATION_ID_LENGTH)
+  if (attemptId.length === 0) return null
+
+  if (record.type === DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE) {
+    if (typeof record.authorizeUrl !== 'string') return null
+    const trimmedUrl = record.authorizeUrl.trim()
+    if (
+      trimmedUrl.length === 0 ||
+      trimmedUrl.length > MAX_ACCOUNT_AUTH_URL_LENGTH ||
+      CONTROL_CHAR_RE.test(trimmedUrl)
+    ) {
+      return null
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(trimmedUrl)
+    } catch {
+      return null
+    }
+    const isAllowedScheme =
+      parsed.protocol === 'https:' ||
+      (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname))
+    if (
+      !isAllowedScheme ||
+      parsed.pathname !== '/dsh/authorize' ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return null
+    }
+    return {
+      type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+      attemptId,
+      authorizeUrl: parsed.href,
+    }
+  }
+
+  if (record.type === DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE) {
+    if (record.phase !== 'succeeded' && record.phase !== 'failed' && record.phase !== 'expired') {
+      return null
+    }
+    return {
+      type: DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+      attemptId,
+      phase: record.phase,
+    }
+  }
+
+  return null
+}
+
+/**
+ * Append the effective Desktop color scheme (`theme=dark|light`) to a validated
+ * DeepSeek Platform authorization URL before opening it in the system browser.
+ */
+export function buildDesktopPlatformLoginUrl(
+  authorizeUrl: string,
+  shouldUseDarkColors: boolean,
+): string {
+  const url = new URL(authorizeUrl)
+  url.searchParams.set('theme', shouldUseDarkColors ? 'dark' : 'light')
+  return url.href
 }
 
 export interface DesktopNotificationPayload {

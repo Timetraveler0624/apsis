@@ -11,7 +11,7 @@ Portions of Apsis interoperate with or draw algorithmic and prompt design inspir
 - **Repository**: https://github.com/deepseek-ai/deepseek-harness
 - **License**: MIT License
 - **Copyright**: `Copyright (c) 2026 DeepSeek`
-- **Usage**: Installed via npm workspace catalog (`v0.2.2-rc.3`) with targeted compatibility patches under `patches/`. Additionally, `packages/core-infra/src/compaction.ts` adapts surface-range selection and automatic compaction listener orchestration from `@deepseek-ai/dsh-compaction-basic` (MIT).
+- **Usage**: Installed via npm workspace catalog (`v0.2.2-rc.3`) with targeted compatibility patches under `patches/`. Additionally, `packages/core-infra/src/compaction.ts` adapts surface-range selection and automatic compaction listener orchestration from `@deepseek-ai/dsh-compaction-basic` (MIT), and `packages/llm-pi` (`@apsis-ai/llm-pi`) adapts and extends the provider adapter, durable replay envelope, Anthropic prefix-binding, and model discovery layers from `@deepseek-ai/dsh-llm-pi-ai` (MIT).
 
 ```text
 MIT License
@@ -260,4 +260,14 @@ No changes were made to either shader's source.
 - **`mermaid@12.4.1`** (`https://github.com/mermaid-js/mermaid`) — MIT License (`Copyright (c) 2014 - 2022 Knut Sveidqvist`)
 - **`sucrase@3.35.1`** (`https://github.com/alangpierce/sucrase`) — MIT License (`Copyright (c) 2012-2018 various contributors`)
 - **`react@18.3.1` & `react-dom@18.3.1`** (`https://github.com/facebook/react`) — MIT License (`Copyright (c) Meta Platforms, Inc. and affiliates.`)
+
+---
+
+## 8. Pi AI (`@earendil-works/pi-ai`)
+
+- **Repository**: https://github.com/earendil-works/pi (`packages/ai`)
+- **License**: MIT License
+- **Author**: Mario Zechner (`@earendil-works/pi-ai`)
+- **Usage**: Installed via npm workspace catalog (`^1.10.0`, unmodified with zero runtime patches) and consumed directly by `@apsis-ai/llm-pi` for multi-provider LLM wire protocols, streaming, and built-in model catalog metadata.
+
 

@@ -409,13 +409,13 @@ export function createUiModeController(options: CreateUiModeControllerOptions): 
           mode = readPersistedUiModeFromYaml(file.content)
         }
       } catch {
-        // Fall back to default native mode if patch file cannot be inspected
+        // Fall back to default Apsis UI mode if patch file cannot be inspected
       }
     }
 
     return {
       ok: true,
-      mode: mode ?? 'native',
+      mode: mode ?? 'apsis',
       hotSwitchAvailable,
       overriddenByCliPatch,
     }

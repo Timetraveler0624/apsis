@@ -1,0 +1,479 @@
+/**
+ * Configuration schema and provider-profile validation for `@apsis-ai/llm-pi`.
+ * Preserves 100% compatibility with upstream `llm-pi-ai` settings schemas while adding
+ * optional `catalogRefresh` and `googleAiUltra` extension seams.
+ */
+
+import { isAbsolute, join } from 'node:path'
+import type { Volatile } from '@deepseek-ai/cordis'
+import type {
+  CacheRetention,
+  ChatTemplateKwargValue,
+  ModelThinkingLevel,
+  Provider,
+  ThinkingBudgets,
+  Transport,
+} from '@earendil-works/pi-ai'
+import z from '@deepseek-ai/schemastery'
+import { credentialRef, type CredentialRef } from '@deepseek-ai/dsh-credentials'
+import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
+import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
+import {
+  resolveRetryPolicy,
+  RetryPolicySchema,
+  type ResolvedRetryPolicy,
+  type RetryPolicyConfig,
+} from '@deepseek-ai/dsh-llm'
+import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
+import {
+  CACHE_CONTROL_FORMATS,
+  catalogProvider,
+  CHAT_TEMPLATE_VARS,
+  defaultCatalogRegistry,
+  isOfficialCatalogOrigin,
+  MAX_TOKENS_FIELDS,
+  MODALITIES,
+  PiAiCatalogError,
+  resolveRouteModels,
+  SUPPORTED_THINKING_FORMATS,
+  THINKING_LEVELS,
+  THINKING_TOKEN_BUDGET_FIELDS,
+  type PiAiCompatProfile,
+  type PiAiModality,
+  type PiAiModelOverride,
+  type PiAiModelProfile,
+  type PiAiReasoningEfforts,
+  type PiCatalogRegistry,
+  type RouteCatalog,
+} from './catalog.js'
+import {
+  DEFAULT_CATALOG_CACHE_FILENAME,
+  DEFAULT_CATALOG_REFRESH_INTERVAL_MS,
+  DEFAULT_CATALOG_REFRESH_TIMEOUT_MS,
+  isValidHttpUrl,
+  type CatalogRefreshConfig,
+} from './catalog-cache.js'
+import { assertPathInsideDir } from './fs-atomic.js'
+import { assertValidGoogleAiUltraConfig, type GoogleAiUltraConfig } from './google-ai-ultra.js'
+import { buildProvider, supportedProtocols } from './provider.js'
+
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
+export const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024
+export const DEFAULT_MAX_REQUEST_IMAGES = 50
+export const DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM = 10
+export const DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET = 2048 * 2048
+export const DEFAULT_REQUEST_IMAGE_MAX_BYTES = 1024 * 1024
+export const DEFAULT_CONTEXT_WINDOW = 1_000_000
+export const DEFAULT_MAX_TOKENS = 128_000
+export const DEFAULT_INPUT: readonly PiAiModality[] = ['text']
+
+export type {
+  PiAiCompatProfile,
+  PiAiModality,
+  PiAiModelOverride,
+  PiAiModelProfile,
+  PiAiReasoningEfforts,
+  PiAiThinkingFormat,
+} from './catalog.js'
+export type { CatalogRefreshConfig } from './catalog-cache.js'
+export type { GoogleAiUltraConfig } from './google-ai-ultra.js'
+
+export interface PiAiProviderProfile {
+  apiKeyEnv?: string
+  /** Explicitly opt into keyless requests when overriding a built-in provider's baseURL to a non-official local endpoint. */
+  allowUnauthenticated?: boolean
+  displayName?: string
+  api?: string
+  baseURL?: string
+  models?: PiAiModelProfile[]
+  modelOverrides?: Record<string, PiAiModelOverride>
+  compat?: PiAiCompatProfile
+  defaultContextWindow?: number
+  defaultMaxTokens?: number
+  defaultInput?: PiAiModality[]
+  headers?: Record<string, string>
+  reasoning?: ModelThinkingLevel
+  thinkingBudgets?: ThinkingBudgets
+  cacheRetention?: CacheRetention
+  transport?: Transport
+  timeoutMs?: number
+  websocketConnectTimeoutMs?: number
+  streamIdleTimeoutMs?: number
+  maxRequestImageBytes?: number
+  maxRequestImages?: number
+  imageOffloadCountQuantum?: number
+  requestImagePixelBudget?: number
+  requestImageMaxBytes?: number
+  retryPolicy?: RetryPolicyConfig
+}
+
+export interface ResolvedPiAiProviderProfile
+  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName'> {
+  provider: string
+  displayName: string
+  apiKeyEnv?: CredentialRef
+  streamIdleTimeoutMs: number
+  maxRequestImageBytes: number
+  maxRequestImages: number
+  imageOffloadCountQuantum: number
+  requestImagePixelBudget: number
+  requestImageMaxBytes: number
+  retryPolicy: ResolvedRetryPolicy
+  /** True when a built-in catalog route overrides `baseURL` to a non-official origin. */
+  usesCustomNonOfficialOrigin: boolean
+  piProvider?: Provider
+  catalogError?: string
+  modelErrors: ReadonlyMap<string, string>
+  configuredMaxTokens: ReadonlyMap<string, number>
+}
+
+export interface Config {
+  providers: Volatile<Record<string, PiAiProviderProfile>>
+  catalogRefresh?: Volatile<CatalogRefreshConfig>
+  googleAiUltra?: Volatile<GoogleAiUltraConfig>
+  /** Internal override for catalog cache file path (defaults to `$DSH_HOME/storages/pi-catalog-cache.json`). */
+  catalogCachePath?: string
+}
+
+export type Options = {
+  providers?: Record<string, PiAiProviderProfile>
+  catalogRefresh?: CatalogRefreshConfig
+  googleAiUltra?: GoogleAiUltraConfig
+  catalogCachePath?: string
+}
+
+const thinkingBudgets = z.object({
+  minimal: z.number(),
+  low: z.number(),
+  medium: z.number(),
+  high: z.number(),
+})
+
+const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.const(null),
+  z.object({
+    $var: z.union(CHAT_TEMPLATE_VARS).required(),
+    omitWhenOff: z.boolean(),
+  }),
+])
+
+const compatProfile: z<PiAiCompatProfile> = z.object({
+  supportsStore: z.boolean(),
+  supportsDeveloperRole: z.boolean(),
+  supportsReasoningEffort: z.boolean(),
+  supportsUsageInStreaming: z.boolean(),
+  supportsFinishReason: z.boolean(),
+  maxTokensField: z.union(MAX_TOKENS_FIELDS),
+  requiresToolResultName: z.boolean(),
+  requiresAssistantAfterToolResult: z.boolean(),
+  requiresNonNullAssistantContent: z.boolean(),
+  requiresToolsWithToolHistory: z.boolean(),
+  requiresThinkingAsText: z.boolean(),
+  requiresReasoningContentOnAssistantMessages: z.boolean(),
+  thinkingFormat: z.union(SUPPORTED_THINKING_FORMATS),
+  chatTemplateKwargs: z.dict(chatTemplateKwarg),
+  chatTemplateArgs: z.dict(chatTemplateKwarg),
+  supportsThinkingTokenBudget: z.boolean(),
+  thinkingTokenBudgetField: z.union(THINKING_TOKEN_BUDGET_FIELDS),
+  vllmPriority: z.number().step(1),
+  supportsMaxOutputTokens: z.boolean(),
+  supportsStrictMode: z.boolean(),
+  cacheControlFormat: z.union(CACHE_CONTROL_FORMATS),
+  supportsLongCacheRetention: z.boolean(),
+  supportsEagerToolInputStreaming: z.boolean(),
+  supportsCacheControlOnTools: z.boolean(),
+  supportsTemperature: z.boolean(),
+  forceAdaptiveThinking: z.boolean(),
+  allowEmptySignature: z.boolean(),
+  supportsStrictTools: z.boolean(),
+})
+
+const reasoningEfforts = z.dict(
+  z.union([z.string(), z.const(null)]),
+  z.union(THINKING_LEVELS),
+) as unknown as z<PiAiReasoningEfforts>
+
+const modelFields = {
+  name: z.string(),
+  contextWindow: z.number().step(1).min(1),
+  maxTokens: z.number().step(1).min(1),
+  input: z.array(z.union(MODALITIES)),
+  reasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+  compat: compatProfile,
+}
+
+const modelProfile: z<PiAiModelProfile> = z.object({
+  id: z.string().required(),
+  ...modelFields,
+})
+
+const modelOverride: z<PiAiModelOverride> = z.object(modelFields)
+
+const profile = z.object({
+  apiKeyEnv: z.string().role('credential-ref'),
+  allowUnauthenticated: z.boolean(),
+  displayName: z.string(),
+  api: z.union(supportedProtocols()),
+  baseURL: z.string(),
+  models: z.array(modelProfile),
+  modelOverrides: z.dict(modelOverride),
+  compat: compatProfile,
+  defaultContextWindow: z.number().step(1).min(1).default(DEFAULT_CONTEXT_WINDOW),
+  defaultMaxTokens: z.number().step(1).min(1).default(DEFAULT_MAX_TOKENS),
+  defaultInput: z.array(z.union(MODALITIES)).default([...DEFAULT_INPUT]),
+  headers: z.dict(z.string()),
+  reasoning: z.union(THINKING_LEVELS),
+  thinkingBudgets,
+  cacheRetention: z.union(['none', 'short', 'long']),
+  transport: z.union(['sse', 'websocket', 'websocket-cached', 'auto']),
+  timeoutMs: z.natural(),
+  websocketConnectTimeoutMs: z.natural(),
+  streamIdleTimeoutMs: z.number().min(Number.MIN_VALUE).max(MAX_TIMER_DELAY_MS).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
+  maxRequestImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
+  maxRequestImages: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGES),
+  imageOffloadCountQuantum: z.number().step(1).min(1),
+  requestImagePixelBudget: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
+  requestImageMaxBytes: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_MAX_BYTES),
+  retryPolicy: RetryPolicySchema,
+})
+
+const catalogRefreshSchema: z<CatalogRefreshConfig> = z.object({
+  enabled: z.boolean().default(false),
+  url: z.string(),
+  intervalMs: z
+    .number()
+    .step(1)
+    .min(60_000)
+    .max(MAX_TIMER_DELAY_MS)
+    .default(DEFAULT_CATALOG_REFRESH_INTERVAL_MS),
+  timeoutMs: z
+    .number()
+    .step(1)
+    .min(1_000)
+    .max(120_000)
+    .default(DEFAULT_CATALOG_REFRESH_TIMEOUT_MS),
+})
+
+const googleAiUltraSchema: z<GoogleAiUltraConfig> = z.object({
+  enabled: z.boolean().default(false),
+  clientIdEnv: z.string().role('credential-ref'),
+  clientSecretEnv: z.string().role('credential-ref'),
+  unpaidServicesTermsAccepted: z.boolean().default(false),
+})
+
+/** Runtime schema for {@link Config}. */
+export const Config: z<Options, Config> = z.object({
+  providers: z.dict(profile).default({}).volatile(),
+  catalogRefresh: catalogRefreshSchema
+    .default({
+      enabled: false,
+      intervalMs: DEFAULT_CATALOG_REFRESH_INTERVAL_MS,
+      timeoutMs: DEFAULT_CATALOG_REFRESH_TIMEOUT_MS,
+    })
+    .volatile(),
+  googleAiUltra: googleAiUltraSchema
+    .default({
+      enabled: false,
+      unpaidServicesTermsAccepted: false,
+    })
+    .volatile(),
+  catalogCachePath: z.string().hidden(),
+}) as unknown as z<Options, Config>
+
+/** Resolve and validate the catalog cache path strictly inside active `$DSH_HOME`. */
+export function resolveConfinedCatalogCachePath(configuredPath: string | undefined): string {
+  const homeRoot = dshHomePath()
+  const storagesDir = dshHomePath('storages')
+  const trimmed = typeof configuredPath === 'string' ? configuredPath.trim() : ''
+  const rawTarget = trimmed.length === 0
+    ? join(storagesDir, DEFAULT_CATALOG_CACHE_FILENAME)
+    : isAbsolute(trimmed)
+      ? trimmed
+      : join(storagesDir, trimmed)
+  return assertPathInsideDir(rawTarget, homeRoot, 'llm-pi-ai: catalogCachePath')
+}
+
+/** Validate optional top-level extension fields (`catalogRefresh`, `googleAiUltra`, `catalogCachePath`). */
+export function assertValidExtensionConfig(
+  config: Pick<Options, 'catalogRefresh' | 'googleAiUltra' | 'catalogCachePath'>,
+): void {
+  const url = config.catalogRefresh?.url?.trim()
+  if (url !== undefined && url.length > 0 && !isValidHttpUrl(url)) {
+    throw new Error('llm-pi-ai: catalogRefresh.url must be a valid http:// or https:// URL')
+  }
+  assertValidGoogleAiUltraConfig(config.googleAiUltra)
+  if (config.catalogCachePath !== undefined && config.catalogCachePath.trim().length > 0) {
+    resolveConfinedCatalogCachePath(config.catalogCachePath)
+  }
+}
+
+/** Reject new or changed provider profiles that cannot be served. */
+export function assertServiceable(
+  config: Options,
+  previous?: Options,
+  registry: PiCatalogRegistry = defaultCatalogRegistry(),
+): void {
+  assertValidExtensionConfig(config)
+  const changed = Object.fromEntries(
+    Object.entries(config.providers ?? {}).filter(
+      ([provider, prof]) => !deepEqualJson(prof, previous?.providers?.[provider]),
+    ),
+  )
+  resolveProfiles(changed, 'strict', registry)
+}
+
+function rejectRemovedFields(provider: string, source: PiAiProviderProfile): void {
+  const legacy = source as PiAiProviderProfile & {
+    provider?: unknown
+    maxRetries?: unknown
+    maxRetryDelayMs?: unknown
+  }
+  if ('provider' in legacy) {
+    throw new Error(`llm-pi-ai: provider "${provider}" sets "provider", which moved to the providers dict key`)
+  }
+  if ('maxRetries' in legacy || 'maxRetryDelayMs' in legacy) {
+    throw new Error(
+      `llm-pi-ai: provider "${provider}" sets maxRetries or maxRetryDelayMs, which were removed;`
+        + ' compose agent recovery with dsh-llm-retry',
+    )
+  }
+}
+
+function assertValidHeaders(provider: string, headers: Readonly<Record<string, string>> | undefined): void {
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    try {
+      new Headers([[name, value]])
+    } catch {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" header "${name}" is not valid for Fetch;`
+          + ' use a valid HTTP field name and a single-line value representable as bytes',
+      )
+    }
+  }
+}
+
+/** Resolve scalar defaults and materialize each route's serviceable models. */
+export function resolveProfiles(
+  providers: Readonly<Record<string, PiAiProviderProfile>> | undefined,
+  validation: 'strict' | 'deferred' = 'strict',
+  registry: PiCatalogRegistry = defaultCatalogRegistry(),
+): Map<string, ResolvedPiAiProviderProfile> {
+  if (Array.isArray(providers)) {
+    throw new Error('llm-pi-ai: providers is now a dict keyed by provider route, not an array of profiles')
+  }
+  const entries = Object.entries(providers ?? {})
+  const resolved = new Map<string, ResolvedPiAiProviderProfile>()
+  for (const [provider, source] of entries) {
+    rejectRemovedFields(provider, source)
+    if (provider.length === 0) throw new Error('llm-pi-ai: provider names must be non-empty')
+    if (source.baseURL !== undefined && source.baseURL.length === 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" has an empty baseURL`)
+    }
+    if (source.displayName !== undefined && source.displayName.length === 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" has an empty displayName`)
+    }
+    assertValidHeaders(provider, source.headers)
+    const streamIdleTimeoutMs = source.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+    if (!Number.isFinite(streamIdleTimeoutMs) || streamIdleTimeoutMs <= 0 || streamIdleTimeoutMs > MAX_TIMER_DELAY_MS) {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" streamIdleTimeoutMs must be a positive finite number no greater than ${MAX_TIMER_DELAY_MS}`,
+      )
+    }
+    const maxRequestImageBytes = source.maxRequestImageBytes ?? DEFAULT_MAX_REQUEST_IMAGE_BYTES
+    if (!Number.isInteger(maxRequestImageBytes) || maxRequestImageBytes <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" maxRequestImageBytes must be a positive integer`)
+    }
+    const maxRequestImages = source.maxRequestImages ?? DEFAULT_MAX_REQUEST_IMAGES
+    if (!Number.isSafeInteger(maxRequestImages) || maxRequestImages <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" maxRequestImages must be a positive safe integer`)
+    }
+    const imageOffloadCountQuantum =
+      source.imageOffloadCountQuantum ?? Math.min(DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM, maxRequestImages)
+    if (
+      !Number.isSafeInteger(imageOffloadCountQuantum)
+      || imageOffloadCountQuantum <= 0
+      || imageOffloadCountQuantum > maxRequestImages
+    ) {
+      throw new Error(
+        `llm-pi-ai: provider "${provider}" imageOffloadCountQuantum must be a positive safe integer no greater than maxRequestImages`,
+      )
+    }
+    const requestImagePixelBudget = source.requestImagePixelBudget ?? DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET
+    if (!Number.isSafeInteger(requestImagePixelBudget) || requestImagePixelBudget <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" requestImagePixelBudget must be a positive safe integer`)
+    }
+    const requestImageMaxBytes = source.requestImageMaxBytes ?? DEFAULT_REQUEST_IMAGE_MAX_BYTES
+    if (!Number.isSafeInteger(requestImageMaxBytes) || requestImageMaxBytes <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" requestImageMaxBytes must be a positive safe integer`)
+    }
+    const defaultInput = [...(source.defaultInput ?? DEFAULT_INPUT)]
+    if (defaultInput.length === 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" defaultInput must name at least one modality`)
+    }
+    const displayName = source.displayName ?? provider
+    let catalog: RouteCatalog | undefined
+    let piProvider: Provider | undefined
+    let catalogError: string | undefined
+    try {
+      catalog = resolveRouteModels(
+        {
+          provider,
+          ...(source.api === undefined ? {} : { api: source.api }),
+          ...(source.baseURL === undefined ? {} : { baseURL: source.baseURL }),
+          ...(source.models === undefined ? {} : { models: source.models }),
+          ...(source.modelOverrides === undefined ? {} : { modelOverrides: source.modelOverrides }),
+          ...(source.compat === undefined ? {} : { compat: source.compat }),
+          defaultInput,
+          defaultContextWindow: source.defaultContextWindow ?? DEFAULT_CONTEXT_WINDOW,
+          defaultMaxTokens: source.defaultMaxTokens ?? DEFAULT_MAX_TOKENS,
+        },
+        validation,
+        registry,
+      )
+      catalogError = catalog.modelErrors.values().next().value
+      piProvider = buildProvider(
+        {
+          provider,
+          displayName,
+          ...(source.api === undefined ? {} : { api: source.api }),
+          ...(source.baseURL === undefined ? {} : { baseURL: source.baseURL }),
+          models: catalog.models,
+          namesCredential: source.apiKeyEnv !== undefined,
+        },
+        registry,
+      )
+    } catch (error) {
+      if (validation === 'strict' || !(error instanceof PiAiCatalogError)) throw error
+      catalogError ??= error.message
+    }
+    const isBuiltInCatalog = catalogProvider(provider, registry) !== undefined
+    const usesCustomNonOfficialOrigin = isBuiltInCatalog
+      && source.baseURL !== undefined
+      && !isOfficialCatalogOrigin(provider, source.baseURL, registry)
+    const { apiKeyEnv, retryPolicy, models: _models, displayName: _displayName, ...rest } = source
+    resolved.set(provider, {
+      ...rest,
+      provider,
+      displayName,
+      ...(apiKeyEnv === undefined ? {} : { apiKeyEnv: credentialRef(apiKeyEnv) }),
+      streamIdleTimeoutMs,
+      maxRequestImageBytes,
+      maxRequestImages,
+      imageOffloadCountQuantum,
+      requestImagePixelBudget,
+      requestImageMaxBytes,
+      retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),
+      usesCustomNonOfficialOrigin,
+      ...(rest.headers === undefined ? {} : { headers: { ...rest.headers } }),
+      ...(rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } }),
+      configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),
+      modelErrors: catalog?.modelErrors ?? new Map(),
+      ...(piProvider === undefined ? {} : { piProvider }),
+      ...(catalogError === undefined ? {} : { catalogError }),
+    })
+  }
+  return resolved
+}

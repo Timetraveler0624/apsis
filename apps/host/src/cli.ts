@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util'
 import { bootApsisHost } from './boot.js'
-import type { ApsisHostMode } from './env.js'
+import { isApsisHostMode, type ApsisHostMode } from './env.js'
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
@@ -17,20 +17,37 @@ async function main(): Promise<void> {
   })
 
   const rawMode = values.mode as string
-  if (rawMode !== 'dev' && rawMode !== 'clean' && rawMode !== 'custom') {
-    throw new Error(`[apsis-host] Invalid --mode "${rawMode}". Expected "dev", "clean", or "custom".`)
+  if (!isApsisHostMode(rawMode)) {
+    throw new Error(`[apsis-host] Invalid --mode "${rawMode}". Expected "prod", "dev", "clean", or "custom".`)
   }
   const mode: ApsisHostMode = rawMode
-  const port = values.port !== undefined ? Number.parseInt(values.port, 10) : undefined
-  if (port !== undefined && (!Number.isSafeInteger(port) || port < 0 || port > 65535)) {
-    throw new Error(`[apsis-host] Invalid --port "${String(values.port)}".`)
+  let customHome: string | undefined
+  if (values.home !== undefined) {
+    const trimmedHome = values.home.trim()
+    if (trimmedHome.length === 0) {
+      throw new Error('[apsis-host] Missing value for --home.')
+    }
+    customHome = trimmedHome
+  }
+  const bindHost = typeof values.host === 'string' ? values.host.trim() : ''
+  if (bindHost.length === 0) {
+    throw new Error(`[apsis-host] Invalid --host "${String(values.host ?? '')}".`)
+  }
+  let port: number | undefined
+  if (values.port !== undefined) {
+    const trimmedPort = values.port.trim()
+    const parsedPort = /^\d+$/.test(trimmedPort) ? Number.parseInt(trimmedPort, 10) : Number.NaN
+    if (!Number.isSafeInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      throw new Error(`[apsis-host] Invalid --port "${String(values.port)}".`)
+    }
+    port = parsedPort
   }
 
   const booted = await bootApsisHost({
     mode,
-    customHome: values.home,
+    customHome,
     shareExternalAgents: values['isolate-agents'] ? false : undefined,
-    host: values.host,
+    host: bindHost,
     port,
     openBrowser: values.smoke ? false : !values['no-open'],
   })

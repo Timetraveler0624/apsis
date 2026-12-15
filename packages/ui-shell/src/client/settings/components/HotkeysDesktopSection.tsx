@@ -484,7 +484,10 @@ export function HotkeysDesktopSection({
   }, [hasSearchQuery])
   const fixedExpanded = fixedOpenOverride ?? (hasSearchQuery && totalFixedMatches > 0)
 
-  const defaultHotkey = state.desktopHotkey?.defaultHotkey ?? DEFAULT_FALLBACK_HOTKEY
+  const defaultHotkey = state.desktopHotkey
+    ? state.desktopHotkey.defaultHotkey
+    : DEFAULT_FALLBACK_HOTKEY
+  const defaultHotkeyLabel = defaultHotkey ?? t('settings.hotkeys.desktop.unbound')
   const hasAnyModified = state.catalog.some(row => row.modified)
   const combinedDesktopError = desktopFeedbackError ?? state.desktopError
 
@@ -636,7 +639,7 @@ export function HotkeysDesktopSection({
                   data-testid="settings-desktop-hotkey-reset-btn"
                   onClick={handleDesktopReset}
                 >
-                  {t('settings.hotkeys.desktop.reset', { hotkey: defaultHotkey })}
+                  {t('settings.hotkeys.desktop.reset', { hotkey: defaultHotkeyLabel })}
                 </SettingsButton>
               </div>
             </div>

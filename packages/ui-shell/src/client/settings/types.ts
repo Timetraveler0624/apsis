@@ -694,7 +694,7 @@ export interface SettingsBudgetSectionAdapter {
 export interface ApsisDesktopHotkeyInfo {
   readonly hotkey: string | null
   readonly registered: boolean
-  readonly defaultHotkey: string
+  readonly defaultHotkey: string | null
   readonly overriddenByFlag: boolean
   readonly platform: string
 }

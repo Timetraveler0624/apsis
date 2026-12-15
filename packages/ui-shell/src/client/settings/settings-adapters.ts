@@ -1750,6 +1750,7 @@ export function createLiveSettingsAdapter(
   if (typeof remote?.$on === 'function') {
     for (const eventName of [
       'llm/adapters-updated',
+      'llm/models-updated',
       'settings/document-updated',
       'credentials/record-updated',
       'credentials/reference-updated',

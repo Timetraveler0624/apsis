@@ -1511,6 +1511,37 @@ describe('Settings Section 6 — HotkeysDesktopSection', () => {
       // Fixed shortcuts card renders read-only bindings
       expect(container.querySelector('[data-testid="settings-fixed-shortcuts-card"]')).not.toBeNull()
 
+      // Clean-mode nullable defaultHotkey renders unbound label on Reset button instead of Alt+Shift+S (R2-#16)
+      const cleanDesktopAdapter = makeAdapter('desktop')
+      const cleanHotkeysSnapshot = {
+        ...cleanDesktopAdapter.hotkeys.state.getSnapshot(),
+        desktopHotkey: {
+          hotkey: null,
+          registered: false,
+          defaultHotkey: null,
+          overriddenByFlag: false,
+          platform: 'win32',
+        },
+      }
+      cleanDesktopAdapter.hotkeys.state.getSnapshot = () => cleanHotkeysSnapshot
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: cleanDesktopAdapter, t: tEn }))
+      })
+      const cleanResetBtnEn = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')
+      expect(cleanResetBtnEn?.textContent).toBe(
+        tEn('settings.hotkeys.desktop.reset', { hotkey: tEn('settings.hotkeys.desktop.unbound') }),
+      )
+      expect(cleanResetBtnEn?.textContent).not.toContain('Alt+Shift+S')
+
+      act(() => {
+        root.render(createElement(HotkeysDesktopSection, { adapter: cleanDesktopAdapter, t: tZh }))
+      })
+      const cleanResetBtnZh = container.querySelector('[data-testid="settings-desktop-hotkey-reset-btn"]')
+      expect(cleanResetBtnZh?.textContent).toBe(
+        tZh('settings.hotkeys.desktop.reset', { hotkey: tZh('settings.hotkeys.desktop.unbound') }),
+      )
+      expect(cleanResetBtnZh?.textContent).not.toContain('Alt+Shift+S')
+
       // Browser scenario: streamlined calm read-only row with zero broken buttons
       const browserAdapter = makeAdapter('browser')
       act(() => {

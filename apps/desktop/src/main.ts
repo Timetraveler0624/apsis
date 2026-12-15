@@ -19,6 +19,8 @@ import {
   Tray,
 } from 'electron'
 import {
+  assertDesktopPathNotUpstreamDshHome,
+  buildDesktopPlatformLoginUrl,
   buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
@@ -30,9 +32,12 @@ import {
   createDesktopTitleBarOverlayIpcHandler,
   createDesktopWriteClipboardIpcHandler,
   createTrustedOriginPermissionHandlers,
+  DEFAULT_DESKTOP_DEV_HOTKEY,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_WINDOW_BG_COLOR,
   DEFAULT_DESKTOP_ZOOM_FACTOR,
+  DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+  DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
   DESKTOP_APP_USER_MODEL_ID,
@@ -49,12 +54,22 @@ import {
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
+  extractDesktopCliArgv,
+  isSafeExternalBrowserUrl,
   isTrustedMainFrameIpcSender,
   migrateLegacyDesktopPrefsIfNeeded,
+  normalizeDesktopAccountAuthMessage,
   normalizeDesktopNotificationMessage,
+  parseDesktopFlags,
+  resolveDefaultDesktopHotkey,
+  resolveDesktopAppUserModelId,
+  resolveDesktopHostPort,
+  resolveDesktopModeDisplaySuffix,
   resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
   resolveZoomActionFromInput,
+  type DesktopFlags,
+  type DesktopRunMode,
 } from './desktop-bridge.js'
 import {
   loadDesktopIconBundle,
@@ -64,8 +79,11 @@ import {
 } from './icon.js'
 
 export {
+  DEFAULT_DESKTOP_DEV_HOTKEY,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
+  DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+  DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
@@ -81,21 +99,13 @@ export {
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
+  resolveDefaultDesktopHotkey,
+  resolveDesktopAppUserModelId,
 } from './desktop-bridge.js'
-
-interface DesktopFlags {
-  readonly mode: 'dev' | 'clean' | 'custom'
-  readonly home?: string
-  readonly port?: number
-  readonly userDataDir?: string
-  readonly hotkeyFlag?: string
-  readonly disableHotkey: boolean
-  readonly quitOnClose: boolean
-  readonly smoke: boolean
-}
 
 interface HostReadyPayload {
   readonly type: 'ready'
+  readonly mode?: DesktopRunMode
   readonly pid: number
   readonly homeDir: string
   readonly agentsHomeDir: string
@@ -103,9 +113,11 @@ interface HostReadyPayload {
   readonly port: number
   readonly url: string
   readonly entryUrl: string
+  readonly deepSeekDesktopPlatform?: 'darwin' | 'win32' | null
 }
 
 export const DEFAULT_DESKTOP_DEV_PORT = 3180
+export const DEFAULT_DESKTOP_PROD_PORT = 3181
 export const DESKTOP_NATIVE_THEME_CHANNEL = 'apsis:desktop:native-theme-set'
 
 const VALID_NATIVE_THEME_SOURCES = new Set<typeof nativeTheme.themeSource>(['light', 'dark', 'system'])
@@ -119,61 +131,42 @@ function resolvePreloadPath(): string {
   return sibling
 }
 
-function parseDesktopFlags(argv: readonly string[]): DesktopFlags {
-  let mode: 'dev' | 'clean' | 'custom' = 'dev'
-  let home: string | undefined
-  let port: number | undefined
-  let userDataDir: string | undefined
-  let hotkeyFlag: string | undefined
-  let disableHotkey = false
-  let quitOnClose = false
-  let smoke = false
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]
-    if (arg === '--mode') {
-      const next = argv[++i]
-      if (next !== 'dev' && next !== 'clean' && next !== 'custom') {
-        throw new Error(`[apsis-desktop] Invalid --mode "${String(next)}". Expected "dev", "clean", or "custom".`)
-      }
-      mode = next
-    } else if (arg === '--home' && argv[i + 1]) {
-      home = argv[++i]
-    } else if (arg === '--port' && argv[i + 1]) {
-      const parsed = Number.parseInt(argv[++i]!, 10)
-      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65535) {
-        throw new Error(`[apsis-desktop] Invalid --port "${String(argv[i])}".`)
-      }
-      port = parsed
-    } else if (arg === '--user-data-dir' && argv[i + 1]) {
-      userDataDir = resolve(argv[++i]!)
-    } else if (arg === '--hotkey' && argv[i + 1]) {
-      hotkeyFlag = argv[++i]!
-    } else if (arg === '--no-hotkey') {
-      disableHotkey = true
-    } else if (arg === '--quit-on-close') {
-      quitOnClose = true
-    } else if (arg === '--smoke') {
-      smoke = true
-    }
-  }
-
-  return { mode, home, port, userDataDir, hotkeyFlag, disableHotkey, quitOnClose, smoke }
+let flags: DesktopFlags
+try {
+  flags = parseDesktopFlags(extractDesktopCliArgv(process.argv, app.isPackaged), {
+    isPackaged: app.isPackaged,
+  })
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error)
+  process.stderr.write(`${message}\n`)
+  app.exit(1)
+  throw error
 }
-
-const flags = parseDesktopFlags(process.argv.slice(2))
+const appUserModelId = resolveDesktopAppUserModelId(flags.mode, flags.home, process.platform)
+const defaultDesktopHotkey = resolveDefaultDesktopHotkey(flags.mode)
+const modeDisplaySuffix = resolveDesktopModeDisplaySuffix(flags.mode)
 
 app.setName(DESKTOP_APP_NAME)
 if (process.platform === 'win32') {
-  app.setAppUserModelId(DESKTOP_APP_USER_MODEL_ID)
+  app.setAppUserModelId(appUserModelId)
 }
 const appDataDir = app.getPath('appData')
-const userDataTarget = resolveDesktopUserDataTarget({
-  mode: flags.mode,
-  smoke: flags.smoke,
-  explicitUserDataDir: flags.userDataDir ?? process.env.APSIS_USER_DATA_DIR,
-  appDataDir,
-})
+let userDataTarget: ReturnType<typeof resolveDesktopUserDataTarget>
+try {
+  userDataTarget = resolveDesktopUserDataTarget({
+    mode: flags.mode,
+    smoke: flags.smoke,
+    explicitUserDataDir: flags.userDataDir ?? process.env.APSIS_USER_DATA_DIR,
+    customHome: flags.home,
+    appDataDir,
+  })
+  assertDesktopPathNotUpstreamDshHome(userDataTarget.userDataDir)
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error)
+  process.stderr.write(`${message}\n`)
+  app.exit(1)
+  throw error
+}
 mkdirSync(userDataTarget.userDataDir, { recursive: true })
 app.setPath('userData', userDataTarget.userDataDir)
 if (userDataTarget.shouldMigrateLegacyPrefs) {
@@ -261,9 +254,13 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
   const workerScriptPath = requireFromDesktop.resolve('@apsis-ai/host/ipc-worker')
   const tsxLoaderUrl = pathToFileURL(requireFromDesktop.resolve('tsx')).href
 
-  // Keep fixed port 3180 in daily dev/custom mode so browser localStorage (theme, widths, shortcuts) persists across restarts.
-  const targetPort =
-    desktopFlags.port ?? (desktopFlags.mode === 'clean' || desktopFlags.smoke ? 0 : DEFAULT_DESKTOP_DEV_PORT)
+  // Resolve port policy: explicit `--port` wins; clean/custom/smoke force ephemeral `0`;
+  // `prod` (3181 w/ busy fallback) and `dev` (3180) delegate default port selection to `@apsis-ai/host`.
+  const targetPort = resolveDesktopHostPort({
+    mode: desktopFlags.mode,
+    ...(desktopFlags.port !== undefined ? { explicitPort: desktopFlags.port } : {}),
+    smoke: desktopFlags.smoke,
+  })
 
   // Spawn a single Node process with `--import <tsx>` so IPC `disconnect` connects directly to the Host worker (no tsx/cli wrapper).
   const childArgs = [
@@ -272,14 +269,18 @@ function spawnManagedHost(desktopFlags: DesktopFlags): ManagedHostHandle {
     workerScriptPath,
     '--mode',
     desktopFlags.mode,
-    '--port',
-    String(targetPort),
   ]
+  if (targetPort !== undefined) {
+    childArgs.push('--port', String(targetPort))
+  }
   if (desktopFlags.home !== undefined) {
     childArgs.push('--home', desktopFlags.home)
   }
 
-  const childEnv = { ...process.env }
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    APSIS_DESKTOP_SHELL: '1',
+  }
   delete childEnv.ELECTRON_RUN_AS_NODE
 
   const child = spawn(nodeBin, childArgs, {
@@ -495,6 +496,35 @@ async function bootstrapDesktop(): Promise<void> {
     })
   }
 
+  const openedAccountAttempts = new Set<string>()
+  const focusedAccountAttempts = new Set<string>()
+  const attachHostAccountAuthMonitor = (handle: ManagedHostHandle): void => {
+    handle.child.on('message', (rawMessage: unknown) => {
+      if (isQuitting || flags.smoke) return
+      const payload = normalizeDesktopAccountAuthMessage(rawMessage)
+      if (!payload) return
+      if (payload.type === DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE) {
+        if (openedAccountAttempts.has(payload.attemptId)) return
+        openedAccountAttempts.add(payload.attemptId)
+        try {
+          const themedUrl = buildDesktopPlatformLoginUrl(
+            payload.authorizeUrl,
+            nativeTheme.shouldUseDarkColors,
+          )
+          void shell.openExternal(themedUrl).catch((err: unknown) => {
+            console.warn('[apsis-desktop] Failed to open DeepSeek account login in system browser:', err)
+          })
+        } catch (err) {
+          console.warn('[apsis-desktop] Failed to construct DeepSeek account login URL:', err)
+        }
+      } else if (payload.type === DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE) {
+        if (focusedAccountAttempts.has(payload.attemptId)) return
+        focusedAccountAttempts.add(payload.attemptId)
+        showAndFocusWindow()
+      }
+    })
+  }
+
   const attachUnexpectedExitMonitor = (handle: ManagedHostHandle): void => {
     handle.child.once('exit', (code, signal) => {
       if (isQuitting || handle.isShuttingDown() || flags.smoke) return
@@ -515,6 +545,7 @@ async function bootstrapDesktop(): Promise<void> {
             hostInfo = await currentHost.ready
             hostOrigin = new URL(hostInfo.url).origin
             attachHostNotificationMonitor(currentHost)
+            attachHostAccountAuthMonitor(currentHost)
             attachUnexpectedExitMonitor(currentHost)
             if (mainWindow && !mainWindow.isDestroyed()) {
               await mainWindow.loadURL(hostInfo.entryUrl)
@@ -533,13 +564,14 @@ async function bootstrapDesktop(): Promise<void> {
   }
 
   attachHostNotificationMonitor(currentHost)
+  attachHostAccountAuthMonitor(currentHost)
   attachUnexpectedExitMonitor(currentHost)
 
   const titlebarDescriptor = resolveDesktopTitlebarMode(process.platform)
   const windowChromeOptions = buildDesktopWindowChromeOptions(process.platform)
 
   mainWindow = new BrowserWindow({
-    title: 'Apsis · 星回',
+    title: `Apsis · 星回${modeDisplaySuffix}`,
     width: 1360,
     height: 860,
     minWidth: 960,
@@ -681,7 +713,7 @@ async function bootstrapDesktop(): Promise<void> {
     userDataDir: app.getPath('userData'),
     ...(flags.hotkeyFlag !== undefined ? { hotkeyFlag: flags.hotkeyFlag } : {}),
     disableHotkey: flags.disableHotkey,
-    defaultHotkey: DEFAULT_DESKTOP_HOTKEY,
+    defaultHotkey: defaultDesktopHotkey,
     shortcutRegistrar: globalShortcut,
     onTrigger: () => toggleWindowVisibility(),
     warn: (message) => console.warn(message),
@@ -853,11 +885,14 @@ async function bootstrapDesktop(): Promise<void> {
     navigationBridge.markRendererUnready()
   })
 
-  // External popup windows open in system default browser instead of hijacking the app window
+  // External HTTP(S) popup windows open in system default browser instead of hijacking the app window;
+  // non-HTTP(S) schemes such as `about:blank` (e.g. BrowserLogin popup preopen) are cleanly denied.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     try {
       if (new URL(url).origin !== hostOrigin) {
-        void shell.openExternal(url)
+        if (isSafeExternalBrowserUrl(url)) {
+          void shell.openExternal(url)
+        }
         return { action: 'deny' }
       }
     } catch {
@@ -871,7 +906,9 @@ async function bootstrapDesktop(): Promise<void> {
     try {
       if (new URL(navigationUrl).origin !== hostOrigin) {
         event.preventDefault()
-        void shell.openExternal(navigationUrl)
+        if (isSafeExternalBrowserUrl(navigationUrl)) {
+          void shell.openExternal(navigationUrl)
+        }
       }
     } catch {
       event.preventDefault()
@@ -900,7 +937,7 @@ async function bootstrapDesktop(): Promise<void> {
   })
 
   tray = new Tray(currentIcons.trayIcon)
-  tray.setToolTip(strings.tooltip)
+  tray.setToolTip(`${strings.tooltip}${modeDisplaySuffix}`)
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: strings.openWindow, click: () => showAndFocusWindow() },
@@ -958,6 +995,7 @@ async function bootstrapDesktop(): Promise<void> {
     ipcMain.removeHandler(DESKTOP_HOTKEY_SET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_HOTKEY_RESET_CHANNEL)
     ipcMain.removeHandler(DESKTOP_PICK_DIRECTORY_CHANNEL)
+    ipcMain.removeHandler(DESKTOP_PICK_FILE_CHANNEL)
     ipcMain.removeHandler(DESKTOP_SAVE_TEXT_FILE_CHANNEL)
     ipcMain.removeHandler(DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL)
     ipcMain.removeHandler(DESKTOP_CONSUME_NAV_CHANNEL)
@@ -1125,7 +1163,7 @@ async function bootstrapDesktop(): Promise<void> {
       hasIsFullscreen?: boolean
       hasOnFullscreenChange?: boolean
       initialFullscreen?: boolean
-      initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
+      initial?: { hotkey: string | null; defaultHotkey: string | null; platform: string }
       invalidRejected?: boolean
       hasPickDirectory?: boolean
       hasPickFile?: boolean
@@ -1163,6 +1201,10 @@ async function bootstrapDesktop(): Promise<void> {
     process.stdout.write(
       '__APSIS_DESKTOP_SMOKE__' +
         JSON.stringify({
+          mode: flags.mode,
+          appUserModelId,
+          defaultHotkey: defaultDesktopHotkey,
+          deepSeekDesktopPlatform: hostInfo.deepSeekDesktopPlatform ?? null,
           hostPid: hostInfo.pid,
           port: hostInfo.port,
           homeDir: hostInfo.homeDir,

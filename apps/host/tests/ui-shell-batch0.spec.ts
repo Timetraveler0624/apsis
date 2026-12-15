@@ -203,8 +203,10 @@ const GLOBAL_LISTENER_SPY_INIT_SCRIPT = `(() => {
       return tracked.length;
     },
     apsisStacks() {
+      // Match standalone @apsis-ai/ui-shell bundle URLs or explicit ui-shell symbols without
+      // false-matching unrelated plugins bundled in DSH's initial '/plugins/??...,@apsis-ai/ui-shell/client.js' combo script.
       return tracked
-        .filter((e) => /ui-shell|apsis-ui-shell|ApsisShell|shouldHandleSidebarToggleKeydown|resolveRightbarEscapeAction/i.test(e.stack))
+        .filter((e) => /\\/plugins\\/@apsis-ai\\/ui-shell\\/|apsis-ui-shell|ApsisShell|shouldHandleSidebarToggleKeydown|resolveRightbarEscapeAction/i.test(e.stack))
         .map((e) => e.target + ':' + e.type + ' -> ' + e.stack.split('\\n').slice(1, 4).join(' | '));
     },
   };
@@ -419,12 +421,20 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
   }, 30_000)
 
   it(
-    'Test 1 — Hot-disable zero residue: disabling ui-shell restores exact fresh native DOM, attributes, styles, meta, theme, and listeners (§6 L146)',
+    'Test 1 — Default Apsis UI + Hot-disable zero residue: clean boot lands in Apsis UI, disabling ui-shell restores exact fresh native DOM, attributes, styles, meta, theme, and listeners (§6 L146)',
     async () => {
-      // 1. Capture fresh native UI baseline in Host A (boot sequentially: bootApsisHost mutates process.env.DSH_HOME)
+      // 1. Capture fresh native UI baseline in Host A via explicit native override patch
       let baseline: DomResidueSnapshot
       let baselineAppearanceLabels: string[]
-      const freshHost = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
+      const nativeBaselinePatch = createTempPatchFile(
+        ['- id: ui-layout', '  disabled: false', '- id: apsis-ui-shell', '  disabled: true', ''].join('\n'),
+      )
+      const freshHost = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        patchFiles: [nativeBaselinePatch.path],
+      })
       try {
         const fresh = await openTrackedPage(browser, freshHost.entryUrl)
         try {
@@ -451,28 +461,21 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         }
       } finally {
         await freshHost.stop()
+        await removeDirWithRetry(nativeBaselinePatch.dir)
       }
 
-      // 2. Boot Host B native -> hot-switch to Apsis -> hot-switch back to native WITHOUT page reload
+      // 2. Boot Host B in default clean mode (lands in Apsis UI by default!) ->
+      //    hot-switch to native -> hot-switch back to Apsis -> hot-switch to native WITHOUT page reload
       const toggleHost = await bootApsisHost({ mode: 'clean', port: 0, openBrowser: false })
       try {
         const toggled = await openTrackedPage(browser, toggleHost.entryUrl)
         try {
-          await waitForNativeUiReady(toggled.page)
-          const beforeEnableSnapshot = await captureDomResidueSnapshot(toggled.page)
-          // Before @apsis-ai/ui-shell is enabled, its offline backdrop route must not be mounted.
-          const backdropBeforeEnable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
-          expect(backdropBeforeEnable.status).toBe(404)
+          await waitForApsisUiReady(toggled.page)
+          expect((await getUiModeFromPage(toggled.page)).mode).toBe('apsis')
+
           await toggled.page.evaluate(() => {
             ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive'
           })
-
-          // Hot-switch native -> Apsis
-          const toApsis = await setUiModeFromPage(toggled.page, 'apsis')
-          expect(toApsis.ok).toBe(true)
-          expect(toApsis.result?.mode).toBe('apsis')
-          expect(toApsis.result?.hotSwitched).toBe(true)
-          await waitForApsisUiReady(toggled.page)
 
           const whileApsis = await captureDomResidueSnapshot(toggled.page)
           expect(whileApsis.apsisStyleCount).toBeGreaterThan(0)
@@ -542,14 +545,37 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           const fontsCssHttpRes = await fetch(new URL('/apsis-fonts/fonts.css', toggleHost.url))
           expect(fontsCssHttpRes.status).toBe(403)
 
-          // Hot-switch Apsis -> native (no page reload!)
+          // Hot-switch default Apsis -> native (no page reload!)
+          const firstToNative = await setUiModeFromPage(toggled.page, 'native')
+          expect(firstToNative.ok).toBe(true)
+          expect(firstToNative.result?.mode).toBe('native')
+          expect(firstToNative.result?.hotSwitched).toBe(true)
+          await waitForNativeUiReady(toggled.page)
+
+          // Both /apsis-backdrops and /apsis-fonts must unregister cleanly after hot-disable (404).
+          const backdropBeforeReEnable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
+          expect(backdropBeforeReEnable.status).toBe(404)
+          const lxgwFontBeforeReEnable = await fetch(new URL(firstLxgwSlicePath, toggleHost.url))
+          expect(lxgwFontBeforeReEnable.status).toBe(404)
+
+          const beforeReEnableSnapshot = await captureDomResidueSnapshot(toggled.page)
+
+          // Hot-switch native -> Apsis (no page reload!)
+          const reEnableApsis = await setUiModeFromPage(toggled.page, 'apsis')
+          expect(reEnableApsis.ok).toBe(true)
+          expect(reEnableApsis.result?.mode).toBe('apsis')
+          expect(reEnableApsis.result?.hotSwitched).toBe(true)
+          await waitForApsisUiReady(toggled.page)
+          const backdropAfterReEnable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
+          expect(backdropAfterReEnable.status).toBe(200)
+
+          // Hot-switch Apsis -> native again (no page reload!) and assert zero residue / listener leak
           const backToNative = await setUiModeFromPage(toggled.page, 'native')
           expect(backToNative.ok).toBe(true)
           expect(backToNative.result?.mode).toBe('native')
           expect(backToNative.result?.hotSwitched).toBe(true)
           await waitForNativeUiReady(toggled.page)
 
-          // Both /apsis-backdrops and /apsis-fonts must unregister cleanly after hot-disable (404).
           const backdropAfterDisable = await fetch(new URL('/apsis-backdrops/city-night-rain.webp', toggleHost.url))
           expect(backdropAfterDisable.status).toBe(404)
           const lxgwFontAfterDisable = await fetch(new URL(firstLxgwSlicePath, toggleHost.url))
@@ -583,7 +609,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           expect(postDisable.bodyAttrs).toEqual(baseline.bodyAttrs)
           expect(postDisable.bodyStyleKeys).toEqual(baseline.bodyStyleKeys)
           expect(postDisable.leakedApsisListenerStacks).toEqual([])
-          expect(postDisable.activeListenerCount).toBeLessThanOrEqual(beforeEnableSnapshot.activeListenerCount)
+          expect(postDisable.activeListenerCount).toBeLessThanOrEqual(beforeReEnableSnapshot.activeListenerCount)
 
           // Appearance settings shows exact same 3 native entries, zero Apsis theme trace
           await openSettingsModal(toggled.page)
@@ -612,7 +638,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
       const customHome = mkdtempSync(join(tmpdir(), 'apsis-batch0-persist-'))
 
       try {
-        // Boot #1: default native -> hot-switch to Apsis without reload
+        // Boot #1: default Apsis UI -> hot-switch to native without reload
         const host1 = await bootApsisHost({
           mode: 'custom',
           customHome,
@@ -623,25 +649,25 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         try {
           const run1 = await openTrackedPage(browser, host1.entryUrl)
           try {
-            await waitForNativeUiReady(run1.page)
-            expect((await getUiModeFromPage(run1.page)).mode).toBe('native')
+            await waitForApsisUiReady(run1.page)
+            expect((await getUiModeFromPage(run1.page)).mode).toBe('apsis')
 
             await run1.page.evaluate(() => {
               ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive-boot1'
             })
 
-            const sw = await setUiModeFromPage(run1.page, 'apsis')
+            const sw = await setUiModeFromPage(run1.page, 'native')
             expect(sw.ok).toBe(true)
-            expect(sw.result?.mode).toBe('apsis')
+            expect(sw.result?.mode).toBe('native')
             expect(sw.result?.hotSwitched).toBe(true)
-            await waitForApsisUiReady(run1.page)
+            await waitForNativeUiReady(run1.page)
 
             expect(
               await run1.page.evaluate(
                 () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
               ),
             ).toBe('alive-boot1')
-            expect((await getUiModeFromPage(run1.page)).mode).toBe('apsis')
+            expect((await getUiModeFromPage(run1.page)).mode).toBe('native')
             expect(run1.consoleErrors).toEqual([])
             expect(run1.pageErrors).toEqual([])
           } finally {
@@ -651,7 +677,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           await host1.stop()
         }
 
-        // Boot #2 on SAME homeDir: Apsis UI persisted -> hot-switch back to native without reload
+        // Boot #2 on SAME homeDir: native UI persisted -> hot-switch back to Apsis without reload
         const host2 = await bootApsisHost({
           mode: 'custom',
           customHome,
@@ -662,25 +688,25 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         try {
           const run2 = await openTrackedPage(browser, host2.entryUrl)
           try {
-            await waitForApsisUiReady(run2.page)
-            expect((await getUiModeFromPage(run2.page)).mode).toBe('apsis')
+            await waitForNativeUiReady(run2.page)
+            expect((await getUiModeFromPage(run2.page)).mode).toBe('native')
 
             await run2.page.evaluate(() => {
               ;(window as unknown as Record<string, unknown>).__apsisNoReloadSentinel = 'alive-boot2'
             })
 
-            const swBack = await setUiModeFromPage(run2.page, 'native')
+            const swBack = await setUiModeFromPage(run2.page, 'apsis')
             expect(swBack.ok).toBe(true)
-            expect(swBack.result?.mode).toBe('native')
+            expect(swBack.result?.mode).toBe('apsis')
             expect(swBack.result?.hotSwitched).toBe(true)
-            await waitForNativeUiReady(run2.page)
+            await waitForApsisUiReady(run2.page)
 
             expect(
               await run2.page.evaluate(
                 () => (window as unknown as Record<string, unknown>).__apsisNoReloadSentinel,
               ),
             ).toBe('alive-boot2')
-            expect((await getUiModeFromPage(run2.page)).mode).toBe('native')
+            expect((await getUiModeFromPage(run2.page)).mode).toBe('apsis')
             expect(run2.consoleErrors).toEqual([])
             expect(run2.pageErrors).toEqual([])
           } finally {
@@ -690,7 +716,7 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
           await host2.stop()
         }
 
-        // Boot #3 on SAME homeDir: native UI persisted cleanly across restart
+        // Boot #3 on SAME homeDir: Apsis UI persisted cleanly across restart
         const host3 = await bootApsisHost({
           mode: 'custom',
           customHome,
@@ -701,8 +727,8 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         try {
           const run3 = await openTrackedPage(browser, host3.entryUrl)
           try {
-            await waitForNativeUiReady(run3.page)
-            expect((await getUiModeFromPage(run3.page)).mode).toBe('native')
+            await waitForApsisUiReady(run3.page)
+            expect((await getUiModeFromPage(run3.page)).mode).toBe('apsis')
             expect(run3.consoleErrors).toEqual([])
             expect(run3.pageErrors).toEqual([])
           } finally {
@@ -725,6 +751,10 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
       try {
         const { context, page, consoleErrors, pageErrors } = await openTrackedPage(browser, host.entryUrl)
         try {
+          // Clean boot lands in Apsis UI by default; switch to native first to configure native Light preference
+          await waitForApsisUiReady(page)
+          const initialToNative = await setUiModeFromPage(page, 'native')
+          expect(initialToNative.ok).toBe(true)
           await waitForNativeUiReady(page)
 
           // 1. In native UI, choose Light theme via real Appearance settings UI
@@ -823,14 +853,10 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
   it(
     'Test 4 — App-width breakpoint at 1599 vs 1600: float -> docked promotion, downward collapse, and no auto-reopen (§6 L151)',
     async () => {
-      const patch = createTempPatchFile(
-        ['- id: ui-layout', '  disabled: true', '- id: apsis-ui-shell', '  disabled: false', ''].join('\n'),
-      )
       const host = await bootApsisHost({
         mode: 'clean',
         port: 0,
         openBrowser: false,
-        patchFiles: [patch.path],
       })
 
       try {
@@ -892,7 +918,6 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
         }
       } finally {
         await host.stop()
-        await removeDirWithRetry(patch.dir)
       }
     },
     120_000,
@@ -903,10 +928,6 @@ describe('Phase 4 Batch 0 End-to-End Integration Suite (§6)', () => {
     async () => {
       const patch = createTempPatchFile(
         [
-          '- id: ui-layout',
-          '  disabled: true',
-          '- id: apsis-ui-shell',
-          '  disabled: false',
           '- insert:',
           '    - id: apsis-test-crashing-slot',
           `      name: ${JSON.stringify(CRASHING_PLUGIN_ENTRY)}`,

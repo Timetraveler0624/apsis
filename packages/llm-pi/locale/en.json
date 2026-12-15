@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Apsis pi-ai Model Adapter",
+    "description": "Multi-provider LLM adapter backed by @earendil-works/pi-ai with protocol-gated catalog hot-refresh and optional custom credential seams."
+  }
+}

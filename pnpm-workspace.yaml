@@ -28,7 +28,7 @@ allowBuilds:
   '@deepseek-ai/dsh-subprocess-local': true
 
 overrides:
-  '@earendil-works/pi-ai': '1.3.0'
+  '@earendil-works/pi-ai': '^1.10.0'
   '@deepseek-ai/cordis': '4.1.0'
   '@deepseek-ai/cosmokit': '1.9.0'
   '@deepseek-ai/schemastery': '3.19.0'
@@ -40,7 +40,7 @@ overrides:
   '@deepseek-ai/cordis-plugin-timer': '1.2.0'
 
 patchedDependencies:
-  '@earendil-works/pi-ai@1.3.0': patches/@earendil-works__pi-ai@1.3.0.patch
+  '@deepseek-ai/dsh-base@0.2.2-rc.3': patches/@deepseek-ai__dsh-base@0.2.2-rc.3.patch
   metal-fx@2.0.10: patches/metal-fx@2.0.10.patch
   node-pty@1.2.0-beta.15: patches/node-pty@1.2.0-beta.15.patch
 
@@ -68,12 +68,15 @@ catalog:
   '@deepseek-ai/dsh-agent-preset-registry': 0.2.2-rc.3
   '@deepseek-ai/dsh-api-remotes': 0.2.2-rc.3
   '@deepseek-ai/dsh-api-session-controller': 0.2.2-rc.3
+  '@deepseek-ai/dsh-attachment': 0.2.2-rc.3
+  '@deepseek-ai/dsh-authorization': 0.2.2-rc.3
   '@deepseek-ai/dsh-brand': 0.2.2-rc.3
   '@deepseek-ai/dsh-commands': 0.2.2-rc.3
   '@deepseek-ai/dsh-compaction': 0.2.2-rc.3
   '@deepseek-ai/dsh-compaction-basic': 0.2.2-rc.3
   '@deepseek-ai/dsh-compaction-tool-result-pruner': 0.2.2-rc.3
   '@deepseek-ai/dsh-credentials': 0.2.2-rc.3
+  '@deepseek-ai/dsh-fs': 0.2.2-rc.3
   '@deepseek-ai/dsh-home-paths': 0.2.2-rc.3
   '@deepseek-ai/dsh-host-webserver': 0.2.2-rc.3
   '@deepseek-ai/dsh-host-authentication-token': 0.2.2-rc.3
@@ -88,9 +91,11 @@ catalog:
   '@deepseek-ai/dsh-skill': 0.2.2-rc.3
   '@deepseek-ai/dsh-skill-filesystem': 0.2.2-rc.3
   '@deepseek-ai/dsh-system-prompt': 0.2.2-rc.3
+  '@deepseek-ai/dsh-timeout': 0.2.2-rc.3
   '@deepseek-ai/dsh-token-meter': 0.2.2-rc.3
   '@deepseek-ai/dsh-tool-cordis': 0.2.2-rc.3
   '@deepseek-ai/dsh-tools': 0.2.2-rc.3
+  '@deepseek-ai/dsh-util-values': 0.2.2-rc.3
   '@deepseek-ai/dsh-web': 0.2.2-rc.3
   '@deepseek-ai/dsh-working-directory': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-connection': 0.2.2-rc.3
@@ -105,6 +110,9 @@ catalog:
   '@deepseek-ai/dsh-client-ui-theme': 0.2.2-rc.3
   '@deepseek-ai/dsh-client-web': 0.2.2-rc.3
   '@deepseek-ai/node-addon-system': 0.2.2-rc.3
+
+  # Multi-provider LLM engine consumed by @apsis-ai/llm-pi (MIT, zero runtime patches)
+  '@earendil-works/pi-ai': ^1.10.0
 
   # vetted MIT community plugins & test utilities
   dshmarket: 1.73.20

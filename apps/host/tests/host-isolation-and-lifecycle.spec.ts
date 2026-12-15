@@ -1,12 +1,34 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import * as ApsisRuntimePlugin from '@apsis-ai/bundle-app'
 import { afterEach, describe, expect, it } from 'vitest'
-import { applyIsolatedEnvironment, assertNotUpstreamDshHome, bootApsisHost } from '../src/index.js'
+import {
+  ApsisHostHomeLockError,
+  DEFAULT_APSIS_DEV_PORT,
+  DEFAULT_APSIS_PROD_PORT,
+  HOST_HOME_LOCK_FILENAME,
+  acquireHostHomeLock,
+  applyIsolatedEnvironment,
+  assertNotUpstreamDshHome,
+  bootApsisHost,
+  resolveBootedHostEndpoints,
+  resolveCanonicalPath,
+  resolveDeepSeekDesktopPlatform,
+  resolveDefaultPreferredPort,
+  resolveHostBindPort,
+  resolveIsolatedEnvironment,
+  runDeepSeekAccountDesktopWatcher,
+  type DeepSeekAccountUpdateLike,
+  type HostIpcAccountAuthMessage,
+} from '../src/index.js'
 
 const requireFromHost = createRequire(import.meta.url)
 
@@ -38,12 +60,35 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
     else process.env.APSIS_ISOLATE_AGENTS = originalIsolateFlag
   })
 
-  it('strictly blocks pointing DSH_HOME to personal upstream ~/.dsh or any subdirectory', () => {
-    const fakeUserHome = join(tmpdir(), 'apsis-fake-user-guard')
-    expect(() => assertNotUpstreamDshHome(join(fakeUserHome, '.dsh'), fakeUserHome)).toThrow(/strictly off-limits/i)
-    expect(() => assertNotUpstreamDshHome(join(fakeUserHome, '.dsh', 'profiles'), fakeUserHome)).toThrow(
-      /strictly off-limits/i,
-    )
+  it('strictly blocks pointing DSH_HOME to personal upstream ~/.dsh, any subdirectory, or symlink/junction ancestor with non-existent child', () => {
+    const fakeUserHome = mkdtempSync(join(tmpdir(), 'apsis-fake-user-guard-'))
+    const linkSandbox = mkdtempSync(join(tmpdir(), 'apsis-dsh-link-guard-'))
+    try {
+      const upstreamDsh = join(fakeUserHome, '.dsh')
+      mkdirSync(upstreamDsh, { recursive: true })
+
+      expect(() => assertNotUpstreamDshHome(upstreamDsh, fakeUserHome)).toThrow(/strictly off-limits/i)
+      expect(() => assertNotUpstreamDshHome(join(upstreamDsh, 'profiles'), fakeUserHome)).toThrow(
+        /strictly off-limits/i,
+      )
+
+      // Symlink/junction pointing to `~/.dsh`, probed via a not-yet-created nested child directory
+      const dshLink = join(linkSandbox, 'alias-to-dsh')
+      symlinkSync(upstreamDsh, dshLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+      const nonExistentChildViaLink = join(dshLink, 'nested-new', 'child')
+      expect(resolveCanonicalPath(nonExistentChildViaLink)).toBe(
+        join(resolveCanonicalPath(upstreamDsh), 'nested-new', 'child'),
+      )
+      expect(() => assertNotUpstreamDshHome(nonExistentChildViaLink, fakeUserHome)).toThrow(/strictly off-limits/i)
+      expect(() =>
+        applyIsolatedEnvironment({ mode: 'custom', customHome: nonExistentChildViaLink, userHomeDir: fakeUserHome }),
+      ).toThrow(/strictly off-limits/i)
+      expect(existsSync(join(upstreamDsh, 'nested-new'))).toBe(false)
+    } finally {
+      rmSync(linkSandbox, { recursive: true, force: true })
+      rmSync(fakeUserHome, { recursive: true, force: true })
+    }
   })
 
   it('shares ~/.agents in dev mode by default while strictly isolating DSH_AGENTS_HOME in clean sandbox mode', () => {
@@ -75,6 +120,78 @@ describe('Apsis Host Dual-Root Environment Isolation & Singleton Invariants', ()
     expect(existsSync(cleanResult.homeDir)).toBe(true)
     expect(existsSync(cleanResult.agentsHomeDir)).toBe(true)
     rmSync(cleanResult.homeDir, { recursive: true, force: true })
+  })
+
+  it('isolates prod (~/.apsis) from dev (~/.apsis-dev), forbids ~/.dsh in all modes, and allocates non-colliding ports (P0-3)', async () => {
+    delete process.env.APSIS_ISOLATE_AGENTS
+    const fakeUserHome = join(tmpdir(), `apsis-prod-dev-guard-${String(Date.now())}`)
+
+    try {
+      const prodResult = applyIsolatedEnvironment({ mode: 'prod', userHomeDir: fakeUserHome })
+      expect(prodResult.mode).toBe('prod')
+      expect(prodResult.homeDir).toBe(join(fakeUserHome, '.apsis'))
+      expect(prodResult.agentsHomeDir).toBe(join(fakeUserHome, '.agents'))
+      expect(prodResult.isAgentsIsolated).toBe(false)
+      expect(prodResult.isEphemeral).toBe(false)
+
+      const devResult = applyIsolatedEnvironment({ mode: 'dev', userHomeDir: fakeUserHome })
+      expect(devResult.mode).toBe('dev')
+      expect(devResult.homeDir).toBe(join(fakeUserHome, '.apsis-dev'))
+      expect(prodResult.homeDir).not.toBe(devResult.homeDir)
+
+      process.env.APSIS_ISOLATE_AGENTS = '1'
+      const isolatedProd = applyIsolatedEnvironment({ mode: 'prod', userHomeDir: fakeUserHome })
+      expect(isolatedProd.isAgentsIsolated).toBe(true)
+      expect(isolatedProd.agentsHomeDir).toBe(join(fakeUserHome, '.apsis', '.agents'))
+      delete process.env.APSIS_ISOLATE_AGENTS
+
+      // ~/.dsh must remain strictly forbidden across prod, dev, and custom modes
+      const forbiddenDsh = join(fakeUserHome, '.dsh')
+      for (const mode of ['prod', 'dev', 'custom'] as const) {
+        expect(() =>
+          applyIsolatedEnvironment({ mode, customHome: forbiddenDsh, userHomeDir: fakeUserHome }),
+        ).toThrow(/strictly off-limits/i)
+      }
+
+      // Preferred port table: prod (3181) never collides with dev (3180); clean/custom use ephemeral (0)
+      expect(resolveDefaultPreferredPort('prod')).toBe(DEFAULT_APSIS_PROD_PORT)
+      expect(resolveDefaultPreferredPort('dev')).toBe(DEFAULT_APSIS_DEV_PORT)
+      expect(DEFAULT_APSIS_PROD_PORT).not.toBe(DEFAULT_APSIS_DEV_PORT)
+      expect(resolveDefaultPreferredPort('clean')).toBe(0)
+      expect(resolveDefaultPreferredPort('custom')).toBe(0)
+
+      // Explicit requested port always wins
+      expect(await resolveHostBindPort('prod', '127.0.0.1', 42420)).toBe(42420)
+      expect(await resolveHostBindPort('dev', '127.0.0.1')).toBe(DEFAULT_APSIS_DEV_PORT)
+      expect(await resolveHostBindPort('clean', '127.0.0.1')).toBe(0)
+      expect(await resolveHostBindPort('custom', '127.0.0.1')).toBe(0)
+
+      // If prod preferred port (3181) is already occupied, resolveHostBindPort falls back cleanly to 0
+      const blocker = createNetServer()
+      const boundBlocker = await new Promise<boolean>((resolveListen) => {
+        blocker.once('error', () => resolveListen(false))
+        blocker.once('listening', () => resolveListen(true))
+        blocker.listen({ host: '127.0.0.1', port: DEFAULT_APSIS_PROD_PORT, exclusive: true })
+      })
+      try {
+        if (boundBlocker) {
+          expect(await resolveHostBindPort('prod', '127.0.0.1')).toBe(0)
+        }
+      } finally {
+        if (boundBlocker) {
+          await new Promise<void>((resolveClose) => blocker.close(() => resolveClose()))
+        }
+      }
+
+      // DeepSeek desktopPlatform resolution matches DSH schema across OS platforms
+      expect(resolveDeepSeekDesktopPlatform(true, 'win32')).toBe('win32')
+      expect(resolveDeepSeekDesktopPlatform(true, 'darwin')).toBe('darwin')
+      expect(resolveDeepSeekDesktopPlatform(true, 'linux')).toBeNull()
+      expect(resolveDeepSeekDesktopPlatform(false, 'win32')).toBeNull()
+      expect(resolveDeepSeekDesktopPlatform(false, 'darwin')).toBeNull()
+    } finally {
+      rmSync(fakeUserHome, { recursive: true, force: true })
+    }
   })
 
   it('guarantees exactly ONE physical instance of @deepseek-ai/cordis in the monorepo store', () => {
@@ -250,6 +367,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         }
         const loaderEntries = [...loaderSvc.entries()]
         for (const disabledRowId of [
+          'ui-layout',
           'harness-dev-context',
           'ui-message-feedback',
           'message-feedback',
@@ -268,6 +386,11 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
             `loader row ${disabledRowId} must be disabled`,
           ).toBe(true)
         }
+
+        // P0-1: Apsis self-built UI (`apsis-ui-shell`) must be enabled by default in clean installs
+        const apsisUiShellEntry = loaderEntries.find(e => e.options?.id === 'apsis-ui-shell')
+        expect(apsisUiShellEntry, 'expected loader row apsis-ui-shell to exist').toBeDefined()
+        expect(apsisUiShellEntry?.disabled === true || apsisUiShellEntry?.options?.disabled === true).toBe(false)
 
         // `deepseekLlmApiExtensions` must remain active for `llm-deepseek` with zero upload fields registered
         // even when invoked with a live session carrying real message history and a valid rc.3 request shape
@@ -524,4 +647,618 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
     },
     60_000,
   )
+})
+
+describe('DeepSeek Official Account Login (`deepseek-account` / `llm-deepseek-account`)', () => {
+  it(
+    'configures deepseek-account desktopPlatform accurately under desktopShell=true vs standalone web mode (desktopShell=false)',
+    async () => {
+      const expectedDesktopPlatform = resolveDeepSeekDesktopPlatform(true, process.platform)
+
+      const desktopHost = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        desktopShell: true,
+      })
+      try {
+        const accountSvc = (desktopHost.ctx as unknown as {
+          get(name: 'deepseekAccount'): { platform?: 'darwin' | 'win32' | null } | undefined
+        }).get('deepseekAccount')
+        expect(accountSvc).toBeDefined()
+        expect(accountSvc?.platform).toBe(expectedDesktopPlatform)
+      } finally {
+        await desktopHost.stop()
+      }
+
+      const webHost = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        desktopShell: false,
+      })
+      try {
+        const accountSvc = (webHost.ctx as unknown as {
+          get(name: 'deepseekAccount'): { platform?: 'darwin' | 'win32' | null } | undefined
+        }).get('deepseekAccount')
+        expect(accountSvc).toBeDefined()
+        expect(accountSvc?.platform).toBeNull()
+      } finally {
+        await webHost.stop()
+      }
+    },
+    90_000,
+  )
+
+  it(
+    'completes loopback OAuth login end-to-end with desktop platform headers, persists account grant, and resolves llm-deepseek-account token',
+    async () => {
+      const receivedAuthInitHeaders: Array<Record<string, string | string[] | undefined>> = []
+      const receivedAuthExchangeHeaders: Array<Record<string, string | string[] | undefined>> = []
+      let capturedState = ''
+      let capturedRedirectUri = ''
+
+      const mockPlatform = createHttpServer((req, res) => {
+        const chunks: Buffer[] = []
+        req.on('data', chunk => chunks.push(Buffer.from(chunk)))
+        req.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8')
+          const body = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {}
+          const address = mockPlatform.address()
+          const mockPort = typeof address === 'object' && address ? address.port : 0
+          const mockOrigin = `http://127.0.0.1:${String(mockPort)}`
+
+          if (req.url === '/auth-api/v0/dsh/auth_init' && req.method === 'POST') {
+            receivedAuthInitHeaders.push({ ...req.headers })
+            capturedState = String(body.state ?? '')
+            capturedRedirectUri = String(body.redirect_uri ?? '')
+            res.writeHead(200, { 'content-type': 'application/json' }).end(
+              JSON.stringify({
+                code: 0,
+                data: {
+                  biz_code: 0,
+                  biz_data: {
+                    authorize_url: `${mockOrigin}/dsh/authorize?state=${encodeURIComponent(capturedState)}`,
+                    authorize_id: 'auth_apsis_e2e_1',
+                    expires_in: 300,
+                  },
+                },
+              }),
+            )
+            return
+          }
+
+          if (req.url === '/auth-api/v0/dsh/auth_exchange' && req.method === 'POST') {
+            receivedAuthExchangeHeaders.push({ ...req.headers })
+            res.writeHead(200, { 'content-type': 'application/json' }).end(
+              JSON.stringify({
+                code: 0,
+                data: {
+                  biz_code: 0,
+                  biz_data: {
+                    token: 'dsh_apsis_verified_account_token',
+                    authorized_url: `${mockOrigin}/dsh/authorized`,
+                    user: { id: 'uid_apsis_1', name: 'Apsis Tester' },
+                  },
+                },
+              }),
+            )
+            return
+          }
+
+          res.writeHead(404).end()
+        })
+      })
+
+      await new Promise<void>((resolveListen) => mockPlatform.listen(0, '127.0.0.1', () => resolveListen()))
+      const mockAddr = mockPlatform.address()
+      const mockPort = typeof mockAddr === 'object' && mockAddr ? mockAddr.port : 0
+      const mockOrigin = `http://127.0.0.1:${String(mockPort)}`
+
+      const patchDir = mkdtempSync(join(tmpdir(), 'apsis-ds-account-patch-'))
+      const patchPath = join(patchDir, 'deepseek-account-mock.patch.yml')
+      writeFileSync(
+        patchPath,
+        [
+          '- id: deepseek-account',
+          '  config:',
+          `    platformOrigin: ${mockOrigin}`,
+          `    harnessOrigin: ${mockOrigin}`,
+          `    inferenceOrigin: ${mockOrigin}`,
+          '    allowLoopbackHttp: true',
+          `    desktopPlatform: !!js "(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"`,
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const host = await bootApsisHost({
+        mode: 'clean',
+        port: 0,
+        openBrowser: false,
+        desktopShell: true,
+        patchFiles: [patchPath],
+      })
+
+      try {
+        const accountSvc = (host.ctx as unknown as {
+          get(name: 'deepseekAccount'): {
+            getState(): Promise<{ status: string; attempt: { id: string; phase: string; authorizeUrl?: string } | null }>
+            startSignIn(
+              client: { version: string; locale: string; timezoneOffsetSeconds: number },
+              callbackOrigin: string,
+              loginSource: 'web' | 'desktop',
+            ): Promise<{ status: string; attempt: { id: string; phase: string; authorizeUrl?: string } | null }>
+            resolveToken(url: string): Promise<string | undefined>
+          } | undefined
+        }).get('deepseekAccount')
+        expect(accountSvc).toBeDefined()
+
+        const callbackOrigin = new URL(host.url).origin
+        await accountSvc!.startSignIn(
+          { version: '0.2.2-rc.3', locale: 'zh-CN', timezoneOffsetSeconds: 28800 },
+          callbackOrigin,
+          'web',
+        )
+
+        // Wait for `auth_init` to complete and expose `authorizeUrl`
+        const deadline = Date.now() + 10_000
+        let state = await accountSvc!.getState()
+        while (state.attempt?.phase !== 'waiting-browser' && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 40))
+          state = await accountSvc!.getState()
+        }
+        expect(state.attempt?.phase).toBe('waiting-browser')
+        expect(state.attempt?.authorizeUrl).toContain(`${mockOrigin}/dsh/authorize`)
+        expect(capturedRedirectUri).toBe(`${callbackOrigin}/oauth/callback`)
+
+        const expectedPlatformHeader =
+          process.platform === 'win32'
+            ? 'desktop-win'
+            : process.platform === 'darwin'
+              ? 'desktop-mac'
+              : 'web'
+        expect(receivedAuthInitHeaders).toHaveLength(1)
+        expect(receivedAuthInitHeaders[0]?.['x-client-platform']).toBe(expectedPlatformHeader)
+
+        // Simulate browser returning from DeepSeek Platform authorization to Host `/oauth/callback`
+        const callbackRes = await fetch(
+          `${callbackOrigin}/oauth/callback?code=e2e_oauth_code&state=${encodeURIComponent(capturedState)}`,
+          { redirect: 'manual' },
+        )
+        expect(callbackRes.status).toBe(302)
+        expect(callbackRes.headers.get('location')).toBe(`${mockOrigin}/dsh/authorized?login_source=web`)
+
+        expect(receivedAuthExchangeHeaders).toHaveLength(1)
+        expect(receivedAuthExchangeHeaders[0]?.['x-client-platform']).toBe(expectedPlatformHeader)
+
+        const signedInState = await accountSvc!.getState()
+        expect(signedInState.status).toBe('credential-stored')
+
+        const resolvedToken = await accountSvc!.resolveToken(`${mockOrigin}/anthropic/v1/messages`)
+        expect(resolvedToken).toBe('dsh_apsis_verified_account_token')
+      } finally {
+        await host.stop()
+        await new Promise<void>((resolveClose) => mockPlatform.close(() => resolveClose()))
+        rmSync(patchDir, { recursive: true, force: true })
+      }
+    },
+    60_000,
+  )
+
+  it('recovers from transient account.watch() errors with cancelable exponential backoff and stops cleanly on abort or disposal', async () => {
+    const controller = new AbortController()
+    const emitted: HostIpcAccountAuthMessage[] = []
+    const observedErrors: Array<{ message: string; delayMs: number }> = []
+    const sleepDelays: number[] = []
+    let watchCalls = 0
+
+    const mockAccount = {
+      watch(signal: AbortSignal): AsyncIterable<DeepSeekAccountUpdateLike> {
+        watchCalls += 1
+        const attempt = watchCalls
+        return {
+          async *[Symbol.asyncIterator]() {
+            if (attempt === 1) {
+              throw new Error('transient keychain read error #1')
+            }
+            if (attempt === 2) {
+              throw new Error('transient keychain read error #2')
+            }
+            yield { type: 'snapshot', state: { status: 'signed-out', attempt: null } }
+            yield {
+              type: 'snapshot',
+              state: {
+                status: 'signing-in',
+                attempt: {
+                  id: 'att-recover-1',
+                  phase: 'waiting-browser',
+                  authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?state=recover1',
+                },
+              },
+            }
+            // Wait until aborted after emitting recovery completion
+            yield {
+              type: 'snapshot',
+              state: {
+                status: 'credential-stored',
+                attempt: { id: 'att-recover-1', phase: 'succeeded' },
+              },
+            }
+            if (!signal.aborted) {
+              controller.abort()
+            }
+          },
+        }
+      },
+    }
+
+    await runDeepSeekAccountDesktopWatcher({
+      account: mockAccount,
+      send: (msg) => {
+        emitted.push(msg)
+      },
+      signal: controller.signal,
+      initialBackoffMs: 10,
+      maxBackoffMs: 40,
+      onError: (err, delayMs) => {
+        observedErrors.push({ message: err instanceof Error ? err.message : String(err), delayMs })
+      },
+      sleep: async (ms, signal) => {
+        sleepDelays.push(ms)
+        if (signal.aborted) return
+      },
+    })
+
+    expect(watchCalls).toBe(3)
+    expect(sleepDelays).toEqual([10, 20])
+    expect(observedErrors).toEqual([
+      { message: 'transient keychain read error #1', delayMs: 10 },
+      { message: 'transient keychain read error #2', delayMs: 20 },
+    ])
+    expect(emitted).toEqual([
+      {
+        type: 'apsis:desktop:account-auth-open',
+        attemptId: 'att-recover-1',
+        authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?state=recover1',
+      },
+      {
+        type: 'apsis:desktop:account-auth-focus',
+        attemptId: 'att-recover-1',
+        phase: 'succeeded',
+      },
+    ])
+
+    // Aborting mid-backoff cancels immediately without waiting for the full delay
+    const abortCtrl = new AbortController()
+    let failCount = 0
+    const abortStartedAt = Date.now()
+    const abortRun = runDeepSeekAccountDesktopWatcher({
+      account: {
+        watch(): AsyncIterable<DeepSeekAccountUpdateLike> {
+          failCount += 1
+          return {
+            async *[Symbol.asyncIterator]() {
+              throw new Error('persistent transient error')
+            },
+          }
+        },
+      },
+      send: () => {},
+      signal: abortCtrl.signal,
+      initialBackoffMs: 30_000,
+      maxBackoffMs: 60_000,
+      onError: () => {
+        setTimeout(() => abortCtrl.abort(), 15)
+      },
+    })
+    await abortRun
+    expect(failCount).toBe(1)
+    expect(Date.now() - abortStartedAt).toBeLessThan(2_000)
+
+    // Clean generator completion (service disposal) terminates without spinning
+    let cleanCalls = 0
+    await runDeepSeekAccountDesktopWatcher({
+      account: {
+        watch(): AsyncIterable<DeepSeekAccountUpdateLike> {
+          cleanCalls += 1
+          return {
+            async *[Symbol.asyncIterator]() {
+              yield { type: 'snapshot', state: { status: 'signed-out', attempt: null } }
+            },
+          }
+        },
+      },
+      send: () => {},
+      signal: new AbortController().signal,
+    })
+    expect(cleanCalls).toBe(1)
+  })
+})
+
+async function removeTempDirBestEffort(targetDir: string): Promise<void> {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      rmSync(targetDir, { recursive: true, force: true })
+      return
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+}
+
+describe('Host-level physical $DSH_HOME lock & startup failure disposal (Codex #6 & #14)', () => {
+  it('enforces mutual exclusion across direct paths and symlink/junction aliases, reclaims dead-PID locks, and releases cleanly', () => {
+    const realHome = mkdtempSync(join(tmpdir(), 'apsis-home-lock-real-'))
+    const aliasParent = mkdtempSync(join(tmpdir(), 'apsis-home-lock-alias-'))
+    const aliasHome = join(aliasParent, 'linked-home')
+    symlinkSync(realHome, aliasHome, process.platform === 'win32' ? 'junction' : 'dir')
+
+    try {
+      const lockPath = join(resolveCanonicalPath(realHome), HOST_HOME_LOCK_FILENAME)
+
+      // Stale dead-PID lock is reclaimed automatically
+      writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, token: 'stale-tok', mode: 'prod' }), 'utf8')
+
+      const lock1 = acquireHostHomeLock(realHome, { mode: 'prod' })
+      try {
+        expect(existsSync(lockPath)).toBe(true)
+
+        // Second direct acquisition fails with ApsisHostHomeLockError
+        expect(() => acquireHostHomeLock(realHome, { mode: 'custom' })).toThrow(ApsisHostHomeLockError)
+
+        // Acquisition through symlink/junction alias targeting the same physical dir ALSO fails
+        expect(() => acquireHostHomeLock(aliasHome, { mode: 'custom' })).toThrow(ApsisHostHomeLockError)
+      } finally {
+        lock1.release()
+        // Idempotent second release is safe
+        lock1.release()
+      }
+
+      expect(existsSync(lockPath)).toBe(false)
+
+      // After release, acquisition via alias succeeds cleanly
+      const lock2 = acquireHostHomeLock(aliasHome, { mode: 'custom' })
+      try {
+        expect(lock2.canonicalHomeDir).toBe(resolveCanonicalPath(realHome))
+        expect(existsSync(lockPath)).toBe(true)
+      } finally {
+        lock2.release()
+      }
+      expect(existsSync(lockPath)).toBe(false)
+
+      // R2-#12: A stale `.takeover-<digest>` claim left by a crashed dead PID must NOT block dead-PID reclaim
+      const deadRecord = JSON.stringify({ pid: 999_999_998, token: 'dead-lock-tok', mode: 'prod' })
+      writeFileSync(lockPath, deadRecord, 'utf8')
+      const digest = createHash('sha256').update(deadRecord).digest('hex').slice(0, 16)
+      const staleClaimPath = `${lockPath}.takeover-${digest}`
+      writeFileSync(staleClaimPath, '999999997\n', 'utf8')
+      const lock3 = acquireHostHomeLock(realHome, { mode: 'prod' })
+      try {
+        expect(existsSync(staleClaimPath)).toBe(false)
+        expect(existsSync(lockPath)).toBe(true)
+      } finally {
+        lock3.release()
+      }
+
+      // R2-#12: An aged token-only / PID-less lock record is classified as corrupt and reclaimed cleanly
+      writeFileSync(lockPath, JSON.stringify({ token: 'orphan-no-pid-only' }), 'utf8')
+      const pastDate = new Date(Date.now() - 30_000)
+      utimesSync(lockPath, pastDate, pastDate)
+      const lock4 = acquireHostHomeLock(realHome, { mode: 'prod', staleCorruptAgeMs: 1_000 })
+      try {
+        expect(existsSync(lockPath)).toBe(true)
+      } finally {
+        lock4.release()
+      }
+      expect(existsSync(lockPath)).toBe(false)
+    } finally {
+      rmSync(aliasParent, { recursive: true, force: true })
+      rmSync(realHome, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks concurrent bootApsisHost against the same physical $DSH_HOME (including via junction alias) and releases lock on stop()', async () => {
+    const customHome = mkdtempSync(join(tmpdir(), 'apsis-boot-lock-home-'))
+    const aliasParent = mkdtempSync(join(tmpdir(), 'apsis-boot-lock-alias-'))
+    const aliasHome = join(aliasParent, 'home-alias')
+    symlinkSync(customHome, aliasHome, process.platform === 'win32' ? 'junction' : 'dir')
+
+    try {
+      const first = await bootApsisHost({
+        mode: 'custom',
+        customHome,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+
+      try {
+        const lockPath = join(resolveCanonicalPath(customHome), HOST_HOME_LOCK_FILENAME)
+        expect(existsSync(lockPath)).toBe(true)
+
+        await expect(
+          bootApsisHost({
+            mode: 'custom',
+            customHome: aliasHome,
+            shareExternalAgents: false,
+            port: 0,
+            openBrowser: false,
+          }),
+        ).rejects.toBeInstanceOf(ApsisHostHomeLockError)
+      } finally {
+        await first.stop()
+      }
+
+      expect(existsSync(join(resolveCanonicalPath(customHome), HOST_HOME_LOCK_FILENAME))).toBe(false)
+    } finally {
+      await removeTempDirBestEffort(aliasParent)
+      await removeTempDirBestEffort(customHome)
+    }
+  }, 60_000)
+
+  it('disposes booted Context and releases $DSH_HOME lock without mutating process.exitCode when post-runProfile startup fails', async () => {
+    // Unit check: resolveBootedHostEndpoints propagates loader.await() and missing webServer failures
+    const failingLoaderCtx = {
+      get(name: string) {
+        if (name === 'loader') {
+          return {
+            async await() {
+              throw new Error('simulated loader await failure')
+            },
+          }
+        }
+        return undefined
+      },
+    } as unknown as Context
+    await expect(resolveBootedHostEndpoints(failingLoaderCtx, '127.0.0.1')).rejects.toThrow(
+      /simulated loader await failure/i,
+    )
+
+    // Real bootApsisHost integration check: disabling `webserver` + `web-runtime` lets runProfile() succeed,
+    // then triggers post-runProfile failure in resolveBootedHostEndpoints() so catch must dispose ctx & release lock.
+    const customHome = mkdtempSync(join(tmpdir(), 'apsis-boot-fail-dispose-'))
+    const patchDir = mkdtempSync(join(tmpdir(), 'apsis-boot-fail-patch-'))
+    const disableWebServerPatch = join(patchDir, 'disable-webserver.patch.yml')
+    writeFileSync(
+      disableWebServerPatch,
+      '- id: webserver\n  disabled: true\n- id: web-runtime\n  disabled: true\n',
+      'utf8',
+    )
+
+    const priorExitCode = process.exitCode
+    try {
+      await expect(
+        bootApsisHost({
+          mode: 'custom',
+          customHome,
+          shareExternalAgents: false,
+          port: 0,
+          openBrowser: false,
+          patchFiles: [disableWebServerPatch],
+        }),
+      ).rejects.toThrow(/webServer service failed to mount/i)
+
+      // process.exitCode must NOT have been mutated by startup failure disposal
+      expect(process.exitCode).toBe(priorExitCode)
+      // Host lock must have been released cleanly so subsequent boot against the same $DSH_HOME succeeds
+      expect(existsSync(join(resolveCanonicalPath(customHome), HOST_HOME_LOCK_FILENAME))).toBe(false)
+
+      const recovered = await bootApsisHost({
+        mode: 'custom',
+        customHome,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+      try {
+        expect(recovered.port).toBeGreaterThan(0)
+      } finally {
+        await recovered.stop()
+      }
+      expect(process.exitCode).toBe(priorExitCode)
+    } finally {
+      process.exitCode = priorExitCode
+      await removeTempDirBestEffort(patchDir)
+      await removeTempDirBestEffort(customHome)
+    }
+  }, 90_000)
+
+  it('restores DSH_HOME, DSH_AGENTS_HOME, DSH_TELEMETRY_DISABLED, and .env vars on normal stop() so sequential instances do not leak env (R2-#4)', async () => {
+    const homeA = mkdtempSync(join(tmpdir(), 'apsis-env-leak-a-'))
+    const homeB = mkdtempSync(join(tmpdir(), 'apsis-env-leak-b-'))
+    const syntheticKey = 'APSIS_R2_SYNTHETIC_ENV_LEAK_PROBE'
+    writeFileSync(join(homeA, '.env'), `${syntheticKey}=from-host-a\n`, 'utf8')
+
+    const savedDshHome = process.env.DSH_HOME
+    const savedAgentsHome = process.env.DSH_AGENTS_HOME
+    const savedTelemetry = process.env.DSH_TELEMETRY_DISABLED
+    delete process.env[syntheticKey]
+    delete process.env.DSH_HOME
+    delete process.env.DSH_AGENTS_HOME
+    delete process.env.DSH_TELEMETRY_DISABLED
+
+    try {
+      const hostA = await bootApsisHost({
+        mode: 'custom',
+        customHome: homeA,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+      try {
+        expect(process.env.DSH_HOME).toBe(homeA)
+        expect(process.env.DSH_AGENTS_HOME).toBe(join(homeA, '.agents'))
+        expect(process.env.DSH_TELEMETRY_DISABLED).toBe('1')
+        expect(process.env[syntheticKey]).toBe('from-host-a')
+      } finally {
+        await hostA.stop()
+      }
+
+      // Normal stop() MUST restore launcher-owned env vars and layered `.env` additions
+      expect(process.env.DSH_HOME).toBeUndefined()
+      expect(process.env.DSH_AGENTS_HOME).toBeUndefined()
+      expect(process.env.DSH_TELEMETRY_DISABLED).toBeUndefined()
+      expect(process.env[syntheticKey]).toBeUndefined()
+
+      // Sequential Host B must not inherit Host A's `.env` value
+      const hostB = await bootApsisHost({
+        mode: 'custom',
+        customHome: homeB,
+        shareExternalAgents: false,
+        port: 0,
+        openBrowser: false,
+      })
+      try {
+        expect(process.env.DSH_HOME).toBe(homeB)
+        expect(process.env[syntheticKey]).toBeUndefined()
+      } finally {
+        await hostB.stop()
+      }
+      expect(process.env.DSH_HOME).toBeUndefined()
+    } finally {
+      delete process.env[syntheticKey]
+      if (savedDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = savedDshHome
+      if (savedAgentsHome === undefined) delete process.env.DSH_AGENTS_HOME
+      else process.env.DSH_AGENTS_HOME = savedAgentsHome
+      if (savedTelemetry === undefined) delete process.env.DSH_TELEMETRY_DISABLED
+      else process.env.DSH_TELEMETRY_DISABLED = savedTelemetry
+      await removeTempDirBestEffort(homeA)
+      await removeTempDirBestEffort(homeB)
+    }
+  }, 90_000)
+
+  it('rejects empty --home= in Host CLI / resolveIsolatedEnvironment and bare --port / --home in ipc-worker (R2-#15)', () => {
+    expect(() => resolveIsolatedEnvironment({ mode: 'prod', customHome: '' })).toThrow(/non-empty path/i)
+    expect(() => resolveIsolatedEnvironment({ mode: 'dev', customHome: '   ' })).toThrow(/non-empty path/i)
+
+    const tsxLoaderUrl = pathToFileURL(requireFromHost.resolve('tsx')).href
+    const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url))
+    const ipcWorkerPath = fileURLToPath(new URL('../src/ipc-worker.ts', import.meta.url))
+
+    const cliEmptyHome = spawnSync(
+      process.execPath,
+      ['--import', tsxLoaderUrl, cliPath, '--mode', 'prod', '--home='],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+    )
+    expect(cliEmptyHome.status).not.toBe(0)
+    expect(`${cliEmptyHome.stdout}\n${cliEmptyHome.stderr}`).toMatch(/Missing value for --home/i)
+
+    const workerBarePort = spawnSync(
+      process.execPath,
+      ['--import', tsxLoaderUrl, ipcWorkerPath, '--mode', 'clean', '--port'],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+    )
+    expect(workerBarePort.status).not.toBe(0)
+    expect(`${workerBarePort.stdout}\n${workerBarePort.stderr}`).toMatch(/Missing value for --port/i)
+
+    const workerBareHome = spawnSync(
+      process.execPath,
+      ['--import', tsxLoaderUrl, ipcWorkerPath, '--mode', 'custom', '--home'],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+    )
+    expect(workerBareHome.status).not.toBe(0)
+    expect(`${workerBareHome.stdout}\n${workerBareHome.stderr}`).toMatch(/Missing value for --home/i)
+  }, 30_000)
 })

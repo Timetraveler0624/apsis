@@ -1,8 +1,10 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  assertDesktopPathNotUpstreamDshHome,
+  buildDesktopPlatformLoginUrl,
   buildDesktopWindowChromeOptions,
   computeNextZoomFactor,
   createActiveNotificationTracker,
@@ -16,6 +18,7 @@ import {
   createDesktopWriteClipboardIpcHandler,
   createLocalFontsPermissionHandlers,
   createTrustedOriginPermissionHandlers,
+  DEFAULT_DESKTOP_DEV_HOTKEY,
   DEFAULT_DESKTOP_HOTKEY,
   DEFAULT_DESKTOP_TITLEBAR_HEIGHT,
   DEFAULT_DESKTOP_WINDOW_BG_COLOR,
@@ -23,10 +26,16 @@ import {
   DEFAULT_MACOS_TRAFFIC_LIGHT_POSITION,
   DEFAULT_TITLEBAR_OVERLAY_COLOR,
   DEFAULT_TITLEBAR_OVERLAY_DARK_SYMBOL_COLOR,
+  DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+  DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
   DESKTOP_ACK_NAV_CHANNEL,
   DESKTOP_APP_NAME,
   DESKTOP_APP_USER_MODEL_ID,
+  DESKTOP_CLEAN_APP_USER_MODEL_ID,
   DESKTOP_CONSUME_NAV_CHANNEL,
+  DESKTOP_CUSTOM_APP_USER_MODEL_ID,
+  DESKTOP_DEV_APP_USER_MODEL_ID,
+  DESKTOP_DEV_USER_DATA_DIR_NAME,
   DESKTOP_FULLSCREEN_CHANGE_CHANNEL,
   DESKTOP_FULLSCREEN_GET_CHANNEL,
   DESKTOP_NAVIGATE_SESSION_CHANNEL,
@@ -38,7 +47,9 @@ import {
   DESKTOP_SAVE_TEXT_FILE_CHANNEL,
   DESKTOP_TITLEBAR_OVERLAY_CHANNEL,
   DESKTOP_WRITE_CLIPBOARD_TEXT_CHANNEL,
+  extractDesktopCliArgv,
   getDesktopPrefsPath,
+  isSafeExternalBrowserUrl,
   isTrustedMainFrameIpcSender,
   MAX_CLIPBOARD_WRITE_BYTES,
   MAX_DESKTOP_NOTIFICATION_BODY_LENGTH,
@@ -51,12 +62,19 @@ import {
   migrateLegacyDesktopPrefsIfNeeded,
   MIN_DESKTOP_ZOOM_FACTOR,
   normalizeAndValidateAccelerator,
+  normalizeDesktopAccountAuthMessage,
   normalizeDesktopNotificationMessage,
   normalizePickDirectoryOptions,
   normalizePickFileOptions,
   normalizeSaveTextFileOptions,
   normalizeTitleBarOverlayUpdate,
+  parseDesktopFlags,
   readDesktopPrefs,
+  resolveCanonicalDesktopPath,
+  resolveDefaultDesktopHotkey,
+  resolveDesktopAppUserModelId,
+  resolveDesktopHostPort,
+  resolveDesktopModeDisplaySuffix,
   resolveDesktopTitlebarMode,
   resolveDesktopUserDataTarget,
   resolveInitialDesktopHotkey,
@@ -726,14 +744,14 @@ describe('apps/desktop native folder picker IPC helpers', () => {
   })
 })
 
-describe('W-11 isolated userData resolution & one-time safe legacy prefs migration', () => {
-  it('resolves dedicated appData/Apsis for dev/custom, isolated temp dir for clean/smoke, and respects explicit overrides', () => {
+describe('W-11 & P0-3 isolated userData resolution & one-time safe legacy prefs migration', () => {
+  it('resolves distinct userData dirs per mode (prod -> Apsis, dev -> Apsis-Dev, custom -> Apsis-Custom-<hash>, clean/smoke -> temp) and respects explicit overrides', () => {
     const appDataDir = makeTempDir('apsis-appdata-')
     const tempRootDir = makeTempDir('apsis-tmp-root-')
     const explicitDir = join(tempRootDir, 'explicit-profile')
 
     // Explicit --user-data-dir / APSIS_USER_DATA_DIR always takes precedence with no migration
-    for (const mode of ['dev', 'custom', 'clean'] as const) {
+    for (const mode of ['prod', 'dev', 'custom', 'clean'] as const) {
       const explicitTarget = resolveDesktopUserDataTarget({
         mode,
         smoke: mode === 'clean',
@@ -749,22 +767,66 @@ describe('W-11 isolated userData resolution & one-time safe legacy prefs migrati
       })
     }
 
-    // dev & custom without explicit override -> appData/Apsis + eligible for one-time migration
-    for (const mode of ['dev', 'custom'] as const) {
-      const target = resolveDesktopUserDataTarget({
-        mode,
-        smoke: false,
-        explicitUserDataDir: '   ',
-        appDataDir,
-        tempRootDir,
-      })
-      expect(target).toEqual({
-        userDataDir: resolve(appDataDir, DESKTOP_APP_NAME),
-        source: 'apsis',
-        isEphemeral: false,
-        shouldMigrateLegacyPrefs: true,
-      })
-    }
+    // prod -> appData/Apsis + eligible for one-time legacy prefs migration
+    const prodTarget = resolveDesktopUserDataTarget({
+      mode: 'prod',
+      smoke: false,
+      explicitUserDataDir: '   ',
+      appDataDir,
+      tempRootDir,
+    })
+    expect(prodTarget).toEqual({
+      userDataDir: resolve(appDataDir, DESKTOP_APP_NAME),
+      source: 'apsis',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: true,
+    })
+
+    // dev -> appData/Apsis-Dev (physically isolated from prod, no legacy Electron migration)
+    const devTarget = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      explicitUserDataDir: '   ',
+      appDataDir,
+      tempRootDir,
+    })
+    expect(devTarget).toEqual({
+      userDataDir: resolve(appDataDir, DESKTOP_DEV_USER_DATA_DIR_NAME),
+      source: 'apsis',
+      isEphemeral: false,
+      shouldMigrateLegacyPrefs: false,
+    })
+    expect(devTarget.userDataDir).not.toBe(prodTarget.userDataDir)
+
+    // custom -> deterministic distinct directory per customHome, isolated from both prod and dev
+    const customTargetA1 = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: join(tempRootDir, 'home-a'),
+      appDataDir,
+      tempRootDir,
+    })
+    const customTargetA2 = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: join(tempRootDir, 'home-a'),
+      appDataDir,
+      tempRootDir,
+    })
+    const customTargetB = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: join(tempRootDir, 'home-b'),
+      appDataDir,
+      tempRootDir,
+    })
+    expect(customTargetA1.userDataDir).toBe(customTargetA2.userDataDir)
+    expect(customTargetA1.userDataDir).not.toBe(customTargetB.userDataDir)
+    expect(customTargetA1.userDataDir).not.toBe(prodTarget.userDataDir)
+    expect(customTargetA1.userDataDir).not.toBe(devTarget.userDataDir)
+    expect(customTargetA1.source).toBe('apsis')
+    expect(customTargetA1.isEphemeral).toBe(false)
+    expect(customTargetA1.shouldMigrateLegacyPrefs).toBe(false)
 
     // clean mode without explicit override -> isolated ephemeral temp dir, never migrates
     const cleanTarget = resolveDesktopUserDataTarget({
@@ -778,11 +840,12 @@ describe('W-11 isolated userData resolution & one-time safe legacy prefs migrati
     expect(cleanTarget.shouldMigrateLegacyPrefs).toBe(false)
     expect(existsSync(cleanTarget.userDataDir)).toBe(true)
     expect(cleanTarget.userDataDir).not.toBe(resolve(appDataDir, DESKTOP_APP_NAME))
+    expect(cleanTarget.userDataDir).not.toBe(resolve(appDataDir, DESKTOP_DEV_USER_DATA_DIR_NAME))
     expect(cleanTarget.userDataDir).not.toBe(resolve(appDataDir, 'Electron'))
 
-    // smoke flag even in dev mode -> isolated ephemeral temp dir, never migrates
+    // smoke flag even in prod/dev mode -> isolated ephemeral temp dir, never migrates
     const smokeTarget = resolveDesktopUserDataTarget({
-      mode: 'dev',
+      mode: 'prod',
       smoke: true,
       appDataDir,
       tempRootDir,
@@ -1017,7 +1080,10 @@ describe('W-11 desktop zoom keyboard shortcuts & step clamping', () => {
 
 describe('Step 5B desktop OS notification IPC normalizer & pending navigation bridge', () => {
   it('validates, strips control chars, and bounds host desktop-notify payloads safely', () => {
-    expect(DESKTOP_APP_USER_MODEL_ID).toBe('ai.apsis.desktop')
+    expect(DESKTOP_APP_USER_MODEL_ID).toBe('com.apsis.desktop')
+    expect(DESKTOP_DEV_APP_USER_MODEL_ID).toBe('com.apsis.desktop.dev')
+    expect(DESKTOP_CLEAN_APP_USER_MODEL_ID).toBe('com.apsis.desktop.clean')
+    expect(DESKTOP_CUSTOM_APP_USER_MODEL_ID).toBe('com.apsis.desktop.custom')
     expect(DESKTOP_NOTIFY_IPC_TYPE).toBe('apsis:desktop:notify')
     expect(DESKTOP_NAVIGATE_SESSION_CHANNEL).toBe('apsis:desktop:navigate-session')
     expect(DESKTOP_CONSUME_NAV_CHANNEL).toBe('apsis:desktop:consume-pending-navigation')
@@ -1483,5 +1549,373 @@ describe('apps/desktop native pickFile IPC helper (M5)', () => {
       title: '选择人设文件',
       filters: [{ name: 'Markdown', extensions: ['md'] }],
     })
+  })
+})
+
+describe('P0-3 runtime mode detection, AUMID/hotkey/port isolation & DeepSeek account OAuth desktop helpers', () => {
+  it('defaults to prod when packaged and dev when unpackaged, supports both --flag value and --flag=value, and rejects missing/invalid isolation flags', () => {
+    expect(extractDesktopCliArgv(['Apsis.exe', '--mode', 'custom'], true)).toEqual(['--mode', 'custom'])
+    expect(extractDesktopCliArgv(['electron', './lib/main.js', '--mode', 'prod'], false)).toEqual(['--mode', 'prod'])
+
+    expect(parseDesktopFlags([], { isPackaged: true }).mode).toBe('prod')
+    expect(parseDesktopFlags([], { isPackaged: false }).mode).toBe('dev')
+    expect(parseDesktopFlags(['--mode', 'dev'], { isPackaged: true }).mode).toBe('dev')
+    expect(parseDesktopFlags(['--mode', 'prod'], { isPackaged: false }).mode).toBe('prod')
+    expect(parseDesktopFlags(['--mode', 'clean', '--smoke'], { isPackaged: true })).toMatchObject({
+      mode: 'clean',
+      smoke: true,
+    })
+
+    // `--flag=value` syntax works identically across all isolation flags (including packaged builds!)
+    expect(
+      parseDesktopFlags(
+        [
+          '--mode=clean',
+          '--port=42123',
+          '--user-data-dir=/tmp/apsis-eq-ud',
+          '--hotkey=Ctrl+Shift+K',
+          '--smoke',
+        ],
+        { isPackaged: true },
+      ),
+    ).toEqual({
+      mode: 'clean',
+      home: undefined,
+      port: 42123,
+      userDataDir: resolve('/tmp/apsis-eq-ud'),
+      hotkeyFlag: 'Ctrl+Shift+K',
+      disableHotkey: false,
+      quitOnClose: false,
+      smoke: true,
+    })
+    expect(
+      parseDesktopFlags(['--mode=custom', '--home=/tmp/apsis-custom-home'], { isPackaged: true }),
+    ).toMatchObject({
+      mode: 'custom',
+      home: '/tmp/apsis-custom-home',
+    })
+    expect(parseDesktopFlags(['--mode=dev'], { isPackaged: true }).mode).toBe('dev')
+
+    // Missing / malformed isolation arguments MUST reject rather than silently booting `prod`
+    expect(() => parseDesktopFlags(['--mode', 'invalid'])).toThrow(/Invalid --mode/i)
+    expect(() => parseDesktopFlags(['--mode=invalid'], { isPackaged: true })).toThrow(/Invalid --mode/i)
+    expect(() => parseDesktopFlags(['--mode='], { isPackaged: true })).toThrow(/Invalid --mode/i)
+    expect(() => parseDesktopFlags(['--mode'], { isPackaged: true })).toThrow(/Invalid --mode/i)
+    expect(() => parseDesktopFlags(['--mode', '--smoke'], { isPackaged: true })).toThrow(/Invalid --mode/i)
+    expect(() => parseDesktopFlags(['--mode=custom'], { isPackaged: true })).toThrow(/--home must be provided/i)
+    expect(() => parseDesktopFlags(['--mode', 'custom'], { isPackaged: true })).toThrow(/--home must be provided/i)
+    expect(() => parseDesktopFlags(['--home'])).toThrow(/Missing value for --home/i)
+    expect(() => parseDesktopFlags(['--home='])).toThrow(/Missing value for --home/i)
+    expect(() => parseDesktopFlags(['--home', '--smoke'])).toThrow(/Missing value for --home/i)
+    expect(() => parseDesktopFlags(['--port'])).toThrow(/Invalid --port/i)
+    expect(() => parseDesktopFlags(['--port='])).toThrow(/Invalid --port/i)
+    expect(() => parseDesktopFlags(['--port=3180abc'])).toThrow(/Invalid --port/i)
+    expect(() => parseDesktopFlags(['--port=70000'])).toThrow(/Invalid --port/i)
+    expect(() => parseDesktopFlags(['--user-data-dir'])).toThrow(/Missing value for --user-data-dir/i)
+    expect(() => parseDesktopFlags(['--user-data-dir='])).toThrow(/Missing value for --user-data-dir/i)
+    expect(() => parseDesktopFlags(['--hotkey'])).toThrow(/Missing value for --hotkey/i)
+    expect(() => parseDesktopFlags(['--hotkey='])).toThrow(/Missing value for --hotkey/i)
+    // R2-#15: validate `--hotkey` against accelerator syntax and canonicalize valid accelerators
+    expect(() => parseDesktopFlags(['--hotkey=A'])).toThrow(/Invalid --hotkey/i)
+    expect(() => parseDesktopFlags(['--hotkey', 'Ctrl++K'])).toThrow(/Invalid --hotkey/i)
+    expect(() => parseDesktopFlags(['--hotkey=Alt+NotAKey'])).toThrow(/Invalid --hotkey/i)
+    expect(parseDesktopFlags(['--hotkey=ctrl+shift+k']).hotkeyFlag).toBe('Ctrl+Shift+K')
+    expect(() => parseDesktopFlags(['--smoke=true'])).toThrow(/does not accept a value/i)
+  })
+
+  it('forbids --user-data-dir / APSIS_USER_DATA_DIR targeting personal ~/.dsh or symlink/junction aliases into ~/.dsh (R2-#5)', () => {
+    const appDataDir = makeTempDir('apsis-dsh-guard-appdata-')
+    const fakeUserHome = makeTempDir('apsis-dsh-guard-userhome-')
+    const linkSandbox = makeTempDir('apsis-dsh-guard-links-')
+
+    const upstreamDsh = join(fakeUserHome, '.dsh')
+    mkdirSync(upstreamDsh, { recursive: true })
+    const dshLink = join(linkSandbox, 'dsh-userdata-alias')
+    symlinkSync(upstreamDsh, dshLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+    for (const forbidden of [
+      upstreamDsh,
+      join(upstreamDsh, 'chromium-cache'),
+      dshLink,
+      join(dshLink, 'nested-new', 'user-data'),
+    ]) {
+      expect(() => assertDesktopPathNotUpstreamDshHome(forbidden, fakeUserHome)).toThrow(/strictly off-limits/i)
+      expect(() =>
+        resolveDesktopUserDataTarget({
+          mode: 'prod',
+          smoke: false,
+          explicitUserDataDir: forbidden,
+          appDataDir,
+          userHomeDir: fakeUserHome,
+        }),
+      ).toThrow(/strictly off-limits/i)
+    }
+
+    expect(existsSync(join(upstreamDsh, 'nested-new'))).toBe(false)
+  })
+
+  it('canonicalizes physical homeDir across junctions/symlinks so identical physical targets share userData & AUMID', () => {
+    const appDataDir = makeTempDir('apsis-canon-appdata-')
+    const fakeUserHome = makeTempDir('apsis-canon-userhome-')
+    const linkSandbox = makeTempDir('apsis-canon-links-')
+
+    const prodHome = join(fakeUserHome, '.apsis')
+    const devHome = join(fakeUserHome, '.apsis-dev')
+    const customRealHome = join(fakeUserHome, 'real-custom-home')
+    mkdirSync(prodHome, { recursive: true })
+    mkdirSync(devHome, { recursive: true })
+    mkdirSync(customRealHome, { recursive: true })
+
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    const prodLink = join(linkSandbox, 'prod-alias')
+    const devLink = join(linkSandbox, 'dev-alias')
+    const customLink = join(linkSandbox, 'custom-alias')
+    symlinkSync(prodHome, prodLink, linkType)
+    symlinkSync(devHome, devLink, linkType)
+    symlinkSync(customRealHome, customLink, linkType)
+
+    // Ancestor-aware canonicalization handles non-existent child directories under a junction/symlink
+    expect(resolveCanonicalDesktopPath(join(customLink, 'nested-new'))).toBe(
+      join(resolveCanonicalDesktopPath(customRealHome), 'nested-new'),
+    )
+
+    // `--mode custom --home ~/.apsis` (or junction to `~/.apsis`) collapses to `prod` userData & AUMID
+    const prodTarget = resolveDesktopUserDataTarget({
+      mode: 'prod',
+      smoke: false,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const customPointingToProd = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: prodHome,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const customViaProdLink = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: prodLink,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    expect(customPointingToProd.userDataDir).toBe(prodTarget.userDataDir)
+    expect(customViaProdLink.userDataDir).toBe(prodTarget.userDataDir)
+    expect(resolveDesktopAppUserModelId('custom', prodHome, process.platform, fakeUserHome)).toBe(
+      DESKTOP_APP_USER_MODEL_ID,
+    )
+    expect(resolveDesktopAppUserModelId('custom', prodLink, process.platform, fakeUserHome)).toBe(
+      DESKTOP_APP_USER_MODEL_ID,
+    )
+
+    // `--mode custom --home ~/.apsis-dev` (or junction) collapses to `dev` userData & AUMID
+    const devTarget = resolveDesktopUserDataTarget({
+      mode: 'dev',
+      smoke: false,
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    expect(
+      resolveDesktopUserDataTarget({
+        mode: 'custom',
+        smoke: false,
+        customHome: devLink,
+        appDataDir,
+        userHomeDir: fakeUserHome,
+      }).userDataDir,
+    ).toBe(devTarget.userDataDir)
+    expect(resolveDesktopAppUserModelId('custom', devLink, process.platform, fakeUserHome)).toBe(
+      DESKTOP_DEV_APP_USER_MODEL_ID,
+    )
+
+    // Arbitrary custom home + junction alias (including non-existent subdir) hash to identical userData & AUMID
+    const customDirectTarget = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: join(customRealHome, 'sub-profile'),
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    const customLinkTarget = resolveDesktopUserDataTarget({
+      mode: 'custom',
+      smoke: false,
+      customHome: join(customLink, 'sub-profile'),
+      appDataDir,
+      userHomeDir: fakeUserHome,
+    })
+    expect(customLinkTarget.userDataDir).toBe(customDirectTarget.userDataDir)
+    expect(
+      resolveDesktopAppUserModelId('custom', join(customLink, 'sub-profile'), process.platform, fakeUserHome),
+    ).toBe(
+      resolveDesktopAppUserModelId('custom', join(customRealHome, 'sub-profile'), process.platform, fakeUserHome),
+    )
+  })
+
+  it('isolates Windows AppUserModelId, default global hotkey (clean -> null), host port, and display suffix across modes', () => {
+    expect(resolveDesktopAppUserModelId('prod')).toBe('com.apsis.desktop')
+    expect(resolveDesktopAppUserModelId('dev')).toBe('com.apsis.desktop.dev')
+    expect(resolveDesktopAppUserModelId('clean')).toBe('com.apsis.desktop.clean')
+    expect(resolveDesktopAppUserModelId('custom')).toBe('com.apsis.desktop.custom')
+
+    const customIdA = resolveDesktopAppUserModelId('custom', '/tmp/apsis-a', 'linux')
+    const customIdB = resolveDesktopAppUserModelId('custom', '/tmp/apsis-b', 'linux')
+    expect(customIdA).toMatch(/^com\.apsis\.desktop\.custom\.[0-9a-f]{8}$/)
+    expect(customIdA).not.toBe(customIdB)
+
+    // Non-colliding global hotkeys: prod keeps Alt+Shift+S, dev/custom use Alt+Shift+D, clean defaults to null
+    expect(resolveDefaultDesktopHotkey('prod')).toBe(DEFAULT_DESKTOP_HOTKEY)
+    expect(resolveDefaultDesktopHotkey('dev')).toBe(DEFAULT_DESKTOP_DEV_HOTKEY)
+    expect(resolveDefaultDesktopHotkey('clean')).toBeNull()
+    expect(resolveDefaultDesktopHotkey('custom')).toBe(DEFAULT_DESKTOP_DEV_HOTKEY)
+    expect(DEFAULT_DESKTOP_DEV_HOTKEY).not.toBe(DEFAULT_DESKTOP_HOTKEY)
+
+    // Clean mode hotkey manager: unbound by default (zero OS registrations), explicit --hotkey still honored, reset returns to null
+    const cleanUd = makeTempDir('apsis-clean-hotkey-')
+    const registerSpy = vi.fn(() => true)
+    const unregisterSpy = vi.fn()
+    const cleanMgr = createDesktopHotkeyManager({
+      userDataDir: cleanUd,
+      disableHotkey: false,
+      defaultHotkey: resolveDefaultDesktopHotkey('clean'),
+      platform: 'win32',
+      shortcutRegistrar: { register: registerSpy, unregister: unregisterSpy },
+      onTrigger: () => {},
+    })
+    expect(cleanMgr.registerInitial()).toBe(false)
+    expect(registerSpy).not.toHaveBeenCalled()
+    expect(cleanMgr.getState()).toMatchObject({
+      hotkey: null,
+      defaultHotkey: null,
+      registered: false,
+      overriddenByFlag: false,
+    })
+
+    const cleanOverrideMgr = createDesktopHotkeyManager({
+      userDataDir: cleanUd,
+      hotkeyFlag: 'Ctrl+Shift+K',
+      disableHotkey: false,
+      defaultHotkey: resolveDefaultDesktopHotkey('clean'),
+      platform: 'win32',
+      shortcutRegistrar: { register: registerSpy, unregister: unregisterSpy },
+      onTrigger: () => {},
+    })
+    expect(cleanOverrideMgr.registerInitial()).toBe(true)
+    expect(registerSpy).toHaveBeenCalledWith('Ctrl+Shift+K', expect.any(Function))
+    expect(cleanOverrideMgr.getState()).toMatchObject({
+      hotkey: 'Ctrl+Shift+K',
+      defaultHotkey: null,
+      registered: true,
+      overriddenByFlag: true,
+    })
+    const resetClean = cleanOverrideMgr.resetHotkey()
+    expect(resetClean.ok).toBe(true)
+    expect(resetClean.hotkey).toBeNull()
+    expect(resetClean.defaultHotkey).toBeNull()
+    expect(resetClean.registered).toBe(false)
+
+    // Host port delegation
+    expect(resolveDesktopHostPort({ mode: 'prod', smoke: false })).toBeUndefined()
+    expect(resolveDesktopHostPort({ mode: 'dev', smoke: false })).toBeUndefined()
+    expect(resolveDesktopHostPort({ mode: 'prod', smoke: true })).toBe(0)
+    expect(resolveDesktopHostPort({ mode: 'dev', smoke: true })).toBe(0)
+    expect(resolveDesktopHostPort({ mode: 'clean', smoke: false })).toBe(0)
+    expect(resolveDesktopHostPort({ mode: 'custom', smoke: false })).toBe(0)
+    expect(resolveDesktopHostPort({ mode: 'prod', explicitPort: 45123, smoke: false })).toBe(45123)
+
+    // Display suffixes help distinguish simultaneous tray/windows
+    expect(resolveDesktopModeDisplaySuffix('prod')).toBe('')
+    expect(resolveDesktopModeDisplaySuffix('dev')).toBe(' (Dev)')
+    expect(resolveDesktopModeDisplaySuffix('clean')).toBe(' (Clean)')
+    expect(resolveDesktopModeDisplaySuffix('custom')).toBe(' (Custom)')
+  })
+
+  it('guards external browser URLs against about:blank/unsafe schemes and validates DeepSeek OAuth IPC payloads', () => {
+    expect(isSafeExternalBrowserUrl('https://platform.deepseek.com/dsh/authorize?state=abc')).toBe(true)
+    expect(isSafeExternalBrowserUrl('http://127.0.0.1:3180/oauth/callback')).toBe(true)
+    expect(isSafeExternalBrowserUrl('about:blank')).toBe(false)
+    expect(isSafeExternalBrowserUrl('javascript:alert(1)')).toBe(false)
+    expect(isSafeExternalBrowserUrl('file:///C:/Windows/System32/calc.exe')).toBe(false)
+    expect(isSafeExternalBrowserUrl('')).toBe(false)
+
+    // Valid DeepSeek OAuth open messages (production HTTPS and loopback HTTP mock)
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-1',
+        authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?state=s1',
+      }),
+    ).toEqual({
+      type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+      attemptId: 'att-1',
+      authorizeUrl: 'https://platform.deepseek.com/dsh/authorize?state=s1',
+    })
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-loopback',
+        authorizeUrl: 'http://127.0.0.1:43210/dsh/authorize?state=s2',
+      }),
+    ).toEqual({
+      type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+      attemptId: 'att-loopback',
+      authorizeUrl: 'http://127.0.0.1:43210/dsh/authorize?state=s2',
+    })
+
+    // Rejects non-authorize path, non-loopback HTTP, credentials, fragments, and invalid focus phases
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-bad-path',
+        authorizeUrl: 'https://platform.deepseek.com/other',
+      }),
+    ).toBeNull()
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-bad-http',
+        authorizeUrl: 'http://evil.example/dsh/authorize',
+      }),
+    ).toBeNull()
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-bad-creds',
+        authorizeUrl: 'https://user:pass@platform.deepseek.com/dsh/authorize',
+      }),
+    ).toBeNull()
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_OPEN_IPC_TYPE,
+        attemptId: 'att-bad-hash',
+        authorizeUrl: 'https://platform.deepseek.com/dsh/authorize#frag',
+      }),
+    ).toBeNull()
+
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+        attemptId: 'att-1',
+        phase: 'succeeded',
+      }),
+    ).toEqual({
+      type: DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+      attemptId: 'att-1',
+      phase: 'succeeded',
+    })
+    expect(
+      normalizeDesktopAccountAuthMessage({
+        type: DESKTOP_ACCOUNT_AUTH_FOCUS_IPC_TYPE,
+        attemptId: 'att-1',
+        phase: 'waiting-browser',
+      }),
+    ).toBeNull()
+
+    expect(
+      buildDesktopPlatformLoginUrl('https://platform.deepseek.com/dsh/authorize?state=xyz', true),
+    ).toBe('https://platform.deepseek.com/dsh/authorize?state=xyz&theme=dark')
+    expect(
+      buildDesktopPlatformLoginUrl('https://platform.deepseek.com/dsh/authorize?state=xyz&theme=dark', false),
+    ).toBe('https://platform.deepseek.com/dsh/authorize?state=xyz&theme=light')
   })
 })

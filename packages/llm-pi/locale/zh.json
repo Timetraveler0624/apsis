@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Apsis pi-ai 多模型适配器",
+    "description": "基于 @earendil-works/pi-ai 的多提供商 LLM 适配器，支持协议门控目录热刷新与可选自定义凭证扩展。"
+  }
+}

@@ -608,6 +608,16 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
           })
           expect(setActiveRes.status()).toBe(200)
 
+          // Seed one stored memory for `e2e-nova` so the Memories tab is non-empty and renders its search toolbar
+          const seedNovaMemRes = await postMemoryAction({
+            action: 'remember_item',
+            agentId: 'e2e-nova',
+            category: 'facts_and_prefs',
+            text: 'E2E Nova prefers calm Nordic contrast and crisp typography.',
+            pinned: false,
+          })
+          expect(seedNovaMemRes.status()).toBe(200)
+
           await page.reload({ waitUntil: 'domcontentloaded' })
           await waitForApsisReady(page)
 
@@ -673,7 +683,7 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
           await page.waitForFunction(
             () => {
               const img = document.querySelector(
-                '[data-testid="agent-profile-avatar-preview"] img',
+                'img[data-testid="agent-profile-avatar-preview"], [data-testid="agent-profile-avatar-preview"] img',
               ) as HTMLImageElement | null
               return Boolean(img && img.complete && img.naturalWidth > 0)
             },
@@ -689,7 +699,10 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
             state: 'visible',
             timeout: 12_000,
           })
-          await page.locator('[data-testid="user-persona-create-btn"]').click()
+          await page
+            .locator('[data-testid="user-persona-empty-create-btn"], [data-testid="user-persona-create-btn"]')
+            .first()
+            .click()
           await page.locator('[data-testid="user-persona-name-input"]').fill('E2E Reviewer')
           await page.locator('[data-testid="user-persona-slug-input"]').fill('e2e-reviewer')
           await page
@@ -699,6 +712,25 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
 
           const reviewerCard = page.locator('[data-testid="user-persona-card-e2e-reviewer"]')
           await reviewerCard.waitFor({ state: 'visible', timeout: 12_000 })
+          // First created identity defaults to active (`setDefaultOnCreate`); wait for it to settle,
+          // then exercise clear-default -> set-default round-trip cleanly without racing the submit handler.
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-testid="user-persona-card-e2e-reviewer"]')
+                ?.getAttribute('data-active') === 'true',
+            undefined,
+            { timeout: 12_000 },
+          )
+          await page.locator('[data-testid="user-persona-clear-default-btn"]').click()
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('[data-testid="user-persona-card-e2e-reviewer"]')
+                ?.getAttribute('data-active') === 'false',
+            undefined,
+            { timeout: 12_000 },
+          )
           await page.locator('[data-testid="user-persona-set-default-e2e-reviewer"]').click()
           await page.waitForFunction(
             () =>
@@ -753,27 +785,33 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
           )
 
           // -------------------------------------------------------------------
-          // 4c. Live UI: Shared & Maintenance (relocated master switch + bundle export)
+          // 4c. Live UI: Public Memory tab + relocated Settings -> Memory (master switch & bundle export)
           // -------------------------------------------------------------------
           await page.locator('[data-testid="memory-nav-shared"]').click()
           await page.locator('[data-testid="shared-maintenance-view"]').waitFor({
             state: 'visible',
             timeout: 12_000,
           })
-          const masterSwitch = page.locator(
-            '[data-testid="shared-master-switch-card"] [data-testid="memory-page-master-switch"]',
-          )
+
+          // Open Settings -> Memory to exercise the master switch & Advanced Maintenance bundle export
+          await page.locator('[data-apsis-rail-id="settings"]').first().click()
+          await page.locator('[data-apsis-settings-nav-item="memory"]').first().click()
+          await page.locator('[data-apsis-settings-section="memory"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
+
+          const masterSwitch = page.locator('[data-testid="settings-memory-enabled"]')
           await masterSwitch.waitFor({ state: 'visible', timeout: 10_000 })
           expect(await masterSwitch.getAttribute('aria-checked')).toBe('true')
 
-          // Toggle master switch OFF -> verify disabled banner -> toggle back ON
+          // Toggle master switch OFF -> verify -> toggle back ON
           await masterSwitch.click()
           await page.waitForFunction(
             () =>
               document
-                .querySelector('[data-testid="memory-page-master-switch"]')
-                ?.getAttribute('aria-checked') === 'false' &&
-              document.querySelector('[data-testid="memory-page-disabled-banner"]') !== null,
+                .querySelector('[data-testid="settings-memory-enabled"]')
+                ?.getAttribute('aria-checked') === 'false',
             undefined,
             { timeout: 12_000 },
           )
@@ -781,22 +819,29 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
           await page.waitForFunction(
             () =>
               document
-                .querySelector('[data-testid="memory-page-master-switch"]')
-                ?.getAttribute('aria-checked') === 'true' &&
-              document.querySelector('[data-testid="memory-page-disabled-banner"]') === null,
+                .querySelector('[data-testid="settings-memory-enabled"]')
+                ?.getAttribute('aria-checked') === 'true',
             undefined,
             { timeout: 12_000 },
           )
 
-          // Export memory bundle to temp dir outside $DSH_HOME and verify exported files exist
-          await page.locator('[data-testid="memory-bundle-export-dir"]').fill(exportDir)
-          await page.locator('[data-testid="memory-bundle-export-btn"]').click()
-          await page.locator('[data-testid="memory-bundle-export-result"]').waitFor({
+          // Expand Advanced Maintenance disclosure and export memory bundle to temp dir outside $DSH_HOME
+          await page.locator('[data-testid="settings-memory-maintenance-disclosure"]').click()
+          await page.locator('[data-testid="bundle-export-dir-input"]').fill(exportDir)
+          await page.locator('[data-testid="bundle-export-submit-btn"]').click()
+          await page.locator('[data-testid="bundle-export-notice"]').waitFor({
             state: 'visible',
             timeout: 15_000,
           })
           const exportedEntries = readdirSync(exportDir)
           expect(exportedEntries.length).toBeGreaterThan(0)
+
+          // Return to Memory Page via Settings link before verifying `memory-page-close`
+          await page.locator('[data-testid="apsis-settings-open-memory-page"]').click()
+          await page.locator('[data-apsis-memory-page="true"]').waitFor({
+            state: 'visible',
+            timeout: 12_000,
+          })
 
           // -------------------------------------------------------------------
           // 4d. Live UI: Top-right `memory-page-close` button returns cleanly to chat

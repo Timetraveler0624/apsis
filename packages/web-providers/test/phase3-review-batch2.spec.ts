@@ -29,6 +29,7 @@ import {
 import { requestJson } from '../src/http.js'
 import { createDeepSeekNativeDelegate } from '../src/providers/apsis-auto.js'
 import { createClaudeWebSearchProvider } from '../src/providers/model-grounding.js'
+import { readPiAiRouteHints, resolveModelGroundingEndpointAndCredential } from '../src/credentials.js'
 
 class MemoryCredentialProvider extends CredentialProvider {
   private readonly refs = new Map<string, string>()
@@ -890,5 +891,91 @@ describe('Phase 3 Review Batch 2 · @apsis-ai/web-providers hardening regression
       expect((records[0]?.usage as { outputTokens?: number })?.outputTokens).toBe(40)
       expect(records[0]?.extraCostUsd).toBeGreaterThan(0.015)
     }
+  })
+
+  describe('@apsis-ai/llm-pi loader route inheritance (preferring @apsis-ai/llm-pi over legacy dsh-llm-pi-ai)', () => {
+    it('reads custom baseURL, apiKeyEnv, and headers from @apsis-ai/llm-pi and prefers it over @deepseek-ai/dsh-llm-pi-ai', async () => {
+      const ctx = new Context()
+      const creds = new MemoryCredentialProvider(ctx)
+      creds.seedRef('GEMINI_RELAY_KEY', 'relay-secret-key')
+      ctx.provide(
+        'loader',
+        fakeLoader([
+          {
+            name: '@deepseek-ai/dsh-llm-pi-ai',
+            config: {
+              providers: volatile({
+                google: {
+                  apiKeyEnv: 'LEGACY_GEMINI_KEY',
+                  baseURL: 'https://legacy-relay.example/v1beta',
+                },
+              }),
+            },
+          },
+          {
+            name: '@apsis-ai/llm-pi',
+            config: {
+              providers: volatile({
+                google: {
+                  apiKeyEnv: 'GEMINI_RELAY_KEY',
+                  baseURL: 'https://apsis-relay.example/v1beta',
+                  headers: { 'x-relay-tenant': 'apsis' },
+                },
+              }),
+            },
+          },
+        ]) as never,
+      )
+
+      const hints = readPiAiRouteHints(ctx, ['google', 'google-gemini'])
+      expect(hints).toEqual({
+        apiKeyEnv: 'GEMINI_RELAY_KEY',
+        baseURL: 'https://apsis-relay.example/v1beta',
+        headers: { 'x-relay-tenant': 'apsis' },
+      })
+
+      const resolved = await resolveModelGroundingEndpointAndCredential(ctx, {
+        piProviderIds: ['google'],
+        defaultBaseURL: 'https://generativelanguage.googleapis.com/v1beta',
+        defaultEnvRefs: ['GEMINI_API_KEY'],
+        readValue: true,
+      })
+      expect(resolved).toMatchObject({
+        configured: true,
+        baseURL: 'https://apsis-relay.example/v1beta',
+        sourceRef: 'GEMINI_RELAY_KEY',
+        value: 'relay-secret-key',
+        headers: { 'x-relay-tenant': 'apsis' },
+      })
+
+      await ctx.fiber.dispose()
+    })
+
+    it('falls back to legacy @deepseek-ai/dsh-llm-pi-ai loader entry when @apsis-ai/llm-pi is absent', async () => {
+      const ctx = new Context()
+      ctx.provide(
+        'loader',
+        fakeLoader([
+          {
+            name: '@deepseek-ai/dsh-llm-pi-ai',
+            config: {
+              providers: volatile({
+                openai: {
+                  apiKeyEnv: 'CUSTOM_OPENAI_KEY',
+                  baseURL: 'https://legacy-openai.example/v1',
+                },
+              }),
+            },
+          },
+        ]) as never,
+      )
+
+      expect(readPiAiRouteHints(ctx, ['openai'])).toEqual({
+        apiKeyEnv: 'CUSTOM_OPENAI_KEY',
+        baseURL: 'https://legacy-openai.example/v1',
+      })
+
+      await ctx.fiber.dispose()
+    })
   })
 })

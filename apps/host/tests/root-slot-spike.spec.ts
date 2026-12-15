@@ -240,27 +240,12 @@ app.whenReady().then(async () => {
 
 describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)', () => {
   it(
-    'loads @apsis-ai/ui-shell via __ModuleLoader__, mounts all shell slots & Nord --dsw-alias-bg-base, renders native composer and dsh-spotlight with zero errors',
+    'loads @apsis-ai/ui-shell by default via __ModuleLoader__, mounts all shell slots & Nord --dsw-alias-bg-base, renders native composer and dsh-spotlight with zero errors',
     async () => {
-      const patchDir = mkdtempSync(join(tmpdir(), 'apsis-spike-patch-'))
-      const takeoverPatchPath = join(patchDir, 'enable-ui-shell.patch.yml')
-      writeFileSync(
-        takeoverPatchPath,
-        [
-          '- id: ui-layout',
-          '  disabled: true',
-          '- id: apsis-ui-shell',
-          '  disabled: false',
-          '',
-        ].join('\n'),
-        'utf8',
-      )
-
       const host = await bootApsisHost({
         mode: 'clean',
         port: 0,
         openBrowser: false,
-        patchFiles: [takeoverPatchPath],
       })
 
       try {
@@ -285,7 +270,6 @@ describe('Scheme B Root-Slot Takeover Spike (@apsis-ai/ui-shell + dsh-spotlight)
         expect(result.pageErrors).toEqual([])
       } finally {
         await host.stop()
-        await removeDirWithRetry(patchDir)
       }
     },
     90_000,

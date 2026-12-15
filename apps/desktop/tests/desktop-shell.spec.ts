@@ -46,6 +46,10 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
 
       try {
         const result = await new Promise<{
+          mode?: string
+          appUserModelId?: string
+          defaultHotkey?: string | null
+          deepSeekDesktopPlatform?: 'darwin' | 'win32' | null
           hostPid: number
           port: number
           homeDir: string
@@ -87,7 +91,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
             hasIsFullscreen?: boolean
             hasOnFullscreenChange?: boolean
             initialFullscreen?: boolean
-            initial?: { hotkey: string | null; defaultHotkey: string; platform: string }
+            initial?: { hotkey: string | null; defaultHotkey: string | null; platform: string }
             invalidRejected?: boolean
             hasPickDirectory?: boolean
             hasSaveTextFile?: boolean
@@ -106,7 +110,7 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         }>((resolve, reject) => {
           const child = spawn(
             electronBinary,
-            [mainEntryJs, '--mode', 'clean', '--smoke'],
+            [mainEntryJs, '--mode=clean', '--smoke'],
             {
               env: childEnv,
               stdio: ['ignore', 'pipe', 'pipe'],
@@ -144,6 +148,13 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
           })
         })
 
+        const expectedDesktopPlatform =
+          process.platform === 'win32' || process.platform === 'darwin' ? process.platform : null
+
+        expect(result.mode).toBe('clean')
+        expect(result.appUserModelId).toBe('com.apsis.desktop.clean')
+        expect(result.defaultHotkey).toBeNull()
+        expect(result.deepSeekDesktopPlatform).toBe(expectedDesktopPlatform)
         expect(result.port).toBeGreaterThan(0)
         expect(result.appName).toBe('Apsis')
         expect(result.userDataDir).toBe(resolve(userDataDir))
@@ -190,7 +201,8 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
         expect(result.apsisDesktopProbe?.hasIsFullscreen).toBe(true)
         expect(result.apsisDesktopProbe?.hasOnFullscreenChange).toBe(true)
         expect(result.apsisDesktopProbe?.initialFullscreen).toBe(false)
-        expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+S')
+        expect(result.apsisDesktopProbe?.initial?.defaultHotkey).toBeNull()
+        expect(result.apsisDesktopProbe?.initial?.hotkey).toBeNull()
         expect(result.apsisDesktopProbe?.initial?.platform).toBe(process.platform)
         expect(result.apsisDesktopProbe?.invalidRejected).toBe(true)
         expect(result.apsisDesktopProbe?.hasPickDirectory).toBe(true)
@@ -265,5 +277,136 @@ describe('Apsis Electron Desktop Shell End-to-End Lifecycle', () => {
       expect(existsSync(readyInfo.homeDir)).toBe(false)
     },
     60_000,
+  )
+
+  it(
+    'runs isolated prod and dev Desktop instances concurrently on the same machine with distinct AUMID, userData, ports, hotkeys, and desktopPlatform (P0-3)',
+    async () => {
+      const prodHomeDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-dual-prod-home-'))
+      const devHomeDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-dual-dev-home-'))
+      const prodUserDataDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-dual-prod-ud-'))
+      const devUserDataDir = mkdtempSync(join(tmpdir(), 'apsis-desktop-dual-dev-ud-'))
+
+      interface SmokePayload {
+        mode: string
+        appUserModelId: string
+        defaultHotkey: string
+        deepSeekDesktopPlatform: 'darwin' | 'win32' | null
+        hostPid: number
+        port: number
+        homeDir: string
+        userDataDir: string
+        preloadErrors: string[]
+        apsisDesktopProbe?: {
+          exposed: boolean
+          initial?: { defaultHotkey: string }
+        }
+      }
+
+      const runSmokeInstance = (
+        mode: 'prod' | 'dev',
+        homeDir: string,
+        userDataDir: string,
+      ): Promise<SmokePayload> =>
+        new Promise((resolveRun, rejectRun) => {
+          const childEnv: NodeJS.ProcessEnv = {
+            ...process.env,
+            APSIS_NODE_BINARY: process.execPath,
+            APSIS_ISOLATE_AGENTS: '1',
+          }
+          delete childEnv.ELECTRON_RUN_AS_NODE
+
+          const child = spawn(
+            electronBinary,
+            [
+              mainEntryJs,
+              '--mode',
+              mode,
+              '--home',
+              homeDir,
+              '--user-data-dir',
+              userDataDir,
+              '--smoke',
+            ],
+            {
+              env: childEnv,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+            },
+          )
+
+          let stdout = ''
+          let stderr = ''
+          child.stdout.setEncoding('utf8')
+          child.stderr.setEncoding('utf8')
+          child.stdout.on('data', (chunk: string) => {
+            stdout += chunk
+          })
+          child.stderr.on('data', (chunk: string) => {
+            stderr += chunk
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            const marker = '__APSIS_DESKTOP_SMOKE__'
+            const idx = stdout.indexOf(marker)
+            if (code !== 0 || idx === -1) {
+              rejectRun(
+                new Error(
+                  `Desktop ${mode} smoke failed (exit=${String(code)}):\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`,
+                ),
+              )
+              return
+            }
+            const jsonLine = stdout.slice(idx + marker.length).split(/\r?\n/)[0] ?? '{}'
+            resolveRun(JSON.parse(jsonLine) as SmokePayload)
+          })
+        })
+
+      try {
+        const [prodRes, devRes] = await Promise.all([
+          runSmokeInstance('prod', prodHomeDir, prodUserDataDir),
+          runSmokeInstance('dev', devHomeDir, devUserDataDir),
+        ])
+
+        const expectedDesktopPlatform =
+          process.platform === 'win32' || process.platform === 'darwin' ? process.platform : null
+
+        expect(prodRes.mode).toBe('prod')
+        expect(prodRes.appUserModelId).toBe('com.apsis.desktop')
+        expect(prodRes.defaultHotkey).toBe('Alt+Shift+S')
+        expect(prodRes.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+S')
+        expect(prodRes.deepSeekDesktopPlatform).toBe(expectedDesktopPlatform)
+        expect(prodRes.homeDir).toBe(resolve(prodHomeDir))
+        expect(prodRes.userDataDir).toBe(resolve(prodUserDataDir))
+        expect(prodRes.preloadErrors).toEqual([])
+
+        expect(devRes.mode).toBe('dev')
+        expect(devRes.appUserModelId).toBe('com.apsis.desktop.dev')
+        expect(devRes.defaultHotkey).toBe('Alt+Shift+D')
+        expect(devRes.apsisDesktopProbe?.initial?.defaultHotkey).toBe('Alt+Shift+D')
+        expect(devRes.deepSeekDesktopPlatform).toBe(expectedDesktopPlatform)
+        expect(devRes.homeDir).toBe(resolve(devHomeDir))
+        expect(devRes.userDataDir).toBe(resolve(devUserDataDir))
+        expect(devRes.preloadErrors).toEqual([])
+
+        // Zero port / process / data collision between concurrent prod & dev instances
+        expect(prodRes.port).toBeGreaterThan(0)
+        expect(devRes.port).toBeGreaterThan(0)
+        expect(prodRes.port).not.toBe(devRes.port)
+        expect(prodRes.hostPid).not.toBe(devRes.hostPid)
+
+        await new Promise(r => setTimeout(r, 250))
+        expect(isPidAlive(prodRes.hostPid)).toBe(false)
+        expect(isPidAlive(devRes.hostPid)).toBe(false)
+      } finally {
+        await Promise.all([
+          removeDirWithRetry(prodHomeDir),
+          removeDirWithRetry(devHomeDir),
+          removeDirWithRetry(prodUserDataDir),
+          removeDirWithRetry(devUserDataDir),
+        ])
+      }
+    },
+    120_000,
   )
 })

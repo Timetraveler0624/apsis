@@ -241,6 +241,42 @@
     color: var(--apsis-warm);
   }
 
+  /* Quiet right-sidebar quick-entry icon buttons (Files & Terminal): frameless at rest,
+   * respecting UX-0 transparent top bar with zero noisy pill chrome. */
+  .sidebarQuickBtn {
+    color: var(--apsis-text-muted);
+    padding: var(--apsis-space-1);
+    width: var(--apsis-wing-tab-h);
+    height: var(--apsis-wing-tab-h);
+    justify-content: center;
+  }
+
+  .sidebarQuickBtn .smallIcon {
+    color: currentColor;
+  }
+
+  .sidebarQuickBtn:hover:not([aria-disabled='true']) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .sidebarQuickBtn[aria-pressed='true'] {
+    background: var(--apsis-selected);
+    color: var(--apsis-text-strong);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  }
+
+  .sidebarQuickBtn[aria-pressed='true']:hover:not([aria-disabled='true']) {
+    background: var(--apsis-selected-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .sidebarQuickBtn[aria-disabled='true'] {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: not-allowed;
+    color: var(--apsis-text-faint);
+  }
+
   .statusDot {
     width: var(--apsis-step-dot);
     height: var(--apsis-step-dot);

@@ -1012,6 +1012,21 @@
   --apsis-atlas-toast-pad:           6px 13px;
   --apsis-atlas-zoom-dur:            340ms;
   --apsis-atlas-zoom-ease:           cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* ── 原生右侧终端与工作区文件树（ui-sidebar-terminal / ui-sidebar-files / ui-dockkit）── */
+  /* 终端背景与前景必须保持不透明十六进制原色，供 xterm minimumContrastRatio 与 terminal-cursor RGB 通道求值。 */
+  --apsis-terminal-bg:               var(--apsis-p-deep);
+  --apsis-terminal-fg:               var(--apsis-p-ink);
+  --apsis-terminal-frame-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+  --apsis-terminal-focus-ring:       inset 0 0 0 var(--apsis-line-width) var(--apsis-focus-ring);
+  --apsis-files-header-h:            38px;
+  --apsis-files-indent-offset:       12px;
+  --apsis-files-indent-pad:          8px;
+  --apsis-files-guide-line:          color-mix(in srgb, var(--apsis-p-light) 8%, transparent);
+  --apsis-files-match-bg:            color-mix(in srgb, var(--apsis-p-warm) 16%, transparent);
+  --apsis-files-popover-fill:        color-mix(in srgb, var(--apsis-surface-2) 88%, var(--apsis-p-shade) 12%);
+  --apsis-files-popover-filter:      blur(14px) saturate(1.22);
+  --apsis-scrollbar-size:            6px;
 }
 
 /* Electron 无边框沉浸顶栏（W-04）：仅在桌面无边框非全屏下激活 36px 顶部透明安全带，

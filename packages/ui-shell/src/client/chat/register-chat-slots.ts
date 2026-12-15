@@ -29,6 +29,10 @@ import { createApsisContextNodeSlot } from './MemoryRecallNode.js'
 import { createApsisTurnProcessSlot } from './TurnProcessNode.js'
 import { createApsisTurnTriggerNodeSlot } from './TriggerWakeNode.js'
 import {
+  createApsisHistoryLookupToolViewSlot,
+  SESSION_HISTORY_LOOKUP_TOOL_NAME,
+} from './HistoryLookupToolRow.js'
+import {
   registerBtwInputTrigger,
   type BtwInputTriggerContextLike,
 } from './register-btw-trigger.js'
@@ -56,6 +60,7 @@ export interface Batch1SlotRegistryLike {
 
 export interface Batch1ChatSlotContextLike extends ApsisServiceLookupLike {
   readonly slots: Batch1SlotRegistryLike
+  readonly on?: (event: string, listener: () => void) => () => void
 }
 
 export type ResolveShellTranslate = (
@@ -278,6 +283,7 @@ export function registerBatch1ChatSlots(
   options?: {
     readonly onMinimizeToAtlas?: (sessionId: string) => void
     readonly draftStore?: ApsisDraftStore
+    readonly subscribeRightbarState?: (listener: () => void) => () => void
   },
 ): () => void {
   const getClients = () => readApsisClients(ctx)
@@ -286,7 +292,11 @@ export function registerBatch1ChatSlots(
     hooks,
     getClients,
     resolveT,
+    ctx,
     ...(options?.onMinimizeToAtlas ? { onMinimizeToAtlas: options.onMinimizeToAtlas } : {}),
+    ...(options?.subscribeRightbarState
+      ? { subscribeRightbarState: options.subscribeRightbarState }
+      : {}),
   }
 
   const ApsisHeaderAgentSlot = createApsisHeaderAgentSlot(headerDeps)
@@ -486,5 +496,39 @@ export function registerStep5bChatSlots(
     disposed = true
     disposeBtwInput()
     disposeTriggerNode()
+  }
+}
+
+/**
+ * Registers the restrained keyed `tool.call.toolview` renderer for `session_history_lookup`
+ * (`@apsis-ai/core-infra/session-history-lookup`) with zero hard coupling to `ui-tool`.
+ */
+export function registerHistoryLookupToolView(
+  ctx: Batch1ChatSlotContextLike,
+  resolveT: ResolveShellTranslate,
+): () => void {
+  const HistoryLookupSlot = createApsisHistoryLookupToolViewSlot(resolveT)
+
+  const doRegister = (): (() => void) =>
+    ctx.slots.register(
+      {
+        name: 'tool.call.toolview',
+        key: SESSION_HISTORY_LOOKUP_TOOL_NAME,
+        priority: -10,
+        locale: APSIS_SHELL_LOCALE_NS,
+      },
+      HistoryLookupSlot as (props: never) => ReactNode,
+    )
+
+  const dispose =
+    typeof ctx.slots.inject === 'function'
+      ? ctx.slots.inject('tool.call.toolview', doRegister)
+      : doRegister()
+
+  let disposed = false
+  return () => {
+    if (disposed) return
+    disposed = true
+    dispose()
   }
 }

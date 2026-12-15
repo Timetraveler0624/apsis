@@ -24,6 +24,8 @@
                 name: '@apsis-ai/core-infra/compaction'
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
+          - id: tool-session-history-lookup
+            name: '@apsis-ai/core-infra/session-history-lookup'
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-web

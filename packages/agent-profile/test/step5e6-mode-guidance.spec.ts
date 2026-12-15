@@ -101,6 +101,7 @@ describe('Step 5E-6: Orthogonal Mode Guidance, Noise Cleanup, Freezing & Subagen
   it('excludes `present` from APSIS_CHAT_ALLOWED_TOOL_NAMES and trims present guidance cleanly', () => {
     expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('present')).toBe(false)
     expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('ask_user_question')).toBe(true)
+    expect(APSIS_CHAT_ALLOWED_TOOL_NAMES.has('session_history_lookup')).toBe(true)
 
     const sample =
       'Prefer showing the primary results within your final response alongside a brief explanation. ' +

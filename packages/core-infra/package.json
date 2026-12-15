@@ -19,6 +19,10 @@
       "types": "./lib/compaction.d.ts",
       "default": "./lib/compaction.js"
     },
+    "./session-history-lookup": {
+      "types": "./lib/session-history-lookup.d.ts",
+      "default": "./lib/session-history-lookup.js"
+    },
     "./client": {
       "browser": "./lib/client.browser.js",
       "default": "./lib/client.browser.js"

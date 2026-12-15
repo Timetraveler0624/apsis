@@ -1329,3 +1329,353 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
 ) {
   -webkit-app-region: no-drag;
 }
+
+/* 30. Native DSH right-sidebar `ui-dockkit` tab strip, tabs, split dividers, floating panes,
+ *     and guide cards frosted-glass polish (`ui-dockkit/src/components/TabPanel.tsx:297-462`,
+ *     `FloatLayer.tsx:324-384`, `TabLayout.tsx:156-159`, `dockkit.module.css:40-260`,
+ *     `ui-sidebar-terminal/src/client/TerminalGuide.module.css:1-12`). */
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-strip],
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-float-grip] {
+  background: transparent;
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab] {
+  color: var(--apsis-text-muted);
+  border-radius: var(--apsis-radius-sm);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab]:not([data-dockkit-tab-quiet]):hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-tab][aria-selected='true']:not([data-dockkit-tab-quiet]) {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :is(
+  [data-dockkit-tab],
+  [data-dockkit-add-tab],
+  [data-dockkit-split-button],
+  [data-sidebar-right-mode],
+  [data-sidebar-right-toggle]
+):focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-divider] {
+  background: var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-float] {
+  background: var(--apsis-files-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-files-popover-filter);
+  backdrop-filter: var(--apsis-files-popover-filter);
+  border-radius: var(--apsis-radius-lg);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-apsis-slot='rightbar'] [data-dockkit-float] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+[data-apsis-root-shell] [data-sidebar-right-guide-entry] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-md);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-sidebar-right-guide-entry]:hover {
+  background: var(--apsis-hover);
+  border-color: var(--apsis-line-2);
+}
+
+/* 31. Native DSH right-sidebar terminal (`ui-sidebar-terminal`) frosted-glass chrome, opaque
+ *     hex-backed xterm viewport (preserving xterm contrast & cursor channel math across all 10
+ *     themes and rainy-night / morning-light backdrops), scrollbars, focus ring, and rename input
+ *     (`ui-sidebar-terminal/src/client/terminal.tsx`, `terminal.module.css:1-19`,
+ *     `TerminalTitle.module.css:1-3`). */
+[data-apsis-root-shell] [data-sidebar-terminal] {
+  background: transparent;
+  color: var(--apsis-terminal-fg);
+  font-family: var(--apsis-font-sans);
+  padding: var(--apsis-space-2);
+  gap: var(--apsis-space-2);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] > div:has(> .xterm) {
+  background: var(--apsis-terminal-bg);
+  color: var(--apsis-terminal-fg);
+  border-radius: var(--apsis-radius-md);
+  box-shadow: var(--apsis-terminal-frame-ring);
+  padding: var(--apsis-space-2);
+  transition: box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] > div:has(> .xterm):focus-within {
+  box-shadow: var(--apsis-terminal-focus-ring);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport {
+  background: var(--apsis-terminal-bg);
+  scrollbar-width: thin;
+  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport::-webkit-scrollbar {
+  width: var(--apsis-scrollbar-size);
+  height: var(--apsis-scrollbar-size);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--apsis-scrollbar);
+  border-radius: var(--apsis-radius-full);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] .xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: var(--apsis-scrollbar-hover);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] [role='status'] {
+  background: var(--apsis-fill-1);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] [role='alert'] {
+  background: var(--apsis-danger-fill);
+  box-shadow: var(--apsis-danger-ring);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-danger);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] button {
+  border-radius: var(--apsis-radius-sm);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-sidebar-terminal] button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :is([data-dockkit-tab], [data-dockkit-float-title]) input {
+  background: var(--apsis-fill-2);
+  color: var(--apsis-text-strong);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-xs);
+}
+
+[data-apsis-root-shell] [data-apsis-slot='rightbar'] :is([data-dockkit-tab], [data-dockkit-float-title]) input:focus-visible {
+  border-color: var(--apsis-focus-ring);
+  outline: none;
+}
+
+/* 32. Native DSH right-sidebar workspace file tree (`ui-sidebar-files`) frosted-glass styling:
+ *     removes opaque base slab in whole-page mode, polishes side-by-side navigator & search
+ *     settings popovers, upgrades 0.5px hairlines to `--apsis-line-width`, adds subtle directory
+ *     indentation guides, active/hover row states, search highlights, and thin scrollbars
+ *     (`ui-sidebar-files/src/client/FilesBody.tsx`, `FileNavigator.tsx`, `FileTree.tsx`,
+ *     `SearchSettings.tsx`, `FilesBody.module.css:1-534`, `FileTree.module.css:1-119`). */
+[data-apsis-root-shell] [data-files-page],
+[data-apsis-root-shell] [data-files-state='no-workspace'] {
+  background: transparent;
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+[data-apsis-root-shell] [data-files-state='no-workspace'] {
+  color: var(--apsis-text-muted);
+  padding: var(--apsis-space-5) var(--apsis-space-4);
+}
+
+[data-apsis-root-shell] [data-files-page] > div:has(> [data-files-path]) {
+  min-height: var(--apsis-files-header-h);
+  background: var(--apsis-fill-1);
+  border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-files-navigator]:not([data-files-navigator-mode]) {
+  background: transparent;
+  border-left: 0;
+}
+
+[data-apsis-root-shell] [data-files-navigator][data-files-navigator-mode] {
+  background: var(--apsis-files-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-files-popover-filter);
+  backdrop-filter: var(--apsis-files-popover-filter);
+  border: 0;
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-files-navigator][data-files-navigator-mode] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+[data-apsis-root-shell] [data-files-navigator] div:has(> [data-files-search]) {
+  background: var(--apsis-fill-2);
+  border: var(--apsis-line-width) solid var(--apsis-line-2);
+  border-radius: var(--apsis-radius-sm);
+  transition:
+    border-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-files-navigator] div:has(> [data-files-search]):focus-within {
+  border-color: var(--apsis-line-3);
+  box-shadow: 0 0 0 var(--apsis-line-width) var(--apsis-focus-ring);
+}
+
+[data-apsis-root-shell] [data-files-search] {
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] [data-files-search]::placeholder {
+  color: var(--apsis-text-faint);
+}
+
+[data-apsis-root-shell] :is(
+  [data-files-reload],
+  [data-files-search-toggle],
+  [data-files-search-settings-toggle],
+  [data-files-show-hidden],
+  [data-files-search-clear],
+  [data-files-navigator-toggle]
+) {
+  color: var(--apsis-text-muted);
+  border-radius: var(--apsis-radius-sm);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] :is(
+  [data-files-reload],
+  [data-files-search-toggle],
+  [data-files-search-settings-toggle],
+  [data-files-show-hidden],
+  [data-files-search-clear],
+  [data-files-navigator-toggle]
+):hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text);
+}
+
+[data-apsis-root-shell] :is(
+  [data-files-reload],
+  [data-files-search-toggle],
+  [data-files-search-settings-toggle],
+  [data-files-show-hidden],
+  [data-files-search-clear],
+  [data-files-navigator-toggle]
+):is([aria-pressed='true'], [aria-expanded='true']) {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] :is(
+  [data-files-reload],
+  [data-files-search-toggle],
+  [data-files-search-settings-toggle],
+  [data-files-show-hidden],
+  [data-files-search-clear],
+  [data-files-navigator-toggle]
+):focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+[data-apsis-root-shell] [data-files-search-settings] {
+  background: var(--apsis-files-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-files-popover-filter);
+  backdrop-filter: var(--apsis-files-popover-filter);
+  border-radius: var(--apsis-radius-md);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-files-search-settings] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+[data-apsis-root-shell] [data-files-search-settings] [data-files-rule] {
+  border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+}
+
+[data-apsis-root-shell] [data-files-body] {
+  scrollbar-width: thin;
+  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+[data-apsis-root-shell] [data-files-body]::-webkit-scrollbar {
+  width: var(--apsis-scrollbar-size);
+  height: var(--apsis-scrollbar-size);
+}
+
+[data-apsis-root-shell] [data-files-body]::-webkit-scrollbar-thumb {
+  background: var(--apsis-scrollbar);
+  border-radius: var(--apsis-radius-full);
+}
+
+[data-apsis-root-shell] [data-files-body]::-webkit-scrollbar-thumb:hover {
+  background: var(--apsis-scrollbar-hover);
+}
+
+[data-apsis-root-shell] [data-files-entry='directory'] > ul {
+  margin-left: var(--apsis-files-indent-offset);
+  padding-left: var(--apsis-files-indent-pad);
+  border-left: var(--apsis-line-width) solid var(--apsis-files-guide-line);
+}
+
+[data-apsis-root-shell] [data-files-entry] > div {
+  border-radius: var(--apsis-radius-sm);
+  transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-files-entry] > div:hover {
+  background: var(--apsis-hover);
+}
+
+[data-apsis-root-shell] [data-files-entry] > div > button {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-dim);
+}
+
+[data-apsis-root-shell] [data-files-entry] > div > button:hover {
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-files-entry='file'] > div > button[aria-current='true'] {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2);
+}
+
+[data-apsis-root-shell] [data-files-entry] > div > button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+[data-apsis-root-shell] [data-files-entry] mark {
+  color: var(--apsis-warm);
+  background: var(--apsis-files-match-bg);
+  border-radius: var(--apsis-radius-xs);
+}

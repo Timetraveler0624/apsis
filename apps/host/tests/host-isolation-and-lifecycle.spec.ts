@@ -233,13 +233,22 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const apsisPluginIds = extractPresetPluginIds(apsisYaml).slice(1)
     const apsisTaskPluginIds = extractPresetPluginIds(apsisTaskYaml).slice(1)
     const upstreamStandardIds = extractPresetPluginIds(upstreamStandardYaml).slice(1)
-    expect(apsisPluginIds).toEqual(upstreamStandardIds)
+    expect(apsisPluginIds).toContain('tool-session-history-lookup')
+    expect(apsisPluginIds.filter(id => id !== 'tool-session-history-lookup')).toEqual(upstreamStandardIds)
     expect(apsisTaskPluginIds).toContain('tool-apsis-browser')
-    expect(apsisTaskPluginIds.filter(id => id !== 'tool-apsis-browser')).toEqual(upstreamStandardIds)
+    expect(apsisTaskPluginIds).toContain('tool-session-history-lookup')
+    expect(
+      apsisTaskPluginIds.filter(
+        id => id !== 'tool-apsis-browser' && id !== 'tool-session-history-lookup',
+      ),
+    ).toEqual(upstreamStandardIds)
 
     const apsisCreatorPluginIds = extractPresetPluginIds(apsisCreatorYaml).slice(1)
     const upstreamCordisIds = extractPresetPluginIds(upstreamCordisYaml).slice(1)
-    expect(apsisCreatorPluginIds).toEqual(upstreamCordisIds)
+    expect(apsisCreatorPluginIds).toContain('tool-session-history-lookup')
+    expect(apsisCreatorPluginIds.filter(id => id !== 'tool-session-history-lookup')).toEqual(
+      upstreamCordisIds,
+    )
 
     // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/plan/browser plugins
     const chatPluginIds = extractPresetPluginIds(apsisChatYaml).slice(1)
@@ -251,6 +260,7 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     expect(chatPluginIds).not.toContain('tool-apsis-browser')
     expect(chatPluginIds).not.toContain('present')
     expect(chatPluginIds).toContain('tool-web')
+    expect(chatPluginIds).toContain('tool-session-history-lookup')
     expect(chatPluginIds).toContain('apsis-chat-skills')
 
     // Verify protocol-critical plan-mode clauses were not accidentally summarized away

@@ -85,6 +85,8 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
+          - id: tool-session-history-lookup
+            name: '@apsis-ai/core-infra/session-history-lookup'
           - id: delegation
             name: cordis:group
             group: true

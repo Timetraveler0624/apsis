@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from 'react'
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
+import { resolveKnownToolDisplayLabel } from '../chat/process-model.js'
 import {
   closeBtwCard,
   getBtwBranchesForParent,
@@ -287,7 +288,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
               )
             }
             if (item.role === 'tool') {
-              const toolLabel = item.toolName || 'tool'
+              const toolLabel = resolveKnownToolDisplayLabel(item.toolName, t) || 'tool'
               const text =
                 item.toolStatus === 'error'
                   ? t('btw.card.toolError', { tool: toolLabel })

@@ -22,6 +22,7 @@ export interface ProcessStepClassification {
 }
 
 const THINKING_KINDS = new Set(['reasoning', 'thinking', 'thought', 'cot'])
+const HISTORY_LOOKUP_TOOL_NAMES = new Set(['session_history_lookup'])
 const SEARCH_TOOL_NAMES = new Set(['web_search', 'websearch', 'search_web', 'web-search'])
 const FETCH_TOOL_NAMES = new Set(['web_fetch', 'webfetch', 'fetch_web', 'web-fetch'])
 const READ_FILE_TOOL_NAMES = new Set([
@@ -71,6 +72,15 @@ export function classifyProcessStep(
     }
   }
 
+  if (HISTORY_LOOKUP_TOOL_NAMES.has(normalizedTool) || normalizedKind === 'session_history_lookup') {
+    return {
+      category: 'search',
+      orbState: 'searching',
+      runningLabelKey: 'chat.process.step.historyLookup',
+      settledLabelKey: 'chat.process.step.historyLookup',
+    }
+  }
+
   if (SEARCH_TOOL_NAMES.has(normalizedTool) || normalizedKind === 'web_search' || normalizedKind === 'search') {
     return {
       category: 'search',
@@ -113,6 +123,23 @@ export function classifyProcessStep(
     runningLabelKey: 'chat.process.step.tool',
     settledLabelKey: 'chat.process.step.tool',
   }
+}
+
+/**
+ * Resolves a localized human-readable label for known Apsis wire tool names
+ * (e.g. `session_history_lookup`), falling back to the raw trimmed name for unknown tools.
+ */
+export function resolveKnownToolDisplayLabel(
+  toolName: string | null | undefined,
+  t: ShellTranslate,
+): string {
+  const raw = typeof toolName === 'string' ? toolName.trim() : ''
+  if (!raw) return ''
+  const normalized = raw.toLowerCase()
+  if (HISTORY_LOOKUP_TOOL_NAMES.has(normalized)) {
+    return t('chat.tool.historyLookup.title')
+  }
+  return raw
 }
 
 // ---------------------------------------------------------------------------

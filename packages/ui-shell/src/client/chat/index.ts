@@ -118,6 +118,7 @@ export {
   extractRecallPreviewsFromContent,
   formatProcessDuration,
   parseMemoryRecallSource,
+  resolveKnownToolDisplayLabel,
   resolveProcessPresentation,
   toggleExpandedStepId,
   type BuildProcessSummaryInput,
@@ -148,6 +149,7 @@ export {
   type ApsisHeaderMemoryControlProps,
   type ApsisHeaderStatusUtilitiesProps,
   type HeaderSlotFactoryDeps,
+  type SidebarQuickActionsUiProps,
   type SessionMemoryControllerState,
   type SessionSlotRuntimeProps,
 } from './HeaderWidgets.js'
@@ -213,12 +215,27 @@ export {
   DSH_CONTENT_WIDTH_STORAGE_KEY,
   installWidthHandleSeedBridge,
   registerBatch1ChatSlots,
+  registerHistoryLookupToolView,
   registerStep5bChatSlots,
   type Batch1ChatSlotContextLike,
   type Batch1SlotRegisterOptions,
   type Batch1SlotRegistryLike,
   type ResolveShellTranslate,
 } from './register-chat-slots.js'
+
+export {
+  ApsisHistoryLookupRow,
+  buildHistoryLookupRowModel,
+  createApsisHistoryLookupToolViewSlot,
+  SESSION_HISTORY_LOOKUP_TOOL_NAME,
+  type ApsisHistoryLookupRowProps,
+  type HistoryLookupRowModel,
+  type HistoryLookupRowState,
+  type HistoryLookupToolArgsViewLike,
+  type HistoryLookupToolBlockLike,
+  type HistoryLookupToolContentBlockLike,
+  type HistoryLookupToolViewProps,
+} from './HistoryLookupToolRow.js'
 
 export {
   ApsisTriggerWakeDivider,

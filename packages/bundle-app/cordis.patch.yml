@@ -28,6 +28,22 @@
   config:
     desktopPlatform: !!js "(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') && ['darwin', 'win32'].includes(process.platform) ? process.platform : null"
 
+# Fix Office managed runtime gating for the `'apsis'` profile: upstream `dsh-web-app` gates
+# `workspace-dependencies` and `skill-office.pythonEnvironment` on `ctx.get('profileContext')?.name === 'desktop'`,
+# which is always false under Apsis. Enable `workspace-dependencies` and select `'workspace-dependencies'`
+# whenever running in desktop mode (`APSIS_DESKTOP_SHELL === '1'` or `profileContext.name === 'desktop'`)
+# with a trimmed absolute `DSH_PRIMARY_RUNTIME` path (`node:path.isAbsolute`), and cleanly disable / fall back
+# to `'user'` when unset, empty, whitespace-only, relative, or outside desktop mode.
+- id: workspace-dependencies
+  disabled: !!js "!(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') || !process.getBuiltinModule('node:path').isAbsolute(process.env.DSH_PRIMARY_RUNTIME?.trim() ?? '')"
+  config:
+    source: !!js "process.getBuiltinModule('node:path').isAbsolute(process.env.DSH_PRIMARY_RUNTIME?.trim() ?? '') ? process.env.DSH_PRIMARY_RUNTIME?.trim() : undefined"
+    root: !!js dshHomePath('dsh-runtimes', 'dsh-primary-runtime')
+
+- id: skill-office
+  config:
+    pythonEnvironment: !!js "(process.env.APSIS_DESKTOP_SHELL === '1' || ctx.get('profileContext')?.name === 'desktop') && process.getBuiltinModule('node:path').isAbsolute(process.env.DSH_PRIMARY_RUNTIME?.trim() ?? '') ? 'workspace-dependencies' : 'user'"
+
 # P0-1: Default fresh installations to Apsis's self-built UI (`apsis-ui-shell`), disabling upstream
 # native `ui-layout` while preserving the one-click hot-switch back to native UI (`@apsis-ai/core-infra`).
 - id: ui-layout

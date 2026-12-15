@@ -50,6 +50,7 @@ import {
   readApsisClients,
   readLiveSessionBlank,
   registerBatch1ChatSlots,
+  registerHistoryLookupToolView,
   registerStep5bChatSlots,
   type ApsisTriggersSnapshotLike,
 } from './chat/index.js'
@@ -1155,6 +1156,23 @@ export function apply(ctx: ClientContextLike): void {
   // 3. Layout service, 6-passthrough-slot indirection for per-slot ErrorBoundary reload, & shortcuts.
   // Shared minimize-to-Atlas bridge connecting fullscreen single-chat & Lounge headers back to Star Atlas.
   const atlasMinimizeBridge = createAtlasMinimizeBridge()
+  // Lightweight rightbar visibility bridge so top-bar quick entries refresh on expand/collapse.
+  const rightbarStateListeners = new Set<() => void>()
+  const subscribeRightbarState = (listener: () => void): (() => void) => {
+    rightbarStateListeners.add(listener)
+    return () => {
+      rightbarStateListeners.delete(listener)
+    }
+  }
+  const notifyRightbarState = (): void => {
+    for (const listener of [...rightbarStateListeners]) {
+      try {
+        listener()
+      } catch {
+        // Isolate subscriber errors.
+      }
+    }
+  }
   // Shared persistent draft store coordinating single-chat, Home (partner × workspace), Lounge & Star Atlas (`W-10`).
   const draftStore = createApsisDraftStore()
   ctx.effect(() => () => {
@@ -1173,6 +1191,19 @@ export function apply(ctx: ClientContextLike): void {
     const layoutStore = createApsisLayoutStore({
       spatialRailEnabled: true,
       initialPosture,
+    })
+    let lastRightbarShown = layoutStore.getState().rightbarShown
+    let lastRightbarFullscreen = layoutStore.getState().rightbarFullscreen
+    const disposeRightbarStateNotify = layoutStore.state.subscribe(() => {
+      const next = layoutStore.getState()
+      if (
+        next.rightbarShown !== lastRightbarShown ||
+        next.rightbarFullscreen !== lastRightbarFullscreen
+      ) {
+        lastRightbarShown = next.rightbarShown
+        lastRightbarFullscreen = next.rightbarFullscreen
+        notifyRightbarState()
+      }
     })
     const crashStore = createCrashStore()
     let navAbort = new AbortController()
@@ -2170,6 +2201,7 @@ export function apply(ctx: ClientContextLike): void {
       disposePrismSlots()
       disposeRightWing()
       disposeHeroFrame()
+      disposeRightbarStateNotify()
       if (typeof window !== 'undefined') {
         window.removeEventListener('keydown', onFallbackKeyDown)
       }
@@ -2228,9 +2260,12 @@ export function apply(ctx: ClientContextLike): void {
       onMinimizeToAtlas: sessionId =>
         atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: false }),
       draftStore,
+      subscribeRightbarState,
     })
     const disposeStep5bSlots = registerStep5bChatSlots(ctx, resolveChatT)
+    const disposeHistoryLookupToolView = registerHistoryLookupToolView(ctx, resolveChatT)
     return () => {
+      disposeHistoryLookupToolView()
       disposeStep5bSlots()
       disposeChatSlots()
       cleanupMetalFxStyleResidue()

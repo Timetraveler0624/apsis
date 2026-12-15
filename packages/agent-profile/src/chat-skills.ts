@@ -30,6 +30,7 @@ export const inject = ['tools']
  * - Memory tools: `memory_search`, `memory_remember`, `memory_read_origin`
  * - Web tools: `web_search`, `web_fetch`
  * - Conversational UI tools: `ask_user_question`
+ * - Current-session compacted history lookup: `session_history_lookup`
  * - Opt-in allowlisted conversational skills: `skill` (further gated by frozen `chatAllowedSkills`)
  * - Background heartbeat/trigger self-control: `trigger_control` (safe no-op outside trigger-owned sessions)
  */
@@ -40,6 +41,7 @@ export const APSIS_CHAT_ALLOWED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'web_search',
   'web_fetch',
   'ask_user_question',
+  'session_history_lookup',
   'skill',
   'trigger_control',
 ])

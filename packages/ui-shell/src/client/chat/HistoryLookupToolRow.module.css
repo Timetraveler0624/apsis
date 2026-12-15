@@ -1,0 +1,168 @@
+@layer apsis-base {
+  .root {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-ui);
+  }
+
+  .headerBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0 var(--apsis-space-1);
+    width: 100%;
+    min-width: 0;
+    min-height: var(--apsis-process-row-h);
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-chip-gap);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    font: inherit;
+    text-align: left;
+    border-radius: var(--apsis-radius-sm);
+    cursor: default;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .headerBtn[data-expandable='true'] {
+    cursor: pointer;
+  }
+
+  .headerBtn[data-expandable='true']:hover {
+    background: var(--apsis-hover);
+    color: var(--apsis-text);
+  }
+
+  .headerBtn:focus-visible,
+  .inspectBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .icon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    flex: none;
+    display: block;
+    color: var(--apsis-text-faint);
+  }
+
+  .headerBtn[data-expandable='true']:hover .icon {
+    color: var(--apsis-text-dim);
+  }
+
+  .title {
+    flex: none;
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-dim);
+    white-space: nowrap;
+  }
+
+  .sep {
+    flex: none;
+    color: var(--apsis-text-faint);
+    user-select: none;
+  }
+
+  .summary {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--apsis-text-muted);
+  }
+
+  .summaryError {
+    color: var(--apsis-danger);
+  }
+
+  .summaryStopped {
+    color: var(--apsis-warn);
+  }
+
+  .chevron {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    flex: none;
+    color: var(--apsis-text-faint);
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .chevronOpen {
+    transform: rotate(90deg);
+  }
+
+  .body {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    margin: var(--apsis-space-1) 0 var(--apsis-space-1) var(--apsis-space-2);
+    padding: var(--apsis-space-1) 0 var(--apsis-space-1) var(--apsis-space-3);
+    border-left: var(--apsis-line-width) solid var(--apsis-line-1);
+    animation: apsisDisclosureReveal var(--apsis-disclosure-dur) var(--apsis-ease-out);
+  }
+
+  .section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+  }
+
+  .sectionLabel {
+    font-size: var(--apsis-type-xs);
+    font-weight: var(--apsis-weight-medium);
+    letter-spacing: var(--apsis-tracking-label);
+    color: var(--apsis-text-faint);
+  }
+
+  .codeText {
+    margin: 0;
+    padding: 0;
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: var(--apsis-atlas-popover-max-h);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .codeTextError {
+    color: var(--apsis-danger);
+  }
+
+  .inspectBtn {
+    align-self: flex-start;
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-chip-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-2);
+    color: var(--apsis-text-dim);
+    font-family: var(--apsis-font-sans);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-tight);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .inspectBtn:hover {
+    background: var(--apsis-fill-3);
+    color: var(--apsis-text);
+  }
+}

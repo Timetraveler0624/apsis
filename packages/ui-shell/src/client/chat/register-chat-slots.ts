@@ -60,7 +60,6 @@ export interface Batch1SlotRegistryLike {
 
 export interface Batch1ChatSlotContextLike extends ApsisServiceLookupLike {
   readonly slots: Batch1SlotRegistryLike
-  readonly on?: (event: string, listener: () => void) => () => void
 }
 
 export type ResolveShellTranslate = (
@@ -283,7 +282,6 @@ export function registerBatch1ChatSlots(
   options?: {
     readonly onMinimizeToAtlas?: (sessionId: string) => void
     readonly draftStore?: ApsisDraftStore
-    readonly subscribeRightbarState?: (listener: () => void) => () => void
   },
 ): () => void {
   const getClients = () => readApsisClients(ctx)
@@ -292,11 +290,7 @@ export function registerBatch1ChatSlots(
     hooks,
     getClients,
     resolveT,
-    ctx,
     ...(options?.onMinimizeToAtlas ? { onMinimizeToAtlas: options.onMinimizeToAtlas } : {}),
-    ...(options?.subscribeRightbarState
-      ? { subscribeRightbarState: options.subscribeRightbarState }
-      : {}),
   }
 
   const ApsisHeaderAgentSlot = createApsisHeaderAgentSlot(headerDeps)

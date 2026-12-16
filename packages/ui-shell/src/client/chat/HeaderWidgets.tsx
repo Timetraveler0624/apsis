@@ -35,29 +35,14 @@ import {
   subscribeSessionMemorySync,
   type ApsisAgentProfileSummaryLike,
   type ApsisClientsBundle,
-  type ApsisServiceLookupLike,
   type ApsisSessionMemoryMode,
   type ApsisSessionModeKind,
   type ApsisStoreHooks,
-  type HostObservable,
   type ResolvedBackgroundActivityView,
   type ResolvedSessionAgentView,
   type ResolvedSessionMemoryView,
   type ResolvedWebStatusView,
 } from './apsis-stores.js'
-import {
-  buildFilesQuickTooltip,
-  buildTerminalQuickTooltip,
-  openOrFocusSidebarFiles,
-  openOrFocusSidebarTerminal,
-  resolveSessionCwd,
-  resolveSidebarQuickActionsState,
-  subscribeSidebarRightLayout,
-  type SessionCwdRecordLike,
-  type SidebarQuickActionServiceLike,
-  type SidebarQuickActionsState,
-  type SidebarShortcutsServiceLike,
-} from '../wing/sidebar-quick-actions.js'
 import { formatBackgroundTaskLabel } from './background-task-policy.js'
 import styles from './HeaderWidgets.module.css'
 
@@ -168,37 +153,6 @@ const MINIMIZE_TO_ATLAS_ICON = (
     aria-hidden="true"
   >
     <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7" />
-  </svg>
-)
-
-const FILES_QUICK_ICON = (
-  <svg
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.4"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    className={styles.smallIcon}
-    aria-hidden="true"
-  >
-    <path d="M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.9l1.35 1.5h4.75a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25H3.5a1.25 1.25 0 0 1-1.25-1.25v-7.5Z" />
-  </svg>
-)
-
-const TERMINAL_QUICK_ICON = (
-  <svg
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.4"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    className={styles.smallIcon}
-    aria-hidden="true"
-  >
-    <rect x="2" y="2.75" width="12" height="10.5" rx="1.75" />
-    <path d="m4.75 6.25 2.25 1.75-2.25 1.75M8.5 9.75h2.75" />
   </svg>
 )
 
@@ -338,16 +292,7 @@ export function resolveMemoryLockMessage(
 
 export interface SessionSlotRuntimeProps {
   readonly sessionId?: string
-  readonly useSession?: <R>(
-    selector: (
-      snapshot: { readonly blank?: boolean; readonly running?: boolean; readonly cwd?: string } | undefined,
-    ) => R,
-  ) => R
-  readonly useSessions?: <R>(
-    selector: (
-      snapshot: { readonly byId?: Readonly<Record<string, SessionCwdRecordLike | undefined>> } | undefined,
-    ) => R,
-  ) => R
+  readonly useSession?: <R>(selector: (snapshot: { readonly blank?: boolean; readonly running?: boolean } | undefined) => R) => R
   readonly useProjection?: <R = unknown>(key: string, selector?: (value: unknown) => R) => R
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
@@ -668,10 +613,6 @@ export interface HeaderSlotFactoryDeps {
   readonly getClients: () => ApsisClientsBundle
   readonly resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate
   readonly onMinimizeToAtlas?: (sessionId: string) => void
-  readonly ctx?: ApsisServiceLookupLike & {
-    readonly on?: (event: string, listener: () => void) => () => void
-  }
-  readonly subscribeRightbarState?: (listener: () => void) => () => void
 }
 
 export function createApsisHeaderAgentSlot(
@@ -1016,12 +957,6 @@ export function createApsisHeaderMemorySlot(
 // 3. ApsisHeaderStatusUtilities (pure) & ApsisHeaderUtilitiesSlot (DSH adapter)
 // ---------------------------------------------------------------------------
 
-export interface SidebarQuickActionsUiProps {
-  readonly state: SidebarQuickActionsState
-  readonly onOpenFiles: () => void
-  readonly onOpenTerminal: (options?: { readonly forceNew?: boolean }) => void
-}
-
 export interface ApsisHeaderStatusUtilitiesProps {
   readonly web: ResolvedWebStatusView
   readonly background: ResolvedBackgroundActivityView
@@ -1029,7 +964,6 @@ export interface ApsisHeaderStatusUtilitiesProps {
   readonly btwRunning?: boolean
   readonly onOpenBtwCard?: () => void
   readonly onMinimizeToAtlas?: () => void
-  readonly sidebarQuick?: SidebarQuickActionsUiProps
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -1041,7 +975,6 @@ export function ApsisHeaderStatusUtilities({
   btwRunning = false,
   onOpenBtwCard,
   onMinimizeToAtlas,
-  sidebarQuick,
   t: providedT,
   className,
 }: ApsisHeaderStatusUtilitiesProps): ReactNode {
@@ -1056,14 +989,13 @@ export function ApsisHeaderStatusUtilities({
   const showWeb = web.hasSnapshot
   const showBg = background.isActive
   const showBtw = btwBranchCount > 0 && Boolean(onOpenBtwCard)
-  const showSidebarQuick = Boolean(sidebarQuick?.state.available)
   const showMinimizeAtlas = Boolean(onMinimizeToAtlas)
 
   const handleClose = useCallback(() => {
     setOpenPanel(null)
   }, [])
 
-  if (!showWeb && !showBg && !showBtw && !showSidebarQuick && !showMinimizeAtlas) {
+  if (!showWeb && !showBg && !showBtw && !showMinimizeAtlas) {
     return null
   }
 
@@ -1220,49 +1152,6 @@ export function ApsisHeaderStatusUtilities({
         </>
       )}
 
-      {showSidebarQuick && sidebarQuick && (() => {
-        const quickState = sidebarQuick.state
-        const filesTooltip = buildFilesQuickTooltip(quickState, t)
-        const terminalTooltip = buildTerminalQuickTooltip(quickState, t)
-        return (
-          <>
-            <button
-              type="button"
-              className={`${styles.utilBtn} ${styles.sidebarQuickBtn}`}
-              data-apsis-sidebar-quick="files"
-              data-workspace-ready={quickState.hasWorkspace ? 'true' : 'false'}
-              aria-disabled={!quickState.hasWorkspace || undefined}
-              aria-pressed={quickState.filesActive}
-              aria-label={filesTooltip}
-              aria-keyshortcuts={quickState.hasWorkspace ? quickState.filesShortcutAria : undefined}
-              title={filesTooltip}
-              onClick={() => {
-                if (!quickState.hasWorkspace) return
-                sidebarQuick.onOpenFiles()
-              }}
-            >
-              {FILES_QUICK_ICON}
-            </button>
-            <button
-              type="button"
-              className={`${styles.utilBtn} ${styles.sidebarQuickBtn}`}
-              data-apsis-sidebar-quick="terminal"
-              data-workspace-ready={quickState.hasWorkspace ? 'true' : 'false'}
-              data-has-open-terminal={quickState.hasOpenTerminal ? 'true' : 'false'}
-              aria-pressed={quickState.terminalActive}
-              aria-label={terminalTooltip}
-              aria-keyshortcuts={quickState.terminalShortcutAria}
-              title={terminalTooltip}
-              onClick={event => {
-                sidebarQuick.onOpenTerminal({ forceNew: event.shiftKey })
-              }}
-            >
-              {TERMINAL_QUICK_ICON}
-            </button>
-          </>
-        )
-      })()}
-
       {showMinimizeAtlas && onMinimizeToAtlas && (
         <button
           type="button"
@@ -1279,23 +1168,6 @@ export function ApsisHeaderStatusUtilities({
   )
 }
 
-function safeLookupService<T>(
-  ctx: HeaderSlotFactoryDeps['ctx'],
-  key: string,
-): T | undefined {
-  if (!ctx) return undefined
-  try {
-    if (typeof ctx.get === 'function') {
-      const value = ctx.get(key)
-      if (value !== undefined) return value as T
-    }
-  } catch {
-    // Ignore cordis optional lookup misses.
-  }
-  const direct = (ctx as Readonly<Record<string, unknown>>)[key]
-  return direct !== undefined ? (direct as T) : undefined
-}
-
 export function createApsisHeaderUtilitiesSlot(
   deps: HeaderSlotFactoryDeps,
 ): (props: SessionSlotRuntimeProps) => ReactNode {
@@ -1304,69 +1176,11 @@ export function createApsisHeaderUtilitiesSlot(
     const sessionId = props.sessionId
     const sessionBlank =
       typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.blank)) : false
-    const directCwd =
-      typeof props.useSession === 'function' ? props.useSession(s => s?.cwd) : undefined
-    const sessionsByIdFromHook =
-      typeof props.useSessions === 'function' ? props.useSessions(state => state?.byId) : undefined
     const webSnapshot = deps.hooks.useWeb()
     const coreInfraSnapshot = deps.hooks.useCoreInfra()
     const memorySnapshot = deps.hooks.useMemory()
     const agentsSnapshot = deps.hooks.useAgents()
     const btwSnapshot = deps.hooks.useBtw?.() ?? null
-    const [quickRev, setQuickRev] = useState(0)
-    const [serviceRev, setServiceRev] = useState(0)
-
-    const bumpQuickRev = useCallback(() => {
-      setQuickRev(v => v + 1)
-    }, [])
-
-    useEffect(() => {
-      if (typeof deps.ctx?.on !== 'function') return undefined
-      try {
-        return deps.ctx.on('internal/service', () => {
-          setServiceRev(v => v + 1)
-        })
-      } catch {
-        return undefined
-      }
-    }, [])
-
-    useEffect(() => {
-      void serviceRev
-      const cleanups: Array<() => void> = []
-      const sidebarRight = safeLookupService<SidebarQuickActionServiceLike>(deps.ctx, 'sidebarRight')
-      const shortcuts = safeLookupService<SidebarShortcutsServiceLike>(deps.ctx, 'shortcuts')
-      const sessionsStore = safeLookupService<
-        HostObservable<{ readonly byId?: Readonly<Record<string, SessionCwdRecordLike | undefined>> }>
-      >(deps.ctx, 'sessions')
-
-      if (sidebarRight) {
-        cleanups.push(subscribeSidebarRightLayout(sidebarRight, sessionId, bumpQuickRev))
-      }
-      if (shortcuts?.catalog && typeof shortcuts.catalog.subscribe === 'function') {
-        cleanups.push(shortcuts.catalog.subscribe(bumpQuickRev))
-      }
-      if (
-        typeof props.useSessions !== 'function' &&
-        sessionsStore &&
-        typeof sessionsStore.subscribe === 'function'
-      ) {
-        cleanups.push(sessionsStore.subscribe(bumpQuickRev))
-      }
-      if (typeof deps.subscribeRightbarState === 'function') {
-        cleanups.push(deps.subscribeRightbarState(bumpQuickRev))
-      }
-
-      return () => {
-        for (const dispose of cleanups) {
-          try {
-            dispose()
-          } catch {
-            // Isolate listener teardown.
-          }
-        }
-      }
-    }, [bumpQuickRev, props.useSessions, serviceRev, sessionId])
 
     const agentId = useMemo(
       () =>
@@ -1418,72 +1232,14 @@ export function createApsisHeaderUtilitiesSlot(
       return false
     }, [btwSnapshot, sessionId])
 
-    const canShowSessionTools = Boolean(sessionId && !sessionBlank && !isHiddenBtwSession)
-    const canMinimizeToAtlas = Boolean(canShowSessionTools && deps.onMinimizeToAtlas)
+    const canMinimizeToAtlas = Boolean(
+      sessionId && !sessionBlank && !isHiddenBtwSession && deps.onMinimizeToAtlas,
+    )
 
     const handleMinimizeToAtlas = useCallback(() => {
       if (!canMinimizeToAtlas || !sessionId || !deps.onMinimizeToAtlas) return
       deps.onMinimizeToAtlas(sessionId)
     }, [canMinimizeToAtlas, sessionId])
-
-    const sidebarQuick = useMemo((): SidebarQuickActionsUiProps | undefined => {
-      void quickRev
-      void serviceRev
-      if (!canShowSessionTools) return undefined
-      const sidebarRight = safeLookupService<SidebarQuickActionServiceLike>(deps.ctx, 'sidebarRight')
-      if (!sidebarRight || typeof sidebarRight.openTab !== 'function') return undefined
-
-      const shortcuts = safeLookupService<SidebarShortcutsServiceLike>(deps.ctx, 'shortcuts')
-      const shortcutCatalog =
-        shortcuts?.catalog && typeof shortcuts.catalog.getSnapshot === 'function'
-          ? shortcuts.catalog.getSnapshot()
-          : undefined
-      const sessionsStore =
-        sessionsByIdFromHook === undefined
-          ? safeLookupService<
-              HostObservable<{ readonly byId?: Readonly<Record<string, SessionCwdRecordLike | undefined>> }>
-            >(deps.ctx, 'sessions')
-          : undefined
-      const sessionsById =
-        sessionsByIdFromHook ??
-        (sessionsStore && typeof sessionsStore.getSnapshot === 'function'
-          ? sessionsStore.getSnapshot()?.byId
-          : undefined)
-      const cwd = resolveSessionCwd(sessionId, directCwd, sessionsById)
-      const state = resolveSidebarQuickActionsState({
-        sessionId,
-        sidebarRight,
-        cwd,
-        shortcutCatalog,
-      })
-      if (!state.available) return undefined
-
-      return {
-        state,
-        onOpenFiles: () => {
-          const liveSvc = safeLookupService<SidebarQuickActionServiceLike>(deps.ctx, 'sidebarRight')
-          if (
-            openOrFocusSidebarFiles(liveSvc, {
-              sessionId,
-              hasWorkspace: state.hasWorkspace,
-            })
-          ) {
-            bumpQuickRev()
-          }
-        },
-        onOpenTerminal: options => {
-          const liveSvc = safeLookupService<SidebarQuickActionServiceLike>(deps.ctx, 'sidebarRight')
-          if (
-            openOrFocusSidebarTerminal(liveSvc, {
-              sessionId,
-              forceNew: options?.forceNew,
-            })
-          ) {
-            bumpQuickRev()
-          }
-        },
-      }
-    }, [quickRev, serviceRev, canShowSessionTools, sessionId, directCwd, sessionsByIdFromHook, bumpQuickRev])
 
     return (
       <ApsisHeaderStatusUtilities
@@ -1492,7 +1248,6 @@ export function createApsisHeaderUtilitiesSlot(
         btwBranchCount={btwBranches.length}
         btwRunning={btwRunning}
         onOpenBtwCard={btwBranches.length > 0 ? handleOpenBtw : undefined}
-        sidebarQuick={sidebarQuick}
         onMinimizeToAtlas={canMinimizeToAtlas ? handleMinimizeToAtlas : undefined}
         t={t}
       />
@@ -1500,7 +1255,7 @@ export function createApsisHeaderUtilitiesSlot(
   }
 
   return function ApsisHeaderUtilitiesSlot(props: SessionSlotRuntimeProps): ReactNode {
-    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}:${Number(typeof props.useSessions === 'function')}`
+    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}`
     return <ApsisHeaderUtilitiesSlotInner key={hookKey} {...props} />
   }
 }

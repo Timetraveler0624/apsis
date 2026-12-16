@@ -149,7 +149,6 @@ export {
   type ApsisHeaderMemoryControlProps,
   type ApsisHeaderStatusUtilitiesProps,
   type HeaderSlotFactoryDeps,
-  type SidebarQuickActionsUiProps,
   type SessionMemoryControllerState,
   type SessionSlotRuntimeProps,
 } from './HeaderWidgets.js'

@@ -97,36 +97,6 @@ export {
 } from './register-right-wing.js'
 
 export {
-  buildFilesQuickTooltip,
-  buildTerminalQuickTooltip,
-  focusSidebarTerminalDom,
-  formatShortcutKeys,
-  openOrFocusSidebarFiles,
-  openOrFocusSidebarTerminal,
-  resolveSessionCwd,
-  resolveSidebarQuickActionsState,
-  resolveSidebarQuickShortcut,
-  resolveSidebarTabHost,
-  SIDEBAR_FILES_SHORTCUT_ID,
-  SIDEBAR_FILES_TAB_KIND,
-  SIDEBAR_TERMINAL_SHORTCUT_ID,
-  SIDEBAR_TERMINAL_TAB_KIND,
-  subscribeSidebarRightLayout,
-  type SessionCwdRecordLike,
-  type SidebarQuickActionOpenTabLike,
-  type SidebarQuickActionsState,
-  type SidebarQuickActionServiceLike,
-  type SidebarQuickActionTabLike,
-  type SidebarRightLayoutLike,
-  type SidebarRightPaneNodeLike,
-  type SidebarRightSurfaceSnapshotLike,
-  type SidebarRightSurfaceStoreLike,
-  type SidebarShortcutCatalogEntryLike,
-  type SidebarShortcutsServiceLike,
-  type SidebarTabHostKind,
-} from './sidebar-quick-actions.js'
-
-export {
   ApsisBtwCard,
   ApsisBtwFloatingOverlay,
   type ApsisBtwCardProps,

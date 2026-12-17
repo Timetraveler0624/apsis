@@ -27,7 +27,7 @@ import {
   isValidMcpServerName,
   MCP_DEFAULT_RECONNECT,
   MCP_DEFAULT_STARTUP_TIMEOUT_MS,
-  MCP_FORBIDDEN_OBJECT_KEY,
+  isForbiddenMcpObjectKey,
   MCP_MAX_TIMER_DELAY_MS,
   sanitizeMcpDiagnosticText,
   spliceRawArgPaste,
@@ -1152,7 +1152,7 @@ function McpServerForm({
       if (!k) {
         return { ok: false, error: t('settings.mcp.error.emptyKeyWithValue') }
       }
-      if (k === MCP_FORBIDDEN_OBJECT_KEY) {
+      if (isForbiddenMcpObjectKey(k)) {
         return { ok: false, error: t('settings.mcp.error.reservedKey', { key: k }) }
       }
       if (seenKeys.has(k)) {
@@ -1175,7 +1175,7 @@ function McpServerForm({
     | { readonly ok: false; readonly error: string } => {
     const targetName = mode === 'create' ? name.trim() : initialName
     if (checkDuplicateName) {
-      if (targetName === MCP_FORBIDDEN_OBJECT_KEY) {
+      if (isForbiddenMcpObjectKey(targetName)) {
         return { ok: false, error: t('settings.mcp.error.reservedName', { name: targetName }) }
       }
       if (!isValidMcpServerName(targetName)) {

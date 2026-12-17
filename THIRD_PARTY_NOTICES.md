@@ -270,4 +270,12 @@ No changes were made to either shader's source.
 - **Author**: Mario Zechner (`@earendil-works/pi-ai`)
 - **Usage**: Installed via npm workspace catalog (`^1.10.0`, unmodified with zero runtime patches) and consumed directly by `@apsis-ai/llm-pi` for multi-provider LLM wire protocols, streaming, and built-in model catalog metadata.
 
+---
+
+## 9. Agent Client Protocol TypeScript SDK (`@agentclientprotocol/sdk`)
+
+- **Package**: `@agentclientprotocol/sdk@1.4.0` (transitive dependency of `@deepseek-ai/dsh-subagent-acp@0.2.2-rc.3`)
+- **License**: Apache License 2.0
+- **Usage**: Used unmodified by `@deepseek-ai/dsh-subagent-acp` to drive out-of-process ACP-compatible subagents over NDJSON stdio streams.
+
 

@@ -235,20 +235,23 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const upstreamStandardIds = extractPresetPluginIds(upstreamStandardYaml).slice(1)
     expect(apsisPluginIds).toContain('tool-session-history-lookup')
     expect(apsisPluginIds).toContain('tool-agent-team')
+    expect(apsisPluginIds).toContain('tool-lsp')
     expect(
       apsisPluginIds.filter(
-        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team',
+        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team' && id !== 'tool-lsp',
       ),
     ).toEqual(upstreamStandardIds)
     expect(apsisTaskPluginIds).toContain('tool-apsis-browser')
     expect(apsisTaskPluginIds).toContain('tool-session-history-lookup')
     expect(apsisTaskPluginIds).toContain('tool-agent-team')
+    expect(apsisTaskPluginIds).toContain('tool-lsp')
     expect(
       apsisTaskPluginIds.filter(
         id =>
           id !== 'tool-apsis-browser' &&
           id !== 'tool-session-history-lookup' &&
-          id !== 'tool-agent-team',
+          id !== 'tool-agent-team' &&
+          id !== 'tool-lsp',
       ),
     ).toEqual(upstreamStandardIds)
 
@@ -256,17 +259,19 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const upstreamCordisIds = extractPresetPluginIds(upstreamCordisYaml).slice(1)
     expect(apsisCreatorPluginIds).toContain('tool-session-history-lookup')
     expect(apsisCreatorPluginIds).toContain('tool-agent-team')
+    expect(apsisCreatorPluginIds).toContain('tool-lsp')
     expect(
       apsisCreatorPluginIds.filter(
-        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team',
+        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team' && id !== 'tool-lsp',
       ),
     ).toEqual(upstreamCordisIds)
 
-    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/team/plan/browser plugins
+    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/lsp/subagent/team/plan/browser plugins
     const chatPluginIds = extractPresetPluginIds(apsisChatYaml).slice(1)
     expect(chatPluginIds).not.toContain('tool-bash')
     expect(chatPluginIds).not.toContain('tool-pwsh')
     expect(chatPluginIds).not.toContain('tool-fs')
+    expect(chatPluginIds).not.toContain('tool-lsp')
     expect(chatPluginIds).not.toContain('plan-mode')
     expect(chatPluginIds).not.toContain('tool-subagent')
     expect(chatPluginIds).not.toContain('tool-agent-team')
@@ -495,6 +500,46 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
         expect(getService('agentTeams')).toBeDefined()
+        expect(getService('lsp')).toBeDefined()
+        expect(getService('apsisLspAuto')).toBeDefined()
+
+        // R1-#15: When cordisInspect is mounted on Host, ApsisLspAuto registers its read-only snapshot provider
+        const cordisInspectSvc = getService('cordisInspect') as
+          | {
+              list(): Array<{ platform: string; id: string; methods: Array<{ name: string }> }>
+              query(
+                platform: 'host' | 'client',
+                providerId: string,
+                methodName: string,
+                input: unknown,
+                agent: unknown,
+                signal: AbortSignal,
+              ): Promise<{ enabled: boolean; settled: boolean; servers: unknown[] }>
+            }
+          | undefined
+        expect(cordisInspectSvc).toBeDefined()
+        const lspAutoProvider = cordisInspectSvc!
+          .list()
+          .find(p => p.platform === 'host' && p.id === 'ApsisLspAuto')
+        expect(lspAutoProvider).toBeDefined()
+        expect(lspAutoProvider?.methods.map(m => m.name)).toContain('snapshot')
+        const inspectSnap = await cordisInspectSvc!.query(
+          'host',
+          'ApsisLspAuto',
+          'snapshot',
+          { wait: true },
+          { id: 'inspect-probe' },
+          new AbortController().signal,
+        )
+        expect(inspectSnap.enabled).toBe(true)
+        expect(inspectSnap.settled).toBe(true)
+        expect(inspectSnap.servers).toHaveLength(8)
+
+        // Batch 4: ACP subagent provider stays unmounted by default (0 idle providers/tools).
+        const subagentsSvc = getService('subagents') as
+          | { getProvider(name: string): unknown }
+          | undefined
+        expect(subagentsSvc?.getProvider('acp')).toBeUndefined()
 
         // Default execution permission preset must be `danger-full-access` (no silent Windows ACL / Low-IL mutation)
         const sandboxPolicySvc = getService('sandboxPolicy') as { defaultMode?: string } | undefined
@@ -716,6 +761,9 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(chatAsm.contexts.some(c => c.name === 'sandbox:policy')).toBe(false)
         expect(chatAsm.contexts.some(c => c.name === 'approval:policy')).toBe(false)
         expect(chatAsm.tools.some(t => t.name === 'present')).toBe(false)
+        expect(chatAsm.tools.some(t => t.name === 'lsp')).toBe(false)
+        expect(chatAsm.sections.some(s => s.name === 'tool:lsp')).toBe(false)
+        expect(chatAsm.tools.some(t => t.name === 'subagent_acp')).toBe(false)
         for (const teamTool of TEAM_TOOLS) {
           expect(chatAsm.tools.some(t => t.name === teamTool)).toBe(false)
         }
@@ -740,6 +788,9 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(taskAsm.sections.some(s => s.name === 'ui:deliverable-file-references')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'present')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'read')).toBe(true)
+        expect(taskAsm.tools.some(t => t.name === 'lsp')).toBe(true)
+        expect(taskAsm.sections.some(s => s.name === 'tool:lsp')).toBe(true)
+        expect(taskAsm.tools.some(t => t.name === 'subagent_acp')).toBe(false)
         expect(taskAsm.sections.some(s => s.name === 'team:policy' && s.text.length > 0)).toBe(false)
         for (const teamTool of TEAM_TOOLS) {
           expect(taskAsm.tools.some(t => t.name === teamTool)).toBe(false)
@@ -771,6 +822,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const creatorJoined = creatorAsm.sections.map(s => s.text).join('\n')
         expect(creatorJoined).toContain('<apsis-session-mode mode="creator">')
         expect(creatorJoined).not.toContain('pnpm run dev:web')
+        expect(creatorAsm.tools.some(t => t.name === 'lsp')).toBe(true)
         await agentTeamsSvc.setEnabled(creatorAgent, true)
         const creatorAsmTeamOn = await assembleForAgent(creatorAgent)
         for (const teamTool of TEAM_TOOLS) {
@@ -780,6 +832,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         const legacyApsisAgent = await createAndResolveForPreset('apsis')
         await agentTeamsSvc.setEnabled(legacyApsisAgent, true)
         const legacyApsisAsmTeamOn = await assembleForAgent(legacyApsisAgent)
+        expect(legacyApsisAsmTeamOn.tools.some(t => t.name === 'lsp')).toBe(true)
         for (const teamTool of TEAM_TOOLS) {
           expect(legacyApsisAsmTeamOn.tools.some(t => t.name === teamTool)).toBe(true)
         }

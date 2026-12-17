@@ -72,9 +72,11 @@
     "@deepseek-ai/dsh-tools": "catalog:",
     "@deepseek-ai/dsh-working-directory": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
+    "js-yaml": "catalog:",
     "pinyin-pro": "^3.29.5",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "yaml": "catalog:"
   },
   "devDependencies": {
     "@apsis-ai/memory": "workspace:*",

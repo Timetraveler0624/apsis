@@ -17,6 +17,19 @@ export const MCP_CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 /** Reserved object property rejected/dropped by upstream `dsh-mcp-manager` Schemastery `z.dict`. */
 export const MCP_FORBIDDEN_OBJECT_KEY = '__proto__'
 
+/** Reserved Cordis Loader expression marker evaluated as JS during config loading. */
+export const MCP_FORBIDDEN_LOADER_EXPR_KEY = '__jsExpr'
+
+/** All reserved object keys forbidden in MCP server names, `env` keys, and `headers` keys. */
+export const MCP_FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  MCP_FORBIDDEN_OBJECT_KEY,
+  MCP_FORBIDDEN_LOADER_EXPR_KEY,
+])
+
+export function isForbiddenMcpObjectKey(key: string): boolean {
+  return MCP_FORBIDDEN_OBJECT_KEYS.has(key) || MCP_FORBIDDEN_OBJECT_KEYS.has(key.trim())
+}
+
 /** Upper bound for timer delays (signed 32-bit int max), matching `@deepseek-ai/dsh-timeout`. */
 export const MCP_MAX_TIMER_DELAY_MS = 2_147_483_647
 
@@ -424,11 +437,11 @@ function isRemoteResult<T>(value: unknown): value is RemoteResultLike<T> {
 }
 
 /**
- * Validates server names against `[A-Za-z0-9_-]{1,32}` and explicitly rejects `'__proto__'`
- * (which upstream `dsh-mcp-manager` `Config()` rejects on `z.dict`).
+ * Validates server names against `[A-Za-z0-9_-]{1,32}` and explicitly rejects reserved keys
+ * (`'__proto__'` dropped by Schemastery `z.dict`, and `'__jsExpr'` evaluated by Cordis Loader).
  */
 export function isValidMcpServerName(name: string): boolean {
-  return name !== MCP_FORBIDDEN_OBJECT_KEY && MCP_SERVER_NAME_PATTERN.test(name)
+  return !isForbiddenMcpObjectKey(name) && MCP_SERVER_NAME_PATTERN.test(name)
 }
 
 /**
@@ -963,7 +976,7 @@ export function normalizeAndValidateMcpDraft(
   name: string,
   draft: SettingsMcpServerDraft,
 ): Record<string, unknown> {
-  if (name === MCP_FORBIDDEN_OBJECT_KEY) {
+  if (isForbiddenMcpObjectKey(name)) {
     throw new Error(`servers.${name}: "${name}" is a reserved server name and cannot be used`)
   }
   if (!MCP_SERVER_NAME_PATTERN.test(name)) {
@@ -1018,7 +1031,7 @@ export function normalizeAndValidateMcpDraft(
       for (const rawKey of Object.keys(draft.env)) {
         const key = rawKey.trim()
         if (!key) continue
-        if (key === MCP_FORBIDDEN_OBJECT_KEY) {
+        if (isForbiddenMcpObjectKey(key)) {
           throw new Error(`${path}.env: "${key}" is a reserved key and cannot be used`)
         }
         const val = String(draft.env[rawKey] ?? '')
@@ -1055,7 +1068,7 @@ export function normalizeAndValidateMcpDraft(
     for (const rawKey of Object.keys(draft.headers)) {
       const key = rawKey.trim()
       if (!key) continue
-      if (key === MCP_FORBIDDEN_OBJECT_KEY) {
+      if (isForbiddenMcpObjectKey(key)) {
         throw new Error(`${path}.headers: "${key}" is a reserved key and cannot be used`)
       }
       const val = String(draft.headers[rawKey] ?? '')

@@ -23,6 +23,10 @@
       "types": "./lib/session-history-lookup.d.ts",
       "default": "./lib/session-history-lookup.js"
     },
+    "./lsp-auto": {
+      "types": "./lib/lsp-auto.d.ts",
+      "default": "./lib/lsp-auto.js"
+    },
     "./client": {
       "browser": "./lib/client.browser.js",
       "default": "./lib/client.browser.js"
@@ -63,12 +67,16 @@
     "@deepseek-ai/dsh-compaction": "catalog:",
     "@deepseek-ai/dsh-compaction-basic": "catalog:",
     "@deepseek-ai/dsh-compaction-tool-result-pruner": "catalog:",
+    "@deepseek-ai/dsh-fs": "catalog:",
     "@deepseek-ai/dsh-home-paths": "catalog:",
     "@deepseek-ai/dsh-host-webserver": "catalog:",
     "@deepseek-ai/dsh-llm": "catalog:",
+    "@deepseek-ai/dsh-lsp": "catalog:",
+    "@deepseek-ai/dsh-lsp-stdio": "catalog:",
     "@deepseek-ai/dsh-session": "catalog:",
     "@deepseek-ai/dsh-session-projection": "catalog:",
     "@deepseek-ai/dsh-settings": "catalog:",
+    "@deepseek-ai/dsh-subprocess": "catalog:",
     "@deepseek-ai/dsh-token-meter": "catalog:",
     "@deepseek-ai/schemastery": "catalog:",
     "react": "catalog:",

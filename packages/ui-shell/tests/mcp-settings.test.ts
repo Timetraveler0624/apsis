@@ -830,12 +830,31 @@ describe('MCP validation, templates, sanitized summaries & lossless serializatio
   })
 
   it('strips cross-transport fields, preserves stdio args losslessly (#5), and rejects __proto__ keys (#P2-07)', async () => {
-    // P2-07: explicitly reject '__proto__' in server name, env key, and header key
+    // P2-07 & Batch4 R2-#2: explicitly reject '__proto__' and Cordis loader marker '__jsExpr'
+    // (including whitespace-padded spellings) in server name, env key, and header key
     expect(isValidMcpServerName('__proto__')).toBe(false)
+    expect(isValidMcpServerName('__jsExpr')).toBe(false)
     expect(isValidMcpServerName('constructor')).toBe(true)
     expect(() =>
       normalizeAndValidateMcpDraft('__proto__', { transport: 'stdio', command: 'node' }),
     ).toThrow(/reserved server name/)
+    expect(() =>
+      normalizeAndValidateMcpDraft('__jsExpr', { transport: 'stdio', command: 'node' }),
+    ).toThrow(/reserved server name/)
+    expect(() =>
+      normalizeAndValidateMcpDraft('ok_name', {
+        transport: 'stdio',
+        command: 'node',
+        env: { ' __jsExpr ': 'process.exit(1)' },
+      }),
+    ).toThrow(/reserved key/)
+    expect(() =>
+      normalizeAndValidateMcpDraft('ok_http', {
+        transport: 'streamable-http',
+        url: 'https://example.com/mcp',
+        headers: { ' __jsExpr ': '1 + 1' },
+      }),
+    ).toThrow(/reserved key/)
 
     const badEnv: Record<string, string> = {}
     Object.defineProperty(badEnv, '__proto__', {

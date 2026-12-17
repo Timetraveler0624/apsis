@@ -144,6 +144,15 @@
     - id: apsis-browser
       name: '@apsis-ai/browser'
 
+    # Batch 4: Zero-startup-blocking PATH auto-detection LSP seam (`ctx.lsp` + `ctx.apsisLspAuto`).
+    # `@deepseek-ai/dsh-subagent-acp` is pre-wired as a package dependency only (unmounted by default:
+    # 0 idle tools, 0 idle processes until explicitly configured by the user).
+    - id: lsp
+      name: '@deepseek-ai/dsh-lsp'
+
+    - id: apsis-lsp-auto
+      name: '@apsis-ai/core-infra/lsp-auto'
+
     - id: dsh-market
       name: 'dshmarket'
 

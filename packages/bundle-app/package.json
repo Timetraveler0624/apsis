@@ -45,7 +45,11 @@
     "@deepseek-ai/schemastery": "catalog:",
     "@deepseek-ai/dsh-agent-preset": "catalog:",
     "@deepseek-ai/dsh-base": "catalog:",
+    "@deepseek-ai/dsh-lsp": "catalog:",
+    "@deepseek-ai/dsh-lsp-stdio": "catalog:",
+    "@deepseek-ai/dsh-subagent-acp": "catalog:",
     "@deepseek-ai/dsh-tool-cordis": "catalog:",
+    "@deepseek-ai/dsh-tool-lsp": "catalog:",
     "@deepseek-ai/dsh-web-app": "catalog:",
     "dsh-spotlight": "catalog:",
     "dshmarket": "catalog:"

@@ -2,20 +2,27 @@
 
 ## 1. Core `@apsis-ai/*` Packages
 
-| Package | Cordis Service | Responsibility |
+| Package | Cordis Service / Subpaths | Responsibility |
 |---|---|---|
-| `@apsis-ai/core-infra` | `ctx.apsisCoreInfra`, `ctx.apsisRuntime` | Foreground-yielding background task scheduler with generation fencing, auxiliary model slots (`organizer`, `judge`), `BackgroundUsageLedger`, and single multiplexed SSE hub (`/api/apsis/stream` + `/api/apsis/snapshot`). |
-| `@apsis-ai/memory` | `ctx.apsisMemory` | Plaintext Markdown memory source of truth (`$DSH_HOME/memory/`), atomic items with `pinned` protection, worker-thread SQLite FTS5 + local ONNX multilingual embeddings (`$DSH_HOME/cache/memory-index/`), session modes (`write / readonly / incognito`), Dreaming consolidation, cascade deletion, tombstones, and bidirectional growth cards. |
-| `@apsis-ai/agent-profile` | `ctx.apsisAgentProfile` | Immutable `agentId` registry (`$DSH_HOME/agents/profiles.json`), dual-track persona (`managed` `SOUL.md` vs `external` `.md` with `.external-persona.cache.md` offline fallback), `apsis-chat` skill allowlist filter, `handoffToTaskSession`, `/agent` & `/mode` commands, and custom bundle backup/rollback. |
-| `@apsis-ai/web-providers` | `ctx.apsisWebProviders` | Multi-provider search registry over `ctx.web` (`apsis-auto`, `gemini-grounding`, `openai-web-search`, `claude-web-search` API-key-only, `openrouter-online`, `bocha`, `tavily`, `brave`, `searxng`), Route-A grounding usage tracking (`web:grounding`), `/api/apsis/web/snapshot` & `/api/apsis/web/actions`, and SSE `web` topic while keeping `id: web` and local `http` `web_fetch` permanently active. |
-| `@apsis-ai/group-chat` | `ctx.apsisGroupChat` | Living-room multi-agent group chat (`apsis-chat` pure conversation preset, `plugin:apsis-group-chat/*` `ignorable: true` envelopes), pure-function per-speaker perspective projection (`projectMessagesForSpeaker`) with zero cross-agent private memory leak and multi-protocol thinking hygiene, neutral third-party compaction, mention + fault-tolerant `<think>` judge router, `maxRelayHops` cap, instant human-interruption brake, `/group` commands, `/api/apsis/groups/*`, and SSE `groups` topic (strictly optional `apsisMemory`). |
-| `@apsis-ai/ui-shell` | Root-Slot Client Shell | Scheme B `root`-slot takeover UI shell (`--dsw-*` token mapping, CSS `@layer`, slot `ErrorBoundary`, toggleable back to native DSH UI by disabling this single plugin; Phase 4 workbench & presence UI in progress). |
-| `@apsis-ai/bundle-app` | Composition Bundle | Declarative profile patch (`cordis.patch.yml`, pinning `web.searchProvider: apsis-auto` and `web.fetchProvider: http`) plus shipped presets: `apsis-chat` (Chat Mode), `apsis-task` (Task Mode), `apsis-creator` (Creator Mode), and legacy-compatible `apsis`. |
+| `@apsis-ai/core-infra` | `ctx.apsisCoreInfra`, `ctx.apsisRuntime`, `ctx.apsisLspAuto`; subpaths `./compaction`, `./session-history-lookup`, `./lsp-auto` | Foreground-yielding background task scheduler with generation fencing, auxiliary model slots (`organizer`, `judge`), `BackgroundUsageLedger`, multiplexed SSE hub (`/api/apsis/stream` + `/api/apsis/snapshot`), custom compaction (`./compaction`), session-history lookup tool (`./session-history-lookup`), and zero-startup-blocking auto-detected PATH LSP provider manager (`./lsp-auto`, `id: apsis-lsp-auto`). |
+| `@apsis-ai/llm-pi` | `ctx.apsisLlmPi` (`id: llm-pi-ai`) | `pi-ai`-backed multi-provider LLM adapter with protocol-gated model catalog hot-refresh, zero-patch Gemini `thought_signature` replay, and opt-in custom OAuth seam. |
+| `@apsis-ai/memory` | `ctx.apsisMemory` (`id: apsis-memory`) | Plaintext Markdown memory source of truth (`$DSH_HOME/memory/`), atomic items with `pinned` protection, worker-thread SQLite FTS5 + local ONNX multilingual embeddings (`$DSH_HOME/cache/memory-index/`), session modes (`write / readonly / incognito`), Dreaming consolidation, cascade deletion, tombstones, and bidirectional growth cards. |
+| `@apsis-ai/agent-profile` | `ctx.apsisAgentProfile` (`id: apsis-agent-profile`); subpath `./chat-skills`; bundled `skills/apsis-doc` | Immutable `agentId` registry (`$DSH_HOME/agents/profiles.json`), dual-track persona (`managed` `SOUL.md` vs `external` `.md` with `.external-persona.cache.md` offline fallback), `apsis-chat` skill allowlist filter (`./chat-skills`), `handoffToTaskSession`, `/agent` & `/mode` commands, custom bundle backup/rollback, and the on-demand `apsis-doc` skill. |
+| `@apsis-ai/web-providers` | `ctx.apsisWebProviders` (`id: apsis-web-providers`) | Multi-provider search registry over `ctx.web` (`apsis-auto`, `gemini-grounding`, `openai-web-search`, `claude-web-search` API-key-only, `openrouter-online`, `bocha`, `tavily`, `brave`, `searxng`), Route-A grounding usage tracking (`web:grounding`), `/api/apsis/web/snapshot` & `/api/apsis/web/actions`, and SSE `web` topic while keeping `id: web` and local `http` `web_fetch` permanently active. |
+| `@apsis-ai/group-chat` | `ctx.apsisGroupChat` (`id: apsis-group-chat`) | Living-room multi-agent group chat (`apsis-chat` pure conversation preset, `plugin:apsis-group-chat/*` `ignorable: true` envelopes), pure-function per-speaker perspective projection (`projectMessagesForSpeaker`) with zero cross-agent private memory leak and multi-protocol thinking hygiene, neutral third-party compaction, mention + fault-tolerant `<think>` judge router, `maxRelayHops` cap, instant human-interruption brake, `/group` commands, `/api/apsis/groups/*`, and SSE `groups` topic (strictly optional `apsisMemory`). |
+| `@apsis-ai/triggers` | `ctx.apsisTriggers` (`id: apsis-triggers`); subpaths `./cron`, `./policy`, `./channels` | Multi-partner background triggers, natural jitter heartbeat, 0-token script probes, local file watch, loopback webhooks, and pluggable multi-channel delivery engine. |
+| `@apsis-ai/btw` | `ctx.apsisBtw` (`id: apsis-btw`) | `/btw` concurrent side-question branches: KV-cache-preserving completed-turn forks, monotonic memory permission downgrade, live side-branch streaming, persistent branch index, and zero-migration promotion to formal sessions. |
+| `@apsis-ai/browser` | `ctx.apsisBrowser` (`id: apsis-browser`); subpath `./tools` | Standalone replaceable lazy-launch CDP browser tool and live-preview handoff plugin (mounted in `apsis-task` via `./tools`). |
+| `@apsis-ai/ui-shell` | Root-Slot Client Shell (`id: apsis-ui-shell`) | Scheme B `root`-slot takeover UI shell (`--dsw-*` token mapping, CSS `@layer`, slot `ErrorBoundary`, Settings including **MCP Servers**, Lounge, and Workshop panels; one-click hot-switch back to native DSH `ui-layout`). |
+| `@apsis-ai/bundle-app` | Composition Bundle (`cordis.patch.yml` + `presets/*.patch.yml`) | Declarative profile layer stacked over `@deepseek-ai/dsh-base` and `@deepseek-ai/dsh-web-app`: pins `web.searchProvider: apsis-auto` and `web.fetchProvider: http`, disables telemetry/feedback uploads and root `tool-agent-team`, mounts host-plane `lsp` (`@deepseek-ai/dsh-lsp`) and `apsis-lsp-auto` (`@apsis-ai/core-infra/lsp-auto`), pre-wires `@deepseek-ai/dsh-subagent-acp` as a ready dependency (unmounted by default for 0 idle tools/processes), and ships presets `apsis-chat`, `apsis-task`, `apsis-creator`, and `apsis`. |
 
 ## 2. Isolated `$DSH_HOME` Directory Map
 
+Apsis defaults `$DSH_HOME` to `~/.apsis-dev` in development and `~/.apsis` in production. Upstream `~/.dsh` is strictly off-limits.
+
 ```text
 $DSH_HOME/
+├─ .credentials.yaml                 # Managed credential store referenced by ${credential:REF}
 ├─ agents/
 │  ├─ profiles.json                  # Registered AgentProfileRecord[] + activeAgentId
 │  └─ <agentId>/
@@ -29,18 +36,31 @@ $DSH_HOME/
 │     ├─ cognition/                  # self.md, worldview.md, growth_proposals.md, relations/
 │     ├─ items/                      # facts_and_prefs.md, experiences.md, observations.md
 │     └─ journal/YYYY-MM-DD.md       # Daily chronological journal
+├─ sessions/                         # Append-only JSONL session logs
+├─ storages/                         # Durable JSON KV storage + lazy FTS session-query.sqlite
 ├─ cache/
 │  ├─ memory-index/                  # Externalized rebuildable SQLite FTS5 + vector index
 │  └─ models/                        # Local ONNX embedding model cache
 ├─ logs/
 │  └─ memory-trace.jsonl             # Silent diagnostic trace for memory recall & Dreaming
 └─ profiles/apsis/
+   ├─ package.json                   # Profile bundle manifest managed by plugin_manager
+   ├─ cordis.patch.yml               # User profile patch (watched & hot-reloaded by dsh-hmr)
+   ├─ cordis.patch.yml.bak           # Automatic pre-mutation backup created by apsis-config-helper.mjs
    ├─ custom-bundles/<bundleId>/     # User/AI-authored local preset & plugin bundles
-   └─ .custom-bundle-backups/        # Pre-mutation snapshots for instant rollback
+   └─ .custom-bundle-backups/        # Indexed pre-mutation snapshots for instant rollback
 ```
 
 ## 3. Standard Presets & Tool Boundaries
 
-- **`apsis-chat` (Chat Mode)**: Lightweight conversational tools only (`memory_search`, `memory_remember`, `memory_read_origin`, `web_search`, `web_fetch`, `ask_user_question`, `trigger_control`). Heavy file/shell/subagent/plan/present tools are omitted at the preset source to save tokens and guarantee 100% KV Cache stability. Shared `~/.agents/skills` are hidden unless explicitly listed in the Agent's `skillFilter.chatAllowedSkills`.
-- **`apsis-task` (Task Mode)**: Full engineering toolset (`tool-fs`, `tool-bash`/`tool-pwsh`, `tool-fs-search`, `plan-mode` via `/plan`, `subagent`, `workflow`, `skill-filesystem` + `tool-skill`, `tool-web`, `present`, `tool-office`).
-- **`apsis-creator` (Creator Mode)**: Full engineering toolset plus `@deepseek-ai/dsh-tool-cordis` (`cordis_inspect_list`, `cordis_inspect_query`), `tool-plugin-manager`, `dsh-doc`, and `apsis-doc`.
+Host-plane services (`mcp-manager`, `lsp`, `apsis-lsp-auto`, `agent-team`, `subagent`, `subagent-model-selection-settings`, `web`, `hmr`) live at the Host root, while presets select which model-facing tools are exposed per session:
+
+- **`apsis-chat` (Chat Mode — `order: 0`)**: Lightweight conversational tools only (`memory_*`, `session_history_lookup`, `web_search`, `web_fetch`, `ask_user_question`, `trigger_control`). Heavy file, shell, subagent, `tool-agent-team`, `tool-lsp`, `/plan`, browser, and `present` tools are omitted at the preset source to save tokens and guarantee 100% KV Cache stability. Shared `~/.agents/skills` stay hidden unless explicitly listed in the Agent's `skillFilter.chatAllowedSkills`. Group Chat sessions also run on `apsis-chat` and never receive `tool-agent-team` or `tool-lsp`.
+- **`apsis-task` (Task Mode — `order: 1`, default)**: Full engineering and creation toolset: `tool-fs`, `tool-bash` / `tool-pwsh`, `tool-fs-search`, `tool-jobs`, `tool-schedule`, `tool-goal` (`/goal`), `plan-mode` (`/plan`), `tool-session-history-lookup`, `delegation` (`subagent`, `subagent_fork`, `tool-agent-team`, `workflow`), `tool-lsp`, `tool-ask-user`, `tool-todo`, `tool-web`, `present`, `tool-office`, `tool-apsis-browser`, `skill-filesystem` + `tool-skill` (includes `dsh-doc` and `apsis-doc`), and `tool-plugin-manager`.
+- **`apsis-creator` (Creator Mode — `order: 2`)**: Full engineering toolset (including `tool-agent-team` and `tool-lsp`) plus `@deepseek-ai/dsh-tool-cordis` (`cordis_inspect_list`, `cordis_inspect_query`), `tool-plugin-manager`, `tool-plugin-market`, `dsh-doc`, and `apsis-doc`.
+- **`apsis` (Legacy-Compatible Baseline — `order: 99`)**: Full engineering baseline (including `tool-agent-team` and `tool-lsp`, without `tool-apsis-browser`) kept for backward compatibility; prefer `apsis-chat` or `apsis-task` for daily sessions.
+
+### Pre-Wired Optional Extensions (Zero Idle Cost)
+
+- **`@deepseek-ai/dsh-subagent-acp`**: Installed in `@apsis-ai/bundle-app` so any ACP-compatible external agent CLI can be wired immediately via paired `- insert:` rows in `$DSH_HOME/profiles/apsis/cordis.patch.yml`, without running `pnpm add` or paying any idle tool-schema or process cost when unused.
+- **Official Experimental Subagents (`@deepseek-ai/dsh-subagent-codex`, `@deepseek-ai/dsh-subagent-claude-code`)**: Exposed natively as on-demand bundles in **Workshop → Plugins → Experimental Plugins** (`工坊 → 插件 → 实验性插件`). See `references/subagents-and-lsp.md`.

@@ -23,6 +23,11 @@ import {
 } from './ApsisPermissionShield.js'
 import { createApsisRegenerateActionSlot } from './ApsisRegenerateAction.js'
 import type { MinimalModelEffortStorage } from './hysteresis-slider.js'
+import {
+  createTeamDisableModalTagger,
+  type ModelSlotBridgeRegistryLike,
+  type ModelSlotLocaleFaceLike,
+} from './model-slot-bridge.js'
 
 export interface PrismSessionCommandOutcomeLike {
   readonly kind?: 'success' | 'error'
@@ -80,7 +85,8 @@ export interface PrismConnectionHandleLike {
 }
 
 export interface Batch2PrismSlotContextLike extends ApsisServiceLookupLike {
-  readonly slots: Batch1SlotRegistryLike
+  readonly slots: Batch1SlotRegistryLike & ModelSlotBridgeRegistryLike
+  readonly locale?: ModelSlotLocaleFaceLike
   readonly sessions?: PrismSessionsServiceLike
   readonly modelDirectories?: PrismModelDirectoriesServiceLike
   readonly remote?: PrismRemoteServiceLike
@@ -361,10 +367,25 @@ export function registerBatch2PrismSlots(
       ? createHostPermissionCatalogController(ctx)
       : null
 
+  const getLocale = (): ModelSlotLocaleFaceLike | undefined =>
+    resolveService<ModelSlotLocaleFaceLike>(ctx, 'locale', 'locale')
+
+  const getSessionBinding = (sessionId: string): unknown => {
+    const sessions = resolveService<PrismSessionsServiceLike>(ctx, 'sessions', 'sessions')
+    return sessions?.binding?.(sessionId)
+  }
+
+  const teamDisableModalTagger = createTeamDisableModalTagger()
+
   const ApsisModelEffortSlot = createApsisModelEffortSlot({
     resolveT,
     getModelDirectory,
     isAvailable: isModelSeatAvailable,
+    slots: ctx.slots,
+    getLocale,
+    getSessionBinding,
+    hooks,
+    teamDisableModalTagger,
     storage: deps.storage,
   })
 
@@ -450,6 +471,7 @@ export function registerBatch2PrismSlots(
       disposers[i]?.()
     }
     disposers.length = 0
+    teamDisableModalTagger.dispose()
     hostPermissionCatalog?.dispose()
   }
 }

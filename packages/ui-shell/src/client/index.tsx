@@ -1564,7 +1564,8 @@ export function apply(ctx: ClientContextLike): void {
           const rawRemote = safeGetService<Record<string, unknown>>('remote')
           if (!rawRemote) return undefined
           try {
-            return rawRemote[prop]
+            const val = rawRemote[prop]
+            return typeof val === 'function' ? val.bind(rawRemote) : val
           } catch {
             return undefined
           }

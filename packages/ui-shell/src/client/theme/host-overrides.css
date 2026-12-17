@@ -1679,3 +1679,280 @@ body[data-apsis-root-active='true'] > :not(#root) ::selection {
   background: var(--apsis-files-match-bg);
   border-radius: var(--apsis-radius-xs);
 }
+
+/* 33. Native DSH subagent catalog & Agent Team surfaces (`ui-subagent` + `ui-agent-team` + native Modal):
+ *     aligns header trigger, body-portaled `[data-subagent-panel]` frosted glass & thin scrollbars,
+ *     nested tree connector hairlines (0.5px -> `--apsis-line-width`), `[data-team-panel]` task rows,
+ *     chat-flow `[data-team-command]` code block border, body-portaled `TeamDisableConfirmation` modal,
+ *     and unlayered harmonization for bridged `[data-apsis-model-options]` / `[data-apsis-model-detail-pane]`
+ *     (`ui-subagent/src/client/SubagentHeaderLineage.tsx`, `SubagentHeaderLineage.module.css`,
+ *     `ui-agent-team/src/client/TeamBoard.tsx`, `TeamCommandRow.tsx`, `TeamModeToggle.tsx`,
+ *     `TeamDisableConfirmation.tsx`, `ui-primitives/src/Modal.tsx`). */
+[data-apsis-root-shell] [data-subagent-action] button {
+  border-radius: var(--apsis-radius-sm);
+  padding-inline: var(--apsis-space-2);
+  color: var(--apsis-text-muted);
+  font-family: var(--apsis-font-sans);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+[data-apsis-root-shell] [data-subagent-action] button:hover,
+[data-apsis-root-shell] [data-subagent-action] button[aria-expanded='true'] {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-subagent-action] button:active {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+}
+
+[data-apsis-root-shell] [data-subagent-action] button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+  color: var(--apsis-text-strong);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel],
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel],
+[data-apsis-root-shell] [data-subagent-panel] {
+  --dsw-menu-surface-fill: var(--apsis-lounge-overlay-fill);
+  --dsw-specific-menu: var(--apsis-lounge-overlay-fill);
+  --dsw-menu-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: 0;
+  border-radius: var(--apsis-radius-popover);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel],
+  body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel],
+  [data-apsis-root-shell] [data-subagent-panel] {
+    --dsw-menu-surface-fill: var(--apsis-surface-2);
+    --dsw-specific-menu: var(--apsis-surface-2);
+    background: var(--apsis-surface-2);
+  }
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div,
+[data-apsis-root-shell] [data-subagent-panel] > div {
+  scrollbar-width: thin;
+  scrollbar-color: var(--apsis-scrollbar) transparent;
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div::-webkit-scrollbar,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div::-webkit-scrollbar,
+[data-apsis-root-shell] [data-subagent-panel] > div::-webkit-scrollbar {
+  width: var(--apsis-scrollbar-size);
+  height: var(--apsis-scrollbar-size);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div::-webkit-scrollbar-thumb,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div::-webkit-scrollbar-thumb,
+[data-apsis-root-shell] [data-subagent-panel] > div::-webkit-scrollbar-thumb {
+  background: var(--apsis-scrollbar);
+  border-radius: var(--apsis-radius-full);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] > div::-webkit-scrollbar-thumb:hover,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] > div::-webkit-scrollbar-thumb:hover,
+[data-apsis-root-shell] [data-subagent-panel] > div::-webkit-scrollbar-thumb:hover {
+  background: var(--apsis-scrollbar-hover);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [data-subagent-section-header] h3,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [data-subagent-section-header] h3,
+[data-apsis-root-shell] [data-subagent-panel] [data-subagent-section-header] h3 {
+  color: var(--apsis-text-strong);
+  font-weight: var(--apsis-weight-medium);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='treeitem'],
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='treeitem'],
+[data-apsis-root-shell] [data-subagent-panel] [role='treeitem'] {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text);
+  transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='treeitem']:focus-visible,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='treeitem']:focus-visible,
+[data-apsis-root-shell] [data-subagent-panel] [role='treeitem']:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='group']::before,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='group']::before,
+[data-apsis-root-shell] [data-subagent-panel] [role='group']::before,
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='group'] > div::before,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='group'] > div::before,
+[data-apsis-root-shell] [data-subagent-panel] [role='group'] > div::before {
+  border-left: var(--apsis-line-width) solid var(--apsis-line-2);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='group'] > div > [role='treeitem']::before,
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='group'] > div > [role='treeitem']::before,
+[data-apsis-root-shell] [data-subagent-panel] [role='group'] > div > [role='treeitem']::before {
+  border-top: var(--apsis-line-width) solid var(--apsis-line-2);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-panel],
+[data-apsis-root-shell] [data-team-panel] {
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-panel][data-with-members='true'],
+[data-apsis-root-shell] [data-team-panel][data-with-members='true'] {
+  border-top: var(--apsis-line-width) solid var(--apsis-line-1);
+  padding-top: var(--apsis-space-2);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-panel] h3,
+[data-apsis-root-shell] [data-team-panel] h3 {
+  color: var(--apsis-text-strong);
+  font-weight: var(--apsis-weight-medium);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button,
+[data-apsis-root-shell] [data-team-task] button {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button:hover,
+[data-apsis-root-shell] [data-team-task] button:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button:focus-visible,
+[data-apsis-root-shell] [data-team-task] button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-task-details],
+[data-apsis-root-shell] [data-team-task-details] {
+  color: var(--apsis-text-dim);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-task-owner],
+[data-apsis-root-shell] [data-team-task-owner] {
+  color: var(--apsis-text-muted);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-team-panel] [role='alert'],
+[data-apsis-root-shell] [data-team-panel] [role='alert'],
+body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel] [role='alert'],
+body[data-apsis-root-active='true'] > :not(#root) [data-subagent-panel] [role='alert'],
+[data-apsis-root-shell] [data-subagent-panel] [role='alert'] {
+  background: var(--apsis-danger-fill);
+  box-shadow: var(--apsis-danger-ring);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-banner-danger-text);
+  padding: var(--apsis-space-2);
+}
+
+[data-apsis-root-shell] [data-team-command] {
+  font-family: var(--apsis-font-sans);
+  font-size: var(--apsis-type-sm);
+  --dsh-content-font-size: var(--apsis-type-sm);
+  --dsh-content-font-size-secondary: var(--apsis-type-sm);
+  --dsh-content-font-delta: var(--apsis-font-delta-zero);
+}
+
+[data-apsis-root-shell] [data-team-command] pre {
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-md);
+  background: var(--apsis-code-block-fill);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-mono);
+  font-size: var(--apsis-type-code);
+  line-height: var(--apsis-leading-snug);
+}
+
+[data-apsis-root-shell] [data-team-command] pre[data-error] {
+  background: var(--apsis-danger-fill);
+  border-color: var(--apsis-danger);
+  color: var(--apsis-banner-danger-text);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
+  background: var(--apsis-lounge-overlay-fill);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  border: 0;
+  border-radius: var(--apsis-radius-lg);
+  box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2), var(--apsis-shadow-float);
+  color: var(--apsis-text);
+  font-family: var(--apsis-font-sans);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] {
+    background: var(--apsis-surface-2);
+  }
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] [role='alert'] {
+  background: var(--apsis-danger-fill);
+  box-shadow: var(--apsis-danger-ring);
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-banner-danger-text);
+  padding: var(--apsis-space-2);
+}
+
+body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] button:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-options] [data-model-menu-pane],
+[data-apsis-root-shell] [data-apsis-model-options] [data-model-menu-pane] {
+  border-radius: var(--apsis-radius-sm);
+  color: var(--apsis-text-dim);
+  font-family: var(--apsis-font-sans);
+  font-size: var(--apsis-type-sm);
+  line-height: var(--apsis-leading-ui);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-options] [data-model-menu-pane]:hover:not(:disabled),
+[data-apsis-root-shell] [data-apsis-model-options] [data-model-menu-pane]:hover:not(:disabled) {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-options] [data-model-menu-pane]:focus-visible,
+[data-apsis-root-shell] [data-apsis-model-options] [data-model-menu-pane]:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane] p,
+[data-apsis-root-shell] [data-apsis-model-detail-pane] p {
+  color: var(--apsis-text-muted);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-snug);
+}

@@ -79,6 +79,13 @@
 - id: harness-dev-context
   disabled: true
 
+# Batch 3: Disable root `tool-agent-team` (mounted globally in `dsh-base`) while keeping `id: agent-team`
+# active at Host root for `ctx.agentTeams` and `agentTeam` projections. Engineering presets (`apsis-task`,
+# `apsis-creator`, `apsis`) mount `tool-agent-team` inside their `delegation` group so `apsis-chat` and
+# group-chat sessions never receive `team_task_*` tools or `TEAM_POLICY` system prompt instructions.
+- id: tool-agent-team
+  disabled: true
+
 # W-08: Disable DSH native message/command feedback surfaces & backends and all official DeepSeek
 # log/inventory/telemetry upload plugins by default. Keep `deepseek-llm-api-extensions` active
 # (injected by `llm-deepseek`; with no upload contributors mounted it emits empty fields `{}`).

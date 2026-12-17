@@ -234,29 +234,42 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
     const apsisTaskPluginIds = extractPresetPluginIds(apsisTaskYaml).slice(1)
     const upstreamStandardIds = extractPresetPluginIds(upstreamStandardYaml).slice(1)
     expect(apsisPluginIds).toContain('tool-session-history-lookup')
-    expect(apsisPluginIds.filter(id => id !== 'tool-session-history-lookup')).toEqual(upstreamStandardIds)
+    expect(apsisPluginIds).toContain('tool-agent-team')
+    expect(
+      apsisPluginIds.filter(
+        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team',
+      ),
+    ).toEqual(upstreamStandardIds)
     expect(apsisTaskPluginIds).toContain('tool-apsis-browser')
     expect(apsisTaskPluginIds).toContain('tool-session-history-lookup')
+    expect(apsisTaskPluginIds).toContain('tool-agent-team')
     expect(
       apsisTaskPluginIds.filter(
-        id => id !== 'tool-apsis-browser' && id !== 'tool-session-history-lookup',
+        id =>
+          id !== 'tool-apsis-browser' &&
+          id !== 'tool-session-history-lookup' &&
+          id !== 'tool-agent-team',
       ),
     ).toEqual(upstreamStandardIds)
 
     const apsisCreatorPluginIds = extractPresetPluginIds(apsisCreatorYaml).slice(1)
     const upstreamCordisIds = extractPresetPluginIds(upstreamCordisYaml).slice(1)
     expect(apsisCreatorPluginIds).toContain('tool-session-history-lookup')
-    expect(apsisCreatorPluginIds.filter(id => id !== 'tool-session-history-lookup')).toEqual(
-      upstreamCordisIds,
-    )
+    expect(apsisCreatorPluginIds).toContain('tool-agent-team')
+    expect(
+      apsisCreatorPluginIds.filter(
+        id => id !== 'tool-session-history-lookup' && id !== 'tool-agent-team',
+      ),
+    ).toEqual(upstreamCordisIds)
 
-    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/plan/browser plugins
+    // Verify `apsis-chat` strictly omits heavy engineering/shell/fs/subagent/team/plan/browser plugins
     const chatPluginIds = extractPresetPluginIds(apsisChatYaml).slice(1)
     expect(chatPluginIds).not.toContain('tool-bash')
     expect(chatPluginIds).not.toContain('tool-pwsh')
     expect(chatPluginIds).not.toContain('tool-fs')
     expect(chatPluginIds).not.toContain('plan-mode')
     expect(chatPluginIds).not.toContain('tool-subagent')
+    expect(chatPluginIds).not.toContain('tool-agent-team')
     expect(chatPluginIds).not.toContain('tool-apsis-browser')
     expect(chatPluginIds).not.toContain('present')
     expect(chatPluginIds).toContain('tool-web')
@@ -282,6 +295,140 @@ describe('Agent Preset Drift & Plan-Mode Protocol Sentinel', () => {
         "name: '@deepseek-ai/dsh-compaction-basic'",
       )
     }
+  })
+
+  it('disables root tool-agent-team in cordis.patch.yml and scopes real dsh-tool-agent-team strictly to engineering presets', async () => {
+    const rootPatchPath = fileURLToPath(
+      new URL('../../../packages/bundle-app/cordis.patch.yml', import.meta.url),
+    )
+    const rootPatchYaml = readFileSync(rootPatchPath, 'utf8')
+    expect(rootPatchYaml).toMatch(/-\s+id:\s+tool-agent-team\r?\n\s+disabled:\s+true\b/)
+    expect(rootPatchYaml).not.toMatch(/-\s+id:\s+agent-team\r?\n\s+disabled:\s+true\b/)
+
+    // Verify `tool-agent-team` is mounted inside the `delegation` group of engineering presets only
+    for (const presetFile of ['apsis-task.patch.yml', 'apsis-creator.patch.yml', 'apsis.patch.yml']) {
+      const yaml = readFileSync(
+        fileURLToPath(new URL(`../../../packages/bundle-app/presets/${presetFile}`, import.meta.url)),
+        'utf8',
+      )
+      const delegationIdx = yaml.indexOf('- id: delegation')
+      const askUserIdx = yaml.indexOf('- id: tool-ask-user')
+      expect(delegationIdx, `${presetFile} must declare delegation group`).toBeGreaterThan(-1)
+      expect(askUserIdx, `${presetFile} must declare tool-ask-user after delegation`).toBeGreaterThan(delegationIdx)
+      const delegationBlock = yaml.slice(delegationIdx, askUserIdx)
+      expect(delegationBlock, `${presetFile} delegation group must mount tool-agent-team`).toMatch(
+        /-\s+id:\s+tool-agent-team\r?\n\s+name:\s+'@deepseek-ai\/dsh-tool-agent-team'/,
+      )
+    }
+    const chatYaml = readFileSync(
+      fileURLToPath(new URL('../../../packages/bundle-app/presets/apsis-chat.patch.yml', import.meta.url)),
+      'utf8',
+    )
+    expect(chatYaml).not.toContain('tool-agent-team')
+    expect(chatYaml).not.toContain('dsh-tool-agent-team')
+
+    // Runtime verification with the real `@deepseek-ai/dsh-tool-agent-team` plugin mounted in a scoped preset
+    const basePkgPath = requireFromHost.resolve('@deepseek-ai/dsh-base/package.json')
+    const requireFromBase = createRequire(basePkgPath)
+    const toolAgentTeamPath = requireFromBase.resolve('@deepseek-ai/dsh-tool-agent-team')
+    const toolAgentTeamPlugin = (await import(pathToFileURL(toolAgentTeamPath).href)) as {
+      name: string
+      inject: string[]
+      apply: (ctx: Context) => void
+    }
+
+    interface RegisteredTool {
+      readonly name: string
+      readonly when?: (arg: { agent?: unknown }) => boolean
+    }
+    interface RegisteredSection {
+      readonly name: string
+      readonly order: number
+      readonly text: (arg: { agent?: unknown }) => string
+    }
+
+    const createScopedServices = () => {
+      const tools: RegisteredTool[] = []
+      const sections: RegisteredSection[] = []
+      return {
+        toolsService: {
+          register(tool: { name: string }, opts?: { when?: (arg: { agent?: unknown }) => boolean }) {
+            tools.push({ name: tool.name, when: opts?.when })
+          },
+        },
+        promptService: {
+          getSectionOrder(key: string) {
+            return key === 'TEAM_POLICY' ? 50 : 10
+          },
+          section(spec: RegisteredSection) {
+            sections.push(spec)
+          },
+        },
+        visibleTools(agent: unknown) {
+          return tools.filter(t => (t.when ? t.when({ agent }) : true)).map(t => t.name)
+        },
+        renderedPolicy(agent: unknown) {
+          return sections
+            .filter(s => s.name === 'team:policy')
+            .map(s => s.text({ agent }))
+            .join('\n')
+        },
+      }
+    }
+
+    const enabledByAgent = new WeakMap<object, boolean>()
+    const sharedAgentTeams = {
+      isEnabled: (agent: object) => enabledByAgent.get(agent) === true,
+    }
+    const sharedSubagents = {
+      resolveName: async (_caller: unknown, name: string) => name,
+    }
+
+    const taskServices = createScopedServices()
+    const chatServices = createScopedServices()
+
+    // Engineering preset scope mounts `tool-agent-team` over shared root `agentTeams`
+    const taskCtx = new Context()
+    taskCtx.provide('agentTeams', sharedAgentTeams)
+    taskCtx.provide('subagents', sharedSubagents)
+    taskCtx.provide('tools', taskServices.toolsService)
+    taskCtx.provide('systemPrompt', taskServices.promptService)
+    taskCtx.plugin(toolAgentTeamPlugin)
+
+    // `apsis-chat` scope shares the same root `agentTeams` service but does NOT mount `tool-agent-team`
+    const chatCtx = new Context()
+    chatCtx.provide('agentTeams', sharedAgentTeams)
+    chatCtx.provide('subagents', sharedSubagents)
+    chatCtx.provide('tools', chatServices.toolsService)
+    chatCtx.provide('systemPrompt', chatServices.promptService)
+
+    await new Promise(resolve => setTimeout(resolve, 25))
+
+    const taskAgent = { id: 'task-agent' }
+    const chatAgent = { id: 'chat-agent' }
+
+    // Task preset with team/mode=false -> no team_task_* tools and empty team:policy
+    enabledByAgent.set(taskAgent, false)
+    expect(taskServices.visibleTools(taskAgent)).toEqual([])
+    expect(taskServices.renderedPolicy(taskAgent)).toBe('')
+
+    // Task preset with team/mode=true -> all 4 team_task_* tools and TEAM_POLICY active
+    enabledByAgent.set(taskAgent, true)
+    expect(taskServices.visibleTools(taskAgent)).toEqual([
+      'team_task_create',
+      'team_task_list',
+      'team_task_get',
+      'team_task_update',
+    ])
+    expect(taskServices.renderedPolicy(taskAgent)).toContain('Agent Teams is available in this session.')
+
+    // Chat preset even with team/mode toggled true -> strictly ZERO team_task_* tools and ZERO team:policy
+    enabledByAgent.set(chatAgent, true)
+    expect(chatServices.visibleTools(chatAgent)).toEqual([])
+    expect(chatServices.renderedPolicy(chatAgent)).toBe('')
+
+    await taskCtx.fiber.dispose()
+    await chatCtx.fiber.dispose()
   })
 })
 
@@ -347,6 +494,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(browserSvc?.getSnapshot().tabs).toEqual([])
         expect(getService('web')).toBeDefined()
         expect(getService('webServer')).toBeDefined()
+        expect(getService('agentTeams')).toBeDefined()
 
         // Default execution permission preset must be `danger-full-access` (no silent Windows ACL / Low-IL mutation)
         const sandboxPolicySvc = getService('sandboxPolicy') as { defaultMode?: string } | undefined
@@ -379,6 +527,7 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         for (const disabledRowId of [
           'ui-layout',
           'harness-dev-context',
+          'tool-agent-team',
           'ui-message-feedback',
           'message-feedback',
           'command-feedback',
@@ -507,10 +656,18 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
           create(opts: { cwd: string; agentPreset: string }): Promise<{ sessionId: string }>
           resolveAgent(sessionId: string): Promise<{ agent?: unknown }>
         }
+        const toolsSvc = getService('tools') as {
+          resolve(ctx: {
+            agent: unknown
+            modelSelection: { provider: string; model: string }
+            signal: AbortSignal
+          }): Promise<{ dispose(): void }>
+        }
         const systemPromptSvc = getService('systemPrompt') as {
           assemble(ctx: {
             agent: unknown
             scope: unknown
+            toolSet?: unknown
             modelSelection?: { provider: string; model: string }
           }): Promise<{
             sections: { name: string; text: string }[]
@@ -518,18 +675,39 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
             tools: { name: string }[]
           }>
         }
-        const assembleForPreset = async (agentPreset: string) => {
+        const createAndResolveForPreset = async (agentPreset: string) => {
           const created = await sessionCtrl.create({ cwd: host.profileDir, agentPreset })
           const resolved = await sessionCtrl.resolveAgent(created.sessionId)
           expect(resolved.agent, `expected composed agent for ${agentPreset}`).toBeDefined()
-          return systemPromptSvc.assemble({
-            agent: resolved.agent,
-            scope: resolved.agent,
-            modelSelection: { provider: 'deepseek', model: 'deepseek-v4.1-flash-max' },
+          return resolved.agent!
+        }
+        const assembleForAgent = async (agent: unknown) => {
+          const modelSelection = { provider: 'deepseek', model: 'deepseek-v4.1-flash-max' }
+          const toolSet = await toolsSvc.resolve({
+            agent,
+            modelSelection,
+            signal: new AbortController().signal,
           })
+          try {
+            return await systemPromptSvc.assemble({
+              agent,
+              scope: agent,
+              toolSet,
+              modelSelection,
+            })
+          } finally {
+            toolSet.dispose()
+          }
         }
 
-        const chatAsm = await assembleForPreset('apsis-chat')
+        const agentTeamsSvc = getService('agentTeams') as {
+          isEnabled(agent: unknown): boolean
+          setEnabled(agent: unknown, enabled: boolean): Promise<void>
+        }
+        const TEAM_TOOLS = ['team_task_create', 'team_task_list', 'team_task_get', 'team_task_update'] as const
+
+        const chatAgent = await createAndResolveForPreset('apsis-chat')
+        const chatAsm = await assembleForAgent(chatAgent)
         const chatJoined = chatAsm.sections.map(s => s.text).join('\n')
         expect(chatJoined).toContain('<apsis-session-mode mode="chat">')
         expect(chatJoined).not.toContain('pnpm run dev:web')
@@ -538,19 +716,73 @@ describe('Apsis Host End-to-End Profile Boot (Clean Sandbox)', () => {
         expect(chatAsm.contexts.some(c => c.name === 'sandbox:policy')).toBe(false)
         expect(chatAsm.contexts.some(c => c.name === 'approval:policy')).toBe(false)
         expect(chatAsm.tools.some(t => t.name === 'present')).toBe(false)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(chatAsm.tools.some(t => t.name === teamTool)).toBe(false)
+        }
 
-        const taskAsm = await assembleForPreset('apsis-task')
+        // Even if team/mode is explicitly toggled on a chat session, apsis-chat MUST NEVER receive team tools or TEAM_POLICY
+        await agentTeamsSvc.setEnabled(chatAgent, true)
+        expect(agentTeamsSvc.isEnabled(chatAgent)).toBe(true)
+        const chatAsmWithTeamEnabled = await assembleForAgent(chatAgent)
+        expect(chatAsmWithTeamEnabled.sections.some(s => s.name === 'team:policy' && s.text.length > 0)).toBe(false)
+        expect(chatAsmWithTeamEnabled.sections.map(s => s.text).join('\n')).not.toContain(
+          'Agent Teams is available in this session.',
+        )
+        for (const teamTool of TEAM_TOOLS) {
+          expect(chatAsmWithTeamEnabled.tools.some(t => t.name === teamTool)).toBe(false)
+        }
+
+        const taskAgent = await createAndResolveForPreset('apsis-task')
+        const taskAsm = await assembleForAgent(taskAgent)
         const taskJoined = taskAsm.sections.map(s => s.text).join('\n')
         expect(taskJoined).toContain('<apsis-session-mode mode="task">')
         expect(taskJoined).not.toContain('pnpm run dev:web')
         expect(taskAsm.sections.some(s => s.name === 'ui:deliverable-file-references')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'present')).toBe(true)
         expect(taskAsm.tools.some(t => t.name === 'read')).toBe(true)
+        expect(taskAsm.sections.some(s => s.name === 'team:policy' && s.text.length > 0)).toBe(false)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(taskAsm.tools.some(t => t.name === teamTool)).toBe(false)
+        }
 
-        const creatorAsm = await assembleForPreset('apsis-creator')
+        // Toggling team/mode on apsis-task immediately activates team:policy and all 4 team_task_* tools
+        await agentTeamsSvc.setEnabled(taskAgent, true)
+        expect(agentTeamsSvc.isEnabled(taskAgent)).toBe(true)
+        const taskAsmTeamOn = await assembleForAgent(taskAgent)
+        expect(
+          taskAsmTeamOn.sections.some(
+            s => s.name === 'team:policy' && s.text.includes('Agent Teams is available in this session.'),
+          ),
+        ).toBe(true)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(taskAsmTeamOn.tools.some(t => t.name === teamTool)).toBe(true)
+        }
+
+        await agentTeamsSvc.setEnabled(taskAgent, false)
+        expect(agentTeamsSvc.isEnabled(taskAgent)).toBe(false)
+        const taskAsmTeamOff = await assembleForAgent(taskAgent)
+        expect(taskAsmTeamOff.sections.some(s => s.name === 'team:policy' && s.text.length > 0)).toBe(false)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(taskAsmTeamOff.tools.some(t => t.name === teamTool)).toBe(false)
+        }
+
+        const creatorAgent = await createAndResolveForPreset('apsis-creator')
+        const creatorAsm = await assembleForAgent(creatorAgent)
         const creatorJoined = creatorAsm.sections.map(s => s.text).join('\n')
         expect(creatorJoined).toContain('<apsis-session-mode mode="creator">')
         expect(creatorJoined).not.toContain('pnpm run dev:web')
+        await agentTeamsSvc.setEnabled(creatorAgent, true)
+        const creatorAsmTeamOn = await assembleForAgent(creatorAgent)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(creatorAsmTeamOn.tools.some(t => t.name === teamTool)).toBe(true)
+        }
+
+        const legacyApsisAgent = await createAndResolveForPreset('apsis')
+        await agentTeamsSvc.setEnabled(legacyApsisAgent, true)
+        const legacyApsisAsmTeamOn = await assembleForAgent(legacyApsisAgent)
+        for (const teamTool of TEAM_TOOLS) {
+          expect(legacyApsisAsmTeamOn.tools.some(t => t.name === teamTool)).toBe(true)
+        }
 
         // Verify core-infra, memory, agent-profile, web-providers, group-chat, triggers & btw snapshot endpoints enforce authentication (unauthenticated -> 401/403)
         const unauthSnapshot = await fetch(`${host.url}api/apsis/core-infra/snapshot`, { redirect: 'manual' })

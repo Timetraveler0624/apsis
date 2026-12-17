@@ -11,10 +11,15 @@ import {
   useSyncExternalStore,
 } from 'react'
 import {
+  resolveSessionAgentView,
+  type ApsisStoreHooks,
+} from '../chat/apsis-stores.js'
+import {
   createShellTranslator,
   type ApsisShellLocaleKey,
   type ShellTranslate,
 } from '../i18n.js'
+import { isSharedGroupSessionId } from '../navigation/session-model.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import {
   fuzzyMatchModelQuery,
@@ -25,6 +30,33 @@ import {
   writeRememberedModelEffort,
   type MinimalModelEffortStorage,
 } from './hysteresis-slider.js'
+import {
+  BridgedModelLabelView,
+  BridgedModelOptionsView,
+  BridgedModelPaneView,
+  createBridgedEntryBindingCache,
+  createTeamDisableModalTagger,
+  extractForwardedStandardProps,
+  filterAndSortModelOptionEntries,
+  isAgentTeamAllowedForSession,
+  MODEL_LABEL_SLOT_NAME,
+  MODEL_OPTIONS_SLOT_NAME,
+  MODEL_PANE_SLOT_NAME,
+  resolveSlotScope,
+  selectSurvivingEntries,
+  shouldAllowModelPaneEntry,
+  useBridgedLocaleRevision,
+  useBridgedSlotEntries,
+  useSlotAbdicationState,
+  type BridgedEntryBindingCache,
+  type ModelMenuControls,
+  type ModelMenuOptions,
+  type ModelMenuPaneRef,
+  type ModelSlotBridgeRegistryLike,
+  type ModelSlotLocaleFaceLike,
+  type SessionBindingLookup,
+  type TeamDisableModalTagger,
+} from './model-slot-bridge.js'
 import { AnchoredPrismPopover } from './prism-popover.js'
 import styles from './ApsisModelEffortPicker.module.css'
 
@@ -156,7 +188,20 @@ function findSelectedModelEntry(
 // Pure component: ApsisModelEffortPicker
 // ---------------------------------------------------------------------------
 
+export interface ModelOptionBridgeHooks {
+  readonly getFailureSeq: () => number
+  readonly notifyActionSuccess: (
+    originSessionId: string | undefined,
+    baselineFailureSeq: number,
+  ) => void
+}
+
+export interface ModelDetailPaneBridgeHooks extends ModelOptionBridgeHooks {
+  readonly exitDetailPane: () => void
+}
+
 export interface ApsisModelEffortPickerProps {
+  readonly sessionId?: string
   readonly groups: readonly PrismModelProviderGroupLike[]
   readonly current: PrismModelSelectionLike | null
   readonly retainedEffort?: string
@@ -165,9 +210,31 @@ export interface ApsisModelEffortPickerProps {
   readonly locked?: boolean
   readonly onSelect?: (selection: PrismModelSelectionLike) => void | Promise<unknown>
   readonly onLoad?: () => void
+  readonly renderModelLabel?: (
+    group: PrismModelProviderGroupLike,
+    model: PrismModelCatalogEntryLike,
+    placement: 'trigger' | 'menu' | 'option',
+    selected: boolean,
+  ) => ReactNode
+  readonly renderOptions?: (
+    controls: ModelMenuOptions,
+    bridgeHooks: ModelOptionBridgeHooks,
+  ) => ReactNode
+  readonly renderDetailPane?: (
+    pane: ModelMenuPaneRef,
+    controls: ModelMenuControls,
+    bridgeHooks: ModelDetailPaneBridgeHooks,
+  ) => ReactNode
+  readonly isDetailPaneAllowed?: (paneKey: string) => boolean
   readonly storage?: MinimalModelEffortStorage | null
   readonly t?: ShellTranslate
   readonly className?: string
+}
+
+interface OptionFailureNotice {
+  readonly seq: number
+  readonly sessionId: string | undefined
+  readonly message: string
 }
 
 /**
@@ -176,9 +243,11 @@ export interface ApsisModelEffortPickerProps {
  * Resting trigger shows `Model · Effort` (or only `Model` when the selected model
  * exposes no reasoning efforts). Opening reveals a fuzzy-searchable provider-grouped
  * model list above a collapsible magnetic hysteresis reasoning slider (`1/3` forward,
- * `2/3` backward) with pointer drag, tick clicks, and full `role="slider"` keyboard control.
+ * `2/3` backward) with pointer drag, tick clicks, full `role="slider"` keyboard control,
+ * and bridged DSH `conversation.input.model.{options,pane,label}` plugin extensions.
  */
 export function ApsisModelEffortPicker({
+  sessionId,
   groups,
   current,
   retainedEffort,
@@ -187,6 +256,10 @@ export function ApsisModelEffortPicker({
   locked = false,
   onSelect,
   onLoad,
+  renderModelLabel,
+  renderOptions,
+  renderDetailPane,
+  isDetailPaneAllowed,
   storage,
   t: providedT,
   className,
@@ -196,13 +269,22 @@ export function ApsisModelEffortPicker({
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const sliderTrackRef = useRef<HTMLDivElement | null>(null)
+  const popoverBodyRef = useRef<HTMLDivElement | null>(null)
+  const detailBackBtnRef = useRef<HTMLButtonElement | null>(null)
+  const pendingReturnPaneKeyRef = useRef<string | null>(null)
   const popoverId = useId()
 
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [dragging, setDragging] = useState(false)
+  const [activeDetailPane, setActiveDetailPane] = useState<ModelMenuPaneRef | null>(null)
+  const [optionFailure, setOptionFailure] = useState<OptionFailureNotice | null>(null)
+  const optionFailureSeqRef = useRef(0)
+  const currentSessionIdRef = useRef(sessionId)
+  currentSessionIdRef.current = sessionId
   const draggingRef = useRef(false)
   const mountedRef = useRef(true)
+  const prevSessionIdRef = useRef(sessionId)
 
   const [pendingEffort, setPendingEffort] = useState<{
     readonly modelKey: string
@@ -322,10 +404,27 @@ export function ApsisModelEffortPicker({
     setPendingEffort(next)
   }, [])
 
+  const clearOptionFailureIfApplicable = useCallback(
+    (originSessionId: string | undefined, baselineSeq: number) => {
+      setOptionFailure(prev => {
+        if (prev === null) return null
+        if (prev.sessionId === originSessionId && prev.seq <= baselineSeq) {
+          return null
+        }
+        return prev
+      })
+    },
+    [],
+  )
+
+  const getOptionFailureSeq = useCallback(() => optionFailureSeqRef.current, [])
+
   const dispatchEffortSelect = useCallback(
     (selection: PrismModelSelectionLike) => {
       if (!onSelect) return
       const seq = ++commitSeqRef.current
+      const originSessionId = currentSessionIdRef.current
+      const baselineSeq = optionFailureSeqRef.current
       Promise.resolve(onSelect(selection))
         .then(result => {
           if (!mountedRef.current || commitSeqRef.current !== seq) return
@@ -337,6 +436,8 @@ export function ApsisModelEffortPicker({
             (result as { readonly ok?: boolean }).ok === false
           if (failed) {
             clearPendingEffort()
+          } else {
+            clearOptionFailureIfApplicable(originSessionId, baselineSeq)
           }
         })
         .catch(() => {
@@ -345,7 +446,7 @@ export function ApsisModelEffortPicker({
           clearPendingEffort()
         })
     },
-    [onSelect, clearPendingEffort],
+    [onSelect, clearPendingEffort, clearOptionFailureIfApplicable],
   )
 
   const commitEffortSelection = useCallback(
@@ -439,9 +540,37 @@ export function ApsisModelEffortPicker({
     setPendingEffortSync,
   ])
 
+  const activeOptionFailure =
+    optionFailure !== null && optionFailure.sessionId === sessionId ? optionFailure : null
+
+  const clearOptionFailure = useCallback(() => {
+    setOptionFailure(null)
+  }, [])
+
+  // Reset detail pane & inline/floating failure feedback whenever session changes.
+  useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return
+    prevSessionIdRef.current = sessionId
+    pendingReturnPaneKeyRef.current = null
+    setActiveDetailPane(null)
+    setOptionFailure(null)
+  }, [sessionId])
+
+  // Exit a detail pane immediately if its capability guard revokes access (e.g.
+  // disabling legacy Agent Team on a restricted chat/minimal/group session).
+  useEffect(() => {
+    if (activeDetailPane === null) return
+    if (isDetailPaneAllowed && !isDetailPaneAllowed(activeDetailPane.key)) {
+      pendingReturnPaneKeyRef.current = activeDetailPane.key
+      setActiveDetailPane(null)
+    }
+  }, [activeDetailPane, isDetailPaneAllowed])
+
   useEffect(() => {
     if (!open) {
       setQuery('')
+      setActiveDetailPane(null)
+      pendingReturnPaneKeyRef.current = null
       if (draggingRef.current) {
         draggingRef.current = false
         setDragging(false)
@@ -455,8 +584,191 @@ export function ApsisModelEffortPicker({
   }, [open, onLoad, clearPendingEffort])
 
   const handleClose = useCallback(() => {
+    pendingReturnPaneKeyRef.current = null
+    setActiveDetailPane(null)
     setOpen(false)
   }, [])
+
+  // Scoped popover/trigger keyboard boundary (no document capture-phase hijack):
+  // respects IME composition and higher aria-modal dialogs; handles Escape,
+  // Shift+Tab (detail -> root), and Tab (detail -> close & focus trigger).
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    const popoverEl = popoverBodyRef.current
+    const triggerEl = triggerRef.current
+    if (!popoverEl && !triggerEl) return
+
+    const isWithinBoundary = (node: Node | null | undefined): boolean => {
+      if (!node) return false
+      return Boolean(popoverEl?.contains(node) || triggerEl?.contains(node))
+    }
+
+    const hasHigherModalDialog = (): boolean =>
+      document.querySelectorAll('[role="dialog"][aria-modal="true"]').length > 0
+
+    const onBoundaryKeyDown = (event: KeyboardEvent) => {
+      const keyCode = (event as { readonly keyCode?: number }).keyCode
+      const isComposing = Boolean(event.isComposing) || keyCode === 229
+      if (isComposing) {
+        if (event.key === 'Escape') {
+          // Stop bubble so AnchoredPrismPopover's document Escape handler does not
+          // dismiss the menu while the user is cancelling an IME composition.
+          event.stopPropagation()
+        }
+        return
+      }
+
+      if (hasHigherModalDialog()) return
+
+      const target = event.target as Node | null
+      const active = document.activeElement
+      const targetInside = isWithinBoundary(target)
+      const activeInside =
+        active === null || active === document.body || isWithinBoundary(active)
+      if (!targetInside || !activeInside) return
+
+      if (activeDetailPane !== null) {
+        if (event.key === 'Escape' || (event.key === 'Tab' && event.shiftKey)) {
+          event.preventDefault()
+          event.stopPropagation()
+          pendingReturnPaneKeyRef.current = activeDetailPane.key
+          setActiveDetailPane(null)
+          return
+        }
+        if (event.key === 'Tab' && !event.shiftKey) {
+          event.preventDefault()
+          event.stopPropagation()
+          handleClose()
+          triggerRef.current?.focus()
+          return
+        }
+        return
+      }
+
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        handleClose()
+        triggerRef.current?.focus()
+      }
+    }
+
+    popoverEl?.addEventListener('keydown', onBoundaryKeyDown)
+    triggerEl?.addEventListener('keydown', onBoundaryKeyDown)
+    return () => {
+      popoverEl?.removeEventListener('keydown', onBoundaryKeyDown)
+      triggerEl?.removeEventListener('keydown', onBoundaryKeyDown)
+    }
+  }, [open, activeDetailPane, handleClose])
+
+  // Restore focus when drilling into or returning from a detail pane.
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    if (activeDetailPane !== null) {
+      const container = popoverBodyRef.current
+      if (container && !container.contains(document.activeElement)) {
+        detailBackBtnRef.current?.focus()
+      }
+      return
+    }
+    const returnKey = pendingReturnPaneKeyRef.current
+    if (returnKey === null) return
+    pendingReturnPaneKeyRef.current = null
+    const container = popoverBodyRef.current
+    const optionButtons = container
+      ? Array.from(container.querySelectorAll<HTMLButtonElement>('[data-model-menu-pane]'))
+      : []
+    const targetBtn = optionButtons.find(
+      button => button.getAttribute('data-model-menu-pane') === returnKey,
+    )
+    if (targetBtn && !targetBtn.disabled) {
+      targetBtn.focus()
+    } else if (searchInputRef.current) {
+      searchInputRef.current.focus()
+    } else {
+      triggerRef.current?.focus()
+    }
+  }, [open, activeDetailPane])
+
+  const handleDismissMenu = useCallback(() => {
+    pendingReturnPaneKeyRef.current = null
+    setActiveDetailPane(null)
+    setOpen(false)
+    triggerRef.current?.focus()
+  }, [])
+
+  const handleReportOptionFailure = useCallback(
+    (message: string) => {
+      if (!mountedRef.current) return
+      const trimmed = message.trim()
+      if (trimmed.length === 0) return
+      // Bind strictly to the originating session: ignore stale async failures
+      // settling after the user has navigated to another session.
+      if (sessionId !== currentSessionIdRef.current) return
+      optionFailureSeqRef.current += 1
+      setOptionFailure({
+        seq: optionFailureSeqRef.current,
+        sessionId,
+        message: trimmed,
+      })
+    },
+    [sessionId],
+  )
+
+  const handleOpenDetailPane = useCallback(
+    (pane: ModelMenuPaneRef) => {
+      if (isDetailPaneAllowed && !isDetailPaneAllowed(pane.key)) return
+      pendingReturnPaneKeyRef.current = null
+      setActiveDetailPane(pane)
+    },
+    [isDetailPaneAllowed],
+  )
+
+  const handleBackFromDetailPane = useCallback(() => {
+    if (!activeDetailPane) return
+    pendingReturnPaneKeyRef.current = activeDetailPane.key
+    setActiveDetailPane(null)
+  }, [activeDetailPane])
+
+  const optionBridgeHooks = useMemo<ModelOptionBridgeHooks>(
+    () => ({
+      getFailureSeq: getOptionFailureSeq,
+      notifyActionSuccess: clearOptionFailureIfApplicable,
+    }),
+    [getOptionFailureSeq, clearOptionFailureIfApplicable],
+  )
+
+  const detailPaneBridgeHooks = useMemo<ModelDetailPaneBridgeHooks>(
+    () => ({
+      ...optionBridgeHooks,
+      exitDetailPane: () => {
+        setActiveDetailPane(prev => {
+          if (prev !== null) {
+            pendingReturnPaneKeyRef.current = prev.key
+          }
+          return null
+        })
+      },
+    }),
+    [optionBridgeHooks],
+  )
+
+  const menuControls = useMemo<ModelMenuControls>(
+    () => ({
+      locked: modelListDisabled,
+      dismiss: handleDismissMenu,
+      reportFailure: handleReportOptionFailure,
+    }),
+    [modelListDisabled, handleDismissMenu, handleReportOptionFailure],
+  )
+
+  const menuOptions = useMemo<ModelMenuOptions>(
+    () => ({
+      ...menuControls,
+      openPane: handleOpenDetailPane,
+    }),
+    [menuControls, handleOpenDetailPane],
+  )
 
   const handlePickModel = useCallback(
     (group: PrismModelProviderGroupLike, model: PrismModelCatalogEntryLike) => {
@@ -480,13 +792,32 @@ export function ApsisModelEffortPicker({
         writeRememberedModelEffort(group.id, model.id, nextEffort, storage)
       }
 
-      void onSelect?.({
-        provider: group.id,
-        model: model.id,
-        ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
-      })
+      const originSessionId = currentSessionIdRef.current
+      const baselineSeq = optionFailureSeqRef.current
+      void Promise.resolve(
+        onSelect?.({
+          provider: group.id,
+          model: model.id,
+          ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+        }),
+      ).then(
+        result => {
+          if (!mountedRef.current) return
+          if (
+            result &&
+            typeof result === 'object' &&
+            (result as { readonly ok?: unknown }).ok === false
+          ) {
+            return
+          }
+          clearOptionFailureIfApplicable(originSessionId, baselineSeq)
+        },
+        () => {
+          // Error surfaced on directory store.
+        },
+      )
     },
-    [modelListDisabled, clearPendingEffort, onSelect, storage],
+    [modelListDisabled, clearPendingEffort, onSelect, storage, clearOptionFailureIfApplicable],
   )
 
   const previewEffortIndex = useCallback(
@@ -619,11 +950,32 @@ export function ApsisModelEffortPicker({
   )
 
   const triggerShortName = selectedEntry?.model.name ?? current?.model ?? t('model.searchPlaceholder')
+  const backLabel = t('model.detail.back')
   const sliderPercent = ratioForHysteresisIndex(displayedEffortIndex, efforts.length) * 100
   const triggerClass = className ? `${styles.trigger} ${className}` : styles.trigger
 
   return (
-    <>
+    <span className={styles.pickerAnchorWrap}>
+      {!open && activeOptionFailure ? (
+        <div
+          className={styles.optionErrorToast}
+          role="alert"
+          data-apsis-model-option-error="true"
+          data-apsis-model-option-toast="true"
+          data-apsis-failure-seq={String(activeOptionFailure.seq)}
+        >
+          <span className={styles.optionErrorText}>{activeOptionFailure.message}</span>
+          <button
+            type="button"
+            className={styles.optionErrorDismissBtn}
+            aria-label={t('chat.error.dismiss')}
+            onClick={clearOptionFailure}
+          >
+            ×
+          </button>
+        </div>
+      ) : null}
+
       <button
         ref={triggerRef}
         type="button"
@@ -638,7 +990,11 @@ export function ApsisModelEffortPicker({
         disabled={locked}
         onClick={() => setOpen(v => !v)}
       >
-        <span className={styles.modelShort}>{triggerShortName}</span>
+        <span className={styles.modelShort}>
+          {selectedEntry && renderModelLabel
+            ? renderModelLabel(selectedEntry.group, selectedEntry.model, 'trigger', true)
+            : triggerShortName}
+        </span>
         {showEffortInTrigger ? (
           <>
             <span className={styles.effortSep} aria-hidden="true">
@@ -659,173 +1015,242 @@ export function ApsisModelEffortPicker({
         align="end"
         id={popoverId}
         role="dialog"
-        ariaLabel={triggerShortName}
+        ariaLabel={activeDetailPane ? activeDetailPane.title : triggerShortName}
         className={styles.modelPopover}
         dataTestAttr="model-effort"
+        handleEscape={false}
         onClose={handleClose}
       >
-        <div className={styles.searchWrap}>
-          {SEARCH_ICON}
-          <input
-            ref={searchInputRef}
-            type="search"
-            className={styles.queryInput}
-            data-apsis-model-search="true"
-            value={query}
-            placeholder={t('model.searchPlaceholder')}
-            aria-label={t('model.searchPlaceholder')}
-            onChange={event => setQuery(event.target.value)}
-          />
-          {query.length > 0 ? (
-            <button
-              type="button"
-              className={styles.clearSearchBtn}
-              aria-label={t('drawer.search.clear')}
-              onClick={() => {
-                setQuery('')
-                searchInputRef.current?.focus()
-              }}
+        <div
+          ref={popoverBodyRef}
+          tabIndex={-1}
+          className={styles.popoverBody}
+          data-apsis-model-pane={activeDetailPane ? 'detail' : 'root'}
+        >
+          {activeOptionFailure ? (
+            <div
+              className={styles.optionErrorStrip}
+              role="alert"
+              data-apsis-model-option-error="true"
+              data-apsis-failure-seq={String(activeOptionFailure.seq)}
             >
-              ×
-            </button>
-          ) : null}
-        </div>
-
-        {error ? (
-          <div className={styles.errorStrip} role="alert">
-            <span>{error}</span>
-            {onLoad ? (
-              <button type="button" className={styles.retryBtn} onClick={onLoad}>
-                {t('chat.error.retry')}
+              <span className={styles.optionErrorText}>{activeOptionFailure.message}</span>
+              <button
+                type="button"
+                className={styles.optionErrorDismissBtn}
+                aria-label={t('chat.error.dismiss')}
+                onClick={clearOptionFailure}
+              >
+                ×
               </button>
-            ) : null}
-          </div>
-        ) : null}
+            </div>
+          ) : null}
 
-        <div className={styles.modelList} role="menu" aria-label={t('model.searchPlaceholder')}>
-          {filteredGroups.length === 0 ? (
-            <div className={styles.emptyState} data-apsis-model-empty="true">
-              {t('model.empty')}
+          {activeDetailPane ? (
+            <div
+              className={styles.detailPane}
+              data-apsis-model-detail-pane={activeDetailPane.key}
+              role="group"
+              aria-label={activeDetailPane.title}
+            >
+              <button
+                ref={detailBackBtnRef}
+                type="button"
+                className={styles.detailBackBtn}
+                data-apsis-model-detail-back="true"
+                aria-label={`${backLabel}: ${activeDetailPane.title}`}
+                onClick={handleBackFromDetailPane}
+              >
+                <span className={styles.detailBackChevron} aria-hidden="true">
+                  ‹
+                </span>
+                <span className={styles.detailBackTitle}>{activeDetailPane.title}</span>
+              </button>
+              <div className={styles.detailPaneBody}>
+                {renderDetailPane?.(activeDetailPane, menuControls, detailPaneBridgeHooks)}
+              </div>
             </div>
           ) : (
-            filteredGroups.map(group => (
-              <div key={group.id} className={styles.providerGroup} role="group" aria-label={group.name}>
-                <div className={styles.providerHeader}>{group.name}</div>
-                {group.models.map(model => {
-                  const isSelected =
-                    current?.provider === group.id && current?.model === model.id
-                  const supportsEffort = (model.reasoning?.efforts.length ?? 0) >= 2
-                  return (
-                    <button
-                      key={`${group.id}/${model.id}`}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={isSelected}
-                      data-apsis-model-option={`${group.id}/${model.id}`}
-                      data-selected={isSelected ? 'true' : 'false'}
-                      className={styles.modelItem}
-                      disabled={modelListDisabled}
-                      onClick={() => handlePickModel(group, model)}
-                    >
-                      <span className={styles.modelItemLeft}>
-                        <span className={styles.warmDot} aria-hidden="true" />
-                        <span className={styles.modelItemName}>{model.name}</span>
-                      </span>
-                      {supportsEffort ? (
-                        <span className={styles.modelItemBadge}>{t('chat.composer.reasoningPrefix')}</span>
-                      ) : null}
-                    </button>
-                  )
-                })}
+            <>
+              <div className={styles.searchWrap}>
+                {SEARCH_ICON}
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  className={styles.queryInput}
+                  data-apsis-model-search="true"
+                  value={query}
+                  placeholder={t('model.searchPlaceholder')}
+                  aria-label={t('model.searchPlaceholder')}
+                  onChange={event => setQuery(event.target.value)}
+                />
+                {query.length > 0 ? (
+                  <button
+                    type="button"
+                    className={styles.clearSearchBtn}
+                    aria-label={t('drawer.search.clear')}
+                    onClick={() => {
+                      setQuery('')
+                      searchInputRef.current?.focus()
+                    }}
+                  >
+                    ×
+                  </button>
+                ) : null}
               </div>
-            ))
+
+              {error ? (
+                <div className={styles.errorStrip} role="alert">
+                  <span>{error}</span>
+                  {onLoad ? (
+                    <button type="button" className={styles.retryBtn} onClick={onLoad}>
+                      {t('chat.error.retry')}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className={styles.modelList} role="menu" aria-label={t('model.searchPlaceholder')}>
+                {filteredGroups.length === 0 ? (
+                  <div className={styles.emptyState} data-apsis-model-empty="true">
+                    {t('model.empty')}
+                  </div>
+                ) : (
+                  filteredGroups.map(group => (
+                    <div key={group.id} className={styles.providerGroup} role="group" aria-label={group.name}>
+                      <div className={styles.providerHeader}>{group.name}</div>
+                      {group.models.map(model => {
+                        const isSelected =
+                          current?.provider === group.id && current?.model === model.id
+                        const supportsEffort = (model.reasoning?.efforts.length ?? 0) >= 2
+                        return (
+                          <button
+                            key={`${group.id}/${model.id}`}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            data-apsis-model-option={`${group.id}/${model.id}`}
+                            data-selected={isSelected ? 'true' : 'false'}
+                            className={styles.modelItem}
+                            disabled={modelListDisabled}
+                            onClick={() => handlePickModel(group, model)}
+                          >
+                            <span className={styles.modelItemLeft}>
+                              <span className={styles.warmDot} aria-hidden="true" />
+                              <span className={styles.modelItemName}>
+                                {renderModelLabel
+                                  ? renderModelLabel(group, model, 'option', isSelected)
+                                  : model.name}
+                              </span>
+                            </span>
+                            {supportsEffort ? (
+                              <span className={styles.modelItemBadge}>{t('chat.composer.reasoningPrefix')}</span>
+                            ) : null}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div
+                className={styles.effortCollapse}
+                data-apsis-effort-section="true"
+                data-effort-visible={hasEffortSlider ? 'true' : 'false'}
+                aria-hidden={!hasEffortSlider}
+              >
+                <div className={styles.effortCollapseInner}>
+                  {hasEffortSlider ? (
+                    <div className={styles.effortSection}>
+                      <div className={styles.effortHeader}>
+                        <span>{t('model.effort.title')}</span>
+                        <span className={styles.effortValue} data-apsis-effort-value="true">
+                          {displayedEffortLabel}
+                        </span>
+                      </div>
+
+                      <div
+                        ref={sliderTrackRef}
+                        role="slider"
+                        tabIndex={locked ? -1 : 0}
+                        aria-label={t('model.effort.title')}
+                        aria-valuemin={0}
+                        aria-valuemax={efforts.length - 1}
+                        aria-valuenow={displayedEffortIndex}
+                        aria-valuetext={displayedEffortLabel ?? displayedEffortId ?? ''}
+                        aria-disabled={locked}
+                        data-apsis-effort-slider="true"
+                        data-dragging={dragging ? 'true' : 'false'}
+                        data-pending-effort={pendingEffortForModel ?? ''}
+                        className={styles.sliderTrackWrap}
+                        onPointerDown={handleSliderPointerDown}
+                        onPointerMove={handleSliderPointerMove}
+                        onPointerUp={handleSliderPointerUp}
+                        onPointerCancel={handleSliderPointerCancel}
+                        onKeyDown={handleSliderKeyDown}
+                      >
+                        <div className={styles.sliderTrack}>
+                          <div className={styles.sliderFill} style={{ width: `${sliderPercent}%` }} />
+                        </div>
+                        <div className={styles.sliderTicksTrack} aria-hidden="true">
+                          {efforts.map((effort, idx) => {
+                            const tickPct = ratioForHysteresisIndex(idx, efforts.length) * 100
+                            return (
+                              <span
+                                key={effort.id}
+                                className={styles.sliderTickDot}
+                                data-passed={idx <= displayedEffortIndex ? 'true' : 'false'}
+                                style={{ left: `${tickPct}%` }}
+                              />
+                            )
+                          })}
+                        </div>
+                        <div
+                          className={styles.sliderThumb}
+                          style={{ left: `${sliderPercent}%` }}
+                          aria-hidden="true"
+                        />
+                      </div>
+
+                      <div className={styles.effortLabels}>
+                        {efforts.map((effort, idx) => {
+                          const label = resolveEffortDisplayLabel(effort, t)
+                          const active = idx === displayedEffortIndex
+                          return (
+                            <button
+                              key={effort.id}
+                              type="button"
+                              className={styles.effortLabelBtn}
+                              data-apsis-effort-stop={effort.id}
+                              data-active={active ? 'true' : 'false'}
+                              disabled={locked}
+                              onClick={() => commitEffortIndex(idx)}
+                            >
+                              {label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+
+              {renderOptions ? (
+                <div
+                  className={styles.optionsSection}
+                  data-apsis-model-options="true"
+                  role="group"
+                >
+                  {renderOptions(menuOptions, optionBridgeHooks)}
+                </div>
+              ) : null}
+            </>
           )}
         </div>
-
-        <div
-          className={styles.effortCollapse}
-          data-apsis-effort-section="true"
-          data-effort-visible={hasEffortSlider ? 'true' : 'false'}
-          aria-hidden={!hasEffortSlider}
-        >
-          <div className={styles.effortCollapseInner}>
-            {hasEffortSlider ? (
-              <div className={styles.effortSection}>
-                <div className={styles.effortHeader}>
-                  <span>{t('model.effort.title')}</span>
-                  <span className={styles.effortValue} data-apsis-effort-value="true">
-                    {displayedEffortLabel}
-                  </span>
-                </div>
-
-                <div
-                  ref={sliderTrackRef}
-                  role="slider"
-                  tabIndex={locked ? -1 : 0}
-                  aria-label={t('model.effort.title')}
-                  aria-valuemin={0}
-                  aria-valuemax={efforts.length - 1}
-                  aria-valuenow={displayedEffortIndex}
-                  aria-valuetext={displayedEffortLabel ?? displayedEffortId ?? ''}
-                  aria-disabled={locked}
-                  data-apsis-effort-slider="true"
-                  data-dragging={dragging ? 'true' : 'false'}
-                  data-pending-effort={pendingEffortForModel ?? ''}
-                  className={styles.sliderTrackWrap}
-                  onPointerDown={handleSliderPointerDown}
-                  onPointerMove={handleSliderPointerMove}
-                  onPointerUp={handleSliderPointerUp}
-                  onPointerCancel={handleSliderPointerCancel}
-                  onKeyDown={handleSliderKeyDown}
-                >
-                  <div className={styles.sliderTrack}>
-                    <div className={styles.sliderFill} style={{ width: `${sliderPercent}%` }} />
-                  </div>
-                  <div className={styles.sliderTicksTrack} aria-hidden="true">
-                    {efforts.map((effort, idx) => {
-                      const tickPct = ratioForHysteresisIndex(idx, efforts.length) * 100
-                      return (
-                        <span
-                          key={effort.id}
-                          className={styles.sliderTickDot}
-                          data-passed={idx <= displayedEffortIndex ? 'true' : 'false'}
-                          style={{ left: `${tickPct}%` }}
-                        />
-                      )
-                    })}
-                  </div>
-                  <div
-                    className={styles.sliderThumb}
-                    style={{ left: `${sliderPercent}%` }}
-                    aria-hidden="true"
-                  />
-                </div>
-
-                <div className={styles.effortLabels}>
-                  {efforts.map((effort, idx) => {
-                    const label = resolveEffortDisplayLabel(effort, t)
-                    const active = idx === displayedEffortIndex
-                    return (
-                      <button
-                        key={effort.id}
-                        type="button"
-                        className={styles.effortLabelBtn}
-                        data-apsis-effort-stop={effort.id}
-                        data-active={active ? 'true' : 'false'}
-                        disabled={locked}
-                        onClick={() => commitEffortIndex(idx)}
-                      >
-                        {label}
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        </div>
       </AnchoredPrismPopover>
-    </>
+    </span>
   )
 }
 
@@ -837,12 +1262,25 @@ export interface ModelEffortSlotRuntimeProps {
   readonly sessionId?: string
   readonly locked?: boolean
   readonly t?: (key: string, params?: Record<string, unknown>) => string
+  readonly useSession?: <R>(
+    selector: (snapshot: { readonly blank?: boolean; readonly running?: boolean; readonly subagent?: unknown } | undefined) => R,
+  ) => R
+  readonly useSessions?: <R>(selector: (state: unknown) => R) => R
+  readonly useProjection?: <R = unknown>(key: string, selector?: (value: unknown) => R) => R
+  readonly useSessionStatus?: (...args: unknown[]) => unknown
+  readonly [key: string]: unknown
 }
 
 export interface ModelEffortSlotFactoryDeps {
   readonly resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate
   readonly getModelDirectory: (sessionId: string) => PrismModelDirectoryLike | null | undefined
   readonly isAvailable?: (sessionId: string) => boolean
+  readonly slots?: ModelSlotBridgeRegistryLike
+  readonly getLocale?: () => ModelSlotLocaleFaceLike | null | undefined
+  readonly getSessionBinding?: SessionBindingLookup
+  readonly hooks?: ApsisStoreHooks
+  readonly teamDisableModalTagger?: TeamDisableModalTagger | null
+  readonly onBridgedEntryError?: (slotKey: string, entryId: string, error: unknown) => void
   readonly storage?: MinimalModelEffortStorage | null
 }
 
@@ -860,7 +1298,9 @@ const NOOP_SUBSCRIBE = () => () => {}
 export function createApsisModelEffortSlot(
   deps: ModelEffortSlotFactoryDeps,
 ): (props: ModelEffortSlotRuntimeProps) => ReactNode {
-  return function ApsisModelEffortSlot(props: ModelEffortSlotRuntimeProps): ReactNode {
+  const storeHooks = deps.hooks
+
+  function ApsisModelEffortSlotInner(props: ModelEffortSlotRuntimeProps): ReactNode {
     const t = deps.resolveT(props.t)
     const sessionId = props.sessionId
     const available = Boolean(
@@ -886,6 +1326,132 @@ export function createApsisModelEffortSlot(
     )
     const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
+    const agentsSnapshot = storeHooks ? storeHooks.useAgents() : null
+    const memorySnapshot = storeHooks ? storeHooks.useMemory() : null
+    const groupChatSnapshot = storeHooks?.useGroupChat ? storeHooks.useGroupChat() : null
+
+    const sessionBlank =
+      typeof props.useSession === 'function' ? Boolean(props.useSession(s => s?.blank)) : false
+    const presetProjection =
+      typeof props.useProjection === 'function'
+        ? props.useProjection<string | null>('agentPreset', v => (typeof v === 'string' ? v : null))
+        : null
+    const agentTeamEnabled =
+      typeof props.useProjection === 'function'
+        ? props.useProjection<boolean>('agentTeam', v =>
+            Boolean(v && typeof v === 'object' && (v as { readonly enabled?: unknown }).enabled === true),
+          )
+        : false
+
+    const agentView = useMemo(
+      () =>
+        resolveSessionAgentView({
+          sessionId,
+          sessionBlank,
+          presetProjection,
+          agentsSnapshot,
+          memorySnapshot,
+        }),
+      [sessionId, sessionBlank, presetProjection, agentsSnapshot, memorySnapshot],
+    )
+    const isGroupChat = useMemo(
+      () => isSharedGroupSessionId(sessionId, groupChatSnapshot, memorySnapshot),
+      [sessionId, groupChatSnapshot, memorySnapshot],
+    )
+    const effectivePresetId = agentView.presetId ?? presetProjection ?? null
+    const agentTeamAllowed = isAgentTeamAllowedForSession(
+      effectivePresetId,
+      isGroupChat,
+      agentView.modeKind,
+    )
+
+    // Own a component-lifecycle-bound single-session binding cache (zero global sessionId leak;
+    // garbage-collected automatically with this fiber on unmount without breaking React StrictMode).
+    const bindingCacheRef = useRef<BridgedEntryBindingCache | null>(null)
+    if (bindingCacheRef.current === null) {
+      bindingCacheRef.current = createBridgedEntryBindingCache()
+    }
+    const bindingCache = bindingCacheRef.current
+
+    // Release previous session bindings immediately on session switch even when the
+    // model menu stays closed and no `model.label` entry is registered.
+    useEffect(() => {
+      bindingCache.syncSession(sessionId)
+    }, [bindingCache, sessionId])
+
+    // Own a StrictMode-safe fallback modal tagger scoped to this slot instance if none was
+    // injected from `registerBatch2PrismSlots` (survives popover close, cleans up on unmount).
+    const fallbackTaggerRef = useRef<TeamDisableModalTagger | null>(null)
+    useEffect(() => {
+      if (deps.teamDisableModalTagger !== undefined) return
+      const tagger = createTeamDisableModalTagger()
+      fallbackTaggerRef.current = tagger
+      return () => {
+        tagger.dispose()
+        if (fallbackTaggerRef.current === tagger) {
+          fallbackTaggerRef.current = null
+        }
+      }
+    }, [])
+    const fallbackTaggerProxy = useMemo<TeamDisableModalTagger>(
+      () => ({
+        arm: title => fallbackTaggerRef.current?.arm(title),
+        checkNow: () => fallbackTaggerRef.current?.checkNow(),
+        dispose: () => fallbackTaggerRef.current?.dispose(),
+      }),
+      [],
+    )
+    const activeModalTagger =
+      deps.teamDisableModalTagger !== undefined
+        ? deps.teamDisableModalTagger
+        : fallbackTaggerProxy
+
+    const locale = deps.getLocale?.()
+    const localeRevision = useBridgedLocaleRevision(locale)
+    const optionCandidates = useBridgedSlotEntries(deps.slots, MODEL_OPTIONS_SLOT_NAME, 'list')
+    const paneCandidates = useBridgedSlotEntries(deps.slots, MODEL_PANE_SLOT_NAME, 'keyed')
+    const labelCandidates = useBridgedSlotEntries(deps.slots, MODEL_LABEL_SLOT_NAME, 'single')
+
+    const optionScope = resolveSlotScope(deps.slots, MODEL_OPTIONS_SLOT_NAME)
+    const paneScope = resolveSlotScope(deps.slots, MODEL_PANE_SLOT_NAME)
+    const labelScope = resolveSlotScope(deps.slots, MODEL_LABEL_SLOT_NAME)
+
+    const optionAbdication = useSlotAbdicationState(optionCandidates)
+    const paneAbdication = useSlotAbdicationState(paneCandidates)
+    const labelAbdication = useSlotAbdicationState(labelCandidates)
+
+    const optionFilterContext = useMemo(
+      () => ({
+        agentTeamAllowed,
+        agentTeamEnabled,
+      }),
+      [agentTeamAllowed, agentTeamEnabled],
+    )
+
+    const hasVisibleOptions = useMemo(() => {
+      const survivors = selectSurvivingEntries(
+        optionCandidates,
+        'list',
+        optionAbdication.abdicated,
+      )
+      return filterAndSortModelOptionEntries(survivors, optionFilterContext).length > 0
+    }, [optionCandidates, optionAbdication.abdicated, optionFilterContext])
+
+    const hasSurvivingLabel = useMemo(
+      () => selectSurvivingEntries(labelCandidates, 'single', labelAbdication.abdicated).length > 0,
+      [labelCandidates, labelAbdication.abdicated],
+    )
+
+    const isDetailPaneAllowed = useCallback(
+      (paneKey: string) => shouldAllowModelPaneEntry(paneKey, optionFilterContext),
+      [optionFilterContext],
+    )
+
+    const forwardedStandardProps = useMemo(
+      () => extractForwardedStandardProps(props),
+      [props],
+    )
+
     const handleLoad = useCallback(() => {
       if (!directory) return
       void directory.load().catch(() => {
@@ -895,20 +1461,156 @@ export function createApsisModelEffortSlot(
 
     const handleSelect = useCallback(
       async (selection: PrismModelSelectionLike) => {
-        if (!directory) return
+        if (!directory) return { ok: false }
         try {
-          await directory.select(selection)
+          return await directory.select(selection)
         } catch {
           // Error surfaced on directory.store
+          return { ok: false }
         }
       },
       [directory],
     )
 
+    const renderModelLabel = useMemo(() => {
+      if (!hasSurvivingLabel) return undefined
+      return (
+        group: PrismModelProviderGroupLike,
+        model: PrismModelCatalogEntryLike,
+        placement: 'trigger' | 'menu' | 'option',
+        selected: boolean,
+      ): ReactNode => (
+        <BridgedModelLabelView
+          entries={labelCandidates}
+          scope={labelScope}
+          slots={deps.slots}
+          getSessionBinding={deps.getSessionBinding}
+          bindingCache={bindingCache}
+          owner={{
+            provider: { id: group.id, name: group.name },
+            model: model as unknown as {
+              readonly id: string
+              readonly name: string
+              readonly [key: string]: unknown
+            },
+            placement,
+            selected,
+          }}
+          fallback={model.name}
+          sessionId={sessionId}
+          standardProps={forwardedStandardProps}
+          locale={locale}
+          localeRevision={localeRevision}
+          abdicated={labelAbdication.abdicated}
+          onAbdicate={labelAbdication.abdicate}
+          onEntryError={deps.onBridgedEntryError}
+        />
+      )
+    }, [
+      hasSurvivingLabel,
+      labelCandidates,
+      labelScope,
+      sessionId,
+      forwardedStandardProps,
+      locale,
+      localeRevision,
+      labelAbdication.abdicated,
+      labelAbdication.abdicate,
+    ])
+
+    const renderOptions = useMemo(() => {
+      if (!hasVisibleOptions) return undefined
+      return (
+        controls: ModelMenuOptions,
+        bridgeHooks: ModelOptionBridgeHooks,
+      ): ReactNode => (
+        <BridgedModelOptionsView
+          entries={optionCandidates}
+          filterContext={optionFilterContext}
+          scope={optionScope}
+          slots={deps.slots}
+          getSessionBinding={deps.getSessionBinding}
+          bindingCache={bindingCache}
+          agentTeamAllowed={agentTeamAllowed}
+          onTeamActionSuccess={bridgeHooks.notifyActionSuccess}
+          getFailureSeq={bridgeHooks.getFailureSeq}
+          teamDisableModalTagger={activeModalTagger}
+          sessionId={sessionId}
+          standardProps={forwardedStandardProps}
+          controls={controls}
+          locale={locale}
+          localeRevision={localeRevision}
+          abdicated={optionAbdication.abdicated}
+          onAbdicate={optionAbdication.abdicate}
+          onEntryError={deps.onBridgedEntryError}
+        />
+      )
+    }, [
+      hasVisibleOptions,
+      optionCandidates,
+      optionFilterContext,
+      optionScope,
+      bindingCache,
+      agentTeamAllowed,
+      activeModalTagger,
+      sessionId,
+      forwardedStandardProps,
+      locale,
+      localeRevision,
+      optionAbdication.abdicated,
+      optionAbdication.abdicate,
+    ])
+
+    const renderDetailPane = useMemo(() => {
+      if (paneCandidates.length === 0) return undefined
+      return (
+        pane: ModelMenuPaneRef,
+        controls: ModelMenuControls,
+        bridgeHooks: ModelDetailPaneBridgeHooks,
+      ): ReactNode => (
+        <BridgedModelPaneView
+          entries={paneCandidates}
+          paneKey={pane.key}
+          scope={paneScope}
+          slots={deps.slots}
+          getSessionBinding={deps.getSessionBinding}
+          bindingCache={bindingCache}
+          agentTeamAllowed={agentTeamAllowed}
+          agentTeamEnabled={agentTeamEnabled}
+          onRestrictedTeamDisabled={bridgeHooks.exitDetailPane}
+          onTeamActionSuccess={bridgeHooks.notifyActionSuccess}
+          getFailureSeq={bridgeHooks.getFailureSeq}
+          teamDisableModalTagger={activeModalTagger}
+          sessionId={sessionId}
+          standardProps={forwardedStandardProps}
+          controls={controls}
+          locale={locale}
+          localeRevision={localeRevision}
+          abdicated={paneAbdication.abdicated}
+          onAbdicate={paneAbdication.abdicate}
+          onEntryError={deps.onBridgedEntryError}
+        />
+      )
+    }, [
+      paneCandidates,
+      paneScope,
+      bindingCache,
+      agentTeamAllowed,
+      agentTeamEnabled,
+      activeModalTagger,
+      sessionId,
+      forwardedStandardProps,
+      locale,
+      localeRevision,
+      paneAbdication.abdicated,
+      paneAbdication.abdicate,
+    ])
+
     if (!available || !directory) return null
 
     return (
       <ApsisModelEffortPicker
+        sessionId={sessionId}
         groups={state.groups}
         current={state.current}
         retainedEffort={state.retainedEffort}
@@ -917,9 +1619,18 @@ export function createApsisModelEffortSlot(
         locked={Boolean(props.locked)}
         onLoad={handleLoad}
         onSelect={handleSelect}
+        renderModelLabel={renderModelLabel}
+        renderOptions={renderOptions}
+        renderDetailPane={renderDetailPane}
+        isDetailPaneAllowed={isDetailPaneAllowed}
         storage={deps.storage}
         t={t}
       />
     )
+  }
+
+  return function ApsisModelEffortSlot(props: ModelEffortSlotRuntimeProps): ReactNode {
+    const hookKey = `${Number(Boolean(props.sessionId))}:${Number(typeof props.useSession === 'function')}:${Number(typeof props.useProjection === 'function')}`
+    return <ApsisModelEffortSlotInner key={hookKey} {...props} />
   }
 }

@@ -62,6 +62,12 @@ export interface AnchoredPrismPopoverProps {
   readonly ariaLabel: string
   readonly className?: string
   readonly dataTestAttr?: string
+  /**
+   * Whether AnchoredPrismPopover attaches its default document-level Escape
+   * dismissal handler (defaults to `true`). Set `false` when the host widget
+   * owns a scoped Escape/Tab keyboard boundary (e.g. `ApsisModelEffortPicker`).
+   */
+  readonly handleEscape?: boolean
   readonly onClose: () => void
   readonly children: ReactNode
 }
@@ -81,6 +87,7 @@ export function AnchoredPrismPopover({
   ariaLabel,
   className,
   dataTestAttr,
+  handleEscape = true,
   onClose,
   children,
 }: AnchoredPrismPopoverProps): ReactNode {
@@ -163,6 +170,9 @@ export function AnchoredPrismPopover({
       onClose()
     }
     const onKeyDown = (event: KeyboardEvent) => {
+      const keyCode = (event as { readonly keyCode?: number }).keyCode
+      if (event.isComposing || keyCode === 229) return
+      if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return
       if (event.key === 'Escape') {
         event.stopPropagation()
         onClose()
@@ -171,13 +181,17 @@ export function AnchoredPrismPopover({
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
+    if (handleEscape) {
+      document.addEventListener('keydown', onKeyDown)
+    }
     return () => {
       document.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
+      if (handleEscape) {
+        document.removeEventListener('keydown', onKeyDown)
+      }
     }
-  }, [open, anchorRef, onClose])
+  }, [open, anchorRef, onClose, handleEscape])
 
   if (!open || typeof document === 'undefined' || !document.body) {
     return null

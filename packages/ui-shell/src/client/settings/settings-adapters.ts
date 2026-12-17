@@ -25,6 +25,11 @@ import {
 } from '../motion/springEngine.js'
 import { createAppearanceStore } from './appearance-store.js'
 import {
+  createLiveMcpSettingsAdapter,
+  createMockMcpSettingsAdapter,
+  type LiveMcpContextLike,
+} from './mcp-adapter.js'
+import {
   createWeatherClient,
   findCuratedWeatherCity,
   searchCuratedWeatherCities,
@@ -1072,6 +1077,8 @@ export function createLiveSettingsAdapter(
   const shortcutsService = softService<ShortcutsServiceLike>(ctx, 'shortcuts', 'shortcuts')
   const configForms = softService<ConfigFormsLike>(ctx, 'configForms', 'configForms')
   const remote = createSafeRemoteFacade(ctx, softService<RemoteLike>(ctx, 'remote', 'remote'))
+  const mcpAdapter = createLiveMcpSettingsAdapter({ ctx: ctx as unknown as LiveMcpContextLike })
+  cleanups.push(() => mcpAdapter.dispose())
   const getApsisClients = () => readApsisClients(ctx)
 
   const getForm = <T = Record<string, unknown>>(entryId: string): ConfigFormLike<T> | undefined => {
@@ -3124,6 +3131,8 @@ export function createLiveSettingsAdapter(
       },
     },
 
+    mcp: mcpAdapter,
+
     ...(options.openMemoryPage ? { openMemoryPage: options.openMemoryPage } : {}),
     ...(options.openSession ? { openSession: options.openSession } : {}),
 
@@ -3302,6 +3311,7 @@ export function createMockSettingsAdapter(
   const isBrowser = scenario === 'browser'
   const isDownloading = scenario === 'downloading'
   let disposed = false
+  const mockMcp = createMockMcpSettingsAdapter(scenario)
 
   // -- Section 1: Appearance & Environment ----------------------------------
 
@@ -5221,6 +5231,8 @@ export function createMockSettingsAdapter(
       },
     },
 
+    mcp: mockMcp,
+
     openMemoryPage: options.openMemoryPage ?? (() => {}),
     openSession: options.openSession ?? (() => {}),
 
@@ -5241,6 +5253,7 @@ export function createMockSettingsAdapter(
       budgetBox.clear()
       hotkeysBox.clear()
       pluginsBox.clear()
+      mockMcp.dispose()
     },
   }
 }

@@ -2470,7 +2470,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         root.render(createElement(ApsisSettingsPage, { adapter, t: tZh }))
       })
 
-      expect(SETTINGS_SECTION_IDS).toHaveLength(11)
+      expect(SETTINGS_SECTION_IDS).toHaveLength(12)
       expect(
         container.querySelector('[data-apsis-settings-page]')?.getAttribute('data-apsis-settings-active'),
       ).toBe('general')
@@ -2481,7 +2481,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         'capabilities',
         'system',
       ])
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
 
       // Bilingual nav search: English keyword "cdp" matches browser even while UI is in Chinese
       const searchInput = container.querySelector('[data-testid="settings-nav-search"]')!
@@ -2506,9 +2506,9 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
         searchInput.dispatchEvent(createFakeEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
       })
       expect(searchInput.value).toBe('')
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
 
-      // Unmatched query renders empty state, Clear button restores all 11 items
+      // Unmatched query renders empty state, Clear button restores all 12 items
       act(() => {
         changeInputValue(searchInput, 'zzz-no-match-xyz')
       })
@@ -2518,7 +2518,7 @@ describe('Step 5E-7 (W-16) — Settings IA restructuring, BrowserSection, System
       act(() => {
         clearBtn.click()
       })
-      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(11)
+      expect(container.querySelectorAll('[data-apsis-settings-nav-item]')).toHaveLength(12)
 
       // Exact search "System" + Enter jumps to 'system' (NOT 'budget'/Usage), and IME isComposing is ignored
       act(() => {

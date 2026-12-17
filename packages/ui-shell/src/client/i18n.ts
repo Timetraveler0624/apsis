@@ -1,3 +1,5 @@
+import { MCP_SETTINGS_EN, MCP_SETTINGS_ZH } from './settings/mcp-i18n.js'
+
 export const APSIS_SHELL_LOCALE_NS = 'apsis.shell'
 
 export const APSIS_SHELL_ZH = {
@@ -335,6 +337,7 @@ export const APSIS_SHELL_ZH = {
   'model.effort.medium': '中',
   'model.effort.high': '高',
   'model.effort.max': '极高',
+  'model.detail.back': '返回',
   'permission.label': '执行权限',
   'permission.readOnly': '只读检查',
   'permission.readOnlyDesc': '仅允许读取与检查，不写入文件，也不修改文件夹权限',
@@ -2093,6 +2096,7 @@ export const APSIS_SHELL_ZH = {
   'atlas.toast.restored': '已将「{title}」还原回「{system}」',
   'atlas.toast.locatedPlanet': '镜头已定位至对应会话行星',
   'atlas.toast.deleted': '已永久删除「{title}」及其独占记忆',
+  ...MCP_SETTINGS_ZH,
 } as const
 
 export type ApsisShellLocaleKey = keyof typeof APSIS_SHELL_ZH
@@ -2432,6 +2436,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'model.effort.medium': 'Medium',
   'model.effort.high': 'High',
   'model.effort.max': 'Max',
+  'model.detail.back': 'Back',
   'permission.label': 'Permissions',
   'permission.readOnly': 'Read-only',
   'permission.readOnlyDesc': 'Read-only inspection; blocks writes without modifying folder permissions',
@@ -4190,6 +4195,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'atlas.toast.restored': 'Restored "{title}" to "{system}"',
   'atlas.toast.locatedPlanet': 'Camera focused on session planet',
   'atlas.toast.deleted': 'Permanently deleted "{title}" and its exclusive memories',
+  ...MCP_SETTINGS_EN,
 }
 
 export const APSIS_SHELL_LOCALES = {

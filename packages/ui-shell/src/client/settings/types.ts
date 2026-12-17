@@ -34,6 +34,7 @@ import type {
 import type { ApsisShellLocaleKey } from '../i18n.js'
 import type { MotionLevel } from '../motion/springEngine.js'
 import type { StorageLike } from '../shell/layout-store.js'
+import type { SettingsMcpSectionAdapter } from './mcp-adapter.js'
 
 // ---------------------------------------------------------------------------
 // Settings navigation & shared primitives
@@ -46,6 +47,7 @@ export type SettingsSectionId =
   | 'models'
   | 'web'
   | 'browser'
+  | 'mcp'
   | 'memory'
   | 'triggers'
   | 'budget'
@@ -59,6 +61,7 @@ export const SETTINGS_SECTION_IDS: readonly SettingsSectionId[] = Object.freeze(
   'models',
   'web',
   'browser',
+  'mcp',
   'memory',
   'triggers',
   'budget',
@@ -946,6 +949,7 @@ export interface ApsisSettingsAdapter {
   readonly models: SettingsModelsSectionAdapter
   readonly web: SettingsWebSectionAdapter
   readonly browser: SettingsBrowserSectionAdapter
+  readonly mcp: SettingsMcpSectionAdapter
   readonly memory: SettingsMemorySectionAdapter
   readonly triggers: SettingsTriggersSectionAdapter
   readonly budget: SettingsBudgetSectionAdapter

@@ -464,7 +464,7 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     const inventoryRows = parseInventoryTable(docMarkdown)
     const docIds = inventoryRows.map(row => row.id)
 
-    expect(inventoryRows.length).toBe(35)
+    expect(inventoryRows.length).toBe(36)
     expect(new Set(docIds)).toEqual(new Set(cssRuleIds))
     expect(docIds.length).toBe(new Set(docIds).size)
 
@@ -990,6 +990,74 @@ describe('host-overrides.css & HOST_OVERRIDES.md guardrails (Batch 0 + Batch 1)'
     ).toMatchObject({
       background: 'var(--apsis-selected)',
       color: 'var(--apsis-text-strong)',
+    })
+
+    // Rule 33: ui-subagent + ui-agent-team frosted-glass surfaces, 1px hairlines, and native modal polish
+    expect(getDeclMap('[data-apsis-root-shell] [data-subagent-action] button')).toMatchObject({
+      'border-radius': 'var(--apsis-radius-sm)',
+      color: 'var(--apsis-text-muted)',
+    })
+    expect(
+      getDeclMap("body[data-apsis-root-active='true'] > :not(#root)[data-subagent-panel]"),
+    ).toMatchObject({
+      background: 'var(--apsis-lounge-overlay-fill)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'border-radius': 'var(--apsis-radius-popover)',
+    })
+    expect(
+      getDeclMap("body[data-apsis-root-active='true'] > :not(#root) [data-team-panel][data-with-members='true']"),
+    ).toMatchObject({
+      'border-top': 'var(--apsis-line-width) solid var(--apsis-line-1)',
+    })
+    expect(
+      getDeclMap("body[data-apsis-root-active='true'] > :not(#root) [data-team-task] button"),
+    ).toMatchObject({
+      'border-radius': 'var(--apsis-radius-sm)',
+      color: 'var(--apsis-text)',
+    })
+    expect(getDeclMap('[data-apsis-root-shell] [data-team-command] pre')).toMatchObject({
+      border: 'var(--apsis-line-width) solid var(--apsis-line-1)',
+      background: 'var(--apsis-code-block-fill)',
+    })
+    expect(
+      getDeclMap(
+        "body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true']",
+      ),
+    ).toMatchObject({
+      background: 'var(--apsis-lounge-overlay-fill)',
+      'backdrop-filter': 'var(--apsis-lounge-overlay-filter)',
+      'border-radius': 'var(--apsis-radius-lg)',
+    })
+    expect(
+      getDeclMap(
+        "body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] [role='alert']",
+      ),
+    ).toMatchObject({
+      background: 'var(--apsis-danger-fill)',
+      color: 'var(--apsis-banner-danger-text)',
+    })
+    expect(
+      getDeclMap(
+        "body[data-apsis-root-active='true'] > :not(#root)[role='presentation'] > [role='dialog'][aria-modal='true'][data-apsis-team-disable-modal='true'] button:focus-visible",
+      ),
+    ).toMatchObject({
+      outline: 'var(--apsis-focus-ring-width) solid var(--apsis-focus-ring)',
+    })
+    // Ordinary native Modals (e.g. RenameSession without `data-apsis-team-disable-modal`)
+    // MUST NOT be matched by any Rule 33 modal selector!
+    const broadModalSelectors = rules
+      .flatMap(rule => rule.selectors)
+      .filter(
+        sel =>
+          sel.includes("[role='dialog'][aria-modal='true']") &&
+          !sel.includes("[data-apsis-team-disable-modal='true']"),
+      )
+    expect(broadModalSelectors).toEqual([])
+    expect(
+      getDeclMap("body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-options] [data-model-menu-pane]"),
+    ).toMatchObject({
+      'border-radius': 'var(--apsis-radius-sm)',
+      color: 'var(--apsis-text-dim)',
     })
   })
 })

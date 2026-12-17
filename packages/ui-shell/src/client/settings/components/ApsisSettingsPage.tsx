@@ -26,6 +26,7 @@ import { BrowserSection } from './BrowserSection.js'
 import { BudgetLedgerSection } from './BudgetLedgerSection.js'
 import { GeneralSection } from './GeneralSection.js'
 import { HotkeysDesktopSection } from './HotkeysDesktopSection.js'
+import { McpServersSection } from './McpServersSection.js'
 import { MemoryDefaultsSection } from './MemoryDefaultsSection.js'
 import { ModelsSection } from './ModelsSection.js'
 import { PluginsAdvancedSection } from './PluginsAdvancedSection.js'
@@ -250,6 +251,28 @@ const NAV_GROUPS: readonly NavSectionGroup[] = [
         ],
       },
       {
+        id: 'mcp',
+        labelKey: 'settings.nav.mcp',
+        keywords: [
+          'mcp',
+          '服务器',
+          '工具服务',
+          '模型上下文协议',
+          'stdio',
+          'http',
+          'streamable-http',
+          '凭据',
+          '探活',
+          '重连',
+          'server',
+          'servers',
+          'tools',
+          'protocol',
+          'credential',
+          'probe',
+        ],
+      },
+      {
         id: 'memory',
         labelKey: 'settings.nav.memory',
         keywords: [
@@ -429,6 +452,13 @@ function SectionIcon({ id }: { readonly id: SettingsSectionId }): ReactNode {
           <path d="M2.2 6h11.6" />
           <circle cx="4.5" cy="4.4" r="0.55" fill="currentColor" stroke="none" />
           <circle cx="6.5" cy="4.4" r="0.55" fill="currentColor" stroke="none" />
+        </svg>
+      )
+    case 'mcp':
+      return (
+        <svg {...shared}>
+          <path d="M6 2.8v3M10 2.8v3M4.5 5.8h7v2.4a3.5 3.5 0 0 1-7 0V5.8Z" />
+          <path d="M8 11.7v2" />
         </svg>
       )
     case 'memory':
@@ -635,6 +665,8 @@ export function ApsisSettingsPage({
         return <WebSearchSection adapter={adapter} t={t} />
       case 'browser':
         return <BrowserSection adapter={adapter} t={t} />
+      case 'mcp':
+        return <McpServersSection adapter={adapter} t={t} />
       case 'memory':
         return <MemoryDefaultsSection adapter={adapter} t={t} />
       case 'triggers':

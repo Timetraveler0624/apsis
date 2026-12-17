@@ -109,6 +109,8 @@
                 config:
                   provider: fork
                   toolName: subagent_fork
+              - id: tool-agent-team
+                name: '@deepseek-ai/dsh-tool-agent-team'
               - id: workflow-ptc
                 name: '@deepseek-ai/dsh-workflow-ptc'
                 config:

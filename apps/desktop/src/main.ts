@@ -617,6 +617,7 @@ async function bootstrapDesktop(): Promise<void> {
       hostOrigin,
     })
 
+  const observedThemeSources: Array<typeof nativeTheme.themeSource> = []
   const handleNativeThemeSet = (event: Electron.IpcMainEvent, rawSource: unknown): void => {
     if (!isTrustedMainFrameSender(event)) return
     if (
@@ -625,7 +626,11 @@ async function bootstrapDesktop(): Promise<void> {
     ) {
       return
     }
-    nativeTheme.themeSource = rawSource as typeof nativeTheme.themeSource
+    const nextSource = rawSource as typeof nativeTheme.themeSource
+    nativeTheme.themeSource = nextSource
+    if (flags.smoke) {
+      observedThemeSources.push(nextSource)
+    }
   }
   ipcMain.on(DESKTOP_NATIVE_THEME_CHANNEL, handleNativeThemeSet)
 
@@ -1024,16 +1029,33 @@ async function bootstrapDesktop(): Promise<void> {
   await mainWindow.loadURL(hostInfo.entryUrl)
 
   if (flags.smoke) {
+    // Wait for initial client boot handoff (`[data-dsh-boot]` cleared) so late-mounting
+    // theme presenters do not overwrite `data-ds-theme-source` mid-smoke check.
+    const bootDeadline = Date.now() + 5000
+    while (Date.now() < bootDeadline) {
+      const stillBooting = Boolean(
+        await mainWindow.webContents.executeJavaScript(
+          "Boolean(document.querySelector('[data-dsh-boot]'))",
+        ),
+      )
+      if (!stillBooting) break
+      await new Promise(r => setTimeout(r, 50))
+    }
+
     const waitForThemeSource = async (
       expected: typeof nativeTheme.themeSource,
+      sinceIndex: number,
       timeoutMs = 1500,
     ): Promise<boolean> => {
+      const matched = (): boolean =>
+        nativeTheme.themeSource === expected ||
+        observedThemeSources.slice(sinceIndex).includes(expected)
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
-        if (nativeTheme.themeSource === expected) return true
+        if (matched()) return true
         await new Promise(r => setTimeout(r, 25))
       }
-      return nativeTheme.themeSource === expected
+      return matched()
     }
 
     const pageTitle = await mainWindow.webContents.executeJavaScript('document.title')
@@ -1075,27 +1097,34 @@ async function bootstrapDesktop(): Promise<void> {
       postInvalidOverlay.overlay.color !== 'javascript:alert(1)' &&
       postInvalidOverlay.overlay.symbolColor !== 'not-a-color'
 
-    // Exercise preload MutationObserver -> IPC -> nativeTheme.themeSource allowlist roundtrip
+    // Exercise preload MutationObserver -> IPC -> nativeTheme.themeSource allowlist roundtrip.
+    // Track observed IPC transitions since each mutation because ApsisThemePresenter legitimately
+    // re-enforces `'dark'` on `prefers-color-scheme` changes when OS appearance is dark.
+    const darkCursor = observedThemeSources.length
     await mainWindow.webContents.executeJavaScript(
       "document.documentElement.setAttribute('data-ds-theme-source', 'dark')",
     )
-    const nativeThemeMirroredDark = await waitForThemeSource('dark')
+    const nativeThemeMirroredDark = await waitForThemeSource('dark', darkCursor)
 
+    const lightCursor = observedThemeSources.length
     await mainWindow.webContents.executeJavaScript(
       "document.documentElement.setAttribute('data-ds-theme-source', 'light')",
     )
-    const nativeThemeMirroredLight = await waitForThemeSource('light')
+    const nativeThemeMirroredLight = await waitForThemeSource('light', lightCursor)
 
+    const invalidCursor = observedThemeSources.length
     await mainWindow.webContents.executeJavaScript(
       "document.documentElement.setAttribute('data-ds-theme-source', 'invalid-source')",
     )
     await new Promise(r => setTimeout(r, 80))
-    const nativeThemeRejectedInvalid = nativeTheme.themeSource === 'light'
+    const nativeThemeRejectedInvalid =
+      observedThemeSources.length === invalidCursor && nativeTheme.themeSource === 'light'
 
+    const systemCursor = observedThemeSources.length
     await mainWindow.webContents.executeJavaScript(
       "document.documentElement.setAttribute('data-ds-theme-source', 'system')",
     )
-    const nativeThemeMirroredSystem = await waitForThemeSource('system')
+    const nativeThemeMirroredSystem = await waitForThemeSource('system', systemCursor)
 
     // Exercise `window.apsisDesktop` preload bridge + clipboard-sanitized-write permission verification
     const apsisDesktopProbe = (await mainWindow.webContents.executeJavaScript(`(async () => {

@@ -37,6 +37,7 @@ import {
   DocumentTitle,
   type SessionsSnapshotLike,
 } from './shell/ApsisShellFrame.js'
+import { ApsisPageAmbientCanvas } from './shell/ambient/index.js'
 import {
   ShellErrorBoundary,
   SlotErrorBoundary,
@@ -948,10 +949,15 @@ function ConnectedApsisShellBody({
   // Home <-> Focus transitions (W-30 Option A: zero-jump window continuity, with quiet focus-mode
   // cadence & reading-column drop clearance), hibernating at 0fps only on Page / Atlas postures.
   const isHomePosture = layoutState.posture === 'home'
+  const isPagePosture = layoutState.posture === 'page'
   const isWindowBackdropActive = isHomePosture || layoutState.posture === 'focus'
   const [rainHasMounted, setRainHasMounted] = useState(isWindowBackdropActive)
   if (isWindowBackdropActive && !rainHasMounted) {
     setRainHasMounted(true)
+  }
+  const [pageAmbientHasMounted, setPageAmbientHasMounted] = useState(isPagePosture)
+  if (isPagePosture && !pageAmbientHasMounted) {
+    setPageAmbientHasMounted(true)
   }
   const homeBackgroundSlot = useMemo(
     () =>
@@ -963,6 +969,13 @@ function ConnectedApsisShellBody({
         />
       ) : null,
     [rainHasMounted, isWindowBackdropActive, isHomePosture, environmentStore],
+  )
+  const pageBackgroundSlot = useMemo(
+    () =>
+      pageAmbientHasMounted ? (
+        <ApsisPageAmbientCanvas active={isPagePosture} />
+      ) : null,
+    [pageAmbientHasMounted, isPagePosture],
   )
   const homeOverlaySlot = useMemo(
     () =>
@@ -1136,6 +1149,8 @@ function ConnectedApsisShellBody({
         homeBackgroundSlot={homeBackgroundSlot}
         homeBackgroundKeepAlive={rainHasMounted}
         homeBackgroundInFocus
+        pageBackgroundSlot={pageBackgroundSlot}
+        pageBackgroundKeepAlive={pageAmbientHasMounted}
         homeOverlaySlot={homeOverlaySlot}
         bottomAuraContent={spatialBridge.bottomAuraContent}
         edgeOutlineContent={spatialBridge.edgeOutlineContent}

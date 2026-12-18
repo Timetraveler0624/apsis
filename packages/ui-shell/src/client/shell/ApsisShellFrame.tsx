@@ -355,6 +355,10 @@ export interface ApsisShellViewProps {
   readonly homeBackgroundKeepAlive?: boolean
   /** When true, keeps `homeBackgroundSlot` visible & live during `'focus'` posture underneath the centered reading scrim for zero-jump Home <-> Chat window continuity (W-30 Option A). */
   readonly homeBackgroundInFocus?: boolean
+  /** Optional full-bleed ambient WebGL2 backdrop mounted for centered card `'page'` windows (UX-2.5A). */
+  readonly pageBackgroundSlot?: ReactNode
+  /** When true, keeps `pageBackgroundSlot` mounted & hidden (`display: none`) across inactive postures so its WebGL2 canvas hibernates at 0fps instead of cold-rebuilding on each open. */
+  readonly pageBackgroundKeepAlive?: boolean
   /** Optional discreet top-right home overlay (e.g. Window Environment Popover), mounted ONLY in home posture. */
   readonly homeOverlaySlot?: ReactNode
   /** Optional bottom-edge ambient aura slot (non-toast tri-state feedback). */
@@ -441,6 +445,8 @@ export function ApsisShellView({
   homeBackgroundSlot,
   homeBackgroundKeepAlive = false,
   homeBackgroundInFocus = false,
+  pageBackgroundSlot,
+  pageBackgroundKeepAlive = false,
   homeOverlaySlot,
   bottomAuraContent,
   edgeOutlineContent,
@@ -1482,6 +1488,28 @@ export function ApsisShellView({
             aria-hidden="true"
           >
             {homeBackgroundSlot}
+          </div>
+        )
+      })()}
+
+      {/* UX-2.5A full-bleed ambient drift backdrop slot for all centered glass-card page windows (hibernated at 0fps outside 'page' posture) */}
+      {(() => {
+        const pageBgActive = effectivePosture === 'page'
+        if ((!pageBgActive && !pageBackgroundKeepAlive) || pageBackgroundSlot === undefined || pageBackgroundSlot === null) {
+          return null
+        }
+        return (
+          <div
+            className={cx(
+              css.homeBgHost,
+              !pageBgActive && css.homeBgHostHidden,
+            )}
+            data-apsis-slot="page-background"
+            data-apsis-page-bg-state={pageBgActive ? 'active' : 'hibernated'}
+            hidden={!pageBgActive}
+            aria-hidden="true"
+          >
+            {pageBackgroundSlot}
           </div>
         )
       })()}

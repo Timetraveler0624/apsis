@@ -53,6 +53,17 @@ const MEMORY_ACTION_SCHEMAS: Readonly<Record<string, z<unknown> | ApsisActionSch
     agentId: z.string(),
     forbidLive: z.boolean(),
     activeSessionId: z.string(),
+    preserveMemory: z.boolean(),
+    expectedOwnerAgentId: z.string(),
+    disallowGroup: z.boolean(),
+  }),
+  inspect_agent_memory: z.object({
+    action: z.const('inspect_agent_memory').required(),
+    agentId: z.string().required(),
+  }),
+  purge_agent_memory: z.object({
+    action: z.const('purge_agent_memory').required(),
+    agentId: z.string().required(),
   }),
   review_growth_proposal: z.object({
     action: z.const('review_growth_proposal').required(),

@@ -295,12 +295,100 @@ export interface CustomBundleBackupSummary {
   readonly note?: string
 }
 
+/** Archived partner profile snapshot stored under `$DSH_HOME/agents/<agentId>/.archived-profile.json` when retaining memory. */
+export interface ArchivedAgentProfileSnapshot {
+  readonly schemaVersion: 1
+  readonly agentId: string
+  readonly displayName: string
+  readonly avatar?: string
+  readonly accentColor: string
+  readonly bio: string
+  readonly homeGreeting?: string
+  readonly personaSource: PersonaSourceConfig
+  readonly primaryModel?: ModelRouteConfig
+  readonly defaultWorkspace?: string
+  readonly defaultMode: AgentDefaultMode
+  readonly skillFilter?: SkillFilterConfig
+  readonly createdAt: string
+  readonly archivedAt: string
+}
+
+/** Read-only summary of an idle/orphan partner memory partition on disk without an active profile. */
+export interface OrphanAgentMemorySummary {
+  readonly agentId: string
+  readonly displayName: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly hasArchivedProfile: boolean
+  readonly hasManagedSoul: boolean
+  readonly archivedAt: string | null
+  readonly hasMemoryDir: boolean
+  readonly hasSqliteIndex: boolean
+  /**
+   * Whether this idle entry can be restored back into an active partner profile (`P2-02`).
+   * `false` when only an orphaned SQLite index remains (no snapshot, SOUL, or plain-text memory)
+   * or when the disk directory slug exceeds agent-profile's 48-char slug limit.
+   */
+  readonly restorable: boolean
+  readonly activeItemCount: number
+  readonly invalidatedItemCount: number
+  readonly journalCount: number
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly lastUpdatedAt: number | null
+}
+
+/** Options controlling whether deleting a partner also permanently purges its private memory & local SQLite index. */
+export interface DeleteAgentProfileOptions {
+  /**
+   * - `true`: permanently deletes `$DSH_HOME/memory/agents/<id>/`, `$DSH_HOME/cache/memory-index/<id>/`, and `$DSH_HOME/agents/<id>/`.
+   * - `false` (or omitted for legacy callers): preserves private memory & `SOUL.md` and saves `.archived-profile.json` so it can be restored or purged later from "Idle Memories".
+   */
+  readonly purgeMemory?: boolean
+  /** Optional optimistic-concurrency profile `updatedAt` token captured during preflight (`P1-05`). */
+  readonly expectedUpdatedAt?: string
+}
+
+/** Read-only pre-flight result confirming a partner can safely be deleted before any 1v1 sessions are touched (`P1-03`). */
+export interface PreflightDeleteAgentProfileResult {
+  readonly agentId: string
+  readonly expectedUpdatedAt: string
+  readonly purgeMemory: boolean
+}
+
+/** Result returned by `deleteProfile` / `delete_profile`. */
+export interface DeleteAgentProfileResult {
+  readonly deletedAgentId: string
+  readonly activeAgentId: string
+  readonly memoryPurged: boolean
+  readonly agentDirRemoved: boolean
+  readonly memoryPurgeError?: string
+  readonly agentDirPurgeError?: string
+}
+
+/** Result returned by `restoreOrphanAgent` / `restore_orphan_agent`. */
+export interface RestoreOrphanAgentResult {
+  readonly profile: AgentProfileRecord
+  readonly restoredFromSnapshot: boolean
+  readonly preservedSoul: boolean
+}
+
+/** Result returned by `purgeOrphanAgent` / `purge_orphan_agent`. */
+export interface PurgeOrphanAgentResult {
+  readonly agentId: string
+  readonly memoryDirRemoved: boolean
+  readonly sqliteIndexRemoved: boolean
+  readonly agentDirRemoved: boolean
+}
+
 /** Complete `/api/apsis/stream` (`topic: 'agents'`) & `/api/apsis/agents/snapshot` state slice. */
 export interface ApsisAgentProfileSnapshot {
   readonly revision: number
   readonly defaultAgentId: string
   readonly activeAgentId: string
   readonly profiles: readonly AgentProfileSummary[]
+  /** Idle / orphan partner memory partitions on disk that have no active profile (hidden in UI when empty). */
+  readonly orphanAgents?: readonly OrphanAgentMemorySummary[]
   readonly activeUserPersonaId: string | null
   readonly userPersonas: readonly UserPersonaRecord[]
   readonly availablePresets: readonly ModePresetView[]
@@ -327,7 +415,23 @@ export type AgentProfileClientActionRequest =
       readonly patch: UpdateAgentProfileInput
     }
   | {
+      readonly action: 'preflight_delete_profile'
+      readonly agentId: string
+      readonly purgeMemory?: boolean
+    }
+  | {
       readonly action: 'delete_profile'
+      readonly agentId: string
+      readonly purgeMemory?: boolean
+      readonly expectedUpdatedAt?: string
+    }
+  | { readonly action: 'list_orphan_agents' }
+  | {
+      readonly action: 'restore_orphan_agent'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'purge_orphan_agent'
       readonly agentId: string
     }
   | {

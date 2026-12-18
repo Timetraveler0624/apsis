@@ -1,0 +1,149 @@
+@layer apsis-base {
+  .viewRoot {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-4);
+    min-width: 0;
+  }
+
+  .cardList {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-4);
+  }
+
+  .cardList > *:not(:last-child) {
+    padding-bottom: var(--apsis-space-4);
+    border-bottom: var(--apsis-line-width) solid var(--apsis-line-1);
+  }
+
+  .orphanCardBody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-3);
+  }
+
+  .orphanTopRow {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--apsis-space-3);
+    flex-wrap: wrap;
+  }
+
+  .orphanIdentity {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-3);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .orphanTextMeta {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .orphanTitleRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .orphanName {
+    margin: 0;
+    font-size: var(--apsis-type-md);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-tight);
+    color: var(--apsis-text-strong);
+  }
+
+  .orphanSlug {
+    font-family: var(--apsis-font-mono);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    padding: var(--apsis-code-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-1);
+  }
+
+  .orphanBio {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-dim);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .orphanActions {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex: none;
+  }
+
+  .orphanStatsRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    flex-wrap: wrap;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-muted);
+  }
+
+  .orphanStatPill {
+    display: inline-flex;
+    align-items: center;
+    padding: var(--apsis-badge-pad);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    color: var(--apsis-text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .orphanTimeText {
+    color: var(--apsis-text-faint);
+    font-size: var(--apsis-type-xs);
+    margin-left: auto;
+  }
+
+  .purgeConfirmBox {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-2);
+    padding: var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+  }
+
+  .purgeConfirmTitle {
+    margin: 0;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    color: var(--apsis-text-strong);
+  }
+
+  .purgeConfirmDesc {
+    margin: 0;
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-danger);
+  }
+
+  .purgeConfirmActions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--apsis-space-2);
+  }
+}

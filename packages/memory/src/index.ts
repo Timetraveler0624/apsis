@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http'
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import {
   DailyBackgroundBudgetExceededError,
@@ -48,10 +48,12 @@ import {
 } from './handoff.js'
 import { MemoryIndexWorkerClient, type SearchFtsOptions, type SearchFtsOutcome } from './index-worker/client.js'
 import {
+  assertNoSymlinksInMemorySubtree,
   assertSafeAgentSlug,
   computeJournalDate,
   createMemoryTopology,
   isSyncConflictFilename,
+  removeContainedMemoryDirSync,
   resolveAllowedMemoryPath,
   toPosixRelPath,
   type MemoryStorageTopology,
@@ -159,6 +161,7 @@ import {
 } from './tombstone.js'
 import { MemoryTraceLogger, type MemoryTraceEntry, type MemoryTraceEventKind } from './trace-logger.js'
 import type {
+  AgentMemoryDiskSummary,
   AgentMemoryView,
   ApsisMemorySnapshot,
   ArchiveExpiredItemsResult,
@@ -193,6 +196,7 @@ import type {
   MemoryTombstoneEntry,
   PersonaVersionBackupSummary,
   PreviewHistoricalSessionsOptions,
+  PurgeAgentMemoryResult,
   RememberActionOptions,
   RememberableCategory,
   RememberItemOptions,
@@ -302,6 +306,13 @@ function notFoundError(message: string): Error {
   return Object.assign(new Error(message), {
     statusCode: 404,
     code: 'APSIS_MEMORY_NOT_FOUND',
+  })
+}
+
+function serviceUnavailableError(message: string): Error {
+  return Object.assign(new Error(message), {
+    statusCode: 503,
+    code: 'APSIS_MEMORY_SERVICE_UNAVAILABLE',
   })
 }
 
@@ -535,6 +546,33 @@ export interface ApsisMemoryService {
     readonly todayDate?: string
   }): Promise<ArchiveExpiredItemsResult>
   wipeExternalSqliteIndex(agentId?: string): Promise<void>
+  /** Pure read-only list of safe agent slugs that have plain-text memory or external SQLite index directories on disk. */
+  listDiskAgentIds(): readonly string[]
+  /** Pure read-only disk summary of an agent's memory partition without creating any scaffold files. */
+  inspectAgentMemorySummary(agentId: string): AgentMemoryDiskSummary
+  /** Pre-flight guard verifying an agent has no active turns, Dreaming, or concurrent purge (used by both retain and purge delete modes). */
+  assertAgentIdleForPartnerMutation(agentId: string): void
+  /** Remove stale in-memory & lineage session-agent bindings targeting a deleted partner so blank sessions cannot resurrect its partition. */
+  clearSessionAgentBindingsForAgent(agentId: string): number
+  /** Pre-flight guard verifying an agent partition can safely be purged (no open turn, not default, no symlinks). */
+  assertAgentMemoryPurgeable(
+    agentId: string,
+    options?: {
+      readonly allowActiveProfile?: boolean
+      readonly requireAgentProfileService?: boolean
+    },
+  ): void
+  /**
+   * Permanently remove an agent's plain-text memory directory and external SQLite shadow index
+   * after cleanly cancelling timers/dreaming and disposing its SQLite worker (refuses default agent & symlinks).
+   */
+  purgeAgentMemory(
+    agentId: string,
+    options?: {
+      readonly allowActiveProfile?: boolean
+      readonly requireAgentProfileService?: boolean
+    },
+  ): Promise<PurgeAgentMemoryResult>
 
   listGrowthProposals(agentId?: string): readonly GrowthProposalRecord[]
   reviewGrowthProposal(
@@ -904,6 +942,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   }
 
   const workerClients = new Map<string, MemoryIndexWorkerClient>()
+  const purgingAgentIds = new Set<string>()
+  const purgedAgentEpochs = new Map<string, number>()
   const hydratedAgentIds = new Set<string>()
   const inFlightInitialHydrate = new Map<string, Promise<'ready' | 'failed'>>()
   const nonActionableColdSkipCache = new Map<
@@ -1222,6 +1262,11 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw conflictError('Memory service has been disposed; cannot open SQLite index worker.')
     }
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    if (purgingAgentIds.has(agentId)) {
+      throw conflictError(
+        `Memory partition for agent "${agentId}" is currently being purged; refusing to open SQLite index worker.`,
+      )
+    }
     ensureAgentState(agentId)
     const embedCfg = getEffectiveEmbeddingConfig()
     const embedSig = JSON.stringify(embedCfg)
@@ -1384,6 +1429,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw conflictError('Memory service has been disposed; cannot reconcile SQLite index.')
     }
     const agentId = assertSafeAgentSlug(rawAgentId ?? getDefaultAgentId())
+    if (purgingAgentIds.has(agentId)) {
+      throw conflictError(`Memory partition for agent "${agentId}" is currently being purged.`)
+    }
+    const purgeEpoch = purgedAgentEpochs.get(agentId) ?? 0
     const worker = getWorkerForAgent(agentId)
     const todayDate = computeJournalDate(
       Date.now(),
@@ -1401,17 +1450,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       syncEmbeddingsIfCached: isMemoryEnabled(),
       shouldContinueEmbedding: () =>
         !disposed &&
+        !purgingAgentIds.has(agentId) &&
+        (purgedAgentEpochs.get(agentId) ?? 0) === purgeEpoch &&
         isMemoryEnabled() &&
         (workerEmbeddingGenerations.get(agentId) ?? 0) === embedGen &&
         getEffectiveEmbeddingConfig().mode !== 'disabled',
     })
-    if (disposed) {
-      throw conflictError('Memory service was disposed during index reconciliation.')
+    if (disposed || purgingAgentIds.has(agentId) || (purgedAgentEpochs.get(agentId) ?? 0) !== purgeEpoch) {
+      throw conflictError('Memory service was disposed or agent partition was purged during index reconciliation.')
     }
     hydratedAgentIds.add(agentId)
     const stats = await worker.getStats()
     const embeddingStatus = await worker.getEmbeddingStatus().catch(() => undefined)
-    if (disposed) {
+    if (disposed || purgingAgentIds.has(agentId) || (purgedAgentEpochs.get(agentId) ?? 0) !== purgeEpoch) {
       return stats
     }
     const st = bumpAgentRevision(agentId)
@@ -1432,7 +1483,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     existsSync(topology.forAgent(agentId).agentDir)
 
   const scheduleBackgroundIndexReconcile = (agentId: string): void => {
-    if (disposed || backgroundReconcileInFlight.has(agentId)) return
+    if (disposed || purgingAgentIds.has(agentId) || backgroundReconcileInFlight.has(agentId)) return
     const cooldownUntil = backgroundReconcileCooldownUntil.get(agentId) ?? 0
     if (Date.now() < cooldownUntil) return
     backgroundReconcileInFlight.add(agentId)
@@ -1754,7 +1805,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (target.kind === 'shared') {
         const agentIds = getAllKnownAgentIds()
         for (const id of agentIds) {
-          await reconcileAgentIndex(id, false, false)
+          if (disposed) return
+          if (purgingAgentIds.has(id) || !existsSync(topology.forAgent(id).agentDir)) {
+            continue
+          }
+          try {
+            await reconcileAgentIndex(id, false, false)
+          } catch (err) {
+            if (purgingAgentIds.has(id) || !existsSync(topology.forAgent(id).agentDir)) {
+              continue
+            }
+            throw err
+          }
         }
         if (!ev.deleted) {
           scheduleQuietMaintenanceWriteback(getDefaultAgentId())
@@ -1764,6 +1826,31 @@ export function apply(ctx: Context, config: Config = {}): void {
 
       if (target.kind === 'agent') {
         const { agentId, agentRelPath } = target
+        if (purgingAgentIds.has(agentId)) {
+          return
+        }
+        const targetPaths = topology.forAgent(agentId)
+        if (ev.deleted && !existsSync(targetPaths.agentDir)) {
+          // Whole agent partition was removed externally or purged — drop runtime caches and NEVER recreate empty scaffolds.
+          watcher.cancelPendingPrefix(targetPaths.agentDir)
+          cas.forgetDirectoryPrefix(targetPaths.agentDir)
+          topology.forgetScaffoldedAgent(agentId)
+          agentStates.delete(agentId)
+          hydratedAgentIds.delete(agentId)
+          inFlightInitialHydrate.delete(agentId)
+          pendingDerivedPagesByAgent.delete(agentId)
+          const orphanClient = workerClients.get(agentId)
+          if (orphanClient) {
+            workerClients.delete(agentId)
+            workerEmbeddingSignatures.delete(agentId)
+            workerEmbeddingGenerations.delete(agentId)
+            pendingEmbeddingBackfillAgents.delete(agentId)
+            void orphanClient.dispose().catch(() => {})
+          }
+          conflictFiles = topology.scanConflictFiles()
+          emitChange()
+          return
+        }
         if (!ev.deleted && isDerivedTargetRelPath(agentRelPath)) {
           let pendingSet = pendingDerivedPagesByAgent.get(agentId)
           if (!pendingSet) {
@@ -2056,14 +2143,21 @@ export function apply(ctx: Context, config: Config = {}): void {
         const otherAgents = getAllKnownAgentIds().filter(id => id !== bootAgentId)
         for (const otherId of otherAgents) {
           if (disposed || !isMemoryEnabled()) break
-          if (hydratedAgentIds.has(otherId) || backgroundReconcileInFlight.has(otherId)) continue
+          if (
+            purgingAgentIds.has(otherId) ||
+            !isKnownExistingAgentForBackfill(otherId) ||
+            hydratedAgentIds.has(otherId) ||
+            backgroundReconcileInFlight.has(otherId)
+          ) {
+            continue
+          }
           backgroundReconcileInFlight.add(otherId)
           try {
             await reconcileAgentIndex(otherId, false, false, true)
             backgroundReconcileCooldownUntil.delete(otherId)
           } catch (err) {
             backgroundReconcileCooldownUntil.set(otherId, Date.now() + 30_000)
-            if (!disposed) {
+            if (!disposed && !purgingAgentIds.has(otherId)) {
               reportError(`memory:initial-reconcile:${otherId}`, err)
             }
           } finally {
@@ -6872,10 +6966,10 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
 
     let coldObservedAgentId: string | undefined
+    let coldObservedIsGroup = false
     if (
       sessionQuerySvc?.observeSession &&
-      persistedBoundAgent === undefined &&
-      !sessionRootUserMsgIds.has(cleanSid)
+      (persistedBoundAgent === undefined || !sessionRootUserMsgIds.has(cleanSid))
     ) {
       try {
         const obs = await sessionQuerySvc.observeSession(cleanSid as SessionId)
@@ -6883,6 +6977,10 @@ export function apply(ctx: Context, config: Config = {}): void {
           if (obs.header?.origin !== 'subagent') {
             const rMsg = extractRootUserMessageId(obs.events)
             if (rMsg) sessionRootUserMsgIds.set(cleanSid, rMsg)
+          }
+          if (isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)) {
+            coldObservedIsGroup = true
+            markSessionAsGroup(cleanSid)
           }
           for (const ev of obs.events) {
             const rec = pluginRecordOf(ev)
@@ -6904,10 +7002,19 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
+    const verifiedRootAgentId = persistedBoundAgent ?? coldObservedAgentId ?? null
+    if (opts?.agentId !== undefined && verifiedRootAgentId !== null) {
+      const requestedSlug = assertSafeAgentSlug(opts.agentId)
+      if (requestedSlug !== verifiedRootAgentId) {
+        throw conflictError(
+          `[apsis-memory] Session "${cleanSid}" is bound to agent "${verifiedRootAgentId}", not "${requestedSlug}".`,
+        )
+      }
+    }
+
     const resolvedPrimaryAgentId =
-      opts?.agentId !== undefined
-        ? fallbackAgentId
-        : (persistedBoundAgent ?? coldObservedAgentId ?? fallbackAgentId)
+      verifiedRootAgentId ??
+      (opts?.agentId !== undefined ? fallbackAgentId : fallbackAgentId)
 
     // Inspect any cold candidate children for `plugin:apsis-btw/promoted` so promoted `/btw`
     // formal sessions are ALWAYS detached from parent cascade delete even after cold restarts!
@@ -7012,6 +7119,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     return {
       cleanSid,
       lineageLedger,
+      existingPending,
+      verifiedRootAgentId,
+      coldObservedIsGroup,
       resolvedPrimaryAgentId,
       cascadedSessionIds,
       hostCascadedSessionIds,
@@ -7046,6 +7156,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const {
       cleanSid,
       lineageLedger,
+      existingPending,
+      verifiedRootAgentId,
+      coldObservedIsGroup,
       resolvedPrimaryAgentId,
       cascadedSessionIds,
       hostCascadedSessionIds,
@@ -7227,7 +7340,129 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
+      // P0-01 & P0-02: Partner-deletion backend ownership & group-chat verification UNDER maintenance locks
+      // and cold write leases, BEFORE mutating generations, `pendingDelete`, or disk!
+      const expectedOwnerSlug =
+        opts?.expectedOwnerAgentId !== undefined
+          ? assertSafeAgentSlug(opts.expectedOwnerAgentId)
+          : null
+      const enforceNoGroup = opts?.disallowGroup === true || expectedOwnerSlug !== null
+      if (enforceNoGroup || expectedOwnerSlug !== null) {
+        const lockedScope = await resolveCascadeScopeForSession(rawSessionId, {
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+        })
+        const lockedSet = new Set(cascadedSessionIds)
+        for (const sid of lockedScope.cascadedSessionIds) {
+          if (!lockedSet.has(sid)) {
+            throw conflictError(
+              `[apsis-memory] Session "${cleanSid}" cascade scope changed concurrently (new child "${sid}"); aborting partner deletion.`,
+            )
+          }
+        }
+        if (expectedOwnerSlug !== null) {
+          const verifiedOwner = lockedScope.verifiedRootAgentId ?? verifiedRootAgentId
+          if (verifiedOwner !== expectedOwnerSlug) {
+            throw conflictError(
+              `[apsis-memory] Refusing partner session delete: session "${cleanSid}" is bound to "${verifiedOwner ?? 'unbound'}", expected "${expectedOwnerSlug}".`,
+            )
+          }
+          for (const affAgent of lockedScope.affectedAgentIds) {
+            if (affAgent !== expectedOwnerSlug) {
+              throw conflictError(
+                `[apsis-memory] Refusing partner session delete: cascade for "${cleanSid}" affects another partner "${affAgent}".`,
+              )
+            }
+          }
+        }
+
+        for (const sid of lockedScope.cascadedSessionIds) {
+          const isGroupByFastCheck =
+            (sid === cleanSid && (coldObservedIsGroup || lockedScope.coldObservedIsGroup)) ||
+            isSharedGroupSession(sid)
+          if (enforceNoGroup && isGroupByFastCheck) {
+            throw conflictError(
+              `[apsis-memory] Refusing partner session delete: session "${sid}" is a shared Lounge group room.`,
+            )
+          }
+
+          let childBoundOwner =
+            sessionAgentBindings.get(sid) ?? lockedScope.lineageLedger.sessions[sid]?.agentId
+          const liveChild = lookupLiveSession(sid)
+          if (liveChild) {
+            const evs = readSessionEventsSafe(liveChild)
+            if (
+              enforceNoGroup &&
+              isGroupHeaderOrEvents(liveChild.header as { origin?: string } | undefined, evs)
+            ) {
+              markSessionAsGroup(sid, liveChild)
+              throw conflictError(
+                `[apsis-memory] Refusing partner session delete: live session "${sid}" is a shared Lounge group room.`,
+              )
+            }
+            if (!childBoundOwner) {
+              for (const ev of evs) {
+                const rec = pluginRecordOf(ev)
+                if (
+                  rec?.type === 'plugin:apsis-memory/agent-binding' &&
+                  rec.data &&
+                  typeof (rec.data as { agentId?: unknown }).agentId === 'string'
+                ) {
+                  childBoundOwner = assertSafeAgentSlug((rec.data as { agentId: string }).agentId)
+                }
+              }
+            }
+          } else if (sessionQuerySvc?.observeSession && (enforceNoGroup || !childBoundOwner)) {
+            try {
+              const obs = await sessionQuerySvc.observeSession(sid as SessionId)
+              try {
+                if (
+                  enforceNoGroup &&
+                  isGroupHeaderOrEvents(obs.header as { origin?: string } | undefined, obs.events)
+                ) {
+                  markSessionAsGroup(sid)
+                  throw conflictError(
+                    `[apsis-memory] Refusing partner session delete: cold session "${sid}" is a shared Lounge group room.`,
+                  )
+                }
+                if (!childBoundOwner) {
+                  for (const ev of obs.events) {
+                    const rec = pluginRecordOf(ev)
+                    if (
+                      rec?.type === 'plugin:apsis-memory/agent-binding' &&
+                      rec.data &&
+                      typeof (rec.data as { agentId?: unknown }).agentId === 'string'
+                    ) {
+                      childBoundOwner = assertSafeAgentSlug(
+                        (rec.data as { agentId: string }).agentId,
+                      )
+                    }
+                  }
+                }
+              } finally {
+                obs[Symbol.dispose]?.()
+              }
+            } catch (err) {
+              if ((err as { code?: string } | undefined)?.code === 'APSIS_MEMORY_CONFLICT') {
+                throw err
+              }
+              // Unreadable/missing cold log is non-fatal for non-root descendant probes
+            }
+          }
+
+          if (expectedOwnerSlug !== null && childBoundOwner && childBoundOwner !== expectedOwnerSlug) {
+            throw conflictError(
+              `[apsis-memory] Refusing partner session delete: cascaded session "${sid}" belongs to another partner "${childBoundOwner}".`,
+            )
+          }
+        }
+      }
+
       const coreInfra = getCoreInfra()
+
+      // P1-04: Inherit persisted `preserveMemory` intent on retry so interrupted retain-memory deletions
+      // can NEVER silently downgrade into destructive memory cascade when retried from generic UI.
+      const preserveMemory =
+        opts?.preserveMemory === true || existingPending?.preserveMemory === true
 
       // STEP 1A (`Spec §5.4.2`): IMMEDIATELY bump generation BEFORE any further work so in-flight Dreaming
       // tasks that may have read this session are guaranteed to throw `StaleGenerationError` at `commit()`!
@@ -7248,15 +7483,14 @@ export function apply(ctx: Context, config: Config = {}): void {
         }
       }
 
-      // STEP 1B (`CR-P1-3`): Persist `pendingDelete` intent in `.session-lineage.json` BEFORE running the plain-text cascade!
-      // If a file lock (`EPERM` / `EBUSY`) interrupts `executeSessionMemoryCascadeSync`, the retry still knows
-      // the exact `primaryAgentId`, `affectedAgentIds`, and `cascadedSessionIds`!
+      // STEP 1B (`CR-P1-3` + `P1-04`): Persist `pendingDelete` intent (including `preserveMemory`) BEFORE running the cascade!
       upsertSessionLineageEntry(topology.sessionLineageFile, cleanSid, {
         agentId: resolvedPrimaryAgentId,
         pendingDelete: {
           primaryAgentId: resolvedPrimaryAgentId,
           affectedAgentIds,
           cascadedSessionIds,
+          ...(preserveMemory ? { preserveMemory: true } : {}),
         },
       })
 
@@ -7285,41 +7519,52 @@ export function apply(ctx: Context, config: Config = {}): void {
       })
       await releaseMaintenanceGates()
 
-      // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST!
+      // STEP 3 (`CR-P1-3`): Run idempotent plain-text memory cascade FIRST (unless `preserveMemory` is active)!
       const todayDate = computeJournalDate(Date.now(), readVolatile(config.journalRolloverHour, 4))
       const sharePublicFacts = isSharePublicFactsEnabled()
 
-      let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = null
-      for (const targetAgent of affectedAgentIds) {
-        const runCascadeCommit = () =>
-          executeSessionMemoryCascadeSync({
-            agentId: targetAgent,
-            cascadedSessionIds,
-            topology,
-            cas,
-            sharePublicFacts,
-            todayDate,
-          })
+      let primaryCascadeRes: ReturnType<typeof executeSessionMemoryCascadeSync> | null = preserveMemory
+        ? {
+            removedHandoffCount: 0,
+            strippedJournalParagraphs: 0,
+            deletedJournalFiles: 0,
+            deletedItemIds: [],
+            prunedMultiSourceItemIds: [],
+            refreshedDerivedPages: [],
+          }
+        : null
+      if (!preserveMemory) {
+        for (const targetAgent of affectedAgentIds) {
+          const runCascadeCommit = () =>
+            executeSessionMemoryCascadeSync({
+              agentId: targetAgent,
+              cascadedSessionIds,
+              topology,
+              cas,
+              sharePublicFacts,
+              todayDate,
+            })
 
-        const resForAgent = coreInfra
-          ? await coreInfra.enqueueTask({
-              kind: 'memory:delete-session',
-              label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
-              scopeKey: `agent:${targetAgent}`,
-              priority: 'high',
-              visibility: 'internal',
-              preemptible: false,
-              async run(taskCtx) {
-                return taskCtx.commit(runCascadeCommit)
-              },
-            }).result
-          : runCascadeCommit()
+          const resForAgent = coreInfra
+            ? await coreInfra.enqueueTask({
+                kind: 'memory:delete-session',
+                label: `Delete session memory cascade for ${cleanSid.slice(0, 8)} (${targetAgent})`,
+                scopeKey: `agent:${targetAgent}`,
+                priority: 'high',
+                visibility: 'internal',
+                preemptible: false,
+                async run(taskCtx) {
+                  return taskCtx.commit(runCascadeCommit)
+                },
+              }).result
+            : runCascadeCommit()
 
-        for (const delId of resForAgent.deletedItemIds) {
-          purgedItemIds.add(delId)
-        }
-        if (targetAgent === resolvedPrimaryAgentId) {
-          primaryCascadeRes = resForAgent
+          for (const delId of resForAgent.deletedItemIds) {
+            purgedItemIds.add(delId)
+          }
+          if (targetAgent === resolvedPrimaryAgentId) {
+            primaryCascadeRes = resForAgent
+          }
         }
       }
 
@@ -7407,29 +7652,34 @@ export function apply(ctx: Context, config: Config = {}): void {
       removeSessionsFromLineageLedger(topology.sessionLineageFile, cascadedSessionIds)
       frozenPromptCache.clear()
 
-      redactPurgedRecallsAcrossLiveSessions()
+      const cascadeRes = primaryCascadeRes!
+      if (!preserveMemory) {
+        redactPurgedRecallsAcrossLiveSessions()
+        traceLogger.scrubItems(cascadeRes.deletedItemIds)
+      }
       traceLogger.scrubSessions(cascadedSessionIds)
-      traceLogger.scrubItems(primaryCascadeRes!.deletedItemIds)
       traceLogger.record({
         kind: 'governance',
         agentId: resolvedPrimaryAgentId,
         action: 'delete_session_cascade',
-        outcome: 'purged',
+        outcome: preserveMemory ? 'purged_preserve_memory' : 'purged',
         details: {
           cascadedCount: cascadedSessionIds.length,
-          deletedItemCount: primaryCascadeRes!.deletedItemIds.length,
-          prunedMultiSourceCount: primaryCascadeRes!.prunedMultiSourceItemIds.length,
+          deletedItemCount: cascadeRes.deletedItemIds.length,
+          prunedMultiSourceCount: cascadeRes.prunedMultiSourceItemIds.length,
           purgedPersistedSessionLogs,
+          ...(preserveMemory ? { preserveMemory: true } : {}),
         },
       })
-      const cascadeRes = primaryCascadeRes!
 
-      const toReconcile = new Set<string>([
-        ...affectedAgentIds,
-        ...(sharePublicFacts ? getAllKnownAgentIds() : []),
-      ])
-      for (const idToRec of toReconcile) {
-        await reconcileAgentIndex(idToRec, true, false)
+      if (!preserveMemory) {
+        const toReconcile = new Set<string>([
+          ...affectedAgentIds,
+          ...(sharePublicFacts ? getAllKnownAgentIds() : []),
+        ])
+        for (const idToRec of toReconcile) {
+          await reconcileAgentIndex(idToRec, true, false)
+        }
       }
       emitChange()
 
@@ -7680,6 +7930,347 @@ export function apply(ctx: Context, config: Config = {}): void {
     await worker.resetAndWipeSqliteIndex()
     bumpAgentRevision(agentId)
     emitChange()
+  }
+
+  const listDiskAgentIds: ApsisMemoryService['listDiskAgentIds'] = () => {
+    const set = new Set<string>([
+      ...topology.listAgentIds(),
+      ...topology.listExternalIndexAgentIds(),
+    ])
+    return [...set].sort()
+  }
+
+  const inspectAgentMemorySummary: ApsisMemoryService['inspectAgentMemorySummary'] = rawAgentId => {
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const paths = topology.forAgent(agentId)
+    const sqliteDir = join(topology.externalIndexRootDir, agentId)
+    const hasSqliteIndex = existsSync(paths.sqliteIndexFile) || existsSync(sqliteDir)
+
+    let checkedAgentDir
+    try {
+      checkedAgentDir = resolveAllowedMemoryPath(
+        topology.memoryRootDir,
+        topology.agentsRootDir,
+        paths.agentDir,
+      )
+    } catch {
+      return {
+        agentId,
+        exists: false,
+        hasSqliteIndex,
+        activeItemCount: 0,
+        invalidatedItemCount: 0,
+        journalCount: 0,
+        fileCount: 0,
+        totalBytes: 0,
+        lastUpdatedAt: null,
+      }
+    }
+
+    if (!checkedAgentDir.exists || !checkedAgentDir.lstat?.isDirectory()) {
+      return {
+        agentId,
+        exists: false,
+        hasSqliteIndex,
+        activeItemCount: 0,
+        invalidatedItemCount: 0,
+        journalCount: 0,
+        fileCount: 0,
+        totalBytes: 0,
+        lastUpdatedAt: null,
+      }
+    }
+
+    let activeItemCount = 0
+    let invalidatedItemCount = 0
+    for (const itemFile of Object.values(paths.itemFiles)) {
+      try {
+        const checkedFile = resolveAllowedMemoryPath(
+          topology.memoryRootDir,
+          paths.agentDir,
+          itemFile,
+        )
+        if (!checkedFile.exists || !checkedFile.lstat?.isFile()) continue
+        const snap = readFileWithShaReadOnly(checkedFile.realPath)
+        const parsed = extractAtomicItems(parseAtomicDocument(snap.content))
+        for (const item of parsed) {
+          if (item.invalidAt) {
+            invalidatedItemCount += 1
+          } else {
+            activeItemCount += 1
+          }
+        }
+      } catch {
+        // Ignore unreadable or symlinked item files during read-only inspection
+      }
+    }
+
+    let journalCount = 0
+    try {
+      const checkedJournalDir = resolveAllowedMemoryPath(
+        topology.memoryRootDir,
+        paths.agentDir,
+        paths.journalDir,
+      )
+      if (checkedJournalDir.exists && checkedJournalDir.lstat?.isDirectory()) {
+        for (const entry of readdirSync(checkedJournalDir.realPath, { withFileTypes: true })) {
+          if (
+            entry.isFile() &&
+            !entry.isSymbolicLink() &&
+            SAFE_MD_BASENAME_RE.test(entry.name) &&
+            !isSyncConflictFilename(entry.name)
+          ) {
+            journalCount += 1
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable journal directory
+    }
+
+    let fileCount = 0
+    let totalBytes = 0
+    let maxMtimeMs = 0
+    const walkReadOnly = (dir: string): void => {
+      let entries
+      try {
+        entries = readdirSync(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const full = join(dir, entry.name)
+        try {
+          const lst = lstatSync(full)
+          if (lst.isSymbolicLink()) continue
+          if (lst.isDirectory()) {
+            walkReadOnly(full)
+          } else if (lst.isFile()) {
+            fileCount += 1
+            totalBytes += lst.size
+            if (lst.mtimeMs > maxMtimeMs) {
+              maxMtimeMs = Math.trunc(lst.mtimeMs)
+            }
+          }
+        } catch {
+          // Ignore transient unreadable entries
+        }
+      }
+    }
+    walkReadOnly(checkedAgentDir.realPath)
+
+    return {
+      agentId,
+      exists: true,
+      hasSqliteIndex,
+      activeItemCount,
+      invalidatedItemCount,
+      journalCount,
+      fileCount,
+      totalBytes,
+      lastUpdatedAt: maxMtimeMs > 0 ? maxMtimeMs : null,
+    }
+  }
+
+  const assertAgentIdleForPartnerMutation: ApsisMemoryService['assertAgentIdleForPartnerMutation'] =
+    rawAgentId => {
+      if (disposed) {
+        throw conflictError('Memory service has been disposed; cannot mutate partner memory.')
+      }
+      const agentId = assertSafeAgentSlug(rawAgentId)
+      const defaultId = getDefaultAgentId()
+      if (agentId === defaultId) {
+        throw conflictError(`Default agent "${defaultId}" cannot be deleted or purged.`)
+      }
+      if (hasActiveOpenTurnForAgent(agentId)) {
+        throw conflictError(
+          `Agent "${agentId}" currently has an active turn in progress; wait until it finishes.`,
+        )
+      }
+      for (const entry of pendingDreamTasks) {
+        if (entry.agentId === agentId) {
+          throw conflictError(
+            `Agent "${agentId}" is currently consolidating memory (Dreaming); wait until it finishes.`,
+          )
+        }
+      }
+      if (purgingAgentIds.has(agentId)) {
+        throw conflictError(`Memory purge for agent "${agentId}" is already in progress.`)
+      }
+    }
+
+  const clearSessionAgentBindingsForAgent: ApsisMemoryService['clearSessionAgentBindingsForAgent'] =
+    rawAgentId => {
+      const agentId = assertSafeAgentSlug(rawAgentId)
+      const toRemoveFromLineage: string[] = []
+      let cleared = 0
+      for (const [sid, bound] of [...sessionAgentBindings.entries()]) {
+        if (bound === agentId) {
+          sessionAgentBindings.delete(sid)
+          cleared += 1
+        }
+      }
+      const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+      for (const [sid, entry] of Object.entries(ledger.sessions)) {
+        if (entry.agentId === agentId && !entry.pendingDelete) {
+          toRemoveFromLineage.push(sid)
+        }
+      }
+      if (toRemoveFromLineage.length > 0) {
+        removeSessionsFromLineageLedger(topology.sessionLineageFile, toRemoveFromLineage)
+        cleared += toRemoveFromLineage.length
+      }
+      if (cleared > 0) {
+        emitChange()
+      }
+      return cleared
+    }
+
+  const assertAgentMemoryPurgeable: ApsisMemoryService['assertAgentMemoryPurgeable'] = (
+    rawAgentId,
+    options,
+  ) => {
+    assertAgentIdleForPartnerMutation(rawAgentId)
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const profileSvc = getAgentProfileSvc()
+    if (!options?.allowActiveProfile) {
+      if (options?.requireAgentProfileService && !profileSvc) {
+        throw serviceUnavailableError(
+          `[apsis-memory] Refusing to purge agent "${agentId}": @apsis-ai/agent-profile service is unavailable to confirm the partner is inactive.`,
+        )
+      }
+      if (profileSvc?.getProfile?.(agentId)) {
+        throw conflictError(
+          `Agent "${agentId}" is still an active profile; delete the partner profile first before purging its memory.`,
+        )
+      }
+    }
+
+    const paths = topology.forAgent(agentId)
+    const sqliteAgentDir = join(topology.externalIndexRootDir, agentId)
+    assertNoSymlinksInMemorySubtree(
+      topology.memoryRootDir,
+      topology.agentsRootDir,
+      paths.agentDir,
+      topology.memoryRootContainmentSpec,
+    )
+    assertNoSymlinksInMemorySubtree(
+      topology.externalIndexRootDir,
+      topology.externalIndexRootDir,
+      sqliteAgentDir,
+      topology.externalIndexRootContainmentSpec,
+    )
+  }
+
+  const purgeAgentMemory: ApsisMemoryService['purgeAgentMemory'] = async (
+    rawAgentId,
+    options,
+  ) => {
+    assertAgentMemoryPurgeable(rawAgentId, options)
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    const paths = topology.forAgent(agentId)
+    const sqliteAgentDir = join(topology.externalIndexRootDir, agentId)
+
+    purgingAgentIds.add(agentId)
+    purgedAgentEpochs.set(agentId, (purgedAgentEpochs.get(agentId) ?? 0) + 1)
+    let memoryDirRemoved = false
+    let sqliteIndexRemoved = false
+    try {
+      cancelIdleDreamTimer(agentId, true)
+      const quietTimer = quietTagTimers.get(agentId)
+      if (quietTimer !== undefined) {
+        clearTimeout(quietTimer)
+        quietTagTimers.delete(agentId)
+      }
+      const repairTimer = pendingDerivedRepairTimers.get(agentId)
+      if (repairTimer !== undefined) {
+        clearTimeout(repairTimer)
+        pendingDerivedRepairTimers.delete(agentId)
+      }
+      pendingDerivedRepairState.delete(agentId)
+      pendingDerivedPagesByAgent.delete(agentId)
+
+      for (const entry of [...pendingDreamTasks]) {
+        if (entry.agentId === agentId) {
+          try {
+            entry.handle.cancel(`Agent "${agentId}" memory purged`)
+          } catch {
+            // Best-effort cancellation
+          }
+          pendingDreamTasks.delete(entry)
+        }
+      }
+
+      getCoreInfra()?.bumpGeneration(`agent:${agentId}`)
+      nextWorkerEmbeddingGeneration(agentId)
+      pendingEmbeddingBackfillAgents.delete(agentId)
+      workerEmbeddingSignatures.delete(agentId)
+
+      // P1-07: Dispose existing SQLite worker and verify full exit BEFORE removing from `workerClients`
+      // (while `purgingAgentIds.has(agentId)` prevents any concurrent caller from spawning a second worker).
+      const existingClient = workerClients.get(agentId)
+      if (existingClient) {
+        await existingClient.dispose()
+        if (!existingClient.isFullyExited()) {
+          throw conflictError(
+            `[apsis-memory] SQLite index worker for agent "${agentId}" did not finish closing; retry purge shortly.`,
+          )
+        }
+        workerClients.delete(agentId)
+      }
+
+      watcher.cancelPendingPrefix(paths.agentDir)
+      cas.forgetDirectoryPrefix(paths.agentDir)
+
+      memoryDirRemoved = removeContainedMemoryDirSync(
+        topology.memoryRootDir,
+        topology.agentsRootDir,
+        paths.agentDir,
+        topology.memoryRootContainmentSpec,
+      )
+      sqliteIndexRemoved = removeContainedMemoryDirSync(
+        topology.externalIndexRootDir,
+        topology.externalIndexRootDir,
+        sqliteAgentDir,
+        topology.externalIndexRootContainmentSpec,
+      )
+
+      traceLogger.record({
+        kind: 'governance',
+        agentId,
+        action: 'purge_agent_memory',
+        outcome: 'purged',
+        details: {
+          memoryDirRemoved,
+          sqliteIndexRemoved,
+        },
+      })
+
+      return {
+        agentId,
+        memoryDirRemoved,
+        sqliteIndexRemoved,
+      }
+    } finally {
+      // P1-07: Always flush runtime/CAS/watcher caches even if one of the disk removals failed partway,
+      // and bump epoch again so any in-flight async loops cannot recreate deleted dirs.
+      purgedAgentEpochs.set(agentId, (purgedAgentEpochs.get(agentId) ?? 0) + 1)
+      watcher.cancelPendingPrefix(paths.agentDir)
+      cas.forgetDirectoryPrefix(paths.agentDir)
+      topology.forgetScaffoldedAgent(agentId)
+
+      agentStates.delete(agentId)
+      hydratedAgentIds.delete(agentId)
+      inFlightInitialHydrate.delete(agentId)
+      dailyArchivedAgents.delete(agentId)
+      backgroundReconcileInFlight.delete(agentId)
+      backgroundReconcileCooldownUntil.delete(agentId)
+      frozenPromptCache.clear()
+      conflictFiles = topology.scanConflictFiles()
+      purgingAgentIds.delete(agentId)
+      emitChange()
+    }
   }
 
   const listGrowthProposals: ApsisMemoryService['listGrowthProposals'] = rawAgentId => {
@@ -10272,7 +10863,16 @@ export function apply(ctx: Context, config: Config = {}): void {
           // callers cannot omit `forbidLive` or pass `forbidLive: false` to bypass live/running session guards.
           forbidLive: true,
           ...(req.activeSessionId ? { activeSessionId: req.activeSessionId } : {}),
+          ...(req.preserveMemory === true ? { preserveMemory: true } : {}),
+          ...(req.expectedOwnerAgentId ? { expectedOwnerAgentId: req.expectedOwnerAgentId } : {}),
+          ...(req.disallowGroup === true ? { disallowGroup: true } : {}),
         })
+      }
+      case 'inspect_agent_memory': {
+        return inspectAgentMemorySummary(req.agentId)
+      }
+      case 'purge_agent_memory': {
+        return purgeAgentMemory(req.agentId, { requireAgentProfileService: true })
       }
       case 'review_growth_proposal': {
         return reviewGrowthProposal(req.proposalId, {
@@ -10613,6 +11213,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         ? { pendingDeleteSessionIds: [...pendingDeleteSet] }
         : {}),
       agents: agentsRecord,
+      diskAgentIds: listDiskAgentIds(),
       conflictFiles,
       lastError,
     }
@@ -10803,6 +11404,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     forgetItem,
     archiveExpiredItems,
     wipeExternalSqliteIndex,
+    listDiskAgentIds,
+    inspectAgentMemorySummary,
+    assertAgentIdleForPartnerMutation,
+    clearSessionAgentBindingsForAgent,
+    assertAgentMemoryPurgeable,
+    purgeAgentMemory,
     listGrowthProposals,
     reviewGrowthProposal,
     listPersonaVersions,

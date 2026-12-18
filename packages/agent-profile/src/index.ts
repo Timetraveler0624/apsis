@@ -52,6 +52,7 @@ import {
   assertSafeAgentSlug,
   assertSafeUserPersonaSlug,
   DEFAULT_ACCENT_PALETTE,
+  isSafeAgentSlug,
   validateDefaultWorkspacePath,
   validateExternalPersonaFilePath,
 } from './store.js'
@@ -72,11 +73,17 @@ import type {
   CreateAgentProfileInput,
   CreateUserPersonaInput,
   CustomBundleBackupSummary,
+  DeleteAgentProfileOptions,
+  DeleteAgentProfileResult,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionSummary,
   ModePresetView,
+  OrphanAgentMemorySummary,
   PersonaReadResult,
+  PreflightDeleteAgentProfileResult,
+  PurgeOrphanAgentResult,
   RegenerateLastTurnResult,
+  RestoreOrphanAgentResult,
   RollbackManagedPersonaVersionResult,
   SessionAgentModeView,
   SessionModeKind,
@@ -287,6 +294,17 @@ export interface ApsisAgentProfileService {
   createProfile(input: CreateAgentProfileInput): AgentProfileRecord
   updateProfile(agentId: string, patch: UpdateAgentProfileInput): AgentProfileRecord
   deleteProfile(agentId: string): { readonly deletedAgentId: string; readonly activeAgentId: string }
+  preflightDeleteProfile(
+    agentId: string,
+    options?: { readonly purgeMemory?: boolean },
+  ): PreflightDeleteAgentProfileResult
+  deleteProfileAsync(
+    agentId: string,
+    options?: DeleteAgentProfileOptions,
+  ): Promise<DeleteAgentProfileResult>
+  listOrphanAgents(options?: { readonly forceRefresh?: boolean }): readonly OrphanAgentMemorySummary[]
+  restoreOrphanAgent(agentId: string): Promise<RestoreOrphanAgentResult>
+  purgeOrphanAgent(agentId: string): Promise<PurgeOrphanAgentResult>
   uploadAvatar(input: UploadAgentAvatarInput): UploadAgentAvatarResult
 
   listUserPersonas(): readonly UserPersonaRecord[]
@@ -2632,11 +2650,14 @@ export function apply(ctx: Context, config: Config = {}): void {
           }
         : null)
 
+    const orphanAgents = listOrphanAgents()
+
     return {
       revision,
       defaultAgentId: store.getDefaultAgentId(),
       activeAgentId: store.getActiveAgentId(),
       profiles: store.listProfileSummaries(),
+      orphanAgents,
       activeUserPersonaId: store.getActiveUserPersonaId(),
       userPersonas: store.listUserPersonas(),
       availablePresets: cachedPresets,
@@ -2665,6 +2686,292 @@ export function apply(ctx: Context, config: Config = {}): void {
     emitChange()
   }
 
+  const EXTENDED_DISK_AGENT_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+  // P1-01: Per-agentId async lifecycle mutex serializing create/restore/delete/purge so concurrent
+  // restore & purge operations on the same slug can NEVER interleave and delete a freshly restored partner.
+  const agentLifecycleLocks = new Map<string, Promise<unknown>>()
+  const activeLifecycleAgents = new Set<string>()
+  const withAgentLifecycleLock = async <T>(agentId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = agentLifecycleLocks.get(agentId) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const chained = prev.then(
+      () => gate,
+      () => gate,
+    )
+    agentLifecycleLocks.set(agentId, chained)
+    await prev.catch(() => {})
+    activeLifecycleAgents.add(agentId)
+    try {
+      return await fn()
+    } finally {
+      activeLifecycleAgents.delete(agentId)
+      release()
+      if (agentLifecycleLocks.get(agentId) === chained) {
+        agentLifecycleLocks.delete(agentId)
+      }
+    }
+  }
+
+  // P2-03: Lightweight cache for `listOrphanAgents` keyed by top-level disk slug sets + cache epoch,
+  // avoiding synchronous deep directory walks on every routine `buildSnapshot()` call.
+  let orphanCacheEpoch = 0
+  let cachedOrphanSignature = ''
+  let cachedOrphanResult: readonly OrphanAgentMemorySummary[] = []
+  const invalidateOrphanCache = (): void => {
+    orphanCacheEpoch += 1
+  }
+
+  interface LooseMemoryPurgeService {
+    listDiskAgentIds?(): readonly string[]
+    inspectAgentMemorySummary?(agentId: string): {
+      readonly exists: boolean
+      readonly hasSqliteIndex: boolean
+      readonly activeItemCount: number
+      readonly invalidatedItemCount: number
+      readonly journalCount: number
+      readonly fileCount: number
+      readonly totalBytes: number
+      readonly lastUpdatedAt: number | null
+    }
+    assertAgentIdleForPartnerMutation?(agentId: string): void
+    clearSessionAgentBindingsForAgent?(agentId: string): number
+    assertAgentMemoryPurgeable?(
+      agentId: string,
+      opts?: { readonly allowActiveProfile?: boolean; readonly requireAgentProfileService?: boolean },
+    ): void
+    purgeAgentMemory?(
+      agentId: string,
+      opts?: { readonly allowActiveProfile?: boolean; readonly requireAgentProfileService?: boolean },
+    ): Promise<{
+      readonly agentId: string
+      readonly memoryDirRemoved: boolean
+      readonly sqliteIndexRemoved: boolean
+    }>
+    reconcileAgentIndex?(
+      agentId?: string,
+      forceFull?: boolean,
+      persistNormalizedManualTags?: boolean,
+    ): Promise<unknown>
+  }
+
+  const getExtendedMemorySvc = (): LooseMemoryPurgeService | undefined =>
+    getMemorySvc() as LooseMemoryPurgeService | undefined
+
+  const assertPartnerIdleAcrossServices = (agentId: string): void => {
+    const memorySvc = getExtendedMemorySvc()
+    memorySvc?.assertAgentIdleForPartnerMutation?.(agentId)
+
+    // P1-05: Also verify partner is not actively speaking/queued/compacting in any Lounge group room
+    const groupChatSvc = (
+      ctx as unknown as {
+        get(k: 'apsisGroupChat'):
+          | {
+              getSnapshot?(): {
+                readonly groups?: readonly {
+                  readonly sessionId: string
+                  readonly title?: string
+                  readonly memberAgentIds?: readonly string[]
+                  readonly relay?: {
+                    readonly phase?: string
+                    readonly thinkingAgentId?: string | null
+                    readonly queuedAgentIds?: readonly string[]
+                    readonly pendingUserQueueSize?: number
+                  }
+                }[]
+              }
+            }
+          | undefined
+      }
+    ).get('apsisGroupChat')
+    const groups = groupChatSvc?.getSnapshot?.()?.groups ?? []
+    for (const g of groups) {
+      const relay = g.relay
+      if (!relay) continue
+      const isActiveMember = (g.memberAgentIds ?? []).includes(agentId)
+      const isDirectlyBusy =
+        relay.thinkingAgentId === agentId ||
+        (relay.queuedAgentIds ?? []).includes(agentId) ||
+        (isActiveMember &&
+          ((relay.phase !== undefined && relay.phase !== 'idle') ||
+            (relay.pendingUserQueueSize ?? 0) > 0))
+      if (isDirectlyBusy) {
+        throw new AgentProfileError(
+          `Partner "${agentId}" is currently busy in Lounge room "${g.title || g.sessionId}"; wait until it finishes.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+
+    // P1-05: Also verify no background automation trigger is currently running for this partner
+    const triggersSvc = (
+      ctx as unknown as {
+        get(k: 'apsisTriggers'):
+          | {
+              getSnapshot?(): {
+                readonly triggers?: readonly {
+                  readonly id: string
+                  readonly name?: string
+                  readonly agentId?: string
+                  readonly running?: boolean
+                  readonly status?: string
+                }[]
+              }
+            }
+          | undefined
+      }
+    ).get('apsisTriggers')
+    const triggers = triggersSvc?.getSnapshot?.()?.triggers ?? []
+    for (const tr of triggers) {
+      if (tr.agentId === agentId && (tr.running === true || tr.status === 'running')) {
+        throw new AgentProfileError(
+          `Partner "${agentId}" has a background trigger ("${tr.name || tr.id}") currently running; wait until it finishes.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+  }
+
+  const listOrphanAgents = (
+    options?: { readonly forceRefresh?: boolean },
+  ): readonly OrphanAgentMemorySummary[] => {
+    const activeProfiles = store.listProfiles()
+    const activeIds = new Set(activeProfiles.map(p => p.agentId))
+    const defaultId = store.getDefaultAgentId()
+    const memorySvc = getExtendedMemorySvc()
+
+    const diskMemoryIds = memorySvc?.listDiskAgentIds?.() ?? []
+    const diskAgentDirs = store.listDiskAgentDirs()
+    const signature = `${orphanCacheEpoch}|${defaultId}|${[...activeIds].sort().join(',')}|${diskMemoryIds.join(',')}|${diskAgentDirs.join(',')}`
+    if (!options?.forceRefresh && signature === cachedOrphanSignature) {
+      return cachedOrphanResult
+    }
+
+    const candidateIds = new Set<string>([...diskMemoryIds, ...diskAgentDirs])
+
+    const results: OrphanAgentMemorySummary[] = []
+    for (const id of candidateIds) {
+      if (id === defaultId || activeIds.has(id)) continue
+      const slugValidForProfile = isSafeAgentSlug(id)
+      const archived = slugValidForProfile ? store.readArchivedProfileSnapshot(id) : null
+      const hasManagedSoul = slugValidForProfile ? store.hasManagedSoulFile(id) : false
+      const memSummary = memorySvc?.inspectAgentMemorySummary?.(id) ?? {
+        exists: false,
+        hasSqliteIndex: false,
+        activeItemCount: 0,
+        invalidatedItemCount: 0,
+        journalCount: 0,
+        fileCount: 0,
+        totalBytes: 0,
+        lastUpdatedAt: null,
+      }
+      if (!memSummary.exists && !memSummary.hasSqliteIndex && !archived && !hasManagedSoul) {
+        continue
+      }
+      // P2-02: Only mark restorable when the id is valid for agent-profile AND there is actual
+      // snapshot / SOUL.md / plain-text memory to restore (NOT an index-only locked leftover).
+      const restorable =
+        slugValidForProfile && Boolean(archived !== null || hasManagedSoul || memSummary.exists)
+      results.push({
+        agentId: id,
+        displayName: archived?.displayName ?? id,
+        ...(archived?.accentColor ? { accentColor: archived.accentColor } : {}),
+        ...(archived?.bio ? { bio: archived.bio } : {}),
+        hasArchivedProfile: archived !== null,
+        hasManagedSoul,
+        archivedAt: archived?.archivedAt ?? null,
+        hasMemoryDir: memSummary.exists,
+        hasSqliteIndex: memSummary.hasSqliteIndex,
+        restorable,
+        activeItemCount: memSummary.activeItemCount,
+        invalidatedItemCount: memSummary.invalidatedItemCount,
+        journalCount: memSummary.journalCount,
+        fileCount: memSummary.fileCount,
+        totalBytes: memSummary.totalBytes,
+        lastUpdatedAt: memSummary.lastUpdatedAt,
+      })
+    }
+
+    const sorted = results.sort((a, b) => {
+      const aTs = Math.max(
+        a.lastUpdatedAt ?? 0,
+        a.archivedAt ? Date.parse(a.archivedAt) || 0 : 0,
+      )
+      const bTs = Math.max(
+        b.lastUpdatedAt ?? 0,
+        b.archivedAt ? Date.parse(b.archivedAt) || 0 : 0,
+      )
+      if (bTs !== aTs) return bTs - aTs
+      return a.agentId.localeCompare(b.agentId)
+    })
+    cachedOrphanSignature = signature
+    cachedOrphanResult = sorted
+    return sorted
+  }
+
+  const runDeletePreflightChecks = (
+    rawAgentId: string,
+    options?: { readonly purgeMemory?: boolean; readonly expectedUpdatedAt?: string },
+  ): PreflightDeleteAgentProfileResult => {
+    const purgeMemory = options?.purgeMemory === true
+    const safeId = assertSafeAgentSlug(rawAgentId)
+    const defaultId = store.getDefaultAgentId()
+    if (safeId === defaultId) {
+      throw new AgentProfileError(
+        `Default agent profile "${defaultId}" cannot be deleted.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+    store.assertStoreWritable()
+    const profile = store.getProfile(safeId)
+    if (!profile) {
+      throw new AgentProfileError(
+        `Agent profile "${safeId}" not found.`,
+        'APSIS_AGENT_NOT_FOUND',
+        404,
+      )
+    }
+    if (
+      options?.expectedUpdatedAt !== undefined &&
+      profile.updatedAt !== options.expectedUpdatedAt
+    ) {
+      throw new AgentProfileError(
+        `Agent profile "${safeId}" changed concurrently; refresh and retry.`,
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    assertPartnerIdleAcrossServices(safeId)
+
+    const memorySvc = getExtendedMemorySvc()
+    if (purgeMemory) {
+      if (!memorySvc || typeof memorySvc.purgeAgentMemory !== 'function') {
+        throw new AgentProfileError(
+          `Memory service is unavailable; cannot permanently purge private memory for "${safeId}".`,
+          'APSIS_AGENT_SERVICE_UNAVAILABLE',
+          503,
+        )
+      }
+      store.assertAgentDirStrictlyContainedForPurge(safeId)
+      memorySvc.assertAgentMemoryPurgeable?.(safeId, { allowActiveProfile: true })
+    } else {
+      store.assertArchivedSnapshotWritable(safeId)
+    }
+
+    return {
+      agentId: safeId,
+      expectedUpdatedAt: profile.updatedAt,
+      purgeMemory,
+    }
+  }
+
   const service: ApsisAgentProfileService = {
     get isDisposed() {
       return disposed
@@ -2681,7 +2988,16 @@ export function apply(ctx: Context, config: Config = {}): void {
     listProfileSummaries: () => store.listProfileSummaries(),
     getProfile: agentId => store.getProfile(agentId),
     createProfile(input) {
+      const requestedId = typeof input.agentId === 'string' ? input.agentId.trim() : ''
+      if (requestedId && activeLifecycleAgents.has(requestedId)) {
+        throw new AgentProfileError(
+          `Agent "${requestedId}" is currently busy in a delete/restore/purge operation; retry shortly.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
       const created = store.createProfile(input)
+      invalidateOrphanCache()
       emitChange()
       return created
     },
@@ -2690,10 +3006,179 @@ export function apply(ctx: Context, config: Config = {}): void {
       notifyPersonaMutated(updated.agentId)
       return updated
     },
-    deleteProfile(agentId) {
-      const res = store.deleteProfile(agentId)
+    deleteProfile(rawAgentId) {
+      const res = store.deleteProfile(rawAgentId, {
+        preserveArchivedSnapshot: false,
+        purgeAgentDir: false,
+      })
+      invalidateOrphanCache()
       emitChange()
-      return res
+      return {
+        deletedAgentId: res.deletedAgentId,
+        activeAgentId: res.activeAgentId,
+      }
+    },
+    preflightDeleteProfile(rawAgentId, options) {
+      const safeId = assertSafeAgentSlug(rawAgentId)
+      if (activeLifecycleAgents.has(safeId)) {
+        throw new AgentProfileError(
+          `Agent "${safeId}" already has a delete/restore/purge operation in progress.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      return runDeletePreflightChecks(safeId, options)
+    },
+    async deleteProfileAsync(rawAgentId, options) {
+      const purgeMemory = options?.purgeMemory === true
+      const safeId = assertSafeAgentSlug(rawAgentId)
+      return withAgentLifecycleLock(safeId, async () => {
+        runDeletePreflightChecks(safeId, {
+          purgeMemory,
+          ...(options?.expectedUpdatedAt ? { expectedUpdatedAt: options.expectedUpdatedAt } : {}),
+        })
+        const memorySvc = getExtendedMemorySvc()
+
+        const res = store.deleteProfile(safeId, {
+          preserveArchivedSnapshot: !purgeMemory,
+          requireArchivedSnapshot: !purgeMemory,
+          purgeAgentDir: false,
+          ...(options?.expectedUpdatedAt ? { expectedUpdatedAt: options.expectedUpdatedAt } : {}),
+        })
+
+        // P1-06: Drop stale session-agent bindings targeting the deleted partner so blank sessions cannot resurrect it.
+        try {
+          memorySvc?.clearSessionAgentBindingsForAgent?.(safeId)
+        } catch {
+          // Best-effort binding cleanup
+        }
+
+        let memoryPurged = false
+        let memoryPurgeError: string | undefined
+        let agentDirRemoved = false
+        let agentDirPurgeError: string | undefined
+
+        if (purgeMemory) {
+          if (memorySvc && typeof memorySvc.purgeAgentMemory === 'function') {
+            try {
+              await memorySvc.purgeAgentMemory(safeId, { allowActiveProfile: true })
+              memoryPurged = true
+            } catch (err) {
+              memoryPurgeError = err instanceof Error ? err.message : String(err)
+            }
+          } else {
+            memoryPurged = false
+            memoryPurgeError = 'Memory service is not mounted; could not purge private memory.'
+          }
+
+          // P1-09: Only remove `$DSH_HOME/agents/<id>` when memory purge succeeded; otherwise preserve agent dir
+          // so recovery metadata is not destroyed while private memory remains on disk.
+          if (memoryPurged) {
+            try {
+              agentDirRemoved = store.removeAgentDirectoryStrictly(safeId)
+            } catch (err) {
+              agentDirPurgeError = err instanceof Error ? err.message : String(err)
+            }
+          }
+        }
+
+        invalidateOrphanCache()
+        emitChange()
+        return {
+          deletedAgentId: res.deletedAgentId,
+          activeAgentId: res.activeAgentId,
+          memoryPurged,
+          agentDirRemoved,
+          ...(memoryPurgeError ? { memoryPurgeError } : {}),
+          ...(agentDirPurgeError ? { agentDirPurgeError } : {}),
+        }
+      })
+    },
+    listOrphanAgents,
+    async restoreOrphanAgent(rawAgentId) {
+      const safeId = assertSafeAgentSlug(rawAgentId)
+      return withAgentLifecycleLock(safeId, async () => {
+        const memorySvc = getExtendedMemorySvc()
+        const memSummary = memorySvc?.inspectAgentMemorySummary?.(safeId)
+        const restored = store.restoreOrphanProfile(safeId, {
+          hasMemoryDir: Boolean(memSummary?.exists),
+        })
+        if (memSummary?.exists && typeof memorySvc?.reconcileAgentIndex === 'function') {
+          try {
+            await memorySvc.reconcileAgentIndex(safeId, false, false)
+          } catch {
+            // Best-effort reindex after restore; never fail the committed profile restore
+          }
+        }
+        invalidateOrphanCache()
+        emitChange()
+        return restored
+      })
+    },
+    async purgeOrphanAgent(rawAgentId) {
+      const trimmed = rawAgentId.trim()
+      const slugValidForProfile = isSafeAgentSlug(trimmed)
+      if (!slugValidForProfile && !EXTENDED_DISK_AGENT_SLUG_RE.test(trimmed)) {
+        // Throws standard 400 validation error
+        assertSafeAgentSlug(rawAgentId)
+      }
+      const safeId = trimmed
+      return withAgentLifecycleLock(safeId, async () => {
+        const defaultId = store.getDefaultAgentId()
+        if (safeId === defaultId) {
+          throw new AgentProfileError(
+            `Default agent profile "${defaultId}" cannot be purged.`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+        if (slugValidForProfile && store.getProfile(safeId)) {
+          throw new AgentProfileError(
+            `Agent profile "${safeId}" is active; delete the partner profile instead of purging orphan memory.`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+        store.assertStoreWritable()
+        if (slugValidForProfile) {
+          store.assertAgentDirStrictlyContainedForPurge(safeId)
+        }
+
+        const memorySvc = getExtendedMemorySvc()
+        // P1-09: Refuse to purge orphan agent dir if memory service is unavailable, so we never wipe
+        // recovery metadata while private memory & SQLite index stay orphaned on disk.
+        if (!memorySvc || typeof memorySvc.purgeAgentMemory !== 'function') {
+          throw new AgentProfileError(
+            `Memory service is unavailable; refusing to purge idle memory for "${safeId}" without clearing its memory partition.`,
+            'APSIS_AGENT_SERVICE_UNAVAILABLE',
+            503,
+          )
+        }
+
+        const memRes = await memorySvc.purgeAgentMemory(safeId)
+        const memoryDirRemoved = memRes.memoryDirRemoved
+        const sqliteIndexRemoved = memRes.sqliteIndexRemoved
+
+        // P1-01: Re-verify under lock that the partner was not restored/created before removing disk dir.
+        if (slugValidForProfile && store.getProfile(safeId)) {
+          throw new AgentProfileError(
+            `Agent profile "${safeId}" became active concurrently; aborting agent directory removal.`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+        const agentDirRemoved = slugValidForProfile
+          ? store.removeAgentDirectoryStrictly(safeId)
+          : false
+        invalidateOrphanCache()
+        emitChange()
+        return {
+          agentId: safeId,
+          memoryDirRemoved,
+          sqliteIndexRemoved,
+          agentDirRemoved,
+        }
+      })
     },
     uploadAvatar(input) {
       const res = store.uploadAvatar(input)
@@ -3975,8 +4460,22 @@ export function apply(ctx: Context, config: Config = {}): void {
           return service.createProfile(payload.input)
         case 'update_profile':
           return service.updateProfile(payload.agentId, payload.patch)
+        case 'preflight_delete_profile':
+          return service.preflightDeleteProfile(
+            payload.agentId,
+            payload.purgeMemory === undefined ? undefined : { purgeMemory: payload.purgeMemory },
+          )
         case 'delete_profile':
-          return service.deleteProfile(payload.agentId)
+          return service.deleteProfileAsync(payload.agentId, {
+            ...(payload.purgeMemory === undefined ? {} : { purgeMemory: payload.purgeMemory }),
+            ...(payload.expectedUpdatedAt ? { expectedUpdatedAt: payload.expectedUpdatedAt } : {}),
+          })
+        case 'list_orphan_agents':
+          return service.listOrphanAgents({ forceRefresh: true })
+        case 'restore_orphan_agent':
+          return service.restoreOrphanAgent(payload.agentId)
+        case 'purge_orphan_agent':
+          return service.purgeOrphanAgent(payload.agentId)
         case 'set_active_agent':
           return { activeAgentId: service.setActiveAgentId(payload.agentId) }
         case 'write_managed_persona':

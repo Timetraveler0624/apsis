@@ -41,18 +41,21 @@ import type { ShellTranslate } from '../i18n.js'
 import { useEffectiveMotionLevel } from '../motion/index.js'
 import {
   ApsisLeftRail,
+  ApsisPartnerDeleteModal,
   ApsisSessionDeleteModal,
   ApsisSessionDrawer,
   ApsisSessionRenameModal,
   ApsisWorkspaceDeleteModal,
   ApsisWorkshopPageHeader,
   buildCharacterNavItems,
+  collectPartnerOwnedSessions,
   collectWorkspaceOwnedSessions,
   countUncertainWorkspaceSessions,
   extractArchivedMessagesFromRecords,
   extractWorkspaceLabel,
   isWorkshopHostPanel,
   resolveDefaultWorkshopPanelId,
+  resolveExplicitSessionAgentId,
   resolveSessionAgentId,
   useWorkshopPanels,
   type ApsisDraftStore,
@@ -60,6 +63,9 @@ import {
   type LeftRailActiveId,
   type NavigationCharacterItem,
   type NavigationSessionItem,
+  type PartnerActionHandlers,
+  type PartnerDeleteRequestOptions,
+  type PartnerDeleteTarget,
   type SessionDeleteModalState,
   type SessionDrawerScope,
   type SessionHeaderActionHandlers,
@@ -643,6 +649,24 @@ export interface SpatialAtlasBridgeData {
     workspaceId: string,
     options?: WorkspaceDeleteRequestOptions,
   ) => void
+  readonly onArchivePartnerSessions: (agentId: string) => Promise<{
+    readonly archivedCount: number
+    readonly skippedRunningCount: number
+    readonly failedCount?: number
+    readonly notReady?: boolean
+    readonly archivedSessionIds: readonly string[]
+  }>
+  readonly onArchiveLoungeRooms: () => Promise<{
+    readonly archivedCount: number
+    readonly skippedRunningCount: number
+    readonly failedCount?: number
+    readonly notReady?: boolean
+    readonly archivedSessionIds: readonly string[]
+  }>
+  readonly onRequestDeletePartner: (
+    agentId: string,
+    options?: PartnerDeleteRequestOptions,
+  ) => void
   readonly onUnarchiveSession: (sessionId: string) => Promise<void>
   readonly onRestoreAndOpenSession: (sessionId: string) => Promise<void>
   readonly loadArchivedHistory: (
@@ -669,6 +693,7 @@ export interface SpatialShellBridgeResult {
   readonly sessionActionModalsContent: ReactNode
   readonly sessionActionHandlers: SessionHeaderActionHandlers
   readonly workspaceActionHandlers: WorkspaceActionHandlers
+  readonly partnerActionHandlers: PartnerActionHandlers
   /** Universal `.pageShell` top switcher & close chrome for host/extension full-page panels (`W-26`). */
   readonly pageChromeHeader: ReactNode
   readonly bottomAuraContent: ReactNode
@@ -745,6 +770,8 @@ export function useSpatialShellBridge({
       mountedRef.current = false
       workspaceDeleteSeqRef.current += 1
       workspaceDeletionInFlightRef.current = false
+      partnerDeleteSeqRef.current += 1
+      partnerDeletionInFlightRef.current = false
     }
   }, [])
 
@@ -760,7 +787,10 @@ export function useSpatialShellBridge({
   memorySnapshotRef.current = memorySnapshot
   const agentsSnapshotRef = useRef(agentsSnapshot)
   agentsSnapshotRef.current = agentsSnapshot
+  const triggersSnapshotRef = useRef(triggersSnapshot)
+  triggersSnapshotRef.current = triggersSnapshot
   const workspaceDeletionInFlightRef = useRef(false)
+  const partnerDeletionInFlightRef = useRef(false)
 
   const [drawerScope, setDrawerScope] = useState<SessionDrawerScope>('character')
   // Decoupled from `activeRailId`: hovering character B previews B in the drawer ONLY,
@@ -908,6 +938,7 @@ export function useSpatialShellBridge({
         id: session.id,
         title: session.displayTitle?.trim() || session.title?.trim() || t('drawer.untitled'),
         agentId: resolvedAgent?.agentId ?? null,
+        explicitAgentId: resolvedAgent?.explicitAgentId ?? null,
         modeKind:
           resolvedAgent?.modeKind ??
           classifyApsisPresetModeKind(session.projectionValues?.agentPreset),
@@ -1135,7 +1166,7 @@ export function useSpatialShellBridge({
   // tab disappears from `sessionsState.byId` (deleted in another tab via `api-session/removed`),
   // cleanly transition this tab back to `'home'` and open a fresh session without touching brand-new boots.
   useEffect(() => {
-    if (workspaceDeletionInFlightRef.current) return
+    if (workspaceDeletionInFlightRef.current || partnerDeletionInFlightRef.current) return
     if (activeSessionId && !activeSessionBlank) {
       prevFocusedSessionIdRef.current = activeSessionId
       return
@@ -1841,7 +1872,11 @@ export function useSpatialShellBridge({
         await uiWorkspaceService.archiveSession(sessionId)
         return
       }
-      await workspacesService?.archiveSession?.(sessionId)
+      if (typeof workspacesService?.archiveSession === 'function') {
+        await workspacesService.archiveSession(sessionId)
+        return
+      }
+      throw new Error('Archive session service unavailable')
     },
     [uiWorkspaceService, workspacesService],
   )
@@ -1931,6 +1966,9 @@ export function useSpatialShellBridge({
         readonly forbidLive?: boolean
         readonly activeSessionId?: string
         readonly skipNavigateHome?: boolean
+        readonly preserveMemory?: boolean
+        readonly expectedOwnerAgentId?: string
+        readonly disallowGroup?: boolean
       },
     ) => {
       const memClient = getClients().memory
@@ -1942,6 +1980,11 @@ export function useSpatialShellBridge({
         ...(options?.agentId ? { agentId: options.agentId } : {}),
         forbidLive: true,
         ...(initialActiveId ? { activeSessionId: initialActiveId } : {}),
+        ...(options?.preserveMemory === true ? { preserveMemory: true } : {}),
+        ...(options?.expectedOwnerAgentId
+          ? { expectedOwnerAgentId: options.expectedOwnerAgentId }
+          : {}),
+        ...(options?.disallowGroup === true ? { disallowGroup: true } : {}),
       })
       if (draftStore) {
         draftStore.clearSessionDraft(sessionId, { removeStorage: true })
@@ -2640,7 +2683,11 @@ export function useSpatialShellBridge({
       let failedCount = 0
       for (const session of activeOwned) {
         if (!mountedRef.current) break
-        if (session.running) {
+        const norm = normalizeApsisSessionId(session.id)
+        const freshRaw =
+          sessionsStateRef.current?.byId?.[session.id] ??
+          (norm ? sessionsStateRef.current?.byId?.[norm] : undefined)
+        if (session.running || freshRaw?.running) {
           skippedRunningCount += 1
           continue
         }
@@ -2667,6 +2714,742 @@ export function useSpatialShellBridge({
       requestDeleteWorkspace: handleRequestDeleteWorkspace,
     }),
     [handleRequestDeleteWorkspace],
+  )
+
+  // Shared high-risk partner deletion confirmation modal (2 surfaces: Companions & Memory page, 3D Star Atlas)
+  const [partnerDeleteTarget, setPartnerDeleteTarget] = useState<PartnerDeleteTarget | null>(null)
+  const [partnerDeleteDeleting, setPartnerDeleteDeleting] = useState(false)
+  const [partnerDeleteError, setPartnerDeleteError] = useState<string | null>(null)
+  const partnerDeleteOptionsRef = useRef<PartnerDeleteRequestOptions | undefined>(undefined)
+  const partnerDeleteSeqRef = useRef(0)
+
+  const inspectPartnerDeleteState = useCallback(
+    (agentId: string) => {
+      const navSessions = navigationSessionsRef.current
+      const curSessions = sessionsStateRef.current
+      const curBtw = btwSnapshotRef.current
+      const curMemory = memorySnapshotRef.current
+      const curAgents = agentsSnapshotRef.current
+      const curGroups = groupChatSnapshotRef.current
+      const curTriggers = triggersSnapshotRef.current
+
+      const ownedSessions = collectPartnerOwnedSessions(navSessions, agentId, {
+        includeBlank: false,
+        includeArchived: true,
+        memorySnapshot: curMemory,
+        agentsSnapshot: curAgents,
+        groupChatSnapshot: curGroups,
+        btwSnapshot: curBtw,
+      })
+
+      const ownedNorms = new Set<string>(
+        ownedSessions.map(s => normalizeApsisSessionId(s.id)).filter(Boolean),
+      )
+      const alreadyCountedRunningNorms = new Set<string>(
+        ownedSessions
+          .filter(s => Boolean(s.running))
+          .map(s => normalizeApsisSessionId(s.id))
+          .filter(Boolean),
+      )
+
+      const attachedBtwNorms = new Set<string>()
+      let extraRunningCount = 0
+      for (const branch of curBtw?.branches ?? []) {
+        if (!branch || branch.promoted) continue
+        const parentNorm = normalizeApsisSessionId(branch.parentSessionId)
+        const childNorm = normalizeApsisSessionId(branch.sessionId)
+        if (!parentNorm || !childNorm || !ownedNorms.has(parentNorm)) continue
+        if (attachedBtwNorms.has(childNorm)) continue
+        attachedBtwNorms.add(childNorm)
+        const rawChild = curSessions?.byId?.[branch.sessionId] ?? curSessions?.byId?.[childNorm]
+        if (branch.running || rawChild?.running) {
+          if (!alreadyCountedRunningNorms.has(childNorm)) {
+            alreadyCountedRunningNorms.add(childNorm)
+            extraRunningCount += 1
+          }
+        }
+      }
+
+      // Also catch any running blank/new 1v1 session explicitly bound to this partner.
+      for (const rawSession of Object.values(curSessions?.byId ?? {})) {
+        if (!rawSession || !rawSession.running) continue
+        const norm = normalizeApsisSessionId(rawSession.id)
+        if (!norm || alreadyCountedRunningNorms.has(norm)) continue
+        if (isSharedGroupSessionId(rawSession.id, curGroups, curMemory)) continue
+        const explicitOwner = resolveExplicitSessionAgentId(
+          { id: rawSession.id },
+          curMemory,
+          curAgents,
+        )
+        if (explicitOwner !== agentId) continue
+        alreadyCountedRunningNorms.add(norm)
+        extraRunningCount += 1
+      }
+
+      let activeBackgroundReason: string | null = null
+      const busyInLounge = (curGroups?.groups ?? []).some(g => {
+        const relay = g?.relay
+        if (!relay) return false
+        const isMember = Array.isArray(g.memberAgentIds) && g.memberAgentIds.includes(agentId)
+        return (
+          relay.thinkingAgentId === agentId ||
+          (Array.isArray(relay.queuedAgentIds) && relay.queuedAgentIds.includes(agentId)) ||
+          (isMember &&
+            ((relay.phase !== undefined && relay.phase !== 'idle') ||
+              Boolean(relay.activeAttemptId) ||
+              (relay.pendingUserQueueSize ?? 0) > 0))
+        )
+      })
+      if (busyInLounge) {
+        activeBackgroundReason = t('partner.delete.bgSpeakingWarning')
+      } else {
+        const isDreaming = curMemory?.agents?.[agentId]?.dreaming?.state === 'running'
+        const isTriggerRunning =
+          Array.isArray(curTriggers?.runningAgentIds) &&
+          curTriggers!.runningAgentIds!.includes(agentId)
+        if (isDreaming || isTriggerRunning) {
+          activeBackgroundReason = t('partner.delete.bgDreamingWarning')
+        }
+      }
+
+      return {
+        ownedSessions,
+        attachedBtwCount: attachedBtwNorms.size,
+        extraRunningCount,
+        activeBackgroundReason,
+      }
+    },
+    [t],
+  )
+
+  const handleRequestDeletePartner = useCallback(
+    (agentId: string, options?: PartnerDeleteRequestOptions) => {
+      const trimmedId = agentId.trim()
+      if (!trimmedId) return
+      const defaultId =
+        agentsSnapshotRef.current?.defaultAgentId?.trim() ||
+        memorySnapshotRef.current?.defaultAgentId?.trim() ||
+        'default'
+      if (trimmedId === defaultId) {
+        const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+          ctx,
+          'contextMenus',
+        )
+        contextMenus?.notify?.(t('partner.delete.defaultProtected'), false)
+        return
+      }
+      const profile = (agentsSnapshotRef.current?.profiles ?? []).find(
+        p => p.agentId === trimmedId,
+      )
+      const displayName = profile?.displayName?.trim() || trimmedId
+      partnerDeleteOptionsRef.current = options
+      setPartnerDeleteError(null)
+      setPartnerDeleteDeleting(false)
+      setPartnerDeleteTarget({
+        agentId: trimmedId,
+        displayName,
+        ...(profile?.accentColor ? { accentColor: profile.accentColor } : {}),
+        ...(profile?.bio ? { bio: profile.bio } : {}),
+      })
+    },
+    [ctx, t],
+  )
+
+  const closePartnerDeleteModal = useCallback(() => {
+    if (partnerDeleteDeleting) return
+    partnerDeleteSeqRef.current += 1
+    partnerDeleteOptionsRef.current = undefined
+    setPartnerDeleteError(null)
+    setPartnerDeleteTarget(null)
+  }, [partnerDeleteDeleting])
+
+  const partnerDeleteInspection = useMemo(() => {
+    if (!partnerDeleteTarget) {
+      return {
+        ownedSessions: [] as readonly NavigationSessionItem[],
+        attachedBtwCount: 0,
+        extraRunningCount: 0,
+        activeBackgroundReason: null as string | null,
+      }
+    }
+    void sessionsState
+    void btwSnapshot
+    void groupChatSnapshot
+    void memorySnapshot
+    void agentsSnapshot
+    void triggersSnapshot
+    return inspectPartnerDeleteState(partnerDeleteTarget.agentId)
+  }, [
+    partnerDeleteTarget,
+    navigationSessions,
+    sessionsState,
+    btwSnapshot,
+    groupChatSnapshot,
+    memorySnapshot,
+    agentsSnapshot,
+    triggersSnapshot,
+    inspectPartnerDeleteState,
+  ])
+
+  const partnerDeleteNotReadyReason = useMemo<string | null>(() => {
+    if (!partnerDeleteTarget) return null
+    const clients = getClients()
+    const apClient = clients.agentProfile
+    if (
+      !apClient ||
+      (typeof apClient.deleteProfile !== 'function' && typeof apClient.invokeAction !== 'function')
+    ) {
+      return t('partner.delete.serviceUnavailable')
+    }
+    void sessionsState
+    void workspacesState
+    void btwSnapshot
+    void groupChatSnapshot
+    void memorySnapshot
+    void agentsSnapshot
+    void triggersSnapshot
+    if (
+      !checkWorkspaceOwnershipSnapshotsReady() ||
+      (clients.triggers && triggersSnapshotRef.current === null)
+    ) {
+      return t('partner.delete.notReady')
+    }
+    const curProfiles = agentsSnapshotRef.current?.profiles
+    if (
+      Array.isArray(curProfiles) &&
+      !curProfiles.some(p => p.agentId === partnerDeleteTarget.agentId)
+    ) {
+      return t('partner.delete.missingPartner')
+    }
+    return null
+  }, [
+    partnerDeleteTarget,
+    getClients,
+    sessionsState,
+    workspacesState,
+    btwSnapshot,
+    groupChatSnapshot,
+    memorySnapshot,
+    agentsSnapshot,
+    triggersSnapshot,
+    checkWorkspaceOwnershipSnapshotsReady,
+    t,
+  ])
+
+  const handleConfirmDeletePartner = useCallback(
+    async (opts: { readonly purgeMemory: boolean }) => {
+      if (!partnerDeleteTarget || partnerDeleteDeleting) return
+      const target = partnerDeleteTarget
+      const clients = getClients()
+      const apClient = clients.agentProfile
+      if (
+        !apClient ||
+        (typeof apClient.deleteProfile !== 'function' && typeof apClient.invokeAction !== 'function')
+      ) {
+        setPartnerDeleteError(t('partner.delete.serviceUnavailable'))
+        return
+      }
+      if (
+        !checkWorkspaceOwnershipSnapshotsReady() ||
+        (clients.triggers && triggersSnapshotRef.current === null)
+      ) {
+        setPartnerDeleteError(t('partner.delete.notReady'))
+        return
+      }
+      const curProfiles = agentsSnapshotRef.current?.profiles
+      if (Array.isArray(curProfiles) && !curProfiles.some(p => p.agentId === target.agentId)) {
+        setPartnerDeleteError(t('partner.delete.missingPartner'))
+        return
+      }
+
+      const defaultId =
+        agentsSnapshotRef.current?.defaultAgentId?.trim() ||
+        memorySnapshotRef.current?.defaultAgentId?.trim() ||
+        'default'
+      if (target.agentId === defaultId) {
+        setPartnerDeleteError(t('partner.delete.defaultProtected'))
+        return
+      }
+
+      const initialInspection = inspectPartnerDeleteState(target.agentId)
+      const liveOwned = initialInspection.ownedSessions
+      const initialRunningCount =
+        liveOwned.filter(s => Boolean(s.running)).length + initialInspection.extraRunningCount
+      if (initialRunningCount > 0) {
+        setPartnerDeleteError(t('partner.delete.liveWarning', { count: initialRunningCount }))
+        return
+      }
+      if (initialInspection.activeBackgroundReason) {
+        setPartnerDeleteError(initialInspection.activeBackgroundReason)
+        return
+      }
+
+      const reqSeq = ++partnerDeleteSeqRef.current
+      const onAfterDeleted = partnerDeleteOptionsRef.current?.onDeleted
+      const initialActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+      const initialOwnedNorms = new Set<string>(
+        liveOwned.map(s => normalizeApsisSessionId(s.id)).filter(Boolean),
+      )
+      const initialActiveExplicitOwner = activeSessionIdRef.current
+        ? resolveExplicitSessionAgentId(
+            { id: activeSessionIdRef.current, explicitAgentId: null },
+            memorySnapshotRef.current,
+            agentsSnapshotRef.current,
+          )
+        : null
+      const initialActiveWasInDeletedPartner =
+        Boolean(initialActiveNorm) &&
+        (initialOwnedNorms.has(initialActiveNorm) || initialActiveExplicitOwner === target.agentId)
+
+      setPartnerDeleteDeleting(true)
+      setPartnerDeleteError(null)
+      partnerDeletionInFlightRef.current = true
+
+      const deletedNorms = new Set<string>()
+      let deletedSessionCount = 0
+      let failedSessionCount = 0
+      let firstSessionError: string | null = null
+
+      try {
+        // P1-03 & P1-05: Execute backend preflight (profile existence, optimistic updatedAt token,
+        // store writability, containment/symlink checks, and cross-service idle checks) BEFORE deleting any 1v1 session!
+        let expectedUpdatedAt: string | undefined
+        if (typeof apClient.preflightDeleteProfile === 'function') {
+          const preflight = await apClient.preflightDeleteProfile(target.agentId, {
+            purgeMemory: opts.purgeMemory,
+          })
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+          expectedUpdatedAt = preflight?.expectedUpdatedAt
+        } else if (typeof apClient.invokeAction === 'function') {
+          const preflight = await apClient.invokeAction<{ readonly expectedUpdatedAt?: string }>(
+            {
+              action: 'preflight_delete_profile',
+              agentId: target.agentId,
+              purgeMemory: opts.purgeMemory,
+            },
+            { skipRefresh: true },
+          )
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+          expectedUpdatedAt = preflight?.expectedUpdatedAt
+        }
+
+        // P0-02: Pre-flight cascade verification — block if any owned session is live, affects
+        // another partner (`preview.affectedAgentIds`), or cascades into a Lounge group / other partner.
+        const protectedNorms = new Set<string>()
+        for (const s of navigationSessionsRef.current) {
+          const norm = normalizeApsisSessionId(s.id)
+          if (!norm) continue
+          const explicitOwner = resolveExplicitSessionAgentId(
+            s,
+            memorySnapshotRef.current,
+            agentsSnapshotRef.current,
+          )
+          if (s.isGroup || (explicitOwner && explicitOwner !== target.agentId)) {
+            protectedNorms.add(norm)
+          }
+        }
+        for (const g of groupChatSnapshotRef.current?.groups ?? []) {
+          const norm = normalizeApsisSessionId(g?.sessionId)
+          if (norm) protectedNorms.add(norm)
+        }
+        for (const gid of memorySnapshotRef.current?.groupSessionIds ?? []) {
+          const norm = normalizeApsisSessionId(gid)
+          if (norm) protectedNorms.add(norm)
+        }
+
+        const memClient = getClients().memory
+        if (memClient && typeof memClient.previewDeleteSession === 'function') {
+          for (const session of liveOwned) {
+            const preview = await handlePreviewDeleteSession(session.id, target.agentId)
+            if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+            if (preview?.isLive) {
+              setPartnerDeleteDeleting(false)
+              setPartnerDeleteError(t('partner.delete.liveWarning', { count: 1 }))
+              return
+            }
+            const affectedOtherPartner = (preview?.affectedAgentIds ?? []).some(
+              affId => typeof affId === 'string' && affId.trim() !== '' && affId !== target.agentId,
+            )
+            if (affectedOtherPartner) {
+              setPartnerDeleteDeleting(false)
+              setPartnerDeleteError(t('partner.delete.protectedCascadeBlocked'))
+              return
+            }
+            for (const cid of preview?.cascadedSessionIds ?? []) {
+              const cNorm = normalizeApsisSessionId(cid)
+              if (cNorm && protectedNorms.has(cNorm)) {
+                setPartnerDeleteDeleting(false)
+                setPartnerDeleteError(t('partner.delete.protectedCascadeBlocked'))
+                return
+              }
+            }
+          }
+        }
+
+        // Delete all owned 1v1 sessions with strict backend ownership & no-group constraints + `preserveMemory: true`.
+        // P1-03: Abort the batch immediately on the first session failure instead of continuing blindly.
+        for (const session of liveOwned) {
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+          const norm = normalizeApsisSessionId(session.id)
+          if (norm && deletedNorms.has(norm)) continue
+          try {
+            const res = await handleDeleteSession(session.id, {
+              agentId: target.agentId,
+              expectedOwnerAgentId: target.agentId,
+              disallowGroup: true,
+              forbidLive: true,
+              skipNavigateHome: true,
+              preserveMemory: true,
+            })
+            if (norm) deletedNorms.add(norm)
+            deletedSessionCount += 1
+            for (const cid of res?.cascadedSessionIds ?? []) {
+              const cNorm = normalizeApsisSessionId(cid)
+              if (cNorm) deletedNorms.add(cNorm)
+            }
+          } catch (err) {
+            failedSessionCount += 1
+            firstSessionError = err instanceof Error && err.message.trim() ? err.message.trim() : null
+            break
+          }
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+        }
+
+        if (failedSessionCount > 0) {
+          try {
+            await sessionsService?.refresh?.()
+          } catch {
+            // Best-effort refresh
+          }
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+          setPartnerDeleteDeleting(false)
+          setPartnerDeleteError(
+            deletedSessionCount > 0
+              ? t('partner.delete.partialFailed', {
+                  deleted: deletedSessionCount,
+                  failed: failedSessionCount,
+                })
+              : (firstSessionError ?? t('partner.delete.failed')),
+          )
+          return
+        }
+
+        // Re-verify no new / running sessions appeared mid-batch before removing partner profile.
+        const postInspection = inspectPartnerDeleteState(target.agentId)
+        const remainingOwned = postInspection.ownedSessions.filter(s => {
+          const norm = normalizeApsisSessionId(s.id)
+          return Boolean(norm) && !deletedNorms.has(norm)
+        })
+        const postRunningCount =
+          remainingOwned.filter(s => Boolean(s.running)).length + postInspection.extraRunningCount
+        if (
+          remainingOwned.length > 0 ||
+          postRunningCount > 0 ||
+          Boolean(postInspection.activeBackgroundReason)
+        ) {
+          try {
+            await sessionsService?.refresh?.()
+          } catch {
+            // Best-effort refresh
+          }
+          if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+          setPartnerDeleteDeleting(false)
+          setPartnerDeleteError(
+            postInspection.activeBackgroundReason ?? t('partner.delete.newSessionsBlocked'),
+          )
+          return
+        }
+
+        // Collect blank sessions explicitly bound to this partner so drafts & bindings are cleaned up.
+        const blankIdsToClear = collectPartnerOwnedSessions(
+          navigationSessionsRef.current,
+          target.agentId,
+          {
+            includeBlank: true,
+            includeArchived: true,
+            memorySnapshot: memorySnapshotRef.current,
+            agentsSnapshot: agentsSnapshotRef.current,
+            groupChatSnapshot: groupChatSnapshotRef.current,
+            btwSnapshot: btwSnapshotRef.current,
+          },
+        )
+          .filter(s => Boolean(s.blank) && !s.running)
+          .map(s => s.id)
+
+        const deleteRes =
+          typeof apClient.deleteProfile === 'function'
+            ? await apClient.deleteProfile(target.agentId, {
+                purgeMemory: opts.purgeMemory,
+                ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+              })
+            : await apClient.invokeAction!<{
+                readonly deletedAgentId: string
+                readonly activeAgentId: string
+                readonly memoryPurged?: boolean
+                readonly memoryPurgeError?: string
+                readonly agentDirPurgeError?: string
+              }>({
+                action: 'delete_profile',
+                agentId: target.agentId,
+                purgeMemory: opts.purgeMemory,
+                ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}),
+              })
+        if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+
+        const nextFallbackAgentId = deleteRes?.activeAgentId ?? defaultId
+        if (draftStore) {
+          for (const blankId of blankIdsToClear) {
+            draftStore.clearSessionDraft(blankId, { removeStorage: true })
+          }
+        }
+        // P1-06: Rebind any surviving blank sessions that were bound to the deleted partner back to
+        // the fallback active/default partner so sending a message later never resurrects the deleted partition.
+        for (const blankId of blankIdsToClear) {
+          try {
+            await apClient.bindSession?.(blankId, nextFallbackAgentId)
+          } catch {
+            // Best-effort blank-session rebind
+          }
+        }
+
+        try {
+          await Promise.allSettled([
+            sessionsService?.refresh?.() ?? Promise.resolve(),
+            memClient?.refresh?.() ?? Promise.resolve(),
+            apClient.refresh?.() ?? Promise.resolve(),
+          ])
+        } catch {
+          // Best-effort refresh
+        }
+        if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+
+        const currentActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+        const blankClearNorms = new Set(
+          blankIdsToClear.map(id => normalizeApsisSessionId(id)).filter(Boolean),
+        )
+        const userSwitchedElsewhere =
+          Boolean(currentActiveNorm) &&
+          currentActiveNorm !== initialActiveNorm &&
+          !deletedNorms.has(currentActiveNorm) &&
+          !blankClearNorms.has(currentActiveNorm)
+        const shouldRecoverForeground =
+          !userSwitchedElsewhere &&
+          (initialActiveWasInDeletedPartner ||
+            (Boolean(currentActiveNorm) &&
+              (deletedNorms.has(currentActiveNorm) || blankClearNorms.has(currentActiveNorm))))
+
+        const isViewingMemoryPage =
+          activePanelId === 'apsis-memory' ||
+          activePanelId === 'memory' ||
+          activePanelId === 'memory-profiles'
+        if (shouldRecoverForeground) {
+          prevFocusedSessionIdRef.current = null
+          if (posture !== 'atlas' && !isViewingMemoryPage) {
+            layout.selectPanel(null)
+            layoutStore.setPosture('home')
+            void uiWorkspaceService?.startSession?.()
+          }
+        }
+
+        onAfterDeleted?.(deleteRes?.activeAgentId ?? defaultId)
+        partnerDeleteOptionsRef.current = undefined
+        setPartnerDeleteDeleting(false)
+        setPartnerDeleteTarget(null)
+
+        const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+          ctx,
+          'contextMenus',
+        )
+        const purgeWarnError = deleteRes?.memoryPurgeError || deleteRes?.agentDirPurgeError
+        if (opts.purgeMemory && purgeWarnError) {
+          contextMenus?.notify?.(
+            t('partner.delete.memoryPurgeWarn', {
+              name: target.displayName,
+              error: purgeWarnError,
+            }),
+            false,
+          )
+        } else if (opts.purgeMemory) {
+          contextMenus?.notify?.(
+            deletedSessionCount > 0
+              ? t('partner.delete.toastDonePurged', {
+                  name: target.displayName,
+                  count: deletedSessionCount,
+                })
+              : t('partner.delete.toastDonePurgedEmpty', { name: target.displayName }),
+            true,
+          )
+        } else {
+          contextMenus?.notify?.(
+            deletedSessionCount > 0
+              ? t('partner.delete.toastDoneRetained', {
+                  name: target.displayName,
+                  count: deletedSessionCount,
+                })
+              : t('partner.delete.toastDoneRetainedEmpty', { name: target.displayName }),
+            true,
+          )
+        }
+      } catch (err) {
+        try {
+          await sessionsService?.refresh?.()
+        } catch {
+          // Best-effort refresh
+        }
+        if (!mountedRef.current || partnerDeleteSeqRef.current !== reqSeq) return
+        setPartnerDeleteDeleting(false)
+        setPartnerDeleteError(
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : deletedSessionCount > 0
+              ? t('partner.delete.partialFailed', {
+                  deleted: deletedSessionCount,
+                  failed: Math.max(1, failedSessionCount),
+                })
+              : t('partner.delete.failed'),
+        )
+      } finally {
+        if (partnerDeleteSeqRef.current === reqSeq || !mountedRef.current) {
+          partnerDeletionInFlightRef.current = false
+        }
+      }
+    },
+    [
+      partnerDeleteTarget,
+      partnerDeleteDeleting,
+      getClients,
+      checkWorkspaceOwnershipSnapshotsReady,
+      inspectPartnerDeleteState,
+      handlePreviewDeleteSession,
+      handleDeleteSession,
+      draftStore,
+      sessionsService,
+      activePanelId,
+      posture,
+      layout,
+      layoutStore,
+      uiWorkspaceService,
+      ctx,
+      t,
+    ],
+  )
+
+  const handleArchivePartnerSessions = useCallback(
+    async (agentId: string) => {
+      if (!checkWorkspaceOwnershipSnapshotsReady()) {
+        return {
+          archivedCount: 0,
+          skippedRunningCount: 0,
+          failedCount: 0,
+          notReady: true,
+          archivedSessionIds: [],
+        }
+      }
+      const activeOwned = collectPartnerOwnedSessions(navigationSessionsRef.current, agentId, {
+        includeBlank: false,
+        includeArchived: false,
+        memorySnapshot: memorySnapshotRef.current,
+        agentsSnapshot: agentsSnapshotRef.current,
+        groupChatSnapshot: groupChatSnapshotRef.current,
+        btwSnapshot: btwSnapshotRef.current,
+      })
+      const archivedSessionIds: string[] = []
+      let skippedRunningCount = 0
+      let failedCount = 0
+      for (const session of activeOwned) {
+        if (!mountedRef.current) break
+        const norm = normalizeApsisSessionId(session.id)
+        const freshRaw =
+          sessionsStateRef.current?.byId?.[session.id] ??
+          (norm ? sessionsStateRef.current?.byId?.[norm] : undefined)
+        if (session.running || freshRaw?.running) {
+          skippedRunningCount += 1
+          continue
+        }
+        try {
+          await handleArchiveSession(session.id)
+          archivedSessionIds.push(session.id)
+        } catch {
+          failedCount += 1
+        }
+      }
+      return {
+        archivedCount: archivedSessionIds.length,
+        skippedRunningCount,
+        failedCount,
+        notReady: false,
+        archivedSessionIds,
+      }
+    },
+    [checkWorkspaceOwnershipSnapshotsReady, handleArchiveSession],
+  )
+
+  const handleArchiveLoungeRooms = useCallback(async () => {
+    if (!checkWorkspaceOwnershipSnapshotsReady()) {
+      return {
+        archivedCount: 0,
+        skippedRunningCount: 0,
+        failedCount: 0,
+        notReady: true,
+        archivedSessionIds: [],
+      }
+    }
+    const archivedNorms = new Set<string>()
+    for (const sid of workspacesStateRef.current?.archivedSessionIds ?? []) {
+      const norm = normalizeApsisSessionId(sid)
+      if (norm) archivedNorms.add(norm)
+    }
+    const initialGroups = groupChatSnapshotRef.current?.groups ?? []
+    const archivedSessionIds: string[] = []
+    let skippedRunningCount = 0
+    let failedCount = 0
+    for (const room of initialGroups) {
+      if (!mountedRef.current) break
+      const sid = room?.sessionId?.trim()
+      if (!sid) continue
+      const norm = normalizeApsisSessionId(sid)
+      if (!norm || archivedNorms.has(norm)) continue
+      // P2-05: Re-read latest room & session live state right before archiving each room, and
+      // honor the full orchestrator busy semantics (compacting, routing, speaking, queued speakers, pending user queue).
+      const freshRoom =
+        (groupChatSnapshotRef.current?.groups ?? []).find(
+          g => normalizeApsisSessionId(g?.sessionId) === norm,
+        ) ?? room
+      const byId = sessionsStateRef.current?.byId ?? {}
+      const rawSession = byId[sid] ?? byId[norm]
+      const relay = freshRoom.relay
+      const isRoomBusy =
+        Boolean(relay?.thinkingAgentId) ||
+        Boolean(relay?.activeAttemptId) ||
+        (relay?.phase !== undefined && relay.phase !== 'idle') ||
+        (relay?.queuedAgentIds?.length ?? 0) > 0 ||
+        (relay?.pendingUserQueueSize ?? 0) > 0 ||
+        Boolean(rawSession?.running)
+      if (isRoomBusy) {
+        skippedRunningCount += 1
+        continue
+      }
+      try {
+        await handleArchiveSession(sid)
+        archivedSessionIds.push(sid)
+      } catch {
+        failedCount += 1
+      }
+    }
+    return {
+      archivedCount: archivedSessionIds.length,
+      skippedRunningCount,
+      failedCount,
+      notReady: false,
+      archivedSessionIds,
+    }
+  }, [checkWorkspaceOwnershipSnapshotsReady, handleArchiveSession])
+
+  const partnerActionHandlers = useMemo<PartnerActionHandlers>(
+    () => ({
+      requestDeletePartner: handleRequestDeletePartner,
+    }),
+    [handleRequestDeletePartner],
   )
 
   const sessionActionModalsContent = (
@@ -2698,6 +3481,20 @@ export function useSpatialShellBridge({
         errorMessage={workspaceDeleteError}
         onCancel={closeWorkspaceDeleteModal}
         onConfirm={handleConfirmDeleteWorkspace}
+        themeAttr={resolveShellThemeAttr()}
+        t={t}
+      />
+      <ApsisPartnerDeleteModal
+        target={partnerDeleteTarget}
+        ownedSessions={partnerDeleteInspection.ownedSessions}
+        extraRunningCount={partnerDeleteInspection.extraRunningCount}
+        attachedBtwCount={partnerDeleteInspection.attachedBtwCount}
+        activeBackgroundReason={partnerDeleteInspection.activeBackgroundReason}
+        notReadyReason={partnerDeleteNotReadyReason}
+        deleting={partnerDeleteDeleting}
+        errorMessage={partnerDeleteError}
+        onCancel={closePartnerDeleteModal}
+        onConfirm={handleConfirmDeletePartner}
         themeAttr={resolveShellThemeAttr()}
         t={t}
       />
@@ -3400,6 +4197,9 @@ export function useSpatialShellBridge({
       onArchiveSession: handleArchiveSession,
       onArchiveWorkspaceSessions: handleArchiveWorkspaceSessions,
       onRequestDeleteWorkspace: handleRequestDeleteWorkspace,
+      onArchivePartnerSessions: handleArchivePartnerSessions,
+      onArchiveLoungeRooms: handleArchiveLoungeRooms,
+      onRequestDeletePartner: handleRequestDeletePartner,
       onUnarchiveSession: handleUnarchiveSession,
       onRestoreAndOpenSession: handleRestoreAndOpenSession,
       loadArchivedHistory: handleLoadArchivedHistory,
@@ -3426,6 +4226,9 @@ export function useSpatialShellBridge({
       handleArchiveSession,
       handleArchiveWorkspaceSessions,
       handleRequestDeleteWorkspace,
+      handleArchivePartnerSessions,
+      handleArchiveLoungeRooms,
+      handleRequestDeletePartner,
       handleUnarchiveSession,
       handleRestoreAndOpenSession,
       handleLoadArchivedHistory,
@@ -3440,6 +4243,7 @@ export function useSpatialShellBridge({
     sessionActionModalsContent,
     sessionActionHandlers,
     workspaceActionHandlers,
+    partnerActionHandlers,
     pageChromeHeader,
     bottomAuraContent,
     edgeOutlineContent,

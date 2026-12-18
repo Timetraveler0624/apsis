@@ -118,6 +118,7 @@ export class MemoryIndexWorkerClient {
   private embeddingConfigGeneration = 0
   private embeddingConfig: MemoryEmbeddingConfig
   private readonly modelsCacheDir: string
+  private readonly liveWorkers = new Set<Worker>()
   private readonly onEmbeddingUsage?: (usage: EmbeddingUsageMeta) => void
   private readonly onEmbeddingStatus?: (status: MemoryEmbeddingRuntimeStatus) => void
 
@@ -163,6 +164,7 @@ export class MemoryIndexWorkerClient {
       onNativeIdleCallbacks: new Set(),
     }
     this.workerStates.set(w, state)
+    this.liveWorkers.add(w)
 
     const notifyNativeIdle = (): void => {
       if (state.onNativeIdleCallbacks.size === 0) return
@@ -206,6 +208,7 @@ export class MemoryIndexWorkerClient {
     w.on('exit', code => {
       state.exited = true
       state.nativeBusy = false
+      this.liveWorkers.delete(w)
       notifyNativeIdle()
       resolveExit(code)
       if (this.worker !== w) return
@@ -859,8 +862,18 @@ export class MemoryIndexWorkerClient {
     }
   }
 
+  /** Returns `true` when every spawned worker has definitively exited and released SQLite handles. */
+  isFullyExited(): boolean {
+    return this.liveWorkers.size === 0 && this.retiringWorkers.size === 0
+  }
+
   async dispose(): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed) {
+      if (this.retiringWorkers.size > 0) {
+        await Promise.allSettled([...this.retiringWorkers])
+      }
+      return
+    }
     this.disposed = true
     const w = this.worker
     this.worker = null

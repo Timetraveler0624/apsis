@@ -316,6 +316,22 @@ export class CasFileStore {
   forgetHash(filePath: string): void {
     this.knownHashes.delete(resolve(filePath))
   }
+
+  /**
+   * Drop all tracked CAS hashes inside `dirPath` (used when purging an agent's entire memory partition).
+   */
+  forgetDirectoryPrefix(dirPath: string): void {
+    const isWin = process.platform === 'win32'
+    const normalizedRoot = isWin ? resolve(dirPath).toLowerCase() : resolve(dirPath)
+    const sep = isWin ? '\\' : '/'
+    const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`
+    for (const key of [...this.knownHashes.keys()]) {
+      const cmp = isWin ? key.toLowerCase() : key
+      if (cmp === normalizedRoot || cmp.startsWith(prefix)) {
+        this.knownHashes.delete(key)
+      }
+    }
+  }
 }
 
 export interface ExternalFileChangeEvent {
@@ -413,6 +429,24 @@ export class MemoryFileWatcher {
       }
     }
     this.watchSupported = succeeded === this.options.watchDirs.length && succeeded > 0
+  }
+
+  /**
+   * Cancel any pending debounced external-change checks targeting files inside `dirPath`
+   * (prevents post-purge OS deletion events from triggering stale index reconciliation).
+   */
+  cancelPendingPrefix(dirPath: string): void {
+    const isWin = process.platform === 'win32'
+    const normalizedRoot = isWin ? resolve(dirPath).toLowerCase() : resolve(dirPath)
+    const sep = isWin ? '\\' : '/'
+    const prefix = normalizedRoot.endsWith(sep) ? normalizedRoot : `${normalizedRoot}${sep}`
+    for (const [absPath, timer] of [...this.pendingTimers.entries()]) {
+      const cmp = isWin ? absPath.toLowerCase() : absPath
+      if (cmp === normalizedRoot || cmp.startsWith(prefix)) {
+        clearTimeout(timer)
+        this.pendingTimers.delete(absPath)
+      }
+    }
   }
 
   dispose(): void {

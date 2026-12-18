@@ -929,6 +929,8 @@ export interface PendingSessionDeleteIntent {
   readonly primaryAgentId: string
   readonly affectedAgentIds: readonly string[]
   readonly cascadedSessionIds: readonly string[]
+  /** Persisted when deletion was initiated under partner-deletion retain/purge mode (`P1-04`). */
+  readonly preserveMemory?: boolean
 }
 
 export interface PersistedSessionLineageEntry {

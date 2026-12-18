@@ -6,6 +6,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import type {
+  AgentMemoryDiskSummary,
   ApsisMemorySnapshot,
   DeleteSessionCascadeOptions,
   DeleteSessionCascadePreview,
@@ -31,6 +32,7 @@ import type {
   MemoryTraceEntry,
   PersonaVersionBackupSummary,
   PreviewHistoricalSessionsOptions,
+  PurgeAgentMemoryResult,
   ReadDiagnosticTracesOptions,
   RememberActionOptions,
   RememberItemResult,
@@ -91,6 +93,8 @@ export interface ApsisMemoryClientService {
     sessionId: string,
     options?: string | DeleteSessionCascadeOptions,
   ): Promise<DeleteSessionCascadeResult>
+  inspectAgentMemory(agentId: string): Promise<AgentMemoryDiskSummary>
+  purgeAgentMemory(agentId: string): Promise<PurgeAgentMemoryResult>
   reviewGrowthProposal(
     proposalId: string,
     options: {
@@ -205,6 +209,7 @@ export function apply(ctx: Context): () => void {
   const READ_ONLY_ACTIONS = new Set<MemoryClientActionRequest['action']>([
     'list_session_items',
     'preview_delete_session',
+    'inspect_agent_memory',
     'preview_historical_sessions',
     'list_memory_items',
     'search_memory',
@@ -300,8 +305,23 @@ export function apply(ctx: Context): () => void {
         ...(normalized?.agentId ? { agentId: normalized.agentId } : {}),
         forbidLive: normalized?.forbidLive ?? true,
         ...(normalized?.activeSessionId ? { activeSessionId: normalized.activeSessionId } : {}),
+        ...(normalized?.preserveMemory === true ? { preserveMemory: true } : {}),
+        ...(normalized?.expectedOwnerAgentId
+          ? { expectedOwnerAgentId: normalized.expectedOwnerAgentId }
+          : {}),
+        ...(normalized?.disallowGroup === true ? { disallowGroup: true } : {}),
       })
     },
+    inspectAgentMemory: agentId =>
+      invokeAction<AgentMemoryDiskSummary>(
+        { action: 'inspect_agent_memory', agentId },
+        { skipRefresh: true },
+      ),
+    purgeAgentMemory: agentId =>
+      invokeAction<PurgeAgentMemoryResult>({
+        action: 'purge_agent_memory',
+        agentId,
+      }),
     reviewGrowthProposal: (proposalId, opts) =>
       invokeAction<{ readonly proposal: GrowthProposalSummary; readonly applied: boolean }>({
         action: 'review_growth_proposal',

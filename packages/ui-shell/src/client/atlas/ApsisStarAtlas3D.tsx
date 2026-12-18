@@ -88,25 +88,27 @@ import {
   scale3,
 } from './atlasMath.js'
 import { hydrateAtlasSessionMoonsCold } from './atlasSessionBridge.js'
-import type {
-  AtlasBodyOrbitState,
-  AtlasCameraBasis,
-  AtlasCameraState,
-  AtlasDraggingPlanetState,
-  AtlasFloatingWindowState,
-  AtlasHitTarget,
-  AtlasInspectorState,
-  AtlasLens,
-  AtlasMoonItem,
-  AtlasNavigationCommand,
-  AtlasPendingAttachment,
-  AtlasPlanetSnapBackState,
-  AtlasSessionNode,
-  AtlasStarStyle,
-  AtlasTabDragPreview,
-  AtlasTier,
-  AtlasWindowGeometry,
-  AtlasWindowsLayoutState,
+import {
+  isStarDragKind,
+  type AtlasBodyOrbitState,
+  type AtlasCameraBasis,
+  type AtlasCameraState,
+  type AtlasDragKind,
+  type AtlasDraggingPlanetState,
+  type AtlasFloatingWindowState,
+  type AtlasHitTarget,
+  type AtlasInspectorState,
+  type AtlasLens,
+  type AtlasMoonItem,
+  type AtlasNavigationCommand,
+  type AtlasPendingAttachment,
+  type AtlasPlanetSnapBackState,
+  type AtlasSessionNode,
+  type AtlasStarStyle,
+  type AtlasTabDragPreview,
+  type AtlasTier,
+  type AtlasWindowGeometry,
+  type AtlasWindowsLayoutState,
 } from './atlasTypes.js'
 import {
   createAtlasCosmosRenderer,
@@ -216,6 +218,21 @@ export interface ApsisStarAtlas3DProps {
     readonly archivedSessionIds?: readonly string[]
   }>
   readonly onRequestDeleteWorkspace?: (workspaceId: string) => void
+  readonly onArchivePartnerSessions?: (agentId: string) => Promise<{
+    readonly archivedCount: number
+    readonly skippedRunningCount: number
+    readonly failedCount?: number
+    readonly notReady?: boolean
+    readonly archivedSessionIds?: readonly string[]
+  }>
+  readonly onArchiveLoungeRooms?: () => Promise<{
+    readonly archivedCount: number
+    readonly skippedRunningCount: number
+    readonly failedCount?: number
+    readonly notReady?: boolean
+    readonly archivedSessionIds?: readonly string[]
+  }>
+  readonly onRequestDeletePartner?: (agentId: string) => void
   readonly onUnarchiveSession?: (sessionId: string) => void | Promise<void>
   readonly onRestoreAndOpenSession?: (sessionId: string) => void | Promise<void>
   readonly loadArchivedHistory?: (
@@ -332,19 +349,28 @@ interface PointerDragState {
   readonly pointerId: number
 }
 
-function isDraggableWorkspaceStarHit(
+function resolveDraggableStarHit(
   hit: AtlasHitTarget | null,
   currentLens: AtlasLens,
-): hit is Extract<AtlasHitTarget, { readonly kind: 'system' }> {
-  return Boolean(
-    currentLens === 'workspace' &&
-      hit &&
-      hit.kind === 'system' &&
-      !hit.isDistant &&
-      !hit.data.isBlackHole &&
-      !hit.data.isUnassignedWorkspace &&
-      !hit.data.isLounge,
-  )
+  defaultAgentId: string,
+): { readonly dragKind: AtlasDragKind; readonly protectedFromDelete: boolean } | null {
+  if (!hit || hit.kind !== 'system' || hit.isDistant || hit.data.isBlackHole) {
+    return null
+  }
+  if (currentLens === 'workspace') {
+    if (hit.data.isUnassignedWorkspace || hit.data.isLounge) return null
+    return { dragKind: 'workspace-star', protectedFromDelete: false }
+  }
+  if (currentLens === 'partner') {
+    if (hit.data.isLounge) {
+      return { dragKind: 'lounge-star', protectedFromDelete: true }
+    }
+    return {
+      dragKind: 'partner-star',
+      protectedFromDelete: hit.id === defaultAgentId,
+    }
+  }
+  return null
 }
 
 export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
@@ -372,6 +398,9 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   onArchiveSession,
   onArchiveWorkspaceSessions,
   onRequestDeleteWorkspace,
+  onArchivePartnerSessions,
+  onArchiveLoungeRooms,
+  onRequestDeletePartner,
   onUnarchiveSession,
   onRestoreAndOpenSession,
   loadArchivedHistory,
@@ -426,8 +455,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   const [portalState, setPortalState] = useState<{
     readonly visible: boolean
     readonly pull: 'none' | 'horizon' | 'singularity'
-    readonly dragKind?: 'planet' | 'workspace-star'
+    readonly dragKind?: AtlasDragKind
+    readonly protectedFromDelete?: boolean
   }>({ visible: false, pull: 'none', dragKind: 'planet' })
+  const resolvedDefaultAgentId =
+    agentsSnapshot?.defaultAgentId?.trim() ||
+    memorySnapshot?.defaultAgentId?.trim() ||
+    'default'
   const [themeId, setThemeId] = useState<string>(() => readActiveThemeId(themeOverride))
 
   const [windowsState, setWindowsState] = useState<AtlasWindowsLayoutState>(() => ({
@@ -955,6 +989,11 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       releaseDelete: t('atlas.portal.releaseDelete'),
       workspaceReleaseArchive: t('atlas.portal.workspaceReleaseArchive'),
       workspaceReleaseDelete: t('atlas.portal.workspaceReleaseDelete'),
+      partnerReleaseArchive: t('atlas.portal.partnerReleaseArchive'),
+      partnerReleaseDelete: t('atlas.portal.partnerReleaseDelete'),
+      partnerProtectedReleaseDelete: t('atlas.portal.partnerProtectedReleaseDelete'),
+      loungeReleaseArchive: t('atlas.portal.loungeReleaseArchive'),
+      loungeReleaseDelete: t('atlas.portal.loungeReleaseDelete'),
       escapeHint: t('atlas.portal.escapeHint'),
       releaseRestore: system => t('atlas.portal.releaseRestore', { system }),
       releaseRestoreFallback: t('atlas.portal.releaseRestoreFallback'),
@@ -1912,10 +1951,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       })
       camBasisRef.current = camBasis
 
-      // Advance released planet or workspace star damped spring return / archive capture plunge
+      // Advance released planet or star damped spring return / archive capture plunge
       if (planetSnapBackRef.current) {
         const snap = planetSnapBackRef.current
-        if (snap.dragKind === 'workspace-star') {
+        if (isStarDragKind(snap.dragKind)) {
           const sys = getStarSystemById(st.universe, st.lens, snap.id)
           if (!sys) {
             planetSnapBackRef.current = null
@@ -2415,6 +2454,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
   useEffect(() => {
     if (activityMode !== 'active') return
     const onKeyDown = (event: KeyboardEvent): void => {
+      // P2-06: Suspend Star Atlas background shortcuts whenever a confirmation dialog/alertdialog is open.
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[role="alertdialog"], [role="dialog"]')
+      ) {
+        return
+      }
       const target = event.target as HTMLElement | null
       const inEditable =
         target !== null &&
@@ -2495,11 +2541,22 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     }
 
     if (event.button === 0) {
+      const starDragMeta = resolveDraggableStarHit(
+        hit,
+        stateRef.current.lens,
+        resolvedDefaultAgentId,
+      )
+      const canDragStar =
+        starDragMeta !== null &&
+        ((starDragMeta.dragKind === 'workspace-star' &&
+          Boolean(onArchiveWorkspaceSessions || onRequestDeleteWorkspace)) ||
+          (starDragMeta.dragKind === 'partner-star' &&
+            Boolean(onArchivePartnerSessions || onRequestDeletePartner)) ||
+          (starDragMeta.dragKind === 'lounge-star' && Boolean(onArchiveLoungeRooms)))
       const nextMode: PointerDragState['mode'] =
         hit && hit.kind === 'planet' && stateRef.current.tier !== 'galaxy'
           ? 'maybe-planet-drag'
-          : isDraggableWorkspaceStarHit(hit, stateRef.current.lens) &&
-              (onArchiveWorkspaceSessions || onRequestDeleteWorkspace)
+          : canDragStar
             ? 'maybe-star-drag'
             : 'orbit'
       pointerDownRef.current = {
@@ -2516,7 +2573,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       requestRenderRef.current()
     }
-  }, [readCanvasRect, onArchiveWorkspaceSessions, onRequestDeleteWorkspace])
+  }, [
+    readCanvasRect,
+    resolvedDefaultAgentId,
+    onArchiveWorkspaceSessions,
+    onRequestDeleteWorkspace,
+    onArchivePartnerSessions,
+    onArchiveLoungeRooms,
+    onRequestDeletePartner,
+  ])
 
   const handleCanvasPointerMove = useCallback(
     (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -2581,6 +2646,13 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
             setPortalState({ visible: true, pull: 'none', dragKind: 'planet' })
           }
         } else if (pd.mode === 'maybe-star-drag' && pd.hit && pd.hit.kind === 'system') {
+          const starMeta = resolveDraggableStarHit(
+            pd.hit,
+            stateRef.current.lens,
+            resolvedDefaultAgentId,
+          )
+          const resolvedKind: AtlasDragKind = starMeta?.dragKind ?? 'workspace-star'
+          const protectedFromDelete = Boolean(starMeta?.protectedFromDelete)
           pd.mode = 'drag-star'
           planetSnapBackRef.current = null
           const bhPr = project3D(
@@ -2595,7 +2667,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           draggingPlanetRef.current = {
             id: pd.hit.id,
             isArchived: false,
-            dragKind: 'workspace-star',
+            dragKind: resolvedKind,
+            ...(protectedFromDelete ? { protectedFromDelete: true } : {}),
             useCentralBh,
             screenX: sx,
             screenY: sy,
@@ -2605,7 +2678,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           }
           setCursorModeIfChanged('drag')
           if (!useCentralBh) {
-            setPortalState({ visible: true, pull: 'none', dragKind: 'workspace-star' })
+            setPortalState({
+              visible: true,
+              pull: 'none',
+              dragKind: resolvedKind,
+              protectedFromDelete,
+            })
           }
         } else if (pd.mode === 'orbit') {
           setCursorModeIfChanged('orbit')
@@ -2635,7 +2713,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
         const dragX = sx + (dp.offsetX ?? 0)
         const dragY = sy + (dp.offsetY ?? 0)
         const bhPr =
-          stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID || dragKind === 'workspace-star'
+          stateRef.current.activeSystemId === ATLAS_BLACKHOLE_ID || isStarDragKind(dragKind)
             ? project3D(
                 stateRef.current.universe.blackHoleSystem.pos,
                 camBasisRef.current,
@@ -2663,10 +2741,19 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
               : pullRes.pullState === 'horizon'
                 ? 'horizon'
                 : 'none'
+          const isProt = Boolean(dp.protectedFromDelete)
           setPortalState(prev =>
-            prev.visible && prev.pull === portalPull && prev.dragKind === dragKind
+            prev.visible &&
+            prev.pull === portalPull &&
+            prev.dragKind === dragKind &&
+            Boolean(prev.protectedFromDelete) === isProt
               ? prev
-              : { visible: true, pull: portalPull, dragKind },
+              : {
+                  visible: true,
+                  pull: portalPull,
+                  dragKind,
+                  protectedFromDelete: isProt,
+                },
           )
         } else {
           setPortalState(prev =>
@@ -2676,7 +2763,7 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       }
       requestRenderRef.current()
     },
-    [readCanvasRect, triggerColdMoonHydration, setCursorModeIfChanged],
+    [readCanvasRect, triggerColdMoonHydration, setCursorModeIfChanged, resolvedDefaultAgentId],
   )
 
   const handleCanvasPointerUp = useCallback(
@@ -2698,6 +2785,8 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
 
       if (pd.mode === 'drag-star' && draggingPlanetRef.current) {
         const dp = draggingPlanetRef.current
+        const dragKind: AtlasDragKind = dp.dragKind ?? 'workspace-star'
+        const isProtectedFromDelete = Boolean(dp.protectedFromDelete)
         dp.screenX = sx
         dp.screenY = sy
         const releaseX = sx + (dp.offsetX ?? 0)
@@ -2717,21 +2806,23 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           bhScreenPos: bhPr,
           bhPxR: lastBhPxRRef.current,
           isArchived: false,
-          dragKind: 'workspace-star',
+          dragKind,
         })
         const finalPull = pullRes.pullState
-        const targetWorkspaceId = dp.id
-        const targetSys = getStarSystemById(stateRef.current.universe, 'workspace', targetWorkspaceId)
-        const workspaceName = targetSys?.name ?? targetWorkspaceId
+        const targetId = dp.id
+        const targetLens: AtlasLens = dragKind === 'workspace-star' ? 'workspace' : 'partner'
+        const targetSys = getStarSystemById(stateRef.current.universe, targetLens, targetId)
+        const targetName = targetSys?.name ?? targetId
         draggingPlanetRef.current = null
         pointerDownRef.current = null
 
-        // Workspace stars NEVER enter the archive Black Hole — always snap smoothly back to their orbital seat.
+        // Star systems (workspace / partner / Lounge) NEVER enter the archive Black Hole —
+        // always snap smoothly back to their orbital seat.
         if (!stateRef.current.reducedMotion) {
           planetSnapBackRef.current = {
-            id: targetWorkspaceId,
+            id: targetId,
             isArchived: false,
-            dragKind: 'workspace-star',
+            dragKind,
             mode: 'return',
             x: releaseX,
             y: releaseY,
@@ -2743,53 +2834,155 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           }
         }
 
-        if (finalPull === 'horizon' && onArchiveWorkspaceSessions) {
-          void onArchiveWorkspaceSessions(targetWorkspaceId).then(
-            result => {
-              if (!mountedRef.current) return
-              for (const archivedId of result.archivedSessionIds ?? []) {
-                setWindowsState(prev => closeAtlasSessionTab(prev, archivedId))
-              }
-              if (result.notReady) {
-                showToast(t('atlas.toast.workspaceArchiveNotReady'))
-              } else if ((result.failedCount ?? 0) > 0 && result.archivedCount > 0) {
-                showToast(
-                  t('atlas.toast.workspaceArchivePartialFailed', {
-                    name: workspaceName,
-                    count: result.archivedCount,
-                    failed: result.failedCount ?? 0,
-                  }),
-                )
-              } else if ((result.failedCount ?? 0) > 0) {
+        if (dragKind === 'workspace-star') {
+          if (finalPull === 'horizon' && onArchiveWorkspaceSessions) {
+            void onArchiveWorkspaceSessions(targetId).then(
+              result => {
+                if (!mountedRef.current) return
+                for (const archivedId of result.archivedSessionIds ?? []) {
+                  setWindowsState(prev => closeAtlasSessionTab(prev, archivedId))
+                }
+                if (result.notReady) {
+                  showToast(t('atlas.toast.workspaceArchiveNotReady'))
+                } else if ((result.failedCount ?? 0) > 0 && result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.workspaceArchivePartialFailed', {
+                      name: targetName,
+                      count: result.archivedCount,
+                      failed: result.failedCount ?? 0,
+                    }),
+                  )
+                } else if ((result.failedCount ?? 0) > 0) {
+                  showToast(t('drawer.archived.actionFailed'))
+                } else if (result.archivedCount > 0 && result.skippedRunningCount > 0) {
+                  showToast(
+                    t('atlas.toast.workspaceArchiveSkippedRunning', {
+                      name: targetName,
+                      count: result.archivedCount,
+                      running: result.skippedRunningCount,
+                    }),
+                  )
+                } else if (result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.workspaceArchived', {
+                      name: targetName,
+                      count: result.archivedCount,
+                    }),
+                  )
+                } else if (result.skippedRunningCount > 0) {
+                  showToast(t('atlas.toast.workspaceArchiveAllRunning', { name: targetName }))
+                } else {
+                  showToast(t('atlas.toast.workspaceArchiveEmpty', { name: targetName }))
+                }
+              },
+              () => {
+                if (!mountedRef.current) return
                 showToast(t('drawer.archived.actionFailed'))
-              } else if (result.archivedCount > 0 && result.skippedRunningCount > 0) {
-                showToast(
-                  t('atlas.toast.workspaceArchiveSkippedRunning', {
-                    name: workspaceName,
-                    count: result.archivedCount,
-                    running: result.skippedRunningCount,
-                  }),
-                )
-              } else if (result.archivedCount > 0) {
-                showToast(
-                  t('atlas.toast.workspaceArchived', {
-                    name: workspaceName,
-                    count: result.archivedCount,
-                  }),
-                )
-              } else if (result.skippedRunningCount > 0) {
-                showToast(t('atlas.toast.workspaceArchiveAllRunning', { name: workspaceName }))
-              } else {
-                showToast(t('atlas.toast.workspaceArchiveEmpty', { name: workspaceName }))
-              }
-            },
-            () => {
-              if (!mountedRef.current) return
-              showToast(t('drawer.archived.actionFailed'))
-            },
-          )
-        } else if (finalPull === 'singularity' && onRequestDeleteWorkspace) {
-          onRequestDeleteWorkspace(targetWorkspaceId)
+              },
+            )
+          } else if (finalPull === 'singularity' && onRequestDeleteWorkspace) {
+            onRequestDeleteWorkspace(targetId)
+          }
+        } else if (dragKind === 'partner-star') {
+          if (finalPull === 'horizon' && onArchivePartnerSessions) {
+            void onArchivePartnerSessions(targetId).then(
+              result => {
+                if (!mountedRef.current) return
+                for (const archivedId of result.archivedSessionIds ?? []) {
+                  setWindowsState(prev => closeAtlasSessionTab(prev, archivedId))
+                }
+                if (result.notReady) {
+                  showToast(t('atlas.toast.workspaceArchiveNotReady'))
+                } else if ((result.failedCount ?? 0) > 0 && result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.workspaceArchivePartialFailed', {
+                      name: targetName,
+                      count: result.archivedCount,
+                      failed: result.failedCount ?? 0,
+                    }),
+                  )
+                } else if ((result.failedCount ?? 0) > 0) {
+                  showToast(t('drawer.archived.actionFailed'))
+                } else if (result.archivedCount > 0 && result.skippedRunningCount > 0) {
+                  showToast(
+                    t('atlas.toast.partnerArchiveSkippedRunning', {
+                      name: targetName,
+                      count: result.archivedCount,
+                      running: result.skippedRunningCount,
+                    }),
+                  )
+                } else if (result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.partnerArchived', {
+                      name: targetName,
+                      count: result.archivedCount,
+                    }),
+                  )
+                } else if (result.skippedRunningCount > 0) {
+                  showToast(t('atlas.toast.partnerArchiveAllRunning', { name: targetName }))
+                } else {
+                  showToast(t('atlas.toast.partnerArchiveEmpty', { name: targetName }))
+                }
+              },
+              () => {
+                if (!mountedRef.current) return
+                showToast(t('drawer.archived.actionFailed'))
+              },
+            )
+          } else if (finalPull === 'singularity') {
+            if (isProtectedFromDelete || targetId === resolvedDefaultAgentId) {
+              showToast(t('atlas.toast.partnerDefaultDeleteBlocked'))
+            } else if (onRequestDeletePartner) {
+              onRequestDeletePartner(targetId)
+            }
+          }
+        } else if (dragKind === 'lounge-star') {
+          if (finalPull === 'horizon' && onArchiveLoungeRooms) {
+            void onArchiveLoungeRooms().then(
+              result => {
+                if (!mountedRef.current) return
+                for (const archivedId of result.archivedSessionIds ?? []) {
+                  setWindowsState(prev => closeAtlasSessionTab(prev, archivedId))
+                }
+                if (result.notReady) {
+                  showToast(t('atlas.toast.workspaceArchiveNotReady'))
+                } else if ((result.failedCount ?? 0) > 0 && result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.workspaceArchivePartialFailed', {
+                      name: targetName,
+                      count: result.archivedCount,
+                      failed: result.failedCount ?? 0,
+                    }),
+                  )
+                } else if ((result.failedCount ?? 0) > 0) {
+                  showToast(t('drawer.archived.actionFailed'))
+                } else if (result.archivedCount > 0 && result.skippedRunningCount > 0) {
+                  showToast(
+                    t('atlas.toast.loungeArchiveSkippedRunning', {
+                      count: result.archivedCount,
+                      running: result.skippedRunningCount,
+                    }),
+                  )
+                } else if (result.archivedCount > 0) {
+                  showToast(
+                    t('atlas.toast.loungeArchived', {
+                      count: result.archivedCount,
+                    }),
+                  )
+                } else if (result.skippedRunningCount > 0) {
+                  showToast(t('atlas.toast.loungeArchiveAllRunning'))
+                } else {
+                  showToast(t('atlas.toast.loungeArchiveEmpty'))
+                }
+              },
+              () => {
+                if (!mountedRef.current) return
+                showToast(t('drawer.archived.actionFailed'))
+              },
+            )
+          } else if (finalPull === 'singularity') {
+            showToast(t('atlas.toast.loungeDeleteBlocked'))
+          }
         }
 
         requestRenderRef.current()
@@ -2921,6 +3114,10 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
       handleRestoreArchived,
       onArchiveWorkspaceSessions,
       onRequestDeleteWorkspace,
+      onArchivePartnerSessions,
+      onArchiveLoungeRooms,
+      onRequestDeletePartner,
+      resolvedDefaultAgentId,
       sessionByIdMap,
       stepBackTier,
       flyToSystem,
@@ -2932,11 +3129,15 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
     ],
   )
 
-  // If the currently focused workspace star is deleted externally, return cleanly to Galaxy overview;
-  // if its 3D orbital seat shifts (e.g. another workspace was added/removed), keep the system camera centered on it.
+  // If the currently focused workspace or partner star is deleted externally, return cleanly to Galaxy overview;
+  // if its 3D orbital seat shifts (e.g. another workspace/partner was added/removed), keep the system camera centered on it.
   useEffect(() => {
     if (activeSystemId === null || activeSystemId === ATLAS_BLACKHOLE_ID) return
     if (lens === 'workspace' && !universe.workspaceMap.has(activeSystemId)) {
+      flyToGalaxy()
+      return
+    }
+    if (lens === 'partner' && !universe.partnerMap.has(activeSystemId)) {
       flyToGalaxy()
       return
     }
@@ -3136,7 +3337,12 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
           webglReady && css.edgePortalWebgl,
           portalState.visible && css.edgePortalVisible,
           portalState.pull === 'horizon' && css.edgePortalHorizon,
-          portalState.pull === 'singularity' && css.edgePortalDanger,
+          portalState.pull === 'singularity' &&
+            !portalState.protectedFromDelete &&
+            css.edgePortalDanger,
+          portalState.pull === 'singularity' &&
+            portalState.protectedFromDelete &&
+            css.edgePortalHorizon,
         )}
         data-atlas-edge-portal={portalState.pull}
         data-atlas-edge-portal-mode={webglReady ? 'webgl' : 'fallback'}
@@ -3149,11 +3355,27 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
               : portalState.pull === 'horizon'
                 ? t('atlas.portal.workspaceReleaseArchive')
                 : t('atlas.portal.workspaceDragHint')
-            : portalState.pull === 'singularity'
-              ? t('atlas.portal.releaseDelete')
-              : portalState.pull === 'horizon'
-                ? t('atlas.portal.releaseArchive')
-                : t('atlas.portal.dragHint')}
+            : portalState.dragKind === 'lounge-star'
+              ? portalState.pull === 'singularity'
+                ? t('atlas.portal.loungeReleaseDelete')
+                : portalState.pull === 'horizon'
+                  ? t('atlas.portal.loungeReleaseArchive')
+                  : t('atlas.portal.loungeDragHint')
+              : portalState.dragKind === 'partner-star'
+                ? portalState.pull === 'singularity'
+                  ? portalState.protectedFromDelete
+                    ? t('atlas.portal.partnerProtectedReleaseDelete')
+                    : t('atlas.portal.partnerReleaseDelete')
+                  : portalState.pull === 'horizon'
+                    ? t('atlas.portal.partnerReleaseArchive')
+                    : portalState.protectedFromDelete
+                      ? t('atlas.portal.partnerProtectedDragHint')
+                      : t('atlas.portal.partnerDragHint')
+                : portalState.pull === 'singularity'
+                  ? t('atlas.portal.releaseDelete')
+                  : portalState.pull === 'horizon'
+                    ? t('atlas.portal.releaseArchive')
+                    : t('atlas.portal.dragHint')}
         </span>
       </div>
 
@@ -3704,10 +3926,31 @@ export const ApsisStarAtlas3D = memo(function ApsisStarAtlas3D({
                     : t('atlas.tooltip.expandSystem')}
                 </span>
                 <span>
-                  {isDraggableWorkspaceStarHit(tooltipHit, lens) &&
-                  (onArchiveWorkspaceSessions || onRequestDeleteWorkspace)
-                    ? t('atlas.tooltip.dragWorkspaceToBlackhole')
-                    : t('atlas.tooltip.leftDragOrbit')}
+                  {(() => {
+                    const starMeta = resolveDraggableStarHit(
+                      tooltipHit,
+                      lens,
+                      resolvedDefaultAgentId,
+                    )
+                    if (
+                      starMeta?.dragKind === 'workspace-star' &&
+                      (onArchiveWorkspaceSessions || onRequestDeleteWorkspace)
+                    ) {
+                      return t('atlas.tooltip.dragWorkspaceToBlackhole')
+                    }
+                    if (
+                      starMeta?.dragKind === 'partner-star' &&
+                      (onArchivePartnerSessions || onRequestDeletePartner)
+                    ) {
+                      return starMeta.protectedFromDelete
+                        ? t('atlas.tooltip.dragProtectedPartnerToBlackhole')
+                        : t('atlas.tooltip.dragPartnerToBlackhole')
+                    }
+                    if (starMeta?.dragKind === 'lounge-star' && onArchiveLoungeRooms) {
+                      return t('atlas.tooltip.dragLoungeToBlackhole')
+                    }
+                    return t('atlas.tooltip.leftDragOrbit')
+                  })()}
                 </span>
               </div>
             </>

@@ -362,6 +362,7 @@ export interface ApsisMemorySnapshotLike {
   readonly groupSessionIds?: readonly string[]
   readonly pendingDeleteSessionIds?: readonly string[]
   readonly agents?: Readonly<Record<string, ApsisAgentMemoryViewLike>>
+  readonly diskAgentIds?: readonly string[]
   readonly conflictFiles?: readonly string[]
   readonly lastError?: ApsisLastErrorLike | null
 }
@@ -680,6 +681,9 @@ export interface ApsisMemoryClientLike {
           readonly agentId?: string
           readonly forbidLive?: boolean
           readonly activeSessionId?: string
+          readonly preserveMemory?: boolean
+          readonly expectedOwnerAgentId?: string
+          readonly disallowGroup?: boolean
         },
   ): Promise<ApsisDeleteSessionResultLike>
   listMemoryItems?(options?: ApsisListMemoryItemsOptionsLike): Promise<ApsisListMemoryItemsResultLike>
@@ -941,11 +945,64 @@ export interface ApsisModePresetViewLike {
   readonly broken?: string
 }
 
+export interface ApsisOrphanAgentMemorySummaryLike {
+  readonly agentId: string
+  readonly displayName: string
+  readonly accentColor?: string
+  readonly bio?: string
+  readonly hasArchivedProfile: boolean
+  readonly hasManagedSoul: boolean
+  readonly archivedAt: string | null
+  readonly hasMemoryDir: boolean
+  readonly hasSqliteIndex: boolean
+  readonly restorable?: boolean
+  readonly activeItemCount: number
+  readonly invalidatedItemCount: number
+  readonly journalCount: number
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly lastUpdatedAt: number | null
+}
+
+export interface ApsisDeleteAgentProfileOptionsLike {
+  readonly purgeMemory?: boolean
+  readonly expectedUpdatedAt?: string
+}
+
+export interface ApsisPreflightDeleteAgentProfileResultLike {
+  readonly agentId: string
+  readonly expectedUpdatedAt: string
+  readonly purgeMemory: boolean
+}
+
+export interface ApsisDeleteAgentProfileResultLike {
+  readonly deletedAgentId: string
+  readonly activeAgentId: string
+  readonly memoryPurged?: boolean
+  readonly agentDirRemoved?: boolean
+  readonly memoryPurgeError?: string
+  readonly agentDirPurgeError?: string
+}
+
+export interface ApsisRestoreOrphanAgentResultLike {
+  readonly profile: ApsisAgentProfileSummaryLike
+  readonly restoredFromSnapshot: boolean
+  readonly preservedSoul: boolean
+}
+
+export interface ApsisPurgeOrphanAgentResultLike {
+  readonly agentId: string
+  readonly memoryDirRemoved: boolean
+  readonly sqliteIndexRemoved: boolean
+  readonly agentDirRemoved: boolean
+}
+
 export interface ApsisAgentProfileSnapshotLike {
   readonly revision?: number
   readonly defaultAgentId?: string
   readonly activeAgentId?: string
   readonly profiles?: readonly ApsisAgentProfileSummaryLike[]
+  readonly orphanAgents?: readonly ApsisOrphanAgentMemorySummaryLike[]
   readonly activeUserPersonaId?: string | null
   readonly userPersonas?: readonly ApsisUserPersonaRecordLike[]
   readonly availablePresets?: readonly ApsisModePresetViewLike[]
@@ -971,9 +1028,17 @@ export interface ApsisAgentProfileClientLike {
     agentId: string,
     patch: ApsisUpdateAgentProfileInputLike,
   ): Promise<ApsisAgentProfileSummaryLike>
+  preflightDeleteProfile?(
+    agentId: string,
+    options?: { readonly purgeMemory?: boolean },
+  ): Promise<ApsisPreflightDeleteAgentProfileResultLike>
   deleteProfile?(
     agentId: string,
-  ): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
+    options?: ApsisDeleteAgentProfileOptionsLike,
+  ): Promise<ApsisDeleteAgentProfileResultLike>
+  listOrphanAgents?(): Promise<readonly ApsisOrphanAgentMemorySummaryLike[]>
+  restoreOrphanAgent?(agentId: string): Promise<ApsisRestoreOrphanAgentResultLike>
+  purgeOrphanAgent?(agentId: string): Promise<ApsisPurgeOrphanAgentResultLike>
   setActiveAgent?(agentId: string): Promise<unknown>
   uploadAvatar?(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
   listUserPersonas?(): Promise<{
@@ -1143,6 +1208,7 @@ export interface ApsisGroupRelayLiveStateLike {
   readonly activeSpeakerName?: string | null
   readonly activeAttemptId?: string | null
   readonly queuedAgentIds?: readonly string[]
+  readonly pendingUserQueueSize?: number
   readonly remainingRelayHops?: number
   readonly interruptedByUser?: boolean
   readonly activeTurn?: number
@@ -1812,6 +1878,11 @@ export interface ResolveSessionAgentInput {
 export interface ResolvedSessionAgentView {
   readonly sessionId: string
   readonly agentId: string | null
+  /**
+   * Provable explicit session-to-agent binding (`agents.sessions[sid]` or `memory.sessionAgents[sid]`),
+   * NEVER falling back to `activeAgentId` or `defaultAgentId`, and `null` when both sources conflict (`P0-01`).
+   */
+  readonly explicitAgentId: string | null
   readonly displayName: string | null
   readonly avatar?: string
   readonly accentColor?: string
@@ -1841,10 +1912,16 @@ export function resolveSessionAgentView(
   const normalizedSessionId = normalizeApsisSessionId(input.sessionId)
   const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
   const memoryAgentId = lookupBySessionId(input.memorySnapshot?.sessionAgents, input.sessionId)
+  const explicitLive = nonEmptyString(liveSession?.agentId)
+  const explicitMem = nonEmptyString(memoryAgentId)
+  const explicitAgentId =
+    explicitLive && explicitMem && explicitLive !== explicitMem
+      ? null
+      : (explicitLive ?? explicitMem ?? null)
 
   const agentId =
-    nonEmptyString(liveSession?.agentId) ??
-    nonEmptyString(memoryAgentId) ??
+    explicitLive ??
+    explicitMem ??
     nonEmptyString(input.agentsSnapshot?.activeAgentId) ??
     nonEmptyString(input.agentsSnapshot?.defaultAgentId) ??
     nonEmptyString(input.memorySnapshot?.defaultAgentId) ??
@@ -1876,6 +1953,7 @@ export function resolveSessionAgentView(
   return {
     sessionId: normalizedSessionId,
     agentId,
+    explicitAgentId,
     displayName,
     ...(avatar ? { avatar } : {}),
     ...(accentColor ? { accentColor } : {}),

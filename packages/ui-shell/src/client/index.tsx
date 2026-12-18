@@ -76,11 +76,13 @@ import {
 import {
   createApsisDraftStore,
   createApsisWorkspacePickerSlot,
+  createPartnerActionsBridge,
   createSessionActionsBridge,
   createWorkspaceActionsBridge,
   registerSessionHeaderContextMenu,
   type ApsisDraftStore,
   type NavigationSessionItem,
+  type PartnerActionsBridge,
   type SessionActionsBridge,
   type WorkspaceActionsBridge,
 } from './navigation/index.js'
@@ -477,6 +479,7 @@ interface ConnectedShellBodyProps {
   readonly navigationBridge?: HeroNavigationBridge
   readonly sessionActionsBridge?: SessionActionsBridge
   readonly workspaceActionsBridge?: WorkspaceActionsBridge
+  readonly partnerActionsBridge?: PartnerActionsBridge
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
@@ -535,6 +538,7 @@ function ConnectedApsisShellBody({
   navigationBridge,
   sessionActionsBridge,
   workspaceActionsBridge,
+  partnerActionsBridge,
   environmentStore,
   appearanceStore,
   onOpenLoungeRoom,
@@ -945,6 +949,14 @@ function ConnectedApsisShellBody({
     }
   }, [workspaceActionsBridge, spatialBridge.workspaceActionHandlers])
 
+  useEffect(() => {
+    if (!partnerActionsBridge) return
+    partnerActionsBridge.setHandlers(spatialBridge.partnerActionHandlers)
+    return () => {
+      partnerActionsBridge.setHandlers(null)
+    }
+  }, [partnerActionsBridge, spatialBridge.partnerActionHandlers])
+
   // Mount WebGL2 rain glass once Home or Focus is visited and keep it continuously alive across
   // Home <-> Focus transitions (W-30 Option A: zero-jump window continuity, with quiet focus-mode
   // cadence & reading-column drop clearance), hibernating at 0fps only on Page / Atlas postures.
@@ -1099,6 +1111,9 @@ function ConnectedApsisShellBody({
       onArchiveSession={spatialBridge.atlasBridge.onArchiveSession}
       onArchiveWorkspaceSessions={spatialBridge.atlasBridge.onArchiveWorkspaceSessions}
       onRequestDeleteWorkspace={spatialBridge.atlasBridge.onRequestDeleteWorkspace}
+      onArchivePartnerSessions={spatialBridge.atlasBridge.onArchivePartnerSessions}
+      onArchiveLoungeRooms={spatialBridge.atlasBridge.onArchiveLoungeRooms}
+      onRequestDeletePartner={spatialBridge.atlasBridge.onRequestDeletePartner}
       onUnarchiveSession={spatialBridge.atlasBridge.onUnarchiveSession}
       onRestoreAndOpenSession={spatialBridge.atlasBridge.onRestoreAndOpenSession}
       loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
@@ -1776,6 +1791,7 @@ export function apply(ctx: ClientContextLike): void {
     const heroNavigationBridge = createHeroNavigationBridge()
     const sessionActionsBridge = createSessionActionsBridge()
     const workspaceActionsBridge = createWorkspaceActionsBridge()
+    const partnerActionsBridge = createPartnerActionsBridge()
 
     let artifactsControllerRef: ArtifactsControllerHandle | null = null
     let artifactOpenSeq = 0
@@ -1881,6 +1897,7 @@ export function apply(ctx: ClientContextLike): void {
                 navigationBridge={heroNavigationBridge}
                 sessionActionsBridge={sessionActionsBridge}
                 workspaceActionsBridge={workspaceActionsBridge}
+                partnerActionsBridge={partnerActionsBridge}
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
@@ -2003,6 +2020,9 @@ export function apply(ctx: ClientContextLike): void {
           adapter={liveMemoryPageAdapter}
           deepLink={memoryDeepLink.observable}
           onConsumeDeepLink={memoryDeepLink.consume}
+          onRequestDeletePartner={(agentId, opts) =>
+            partnerActionsBridge.requestDeletePartner(agentId, opts)
+          }
           onClose={closeMemoryPanel}
         />
       </SlotErrorBoundary>
@@ -2454,6 +2474,7 @@ export function apply(ctx: ClientContextLike): void {
       settingsDeepLink.clear()
       weatherClient.dispose()
       appearanceStore.dispose()
+      partnerActionsBridge.dispose()
       workspaceActionsBridge.dispose()
       sessionActionsBridge.dispose()
       heroNavigationBridge.dispose()

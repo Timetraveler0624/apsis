@@ -40,6 +40,39 @@ export interface DeleteSessionCascadeOptions {
   readonly agentId?: string
   readonly forbidLive?: boolean
   readonly activeSessionId?: string
+  /**
+   * When `true`, deletes the host session JSONL logs, workspace metadata, and lineage entry
+   * WITHOUT running plain-text memory cascade (used when deleting a partner so either retained
+   * memory stays intact or the full partner memory partition is purged cleanly afterward).
+   */
+  readonly preserveMemory?: boolean
+  /**
+   * Partner-deletion ownership constraint (`P0-01` / `P0-02`):
+   * Backend verifies under lock that the root session has an explicit persisted binding to
+   * `expectedOwnerAgentId` (rejecting unbound cold sessions and other partners), that NO
+   * cascaded descendant belongs to another partner, and that NO Lounge group session is touched.
+   */
+  readonly expectedOwnerAgentId?: string
+  /** When `true`, unconditionally refuses if root or any cascaded session is a Lounge group room. */
+  readonly disallowGroup?: boolean
+}
+
+export interface AgentMemoryDiskSummary {
+  readonly agentId: string
+  readonly exists: boolean
+  readonly hasSqliteIndex: boolean
+  readonly activeItemCount: number
+  readonly invalidatedItemCount: number
+  readonly journalCount: number
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly lastUpdatedAt: number | null
+}
+
+export interface PurgeAgentMemoryResult {
+  readonly agentId: string
+  readonly memoryDirRemoved: boolean
+  readonly sqliteIndexRemoved: boolean
 }
 
 export type EmbeddingProviderMode = 'local' | 'openai_compatible' | 'gemini' | 'disabled'
@@ -558,6 +591,8 @@ export interface ApsisMemorySnapshot {
   readonly pendingDeleteSessionIds?: readonly string[]
   /** Per-agent bucketed memory state for side-by-side multi-agent UI views. */
   readonly agents: Readonly<Record<string, AgentMemoryView>>
+  /** Safe agent slugs whose plain-text memory partition currently exists on disk under `memory/agents/`. */
+  readonly diskAgentIds?: readonly string[]
   /** Isolated cloud-drive conflict files detected during directory scan. */
   readonly conflictFiles: readonly string[]
   readonly lastError: ApsisLastError | null
@@ -601,6 +636,17 @@ export type MemoryClientActionRequest =
       readonly agentId?: string
       readonly forbidLive?: boolean
       readonly activeSessionId?: string
+      readonly preserveMemory?: boolean
+      readonly expectedOwnerAgentId?: string
+      readonly disallowGroup?: boolean
+    }
+  | {
+      readonly action: 'inspect_agent_memory'
+      readonly agentId: string
+    }
+  | {
+      readonly action: 'purge_agent_memory'
+      readonly agentId: string
     }
   | {
       readonly action: 'review_growth_proposal'

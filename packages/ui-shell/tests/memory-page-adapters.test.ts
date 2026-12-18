@@ -1421,8 +1421,27 @@ describe('createMockMemoryPageAdapter', () => {
     await expect(adapter.profiles.deleteProfile('default')).rejects.toThrow(/cannot be deleted/i)
 
     const deleted = await adapter.profiles.deleteProfile('scout')
-    expect(deleted).toEqual({ deletedAgentId: 'scout', activeAgentId: 'default' })
+    expect(deleted).toEqual({
+      deletedAgentId: 'scout',
+      activeAgentId: 'default',
+      memoryPurged: false,
+      agentDirRemoved: false,
+    })
     expect(adapter.state.getSnapshot().activeAgentId).toBe('default')
+    // Retained memory moves into Idle Memories and can be restored or purged cleanly
+    expect(adapter.state.getSnapshot().orphanAgents.map(o => o.agentId)).toContain('scout')
+    const restored = await adapter.profiles.restoreOrphanAgent('scout')
+    expect(restored.profile.agentId).toBe('scout')
+    expect(adapter.state.getSnapshot().orphanAgents.map(o => o.agentId)).not.toContain('scout')
+
+    const purged = await adapter.profiles.deleteProfile('scout', { purgeMemory: true })
+    expect(purged).toEqual({
+      deletedAgentId: 'scout',
+      activeAgentId: 'default',
+      memoryPurged: true,
+      agentDirRemoved: true,
+    })
+    expect(adapter.state.getSnapshot().orphanAgents.map(o => o.agentId)).not.toContain('scout')
 
     adapter.dispose()
   })

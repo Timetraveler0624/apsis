@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, type Stats } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, type Stats } from 'node:fs'
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { isWindowsReservedDeviceName } from '@apsis-ai/core-infra'
 import { dshHomePath, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
@@ -240,6 +240,141 @@ export function resolveAllowedMemoryPath(
   }
 }
 
+export interface StorageRootContainmentSpec {
+  readonly trustBaseDir?: string
+  readonly pinnedRealRoot?: string | null
+}
+
+/**
+ * Verify that a storage root directory itself (`memory/`, `cache/memory-index/`, or custom configured root)
+ * is NOT a symlink / Windows junction / redirected reparse point:
+ * - When `trustBaseDir` (e.g. `$DSH_HOME`) is supplied and contains `rootDir`, every path segment from
+ *   `realpath(trustBaseDir)` down to `rootDir` is checked via `lstatSync` + `realpathSync.native`.
+ * - When `pinnedRealRoot` is supplied (explicit custom root), `rootDir` must not be a symlink and its
+ *   current `realpath` must match the pinned physical directory recorded at initialization.
+ */
+export function assertStorageRootUnredirected(
+  rootDir: string,
+  spec?: StorageRootContainmentSpec,
+): void {
+  const lexRoot = resolve(rootDir)
+  let rootLstat: Stats
+  try {
+    rootLstat = lstatSync(lexRoot)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      // Even if the final leaf does not exist yet, verify existing ancestors below trustBaseDir.
+      if (spec?.trustBaseDir && isStrictSubpathOrSamePath(spec.trustBaseDir, lexRoot)) {
+        const checked = resolveAllowedMemoryPath(spec.trustBaseDir, spec.trustBaseDir, lexRoot)
+        if (checked.exists && checked.lstat?.isSymbolicLink()) {
+          throw memoryPathPermissionError(
+            `[apsis-memory] Refusing symlinked storage root "${rootDir}".`,
+          )
+        }
+      }
+      return
+    }
+    throw err
+  }
+
+  if (rootLstat.isSymbolicLink()) {
+    throw memoryPathPermissionError(
+      `[apsis-memory] Refusing symlink or junction at storage root "${rootDir}".`,
+    )
+  }
+  if (!rootLstat.isDirectory()) {
+    throw memoryPathPermissionError(
+      `[apsis-memory] Storage root "${rootDir}" is not a directory.`,
+    )
+  }
+
+  if (spec?.trustBaseDir && isStrictSubpathOrSamePath(spec.trustBaseDir, lexRoot)) {
+    resolveAllowedMemoryPath(spec.trustBaseDir, spec.trustBaseDir, lexRoot)
+  }
+
+  if (spec?.pinnedRealRoot) {
+    const currentReal = nativeRealpath(lexRoot)
+    if (!sameCanonicalPath(currentReal, spec.pinnedRealRoot)) {
+      throw memoryPathPermissionError(
+        `[apsis-memory] Storage root "${rootDir}" physical identity changed ("${currentReal}" !== "${spec.pinnedRealRoot}"); refusing purge.`,
+      )
+    }
+  }
+}
+
+/**
+ * Recursively verify that `targetDir` (and every descendant inside it) stays strictly within
+ * `allowedSubrootDir <= rootDir` with ZERO symlinks, Windows junctions, or reparse points.
+ * Returns `{ exists: false }` if `targetDir` does not exist; throws `403 APSIS_MEMORY_PERMISSION_DENIED`
+ * if any ancestor (including storage root redirects when `rootSpec` is supplied) or descendant is a
+ * symlink/junction or escapes the allowed subtree.
+ */
+export function assertNoSymlinksInMemorySubtree(
+  rootDir: string,
+  allowedSubrootDir: string,
+  targetDir: string,
+  rootSpec?: StorageRootContainmentSpec,
+): { readonly exists: boolean; readonly realPath: string } {
+  assertStorageRootUnredirected(rootDir, rootSpec)
+  const checked = resolveAllowedMemoryPath(rootDir, allowedSubrootDir, targetDir)
+  if (!checked.exists) {
+    return { exists: false, realPath: checked.realPath }
+  }
+  if (!checked.lstat?.isDirectory()) {
+    throw memoryPathPermissionError(
+      `[apsis-memory] Refusing to purge non-directory memory path "${toPosixRelPath(rootDir, targetDir)}".`,
+    )
+  }
+
+  const stack: string[] = [checked.realPath]
+  while (stack.length > 0) {
+    const dir = stack.pop()!
+    const entries = readdirSync(dir, { withFileTypes: true })
+    for (const entry of entries) {
+      const child = join(dir, entry.name)
+      const lst = lstatSync(child)
+      if (lst.isSymbolicLink()) {
+        throw memoryPathPermissionError(
+          `[apsis-memory] Refusing symlink or junction at "${toPosixRelPath(rootDir, child)}" during memory purge.`,
+        )
+      }
+      const realChild = nativeRealpath(child)
+      if (!sameCanonicalPath(realChild, child) || !isStrictSubpathOrSamePath(checked.realPath, realChild)) {
+        throw memoryPathPermissionError(
+          `[apsis-memory] Refusing redirected or escaped path "${toPosixRelPath(rootDir, child)}" during memory purge.`,
+        )
+      }
+      if (lst.isDirectory()) {
+        stack.push(realChild)
+      }
+    }
+  }
+
+  return { exists: true, realPath: checked.realPath }
+}
+
+/**
+ * Strictly validate and recursively delete a contained memory or external-index directory tree.
+ * Fails closed with `403` before touching disk if any symlink, junction, or path escape is detected.
+ */
+export function removeContainedMemoryDirSync(
+  rootDir: string,
+  allowedSubrootDir: string,
+  targetDir: string,
+  rootSpec?: StorageRootContainmentSpec,
+): boolean {
+  const verified = assertNoSymlinksInMemorySubtree(rootDir, allowedSubrootDir, targetDir, rootSpec)
+  if (!verified.exists) return false
+  rmSync(verified.realPath, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 60,
+  })
+  return true
+}
+
 export interface AgentMemoryPaths {
   readonly agentId: string
   readonly agentDir: string
@@ -285,9 +420,13 @@ export interface MemoryStorageTopology {
   readonly externalModelsCacheDir: string
   /** Strictly externalized diagnostic flight-recorder JSONL (`$DSH_HOME/logs/memory-trace.jsonl`), never inside `$DSH_HOME/memory/`. */
   readonly externalTraceLogFile: string
+  readonly memoryRootContainmentSpec: StorageRootContainmentSpec
+  readonly externalIndexRootContainmentSpec: StorageRootContainmentSpec
   forAgent(agentId: string): AgentMemoryPaths
   ensureAgentScaffold(agentId: string): AgentMemoryPaths
+  forgetScaffoldedAgent(agentId: string): void
   listAgentIds(): string[]
+  listExternalIndexAgentIds(): string[]
   resolveFileTarget(filePath: string): ResolvedMemoryFileTarget
   scanConflictFiles(agentId?: string): string[]
 }
@@ -324,9 +463,28 @@ export function createMemoryTopology(
   const dshHome = resolveDshHome()
   const rawMemRoot = options.memoryRootDir?.trim()
   const memoryRootDir = rawMemRoot ? resolve(rawMemRoot) : dshHomePath('memory')
-  const externalIndexRootDir = options.externalIndexRootDir?.trim()
-    ? resolve(options.externalIndexRootDir.trim())
+  const rawExtIdxRoot = options.externalIndexRootDir?.trim()
+  const externalIndexRootDir = rawExtIdxRoot
+    ? resolve(rawExtIdxRoot)
     : dshHomePath('cache', 'memory-index')
+
+  const pinRealRootIfPresent = (dirPath: string): string | null => {
+    try {
+      const lst = lstatSync(dirPath)
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return null
+      return nativeRealpath(dirPath)
+    } catch {
+      return null
+    }
+  }
+  const memoryRootContainmentSpec: StorageRootContainmentSpec =
+    !rawMemRoot || isStrictSubpathOrSamePath(dshHome, memoryRootDir)
+      ? { trustBaseDir: dshHome }
+      : { pinnedRealRoot: pinRealRootIfPresent(memoryRootDir) }
+  const externalIndexRootContainmentSpec: StorageRootContainmentSpec =
+    !rawExtIdxRoot || isStrictSubpathOrSamePath(dshHome, externalIndexRootDir)
+      ? { trustBaseDir: dshHome }
+      : { pinnedRealRoot: pinRealRootIfPresent(externalIndexRootDir) }
   const externalModelsCacheDir = options.externalModelsCacheDir?.trim()
     ? resolve(options.externalModelsCacheDir.trim())
     : dshHomePath('cache', 'models')
@@ -481,11 +639,27 @@ export function createMemoryTopology(
     if (!existsSync(agentsRootDir)) return []
     const ids: string[] = []
     for (const entry of readdirSync(agentsRootDir, { withFileTypes: true })) {
-      if (entry.isDirectory() && AGENT_SLUG_RE.test(entry.name)) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && AGENT_SLUG_RE.test(entry.name)) {
         ids.push(entry.name)
       }
     }
     return ids.sort()
+  }
+
+  function listExternalIndexAgentIds(): string[] {
+    if (!existsSync(externalIndexRootDir)) return []
+    const ids: string[] = []
+    for (const entry of readdirSync(externalIndexRootDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && AGENT_SLUG_RE.test(entry.name)) {
+        ids.push(entry.name)
+      }
+    }
+    return ids.sort()
+  }
+
+  function forgetScaffoldedAgent(rawAgentId: string): void {
+    const agentId = assertSafeAgentSlug(rawAgentId)
+    scaffoldedAgents.delete(agentId)
   }
 
   function resolveFileTarget(filePath: string): ResolvedMemoryFileTarget {
@@ -564,9 +738,13 @@ export function createMemoryTopology(
     externalIndexRootDir,
     externalModelsCacheDir,
     externalTraceLogFile,
+    memoryRootContainmentSpec,
+    externalIndexRootContainmentSpec,
     forAgent,
     ensureAgentScaffold,
+    forgetScaffoldedAgent,
     listAgentIds,
+    listExternalIndexAgentIds,
     resolveFileTarget,
     scanConflictFiles,
   }

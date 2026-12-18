@@ -1,5 +1,6 @@
 export {
   buildCharacterNavItems,
+  collectPartnerOwnedSessions,
   collectWorkspaceOwnedSessions,
   countUncertainWorkspaceSessions,
   DAILY_CHAT_WORKSPACE_KEY,
@@ -17,6 +18,7 @@ export {
   isHiddenBtwSessionId,
   isWorkspaceOwnedSession,
   resolveCharacterPresence,
+  resolveExplicitSessionAgentId,
   resolveSessionAgentId,
   resolveTimeBucket,
   scoreFuzzyMatch,
@@ -97,6 +99,17 @@ export {
   type ApsisWorkspaceDeleteModalProps,
   type WorkspaceDeleteTarget,
 } from './ApsisWorkspaceDeleteModal.js'
+export {
+  ApsisPartnerDeleteModal,
+  type ApsisPartnerDeleteModalProps,
+  type PartnerDeleteTarget,
+} from './ApsisPartnerDeleteModal.js'
+export {
+  createPartnerActionsBridge,
+  type PartnerActionHandlers,
+  type PartnerActionsBridge,
+  type PartnerDeleteRequestOptions,
+} from './partner-actions.js'
 export {
   ApsisWorkspacePicker,
   computeWorkspacePathSuffixes,

@@ -173,9 +173,35 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       'patch.skillFilter',
     ],
   },
+  preflight_delete_profile: {
+    schema: z.object({
+      action: z.const('preflight_delete_profile').required(),
+      agentId: z.string().required(),
+      purgeMemory: z.boolean(),
+    }),
+  },
   delete_profile: {
     schema: z.object({
       action: z.const('delete_profile').required(),
+      agentId: z.string().required(),
+      purgeMemory: z.boolean(),
+      expectedUpdatedAt: z.string(),
+    }),
+  },
+  list_orphan_agents: {
+    schema: z.object({
+      action: z.const('list_orphan_agents').required(),
+    }),
+  },
+  restore_orphan_agent: {
+    schema: z.object({
+      action: z.const('restore_orphan_agent').required(),
+      agentId: z.string().required(),
+    }),
+  },
+  purge_orphan_agent: {
+    schema: z.object({
+      action: z.const('purge_orphan_agent').required(),
       agentId: z.string().required(),
     }),
   },

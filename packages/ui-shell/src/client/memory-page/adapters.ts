@@ -7,6 +7,8 @@ import {
   type ApsisCreateAgentProfileInputLike,
   type ApsisCreateUserPersonaInputLike,
   type ApsisCustomBundleBackupSummaryLike,
+  type ApsisDeleteAgentProfileOptionsLike,
+  type ApsisDeleteAgentProfileResultLike,
   type ApsisExportMemoryBundleInputLike,
   type ApsisExportMemoryBundleResultLike,
   type ApsisForgetItemResultLike,
@@ -36,13 +38,16 @@ import {
   type ApsisMemoryTombstoneEntryLike,
   type ApsisMemoryTraceEntryLike,
   type ApsisModePresetViewLike,
+  type ApsisOrphanAgentMemorySummaryLike,
   type ApsisPersonaReadResultLike,
   type ApsisPersonaStatusLike,
   type ApsisPersonaVersionBackupSummaryLike,
   type ApsisPreviewHistoricalSessionsOptionsLike,
+  type ApsisPurgeOrphanAgentResultLike,
   type ApsisReadDiagnosticTracesOptionsLike,
   type ApsisRememberActionOptionsLike,
   type ApsisRememberItemResultLike,
+  type ApsisRestoreOrphanAgentResultLike,
   type ApsisRollbackManagedPersonaVersionResultLike,
   type ApsisSearchMemoryItemsOptionsLike,
   type ApsisUpdateAgentProfileInputLike,
@@ -352,6 +357,7 @@ export function createLiveMemoryPageAdapter(
       modelCatalogStatus: catalogStatus,
       modelCatalogError: catalogError,
       profiles,
+      orphanAgents: agentsSnapshot?.orphanAgents ?? [],
       activeAgentId,
       defaultAgentId,
       userPersonas,
@@ -1016,18 +1022,58 @@ export function createLiveMemoryPageAdapter(
         }
         throw new Error('Agent profile client does not support updateProfile')
       },
-      async deleteProfile(agentId) {
+      async deleteProfile(agentId, options?: ApsisDeleteAgentProfileOptionsLike) {
         const client = requireAgentProfileClient()
         if (typeof client.deleteProfile === 'function') {
-          return client.deleteProfile(agentId)
+          return client.deleteProfile(agentId, options)
         }
         if (typeof client.invokeAction === 'function') {
-          return client.invokeAction<{
-            readonly deletedAgentId: string
-            readonly activeAgentId: string
-          }>({ action: 'delete_profile', agentId })
+          return client.invokeAction<ApsisDeleteAgentProfileResultLike>({
+            action: 'delete_profile',
+            agentId,
+            ...(options?.purgeMemory === undefined ? {} : { purgeMemory: options.purgeMemory }),
+          })
         }
         throw new Error('Agent profile client does not support deleteProfile')
+      },
+      async listOrphanAgents() {
+        const client = requireAgentProfileClient()
+        if (typeof client.listOrphanAgents === 'function') {
+          return client.listOrphanAgents()
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<readonly ApsisOrphanAgentMemorySummaryLike[]>(
+            { action: 'list_orphan_agents' },
+            { skipRefresh: true },
+          )
+        }
+        return []
+      },
+      async restoreOrphanAgent(agentId) {
+        const client = requireAgentProfileClient()
+        if (typeof client.restoreOrphanAgent === 'function') {
+          return client.restoreOrphanAgent(agentId)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisRestoreOrphanAgentResultLike>({
+            action: 'restore_orphan_agent',
+            agentId,
+          })
+        }
+        throw new Error('Agent profile client does not support restoreOrphanAgent')
+      },
+      async purgeOrphanAgent(agentId) {
+        const client = requireAgentProfileClient()
+        if (typeof client.purgeOrphanAgent === 'function') {
+          return client.purgeOrphanAgent(agentId)
+        }
+        if (typeof client.invokeAction === 'function') {
+          return client.invokeAction<ApsisPurgeOrphanAgentResultLike>({
+            action: 'purge_orphan_agent',
+            agentId,
+          })
+        }
+        throw new Error('Agent profile client does not support purgeOrphanAgent')
       },
       async setActiveAgent(agentId) {
         const client = requireAgentProfileClient()
@@ -2446,20 +2492,37 @@ export function createMockMemoryPageAdapter(
     return { memorySnapshot, agentsSnapshot }
   }
 
+  const orphanAgentsMap = new Map<
+    string,
+    {
+      readonly summary: ApsisOrphanAgentMemorySummaryLike
+      readonly savedRecord: ReturnType<typeof agents.get>
+    }
+  >()
+
+  const listMockOrphans = (): readonly ApsisOrphanAgentMemorySummaryLike[] =>
+    [...orphanAgentsMap.values()].map(entry => entry.summary)
+
   const buildAdapterState = (): MemoryPageAdapterState => {
     const { memorySnapshot, agentsSnapshot } = buildSnapshots()
+    const orphans = listMockOrphans()
+    const agentsWithOrphans: ApsisAgentProfileSnapshotLike = {
+      ...agentsSnapshot,
+      orphanAgents: orphans,
+    }
     return {
       memoryAvailable: true,
       profilesAvailable: true,
       memorySnapshot,
-      agentsSnapshot,
+      agentsSnapshot: agentsWithOrphans,
       memoryEnabled,
       memoryEnabledWritable: true,
       autoDreamOnIdle,
       modelCatalogGroups: MOCK_MODEL_CATALOG,
       modelCatalogStatus: 'ready',
       modelCatalogError: null,
-      profiles: agentsSnapshot.profiles ?? [],
+      profiles: agentsWithOrphans.profiles ?? [],
+      orphanAgents: orphans,
       activeAgentId,
       defaultAgentId,
       userPersonas: agentsSnapshot.userPersonas ?? [],
@@ -3576,20 +3639,91 @@ export function createMockMemoryPageAdapter(
         return agent.profile
       },
 
-      async deleteProfile(agentId: string) {
+      async deleteProfile(agentId: string, options?: ApsisDeleteAgentProfileOptionsLike) {
         const key = agentId.trim()
         if (key === defaultAgentId) {
           throw createCodedError('The default agent profile cannot be deleted.', 'APSIS_AGENT_CONFLICT', 409)
         }
-        if (!agents.has(key)) {
+        const existing = agents.get(key)
+        if (!existing) {
           throw createCodedError(`Agent profile "${key}" not found.`, 'APSIS_AGENT_NOT_FOUND', 404)
         }
+        const purgeMemory = options?.purgeMemory === true
         agents.delete(key)
+        if (purgeMemory) {
+          orphanAgentsMap.delete(key)
+        } else {
+          const activeCount = existing.items.filter(item => !item.invalidAt).length
+          const invalidatedCount = existing.items.length - activeCount
+          orphanAgentsMap.set(key, {
+            savedRecord: existing,
+            summary: {
+              agentId: key,
+              displayName: existing.profile.displayName,
+              ...(existing.profile.accentColor ? { accentColor: existing.profile.accentColor } : {}),
+              ...(existing.profile.bio ? { bio: existing.profile.bio } : {}),
+              hasArchivedProfile: true,
+              hasManagedSoul: existing.personaContent.trim().length > 0,
+              archivedAt: new Date(nowMs + (++idSeq) * 1000).toISOString(),
+              hasMemoryDir: true,
+              hasSqliteIndex: true,
+              activeItemCount: activeCount,
+              invalidatedItemCount: invalidatedCount,
+              journalCount: 0,
+              fileCount: Math.max(1, existing.items.length),
+              totalBytes: existing.personaContent.length + existing.items.length * 128,
+              lastUpdatedAt: nowMs + idSeq * 1000,
+            },
+          })
+        }
         if (activeAgentId === key) {
           activeAgentId = defaultAgentId
         }
         emitState()
-        return { deletedAgentId: key, activeAgentId }
+        return {
+          deletedAgentId: key,
+          activeAgentId,
+          memoryPurged: purgeMemory,
+          agentDirRemoved: purgeMemory,
+        }
+      },
+
+      async listOrphanAgents() {
+        return listMockOrphans()
+      },
+
+      async restoreOrphanAgent(agentId: string) {
+        const key = agentId.trim()
+        if (agents.has(key)) {
+          throw createCodedError(`Agent profile "${key}" already exists.`, 'APSIS_AGENT_CONFLICT', 409)
+        }
+        const orphan = orphanAgentsMap.get(key)
+        if (!orphan || !orphan.savedRecord) {
+          throw createCodedError(`No idle memory found for "${key}".`, 'APSIS_AGENT_NOT_FOUND', 404)
+        }
+        orphanAgentsMap.delete(key)
+        agents.set(key, orphan.savedRecord)
+        emitState()
+        return {
+          profile: orphan.savedRecord.profile,
+          restoredFromSnapshot: orphan.summary.hasArchivedProfile,
+          preservedSoul: orphan.summary.hasManagedSoul,
+        }
+      },
+
+      async purgeOrphanAgent(agentId: string) {
+        const key = agentId.trim()
+        if (key === defaultAgentId || agents.has(key)) {
+          throw createCodedError(`Agent "${key}" cannot be purged as an orphan.`, 'APSIS_AGENT_CONFLICT', 409)
+        }
+        const existed = orphanAgentsMap.delete(key)
+        emitState()
+        return {
+          agentId: key,
+          memoryDirRemoved: existed,
+          sqliteIndexRemoved: existed,
+          agentDirRemoved: existed,
+        }
       },
 
       async setActiveAgent(agentId: string) {

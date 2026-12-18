@@ -28,6 +28,7 @@ import {
 } from '../types.js'
 import { AgentCreateView } from './AgentCreateView.js'
 import { AgentProfileTab } from './AgentProfileTab.js'
+import { IdleMemoriesView } from './IdleMemoriesView.js'
 import { MemoryBrowserTab } from './MemoryBrowserTab.js'
 import {
   AgentAvatarBadge,
@@ -51,6 +52,11 @@ export interface ApsisMemoryPageProps {
   readonly deepLink?: HostObservable<MemoryPageDeepLinkEnvelope | null>
   /** One-shot callback invoked after a deep-link envelope `seq` has been consumed. */
   readonly onConsumeDeepLink?: (seq: number) => void
+  /** Optional host-level shared partner deletion modal trigger (deletes 1v1 sessions + partner profile). */
+  readonly onRequestDeletePartner?: (
+    agentId: string,
+    options?: { readonly onDeleted?: (nextAgentId: string | null) => void },
+  ) => void
   readonly onClose?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
@@ -86,6 +92,7 @@ export function ApsisMemoryPage({
   initialSelection,
   deepLink,
   onConsumeDeepLink,
+  onRequestDeletePartner,
   onClose,
   t: explicitT,
   className,
@@ -147,6 +154,7 @@ export function ApsisMemoryPage({
   const [createdNotice, setCreatedNotice] = useState<{
     readonly agentId: string
     readonly name: string
+    readonly kind?: 'created' | 'restored'
   } | null>(null)
   const [activeViewDirty, setActiveViewDirty] = useState(false)
   const activeViewDirtyRef = useRef(false)
@@ -246,6 +254,29 @@ export function ApsisMemoryPage({
     [state.profiles, state.activeAgentId, state.defaultAgentId],
   )
 
+  // P3-01: When another tab/window clears the last idle memory while this tab is viewing
+  // `idle-memories`, automatically navigate back to a valid partner profile and hide the entry.
+  // Skip while an in-page restore is in flight so `handleOrphanRestored` lands directly on the restored partner.
+  const idleRestorePendingRef = useRef(false)
+  const handleIdleRestorePendingChange = useCallback((pending: boolean) => {
+    idleRestorePendingRef.current = pending
+  }, [])
+  useEffect(() => {
+    if (
+      !idleRestorePendingRef.current &&
+      selection.kind === 'idle-memories' &&
+      state.agentsSnapshot !== null &&
+      state.orphanAgents.length === 0
+    ) {
+      setActiveViewDirty(false)
+      setSelection(prev =>
+        prev.kind === 'idle-memories'
+          ? { kind: 'agent', agentId: fallbackAgentId, tab: 'profile' }
+          : prev,
+      )
+    }
+  }, [selection.kind, state.agentsSnapshot, state.orphanAgents.length, fallbackAgentId])
+
   const selectedProfile = useMemo(() => {
     if (selection.kind !== 'agent') return undefined
     return state.profiles.find(profile => profile.agentId === selection.agentId)
@@ -311,12 +342,28 @@ export function ApsisMemoryPage({
       setCreatedNotice({
         agentId: newAgentId,
         name: meta?.displayName?.trim() || newAgentId,
+        kind: 'created',
       })
       setActiveViewDirty(false)
       setSelection({ kind: 'agent', agentId: newAgentId, tab: 'profile' })
     },
     [],
   )
+
+  const handleOrphanRestored = useCallback((restoredAgentId: string, displayName: string) => {
+    setCreatedNotice({
+      agentId: restoredAgentId,
+      name: displayName.trim() || restoredAgentId,
+      kind: 'restored',
+    })
+    setActiveViewDirty(false)
+    setSelection({ kind: 'agent', agentId: restoredAgentId, tab: 'profile' })
+  }, [])
+
+  const handleOrphansCleared = useCallback(() => {
+    setActiveViewDirty(false)
+    setSelection({ kind: 'agent', agentId: fallbackAgentId, tab: 'profile' })
+  }, [fallbackAgentId])
 
   const handleCancelCreate = useCallback(() => {
     requestNavigate(() => {
@@ -524,6 +571,44 @@ export function ApsisMemoryPage({
             </svg>
             <span className={css.agentName}>{t('memoryPage.nav.shared')}</span>
           </button>
+
+          {state.orphanAgents.length > 0 && (
+            <button
+              type="button"
+              aria-current={selection.kind === 'idle-memories' ? 'page' : undefined}
+              data-testid="memory-nav-idle-memories"
+              data-active={selection.kind === 'idle-memories' ? 'true' : 'false'}
+              className={cx(css.navItem, selection.kind === 'idle-memories' && css.navItemActive)}
+              onClick={() => {
+                if (selection.kind === 'idle-memories') return
+                requestNavigate(() => {
+                  setActiveViewDirty(false)
+                  setSelection({ kind: 'idle-memories' })
+                })
+              }}
+            >
+              <svg
+                className={css.navIcon}
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M2.5 5.25h11v7.25a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V5.25Z" />
+                <path d="M2 3.25h12v2H2v-2Z" />
+                <path d="M6.25 8.5h3.5" />
+              </svg>
+              <span className={css.agentName}>{t('memoryPage.nav.idleMemories')}</span>
+              {state.orphanAgents.length > 0 && (
+                <span className={css.navCountPill} data-testid="memory-nav-idle-count">
+                  {state.orphanAgents.length}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </aside>
 
@@ -647,7 +732,9 @@ export function ApsisMemoryPage({
                           </SettingsButton>
                         }
                       >
-                        {t('agentProfile.create.createdNotice', { name: createdNotice.name })}
+                        {createdNotice.kind === 'restored'
+                          ? t('memoryPage.idle.restoredNotice', { name: createdNotice.name })
+                          : t('agentProfile.create.createdNotice', { name: createdNotice.name })}
                       </SettingsBanner>
                     )}
                     {pendingAvatarWarning &&
@@ -682,6 +769,7 @@ export function ApsisMemoryPage({
                       adapter={adapter}
                       agentId={selection.agentId}
                       t={t}
+                      onRequestDeletePartner={onRequestDeletePartner}
                       onAgentDeleted={handleAgentDeleted}
                       onDirtyChange={setActiveViewDirty}
                     />
@@ -710,6 +798,16 @@ export function ApsisMemoryPage({
               adapter={adapter}
               t={t}
               onDirtyChange={setActiveViewDirty}
+            />
+          )}
+
+          {selection.kind === 'idle-memories' && (
+            <IdleMemoriesView
+              adapter={adapter}
+              t={t}
+              onRestored={handleOrphanRestored}
+              onAllCleared={handleOrphansCleared}
+              onRestorePendingChange={handleIdleRestorePendingChange}
             />
           )}
         </div>

@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react'
 import type { ApsisShellLocaleKey, ShellTranslate } from '../../i18n.js'
+import { ApsisPartnerDeleteModal } from '../../navigation/ApsisPartnerDeleteModal.js'
 import {
   SettingsBadge,
   SettingsBanner,
@@ -53,6 +54,10 @@ export interface AgentProfileTabProps {
   readonly adapter: ApsisMemoryPageAdapter
   readonly agentId: string
   readonly t: ShellTranslate
+  readonly onRequestDeletePartner?: (
+    agentId: string,
+    options?: { readonly onDeleted?: (nextAgentId: string | null) => void },
+  ) => void
   readonly onAgentDeleted?: (fallbackAgentId: string) => void
   readonly onDirtyChange?: (dirty: boolean) => void
 }
@@ -230,6 +235,7 @@ export function AgentProfileTab({
   adapter,
   agentId,
   t,
+  onRequestDeletePartner,
   onAgentDeleted,
   onDirtyChange,
 }: AgentProfileTabProps): ReactNode {
@@ -292,9 +298,9 @@ export function AgentProfileTab({
   const [growthBackups, setGrowthBackups] = useState<readonly ApsisPersonaVersionBackupSummaryLike[]>([])
   const [confirmRollbackGrowthId, setConfirmRollbackGrowthId] = useState<string | null>(null)
 
-  // Danger zone delete confirmation
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
-  const [deleteConfirmSlug, setDeleteConfirmSlug] = useState('')
+  // Fallback standalone delete confirmation modal state (used only when no host-level shared modal bridge is supplied)
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false)
+  const [deleteModalError, setDeleteModalError] = useState<string | null>(null)
 
   // Busy & feedback state
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -357,7 +363,6 @@ export function AgentProfileTab({
   const primaryModelId = useId()
   const managedPersonaId = useId()
   const externalPathId = useId()
-  const deleteConfirmId = useId()
 
   useEffect(() => {
     mountedRef.current = true
@@ -529,8 +534,8 @@ export function AgentProfileTab({
     setConfirmRollbackGrowthId(null)
     setSuggestionsExpanded(false)
     setGrowthBackups([])
-    setDeleteConfirmOpen(false)
-    setDeleteConfirmSlug('')
+    setDeleteModalOpen(false)
+    setDeleteModalError(null)
     setCopyCachedToManaged(false)
 
     if (!state.profilesAvailable) {
@@ -1230,21 +1235,27 @@ export function AgentProfileTab({
     }
   }
 
-  const handleDeleteAgent = async (): Promise<void> => {
-    if (isDefaultAgent || deleteConfirmSlug.trim() !== agentId) return
+  const handleStandaloneDeleteAgent = async (opts: {
+    readonly purgeMemory: boolean
+  }): Promise<void> => {
+    if (isDefaultAgent) return
     const targetAgent = agentId
     setActionError(null)
+    setDeleteModalError(null)
     setBusyAction('delete-agent')
     try {
-      const res = await adapter.profiles.deleteProfile(targetAgent)
+      const res = await adapter.profiles.deleteProfile(targetAgent, {
+        purgeMemory: opts.purgeMemory,
+      })
       if (!mountedRef.current) return
-      setDeleteConfirmOpen(false)
-      setDeleteConfirmSlug('')
+      setDeleteModalOpen(false)
       onDirtyChange?.(false)
       onAgentDeleted?.(res.activeAgentId)
     } catch (err) {
       if (mountedRef.current && currentAgentIdRef.current === targetAgent) {
-        setActionError(formatActionError(err, t))
+        const msg = formatActionError(err, t)
+        setDeleteModalError(msg)
+        setActionError(msg)
       }
     } finally {
       if (mountedRef.current) {
@@ -2131,64 +2142,52 @@ export function AgentProfileTab({
                 disabled={isDefaultAgent || busyAction !== null}
                 data-testid="agent-profile-delete-trigger"
                 onClick={() => {
-                  setDeleteConfirmOpen(prev => !prev)
-                  setDeleteConfirmSlug('')
+                  if (onRequestDeletePartner) {
+                    onRequestDeletePartner(agentId, {
+                      onDeleted: nextAgentId => {
+                        onDirtyChange?.(false)
+                        onAgentDeleted?.(nextAgentId || state.defaultAgentId)
+                      },
+                    })
+                  } else {
+                    setDeleteModalError(null)
+                    setDeleteModalOpen(true)
+                  }
                 }}
               >
                 {t('agentProfile.danger.deleteButton')}
               </SettingsButton>
             </div>
-
-            {deleteConfirmOpen && !isDefaultAgent && (
-              <div
-                className={css.dangerConfirmBox}
-                role="alert"
-                data-testid="agent-profile-delete-confirm"
-              >
-                <p className={css.dangerConfirmTitle}>
-                  {t('agentProfile.danger.confirmTitle', { name: effectiveProfile.displayName })}
-                </p>
-                <p className={css.dangerConfirmDesc}>
-                  {t('agentProfile.danger.confirmDesc', { agentId })}
-                </p>
-                <div className={css.dangerConfirmControls}>
-                  <SettingsInput
-                    id={deleteConfirmId}
-                    mono
-                    value={deleteConfirmSlug}
-                    disabled={busyAction !== null}
-                    aria-label={t('agentProfile.danger.confirmDesc', { agentId })}
-                    placeholder={t('agentProfile.danger.confirmPlaceholder', { agentId })}
-                    className={css.dangerConfirmInput}
-                    data-testid="agent-profile-delete-input"
-                    onChange={e => setDeleteConfirmSlug(e.target.value)}
-                  />
-                  <SettingsButton
-                    size="sm"
-                    variant="danger"
-                    disabled={deleteConfirmSlug.trim() !== agentId || busyAction !== null}
-                    data-testid="agent-profile-delete-submit"
-                    onClick={() => void handleDeleteAgent()}
-                  >
-                    {t('agentProfile.danger.confirmSubmit')}
-                  </SettingsButton>
-                  <SettingsButton
-                    size="sm"
-                    variant="ghost"
-                    disabled={busyAction !== null}
-                    onClick={() => {
-                      setDeleteConfirmOpen(false)
-                      setDeleteConfirmSlug('')
-                    }}
-                  >
-                    {t('memoryPage.common.cancel')}
-                  </SettingsButton>
-                </div>
-              </div>
-            )}
           </div>
         </div>
       </SettingsDisclosure>
+
+      {!onRequestDeletePartner && !isDefaultAgent && (
+        <ApsisPartnerDeleteModal
+          target={
+            deleteModalOpen
+              ? {
+                  agentId,
+                  displayName: effectiveProfile.displayName,
+                  ...(effectiveProfile.accentColor
+                    ? { accentColor: effectiveProfile.accentColor }
+                    : {}),
+                  ...(effectiveProfile.bio ? { bio: effectiveProfile.bio } : {}),
+                }
+              : null
+          }
+          ownedSessions={[]}
+          deleting={busyAction === 'delete-agent'}
+          errorMessage={deleteModalError}
+          onCancel={() => {
+            if (busyAction === 'delete-agent') return
+            setDeleteModalOpen(false)
+            setDeleteModalError(null)
+          }}
+          onConfirm={handleStandaloneDeleteAgent}
+          t={t}
+        />
+      )}
     </div>
   )
 }

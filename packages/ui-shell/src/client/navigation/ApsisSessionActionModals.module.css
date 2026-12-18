@@ -108,6 +108,68 @@
     color: var(--apsis-text-muted);
   }
 
+  .dialogTargetHeaderRow {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    min-width: 0;
+  }
+
+  .dialogAccentDot {
+    width: var(--apsis-status-dot);
+    height: var(--apsis-status-dot);
+    border-radius: var(--apsis-radius-full);
+    flex: none;
+    background: var(--apsis-agent-dot, var(--apsis-agent-accent-2));
+  }
+
+  .dialogCheckboxCard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--apsis-space-1);
+    padding: var(--apsis-space-2) var(--apsis-space-3);
+    border-radius: var(--apsis-radius-sm);
+    background: var(--apsis-fill-1);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      box-shadow var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .dialogCheckboxCardDanger {
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+  }
+
+  .dialogCheckboxLabel {
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-medium);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-strong);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .dialogCheckboxInput {
+    width: var(--apsis-space-4);
+    height: var(--apsis-space-4);
+    margin: 0;
+    flex: none;
+    accent-color: var(--apsis-danger);
+    cursor: pointer;
+  }
+
+  .dialogCheckboxHint {
+    margin: 0;
+    padding-left: calc(var(--apsis-space-4) + var(--apsis-space-2));
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+    color: var(--apsis-text-muted);
+  }
+
   .dialogBody {
     margin: 0;
     font-size: var(--apsis-type-sm);

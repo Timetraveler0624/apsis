@@ -12,11 +12,17 @@ import type {
   CreateAgentProfileInput,
   CreateUserPersonaInput,
   CustomBundleBackupSummary,
+  DeleteAgentProfileOptions,
+  DeleteAgentProfileResult,
   GetAgentProfileResult,
   ManagedPersonaVersionDetail,
   ManagedPersonaVersionSummary,
+  OrphanAgentMemorySummary,
   PersonaReadResult,
+  PreflightDeleteAgentProfileResult,
+  PurgeOrphanAgentResult,
   RegenerateLastTurnResult,
+  RestoreOrphanAgentResult,
   RollbackManagedPersonaVersionResult,
   TaskHandoffResult,
   TurnVersionsListResult,
@@ -59,6 +65,8 @@ const SETTINGS_FORM_ID = 'apsis-agent-profile'
 const READ_ONLY_ACTIONS = new Set<AgentProfileClientActionRequest['action']>([
   'list_profiles',
   'get_profile',
+  'preflight_delete_profile',
+  'list_orphan_agents',
   'list_turn_versions',
   'list_persona_versions',
   'get_persona_version',
@@ -85,7 +93,17 @@ export interface ApsisAgentProfileClientService {
   ): Promise<GetAgentProfileResult>
   createProfile(input: CreateAgentProfileInput): Promise<AgentProfileRecord>
   updateProfile(agentId: string, patch: UpdateAgentProfileInput): Promise<AgentProfileRecord>
-  deleteProfile(agentId: string): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
+  preflightDeleteProfile(
+    agentId: string,
+    options?: { readonly purgeMemory?: boolean },
+  ): Promise<PreflightDeleteAgentProfileResult>
+  deleteProfile(
+    agentId: string,
+    options?: DeleteAgentProfileOptions,
+  ): Promise<DeleteAgentProfileResult>
+  listOrphanAgents(): Promise<readonly OrphanAgentMemorySummary[]>
+  restoreOrphanAgent(agentId: string): Promise<RestoreOrphanAgentResult>
+  purgeOrphanAgent(agentId: string): Promise<PurgeOrphanAgentResult>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
   uploadAvatar(input: UploadAgentAvatarInput): Promise<UploadAgentAvatarResult>
   listUserPersonas(): Promise<{
@@ -307,9 +325,35 @@ export function apply(ctx: Context): () => void {
     createProfile: input => invokeAction<AgentProfileRecord>({ action: 'create_profile', input }),
     updateProfile: (agentId, patch) =>
       invokeAction<AgentProfileRecord>({ action: 'update_profile', agentId, patch }),
-    deleteProfile: agentId =>
-      invokeAction<{ readonly deletedAgentId: string; readonly activeAgentId: string }>({
+    preflightDeleteProfile: (agentId, options) =>
+      invokeAction<PreflightDeleteAgentProfileResult>(
+        {
+          action: 'preflight_delete_profile',
+          agentId,
+          ...(options?.purgeMemory === undefined ? {} : { purgeMemory: options.purgeMemory }),
+        },
+        { skipRefresh: true },
+      ),
+    deleteProfile: (agentId, options) =>
+      invokeAction<DeleteAgentProfileResult>({
         action: 'delete_profile',
+        agentId,
+        ...(options?.purgeMemory === undefined ? {} : { purgeMemory: options.purgeMemory }),
+        ...(options?.expectedUpdatedAt ? { expectedUpdatedAt: options.expectedUpdatedAt } : {}),
+      }),
+    listOrphanAgents: () =>
+      invokeAction<readonly OrphanAgentMemorySummary[]>(
+        { action: 'list_orphan_agents' },
+        { skipRefresh: true },
+      ),
+    restoreOrphanAgent: agentId =>
+      invokeAction<RestoreOrphanAgentResult>({
+        action: 'restore_orphan_agent',
+        agentId,
+      }),
+    purgeOrphanAgent: agentId =>
+      invokeAction<PurgeOrphanAgentResult>({
+        action: 'purge_orphan_agent',
         agentId,
       }),
     setActiveAgent: agentId =>

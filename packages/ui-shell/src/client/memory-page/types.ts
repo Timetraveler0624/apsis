@@ -9,6 +9,8 @@ import type {
   ApsisCreateAgentProfileInputLike,
   ApsisCreateUserPersonaInputLike,
   ApsisCustomBundleBackupSummaryLike,
+  ApsisDeleteAgentProfileOptionsLike,
+  ApsisDeleteAgentProfileResultLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
   ApsisExportMemoryBundleInputLike,
@@ -45,6 +47,7 @@ import type {
   ApsisMemoryTraceEventKind,
   ApsisModePresetViewLike,
   ApsisModelRouteConfigLike,
+  ApsisOrphanAgentMemorySummaryLike,
   ApsisPersonaReadResultLike,
   ApsisPersonaSourceConfigLike,
   ApsisPersonaSourceLike,
@@ -52,10 +55,12 @@ import type {
   ApsisPersonaStatusState,
   ApsisPersonaVersionBackupSummaryLike,
   ApsisPreviewHistoricalSessionsOptionsLike,
+  ApsisPurgeOrphanAgentResultLike,
   ApsisReadDiagnosticTracesOptionsLike,
   ApsisRememberActionCategory,
   ApsisRememberActionOptionsLike,
   ApsisRememberItemResultLike,
+  ApsisRestoreOrphanAgentResultLike,
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
@@ -84,6 +89,8 @@ export type {
   ApsisCreateAgentProfileInputLike,
   ApsisCreateUserPersonaInputLike,
   ApsisCustomBundleBackupSummaryLike,
+  ApsisDeleteAgentProfileOptionsLike,
+  ApsisDeleteAgentProfileResultLike,
   ApsisDreamingProgressLike,
   ApsisDreamingStatusLike,
   ApsisExportMemoryBundleInputLike,
@@ -120,6 +127,7 @@ export type {
   ApsisMemoryTraceEventKind,
   ApsisModePresetViewLike,
   ApsisModelRouteConfigLike,
+  ApsisOrphanAgentMemorySummaryLike,
   ApsisPersonaReadResultLike,
   ApsisPersonaSourceConfigLike,
   ApsisPersonaSourceLike,
@@ -127,10 +135,12 @@ export type {
   ApsisPersonaStatusState,
   ApsisPersonaVersionBackupSummaryLike,
   ApsisPreviewHistoricalSessionsOptionsLike,
+  ApsisPurgeOrphanAgentResultLike,
   ApsisReadDiagnosticTracesOptionsLike,
   ApsisRememberActionCategory,
   ApsisRememberActionOptionsLike,
   ApsisRememberItemResultLike,
+  ApsisRestoreOrphanAgentResultLike,
   ApsisRollbackManagedPersonaVersionResultLike,
   ApsisSearchMemoryItemsOptionsLike,
   ApsisSkillFilterLike,
@@ -163,6 +173,7 @@ export type MemoryPageNavSelection =
   | { readonly kind: 'agent'; readonly agentId: string; readonly tab: MemoryPageTab }
   | { readonly kind: 'user-personas' }
   | { readonly kind: 'shared' }
+  | { readonly kind: 'idle-memories' }
   | { readonly kind: 'create-agent' }
 
 export interface MemoryPageDeepLinkTarget {
@@ -219,6 +230,9 @@ export function resolveMemoryPageDeepLink(
   }
   if (rawKind === 'shared') {
     return { kind: 'shared' }
+  }
+  if (rawKind === 'idle-memories' || rawKind === 'idle' || rawKind === 'orphans') {
+    return { kind: 'idle-memories' }
   }
   if (rawKind === 'create-agent' || rawKind === 'create') {
     return { kind: 'create-agent' }
@@ -453,6 +467,7 @@ export interface MemoryPageAdapterState {
   readonly modelCatalogStatus: 'idle' | 'loading' | 'ready' | 'error'
   readonly modelCatalogError: string | null
   readonly profiles: readonly ApsisAgentProfileSummaryLike[]
+  readonly orphanAgents: readonly ApsisOrphanAgentMemorySummaryLike[]
   readonly activeAgentId: string
   readonly defaultAgentId: string
   readonly userPersonas: readonly ApsisUserPersonaRecordLike[]
@@ -531,7 +546,11 @@ export interface MemoryPageAgentProfileActions {
   ): Promise<ApsisAgentProfileSummaryLike>
   deleteProfile(
     agentId: string,
-  ): Promise<{ readonly deletedAgentId: string; readonly activeAgentId: string }>
+    options?: ApsisDeleteAgentProfileOptionsLike,
+  ): Promise<ApsisDeleteAgentProfileResultLike>
+  listOrphanAgents(): Promise<readonly ApsisOrphanAgentMemorySummaryLike[]>
+  restoreOrphanAgent(agentId: string): Promise<ApsisRestoreOrphanAgentResultLike>
+  purgeOrphanAgent(agentId: string): Promise<ApsisPurgeOrphanAgentResultLike>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
   uploadAvatar(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
   listUserPersonas(): Promise<{

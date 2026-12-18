@@ -37,6 +37,10 @@ export {
   SharedFactsView,
   type SharedMaintenanceViewProps,
 } from './components/SharedMaintenanceView.js'
+export {
+  IdleMemoriesView,
+  type IdleMemoriesViewProps,
+} from './components/IdleMemoriesView.js'
 export { AgentProfileTab, type AgentProfileTabProps } from './components/AgentProfileTab.js'
 export { AgentCreateView, type AgentCreateViewProps } from './components/AgentCreateView.js'
 export {

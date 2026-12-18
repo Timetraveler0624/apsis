@@ -26,6 +26,12 @@ export interface NavigationSessionItem {
   readonly id: string
   readonly title?: string | null
   readonly agentId?: string | null
+  /**
+   * Provable explicit binding (`agents.sessions[id]` / `memory.sessionAgents[id]`), strictly separated
+   * from display-fallback `agentId` (`P0-01`). When present (`string | null`), destructive partner
+   * ownership checks NEVER fall back to display `agentId`.
+   */
+  readonly explicitAgentId?: string | null
   readonly modeKind?: ApsisSessionModeKind
   readonly workspaceId?: string | null
   readonly workspaceTitle?: string | null
@@ -234,29 +240,107 @@ export function fuzzyMatchSession(query: string, target: string): boolean {
 }
 
 /**
- * Resolves the owning `agentId` for a session, defending against `^s_` prefix variance.
+ * Resolves the EXPLICITLY bound `agentId` for a session without falling back to display-only
+ * `activeAgentId` or `defaultAgentId` (`P0-01`). Returns `null` when unbound or when `agents`
+ * and `memory` snapshots disagree on ownership.
  */
-export function resolveSessionAgentId(
-  session: Pick<NavigationSessionItem, 'id' | 'agentId'>,
+export function resolveExplicitSessionAgentId(
+  session: Pick<NavigationSessionItem, 'id' | 'agentId' | 'explicitAgentId'>,
   memorySnapshot?: ApsisMemorySnapshotLike | null,
   agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
 ): string | null {
-  const direct = nonEmpty(session.agentId)
-  if (direct) return direct
+  const fromAgents = nonEmpty(lookupBySessionId(agentsSnapshot?.sessions, session.id)?.agentId)
+  const fromMemory = nonEmpty(lookupBySessionId(memorySnapshot?.sessionAgents, session.id))
+  if (fromAgents && fromMemory && fromAgents !== fromMemory) {
+    return null
+  }
+  if (fromAgents) return fromAgents
+  if (fromMemory) return fromMemory
 
-  const fromAgents = lookupBySessionId(agentsSnapshot?.sessions, session.id)
-  const agentFromAgents = nonEmpty(fromAgents?.agentId)
-  if (agentFromAgents) return agentFromAgents
+  // If the bridge explicitly computed `explicitAgentId` (including `null` for unbound cold sessions),
+  // NEVER fall back to display-only `session.agentId` (which may carry `activeAgentId`).
+  if (session.explicitAgentId !== undefined) {
+    return nonEmpty(session.explicitAgentId) ?? null
+  }
 
-  const fromMemory = lookupBySessionId(memorySnapshot?.sessionAgents, session.id)
-  const agentFromMemory = nonEmpty(fromMemory)
-  if (agentFromMemory) return agentFromMemory
+  return nonEmpty(session.agentId) ?? null
+}
+
+/**
+ * Resolves the owning `agentId` for a session, defending against `^s_` prefix variance.
+ */
+export function resolveSessionAgentId(
+  session: Pick<NavigationSessionItem, 'id' | 'agentId' | 'explicitAgentId'>,
+  memorySnapshot?: ApsisMemorySnapshotLike | null,
+  agentsSnapshot?: ApsisAgentProfileSnapshotLike | null,
+): string | null {
+  const explicit = resolveExplicitSessionAgentId(session, memorySnapshot, agentsSnapshot)
+  if (explicit) return explicit
+
+  const displayAgent = nonEmpty(session.agentId)
+  if (displayAgent && session.explicitAgentId === undefined) return displayAgent
 
   return (
     nonEmpty(agentsSnapshot?.defaultAgentId) ??
     nonEmpty(memorySnapshot?.defaultAgentId) ??
     null
   )
+}
+
+/**
+ * Collects all 1v1 sessions (active + archived, across Daily Chat and project workspaces) owned by
+ * `agentId`, strictly excluding multi-partner Lounge group rooms and unpromoted `/btw` branches.
+ */
+export function collectPartnerOwnedSessions(
+  sessions: readonly NavigationSessionItem[],
+  agentId: string,
+  options?: {
+    readonly includeBlank?: boolean
+    readonly includeArchived?: boolean
+    readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+    readonly agentsSnapshot?: ApsisAgentProfileSnapshotLike | null
+    readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+    readonly btwSnapshot?: ApsisBtwSnapshotLike | null
+  },
+): readonly NavigationSessionItem[] {
+  const targetId = nonEmpty(agentId)
+  if (!targetId) return []
+  const includeBlank = options?.includeBlank === true
+  const includeArchived = options?.includeArchived !== false
+  const defaultAgentId =
+    nonEmpty(options?.agentsSnapshot?.defaultAgentId) ??
+    nonEmpty(options?.memorySnapshot?.defaultAgentId) ??
+    'default'
+  const groupMap = collectGroupSessionMap(options?.groupChatSnapshot)
+
+  const out: NavigationSessionItem[] = []
+  const seen = new Set<string>()
+  for (const session of sessions) {
+    if (!session?.id) continue
+    if (!includeBlank && session.blank) continue
+    if (!includeArchived && session.archived) continue
+    if (session.isGroup || isSharedGroupSession(session.id, groupMap, options?.memorySnapshot)) {
+      continue
+    }
+    if (session.isSideQuestion || isHiddenBtwSessionId(session.id, options?.btwSnapshot)) {
+      continue
+    }
+    const owner: string | null =
+      targetId === defaultAgentId
+        ? resolveSessionAgentId(session, options?.memorySnapshot, options?.agentsSnapshot)
+        : resolveExplicitSessionAgentId(session, options?.memorySnapshot, options?.agentsSnapshot)
+    if (owner !== targetId) continue
+    const norm = normalizeApsisSessionId(session.id)
+    if (!norm || seen.has(norm)) continue
+    seen.add(norm)
+    out.push(session)
+  }
+
+  return [...out].sort((a, b) => {
+    if (Boolean(a.running) !== Boolean(b.running)) return a.running ? -1 : 1
+    if (Boolean(a.archived) !== Boolean(b.archived)) return a.archived ? 1 : -1
+    return sessionTimestamp(b) - sessionTimestamp(a)
+  })
 }
 
 function sessionTimestamp(session: NavigationSessionItem): number {

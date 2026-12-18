@@ -189,11 +189,19 @@ export type AtlasHitTarget =
       readonly parentSession: AtlasSessionNode
     }
 
+export type AtlasDragKind = 'planet' | 'workspace-star' | 'partner-star' | 'lounge-star'
+
+export function isStarDragKind(kind: AtlasDragKind | undefined | null): boolean {
+  return kind === 'workspace-star' || kind === 'partner-star' || kind === 'lounge-star'
+}
+
 export interface AtlasDraggingPlanetState {
   readonly id: string
   readonly isArchived: boolean
-  /** Distinguishes session planet drags from workspace star drags (`'planet'` by default). */
-  readonly dragKind?: 'planet' | 'workspace-star'
+  /** Distinguishes session planet drags from star system drags (`'planet'` by default). */
+  readonly dragKind?: AtlasDragKind
+  /** True when the dragged star supports outer-halo session archiving but cannot be deleted at the singularity (e.g. default partner or Lounge). */
+  readonly protectedFromDelete?: boolean
   /** True when pulling directly toward the visible 3D central Black Hole rather than the corner edge portal. */
   useCentralBh?: boolean
   screenX: number
@@ -207,7 +215,7 @@ export interface AtlasDraggingPlanetState {
 export interface AtlasPlanetSnapBackState {
   readonly id: string
   readonly isArchived: boolean
-  readonly dragKind?: 'planet' | 'workspace-star'
+  readonly dragKind?: AtlasDragKind
   readonly mode: 'return' | 'capture' | 'escape'
   /** Current animated screen position in CSS pixels. */
   x: number

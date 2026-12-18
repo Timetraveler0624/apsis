@@ -47,8 +47,10 @@ import {
   type WingTimelineSnapshotLike,
 } from '../wing/wing-model.js'
 
-export const ATLAS_BLACKHOLE_ID = 'blackhole'
-export const ATLAS_LOUNGE_SYSTEM_ID = 'lounge'
+// P2-04: Leading double-underscore virtual IDs can NEVER collide with any legal partner slug
+// (`^[a-z0-9][a-z0-9_-]{0,47}$`), so real partners named `lounge` or `blackhole` stay completely isolated.
+export const ATLAS_BLACKHOLE_ID = '__apsis_blackhole__'
+export const ATLAS_LOUNGE_SYSTEM_ID = '__apsis_lounge__'
 export const ATLAS_UNASSIGNED_WORKSPACE_ID = '__unassigned__'
 
 export interface AtlasWorkspaceDescriptor {
@@ -535,7 +537,7 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
   )
 
   for (const raw of input.sessions) {
-    if (!raw?.id || raw.blank) continue
+    if (!raw?.id || raw.blank || raw.isGroup) continue
     if (raw.isSideQuestion || isHiddenBtwSessionId(raw.id, input.btwSnapshot)) continue
     const norm = normalizeApsisSessionId(raw.id)
     if (!norm || seenSessionNormIds.has(norm)) continue

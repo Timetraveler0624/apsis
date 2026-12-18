@@ -1763,7 +1763,7 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
   })
 
   it('displays external persona cached_fallback + AGENTS.md overlap warning on atlas, defaults unlink copy OFF, and deletes non-default nova inside More options', async () => {
-    await withMountedDom(async ({ container, root, changeInputValue }) => {
+    await withMountedDom(async ({ doc, container, root, changeInputValue }) => {
       const adapter = makeMemoryAdapter({ initialLocale: 'en' })
       const refreshExtSpy = vi.spyOn(adapter.profiles, 'refreshExternalPersona')
       const unlinkExtSpy = vi.spyOn(adapter.profiles, 'unlinkExternalPersona')
@@ -1810,7 +1810,7 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         container.querySelector('[data-testid="agent-persona-managed-editor"]')!.value,
       ).toContain('Workspace Engineering Rules (AGENTS.md)')
 
-      // Switch to non-default Nova -> Expand ▸ More options -> Danger Zone requires typed slug confirmation
+      // Switch to non-default Nova -> Expand ▸ More options -> Danger Zone opens shared crystal-glass modal (no slug typing)
       await act(async () => {
         container.querySelector('[data-testid="memory-nav-agent-nova"]')!.click()
         await flushMicrotasks()
@@ -1828,18 +1828,14 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         deleteTrigger.click()
       })
 
-      const deleteSubmit = container.querySelector('[data-testid="agent-profile-delete-submit"]')!
-      expect(deleteSubmit.disabled).toBe(true)
+      const deleteDialog = doc.body.querySelector('[data-apsis-partner-delete-dialog="true"]')!
+      expect(deleteDialog).not.toBeNull()
+      // No mandatory English slug input; purge-memory checkbox defaults to checked.
+      expect(deleteDialog.querySelector('[data-testid="agent-profile-delete-input"]')).toBeNull()
+      const purgeCheckbox = deleteDialog.querySelector('[data-apsis-partner-purge-checkbox="true"]')!
+      expect(purgeCheckbox.checked).toBe(true)
 
-      const deleteInput = container.querySelector('[data-testid="agent-profile-delete-input"]')!
-      act(() => {
-        changeInputValue(deleteInput, 'wrong-slug')
-      })
-      expect(deleteSubmit.disabled).toBe(true)
-
-      act(() => {
-        changeInputValue(deleteInput, 'nova')
-      })
+      const deleteSubmit = deleteDialog.querySelector('[data-apsis-partner-delete-confirm="true"]')!
       expect(deleteSubmit.disabled).toBe(false)
 
       await act(async () => {
@@ -1847,7 +1843,7 @@ describe('AgentProfileTab & AgentCreateView — Identity, Dual-Track Persona, Pr
         await flushMicrotasks()
       })
 
-      expect(deleteSpy).toHaveBeenCalledWith('nova')
+      expect(deleteSpy).toHaveBeenCalledWith('nova', { purgeMemory: true })
       expect(container.querySelector('[data-testid="memory-nav-agent-nova"]')).toBeNull()
       // Falls back to active agent (default)
       expect(container.querySelector('[data-testid="memory-page-agent-title"]')?.textContent).toBe(

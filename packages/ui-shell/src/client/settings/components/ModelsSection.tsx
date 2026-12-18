@@ -789,11 +789,22 @@ export function ModelsSection({ adapter, t: explicitT }: SettingsSectionProps): 
   const judgeSelectId = useId()
   const selfModelSelectId = useId()
 
+  const retriedEmptyRemoteRef = useRef(false)
   useEffect(() => {
     if (state.status === 'idle') {
       void adapter.models.load()
+      return
     }
-  }, [adapter, state.status])
+    if (
+      state.status === 'ready' &&
+      !state.writable &&
+      state.providers.length === 0 &&
+      !retriedEmptyRemoteRef.current
+    ) {
+      retriedEmptyRemoteRef.current = true
+      void adapter.models.load()
+    }
+  }, [adapter, state.status, state.writable, state.providers.length])
 
   const normalizedProviderQuery = providerQuery.trim().toLowerCase()
   const hasProviderQuery = normalizedProviderQuery.length > 0

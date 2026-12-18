@@ -9,6 +9,7 @@ import {
 import {
   createApsisComposerFxBridge,
   createApsisInputAttachSlot,
+  type ComposerModelSetupGate,
 } from './ComposerFxBridge.js'
 import type { ApsisDraftStore } from '../navigation/draft-store.js'
 import {
@@ -282,6 +283,7 @@ export function registerBatch1ChatSlots(
   options?: {
     readonly onMinimizeToAtlas?: (sessionId: string) => void
     readonly draftStore?: ApsisDraftStore
+    readonly modelSetupGate?: ComposerModelSetupGate
   },
 ): () => void {
   const getClients = () => readApsisClients(ctx)
@@ -311,6 +313,7 @@ export function registerBatch1ChatSlots(
     options?.draftStore
       ? { draftStore: options.draftStore, ctx, hooks }
       : undefined,
+    options?.modelSetupGate,
   )
 
   const registerLeaf = (

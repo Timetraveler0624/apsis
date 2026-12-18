@@ -368,6 +368,8 @@ export interface ApsisShellViewProps {
   /** Optional bidirectional GPU FLIP spatial zoom transition between Star Atlas and Focus/Lounge. */
   readonly atlasTransition?: AtlasSpatialTransitionState | null
   readonly onAtlasTransitionComplete?: (seq: number) => void
+  /** True while the floating zero-model onboarding card is open over the main canvas. */
+  readonly onboardingCardOpen?: boolean
   readonly t?: ShellTranslate
 }
 
@@ -446,6 +448,7 @@ export function ApsisShellView({
   atlasContent,
   atlasTransition = null,
   onAtlasTransitionComplete,
+  onboardingCardOpen = false,
   t = createShellTranslator(),
 }: ApsisShellViewProps): ReactNode {
   const { rightbarMode, isDrawer, sidebarCollapsed, leadingMounted } = geometry
@@ -1407,6 +1410,7 @@ export function ApsisShellView({
       data-apsis-drawer-open={isDrawer && drawerOpen ? 'true' : undefined}
       data-apsis-rightbar-mode={effectiveRightbarMode}
       data-apsis-rightbar-transition={isAtlasPosture ? undefined : rightbarTransitionAttr}
+      data-apsis-onboarding-open={onboardingCardOpen ? 'true' : undefined}
       data-apsis-rightbar-transition-phase={isAtlasPosture ? undefined : activeFsTransition?.phase}
       data-apsis-suppress-room-transition={
         !isAtlasPosture && suppressRoomLayoutTransition ? 'true' : undefined

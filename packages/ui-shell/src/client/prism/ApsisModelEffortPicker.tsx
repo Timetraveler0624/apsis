@@ -20,6 +20,7 @@ import {
   type ShellTranslate,
 } from '../i18n.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
+import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import {
   fuzzyMatchModelQuery,
@@ -227,6 +228,10 @@ export interface ApsisModelEffortPickerProps {
   ) => ReactNode
   readonly isDetailPaneAllowed?: (paneKey: string) => boolean
   readonly storage?: MinimalModelEffortStorage | null
+  /** True when zero usable models are configured across the host (replaces stale unroutable model name). */
+  readonly needsModelSetup?: boolean
+  /** Invoked when clicking the trigger in zero-model state to reveal the onboarding setup card. */
+  readonly onRequestModelSetup?: () => void
   readonly t?: ShellTranslate
   readonly className?: string
 }
@@ -261,6 +266,8 @@ export function ApsisModelEffortPicker({
   renderDetailPane,
   isDetailPaneAllowed,
   storage,
+  needsModelSetup = false,
+  onRequestModelSetup,
   t: providedT,
   className,
 }: ApsisModelEffortPickerProps): ReactNode {
@@ -949,10 +956,19 @@ export function ApsisModelEffortPicker({
     [locked, efforts.length, commitEffortIndex],
   )
 
-  const triggerShortName = selectedEntry?.model.name ?? current?.model ?? t('model.searchPlaceholder')
+  const isUnconfiguredModel = Boolean(needsModelSetup && !selectedEntry && groups.length === 0)
+  const triggerShortName = isUnconfiguredModel
+    ? t('onboarding.picker.setup')
+    : (selectedEntry?.model.name ?? current?.model ?? t('model.searchPlaceholder'))
   const backLabel = t('model.detail.back')
   const sliderPercent = ratioForHysteresisIndex(displayedEffortIndex, efforts.length) * 100
-  const triggerClass = className ? `${styles.trigger} ${className}` : styles.trigger
+  const triggerClass = [
+    styles.trigger,
+    isUnconfiguredModel ? styles.triggerUnconfigured : '',
+    className ?? '',
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   return (
     <span className={styles.pickerAnchorWrap}>
@@ -981,21 +997,31 @@ export function ApsisModelEffortPicker({
         type="button"
         className={triggerClass}
         data-apsis-model-picker="true"
+        data-apsis-model-unconfigured={isUnconfiguredModel ? 'true' : undefined}
         data-has-effort={showEffortInTrigger ? 'true' : 'false'}
         data-status={status}
-        aria-haspopup="menu"
-        aria-expanded={open}
+        title={isUnconfiguredModel ? t('onboarding.picker.setupTitle') : undefined}
+        aria-haspopup={isUnconfiguredModel && onRequestModelSetup ? 'dialog' : 'menu'}
+        aria-expanded={isUnconfiguredModel && onRequestModelSetup ? false : open}
         aria-controls={open ? popoverId : undefined}
         aria-busy={busy}
-        disabled={locked}
-        onClick={() => setOpen(v => !v)}
+        disabled={locked && !isUnconfiguredModel}
+        onClick={() => {
+          if (isUnconfiguredModel && onRequestModelSetup) {
+            setOpen(false)
+            onRequestModelSetup()
+            return
+          }
+          setOpen(v => !v)
+        }}
       >
+        {isUnconfiguredModel ? <span className={styles.setupDot} aria-hidden="true" /> : null}
         <span className={styles.modelShort}>
-          {selectedEntry && renderModelLabel
+          {!isUnconfiguredModel && selectedEntry && renderModelLabel
             ? renderModelLabel(selectedEntry.group, selectedEntry.model, 'trigger', true)
             : triggerShortName}
         </span>
-        {showEffortInTrigger ? (
+        {!isUnconfiguredModel && showEffortInTrigger ? (
           <>
             <span className={styles.effortSep} aria-hidden="true">
               ·
@@ -1005,7 +1031,7 @@ export function ApsisModelEffortPicker({
             </span>
           </>
         ) : null}
-        {CHEVRON_ICON}
+        {!isUnconfiguredModel ? CHEVRON_ICON : null}
       </button>
 
       <AnchoredPrismPopover
@@ -1282,6 +1308,7 @@ export interface ModelEffortSlotFactoryDeps {
   readonly teamDisableModalTagger?: TeamDisableModalTagger | null
   readonly onBridgedEntryError?: (slotKey: string, entryId: string, error: unknown) => void
   readonly storage?: MinimalModelEffortStorage | null
+  readonly onboardingController?: ApsisOnboardingController
 }
 
 const EMPTY_DIRECTORY_STATE: PrismModelDirectoryStateLike = Object.freeze({
@@ -1325,6 +1352,44 @@ export function createApsisModelEffortSlot(
       [directory],
     )
     const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+
+    const onboardingController = deps.onboardingController
+    const subscribeOnboarding = useCallback(
+      (listener: () => void) =>
+        onboardingController ? onboardingController.store.subscribe(listener) : NOOP_SUBSCRIBE(),
+      [onboardingController],
+    )
+    const getOnboardingSnapshot = useCallback(
+      () => (onboardingController ? onboardingController.store.getSnapshot() : null),
+      [onboardingController],
+    )
+    const onboardingState = useSyncExternalStore(
+      subscribeOnboarding,
+      getOnboardingSnapshot,
+      getOnboardingSnapshot,
+    )
+    const directoryHasModels = useMemo(
+      () => state.groups.some(group => group.models.length > 0),
+      [state.groups],
+    )
+    useEffect(() => {
+      if (!onboardingController?.reportDirectoryModels || !directory) return
+      if (directoryHasModels) {
+        onboardingController.reportDirectoryModels(true)
+      } else if (state.status === 'ready') {
+        onboardingController.reportDirectoryModels(false)
+      }
+    }, [onboardingController, directory, directoryHasModels, state.status])
+    useEffect(() => {
+      if (!onboardingController?.reportDirectoryModels) return
+      return () => {
+        onboardingController.reportDirectoryModels?.(null)
+      }
+    }, [onboardingController])
+    const needsModelSetup = Boolean(onboardingState?.needsModel)
+    const handleRequestModelSetup = useCallback(() => {
+      onboardingController?.requestSetup()
+    }, [onboardingController])
 
     const agentsSnapshot = storeHooks ? storeHooks.useAgents() : null
     const memorySnapshot = storeHooks ? storeHooks.useMemory() : null
@@ -1624,6 +1689,8 @@ export function createApsisModelEffortSlot(
         renderDetailPane={renderDetailPane}
         isDetailPaneAllowed={isDetailPaneAllowed}
         storage={deps.storage}
+        needsModelSetup={needsModelSetup}
+        onRequestModelSetup={onboardingController ? handleRequestModelSetup : undefined}
         t={t}
       />
     )

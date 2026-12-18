@@ -1027,6 +1027,31 @@
   --apsis-files-popover-fill:        color-mix(in srgb, var(--apsis-surface-2) 88%, var(--apsis-p-shade) 12%);
   --apsis-files-popover-filter:      blur(14px) saturate(1.22);
   --apsis-scrollbar-size:            6px;
+
+  /* ── UX-1 首次开箱模型引导浮卡与左轨收缩入口（纯 GPU 合成飞行层不含 backdrop-filter）── */
+  --apsis-onboarding-card-w:         min(508px, calc(100vw - 128px));
+  --apsis-onboarding-card-pad:       22px 24px 18px;
+  --apsis-onboarding-card-radius:    18px;
+  --apsis-onboarding-stage-veil:     radial-gradient(58% 54% at 50% 48%, color-mix(in srgb, var(--apsis-p-base) 38%, transparent) 0%, color-mix(in srgb, var(--apsis-p-base) 16%, transparent) 62%, transparent 100%);
+  --apsis-onboarding-card-fill:      linear-gradient(166deg, color-mix(in srgb, var(--apsis-p-tint-raised) 64%, transparent) 0%, color-mix(in srgb, var(--apsis-p-base) 76%, transparent) 100%);
+  --apsis-onboarding-card-filter:    blur(24px) saturate(1.42) brightness(1.04);
+  --apsis-onboarding-card-shadow:    var(--apsis-glass-highlight), 0 24px 64px color-mix(in srgb, var(--apsis-p-shade) 48%, transparent), 0 0 0 1px color-mix(in srgb, var(--apsis-p-light) 12%, transparent);
+  --apsis-onboarding-ghost-fill:     radial-gradient(65% 65% at 30% 25%, color-mix(in srgb, var(--apsis-warm) 36%, transparent) 0%, color-mix(in srgb, var(--apsis-surface-2) 88%, var(--apsis-p-warm) 12%) 100%);
+  --apsis-onboarding-ghost-border:   color-mix(in srgb, var(--apsis-warm) 68%, var(--apsis-p-light) 26%);
+  --apsis-onboarding-ghost-shadow:   0 14px 36px color-mix(in srgb, var(--apsis-p-shade) 42%, transparent), 0 0 28px color-mix(in srgb, var(--apsis-warm) 38%, transparent);
+  --apsis-onboarding-landing-ring:   color-mix(in srgb, var(--apsis-warm) 78%, var(--apsis-p-light) 18%);
+  --apsis-onboarding-row-fill:       color-mix(in srgb, var(--apsis-p-light) 4.5%, color-mix(in srgb, var(--apsis-p-tint) 28%, transparent));
+  --apsis-onboarding-warm-pill-bg:   color-mix(in srgb, var(--apsis-warm) 15%, transparent);
+  --apsis-onboarding-warm-pill-hover: color-mix(in srgb, var(--apsis-warm) 23%, transparent);
+  --apsis-onboarding-warm-ring:      color-mix(in srgb, var(--apsis-warm) 42%, transparent);
+  --apsis-onboarding-warm-glow:      0 0 16px color-mix(in srgb, var(--apsis-warm) 32%, transparent);
+  --apsis-onboarding-primary-bg:     var(--apsis-warm);
+  --apsis-onboarding-primary-hover:  color-mix(in srgb, var(--apsis-warm) 88%, var(--apsis-p-light) 12%);
+  --apsis-onboarding-primary-ink:    var(--apsis-p-on-warm);
+  --apsis-onboarding-chip-pad:       6px 12px;
+  --apsis-onboarding-input-h:        38px;
+  --apsis-onboarding-flight-dur:     300ms;
+  --apsis-onboarding-land-dur:       240ms;
 }
 
 /* Electron 无边框沉浸顶栏（W-04）：仅在桌面无边框非全屏下激活 36px 顶部透明安全带，

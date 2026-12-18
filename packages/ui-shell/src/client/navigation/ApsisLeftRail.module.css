@@ -134,6 +134,36 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  /* ── Prominent zero-model setup dock at top of rail (UX-1) ── */
+  .setupModelBtn {
+    color: var(--apsis-warm);
+    background: var(--apsis-onboarding-warm-pill-bg);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-onboarding-warm-ring);
+  }
+
+  .setupModelBtn:hover {
+    color: var(--apsis-warm);
+    background: var(--apsis-onboarding-warm-pill-hover);
+  }
+
+  .setupModelBtnDocked {
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) var(--apsis-onboarding-warm-ring),
+      var(--apsis-onboarding-warm-glow);
+  }
+
+  .setupModelDot {
+    position: absolute;
+    top: var(--apsis-space-1);
+    right: var(--apsis-space-1);
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    box-shadow: var(--apsis-onboarding-warm-glow);
+    pointer-events: none;
+  }
+
   .iconSvg {
     width: var(--apsis-rail-icon);
     height: var(--apsis-rail-icon);

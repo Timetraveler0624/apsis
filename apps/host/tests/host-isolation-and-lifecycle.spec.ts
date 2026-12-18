@@ -19,6 +19,7 @@ import {
   applyIsolatedEnvironment,
   assertNotUpstreamDshHome,
   bootApsisHost,
+  isAmbientLlmEnvKey,
   resolveBootedHostEndpoints,
   resolveCanonicalPath,
   resolveDeepSeekDesktopPlatform,
@@ -1350,6 +1351,128 @@ describe('Host-level physical $DSH_HOME lock & startup failure disposal (Codex #
     } finally {
       rmSync(aliasParent, { recursive: true, force: true })
       rmSync(realHome, { recursive: true, force: true })
+    }
+  })
+
+  it('reclaims stale locks on PID reuse, bootId change, and same-PID crash while staying immune to clock jumps and probe errors', () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'apsis-pid-reuse-'))
+    const lockPath = join(resolveCanonicalPath(homeDir), HOST_HOME_LOCK_FILENAME)
+    // Use parent PID (guaranteed alive & distinct from process.pid) to simulate a living PID owned by another process.
+    const otherLivePid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : process.pid
+
+    try {
+      // 1. Stale lock whose PID happened to be recycled onto the CURRENT process (token not held by us) -> reclaimed
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          token: 'pre-crash-same-pid-tok',
+          mode: 'dev',
+          startedAt: '2026-12-18T06:00:00.000Z',
+          execName: 'node.exe',
+        }),
+        'utf8',
+      )
+      const reclaimedSamePid = acquireHostHomeLock(homeDir, { mode: 'dev' })
+      try {
+        expect(reclaimedSamePid.pid).toBe(process.pid)
+        // While THIS process genuinely holds the lock, re-entry MUST be rejected
+        expect(() => acquireHostHomeLock(homeDir, { mode: 'dev' })).toThrow(ApsisHostHomeLockError)
+      } finally {
+        reclaimedSamePid.release()
+      }
+
+      if (otherLivePid !== process.pid) {
+        // 2. Kernel bootId mismatch (true OS reboot on Linux) -> reclaimed even if PID is alive
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: otherLivePid,
+            token: 'pre-reboot-bootid-tok',
+            mode: 'dev',
+            startedAt: '2026-12-18T06:00:00.000Z',
+            execName: 'node.exe',
+            bootId: 'boot-old-uuid',
+          }),
+          'utf8',
+        )
+        const reclaimedBootId = acquireHostHomeLock(homeDir, {
+          mode: 'dev',
+          getSystemBootId: () => 'boot-new-uuid',
+          inspectProcess: () => ({ kind: 'running', execName: 'node.exe' }),
+        })
+        try {
+          expect(reclaimedBootId.pid).toBe(process.pid)
+        } finally {
+          reclaimedBootId.release()
+        }
+
+        // 3. Same-boot lock whose PID now belongs to an unrelated OS service (e.g. audiodg.exe) -> reclaimed
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: otherLivePid,
+            token: 'recycled-pid-tok',
+            mode: 'dev',
+            startedAt: '2026-12-18T07:30:00.000Z',
+            execName: 'node.exe',
+          }),
+          'utf8',
+        )
+        const reclaimedService = acquireHostHomeLock(homeDir, {
+          mode: 'dev',
+          inspectProcess: () => ({ kind: 'running', execName: 'audiodg.exe' }),
+        })
+        try {
+          expect(reclaimedService.pid).toBe(process.pid)
+        } finally {
+          reclaimedService.release()
+        }
+
+        // 4. Live Node holder stays protected even if startedAt is far in the past (wall clock jumped forward)
+        //    OR when inspectProcess returns `unknown` / `not-found` while kill(pid, 0) confirms liveness
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: otherLivePid,
+            token: 'live-node-clock-jump-tok',
+            mode: 'dev',
+            startedAt: '2020-01-01T00:00:00.000Z',
+            execName: 'node.exe',
+          }),
+          'utf8',
+        )
+        expect(() =>
+          acquireHostHomeLock(homeDir, {
+            mode: 'dev',
+            inspectProcess: () => ({ kind: 'running', execName: 'node.exe' }),
+          }),
+        ).toThrow(ApsisHostHomeLockError)
+        expect(() =>
+          acquireHostHomeLock(homeDir, {
+            mode: 'dev',
+            inspectProcess: () => ({ kind: 'unknown' }),
+          }),
+        ).toThrow(ApsisHostHomeLockError)
+        expect(() =>
+          acquireHostHomeLock(homeDir, {
+            mode: 'dev',
+            inspectProcess: () => ({ kind: 'not-found' }),
+          }),
+        ).toThrow(ApsisHostHomeLockError)
+      }
+
+      // 5. Clean mode ambient LLM env key classifier covers provider credentials without touching host/system vars
+      expect(isAmbientLlmEnvKey('OPENROUTER_API_KEY')).toBe(true)
+      expect(isAmbientLlmEnvKey('OPENAI_API_KEY')).toBe(true)
+      expect(isAmbientLlmEnvKey('ANTHROPIC_API_KEY')).toBe(true)
+      expect(isAmbientLlmEnvKey('GEMINI_API_KEY')).toBe(true)
+      expect(isAmbientLlmEnvKey('DEEPSEEK_API_KEY')).toBe(true)
+      expect(isAmbientLlmEnvKey('PATH')).toBe(false)
+      expect(isAmbientLlmEnvKey('DSH_HOME')).toBe(false)
+      expect(isAmbientLlmEnvKey('APSIS_DESKTOP_SHELL')).toBe(false)
+    } finally {
+      rmSync(homeDir, { recursive: true, force: true })
     }
   })
 

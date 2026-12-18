@@ -71,6 +71,7 @@ import {
   type EdgeOutlineTurnItem,
   type InkFadeController,
 } from '../prism/index.js'
+import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import {
   resolveShellGeometry,
   type ApsisLayoutStore,
@@ -580,6 +581,8 @@ export interface UseSpatialShellBridgeOptions {
   ) => ReactNode
   /** Shared persistent draft store (`W-10`) powering session drawer pencil indicators & delete cleanup. */
   readonly draftStore?: ApsisDraftStore
+  /** Zero-model onboarding controller powering the collapsible left-rail setup badge (UX-1). */
+  readonly onboardingController?: ApsisOnboardingController
   readonly t: ShellTranslate
 }
 
@@ -678,6 +681,7 @@ export function useSpatialShellBridge({
   atlasMinimizeBridge,
   renderWorkshopPanelIcon,
   draftStore,
+  onboardingController,
   t,
 }: UseSpatialShellBridgeOptions): SpatialShellBridgeResult {
   const getClients = useCallback(() => readApsisClients(ctx), [ctx])
@@ -2513,6 +2517,24 @@ export function useSpatialShellBridge({
     setDoneFlashActive(false)
   }, [])
 
+  const onboardingState = useOptionalObservable(onboardingController?.store)
+  const showModelSetupInRail = Boolean(onboardingState?.needsModel)
+  const modelSetupOpen = Boolean(
+    onboardingState?.needsModel &&
+      onboardingState.presentation === 'open' &&
+      posture !== 'page' &&
+      posture !== 'atlas',
+  )
+  const handleSelectModelSetup = useCallback(() => {
+    if (!onboardingController) return
+    if (posture === 'page' || posture === 'atlas') {
+      handleSelectHome()
+      onboardingController.open()
+      return
+    }
+    onboardingController.toggle()
+  }, [onboardingController, posture, handleSelectHome])
+
   const railContent = useMemo(
     () => (
       <ApsisLeftRail
@@ -2521,6 +2543,9 @@ export function useSpatialShellBridge({
         drawerOpen={effectiveDrawerPinnedInFlow || floatingDrawerOpen}
         workshopPanels={workshopPanels}
         activeWorkshopPanelId={isWorkshopHostPanel(activePanelId) ? activePanelId : null}
+        showModelSetup={showModelSetupInRail}
+        modelSetupOpen={modelSetupOpen}
+        onSelectModelSetup={showModelSetupInRail ? handleSelectModelSetup : undefined}
         onSelectHome={handleSelectHome}
         onSelectAtlas={handleSelectAtlas}
         onSelectCharacter={handleSelectCharacter}
@@ -2543,6 +2568,9 @@ export function useSpatialShellBridge({
       floatingDrawerOpen,
       workshopPanels,
       activePanelId,
+      showModelSetupInRail,
+      modelSetupOpen,
+      handleSelectModelSetup,
       handleSelectHome,
       handleSelectAtlas,
       handleSelectCharacter,

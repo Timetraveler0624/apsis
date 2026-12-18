@@ -169,6 +169,11 @@ export interface ComposerSlotRuntimeProps {
   readonly t?: (key: string, params?: Record<string, unknown>) => string
 }
 
+export interface ComposerModelSetupGate {
+  readonly needsSetup: () => boolean
+  readonly requestSetup: () => void
+}
+
 export interface ComposerDraftBridgeDeps {
   readonly draftStore: ApsisDraftStore
   readonly ctx?: ApsisServiceLookupLike
@@ -851,6 +856,7 @@ function ApsisComposerDraftSync({
 export function createApsisComposerFxBridge(
   resolveT: (slotT?: (key: string, params?: Record<string, unknown>) => string) => ShellTranslate,
   draftDeps?: ComposerDraftBridgeDeps,
+  modelSetupGate?: ComposerModelSetupGate,
 ): (props: ComposerSlotRuntimeProps) => ReactNode {
   function ApsisComposerFxBridgeInner(props: ComposerSlotRuntimeProps): ReactNode {
     const t = resolveT(props.t)
@@ -940,6 +946,8 @@ export function createApsisComposerFxBridge(
     buttonModeRef.current = buttonMode
     const nativeDisabledRef = useRef<boolean>(nativeBtnState.disabled)
     nativeDisabledRef.current = nativeBtnState.disabled
+    const draftTextRef = useRef<string>(draft)
+    draftTextRef.current = draft
 
     const fxStage = useMemo(
       () =>
@@ -1065,7 +1073,18 @@ export function createApsisComposerFxBridge(
       event.preventDefault()
     }, [])
 
+    const isSlashCommandDraft = (raw: string): boolean =>
+      /^\/[a-zA-Z][\w-]*(?:\s|$)/u.test(raw.trimStart())
+
     const dispatchSendWithMemoryGate = useCallback(() => {
+      if (
+        buttonModeRef.current === 'send' &&
+        modelSetupGate?.needsSetup() &&
+        !isSlashCommandDraft(draftTextRef.current)
+      ) {
+        modelSetupGate.requestSetup()
+        return
+      }
       const targetSessionId = activeSessionIdRef.current
       if (!hasPendingSessionMemorySwitch(targetSessionId)) {
         const currentSendBtn = sendBtnRef.current
@@ -1096,6 +1115,11 @@ export function createApsisComposerFxBridge(
           if (draftSignatureRef.current !== expectedDraftSignature) return
           // Abort if the primary button flipped away from 'send' (e.g. to 'stop') or became disabled.
           if (buttonModeRef.current !== expectedMode || nativeDisabledRef.current) return
+          // Re-check zero-model gate after async memory-switch wait so deleting models mid-wait cannot bypass onboarding.
+          if (modelSetupGate?.needsSetup() && !isSlashCommandDraft(draftTextRef.current)) {
+            modelSetupGate.requestSetup()
+            return
+          }
           const currentSendBtn = sendBtnRef.current
           if (!currentSendBtn || currentSendBtn.disabled) return
           if (
@@ -1144,6 +1168,15 @@ export function createApsisComposerFxBridge(
           return
         }
         if (buttonModeRef.current !== 'send' || nativeDisabledRef.current) return
+        if (
+          modelSetupGate?.needsSetup() &&
+          !isSlashCommandDraft(draftTextRef.current)
+        ) {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          modelSetupGate.requestSetup()
+          return
+        }
         const sid = activeSessionIdRef.current
         if (!hasPendingSessionMemorySwitch(sid) && !waitingForMemoryRef.current) return
         event.preventDefault()

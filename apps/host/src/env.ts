@@ -15,6 +15,82 @@ export const DEFAULT_APSIS_PROD_PORT = 3181
 /** Environment variable indicating the Host is running under `@apsis-ai/desktop`. */
 export const APSIS_DESKTOP_SHELL_ENV = 'APSIS_DESKTOP_SHELL'
 
+/** Opt-out flag keeping ambient host LLM env vars in `--mode clean` sandboxes when explicitly desired. */
+export const APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV = 'APSIS_CLEAN_KEEP_ENV'
+
+const AMBIENT_LLM_ENV_EXACT = new Set<string>([
+  'AI_GATEWAY_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_FEDERATION_RULE_ID',
+  'ANTHROPIC_IDENTITY_TOKEN_FILE',
+  'ANTHROPIC_OAUTH_TOKEN',
+  'ANTHROPIC_ORGANIZATION_ID',
+  'ANTHROPIC_SERVICE_ACCOUNT_ID',
+  'ANTHROPIC_WORKSPACE_ID',
+  'ANT_LING_API_KEY',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'AZURE_OPENAI_API_KEY',
+  'AZURE_OPENAI_BASE_URL',
+  'AZURE_OPENAI_RESOURCE_NAME',
+  'BASETEN_API_KEY',
+  'CEREBRAS_API_KEY',
+  'CLOUDFLARE_API_KEY',
+  'COHERE_API_KEY',
+  'COPILOT_GITHUB_TOKEN',
+  'DASHSCOPE_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'DEEPSEEK_BASE_URL',
+  'FIREWORKS_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GOOGLE_CLOUD_API_KEY',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'GROQ_API_KEY',
+  'HF_TOKEN',
+  'KIMI_API_KEY',
+  'META_API_KEY',
+  'MINIMAX_API_KEY',
+  'MINIMAX_CN_API_KEY',
+  'MISTRAL_API_KEY',
+  'MOONSHOT_API_KEY',
+  'NVIDIA_API_KEY',
+  'OLLAMA_API_KEY',
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'OPENCODE_API_KEY',
+  'OPENROUTER_API_KEY',
+  'PERPLEXITY_API_KEY',
+  'QWEN_TOKEN_PLAN_API_KEY',
+  'QWEN_TOKEN_PLAN_CN_API_KEY',
+  'QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY',
+  'QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY',
+  'QWEN_TOKEN_PLAN_TEAM_API_KEY',
+  'QWEN_TOKEN_PLAN_TEAM_CN_API_KEY',
+  'RADIUS_API_KEY',
+  'SILICONFLOW_API_KEY',
+  'TOGETHER_API_KEY',
+  'TYPESAFE_API_KEY',
+  'XAI_API_KEY',
+  'XIAOMI_API_KEY',
+  'XIAOMI_TOKEN_PLAN_AMS_API_KEY',
+  'XIAOMI_TOKEN_PLAN_CN_API_KEY',
+  'XIAOMI_TOKEN_PLAN_SGP_API_KEY',
+  'ZAI_API_KEY',
+  'ZAI_CODING_CN_API_KEY',
+  'ZHIPU_API_KEY',
+])
+
+/**
+ * Returns `true` when `envKey` is a well-known ambient LLM provider credential or endpoint
+ * variable that would contaminate a fresh `--mode clean` zero-config onboarding sandbox.
+ */
+export function isAmbientLlmEnvKey(envKey: string): boolean {
+  const upper = envKey.trim().toUpperCase()
+  if (!upper || upper.startsWith('APSIS_') || upper.startsWith('DSH_')) return false
+  return AMBIENT_LLM_ENV_EXACT.has(upper)
+}
+
 export function isApsisHostMode(value: unknown): value is ApsisHostMode {
   return value === 'prod' || value === 'dev' || value === 'clean' || value === 'custom'
 }

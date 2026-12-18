@@ -46,6 +46,25 @@
     outline-offset: var(--apsis-focus-ring-offset);
   }
 
+  .triggerUnconfigured {
+    background: var(--apsis-onboarding-warm-pill-bg);
+    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-onboarding-warm-ring);
+    color: var(--apsis-warm);
+  }
+
+  .triggerUnconfigured:hover:not(:disabled) {
+    background: var(--apsis-onboarding-warm-pill-hover);
+    color: var(--apsis-warm);
+  }
+
+  .setupDot {
+    width: var(--apsis-warm-dot);
+    height: var(--apsis-warm-dot);
+    border-radius: var(--apsis-radius-full);
+    background: var(--apsis-warm);
+    flex: none;
+  }
+
   .modelShort {
     overflow: hidden;
     text-overflow: ellipsis;

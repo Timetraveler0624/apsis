@@ -37,6 +37,12 @@ export interface ApsisLeftRailProps {
   readonly workshopPanels?: readonly WorkshopPanelItem[]
   /** Currently active Workshop full-page panel ID (used for active state inside the hover card). */
   readonly activeWorkshopPanelId?: string | null
+  /** Show prominent warm-champagne model setup entry at the top of the rail when 0 usable models exist. */
+  readonly showModelSetup?: boolean
+  /** Whether the onboarding model setup card is currently expanded (softens the rail badge highlight). */
+  readonly modelSetupOpen?: boolean
+  /** Re-open (or toggle) the onboarding model setup card from the left rail. */
+  readonly onSelectModelSetup?: () => void
   readonly onSelectHome?: () => void
   readonly onSelectAtlas?: () => void
   /** Clicking a character jumps straight to their latest session (or toggles drawer when already focused). */
@@ -82,6 +88,12 @@ function isImageAvatar(avatar: string | undefined): boolean {
 function avatarGlyph(displayName: string, avatar?: string): string {
   return formatSingleAvatarInitial(displayName, avatar)
 }
+
+const MODEL_SETUP_ICON = (
+  <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
+    <path d="M12 3.5 14.1 9.4 20 11.5l-5.9 2.1L12 19.5l-2.1-5.9L4 11.5l5.9-2.1L12 3.5Z" />
+  </svg>
+)
 
 const NEW_SESSION_PLUS_ICON = (
   <svg viewBox="0 0 24 24" className={css.iconSvg} aria-hidden="true">
@@ -154,6 +166,9 @@ export function ApsisLeftRail({
   drawerOpen = false,
   workshopPanels,
   activeWorkshopPanelId = null,
+  showModelSetup = false,
+  modelSetupOpen = false,
+  onSelectModelSetup,
   onSelectHome,
   onSelectAtlas,
   onSelectCharacter,
@@ -298,7 +313,7 @@ export function ApsisLeftRail({
     } else if (indicatorEl) {
       indicatorEl.style.transform = ''
     }
-  }, [activeId, characters.length, showLounge, showWorkshop])
+  }, [activeId, characters.length, showLounge, showWorkshop, showModelSetup])
 
   useEffect(() => {
     return () => {
@@ -307,7 +322,9 @@ export function ApsisLeftRail({
   }, [])
 
   const orderedIds = useMemo<readonly string[]>(() => {
-    const list: string[] = ['home', 'atlas']
+    const list: string[] = []
+    if (showModelSetup) list.push('setup-model')
+    list.push('home', 'atlas')
     for (const ch of characters) {
       list.push(`character:${ch.agentId}`)
     }
@@ -315,7 +332,7 @@ export function ApsisLeftRail({
     if (showWorkshop) list.push('workshop')
     list.push('memory', 'settings')
     return list
-  }, [characters, showLounge, showWorkshop])
+  }, [showModelSetup, characters, showLounge, showWorkshop])
 
   const handleKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -430,6 +447,31 @@ export function ApsisLeftRail({
         aria-hidden="true"
         style={indicatorTop !== null ? { top: `${indicatorTop}px` } : undefined}
       />
+
+      {/* Prominent zero-model setup dock (only visible while 0 usable models are configured) */}
+      {showModelSetup && (
+        <button
+          ref={setButtonRef('setup-model')}
+          type="button"
+          className={cx(
+            css.railBtn,
+            css.setupModelBtn,
+            !modelSetupOpen && css.setupModelBtnDocked,
+          )}
+          data-apsis-rail-id="setup-model"
+          data-apsis-setup-open={modelSetupOpen ? 'true' : 'false'}
+          aria-label={t('onboarding.rail.tooltip')}
+          aria-expanded={modelSetupOpen}
+          title={t('onboarding.rail.tooltip')}
+          onClick={() => {
+            closeWorkshopCardImmediate()
+            onSelectModelSetup?.()
+          }}
+        >
+          {MODEL_SETUP_ICON}
+          {!modelSetupOpen && <span className={css.setupModelDot} aria-hidden="true" />}
+        </button>
+      )}
 
       {/* Top zone: New Session (+) & Atlas seam */}
       <button

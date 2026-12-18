@@ -2212,4 +2212,149 @@ describe('settings-adapters (mock scenarios & resilient live adapter)', () => {
     await hangingRefresh
     await expect(adapter.browser.updateField('enabled', false)).rejects.toThrow(/disposed/i)
   })
+
+  it('re-fetches models and catalog automatically when remote.llm/settings/session register late via internal/service', async () => {
+    const services = new Map<string, unknown>()
+    const serviceListeners = new Set<() => void>()
+    const lateCtx = {
+      get: (name: string) => services.get(name),
+      on: (event: string, listener: () => void) => {
+        if (event === 'internal/service') {
+          serviceListeners.add(listener)
+          return () => {
+            serviceListeners.delete(listener)
+          }
+        }
+        return () => {}
+      },
+    } as unknown as LiveSettingsContextLike
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: lateCtx,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    // Initial load before any remote service is injected -> gracefully settles empty
+    await adapter.models.load()
+    expect(adapter.models.state.getSnapshot().providers).toEqual([])
+    expect(adapter.models.state.getSnapshot().writable).toBe(false)
+
+    // Stage 1: remote.llm + remote.settings arrive, remote.session is still pending
+    services.set('remote.llm', {
+      listProviders: vi.fn(async () => ({ ok: true as const, value: [] })),
+      listConfigurableProviders: vi.fn(async () => ({
+        ok: true as const,
+        value: [
+          {
+            provider: 'openai',
+            displayName: 'OpenAI',
+            settingsNs: 'llm-pi-ai',
+            settingsPath: ['providers', 'openai'],
+            nativeAuth: { env: ['OPENAI_API_KEY'] },
+          },
+        ],
+      })),
+    })
+    services.set('remote.settings', {
+      describe: vi.fn(async () => ({
+        ok: true as const,
+        value: { writable: true, namespaces: [] },
+      })),
+    })
+    for (const fn of serviceListeners) fn()
+    await vi.waitFor(() => {
+      expect(adapter.models.state.getSnapshot().writable).toBe(true)
+      expect(adapter.models.state.getSnapshot().providers).toHaveLength(1)
+    })
+
+    // Stage 2: remote.session arrives slightly later -> automatically refreshes catalogGroups
+    services.set('remote.session', {
+      modelCatalog: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          groups: [
+            {
+              id: 'deepseek-account',
+              name: 'DeepSeek Account',
+              models: [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' }],
+            },
+          ],
+        },
+      })),
+    })
+    for (const fn of serviceListeners) fn()
+    await vi.waitFor(() => {
+      expect(adapter.models.state.getSnapshot().catalogGroups).toHaveLength(1)
+      expect(adapter.models.state.getSnapshot().catalogGroups[0]?.id).toBe('deepseek-account')
+      expect(adapter.models.state.getSnapshot().catalogLoaded).toBe(true)
+    })
+
+    adapter.dispose()
+  })
+
+  it('queues a follow-up reload when remote.session registers mid-flight during initial loadModels (#5)', async () => {
+    const services = new Map<string, unknown>()
+    const serviceListeners = new Set<() => void>()
+    let resolveDescribe!: (val: { ok: true; value: { writable: true; namespaces: [] } }) => void
+    services.set('remote.llm', {
+      listProviders: vi.fn(async () => ({ ok: true as const, value: [] })),
+      listConfigurableProviders: vi.fn(async () => ({ ok: true as const, value: [] })),
+    })
+    services.set('remote.settings', {
+      describe: vi
+        .fn()
+        .mockImplementationOnce(
+          () =>
+            new Promise(r => {
+              resolveDescribe = r
+            }),
+        )
+        .mockImplementation(async () => ({
+          ok: true as const,
+          value: { writable: true, namespaces: [] },
+        })),
+    })
+
+    const adapter = createLiveSettingsAdapter({
+      ctx: {
+        get: (name: string) => services.get(name),
+        on: (event: string, listener: () => void) => {
+          if (event === 'internal/service') {
+            serviceListeners.add(listener)
+            return () => {
+              serviceListeners.delete(listener)
+            }
+          }
+          return () => {}
+        },
+      } as unknown as LiveSettingsContextLike,
+      appearanceStore: createAppearanceStore({ storage: null, doc: null }),
+    })
+
+    // Start first load while remote.session is still missing
+    const firstLoad = adapter.models.load()
+    expect(adapter.models.state.getSnapshot().status).toBe('loading')
+
+    // Inject remote.session WHILE firstLoad is still in flight
+    const modelCatalogSpy = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        groups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5' }] }],
+      },
+    }))
+    services.set('remote.session', { modelCatalog: modelCatalogSpy })
+    for (const fn of serviceListeners) fn()
+
+    // Finish first load -> queued reload must immediately fire and fetch modelCatalog!
+    resolveDescribe({ ok: true, value: { writable: true, namespaces: [] } })
+    await firstLoad
+
+    await vi.waitFor(() => {
+      expect(modelCatalogSpy).toHaveBeenCalledTimes(1)
+      expect(adapter.models.state.getSnapshot().catalogGroups).toHaveLength(1)
+      expect(adapter.models.state.getSnapshot().catalogLoaded).toBe(true)
+    })
+
+    adapter.dispose()
+  })
 })

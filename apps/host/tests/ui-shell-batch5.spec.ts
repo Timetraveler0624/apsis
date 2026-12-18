@@ -859,8 +859,17 @@ describe('Phase 4 Batch 5 — Live Memory & Agent Profiles Page, Avatar Security
             { timeout: 12_000 },
           )
 
-          // Switch back to Rain Window Home, select `e2e-nova` if needed, and verify custom `homeGreeting`
+          // Switch back to Rain Window Home, collapse zero-model onboarding card if shown,
+          // select `e2e-nova` if needed, and verify custom `homeGreeting`
           await page.locator('[data-apsis-rail-id="home"]').first().click()
+          const onboardingCollapseBtn = page.locator('[data-apsis-onboarding-collapse="true"]').first()
+          if (await onboardingCollapseBtn.isVisible().catch(() => false)) {
+            await onboardingCollapseBtn.click()
+            await page
+              .locator('[data-apsis-model-onboarding="true"]')
+              .waitFor({ state: 'detached', timeout: 5_000 })
+              .catch(() => {})
+          }
           const novaHomeCard = page.locator('[data-apsis-home-char="e2e-nova"]').first()
           await novaHomeCard.waitFor({ state: 'visible', timeout: 12_000 })
           const isNovaSelected = await novaHomeCard.getAttribute('data-selected')

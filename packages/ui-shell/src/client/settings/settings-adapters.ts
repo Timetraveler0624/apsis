@@ -918,9 +918,14 @@ function softService<T>(
 
 function createSafeRemoteFacade(
   ctx: LiveSettingsContextLike,
-  rawRemote: RemoteLike | undefined,
+  initialRawRemote: RemoteLike | undefined,
 ): RemoteLike | undefined {
-  if (!rawRemote && typeof ctx.get !== 'function') return undefined
+  if (!initialRawRemote && typeof ctx.get !== 'function') return undefined
+
+  const resolveRawRemote = (): RemoteLike | undefined => {
+    if (initialRawRemote) return initialRawRemote
+    return softService<RemoteLike>(ctx, 'remote', 'remote')
+  }
 
   const readSub = <K extends keyof RemoteLike>(key: K): RemoteLike[K] => {
     try {
@@ -929,9 +934,10 @@ function createSafeRemoteFacade(
     } catch {
       // Ignore missing Cordis remote subservice.
     }
-    if (rawRemote) {
+    const currentRaw = resolveRawRemote()
+    if (currentRaw) {
       try {
-        return rawRemote[key]
+        return currentRaw[key]
       } catch {
         // Cordis 4 throws on uninjected remote.<subservice> proxy access.
       }
@@ -941,8 +947,9 @@ function createSafeRemoteFacade(
 
   return {
     get $on() {
+      const currentRaw = resolveRawRemote()
       const fn = readSub('$on')
-      return typeof fn === 'function' ? fn.bind(rawRemote) : undefined
+      return typeof fn === 'function' ? fn.bind(currentRaw) : undefined
     },
     get $host() {
       return readSub('$host')
@@ -1301,10 +1308,16 @@ export function createLiveSettingsAdapter(
   })
 
   let modelsLoadGeneration = 0
+  let modelsLoadRequested = false
+  let pendingModelsReload = false
+  let hasLoadedModelsFromRemote = false
+  let hasLoadedCatalogFromSession = false
   let latestNamespaces = new Map<string, SettingsNamespaceViewLike>()
 
   const loadModels = async (): Promise<void> => {
     if (disposed) return
+    modelsLoadRequested = true
+    pendingModelsReload = false
     const generation = ++modelsLoadGeneration
     modelsBox.update(prev => ({
       ...prev,
@@ -1496,6 +1509,10 @@ export function createLiveSettingsAdapter(
           }
         })
 
+      hasLoadedModelsFromRemote = true
+      if (catalogRes && catalogRes.ok) {
+        hasLoadedCatalogFromSession = true
+      }
       modelsBox.set({
         status: 'ready',
         writable: Boolean(settingsRes.value.writable),
@@ -1503,6 +1520,7 @@ export function createLiveSettingsAdapter(
         credentialError,
         providers,
         catalogGroups,
+        catalogLoaded: hasLoadedCatalogFromSession,
         auxiliarySlots: buildAuxiliarySlots(),
         protocolChoices: DEFAULT_PROTOCOL_CHOICES,
       })
@@ -1514,6 +1532,11 @@ export function createLiveSettingsAdapter(
         error: err instanceof Error ? err.message : String(err),
         auxiliarySlots: buildAuxiliarySlots(),
       }))
+    } finally {
+      if (!disposed && generation === modelsLoadGeneration && pendingModelsReload) {
+        pendingModelsReload = false
+        void loadModels()
+      }
     }
   }
 
@@ -1547,6 +1570,13 @@ export function createLiveSettingsAdapter(
     pushField('baseURL', patch.baseURL)
     pushField('api', patch.api)
     pushField('apiKeyEnv', patch.apiKeyEnv)
+    if (patch.allowUnauthenticated !== undefined) {
+      ops.push({
+        op: 'set',
+        path: [...basePath, 'allowUnauthenticated'],
+        value: patch.allowUnauthenticated,
+      })
+    }
     if (patch.models !== undefined) {
       ops.push({
         op: 'set',
@@ -1623,6 +1653,9 @@ export function createLiveSettingsAdapter(
       ...(config.baseURL?.trim() ? { baseURL: config.baseURL.trim() } : {}),
       // Omit `apiKeyEnv` when empty so keyless local providers (Ollama / vLLM / LM Studio) stay keyless.
       ...(explicitKeyEnv ? { apiKeyEnv: explicitKeyEnv } : {}),
+      ...(config.allowUnauthenticated !== undefined
+        ? { allowUnauthenticated: config.allowUnauthenticated }
+        : {}),
       models: config.models ? config.models.map(serializeProviderModel) : [],
       ...(config.headers ? { headers: config.headers } : {}),
     }
@@ -1754,23 +1787,69 @@ export function createLiveSettingsAdapter(
     }
   }
 
-  if (typeof remote?.$on === 'function') {
-    for (const eventName of [
-      'llm/adapters-updated',
-      'llm/models-updated',
-      'settings/document-updated',
-      'credentials/record-updated',
-      'credentials/reference-updated',
-    ]) {
-      cleanups.push(
-        remote.$on(eventName, () => {
-          if (!disposed && modelsBox.get().status !== 'idle') {
-            void loadModels()
-          }
-        }),
-      )
+  let remoteModelEventsBound = false
+  let connectionGenBound = false
+  let lastConnectionGenId: number | undefined
+  const rebindRemoteModelEvents = (): void => {
+    if (disposed) return
+    if (!remoteModelEventsBound && typeof remote?.$on === 'function') {
+      remoteModelEventsBound = true
+      for (const eventName of [
+        'llm/adapters-updated',
+        'llm/models-updated',
+        'settings/document-updated',
+        'credentials/record-updated',
+        'credentials/reference-updated',
+      ]) {
+        cleanups.push(
+          remote.$on(eventName, () => {
+            if (disposed || modelsBox.get().status === 'idle') return
+            if (modelsBox.get().status === 'loading') {
+              pendingModelsReload = true
+            } else {
+              void loadModels()
+            }
+          }),
+        )
+      }
+    }
+    if (!connectionGenBound) {
+      const connection = softService<{
+        readonly generation?: HostObservable<{ readonly id?: number } | null | undefined>
+      }>(ctx, 'connection')
+      if (connection?.generation && typeof connection.generation.subscribe === 'function') {
+        connectionGenBound = true
+        lastConnectionGenId = connection.generation.getSnapshot?.()?.id
+        cleanups.push(
+          connection.generation.subscribe(() => {
+            if (disposed) return
+            const nextId = connection.generation?.getSnapshot?.()?.id
+            if (nextId === lastConnectionGenId) return
+            lastConnectionGenId = nextId
+            if (nextId !== undefined && modelsLoadRequested) {
+              if (modelsBox.get().status === 'loading') {
+                pendingModelsReload = true
+              } else {
+                void loadModels()
+              }
+            }
+          }),
+        )
+      }
+    }
+    const needsInitialRemoteLoad = !hasLoadedModelsFromRemote && Boolean(remote?.llm && remote?.settings)
+    const needsSessionCatalogLoad =
+      !hasLoadedCatalogFromSession &&
+      Boolean(remote?.llm && remote?.settings && typeof remote?.session?.modelCatalog === 'function')
+    if (modelsLoadRequested && (needsInitialRemoteLoad || needsSessionCatalogLoad)) {
+      if (modelsBox.get().status === 'loading') {
+        pendingModelsReload = true
+      } else {
+        void loadModels()
+      }
     }
   }
+  rebindRemoteModelEvents()
 
   // -- Section 3: Web Search ------------------------------------------------
 
@@ -2168,6 +2247,7 @@ export function createLiveSettingsAdapter(
     bindClientStore('triggers', clients.triggers, syncTriggers)
     bindClientStore('agentProfile', clients.agentProfile, syncAgentProfile)
     rebindBrowserTopic()
+    rebindRemoteModelEvents()
   }
 
   rebindApsisClients()

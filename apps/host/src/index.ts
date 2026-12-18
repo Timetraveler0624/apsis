@@ -1,4 +1,5 @@
 export {
+  APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV,
   APSIS_DESKTOP_SHELL_ENV,
   DEFAULT_APSIS_DEV_PORT,
   DEFAULT_APSIS_PROD_PORT,
@@ -6,6 +7,7 @@ export {
   applyIsolatedEnvironment,
   assertNotUpstreamDshHome,
   commitIsolatedEnvironment,
+  isAmbientLlmEnvKey,
   isApsisHostMode,
   normalizeComparablePath,
   resolveCanonicalPath,
@@ -23,6 +25,7 @@ export {
   acquireHostHomeLock,
   type AcquireHostHomeLockOptions,
   type HostHomeLockHandle,
+  type ProcessIdentityProbeResult,
 } from './home-lock.js'
 
 export {

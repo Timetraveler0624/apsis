@@ -547,6 +547,35 @@ describe('security boundaries: discovery origin isolation, custom-relay auth iso
     expect(serializedAz).not.toContain('apsis-unauthenticated-sentinel')
     expect(serializedAz).not.toContain('az_stored_secret_MUST_NOT_LEAK')
     expect(serializedAz).not.toContain('az_ambient_secret_MUST_NOT_LEAK')
+
+    // Case 4 (UX-1 #4): Custom local provider (e.g. Ollama) with allowUnauthenticated: true
+    // and no apiKeyEnv streams cleanly without throwing `No API key for provider`
+    const ctxOllama = new Context()
+    cleanups.push(() => ctxOllama.fiber.dispose())
+    await ctxOllama.plugin(LlmRuntime)
+    await ctxOllama.plugin(LlmPi, {
+      providers: {
+        ollama: {
+          api: 'openai-completions',
+          baseURL: 'http://127.0.0.1:11434/v1',
+          allowUnauthenticated: true,
+          models: [{ id: 'qwen3:8b', name: 'qwen3:8b' }],
+        },
+      },
+    })
+    vi.stubGlobal('fetch', stubSseFetch('qwen3:8b'))
+    const preparedOllama = await ctxOllama.llm.prepareCall({ provider: 'ollama', model: 'qwen3:8b' })
+    let textOllama = ''
+    for await (const chunk of preparedOllama.stream({
+      ...preparedOllama.config,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hello ollama' }], source: { kind: 'user' } })],
+    })) {
+      if (chunk.type === 'text-delta') textOllama += chunk.text
+    }
+    expect(textOllama).toBe('hello-relay')
+    expect(observed.at(-1)!.url).toContain('http://127.0.0.1:11434/v1/')
+    expect(observed.at(-1)!.headers['authorization']).toBeUndefined()
+    expect(JSON.stringify(observed.at(-1))).not.toContain('apsis-unauthenticated-sentinel')
   })
 
   it('Codex #3: built-in provider overridden to a non-official relay origin never inherits official env/OAuth auth', async () => {

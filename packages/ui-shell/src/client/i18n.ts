@@ -1,3 +1,4 @@
+import { ONBOARDING_EN, ONBOARDING_ZH } from './onboarding/onboarding-i18n.js'
 import { MCP_SETTINGS_EN, MCP_SETTINGS_ZH } from './settings/mcp-i18n.js'
 
 export const APSIS_SHELL_LOCALE_NS = 'apsis.shell'
@@ -2097,6 +2098,7 @@ export const APSIS_SHELL_ZH = {
   'atlas.toast.locatedPlanet': '镜头已定位至对应会话行星',
   'atlas.toast.deleted': '已永久删除「{title}」及其独占记忆',
   ...MCP_SETTINGS_ZH,
+  ...ONBOARDING_ZH,
 } as const
 
 export type ApsisShellLocaleKey = keyof typeof APSIS_SHELL_ZH
@@ -4196,6 +4198,7 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'atlas.toast.locatedPlanet': 'Camera focused on session planet',
   'atlas.toast.deleted': 'Permanently deleted "{title}" and its exclusive memories',
   ...MCP_SETTINGS_EN,
+  ...ONBOARDING_EN,
 }
 
 export const APSIS_SHELL_LOCALES = {

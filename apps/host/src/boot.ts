@@ -7,8 +7,10 @@ import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { isMap, isSeq, parseDocument, type YAMLMap } from 'yaml'
 import {
+  APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV,
   APSIS_DESKTOP_SHELL_ENV,
   commitIsolatedEnvironment,
+  isAmbientLlmEnvKey,
   resolveDefaultPreferredPort,
   resolveIsolatedEnvironment,
   type ApsisHostMode,
@@ -32,6 +34,37 @@ export const APSIS_DEFAULT_BUNDLES = [
 /** Anchor pointing to `@apsis-ai/host/package.json` so runtime BFS discovers both `@deepseek-ai/*` and `@apsis-ai/*`. */
 export const HOST_INSTALL_ANCHOR = fileURLToPath(new URL('../package.json', import.meta.url))
 
+/** Ref-counted process-wide clean-mode ambient LLM env stripping so concurrent clean hosts do not prematurely restore keys. */
+let activeCleanEnvStripCount = 0
+const savedCleanAmbientLlmEnv = new Map<string, string>()
+
+function acquireCleanAmbientLlmEnvStrip(): () => void {
+  for (const key of Object.keys(process.env)) {
+    const value = process.env[key]
+    if (value !== undefined && isAmbientLlmEnvKey(key)) {
+      if (!savedCleanAmbientLlmEnv.has(key)) {
+        savedCleanAmbientLlmEnv.set(key, value)
+      }
+      delete process.env[key]
+    }
+  }
+  activeCleanEnvStripCount += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activeCleanEnvStripCount = Math.max(0, activeCleanEnvStripCount - 1)
+    if (activeCleanEnvStripCount === 0 && savedCleanAmbientLlmEnv.size > 0) {
+      for (const [key, previousValue] of savedCleanAmbientLlmEnv.entries()) {
+        if (process.env[key] === undefined) {
+          process.env[key] = previousValue
+        }
+      }
+      savedCleanAmbientLlmEnv.clear()
+    }
+  }
+}
+
 export interface BootApsisHostOptions {
   readonly mode?: ApsisHostMode
   readonly customHome?: string
@@ -44,6 +77,11 @@ export interface BootApsisHostOptions {
    * When omitted, inherits `process.env.APSIS_DESKTOP_SHELL`.
    */
   readonly desktopShell?: boolean
+  /**
+   * Keep ambient host LLM API key env vars (e.g. `OPENROUTER_API_KEY`) when running in `clean` mode.
+   * Defaults to `false` in `clean` mode so clean sandboxes faithfully mirror a brand-new machine.
+   */
+  readonly preserveAmbientLlmEnv?: boolean
   readonly patchFiles?: readonly string[]
 }
 
@@ -494,6 +532,7 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
   let envCommitted = false
   let desktopShellApplied = false
   let layeredEnvAdditions: Array<readonly [string, string]> = []
+  let releaseCleanAmbientEnvStrip: (() => void) | null = null
 
   const restoreLauncherEnv = (): void => {
     if (layeredEnvAdditions.length > 0) {
@@ -504,6 +543,11 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
           delete process.env[key]
         }
       }
+    }
+    if (releaseCleanAmbientEnvStrip !== null) {
+      const release = releaseCleanAmbientEnvStrip
+      releaseCleanAmbientEnvStrip = null
+      release()
     }
     if (desktopShellApplied && hadDesktopShellOverride) {
       desktopShellApplied = false
@@ -607,6 +651,16 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
       desktopShellApplied = true
     }
 
+    // In `clean` sandbox mode, strip ambient host LLM API keys (e.g. user-level OPENROUTER_API_KEY)
+    // unless explicitly preserved, so clean runs faithfully reproduce a brand-new unconfigured machine.
+    const shouldStripAmbientLlmEnv =
+      mode === 'clean' &&
+      options.preserveAmbientLlmEnv !== true &&
+      process.env[APSIS_CLEAN_KEEP_AMBIENT_LLM_ENV] !== '1'
+    if (shouldStripAmbientLlmEnv) {
+      releaseCleanAmbientEnvStrip = acquireCleanAmbientLlmEnvStrip()
+    }
+
     // Dynamic imports guarantee `process.env.DSH_HOME` and `process.env.DSH_AGENTS_HOME` are committed prior to module initialization.
     const { initProfile, loadLayeredEnv, loadProfileDirectory, reportSkippedBundles, resolveProfileDir } =
       await import('@deepseek-ai/dsh-app-boot')
@@ -637,7 +691,9 @@ export async function bootApsisHost(options: BootApsisHostOptions = {}): Promise
     overlayStagingDir = preparedOverlays.stagingDir
 
     const envKeysBeforeLayered = new Set(Object.keys(process.env))
-    const launchEnvironment = loadLayeredEnv('apsis')
+    // In clean sandbox mode, anchor `.env` discovery to the fresh sandbox dir so a developer's
+    // working-directory `.env` cannot re-inject LLM API keys into the clean profile.
+    const launchEnvironment = loadLayeredEnv('apsis', shouldStripAmbientLlmEnv ? envState.homeDir : undefined)
     layeredEnvAdditions = Object.entries(process.env)
       .filter((entry): entry is [string, string] => !envKeysBeforeLayered.has(entry[0]) && entry[1] !== undefined)
 

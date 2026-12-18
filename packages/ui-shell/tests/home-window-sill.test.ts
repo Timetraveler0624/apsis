@@ -659,7 +659,7 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
       const onSelectCustomPreset = vi.fn()
       const envStore = createWindowEnvironmentStore({ storage: createMemoryStorage() })
 
-      // 1. Empty custom presets -> shows calm 1-line hint
+      // 1. Empty custom presets on a built-in mode -> hides empty `自定义 ▾` trigger (UX-1 clutter reduction)
       act(() => {
         root.render(
           createElement(ApsisWindowSillHome, {
@@ -675,6 +675,23 @@ describe('Batch 3 Wave 2 — Zero-Shift Window Sill Home, Custom Modes, Multi-Se
         )
       })
 
+      expect(container.querySelector('[data-apsis-custom-mode-trigger="true"]')).toBeNull()
+
+      // 1b. Empty custom presets while modeKind is explicitly `'custom'` -> still shows calm 1-line empty hint
+      act(() => {
+        root.render(
+          createElement(ApsisWindowSillHome, {
+            characters: [],
+            modeKind: 'custom',
+            customPresets: [],
+            memory: readyMemory,
+            environmentStore: envStore,
+            onSelectMode: vi.fn(),
+            onSelectCustomPreset,
+            t: tZh,
+          }),
+        )
+      })
       act(() => {
         container.querySelector('[data-apsis-custom-mode-trigger="true"]')!.click()
       })

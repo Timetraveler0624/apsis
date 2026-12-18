@@ -1,0 +1,575 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it, vi } from 'vitest'
+import { createShellTranslator } from '../src/client/i18n.js'
+import { ApsisLeftRail } from '../src/client/navigation/index.js'
+import {
+  ApsisModelOnboardingCard,
+  createApsisOnboardingController,
+  DEFAULT_OLLAMA_BASE_URL,
+  deriveHasUsableModel,
+  normalizeOllamaBaseUrl,
+  pickPreferredCatalogModel,
+  QUICK_MODEL_PROVIDERS,
+  type OnboardingAccountSnapshotLike,
+} from '../src/client/onboarding/index.js'
+import { ApsisModelEffortPicker } from '../src/client/prism/ApsisModelEffortPicker.js'
+import type {
+  ApsisSettingsAdapter,
+  SettingsModelCatalogGroup,
+  SettingsModelsState,
+  SettingsProviderRow,
+} from '../src/client/settings/types.js'
+import type { HostObservable } from '../src/client/shell/layout-store.js'
+
+const tZh = createShellTranslator('zh')
+const tEn = createShellTranslator('en')
+
+function createMutableStore<T>(initial: T): HostObservable<T> & { set(next: T): void } {
+  let current = initial
+  const listeners = new Set<() => void>()
+  return {
+    getSnapshot: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    set(next: T) {
+      current = next
+      for (const fn of [...listeners]) fn()
+    },
+  }
+}
+
+function makeModelsState(overrides: Partial<SettingsModelsState> = {}): SettingsModelsState {
+  return {
+    status: 'ready',
+    writable: true,
+    error: null,
+    credentialError: null,
+    providers: [],
+    catalogGroups: [],
+    auxiliarySlots: {
+      writable: true,
+      organizer: { slotId: 'organizer', configured: null, effective: null },
+      judge: { slotId: 'judge', configured: null, effective: null },
+    },
+    protocolChoices: ['openai-completions'],
+    ...overrides,
+  }
+}
+
+function makeProviderRow(overrides: Partial<SettingsProviderRow>): SettingsProviderRow {
+  return {
+    provider: 'openai',
+    displayName: 'OpenAI',
+    settingsNs: 'llm-pi-ai',
+    settingsPath: ['providers', 'openai'],
+    active: false,
+    configured: false,
+    removable: false,
+    editable: true,
+    derivedKeyRef: 'OPENAI_API_KEY',
+    keyConfigured: false,
+    keyWritable: true,
+    models: [],
+    ...overrides,
+  }
+}
+
+function createFakeModelsAdapter(initial: SettingsModelsState) {
+  const store = createMutableStore(initial)
+  const load = vi.fn(async () => {})
+  const setApiKey = vi.fn(async () => {})
+  const saveProviderConfig = vi.fn(async () => {})
+  const addCustomProvider = vi.fn(async () => {})
+  const removeProviderConfig = vi.fn(async () => {})
+  const unsetApiKey = vi.fn(async () => {})
+  const discoverModels = vi.fn(async () => [] as { readonly id: string; readonly name?: string }[])
+  const setAuxiliarySlot = vi.fn(async () => {})
+
+  const adapter: ApsisSettingsAdapter['models'] = {
+    state: store,
+    load,
+    saveProviderConfig,
+    addCustomProvider,
+    removeProviderConfig,
+    setApiKey,
+    unsetApiKey,
+    discoverModels,
+    setAuxiliarySlot,
+  }
+
+  return {
+    adapter,
+    store,
+    spies: {
+      load,
+      setApiKey,
+      saveProviderConfig,
+      addCustomProvider,
+      discoverModels,
+    },
+  }
+}
+
+describe('UX-1 Zero-Model Onboarding Controller & UI Contracts', () => {
+  it('exposes the 5 curated quick providers (DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter)', () => {
+    expect(QUICK_MODEL_PROVIDERS.map(p => p.id)).toEqual([
+      'deepseek-official',
+      'openai',
+      'anthropic',
+      'google',
+      'openrouter',
+    ])
+  })
+
+  it('normalizes Ollama endpoint URLs cleanly', () => {
+    expect(normalizeOllamaBaseUrl()).toBe(DEFAULT_OLLAMA_BASE_URL)
+    expect(normalizeOllamaBaseUrl('127.0.0.1:11434')).toBe('http://127.0.0.1:11434/v1')
+    expect(normalizeOllamaBaseUrl('http://localhost:11434/')).toBe('http://localhost:11434/v1')
+    expect(normalizeOllamaBaseUrl('http://127.0.0.1:11434/v1/')).toBe('http://127.0.0.1:11434/v1')
+  })
+
+  it('derives usable model readiness strictly from ready catalogGroups and picks preferred models', () => {
+    expect(deriveHasUsableModel(makeModelsState({ status: 'loading' }))).toBe(false)
+    expect(deriveHasUsableModel(makeModelsState({ catalogGroups: [] }))).toBe(false)
+    const groups: SettingsModelCatalogGroup[] = [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        models: [
+          { id: 'gpt-4o-mini', name: 'GPT-4o mini' },
+          { id: 'gpt-4.1', name: 'GPT-4.1' },
+        ],
+      },
+    ]
+    expect(deriveHasUsableModel(makeModelsState({ catalogGroups: groups }))).toBe(true)
+    expect(pickPreferredCatalogModel(groups, 'openai')).toEqual({
+      provider: 'openai',
+      model: 'gpt-4.1',
+    })
+  })
+
+  it('shows card at 0 models, supports collapse/reopen, disappears on model ready, and re-opens when all models are deleted', async () => {
+    const fake = createFakeModelsAdapter(makeModelsState({ catalogGroups: [] }))
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      pollCatalogDelayMs: 0,
+    })
+
+    // Initially needs model and opens card
+    expect(controller.store.getSnapshot().needsModel).toBe(true)
+    expect(controller.store.getSnapshot().presentation).toBe('open')
+
+    // Collapsing switches to docked rail mode
+    controller.collapse()
+    expect(controller.store.getSnapshot().presentation).toBe('collapsed')
+
+    // Requesting setup from collapsed reopens smoothly without stacking an attention pulse on top of expand flight
+    const seqBefore = controller.store.getSnapshot().attentionPulseSeq
+    controller.requestSetup()
+    expect(controller.store.getSnapshot().presentation).toBe('open')
+    expect(controller.store.getSnapshot().attentionPulseSeq).toBe(seqBefore)
+
+    // Requesting setup while already open triggers the warm rim attention pulse
+    controller.requestSetup()
+    expect(controller.store.getSnapshot().attentionPulseSeq).toBe(seqBefore + 1)
+
+    // Configuring any usable model hides BOTH card and left-rail entry completely
+    fake.store.set(
+      makeModelsState({
+        catalogGroups: [
+          {
+            id: 'openai',
+            name: 'OpenAI',
+            models: [{ id: 'gpt-4o', name: 'GPT-4o' }],
+          },
+        ],
+      }),
+    )
+    expect(controller.store.getSnapshot().hasUsableModel).toBe(true)
+    expect(controller.store.getSnapshot().needsModel).toBe(false)
+
+    // Even if it had been collapsed before, deleting all models automatically pops the card open again
+    controller.collapse()
+    fake.store.set(makeModelsState({ catalogGroups: [] }))
+    expect(controller.store.getSnapshot().hasUsableModel).toBe(false)
+    expect(controller.store.getSnapshot().needsModel).toBe(true)
+    expect(controller.store.getSnapshot().presentation).toBe('open')
+
+    controller.dispose()
+  })
+
+  it('saves API key, activates preferred model on active session, and hides onboarding', async () => {
+    const fake = createFakeModelsAdapter(
+      makeModelsState({
+        providers: [makeProviderRow({ provider: 'openai', derivedKeyRef: 'OPENAI_API_KEY' })],
+        catalogGroups: [],
+      }),
+    )
+    fake.spies.setApiKey.mockImplementationOnce(async () => {
+      fake.store.set(
+        makeModelsState({
+          providers: [
+            makeProviderRow({ provider: 'openai', active: true, configured: true, keyConfigured: true }),
+          ],
+          catalogGroups: [
+            {
+              id: 'openai',
+              name: 'OpenAI',
+              models: [
+                { id: 'gpt-3.5-turbo', name: 'GPT-3.5' },
+                { id: 'gpt-5', name: 'GPT-5' },
+              ],
+            },
+          ],
+        }),
+      )
+    })
+
+    const selectMock = vi.fn(async () => ({ ok: true }))
+    const loadDirMock = vi.fn(async () => {})
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      getActiveSessionId: () => 's_blank_1',
+      getModelDirectory: () => ({
+        store: createMutableStore({ current: null, groups: [], status: 'ready' }),
+        load: loadDirMock,
+        select: selectMock,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+
+    const emptyRes = await controller.configureApiKey('openai', '   ')
+    expect(emptyRes).toEqual({ ok: false, errorCode: 'empty' })
+
+    const okRes = await controller.configureApiKey('openai', 'sk-test-12345')
+    expect(okRes).toEqual({ ok: true })
+    expect(fake.spies.setApiKey).toHaveBeenCalledWith('OPENAI_API_KEY', 'sk-test-12345', 'openai')
+    expect(selectMock).toHaveBeenCalledWith({ provider: 'openai', model: 'gpt-5' })
+    expect(controller.store.getSnapshot().needsModel).toBe(false)
+
+    controller.dispose()
+  })
+
+  it('auto-detects local Ollama models, registers keyless provider, and selects discovered model', async () => {
+    const fake = createFakeModelsAdapter(makeModelsState({ providers: [], catalogGroups: [] }))
+    fake.spies.discoverModels.mockResolvedValueOnce([
+      { id: 'qwen3:8b', name: 'Qwen 3 8B', maxTokens: 2048 },
+      { id: 'llama3.2:latest', name: 'Llama 3.2' },
+    ])
+    fake.spies.addCustomProvider.mockImplementationOnce(async () => {
+      fake.store.set(
+        makeModelsState({
+          catalogGroups: [
+            {
+              id: 'ollama',
+              name: 'ollama',
+              models: [{ id: 'qwen3:8b', name: 'Qwen 3 8B' }],
+            },
+          ],
+        }),
+      )
+    })
+
+    const selectMock = vi.fn(async () => ({ ok: true }))
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      getActiveSessionId: () => 's_home',
+      getModelDirectory: () => ({
+        store: createMutableStore({ current: null, groups: [], status: 'ready' }),
+        load: vi.fn(async () => {}),
+        select: selectMock,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+
+    const res = await controller.detectAndEnableOllama('127.0.0.1:11434')
+    expect(res).toEqual({ ok: true, endpoint: 'http://127.0.0.1:11434/v1', modelCount: 2 })
+    expect(fake.spies.discoverModels).toHaveBeenCalledWith('llm-pi-ai', {
+      provider: 'ollama',
+      baseURL: 'http://127.0.0.1:11434/v1',
+      api: 'openai-completions',
+    })
+    expect(fake.spies.addCustomProvider).toHaveBeenCalledWith('ollama', {
+      baseURL: 'http://127.0.0.1:11434/v1',
+      api: 'openai-completions',
+      allowUnauthenticated: true,
+      models: [
+        { id: 'qwen3:8b', name: 'Qwen 3 8B', maxTokens: 2048 },
+        { id: 'llama3.2:latest', name: 'Llama 3.2' },
+      ],
+    })
+    expect(selectMock).toHaveBeenCalledWith({ provider: 'ollama', model: 'qwen3:8b' })
+
+    // When Ollama returns 0 models, report clean not-found result
+    fake.spies.discoverModels.mockResolvedValueOnce([])
+    const noneRes = await controller.detectAndEnableOllama()
+    expect(noneRes).toEqual({
+      ok: false,
+      endpoint: DEFAULT_OLLAMA_BASE_URL,
+      errorCode: 'not-found',
+    })
+
+    controller.dispose()
+  })
+
+  it('handles DeepSeek account desktop OAuth start, cancel, and credential-stored default model init', async () => {
+    const fake = createFakeModelsAdapter(makeModelsState({ catalogGroups: [] }))
+    let accountListener: ((snap: OnboardingAccountSnapshotLike) => void) | undefined
+    const startSignIn = vi.fn(async () => ({
+      ok: true as const,
+      value: {
+        status: 'signed-out',
+        attempt: {
+          id: 'att-1',
+          phase: 'waiting-browser',
+          authorizeUrl: 'https://platform.deepseek.com/authorize?token=abc',
+        },
+      },
+    }))
+    const cancelSignIn = vi.fn(async () => ({ ok: true as const }))
+    const initializeDefaultModel = vi.fn(async () => ({ ok: true as const }))
+
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      isDesktopShell: () => true,
+      getRemoteAccount: () => ({ startSignIn, cancelSignIn }),
+      getRemoteSession: () => ({ initializeDefaultModel }),
+      subscribeAccountChange: fn => {
+        accountListener = fn
+        return () => {
+          accountListener = undefined
+        }
+      },
+      pollCatalogDelayMs: 0,
+    })
+
+    expect(controller.store.getSnapshot().accountAvailable).toBe(true)
+    await controller.startDeepSeekSignIn()
+    expect(startSignIn).toHaveBeenCalledWith(expect.anything(), expect.any(String), 'desktop')
+    expect(controller.store.getSnapshot().accountPhase).toBe('waiting')
+    expect(controller.store.getSnapshot().accountAuthorizeUrl).toContain('platform.deepseek.com')
+
+    await controller.cancelDeepSeekSignIn()
+    expect(cancelSignIn).toHaveBeenCalledWith('att-1')
+    expect(controller.store.getSnapshot().accountPhase).toBe('idle')
+
+    // Unsolicited credential-stored snapshot (not initiated by onboarding) must NOT hijack model defaults (#3)
+    accountListener?.({ view: { status: 'credential-stored' } })
+    await Promise.resolve()
+    expect(initializeDefaultModel).not.toHaveBeenCalled()
+
+    // Now start a fresh onboarding sign-in and let it succeed -> initializes default model once
+    await controller.startDeepSeekSignIn()
+    accountListener?.({ view: { status: 'credential-stored' } })
+    await Promise.resolve()
+    expect(initializeDefaultModel).toHaveBeenCalledTimes(1)
+
+    controller.dispose()
+  })
+
+  it('renders onboarding card, left-rail setup dock, and unconfigured model picker cleanly in zh and en', () => {
+    const fake = createFakeModelsAdapter(makeModelsState({ catalogGroups: [] }))
+    const controller = createApsisOnboardingController({
+      modelsAdapter: fake.adapter,
+      getRemoteAccount: () => ({ startSignIn: vi.fn() }),
+      pollCatalogDelayMs: 0,
+    })
+
+    const cardHtmlZh = renderToStaticMarkup(
+      createElement(ApsisModelOnboardingCard, { controller, t: tZh }),
+    )
+    expect(cardHtmlZh).toContain('data-apsis-model-onboarding="true"')
+    expect(cardHtmlZh).toContain(tZh('onboarding.title'))
+    expect(cardHtmlZh).toContain(tZh('onboarding.deepseek.signIn'))
+    expect(cardHtmlZh).toContain('OpenRouter')
+    expect(cardHtmlZh).toContain('Gemini')
+    expect(cardHtmlZh).toContain('Anthropic')
+
+    // Suppressed when Settings/Memory/Atlas page is active
+    const suppressedHtml = renderToStaticMarkup(
+      createElement(ApsisModelOnboardingCard, {
+        controller,
+        suppressedByPosture: true,
+        t: tZh,
+      }),
+    )
+    expect(suppressedHtml).toBe('')
+
+    // Left rail shows setup-model button only while needsModel is true
+    const railWithSetup = renderToStaticMarkup(
+      createElement(ApsisLeftRail, {
+        activeId: 'home',
+        characters: [],
+        showModelSetup: true,
+        modelSetupOpen: false,
+        t: tZh,
+      }),
+    )
+    expect(railWithSetup).toContain('data-apsis-rail-id="setup-model"')
+
+    const railWithoutSetup = renderToStaticMarkup(
+      createElement(ApsisLeftRail, {
+        activeId: 'home',
+        characters: [],
+        showModelSetup: false,
+        t: tZh,
+      }),
+    )
+    expect(railWithoutSetup).not.toContain('data-apsis-rail-id="setup-model"')
+
+    // Model picker replaces stale `deepseek-flash` with `配置模型` / `Set up model` when unconfigured
+    const pickerHtmlZh = renderToStaticMarkup(
+      createElement(ApsisModelEffortPicker, {
+        groups: [],
+        current: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        needsModelSetup: true,
+        onRequestModelSetup: vi.fn(),
+        t: tZh,
+      }),
+    )
+    expect(pickerHtmlZh).toContain('data-apsis-model-unconfigured="true"')
+    expect(pickerHtmlZh).toContain(tZh('onboarding.picker.setup'))
+    expect(pickerHtmlZh).not.toContain('deepseek-flash')
+
+    const pickerHtmlEn = renderToStaticMarkup(
+      createElement(ApsisModelEffortPicker, {
+        groups: [],
+        current: { provider: 'deepseek-official', model: 'deepseek-flash' },
+        needsModelSetup: true,
+        onRequestModelSetup: vi.fn(),
+        t: tEn,
+      }),
+    )
+    expect(pickerHtmlEn).toContain(tEn('onboarding.picker.setup'))
+
+    controller.dispose()
+  })
+
+  it('never flashes onboarding when live directory reports usable models or remote.session is not ready yet', () => {
+    const { adapter } = createFakeModelsAdapter(
+      makeModelsState({
+        status: 'ready',
+        writable: true,
+        providers: [makeProviderRow({ provider: 'deepseek-official', active: true, keyConfigured: false })],
+        catalogGroups: [],
+      }),
+    )
+    let sessionReady = false
+    const controller = createApsisOnboardingController({
+      modelsAdapter: adapter,
+      getRemoteSession: () =>
+        sessionReady
+          ? {
+              modelCatalog: async () => ({ ok: true, value: { groups: [] } }),
+            }
+          : undefined,
+    })
+
+    // While remote.session is not injected yet and directory has not reported, stay loading (no false card)
+    expect(controller.store.getSnapshot().status).toBe('loading')
+    expect(controller.store.getSnapshot().needsModel).toBe(false)
+
+    // Live model directory reports usable models (e.g. dev DeepSeek-V4.1-Flash) -> immediately ready & hidden
+    controller.reportDirectoryModels?.(true)
+    expect(controller.store.getSnapshot().status).toBe('ready')
+    expect(controller.store.getSnapshot().hasUsableModel).toBe(true)
+    expect(controller.store.getSnapshot().needsModel).toBe(false)
+
+    // If all models are later removed (directory reports false and catalog is empty), reopen automatically
+    sessionReady = true
+    controller.reportDirectoryModels?.(false)
+    expect(controller.store.getSnapshot().hasUsableModel).toBe(false)
+    expect(controller.store.getSnapshot().needsModel).toBe(true)
+    expect(controller.store.getSnapshot().presentation).toBe('open')
+
+    controller.dispose()
+  })
+
+  it('guards async session switching, disposal writes, strict target provider checks, and OAuth cancel-before-resolve races', async () => {
+    // 1. Dispose while Ollama discovery is pending -> must NOT call addCustomProvider (#6)
+    const fake1 = createFakeModelsAdapter(makeModelsState({ providers: [], catalogGroups: [] }))
+    let resolveDiscover!: (models: readonly { readonly id: string }[]) => void
+    fake1.spies.discoverModels.mockImplementationOnce(
+      () =>
+        new Promise(r => {
+          resolveDiscover = r
+        }),
+    )
+    const c1 = createApsisOnboardingController({ modelsAdapter: fake1.adapter, pollCatalogDelayMs: 0 })
+    const ollamaPromise = c1.detectAndEnableOllama('http://127.0.0.1:11434/v1')
+    c1.dispose()
+    resolveDiscover([{ id: 'qwen3:8b' }])
+    const disposedOllamaRes = await ollamaPromise
+    expect(disposedOllamaRes.ok).toBe(false)
+    expect(fake1.spies.addCustomProvider).not.toHaveBeenCalled()
+
+    // 2. Switching sessions mid-activation must NOT mutate the newly opened session B (#6),
+    //    and failing dir.select must not falsely report success (#11)
+    let activeSid = 'session-A'
+    const selectA = vi.fn(async () => ({ ok: false }))
+    const selectB = vi.fn(async () => ({ ok: true }))
+    const fake2 = createFakeModelsAdapter(
+      makeModelsState({
+        providers: [makeProviderRow({ provider: 'openai', derivedKeyRef: 'OPENAI_API_KEY' })],
+        catalogGroups: [],
+      }),
+    )
+    fake2.spies.setApiKey.mockImplementationOnce(async () => {
+      activeSid = 'session-B'
+      fake2.store.set(
+        makeModelsState({
+          catalogGroups: [{ id: 'openai', name: 'OpenAI', models: [{ id: 'gpt-5', name: 'GPT-5' }] }],
+        }),
+      )
+    })
+    const c2 = createApsisOnboardingController({
+      modelsAdapter: fake2.adapter,
+      getActiveSessionId: () => activeSid,
+      getModelDirectory: sid => ({
+        store: createMutableStore({ current: null, groups: [], status: 'ready' }),
+        load: vi.fn(async () => {}),
+        select: sid === 'session-A' ? selectA : selectB,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+    const switchedRes = await c2.configureApiKey('openai', 'sk-switch')
+    expect(switchedRes).toEqual({ ok: true })
+    expect(selectB).not.toHaveBeenCalled()
+    expect(selectA).not.toHaveBeenCalled()
+
+    // When session stays on session-A and dir.select returns ok: false, report failure (#11)
+    activeSid = 'session-A'
+    const failedSelectRes = await c2.configureApiKey('openai', 'sk-fail-select')
+    expect(failedSelectRes.ok).toBe(false)
+    expect(selectA).toHaveBeenCalledTimes(1)
+    c2.dispose()
+
+    // 3. Cancel before startSignIn resolves -> late response cancels server attempt and stays idle (#12)
+    let resolveStart!: (res: { ok: true; value: { status: string; attempt: { id: string; phase: string } } }) => void
+    const cancelSignIn = vi.fn(async () => ({ ok: true as const }))
+    const c3 = createApsisOnboardingController({
+      modelsAdapter: createFakeModelsAdapter(makeModelsState({ catalogGroups: [] })).adapter,
+      isDesktopShell: () => true,
+      getRemoteAccount: () => ({
+        startSignIn: () =>
+          new Promise(r => {
+            resolveStart = r
+          }),
+        cancelSignIn,
+      }),
+      pollCatalogDelayMs: 0,
+    })
+    const startPromise = c3.startDeepSeekSignIn()
+    await c3.cancelDeepSeekSignIn()
+    resolveStart({ ok: true, value: { status: 'signed-out', attempt: { id: 'late-att', phase: 'waiting-browser' } } })
+    await startPromise
+    expect(c3.store.getSnapshot().accountPhase).toBe('idle')
+    expect(cancelSignIn).toHaveBeenCalledWith('late-att')
+    c3.dispose()
+  })
+})

@@ -85,7 +85,16 @@ import {
   ConnectedWingBtwBranchBadge,
   createRightWingController,
 } from './wing/index.js'
-import { registerBatch2PrismSlots } from './prism/index.js'
+import {
+  ApsisModelOnboardingCard,
+  createApsisOnboardingController,
+  type ApsisOnboardingController,
+  type OnboardingAccountSnapshotLike,
+  type OnboardingAccountUiServiceLike,
+  type OnboardingRemoteAccountLike,
+  type OnboardingRemoteSessionLike,
+} from './onboarding/index.js'
+import { registerBatch2PrismSlots, type PrismModelDirectoryLike } from './prism/index.js'
 import { createArtifactsController, type ArtifactsControllerHandle } from './artifacts/index.js'
 import {
   AppearanceProvider,
@@ -472,6 +481,7 @@ interface ConnectedShellBodyProps {
   ) => void
   readonly atlasMinimizeBridge?: AtlasMinimizeBridge
   readonly draftStore?: ApsisDraftStore
+  readonly onboardingController?: ApsisOnboardingController
   readonly t: ShellTranslate
 }
 
@@ -524,6 +534,7 @@ function ConnectedApsisShellBody({
   onOpenArtifactInFocus,
   atlasMinimizeBridge,
   draftStore,
+  onboardingController,
   t,
 }: ConnectedShellBodyProps): ReactNode {
   const layoutState = useSyncExternalStore(
@@ -535,6 +546,24 @@ function ConnectedApsisShellBody({
     supervisor.crashes.subscribe,
     supervisor.crashes.getSnapshot,
     supervisor.crashes.getSnapshot,
+  )
+  const onboardingSnapshot = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        onboardingController ? onboardingController.store.subscribe(listener) : () => {},
+      [onboardingController],
+    ),
+    () => (onboardingController ? onboardingController.store.getSnapshot() : null),
+    () => (onboardingController ? onboardingController.store.getSnapshot() : null),
+  )
+  const onboardingSuppressed =
+    layoutState.posture === 'page' || layoutState.posture === 'atlas'
+  const onboardingCardOpen = Boolean(
+    onboardingSnapshot &&
+      onboardingSnapshot.status === 'ready' &&
+      onboardingSnapshot.needsModel &&
+      onboardingSnapshot.presentation === 'open' &&
+      !onboardingSuppressed,
   )
 
   const shellRef = useRef<HTMLDivElement>(null)
@@ -885,6 +914,7 @@ function ConnectedApsisShellBody({
     atlasMinimizeBridge,
     renderWorkshopPanelIcon: rootProps.renderFactorySlot ? renderWorkshopPanelIcon : undefined,
     draftStore,
+    onboardingController,
     t,
   })
 
@@ -1094,9 +1124,17 @@ function ConnectedApsisShellBody({
         sideQuestionOverlayContent={sideQuestionOverlayContent}
         atlasTransition={spatialBridge.atlasTransition}
         onAtlasTransitionComplete={spatialBridge.clearAtlasTransition}
+        onboardingCardOpen={onboardingCardOpen}
         t={t}
       />
       {spatialBridge.sessionActionModalsContent}
+      {onboardingController ? (
+        <ApsisModelOnboardingCard
+          controller={onboardingController}
+          suppressedByPosture={onboardingSuppressed}
+          t={t}
+        />
+      ) : null}
     </>
   )
 }
@@ -1158,7 +1196,9 @@ export function apply(ctx: ClientContextLike): void {
   const atlasMinimizeBridge = createAtlasMinimizeBridge()
   // Shared persistent draft store coordinating single-chat, Home (partner × workspace), Lounge & Star Atlas (`W-10`).
   const draftStore = createApsisDraftStore()
+  const onboardingControllerRef: { current: ApsisOnboardingController | null } = { current: null }
   ctx.effect(() => () => {
+    onboardingControllerRef.current = null
     draftStore.dispose()
   }, 'apsis-ui-shell: persistent draft store')
 
@@ -1609,6 +1649,97 @@ export function apply(ctx: ClientContextLike): void {
     const liveLoungeAdapter = createLiveLoungeAdapter(settingsCtx, {
       localeObservable: settingsAdapter.appearance.locale,
     })
+
+    const getMainSessionIdForOnboarding = (): string | undefined => {
+      try {
+        const sessionsSvc = safeGetService<{
+          readonly list?: {
+            getSnapshot?(): {
+              readonly byId?: Readonly<
+                Record<
+                  string,
+                  | {
+                      readonly id?: string
+                      readonly retainedBy?: Readonly<{ readonly mainView?: number }>
+                    }
+                  | undefined
+                >
+              >
+            }
+          }
+        }>('sessions')
+        const byId = sessionsSvc?.list?.getSnapshot?.()?.byId
+        if (!byId) return undefined
+        const active = Object.values(byId).find(
+          session => session !== undefined && (session.retainedBy?.mainView ?? 0) > 0,
+        )
+        return active?.id?.trim() || undefined
+      } catch {
+        return undefined
+      }
+    }
+
+    const onboardingController = createApsisOnboardingController({
+      modelsAdapter: settingsAdapter.models,
+      getActiveSessionId: getMainSessionIdForOnboarding,
+      getModelDirectory: sessionId => {
+        const directories = safeGetService<{
+          directoryFor?(id: string): PrismModelDirectoryLike | null | undefined
+        }>('modelDirectories')
+        return directories?.directoryFor?.(sessionId) ?? null
+      },
+      getAccountUi: () => safeGetService<OnboardingAccountUiServiceLike>('accountUi'),
+      getRemoteAccount: () =>
+        (safeRemote as unknown as { readonly account?: OnboardingRemoteAccountLike }).account,
+      getRemoteSession: () =>
+        (safeRemote as unknown as { readonly session?: OnboardingRemoteSessionLike }).session,
+      getLocale: () => {
+        try {
+          return settingsAdapter.appearance.locale.getSnapshot().active || 'zh'
+        } catch {
+          return 'zh'
+        }
+      },
+      getColorScheme: () => {
+        try {
+          return ctx.theme.getTheme?.().active?.colorScheme === 'light' ? 'light' : 'dark'
+        } catch {
+          return 'dark'
+        }
+      },
+      subscribeAccountChange: listener => {
+        try {
+          if (typeof ctx.on !== 'function') return undefined
+          return ctx.on('account-ui/change' as never, ((snap: OnboardingAccountSnapshotLike) => {
+            listener(snap)
+          }) as never)
+        } catch {
+          return undefined
+        }
+      },
+      subscribeRemoteEvents: listener => {
+        const remoteWithOn = safeRemote as unknown as {
+          $on?(event: string, fn: () => void): () => void
+        }
+        if (typeof remoteWithOn?.$on !== 'function') return undefined
+        const events = [
+          'llm/adapters-updated',
+          'llm/models-updated',
+          'settings/document-updated',
+          'credentials/record-updated',
+          'credentials/reference-updated',
+        ]
+        const offs = events.map(evt => remoteWithOn.$on!(evt, listener))
+        return () => {
+          for (const off of offs) off()
+        }
+      },
+      openModelSettings: () => {
+        openSettingsPanel({ section: 'models' })
+      },
+    })
+    onboardingControllerRef.current = onboardingController
+
     const heroNavigationBridge = createHeroNavigationBridge()
     const sessionActionsBridge = createSessionActionsBridge()
 
@@ -1722,6 +1853,7 @@ export function apply(ctx: ClientContextLike): void {
                 onOpenArtifactInFocus={openArtifactInFocus}
                 atlasMinimizeBridge={atlasMinimizeBridge}
                 draftStore={draftStore}
+                onboardingController={onboardingController}
                 t={t}
               />
             </WindowEnvironmentProvider>
@@ -2057,8 +2189,27 @@ export function apply(ctx: ClientContextLike): void {
       disposeRightWing = () => rightWingController.dispose()
     }
 
+    // UX-1: Silence upstream DSH preview notice ("DeepSeek Harness 0.2") & blocking DeepSeek-only
+    // onboarding modal while `apsis-ui-shell` is active (restores automatically on Native UI switch).
+    const ApsisOnboardingGate = (): ReactNode => null
+    const registerOnboardingGate = (): (() => void) =>
+      ctx.slots.register(
+        {
+          name: 'settings.onboarding',
+          id: 'apsis-onboarding-gate',
+          order: -1000,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ApsisOnboardingGate as (props: never) => ReactNode,
+      )
+    const disposeOnboardingGate =
+      typeof ctx.slots.inject === 'function'
+        ? ctx.slots.inject('settings.onboarding', registerOnboardingGate)
+        : registerOnboardingGate()
+
     const disposePrismSlots = registerBatch2PrismSlots(ctx, {
       resolveT,
+      onboardingController,
     })
 
     const disposeSessionHeaderMenu = registerSessionHeaderContextMenu(ctx, {
@@ -2170,6 +2321,7 @@ export function apply(ctx: ClientContextLike): void {
       artifactOpenSeq += 1
       disposeSessionHeaderMenu()
       disposePrismSlots()
+      disposeOnboardingGate()
       disposeRightWing()
       disposeHeroFrame()
       if (typeof window !== 'undefined') {
@@ -2191,6 +2343,10 @@ export function apply(ctx: ClientContextLike): void {
       disposeRootSlot()
       disposePanelRoot()
       void disposeLayoutService()
+      if (onboardingControllerRef.current === onboardingController) {
+        onboardingControllerRef.current = null
+      }
+      onboardingController.dispose()
       liveLoungeAdapter.dispose()
       loungeDeepLink.clear()
       liveMemoryPageAdapter.dispose()
@@ -2230,6 +2386,12 @@ export function apply(ctx: ClientContextLike): void {
       onMinimizeToAtlas: sessionId =>
         atlasMinimizeBridge.requestMinimize({ sessionId, isGroup: false }),
       draftStore,
+      modelSetupGate: {
+        needsSetup: () => Boolean(onboardingControllerRef.current?.store.getSnapshot().needsModel),
+        requestSetup: () => {
+          onboardingControllerRef.current?.requestSetup()
+        },
+      },
     })
     const disposeStep5bSlots = registerStep5bChatSlots(ctx, resolveChatT)
     const disposeHistoryLookupToolView = registerHistoryLookupToolView(ctx, resolveChatT)

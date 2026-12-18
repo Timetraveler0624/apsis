@@ -279,6 +279,18 @@ async function dismissInitialPreviewModal(page: Page): Promise<void> {
     modalSelector,
     { timeout: 5_000 },
   )
+
+  // UX-1: Clean zero-model sandboxes present Apsis's non-modal floating onboarding card
+  // centered over Home. Collapse it into the left rail so tests exercising the composer
+  // directly are not intercepted by the floating card.
+  const onboardingCollapseBtn = page.locator('[data-apsis-onboarding-collapse="true"]').first()
+  if (await onboardingCollapseBtn.isVisible().catch(() => false)) {
+    await onboardingCollapseBtn.click()
+    await page
+      .locator('[data-apsis-model-onboarding="true"]')
+      .waitFor({ state: 'detached', timeout: 5_000 })
+      .catch(() => {})
+  }
 }
 
 async function waitForNativeUiReady(page: Page, timeout = 25_000): Promise<void> {

@@ -412,7 +412,10 @@ export class PiAiAdapter extends LlmAdapter {
     this.config.assertRouteAuthorized?.(options.provider, profile)
 
     const isExplicitKeylessRelay =
-      profile.usesCustomNonOfficialOrigin && profile.allowUnauthenticated === true && apiKey === undefined
+      (profile.usesCustomNonOfficialOrigin || profile.isCustomProvider) &&
+      profile.allowUnauthenticated === true &&
+      profile.apiKeyEnv === undefined &&
+      apiKey === undefined
 
     const consumer = new AbortController()
     const revocationSignal = this.config.revocationSignalFor?.(options.provider)

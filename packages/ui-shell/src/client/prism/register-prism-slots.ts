@@ -10,6 +10,7 @@ import type {
   ResolveShellTranslate,
 } from '../chat/register-chat-slots.js'
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator } from '../i18n.js'
+import type { ApsisOnboardingController } from '../onboarding/onboarding-store.js'
 import type { HostObservable } from '../shell/layout-store.js'
 import { createApsisContextVialSlot } from './ApsisContextVial.js'
 import {
@@ -107,6 +108,8 @@ export interface RegisterBatch2PrismSlotsDeps {
   readonly projectionConfirmTimeoutMs?: number
   /** Optional storage override for per-model reasoning effort persistence. */
   readonly storage?: MinimalModelEffortStorage | null
+  /** Optional zero-model onboarding controller for showing `Set up model` in the picker trigger. */
+  readonly onboardingController?: ApsisOnboardingController
 }
 
 /** The 4 DSH slots registered by Phase 4 Batch 2 Prism composer & reading micro-widgets. */
@@ -387,6 +390,7 @@ export function registerBatch2PrismSlots(
     hooks,
     teamDisableModalTagger,
     storage: deps.storage,
+    onboardingController: deps.onboardingController,
   })
 
   const ApsisPermissionShieldSlot = createApsisPermissionShieldSlot({

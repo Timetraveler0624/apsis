@@ -349,6 +349,8 @@ export interface SettingsModelsState {
   readonly credentialError: string | null
   readonly providers: readonly SettingsProviderRow[]
   readonly catalogGroups: readonly SettingsModelCatalogGroup[]
+  /** True once `remote.session.modelCatalog()` has returned a live response (false while session RPC is absent/failed). */
+  readonly catalogLoaded?: boolean
   readonly auxiliarySlots: SettingsAuxiliarySlotsState
   readonly protocolChoices: readonly string[]
 }
@@ -357,6 +359,7 @@ export interface SettingsProviderConfigPatch {
   readonly baseURL?: string
   readonly api?: string
   readonly apiKeyEnv?: string
+  readonly allowUnauthenticated?: boolean
   readonly models?: readonly SettingsProviderModelEntry[]
   readonly headers?: Readonly<Record<string, string>>
   readonly expectedRevision?: number

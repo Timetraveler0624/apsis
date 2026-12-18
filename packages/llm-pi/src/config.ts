@@ -80,7 +80,7 @@ export type { GoogleAiUltraConfig } from './google-ai-ultra.js'
 
 export interface PiAiProviderProfile {
   apiKeyEnv?: string
-  /** Explicitly opt into keyless requests when overriding a built-in provider's baseURL to a non-official local endpoint. */
+  /** Explicitly opt into keyless requests for a local custom provider (e.g. Ollama) or when overriding a built-in provider's baseURL to a non-official local endpoint. */
   allowUnauthenticated?: boolean
   displayName?: string
   api?: string
@@ -121,6 +121,8 @@ export interface ResolvedPiAiProviderProfile
   retryPolicy: ResolvedRetryPolicy
   /** True when a built-in catalog route overrides `baseURL` to a non-official origin. */
   usesCustomNonOfficialOrigin: boolean
+  /** True when this provider is user-defined outside the built-in pi-ai catalog (e.g. Ollama). */
+  isCustomProvider: boolean
   piProvider?: Provider
   catalogError?: string
   modelErrors: ReadonlyMap<string, string>
@@ -467,6 +469,7 @@ export function resolveProfiles(
       requestImageMaxBytes,
       retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),
       usesCustomNonOfficialOrigin,
+      isCustomProvider: !isBuiltInCatalog,
       ...(rest.headers === undefined ? {} : { headers: { ...rest.headers } }),
       ...(rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } }),
       configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),

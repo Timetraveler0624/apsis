@@ -300,6 +300,17 @@
     padding-top: var(--apsis-titlebar-h);
     box-sizing: border-box;
     overflow: hidden;
+    transition: opacity var(--apsis-dur-base) var(--apsis-ease-out);
+  }
+
+  .app[data-apsis-onboarding-open='true'] .main {
+    opacity: 0.14;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .main {
+      transition: none;
+    }
   }
 
   .app[data-apsis-rightbar-mode='fullscreen'] .main {

@@ -603,6 +603,7 @@ function WindowSillModeControl({
   }, [modeKind, activePresetId, usableCustomPresets])
 
   const isCustomSelected = modeKind === 'custom'
+  const showCustomModeTrigger = usableCustomPresets.length > 0 || isCustomSelected
   const customButtonText =
     isCustomSelected && activeCustomPreset?.name?.trim()
       ? activeCustomPreset.name.trim()
@@ -644,77 +645,81 @@ function WindowSillModeControl({
           )
         })}
 
-        <button
-          ref={customBtnRef}
-          type="button"
-          className={cx(css.segmentBtn, css.customModeBtn)}
-          data-mode="custom"
-          data-apsis-custom-mode-trigger="true"
-          data-selected={isCustomSelected ? 'true' : 'false'}
-          aria-haspopup="menu"
-          aria-expanded={customOpen}
-          title={customButtonText}
-          disabled={disabled || !canSelectAnyMode}
-          onClick={() => setCustomOpen(prev => !prev)}
-        >
-          <span className={css.customModeLabel}>{customButtonText}</span>
-          <span className={css.customModeCaret} aria-hidden="true">
-            ▾
-          </span>
-        </button>
+        {showCustomModeTrigger ? (
+          <button
+            ref={customBtnRef}
+            type="button"
+            className={cx(css.segmentBtn, css.customModeBtn)}
+            data-mode="custom"
+            data-apsis-custom-mode-trigger="true"
+            data-selected={isCustomSelected ? 'true' : 'false'}
+            aria-haspopup="menu"
+            aria-expanded={customOpen}
+            title={customButtonText}
+            disabled={disabled || !canSelectAnyMode}
+            onClick={() => setCustomOpen(prev => !prev)}
+          >
+            <span className={css.customModeLabel}>{customButtonText}</span>
+            <span className={css.customModeCaret} aria-hidden="true">
+              ▾
+            </span>
+          </button>
+        ) : null}
       </div>
 
-      <AnchoredPrismPopover
-        open={customOpen}
-        anchorRef={customBtnRef}
-        side="bottom"
-        align="end"
-        role="menu"
-        ariaLabel={t('home.mode.customMenuAria')}
-        className={css.customModePopover}
-        dataTestAttr="custom-mode"
-        onClose={handleCloseCustom}
-      >
-        {usableCustomPresets.length === 0 ? (
-          <p className={css.customModeEmpty} data-apsis-custom-mode-empty="true">
-            {t('home.mode.customEmpty')}
-          </p>
-        ) : (
-          <div className={css.customModeList}>
-            {usableCustomPresets.map(preset => {
-              const selected = isCustomSelected && activePresetId === preset.presetId
-              const displayName = preset.name?.trim() || preset.presetId
-              return (
-                <button
-                  key={preset.presetId}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={selected}
-                  data-selected={selected ? 'true' : 'false'}
-                  data-apsis-custom-preset={preset.presetId}
-                  className={css.customModeOption}
-                  onClick={() => {
-                    setCustomOpen(false)
-                    if (onSelectCustomPreset) {
-                      void onSelectCustomPreset(preset.presetId)
-                    } else {
-                      void onSelectMode?.('custom')
-                    }
-                  }}
-                >
-                  <span className={css.customModeOptionHead}>
-                    <span className={css.customModeOptionName}>{displayName}</span>
-                    {selected && <span className={css.warmDot} aria-hidden="true" />}
-                  </span>
-                  {preset.description?.trim() && (
-                    <span className={css.customModeOptionDesc}>{preset.description.trim()}</span>
-                  )}
-                </button>
-              )
-            })}
-          </div>
-        )}
-      </AnchoredPrismPopover>
+      {showCustomModeTrigger ? (
+        <AnchoredPrismPopover
+          open={customOpen}
+          anchorRef={customBtnRef}
+          side="bottom"
+          align="end"
+          role="menu"
+          ariaLabel={t('home.mode.customMenuAria')}
+          className={css.customModePopover}
+          dataTestAttr="custom-mode"
+          onClose={handleCloseCustom}
+        >
+          {usableCustomPresets.length === 0 ? (
+            <p className={css.customModeEmpty} data-apsis-custom-mode-empty="true">
+              {t('home.mode.customEmpty')}
+            </p>
+          ) : (
+            <div className={css.customModeList}>
+              {usableCustomPresets.map(preset => {
+                const selected = isCustomSelected && activePresetId === preset.presetId
+                const displayName = preset.name?.trim() || preset.presetId
+                return (
+                  <button
+                    key={preset.presetId}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={selected}
+                    data-selected={selected ? 'true' : 'false'}
+                    data-apsis-custom-preset={preset.presetId}
+                    className={css.customModeOption}
+                    onClick={() => {
+                      setCustomOpen(false)
+                      if (onSelectCustomPreset) {
+                        void onSelectCustomPreset(preset.presetId)
+                      } else {
+                        void onSelectMode?.('custom')
+                      }
+                    }}
+                  >
+                    <span className={css.customModeOptionHead}>
+                      <span className={css.customModeOptionName}>{displayName}</span>
+                      {selected && <span className={css.warmDot} aria-hidden="true" />}
+                    </span>
+                    {preset.description?.trim() && (
+                      <span className={css.customModeOptionDesc}>{preset.description.trim()}</span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </AnchoredPrismPopover>
+      ) : null}
     </div>
   )
 }

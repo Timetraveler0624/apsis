@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { lstatSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { resolveCanonicalPath, type ApsisHostMode } from './env.js'
 
 export const HOST_HOME_LOCK_FILENAME = '.apsis-host.lock'
@@ -9,6 +10,20 @@ const DEFAULT_STALE_CORRUPT_AGE_MS = 5_000
 const DEFAULT_EMPTY_RETRY_ATTEMPTS = 4
 const DEFAULT_EMPTY_RETRY_SLEEP_MS = 25
 const MAX_TAKEOVER_ROUNDS = 4
+const APSIS_HOST_EXEC_RE = /^(?:node|nodejs|electron|apsis)(?:\.exe)?$/i
+
+/** Tracks locks currently held by this Node/Electron process (`lockPath -> token`). */
+const activeInProcessLocks = new Map<string, string>()
+
+function defaultReadSystemBootId(): string | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    const id = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()
+    return id.length > 0 ? id : undefined
+  } catch {
+    return undefined
+  }
+}
 
 const sharedSleepBuf = new Int32Array(new SharedArrayBuffer(4))
 
@@ -30,6 +45,8 @@ interface HostHomeLockPayload {
   readonly mode?: ApsisHostMode
   readonly startedAt: string
   readonly homeDir: string
+  readonly execName?: string
+  readonly bootId?: string
 }
 
 export class ApsisHostHomeLockError extends Error {
@@ -59,10 +76,21 @@ export class ApsisHostHomeLockError extends Error {
   }
 }
 
+export type ProcessIdentityProbeResult =
+  | { readonly kind: 'running'; readonly execName: string }
+  | { readonly kind: 'not-found' }
+  | { readonly kind: 'unknown' }
+
 export interface AcquireHostHomeLockOptions {
   readonly mode?: ApsisHostMode
   /** Treat unreadable/corrupt lockfiles older than this threshold as stale crash artifacts. @default 5000 */
   readonly staleCorruptAgeMs?: number
+  /** Optional injectable kernel boot ID (Linux `/proc/sys/kernel/random/boot_id`) for deterministic tests. */
+  readonly getSystemBootId?: () => string | undefined
+  /** Optional injectable clock (epoch ms) for deterministic timestamp tests. */
+  readonly nowMs?: () => number
+  /** Optional injectable process identity probe for deterministic PID-reuse tests. */
+  readonly inspectProcess?: (pid: number) => ProcessIdentityProbeResult
 }
 
 export interface HostHomeLockHandle {
@@ -115,7 +143,129 @@ function parseValidPidNumber(value: unknown): number | undefined {
   return undefined
 }
 
-function parseLockRecord(raw: string): { readonly pid: number; readonly token?: string; readonly mode?: string } | null {
+function defaultInspectProcess(pid: number): ProcessIdentityProbeResult {
+  if (process.platform === 'win32') {
+    try {
+      const res = spawnSync('tasklist', ['/FI', `PID eq ${String(pid)}`, '/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        timeout: 1500,
+        windowsHide: true,
+      })
+      if (res.error || res.status !== 0) {
+        return { kind: 'unknown' }
+      }
+      const line = res.stdout
+        .split(/\r?\n/u)
+        .map(item => item.trim())
+        .find(item => item.length > 0)
+      if (!line) return { kind: 'unknown' }
+      // Localized Windows `tasklist` emits an unquoted `INFO: ...` line when no task matches the PID.
+      if (!line.startsWith('"')) {
+        return { kind: 'not-found' }
+      }
+      const match = /^"([^"]+)"/u.exec(line)
+      if (!match?.[1]) return { kind: 'unknown' }
+      return { kind: 'running', execName: basename(match[1]).toLowerCase() }
+    } catch {
+      return { kind: 'unknown' }
+    }
+  }
+
+  if (process.platform === 'linux') {
+    try {
+      // Prefer `/proc/<pid>/exe` over `/proc/<pid>/comm` because `comm` is truncated to 15 chars
+      // and mutable via `process.title`. Any access error falls back safely to `unknown` so
+      // restricted/unmounted `/proc` can never override a live `kill(pid, 0)` check.
+      const exeTarget = readlinkSync(`/proc/${String(pid)}/exe`).replace(/\s+\(deleted\)$/u, '').trim()
+      if (exeTarget.length > 0) {
+        return { kind: 'running', execName: basename(exeTarget).toLowerCase() }
+      }
+      return { kind: 'unknown' }
+    } catch {
+      return { kind: 'unknown' }
+    }
+  }
+
+  if (process.platform === 'darwin') {
+    try {
+      const res = spawnSync('ps', ['-p', String(pid), '-o', 'comm='], {
+        encoding: 'utf8',
+        timeout: 1500,
+      })
+      // Never treat arbitrary `ps` failures (e.g. exit status 2 / sandbox restriction) as process death.
+      if (res.error || res.status !== 0) return { kind: 'unknown' }
+      const comm = res.stdout.trim()
+      if (comm.length === 0) return { kind: 'unknown' }
+      return { kind: 'running', execName: basename(comm).toLowerCase() }
+    } catch {
+      return { kind: 'unknown' }
+    }
+  }
+
+  return { kind: 'unknown' }
+}
+
+function isLikelyApsisHostExecutable(actualExecName: string, recordedExecName?: string): boolean {
+  const normalizedActual = basename(actualExecName).trim().toLowerCase()
+  if (!normalizedActual) return true
+  if (recordedExecName && normalizedActual === basename(recordedExecName).trim().toLowerCase()) {
+    return true
+  }
+  return APSIS_HOST_EXEC_RE.test(normalizedActual)
+}
+
+interface ParsedLockRecord {
+  readonly pid: number
+  readonly token?: string
+  readonly mode?: string
+  readonly startedAtMs?: number
+  readonly execName?: string
+  readonly bootId?: string
+}
+
+function isLockHolderAlive(
+  lockPath: string,
+  record: ParsedLockRecord,
+  options: AcquireHostHomeLockOptions,
+): boolean {
+  // Kernel-backed boot ID mismatch (Linux `/proc/sys/kernel/random/boot_id`) is monotonic and immune
+  // to wall-clock adjustments: a lock written in a previous boot can never belong to a live holder.
+  if (record.bootId) {
+    const currentBootId = options.getSystemBootId ? options.getSystemBootId() : defaultReadSystemBootId()
+    if (currentBootId && currentBootId !== record.bootId) {
+      return false
+    }
+  }
+
+  if (record.pid === process.pid) {
+    // Distinguish genuine same-process contention from a stale pre-crash/pre-reboot lockfile
+    // whose PID happened to be recycled onto the current Host process.
+    const heldToken = activeInProcessLocks.get(lockPath)
+    if (heldToken === undefined) {
+      return false
+    }
+    return record.token === undefined || heldToken === record.token
+  }
+
+  if (!isPidAlive(record.pid)) {
+    return false
+  }
+
+  // Verify the live PID belongs to a Node/Electron/Apsis executable (defends against Windows/OS
+  // PID reuse by unrelated services like `audiodg.exe`). Never let an inconclusive or failed probe
+  // override `isPidAlive(record.pid) === true`.
+  const probe = options.inspectProcess ? options.inspectProcess(record.pid) : defaultInspectProcess(record.pid)
+  if (probe.kind === 'not-found') {
+    return isPidAlive(record.pid)
+  }
+  if (probe.kind === 'running') {
+    return isLikelyApsisHostExecutable(probe.execName, record.execName)
+  }
+  // Fail-safe: when process identity cannot be inspected, assume the holder is still alive.
+  return true
+}
+
+function parseLockRecord(raw: string): ParsedLockRecord | null {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return null
   if (/^\d+$/.test(trimmed)) {
@@ -130,10 +280,25 @@ function parseLockRecord(raw: string): { readonly pid: number; readonly token?: 
     if (pid === undefined) return null
     const token = typeof rec.token === 'string' && rec.token.length > 0 ? rec.token : undefined
     const mode = typeof rec.mode === 'string' && rec.mode.length > 0 ? rec.mode : undefined
+    const startedAtMs =
+      typeof rec.startedAt === 'string' && rec.startedAt.length > 0
+        ? Date.parse(rec.startedAt)
+        : Number.NaN
+    const execName =
+      typeof rec.execName === 'string' && rec.execName.trim().length > 0
+        ? basename(rec.execName.trim()).toLowerCase()
+        : undefined
+    const bootId =
+      typeof rec.bootId === 'string' && rec.bootId.trim().length > 0
+        ? rec.bootId.trim()
+        : undefined
     return {
       pid,
       ...(token !== undefined ? { token } : {}),
       ...(mode !== undefined ? { mode } : {}),
+      ...(Number.isFinite(startedAtMs) ? { startedAtMs } : {}),
+      ...(execName !== undefined ? { execName } : {}),
+      ...(bootId !== undefined ? { bootId } : {}),
     }
   } catch {
     return null
@@ -248,12 +413,15 @@ export function acquireHostHomeLock(
   const lockPath = join(canonicalHomeDir, HOST_HOME_LOCK_FILENAME)
   const token = randomBytes(16).toString('hex')
   const staleCorruptAgeMs = options.staleCorruptAgeMs ?? DEFAULT_STALE_CORRUPT_AGE_MS
+  const bootId = options.getSystemBootId ? options.getSystemBootId() : defaultReadSystemBootId()
   const payload: HostHomeLockPayload = {
     pid: process.pid,
     token,
     ...(options.mode !== undefined ? { mode: options.mode } : {}),
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(options.nowMs ? options.nowMs() : Date.now()).toISOString(),
     homeDir: canonicalHomeDir,
+    execName: basename(process.execPath).toLowerCase(),
+    ...(bootId !== undefined ? { bootId } : {}),
   }
   const serialized = `${JSON.stringify(payload, null, 2)}\n`
 
@@ -284,7 +452,7 @@ export function acquireHostHomeLock(
       }
 
       if (parsed?.pid !== undefined) {
-        if (isPidAlive(parsed.pid)) {
+        if (isLockHolderAlive(lockPath, parsed, options)) {
           throw new ApsisHostHomeLockError({
             lockPath,
             homeDir: canonicalHomeDir,
@@ -292,13 +460,13 @@ export function acquireHostHomeLock(
             ...(parsed.mode !== undefined ? { holderMode: parsed.mode } : {}),
           })
         }
-        // Holder PID is confirmed dead (ESRCH) -> race-safe stale lock takeover.
+        // Holder PID is confirmed dead or recycled to an unrelated process -> race-safe stale lock takeover.
         const tookOver = tryTakeOverStaleLock(
           lockPath,
           existingRaw,
           (raw) => {
             const rechecked = parseLockRecord(raw)
-            return rechecked !== null && !isPidAlive(rechecked.pid)
+            return rechecked !== null && !isLockHolderAlive(lockPath, rechecked, options)
           },
           staleCorruptAgeMs,
         )
@@ -353,10 +521,15 @@ export function acquireHostHomeLock(
     })
   }
 
+  activeInProcessLocks.set(lockPath, token)
+
   let released = false
   const release = (): void => {
     if (released) return
     released = true
+    if (activeInProcessLocks.get(lockPath) === token) {
+      activeInProcessLocks.delete(lockPath)
+    }
     process.off('exit', onProcessExit)
     try {
       const currentRaw = readOptionalLockRaw(lockPath)

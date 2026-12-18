@@ -83,6 +83,7 @@ import type {
   PreflightDeleteAgentProfileResult,
   PurgeOrphanAgentResult,
   RegenerateLastTurnResult,
+  ReorderAgentProfilesResult,
   RestoreOrphanAgentResult,
   RollbackManagedPersonaVersionResult,
   SessionAgentModeView,
@@ -287,6 +288,10 @@ export interface ApsisAgentProfileService {
   getDefaultAgentId(): string
   getActiveAgentId(): string
   setActiveAgentId(agentId: string): string
+  reorderProfiles(
+    agentIds: readonly string[],
+    options?: { readonly expectedOrder?: readonly string[] },
+  ): ReorderAgentProfilesResult
 
   listProfiles(): readonly AgentProfileRecord[]
   listProfileSummaries(): readonly AgentProfileSummary[]
@@ -2984,6 +2989,23 @@ export function apply(ctx: Context, config: Config = {}): void {
       emitChange()
       return next
     },
+    reorderProfiles(agentIds, options) {
+      if (activeLifecycleAgents.size > 0) {
+        throw new AgentProfileError(
+          'Another partner delete/restore/purge operation is in progress; retry reordering shortly.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      const res = store.reorderProfiles(agentIds, options)
+      if (res.changed) {
+        emitChange()
+      }
+      return {
+        agentIds: res.agentIds,
+        profiles: store.listProfileSummaries(),
+      }
+    },
     listProfiles: () => store.listProfiles(),
     listProfileSummaries: () => store.listProfileSummaries(),
     getProfile: agentId => store.getProfile(agentId),
@@ -4478,6 +4500,13 @@ export function apply(ctx: Context, config: Config = {}): void {
           return service.purgeOrphanAgent(payload.agentId)
         case 'set_active_agent':
           return { activeAgentId: service.setActiveAgentId(payload.agentId) }
+        case 'reorder_profiles':
+          return service.reorderProfiles(
+            payload.agentIds,
+            payload.expectedOrder !== undefined
+              ? { expectedOrder: payload.expectedOrder }
+              : undefined,
+          )
         case 'write_managed_persona':
           return service.writeManagedPersona(payload.agentId, payload.content)
         case 'link_external_persona':

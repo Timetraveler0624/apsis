@@ -381,6 +381,12 @@ export interface PurgeOrphanAgentResult {
   readonly agentDirRemoved: boolean
 }
 
+/** Result returned by `reorderProfiles` / `reorder_profiles`. */
+export interface ReorderAgentProfilesResult {
+  readonly agentIds: readonly string[]
+  readonly profiles: readonly AgentProfileSummary[]
+}
+
 /** Complete `/api/apsis/stream` (`topic: 'agents'`) & `/api/apsis/agents/snapshot` state slice. */
 export interface ApsisAgentProfileSnapshot {
   readonly revision: number
@@ -437,6 +443,11 @@ export type AgentProfileClientActionRequest =
   | {
       readonly action: 'set_active_agent'
       readonly agentId: string
+    }
+  | {
+      readonly action: 'reorder_profiles'
+      readonly agentIds: readonly string[]
+      readonly expectedOrder?: readonly string[]
     }
   | {
       readonly action: 'write_managed_persona'

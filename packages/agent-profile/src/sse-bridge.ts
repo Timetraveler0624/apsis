@@ -211,6 +211,13 @@ const AGENT_PROFILE_ACTION_SCHEMAS: Readonly<Record<string, ApsisActionSchemaEnt
       agentId: z.string().required(),
     }),
   },
+  reorder_profiles: {
+    schema: z.object({
+      action: z.const('reorder_profiles').required(),
+      agentIds: z.array(z.string()).required(),
+      expectedOrder: z.array(z.string()),
+    }),
+  },
   write_managed_persona: {
     schema: z.object({
       action: z.const('write_managed_persona').required(),

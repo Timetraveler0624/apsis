@@ -2181,7 +2181,8 @@ export function createLiveSettingsAdapter(
     const clients = getApsisClients()
     const triggersClient = clients.triggers
     const snap = triggersClient?.store.getSnapshot() ?? null
-    const agents = clients.agentProfile?.store.getSnapshot()?.profiles ?? []
+    const agentSnap = clients.agentProfile?.store.getSnapshot()
+    const agents = agentSnap?.profiles ?? []
     const available = Boolean(triggersClient)
     return {
       status: statusOverride ?? (available ? (snap ? 'ready' : 'idle') : 'ready'),
@@ -2190,6 +2191,8 @@ export function createLiveSettingsAdapter(
       error,
       snapshot: snap,
       agents,
+      ...(agentSnap?.defaultAgentId ? { defaultAgentId: agentSnap.defaultAgentId } : {}),
+      ...(agentSnap?.activeAgentId ? { activeAgentId: agentSnap.activeAgentId } : {}),
     }
   }
 
@@ -2199,7 +2202,8 @@ export function createLiveSettingsAdapter(
     const prev = triggersBox.get()
     const clients = getApsisClients()
     const snap = clients.triggers?.store.getSnapshot() ?? null
-    const agents = clients.agentProfile?.store.getSnapshot()?.profiles ?? []
+    const agentSnap = clients.agentProfile?.store.getSnapshot()
+    const agents = agentSnap?.profiles ?? []
     const available = Boolean(clients.triggers)
     triggersBox.set({
       status: snap ? 'ready' : prev.status === 'loading' ? 'loading' : available ? prev.status : 'ready',
@@ -2208,6 +2212,8 @@ export function createLiveSettingsAdapter(
       error: prev.error,
       snapshot: snap,
       agents,
+      ...(agentSnap?.defaultAgentId ? { defaultAgentId: agentSnap.defaultAgentId } : {}),
+      ...(agentSnap?.activeAgentId ? { activeAgentId: agentSnap.activeAgentId } : {}),
     })
   }
 

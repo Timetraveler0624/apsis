@@ -1931,6 +1931,7 @@ export function ApsisShellView({
             <img
               src={activeAtlasTransition.backdropDataUrl}
               alt=""
+              draggable={false}
               className={css.atlasZoomBackdropImg}
             />
           )}

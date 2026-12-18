@@ -240,6 +240,7 @@ export function AgentAvatarBadge({
           className={css.avatarImg}
           src={trimmedAvatar}
           alt={displayName}
+          draggable={false}
           onError={() => setFailedSrc(trimmedAvatar)}
         />
       ) : (

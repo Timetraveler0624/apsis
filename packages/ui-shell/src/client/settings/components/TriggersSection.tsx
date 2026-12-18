@@ -592,7 +592,13 @@ export function TriggersSection({
   const state = useSettingsObservable(adapter.triggers.state)
   const concurrencyInputId = useId()
 
-  const defaultAgentId = state.agents[0]?.agentId ?? 'default'
+  const defaultAgentId =
+    (state.defaultAgentId && state.agents.some(a => a.agentId === state.defaultAgentId)
+      ? state.defaultAgentId
+      : undefined) ??
+    (state.agents.some(a => a.agentId === 'default') ? 'default' : undefined) ??
+    state.agents[0]?.agentId ??
+    'default'
   const [agentFilter, setAgentFilter] = useState<string | null>(initialAgentFilter)
   const [formOpen, setFormOpen] = useState(false)
   const [editingOriginalRule, setEditingOriginalRule] = useState<ApsisTriggerRuleViewLike | null>(

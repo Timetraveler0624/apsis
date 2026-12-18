@@ -1543,8 +1543,41 @@ export function useSpatialShellBridge({
   )
 
   // Hovering a character previews their sessions in the drawer WITHOUT changing `activeRailId`.
+  const characterDraggingRef = useRef(false)
+
+  const handleCharacterDragStateChange = useCallback(
+    (dragging: boolean) => {
+      characterDraggingRef.current = dragging
+      if (dragging && !effectiveDrawerPinnedInFlow && floatingDrawerOpen) {
+        layoutStore.setFloatingDrawerOpen(false)
+      }
+    },
+    [effectiveDrawerPinnedInFlow, floatingDrawerOpen, layoutStore],
+  )
+
+  const handleReorderCharacters = useCallback(
+    async (orderedAgentIds: readonly string[]) => {
+      const client = getClients().agentProfile
+      if (!client) return
+      try {
+        if (typeof client.reorderProfiles === 'function') {
+          await client.reorderProfiles(orderedAgentIds)
+        } else if (typeof client.invokeAction === 'function') {
+          await client.invokeAction({
+            action: 'reorder_profiles',
+            agentIds: [...orderedAgentIds],
+          })
+        }
+      } catch {
+        // Client already refreshes/reverts snapshot on conflict or read-only storage
+      }
+    },
+    [getClients],
+  )
+
   const handleHoverCharacter = useCallback(
     (agentId: string) => {
+      if (characterDraggingRef.current) return
       setDrawerCharacterId(agentId)
       setDrawerScope('character')
       if (!effectiveDrawerPinnedInFlow) {
@@ -3962,6 +3995,8 @@ export function useSpatialShellBridge({
         onSelectCharacter={handleSelectCharacter}
         onHoverCharacter={handleHoverCharacter}
         onRequestOpenDrawer={handleRequestOpenDrawer}
+        onReorderCharacters={handleReorderCharacters}
+        onCharacterDragStateChange={handleCharacterDragStateChange}
         onSelectLounge={handleSelectLounge}
         onSelectWorkshop={workshopPanels.length > 0 ? handleSelectWorkshop : undefined}
         onSelectWorkshopPanel={workshopPanels.length > 0 ? handleSelectWorkshopPanel : undefined}
@@ -3987,6 +4022,8 @@ export function useSpatialShellBridge({
       handleSelectCharacter,
       handleHoverCharacter,
       handleRequestOpenDrawer,
+      handleReorderCharacters,
+      handleCharacterDragStateChange,
       handleSelectLounge,
       handleSelectWorkshop,
       handleSelectWorkshopPanel,

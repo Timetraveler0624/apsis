@@ -912,6 +912,8 @@ export interface SettingsTriggersState {
   readonly error: string | null
   readonly snapshot: ApsisTriggersSnapshotLike | null
   readonly agents: readonly ApsisAgentProfileSummaryLike[]
+  readonly defaultAgentId?: string
+  readonly activeAgentId?: string
 }
 
 export interface SettingsTriggersSectionAdapter {

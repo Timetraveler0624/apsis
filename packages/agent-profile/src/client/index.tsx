@@ -22,6 +22,7 @@ import type {
   PreflightDeleteAgentProfileResult,
   PurgeOrphanAgentResult,
   RegenerateLastTurnResult,
+  ReorderAgentProfilesResult,
   RestoreOrphanAgentResult,
   RollbackManagedPersonaVersionResult,
   TaskHandoffResult,
@@ -105,6 +106,10 @@ export interface ApsisAgentProfileClientService {
   restoreOrphanAgent(agentId: string): Promise<RestoreOrphanAgentResult>
   purgeOrphanAgent(agentId: string): Promise<PurgeOrphanAgentResult>
   setActiveAgent(agentId: string): Promise<{ readonly activeAgentId: string }>
+  reorderProfiles(
+    agentIds: readonly string[],
+    options?: { readonly expectedOrder?: readonly string[] },
+  ): Promise<ReorderAgentProfilesResult>
   uploadAvatar(input: UploadAgentAvatarInput): Promise<UploadAgentAvatarResult>
   listUserPersonas(): Promise<{
     readonly activeUserPersonaId: string | null
@@ -163,18 +168,56 @@ export const inject = ['locale', 'slots', 'configForms']
 export function apply(ctx: Context): () => void {
   let disposed = false
   const store = createSnapshotStore<ApsisAgentProfileSnapshot | null>(null)
+  let latestServerSnapshot: ApsisAgentProfileSnapshot | null = null
+  let pendingOptimisticOrder: readonly string[] | null = null
   let activeInfraClient: OptionalCoreInfraStreamClient | undefined
   let detachImmediate: (() => void) | undefined
+  let reorderQueue: Promise<unknown> = Promise.resolve()
+  let reorderSeq = 0
+
+  const projectWithPendingOrder = (
+    serverSnap: ApsisAgentProfileSnapshot,
+  ): ApsisAgentProfileSnapshot => {
+    if (!pendingOptimisticOrder || !Array.isArray(serverSnap.profiles)) {
+      return serverSnap
+    }
+    const byId = new Map(serverSnap.profiles.map(p => [p.agentId, p]))
+    const matchesSet =
+      pendingOptimisticOrder.length === serverSnap.profiles.length &&
+      new Set(pendingOptimisticOrder).size === pendingOptimisticOrder.length &&
+      pendingOptimisticOrder.every(id => byId.has(id))
+    if (!matchesSet) {
+      // Server partner set changed (concurrent add/delete) -> drop stale optimistic order.
+      pendingOptimisticOrder = null
+      return serverSnap
+    }
+    return {
+      ...serverSnap,
+      profiles: pendingOptimisticOrder.map(id => byId.get(id)!),
+    }
+  }
+
+  const acceptServerSnapshot = (incoming: ApsisAgentProfileSnapshot | null): void => {
+    if (disposed || incoming === null) return
+    if (
+      latestServerSnapshot !== null &&
+      typeof incoming.revision === 'number' &&
+      typeof latestServerSnapshot.revision === 'number' &&
+      incoming.revision < latestServerSnapshot.revision
+    ) {
+      return
+    }
+    latestServerSnapshot = incoming
+    store.set(projectWithPendingOrder(incoming))
+  }
 
   const bindInfraStream = (infraClient: OptionalCoreInfraStreamClient): (() => void) => {
     activeInfraClient = infraClient
     const upstream = infraClient.topicStore<ApsisAgentProfileSnapshot>('agents', SNAPSHOT_ENDPOINT)
-    const cur = upstream.getSnapshot()
-    if (cur !== null) store.set(cur)
+    acceptServerSnapshot(upstream.getSnapshot())
     return upstream.subscribe(() => {
       if (disposed) return
-      const latest = upstream.getSnapshot()
-      if (latest !== null) store.set(latest)
+      acceptServerSnapshot(upstream.getSnapshot())
     })
   }
 
@@ -214,7 +257,7 @@ export function apply(ctx: Context): () => void {
       const resp = await fetch(SNAPSHOT_ENDPOINT, { credentials: 'same-origin' })
       if (!resp.ok || disposed) return
       const data = (await resp.json()) as ApsisAgentProfileSnapshot
-      if (!disposed) store.set(data)
+      acceptServerSnapshot(data)
     } catch {
       // Ignore transient errors
     }
@@ -358,6 +401,77 @@ export function apply(ctx: Context): () => void {
       }),
     setActiveAgent: agentId =>
       invokeAction<{ readonly activeAgentId: string }>({ action: 'set_active_agent', agentId }),
+    reorderProfiles: (agentIds, options) => {
+      if (disposed) {
+        return Promise.reject(new Error('Agent profile client has been disposed'))
+      }
+      const requestedIds = [...agentIds]
+      const seq = ++reorderSeq
+      const currentView = store.getSnapshot()
+      const expectedOrder =
+        options?.expectedOrder !== undefined
+          ? [...options.expectedOrder]
+          : currentView && Array.isArray(currentView.profiles) && currentView.profiles.length > 0
+            ? currentView.profiles.map(p => p.agentId)
+            : undefined
+
+      // Optimistically overlay the permutation onto the latest authoritative server snapshot
+      // so stale SSE / GET frames never clobber the active drag order and rollback never resurrects deleted profiles.
+      const baseServer = latestServerSnapshot ?? currentView
+      if (baseServer && Array.isArray(baseServer.profiles)) {
+        const byId = new Map(baseServer.profiles.map(p => [p.agentId, p]))
+        const uniqueValid =
+          requestedIds.length === baseServer.profiles.length &&
+          new Set(requestedIds).size === requestedIds.length &&
+          requestedIds.every(id => byId.has(id))
+        if (uniqueValid) {
+          pendingOptimisticOrder = requestedIds
+          store.set(projectWithPendingOrder(baseServer))
+        }
+      }
+
+      const run = reorderQueue
+        .catch(() => undefined)
+        .then(async () => {
+          if (disposed) {
+            throw new Error('Agent profile client has been disposed')
+          }
+          try {
+            const res = await invokeAction<ReorderAgentProfilesResult>(
+              {
+                action: 'reorder_profiles',
+                agentIds: requestedIds,
+                ...(expectedOrder ? { expectedOrder } : {}),
+              },
+              { skipRefresh: true },
+            )
+            if (!disposed && seq === reorderSeq) {
+              await refreshSnapshot()
+              if (!disposed && seq === reorderSeq) {
+                pendingOptimisticOrder = null
+                if (latestServerSnapshot) {
+                  store.set(latestServerSnapshot)
+                }
+              }
+            }
+            return res
+          } catch (err) {
+            if (!disposed && seq === reorderSeq) {
+              pendingOptimisticOrder = null
+              if (latestServerSnapshot) {
+                store.set(latestServerSnapshot)
+              }
+              await refreshSnapshot()
+            }
+            throw err
+          }
+        })
+      reorderQueue = run.then(
+        () => undefined,
+        () => undefined,
+      )
+      return run
+    },
     uploadAvatar,
     listUserPersonas: () =>
       invokeAction<{

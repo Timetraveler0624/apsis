@@ -1040,6 +1040,13 @@ export interface ApsisAgentProfileClientLike {
   restoreOrphanAgent?(agentId: string): Promise<ApsisRestoreOrphanAgentResultLike>
   purgeOrphanAgent?(agentId: string): Promise<ApsisPurgeOrphanAgentResultLike>
   setActiveAgent?(agentId: string): Promise<unknown>
+  reorderProfiles?(
+    agentIds: readonly string[],
+    options?: { readonly expectedOrder?: readonly string[] },
+  ): Promise<{
+    readonly agentIds: readonly string[]
+    readonly profiles?: readonly ApsisAgentProfileSummaryLike[]
+  }>
   uploadAvatar?(input: ApsisUploadAgentAvatarInputLike): Promise<ApsisUploadAgentAvatarResultLike>
   listUserPersonas?(): Promise<{
     readonly activeUserPersonaId: string | null

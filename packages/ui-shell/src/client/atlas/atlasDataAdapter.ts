@@ -514,7 +514,14 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     pos: placedPartners.positions.get(desc.id) ?? [0, 0, 0],
   }))
   const partnerMap = new Map<string, AtlasStarSystem>(partnerSystems.map(s => [s.id, s]))
-  const fallbackPartner = partnerSystems[0]!
+  const configuredDefaultPartnerId =
+    input.agentsSnapshot?.defaultAgentId?.trim() ||
+    input.memorySnapshot?.defaultAgentId?.trim() ||
+    ''
+  const fallbackPartner =
+    (configuredDefaultPartnerId ? partnerMap.get(configuredDefaultPartnerId) : undefined) ??
+    partnerMap.get('default') ??
+    partnerSystems[0]!
 
   // 2. Collect real sessions (single-partner sessions + Lounge rooms)
   const workspaceMetaById = new Map<string, { readonly id: string; readonly name: string; readonly path?: string }>()

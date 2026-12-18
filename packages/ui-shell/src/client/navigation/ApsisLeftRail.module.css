@@ -73,6 +73,14 @@
     opacity: 1;
   }
 
+  .indicatorDragging {
+    transition: none;
+  }
+
+  .indicatorShifting {
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
   .indicator::before {
     content: '';
     position: absolute;
@@ -98,6 +106,37 @@
     flex-direction: column;
     align-items: center;
     gap: var(--apsis-rail-gap);
+  }
+
+  .railReordering,
+  .characterZoneReordering {
+    cursor: grabbing;
+  }
+
+  .characterZoneReordering .railBtn:hover {
+    background: transparent;
+  }
+
+  .characterBtnSortable {
+    touch-action: none;
+  }
+
+  .railBtnShifting {
+    transition: transform var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .railBtnDragging {
+    z-index: 4;
+    cursor: grabbing;
+    background: transparent;
+    transition: none;
+    will-change: transform;
+  }
+
+  .railBtnDragging .avatarClip {
+    box-shadow:
+      inset 0 0 0 var(--apsis-line-width) color-mix(in srgb, var(--apsis-warm) 72%, transparent),
+      var(--apsis-shadow-float);
   }
 
   .railBtn {
@@ -300,6 +339,9 @@
     border-radius: var(--apsis-radius-full);
     object-fit: cover;
     display: block;
+    user-select: none;
+    -webkit-user-drag: none;
+    pointer-events: none;
   }
 
   .avatarText {
@@ -332,6 +374,11 @@
     animation: none;
   }
 
+  :global([data-apsis-motion='off']) .railBtnShifting,
+  :global([data-apsis-motion='off']) .indicatorShifting {
+    transition: none;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .avatar[data-running='true']::before {
       animation: none;
@@ -340,7 +387,9 @@
     .avatarClip,
     .staticFace,
     .orbLayer,
-    .presenceDot {
+    .presenceDot,
+    .railBtnShifting,
+    .indicatorShifting {
       transition-duration: 0ms;
     }
   }

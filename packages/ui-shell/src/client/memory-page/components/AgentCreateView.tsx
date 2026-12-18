@@ -498,6 +498,7 @@ export function AgentCreateView({
                         src={preparedAvatar.dataUrl}
                         alt={trimmedName || t('agentProfile.field.avatar')}
                         className={css.avatarImg}
+                        draggable={false}
                         data-testid="agent-create-avatar-preview"
                       />
                     ) : (

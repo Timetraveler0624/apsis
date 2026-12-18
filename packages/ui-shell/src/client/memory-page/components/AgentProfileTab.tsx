@@ -1492,6 +1492,7 @@ export function AgentProfileTab({
                   src={effectiveProfile.avatar}
                   alt={effectiveProfile.displayName}
                   className={css.avatarImg}
+                  draggable={false}
                   data-testid="agent-profile-avatar-preview"
                   onError={() => setAvatarImgFailed(true)}
                 />

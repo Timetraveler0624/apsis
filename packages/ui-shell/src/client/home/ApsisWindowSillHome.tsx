@@ -876,6 +876,8 @@ function PresenceCharacterPill({
         data-selected={selected ? 'true' : 'false'}
         aria-pressed={selected}
         disabled={locked && !selected}
+        draggable={false}
+        onDragStart={event => event.preventDefault()}
         onKeyDown={handleCardKeyDown}
         onClick={() => {
           handleClosePopover()
@@ -890,7 +892,12 @@ function PresenceCharacterPill({
           <span className={cx(css.charAvatarClip, character.accentColor && css.charAvatarTinted)}>
             <span className={css.staticFace} aria-hidden="true">
               {isImageAvatar(character.avatar) ? (
-                <img src={character.avatar} alt="" className={css.charAvatarImg} />
+                <img
+                  src={character.avatar}
+                  alt=""
+                  className={css.charAvatarImg}
+                  draggable={false}
+                />
               ) : (
                 <span aria-hidden="true">
                   {renderPresetAvatarIcon(character.avatar, { size: 22 }) ??

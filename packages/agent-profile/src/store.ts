@@ -1219,6 +1219,7 @@ export class AgentProfileStore {
   private cachedTopLevelExtras: Record<string, unknown> = {}
   private cachedProfileExtras = new Map<string, Record<string, unknown>>()
   private degradedReadOnlyReason: 'corrupt' | 'future_schema' | 'io_error' | null = null
+  private lastBootstrappedStale = false
   private lastStoreError: string | null = null
 
   // In-memory user-personas registry cache keyed by `(mtimeMs, size)` (sibling file `$DSH_HOME/agents/user-personas.json`)
@@ -1657,9 +1658,11 @@ export class AgentProfileStore {
       // Transient Windows lock or permission error on stat: keep cached state, NEVER overwrite!
       this.lastStoreError = `Transient I/O error inspecting profiles.json: ${err instanceof Error ? err.message : String(err)}`
       if (this.cachedState) {
+        this.lastBootstrappedStale = true
         return this.cachedState
       }
       this.degradedReadOnlyReason = 'io_error'
+      this.lastBootstrappedStale = true
       this.cachedState = this.buildFallbackReadOnlyState()
       return this.cachedState
     }
@@ -1670,6 +1673,7 @@ export class AgentProfileStore {
       this.cachedMtimeMs === fileStat.mtimeMs &&
       this.cachedSize === fileStat.size
     ) {
+      this.lastBootstrappedStale = false
       return this.cachedState
     }
 
@@ -1684,9 +1688,11 @@ export class AgentProfileStore {
         ? `Transient file lock reading profiles.json (${msg}); using fallback without overwriting.`
         : `Failed to read profiles.json (${msg}); using read-only fallback without overwriting.`
       if (this.cachedState) {
+        this.lastBootstrappedStale = true
         return this.cachedState
       }
       this.degradedReadOnlyReason = 'io_error'
+      this.lastBootstrappedStale = true
       this.cachedState = this.buildFallbackReadOnlyState()
       return this.cachedState
     }
@@ -1773,6 +1779,7 @@ export class AgentProfileStore {
     }
 
     this.degradedReadOnlyReason = null
+    this.lastBootstrappedStale = false
     this.lastStoreError = null
     this.cachedState = nextState
     this.cachedMtimeMs = fileStat.mtimeMs
@@ -1827,6 +1834,143 @@ export class AgentProfileStore {
       })
     }
     return agentId
+  }
+
+  reorderProfiles(
+    rawAgentIds: readonly string[],
+    options?: { readonly expectedOrder?: readonly string[] },
+  ): {
+    readonly agentIds: readonly string[]
+    readonly changed: boolean
+    readonly profiles: readonly AgentProfileRecord[]
+  } {
+    if (!Array.isArray(rawAgentIds) || rawAgentIds.length === 0) {
+      throw new AgentProfileError(
+        'agentIds must be a non-empty array of valid agent slugs.',
+        'APSIS_AGENT_BAD_REQUEST',
+        400,
+      )
+    }
+
+    const normalizedIds: string[] = []
+    const seen = new Set<string>()
+    for (const rawId of rawAgentIds) {
+      if (typeof rawId !== 'string') {
+        throw new AgentProfileError(
+          'agentIds must contain only string agent slugs.',
+          'APSIS_AGENT_BAD_REQUEST',
+          400,
+        )
+      }
+      const slug = assertSafeAgentSlug(rawId)
+      if (seen.has(slug)) {
+        throw new AgentProfileError(
+          `Duplicate agentId "${slug}" in reorder request.`,
+          'APSIS_AGENT_BAD_REQUEST',
+          400,
+        )
+      }
+      seen.add(slug)
+      normalizedIds.push(slug)
+    }
+
+    let expectedOrder: string[] | undefined
+    if (options?.expectedOrder !== undefined) {
+      if (!Array.isArray(options.expectedOrder) || options.expectedOrder.length === 0) {
+        throw new AgentProfileError(
+          'expectedOrder must be a non-empty array of valid agent slugs when provided.',
+          'APSIS_AGENT_BAD_REQUEST',
+          400,
+        )
+      }
+      const expSeen = new Set<string>()
+      expectedOrder = []
+      for (const rawExp of options.expectedOrder) {
+        if (typeof rawExp !== 'string') {
+          throw new AgentProfileError(
+            'expectedOrder must contain only string agent slugs.',
+            'APSIS_AGENT_BAD_REQUEST',
+            400,
+          )
+        }
+        const slug = assertSafeAgentSlug(rawExp)
+        if (expSeen.has(slug)) {
+          throw new AgentProfileError(
+            `Duplicate agentId "${slug}" in expectedOrder.`,
+            'APSIS_AGENT_BAD_REQUEST',
+            400,
+          )
+        }
+        expSeen.add(slug)
+        expectedOrder.push(slug)
+      }
+    }
+
+    this.assertWritable()
+    const state = this.ensureBootstrapped()
+    if (this.lastBootstrappedStale) {
+      throw new AgentProfileError(
+        this.lastStoreError ??
+          'Failed to verify latest profiles.json on disk due to transient I/O error; refusing to overwrite with stale cache.',
+        'APSIS_AGENT_READONLY_STORAGE',
+        409,
+      )
+    }
+    this.assertWritable()
+
+    if (expectedOrder !== undefined) {
+      const matchesExpected =
+        expectedOrder.length === state.profiles.length &&
+        expectedOrder.every((id, idx) => state.profiles[idx]?.agentId === id)
+      if (!matchesExpected) {
+        throw new AgentProfileError(
+          'Partner order changed concurrently; refresh and retry reordering.',
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+    }
+
+    const currentById = new Map(state.profiles.map(p => [p.agentId, p]))
+
+    if (normalizedIds.length !== state.profiles.length) {
+      throw new AgentProfileError(
+        'Profile list changed concurrently; refresh and retry reordering.',
+        'APSIS_AGENT_CONFLICT',
+        409,
+      )
+    }
+
+    const nextProfiles: AgentProfileRecord[] = []
+    let changed = false
+    for (let i = 0; i < normalizedIds.length; i += 1) {
+      const slug = normalizedIds[i]!
+      const profile = currentById.get(slug)
+      if (!profile) {
+        throw new AgentProfileError(
+          `Profile list changed concurrently (unknown agent "${slug}"); refresh and retry reordering.`,
+          'APSIS_AGENT_CONFLICT',
+          409,
+        )
+      }
+      if (state.profiles[i]?.agentId !== slug) {
+        changed = true
+      }
+      nextProfiles.push(profile)
+    }
+
+    if (changed) {
+      this.persistState({
+        ...state,
+        profiles: nextProfiles,
+      })
+    }
+
+    return {
+      agentIds: normalizedIds,
+      changed,
+      profiles: nextProfiles,
+    }
   }
 
   listProfiles(): readonly AgentProfileRecord[] {

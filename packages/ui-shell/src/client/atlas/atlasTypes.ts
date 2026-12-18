@@ -192,6 +192,10 @@ export type AtlasHitTarget =
 export interface AtlasDraggingPlanetState {
   readonly id: string
   readonly isArchived: boolean
+  /** Distinguishes session planet drags from workspace star drags (`'planet'` by default). */
+  readonly dragKind?: 'planet' | 'workspace-star'
+  /** True when pulling directly toward the visible 3D central Black Hole rather than the corner edge portal. */
+  useCentralBh?: boolean
   screenX: number
   screenY: number
   /** Initial pointer-to-planet-center offset eased smoothly to zero during drag. */
@@ -203,6 +207,7 @@ export interface AtlasDraggingPlanetState {
 export interface AtlasPlanetSnapBackState {
   readonly id: string
   readonly isArchived: boolean
+  readonly dragKind?: 'planet' | 'workspace-star'
   readonly mode: 'return' | 'capture' | 'escape'
   /** Current animated screen position in CSS pixels. */
   x: number

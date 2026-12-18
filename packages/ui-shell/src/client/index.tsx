@@ -25,6 +25,7 @@ import {
   readShellMetrics,
   resolveRightbarEscapeAction,
   resolveShellGeometry,
+  shouldHandleDrawerSearchKeydown,
   shouldHandleSidebarToggleKeydown,
   type ApsisLayoutStore,
   type HostObservable,
@@ -73,11 +74,14 @@ import {
 } from './atlas/index.js'
 import {
   createApsisDraftStore,
+  createApsisWorkspacePickerSlot,
   createSessionActionsBridge,
+  createWorkspaceActionsBridge,
   registerSessionHeaderContextMenu,
   type ApsisDraftStore,
   type NavigationSessionItem,
   type SessionActionsBridge,
+  type WorkspaceActionsBridge,
 } from './navigation/index.js'
 import { isSharedGroupSessionId } from './navigation/session-model.js'
 import {
@@ -150,6 +154,7 @@ export {
   resolveShellGeometry,
   RIGHTBAR_MAX_RATIO,
   RIGHTBAR_MIN_WIDTH,
+  shouldHandleDrawerSearchKeydown,
   shouldHandleSidebarToggleKeydown,
   writePersistedDrawerPinned,
 } from './shell/layout-store.js'
@@ -470,6 +475,7 @@ interface ConnectedShellBodyProps {
   readonly getSidebarRight: () => SidebarRightControllerLike | undefined
   readonly navigationBridge?: HeroNavigationBridge
   readonly sessionActionsBridge?: SessionActionsBridge
+  readonly workspaceActionsBridge?: WorkspaceActionsBridge
   readonly environmentStore: WindowEnvironmentStore
   readonly appearanceStore: ApsisAppearanceStore
   readonly onOpenLoungeRoom?: (sessionId: string) => void
@@ -527,6 +533,7 @@ function ConnectedApsisShellBody({
   getSidebarRight,
   navigationBridge,
   sessionActionsBridge,
+  workspaceActionsBridge,
   environmentStore,
   appearanceStore,
   onOpenLoungeRoom,
@@ -907,6 +914,7 @@ function ConnectedApsisShellBody({
     posture: layoutState.posture,
     drawerPinned: layoutState.drawerPinned,
     floatingDrawerOpen: layoutState.floatingDrawerOpen,
+    drawerSearchFocusSeq: layoutState.drawerSearchFocusSeq,
     shellRef,
     hasSlotError: Object.keys(slotCrashes).length > 0,
     appearanceStore,
@@ -927,6 +935,14 @@ function ConnectedApsisShellBody({
     if (!sessionActionsBridge) return
     return sessionActionsBridge.connect(spatialBridge.sessionActionHandlers)
   }, [sessionActionsBridge, spatialBridge.sessionActionHandlers])
+
+  useEffect(() => {
+    if (!workspaceActionsBridge) return
+    workspaceActionsBridge.setHandlers(spatialBridge.workspaceActionHandlers)
+    return () => {
+      workspaceActionsBridge.setHandlers(null)
+    }
+  }, [workspaceActionsBridge, spatialBridge.workspaceActionHandlers])
 
   // Mount WebGL2 rain glass once Home or Focus is visited and keep it continuously alive across
   // Home <-> Focus transitions (W-30 Option A: zero-jump window continuity, with quiet focus-mode
@@ -1068,6 +1084,8 @@ function ConnectedApsisShellBody({
       onOpenSessionFocus={spatialBridge.atlasBridge.onOpenSessionFocus}
       onOpenArtifactInFocus={handleAtlasOpenArtifactInFocus}
       onArchiveSession={spatialBridge.atlasBridge.onArchiveSession}
+      onArchiveWorkspaceSessions={spatialBridge.atlasBridge.onArchiveWorkspaceSessions}
+      onRequestDeleteWorkspace={spatialBridge.atlasBridge.onRequestDeleteWorkspace}
       onUnarchiveSession={spatialBridge.atlasBridge.onUnarchiveSession}
       onRestoreAndOpenSession={spatialBridge.atlasBridge.onRestoreAndOpenSession}
       loadArchivedHistory={spatialBridge.atlasBridge.loadArchivedHistory}
@@ -1742,6 +1760,7 @@ export function apply(ctx: ClientContextLike): void {
 
     const heroNavigationBridge = createHeroNavigationBridge()
     const sessionActionsBridge = createSessionActionsBridge()
+    const workspaceActionsBridge = createWorkspaceActionsBridge()
 
     let artifactsControllerRef: ArtifactsControllerHandle | null = null
     let artifactOpenSeq = 0
@@ -1846,6 +1865,7 @@ export function apply(ctx: ClientContextLike): void {
                 getSidebarRight={getSidebarRight}
                 navigationBridge={heroNavigationBridge}
                 sessionActionsBridge={sessionActionsBridge}
+                workspaceActionsBridge={workspaceActionsBridge}
                 environmentStore={windowEnvironmentStore}
                 appearanceStore={appearanceStore}
                 onOpenLoungeRoom={openLoungeRoom}
@@ -2053,17 +2073,55 @@ export function apply(ctx: ClientContextLike): void {
             },
     })
 
-    const onFallbackKeyDown = (event: KeyboardEvent): void => {
-      if (!shouldHandleSidebarToggleKeydown(event, typeof document !== 'undefined' ? document : null)) {
+    const readShortcutCatalogEntry = (commandId: string) => {
+      try {
+        const shortcutsAny = ctx.shortcuts as unknown as {
+          readonly catalog?: {
+            getSnapshot?(): readonly {
+              readonly id: string
+              readonly binding: {
+                readonly code: string
+                readonly secondCode?: string
+                readonly modifiers: readonly string[]
+              } | null
+            }[]
+          }
+        }
+        const rows = shortcutsAny?.catalog?.getSnapshot?.()
+        if (!Array.isArray(rows)) return undefined
+        const matched = rows.find(row => row?.id === commandId)
+        if (!matched) return { found: false as const, binding: null }
+        return { found: true as const, binding: matched.binding ?? null }
+      } catch {
+        return undefined
+      }
+    }
+
+    const onCaptureKeyDown = (event: KeyboardEvent): void => {
+      const doc = typeof document !== 'undefined' ? document : null
+      const sidebarCatalogEntry = readShortcutCatalogEntry('sidebar.left.toggle')
+      if (shouldHandleSidebarToggleKeydown(event, doc, { catalogEntry: sidebarCatalogEntry })) {
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+        // Never double-toggle if `ctx.shortcuts` just handled this keydown event.
+        if (shortcutHandledTimestamp >= 0 && now - shortcutHandledTimestamp < 32) {
+          return
+        }
+        shortcutHandledTimestamp = now
+        event.preventDefault()
+        event.stopPropagation()
+        event.stopImmediatePropagation?.()
+        layout.toggleSidebar()
         return
       }
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-      // Never double-toggle if `ctx.shortcuts` just handled this keydown event.
-      if (shortcutHandledTimestamp >= 0 && now - shortcutHandledTimestamp < 32) {
-        return
+      const searchCatalogEntry = readShortcutCatalogEntry('session.search')
+      if (shouldHandleDrawerSearchKeydown(event, doc, { catalogEntry: searchCatalogEntry })) {
+        event.preventDefault()
+        event.stopPropagation()
+        // Block same-target `window` capture listeners (e.g. `dsh-spotlight`) from simultaneously
+        // opening a second search modal on top of the Apsis Session Drawer and stealing focus.
+        event.stopImmediatePropagation?.()
+        layoutStore.focusDrawerSearch()
       }
-      event.preventDefault()
-      layout.toggleSidebar()
     }
 
     const disposeSettingsShortcut = ctx.shortcuts.register({
@@ -2098,7 +2156,7 @@ export function apply(ctx: ClientContextLike): void {
     })
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('keydown', onFallbackKeyDown)
+      window.addEventListener('keydown', onCaptureKeyDown, true)
     }
 
     // Batch 2/3 (v0.3): Unified Window-Sill Hero HOC, Right Wing Accordion & Prism Composer/Reading Slots
@@ -2132,6 +2190,31 @@ export function apply(ctx: ClientContextLike): void {
       typeof ctx.slots.inject === 'function'
         ? ctx.slots.inject('conversation.hero.frame', registerHeroFrame)
         : registerHeroFrame()
+
+    // UX-2: Crystal-glass Hero workspace picker takeover (priority -10, zero child-slot re-declaration)
+    // adding workspace deletion (wired to the shared high-risk confirmation modal) and preserving
+    // native directory-picker / bridged `directoryFlow` fallback.
+    const ApsisWorkspacePickerSlot = createApsisWorkspacePickerSlot({
+      ctx,
+      onRequestDeleteWorkspace: (workspaceId, options) => {
+        workspaceActionsBridge.requestDeleteWorkspace(workspaceId, options)
+      },
+      resolveT,
+    })
+    const registerWorkspacePicker = (): (() => void) =>
+      ctx.slots.register(
+        {
+          name: 'conversation.hero.workspace',
+          id: 'apsis-workspace-picker',
+          priority: -10,
+          locale: APSIS_SHELL_LOCALE_NS,
+        },
+        ApsisWorkspacePickerSlot as (props: never) => ReactNode,
+      )
+    const disposeWorkspacePicker =
+      typeof ctx.slots.inject === 'function'
+        ? ctx.slots.inject('conversation.hero.workspace', registerWorkspacePicker)
+        : registerWorkspacePicker()
 
     const renderWingSideQuestionSlot = (sessionId: string, wingT?: ShellTranslate): ReactNode => (
       <ConnectedWingBtwBranchBadge
@@ -2323,9 +2406,10 @@ export function apply(ctx: ClientContextLike): void {
       disposePrismSlots()
       disposeOnboardingGate()
       disposeRightWing()
+      disposeWorkspacePicker()
       disposeHeroFrame()
       if (typeof window !== 'undefined') {
-        window.removeEventListener('keydown', onFallbackKeyDown)
+        window.removeEventListener('keydown', onCaptureKeyDown, true)
       }
       disposeSettingsShortcut()
       disposeShortcut()
@@ -2355,6 +2439,7 @@ export function apply(ctx: ClientContextLike): void {
       settingsDeepLink.clear()
       weatherClient.dispose()
       appearanceStore.dispose()
+      workspaceActionsBridge.dispose()
       sessionActionsBridge.dispose()
       heroNavigationBridge.dispose()
       windowEnvironmentStore.dispose()

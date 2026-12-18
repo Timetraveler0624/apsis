@@ -1,5 +1,8 @@
 export {
   buildCharacterNavItems,
+  collectWorkspaceOwnedSessions,
+  countUncertainWorkspaceSessions,
+  DAILY_CHAT_WORKSPACE_KEY,
   extractWorkspaceLabel,
   filterSessions,
   findLatestSessionForAgent,
@@ -10,7 +13,9 @@ export {
   groupSessions,
   groupSessionsByTime,
   groupSessionsByWorkspace,
+  isDailyChatSession,
   isHiddenBtwSessionId,
+  isWorkspaceOwnedSession,
   resolveCharacterPresence,
   resolveSessionAgentId,
   resolveTimeBucket,
@@ -87,6 +92,27 @@ export {
   type ApsisSessionRenameModalProps,
   type SessionDeleteModalState,
 } from './ApsisSessionActionModals.js'
+export {
+  ApsisWorkspaceDeleteModal,
+  type ApsisWorkspaceDeleteModalProps,
+  type WorkspaceDeleteTarget,
+} from './ApsisWorkspaceDeleteModal.js'
+export {
+  ApsisWorkspacePicker,
+  computeWorkspacePathSuffixes,
+  createApsisWorkspacePickerSlot,
+  type ApsisWorkspacePickerProps,
+  type CreateApsisWorkspacePickerSlotDeps,
+  type WorkspacePickerItemLike,
+  type WorkspacePickerSlotOwnerProps,
+  type WorkspacePickerSnapshotLike,
+} from './ApsisWorkspacePicker.js'
+export {
+  createWorkspaceActionsBridge,
+  type WorkspaceActionHandlers,
+  type WorkspaceActionsBridge,
+  type WorkspaceDeleteRequestOptions,
+} from './workspace-actions.js'
 export {
   buildSessionMarkdownFilename,
   CopySessionMarkdownError,

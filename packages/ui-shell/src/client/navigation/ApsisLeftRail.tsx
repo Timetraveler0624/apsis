@@ -198,7 +198,9 @@ export function ApsisLeftRail({
   const indicatorRef = useRef<HTMLDivElement | null>(null)
   const buttonRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
   const workshopAnchorRef = useRef<HTMLDivElement | null>(null)
+  const workshopPopoverRef = useRef<HTMLDivElement | null>(null)
   const workshopItemRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const [workshopShiftY, setWorkshopShiftY] = useState(0)
   const workshopCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevIndicatorLocalRectRef = useRef<FlipRectLike | null>(null)
   const lastPointerPosRef = useRef<{ readonly x: number; readonly y: number } | null>(null)
@@ -243,6 +245,34 @@ export function ApsisLeftRail({
       closeWorkshopCardImmediate()
     }
   }, [resolvedWorkshopPanels.length, workshopOpen, closeWorkshopCardImmediate])
+
+  useEffect(() => {
+    if (!workshopOpen) {
+      setWorkshopShiftY(0)
+      return
+    }
+    if (typeof window === 'undefined') return
+    const anchorEl = workshopAnchorRef.current
+    const popoverEl = workshopPopoverRef.current
+    if (!anchorEl || !popoverEl) return
+    const anchorRect = anchorEl.getBoundingClientRect()
+    const popRect = popoverEl.getBoundingClientRect()
+    const vh = window.innerHeight || 0
+    if (vh <= 0 || popRect.height <= 0) return
+    const margin = 12
+    const centeredCenterY = anchorRect.top + anchorRect.height / 2
+    const naturalTop = centeredCenterY - popRect.height / 2
+    const naturalBottom = centeredCenterY + popRect.height / 2
+    let shift = 0
+    if (naturalBottom > vh - margin) {
+      shift -= naturalBottom - (vh - margin)
+    }
+    if (naturalTop + shift < margin) {
+      shift += margin - (naturalTop + shift)
+    }
+    const rounded = Math.round(shift)
+    setWorkshopShiftY(prev => (prev === rounded ? prev : rounded))
+  }, [workshopOpen, resolvedWorkshopPanels.length])
 
   useEffect(() => {
     if (!workshopOpen || typeof document === 'undefined') return
@@ -652,11 +682,17 @@ export function ApsisLeftRail({
 
           {resolvedWorkshopPanels.length > 0 && (
             <div
+              ref={workshopPopoverRef}
               className={cx(
                 css.workshopPopover,
                 css.glass,
                 workshopOpen && css.workshopPopoverOpen,
               )}
+              style={
+                workshopShiftY !== 0
+                  ? ({ '--workshop-shift-y': `${workshopShiftY}px` } as CSSProperties)
+                  : undefined
+              }
               role={workshopOpen ? 'menu' : undefined}
               aria-label={t('rail.workshopMenuLabel')}
               data-apsis-workshop-popover={workshopOpen ? 'open' : 'closed'}

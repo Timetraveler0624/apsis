@@ -375,9 +375,10 @@
   .workshopPopover {
     position: absolute;
     left: calc(100% + var(--apsis-space-3));
-    bottom: calc(var(--apsis-space-2) * -1);
+    top: 50%;
     min-width: var(--apsis-popover-min-w);
     max-width: var(--apsis-popover-w-custom-mode);
+    max-height: min(60vh, calc(100vh - var(--apsis-space-8)));
     padding: var(--apsis-popover-pad);
     border-radius: var(--apsis-radius-popover);
     background: var(--apsis-gooey-popover-fill);
@@ -390,8 +391,12 @@
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
-    transform-origin: left bottom;
-    transform: translate3d(calc(var(--apsis-space-2) * -1), 0, 0) scale(0.98);
+    /* Pure GPU-composited translate3d + opacity (no scale on backdrop-filter) */
+    transform: translate3d(
+      calc(var(--apsis-space-2) * -1),
+      calc(-50% + var(--workshop-shift-y, 0px)),
+      0
+    );
     transition:
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
       transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
@@ -402,7 +407,7 @@
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, calc(-50% + var(--workshop-shift-y, 0px)), 0);
     transition:
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
       transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
@@ -438,6 +443,8 @@
     display: flex;
     flex-direction: column;
     gap: calc(var(--apsis-space-1) / 2);
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .workshopItem {

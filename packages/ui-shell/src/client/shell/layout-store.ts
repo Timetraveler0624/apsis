@@ -80,8 +80,12 @@ export interface ApsisLayoutState {
   readonly spatialRailEnabled: boolean
   /** Persisted pin state for the v0.3 session drawer (false = fit-content floating, true = full-height in-flow). */
   readonly drawerPinned: boolean
+  /** Remembers that Ctrl+B collapsed a pinned drawer so the next Ctrl+B restores pinned state. */
+  readonly drawerPinnedRestoreOnToggle: boolean
   /** Ephemeral open state of the unpinned v0.3 floating session drawer. */
   readonly floatingDrawerOpen: boolean
+  /** Incrementing signal to focus & select the session drawer search box (e.g. Ctrl+K). */
+  readonly drawerSearchFocusSeq: number
   /** Reported by `ui-sidebar-right` via `openRightbar` / `closeRightbar`. */
   readonly rightbarShown: boolean
   /** Reported by `ui-sidebar-right` via `openRightbar(track, fullscreen)`. */
@@ -359,6 +363,7 @@ export interface ApsisLayoutStore {
   setDrawerPinned(pinned: boolean): void
   toggleDrawerPinned(): void
   setFloatingDrawerOpen(open: boolean): void
+  focusDrawerSearch(): void
   setRightbarCardMode(mode: RightbarCardMode): void
   toggleSidebar(): void
   closeDrawer(): void
@@ -388,7 +393,9 @@ export function createApsisLayoutStore(options?: {
     drawerOpen: false,
     spatialRailEnabled: Boolean(options?.spatialRailEnabled),
     drawerPinned: readPersistedDrawerPinned(storage),
+    drawerPinnedRestoreOnToggle: false,
     floatingDrawerOpen: false,
+    drawerSearchFocusSeq: 0,
     rightbarShown: false,
     rightbarFullscreen: false,
     rightbarCardMode: options?.initialRightbarCardMode ?? 'floating-card',
@@ -409,7 +416,9 @@ export function createApsisLayoutStore(options?: {
       current.drawerOpen === next.drawerOpen &&
       current.spatialRailEnabled === next.spatialRailEnabled &&
       current.drawerPinned === next.drawerPinned &&
+      current.drawerPinnedRestoreOnToggle === next.drawerPinnedRestoreOnToggle &&
       current.floatingDrawerOpen === next.floatingDrawerOpen &&
+      current.drawerSearchFocusSeq === next.drawerSearchFocusSeq &&
       current.rightbarShown === next.rightbarShown &&
       current.rightbarFullscreen === next.rightbarFullscreen &&
       current.rightbarCardMode === next.rightbarCardMode &&
@@ -494,6 +503,7 @@ export function createApsisLayoutStore(options?: {
       commit({
         ...current,
         drawerPinned: nextPinned,
+        drawerPinnedRestoreOnToggle: false,
         floatingDrawerOpen: pinnedInFlow ? false : current.floatingDrawerOpen,
       })
     },
@@ -505,15 +515,37 @@ export function createApsisLayoutStore(options?: {
       commit({
         ...current,
         drawerPinned: nextPinned,
+        drawerPinnedRestoreOnToggle: false,
         floatingDrawerOpen: pinnedInFlow ? false : current.floatingDrawerOpen,
       })
     },
 
     setFloatingDrawerOpen(open: boolean) {
+      const nextOpen = Boolean(open)
       commit({
         ...current,
-        floatingDrawerOpen: Boolean(open),
+        floatingDrawerOpen: nextOpen,
+        drawerPinnedRestoreOnToggle: nextOpen ? false : current.drawerPinnedRestoreOnToggle,
       })
+    },
+
+    focusDrawerSearch() {
+      const nextSeq = current.drawerSearchFocusSeq + 1
+      if (current.spatialRailEnabled) {
+        const pinnedInFlow = current.drawerPinned && current.appWidth >= DRAWER_BREAKPOINT
+        commit({
+          ...current,
+          floatingDrawerOpen: pinnedInFlow ? current.floatingDrawerOpen : true,
+          drawerPinnedRestoreOnToggle: false,
+          drawerSearchFocusSeq: nextSeq,
+        })
+        return
+      }
+      if (current.appWidth < DRAWER_BREAKPOINT) {
+        commit({ ...current, drawerOpen: true, drawerSearchFocusSeq: nextSeq })
+      } else {
+        commit({ ...current, sidebarCollapsed: false, drawerSearchFocusSeq: nextSeq })
+      }
     },
 
     setRightbarCardMode(mode: RightbarCardMode) {
@@ -525,11 +557,33 @@ export function createApsisLayoutStore(options?: {
 
     toggleSidebar() {
       if (current.spatialRailEnabled) {
-        if (current.drawerPinned && current.appWidth >= DRAWER_BREAKPOINT) {
+        const wideEnoughForPin = current.appWidth >= DRAWER_BREAKPOINT
+        if (current.drawerPinned && wideEnoughForPin) {
           writePersistedDrawerPinned(false, storage)
-          commit({ ...current, drawerPinned: false, floatingDrawerOpen: false })
+          commit({
+            ...current,
+            drawerPinned: false,
+            drawerPinnedRestoreOnToggle: true,
+            floatingDrawerOpen: false,
+          })
+        } else if (
+          !current.floatingDrawerOpen &&
+          current.drawerPinnedRestoreOnToggle &&
+          wideEnoughForPin
+        ) {
+          writePersistedDrawerPinned(true, storage)
+          commit({
+            ...current,
+            drawerPinned: true,
+            drawerPinnedRestoreOnToggle: false,
+            floatingDrawerOpen: false,
+          })
         } else {
-          commit({ ...current, floatingDrawerOpen: !current.floatingDrawerOpen })
+          commit({
+            ...current,
+            drawerPinnedRestoreOnToggle: false,
+            floatingDrawerOpen: !current.floatingDrawerOpen,
+          })
         }
         return
       }
@@ -618,6 +672,7 @@ export type RightbarEscapeAction = 'ignore' | 'close' | 'exit-fullscreen'
 export interface KeyboardEventLike {
   readonly key: string
   readonly code?: string
+  readonly keyCode?: number
   readonly ctrlKey: boolean
   readonly metaKey: boolean
   readonly altKey: boolean
@@ -626,15 +681,89 @@ export interface KeyboardEventLike {
   readonly defaultPrevented: boolean
   readonly isComposing?: boolean
   readonly target: EventTarget | null
+  getModifierState?(keyArg: string): boolean
+}
+
+export interface ShortcutCatalogBindingLike {
+  readonly code: string
+  readonly secondCode?: string
+  readonly modifiers: readonly string[]
+}
+
+export interface ShortcutKeydownOptions {
+  /**
+   * Optional live lookup state from `ctx.shortcuts.catalog`:
+   * - `found: false` -> fallback to default chord
+   * - `found: true, binding: null` -> user explicitly unbound this shortcut (do not intercept)
+   * - `found: true, binding: {...}` -> match user's effective binding (plus web-ergonomic Ctrl/Cmd+K when `session.search` still uses `KeyK`)
+   */
+  readonly catalogEntry?: {
+    readonly found: boolean
+    readonly binding: ShortcutCatalogBindingLike | null
+  }
 }
 
 const RIGHTBAR_ESC_BLOCKING_SELECTOR =
-  '.xterm, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="menu"], [role="dialog"], [aria-modal="true"], [data-menu-material]'
+  '.xterm, input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="menu"], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [data-menu-material]'
 
-const GLOBAL_MODAL_OR_MENU_SELECTOR = '[role="menu"], [role="dialog"][aria-modal="true"]'
+const GLOBAL_MODAL_OR_MENU_SELECTOR =
+  '[role="menu"], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [data-apsis-workspace-delete-dialog="true"]'
 
 const NON_SIDEBAR_MODAL_SELECTOR =
-  '[role="menu"], [role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"])'
+  '[role="menu"], [role="dialog"][aria-modal="true"]:not([data-shortcut-modal="sidebar"]), [role="alertdialog"][aria-modal="true"], [data-apsis-workspace-delete-dialog="true"]'
+
+const SHORTCUT_RECORDING_SELECTOR = '[data-recording="true"], [data-shortcut-recording="true"]'
+
+interface ShortcutDocLike {
+  readonly activeElement?: unknown
+  readonly documentElement?: { getAttribute?(name: string): string | null } | null
+  querySelector?(selector: string): unknown
+}
+
+function isShortcutRecordingActive(doc?: ShortcutDocLike | null): boolean {
+  if (!doc) return false
+  if (doc.documentElement?.getAttribute?.('data-apsis-shortcut-recording') === 'true') {
+    return true
+  }
+  return Boolean(doc.querySelector?.(SHORTCUT_RECORDING_SELECTOR))
+}
+
+function isComposingOrAltGraphKeydown(event: KeyboardEventLike): boolean {
+  if (event.isComposing || event.keyCode === 229 || event.key === 'Process' || event.key === 'Dead') {
+    return true
+  }
+  if (typeof event.getModifierState === 'function' && event.getModifierState('AltGraph')) {
+    return true
+  }
+  return false
+}
+
+function matchesShortcutBinding(
+  event: KeyboardEventLike,
+  binding: ShortcutCatalogBindingLike,
+): boolean {
+  if (binding.secondCode !== undefined) return false
+  const codeMatch = event.code ? event.code === binding.code : false
+  const letterMatch =
+    !event.code &&
+    binding.code.startsWith('Key') &&
+    event.key.toLowerCase() === binding.code.slice(3).toLowerCase()
+  if (!codeMatch && !letterMatch) return false
+
+  const mods = new Set(binding.modifiers)
+  const wantCtrl = mods.has('control')
+  const wantMeta = mods.has('meta')
+  const wantAlt = mods.has('alt')
+  const wantShift = mods.has('shift')
+  const wantPrimary = mods.has('primary')
+
+  if (wantPrimary) {
+    if (!(event.ctrlKey || event.metaKey)) return false
+  } else {
+    if (event.ctrlKey !== wantCtrl || event.metaKey !== wantMeta) return false
+  }
+  return event.altKey === wantAlt && event.shiftKey === wantShift
+}
 
 interface ElementLike {
   closest?(selector: string): unknown
@@ -717,21 +846,40 @@ export function resolveRightbarEscapeAction(
 }
 
 /**
- * §7 C #4 `Ctrl+B` / `Cmd+B` fallback guard (yields whenever `ctx.shortcuts` already handled the event).
+ * §7 C #4 `Ctrl+B` / `Cmd+B` fallback guard (yields whenever `ctx.shortcuts` already handled the event
+ * or the user unbound/rebound `sidebar.left.toggle` in Settings).
  */
 export function shouldHandleSidebarToggleKeydown(
   event: KeyboardEventLike,
-  doc?: { readonly activeElement?: unknown; querySelector?(selector: string): unknown } | null,
+  doc?: ShortcutDocLike | null,
+  options?: ShortcutKeydownOptions,
 ): boolean {
-  if (event.defaultPrevented || event.isComposing || event.repeat) {
+  if (event.defaultPrevented || event.repeat || isComposingOrAltGraphKeydown(event)) {
     return false
   }
-  const isKeyB = event.code === 'KeyB' || event.key.toLowerCase() === 'b'
-  if (!isKeyB) return false
-
-  const hasPrimary = event.ctrlKey || event.metaKey
-  if (!hasPrimary || event.altKey || event.shiftKey) {
+  if (isShortcutRecordingActive(doc)) {
     return false
+  }
+
+  const catalog = options?.catalogEntry
+  if (catalog?.found) {
+    if (catalog.binding === null) return false
+    const matchesLive = matchesShortcutBinding(event, catalog.binding)
+    const isDefaultKeyB = catalog.binding.code === 'KeyB'
+    const matchesErgonomicWebB =
+      isDefaultKeyB &&
+      (event.code === 'KeyB' || event.key.toLowerCase() === 'b') &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey
+    if (!matchesLive && !matchesErgonomicWebB) return false
+  } else {
+    const isKeyB = event.code === 'KeyB' || event.key.toLowerCase() === 'b'
+    if (!isKeyB) return false
+    const hasPrimary = event.ctrlKey || event.metaKey
+    if (!hasPrimary || event.altKey || event.shiftKey) {
+      return false
+    }
   }
 
   // Match `sidebar.left.toggle` (`regions: ['page', 'editable']`): keep Ctrl+B free inside `.xterm` terminals.
@@ -742,6 +890,57 @@ export function shouldHandleSidebarToggleKeydown(
   }
 
   // Yield to any foreground menu or modal dialog other than the sidebar drawer itself.
+  if (doc?.querySelector?.(NON_SIDEBAR_MODAL_SELECTOR)) {
+    return false
+  }
+
+  return true
+}
+
+/**
+ * `Ctrl+K` / `Cmd+K` (plus web-safe `Ctrl+Alt+K`) guard to reveal the Apsis Session Drawer
+ * and focus its search input instead of targeting the hidden native `WorkspaceBrowser`.
+ * Honors user rebinding/unbinding of `session.search` in `ctx.shortcuts.catalog`.
+ */
+export function shouldHandleDrawerSearchKeydown(
+  event: KeyboardEventLike,
+  doc?: ShortcutDocLike | null,
+  options?: ShortcutKeydownOptions,
+): boolean {
+  if (event.defaultPrevented || event.repeat || isComposingOrAltGraphKeydown(event)) {
+    return false
+  }
+  if (isShortcutRecordingActive(doc)) {
+    return false
+  }
+
+  const catalog = options?.catalogEntry
+  if (catalog?.found) {
+    if (catalog.binding === null) return false
+    const matchesLive = matchesShortcutBinding(event, catalog.binding)
+    const isDefaultKeyK = catalog.binding.code === 'KeyK'
+    const matchesErgonomicK =
+      isDefaultKeyK &&
+      (event.code === 'KeyK' || event.key.toLowerCase() === 'k') &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey
+    if (!matchesLive && !matchesErgonomicK) return false
+  } else {
+    const isKeyK = event.code === 'KeyK' || event.key.toLowerCase() === 'k'
+    if (!isKeyK) return false
+    const hasPrimary = event.ctrlKey || event.metaKey
+    if (!hasPrimary || event.shiftKey) {
+      return false
+    }
+  }
+
+  const targetEl = asElementLike(event.target)
+  const activeEl = asElementLike(doc?.activeElement)
+  if (targetEl?.closest?.('.xterm') || activeEl?.closest?.('.xterm')) {
+    return false
+  }
+
   if (doc?.querySelector?.(NON_SIDEBAR_MODAL_SELECTOR)) {
     return false
   }

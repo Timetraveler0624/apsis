@@ -62,13 +62,19 @@ export interface ApsisSessionDrawerProps {
   readonly scope?: SessionDrawerScope
   readonly defaultScope?: SessionDrawerScope
   readonly onScopeChange?: (scope: SessionDrawerScope) => void
-  /** Controlled grouping (`'time' | 'workspace'`); uncontrolled if omitted. */
+  /** Deprecated compatibility prop; drawer now groups strictly by workspace & Daily Chat by default. */
   readonly groupMode?: SessionGroupMode
   readonly defaultGroupMode?: SessionGroupMode
   readonly onGroupModeChange?: (mode: SessionGroupMode) => void
   /** Whether the drawer is pinned full-height in flow. */
   readonly pinned?: boolean
   readonly onTogglePin?: (nextPinned: boolean) => void
+  /** Incrementing sequence signal (e.g. from Ctrl+K) to focus and select the drawer search input. */
+  readonly searchFocusSeq?: number
+  /** Callback to close the floating drawer when pressing Esc on an empty search box. */
+  readonly onRequestCloseFloatingDrawer?: () => void
+  /** Opens the shared high-risk workspace deletion confirmation modal for a real project workspace. */
+  readonly onRequestDeleteWorkspace?: (workspaceId: string) => void
   readonly onNewSession?: (agentId?: string | null) => void
   readonly onSelectSession?: (sessionId: string) => void
   /** Optional hover callback for cross-highlighting sessions in Star Atlas 3D view. */
@@ -278,10 +284,13 @@ export function ApsisSessionDrawer({
   defaultScope = 'character',
   onScopeChange,
   groupMode: controlledGroupMode,
-  defaultGroupMode = 'time',
-  onGroupModeChange,
+  defaultGroupMode = 'workspace',
+  onGroupModeChange: _onGroupModeChange,
   pinned = false,
   onTogglePin,
+  searchFocusSeq = 0,
+  onRequestCloseFloatingDrawer,
+  onRequestDeleteWorkspace,
   onNewSession,
   onSelectSession,
   onHoverSession,
@@ -309,6 +318,7 @@ export function ApsisSessionDrawer({
 
   const rootRef = useRef<HTMLDivElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
   const renameInputRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
 
@@ -327,8 +337,6 @@ export function ApsisSessionDrawer({
   const [uncontrolledScope, setUncontrolledScope] = useState<SessionDrawerScope>(
     activeCharacterId ? defaultScope : 'all',
   )
-  const [uncontrolledGroupMode, setUncontrolledGroupMode] =
-    useState<SessionGroupMode>(defaultGroupMode)
   const [query, setQuery] = useState('')
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -347,7 +355,7 @@ export function ApsisSessionDrawer({
 
   const effectiveScope: SessionDrawerScope =
     controlledScope ?? (activeCharacterId ? uncontrolledScope : 'all')
-  const effectiveGroupMode: SessionGroupMode = controlledGroupMode ?? uncontrolledGroupMode
+  const effectiveGroupMode: SessionGroupMode = controlledGroupMode ?? defaultGroupMode
 
   const setScope = useCallback(
     (next: SessionDrawerScope) => {
@@ -357,11 +365,36 @@ export function ApsisSessionDrawer({
     [controlledScope, onScopeChange],
   )
 
-  const toggleGroupMode = useCallback(() => {
-    const next: SessionGroupMode = effectiveGroupMode === 'time' ? 'workspace' : 'time'
-    if (controlledGroupMode === undefined) setUncontrolledGroupMode(next)
-    onGroupModeChange?.(next)
-  }, [controlledGroupMode, effectiveGroupMode, onGroupModeChange])
+  const lastHandledFocusSeqRef = useRef(searchFocusSeq)
+  useEffect(() => {
+    if (searchFocusSeq <= 0 || searchFocusSeq === lastHandledFocusSeqRef.current) return
+    lastHandledFocusSeqRef.current = searchFocusSeq
+    const input = searchInputRef.current
+    if (!input) return
+    const focusAndSelect = (): void => {
+      input.focus()
+      if (typeof input.select === 'function') {
+        input.select()
+      }
+    }
+    focusAndSelect()
+    let rafId: number | null = null
+    if (
+      typeof document !== 'undefined' &&
+      document.activeElement !== input &&
+      typeof requestAnimationFrame === 'function'
+    ) {
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        focusAndSelect()
+      })
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [searchFocusSeq])
 
   useEffect(() => {
     if (renamingId !== null) {
@@ -586,9 +619,95 @@ export function ApsisSessionDrawer({
     () =>
       groupSessions(filteredSessions, effectiveGroupMode, {
         nowMs: effectiveNowMs,
-        unassignedLabel: t('drawer.workspace.unassigned'),
+        unassignedLabel: t('drawer.workspace.dailyChat'),
+        dailyChatLabel: t('drawer.workspace.dailyChat'),
       }),
     [filteredSessions, effectiveGroupMode, effectiveNowMs, t],
+  )
+
+  const handleSearchKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      // Never intercept IME composition confirmation (e.g. Chinese/Japanese Enter/Escape/Arrows).
+      const nativeEvt = event.nativeEvent as { readonly isComposing?: boolean; readonly keyCode?: number } | undefined
+      if (
+        nativeEvt?.isComposing ||
+        nativeEvt?.keyCode === 229 ||
+        event.keyCode === 229 ||
+        event.key === 'Process'
+      ) {
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (query.length > 0) {
+          setQuery('')
+        } else {
+          event.currentTarget.blur()
+          if (!pinned) {
+            onRequestCloseFloatingDrawer?.()
+          }
+        }
+        return
+      }
+      if (event.key === 'ArrowDown') {
+        const firstTrigger = listRef.current?.querySelector<HTMLButtonElement>(
+          '[data-apsis-session-row] button[data-apsis-row-trigger="true"]',
+        )
+        if (firstTrigger) {
+          event.preventDefault()
+          firstTrigger.focus()
+        }
+        return
+      }
+      if (event.key === 'Enter' && query.trim().length > 0) {
+        const topSession = groups[0]?.sessions[0] ?? filteredSessions[0]
+        if (topSession) {
+          event.preventDefault()
+          onSelectSession?.(topSession.id)
+          return
+        }
+        const topArchived = archivedSessions[0]
+        if (topArchived) {
+          event.preventDefault()
+          setInspectedArchivedId(topArchived.id)
+        }
+      }
+    },
+    [
+      query,
+      pinned,
+      onRequestCloseFloatingDrawer,
+      groups,
+      filteredSessions,
+      archivedSessions,
+      onSelectSession,
+    ],
+  )
+
+  const handleListKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+      const target = event.target as HTMLElement | null
+      if (!target || target.tagName === 'INPUT') return
+      const triggers = Array.from(
+        listRef.current?.querySelectorAll<HTMLButtonElement>(
+          '[data-apsis-session-row] button[data-apsis-row-trigger="true"]',
+        ) ?? [],
+      )
+      if (triggers.length === 0) return
+      const idx = triggers.indexOf(target as HTMLButtonElement)
+      if (idx < 0) return
+      event.preventDefault()
+      if (event.key === 'ArrowDown') {
+        triggers[Math.min(triggers.length - 1, idx + 1)]?.focus()
+      } else if (idx === 0) {
+        searchInputRef.current?.focus()
+      } else {
+        triggers[idx - 1]?.focus()
+      }
+    },
+    [],
   )
 
   const sessionTitleById = useMemo(() => {
@@ -1018,11 +1137,12 @@ export function ApsisSessionDrawer({
         </div>
       </div>
 
-      {/* Search bar + Time/Workspace grouping toggle */}
+      {/* Full-width search bar (unified workspace & Daily Chat grouping) */}
       <div className={css.searchRow}>
         <div className={css.searchBox}>
           {SEARCH_ICON}
           <input
+            ref={searchInputRef}
             type="search"
             className={css.queryInput}
             data-apsis-drawer-search="true"
@@ -1030,6 +1150,7 @@ export function ApsisSessionDrawer({
             placeholder={t('drawer.search.placeholder')}
             aria-label={t('drawer.search.placeholder')}
             onChange={event => setQuery(event.target.value)}
+            onKeyDown={handleSearchKeyDown}
           />
           {query.length > 0 && (
             <button
@@ -1037,21 +1158,15 @@ export function ApsisSessionDrawer({
               className={css.searchClearBtn}
               aria-label={t('drawer.search.clear')}
               title={t('drawer.search.clear')}
-              onClick={() => setQuery('')}
+              onClick={() => {
+                setQuery('')
+                searchInputRef.current?.focus()
+              }}
             >
               {CLOSE_ICON}
             </button>
           )}
         </div>
-
-        <button
-          type="button"
-          className={css.groupToggle}
-          data-apsis-group-toggle="true"
-          onClick={toggleGroupMode}
-        >
-          {effectiveGroupMode === 'time' ? t('drawer.group.time') : t('drawer.group.workspace')}
-        </button>
       </div>
 
       {/* Non-blocking inline feedback when live deletion is intercepted */}
@@ -1074,7 +1189,13 @@ export function ApsisSessionDrawer({
       )}
 
       {/* Session list */}
-      <div ref={listRef} className={css.list} role="list" data-apsis-session-list="true">
+      <div
+        ref={listRef}
+        className={css.list}
+        role="list"
+        data-apsis-session-list="true"
+        onKeyDown={handleListKeyDown}
+      >
         {groups.length === 0 && archivedSessions.length === 0 ? (
           <div className={css.emptyState} data-apsis-drawer-empty="true">
             {query.trim().length > 0 ? t('drawer.search.empty') : t('drawer.empty')}
@@ -1085,13 +1206,44 @@ export function ApsisSessionDrawer({
               const heading =
                 group.kind === 'time' && group.timeBucket
                   ? t(timeBucketLocaleKey(group.timeBucket))
-                  : group.label || t('drawer.workspace.unassigned')
+                  : group.label || t('drawer.workspace.dailyChat')
+              const canDeleteWorkspace = Boolean(
+                group.isDeletableWorkspace && group.workspaceId && onRequestDeleteWorkspace,
+              )
 
               return (
-                <div key={group.id} className={css.groupBlock} data-apsis-group-id={group.id}>
-                  <div className={css.groupTitle}>
-                    <span>{heading}</span>
-                    <span className={css.groupCount}>{group.sessions.length}</span>
+                <div
+                  key={group.id}
+                  className={css.groupBlock}
+                  data-apsis-group-id={group.id}
+                  data-apsis-group-daily={group.isDailyChat ? 'true' : undefined}
+                >
+                  <div
+                    className={cx(
+                      css.groupTitle,
+                      canDeleteWorkspace && css.groupTitleManageable,
+                    )}
+                    title={group.workspacePath || heading}
+                  >
+                    <span className={css.groupHeading}>{heading}</span>
+                    <div className={css.groupTrailing}>
+                      <span className={css.groupCount}>{group.sessions.length}</span>
+                      {canDeleteWorkspace && group.workspaceId && (
+                        <button
+                          type="button"
+                          className={css.groupDeleteBtn}
+                          data-apsis-workspace-delete-trigger={group.workspaceId}
+                          aria-label={t('drawer.workspace.deleteTitle', { name: heading })}
+                          title={t('drawer.workspace.deleteTitle', { name: heading })}
+                          onClick={event => {
+                            event.stopPropagation()
+                            onRequestDeleteWorkspace?.(group.workspaceId!)
+                          }}
+                        >
+                          {DELETE_ICON}
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {group.sessions.map(session => {
@@ -1106,8 +1258,7 @@ export function ApsisSessionDrawer({
                           (sessionNorm.length > 0 && draftSessionIds.has(sessionNorm))),
                     )
                     const titleText = session.title?.trim() || t('drawer.untitled')
-                    const isTaskLike =
-                      session.modeKind === 'task' || session.modeKind === 'creator'
+                    const showStatusDot = Boolean(session.running || session.hasUnreadTrigger)
                     const ts = session.updatedAt ?? session.createdAt
                     const shortTime = formatSessionActivityTime(ts, effectiveNowMs, t)
                     const fullTime = formatSessionFullTimestamp(ts)
@@ -1172,31 +1323,33 @@ export function ApsisSessionDrawer({
                             <button
                               type="button"
                               className={css.rowTrigger}
+                              data-apsis-row-trigger="true"
                               aria-current={isActive ? 'page' : undefined}
                               onClick={() => onSelectSession?.(session.id)}
                             >
-                              <span
-                                className={cx(
-                                  css.statusDot,
-                                  session.running && css.statusDotRunning,
-                                  !session.running &&
-                                    session.hasUnreadTrigger &&
-                                    css.statusDotTriggerUnread,
-                                )}
-                                data-apsis-trigger-unread-dot={
-                                  !session.running && session.hasUnreadTrigger ? 'true' : undefined
-                                }
-                                title={
-                                  !session.running && session.hasUnreadTrigger
-                                    ? t('drawer.unreadTriggerAria')
-                                    : undefined
-                                }
-                                aria-hidden="true"
-                              />
+                              {showStatusDot && (
+                                <span
+                                  className={cx(
+                                    css.statusDot,
+                                    session.running && css.statusDotRunning,
+                                    !session.running &&
+                                      session.hasUnreadTrigger &&
+                                      css.statusDotTriggerUnread,
+                                  )}
+                                  data-apsis-trigger-unread-dot={
+                                    !session.running && session.hasUnreadTrigger ? 'true' : undefined
+                                  }
+                                  title={
+                                    !session.running && session.hasUnreadTrigger
+                                      ? t('drawer.unreadTriggerAria')
+                                      : undefined
+                                  }
+                                  aria-hidden="true"
+                                />
+                              )}
                               <span className={css.rowMain}>
                                 <span className={css.rowTitle}>{titleText}</span>
                                 {(session.isFork ||
-                                  isTaskLike ||
                                   session.isTriggerSession ||
                                   session.running ||
                                   session.pinned) && (
@@ -1213,11 +1366,6 @@ export function ApsisSessionDrawer({
                                     )}
                                     {session.isFork && (
                                       <span className={css.badge}>{t('drawer.badge.fork')}</span>
-                                    )}
-                                    {isTaskLike && (
-                                      <span className={cx(css.badge, css.badgeTask)}>
-                                        {t('drawer.badge.task')}
-                                      </span>
                                     )}
                                     {session.pinned && (
                                       <span className={css.badge}>{t('drawer.action.pin')}</span>
@@ -1341,10 +1489,10 @@ export function ApsisSessionDrawer({
                           <button
                             type="button"
                             className={css.rowTrigger}
+                            data-apsis-row-trigger="true"
                             title={t('drawer.action.inspectArchived')}
                             onClick={() => setInspectedArchivedId(session.id)}
                           >
-                            <span className={css.statusDot} aria-hidden="true" />
                             <span className={css.rowMain}>
                               <span className={css.rowTitle}>{titleText}</span>
                               <span className={css.rowMeta}>

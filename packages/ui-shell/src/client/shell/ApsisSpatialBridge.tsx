@@ -44,9 +44,13 @@ import {
   ApsisSessionDeleteModal,
   ApsisSessionDrawer,
   ApsisSessionRenameModal,
+  ApsisWorkspaceDeleteModal,
   ApsisWorkshopPageHeader,
   buildCharacterNavItems,
+  collectWorkspaceOwnedSessions,
+  countUncertainWorkspaceSessions,
   extractArchivedMessagesFromRecords,
+  extractWorkspaceLabel,
   isWorkshopHostPanel,
   resolveDefaultWorkshopPanelId,
   resolveSessionAgentId,
@@ -59,6 +63,9 @@ import {
   type SessionDeleteModalState,
   type SessionDrawerScope,
   type SessionHeaderActionHandlers,
+  type WorkspaceActionHandlers,
+  type WorkspaceDeleteRequestOptions,
+  type WorkspaceDeleteTarget,
   type WorkshopSlotsRegistryLike,
 } from '../navigation/index.js'
 import { isSharedGroupSessionId } from '../navigation/session-model.js'
@@ -173,12 +180,18 @@ interface HostWorkspaceSnapshotLike {
 
 interface HostWorkspacesServiceLike {
   readonly list?: HostObservable<HostWorkspaceSnapshotLike>
+  delete?(workspaceId: string): Promise<void>
   archiveSession?(sessionId: string): void | Promise<void>
   unarchiveSession?(sessionId: string): void | Promise<void>
 }
 
 interface HostUiWorkspaceServiceLike {
   openSession?(sessionId: string): void | Promise<void>
+  openWorkspace?(
+    workspaceId: string,
+    beforeOpen?: (sessionId: string) => void,
+    options?: { readonly agentPreset?: string },
+  ): void | Promise<void>
   startSession?(
     workspaceId?: string,
     options?: { readonly agentPreset?: string },
@@ -565,6 +578,7 @@ export interface UseSpatialShellBridgeOptions {
   /** Optional explicit effective in-flow pin flag (auto-derived from `layoutStore` when omitted). */
   readonly drawerPinnedInFlow?: boolean
   readonly floatingDrawerOpen: boolean
+  readonly drawerSearchFocusSeq?: number
   readonly shellRef: RefObject<HTMLDivElement | null>
   readonly hasSlotError: boolean
   readonly appearanceStore?: ApsisAppearanceStore
@@ -618,6 +632,17 @@ export interface SpatialAtlasBridgeData {
   ) => void
   readonly onMinimizeToAtlas: (req: MinimizeToAtlasRequest) => void
   readonly onArchiveSession: (sessionId: string) => Promise<void>
+  readonly onArchiveWorkspaceSessions: (workspaceId: string) => Promise<{
+    readonly archivedCount: number
+    readonly skippedRunningCount: number
+    readonly failedCount?: number
+    readonly notReady?: boolean
+    readonly archivedSessionIds: readonly string[]
+  }>
+  readonly onRequestDeleteWorkspace: (
+    workspaceId: string,
+    options?: WorkspaceDeleteRequestOptions,
+  ) => void
   readonly onUnarchiveSession: (sessionId: string) => Promise<void>
   readonly onRestoreAndOpenSession: (sessionId: string) => Promise<void>
   readonly loadArchivedHistory: (
@@ -643,6 +668,7 @@ export interface SpatialShellBridgeResult {
   readonly sessionDrawerContent: ReactNode
   readonly sessionActionModalsContent: ReactNode
   readonly sessionActionHandlers: SessionHeaderActionHandlers
+  readonly workspaceActionHandlers: WorkspaceActionHandlers
   /** Universal `.pageShell` top switcher & close chrome for host/extension full-page panels (`W-26`). */
   readonly pageChromeHeader: ReactNode
   readonly bottomAuraContent: ReactNode
@@ -674,6 +700,7 @@ export function useSpatialShellBridge({
   drawerPinned,
   drawerPinnedInFlow: providedDrawerPinnedInFlow,
   floatingDrawerOpen,
+  drawerSearchFocusSeq = 0,
   shellRef,
   hasSlotError,
   appearanceStore,
@@ -710,6 +737,30 @@ export function useSpatialShellBridge({
   const pendingInteractionsMap = useOptionalObservable(uiSessionService?.pendingInteractions)
   const workspacesState = useOptionalObservable(workspacesService?.list)
   const draftSnapshot = useOptionalObservable(draftStore?.state)
+
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      workspaceDeleteSeqRef.current += 1
+      workspaceDeletionInFlightRef.current = false
+    }
+  }, [])
+
+  const sessionsStateRef = useRef(sessionsState)
+  sessionsStateRef.current = sessionsState
+  const workspacesStateRef = useRef(workspacesState)
+  workspacesStateRef.current = workspacesState
+  const btwSnapshotRef = useRef(btwSnapshot)
+  btwSnapshotRef.current = btwSnapshot
+  const groupChatSnapshotRef = useRef(groupChatSnapshot)
+  groupChatSnapshotRef.current = groupChatSnapshot
+  const memorySnapshotRef = useRef(memorySnapshot)
+  memorySnapshotRef.current = memorySnapshot
+  const agentsSnapshotRef = useRef(agentsSnapshot)
+  agentsSnapshotRef.current = agentsSnapshot
+  const workspaceDeletionInFlightRef = useRef(false)
 
   const [drawerScope, setDrawerScope] = useState<SessionDrawerScope>('character')
   // Decoupled from `activeRailId`: hovering character B previews B in the drawer ONLY,
@@ -771,11 +822,19 @@ export function useSpatialShellBridge({
       (workspacesState?.pinnedSessionIds ?? []).map(id => normalizeApsisSessionId(id)),
     )
 
-    const wsBySessionId = new Map<string, { readonly id: string; readonly label: string }>()
+    const wsBySessionId = new Map<
+      string,
+      { readonly id: string; readonly title: string | null; readonly path: string | null }
+    >()
     for (const ws of workspacesState?.items ?? []) {
-      const label = ws.title?.trim() || ws.path?.trim() || ws.workspaceId
+      const cleanTitle = ws.title?.trim() || null
+      const cleanPath = ws.path?.trim() || null
       for (const sid of ws.sessionIds ?? []) {
-        wsBySessionId.set(normalizeApsisSessionId(sid), { id: ws.workspaceId, label })
+        wsBySessionId.set(normalizeApsisSessionId(sid), {
+          id: ws.workspaceId,
+          title: cleanTitle,
+          path: cleanPath,
+        })
       }
     }
 
@@ -835,6 +894,13 @@ export function useSpatialShellBridge({
         memorySnapshot,
       })
 
+      const hasExplicitMode =
+        Boolean(session.blank) ||
+        !resolvedAgent.isColdFallback ||
+        resolvedAgent.presetId !== null ||
+        Boolean(reason) ||
+        session.projectionValues !== undefined
+
       const triggerRuleId = triggerRuleBySessionId.get(cleanId) ?? null
       const hasUnreadTrigger = unreadTriggerIds.has(cleanId)
 
@@ -845,8 +911,10 @@ export function useSpatialShellBridge({
         modeKind:
           resolvedAgent?.modeKind ??
           classifyApsisPresetModeKind(session.projectionValues?.agentPreset),
+        hasExplicitMode,
         workspaceId: wsInfo?.id ?? null,
-        workspaceTitle: wsInfo?.label ?? session.cwd ?? null,
+        workspaceTitle: wsInfo?.title ?? null,
+        workspacePath: wsInfo?.path ?? null,
         cwd: session.cwd ?? null,
         ...(typeof session.updatedAt === 'number' && Number.isFinite(session.updatedAt)
           ? { updatedAt: session.updatedAt }
@@ -1067,6 +1135,7 @@ export function useSpatialShellBridge({
   // tab disappears from `sessionsState.byId` (deleted in another tab via `api-session/removed`),
   // cleanly transition this tab back to `'home'` and open a fresh session without touching brand-new boots.
   useEffect(() => {
+    if (workspaceDeletionInFlightRef.current) return
     if (activeSessionId && !activeSessionBlank) {
       prevFocusedSessionIdRef.current = activeSessionId
       return
@@ -1861,6 +1930,7 @@ export function useSpatialShellBridge({
         readonly agentId?: string
         readonly forbidLive?: boolean
         readonly activeSessionId?: string
+        readonly skipNavigateHome?: boolean
       },
     ) => {
       const memClient = getClients().memory
@@ -1879,23 +1949,25 @@ export function useSpatialShellBridge({
           draftStore.clearSessionDraft(cid, { removeStorage: true })
         }
       }
-      try {
-        await sessionsService?.refresh?.()
-      } catch {
-        // Best-effort client list reconciliation
-      }
-      // Codex #8: Read the LIVE `activeSessionIdRef.current` AFTER async delete completes so
-      // switching from A -> B while A deletes never pulls the user off B back to Home.
-      const currentActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
-      const deletedNorms = new Set<string>([
-        normalizeApsisSessionId(sessionId),
-        ...(result?.cascadedSessionIds ?? []).map(cid => normalizeApsisSessionId(cid)),
-      ])
-      if (currentActiveNorm && deletedNorms.has(currentActiveNorm)) {
-        prevFocusedSessionIdRef.current = null
-        layout.selectPanel(null)
-        layoutStore.setPosture('home')
-        void uiWorkspaceService?.startSession?.()
+      if (!options?.skipNavigateHome) {
+        try {
+          await sessionsService?.refresh?.()
+        } catch {
+          // Best-effort client list reconciliation
+        }
+        // Codex #8: Read the LIVE `activeSessionIdRef.current` AFTER async delete completes so
+        // switching from A -> B while A deletes never pulls the user off B back to Home.
+        const currentActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+        const deletedNorms = new Set<string>([
+          normalizeApsisSessionId(sessionId),
+          ...(result?.cascadedSessionIds ?? []).map(cid => normalizeApsisSessionId(cid)),
+        ])
+        if (currentActiveNorm && deletedNorms.has(currentActiveNorm)) {
+          prevFocusedSessionIdRef.current = null
+          layout.selectPanel(null)
+          layoutStore.setPosture('home')
+          void uiWorkspaceService?.startSession?.()
+        }
       }
       return result
     },
@@ -2069,6 +2141,534 @@ export function useSpatialShellBridge({
     ],
   )
 
+  // Shared high-risk workspace deletion confirmation modal (3 surfaces: Hero dropdown, Drawer, Star Atlas)
+  const [workspaceDeleteTarget, setWorkspaceDeleteTarget] =
+    useState<WorkspaceDeleteTarget | null>(null)
+  const [workspaceDeleteDeleting, setWorkspaceDeleteDeleting] = useState(false)
+  const [workspaceDeleteError, setWorkspaceDeleteError] = useState<string | null>(null)
+  const workspaceDeleteOptionsRef = useRef<WorkspaceDeleteRequestOptions | undefined>(undefined)
+  const workspaceDeleteSeqRef = useRef(0)
+
+  const checkWorkspaceOwnershipSnapshotsReady = useCallback((): boolean => {
+    const curSessions = sessionsStateRef.current
+    const curWorkspaces = workspacesStateRef.current
+    if (sessionsService?.list && (!curSessions || curSessions.phase === 'pending')) {
+      return false
+    }
+    if (workspacesService?.list && (!curWorkspaces || curWorkspaces.phase === 'pending')) {
+      return false
+    }
+    const clients = getClients()
+    if (clients.btw && btwSnapshotRef.current === null) return false
+    if (clients.groupChat && groupChatSnapshotRef.current === null) return false
+    if (clients.memory && memorySnapshotRef.current === null) return false
+    if (clients.agentProfile && agentsSnapshotRef.current === null) return false
+    return true
+  }, [sessionsService, workspacesService, getClients])
+
+  const inspectWorkspaceDeleteState = useCallback(
+    (workspaceId: string) => {
+      const navSessions = navigationSessionsRef.current
+      const curSessions = sessionsStateRef.current
+      const curWorkspaces = workspacesStateRef.current
+      const curBtw = btwSnapshotRef.current
+      const ownedSessions = collectWorkspaceOwnedSessions(navSessions, workspaceId)
+      const uncertainSessionCount = countUncertainWorkspaceSessions(navSessions, workspaceId)
+
+      const ownedNorms = new Set<string>(
+        ownedSessions.map(s => normalizeApsisSessionId(s.id)).filter(Boolean),
+      )
+      const alreadyCountedRunningNorms = new Set<string>(
+        ownedSessions
+          .filter(s => Boolean(s.running))
+          .map(s => normalizeApsisSessionId(s.id))
+          .filter(Boolean),
+      )
+
+      // Collect unpromoted `/btw` branches attached to owned workspace parent sessions.
+      const attachedBtwNorms = new Set<string>()
+      let extraRunningCount = 0
+      const allBtwBranches = curBtw?.branches ?? []
+      for (const branch of allBtwBranches) {
+        if (!branch || branch.promoted) continue
+        const parentNorm = normalizeApsisSessionId(branch.parentSessionId)
+        const childNorm = normalizeApsisSessionId(branch.sessionId)
+        if (!parentNorm || !childNorm || !ownedNorms.has(parentNorm)) continue
+        if (attachedBtwNorms.has(childNorm)) continue
+        attachedBtwNorms.add(childNorm)
+        const rawChild = curSessions?.byId?.[branch.sessionId] ?? curSessions?.byId?.[childNorm]
+        if (branch.running || rawChild?.running) {
+          if (!alreadyCountedRunningNorms.has(childNorm)) {
+            alreadyCountedRunningNorms.add(childNorm)
+            extraRunningCount += 1
+          }
+        }
+      }
+
+      // Also catch ANY running session bound to this workspace in raw `sessionsState.byId`
+      // (including `blank: true && running: true` or newly created sessions).
+      const wsEntry = (curWorkspaces?.items ?? []).find(ws => ws.workspaceId === workspaceId)
+      const wsBoundNorms = new Set<string>(
+        (wsEntry?.sessionIds ?? []).map(sid => normalizeApsisSessionId(sid)).filter(Boolean),
+      )
+      for (const rawSession of Object.values(curSessions?.byId ?? {})) {
+        if (!rawSession || !rawSession.running) continue
+        const norm = normalizeApsisSessionId(rawSession.id)
+        if (!norm || alreadyCountedRunningNorms.has(norm)) continue
+        if (!wsBoundNorms.has(norm)) continue
+        const navMatch = navSessions.find(s => normalizeApsisSessionId(s.id) === norm)
+        // Skip Daily Chat or shared Lounge groups that merely share a placeholder workspaceId.
+        if (navMatch && (navMatch.modeKind === 'chat' || navMatch.isGroup)) continue
+        if (isSharedGroupSessionId(rawSession.id, groupChatSnapshotRef.current)) continue
+        alreadyCountedRunningNorms.add(norm)
+        extraRunningCount += 1
+      }
+
+      return {
+        ownedSessions,
+        attachedBtwCount: attachedBtwNorms.size,
+        extraRunningCount,
+        uncertainSessionCount,
+      }
+    },
+    [],
+  )
+
+  const handleRequestDeleteWorkspace = useCallback(
+    (workspaceId: string, options?: WorkspaceDeleteRequestOptions) => {
+      const trimmedId = workspaceId.trim()
+      if (!trimmedId) return
+      const wsEntry = (workspacesState?.items ?? []).find(ws => ws.workspaceId === trimmedId)
+      const fallbackSession = navigationSessionsRef.current.find(s => s.workspaceId === trimmedId)
+      const wsPath = wsEntry?.path?.trim() || fallbackSession?.workspacePath?.trim() || null
+      const wsTitle = extractWorkspaceLabel(
+        wsPath,
+        wsEntry?.title ?? fallbackSession?.workspaceTitle,
+        trimmedId,
+      )
+      workspaceDeleteOptionsRef.current = options
+      setWorkspaceDeleteError(null)
+      setWorkspaceDeleteDeleting(false)
+      setWorkspaceDeleteTarget({
+        workspaceId: trimmedId,
+        title: wsTitle,
+        path: wsPath,
+      })
+    },
+    [workspacesState?.items],
+  )
+
+  const closeWorkspaceDeleteModal = useCallback(() => {
+    if (workspaceDeleteDeleting) return
+    workspaceDeleteSeqRef.current += 1
+    workspaceDeleteOptionsRef.current = undefined
+    setWorkspaceDeleteError(null)
+    setWorkspaceDeleteTarget(null)
+  }, [workspaceDeleteDeleting])
+
+  const workspaceDeleteInspection = useMemo(() => {
+    if (!workspaceDeleteTarget) {
+      return {
+        ownedSessions: [] as readonly NavigationSessionItem[],
+        attachedBtwCount: 0,
+        extraRunningCount: 0,
+        uncertainSessionCount: 0,
+      }
+    }
+    void sessionsState
+    void workspacesState
+    void btwSnapshot
+    void groupChatSnapshot
+    return inspectWorkspaceDeleteState(workspaceDeleteTarget.workspaceId)
+  }, [
+    workspaceDeleteTarget,
+    navigationSessions,
+    sessionsState,
+    workspacesState,
+    btwSnapshot,
+    groupChatSnapshot,
+    inspectWorkspaceDeleteState,
+  ])
+
+  const workspaceDeleteNotReadyReason = useMemo<string | null>(() => {
+    if (!workspaceDeleteTarget) return null
+    if (typeof workspacesService?.delete !== 'function') {
+      return t('workspace.delete.serviceUnavailable')
+    }
+    void sessionsState
+    void workspacesState
+    void btwSnapshot
+    void groupChatSnapshot
+    void memorySnapshot
+    void agentsSnapshot
+    if (!checkWorkspaceOwnershipSnapshotsReady()) {
+      return t('workspace.delete.notReady')
+    }
+    return null
+  }, [
+    workspaceDeleteTarget,
+    workspacesService,
+    sessionsState,
+    workspacesState,
+    btwSnapshot,
+    groupChatSnapshot,
+    memorySnapshot,
+    agentsSnapshot,
+    checkWorkspaceOwnershipSnapshotsReady,
+    t,
+  ])
+
+  const handleConfirmDeleteWorkspace = useCallback(async () => {
+    if (!workspaceDeleteTarget || workspaceDeleteDeleting) return
+    const target = workspaceDeleteTarget
+
+    if (typeof workspacesService?.delete !== 'function') {
+      setWorkspaceDeleteError(t('workspace.delete.serviceUnavailable'))
+      return
+    }
+    if (!checkWorkspaceOwnershipSnapshotsReady()) {
+      setWorkspaceDeleteError(t('workspace.delete.notReady'))
+      return
+    }
+
+    const initialInspection = inspectWorkspaceDeleteState(target.workspaceId)
+    if (initialInspection.uncertainSessionCount > 0) {
+      setWorkspaceDeleteError(
+        t('workspace.delete.uncertainWarning', {
+          count: initialInspection.uncertainSessionCount,
+        }),
+      )
+      return
+    }
+    const liveOwned = initialInspection.ownedSessions
+    const initialRunningCount =
+      liveOwned.filter(s => Boolean(s.running)).length + initialInspection.extraRunningCount
+    if (initialRunningCount > 0) {
+      setWorkspaceDeleteError(t('workspace.delete.liveWarning', { count: initialRunningCount }))
+      return
+    }
+
+    const reqSeq = ++workspaceDeleteSeqRef.current
+    const onAfterDeleted = workspaceDeleteOptionsRef.current?.onDeleted
+    const remainingWorkspaces = (workspacesStateRef.current?.items ?? []).filter(
+      ws => ws.workspaceId !== target.workspaceId,
+    )
+    const nextWorkspaceId = remainingWorkspaces[0]?.workspaceId ?? null
+    const deletedWsRawEntry = (workspacesStateRef.current?.items ?? []).find(
+      ws => ws.workspaceId === target.workspaceId,
+    )
+    const targetRawSessionNorms = new Set<string>(
+      (deletedWsRawEntry?.sessionIds ?? [])
+        .map(sid => normalizeApsisSessionId(sid))
+        .filter(Boolean),
+    )
+
+    // Snapshot foreground active session BEFORE deleting so `api-session/removed` events arriving
+    // mid-batch never break post-deletion workspace recovery.
+    const initialActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+    const initialOwnedNorms = new Set<string>(
+      liveOwned.map(s => normalizeApsisSessionId(s.id)).filter(Boolean),
+    )
+    const initialActiveWasInDeletedWs =
+      Boolean(initialActiveNorm) &&
+      (initialOwnedNorms.has(initialActiveNorm) ||
+        (activeSessionBlankRef.current && targetRawSessionNorms.has(initialActiveNorm)))
+
+    setWorkspaceDeleteDeleting(true)
+    setWorkspaceDeleteError(null)
+    workspaceDeletionInFlightRef.current = true
+
+    const deletedNorms = new Set<string>()
+    let deletedSessionCount = 0
+    let failedSessionCount = 0
+
+    try {
+      // Pre-flight cascade verification: block if backend preview reports a live session or any
+      // protected session (Daily Chat, Lounge group room, or session owned by another workspace).
+      const protectedNorms = new Set<string>()
+      for (const s of navigationSessionsRef.current) {
+        const norm = normalizeApsisSessionId(s.id)
+        if (!norm) continue
+        if (
+          s.modeKind === 'chat' ||
+          s.isGroup ||
+          (s.workspaceId && s.workspaceId !== target.workspaceId)
+        ) {
+          protectedNorms.add(norm)
+        }
+      }
+      for (const g of groupChatSnapshotRef.current?.groups ?? []) {
+        const norm = normalizeApsisSessionId(g?.sessionId)
+        if (norm) protectedNorms.add(norm)
+      }
+      for (const gid of memorySnapshotRef.current?.groupSessionIds ?? []) {
+        const norm = normalizeApsisSessionId(gid)
+        if (norm) protectedNorms.add(norm)
+      }
+
+      const memClient = getClients().memory
+      if (memClient && typeof memClient.previewDeleteSession === 'function') {
+        for (const session of liveOwned) {
+          const ownerAgentId =
+            resolveSessionAgentId(session, memorySnapshotRef.current, agentsSnapshotRef.current) ??
+            undefined
+          const preview = await handlePreviewDeleteSession(session.id, ownerAgentId)
+          if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+          if (preview?.isLive) {
+            setWorkspaceDeleteDeleting(false)
+            setWorkspaceDeleteError(t('workspace.delete.liveWarning', { count: 1 }))
+            return
+          }
+          for (const cid of preview?.cascadedSessionIds ?? []) {
+            const cNorm = normalizeApsisSessionId(cid)
+            if (cNorm && protectedNorms.has(cNorm)) {
+              setWorkspaceDeleteDeleting(false)
+              setWorkspaceDeleteError(t('workspace.delete.protectedCascadeBlocked'))
+              return
+            }
+          }
+        }
+      }
+
+      for (const session of liveOwned) {
+        if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+        const norm = normalizeApsisSessionId(session.id)
+        if (norm && deletedNorms.has(norm)) continue
+        const ownerAgentId =
+          resolveSessionAgentId(session, memorySnapshotRef.current, agentsSnapshotRef.current) ??
+          undefined
+        try {
+          const res = await handleDeleteSession(session.id, {
+            ...(ownerAgentId ? { agentId: ownerAgentId } : {}),
+            forbidLive: true,
+            skipNavigateHome: true,
+          })
+          if (norm) deletedNorms.add(norm)
+          deletedSessionCount += 1
+          for (const cid of res?.cascadedSessionIds ?? []) {
+            const cNorm = normalizeApsisSessionId(cid)
+            if (cNorm) deletedNorms.add(cNorm)
+          }
+        } catch {
+          failedSessionCount += 1
+        }
+        if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+      }
+
+      if (failedSessionCount > 0) {
+        try {
+          await sessionsService?.refresh?.()
+        } catch {
+          // Best-effort refresh after partial failure
+        }
+        if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+        setWorkspaceDeleteDeleting(false)
+        setWorkspaceDeleteError(
+          deletedSessionCount > 0
+            ? t('workspace.delete.partialFailed', {
+                deleted: deletedSessionCount,
+                failed: failedSessionCount,
+              })
+            : t('workspace.delete.failed'),
+        )
+        return
+      }
+
+      // Re-verify latest membership & running state right before removing workspace registration so
+      // any session created or started mid-deletion is NEVER orphaned or stripped of its draft.
+      const postDeleteInspection = inspectWorkspaceDeleteState(target.workspaceId)
+      const remainingUnremovedOwned = postDeleteInspection.ownedSessions.filter(s => {
+        const norm = normalizeApsisSessionId(s.id)
+        return Boolean(norm) && !deletedNorms.has(norm)
+      })
+      const postRunningCount =
+        remainingUnremovedOwned.filter(s => Boolean(s.running)).length +
+        postDeleteInspection.extraRunningCount
+      if (
+        remainingUnremovedOwned.length > 0 ||
+        postRunningCount > 0 ||
+        postDeleteInspection.uncertainSessionCount > 0
+      ) {
+        try {
+          await sessionsService?.refresh?.()
+        } catch {
+          // Best-effort refresh
+        }
+        if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+        setWorkspaceDeleteDeleting(false)
+        setWorkspaceDeleteError(t('workspace.delete.newSessionsBlocked'))
+        return
+      }
+
+      // Snapshot blank sessions belonging ONLY to this workspace so drafts are cleared strictly
+      // AFTER `workspacesService.delete()` succeeds.
+      const blankIdsToClear = collectWorkspaceOwnedSessions(
+        navigationSessionsRef.current,
+        target.workspaceId,
+        { includeBlank: true },
+      )
+        .filter(s => Boolean(s.blank) && !s.running)
+        .map(s => s.id)
+
+      await workspacesService.delete(target.workspaceId)
+      if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+
+      if (draftStore) {
+        for (const blankId of blankIdsToClear) {
+          draftStore.clearSessionDraft(blankId, { removeStorage: true })
+        }
+      }
+
+      try {
+        await sessionsService?.refresh?.()
+      } catch {
+        // Best-effort client session list refresh
+      }
+      if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+
+      const currentActiveNorm = normalizeApsisSessionId(activeSessionIdRef.current)
+      const userSwitchedElsewhere =
+        Boolean(currentActiveNorm) &&
+        currentActiveNorm !== initialActiveNorm &&
+        !deletedNorms.has(currentActiveNorm) &&
+        !targetRawSessionNorms.has(currentActiveNorm)
+      const shouldRecoverWorkspace =
+        !userSwitchedElsewhere &&
+        (initialActiveWasInDeletedWs ||
+          (Boolean(currentActiveNorm) && deletedNorms.has(currentActiveNorm)))
+
+      if (shouldRecoverWorkspace) {
+        prevFocusedSessionIdRef.current = null
+        if (posture !== 'atlas') {
+          layout.selectPanel(null)
+          layoutStore.setPosture('home')
+        }
+        if (nextWorkspaceId) {
+          if (typeof uiWorkspaceService?.openWorkspace === 'function') {
+            void uiWorkspaceService.openWorkspace(nextWorkspaceId)
+          } else {
+            void uiWorkspaceService?.startSession?.(nextWorkspaceId)
+          }
+        } else {
+          void uiWorkspaceService?.startSession?.()
+        }
+      }
+
+      onAfterDeleted?.(nextWorkspaceId)
+      workspaceDeleteOptionsRef.current = undefined
+      setWorkspaceDeleteDeleting(false)
+      setWorkspaceDeleteTarget(null)
+
+      const contextMenus = resolveHostService<{ notify?(text: string, success?: boolean): void }>(
+        ctx,
+        'contextMenus',
+      )
+      contextMenus?.notify?.(
+        deletedSessionCount > 0
+          ? t('workspace.delete.toastDone', { name: target.title, count: deletedSessionCount })
+          : t('workspace.delete.toastDoneEmpty', { name: target.title }),
+        true,
+      )
+    } catch {
+      try {
+        await sessionsService?.refresh?.()
+      } catch {
+        // Best-effort refresh on failure
+      }
+      if (!mountedRef.current || workspaceDeleteSeqRef.current !== reqSeq) return
+      setWorkspaceDeleteDeleting(false)
+      setWorkspaceDeleteError(
+        deletedSessionCount > 0
+          ? t('workspace.delete.partialFailed', {
+              deleted: deletedSessionCount,
+              failed: Math.max(1, failedSessionCount),
+            })
+          : t('workspace.delete.failed'),
+      )
+    } finally {
+      if (workspaceDeleteSeqRef.current === reqSeq || !mountedRef.current) {
+        workspaceDeletionInFlightRef.current = false
+      }
+    }
+  }, [
+    workspaceDeleteTarget,
+    workspaceDeleteDeleting,
+    workspacesService,
+    checkWorkspaceOwnershipSnapshotsReady,
+    inspectWorkspaceDeleteState,
+    getClients,
+    handlePreviewDeleteSession,
+    handleDeleteSession,
+    draftStore,
+    sessionsService,
+    posture,
+    layout,
+    layoutStore,
+    uiWorkspaceService,
+    ctx,
+    t,
+  ])
+
+  const handleArchiveWorkspaceSessions = useCallback(
+    async (workspaceId: string) => {
+      if (!checkWorkspaceOwnershipSnapshotsReady()) {
+        return {
+          archivedCount: 0,
+          skippedRunningCount: 0,
+          failedCount: 0,
+          notReady: true,
+          archivedSessionIds: [],
+        }
+      }
+      const uncertainCount = countUncertainWorkspaceSessions(
+        navigationSessionsRef.current,
+        workspaceId,
+      )
+      if (uncertainCount > 0) {
+        return {
+          archivedCount: 0,
+          skippedRunningCount: 0,
+          failedCount: 0,
+          notReady: true,
+          archivedSessionIds: [],
+        }
+      }
+      const owned = collectWorkspaceOwnedSessions(navigationSessionsRef.current, workspaceId)
+      const activeOwned = owned.filter(s => !s.archived)
+      const archivedSessionIds: string[] = []
+      let skippedRunningCount = 0
+      let failedCount = 0
+      for (const session of activeOwned) {
+        if (!mountedRef.current) break
+        if (session.running) {
+          skippedRunningCount += 1
+          continue
+        }
+        try {
+          await handleArchiveSession(session.id)
+          archivedSessionIds.push(session.id)
+        } catch {
+          failedCount += 1
+        }
+      }
+      return {
+        archivedCount: archivedSessionIds.length,
+        skippedRunningCount,
+        failedCount,
+        notReady: false,
+        archivedSessionIds,
+      }
+    },
+    [checkWorkspaceOwnershipSnapshotsReady, handleArchiveSession],
+  )
+
+  const workspaceActionHandlers = useMemo<WorkspaceActionHandlers>(
+    () => ({
+      requestDeleteWorkspace: handleRequestDeleteWorkspace,
+    }),
+    [handleRequestDeleteWorkspace],
+  )
+
   const sessionActionModalsContent = (
     <>
       <ApsisSessionRenameModal
@@ -2084,6 +2684,20 @@ export function useSpatialShellBridge({
         sessionTitleById={sessionTitleById}
         onCancel={closeHeaderDeleteModal}
         onConfirm={confirmHeaderDeleteModal}
+        themeAttr={resolveShellThemeAttr()}
+        t={t}
+      />
+      <ApsisWorkspaceDeleteModal
+        target={workspaceDeleteTarget}
+        ownedSessions={workspaceDeleteInspection.ownedSessions}
+        extraRunningCount={workspaceDeleteInspection.extraRunningCount}
+        attachedBtwCount={workspaceDeleteInspection.attachedBtwCount}
+        uncertainSessionCount={workspaceDeleteInspection.uncertainSessionCount}
+        notReadyReason={workspaceDeleteNotReadyReason}
+        deleting={workspaceDeleteDeleting}
+        errorMessage={workspaceDeleteError}
+        onCancel={closeWorkspaceDeleteModal}
+        onConfirm={handleConfirmDeleteWorkspace}
         themeAttr={resolveShellThemeAttr()}
         t={t}
       />
@@ -2611,6 +3225,10 @@ export function useSpatialShellBridge({
     t,
   ])
 
+  const handleCloseFloatingDrawer = useCallback(() => {
+    layoutStore.setFloatingDrawerOpen(false)
+  }, [layoutStore])
+
   const sessionDrawerContent = useMemo(
     () => (
       <ApsisSessionDrawer
@@ -2622,6 +3240,9 @@ export function useSpatialShellBridge({
         onScopeChange={setDrawerScope}
         pinned={effectiveDrawerPinnedInFlow}
         onTogglePin={next => layoutStore.setDrawerPinned(next)}
+        searchFocusSeq={drawerSearchFocusSeq}
+        onRequestCloseFloatingDrawer={handleCloseFloatingDrawer}
+        onRequestDeleteWorkspace={handleRequestDeleteWorkspace}
         onNewSession={handleNewSession}
         onSelectSession={handleSelectSession}
         onHoverSession={posture === 'atlas' ? setHoveredDrawerSessionId : undefined}
@@ -2650,6 +3271,9 @@ export function useSpatialShellBridge({
       drawerScope,
       effectiveDrawerPinnedInFlow,
       layoutStore,
+      drawerSearchFocusSeq,
+      handleCloseFloatingDrawer,
+      handleRequestDeleteWorkspace,
       handleNewSession,
       handleSelectSession,
       posture,
@@ -2774,6 +3398,8 @@ export function useSpatialShellBridge({
       onBeginExpandTransition: beginExpandTransition,
       onMinimizeToAtlas: handleMinimizeToAtlas,
       onArchiveSession: handleArchiveSession,
+      onArchiveWorkspaceSessions: handleArchiveWorkspaceSessions,
+      onRequestDeleteWorkspace: handleRequestDeleteWorkspace,
       onUnarchiveSession: handleUnarchiveSession,
       onRestoreAndOpenSession: handleRestoreAndOpenSession,
       loadArchivedHistory: handleLoadArchivedHistory,
@@ -2798,6 +3424,8 @@ export function useSpatialShellBridge({
       beginExpandTransition,
       handleMinimizeToAtlas,
       handleArchiveSession,
+      handleArchiveWorkspaceSessions,
+      handleRequestDeleteWorkspace,
       handleUnarchiveSession,
       handleRestoreAndOpenSession,
       handleLoadArchivedHistory,
@@ -2811,6 +3439,7 @@ export function useSpatialShellBridge({
     sessionDrawerContent,
     sessionActionModalsContent,
     sessionActionHandlers,
+    workspaceActionHandlers,
     pageChromeHeader,
     bottomAuraContent,
     edgeOutlineContent,

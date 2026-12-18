@@ -29,6 +29,7 @@ export interface NavigationSessionItem {
   readonly modeKind?: ApsisSessionModeKind
   readonly workspaceId?: string | null
   readonly workspaceTitle?: string | null
+  readonly workspacePath?: string | null
   readonly cwd?: string | null
   readonly updatedAt?: number
   readonly createdAt?: number
@@ -44,6 +45,12 @@ export interface NavigationSessionItem {
   readonly parentSessionId?: string | null
   readonly handoffFromSessionId?: string | null
   readonly blank?: boolean
+  /**
+   * True when the session carries explicit mode/preset metadata (or is blank) rather than a
+   * cold-session display fallback. Destructive workspace operations refuse to assume ownership
+   * when this is explicitly `false`.
+   */
+  readonly hasExplicitMode?: boolean
 }
 
 export interface NavigationCharacterItem {
@@ -60,12 +67,17 @@ export interface NavigationCharacterItem {
   readonly sessions?: readonly NavigationSessionItem[]
 }
 
+export const DAILY_CHAT_WORKSPACE_KEY = '__daily_chat__'
+
 export interface SessionGroup {
   readonly id: string
   readonly kind: SessionGroupMode
   readonly timeBucket?: SessionTimeBucket
   readonly workspaceId?: string | null
+  readonly workspacePath?: string | null
   readonly label?: string
+  readonly isDailyChat?: boolean
+  readonly isDeletableWorkspace?: boolean
   readonly sessions: readonly NavigationSessionItem[]
 }
 
@@ -575,6 +587,85 @@ export function buildCharacterNavItems(
   })
 }
 
+const PATH_LIKE_PREFIX_RE = /^(?:[a-zA-Z]:[\\/]|[\\/]{1,2})/
+
+/**
+ * Canonical rule deciding whether a session belongs in the standalone "Daily Chat" bucket
+ * across Session Drawer, Star Atlas, and workspace cascade actions.
+ *
+ * - `apsis-chat` (`modeKind === 'chat'`) sessions ALWAYS live in Daily Chat even if DSH
+ *   internally attaches a placeholder workspaceId / cwd.
+ * - Unbound sessions without a registered `workspaceId` also fall back cleanly to Daily Chat
+ *   instead of fabricating synthetic folder-path groups like `D:\downloads`.
+ */
+export function isDailyChatSession(
+  session: Pick<NavigationSessionItem, 'modeKind' | 'workspaceId'>,
+): boolean {
+  return session.modeKind === 'chat' || !nonEmpty(session.workspaceId)
+}
+
+/**
+ * Canonical rule deciding whether a session is owned by a concrete project workspace and
+ * therefore participates in workspace-level archive or cascade deletion.
+ *
+ * Explicitly excludes Daily Chat (`modeKind === 'chat'`), shared Lounge groups, and
+ * unpromoted `/btw` side-question sessions.
+ */
+export function isWorkspaceOwnedSession(
+  session: Pick<
+    NavigationSessionItem,
+    'id' | 'modeKind' | 'workspaceId' | 'isGroup' | 'isSideQuestion' | 'hasExplicitMode' | 'blank'
+  >,
+  workspaceId: string,
+): boolean {
+  const targetWsId = nonEmpty(workspaceId)
+  if (!targetWsId) return false
+  if (session.isGroup || session.isSideQuestion) return false
+  if (session.modeKind === 'chat') return false
+  if (session.hasExplicitMode === false && !session.blank) return false
+  return nonEmpty(session.workspaceId) === targetWsId
+}
+
+/**
+ * Counts non-blank sessions attached to `workspaceId` whose mode metadata is missing
+ * (`hasExplicitMode === false`), so destructive workspace operations can pause safely instead
+ * of mistaking a cold `apsis-chat` Daily Chat session for a project session.
+ */
+export function countUncertainWorkspaceSessions(
+  sessions: readonly NavigationSessionItem[],
+  workspaceId: string,
+): number {
+  const targetWsId = nonEmpty(workspaceId)
+  if (!targetWsId) return 0
+  let count = 0
+  for (const session of sessions) {
+    if (session.blank || session.isGroup || session.isSideQuestion) continue
+    if (nonEmpty(session.workspaceId) !== targetWsId) continue
+    if (session.hasExplicitMode === false) count += 1
+  }
+  return count
+}
+
+/**
+ * Collects all non-blank sessions (both active and archived) owned by a concrete project workspace,
+ * sorted pinned-first then recency descending.
+ */
+export function collectWorkspaceOwnedSessions(
+  sessions: readonly NavigationSessionItem[],
+  workspaceId: string,
+  options?: { readonly includeBlank?: boolean },
+): readonly NavigationSessionItem[] {
+  const includeBlank = options?.includeBlank ?? false
+  const owned = sessions.filter(session => {
+    if (!includeBlank && session.blank) return false
+    return isWorkspaceOwnedSession(session, workspaceId)
+  })
+  return [...owned].sort((a, b) => {
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+    return sessionTimestamp(b) - sessionTimestamp(a)
+  })
+}
+
 /**
  * Extracts a concise basename label for a workspace directory or fallback label.
  */
@@ -584,7 +675,13 @@ export function extractWorkspaceLabel(
   unassignedLabel: string,
 ): string {
   const explicit = nonEmpty(workspaceTitle)
-  if (explicit) return explicit
+  if (explicit) {
+    if (PATH_LIKE_PREFIX_RE.test(explicit)) {
+      const explicitParts = explicit.split(PATH_SPLIT_RE).filter(part => part.length > 0)
+      return explicitParts[explicitParts.length - 1] ?? explicit
+    }
+    return explicit
+  }
   const rawCwd = nonEmpty(cwd)
   if (!rawCwd) return unassignedLabel
   const parts = rawCwd.split(PATH_SPLIT_RE).filter(part => part.length > 0)
@@ -759,40 +856,50 @@ export function groupSessionsByTime(
 }
 
 /**
- * Groups sessions by workspace (with unassigned sessions grouped last).
+ * Groups sessions by workspace with Daily Chat (`apsis-chat` & unbound sessions) as an
+ * equal first-class group. Both groups and sessions are ordered by most recent activity
+ * descending (pinned sessions remain first within each group).
  */
 export function groupSessionsByWorkspace(
   sessions: readonly NavigationSessionItem[],
-  options?: { readonly unassignedLabel?: string },
+  options?: { readonly unassignedLabel?: string; readonly dailyChatLabel?: string },
 ): readonly SessionGroup[] {
-  const unassignedLabel = options?.unassignedLabel ?? ''
+  const dailyLabel = options?.dailyChatLabel ?? options?.unassignedLabel ?? ''
   const map = new Map<
     string,
     {
       readonly workspaceId: string | null
+      workspacePath: string | null
       readonly label: string
       readonly sessions: NavigationSessionItem[]
       latestTs: number
-      readonly isUnassigned: boolean
+      readonly isDailyChat: boolean
     }
   >()
 
   for (const session of sessions) {
-    const wsId = nonEmpty(session.workspaceId) ?? nonEmpty(session.cwd) ?? null
-    const key = wsId ?? '__unassigned__'
-    const label = extractWorkspaceLabel(session.cwd, session.workspaceTitle, unassignedLabel)
+    const isDaily = isDailyChatSession(session)
+    const wsId = isDaily ? null : nonEmpty(session.workspaceId) ?? null
+    const key = isDaily ? DAILY_CHAT_WORKSPACE_KEY : wsId!
+    const wsPath = isDaily ? null : nonEmpty(session.workspacePath) ?? nonEmpty(session.cwd) ?? null
+    const label = isDaily
+      ? dailyLabel
+      : extractWorkspaceLabel(wsPath, session.workspaceTitle, dailyLabel)
     const ts = sessionTimestamp(session)
 
     let entry = map.get(key)
     if (!entry) {
       entry = {
         workspaceId: wsId,
+        workspacePath: wsPath,
         label,
         sessions: [],
         latestTs: ts,
-        isUnassigned: wsId === null,
+        isDailyChat: isDaily,
       }
       map.set(key, entry)
+    } else if (!entry.workspacePath && wsPath) {
+      entry.workspacePath = wsPath
     }
     entry.sessions.push(session)
     if (ts > entry.latestTs) entry.latestTs = ts
@@ -800,15 +907,21 @@ export function groupSessionsByWorkspace(
 
   return [...map.entries()]
     .sort(([, a], [, b]) => {
-      if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1
-      return b.latestTs - a.latestTs
+      if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs
+      return a.label.localeCompare(b.label)
     })
     .map(([key, entry]) => ({
       id: `workspace:${key}`,
       kind: 'workspace' as const,
       workspaceId: entry.workspaceId,
+      ...(entry.workspacePath ? { workspacePath: entry.workspacePath } : {}),
       label: entry.label,
-      sessions: entry.sessions,
+      isDailyChat: entry.isDailyChat,
+      isDeletableWorkspace: !entry.isDailyChat && entry.workspaceId !== null,
+      sessions: [...entry.sessions].sort((a, b) => {
+        if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1
+        return sessionTimestamp(b) - sessionTimestamp(a)
+      }),
     }))
 }
 
@@ -818,7 +931,11 @@ export function groupSessionsByWorkspace(
 export function groupSessions(
   sessions: readonly NavigationSessionItem[],
   mode: SessionGroupMode,
-  options?: { readonly nowMs?: number; readonly unassignedLabel?: string },
+  options?: {
+    readonly nowMs?: number
+    readonly unassignedLabel?: string
+    readonly dailyChatLabel?: string
+  },
 ): readonly SessionGroup[] {
   return mode === 'workspace'
     ? groupSessionsByWorkspace(sessions, options)

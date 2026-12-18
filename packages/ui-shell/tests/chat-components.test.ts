@@ -1310,6 +1310,7 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       // Step 5E-1: Session header context menu icons (`contextMenu.icon`, 9 registrations incl. clean copy shadow)
       // Batch 2 Track 3: `tool.call.toolview[key='session_history_lookup']` restrained history-lookup row (1 registration)
       // UX-1: `settings.onboarding` silent upstream gate (`apsis-onboarding-gate`, 1 registration)
+      // UX-2: `conversation.hero.workspace` crystal-glass workspace picker takeover (1 registration, zero child slots)
       expect(registeredNames).toContain('main')
       expect(registeredNames).toContain('conversation.chat.markdown.fence')
       expect(registeredNames).toContain('sidebar.right.pane.tab.title')
@@ -1317,7 +1318,8 @@ describe('src/client/index.tsx apply(ctx): Batch 0 + Batch 1 wiring & zero-resid
       expect(registeredNames).toContain('contextMenu.icon')
       expect(registeredNames).toContain('tool.call.toolview')
       expect(registeredNames).toContain('settings.onboarding')
-      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1)
+      expect(registeredNames).toContain('conversation.hero.workspace')
+      expect(activeRegistrations.size).toBe(7 + 11 + 6 + 1 + 1 + 1 + 1 + 12 + 9 + 1 + 1 + 1)
 
       // Dispose in Cordis LIFO order -> zero surviving slots & metal-fx-styles removed
       for (let i = effectDisposers.length - 1; i >= 0; i -= 1) {

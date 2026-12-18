@@ -1956,3 +1956,32 @@ body[data-apsis-root-active='true'] > :not(#root) [data-apsis-model-detail-pane]
   font-size: var(--apsis-type-xs);
   line-height: var(--apsis-leading-snug);
 }
+
+/* 34. Unified `.pageShell` hosted/extension page crystal-glass transparency (UX-2, 01_ux_principles §8.5):
+ *     removes opaque `--dsw-alias-bg-base` slabs in hosted DSH full-page panels (`ui-plugin-manager`,
+ *     `ui-schedule` Task Manager, and structurally identical host pages) while giving sticky
+ *     `[data-natural][data-compact]` headers a clean frosted backing so scrolled content never
+ *     bleeds through across dark and light themes. */
+[data-apsis-root-shell] [data-apsis-page-shell-body='true'] {
+  --dsw-alias-bg-base: transparent;
+}
+
+[data-apsis-root-shell] [data-apsis-page-shell-body='true'] :where(
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  textarea
+) {
+  background: var(--apsis-fill-2);
+}
+
+[data-apsis-root-shell] [data-apsis-page-shell-body='true'] [data-natural][data-compact]::before {
+  background: var(--apsis-gooey-popover-fill);
+  -webkit-backdrop-filter: var(--apsis-glass-filter);
+  backdrop-filter: var(--apsis-glass-filter);
+  box-shadow: inset 0 calc(var(--apsis-line-width) * -1) 0 0 var(--apsis-line-1);
+}
+
+@supports not ((backdrop-filter: blur(0)) or (-webkit-backdrop-filter: blur(0))) {
+  [data-apsis-root-shell] [data-apsis-page-shell-body='true'] [data-natural][data-compact]::before {
+    background: var(--apsis-surface-2);
+  }
+}

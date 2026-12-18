@@ -265,7 +265,18 @@ export function HotkeysDesktopSection({
 
   useEffect(() => {
     void adapter.hotkeys.setRecording(isAnyRecording).catch(() => {})
+    const docEl = typeof document !== 'undefined' ? document.documentElement : null
+    if (docEl) {
+      if (isAnyRecording) {
+        docEl.setAttribute('data-apsis-shortcut-recording', 'true')
+      } else {
+        docEl.removeAttribute('data-apsis-shortcut-recording')
+      }
+    }
     return () => {
+      if (docEl) {
+        docEl.removeAttribute('data-apsis-shortcut-recording')
+      }
       if (isAnyRecording) {
         void adapter.hotkeys.setRecording(false).catch(() => {})
       }

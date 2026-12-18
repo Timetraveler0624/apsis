@@ -1,0 +1,282 @@
+@layer apsis-base {
+  .popover {
+    min-width: var(--apsis-popover-w-custom-mode);
+    max-width: var(--apsis-popover-w-model);
+    padding: var(--apsis-space-1);
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+  }
+
+  .list {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--apsis-space-1) / 2);
+    max-height: var(--apsis-popover-max-h);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--apsis-scrollbar) transparent;
+  }
+
+  .empty {
+    padding: var(--apsis-space-3) var(--apsis-space-3);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-ui);
+    color: var(--apsis-text-faint);
+    text-align: center;
+  }
+
+  .row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-1);
+    border-radius: var(--apsis-radius-xs);
+    transition: background-color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .row:hover,
+  .row:focus-within {
+    background: var(--apsis-hover);
+  }
+
+  .rowSelected {
+    background: var(--apsis-selected);
+  }
+
+  .rowSelected:hover,
+  .rowSelected:focus-within {
+    background: var(--apsis-selected-hover);
+  }
+
+  .rowSelectBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: var(--apsis-space-2) var(--apsis-space-2);
+    flex: 1 1 auto;
+    min-width: 0;
+    background: transparent;
+    color: var(--apsis-text);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-tight);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    border-radius: inherit;
+  }
+
+  .rowSelected .rowSelectBtn {
+    color: var(--apsis-text-strong);
+    font-weight: var(--apsis-weight-medium);
+  }
+
+  .rowSelectBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .rowSelectBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  }
+
+  .folderIcon,
+  .checkIcon,
+  .addIcon,
+  .deleteIcon {
+    width: var(--apsis-action-icon);
+    height: var(--apsis-action-icon);
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+
+  .folderIcon {
+    color: var(--apsis-text-muted);
+  }
+
+  .rowSelected .folderIcon {
+    color: var(--apsis-warm);
+  }
+
+  .labelGroup {
+    display: flex;
+    align-items: baseline;
+    gap: var(--apsis-space-1);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .suffix {
+    flex: 0 0 auto;
+    font-size: var(--apsis-type-xs);
+    color: var(--apsis-text-faint);
+    white-space: nowrap;
+  }
+
+  .rowTrailing {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: var(--apsis-action-btn);
+    min-height: var(--apsis-action-btn);
+    margin-right: var(--apsis-space-1);
+    flex: none;
+  }
+
+  .checkWrap {
+    display: grid;
+    place-items: center;
+    width: var(--apsis-action-btn);
+    height: var(--apsis-action-btn);
+    color: var(--apsis-warm);
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .deleteBtn {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-action-btn);
+    height: var(--apsis-action-btn);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .row:hover .checkWrap,
+  .row:focus-within .checkWrap {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .row:hover .deleteBtn,
+  .row:focus-within .deleteBtn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .deleteBtn:hover,
+  .deleteBtn:focus-visible {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+  }
+
+  .deleteBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
+  }
+
+  .divider {
+    height: var(--apsis-line-width);
+    margin: calc(var(--apsis-space-1) / 2) var(--apsis-space-2);
+    background: var(--apsis-line-1);
+    flex: none;
+  }
+
+  .addBtn {
+    appearance: none;
+    border: 0;
+    margin: 0;
+    width: 100%;
+    padding: var(--apsis-space-2) var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-dim);
+    font-family: inherit;
+    font-size: var(--apsis-type-sm);
+    font-weight: var(--apsis-weight-regular);
+    line-height: var(--apsis-leading-tight);
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: var(--apsis-space-2);
+    cursor: pointer;
+    transition:
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .addBtn:hover:not(:disabled) {
+    background: var(--apsis-hover);
+    color: var(--apsis-text-strong);
+  }
+
+  .addBtn:disabled {
+    opacity: var(--apsis-disabled-opacity);
+    cursor: default;
+  }
+
+  .addBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+  }
+
+  .errorNotice {
+    margin: var(--apsis-space-1) var(--apsis-space-2) calc(var(--apsis-space-1) / 2);
+    padding: var(--apsis-space-2);
+    border-radius: var(--apsis-radius-xs);
+    background: var(--apsis-danger-fill);
+    box-shadow: var(--apsis-danger-ring);
+    color: var(--apsis-danger);
+    font-size: var(--apsis-type-xs);
+    line-height: var(--apsis-leading-snug);
+  }
+
+  @media (hover: none) {
+    .rowTrailing {
+      gap: var(--apsis-space-1);
+    }
+
+    .deleteBtn {
+      position: static;
+      transform: none;
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .row:hover .checkWrap,
+    .row:focus-within .checkWrap {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row,
+    .checkWrap,
+    .deleteBtn,
+    .addBtn {
+      transition: none;
+    }
+  }
+}

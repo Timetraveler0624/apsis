@@ -1,5 +1,6 @@
 export {
   extractWorkspaceLabel,
+  isDailyChatSession,
   isHiddenBtwSessionId,
   resolveSessionAgentId,
   scoreFuzzyMatch,

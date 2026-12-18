@@ -154,9 +154,30 @@ export interface AtlasPlanetDragPullResult {
 }
 
 /**
+ * Checks whether the central Galaxy Black Hole is actually reachable inside the live viewport
+ * (unlike `project3D().onScreen`, which keeps a 260px off-screen culling margin).
+ * Shared by drag-start, live pull evaluation, and corner-portal handoff.
+ */
+export function isCentralBlackHoleInteractive(
+  bhScreenPos: AtlasProjectedPoint | null | undefined,
+  viewportW: number,
+  viewportH: number,
+  bhPxR?: number,
+): boolean {
+  if (!bhScreenPos?.visible || !bhScreenPos.onScreen) return false
+  if (bhPxR !== undefined && bhPxR <= 0) return false
+  return (
+    bhScreenPos.x >= 0 &&
+    bhScreenPos.x <= viewportW &&
+    bhScreenPos.y >= 0 &&
+    bhScreenPos.y <= viewportH
+  )
+}
+
+/**
  * Resolves archive (`horizon`), delete (`singularity`), and Black Hole restore (`escape`) zones
- * against either the central physical Black Hole (inside `ATLAS_BLACKHOLE_ID`) or the bottom-right
- * physical Black Hole portal (in any regular star system).
+ * against either the central physical Black Hole (inside `ATLAS_BLACKHOLE_ID` or visible in
+ * Galaxy view for workspace-star drag) or the bottom-right physical Black Hole portal.
  */
 export function resolvePlanetDragPullState(input: {
   readonly dragX: number
@@ -167,7 +188,8 @@ export function resolvePlanetDragPullState(input: {
   readonly bhScreenPos?: AtlasProjectedPoint | null
   readonly bhPxR?: number
   readonly isArchived?: boolean
-}): AtlasPlanetDragPullResult {
+  readonly dragKind?: 'planet' | 'workspace-star'
+}): AtlasPlanetDragPullResult & { readonly useCentralBh: boolean } {
   const {
     dragX,
     dragY,
@@ -177,6 +199,7 @@ export function resolvePlanetDragPullState(input: {
     bhScreenPos,
     bhPxR,
     isArchived = false,
+    dragKind = 'planet',
   } = input
   let sinkX: number
   let sinkY: number
@@ -185,14 +208,22 @@ export function resolvePlanetDragPullState(input: {
   let escapeRx: number | null = null
   let escapeRy: number | null = null
 
-  if (activeSystemId === ATLAS_BLACKHOLE_ID) {
+  const useCentralBh =
+    activeSystemId === ATLAS_BLACKHOLE_ID ||
+    (dragKind === 'workspace-star' &&
+      activeSystemId === null &&
+      isCentralBlackHoleInteractive(bhScreenPos, viewportW, viewportH, bhPxR))
+
+  if (useCentralBh) {
     if (bhScreenPos?.visible) {
       sinkX = bhScreenPos.x
       sinkY = bhScreenPos.y
       const r = bhPxR ?? 180
-      singularityRadius = clamp(r * 0.24, 34, 72)
-      horizonRadius = clamp(r * 0.66, 94, 168)
-      if (isArchived) {
+      singularityRadius =
+        dragKind === 'workspace-star' ? clamp(r * 0.30, 30, 72) : clamp(r * 0.24, 34, 72)
+      horizonRadius =
+        dragKind === 'workspace-star' ? clamp(r * 0.82, 82, 168) : clamp(r * 0.66, 94, 168)
+      if (isArchived && dragKind === 'planet') {
         const maxRy = viewportH * 0.43
         const minRy = Math.min(Math.max(horizonRadius + 46, 188), maxRy)
         escapeRy = clamp(Math.max(r * 1.08, viewportH * 0.36), minRy, Math.max(minRy, maxRy))
@@ -206,7 +237,7 @@ export function resolvePlanetDragPullState(input: {
       sinkY = viewportH * 0.5
       singularityRadius = 0
       horizonRadius = 0
-      if (isArchived) {
+      if (isArchived && dragKind === 'planet') {
         escapeRx = viewportW * 0.40
         escapeRy = viewportH * 0.38
       }
@@ -257,6 +288,7 @@ export function resolvePlanetDragPullState(input: {
     escapeRx,
     escapeRy,
     pullProgress,
+    useCentralBh,
   }
 }
 
@@ -588,6 +620,8 @@ export interface AtlasDustInstance {
 export interface AtlasDraggedPlanetAnchor {
   readonly id: string
   readonly isArchived: boolean
+  readonly dragKind?: 'planet' | 'workspace-star'
+  readonly useCentralBh?: boolean
   readonly homeX: number
   readonly homeY: number
   readonly homeVisible: boolean
@@ -653,6 +687,8 @@ export interface AtlasHudLabels {
   readonly kuiperBeltTag: (count: number) => string
   readonly clusterName: (count: number) => { readonly name: string; readonly detail: string }
   readonly releaseDelete?: string
+  readonly workspaceReleaseArchive?: string
+  readonly workspaceReleaseDelete?: string
   readonly escapeHint?: string
   readonly releaseRestore?: (systemName: string) => string
   readonly releaseRestoreFallback?: string
@@ -1100,7 +1136,8 @@ export function stepAtlasPhysics(input: StepPhysicsInput): AtlasCameraBasis {
   }
 
   const inBhSys = input.activeSystemId === ATLAS_BLACKHOLE_ID
-  const useCentralBhPull = input.activeSystemId === undefined || inBhSys
+  const useCentralBhPull =
+    input.activeSystemId === undefined || inBhSys || Boolean(input.draggingPlanet?.useCentralBh)
   const pullTarget =
     useCentralBhPull && input.draggingPlanet?.pullState === 'horizon'
       ? 0.85
@@ -1112,18 +1149,20 @@ export function stepAtlasPhysics(input: StepPhysicsInput): AtlasCameraBasis {
   state.bhPull = lerp(state.bhPull, pullTarget, ease)
   state.bhDanger = lerp(state.bhDanger, dangerTarget, ease)
 
-  // Localized bottom-right physical Black Hole portal reveal & gravity feedback (active outside BH system)
+  // Localized bottom-right physical Black Hole portal reveal & gravity feedback (active whenever not using central BH)
+  const draggingUsesPortal =
+    !inBhSys && input.draggingPlanet !== null && !input.draggingPlanet.useCentralBh
   const capturingInCorner = !inBhSys && input.planetSnapBack?.mode === 'capture'
-  const portalTarget = (!inBhSys && input.draggingPlanet !== null) || capturingInCorner ? 1.0 : 0.0
+  const portalTarget = draggingUsesPortal || capturingInCorner ? 1.0 : 0.0
   const portalPullTarget = capturingInCorner
     ? 0.92
-    : !inBhSys && input.draggingPlanet?.pullState === 'horizon'
+    : draggingUsesPortal && input.draggingPlanet?.pullState === 'horizon'
       ? 0.88
-      : !inBhSys && input.draggingPlanet?.pullState === 'singularity'
+      : draggingUsesPortal && input.draggingPlanet?.pullState === 'singularity'
         ? 1.0
         : 0.0
   const portalDangerTarget =
-    !inBhSys && input.draggingPlanet?.pullState === 'singularity' ? 1.0 : 0.0
+    draggingUsesPortal && input.draggingPlanet?.pullState === 'singularity' ? 1.0 : 0.0
   const portalEase = reducedMotion
     ? 1.0
     : 1 - Math.exp(-dt * (portalTarget > 0.5 ? 14.0 : 11.0))
@@ -1219,8 +1258,9 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
   const sysMatchCounts = resolvedIndex.sysMatchCounts
   let draggedPlanetAnchor: AtlasDraggedPlanetAnchor | null = null
 
-  // 1. Star Systems & Black Hole
+  // 1a. Project & emit Black Hole first so workspace-star drag overrides know its live screen bounds
   for (const sys of systems) {
+    if (!sys.isBlackHole) continue
     const distCam = len3(sub3(camBasis.camPos, sys.pos))
     sysDistMap.set(sys.id, distCam)
     const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
@@ -1228,121 +1268,53 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     if (!pr.visible) continue
 
     const isFocusedSys = activeSystemId === sys.id
-    if (!sys.isBlackHole && !isFocusedSys && !pr.onScreen) continue
-    const count = sys.isBlackHole
-      ? universe.archivedSessions.length
-      : (sysSessionCounts.get(sys.id) ?? 0)
-    const matchCount = sysMatchCounts.get(sys.id) ?? 0
-    const isHovered =
-      hovered?.kind === (sys.isBlackHole ? 'blackhole' : 'system') && hovered.id === sys.id
+    const count = universe.archivedSessions.length
+    const isHovered = hovered?.kind === 'blackhole' && hovered.id === sys.id
     const isDistant = !isFocusedSys && tier !== 'galaxy'
 
-    if (sys.isBlackHole) {
-      const bhParams = computeBlackHoleFrameParams({
-        pr,
-        distCam,
-        isDistant,
-        viewportW,
-        viewportH,
-      })
-      if (!bhParams.onScreen) continue
-      const viewDir = normalize3(sub3(camBasis.camPos, sys.pos))
-      const sinElev = dot3(viewDir, BH_NORMAL)
-      const nScrX = dot3(BH_NORMAL, camBasis.camRight)
-      const nScrY = dot3(BH_NORMAL, camBasis.camUp)
-      const nLen = Math.hypot(nScrX, nScrY) || 1
-      const { pxR, worldRs, maxSteps } = bhParams
-      sysPxRadiusMap.set(sys.id, pxR)
-      drawList.push({
-        kind: 'blackhole',
-        vz: pr.vz,
-        ndcX: pr.ndcX,
-        ndcY: pr.ndcY,
-        pxR,
-        worldPos: sys.pos,
-        worldRs,
-        maxSteps,
-        nScreen: [nScrX / nLen, nScrY / nLen],
-        diskTilt: clamp(Math.abs(sinElev), 0.15, 0.94),
-        diskSign: sinElev >= 0 ? 1.0 : -1.0,
-        hover: isHovered ? 1.0 : 0.0,
-      })
-      hitTargets.push({
-        kind: 'blackhole',
-        id: 'blackhole',
-        x: pr.x,
-        y: pr.y,
-        r: clamp(pxR * 0.44, 16, 118),
-        vz: pr.vz,
-        data: sys,
-        isDistant,
-        count,
-      })
-    } else {
-      const starFrame = computeStarFrameParams({
-        pr,
-        distCam,
-        isFocusedSys,
-        isDistant,
-        count,
-        viewportW,
-        viewportH,
-        starStyle,
-      })
-      if (!starFrame.onScreen) continue
-      const { pxR, bodyR, volBlend, detailLod } = starFrame
-      const starSeed = (hashString32(sys.id) % 10000) / 100
-      sysPxRadiusMap.set(sys.id, pxR)
-      const col = cssColorToRgb01(sys.color)
-      const pulse =
-        (isHovered ? 0.85 : 0) +
-        (matchCount > 0 ? 0.95 : 0) +
-        0.14 * Math.sin(timeSec * 1.4 + sys.pos[0])
-      const alpha = isDistant
-        ? isHovered
-          ? 0.96
-          : qActive && matchCount === 0
-            ? 0.28
-            : 0.72
-        : qActive && matchCount === 0 && !isFocusedSys
-          ? 0.36
-          : 0.98
-      drawList.push({
-        kind: 'body',
-        mode: 0,
-        vz: pr.vz,
-        ndcX: pr.ndcX,
-        ndcY: pr.ndcY,
-        pxR,
-        col,
-        accent: warmRgb,
-        lightDir: [0, 0, 1],
-        alpha,
-        pulse,
-        flags: sys.isLounge ? 1.5 : 0.0,
-        starParams: [volBlend, bodyR, starSeed, detailLod],
-      })
-      hitTargets.push({
-        kind: 'system',
-        id: sys.id,
-        x: pr.x,
-        y: pr.y,
-        r: isDistant
-          ? 15
-          : isFocusedSys && starStyle !== 'classic'
-            ? clamp(pxR * bodyR * 1.18, 18, 120)
-            : clamp(pxR * 0.44, 15, 40),
-        vz: pr.vz,
-        data: sys,
-        count,
-        matchCount,
-        distCam,
-        isDistant,
-      })
-    }
+    const bhParams = computeBlackHoleFrameParams({
+      pr,
+      distCam,
+      isDistant,
+      viewportW,
+      viewportH,
+    })
+    if (!bhParams.onScreen) continue
+    const viewDir = normalize3(sub3(camBasis.camPos, sys.pos))
+    const sinElev = dot3(viewDir, BH_NORMAL)
+    const nScrX = dot3(BH_NORMAL, camBasis.camRight)
+    const nScrY = dot3(BH_NORMAL, camBasis.camUp)
+    const nLen = Math.hypot(nScrX, nScrY) || 1
+    const { pxR, worldRs, maxSteps } = bhParams
+    sysPxRadiusMap.set(sys.id, pxR)
+    drawList.push({
+      kind: 'blackhole',
+      vz: pr.vz,
+      ndcX: pr.ndcX,
+      ndcY: pr.ndcY,
+      pxR,
+      worldPos: sys.pos,
+      worldRs,
+      maxSteps,
+      nScreen: [nScrX / nLen, nScrY / nLen],
+      diskTilt: clamp(Math.abs(sinElev), 0.15, 0.94),
+      diskSign: sinElev >= 0 ? 1.0 : -1.0,
+      hover: isHovered ? 1.0 : 0.0,
+    })
+    hitTargets.push({
+      kind: 'blackhole',
+      id: 'blackhole',
+      x: pr.x,
+      y: pr.y,
+      r: clamp(pxR * 0.44, 16, 118),
+      vz: pr.vz,
+      data: sys,
+      isDistant,
+      count,
+    })
   }
 
-  // Shared helper resolving lifted 3D sphere drag / spring snap-back / archive capture visuals
+  // Shared helper resolving lifted 3D sphere/star drag / spring snap-back / archive capture visuals
   const bhSysProj = sysProjMap.get(ATLAS_BLACKHOLE_ID) ?? null
   const bhSysPxR = sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID)
   const activeSnap =
@@ -1353,6 +1325,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
   const applyPlanetDragOverride = (params: {
     readonly id: string
     readonly isArchived: boolean
+    readonly dragKind?: 'planet' | 'workspace-star'
     readonly homePr: AtlasProjectedPoint
     readonly origPxR: number
     readonly origCol: AtlasRgb01
@@ -1375,9 +1348,14 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     readonly pulse: number
     readonly stretch?: readonly [number, number]
   } => {
-    const isDrag = draggingPlanet !== null && draggingPlanet.id === params.id
+    const expectedKind = params.dragKind ?? 'planet'
+    const isDrag =
+      draggingPlanet !== null &&
+      (draggingPlanet.dragKind ?? 'planet') === expectedKind &&
+      draggingPlanet.id === params.id
     const isSnap =
       activeSnap !== null &&
+      (activeSnap.dragKind ?? 'planet') === expectedKind &&
       activeSnap.id === params.id &&
       (params.isArchived || activeSnap.mode !== 'escape')
     if (!isDrag && !isSnap) {
@@ -1411,17 +1389,25 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         bhScreenPos: bhSysProj,
         bhPxR: bhSysPxR,
         isArchived: params.isArchived,
+        dragKind: expectedKind,
       })
-      const isDanger = draggingPlanet.pullState === 'singularity'
-      const isHorizon = draggingPlanet.pullState === 'horizon'
-      const isEscape = draggingPlanet.pullState === 'escape'
+      // Keep drag state synchronized with live frame geometry as grab offsets decay.
+      draggingPlanet.pullState = pullRes.pullState
+      draggingPlanet.useCentralBh = pullRes.useCentralBh
+      const isDanger = pullRes.pullState === 'singularity'
+      const isHorizon = pullRes.pullState === 'horizon'
+      const isEscape = pullRes.pullState === 'escape'
       const jitterAmp = isDanger && !reducedMotion ? 1.15 : 0
       const drawX = baseX + (jitterAmp > 0 ? Math.sin(timeSec * 52) * jitterAmp : 0)
       const drawY = baseY + (jitterAmp > 0 ? Math.cos(timeSec * 61) * jitterAmp : 0)
       const drawNdcX = (drawX / safeW) * 2 - 1
       const drawNdcY = 1 - (drawY / safeH) * 2
 
-      const liftedPxR = clamp(Math.max(params.origPxR * 1.14, 24), 24, 96)
+      const liftedPxR = clamp(
+        Math.max(params.origPxR * 1.14, expectedKind === 'workspace-star' ? 32 : 24),
+        expectedKind === 'workspace-star' ? 32 : 24,
+        expectedKind === 'workspace-star' ? 112 : 96,
+      )
       const tighten = isDanger ? 0.76 : isHorizon ? 0.89 : isEscape ? 1.08 : 1.0
       const drawPxR = isEscape
         ? liftedPxR * tighten
@@ -1485,6 +1471,8 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       draggedPlanetAnchor = {
         id: params.id,
         isArchived: params.isArchived,
+        dragKind: expectedKind,
+        useCentralBh: pullRes.useCentralBh,
         homeX: params.homePr.x,
         homeY: params.homePr.y,
         homeVisible: params.homePr.visible && params.homePr.onScreen,
@@ -1498,7 +1486,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
         escapeRy: pullRes.escapeRy,
         ...(params.escapeTargetName ? { escapeTargetName: params.escapeTargetName } : {}),
         ...(params.escapeTargetRgb ? { escapeTargetRgb: params.escapeTargetRgb } : {}),
-        pullState: draggingPlanet.pullState,
+        pullState: pullRes.pullState,
         pullProgress: pullRes.pullProgress,
         mode: 'drag',
         captureT: 0,
@@ -1551,6 +1539,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       draggedPlanetAnchor = {
         id: params.id,
         isArchived: params.isArchived,
+        dragKind: expectedKind,
         homeX: params.homePr.x,
         homeY: params.homePr.y,
         homeVisible: params.homePr.visible && params.homePr.onScreen,
@@ -1612,6 +1601,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       draggedPlanetAnchor = {
         id: params.id,
         isArchived: params.isArchived,
+        dragKind: expectedKind,
         homeX: params.homePr.x,
         homeY: params.homePr.y,
         homeVisible: params.homePr.visible && params.homePr.onScreen,
@@ -1667,6 +1657,7 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
     draggedPlanetAnchor = {
       id: params.id,
       isArchived: params.isArchived,
+      dragKind: expectedKind,
       homeX: params.homePr.x,
       homeY: params.homePr.y,
       homeVisible: params.homePr.visible && params.homePr.onScreen,
@@ -1705,6 +1696,107 @@ export function buildAtlasSceneFramePlanFull(input: BuildScenePlanFullInput): At
       alpha: Math.max(params.origAlpha, 0.94),
       pulse: Math.max(params.origPulse, 0.55 * liftFactor),
     }
+  }
+
+  // 1b. Regular Star Systems (supporting lifted workspace-star drag & damped spring return)
+  for (const sys of systems) {
+    if (sys.isBlackHole) continue
+    const distCam = len3(sub3(camBasis.camPos, sys.pos))
+    sysDistMap.set(sys.id, distCam)
+    const pr = project3D(sys.pos, camBasis, viewportW, viewportH)
+    sysProjMap.set(sys.id, pr)
+
+    const isStarDragActive =
+      (draggingPlanet?.dragKind === 'workspace-star' && draggingPlanet.id === sys.id) ||
+      (activeSnap?.dragKind === 'workspace-star' && activeSnap.id === sys.id)
+    if (!pr.visible && !isStarDragActive) continue
+
+    const isFocusedSys = activeSystemId === sys.id
+    if (!isFocusedSys && !pr.onScreen && !isStarDragActive) continue
+    const count = sysSessionCounts.get(sys.id) ?? 0
+    const matchCount = sysMatchCounts.get(sys.id) ?? 0
+    const isHovered = hovered?.kind === 'system' && hovered.id === sys.id
+    const isDistant = !isFocusedSys && tier !== 'galaxy'
+
+    const starFrame = computeStarFrameParams({
+      pr,
+      distCam,
+      isFocusedSys,
+      isDistant,
+      count,
+      viewportW,
+      viewportH,
+      starStyle,
+    })
+    if (!starFrame.onScreen && !isStarDragActive) continue
+    const { pxR, bodyR, volBlend, detailLod } = starFrame
+    const starSeed = (hashString32(sys.id) % 10000) / 100
+    sysPxRadiusMap.set(sys.id, pxR)
+    const col = cssColorToRgb01(sys.color)
+    const pulse =
+      (isHovered ? 0.85 : 0) +
+      (matchCount > 0 ? 0.95 : 0) +
+      0.14 * Math.sin(timeSec * 1.4 + sys.pos[0])
+    const alpha = isDistant
+      ? isHovered
+        ? 0.96
+        : qActive && matchCount === 0
+          ? 0.28
+          : 0.72
+      : qActive && matchCount === 0 && !isFocusedSys
+        ? 0.36
+        : 0.98
+
+    const dragOverride = applyPlanetDragOverride({
+      id: sys.id,
+      isArchived: false,
+      dragKind: 'workspace-star',
+      homePr: pr,
+      origPxR: pxR,
+      origCol: col,
+      origAccent: warmRgb,
+      origLightDir: [0, 0, 1],
+      origAlpha: alpha,
+      origPulse: pulse,
+    })
+
+    if (dragOverride.active) {
+      sysProjMap.set(sys.id, dragOverride.pr)
+    }
+
+    drawList.push({
+      kind: 'body',
+      mode: 0,
+      vz: dragOverride.vz,
+      ndcX: dragOverride.pr.ndcX,
+      ndcY: dragOverride.pr.ndcY,
+      pxR: dragOverride.pxR,
+      col: dragOverride.col,
+      accent: dragOverride.accent,
+      lightDir: dragOverride.lightDir,
+      alpha: dragOverride.alpha,
+      pulse: dragOverride.pulse,
+      flags: sys.isLounge ? 1.5 : 0.0,
+      ...(dragOverride.stretch ? { stretch: dragOverride.stretch } : {}),
+      starParams: [volBlend, bodyR, starSeed, detailLod],
+    })
+    hitTargets.push({
+      kind: 'system',
+      id: sys.id,
+      x: dragOverride.pr.x,
+      y: dragOverride.pr.y,
+      r: isDistant
+        ? 15
+        : isFocusedSys && starStyle !== 'classic'
+          ? clamp(pxR * bodyR * 1.18, 18, 120)
+          : clamp(pxR * 0.44, 15, 40),
+      vz: dragOverride.vz,
+      data: sys,
+      count,
+      matchCount,
+      distCam,
+      isDistant,
+    })
   }
 
   // 2. Active Planets, Instanced Kuiper Belt & Artifact Moons
@@ -3391,8 +3483,35 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
         ctx.stroke()
       }
 
-      // Inside Black Hole star system, surface a restrained delete hint under the singularity
-      if (
+      // Inside Black Hole star system OR dragging a workspace star onto the central galaxy Black Hole,
+      // surface a crisp action capsule beneath the Black Hole horizon/singularity.
+      if (mode === 'drag' && activeAnchor.dragKind === 'workspace-star' && activeAnchor.useCentralBh) {
+        const wsHint = isDanger ? labels.workspaceReleaseDelete : labels.workspaceReleaseArchive
+        if (wsHint) {
+          ctx.font = FONT_LABEL_11_5
+          const tw = measureTextCached(ctx, FONT_LABEL_11_5, wsHint)
+          const padX = 11
+          const pillW = tw + padX * 2
+          const pillH = 24
+          const bhR = plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID) ?? 110
+          const pillY = clamp(sinkY + clamp(bhR * 0.62, 54, 114), 56, h - pillH - 18)
+          const pillX = clamp(sinkX - pillW * 0.5, 16, Math.max(16, w - pillW - 16))
+          const borderRgb = isDanger ? ATLAS_CHROME_RGB.dangerRed : warmRgb
+
+          drawRoundedRectPath(ctx, pillX, pillY, pillW, pillH, pillH * 0.5)
+          ctx.fillStyle = formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.88)
+          ctx.fill()
+          ctx.strokeStyle = formatCanvasRgba(borderRgb, 0.68)
+          ctx.lineWidth = 1
+          ctx.stroke()
+
+          ctx.fillStyle = formatCanvasRgba(
+            isDanger ? ATLAS_CHROME_RGB.dangerRed : ATLAS_CHROME_RGB.brightText,
+            0.96,
+          )
+          ctx.fillText(wsHint, pillX + padX, pillY + 16)
+        }
+      } else if (
         activeSystemId === ATLAS_BLACKHOLE_ID &&
         mode === 'drag' &&
         isDanger &&
@@ -3407,22 +3526,26 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
     }
   } else if (draggingPlanet) {
     // Fallback when `renderAtlasHud2D` is invoked standalone with an older/minimal plan
+    const dragX = draggingPlanet.screenX + (draggingPlanet.offsetX ?? 0)
+    const dragY = draggingPlanet.screenY + (draggingPlanet.offsetY ?? 0)
     const pullRes = resolvePlanetDragPullState({
-      dragX: draggingPlanet.screenX,
-      dragY: draggingPlanet.screenY,
+      dragX,
+      dragY,
       activeSystemId,
       viewportW: w,
       viewportH: h,
       bhScreenPos: plan.sysProjMap.get(ATLAS_BLACKHOLE_ID),
       bhPxR: plan.sysPxRadiusMap.get(ATLAS_BLACKHOLE_ID),
+      isArchived: draggingPlanet.isArchived,
+      dragKind: draggingPlanet.dragKind ?? 'planet',
     })
-    const isDanger = draggingPlanet.pullState === 'singularity'
-    if (draggingPlanet.pullState === 'horizon' || isDanger) {
-      const mx = (draggingPlanet.screenX + pullRes.sinkX) * 0.5 + (pullRes.sinkY - draggingPlanet.screenY) * 0.14
-      const my = (draggingPlanet.screenY + pullRes.sinkY) * 0.5 - (pullRes.sinkX - draggingPlanet.screenX) * 0.14
+    const isDanger = pullRes.pullState === 'singularity'
+    if (pullRes.pullState === 'horizon' || isDanger) {
+      const mx = (dragX + pullRes.sinkX) * 0.5 + (pullRes.sinkY - dragY) * 0.14
+      const my = (dragY + pullRes.sinkY) * 0.5 - (pullRes.sinkX - dragX) * 0.14
       const grad = ctx.createLinearGradient(
-        draggingPlanet.screenX,
-        draggingPlanet.screenY,
+        dragX,
+        dragY,
         pullRes.sinkX,
         pullRes.sinkY,
       )
@@ -3434,7 +3557,7 @@ export function renderAtlasHud2D(input: RenderHud2DInput): void {
       )
       grad.addColorStop(1, formatCanvasRgba(ATLAS_CHROME_RGB.deepVoid, 0.05))
       ctx.beginPath()
-      ctx.moveTo(draggingPlanet.screenX, draggingPlanet.screenY)
+      ctx.moveTo(dragX, dragY)
       ctx.quadraticCurveTo(mx, my, pullRes.sinkX, pullRes.sinkY)
       ctx.strokeStyle = grad
       ctx.lineWidth = isDanger ? 2.2 : 1.65

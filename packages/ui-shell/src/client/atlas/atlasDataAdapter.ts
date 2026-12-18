@@ -12,6 +12,7 @@ import {
 } from '../chat/apsis-stores.js'
 import {
   extractWorkspaceLabel,
+  isDailyChatSession,
   isHiddenBtwSessionId,
   normalizeHexColorSafe,
   resolveSessionAgentId,
@@ -544,20 +545,26 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
       resolveSessionAgentId(raw, input.memorySnapshot, input.agentsSnapshot) ?? fallbackPartner.id
     const partnerSys = partnerMap.get(resolvedAgentId) ?? fallbackPartner
 
-    // Group strictly by workspace registry membership (`workspaceId`), keeping `cwd` purely as metadata
-    // so unbound sessions stay reliably in Daily Space instead of inventing ad-hoc workspace stars.
-    const wsKey = raw.workspaceId?.trim() || ATLAS_UNASSIGNED_WORKSPACE_ID
+    // Group strictly by canonical Daily Chat vs registered workspace membership so `apsis-chat`
+    // and unbound sessions ALWAYS land in Daily Chat instead of leaking into project stars.
+    const wsKey = isDailyChatSession(raw)
+      ? ATLAS_UNASSIGNED_WORKSPACE_ID
+      : raw.workspaceId!.trim()
     const wsMeta = workspaceMetaById.get(wsKey)
     const wsLabel =
       wsKey === ATLAS_UNASSIGNED_WORKSPACE_ID
         ? labels.unassignedWorkspaceName
         : (wsMeta?.name ??
-          extractWorkspaceLabel(raw.cwd, raw.workspaceTitle, labels.unassignedWorkspaceName))
+          extractWorkspaceLabel(
+            raw.workspacePath ?? raw.cwd,
+            raw.workspaceTitle,
+            labels.unassignedWorkspaceName,
+          ))
     if (wsKey !== ATLAS_UNASSIGNED_WORKSPACE_ID && !workspaceMetaById.has(wsKey)) {
       workspaceMetaById.set(wsKey, {
         id: wsKey,
         name: wsLabel,
-        ...(raw.cwd ? { path: raw.cwd } : {}),
+        ...((raw.workspacePath ?? raw.cwd) ? { path: (raw.workspacePath ?? raw.cwd)! } : {}),
       })
     }
 
@@ -649,22 +656,31 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
     }
   }
 
-  // 3. Workspace Star Systems (all bound workspaces + `daily-space` unassigned star system if needed or fallback)
+  // 3. Workspace Star Systems (all registered workspaces + `daily-space` Daily Chat star, ordered by recent activity desc)
+  const latestActivityByWorkspaceId = new Map<string, number>()
+  for (const s of activeSessions) {
+    const prev = latestActivityByWorkspaceId.get(s.workspaceId) ?? 0
+    if (s.updatedAt > prev) {
+      latestActivityByWorkspaceId.set(s.workspaceId, s.updatedAt)
+    }
+  }
+
   const workspaceDescriptors: Array<{
     readonly id: string
     readonly name: string
     readonly color: string
     readonly desc: string
     readonly isUnassignedWorkspace?: boolean
+    readonly latestTs: number
   }> = []
 
-  const sortedWs = [...workspaceMetaById.values()].sort((a, b) => a.name.localeCompare(b.name))
-  for (const ws of sortedWs) {
+  for (const ws of workspaceMetaById.values()) {
     workspaceDescriptors.push({
       id: ws.id,
       name: ws.name,
       color: pickCelestialHexByKey(`ws:${ws.id}`),
       desc: ws.path?.trim() || labels.workspaceDescFallback,
+      latestTs: latestActivityByWorkspaceId.get(ws.id) ?? 0,
     })
   }
 
@@ -678,14 +694,32 @@ export function buildAtlasUniverseModel(input: BuildAtlasUniverseInput): AtlasUn
       color: pickCelestialHexByKey('ws:daily-space'),
       desc: labels.unassignedWorkspaceDesc,
       isUnassignedWorkspace: true,
+      latestTs: latestActivityByWorkspaceId.get(ATLAS_UNASSIGNED_WORKSPACE_ID) ?? 0,
     })
   }
 
-  const placedWorkspaces = placeStarSystemsIn3D(workspaceDescriptors)
-  const workspaceSystems: AtlasStarSystem[] = workspaceDescriptors.map(desc => ({
-    ...desc,
-    pos: placedWorkspaces.positions.get(desc.id) ?? [0, 0, 0],
-  }))
+  // Assign 3D spatial seats using a stable deterministic key order (registered workspaces by ID,
+  // Daily Chat anchored last) so archiving all sessions under a workspace NEVER teleports its star
+  // or leaves a focused system camera pointing at a different project.
+  const stableWorkspaceSeatOrder = [...workspaceDescriptors].sort((a, b) => {
+    const aUnassigned = Boolean(a.isUnassignedWorkspace)
+    const bUnassigned = Boolean(b.isUnassignedWorkspace)
+    if (aUnassigned !== bUnassigned) return aUnassigned ? 1 : -1
+    return a.id.localeCompare(b.id)
+  })
+  const placedWorkspaces = placeStarSystemsIn3D(stableWorkspaceSeatOrder)
+
+  workspaceDescriptors.sort((a, b) => {
+    if (b.latestTs !== a.latestTs) return b.latestTs - a.latestTs
+    return a.name.localeCompare(b.name)
+  })
+
+  const workspaceSystems: AtlasStarSystem[] = workspaceDescriptors.map(
+    ({ latestTs: _latestTs, ...desc }) => ({
+      ...desc,
+      pos: placedWorkspaces.positions.get(desc.id) ?? [0, 0, 0],
+    }),
+  )
   const workspaceMap = new Map<string, AtlasStarSystem>(workspaceSystems.map(s => [s.id, s]))
 
   // Keep one stable Black Hole position across both lenses (max radial extent of either lens)

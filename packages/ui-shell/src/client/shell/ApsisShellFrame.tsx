@@ -1158,7 +1158,7 @@ export function ApsisShellView({
       if (!el || typeof el.closest !== 'function') return false
       return Boolean(
         el.closest(
-          '[data-apsis-slot="rail"], [data-apsis-slot="session-drawer"], [data-apsis-drawer-menu="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-archived-modal="true"], [data-apsis-archived-backdrop="true"]',
+          '[data-apsis-slot="rail"], [data-apsis-slot="session-drawer"], [data-apsis-drawer-menu="true"], [data-apsis-modal-backdrop="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-workspace-delete-backdrop="true"], [data-apsis-workspace-delete-dialog="true"], [data-apsis-archived-modal="true"], [data-apsis-archived-backdrop="true"]',
         ),
       )
     }
@@ -1174,7 +1174,7 @@ export function ApsisShellView({
       if (event.key !== 'Escape' || event.defaultPrevented || closedInGesture) return
       if (
         document.querySelector(
-          '[data-apsis-drawer-menu="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-archived-modal="true"]',
+          '[data-apsis-drawer-menu="true"], [data-apsis-modal-backdrop="true"], [data-apsis-delete-backdrop="true"], [data-apsis-rename-backdrop="true"], [data-apsis-workspace-delete-backdrop="true"], [data-apsis-workspace-delete-dialog="true"], [data-apsis-archived-modal="true"]',
         )
       ) {
         return

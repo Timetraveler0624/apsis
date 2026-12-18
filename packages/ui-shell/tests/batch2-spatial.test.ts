@@ -1125,10 +1125,29 @@ describe('Module 3 — Session model, Left Rail & Session Drawer', () => {
     const timeGroups = groupSessions(allFiltered, 'time', { nowMs: fixedNow })
     expect(timeGroups.map(g => g.timeBucket)).toEqual(['today', 'yesterday', 'earlier'])
 
-    const wsGroups = groupSessions(allFiltered, 'workspace', {
-      unassignedLabel: tZh('drawer.workspace.unassigned'),
-    })
-    expect(wsGroups.map(g => g.label)).toEqual(['Apsis', 'repo', tZh('drawer.workspace.unassigned')])
+    const wsGroups = groupSessions(
+      [
+        ...allFiltered,
+        {
+          id: 's_ws_task',
+          title: 'Workspace Task',
+          agentId: 'agent_a',
+          modeKind: 'task',
+          workspaceId: 'ws_repo',
+          workspacePath: 'D:\\workspace\\Apsis\\repo',
+          updatedAt: yesterdayTs,
+        },
+      ],
+      'workspace',
+      {
+        dailyChatLabel: tZh('drawer.workspace.dailyChat'),
+      },
+    )
+    // UX-2: `apsis-chat` & unbound sessions land in Daily Chat ranked equally by recency (`todayTs > yesterdayTs`)
+    expect(wsGroups.map(g => g.label)).toEqual([tZh('drawer.workspace.dailyChat'), 'repo'])
+    expect(wsGroups[0]?.isDailyChat).toBe(true)
+    expect(wsGroups[0]?.isDeletableWorkspace).toBe(false)
+    expect(wsGroups[1]?.isDeletableWorkspace).toBe(true)
 
     // Latest session picks running session first
     expect(findLatestSessionForAgent(sampleSessions, 'agent_a')?.id).toBe('s_alpha_2')

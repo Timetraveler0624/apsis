@@ -203,37 +203,6 @@
     background: var(--apsis-hover);
   }
 
-  .groupToggle {
-    appearance: none;
-    border: 0;
-    margin: 0;
-    height: var(--apsis-drawer-search-h);
-    padding: 0 var(--apsis-space-2);
-    border-radius: var(--apsis-radius-sm);
-    background: var(--apsis-fill-2);
-    box-shadow: inset 0 0 0 var(--apsis-line-width) var(--apsis-line-1);
-    color: var(--apsis-text-muted);
-    font-family: inherit;
-    font-size: var(--apsis-type-xs);
-    line-height: var(--apsis-leading-ui);
-    white-space: nowrap;
-    cursor: pointer;
-    flex: none;
-    transition:
-      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
-      color var(--apsis-dur-fast) var(--apsis-ease-out);
-  }
-
-  .groupToggle:hover {
-    background: var(--apsis-hover);
-    color: var(--apsis-text);
-  }
-
-  .groupToggle:focus-visible {
-    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
-    outline-offset: var(--apsis-focus-ring-offset);
-  }
-
   /* ── Inline delete-blocked notice ── */
   .blockedNotice {
     margin: 0 var(--apsis-space-3) var(--apsis-space-2);
@@ -297,6 +266,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: var(--apsis-space-2);
     padding: var(--apsis-space-2) var(--apsis-space-2) var(--apsis-space-1);
     font-size: var(--apsis-type-xs);
     letter-spacing: var(--apsis-tracking-label);
@@ -304,8 +274,74 @@
     user-select: none;
   }
 
+  .groupHeading {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .groupTrailing {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: var(--apsis-action-btn);
+    min-height: var(--apsis-action-btn);
+    flex: none;
+  }
+
   .groupCount {
     font-variant-numeric: tabular-nums;
+    transition: opacity var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .groupDeleteBtn {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    appearance: none;
+    border: 0;
+    margin: 0;
+    padding: 0;
+    width: var(--apsis-action-btn);
+    height: var(--apsis-action-btn);
+    border-radius: var(--apsis-radius-xs);
+    background: transparent;
+    color: var(--apsis-text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+      color var(--apsis-dur-fast) var(--apsis-ease-out);
+  }
+
+  .groupTitleManageable:hover .groupCount,
+  .groupTitleManageable:focus-within .groupCount {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .groupTitleManageable:hover .groupDeleteBtn,
+  .groupTitleManageable:focus-within .groupDeleteBtn {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .groupDeleteBtn:hover,
+  .groupDeleteBtn:focus-visible {
+    background: var(--apsis-danger-fill);
+    color: var(--apsis-danger);
+  }
+
+  .groupDeleteBtn:focus-visible {
+    outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+    outline-offset: var(--apsis-focus-ring-offset);
   }
 
   .row {
@@ -428,11 +464,6 @@
     line-height: var(--apsis-leading-ui);
   }
 
-  .badgeTask {
-    color: var(--apsis-link);
-    background: color-mix(in srgb, var(--apsis-link) 12%, transparent);
-  }
-
   .badgeTrigger {
     color: var(--apsis-presence-solo);
     background: color-mix(in srgb, var(--apsis-presence-solo) 12%, transparent);
@@ -547,6 +578,22 @@
   }
 
   @media (hover: none) {
+    .groupTrailing {
+      gap: var(--apsis-space-1);
+    }
+
+    .groupDeleteBtn {
+      position: static;
+      transform: none;
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .groupTitleManageable:hover .groupCount,
+    .groupTitleManageable:focus-within .groupCount {
+      opacity: 1;
+    }
+
     .rowTrailing {
       gap: var(--apsis-space-1);
     }

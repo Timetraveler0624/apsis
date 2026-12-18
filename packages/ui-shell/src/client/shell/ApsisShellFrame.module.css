@@ -885,14 +885,11 @@
     pointer-events: none;
     opacity: 0;
     visibility: hidden;
-    transform-origin: left center;
+    /* Pure GPU-composited transform + opacity only (no scale on backdrop-filter, no layout transitions) */
     transition:
-      opacity var(--apsis-dur-base) var(--apsis-ease-out),
+      opacity var(--apsis-dur-fast) var(--apsis-ease-out),
       transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
-      top var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      bottom var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      max-height var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      visibility 0s linear var(--apsis-dur-base);
+      visibility 0s linear var(--apsis-dur-fast);
   }
 
   .sessionDrawerFloat {
@@ -904,7 +901,7 @@
     );
     background: var(--apsis-gooey-popover-fill);
     box-shadow: var(--apsis-glass-highlight), var(--apsis-shadow-float);
-    transform: translate(calc(var(--apsis-space-3) * -1), -50%) scale(0.985);
+    transform: translate3d(calc(var(--apsis-space-3) * -1), -50%, 0);
   }
 
   .sessionDrawerFloat.sessionDrawerOpen {
@@ -912,7 +909,7 @@
     visibility: visible;
     pointer-events: auto;
     -webkit-app-region: no-drag;
-    transform: translate(0, -50%) scale(1);
+    transform: translate3d(0, -50%, 0);
     transition:
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
       transform var(--apsis-dur-spring-snappy) var(--apsis-ease-out),
@@ -923,16 +920,14 @@
     top: calc(var(--apsis-titlebar-h) + var(--apsis-frame-gap-top));
     bottom: var(--apsis-frame-gap);
     max-height: none;
-    transform: translate(0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
     opacity: 1;
     visibility: visible;
     pointer-events: auto;
     -webkit-app-region: no-drag;
     transition:
-      top var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      bottom var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
-      transform var(--apsis-dur-spring-smooth) var(--apsis-ease-out),
       opacity var(--apsis-dur-fast) var(--apsis-ease-out),
+      transform var(--apsis-dur-fast) var(--apsis-ease-out),
       visibility 0s linear 0s;
   }
 

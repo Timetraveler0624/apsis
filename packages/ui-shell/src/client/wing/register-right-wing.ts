@@ -93,23 +93,18 @@ function encodeFileSegment(segment: string): string {
 }
 
 export function buildSessionFileAddress(sessionId: string, rawPath: string): string | null {
+  const sid = sessionId.trim()
   const trimmed = rawPath.trim()
-  if (!trimmed) return null
-  const normalized = trimmed.replace(/\\/g, '/')
-  const isWindowsAbs = /^[A-Za-z]:\//.test(normalized)
-  const isPosixAbs = normalized.startsWith('/')
-  if (isWindowsAbs || isPosixAbs) {
-    const cleanAbs = isPosixAbs ? normalized.replace(/^\/+/, '') : normalized
-    const encoded = cleanAbs.split('/').filter(Boolean).map(encodeFileSegment).join('/')
-    return encoded ? `${FILE_RESOURCE_ADDRESS_PREFIX}absolute/${encoded}` : null
-  }
-  const cleanRel = normalized.replace(/^(?:\.\/)+/, '')
-  const encodedRel = cleanRel.split('/').filter(Boolean).map(encodeFileSegment).join('/')
-  if (!encodedRel || !sessionId.trim()) return null
-  return `${FILE_RESOURCE_ADDRESS_PREFIX}session/${encodeFileSegment(sessionId.trim())}/${encodedRel}`
+  if (!sid || !trimmed) return null
+  // Match `@deepseek-ai/dsh-util-workspace-path` `sessionFileAddress` so DSH's
+  // `ui-sidebar-documentpreview` (`scope === 'session'`) claims both relative and absolute paths.
+  const normalized = trimmed.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (!normalized) return null
+  const encodedPath = normalized.split('/').map(encodeFileSegment).join('/')
+  return `${FILE_RESOURCE_ADDRESS_PREFIX}session/${encodeFileSegment(sid)}/${encodedPath}`
 }
 
-const MAX_AUTO_OPEN_RETRIES = 3
+const MAX_AUTO_OPEN_RETRIES = 5
 
 // ---------------------------------------------------------------------------
 // Defensive DSH `ui-sidebar-right` & slot interfaces (zero hard coupling)
@@ -173,6 +168,7 @@ export interface RightWingSlotRegisterOptions {
   readonly key?: string
   readonly id?: string
   readonly priority?: number
+  readonly select?: (owner: unknown) => unknown
   readonly locale?: string
 }
 
@@ -1224,13 +1220,17 @@ function createApsisContextTabSlot(deps: {
         }
         const fileAddress = buildSessionFileAddress(sessionId, file.path)
         if (fileAddress) {
-          if (typeof tabActions?.openResource === 'function') {
-            tabActions.openResource(fileAddress)
-            return
-          }
-          if (typeof svc?.openResource === 'function') {
-            svc.openResource(fileAddress)
-            return
+          try {
+            if (typeof tabActions?.openResource === 'function') {
+              tabActions.openResource(fileAddress)
+              return
+            }
+            if (typeof svc?.openResource === 'function') {
+              svc.openResource(fileAddress)
+              return
+            }
+          } catch {
+            // Fall through to workspace files explorer if no viewer claims the address
           }
         }
         if (typeof tabActions?.openTab === 'function') {
@@ -1265,11 +1265,15 @@ function createApsisContextTabSlot(deps: {
         const fileAddress = buildSessionFileAddress(sessionId, item.path)
         if (!fileAddress) return
         const tabActions = tabInfo?.tab?.actions
-        if (typeof tabActions?.openResource === 'function') {
-          tabActions.openResource(fileAddress)
-          return
+        try {
+          if (typeof tabActions?.openResource === 'function') {
+            tabActions.openResource(fileAddress)
+            return
+          }
+          resolveSidebarRightService(deps.ctx)?.openResource?.(fileAddress)
+        } catch {
+          // Ignore unclaimed media paths cleanly
         }
-        resolveSidebarRightService(deps.ctx)?.openResource?.(fileAddress)
       },
       [sessionId, tabInfo],
     )
@@ -1447,6 +1451,8 @@ export function createRightWingController(
   const modeListeners = new Set<() => void>()
   const autoOpenedSessions = new Set<string>()
   const replacedInitialGuideSessions = new Set<string>()
+  const unpersistedMountedSessions = new Set<string>()
+  const AUTO_OPEN_RETRY_DELAYS_MS = [0, 25, 75, 160, 320] as const
   let pendingRetryTimer: ReturnType<typeof setTimeout> | null = null
 
   const clearRetryTimer = (): void => {
@@ -1618,8 +1624,8 @@ export function createRightWingController(
     ctx.slots.register(
       {
         name: 'sidebar.right.tab.guide',
-        id: 'apsis-rightbar-guide',
-        priority: 100,
+        priority: -10,
+        select: () => true,
         locale: APSIS_SHELL_LOCALE_NS,
       },
       ApsisGuideSlot as (props: never) => ReactNode,
@@ -1644,11 +1650,12 @@ export function createRightWingController(
               ?.getSnapshot()
               .filter(entry => entry.sessionId === sessionId)
 
+      const treatAsUnpersisted = unpersistedMountedSessions.has(sessionId)
       const shouldOpen = shouldAutoOpenApsisContext({
         sessionId,
         viewportWidth: getViewportWidth(),
         breakpoint,
-        storage,
+        storage: treatAsUnpersisted ? null : storage,
         openTabsForSession,
         alreadyAutoOpened: autoOpenedSessions.has(sessionId),
       })
@@ -1663,29 +1670,25 @@ export function createRightWingController(
                   ? openTabsForSession[0].tabId
                   : undefined)
             : undefined
-        sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
         if (lonelyGuideId) {
-          try {
-            if (typeof sidebarRight.closeIn === 'function') {
-              sidebarRight.closeIn(sessionId, lonelyGuideId)
-            } else {
-              sidebarRight.close?.(lonelyGuideId)
-            }
-          } catch {
-            // Ignore if native guide already closed
-          }
+          sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND, { replaceTab: lonelyGuideId })
+        } else {
+          sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
         }
         autoOpenedSessions.add(sessionId)
         replacedInitialGuideSessions.add(sessionId)
+        unpersistedMountedSessions.delete(sessionId)
         syncCardMode()
       } catch {
-        // React seat may not have minted the session's right-sidebar store yet on this tick.
-        if (!disposed && attempt < MAX_AUTO_OPEN_RETRIES) {
+        // React seat may not have minted/adopted the session's right-sidebar store yet.
+        const maxRetries = Math.min(MAX_AUTO_OPEN_RETRIES, AUTO_OPEN_RETRY_DELAYS_MS.length)
+        if (!disposed && attempt < maxRetries) {
           clearRetryTimer()
+          const delayMs = AUTO_OPEN_RETRY_DELAYS_MS[attempt] ?? 0
           pendingRetryTimer = setTimeout(() => {
             pendingRetryTimer = null
             attemptAutoOpen(sessionId, attempt + 1)
-          }, 0)
+          }, delayMs)
         }
       }
     }
@@ -1695,6 +1698,14 @@ export function createRightWingController(
       clearRetryTimer()
       const sessionId = sidebarRight.mounted.getSnapshot()
       if (sessionId) {
+        // Snapshot persistence BEFORE DSH's seat expands/auto-seeds `'guide'` and writes localStorage.
+        if (
+          !replacedInitialGuideSessions.has(sessionId) &&
+          !autoOpenedSessions.has(sessionId) &&
+          !hasPersistedSidebarRightLayout(sessionId, storage)
+        ) {
+          unpersistedMountedSessions.add(sessionId)
+        }
         attemptAutoOpen(sessionId, 0)
       }
       syncCardMode()
@@ -1719,29 +1730,41 @@ export function createRightWingController(
       const soleTab = openTabsForSession[0]
       if (!soleTab || soleTab.kind !== DSH_SIDEBAR_GUIDE_KIND) return
       // Only auto-replace an unpersisted initial guide seed when expanding a fresh session rightbar.
-      if (hasPersistedSidebarRightLayout(sessionId, storage)) {
+      if (!unpersistedMountedSessions.has(sessionId) && hasPersistedSidebarRightLayout(sessionId, storage)) {
         replacedInitialGuideSessions.add(sessionId)
         return
       }
       replacedInitialGuideSessions.add(sessionId)
+      unpersistedMountedSessions.delete(sessionId)
       const lonelyGuideId = 'id' in soleTab ? soleTab.id : soleTab.tabId
       try {
-        sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
         if (lonelyGuideId) {
-          if (typeof sidebarRight.closeIn === 'function') {
-            sidebarRight.closeIn(sessionId, lonelyGuideId)
-          } else {
-            sidebarRight.close?.(lonelyGuideId)
-          }
+          sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND, { replaceTab: lonelyGuideId })
+        } else {
+          sidebarRight.openTab(APSIS_CONTEXT_TAB_KIND)
         }
       } catch {
         // Ignore transient mount timing
       }
     }
 
+    let pendingTabsSyncMicrotask = false
     const handleTabsChange = (): void => {
-      maybeReplaceInitialEmptyGuide()
       syncCardMode()
+      if (pendingTabsSyncMicrotask) return
+      pendingTabsSyncMicrotask = true
+      // Defer `openTab` past DSH `SidebarRightController.adopt` sync so `tabDomain.sync()`
+      // finishes committing occurrences before any replacement tab opens (avoids TabDomain re-entrancy).
+      queueMicrotask(() => {
+        pendingTabsSyncMicrotask = false
+        if (disposed) return
+        const sessionId = sidebarRight.mounted.getSnapshot()
+        if (sessionId && unpersistedMountedSessions.has(sessionId) && !autoOpenedSessions.has(sessionId)) {
+          attemptAutoOpen(sessionId, 0)
+        }
+        maybeReplaceInitialEmptyGuide()
+        syncCardMode()
+      })
     }
 
     disposers.push(sidebarRight.mounted.subscribe(handleMountedChange))
@@ -1843,6 +1866,7 @@ export function createRightWingController(
     modeListeners.clear()
     autoOpenedSessions.clear()
     replacedInitialGuideSessions.clear()
+    unpersistedMountedSessions.clear()
     manualModeOverride = null
   }
 

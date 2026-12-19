@@ -1215,6 +1215,8 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     const registeredSlots: Array<{
       readonly name: string
       readonly key?: string
+      readonly priority?: number
+      readonly select?: (owner: unknown) => unknown
       readonly locale?: string
       readonly component: (props: ApsisContextTabSlotRuntimeProps) => unknown
     }> = []
@@ -1269,6 +1271,8 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
           registeredSlots.push({
             name: options.name,
             key: options.key,
+            priority: options.priority,
+            select: options.select,
             locale: options.locale,
             component: component as unknown as (props: ApsisContextTabSlotRuntimeProps) => unknown,
           })
@@ -1301,6 +1305,9 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     expect(registeredSlots[0]?.key).toBe('apsis-context-tab')
     expect(registeredSlots[0]?.key).not.toBe('apsis-context')
     expect(registeredSlots[1]?.name).toBe('sidebar.right.tab.guide')
+    expect(typeof registeredSlots[1]?.select).toBe('function')
+    expect(registeredSlots[1]?.select?.({})).toBe(true)
+    expect((registeredSlots[1]?.priority ?? 0) < 0).toBe(true)
 
     // Unpersisted session at >=1600 -> auto-opens `apsis-context` in unified full-height `'docked-wing'`
     mountedStore.set('s_new_wide')
@@ -2606,12 +2613,12 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
     })
     expect(delivFiles.map(f => f.path)).toEqual(['src/index.html'])
 
-    // 2. Build session file addresses cleanly for relative & absolute paths
+    // 2. Build session file addresses cleanly for relative & absolute paths (session scope for DSH documentpreview)
     expect(buildSessionFileAddress('s_1', 'docs/my report.md')).toBe(
       'dsh-resource://file/session/s_1/docs/my%20report.md',
     )
     expect(buildSessionFileAddress('s_1', 'D:\\workspace\\demo\\index.html')).toBe(
-      'dsh-resource://file/absolute/D:/workspace/demo/index.html',
+      'dsh-resource://file/session/s_1/D:/workspace/demo/index.html',
     )
 
     // 3. Anonymous tool-result screenshots collapse while user uploads & named images stay

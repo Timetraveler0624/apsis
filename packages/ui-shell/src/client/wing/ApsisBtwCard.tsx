@@ -386,6 +386,8 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
       : t('btw.card.newPlaceholder')
     : t('btw.card.inputPlaceholder')
 
+  const showHeader = variant === 'floating' || branches.length > 0
+
   return (
     <section
       className={cx(styles.card, variant === 'docked' && styles.cardDocked, className)}
@@ -396,6 +398,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
       data-btw-memory-mode={activeBranch?.memoryMode ?? 'readonly'}
       data-btw-running={activeBranch?.running ? 'true' : 'false'}
     >
+      {showHeader ? (
       <header className={styles.header}>
         <div className={styles.headerLead}>
           {variant === 'floating' ? <h3 className={styles.title}>{t('btw.card.title')}</h3> : null}
@@ -497,6 +500,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
           )}
         </div>
       </header>
+      ) : null}
 
       {(branches.length > 1 || (branches.length > 0 && composingNew)) && (
         <div className={styles.branchBar} role="tablist" data-apsis-btw-branch-bar="true">

@@ -2,11 +2,13 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import type { ShellTranslate } from '../i18n.js'
+import { ApsisArtifactIcon } from '../wing/ApsisRightbarIcons.js'
 import {
   exportHtmlDownload,
   exportSvgAsPngDownload,
@@ -52,6 +54,112 @@ type CanvasViewMode = 'preview' | 'source'
 type SaveBannerState =
   | null
   | { readonly tone: 'success' | 'info' | 'error'; readonly message: string }
+
+interface GlassSelectOption {
+  readonly value: string
+  readonly label: string
+}
+
+function GlassArtifactSelect({
+  ariaLabel,
+  dataSelectKind,
+  value,
+  options,
+  onChange,
+  compact = false,
+}: {
+  readonly ariaLabel: string
+  readonly dataSelectKind: 'group' | 'version'
+  readonly value: string
+  readonly options: readonly GlassSelectOption[]
+  readonly onChange: (nextValue: string) => void
+  readonly compact?: boolean
+}): ReactNode {
+  const [open, setOpen] = useState(false)
+  const wrapRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    const onPointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null
+      if (wrapRef.current && target && !wrapRef.current.contains(target)) {
+        setOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const activeOption = options.find((opt) => opt.value === value) ?? options[0]
+
+  return (
+    <div ref={wrapRef} className={css.selectWrap}>
+      <button
+        type="button"
+        className={compact ? `${css.selectTrigger} ${css.selectTriggerCompact}` : css.selectTrigger}
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        data-apsis-artifact-select={dataSelectKind}
+        title={activeOption?.label}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className={css.selectValue}>{activeOption?.label ?? ''}</span>
+        <svg
+          className={css.selectChevron}
+          viewBox="0 0 12 12"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M3 4.75 6 7.75l3-3" />
+        </svg>
+      </button>
+
+      {open ? (
+        <div
+          className={css.selectMenu}
+          role="listbox"
+          aria-label={ariaLabel}
+          data-apsis-artifact-menu={dataSelectKind}
+        >
+          {options.map((opt) => {
+            const selected = opt.value === value
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={selected ? `${css.selectOption} ${css.selectOptionActive}` : css.selectOption}
+                data-apsis-artifact-option={opt.value}
+                onClick={() => {
+                  onChange(opt.value)
+                  setOpen(false)
+                }}
+              >
+                <span className={css.selectDot} aria-hidden="true" />
+                <span className={css.selectOptionLabel}>{opt.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
+    </div>
+  )
+}
 
 export function ArtifactCanvasTab({
   sessionId,
@@ -344,6 +452,9 @@ export function ArtifactCanvasTab({
     return (
       <div className={css.root} data-apsis-artifact-canvas="empty">
         <div className={css.emptyState}>
+          <span className={css.emptyBadge} aria-hidden="true">
+            <ApsisArtifactIcon size={20} />
+          </span>
           <p className={css.emptyTitle}>{t('artifact.canvas.emptyTitle')}</p>
           <p className={css.emptyHint}>{t('artifact.canvas.emptyHint')}</p>
         </div>
@@ -352,6 +463,14 @@ export function ArtifactCanvasTab({
   }
 
   const canExportSvgPng = activeEntry.kind === 'svg' || activeEntry.kind === 'mermaid'
+  const groupOptions: readonly GlassSelectOption[] = groups.map((group) => ({
+    value: group.groupKey,
+    label: group.title,
+  }))
+  const versionOptions: readonly GlassSelectOption[] = activeGroup.versions.map((ver) => ({
+    value: ver.id,
+    label: t('artifact.card.versionBadge', { version: ver.version }),
+  }))
 
   return (
     <div
@@ -361,49 +480,38 @@ export function ArtifactCanvasTab({
       data-artifact-id={activeEntry.id}
     >
       <div className={css.toolbar} data-apsis-artifact-toolbar="true">
-        <div className={css.toolbarGroup}>
-          {groups.length > 1 ? (
-            <select
-              className={css.select}
-              aria-label={t('artifact.canvas.selectArtifact')}
-              data-apsis-artifact-select="group"
-              value={activeGroup.groupKey}
-              onChange={(e) => handleSelectGroup(e.target.value)}
-            >
-              {groups.map((group) => (
-                <option key={group.groupKey} value={group.groupKey}>
-                  {group.title}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className={css.titleChip} title={activeEntry.title}>
-              {activeEntry.title}
-            </span>
-          )}
+        <div className={css.toolbarRow}>
+          <div className={css.toolbarLead}>
+            {groups.length > 1 ? (
+              <GlassArtifactSelect
+                ariaLabel={t('artifact.canvas.selectArtifact')}
+                dataSelectKind="group"
+                value={activeGroup.groupKey}
+                options={groupOptions}
+                onChange={handleSelectGroup}
+              />
+            ) : (
+              <span className={css.titleChip} title={activeEntry.title}>
+                {activeEntry.title}
+              </span>
+            )}
 
-          {activeGroup.versions.length > 1 ? (
-            <select
-              className={css.select}
-              aria-label={t('artifact.canvas.selectVersion')}
-              data-apsis-artifact-select="version"
-              value={activeEntry.id}
-              onChange={(e) => handleSelectVersion(e.target.value)}
-            >
-              {activeGroup.versions.map((ver) => (
-                <option key={ver.id} value={ver.id}>
-                  {t('artifact.card.versionBadge', { version: ver.version })}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className={css.versionPill}>
-              {t('artifact.card.versionBadge', { version: activeEntry.version })}
-            </span>
-          )}
-        </div>
+            {activeGroup.versions.length > 1 ? (
+              <GlassArtifactSelect
+                ariaLabel={t('artifact.canvas.selectVersion')}
+                dataSelectKind="version"
+                value={activeEntry.id}
+                options={versionOptions}
+                onChange={handleSelectVersion}
+                compact
+              />
+            ) : (
+              <span className={css.versionPill}>
+                {t('artifact.card.versionBadge', { version: activeEntry.version })}
+              </span>
+            )}
+          </div>
 
-        <div className={css.toolbarGroup}>
           <div className={css.segmented} role="group">
             <button
               type="button"
@@ -424,7 +532,9 @@ export function ArtifactCanvasTab({
               {t('artifact.canvas.modeSource')}
             </button>
           </div>
+        </div>
 
+        <div className={css.toolbarSubRow}>
           {viewMode === 'preview' ? (
             <div className={css.segmented} role="group">
               <button
@@ -455,81 +565,83 @@ export function ArtifactCanvasTab({
                 {t('artifact.canvas.viewportMobile')}
               </button>
             </div>
-          ) : null}
-        </div>
-
-        <div className={css.toolbarGroup}>
-          <button
-            type="button"
-            className={allowExternal ? `${css.toolBtn} ${css.toolBtnWarn}` : css.toolBtn}
-            aria-pressed={allowExternal}
-            title={
-              allowExternal
-                ? t('artifact.canvas.externalTooltipOn')
-                : t('artifact.canvas.externalTooltipOff')
-            }
-            data-apsis-artifact-external={allowExternal ? 'on' : 'off'}
-            onClick={handleToggleExternal}
-          >
-            {allowExternal ? t('artifact.canvas.externalOn') : t('artifact.canvas.externalOff')}
-          </button>
-
-          {canExportSvgPng ? (
-            <>
-              <button
-                type="button"
-                className={css.toolBtn}
-                disabled={exportBusy}
-                data-apsis-artifact-export="svg"
-                onClick={() => {
-                  void handleExportSvg()
-                }}
-              >
-                {t('artifact.canvas.exportSvg')}
-              </button>
-              <button
-                type="button"
-                className={css.toolBtn}
-                disabled={exportBusy}
-                data-apsis-artifact-export="png"
-                onClick={() => {
-                  void handleExportPng()
-                }}
-              >
-                {t('artifact.canvas.exportPng')}
-              </button>
-            </>
           ) : (
+            <span className={css.subRowSpacer} />
+          )}
+
+          <div className={css.toolbarActions}>
+            <button
+              type="button"
+              className={allowExternal ? `${css.toolBtn} ${css.toolBtnWarn}` : css.toolBtn}
+              aria-pressed={allowExternal}
+              title={
+                allowExternal
+                  ? t('artifact.canvas.externalTooltipOn')
+                  : t('artifact.canvas.externalTooltipOff')
+              }
+              data-apsis-artifact-external={allowExternal ? 'on' : 'off'}
+              onClick={handleToggleExternal}
+            >
+              {allowExternal ? t('artifact.canvas.externalOn') : t('artifact.canvas.externalOff')}
+            </button>
+
+            {canExportSvgPng ? (
+              <>
+                <button
+                  type="button"
+                  className={css.toolBtn}
+                  disabled={exportBusy}
+                  data-apsis-artifact-export="svg"
+                  onClick={() => {
+                    void handleExportSvg()
+                  }}
+                >
+                  {t('artifact.canvas.exportSvg')}
+                </button>
+                <button
+                  type="button"
+                  className={css.toolBtn}
+                  disabled={exportBusy}
+                  data-apsis-artifact-export="png"
+                  onClick={() => {
+                    void handleExportPng()
+                  }}
+                >
+                  {t('artifact.canvas.exportPng')}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className={css.toolBtn}
+                data-apsis-artifact-export="html"
+                onClick={handleExportHtml}
+              >
+                {t('artifact.canvas.exportHtml')}
+              </button>
+            )}
+
             <button
               type="button"
               className={css.toolBtn}
-              data-apsis-artifact-export="html"
-              onClick={handleExportHtml}
+              data-apsis-artifact-copy="true"
+              onClick={() => {
+                void handleCopySource()
+              }}
             >
-              {t('artifact.canvas.exportHtml')}
+              {copied ? t('artifact.canvas.copied') : t('artifact.canvas.copySource')}
             </button>
-          )}
 
-          <button
-            type="button"
-            className={css.toolBtn}
-            data-apsis-artifact-copy="true"
-            onClick={() => {
-              void handleCopySource()
-            }}
-          >
-            {copied ? t('artifact.canvas.copied') : t('artifact.canvas.copySource')}
-          </button>
-
-          <button
-            type="button"
-            className={css.toolBtn}
-            aria-expanded={saveOpen}
-            data-apsis-artifact-save-toggle="true"
-            onClick={() => setSaveOpen((prev) => !prev)}
-          >
-            {t('artifact.canvas.saveWorkspace')}
-          </button>
+            <button
+              type="button"
+              className={css.toolBtn}
+              aria-expanded={saveOpen}
+              data-apsis-artifact-save-toggle="true"
+              onClick={() => setSaveOpen((prev) => !prev)}
+            >
+              {t('artifact.canvas.saveWorkspace')}
+            </button>
+          </div>
         </div>
       </div>
 

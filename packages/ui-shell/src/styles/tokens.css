@@ -922,6 +922,12 @@
   --apsis-artifact-notice-pad:       7px 12px;
   --apsis-artifact-icon-size:        14px;
   --apsis-artifact-save-input-w:     196px;
+  --apsis-artifact-seg-pad:          2px;
+  --apsis-artifact-empty-max-w:      280px;
+  --apsis-artifact-empty-badge:      44px;
+  --apsis-artifact-menu-max-h:       240px;
+  --apsis-artifact-menu-min-w:       140px;
+  --apsis-artifact-menu-max-w:       240px;
 
   /* ── 第 5D 批 真三维实时星图视图、黑洞归档星系、卫星预览与多会话浮窗 ── */
   --apsis-atlas-win-fill:            color-mix(in srgb, var(--apsis-surface-1) 80%, var(--apsis-p-shade) 20%);

@@ -382,6 +382,55 @@ function statusPillClass(status: BrowserStatus): string {
   }
 }
 
+const GLOBE_ICON = (
+  <svg
+    viewBox="0 0 18 18"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.titleIcon}
+    aria-hidden="true"
+  >
+    <circle cx="9" cy="9" r="6.75" />
+    <path d="M2.5 9h13" />
+    <path d="M9 2.25c1.8 1.9 2.75 4.2 2.75 6.75S10.8 13.85 9 15.75c-1.8-1.9-2.75-4.2-2.75-6.75S7.2 4.15 9 2.25Z" />
+  </svg>
+)
+
+const POPOUT_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.actionIcon}
+    aria-hidden="true"
+  >
+    <path d="M9.5 2.75h3.75V6.5" />
+    <path d="M8 8 13.25 2.75" />
+    <path d="M12.25 9.25v3a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1h3" />
+  </svg>
+)
+
+const CLOSE_BROWSER_ICON = (
+  <svg
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="1.4"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={styles.actionIcon}
+    aria-hidden="true"
+  >
+    <path d="m4.25 4.25 7.5 7.5M11.75 4.25l-7.5 7.5" />
+  </svg>
+)
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -629,7 +678,10 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
         <div className={styles.idleWrap}>
           <div className={styles.idleCard}>
             <div className={styles.idleHeader}>
-              <h3 className={styles.idleTitle}>{t('empty.title')}</h3>
+              <div className={styles.idleTitleRow}>
+                {GLOBE_ICON}
+                <h3 className={styles.idleTitle}>{t('empty.title')}</h3>
+              </div>
               <span className={styles.statusPill}>
                 <span className={styles.statusDot} />
                 {t('status.idle')}
@@ -676,10 +728,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
 
             {cdpProbe.status !== 'idle' && (
               <div
-                className={`${styles.noticeBanner} ${
+                className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${
                   cdpProbe.status === 'error' ? styles.noticeError : styles.noticeOk
                 }`}
-                style={{ margin: 0 }}
               >
                 {cdpProbe.status === 'testing'
                   ? t('cdpTest.testing')
@@ -694,7 +745,7 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             )}
 
             {state.error && (
-              <div className={`${styles.noticeBanner} ${styles.noticeError}`} style={{ margin: 0 }}>
+              <div className={`${styles.noticeBanner} ${styles.noticeBannerInline} ${styles.noticeError}`}>
                 {state.error}
               </div>
             )}
@@ -707,6 +758,9 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
   // ── Active view ──
   const tabs = snapshot.tabs
   const frameSrc = state.frame ? `data:${state.frame.mime};base64,${state.frame.data}` : null
+  const statusSummary = `${modeLabel(snapshot.mode, t)} · ${statusLabel(snapshot.status, t)}`
+  const showExpandedStatusLabel =
+    snapshot.status === 'paused_for_human' || snapshot.status === 'error' || snapshot.status === 'starting'
 
   return (
     <div
@@ -714,27 +768,62 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
       data-apsis-browser-preview={snapshot.status}
       data-apsis-browser-mode={snapshot.mode}
     >
-      {/* Top status & action bar */}
-      <div className={styles.topBar}>
-        <div className={styles.badges}>
-          <span className={styles.modeBadge}>{modeLabel(snapshot.mode, t)}</span>
-          <span className={statusPillClass(snapshot.status)}>
-            <span className={styles.statusDot} />
-            {statusLabel(snapshot.status, t)}
-          </span>
+      {/* Row 1: Unified browser tab strip + compact status & action controls */}
+      <div className={styles.chromeRow} data-apsis-browser-chrome="true">
+        <div className={styles.tabStrip} role="tablist">
+          {tabs.map(tab => (
+            <div
+              key={tab.id}
+              className={tab.active ? `${styles.tabChip} ${styles.tabChipActive}` : styles.tabChip}
+              role="tab"
+              aria-selected={tab.active}
+            >
+              <button
+                type="button"
+                className={styles.tabSelectBtn}
+                title={tab.title || tab.url || t('tab.untitled')}
+                disabled={isBusy}
+                onClick={() => void runAction({ action: 'selectTab', tabId: tab.id })}
+              >
+                {tab.title || tab.url || t('tab.untitled')}
+              </button>
+              <button
+                type="button"
+                className={styles.tabCloseBtn}
+                aria-label={t('actions.closeTab')}
+                title={t('actions.closeTab')}
+                disabled={isBusy}
+                onClick={() => void runAction({ action: 'closeTab', tabId: tab.id })}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            className={styles.tabAddBtn}
+            aria-label={t('actions.newTab')}
+            title={t('actions.newTab')}
+            disabled={isBusy}
+            onClick={() => void runAction({ action: 'newTab' })}
+          >
+            +
+          </button>
         </div>
 
-        <div className={styles.actionsRow}>
-          {snapshot.mode !== 'visible' && (
-            <button
-              type="button"
-              className={styles.btn}
-              disabled={isBusy}
-              onClick={() => void runAction({ action: 'popOutVisible' })}
-            >
-              {snapshot.mode === 'remote_cdp' ? t('actions.focusRemote') : t('actions.popOutVisible')}
-            </button>
-          )}
+        <div className={styles.chromeActions}>
+          <span
+            className={
+              showExpandedStatusLabel
+                ? statusPillClass(snapshot.status)
+                : cx(statusPillClass(snapshot.status), styles.statusPillDotOnly)
+            }
+            title={statusSummary}
+            aria-label={statusSummary}
+          >
+            <span className={styles.statusDot} />
+            {showExpandedStatusLabel ? statusLabel(snapshot.status, t) : null}
+          </span>
 
           {snapshot.pausedForHuman ? (
             <button
@@ -756,60 +845,37 @@ export function BrowserPreviewTab(props: BrowserPreviewTabProps) {
             </button>
           )}
 
+          {snapshot.mode !== 'visible' && (
+            <button
+              type="button"
+              className={styles.iconActionBtn}
+              aria-label={
+                snapshot.mode === 'remote_cdp' ? t('actions.focusRemote') : t('actions.popOutVisible')
+              }
+              title={
+                snapshot.mode === 'remote_cdp' ? t('actions.focusRemote') : t('actions.popOutVisible')
+              }
+              disabled={isBusy}
+              onClick={() => void runAction({ action: 'popOutVisible' })}
+            >
+              {POPOUT_ICON}
+            </button>
+          )}
+
           <button
             type="button"
-            className={`${styles.btn} ${styles.btnDanger}`}
+            className={`${styles.iconActionBtn} ${styles.btnDanger}`}
+            aria-label={t('actions.closeBrowser')}
+            title={t('actions.closeBrowser')}
             disabled={isBusy}
             onClick={() => void runAction({ action: 'close' })}
           >
-            {t('actions.closeBrowser')}
+            {CLOSE_BROWSER_ICON}
           </button>
         </div>
       </div>
 
-      {/* Compact browser tabs strip */}
-      <div className={styles.tabStrip} role="tablist">
-        {tabs.map(tab => (
-          <div
-            key={tab.id}
-            className={tab.active ? `${styles.tabChip} ${styles.tabChipActive}` : styles.tabChip}
-            role="tab"
-            aria-selected={tab.active}
-          >
-            <button
-              type="button"
-              className={styles.tabSelectBtn}
-              title={tab.title || tab.url || t('tab.untitled')}
-              disabled={isBusy}
-              onClick={() => void runAction({ action: 'selectTab', tabId: tab.id })}
-            >
-              {tab.title || tab.url || t('tab.untitled')}
-            </button>
-            <button
-              type="button"
-              className={styles.tabCloseBtn}
-              aria-label={t('actions.closeTab')}
-              title={t('actions.closeTab')}
-              disabled={isBusy}
-              onClick={() => void runAction({ action: 'closeTab', tabId: tab.id })}
-            >
-              ×
-            </button>
-          </div>
-        ))}
-        <button
-          type="button"
-          className={styles.tabAddBtn}
-          aria-label={t('actions.newTab')}
-          title={t('actions.newTab')}
-          disabled={isBusy}
-          onClick={() => void runAction({ action: 'newTab' })}
-        >
-          +
-        </button>
-      </div>
-
-      {/* Editable URL bar */}
+      {/* Row 2: Editable glass URL bar */}
       <form className={styles.addressBar} onSubmit={handleNavigateSubmit}>
         <input
           type="text"

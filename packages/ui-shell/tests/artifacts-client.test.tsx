@@ -952,9 +952,19 @@ describe('Step 5C interactive components: MermaidInlineBlock, ArtifactCardBlock,
     ).toContain('https:')
 
     const v1Entry = scanned.entries[0]!
+    // Glass version dropdown opens listbox and switches cleanly from v2 -> v1
+    const versionTrigger = dom.container.querySelector('[data-apsis-artifact-select="version"]')
+    expect(versionTrigger).not.toBeNull()
     await act(async () => {
-      store.selectArtifact('sess-canvas', { groupKey: v1Entry.groupKey, artifactId: v1Entry.id })
+      versionTrigger?.click()
     })
+    expect(dom.container.querySelector('[data-apsis-artifact-menu="version"]')).not.toBeNull()
+    const v1Option = dom.container.querySelector(`[data-apsis-artifact-option="${v1Entry.id}"]`)
+    expect(v1Option).not.toBeNull()
+    await act(async () => {
+      v1Option?.click()
+    })
+    expect(dom.container.querySelector('[data-apsis-artifact-menu="version"]')).toBeNull()
     expect(dom.container.querySelector('[data-apsis-artifact-external="off"]')).not.toBeNull()
     expect(
       dom.container.querySelector('[data-apsis-artifact-iframe="true"]')?.getAttribute('srcdoc'),

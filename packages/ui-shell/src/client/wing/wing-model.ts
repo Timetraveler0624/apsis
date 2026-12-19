@@ -1492,12 +1492,36 @@ export interface ContextMediaAggregationResult {
 
 function isToolResultEvent(rawEvent: WingSessionEventLike | null | undefined): boolean {
   if (!rawEvent || typeof rawEvent !== 'object') return false
-  if (rawEvent.type === 'tool/result') return true
+  const rawType = typeof rawEvent.type === 'string' ? rawEvent.type.toLowerCase() : ''
+  if (rawType === 'tool/result' || rawType === 'tool' || rawType === 'tool-result' || rawType === 'tool-call' || rawType.includes('tool')) {
+    return true
+  }
   const rawRec = asPlainRecord(rawEvent)
-  if (rawRec?.role === 'tool') return true
+  const rawRole = typeof rawRec?.role === 'string' ? rawRec.role.toLowerCase() : ''
+  if (rawRole === 'tool' || rawRole === 'toolresult' || rawRole === 'tool_result') return true
+  if (rawRec?.kind === 'tool' || typeof rawRec?.toolCallId === 'string' || typeof rawRec?.toolName === 'string') {
+    return true
+  }
   const dataRec = asPlainRecord(rawEvent.data)
+  const dataRole = typeof dataRec?.role === 'string' ? dataRec.role.toLowerCase() : ''
+  if (
+    dataRole === 'tool' ||
+    dataRole === 'toolresult' ||
+    dataRole === 'tool_result' ||
+    typeof dataRec?.toolCallId === 'string' ||
+    typeof dataRec?.toolName === 'string'
+  ) {
+    return true
+  }
   const msgRec = asPlainRecord(dataRec?.message)
-  return msgRec?.role === 'tool'
+  const msgRole = typeof msgRec?.role === 'string' ? msgRec.role.toLowerCase() : ''
+  return (
+    msgRole === 'tool' ||
+    msgRole === 'toolresult' ||
+    msgRole === 'tool_result' ||
+    typeof msgRec?.toolCallId === 'string' ||
+    typeof msgRec?.toolName === 'string'
+  )
 }
 
 /**
@@ -1540,7 +1564,12 @@ export function aggregateContextMediaWithMeta(
   }
 
   let autoIdx = 0
-  const inspectAttachmentObj = (raw: unknown, fromToolResult: boolean): void => {
+  const seenCollapsedToolKeys = new Set<string>()
+  const inspectAttachmentObj = (
+    raw: unknown,
+    fromToolResult: boolean,
+    collapsedDedupeKey?: string,
+  ): void => {
     const rec = asPlainRecord(raw)
     if (!rec) return
 
@@ -1577,8 +1606,18 @@ export function aggregateContextMediaWithMeta(
       nonEmptyString(rec.fileName) ??
       (path ? splitFilePath(path).basename : undefined)
 
-    // Collapse anonymous tool-result screenshot dumps (`image-1..46` with no name, path, or preview)
-    if (fromToolResult && isImageBlock && !explicitName && !path && !thumbnailUrl) {
+    // Collapse anonymous screenshot dumps (`image-1..46`) that lack a filename, path, and preview thumbnail
+    // (or any unnamed, pathless tool-result image block).
+    if (
+      isImageBlock &&
+      !explicitName &&
+      !path &&
+      (!thumbnailUrl || fromToolResult)
+    ) {
+      if (collapsedDedupeKey) {
+        if (seenCollapsedToolKeys.has(collapsedDedupeKey)) return
+        seenCollapsedToolKeys.add(collapsedDedupeKey)
+      }
       collapsedToolScreenshotCount += 1
       return
     }
@@ -1612,15 +1651,29 @@ export function aggregateContextMediaWithMeta(
   if (Array.isArray(events)) {
     for (const rawEvent of events) {
       const fromToolResult = isToolResultEvent(rawEvent)
+      const dataRec = asPlainRecord(rawEvent?.data)
+      const msgRec = asPlainRecord(dataRec?.message)
+      const eventDedupeSeed =
+        nonEmptyString(dataRec?.toolCallId) ??
+        nonEmptyString(msgRec?.toolCallId) ??
+        (typeof rawEvent?.seq === 'number' ? `seq:${String(rawEvent.seq)}` : undefined)
       const { content, attachments } = unwrapEventPayload(rawEvent)
       if (Array.isArray(attachments)) {
-        for (const att of attachments) {
-          inspectAttachmentObj(att, fromToolResult)
+        for (let i = 0; i < attachments.length; i += 1) {
+          inspectAttachmentObj(
+            attachments[i],
+            fromToolResult,
+            eventDedupeSeed ? `${eventDedupeSeed}:att:${String(i)}` : undefined,
+          )
         }
       }
       if (Array.isArray(content)) {
-        for (const block of content) {
-          inspectAttachmentObj(block, fromToolResult)
+        for (let i = 0; i < content.length; i += 1) {
+          inspectAttachmentObj(
+            content[i],
+            fromToolResult,
+            eventDedupeSeed ? `${eventDedupeSeed}:blk:${String(i)}` : undefined,
+          )
         }
       }
     }

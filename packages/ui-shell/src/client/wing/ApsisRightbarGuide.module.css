@@ -50,6 +50,7 @@
 }
 
 .card {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: var(--apsis-space-3);
@@ -127,5 +128,181 @@
   margin: var(--apsis-space-4) var(--apsis-space-1);
   font-size: var(--apsis-type-xs);
   line-height: var(--apsis-leading-snug);
+  color: var(--apsis-text-muted);
+}
+
+.cardSplit {
+  box-sizing: border-box;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--apsis-space-2);
+  width: 100%;
+  padding-right: var(--apsis-space-2);
+  border-radius: var(--apsis-radius-md);
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  background: var(--apsis-fill-1);
+  color: var(--apsis-text);
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    border-color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.cardSplit:hover {
+  background: var(--apsis-hover);
+  border-color: var(--apsis-line-2);
+}
+
+.cardSplit:hover .iconBox {
+  color: var(--apsis-text-strong);
+  border-color: var(--apsis-line-2);
+}
+
+.cardMainBtn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--apsis-space-3);
+  padding: var(--apsis-space-3);
+  padding-right: var(--apsis-space-1);
+  border: 0;
+  border-radius: var(--apsis-radius-md);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.cardMainBtn:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: calc(var(--apsis-focus-ring-offset) * -1);
+}
+
+.shellWrap {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.shellTrigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--apsis-space-7);
+  height: var(--apsis-space-7);
+  padding: 0;
+  border: var(--apsis-line-width) solid var(--apsis-line-1);
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-fill-1);
+  color: var(--apsis-text-dim);
+  cursor: pointer;
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    border-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.shellTrigger:hover {
+  background: var(--apsis-fill-2);
+  border-color: var(--apsis-line-2);
+  color: var(--apsis-text-strong);
+}
+
+.shellTrigger:focus-visible {
+  outline: var(--apsis-focus-ring-width) solid var(--apsis-focus-ring);
+  outline-offset: var(--apsis-focus-ring-offset);
+}
+
+.shellChevron {
+  width: var(--apsis-artifact-icon-size);
+  height: var(--apsis-artifact-icon-size);
+  flex: none;
+}
+
+.shellMenu {
+  position: absolute;
+  top: calc(100% + var(--apsis-space-1));
+  right: 0;
+  z-index: var(--apsis-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--apsis-artifact-seg-pad);
+  min-width: var(--apsis-artifact-menu-min-w);
+  max-width: var(--apsis-artifact-menu-max-w);
+  max-height: var(--apsis-artifact-menu-max-h);
+  padding: var(--apsis-space-1);
+  overflow-y: auto;
+  border-radius: var(--apsis-radius-sm);
+  background: var(--apsis-gooey-popover-fill);
+  backdrop-filter: var(--apsis-lounge-overlay-filter);
+  -webkit-backdrop-filter: var(--apsis-lounge-overlay-filter);
+  box-shadow:
+    inset 0 0 0 var(--apsis-line-width) var(--apsis-line-2),
+    var(--apsis-glass-elevation);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .shellMenu {
+    background: var(--apsis-surface-2);
+  }
+}
+
+.shellOption {
+  display: flex;
+  align-items: center;
+  gap: var(--apsis-space-2);
+  width: 100%;
+  padding: var(--apsis-space-1) var(--apsis-space-2);
+  border: 0;
+  border-radius: var(--apsis-radius-xs);
+  background: transparent;
+  color: var(--apsis-text-dim);
+  font-family: var(--apsis-font-sans);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--apsis-dur-fast) var(--apsis-ease-out),
+    color var(--apsis-dur-fast) var(--apsis-ease-out);
+}
+
+.shellOption:hover {
+  background: var(--apsis-hover);
+  color: var(--apsis-text-strong);
+}
+
+.shellOptionActive {
+  background: var(--apsis-selected);
+  color: var(--apsis-text-strong);
+  font-weight: var(--apsis-weight-medium);
+}
+
+.shellDot {
+  width: var(--apsis-warm-dot);
+  height: var(--apsis-warm-dot);
+  border-radius: var(--apsis-radius-full);
+  background: transparent;
+  flex: none;
+}
+
+.shellOptionActive .shellDot {
+  background: var(--apsis-warm);
+}
+
+.shellOptionLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shellStatus {
+  padding: var(--apsis-space-1) var(--apsis-space-2);
+  font-size: var(--apsis-type-xs);
+  line-height: var(--apsis-leading-ui);
   color: var(--apsis-text-muted);
 }

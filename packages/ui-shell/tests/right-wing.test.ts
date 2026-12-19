@@ -703,9 +703,9 @@ describe('wing-model: data aggregators, zero-empty filter & per-session state', 
     const subagents = aggregateSubagentsAndTasks({
       sessionId: 's_parent',
       sessions: [
-        { id: 's_child1', parentId: 'parent', title: 'Audit tokens', running: true },
-        { id: 's_child2', parentId: 's_parent', title: 'Run tests', status: 'error' },
-        { id: 's_other', parentId: 'unrelated', title: 'Ignore me', running: true },
+        { id: 's_child1', parentId: 'parent', origin: 'subagent', title: 'Audit tokens', running: true },
+        { id: 's_child2', parentId: 's_parent', origin: 'subagent', title: 'Run tests', status: 'error' },
+        { id: 's_other', parentId: 'unrelated', origin: 'subagent', title: 'Ignore me', running: true },
       ],
       coreInfraSnapshot: coreInfra,
       memorySnapshot: memorySnap,
@@ -991,7 +991,7 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
         { path: 'packages/ui-shell/src/client/wing/index.ts', added: 18, deleted: 2, status: 'modified' },
       ],
       sessions: [
-        { id: 's_sub_1', parentId: 's_interactive', title: 'Inspect tokens', running: true },
+        { id: 's_sub_1', parentId: 's_interactive', origin: 'subagent', title: 'Inspect tokens', running: true },
       ],
       agentsSnapshot: {
         sessions: {
@@ -1117,7 +1117,7 @@ describe('ApsisConversationWing: rendering, interactions, forget flow & /btw mou
       act(() => {
         subBtn?.click()
       })
-      expect(openSubagentSpy).toHaveBeenCalledWith('s_sub_1')
+      expect(openSubagentSpy).toHaveBeenCalledWith('s_sub_1', 'unknown')
 
       const skillsHeader = container
         .querySelector('[data-wing-section="skills"]')
@@ -2754,7 +2754,7 @@ describe('register-right-wing: two-stage registration, >=1600 auto-open, card mo
       act(() => {
         artBtn?.click()
       })
-      expect(openArtifactSpy).toHaveBeenCalledWith('art_1')
+      expect(openArtifactSpy).toHaveBeenCalledWith('art_1', expect.objectContaining({ id: 'art_1' }))
 
       // Zero-delta file omits `+0`
       const filesPanel = container.querySelector('[data-wing-panel="files"]')

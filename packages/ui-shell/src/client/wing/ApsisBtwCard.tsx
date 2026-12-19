@@ -13,11 +13,16 @@ import {
 import { createShellTranslator, type ShellTranslate } from '../i18n.js'
 import { resolveKnownToolDisplayLabel } from '../chat/process-model.js'
 import {
+  clearBtwDraft,
   closeBtwCard,
+  commitBtwSelectionIfCurrent,
   getBtwBranchesForParent,
   getBtwCardUiState,
-  openBtwCard,
+  getBtwDraft,
+  getBtwDraftsMap,
   selectBtwBranch,
+  setBtwComposingNew,
+  setBtwDraft,
   subscribeBtwCardUi,
   useApsisStore,
   type ApsisBtwBranchViewLike,
@@ -205,9 +210,16 @@ export interface ApsisBtwCardProps {
   readonly errorMessage?: string | null
   readonly busyAction?: 'create' | 'followup' | 'promote' | 'delete' | 'cancel' | null
   readonly parentSessionBlank?: boolean
+  readonly parentIneligibleReason?: 'blank' | 'subagent' | 'group' | null
+  /** Optional controlled `+ New` compose mode (shared with external `/btw` store, `UX4-P2-06`). */
+  readonly composingNew?: boolean
+  readonly onComposingNewChange?: (next: boolean) => void
+  /** Optional controlled external drafts map (persists across rightbar tab unmounts, `UX4-P2-07`). */
+  readonly draftsByKey?: Readonly<Record<string, string>>
+  readonly onDraftChange?: (draftKey: string, value: string) => void
   readonly onSelectBranch?: (sessionId: string) => void
-  readonly onCreateBranch?: (question: string) => void | Promise<void>
-  readonly onFollowup?: (sessionId: string, text: string) => void | Promise<void>
+  readonly onCreateBranch?: (question: string) => void | boolean | Promise<void | boolean>
+  readonly onFollowup?: (sessionId: string, text: string) => void | boolean | Promise<void | boolean>
   readonly onCancel?: (sessionId: string) => void | Promise<void>
   readonly onPromote?: (sessionId: string) => void | Promise<void>
   readonly onDelete?: (sessionId: string) => void | Promise<void>
@@ -229,6 +241,11 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
   errorMessage = null,
   busyAction = null,
   parentSessionBlank = false,
+  parentIneligibleReason = null,
+  composingNew: controlledComposingNew,
+  onComposingNewChange,
+  draftsByKey: controlledDraftsByKey,
+  onDraftChange,
   onSelectBranch,
   onCreateBranch,
   onFollowup,
@@ -241,14 +258,37 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
 }: ApsisBtwCardProps): ReactNode {
   const fallbackT = useMemo(() => createShellTranslator(), [])
   const t = providedT ?? fallbackT
-  const [draftsByKey, setDraftsByKey] = useState<Readonly<Record<string, string>>>({})
-  const [composingNew, setComposingNew] = useState(false)
+  const [localDraftsByKey, setLocalDraftsByKey] = useState<Readonly<Record<string, string>>>({})
+  const [localComposingNew, setLocalComposingNew] = useState(false)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
   const messagesRef = useRef<HTMLDivElement | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const stickToBottomRef = useRef<boolean>(true)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef<boolean>(true)
+
+  const effectiveIneligibleReason =
+    parentIneligibleReason ?? (parentSessionBlank ? 'blank' : null)
+  const isParentIneligible = effectiveIneligibleReason !== null
+
+  const composingNew =
+    controlledComposingNew !== undefined ? controlledComposingNew : localComposingNew
+  const setComposingNew = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(composingNew) : next
+      if (onComposingNewChange) {
+        onComposingNewChange(resolved)
+      } else {
+        setLocalComposingNew(resolved)
+      }
+    },
+    [composingNew, onComposingNewChange],
+  )
+
+  const draftsByKey = controlledDraftsByKey ?? localDraftsByKey
+  const draftsRef = useRef(draftsByKey)
+  draftsRef.current = draftsByKey
 
   const activeBranch = useMemo(() => {
     if (branches.length === 0) return null
@@ -264,13 +304,24 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
   const draftKey = isNewMode ? NEW_BRANCH_DRAFT_KEY : (activeBranch?.sessionId ?? NEW_BRANCH_DRAFT_KEY)
   const draft = draftsByKey[draftKey] ?? ''
 
+  const setDraftForKey = useCallback(
+    (targetKey: string, nextValue: string) => {
+      if (onDraftChange) {
+        onDraftChange(targetKey, nextValue)
+      } else {
+        setLocalDraftsByKey(prev =>
+          (prev[targetKey] ?? '') === nextValue ? prev : { ...prev, [targetKey]: nextValue },
+        )
+      }
+    },
+    [onDraftChange],
+  )
+
   const setCurrentDraft = useCallback(
     (nextValue: string) => {
-      setDraftsByKey(prev =>
-        prev[draftKey] === nextValue ? prev : { ...prev, [draftKey]: nextValue },
-      )
+      setDraftForKey(draftKey, nextValue)
     },
-    [draftKey],
+    [draftKey, setDraftForKey],
   )
 
   useEffect(() => {
@@ -279,7 +330,9 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
   }, [activeBranch?.sessionId, isNewMode])
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
@@ -297,12 +350,17 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     }
   }, [draft, draftKey])
 
+  // Track streaming content growth of the latest message so auto-scroll follows incremental
+  // assistant tokens even when `messages.length` stays constant (`UX4-P3-01`).
+  const lastMsg = messages.length > 0 ? messages[messages.length - 1] : undefined
+  const streamingContentDigest = `${String(messages.length)}:${lastMsg?.id ?? ''}:${String(lastMsg?.text?.length ?? 0)}:${String(lastMsg?.reasoning?.length ?? 0)}`
+
   // Follow streaming output ONLY while user remains near bottom (never fight manual scroll-up)
   useEffect(() => {
     const el = messagesRef.current
     if (!el || !stickToBottomRef.current) return
     el.scrollTop = el.scrollHeight
-  }, [messages.length, activeBranch?.streamRevision, activeBranch?.sessionId])
+  }, [streamingContentDigest, activeBranch?.streamRevision, activeBranch?.sessionId])
 
   const handleMessagesScroll = useCallback(() => {
     const el = messagesRef.current
@@ -311,13 +369,17 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     stickToBottomRef.current = distanceFromBottom <= AUTO_SCROLL_THRESHOLD_PX
   }, [])
 
-  const handleCopyText = useCallback((id: string, text: string) => {
+  // Wait for `clipboard.writeText` resolution before showing "已复制" (`UX4-P3-02`).
+  const handleCopyText = useCallback(async (id: string, text: string) => {
     if (!text) return
+    const writeText = navigator?.clipboard?.writeText
+    if (typeof writeText !== 'function') return
     try {
-      void navigator?.clipboard?.writeText?.(text)
+      await writeText.call(navigator.clipboard, text)
     } catch {
-      // Clipboard may be unavailable in non-secure/jsdom contexts
+      return
     }
+    if (!mountedRef.current) return
     setCopiedId(id)
     if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current)
     copyTimerRef.current = setTimeout(() => {
@@ -326,28 +388,49 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     }, 1500)
   }, [])
 
-  const handleSubmit = useCallback(() => {
-    const trimmed = draft.trim()
+  const handleSubmit = useCallback(async () => {
+    const submittedRaw = draft
+    const trimmed = submittedRaw.trim()
     if (!trimmed || busyAction !== null) return
     if (isNewMode) {
-      if (!onCreateBranch || parentSessionBlank) return
-      setCurrentDraft('')
-      setComposingNew(false)
+      if (!onCreateBranch || isParentIneligible) return
+      const targetKey = NEW_BRANCH_DRAFT_KEY
       stickToBottomRef.current = true
-      void onCreateBranch(trimmed)
+      try {
+        const result = await onCreateBranch(trimmed)
+        if (result === false) return
+        // Clear draft ONLY after creation succeeds AND only if user hasn't typed new content meanwhile (`UX4-P2-07`).
+        if ((draftsRef.current[targetKey] ?? '') === submittedRaw) {
+          setDraftForKey(targetKey, '')
+        }
+        if (controlledComposingNew === undefined && mountedRef.current) {
+          setLocalComposingNew(false)
+        }
+      } catch {
+        // Keep draft and composing state intact so user can retry cleanly (`UX4-P2-07`).
+      }
       return
     }
     if (!activeBranch || !onFollowup) return
-    setCurrentDraft('')
+    const targetBranchId = activeBranch.sessionId
     stickToBottomRef.current = true
-    void onFollowup(activeBranch.sessionId, trimmed)
+    try {
+      const result = await onFollowup(targetBranchId, trimmed)
+      if (result === false) return
+      if ((draftsRef.current[targetBranchId] ?? '') === submittedRaw) {
+        setDraftForKey(targetBranchId, '')
+      }
+    } catch {
+      // Keep draft intact on followup failure so user never loses text (`UX4-P2-07`).
+    }
   }, [
     draft,
     busyAction,
     isNewMode,
     onCreateBranch,
-    parentSessionBlank,
-    setCurrentDraft,
+    isParentIneligible,
+    setDraftForKey,
+    controlledComposingNew,
     activeBranch,
     onFollowup,
   ])
@@ -356,7 +439,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
         event.preventDefault()
-        handleSubmit()
+        void handleSubmit()
       }
     },
     [handleSubmit],
@@ -378,12 +461,16 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
     busyAction === 'promote' ||
     busyAction === 'delete' ||
     busyAction === 'create' ||
-    (isNewMode && (parentSessionBlank || !onCreateBranch))
+    (isNewMode && (isParentIneligible || !onCreateBranch))
 
   const placeholderText = isNewMode
-    ? parentSessionBlank
-      ? t('btw.card.blankDisabled')
-      : t('btw.card.newPlaceholder')
+    ? effectiveIneligibleReason === 'subagent'
+      ? t('btw.card.subagentDisabled')
+      : effectiveIneligibleReason === 'group'
+        ? t('btw.card.groupDisabled')
+        : effectiveIneligibleReason === 'blank'
+          ? t('btw.card.blankDisabled')
+          : t('btw.card.newPlaceholder')
     : t('btw.card.inputPlaceholder')
 
   const showHeader = variant === 'floating' || branches.length > 0
@@ -444,7 +531,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
             </>
           ) : (
             <>
-              {onCreateBranch && branches.length > 0 && !parentSessionBlank ? (
+              {onCreateBranch && branches.length > 0 && !isParentIneligible ? (
                 <button
                   type="button"
                   className={styles.iconBtn}
@@ -613,7 +700,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
                       type="button"
                       className={styles.copyBtn}
                       data-apsis-btw-copy={item.id}
-                      onClick={() => handleCopyText(item.id, item.text)}
+                      onClick={() => void handleCopyText(item.id, item.text)}
                     >
                       {isCopied ? t('btw.card.copied') : t('btw.card.copy')}
                     </button>
@@ -661,7 +748,7 @@ export const ApsisBtwCard = memo(function ApsisBtwCard({
             className={styles.sendBtn}
             disabled={trimmedDraft.length === 0 || busyAction !== null || composerDisabled}
             data-apsis-btw-action="send"
-            onClick={handleSubmit}
+            onClick={() => void handleSubmit()}
           >
             {t('btw.card.send')}
           </button>
@@ -675,6 +762,7 @@ export interface ApsisBtwFloatingOverlayProps {
   readonly variant?: 'floating' | 'docked'
   readonly parentSessionId: string | null | undefined
   readonly parentSessionBlank?: boolean
+  readonly parentIneligibleReason?: 'blank' | 'subagent' | 'group' | null
   readonly btwClient: ApsisBtwClientLike | undefined
   readonly onOpenPromotedSession?: (sessionId: string) => void | Promise<void>
   readonly t?: ShellTranslate
@@ -688,6 +776,7 @@ export function ApsisBtwFloatingOverlay({
   variant = 'floating',
   parentSessionId,
   parentSessionBlank = false,
+  parentIneligibleReason = null,
   btwClient,
   onOpenPromotedSession,
   t,
@@ -697,6 +786,11 @@ export function ApsisBtwFloatingOverlay({
     subscribeBtwCardUi,
     () => getBtwCardUiState(parentSessionId),
     () => getBtwCardUiState(parentSessionId),
+  )
+  const draftsByKey = useSyncExternalStore(
+    subscribeBtwCardUi,
+    () => getBtwDraftsMap(parentSessionId),
+    () => getBtwDraftsMap(parentSessionId),
   )
 
   const branches = useMemo(
@@ -863,21 +957,48 @@ export function ApsisBtwFloatingOverlay({
     [parentSessionId],
   )
 
+  const handleComposingNewChange = useCallback(
+    (next: boolean) => {
+      setBtwComposingNew(parentSessionId, next)
+    },
+    [parentSessionId],
+  )
+
+  const handleDraftChange = useCallback(
+    (draftKey: string, value: string) => {
+      setBtwDraft(parentSessionId, draftKey, value)
+    },
+    [parentSessionId],
+  )
+
   const handleCreateBranch = useCallback(
-    async (question: string) => {
-      if (!btwClient || !parentSessionId) return
+    async (question: string): Promise<boolean> => {
+      if (!btwClient || !parentSessionId) return false
+      const startVersion = getBtwCardUiState(parentSessionId).selectionVersion
+      const submittedDraft = getBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY)
       setBusyAction('create')
       setErrorMessage(null)
       try {
         const res = await btwClient.create(parentSessionId, question)
         const branchId = res?.branch?.sessionId
-        if (mountedRef.current && branchId) {
-          openBtwCard(parentSessionId, branchId)
+        if (getBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY) === submittedDraft) {
+          clearBtwDraft(parentSessionId, NEW_BRANCH_DRAFT_KEY)
         }
+        if (branchId) {
+          // Only jump focus to the new branch if the user didn't pick another branch while creating (`UX4-P2-06`).
+          commitBtwSelectionIfCurrent(parentSessionId, startVersion, {
+            open: true,
+            activeBranchSessionId: branchId,
+            composingNew: false,
+            openHostTab: true,
+          })
+        }
+        return true
       } catch (err) {
         if (mountedRef.current) {
           setErrorMessage(err instanceof Error ? err.message : String(err))
         }
+        return false
       } finally {
         if (mountedRef.current) {
           setBusyAction(null)
@@ -888,26 +1009,32 @@ export function ApsisBtwFloatingOverlay({
   )
 
   const handleFollowup = useCallback(
-    async (branchSessionId: string, text: string) => {
-      if (!btwClient) return
+    async (branchSessionId: string, text: string): Promise<boolean> => {
+      if (!btwClient) return false
+      const submittedDraft = getBtwDraft(parentSessionId, branchSessionId)
       setBusyAction('followup')
       setErrorMessage(null)
       try {
         await btwClient.followup(branchSessionId, text)
+        if (getBtwDraft(parentSessionId, branchSessionId) === submittedDraft) {
+          clearBtwDraft(parentSessionId, branchSessionId)
+        }
         if (mountedRef.current && activeBranchIdRef.current === branchSessionId) {
           syncBranchMessages(branchSessionId)
         }
+        return true
       } catch (err) {
         if (mountedRef.current && activeBranchIdRef.current === branchSessionId) {
           setErrorMessage(err instanceof Error ? err.message : String(err))
         }
+        return false
       } finally {
         if (mountedRef.current) {
           setBusyAction(null)
         }
       }
     },
-    [btwClient, syncBranchMessages],
+    [btwClient, parentSessionId, syncBranchMessages],
   )
 
   const handleCancel = useCallback(
@@ -937,6 +1064,7 @@ export function ApsisBtwFloatingOverlay({
       setErrorMessage(null)
       try {
         await btwClient.promote(branchSessionId)
+        clearBtwDraft(parentSessionId, branchSessionId)
         if (variant === 'floating') {
           closeBtwCard(parentSessionId)
         }
@@ -957,19 +1085,27 @@ export function ApsisBtwFloatingOverlay({
   const handleDelete = useCallback(
     async (branchSessionId: string) => {
       if (!btwClient) return
+      const startVersion = getBtwCardUiState(parentSessionId).selectionVersion
       setBusyAction('delete')
       setErrorMessage(null)
       try {
         await btwClient.deleteBranch(branchSessionId)
+        clearBtwDraft(parentSessionId, branchSessionId)
         const remaining = branchesRef.current.filter(b => b.sessionId !== branchSessionId)
-        if (remaining.length === 0) {
-          if (variant === 'floating') {
-            closeBtwCard(parentSessionId)
+        const latestUi = getBtwCardUiState(parentSessionId)
+        const userSwitchedAway =
+          latestUi.selectionVersion !== startVersion &&
+          latestUi.activeBranchSessionId !== branchSessionId
+        if (!userSwitchedAway) {
+          if (remaining.length === 0) {
+            if (variant === 'floating') {
+              closeBtwCard(parentSessionId)
+            } else {
+              selectBtwBranch(parentSessionId, null)
+            }
           } else {
-            selectBtwBranch(parentSessionId, null)
+            selectBtwBranch(parentSessionId, remaining[0]!.sessionId)
           }
-        } else {
-          selectBtwBranch(parentSessionId, remaining[0]!.sessionId)
         }
       } catch (err) {
         if (mountedRef.current) {
@@ -992,6 +1128,10 @@ export function ApsisBtwFloatingOverlay({
     return null
   }
 
+  const effectiveIneligibleReason =
+    parentIneligibleReason ?? (parentSessionBlank ? 'blank' : null)
+  const canCreateNew = Boolean(btwClient) && effectiveIneligibleReason === null
+
   return (
     <ApsisBtwCard
       variant={variant}
@@ -1001,9 +1141,14 @@ export function ApsisBtwFloatingOverlay({
       loadingMessages={loadingMessages}
       errorMessage={errorMessage}
       busyAction={busyAction}
-      parentSessionBlank={parentSessionBlank}
+      parentSessionBlank={effectiveIneligibleReason === 'blank'}
+      parentIneligibleReason={effectiveIneligibleReason}
+      composingNew={uiState.composingNew}
+      onComposingNewChange={handleComposingNewChange}
+      draftsByKey={draftsByKey}
+      onDraftChange={handleDraftChange}
       onSelectBranch={handleSelectBranch}
-      onCreateBranch={btwClient && !parentSessionBlank ? handleCreateBranch : undefined}
+      onCreateBranch={canCreateNew ? handleCreateBranch : undefined}
       onFollowup={handleFollowup}
       onCancel={handleCancel}
       onPromote={handlePromote}

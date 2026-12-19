@@ -3156,48 +3156,58 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   const MEMORY_SNAPSHOT_BLOCK_RE = /<apsis-memory-snapshot>[\s\S]*?<\/apsis-memory-snapshot>/u
 
-  const extractLatestCommittedMemorySnapshotFromEvents = (
-    events: readonly SessionEvent[],
-    surfaceNodes?: readonly number[],
-  ): string | undefined => {
-    if (events.length === 0) return undefined
-    let latestSysEvent: SessionEvent | undefined
-    if (surfaceNodes && surfaceNodes.length > 0) {
-      for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
-        const seq = surfaceNodes[i]!
-        const idx = Number(seq)
-        const candidate =
-          events[idx]?.seq === seq ? events[idx] : events.find(ev => ev.seq === seq)
-        if (candidate?.type === 'system/message') {
-          latestSysEvent = candidate
-          break
-        }
-      }
-    }
-    if (!latestSysEvent) {
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const ev = events[i]
-        if (ev?.type === 'system/message') {
-          latestSysEvent = ev
-          break
-        }
-      }
-    }
-    if (!latestSysEvent || latestSysEvent.type !== 'system/message') return undefined
+  const extractSystemEventText = (ev: SessionEvent): string => {
     const blocks = (
-      latestSysEvent.data as
+      ev.data as
         | { readonly message?: { readonly content?: readonly ContentBlock[] } }
         | undefined
     )?.message?.content
-    if (!Array.isArray(blocks)) return ''
-    const sysText = blocks
+    if (!Array.isArray(blocks) || blocks.length === 0) return ''
+    return blocks
       .filter(
         (b): b is Extract<ContentBlock, { type: 'text' }> =>
           b.type === 'text' && typeof b.text === 'string',
       )
       .map(b => b.text)
       .join('\n')
-    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(sysText)
+  }
+
+  /**
+   * Resolve the effective committed memory snapshot using the exact same system-prompt selection
+   * semantics as DSH `agent-loop/runtime-context.ts`: walk effective surface order and pick the
+   * last non-empty `system/message` (falling back to the head system node if all were cleared).
+   * Returns `undefined` only when no `system/message` exists on the surface yet, `''` when the
+   * effective system prompt has no `<apsis-memory-snapshot>` block (never resurrecting an older one).
+   */
+  const extractLatestCommittedMemorySnapshotFromEvents = (
+    events: readonly SessionEvent[],
+    surfaceNodes?: readonly number[],
+  ): string | undefined => {
+    if (events.length === 0) return undefined
+    const systemNodes: { readonly event: SessionEvent; readonly text: string }[] = []
+    if (surfaceNodes !== undefined) {
+      for (const seq of surfaceNodes) {
+        const idx = Number(seq)
+        const candidate =
+          events[idx]?.seq === seq ? events[idx] : events.find(ev => ev.seq === seq)
+        if (candidate?.type !== 'system/message') continue
+        systemNodes.push({ event: candidate, text: extractSystemEventText(candidate) })
+      }
+    } else {
+      for (const ev of events) {
+        if (ev?.type !== 'system/message') continue
+        systemNodes.push({ event: ev, text: extractSystemEventText(ev) })
+      }
+    }
+    if (systemNodes.length === 0) return undefined
+    let effective = systemNodes[0]!
+    for (let i = systemNodes.length - 1; i >= 0; i -= 1) {
+      if (systemNodes[i]!.text !== '') {
+        effective = systemNodes[i]!
+        break
+      }
+    }
+    const match = MEMORY_SNAPSHOT_BLOCK_RE.exec(effective.text)
     return match ? match[0] : ''
   }
 
@@ -6726,26 +6736,268 @@ export function apply(ctx: Context, config: Config = {}): void {
       throw badRequestError('[apsis-memory] Session ID cannot be empty.')
     }
 
-    const liveSession = lookupLiveSession(trimmedSid) ?? lookupLiveSession(cleanSid)
-    const explicitAgentId = options?.agentId?.trim()
-    let agentId = assertSafeAgentSlug(
-      explicitAgentId ? explicitAgentId : resolveAgentIdForSession(liveSession ?? cleanSid),
-    )
-    let mode = getSessionMode(liveSession ?? cleanSid)
-    let modeReason = getSessionModeReason(liveSession ?? cleanSid)
-    const sharePublicFacts = isSharePublicFactsEnabled()
+    const explicitAgentIdRaw = options?.agentId?.trim()
+    const explicitAgentId = explicitAgentIdRaw ? assertSafeAgentSlug(explicitAgentIdRaw) : undefined
+
+    const normalizeSlugSafe = (raw?: string): string | undefined => {
+      const candidate = raw?.trim()
+      if (!candidate) return undefined
+      try {
+        return assertSafeAgentSlug(candidate)
+      } catch {
+        return undefined
+      }
+    }
+
+    interface ReadOnlyObservedSession {
+      readonly header?: Session['header']
+      readonly events: readonly SessionEvent[]
+      readonly surfaceNodes?: readonly number[]
+      readonly inheritedEventCount: number
+    }
+
+    const inspectReadOnlyGovernance = (
+      liveSession: Session | undefined,
+      coldObserved: ReadOnlyObservedSession | undefined,
+    ) => {
+      const ledger = loadSessionLineageLedger(topology.sessionLineageFile)
+      const lookupLedger = (id: string): PersistedSessionLineageEntry | undefined => {
+        const c = id.trim().replace(/^s_/, '')
+        return ledger.sessions[c] ?? ledger.sessions[id]
+      }
+      const entry = lookupLedger(trimmedSid) ?? lookupLedger(cleanSid)
+      const header = liveSession?.header ?? coldObserved?.header
+      const events = liveSession ? readSessionEventsSafe(liveSession) : (coldObserved?.events ?? [])
+      const inheritedCut = liveSession
+        ? Number(liveSession.inheritedEventCount ?? 0)
+        : (coldObserved?.inheritedEventCount ?? 0)
+      const logMeta = events.length > 0 ? extractSessionLogGovernanceMeta(events, inheritedCut) : undefined
+
+      const isSubagent =
+        (liveSession ? isSubagentSession(liveSession) : false) ||
+        header?.origin === 'subagent' ||
+        entry?.origin === 'subagent'
+
+      const isGroup =
+        groupSessionIds.has(cleanSid) ||
+        groupSessionIds.has(trimmedSid) ||
+        entry?.isGroupSession === true ||
+        entry?.modeReason === 'group' ||
+        logMeta?.isGroupSession === true ||
+        isGroupHeaderOrEvents(header as { origin?: string } | undefined, events)
+
+      // Pure read-only authoritative agent binding resolution along parentSession chain (no hydrate/write!)
+      let authoritativeAgentId: string | undefined
+      {
+        const visited = new Set<string>()
+        let curSid: string | undefined = cleanSid
+        let curRawSid: string | undefined = trimmedSid
+        let hop = 0
+        while (curSid && visited.size < 16) {
+          if (visited.has(curSid)) break
+          visited.add(curSid)
+          const hopLive: Session | undefined =
+            hop === 0
+              ? liveSession
+              : (lookupLiveSession(curRawSid ?? curSid) ?? lookupLiveSession(curSid))
+          const hopEntry: PersistedSessionLineageEntry | undefined =
+            lookupLedger(curRawSid ?? curSid) ?? lookupLedger(curSid)
+          const hopEvents: readonly SessionEvent[] =
+            hop === 0
+              ? events
+              : hopLive
+                ? readSessionEventsSafe(hopLive)
+                : []
+          const hopInherited =
+            hop === 0
+              ? inheritedCut
+              : hopLive
+                ? Number(hopLive.inheritedEventCount ?? 0)
+                : 0
+          const hopLogMeta =
+            hop === 0
+              ? logMeta
+              : hopEvents.length > 0
+                ? extractSessionLogGovernanceMeta(hopEvents, hopInherited)
+                : undefined
+
+          const bound =
+            normalizeSlugSafe(sessionAgentBindings.get(curSid)) ??
+            (curRawSid ? normalizeSlugSafe(sessionAgentBindings.get(curRawSid)) : undefined) ??
+            normalizeSlugSafe(hopLogMeta?.agentId) ??
+            normalizeSlugSafe(hopEntry?.agentId)
+          if (bound) {
+            authoritativeAgentId = bound
+            break
+          }
+
+          const hopHeader: Session['header'] | undefined = hop === 0 ? header : hopLive?.header
+          const nextParentRaw: string | undefined =
+            (hopHeader?.parentSession ? String(hopHeader.parentSession) : undefined) ??
+            hopEntry?.parentSessionId
+          const nextParentClean: string | undefined = nextParentRaw?.trim().replace(/^s_/, '')
+          curRawSid = nextParentRaw?.trim()
+          curSid = nextParentClean
+          hop += 1
+        }
+      }
+
+      // Pure read-only mode & modeReason resolution (zero side effects)
+      const pendingDel = hasPendingDeleteFlag(cleanSid) || hasPendingDeleteFlag(trimmedSid)
+      const isSeededFork =
+        (liveSession ? isSeededForkSession(liveSession, events) : false) ||
+        (!liveSession &&
+          coldObserved !== undefined &&
+          (Boolean(header?.parentSession) ||
+            coldObserved.inheritedEventCount > 0 ||
+            events.some(ev => {
+              const rec = pluginRecordOf(ev) as { type?: string } | undefined
+              return rec?.type === 'plugin:apsis-memory/fork-marker'
+            }))) ||
+        Boolean(entry?.isSeededFork)
+      const isBtwFork = Boolean(logMeta?.isBtwSession || entry?.isBtwSession)
+      const isMonotonicFork = isSeededFork || isBtwFork
+
+      const parentChainHasIncognito = (): boolean => {
+        const visited = new Set<string>([cleanSid])
+        let parentRaw: string | undefined =
+          (header?.parentSession ? String(header.parentSession) : undefined) ?? entry?.parentSessionId
+        while (parentRaw && visited.size < 16) {
+          const pClean = parentRaw.trim().replace(/^s_/, '')
+          if (!pClean || visited.has(pClean)) break
+          visited.add(pClean)
+          const pLive = lookupLiveSession(parentRaw) ?? lookupLiveSession(pClean)
+          const pEntry = lookupLedger(parentRaw) ?? lookupLedger(pClean)
+          const pMode = sessionModes.get(pClean) ?? sessionModes.get(parentRaw) ?? pEntry?.mode
+          if (pMode === 'incognito') return true
+          if (pLive) {
+            const pEvents = readSessionEventsSafe(pLive)
+            if (pEvents.length > 0) {
+              const pMeta = extractSessionLogGovernanceMeta(pEvents, 0)
+              if (pMeta.mode === 'incognito') return true
+            }
+          }
+          parentRaw =
+            (pLive?.header?.parentSession ? String(pLive.header.parentSession) : undefined) ??
+            pEntry?.parentSessionId
+        }
+        return false
+      }
+
+      const fullLogIncognito =
+        events.length > 0 && extractSessionLogGovernanceMeta(events, 0).mode === 'incognito'
+
+      let mode: SessionMemoryMode
+      let modeReason: SessionMemoryModeReason | undefined
+
+      if (isGroup) {
+        const envIncognito = events.some(ev => {
+          const rec = pluginRecordOf(ev) as
+            | { type?: string; data?: { readonly memoryMode?: unknown } }
+            | undefined
+          return rec?.type === 'plugin:apsis-group-chat/session' && rec.data?.memoryMode === 'incognito'
+        })
+        const groupIncognito =
+          sessionModes.get(cleanSid) === 'incognito' ||
+          sessionModes.get(trimmedSid) === 'incognito' ||
+          logMeta?.mode === 'incognito' ||
+          entry?.mode === 'incognito' ||
+          envIncognito
+        mode = groupIncognito ? 'incognito' : 'readonly'
+        modeReason = groupIncognito
+          ? (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'user')
+          : 'group'
+      } else if (isSubagent) {
+        const inheritedIncognito =
+          sessionModes.get(cleanSid) === 'incognito' ||
+          entry?.mode === 'incognito' ||
+          logMeta?.mode === 'incognito' ||
+          parentChainHasIncognito()
+        mode = inheritedIncognito ? 'incognito' : 'readonly'
+        modeReason = inheritedIncognito ? 'user' : undefined
+      } else if (isMonotonicFork) {
+        const forkIncognito =
+          sessionModes.get(cleanSid) === 'incognito' ||
+          sessionModes.get(trimmedSid) === 'incognito' ||
+          logMeta?.mode === 'incognito' ||
+          entry?.mode === 'incognito' ||
+          fullLogIncognito ||
+          parentChainHasIncognito()
+        mode = forkIncognito ? 'incognito' : 'readonly'
+        modeReason = forkIncognito
+          ? (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'user')
+          : (logMeta?.modeReason ?? entry?.modeReason ?? sessionModeReasons.get(cleanSid) ?? 'fork_readonly')
+      } else {
+        const wasLegacyReasonlessMisLock =
+          entry?.mode === 'readonly' &&
+          entry?.modeReason === undefined &&
+          logMeta?.modeReason !== 'user' &&
+          !logMeta?.sawBlankUserReadonly
+        const wasMisLockedMainline =
+          (logMeta?.mode === 'readonly' && logMeta.modeReason === 'fork_readonly') ||
+          (entry?.mode === 'readonly' && entry.modeReason === 'fork_readonly') ||
+          wasLegacyReasonlessMisLock
+        if (wasMisLockedMainline) {
+          mode = pendingDel ? 'readonly' : 'write'
+          modeReason = 'user'
+        } else {
+          const resolved =
+            logMeta?.mode ??
+            sessionModes.get(cleanSid) ??
+            sessionModes.get(trimmedSid) ??
+            entry?.mode ??
+            getDefaultSessionMemoryMode()
+          mode = pendingDel && resolved === 'write' ? 'readonly' : resolved
+          modeReason =
+            logMeta?.modeReason ??
+            sessionModeReasons.get(cleanSid) ??
+            sessionModeReasons.get(trimmedSid) ??
+            entry?.modeReason ??
+            (mode !== 'write' && logMeta?.sawBlankUserReadonly ? 'user' : undefined)
+        }
+      }
+
+      const hasStartedTurns =
+        sessionStartedCache.has(cleanSid) ||
+        sessionStartedCache.has(trimmedSid) ||
+        Boolean(logMeta?.sawTurnStart) ||
+        events.some(ev => ev.type === 'turn/start' || ev.type === 'user/message')
+
+      return {
+        entry,
+        events,
+        isSubagent,
+        isGroup,
+        authoritativeAgentId,
+        mode,
+        modeReason,
+        hasStartedTurns,
+      }
+    }
+
+    const resolveEffectiveAgentId = (
+      authoritativeAgentId: string | undefined,
+      hasCommittedOrStarted: boolean,
+    ): string => {
+      // Authoritative session/log/lineage owner ALWAYS takes precedence over caller-supplied `agentId`.
+      // A started session without an explicit binding belongs to the default agent, not an arbitrary slug.
+      if (authoritativeAgentId) return authoritativeAgentId
+      if (hasCommittedOrStarted) return getDefaultAgentId()
+      return explicitAgentId ?? getDefaultAgentId()
+    }
 
     const buildEmpty = (
       status: SessionOpeningMemoryStatus,
-      overrideMode: SessionMemoryMode = mode,
-      overrideReason: SessionMemoryModeReason | undefined = modeReason,
+      resolvedAgentId: string,
+      overrideMode: SessionMemoryMode,
+      overrideReason: SessionMemoryModeReason | undefined,
     ): SessionOpeningMemorySnapshot => ({
       sessionId: trimmedSid,
-      agentId,
+      agentId: resolvedAgentId,
       status,
       mode: overrideMode,
       ...(overrideReason ? { modeReason: overrideReason } : {}),
-      sharePublicFacts,
+      sharePublicFacts: isSharePublicFactsEnabled(),
       coreMarkdown: '',
       coreLineCount: 0,
       sharedFacts: [],
@@ -6753,46 +7005,31 @@ export function apply(ctx: Context, config: Config = {}): void {
       soloAwaySummary: null,
     })
 
+    const initialLive = lookupLiveSession(trimmedSid) ?? lookupLiveSession(cleanSid)
+    const preGov = inspectReadOnlyGovernance(initialLive, undefined)
+    const preAgentId = resolveEffectiveAgentId(preGov.authoritativeAgentId, preGov.hasStartedTurns)
+
     if (!isMemoryEnabled()) {
-      return buildEmpty('disabled')
+      return buildEmpty('disabled', preAgentId, preGov.mode, preGov.modeReason)
     }
-    if (mode === 'incognito') {
-      return buildEmpty('incognito')
+    if (preGov.mode === 'incognito') {
+      return buildEmpty('incognito', preAgentId, 'incognito', preGov.modeReason)
     }
-    if (liveSession && isSubagentSession(liveSession)) {
-      return buildEmpty('committed')
+    if (preGov.isSubagent) {
+      return buildEmpty('committed', preAgentId, preGov.mode, preGov.modeReason)
     }
-
-    const lineageEntry =
-      loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanSid] ??
-      loadSessionLineageLedger(topology.sessionLineageFile).sessions[trimmedSid]
-    const isKnownGroup =
-      (liveSession ? isSharedGroupSession(liveSession) : false) ||
-      groupSessionIds.has(cleanSid) ||
-      groupSessionIds.has(trimmedSid) ||
-      lineageEntry?.isGroupSession === true ||
-      lineageEntry?.modeReason === 'group'
-    if (isKnownGroup) {
-      return buildEmpty('group_ephemeral', mode, modeReason ?? 'group')
+    if (preGov.isGroup) {
+      return buildEmpty('group_ephemeral', preAgentId, preGov.mode, preGov.modeReason ?? 'group')
     }
 
-    let committedSnapshot: string | undefined
-    if (liveSession) {
-      const liveEvents = readSessionEventsSafe(liveSession)
-      committedSnapshot = extractLatestCommittedMemorySnapshotFromEvents(
-        liveEvents,
-        liveSession.surface?.nodes,
-      )
-      if (committedSnapshot === undefined) {
-        const cached = frozenPromptCache.get(String(liveSession.id)) ?? frozenPromptCache.get(cleanSid)
-        if (cached !== undefined) {
-          committedSnapshot = cached.prompt
-        }
-      }
-    } else {
+    let coldObserved: ReadOnlyObservedSession | undefined
+    let coldConfirmedNotFound = false
+
+    if (!initialLive) {
       const sessionQuerySvc = (
         ctx as unknown as {
           get(k: 'sessionQuery'): {
+            inspectSession?<T>(id: SessionId, read: (session: Session) => T): Promise<T>
             observeSession?(
               id: SessionId,
             ): Promise<{
@@ -6803,57 +7040,120 @@ export function apply(ctx: Context, config: Config = {}): void {
           } | undefined
         }
       ).get('sessionQuery')
-      if (sessionQuerySvc?.observeSession) {
-        const candidateIds = trimmedSid === cleanSid ? [trimmedSid] : [trimmedSid, cleanSid]
-        for (const candidateId of candidateIds) {
-          let obs:
-            | {
-                header: Session['header']
-                events: readonly SessionEvent[]
-                [Symbol.dispose]?: () => void
-              }
-            | undefined
-          try {
-            obs = await sessionQuerySvc.observeSession(candidateId as SessionId)
-          } catch {
-            obs = undefined
-          }
-          if (!obs) continue
-          try {
-            if (obs.header?.origin === 'subagent') {
-              return buildEmpty('committed')
-            }
-            if (isGroupHeaderOrEvents(obs.header, obs.events)) {
-              return buildEmpty('group_ephemeral', mode, modeReason ?? 'group')
-            }
-            const logMeta = extractSessionLogGovernanceMeta(obs.events, 0)
-            if (logMeta?.mode === 'incognito') {
-              return buildEmpty('incognito', 'incognito', logMeta.modeReason ?? modeReason)
-            }
-            if (logMeta?.mode) {
-              mode = logMeta.mode
-              modeReason = logMeta.modeReason ?? modeReason
-            }
-            if (!explicitAgentId && logMeta?.agentId) {
-              try {
-                agentId = assertSafeAgentSlug(logMeta.agentId)
-              } catch {
-                // Ignore malformed historical agent slug
-              }
-            }
-            committedSnapshot = extractLatestCommittedMemorySnapshotFromEvents(obs.events)
+
+      const hasInspect = typeof sessionQuerySvc?.inspectSession === 'function'
+      const hasObserve = typeof sessionQuerySvc?.observeSession === 'function'
+      if (!hasInspect && !hasObserve) {
+        // Without `sessionQuery`, we cannot verify whether a non-live session is an unloaded subagent,
+        // incognito session, or started session — never leak foreground partner preview.
+        return buildEmpty('committed', preAgentId, preGov.mode, preGov.modeReason)
+      }
+
+      const candidateIds = trimmedSid === cleanSid ? [trimmedSid] : [trimmedSid, cleanSid]
+      let notFoundCount = 0
+      let readFailure: unknown
+
+      for (const candidateId of candidateIds) {
+        try {
+          if (hasInspect) {
+            coldObserved = await sessionQuerySvc!.inspectSession!(
+              candidateId as SessionId,
+              coldSession => ({
+                header: coldSession.header,
+                events: readSessionEventsSafe(coldSession),
+                surfaceNodes: Array.isArray(coldSession.surface?.nodes)
+                  ? [...coldSession.surface.nodes]
+                  : undefined,
+                inheritedEventCount: Number(coldSession.inheritedEventCount ?? 0),
+              }),
+            )
             break
+          }
+          const obs = await sessionQuerySvc!.observeSession!(candidateId as SessionId)
+          try {
+            coldObserved = {
+              header: obs.header,
+              events: [...obs.events],
+              surfaceNodes: undefined,
+              inheritedEventCount: 0,
+            }
           } finally {
             obs[Symbol.dispose]?.()
           }
+          break
+        } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code)
+              : undefined
+          if (code === 'SESSION_QUERY_SESSION_NOT_FOUND' || code === 'session/not-found') {
+            notFoundCount += 1
+            continue
+          }
+          readFailure = err
+          break
         }
       }
-      if (committedSnapshot === undefined) {
-        const cached = frozenPromptCache.get(trimmedSid) ?? frozenPromptCache.get(cleanSid)
-        if (cached !== undefined) {
-          committedSnapshot = cached.prompt
-        }
+
+      if (!coldObserved && readFailure !== undefined) {
+        // Never swallow real cold-session read errors into a foreground partner preview!
+        throw readFailure instanceof Error
+          ? readFailure
+          : new Error('[apsis-memory] Failed to read cold session opening memory.')
       }
+      if (!coldObserved) {
+        coldConfirmedNotFound = notFoundCount === candidateIds.length
+      }
+    }
+
+    // Re-check live governance & global memory toggle AFTER any async `await` (`UX4-P1-03`)!
+    const liveAfterAwait =
+      initialLive ?? lookupLiveSession(trimmedSid) ?? lookupLiveSession(cleanSid)
+    const gov = inspectReadOnlyGovernance(liveAfterAwait, coldObserved)
+
+    const committedFromEvents = liveAfterAwait
+      ? extractLatestCommittedMemorySnapshotFromEvents(
+          gov.events,
+          Array.isArray(liveAfterAwait.surface?.nodes) ? liveAfterAwait.surface.nodes : undefined,
+        )
+      : coldObserved
+        ? extractLatestCommittedMemorySnapshotFromEvents(
+            coldObserved.events,
+            coldObserved.surfaceNodes,
+          )
+        : undefined
+
+    let committedSnapshot = committedFromEvents
+    if (committedSnapshot === undefined && (liveAfterAwait || coldObserved)) {
+      const cached =
+        (liveAfterAwait ? frozenPromptCache.get(String(liveAfterAwait.id)) : undefined) ??
+        frozenPromptCache.get(trimmedSid) ??
+        frozenPromptCache.get(cleanSid)
+      if (cached !== undefined) {
+        committedSnapshot = cached.prompt
+      }
+    }
+    if (committedSnapshot === undefined && gov.hasStartedTurns) {
+      committedSnapshot = ''
+    }
+
+    const agentId = resolveEffectiveAgentId(
+      gov.authoritativeAgentId,
+      committedSnapshot !== undefined || gov.hasStartedTurns,
+    )
+    const sharePublicFacts = isSharePublicFactsEnabled()
+
+    if (!isMemoryEnabled()) {
+      return buildEmpty('disabled', agentId, gov.mode, gov.modeReason)
+    }
+    if (gov.mode === 'incognito') {
+      return buildEmpty('incognito', agentId, 'incognito', gov.modeReason)
+    }
+    if (gov.isSubagent) {
+      return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
+    }
+    if (gov.isGroup) {
+      return buildEmpty('group_ephemeral', agentId, gov.mode, gov.modeReason ?? 'group')
     }
 
     if (committedSnapshot !== undefined) {
@@ -6862,8 +7162,8 @@ export function apply(ctx: Context, config: Config = {}): void {
         sessionId: trimmedSid,
         agentId,
         status: 'committed',
-        mode,
-        ...(modeReason ? { modeReason } : {}),
+        mode: gov.mode,
+        ...(gov.modeReason ? { modeReason: gov.modeReason } : {}),
         sharePublicFacts,
         coreMarkdown: parsed.coreMarkdown,
         coreLineCount: parsed.coreLineCount,
@@ -6871,6 +7171,12 @@ export function apply(ctx: Context, config: Config = {}): void {
         handoffEntries: parsed.handoffEntries,
         soloAwaySummary: parsed.soloAwaySummary,
       }
+    }
+
+    // Only genuinely unstarted foreground sessions (live blank session, cold blank session with 0 turns,
+    // or confirmed `SESSION_QUERY_SESSION_NOT_FOUND`) may assemble a read-only preview.
+    if (!liveAfterAwait && !coldObserved && !coldConfirmedNotFound) {
+      return buildEmpty('committed', agentId, gov.mode, gov.modeReason)
     }
 
     // Blank / unstarted foreground session: assemble a pure read-only preview via the exact same
@@ -6900,12 +7206,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       sharedFactsMarkdown: sharedMarkdown,
       coreMarkdown,
       handoffDoc,
-      currentSessionId: liveSession ? String(liveSession.id) : trimmedSid,
+      currentSessionId: liveAfterAwait ? String(liveAfterAwait.id) : trimmedSid,
       soloAwaySummary,
       maxCoreLines: 200,
       maxSharedItems: 12,
       includeUsageGuide: false,
-      sessionMode: mode === 'readonly' ? 'readonly' : 'write',
+      sessionMode: gov.mode === 'readonly' ? 'readonly' : 'write',
     })
     const parsedPreview = parseFrozenMemoryPromptSection(previewPrompt)
 
@@ -6913,8 +7219,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       sessionId: trimmedSid,
       agentId,
       status: 'preview',
-      mode,
-      ...(modeReason ? { modeReason } : {}),
+      mode: gov.mode,
+      ...(gov.modeReason ? { modeReason: gov.modeReason } : {}),
       sharePublicFacts,
       coreMarkdown: parsedPreview.coreMarkdown,
       coreLineCount: parsedPreview.coreLineCount,

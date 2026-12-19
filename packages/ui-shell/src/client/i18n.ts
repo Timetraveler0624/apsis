@@ -449,6 +449,10 @@ export const APSIS_SHELL_ZH = {
   'wing.guide.heading': '工具与面板',
   'wing.guide.subtitle': '点开一项作为新标签，可拖拽分栏同时查看',
   'wing.guide.empty': '暂无可用右侧栏工具',
+  'wing.guide.shellMenu': '选择终端 Shell',
+  'wing.guide.shellLoading': '正在探测可用 Shell…',
+  'wing.guide.shellEmpty': '未检测到可用 Shell',
+  'wing.guide.shellRetry': '加载失败，点击重试',
   'wing.expandDock': '展开为停靠工程栏',
   'wing.collapseFloat': '收起为悬浮信息卡',
   'wing.close': '收起右侧栏',
@@ -2101,6 +2105,8 @@ export const APSIS_SHELL_ZH = {
   'btw.card.copy': '复制',
   'btw.card.copied': '已复制',
   'btw.card.blankDisabled': '请先在主会话开始对话后再发起旁路追问',
+  'btw.card.subagentDisabled': '子代理会话不支持发起旁路追问',
+  'btw.card.groupDisabled': '群聊会话暂不支持发起旁路追问',
 
   // Step 5C: Right-Side Live Preview Canvas (Artifacts) & Inline Mermaid
   'artifact.tab.title': '画布预览',
@@ -2786,6 +2792,10 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'wing.guide.heading': 'Tools & panels',
   'wing.guide.subtitle': 'Open any tool in a tab or drag to split side by side',
   'wing.guide.empty': 'No right-panel tools available',
+  'wing.guide.shellMenu': 'Choose terminal shell',
+  'wing.guide.shellLoading': 'Detecting available shells…',
+  'wing.guide.shellEmpty': 'No shells found',
+  'wing.guide.shellRetry': 'Failed to load, click to retry',
   'wing.expandDock': 'Expand to docked engineering wing',
   'wing.collapseFloat': 'Return to floating info card',
   'wing.close': 'Collapse right panel',
@@ -4438,6 +4448,8 @@ export const APSIS_SHELL_EN: Readonly<Record<ApsisShellLocaleKey, string>> = {
   'btw.card.copy': 'Copy',
   'btw.card.copied': 'Copied',
   'btw.card.blankDisabled': 'Start a conversation in the main session before asking a side question',
+  'btw.card.subagentDisabled': 'Side questions are not available inside subagent sessions',
+  'btw.card.groupDisabled': 'Side questions are not available inside group chat sessions',
 
   // Step 5C: Right-Side Live Preview Canvas (Artifacts) & Inline Mermaid
   'artifact.tab.title': 'Canvas Preview',

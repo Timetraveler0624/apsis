@@ -280,7 +280,7 @@ export interface ApsisConversationWingProps {
   readonly memoryError?: string | null
   readonly onRetryLoadMemory?: () => void
   readonly onOpenFileDiff?: (file: WingChangedFileItem) => void
-  readonly onOpenArtifact?: (artifactId: string) => void
+  readonly onOpenArtifact?: (artifactId: string, item?: WingArtifactItem) => void
   readonly onOpenSubagent?: (sessionId: string, mode?: string) => void
   readonly onOpenMedia?: (item: WingMediaAttachmentItem) => void
   readonly canOpenMedia?: (item: WingMediaAttachmentItem) => boolean
@@ -429,6 +429,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
     return {
       ...data,
       memory: {
+        ...data.memory,
         recalled: activeRecalled,
         saved: activeSaved,
       },
@@ -961,7 +962,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                         type="button"
                         className={styles.rowBtn}
                         title={`${art.title} · ${t('wing.section.artifactsOpen')}`}
-                        onClick={() => onOpenArtifact(art.id)}
+                        onClick={() => onOpenArtifact(art.id, art)}
                       >
                         {inner}
                       </button>
@@ -1088,6 +1089,9 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
               </>
             )
 
+            const canOpenSubagent =
+              Boolean(onOpenSubagent) && item.mode !== 'external' && item.canOpen !== false
+
             return (
               <li
                 key={item.id}
@@ -1095,7 +1099,7 @@ export const ApsisConversationWing = memo(function ApsisConversationWing({
                 data-wing-subagent-id={item.sessionId}
                 data-wing-subagent-status={item.status}
               >
-                {onOpenSubagent ? (
+                {canOpenSubagent && onOpenSubagent ? (
                   <button
                     type="button"
                     className={styles.rowBtn}

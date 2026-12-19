@@ -2246,6 +2246,7 @@ body[data-apsis-root-active='true'] > :not(#root)[data-dockkit-tab-menu] {
   box-shadow: var(--apsis-shadow-float);
 }
 
+body[data-apsis-root-active='true'] > [data-menu-backing],
 body[data-apsis-root-active='true'] > :not(#root) [data-menu-backing],
 [data-apsis-root-shell] [data-menu-backing] {
   background: transparent;

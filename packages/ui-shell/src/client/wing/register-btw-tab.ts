@@ -1,20 +1,24 @@
-import { createElement, useMemo, type ReactNode } from 'react'
+import { createElement, useCallback, useMemo, useSyncExternalStore, type ReactNode } from 'react'
 import { APSIS_SHELL_LOCALE_NS, createShellTranslator, type ShellTranslate } from '../i18n.js'
 import {
+  clearAllBtwDrafts,
   getBtwBranchesForParent,
+  normalizeApsisSessionId,
   readApsisClients,
   registerBtwTabHost,
   useApsisStore,
   type ApsisServiceLookupLike,
 } from '../chat/apsis-stores.js'
-import { readLiveSessionBlank } from '../chat/register-btw-trigger.js'
+import { resolveBtwSessionEligibility } from '../chat/register-btw-trigger.js'
 import { ApsisBtwFloatingOverlay } from './ApsisBtwCard.js'
 import { ApsisBtwIcon } from './ApsisRightbarIcons.js'
-import type {
-  RightWingContextLike,
-  SidebarRightServiceLike,
-  SidebarRightTabsRegistryLike,
+import {
+  DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
+  type RightWingContextLike,
+  type SidebarRightServiceLike,
+  type SidebarRightTabsRegistryLike,
 } from './register-right-wing.js'
+import { pruneTabKindsFromPersistedSidebarLayouts } from './sidebar-layout-pruner.js'
 
 /** Stage 1 tab definition ID & Stage 2 keyed slot key for docked `/btw` side-question panel. */
 export const APSIS_BTW_TAB_ID = 'apsis-btw-tab'
@@ -35,6 +39,30 @@ export interface RegisterBtwTabOptions {
 export interface BtwTabControllerHandle {
   readonly dispose: () => void
   readonly openForSession: (parentSessionId: string) => void
+}
+
+const NOOP_UNSUBSCRIBE = () => {}
+const GET_UNDEFINED = () => undefined
+
+interface SessionsListObservableLike {
+  subscribe?(listener: () => void): () => void
+  getSnapshot?(): unknown
+}
+
+function resolveSessionsListObservable(
+  ctx: RightWingContextLike & ApsisServiceLookupLike,
+): SessionsListObservableLike | undefined {
+  if (typeof ctx.get !== 'function') return undefined
+  try {
+    const sessionsSvc = ctx.get('sessions') as { readonly list?: SessionsListObservableLike } | undefined
+    const list = sessionsSvc?.list
+    if (list && typeof list.subscribe === 'function' && typeof list.getSnapshot === 'function') {
+      return list
+    }
+  } catch {
+    // Ignore uninjected service errors.
+  }
+  return undefined
 }
 
 function resolveSidebarRightTabs(ctx: RightWingContextLike): SidebarRightTabsRegistryLike | undefined {
@@ -60,41 +88,59 @@ function resolveSidebarRightService(ctx: RightWingContextLike): SidebarRightServ
 }
 
 function closeAllBtwTabs(sidebarRight: SidebarRightServiceLike | undefined): void {
-  if (!sidebarRight) return
-  const mountedSession = sidebarRight.mounted?.getSnapshot()
-  const closedKeys = new Set<string>()
-  const tryClose = (sid: string | undefined, tabId: string): void => {
-    const key = `${sid ?? ''}:${tabId}`
-    if (closedKeys.has(key)) return
-    closedKeys.add(key)
-    try {
-      if (sid && typeof sidebarRight.closeIn === 'function') {
-        sidebarRight.closeIn(sid, tabId)
-        return
+  const knownSessions = new Set<string>()
+  if (sidebarRight) {
+    const mountedSession = sidebarRight.mounted?.getSnapshot()
+    if (mountedSession) knownSessions.add(mountedSession)
+    const closedKeys = new Set<string>()
+    const tryClose = (sid: string | undefined, tabId: string): void => {
+      if (sid) knownSessions.add(sid)
+      const key = `${sid ?? ''}:${tabId}`
+      if (closedKeys.has(key)) return
+      closedKeys.add(key)
+      try {
+        if (sid && typeof sidebarRight.closeIn === 'function') {
+          sidebarRight.closeIn(sid, tabId)
+          return
+        }
+        if (typeof sidebarRight.close === 'function' && (!sid || sid === mountedSession)) {
+          sidebarRight.close(tabId)
+        }
+      } catch {
+        // Ignore already-unmounted rightbar sessions
       }
-      if (typeof sidebarRight.close === 'function' && (!sid || sid === mountedSession)) {
-        sidebarRight.close(tabId)
+    }
+
+    for (const entry of sidebarRight.openTabs?.getSnapshot() ?? []) {
+      if (entry.kind === APSIS_BTW_TAB_KIND) {
+        tryClose(entry.sessionId, entry.tabId)
       }
-    } catch {
-      // Ignore already-unmounted rightbar sessions
+    }
+    if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
+      try {
+        for (const tab of sidebarRight.tabsIn(mountedSession)) {
+          if (tab.kind === APSIS_BTW_TAB_KIND) {
+            tryClose(mountedSession, tab.id)
+          }
+        }
+      } catch {
+        // Ignore un-adopted session
+      }
     }
   }
 
-  for (const entry of sidebarRight.openTabs?.getSnapshot() ?? []) {
-    if (entry.kind === APSIS_BTW_TAB_KIND) {
-      tryClose(entry.sessionId, entry.tabId)
+  // Also prune cold (non-adopted) persisted layouts so switching to Native UI leaves zero orphan tabs (`UX4-P2-09`).
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      pruneTabKindsFromPersistedSidebarLayouts(
+        window.localStorage,
+        [APSIS_BTW_TAB_KIND],
+        DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
+        knownSessions,
+      )
     }
-  }
-  if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
-    try {
-      for (const tab of sidebarRight.tabsIn(mountedSession)) {
-        if (tab.kind === APSIS_BTW_TAB_KIND) {
-          tryClose(mountedSession, tab.id)
-        }
-      }
-    } catch {
-      // Ignore un-adopted session
-    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
   }
 }
 
@@ -117,8 +163,19 @@ export function createBtwTabController(
   const disposers: Array<() => void> = []
   let disposed = false
 
-  const openForSession = (): void => {
+  const matchesMountedSession = (parentSessionId?: string): boolean => {
+    const targetNorm = normalizeApsisSessionId(parentSessionId)
+    if (!targetNorm) return true
+    const mountedRaw = sidebarRight?.mounted?.getSnapshot?.()
+    const mountedNorm = normalizeApsisSessionId(mountedRaw)
+    if (!mountedNorm) return true
+    return targetNorm === mountedNorm
+  }
+
+  const openForSession = (parentSessionId?: string): void => {
     if (disposed || !sidebarRight) return
+    // Guard against late async `/btw` completion opening the rightbar on a DIFFERENT session (`UX4-P2-05`).
+    if (!matchesMountedSession(parentSessionId)) return
     try {
       sidebarRight.openTab(APSIS_BTW_TAB_KIND)
     } catch {
@@ -126,8 +183,9 @@ export function createBtwTabController(
     }
   }
 
-  const toggleForSession = (): void => {
+  const toggleForSession = (parentSessionId?: string): void => {
     if (disposed || !sidebarRight) return
+    if (!matchesMountedSession(parentSessionId)) return
     try {
       const expanded = typeof sidebarRight.isExpanded === 'function' ? sidebarRight.isExpanded() : false
       const activeTab = typeof sidebarRight.active === 'function' ? sidebarRight.active() : undefined
@@ -143,8 +201,8 @@ export function createBtwTabController(
 
   disposers.push(
     registerBtwTabHost({
-      openTab: () => openForSession(),
-      toggleTab: () => toggleForSession(),
+      openTab: parentSessionId => openForSession(parentSessionId),
+      toggleTab: parentSessionId => toggleForSession(parentSessionId),
     }),
   )
 
@@ -172,12 +230,41 @@ export function createBtwTabController(
   const BtwTabBodySlot = (props?: BtwTabSlotRuntimeProps): ReactNode => {
     const t = resolveT(props?.t)
     const sessionId = props?.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? undefined
-    const btwClient = readApsisClients(ctx).btw
-    const isBlank = readLiveSessionBlank(ctx, sessionId)
+    const clients = readApsisClients(ctx)
+    const btwClient = clients.btw
+    const memorySnapshot = useApsisStore(clients.memory?.store)
+    const groupChatSnapshot = useApsisStore(clients.groupChat?.store)
+
+    // Subscribe reactively to DSH `sessions.list` so blank -> started flips immediately (`UX4-P2-08`).
+    const sessionsListObs = resolveSessionsListObservable(ctx)
+    const subscribeSessions = useCallback(
+      (listener: () => void) =>
+        sessionsListObs?.subscribe ? sessionsListObs.subscribe(listener) : NOOP_UNSUBSCRIBE,
+      [sessionsListObs],
+    )
+    const getSessionsSnap = useCallback(
+      () => (sessionsListObs?.getSnapshot ? sessionsListObs.getSnapshot() : GET_UNDEFINED()),
+      [sessionsListObs],
+    )
+    const sessionsListSnap = useSyncExternalStore(
+      subscribeSessions,
+      getSessionsSnap,
+      getSessionsSnap,
+    )
+
+    const eligibility = useMemo(() => {
+      void sessionsListSnap
+      return resolveBtwSessionEligibility(ctx, sessionId, {
+        memorySnapshot,
+        groupChatSnapshot,
+      })
+    }, [sessionId, sessionsListSnap, memorySnapshot, groupChatSnapshot])
+
     return createElement(ApsisBtwFloatingOverlay, {
       variant: 'docked',
       parentSessionId: sessionId,
-      parentSessionBlank: isBlank,
+      parentSessionBlank: eligibility.reason === 'blank',
+      parentIneligibleReason: eligibility.reason === 'ok' ? null : eligibility.reason,
       btwClient,
       onOpenPromotedSession: options.onOpenPromotedSession,
       t,
@@ -229,6 +316,7 @@ export function createBtwTabController(
     if (disposed) return
     disposed = true
     closeAllBtwTabs(sidebarRight)
+    clearAllBtwDrafts()
     for (let i = disposers.length - 1; i >= 0; i -= 1) {
       disposers[i]?.()
     }

@@ -1,0 +1,1602 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createShellTranslator } from '../src/client/i18n.js'
+import {
+  clearAllBtwDrafts,
+  openBtwCard,
+  resetBtwCardUiForTest,
+  type ApsisBtwBranchViewLike,
+  type ApsisBtwClientLike,
+  type ApsisBtwMessageItemLike,
+  type ApsisBtwSnapshotLike,
+  type ApsisMemoryClientLike,
+  type ApsisMemorySnapshotLike,
+  type ApsisServiceLookupLike,
+} from '../src/client/chat/apsis-stores.js'
+import { clearForgottenMemoryStoreForTest, recordForgottenMemory } from '../src/client/chat/forgotten-memory-store.js'
+import {
+  createBtwInputTriggerSource,
+  readLiveSessionGroupChat,
+  resolveBtwSessionEligibility,
+} from '../src/client/chat/register-btw-trigger.js'
+import { ArtifactCanvasTab } from '../src/client/artifacts/ArtifactCanvasTab.js'
+import {
+  createArtifactStore,
+  resolveSessionArtifactAssistantTexts,
+  scanArtifactsFromSources,
+} from '../src/client/artifacts/scanner.js'
+import { ApsisBtwCard, ApsisBtwFloatingOverlay } from '../src/client/wing/ApsisBtwCard.js'
+import { ApsisConversationWing } from '../src/client/wing/ApsisConversationWing.js'
+import { ApsisRightbarGuide } from '../src/client/wing/ApsisRightbarGuide.js'
+import { createBtwTabController, APSIS_BTW_TAB_ID } from '../src/client/wing/register-btw-tab.js'
+import {
+  APSIS_CONTEXT_TAB_ID,
+  buildSessionFileAddress,
+  createRightWingController,
+  type RightWingContextLike,
+  type SidebarRightServiceLike,
+} from '../src/client/wing/register-right-wing.js'
+import {
+  pruneTabKindsFromPersistedSidebarLayouts,
+  type SidebarLayoutStorageLike,
+} from '../src/client/wing/sidebar-layout-pruner.js'
+import {
+  aggregateContextMediaWithMeta,
+  aggregateSubagentsAndTasks,
+  EMPTY_WING_CONVERSATION_DATA,
+  extractChangedFilesFromDeliverables,
+  isTransientTempFilePath,
+} from '../src/client/wing/wing-model.js'
+
+const tZh = createShellTranslator('zh')
+
+function createMutableStore<T>(initial: T) {
+  let current = initial
+  const listeners = new Set<() => void>()
+  return {
+    getSnapshot: () => current,
+    subscribe: (fn: () => void) => {
+      listeners.add(fn)
+      return () => {
+        listeners.delete(fn)
+      }
+    },
+    set: (next: T) => {
+      current = next
+      for (const fn of [...listeners]) fn()
+    },
+  }
+}
+
+async function flushMicrotasks(rounds = 6): Promise<void> {
+  for (let i = 0; i < rounds; i += 1) {
+    await Promise.resolve()
+  }
+}
+
+interface FakeEvent {
+  type: string
+  bubbles: boolean
+  cancelable: boolean
+  defaultPrevented: boolean
+  propagationStopped: boolean
+  target: unknown
+  currentTarget: unknown
+  key: string
+  code: string
+  shiftKey: boolean
+  isComposing: boolean
+  preventDefault(): void
+  stopPropagation(): void
+}
+
+function createFakeEvent(
+  type: string,
+  init?: { bubbles?: boolean; cancelable?: boolean; key?: string; code?: string },
+): FakeEvent {
+  const evt: FakeEvent = {
+    type,
+    bubbles: init?.bubbles ?? false,
+    cancelable: init?.cancelable ?? false,
+    defaultPrevented: false,
+    propagationStopped: false,
+    target: null,
+    currentTarget: null,
+    key: init?.key ?? '',
+    code: init?.code ?? '',
+    shiftKey: false,
+    isComposing: false,
+    preventDefault() {
+      if (evt.cancelable) evt.defaultPrevented = true
+    },
+    stopPropagation() {
+      evt.propagationStopped = true
+    },
+  }
+  return evt
+}
+
+function createInteractiveDom() {
+  type Listener = { fn: (e: FakeEvent) => void; capture: boolean }
+  const winListeners = new Map<string, Set<(e: FakeEvent) => void>>()
+
+  function matchesSimple(el: FakeElement, selector: string): boolean {
+    const trimmed = selector.trim()
+    if (!trimmed) return false
+    const attrMatches = [...trimmed.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)]
+    const tagMatch = trimmed.match(/^[a-zA-Z0-9-]+/)
+    if (tagMatch && el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false
+    for (const m of attrMatches) {
+      const attrName = m[1]!
+      const expected = m[2]
+      if (!el.hasAttribute(attrName)) return false
+      if (expected !== undefined && el.getAttribute(attrName) !== expected) return false
+    }
+    return true
+  }
+
+  class FakeNode {
+    readonly nodeType: number
+    ownerDocument: FakeDocument | null
+    parentNode: FakeNode | null = null
+    childNodes: FakeNode[] = []
+    private listeners = new Map<string, Set<Listener>>()
+
+    constructor(nodeType: number, ownerDocument: FakeDocument | null) {
+      this.nodeType = nodeType
+      this.ownerDocument = ownerDocument
+    }
+
+    get parentElement(): FakeElement | null {
+      return this.parentNode instanceof FakeElement ? this.parentNode : null
+    }
+    get firstChild(): FakeNode | null {
+      return this.childNodes[0] ?? null
+    }
+    get lastChild(): FakeNode | null {
+      return this.childNodes[this.childNodes.length - 1] ?? null
+    }
+    get nextSibling(): FakeNode | null {
+      if (!this.parentNode) return null
+      const idx = this.parentNode.childNodes.indexOf(this)
+      return idx >= 0 ? (this.parentNode.childNodes[idx + 1] ?? null) : null
+    }
+    contains(target: unknown): boolean {
+      let cur = target as FakeNode | null
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentNode ?? null
+      }
+      return false
+    }
+    appendChild<T extends FakeNode>(child: T): T {
+      if (child.parentNode) child.parentNode.removeChild(child)
+      child.parentNode = this
+      this.childNodes.push(child)
+      return child
+    }
+    insertBefore<T extends FakeNode>(child: T, ref: FakeNode | null): T {
+      if (!ref) return this.appendChild(child)
+      if (child.parentNode) child.parentNode.removeChild(child)
+      const idx = this.childNodes.indexOf(ref)
+      child.parentNode = this
+      if (idx < 0) this.childNodes.push(child)
+      else this.childNodes.splice(idx, 0, child)
+      return child
+    }
+    removeChild<T extends FakeNode>(child: T): T {
+      const idx = this.childNodes.indexOf(child)
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1)
+        child.parentNode = null
+      }
+      return child
+    }
+    addEventListener(type: string, fn: (e: FakeEvent) => void, options?: boolean | { capture?: boolean }): void {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+      let set = this.listeners.get(type)
+      if (!set) {
+        set = new Set()
+        this.listeners.set(type, set)
+      }
+      for (const item of set) {
+        if (item.fn === fn && item.capture === capture) return
+      }
+      set.add({ fn, capture })
+    }
+    removeEventListener(type: string, fn: (e: FakeEvent) => void, options?: boolean | { capture?: boolean }): void {
+      const capture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+      const set = this.listeners.get(type)
+      if (!set) return
+      for (const item of [...set]) {
+        if (item.fn === fn && item.capture === capture) set.delete(item)
+      }
+    }
+    dispatchEvent(event: FakeEvent): boolean {
+      event.target = this
+      const path: FakeNode[] = []
+      let cur: FakeNode | null = this
+      while (cur) {
+        path.push(cur)
+        cur = cur.parentNode
+      }
+      for (let i = path.length - 1; i >= 0; i -= 1) {
+        const node = path[i]!
+        event.currentTarget = node
+        const set = node.listeners.get(event.type)
+        if (set) {
+          for (const item of [...set]) {
+            if (item.capture) item.fn(event)
+          }
+        }
+        if (event.propagationStopped) return !event.defaultPrevented
+      }
+      for (let i = 0; i < path.length; i += 1) {
+        const node = path[i]!
+        event.currentTarget = node
+        const set = node.listeners.get(event.type)
+        if (set) {
+          for (const item of [...set]) {
+            if (!item.capture) item.fn(event)
+          }
+        }
+        if (!event.bubbles || event.propagationStopped) break
+      }
+      return !event.defaultPrevented
+    }
+  }
+
+  class FakeText extends FakeNode {
+    nodeValue: string
+    constructor(text: string, doc: FakeDocument) {
+      super(3, doc)
+      this.nodeValue = text
+    }
+    get data(): string {
+      return this.nodeValue
+    }
+    set data(v: string) {
+      this.nodeValue = String(v)
+    }
+    get textContent(): string {
+      return this.nodeValue
+    }
+    set textContent(v: string) {
+      this.nodeValue = String(v)
+    }
+  }
+
+  class FakeElement extends FakeNode {
+    readonly tagName: string
+    readonly nodeName: string
+    readonly namespaceURI: string
+    readonly attributes = new Map<string, string>()
+    readonly style: Record<string, unknown> = {
+      setProperty() {},
+      removeProperty() {},
+      getPropertyValue: () => '',
+    }
+    private _value = ''
+    private _checked = false
+    private readonly ieListeners = new Map<string, Set<(e: FakeEvent & { propertyName?: string }) => void>>()
+    scrollTop = 0
+    scrollHeight = 100
+    clientHeight = 100
+    oninput: unknown = null
+    onchange: unknown = null
+
+    constructor(tagName: string, doc: FakeDocument, ns = 'http://www.w3.org/1999/xhtml') {
+      super(1, doc)
+      this.tagName = tagName.toUpperCase()
+      this.nodeName = this.tagName
+      this.namespaceURI = ns
+    }
+    attachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      let set = this.ieListeners.get(name)
+      if (!set) {
+        set = new Set()
+        this.ieListeners.set(name, set)
+      }
+      set.add(fn)
+    }
+    detachEvent(name: string, fn: (e: FakeEvent & { propertyName?: string }) => void): void {
+      this.ieListeners.get(name)?.delete(fn)
+    }
+    emitPropertyChange(propertyName: string): void {
+      const set = this.ieListeners.get('onpropertychange')
+      if (!set) return
+      const evt = Object.assign(createFakeEvent('propertychange', { bubbles: true }), {
+        propertyName,
+        target: this,
+      })
+      for (const fn of [...set]) fn(evt)
+    }
+    get id(): string {
+      return this.attributes.get('id') ?? ''
+    }
+    set id(v: string) {
+      this.attributes.set('id', String(v))
+    }
+    get className(): string {
+      return this.attributes.get('class') ?? ''
+    }
+    set className(v: string) {
+      this.attributes.set('class', String(v))
+    }
+    get value(): string {
+      return this._value
+    }
+    set value(v: string) {
+      this._value = String(v)
+      this.attributes.set('value', this._value)
+    }
+    get defaultValue(): string {
+      return this._value
+    }
+    set defaultValue(v: string) {
+      this._value = String(v)
+    }
+    get placeholder(): string {
+      return this.attributes.get('placeholder') ?? ''
+    }
+    set placeholder(v: string) {
+      this.attributes.set('placeholder', String(v))
+    }
+    get checked(): boolean {
+      return this._checked
+    }
+    set checked(v: boolean) {
+      this._checked = Boolean(v)
+    }
+    get disabled(): boolean {
+      return this.attributes.has('disabled')
+    }
+    set disabled(v: boolean) {
+      if (v) this.attributes.set('disabled', '')
+      else this.attributes.delete('disabled')
+    }
+    get textContent(): string {
+      return this.childNodes
+        .map(n => (n instanceof FakeText ? n.nodeValue : n instanceof FakeElement ? n.textContent : ''))
+        .join('')
+    }
+    set textContent(v: string) {
+      this.childNodes = []
+      if (v) this.appendChild(new FakeText(String(v), this.ownerDocument!))
+    }
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, String(value))
+      if (name === 'value') this._value = String(value)
+    }
+    getAttribute(name: string): string | null {
+      return this.attributes.get(name) ?? null
+    }
+    hasAttribute(name: string): boolean {
+      return this.attributes.has(name)
+    }
+    removeAttribute(name: string): void {
+      this.attributes.delete(name)
+    }
+    querySelectorAll(selector: string): FakeElement[] {
+      const result: FakeElement[] = []
+      const walk = (node: FakeNode) => {
+        for (const child of node.childNodes) {
+          if (child instanceof FakeElement) {
+            if (matchesSimple(child, selector)) result.push(child)
+            walk(child)
+          }
+        }
+      }
+      walk(this)
+      return result
+    }
+    querySelector(selector: string): FakeElement | null {
+      return this.querySelectorAll(selector)[0] ?? null
+    }
+    focus(): void {
+      if (this.ownerDocument) this.ownerDocument.activeElement = this
+      this.dispatchEvent(createFakeEvent('focusin', { bubbles: true }))
+    }
+    click(): void {
+      if (this.disabled) return
+      this.dispatchEvent(createFakeEvent('click', { bubbles: true, cancelable: true }))
+    }
+  }
+
+  class FakeDocument extends FakeNode {
+    readonly documentElement: FakeElement
+    readonly head: FakeElement
+    readonly body: FakeElement
+    activeElement: FakeElement | null = null
+    hidden = false
+    readonly defaultView: Record<string, unknown>
+
+    constructor() {
+      super(9, null)
+      this.ownerDocument = this
+      this.documentElement = new FakeElement('html', this)
+      this.head = new FakeElement('head', this)
+      this.body = new FakeElement('body', this)
+      this.documentElement.appendChild(this.head)
+      this.documentElement.appendChild(this.body)
+      this.appendChild(this.documentElement)
+      this.defaultView = {
+        document: this,
+        innerWidth: 1440,
+        innerHeight: 900,
+        Event: class {
+          readonly type: string
+          readonly bubbles: boolean
+          constructor(type: string, init?: { bubbles?: boolean }) {
+            this.type = type
+            this.bubbles = Boolean(init?.bubbles)
+          }
+        },
+        Node: FakeNode,
+        Element: FakeElement,
+        HTMLElement: FakeElement,
+        SVGElement: FakeElement,
+        HTMLInputElement: FakeElement,
+        HTMLSelectElement: FakeElement,
+        HTMLTextAreaElement: FakeElement,
+        HTMLIFrameElement: class HTMLIFrameElement {},
+        addEventListener: (type: string, fn: (e: FakeEvent) => void) => {
+          let set = winListeners.get(type)
+          if (!set) {
+            set = new Set()
+            winListeners.set(type, set)
+          }
+          set.add(fn)
+        },
+        removeEventListener: (type: string, fn: (e: FakeEvent) => void) => {
+          winListeners.get(type)?.delete(fn)
+        },
+        dispatchEvent: (evt: { type: string }) => {
+          const set = winListeners.get(evt.type)
+          if (set) {
+            for (const fn of [...set]) fn(createFakeEvent(evt.type))
+          }
+          return true
+        },
+      }
+    }
+
+    createElement(tag: string): FakeElement {
+      return new FakeElement(tag, this)
+    }
+    createElementNS(ns: string, tag: string): FakeElement {
+      return new FakeElement(tag, this, ns)
+    }
+    createTextNode(text: string): FakeText {
+      return new FakeText(text, this)
+    }
+    createComment(text: string): FakeText {
+      return new FakeText(text, this)
+    }
+  }
+
+  const doc = new FakeDocument()
+  const valueSetter = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value')!.set!
+  function changeInputValue(el: unknown, nextValue: string): void {
+    const fe = el as FakeElement
+    fe.focus()
+    const tracker = (fe as unknown as { _valueTracker?: { setValue(v: string): void } })._valueTracker
+    const prev = fe.value
+    valueSetter.call(fe, nextValue)
+    if (tracker) tracker.setValue(prev)
+    fe.emitPropertyChange('value')
+    fe.dispatchEvent(createFakeEvent('input', { bubbles: true, cancelable: true }))
+    fe.dispatchEvent(createFakeEvent('change', { bubbles: true, cancelable: true }))
+  }
+
+  return { doc, win: doc.defaultView, FakeElement, changeInputValue }
+}
+
+async function withDom(
+  run: (env: {
+    container: HTMLElement
+    root: Root
+    win: Window
+    doc: Document
+    changeInputValue: (el: unknown, nextValue: string) => void
+  }) => Promise<void> | void,
+): Promise<void> {
+  const env = createInteractiveDom()
+  const g = globalThis as Record<string, unknown>
+  const prevWin = g.window
+  const prevDoc = g.document
+  const prevAct = g.IS_REACT_ACT_ENVIRONMENT
+  const prevHTMLElement = g.HTMLElement
+  const prevElement = g.Element
+  const prevTextArea = g.HTMLTextAreaElement
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+
+  g.window = env.win
+  g.document = env.doc
+  g.IS_REACT_ACT_ENVIRONMENT = true
+  g.HTMLElement = env.FakeElement
+  g.Element = env.FakeElement
+  g.HTMLTextAreaElement = env.FakeElement
+
+  const container = env.doc.createElement('div')
+  env.doc.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  try {
+    await run({
+      container: container as unknown as HTMLElement,
+      root,
+      win: env.win as unknown as Window,
+      doc: env.doc as unknown as Document,
+      changeInputValue: env.changeInputValue,
+    })
+  } finally {
+    act(() => {
+      root.unmount()
+    })
+    g.window = prevWin
+    g.document = prevDoc
+    g.IS_REACT_ACT_ENVIRONMENT = prevAct
+    g.HTMLElement = prevHTMLElement
+    g.Element = prevElement
+    g.HTMLTextAreaElement = prevTextArea
+    if (prevNav) {
+      Object.defineProperty(globalThis, 'navigator', prevNav)
+    }
+  }
+}
+
+function createMemoryStorage(initial: Record<string, string> = {}): SidebarLayoutStorageLike & {
+  readonly data: Map<string, string>
+} {
+  const data = new Map<string, string>(Object.entries(initial))
+  return {
+    data,
+    get length() {
+      return data.size
+    },
+    key(index: number) {
+      return Array.from(data.keys())[index] ?? null
+    },
+    getItem(key: string) {
+      return data.has(key) ? data.get(key)! : null
+    },
+    setItem(key: string, value: string) {
+      data.set(key, value)
+    },
+    removeItem(key: string) {
+      data.delete(key)
+    },
+  }
+}
+
+afterEach(() => {
+  resetBtwCardUiForTest()
+  clearAllBtwDrafts()
+  clearForgottenMemoryStoreForTest()
+})
+
+describe('UX-4 Codex Review Regressions · Memory, Wing & Lifecycle', () => {
+  it('UX4-P1-03 & UX4-P2-03: masks stale opening memory immediately on incognito/disabled and refreshes on system/message commit', async () => {
+    const memoryStore = createMutableStore<ApsisMemorySnapshotLike | null>({
+      enabled: true,
+      revision: 1,
+      defaultAgentId: 'liora',
+      sharePublicFacts: true,
+      sessionModes: { s_live: 'write' },
+      sessionAgents: { s_live: 'liora' },
+    })
+    const eventSource = createMutableStore<{ readonly events: readonly Record<string, unknown>[] }>({
+      events: [],
+    })
+
+    let fetchCount = 0
+    let resolvePending: ((val: unknown) => void) | null = null
+    const getSessionOpeningMemory = vi.fn(async () => {
+      fetchCount += 1
+      if (fetchCount === 1) {
+        return {
+          sessionId: 's_live',
+          agentId: 'liora',
+          status: 'preview' as const,
+          mode: 'write' as const,
+          sharePublicFacts: true,
+          coreMarkdown: '- 洛洛的私密核心预览',
+          coreLineCount: 1,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }
+      if (fetchCount === 2) {
+        return {
+          sessionId: 's_live',
+          agentId: 'liora',
+          status: 'committed' as const,
+          mode: 'write' as const,
+          sharePublicFacts: true,
+          coreMarkdown: '- 首轮已冻结的核心记忆',
+          coreLineCount: 1,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }
+      return await new Promise(resolve => {
+        resolvePending = resolve
+      })
+    })
+
+    const memoryClient: ApsisMemoryClientLike = {
+      store: memoryStore,
+      getSessionOpeningMemory: getSessionOpeningMemory as never,
+      listSessionItems: vi.fn(async () => []),
+    }
+
+    let registeredTabComponent: ((props: Record<string, unknown>) => unknown) | null = null
+    const ctx: RightWingContextLike = {
+      slots: {
+        register(opts, comp) {
+          if (opts.name === 'sidebar.right.pane.tab' && opts.key === APSIS_CONTEXT_TAB_ID) {
+            registeredTabComponent = comp as unknown as (props: Record<string, unknown>) => unknown
+          }
+          return () => {}
+        },
+      },
+      get(key: string) {
+        if (key === 'apsisMemoryClient') return memoryClient
+        if (key === 'sessions') {
+          return {
+            binding: () => ({ eventSource }),
+          }
+        }
+        return undefined
+      },
+    }
+
+    const ctrl = createRightWingController(ctx, { storage: null })
+    expect(registeredTabComponent).not.toBeNull()
+
+    try {
+      await withDom(async ({ container, root }) => {
+        await act(async () => {
+          root.render(
+            createElement(registeredTabComponent! as never, {
+              sessionId: 's_live',
+              t: tZh,
+            }),
+          )
+          await flushMicrotasks()
+        })
+
+        // Expand opening disclosure -> shows preview body
+        const toggle = container.querySelector('[data-wing-opening-toggle="true"]') as HTMLButtonElement | null
+        expect(toggle).not.toBeNull()
+        act(() => {
+          toggle?.click()
+        })
+        expect(container.textContent).toContain('洛洛的私密核心预览')
+        expect(fetchCount).toBe(1)
+
+        // UX4-P2-03: commit a `system/message` without bumping memory revision -> refreshes immediately
+        await act(async () => {
+          eventSource.set({
+            events: [
+              {
+                seq: 1,
+                type: 'system/message',
+                data: { message: { role: 'system', content: [{ type: 'text', text: '<apsis-memory-snapshot>...</apsis-memory-snapshot>' }] } },
+              },
+            ],
+          })
+          await flushMicrotasks()
+        })
+        expect(fetchCount).toBe(2)
+        expect(container.textContent).toContain('首轮已冻结的核心记忆')
+
+        // UX4-P1-03: switch to incognito -> stale body is synchronously masked immediately (zero leak)
+        await act(async () => {
+          memoryStore.set({
+            enabled: true,
+            revision: 2,
+            defaultAgentId: 'liora',
+            sharePublicFacts: true,
+            sessionModes: { s_live: 'incognito' },
+            sessionAgents: { s_live: 'liora' },
+          })
+          await flushMicrotasks()
+        })
+        expect(container.textContent).not.toContain('首轮已冻结的核心记忆')
+        expect(container.textContent).not.toContain('洛洛的私密核心预览')
+
+        // Switch globally disabled -> still masked
+        await act(async () => {
+          memoryStore.set({
+            enabled: false,
+            revision: 3,
+            defaultAgentId: 'liora',
+            sharePublicFacts: true,
+            sessionModes: { s_live: 'write' },
+            sessionAgents: { s_live: 'liora' },
+          })
+          await flushMicrotasks()
+        })
+        expect(container.textContent).not.toContain('首轮已冻结的核心记忆')
+        resolvePending?.(null)
+      })
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-P2-04: forgetting a recalled memory preserves the opening static memory snapshot', async () => {
+    await withDom(async ({ container, root }) => {
+      const data = {
+        ...EMPTY_WING_CONVERSATION_DATA,
+        memory: {
+          opening: {
+            sessionId: 's_forget',
+            agentId: 'liora',
+            status: 'committed' as const,
+            mode: 'write' as const,
+            coreMarkdown: '- 保持可见的核心记忆',
+            coreLineCount: 1,
+            sharedFacts: [],
+            handoffEntries: [],
+            soloAwaySummary: null,
+          },
+          recalled: [
+            {
+              itemId: 'm_rec_1',
+              text: '临时被遗忘的召回条目',
+              sourceKind: 'session' as const,
+              category: 'facts_and_prefs' as const,
+              recallCount: 1,
+              agentId: 'liora',
+              categoryExplicit: true,
+              hasPreviewText: true,
+            },
+          ],
+          saved: [],
+        },
+      }
+
+      act(() => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            sessionId: 's_forget',
+            data,
+            expandedSections: { memory: true },
+            t: tZh,
+          }),
+        )
+      })
+
+      act(() => {
+        recordForgottenMemory({
+          agentId: 'liora',
+          category: 'facts_and_prefs',
+          itemId: 'm_rec_1',
+          text: '临时被遗忘的召回条目',
+        })
+      })
+
+      expect(container.textContent).not.toContain('临时被遗忘的召回条目')
+      const openingToggle = container.querySelector('[data-wing-opening-toggle="true"]') as HTMLButtonElement | null
+      expect(openingToggle).not.toBeNull()
+      act(() => {
+        openingToggle?.click()
+      })
+      expect(container.textContent).toContain('保持可见的核心记忆')
+    })
+  })
+
+  it('UX4-P2-09: prunes cold persisted Apsis tabs from localStorage while preserving native tabs and valid split/float invariants', () => {
+    const storage = createMemoryStorage({
+      // 1. Session with ONLY apsis-context -> key removed completely
+      'dsh.sidebar-right.v1.s_only_apsis': JSON.stringify({
+        bySession: {
+          s_only_apsis: {
+            layout: {
+              nodes: {
+                pane1: { kind: 'pane', id: 'pane1', host: 'dock', tabs: ['tab1'], activeTabId: 'tab1' },
+              },
+              tabs: {
+                tab1: { id: 'tab1', kind: 'apsis-context', contentId: 'apsis-context', title: '这段对话' },
+              },
+              rootId: 'pane1',
+              floats: [],
+              activePaneId: 'pane1',
+              expanded: true,
+              mode: 'push',
+            },
+            minted: 1,
+          },
+        },
+      }),
+      // 2. Split session with apsis-btw on left, native terminal on right, plus floating apsis-artifact
+      'dsh.sidebar-right.v1.s_mixed_split': JSON.stringify({
+        bySession: {
+          s_mixed_split: {
+            layout: {
+              nodes: {
+                split1: { kind: 'split', id: 'split1', axis: 'row', children: ['pane1', 'pane2'], sizes: [0.5, 0.5] },
+                pane1: { kind: 'pane', id: 'pane1', host: 'dock', tabs: ['tab1'], activeTabId: 'tab1' },
+                pane2: { kind: 'pane', id: 'pane2', host: 'dock', tabs: ['tab2'], activeTabId: 'tab2' },
+                float1: {
+                  kind: 'pane',
+                  id: 'float1',
+                  host: 'float',
+                  tabs: ['tab3'],
+                  activeTabId: 'tab3',
+                  rect: { x: 10, y: 10, width: 320, height: 240 },
+                },
+              },
+              tabs: {
+                tab1: { id: 'tab1', kind: 'apsis-btw', contentId: 'apsis-btw', title: '旁路追问' },
+                tab2: { id: 'tab2', kind: 'terminal', contentId: 'term1', title: 'Terminal' },
+                tab3: { id: 'tab3', kind: 'apsis-artifact', contentId: 'art1', title: 'Artifacts' },
+              },
+              rootId: 'split1',
+              floats: ['float1'],
+              activePaneId: 'pane1',
+              expanded: true,
+              mode: 'push',
+            },
+            minted: 3,
+          },
+        },
+      }),
+    })
+
+    const count = pruneTabKindsFromPersistedSidebarLayouts(storage, [
+      'apsis-context',
+      'apsis-btw',
+      'apsis-artifact',
+    ])
+    expect(count).toBe(2)
+    expect(storage.getItem('dsh.sidebar-right.v1.s_only_apsis')).toBeNull()
+
+    const mixedRaw = storage.getItem('dsh.sidebar-right.v1.s_mixed_split')
+    expect(mixedRaw).not.toBeNull()
+    const mixed = JSON.parse(mixedRaw!).bySession.s_mixed_split.layout
+    expect(mixed.rootId).toBe('pane2')
+    expect(mixed.activePaneId).toBe('pane2')
+    expect(mixed.floats).toEqual([])
+    expect(Object.keys(mixed.nodes)).toEqual(['pane2'])
+    expect(Object.keys(mixed.tabs)).toEqual(['tab2'])
+    expect(mixed.nodes.pane2.activeTabId).toBe('tab2')
+  })
+
+  it('UX4-P2-10: permanently retires initial-guide auto-replacement once a user opens another tool tab first', async () => {
+    const mountedStore = createMutableStore<string | undefined>('s_1360')
+    const openTabsStore = createMutableStore<readonly { sessionId: string; tabId: string; kind: string }[]>([])
+    const openTabSpy = vi.fn()
+    let expanded = false
+
+    const sidebarRight: SidebarRightServiceLike = {
+      mounted: mountedStore,
+      openTabs: openTabsStore,
+      tabsIn: sid =>
+        openTabsStore
+          .getSnapshot()
+          .filter(t => t.sessionId === sid)
+          .map(t => ({ id: t.tabId, kind: t.kind })),
+      openTab: openTabSpy,
+      isExpanded: () => expanded,
+    }
+    const ctx: RightWingContextLike = {
+      slots: { register: () => () => {} },
+      sidebarRight,
+    }
+
+    const ctrl = createRightWingController(ctx, {
+      getViewportWidth: () => 1360,
+      storage: createMemoryStorage(),
+    })
+
+    try {
+      // Step 1: User opens Terminal directly -> retires initial-guide eligibility
+      expanded = true
+      openTabsStore.set([{ sessionId: 's_1360', tabId: 'tab1', kind: 'terminal' }])
+      await flushMicrotasks()
+
+      // Step 2: User clicks `+` to open Guide alongside Terminal
+      openTabsStore.set([
+        { sessionId: 's_1360', tabId: 'tab1', kind: 'terminal' },
+        { sessionId: 's_1360', tabId: 'tab2', kind: 'guide' },
+      ])
+      await flushMicrotasks()
+
+      // Step 3: User closes Terminal, leaving only their explicitly opened Guide
+      openTabsStore.set([{ sessionId: 's_1360', tabId: 'tab2', kind: 'guide' }])
+      await flushMicrotasks()
+
+      expect(openTabSpy).not.toHaveBeenCalled()
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-P2-11: ApsisRightbarGuide preserves Terminal multi-shell picker and yields to unknown third-party guide.entry providers', async () => {
+    const selectShell = vi.fn()
+    const onOpenWithShell = vi.fn()
+    const onOpenKind = vi.fn()
+    const guideEntries = [
+      { id: 'new', kind: 'terminal', order: 20, title: () => '终端', description: () => '打开终端' },
+    ] as const
+    const registry = {
+      guide: () => guideEntries,
+      subscribe: () => () => {},
+    }
+
+    await withDom(async ({ container, root }) => {
+      act(() => {
+        root.render(
+          createElement(ApsisRightbarGuide, {
+            registry,
+            onOpenKind,
+            terminalShells: {
+              loadShells: async () => ({
+                selectedShell: 'pwsh.exe',
+                shells: [
+                  { path: 'pwsh.exe', name: 'PowerShell' },
+                  { path: 'cmd.exe', name: 'Command Prompt' },
+                ],
+              }),
+              selectShell,
+              onOpenWithShell,
+            },
+            t: tZh,
+          }),
+        )
+      })
+
+      const trigger = container.querySelector('[data-apsis-guide-shell-trigger="terminal"]') as HTMLButtonElement | null
+      expect(trigger).not.toBeNull()
+      await act(async () => {
+        trigger?.click()
+        await flushMicrotasks()
+      })
+
+      const cmdOption = container.querySelector('[data-apsis-guide-shell-option="cmd.exe"]') as HTMLButtonElement | null
+      expect(cmdOption).not.toBeNull()
+      act(() => {
+        cmdOption?.click()
+      })
+
+      expect(selectShell).toHaveBeenCalledWith('cmd.exe')
+      expect(onOpenWithShell).toHaveBeenCalledWith('cmd.exe')
+    })
+
+    // Third-party guide.entry provider check -> `select()` yields cleanly (`false`)
+    let capturedSelect: (() => boolean) | undefined
+    const ctxThirdParty: RightWingContextLike = {
+      slots: {
+        register(opts) {
+          if (opts.name === 'sidebar.right.tab.guide') {
+            capturedSelect = opts.select as (() => boolean) | undefined
+          }
+          return () => {}
+        },
+        entriesOfSlot(slotName) {
+          if (slotName === 'sidebar.right.tab.guide.entry') {
+            return [{ options: { key: '@third-party/custom-guide-plugin' } }]
+          }
+          return []
+        },
+      },
+    }
+    const ctrl = createRightWingController(ctxThirdParty, { storage: null })
+    try {
+      expect(capturedSelect?.()).toBe(false)
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-P2-12 & UX4-P2-13: excludes normal forks & /btw from subagents, defaults missing mode to unknown, and renders external subagents non-clickable', async () => {
+    const items = aggregateSubagentsAndTasks({
+      sessionId: 's_main',
+      subagentCatalog: [
+        { id: 's_ext_1', name: 'External Codex', mode: 'external' },
+      ],
+      sessions: [
+        { id: 's_fork_1', parentId: 's_main', origin: 'foreground', title: 'Normal Fork' },
+        { id: 's_btw_1', parentId: 's_main', title: 'Side Question' },
+        { id: 's_real_sub', parentId: 's_main', origin: 'subagent', title: 'Continuable Helper' },
+      ],
+    })
+
+    expect(items.map(i => (i.kind === 'subagent' ? i.sessionId : i.id))).toEqual([
+      's_ext_1',
+      's_real_sub',
+    ])
+    const realSub = items.find(i => i.kind === 'subagent' && i.sessionId === 's_real_sub')
+    expect(realSub?.kind === 'subagent' && realSub.mode).toBe('unknown')
+    const extSub = items.find(i => i.kind === 'subagent' && i.sessionId === 's_ext_1')
+    expect(extSub?.kind === 'subagent' && extSub.canOpen).toBe(false)
+
+    // External subagent renders static non-clickable row inside Wing
+    const openSubSpy = vi.fn()
+    await withDom(async ({ container, root }) => {
+      act(() => {
+        root.render(
+          createElement(ApsisConversationWing, {
+            sessionId: 's_main',
+            data: {
+              ...EMPTY_WING_CONVERSATION_DATA,
+              subagents: items,
+            },
+            expandedSections: { subagents: true },
+            onOpenSubagent: openSubSpy,
+            t: tZh,
+          }),
+        )
+      })
+
+      const extRow = container.querySelector('[data-wing-subagent-id="s_ext_1"]')
+      expect(extRow).not.toBeNull()
+      expect(extRow?.querySelector('button')).toBeNull()
+      const realBtn = container
+        .querySelector('[data-wing-subagent-id="s_real_sub"]')
+        ?.querySelector('button') as HTMLButtonElement | null
+      expect(realBtn).not.toBeNull()
+      act(() => {
+        realBtn?.click()
+      })
+      expect(openSubSpy).toHaveBeenCalledWith('s_real_sub', 'unknown')
+    })
+  })
+
+  it('UX4-P2-14: keeps Right-Wing and Artifact Canvas version numbering identical after turn-version restore (0:0 recovery event)', async () => {
+    const htmlV1 = '```html title="Card"\n<div>v1</div>\n```'
+    const htmlV2 = '```html title="Card"\n<div>v2</div>\n```'
+    const svgV1 = '```svg title="Logo"\n<svg><circle r="8"/></svg>\n```'
+
+    // Raw event source includes the `turn: 0, step: 0` sentinel recovery event appended on turn-version restore
+    const eventSourceSnap = {
+      events: [
+        { seq: 1, type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: htmlV1 }] } } },
+        { seq: 2, type: 'assistant/message', data: { turn: 2, step: 1, message: { content: [{ type: 'text', text: htmlV2 }] } } },
+        { seq: 3, type: 'assistant/message', data: { turn: 3, step: 1, message: { content: [{ type: 'text', text: svgV1 }] } } },
+        { seq: 4, type: 'assistant/message', data: { turn: 0, step: 0, message: { content: [{ type: 'text', text: htmlV1 }] } } },
+      ],
+    }
+    const chatSnap = {
+      nodes: [
+        { kind: 'assistant-step', data: { text: htmlV1 } },
+        { kind: 'assistant-step', data: { text: htmlV2 } },
+        { kind: 'assistant-step', data: { text: svgV1 } },
+      ],
+    }
+
+    const fromEventsOnly = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(undefined, eventSourceSnap))
+    const fromChatPreferred = scanArtifactsFromSources(resolveSessionArtifactAssistantTexts(chatSnap, eventSourceSnap))
+
+    expect(fromEventsOnly.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id }))).toEqual(
+      fromChatPreferred.groups.map(g => ({ key: g.groupKey, count: g.versions.length, latestId: g.latest.id })),
+    )
+    expect(fromEventsOnly.groups[0]!.versions).toHaveLength(2)
+
+    // Clicking HTML Card in Wing opens HTML Card (NOT falling back to SVG Logo!) in ArtifactCanvasTab
+    const store = createArtifactStore()
+    const htmlGroup = fromEventsOnly.groups[0]!
+    store.selectArtifact('s_art', {
+      artifactId: htmlGroup.latest.id,
+      groupKey: htmlGroup.groupKey,
+    })
+
+    await withDom(async ({ container, root }) => {
+      act(() => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_art',
+            groups: fromChatPreferred.groups,
+            entries: fromChatPreferred.entries,
+            store,
+            t: tZh,
+          }),
+        )
+      })
+      const selectTrigger = container.querySelector('[data-apsis-artifact-select="group"]')
+      expect(selectTrigger?.textContent).toContain('Card')
+      expect(selectTrigger?.textContent).not.toContain('Logo')
+    })
+  })
+
+  it('UX4-P2-15, UX4-P2-16, UX4-P3-03, UX4-P3-04 & UX4-P3-05: preserves real user DSH ImageBlock attachments, real temp-named repo paths, whitespace filenames, iframe dropdown close, and body > [data-menu-backing]', async () => {
+    // UX4-P2-15: real DSH `ImageBlock` carrying `block.attachment` ref is preserved (both raw events
+    // and `UserMessageNode`), while both raw `tool/result` AND `ChatSnapshot.legacy.nodes` `ToolResultNode`
+    // (`kind: 'tool-result'`, `callId`) anonymous browser screenshots collapse cleanly.
+    const mediaRes = aggregateContextMediaWithMeta([
+      {
+        type: 'user/message',
+        seq: 1,
+        data: {
+          message: {
+            content: [
+              {
+                type: 'image',
+                attachment: {
+                  attachmentId: 'att_sha_1',
+                  mediaType: 'image/png',
+                  bytes: 4096,
+                  width: 640,
+                  height: 480,
+                  name: 'upload.png',
+                },
+              },
+            ],
+          },
+        },
+      },
+      {
+        kind: 'user',
+        seq: 2,
+        source: { kind: 'user' },
+        content: [
+          {
+            type: 'image',
+            attachment: {
+              attachmentId: 'att_user_paste_1',
+              mediaType: 'image/png',
+              bytes: 3120,
+              width: 400,
+              height: 300,
+            },
+          },
+        ],
+      } as unknown as Record<string, unknown>,
+      {
+        type: 'tool/result',
+        seq: 3,
+        data: {
+          content: [{ type: 'image', attachment: { attachmentId: 'att_shot_1', mediaType: 'image/png', bytes: 2048 } }],
+        },
+      },
+      {
+        kind: 'tool-result',
+        seq: 4,
+        callId: 'call_browser_shot_1',
+        name: 'browser',
+        content: [
+          { type: 'text', text: '{"ok":true,"action":"screenshot"}' },
+          {
+            type: 'image',
+            attachment: {
+              attachmentId: 'sha256:browser_jpeg_1',
+              mediaType: 'image/jpeg',
+              bytes: 94592,
+              width: 1280,
+              height: 800,
+            },
+          },
+        ],
+      } as unknown as Record<string, unknown>,
+    ])
+    expect(mediaRes.items).toHaveLength(2)
+    expect(mediaRes.items[0]!.name).toBe('upload.png')
+    expect(mediaRes.items[0]!.sizeBytes).toBe(4096)
+    expect(mediaRes.items[1]!.id).toBe('att_user_paste_1')
+    expect(mediaRes.items[1]!.sizeBytes).toBe(3120)
+    expect(mediaRes.collapsedToolScreenshotCount).toBe(2)
+
+    // UX4-P2-16: relative repo paths & active workspace `/tmp/worktree` & authoritative ChangesSummary survive
+    expect(isTransientTempFilePath('src/windows/temp/a.ts')).toBe(false)
+    expect(isTransientTempFilePath('/tmp/worktree/src/index.ts', '/tmp/worktree')).toBe(false)
+    expect(isTransientTempFilePath('/tmp/scratch.html', '/home/user/repo')).toBe(true)
+
+    const changes = extractChangedFilesFromDeliverables({
+      workspaceCwd: '/tmp/worktree',
+      events: [
+        {
+          type: 'workspace/changes',
+          seq: 10,
+          data: {
+            turn: 1,
+            files: [{ path: '/tmp/other/changed.ts', display: '/tmp/other/changed.ts', added: 2, deleted: 0 }],
+          },
+        },
+        {
+          type: 'deliverables/presented',
+          seq: 11,
+          data: {
+            turn: 1,
+            files: [
+              { path: 'src/windows/temp/a.ts' },
+              { path: '/tmp/worktree/src/index.ts' },
+              { path: '/tmp/unrelated-scratch.png' },
+            ],
+          },
+        },
+      ],
+    })
+    expect(changes.map(c => c.path)).toEqual([
+      '/tmp/other/changed.ts',
+      'src/windows/temp/a.ts',
+      '/tmp/worktree/src/index.ts',
+    ])
+
+    // UX4-P3-05: leading/trailing filename whitespace is preserved when encoding session file addresses
+    expect(buildSessionFileAddress('s_1', ' intro.md')).toBe(
+      'dsh-resource://file/session/s_1/%20intro.md',
+    )
+
+    // UX4-P3-04: direct child selector for macOS body > [data-menu-backing] exists in host-overrides.css
+    const cssText = readFileSync(
+      resolve(__dirname, '../src/client/theme/host-overrides.css'),
+      'utf8',
+    )
+    expect(cssText).toContain("body[data-apsis-root-active='true'] > [data-menu-backing]")
+
+    // UX4-P3-03: Artifact select menu closes when window blurs (e.g. clicking inside sandboxed iframe)
+    const store = createArtifactStore()
+    const scanned = scanArtifactsFromSources([
+      '```html title="A"\n<div>A</div>\n```\n```svg title="B"\n<svg></svg>\n```',
+    ])
+    await withDom(async ({ container, root, win }) => {
+      act(() => {
+        root.render(
+          createElement(ArtifactCanvasTab, {
+            sessionId: 's_blur',
+            groups: scanned.groups,
+            entries: scanned.entries,
+            store,
+            t: tZh,
+          }),
+        )
+      })
+      const trigger = container.querySelector('[data-apsis-artifact-select="group"]') as HTMLButtonElement | null
+      act(() => {
+        trigger?.click()
+      })
+      expect(container.querySelector('[data-apsis-artifact-menu="group"]')).not.toBeNull()
+      act(() => {
+        win.dispatchEvent(new win.Event('blur'))
+      })
+      expect(container.querySelector('[data-apsis-artifact-menu="group"]')).toBeNull()
+    })
+  })
+})
+
+describe('UX-4 Codex Review Regressions · /btw State Machine & Polish', () => {
+  const makeBranch = (id: string, title: string): ApsisBtwBranchViewLike => ({
+    sessionId: id,
+    parentSessionId: 's_parent_a',
+    title,
+    agentId: 'liora',
+    memoryMode: 'readonly',
+    promoted: false,
+    forkedAtSeq: 2,
+    inheritedEventCount: 2,
+    running: false,
+    messageCount: 1,
+    streamRevision: 1,
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_000,
+  })
+
+  it('UX4-P2-05: late /btw open for session A never pops open the rightbar on session B', () => {
+    const mountedStore = createMutableStore<string | undefined>('s_parent_b')
+    const openTabSpy = vi.fn()
+    const ctx: RightWingContextLike & ApsisServiceLookupLike = {
+      slots: { register: () => () => {} },
+      sidebarRight: {
+        mounted: mountedStore,
+        openTab: openTabSpy,
+      },
+    }
+    const ctrl = createBtwTabController(ctx)
+    try {
+      openBtwCard('s_parent_a', 'btw_a1')
+      expect(openTabSpy).not.toHaveBeenCalled()
+
+      // When mounted session IS s_parent_a, it opens normally
+      mountedStore.set('s_parent_a')
+      openBtwCard('s_parent_a', 'btw_a2')
+      expect(openTabSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-P2-06 & UX4-P2-07: preserves drafts across unmount/remount, keeps draft on create failure, and prevents late create from overriding user selection', async () => {
+    const branchA = makeBranch('btw_a', 'Branch A')
+    const branchB = makeBranch('btw_b', 'Branch B')
+    const branchC = makeBranch('btw_c', 'Branch C')
+    const btwStore = createMutableStore<ApsisBtwSnapshotLike | null>({
+      revision: 1,
+      branches: [branchA, branchB],
+      hiddenSessionIds: ['btw_a', 'btw_b'],
+    })
+
+    let resolveCreate!: (val: { branch: ApsisBtwBranchViewLike }) => void
+    let failNextCreate = true
+    const createSpy = vi.fn(async () => {
+      if (failNextCreate) {
+        failNextCreate = false
+        throw new Error('Network unavailable')
+      }
+      return await new Promise<{ branch: ApsisBtwBranchViewLike }>(resolve => {
+        resolveCreate = resolve
+      })
+    })
+
+    const btwClient: ApsisBtwClientLike = {
+      store: btwStore,
+      refresh: vi.fn(async () => {}),
+      create: createSpy,
+      followup: vi.fn(async () => ({ branch: branchA })),
+      promote: vi.fn(async () => ({ branch: branchA })),
+      deleteBranch: vi.fn(async () => {}),
+      getMessages: vi.fn(async sid => ({
+        sessionId: sid,
+        parentSessionId: 's_parent_a',
+        running: false,
+        streamRevision: 1,
+        items: [{ id: `m_${sid}`, seq: 1, role: 'user', text: `Msg ${sid}` }],
+      })),
+    }
+
+    openBtwCard('s_parent_a', 'btw_a')
+
+    await withDom(async ({ container, root, changeInputValue }) => {
+      const renderDocked = () =>
+        root.render(
+          createElement(ApsisBtwFloatingOverlay, {
+            variant: 'docked',
+            parentSessionId: 's_parent_a',
+            btwClient,
+            t: tZh,
+          }),
+        )
+
+      await act(async () => {
+        renderDocked()
+        await flushMicrotasks()
+      })
+
+      // Type draft in branch A -> unmount -> remount -> draft survives (`UX4-P2-07`)
+      const inputA = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+      act(() => {
+        changeInputValue(inputA, '留在分支 A 的草稿')
+      })
+      expect(inputA.value).toBe('留在分支 A 的草稿')
+
+      await act(async () => {
+        root.render(createElement('div'))
+        await flushMicrotasks()
+      })
+      await act(async () => {
+        renderDocked()
+        await flushMicrotasks()
+      })
+      const remountedInput = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+      expect(remountedInput.value).toBe('留在分支 A 的草稿')
+
+      // Enter `+ 新追问` -> type draft -> fail create -> draft & composingNew stay intact (`UX4-P2-07`)
+      const newBtn = container.querySelector('[data-apsis-btw-action="new-branch"]') as HTMLButtonElement
+      act(() => {
+        newBtn.click()
+      })
+      const newInput = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+      act(() => {
+        changeInputValue(newInput, '不能丢的新追问')
+      })
+      const sendBtn = container.querySelector('[data-apsis-btw-action="send"]') as HTMLButtonElement
+      await act(async () => {
+        sendBtn.click()
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-apsis-btw-error="true"]')?.textContent).toContain('Network unavailable')
+      expect((container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement).value).toBe(
+        '不能丢的新追问',
+      )
+
+      // External `openBtwCard` while in `+ 新追问` exits composingNew (`UX4-P2-06`)
+      await act(async () => {
+        openBtwCard('s_parent_a', 'btw_a')
+        await flushMicrotasks()
+      })
+      expect(container.querySelector('[data-apsis-btw-branch-tab="__new__"]')).toBeNull()
+
+      // Start creating C -> while in-flight, user picks B -> late C resolution does NOT override B (`UX4-P2-06`)
+      act(() => {
+        ;(container.querySelector('[data-apsis-btw-action="new-branch"]') as HTMLButtonElement).click()
+      })
+      const sendBtn2 = container.querySelector('[data-apsis-btw-action="send"]') as HTMLButtonElement
+      act(() => {
+        sendBtn2.click()
+      })
+      const tabB = container.querySelector('[data-apsis-btw-branch-tab="btw_b"]') as HTMLButtonElement
+      act(() => {
+        tabB.click()
+      })
+      await act(async () => {
+        btwStore.set({
+          revision: 2,
+          branches: [branchA, branchB, branchC],
+          hiddenSessionIds: ['btw_a', 'btw_b', 'btw_c'],
+        })
+        resolveCreate({ branch: branchC })
+        await flushMicrotasks()
+      })
+      expect(
+        container.querySelector('[data-apsis-btw-branch-tab="btw_b"]')?.getAttribute('aria-selected'),
+      ).toBe('true')
+    })
+  })
+
+  it('UX4-P2-08: docked /btw tab reacts live to blank->started transition and blocks subagent & group chat sessions', async () => {
+    const sessionsList = createMutableStore({
+      byId: {
+        s_dyn: { id: 's_dyn', blank: true },
+        s_sub: { id: 's_sub', blank: false, origin: 'subagent' },
+        s_grp: { id: 's_grp', blank: false },
+      },
+    })
+    const groupChatStore = createMutableStore({
+      groups: [{ sessionId: 's_grp', title: 'Lounge', members: ['liora', 'clair'] }],
+    })
+    const btwClient: ApsisBtwClientLike = {
+      store: createMutableStore<ApsisBtwSnapshotLike | null>({ revision: 1, branches: [], hiddenSessionIds: [] }),
+      refresh: vi.fn(async () => {}),
+      create: vi.fn(async () => ({ branch: makeBranch('btw_new', 'New') })),
+      followup: vi.fn(async () => ({ branch: makeBranch('btw_new', 'New') })),
+      promote: vi.fn(async () => ({ branch: makeBranch('btw_new', 'New') })),
+      getMessages: vi.fn(async () => ({
+        sessionId: 'btw_new',
+        parentSessionId: 's_dyn',
+        running: false,
+        streamRevision: 1,
+        items: [],
+      })),
+    }
+
+    let bodySlotComp: ((props: Record<string, unknown>) => unknown) | null = null
+    const ctx: RightWingContextLike & ApsisServiceLookupLike = {
+      slots: {
+        register(opts, comp) {
+          if (opts.name === 'sidebar.right.pane.tab' && opts.key === APSIS_BTW_TAB_ID) {
+            bodySlotComp = comp as unknown as (props: Record<string, unknown>) => unknown
+          }
+          return () => {}
+        },
+      },
+      get(key: string) {
+        if (key === 'sessions') return { list: sessionsList }
+        if (key === 'apsisBtwClient') return btwClient
+        if (key === 'apsisGroupChatClient') return { store: groupChatStore }
+        return undefined
+      },
+    }
+
+    // Shared eligibility helper matches composer trigger and rightbar tab identically
+    expect(resolveBtwSessionEligibility(ctx, 's_dyn')).toEqual({ eligible: false, reason: 'blank' })
+    expect(resolveBtwSessionEligibility(ctx, 's_sub')).toEqual({ eligible: false, reason: 'subagent' })
+    expect(resolveBtwSessionEligibility(ctx, 's_grp')).toEqual({ eligible: false, reason: 'group' })
+    expect(readLiveSessionGroupChat(ctx, 's_grp')).toBe(true)
+
+    const triggerSource = createBtwInputTriggerSource({
+      getT: () => tZh,
+      getBtwClient: () => btwClient,
+      isSessionGroup: sid => readLiveSessionGroupChat(ctx, sid),
+    })
+    expect(await triggerSource.candidates({ sessionId: 's_grp' }, { query: 'btw', position: 'leading' })).toEqual([])
+
+    const ctrl = createBtwTabController(ctx)
+    try {
+      await withDom(async ({ container, root }) => {
+        await act(async () => {
+          root.render(createElement(bodySlotComp! as never, { sessionId: 's_dyn', t: tZh }))
+          await flushMicrotasks()
+        })
+        expect((container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement).disabled).toBe(true)
+
+        // Flip blank -> false reactively: composer unlocks immediately without remount
+        await act(async () => {
+          sessionsList.set({
+            byId: {
+              s_dyn: { id: 's_dyn', blank: false },
+              s_sub: { id: 's_sub', blank: false, origin: 'subagent' },
+              s_grp: { id: 's_grp', blank: false },
+            },
+          })
+          await flushMicrotasks()
+        })
+        expect((container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement).disabled).toBe(false)
+
+        // Subagent session -> disabled with subagent message
+        await act(async () => {
+          root.render(createElement(bodySlotComp! as never, { sessionId: 's_sub', t: tZh }))
+          await flushMicrotasks()
+        })
+        const subInput = container.querySelector('[data-apsis-btw-input="true"]') as HTMLTextAreaElement
+        expect(subInput.disabled).toBe(true)
+        expect(subInput.placeholder).toContain('子代理')
+      })
+    } finally {
+      ctrl.dispose()
+    }
+  })
+
+  it('UX4-P3-01 & UX4-P3-02: auto-scrolls on streaming text growth (same message length) and awaits clipboard.writeText before showing copied state', async () => {
+    const branch = makeBranch('btw_stream', 'Streaming')
+    const msgs1: readonly ApsisBtwMessageItemLike[] = [
+      { id: 'm1', seq: 1, role: 'assistant', text: 'chunk-1' },
+    ]
+    const msgs2: readonly ApsisBtwMessageItemLike[] = [
+      { id: 'm1', seq: 1, role: 'assistant', text: 'chunk-1 plus a lot more streaming tokens arriving now' },
+    ]
+
+    await withDom(async ({ container, root }) => {
+      // Clipboard rejects first -> MUST NOT show "已复制"
+      let shouldReject = true
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            writeText: vi.fn(async () => {
+              if (shouldReject) throw new Error('Clipboard denied')
+            }),
+          },
+        },
+        configurable: true,
+        writable: true,
+      })
+
+      act(() => {
+        root.render(
+          createElement(ApsisBtwCard, {
+            variant: 'docked',
+            branches: [branch],
+            activeBranchSessionId: branch.sessionId,
+            messages: msgs1,
+            t: tZh,
+          }),
+        )
+      })
+
+      const scroller = container.querySelector('[data-apsis-btw-messages="true"]') as HTMLDivElement
+      let scrollHeightValue = 100
+      Object.defineProperty(scroller, 'scrollHeight', {
+        get: () => scrollHeightValue,
+        configurable: true,
+      })
+      scroller.scrollTop = 100
+
+      // Grow message content while `messages.length` stays 1 (`UX4-P3-01`)
+      scrollHeightValue = 800
+      act(() => {
+        root.render(
+          createElement(ApsisBtwCard, {
+            variant: 'docked',
+            branches: [branch],
+            activeBranchSessionId: branch.sessionId,
+            messages: msgs2,
+            t: tZh,
+          }),
+        )
+      })
+      expect(scroller.scrollTop).toBe(800)
+
+      // Clipboard rejection keeps button label as "复制" (`UX4-P3-02`)
+      const copyBtn = container.querySelector('[data-apsis-btw-copy="m1"]') as HTMLButtonElement
+      await act(async () => {
+        copyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(copyBtn.textContent).toBe(tZh('btw.card.copy'))
+
+      // Clipboard success transitions label to "已复制"
+      shouldReject = false
+      await act(async () => {
+        copyBtn.click()
+        await flushMicrotasks()
+      })
+      expect(copyBtn.textContent).toBe(tZh('btw.card.copied'))
+    })
+  })
+})

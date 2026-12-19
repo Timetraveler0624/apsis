@@ -4,6 +4,8 @@ import {
   openBtwCard,
   readApsisClients,
   type ApsisBtwClientLike,
+  type ApsisGroupChatSnapshotLike,
+  type ApsisMemorySnapshotLike,
   type ApsisServiceLookupLike,
 } from './apsis-stores.js'
 
@@ -234,12 +236,96 @@ export function readLiveSessionSubagent(
   return false
 }
 
+export type BtwSessionEligibilityReason = 'ok' | 'blank' | 'subagent' | 'group'
+
+export interface BtwSessionEligibility {
+  readonly eligible: boolean
+  readonly reason: BtwSessionEligibilityReason
+}
+
+/**
+ * Checks whether `sessionId` is a shared Lounge group chat session across live stores
+ * (`apsisGroupChat`, `apsisMemory.groupSessionIds`, and `sessions.binding(id)`).
+ */
+export function readLiveSessionGroupChat(
+  ctx: ApsisServiceLookupLike | null | undefined,
+  sessionId: string | undefined | null,
+  overrides?: {
+    readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+    readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+  },
+): boolean {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid) return false
+  const clients = ctx ? readApsisClients(ctx) : undefined
+  const groupSnap =
+    overrides?.groupChatSnapshot !== undefined
+      ? overrides.groupChatSnapshot
+      : clients?.groupChat?.store?.getSnapshot?.()
+  const norm = normalizeApsisSessionId(sid)
+  if (groupSnap?.groups && Array.isArray(groupSnap.groups)) {
+    for (const grp of groupSnap.groups) {
+      if (grp?.sessionId === sid || (norm && normalizeApsisSessionId(grp?.sessionId) === norm)) {
+        return true
+      }
+    }
+  }
+  const memSnap =
+    overrides?.memorySnapshot !== undefined
+      ? overrides.memorySnapshot
+      : clients?.memory?.store?.getSnapshot?.()
+  if (memSnap?.groupSessionIds && Array.isArray(memSnap.groupSessionIds)) {
+    for (const gid of memSnap.groupSessionIds) {
+      if (gid === sid || (norm && normalizeApsisSessionId(gid) === norm)) {
+        return true
+      }
+    }
+  }
+  if (memSnap?.sessionModeReasons && typeof memSnap.sessionModeReasons === 'object') {
+    const reason =
+      memSnap.sessionModeReasons[sid] ?? (norm ? memSnap.sessionModeReasons[norm] : undefined)
+    if (reason === 'group') return true
+  }
+  return false
+}
+
+/**
+ * Unified `/btw` session eligibility check shared by BOTH the main composer `/` trigger
+ * and the docked right-sidebar `/btw` tab (`UX4-P2-08`), matching `@apsis-ai/btw`'s backend
+ * parent guards (`btw/src/fork.ts:982-996`): rejects subagent, shared group chat, and blank sessions.
+ */
+export function resolveBtwSessionEligibility(
+  ctx: ApsisServiceLookupLike | null | undefined,
+  sessionId: string | undefined | null,
+  overrides?: {
+    readonly blank?: boolean
+    readonly groupChatSnapshot?: ApsisGroupChatSnapshotLike | null
+    readonly memorySnapshot?: ApsisMemorySnapshotLike | null
+  },
+): BtwSessionEligibility {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid) return { eligible: false, reason: 'blank' }
+  if (readLiveSessionSubagent(ctx, sid)) {
+    return { eligible: false, reason: 'subagent' }
+  }
+  if (readLiveSessionGroupChat(ctx, sid, overrides)) {
+    return { eligible: false, reason: 'group' }
+  }
+  const isBlank =
+    typeof overrides?.blank === 'boolean' ? overrides.blank : readLiveSessionBlank(ctx, sid)
+  if (isBlank) {
+    return { eligible: false, reason: 'blank' }
+  }
+  return { eligible: true, reason: 'ok' }
+}
+
 export function createBtwInputTriggerSource(
   options: {
     readonly getT: () => ShellTranslate
     readonly getBtwClient: () => ApsisBtwClientLike | undefined
     readonly isSessionBlank?: (sessionId: string) => boolean
     readonly isSessionSubagent?: (sessionId: string) => boolean
+    readonly isSessionGroup?: (sessionId: string) => boolean
     readonly onBranchCreated?: (parentSessionId: string, branchSessionId: string) => void
   },
 ): InputTriggerSourceLike {
@@ -254,7 +340,7 @@ export function createBtwInputTriggerSource(
     if (isBlankSession(session)) return true
     const sid = typeof session?.sessionId === 'string' ? session.sessionId.trim() : ''
     if (!sid) return true
-    return Boolean(options.isSessionSubagent?.(sid))
+    return Boolean(options.isSessionSubagent?.(sid) || options.isSessionGroup?.(sid))
   }
 
   const buildClaim = (session: InputTriggerSessionProjectionLike): InputTriggerCommandClaimLike => {
@@ -339,7 +425,9 @@ export function createBtwInputTriggerSource(
     async matchEnter(session, line) {
       const match = BTW_ENTER_RE.exec(line.trim())
       if (!match) return undefined
-      if (options.isSessionSubagent?.(session.sessionId)) return undefined
+      if (options.isSessionSubagent?.(session.sessionId) || options.isSessionGroup?.(session.sessionId)) {
+        return undefined
+      }
       const t = options.getT()
       if (isBlankSession(session)) {
         throw new Error(t('btw.command.blankSession'))
@@ -372,12 +460,14 @@ export function registerBtwInputTrigger(
   const isSessionBlank =
     options.isSessionBlank ?? ((sessionId: string) => readLiveSessionBlank(ctx, sessionId))
   const isSessionSubagent = (sessionId: string) => readLiveSessionSubagent(ctx, sessionId)
+  const isSessionGroup = (sessionId: string) => readLiveSessionGroupChat(ctx, sessionId)
 
   const source = createBtwInputTriggerSource({
     getT,
     getBtwClient,
     isSessionBlank,
     isSessionSubagent,
+    isSessionGroup,
     onBranchCreated: options.onBranchCreated,
   })
 

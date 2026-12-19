@@ -91,18 +91,42 @@ function GlassArtifactSelect({
         setOpen(false)
       }
     }
+    const onWindowBlur = () => {
+      // Fires when focus moves into a sandboxed preview `<iframe>` or another window (`UX4-P3-03`).
+      setOpen(false)
+    }
     document.addEventListener('mousedown', onPointerDown)
     document.addEventListener('keydown', onKeyDown)
+    const canListenWindow =
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function' &&
+      typeof window.removeEventListener === 'function'
+    if (canListenWindow) {
+      window.addEventListener('blur', onWindowBlur)
+    }
     return () => {
       document.removeEventListener('mousedown', onPointerDown)
       document.removeEventListener('keydown', onKeyDown)
+      if (canListenWindow) {
+        window.removeEventListener('blur', onWindowBlur)
+      }
     }
   }, [open])
 
   const activeOption = options.find((opt) => opt.value === value) ?? options[0]
 
   return (
-    <div ref={wrapRef} className={css.selectWrap}>
+    <div
+      ref={wrapRef}
+      className={css.selectWrap}
+      onBlur={(ev) => {
+        if (!open) return
+        const nextFocus = ev.relatedTarget as Node | null
+        if (!nextFocus || !wrapRef.current?.contains(nextFocus)) {
+          setOpen(false)
+        }
+      }}
+    >
       <button
         type="button"
         className={compact ? `${css.selectTrigger} ${css.selectTriggerCompact}` : css.selectTrigger}

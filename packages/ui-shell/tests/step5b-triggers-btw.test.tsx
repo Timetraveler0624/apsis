@@ -1337,7 +1337,7 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
     expect(createdCalls).toEqual([
       { parentSessionId: 'sess-active', question: 'why is the build slow?' },
     ])
-    expect(getBtwCardUiState('sess-active')).toEqual({
+    expect(getBtwCardUiState('sess-active')).toMatchObject({
       open: true,
       activeBranchSessionId: 'btw-new-1',
     })
@@ -1611,7 +1611,7 @@ describe('Step 5B /btw Input Trigger & Floating Glass Card', () => {
       act(() => {
         btn!.click()
       })
-      expect(getBtwCardUiState('sess-parent')).toEqual({
+      expect(getBtwCardUiState('sess-parent')).toMatchObject({
         open: true,
         activeBranchSessionId: 'btw-1',
       })

@@ -105,6 +105,8 @@ export interface WingArtifactItem {
   readonly title: string
   readonly lang?: string
   readonly revisionCount?: number
+  readonly groupKey?: string
+  readonly fingerprint?: string
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +210,8 @@ export interface WingSubagentSessionItem {
   readonly title: string
   readonly status: WingSubagentStatus
   readonly mode?: string
+  /** False for external subagents (no local DSH session to open inside `subagentchat`). */
+  readonly canOpen?: boolean
   readonly updatedAt?: number
 }
 
@@ -266,6 +270,9 @@ export interface WingSessionRecordLike {
   readonly sessionId?: string
   readonly parentId?: string | null
   readonly parentSessionId?: string | null
+  readonly origin?: string | null
+  readonly cwd?: string | null
+  readonly workspaceRoot?: string | null
   readonly title?: string | null
   readonly running?: boolean
   readonly status?: string
@@ -416,6 +423,15 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
+}
+
+/**
+ * Checks whether a filesystem path is non-empty while preserving significant leading/trailing
+ * whitespace (matching DSH `sessionFileAddress` byte-for-byte, `UX4-P3-05`).
+ */
+function nonEmptyPath(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  return value.trim().length > 0 ? value : undefined
 }
 
 function asNonNegativeInt(value: unknown): number {
@@ -711,8 +727,8 @@ export function splitFilePath(filePath: string): {
   readonly basename: string
   readonly directory?: string
 } {
-  const normalized = filePath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
-  if (!normalized) {
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!normalized || normalized.trim().length === 0) {
     return { basename: filePath.trim() }
   }
   const slashIdx = normalized.lastIndexOf('/')
@@ -738,7 +754,7 @@ export function normalizeChangedFiles(
   for (let i = 0; i < files.length; i += 1) {
     const raw = files[i]
     if (!raw || typeof raw !== 'object') continue
-    const rawPath = nonEmptyString(raw.display) ?? nonEmptyString(raw.path)
+    const rawPath = nonEmptyPath(raw.display) ?? nonEmptyPath(raw.path)
     if (!rawPath) continue
 
     const normalizedKey = rawPath.replace(/\\/g, '/')
@@ -994,16 +1010,35 @@ export function extractWorkspaceChangesAnnouncements(input: {
  *
  * Deduplicates by normalized path while always preferring richer `ChangesSummary` records with diff coordinates.
  */
-const TRANSIENT_TEMP_PATH_RE =
-  /(?:^|[\\/])(?:appdata[\\/]local[\\/]temp|windows[\\/]temp|var[\\/]folders|private[\\/]tmp)[\\/]|^\/tmp\//i
+const ABSOLUTE_OS_TEMP_PATH_RE =
+  /^(?:[A-Za-z]:[\\/]Users[\\/][^\\/]+[\\/]AppData[\\/]Local[\\/]Temp[\\/]|[A-Za-z]:[\\/]Windows[\\/]Temp[\\/]|\/(?:private\/)?var\/folders\/|\/(?:private\/)?tmp\/)/i
+
+function isPathInsideDirectory(candidatePath: string, rootDir: string): boolean {
+  const normCandidate = candidatePath.replace(/\\/g, '/').replace(/\/+$/, '')
+  const normRoot = rootDir.replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!normCandidate || !normRoot) return false
+  const isWin = /^[A-Za-z]:\//.test(normRoot) || /^[A-Za-z]:\//.test(normCandidate)
+  const a = isWin ? normCandidate.toLowerCase() : normCandidate
+  const b = isWin ? normRoot.toLowerCase() : normRoot
+  return a === b || a.startsWith(`${b}/`)
+}
 
 /**
- * Identifies OS temp scratch scripts (e.g. `%TEMP%\script.ps1`, `/tmp/foo`) that pollute
- * the workspace changed-files list without representing real user workspace edits.
+ * Identifies absolute OS temp scratch scripts (e.g. `C:\Users\...\AppData\Local\Temp\...`,
+ * `/tmp/...`) outside the session's active workspace root that pollute heuristic deliverable
+ * extractions. Never matches relative repository paths (`src/windows/temp/a.ts`) or files
+ * inside an explicit workspace directory (`/tmp/worktree/...`) (`UX4-P2-16`).
  */
-export function isTransientTempFilePath(rawPath: string | null | undefined): boolean {
+export function isTransientTempFilePath(
+  rawPath: string | null | undefined,
+  workspaceCwd?: string | null,
+): boolean {
   if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return false
-  return TRANSIENT_TEMP_PATH_RE.test(rawPath.trim())
+  const candidate = rawPath.trim()
+  if (workspaceCwd && workspaceCwd.trim().length > 0 && isPathInsideDirectory(candidate, workspaceCwd.trim())) {
+    return false
+  }
+  return ABSOLUTE_OS_TEMP_PATH_RE.test(candidate)
 }
 
 export function hasOpeningMemorySignal(
@@ -1030,14 +1065,24 @@ export function extractChangedFilesFromDeliverables(input: {
   readonly timeline?: WingTimelineSnapshotLike | null
   readonly events?: readonly WingSessionEventLike[] | null
   readonly summariesBySeq?: Readonly<Record<number, WingHostChangesSummaryLike>> | ReadonlyMap<number, WingHostChangesSummaryLike> | null
+  readonly workspaceCwd?: string | null
 }): readonly WingChangedFileInput[] {
   const byPath = new Map<string, { readonly input: WingChangedFileInput; readonly richness: number }>()
   const order: string[] = []
 
   const upsert = (entry: WingChangedFileInput, richness: number): void => {
-    const rawPath = nonEmptyString(entry.display) ?? nonEmptyString(entry.path)
+    const rawPath = nonEmptyPath(entry.display) ?? nonEmptyPath(entry.path)
     if (!rawPath) return
-    if (isTransientTempFilePath(entry.path) || isTransientTempFilePath(entry.display)) return
+    // Always preserve authoritative host `ChangesSummary` / `workspace/changes` diff records (richness >= 3);
+    // only filter absolute OS scratch paths on heuristic tool/deliverable extractions (`UX4-P2-16`).
+    const isAuthoritativeChange = entry.sourceKind === 'changes' || richness >= 3
+    if (
+      !isAuthoritativeChange &&
+      (isTransientTempFilePath(entry.path, input.workspaceCwd) ||
+        isTransientTempFilePath(entry.display, input.workspaceCwd))
+    ) {
+      return
+    }
     const key = rawPath.replace(/\\/g, '/')
     const existing = byPath.get(key)
     if (!existing) {
@@ -1061,7 +1106,7 @@ export function extractChangedFilesFromDeliverables(input: {
   for (const { turn, deliverables } of timelineEntries) {
     if (Array.isArray(deliverables.produced)) {
       for (const prod of deliverables.produced) {
-        const path = nonEmptyString(prod?.path)
+        const path = nonEmptyPath(prod?.path)
         if (!path) continue
         upsert({ path, added: 0, deleted: 0, status: 'modified', sourceKind: 'produced', turn }, 1)
       }
@@ -1069,7 +1114,7 @@ export function extractChangedFilesFromDeliverables(input: {
     if (Array.isArray(deliverables.presented)) {
       for (let i = 0; i < deliverables.presented.length; i += 1) {
         const pres = deliverables.presented[i]
-        const path = nonEmptyString(pres?.path)
+        const path = nonEmptyPath(pres?.path)
         if (!path) continue
         upsert(
           {
@@ -1116,7 +1161,7 @@ export function extractChangedFilesFromDeliverables(input: {
           const pending = callId ? pendingMutations.get(callId) : undefined
           if (pending) {
             const metaRec = asPlainRecord(dataRec.meta)
-            const resolvedPath = nonEmptyString(metaRec?.path) ?? pending.path
+            const resolvedPath = nonEmptyPath(metaRec?.path) ?? pending.path
             upsert(
               {
                 path: resolvedPath,
@@ -1135,7 +1180,7 @@ export function extractChangedFilesFromDeliverables(input: {
         const seq = typeof rawEvent.seq === 'number' ? rawEvent.seq : undefined
         for (let i = 0; i < dataRec.files.length; i += 1) {
           const fRec = asPlainRecord(dataRec.files[i])
-          const path = nonEmptyString(fRec?.path)
+          const path = nonEmptyPath(fRec?.path)
           if (!path) continue
           upsert(
             {
@@ -1156,8 +1201,8 @@ export function extractChangedFilesFromDeliverables(input: {
         const seq = typeof rawEvent.seq === 'number' ? rawEvent.seq : undefined
         for (let i = 0; i < dataRec.files.length; i += 1) {
           const fRec = asPlainRecord(dataRec.files[i])
-          const path = nonEmptyString(fRec?.path)
-          const display = nonEmptyString(fRec?.display) ?? path
+          const path = nonEmptyPath(fRec?.path)
+          const display = nonEmptyPath(fRec?.display) ?? path
           if (!path || !display) continue
           upsert(
             {
@@ -1286,6 +1331,7 @@ export function aggregateSubagentsAndTasks(input: {
         title: cleanTitle,
         status,
         ...(mode ? { mode } : {}),
+        canOpen: mode !== 'external',
         ...(typeof sess?.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
           ? { updatedAt: sess.updatedAt }
           : typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
@@ -1295,7 +1341,9 @@ export function aggregateSubagentsAndTasks(input: {
     }
   }
 
-  // 1b. Fallback direct child subagent sessions (`parentId === sessionId`) not listed in catalog
+  // 1b. Fallback direct child subagent sessions (`origin === 'subagent'` & `parentId === sessionId`)
+  // Strictly requires `origin === 'subagent'` (or catalog membership) so normal forks & `/btw` branches
+  // are never mistaken for subagents (`UX4-P2-12`).
   if (targetSessionId && Array.isArray(input.sessions)) {
     for (const sess of input.sessions) {
       if (!sess || typeof sess !== 'object') continue
@@ -1309,9 +1357,12 @@ export function aggregateSubagentsAndTasks(input: {
       if (!normalizedChild || normalizedChild === targetSessionId || seenSubagents.has(normalizedChild)) {
         continue
       }
+      const cat = catalogById.get(normalizedChild)
+      const isVerifiedSubagent =
+        nonEmptyString(sess.origin)?.toLowerCase() === 'subagent' || cat !== undefined
+      if (!isVerifiedSubagent) continue
       seenSubagents.add(normalizedChild)
 
-      const cat = catalogById.get(normalizedChild)
       const rawStatus = nonEmptyString(sess.status)?.toLowerCase()
       let status: WingSubagentStatus = 'done'
       if (sess.running === true || rawStatus === 'running' || rawStatus === 'active') {
@@ -1325,6 +1376,7 @@ export function aggregateSubagentsAndTasks(input: {
         status = 'error'
       }
 
+      const mode = nonEmptyString(cat?.mode) ?? 'unknown'
       results.push({
         kind: 'subagent',
         id: `subagent:${normalizedChild}`,
@@ -1336,7 +1388,8 @@ export function aggregateSubagentsAndTasks(input: {
           nonEmptyString(sess.title) ??
           untitledFallback,
         status,
-        ...(nonEmptyString(cat?.mode) ? { mode: nonEmptyString(cat?.mode) } : {}),
+        mode,
+        canOpen: mode !== 'external',
         ...(typeof sess.updatedAt === 'number' && Number.isFinite(sess.updatedAt)
           ? { updatedAt: sess.updatedAt }
           : {}),
@@ -1499,15 +1552,34 @@ function isToolResultEvent(rawEvent: WingSessionEventLike | null | undefined): b
   const rawRec = asPlainRecord(rawEvent)
   const rawRole = typeof rawRec?.role === 'string' ? rawRec.role.toLowerCase() : ''
   if (rawRole === 'tool' || rawRole === 'toolresult' || rawRole === 'tool_result') return true
-  if (rawRec?.kind === 'tool' || typeof rawRec?.toolCallId === 'string' || typeof rawRec?.toolName === 'string') {
+  const rawKind = typeof rawRec?.kind === 'string' ? rawRec.kind.toLowerCase() : ''
+  if (
+    rawKind === 'tool' ||
+    rawKind === 'tool-result' ||
+    rawKind === 'tool-call' ||
+    rawKind === 'tool_result' ||
+    rawKind.includes('tool') ||
+    typeof rawRec?.callId === 'string' ||
+    typeof rawRec?.toolCallId === 'string' ||
+    typeof rawRec?.toolName === 'string'
+  ) {
+    return true
+  }
+  const rawSourceKind = asPlainRecord(rawRec?.source)?.kind
+  if (typeof rawSourceKind === 'string' && rawSourceKind.toLowerCase() === 'tool') {
     return true
   }
   const dataRec = asPlainRecord(rawEvent.data)
   const dataRole = typeof dataRec?.role === 'string' ? dataRec.role.toLowerCase() : ''
+  const dataKind = typeof dataRec?.kind === 'string' ? dataRec.kind.toLowerCase() : ''
+  const dataSourceKind = asPlainRecord(dataRec?.source)?.kind
   if (
     dataRole === 'tool' ||
     dataRole === 'toolresult' ||
     dataRole === 'tool_result' ||
+    dataKind.includes('tool') ||
+    (typeof dataSourceKind === 'string' && dataSourceKind.toLowerCase() === 'tool') ||
+    typeof dataRec?.callId === 'string' ||
     typeof dataRec?.toolCallId === 'string' ||
     typeof dataRec?.toolName === 'string'
   ) {
@@ -1515,10 +1587,13 @@ function isToolResultEvent(rawEvent: WingSessionEventLike | null | undefined): b
   }
   const msgRec = asPlainRecord(dataRec?.message)
   const msgRole = typeof msgRec?.role === 'string' ? msgRec.role.toLowerCase() : ''
+  const msgSourceKind = asPlainRecord(msgRec?.source)?.kind
   return (
     msgRole === 'tool' ||
     msgRole === 'toolresult' ||
     msgRole === 'tool_result' ||
+    (typeof msgSourceKind === 'string' && msgSourceKind.toLowerCase() === 'tool') ||
+    typeof msgRec?.callId === 'string' ||
     typeof msgRec?.toolCallId === 'string' ||
     typeof msgRec?.toolName === 'string'
   )
@@ -1536,12 +1611,14 @@ export function aggregateContextMediaWithMeta(
   const order: string[] = []
   let collapsedToolScreenshotCount = 0
 
-  const addItem = (item: WingMediaAttachmentItem): void => {
+  const addItem = (item: WingMediaAttachmentItem, explicitAttachmentId?: string): void => {
     const dedupeKey = item.path
       ? `${item.mediaKind}:${item.path.replace(/\\/g, '/')}`
       : item.thumbnailUrl
         ? `${item.mediaKind}:${item.thumbnailUrl}`
-        : `${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
+        : explicitAttachmentId
+          ? `${item.mediaKind}:att:${explicitAttachmentId}`
+          : `${item.mediaKind}:${item.name}:${String(item.sizeBytes ?? '')}`
     if (byKey.has(dedupeKey)) return
     order.push(dedupeKey)
     byKey.set(dedupeKey, item)
@@ -1573,15 +1650,23 @@ export function aggregateContextMediaWithMeta(
     const rec = asPlainRecord(raw)
     if (!rec) return
 
+    const attachmentRec = asPlainRecord(rec.attachment)
     const rawType = nonEmptyString(rec.type) ?? nonEmptyString(rec.kind)
-    const mimeType = nonEmptyString(rec.mimeType) ?? nonEmptyString(rec.mediaType)
-    const path = nonEmptyString(rec.path)
+    const mimeType =
+      nonEmptyString(rec.mimeType) ??
+      nonEmptyString(rec.mediaType) ??
+      nonEmptyString(attachmentRec?.mimeType) ??
+      nonEmptyString(attachmentRec?.mediaType)
+    const path = nonEmptyPath(rec.path) ?? nonEmptyPath(attachmentRec?.path)
     const imageUrlObj = asPlainRecord(rec.imageUrl)
     const thumbnailUrl =
       nonEmptyString(rec.thumbnailUrl) ??
       nonEmptyString(rec.dataUrl) ??
       nonEmptyString(rec.url) ??
       nonEmptyString(rec.src) ??
+      nonEmptyString(attachmentRec?.thumbnailUrl) ??
+      nonEmptyString(attachmentRec?.dataUrl) ??
+      nonEmptyString(attachmentRec?.url) ??
       (typeof rec.imageUrl === 'string'
         ? nonEmptyString(rec.imageUrl)
         : nonEmptyString(imageUrlObj?.url))
@@ -1604,16 +1689,15 @@ export function aggregateContextMediaWithMeta(
       nonEmptyString(rec.name) ??
       nonEmptyString(rec.filename) ??
       nonEmptyString(rec.fileName) ??
+      nonEmptyString(attachmentRec?.name) ??
+      nonEmptyString(attachmentRec?.filename) ??
+      nonEmptyString(attachmentRec?.fileName) ??
       (path ? splitFilePath(path).basename : undefined)
 
-    // Collapse anonymous screenshot dumps (`image-1..46`) that lack a filename, path, and preview thumbnail
-    // (or any unnamed, pathless tool-result image block).
-    if (
-      isImageBlock &&
-      !explicitName &&
-      !path &&
-      (!thumbnailUrl || fromToolResult)
-    ) {
+    // Collapse ONLY anonymous tool-result screenshot floods (e.g. headless browser/Playwright
+    // tool outputs without a filename or path). Real user-uploaded `ImageBlock` attachments
+    // (which carry DSH `block.attachment` refs without a top-level URL) are ALWAYS preserved (`UX4-P2-15`).
+    if (fromToolResult && isImageBlock && !explicitName && !path) {
       if (collapsedDedupeKey) {
         if (seenCollapsedToolKeys.has(collapsedDedupeKey)) return
         seenCollapsedToolKeys.add(collapsedDedupeKey)
@@ -1627,33 +1711,57 @@ export function aggregateContextMediaWithMeta(
     if (!name) return
 
     const mediaKind = inferMediaKindFromMeta(rawType, mimeType, name)
-    const sizeBytes =
+    const rawSize =
       typeof rec.sizeBytes === 'number' && Number.isFinite(rec.sizeBytes) && rec.sizeBytes >= 0
-        ? Math.floor(rec.sizeBytes)
+        ? rec.sizeBytes
         : typeof rec.size === 'number' && Number.isFinite(rec.size) && rec.size >= 0
-          ? Math.floor(rec.size)
-          : undefined
+          ? rec.size
+          : typeof attachmentRec?.bytes === 'number' &&
+              Number.isFinite(attachmentRec.bytes) &&
+              attachmentRec.bytes >= 0
+            ? attachmentRec.bytes
+            : typeof attachmentRec?.sizeBytes === 'number' &&
+                Number.isFinite(attachmentRec.sizeBytes) &&
+                attachmentRec.sizeBytes >= 0
+              ? attachmentRec.sizeBytes
+              : typeof attachmentRec?.size === 'number' &&
+                  Number.isFinite(attachmentRec.size) &&
+                  attachmentRec.size >= 0
+                ? attachmentRec.size
+                : undefined
+    const sizeBytes = rawSize !== undefined ? Math.floor(rawSize) : undefined
     const language = nonEmptyString(rec.language)
-    const id = nonEmptyString(rec.id) ?? `${mediaKind}:${path ?? name}:${String(order.length)}`
+    const attachmentId =
+      nonEmptyString(attachmentRec?.attachmentId) ??
+      nonEmptyString(attachmentRec?.id) ??
+      nonEmptyString(rec.attachmentId) ??
+      nonEmptyString(rec.id)
+    const id = attachmentId ?? `${mediaKind}:${path ?? name}:${String(order.length)}`
 
-    addItem({
-      id,
-      name,
-      mediaKind,
-      ...(mimeType ? { mimeType } : {}),
-      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
-      ...(mediaKind === 'image' && thumbnailUrl ? { thumbnailUrl } : {}),
-      ...(path ? { path } : {}),
-      ...(language ? { language } : {}),
-    })
+    addItem(
+      {
+        id,
+        name,
+        mediaKind,
+        ...(mimeType ? { mimeType } : {}),
+        ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+        ...(mediaKind === 'image' && thumbnailUrl ? { thumbnailUrl } : {}),
+        ...(path ? { path } : {}),
+        ...(language ? { language } : {}),
+      },
+      attachmentId,
+    )
   }
 
   if (Array.isArray(events)) {
     for (const rawEvent of events) {
       const fromToolResult = isToolResultEvent(rawEvent)
+      const rawRec = asPlainRecord(rawEvent)
       const dataRec = asPlainRecord(rawEvent?.data)
       const msgRec = asPlainRecord(dataRec?.message)
       const eventDedupeSeed =
+        nonEmptyString(rawRec?.callId) ??
+        nonEmptyString(dataRec?.callId) ??
         nonEmptyString(dataRec?.toolCallId) ??
         nonEmptyString(msgRec?.toolCallId) ??
         (typeof rawEvent?.seq === 'number' ? `seq:${String(rawEvent.seq)}` : undefined)
@@ -1886,6 +1994,7 @@ export function buildWingConversationData(input: {
   readonly modeKind?: ApsisSessionModeKind
   readonly extraMedia?: readonly WingMediaAttachmentItem[] | null
   readonly sessionSkills?: readonly (string | { readonly name: string; readonly description?: string })[] | null
+  readonly workspaceCwd?: string | null
   readonly untitledFallback?: string
 }): WingConversationData {
   const liveSession = lookupBySessionId(input.agentsSnapshot?.sessions, input.sessionId)
@@ -1904,6 +2013,7 @@ export function buildWingConversationData(input: {
     timeline: input.timeline,
     events: input.events,
     summariesBySeq: input.changesSummariesBySeq,
+    workspaceCwd: input.workspaceCwd,
   })
   const mergedChangedFiles =
     input.changedFiles && input.changedFiles.length > 0

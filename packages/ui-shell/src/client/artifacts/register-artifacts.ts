@@ -26,12 +26,12 @@ import { MermaidInlineBlock } from './MermaidInlineBlock.js'
 import type { MermaidApiLike } from './runtime-loader.js'
 import {
   createArtifactStore,
-  extractAssistantTextsFromChatSnapshot,
-  extractAssistantTextsFromEventSourceSnapshot,
   normalizeArtifactSessionKey,
+  resolveSessionArtifactAssistantTexts,
   scanArtifactsFromSources,
   type ArtifactStore,
 } from './scanner.js'
+import { pruneTabKindsFromPersistedSidebarLayouts } from '../wing/sidebar-layout-pruner.js'
 import type { ArtifactKind } from './types.js'
 import canvasCss from './ArtifactCanvasTab.module.css'
 
@@ -219,56 +219,74 @@ function resolveDocumentPreviews(
 }
 
 function closeOpenArtifactTabs(sidebarRight: SidebarRightServiceLike | undefined): void {
-  if (!sidebarRight) return
-  const mountedSession = sidebarRight.mounted?.getSnapshot?.()
-  const closedKeys = new Set<string>()
+  const knownSessionIds = new Set<string>()
+  if (sidebarRight) {
+    const mountedSession = sidebarRight.mounted?.getSnapshot?.()
+    if (mountedSession) knownSessionIds.add(mountedSession)
+    const closedKeys = new Set<string>()
 
-  const tryClose = (tabSessionId: string | undefined, tabId: string): void => {
-    const key = `${tabSessionId ?? ''}:${tabId}`
-    if (closedKeys.has(key)) return
-    closedKeys.add(key)
-    try {
-      if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
-        sidebarRight.closeIn(tabSessionId, tabId)
-        return
-      }
-      if (
-        typeof sidebarRight.close === 'function' &&
-        (!tabSessionId || tabSessionId === mountedSession)
-      ) {
-        sidebarRight.close(tabId)
-      }
-    } catch {
-      // Ignore unmounted/non-adopted sessions during teardown.
-    }
-  }
-
-  const inventory = sidebarRight.openTabs?.getSnapshot?.() ?? []
-  for (const entry of inventory) {
-    if (entry.kind === APSIS_ARTIFACT_TAB_KIND) {
-      tryClose(entry.sessionId, entry.tabId)
-    }
-  }
-
-  if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
-    try {
-      for (const tab of sidebarRight.tabsIn(mountedSession)) {
-        if (tab.kind === APSIS_ARTIFACT_TAB_KIND) {
-          tryClose(mountedSession, tab.id)
+    const tryClose = (tabSessionId: string | undefined, tabId: string): void => {
+      if (tabSessionId) knownSessionIds.add(tabSessionId)
+      const key = `${tabSessionId ?? ''}:${tabId}`
+      if (closedKeys.has(key)) return
+      closedKeys.add(key)
+      try {
+        if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
+          sidebarRight.closeIn(tabSessionId, tabId)
+          return
         }
+        if (
+          typeof sidebarRight.close === 'function' &&
+          (!tabSessionId || tabSessionId === mountedSession)
+        ) {
+          sidebarRight.close(tabId)
+        }
+      } catch {
+        // Ignore unmounted/non-adopted sessions during teardown.
+      }
+    }
+
+    const inventory = sidebarRight.openTabs?.getSnapshot?.() ?? []
+    for (const entry of inventory) {
+      if (entry.kind === APSIS_ARTIFACT_TAB_KIND) {
+        tryClose(entry.sessionId, entry.tabId)
+      }
+    }
+
+    if (mountedSession && typeof sidebarRight.tabsIn === 'function') {
+      try {
+        for (const tab of sidebarRight.tabsIn(mountedSession)) {
+          if (tab.kind === APSIS_ARTIFACT_TAB_KIND) {
+            tryClose(mountedSession, tab.id)
+          }
+        }
+      } catch {
+        // Ignore non-adopted session.
+      }
+    }
+
+    try {
+      const active = sidebarRight.active?.()
+      if (active && active.kind === APSIS_ARTIFACT_TAB_KIND) {
+        tryClose(mountedSession, active.id)
       }
     } catch {
-      // Ignore non-adopted session.
+      // Ignore active lookup failure during teardown.
     }
   }
 
+  // Also prune cold (non-adopted) persisted layouts so switching to Native UI leaves zero orphan tabs (`UX4-P2-09`).
   try {
-    const active = sidebarRight.active?.()
-    if (active && active.kind === APSIS_ARTIFACT_TAB_KIND) {
-      tryClose(mountedSession, active.id)
+    if (typeof window !== 'undefined' && window.localStorage) {
+      pruneTabKindsFromPersistedSidebarLayouts(
+        window.localStorage,
+        [APSIS_ARTIFACT_TAB_KIND],
+        'dsh.sidebar-right.v1.',
+        knownSessionIds,
+      )
     }
   } catch {
-    // Ignore active lookup failure during teardown.
+    // Ignore storage access errors in restricted environments.
   }
 }
 
@@ -515,10 +533,8 @@ export function createArtifactsController(
     const storeSnap = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
 
     const chatTexts = useMemo(() => {
-      const fromChat = extractAssistantTextsFromChatSnapshot(chatSnapshot)
-      if (fromChat.length > 0) return fromChat
-      const fromEvents = extractAssistantTextsFromEventSourceSnapshot(eventSourceSnap)
-      return fromEvents.length > 0 ? fromEvents : EMPTY_STRING_ARRAY
+      const resolved = resolveSessionArtifactAssistantTexts(chatSnapshot, eventSourceSnap)
+      return resolved.length > 0 ? resolved : EMPTY_STRING_ARRAY
     }, [chatSnapshot, eventSourceSnap])
 
     const liveBlocks = storeSnap.liveBySession[sessionKey] ?? []

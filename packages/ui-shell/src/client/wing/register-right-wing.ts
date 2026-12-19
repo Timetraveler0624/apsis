@@ -17,6 +17,7 @@ import {
 } from '../i18n.js'
 import {
   createApsisStoreHooks,
+  lookupBySessionId,
   normalizeApsisSessionId,
   readApsisClients,
   resolveSessionAgentView,
@@ -27,8 +28,9 @@ import {
   type ApsisSessionOpeningMemoryLike,
 } from '../chat/apsis-stores.js'
 import {
-  extractAssistantTextsFromEventSourceSnapshot,
+  buildArtifactFingerprint,
   normalizeArtifactSessionKey,
+  resolveSessionArtifactAssistantTexts,
   scanArtifactsFromSources,
   type ArtifactStore,
   type ArtifactStoreSnapshot,
@@ -41,8 +43,18 @@ import {
   type StorageLike,
 } from '../shell/layout-store.js'
 import { ApsisConversationWing, type WingForgetMemoryMeta } from './ApsisConversationWing.js'
-import { ApsisRightbarGuide, type RightbarGuideEntryItem, type RightbarGuideRegistryView } from './ApsisRightbarGuide.js'
+import {
+  ApsisRightbarGuide,
+  type GuideTerminalLaunchShells,
+  type GuideTerminalShellsAdapter,
+  type RightbarGuideEntryItem,
+  type RightbarGuideRegistryView,
+} from './ApsisRightbarGuide.js'
 import { ApsisContextIcon } from './ApsisRightbarIcons.js'
+import {
+  pruneTabKindsFromPersistedSidebarLayouts,
+  type SidebarLayoutStorageLike,
+} from './sidebar-layout-pruner.js'
 import {
   buildChangesSummaryUrl,
   buildWingConversationData,
@@ -94,11 +106,11 @@ function encodeFileSegment(segment: string): string {
 
 export function buildSessionFileAddress(sessionId: string, rawPath: string): string | null {
   const sid = sessionId.trim()
-  const trimmed = rawPath.trim()
-  if (!sid || !trimmed) return null
-  // Match `@deepseek-ai/dsh-util-workspace-path` `sessionFileAddress` so DSH's
-  // `ui-sidebar-documentpreview` (`scope === 'session'`) claims both relative and absolute paths.
-  const normalized = trimmed.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  if (!sid || rawPath.trim().length === 0) return null
+  // Match `@deepseek-ai/dsh-util-workspace-path` `sessionFileAddress` byte-for-byte:
+  // preserve significant leading/trailing filename whitespace (`UX4-P3-05`), while allowing
+  // `ui-sidebar-documentpreview` (`scope === 'session'`) to claim both relative & absolute paths.
+  const normalized = rawPath.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
   if (!normalized) return null
   const encodedPath = normalized.split('/').map(encodeFileSegment).join('/')
   return `${FILE_RESOURCE_ADDRESS_PREFIX}session/${encodeFileSegment(sid)}/${encodedPath}`
@@ -178,6 +190,7 @@ export interface RightWingSlotRegistryLike {
     component: (props: never) => ReactNode,
   ): () => void
   inject?(slotName: string, callback: () => () => void): () => void
+  entriesOfSlot?(slotName: string): readonly { readonly options?: { readonly key?: string } }[]
 }
 
 export interface RightWingContextLike extends ApsisServiceLookupLike {
@@ -713,6 +726,8 @@ function createApsisContextTabSlot(deps: {
     const agentsSnapshot = hooks.useAgents()
     const coreInfraSnapshot = hooks.useCoreInfra()
 
+    const chatSnapshot =
+      typeof props.useChat === 'function' ? props.useChat(snap => snap) : undefined
     const chatEventsFromHook =
       typeof props.useChat === 'function' ? props.useChat(extractChatEventsFromSnapshot) : undefined
     const chatTimelineFromHook =
@@ -814,49 +829,195 @@ function createApsisContextTabSlot(deps: {
     const [retryNonce, setRetryNonce] = useState(0)
     const requestSeqRef = useRef(0)
 
+    const hasExplicitSessionBinding = useMemo(() => {
+      const boundInAgents = lookupBySessionId(agentsSnapshot?.sessions, sessionId)?.agentId
+      const boundInMemory = lookupBySessionId(memorySnapshot?.sessionAgents, sessionId)
+      return Boolean(
+        (typeof boundInAgents === 'string' && boundInAgents.trim().length > 0) ||
+          (typeof boundInMemory === 'string' && boundInMemory.trim().length > 0),
+      )
+    }, [sessionId, agentsSnapshot, memorySnapshot])
+
+    // Only pass an `agentId` hint for unbound blank sessions; bound/started sessions resolve
+    // authoritatively on the backend (`UX4-P1-02`).
+    const openingRequestAgentHint = hasExplicitSessionBinding ? null : resolvedAgent.agentId
+
+    const liveMemView = useMemo(
+      () =>
+        resolveSessionMemoryView({
+          sessionId,
+          sessionBlank: false,
+          memorySnapshot,
+        }),
+      [sessionId, memorySnapshot],
+    )
+
+    // Track committed `system/message` events so Turn 1 commit immediately flips `preview` -> `committed`
+    // even in readonly sessions where HANDOFF isn't rewritten (`UX4-P2-03`).
+    const committedSystemSignal = useMemo(() => {
+      const sourceEvents =
+        chatEventsFromHook && chatEventsFromHook.length > 0
+          ? chatEventsFromHook
+          : bindingEvents.length > 0
+            ? bindingEvents
+            : (deps.options.getSessionEvents?.(sessionId) ?? EMPTY_EVENTS)
+      let count = 0
+      let lastSeq = -1
+      let totalChars = 0
+      for (const ev of sourceEvents) {
+        if (ev?.type !== 'system/message') continue
+        count += 1
+        if (typeof ev.seq === 'number' && ev.seq > lastSeq) lastSeq = ev.seq
+        const content = (ev.data as { readonly message?: { readonly content?: readonly unknown[] } } | undefined)
+          ?.message?.content
+        if (Array.isArray(content)) {
+          for (const blk of content) {
+            const text = (blk as { readonly text?: unknown } | null)?.text
+            if (typeof text === 'string') totalChars += text.length
+          }
+        }
+      }
+      return `${String(count)}:${String(lastSeq)}:${String(totalChars)}`
+    }, [chatEventsFromHook, bindingEvents, sessionId])
+
+    const openingVisibilityKey = useMemo(
+      () =>
+        [
+          memorySnapshot?.enabled === false ? 'off' : 'on',
+          liveMemView.mode,
+          liveMemView.reason ?? '',
+          String(memorySnapshot?.sharePublicFacts ?? ''),
+        ].join(':'),
+      [memorySnapshot?.enabled, memorySnapshot?.sharePublicFacts, liveMemView.mode, liveMemView.reason],
+    )
+
     const [openingState, setOpeningState] = useState<{
       readonly sessionId: string | undefined
-      readonly agentId: string | null | undefined
+      readonly requestedAgentHint: string | null | undefined
+      readonly visibilityKey: string
       readonly snapshot: ApsisSessionOpeningMemoryLike | null
     }>(() => ({
       sessionId: undefined,
-      agentId: undefined,
+      requestedAgentHint: undefined,
+      visibilityKey: '',
       snapshot: null,
     }))
     const openingRequestSeqRef = useRef(0)
 
-    const openingMemory =
-      openingState.sessionId === sessionId && openingState.agentId === resolvedAgent.agentId
-        ? openingState.snapshot
-        : null
+    // Synchronously obey current live visibility policy (`UX4-P1-03`):
+    // entering incognito / disabled / group_ephemeral masks any stale opening snapshot immediately,
+    // even while a refresh request is in-flight or if the request fails.
+    const openingMemory = useMemo<ApsisSessionOpeningMemoryLike | null>(() => {
+      const normalizedSid = normalizeApsisSessionId(sessionId)
+      if (!normalizedSid) return null
+      const normalizedModeReason =
+        liveMemView.reason === 'user' ||
+        liveMemView.reason === 'fork_readonly' ||
+        liveMemView.reason === 'group'
+          ? liveMemView.reason
+          : undefined
+      if (memorySnapshot?.enabled === false) {
+        return {
+          sessionId,
+          agentId: resolvedAgent.agentId ?? '',
+          status: 'disabled',
+          mode: liveMemView.mode,
+          ...(normalizedModeReason ? { modeReason: normalizedModeReason } : {}),
+          sharePublicFacts: false,
+          coreMarkdown: '',
+          coreLineCount: 0,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }
+      if (liveMemView.mode === 'incognito') {
+        return {
+          sessionId,
+          agentId: resolvedAgent.agentId ?? '',
+          status: 'incognito',
+          mode: 'incognito',
+          ...(normalizedModeReason ? { modeReason: normalizedModeReason } : {}),
+          sharePublicFacts: Boolean(memorySnapshot?.sharePublicFacts),
+          coreMarkdown: '',
+          coreLineCount: 0,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }
+      if (liveMemView.reason === 'group') {
+        return {
+          sessionId,
+          agentId: resolvedAgent.agentId ?? '',
+          status: 'group_ephemeral',
+          mode: liveMemView.mode,
+          modeReason: 'group',
+          sharePublicFacts: Boolean(memorySnapshot?.sharePublicFacts),
+          coreMarkdown: '',
+          coreLineCount: 0,
+          sharedFacts: [],
+          handoffEntries: [],
+          soloAwaySummary: null,
+        }
+      }
+      if (
+        openingState.sessionId !== sessionId ||
+        openingState.requestedAgentHint !== openingRequestAgentHint ||
+        openingState.visibilityKey !== openingVisibilityKey
+      ) {
+        return null
+      }
+      const snap = openingState.snapshot
+      if (!snap) return null
+      if (hasExplicitSessionBinding && resolvedAgent.agentId && snap.agentId && snap.agentId !== resolvedAgent.agentId) {
+        return null
+      }
+      return snap
+    }, [
+      sessionId,
+      memorySnapshot?.enabled,
+      memorySnapshot?.sharePublicFacts,
+      liveMemView.mode,
+      liveMemView.reason,
+      resolvedAgent.agentId,
+      hasExplicitSessionBinding,
+      openingState,
+      openingRequestAgentHint,
+      openingVisibilityKey,
+    ])
 
-    const openingMemoryRefreshKey = useMemo(() => {
-      const memView = resolveSessionMemoryView({
-        sessionId,
-        sessionBlank: false,
-        memorySnapshot,
-      })
-      return [
-        refreshKey,
-        memView.mode,
-        String(memorySnapshot?.enabled ?? ''),
-        String(memorySnapshot?.sharePublicFacts ?? ''),
-      ].join('|')
-    }, [sessionId, refreshKey, memorySnapshot])
+    const openingMemoryRefreshKey = useMemo(
+      () => [refreshKey, openingVisibilityKey, committedSystemSignal].join('|'),
+      [refreshKey, openingVisibilityKey, committedSystemSignal],
+    )
 
     useEffect(() => {
       const normalizedSid = normalizeApsisSessionId(sessionId)
-      const targetAgentId = resolvedAgent.agentId
       const memoryClient = getClients().memory
+      const blockedByPolicy =
+        memorySnapshot?.enabled === false ||
+        liveMemView.mode === 'incognito' ||
+        liveMemView.reason === 'group'
+
       if (
         !normalizedSid ||
+        blockedByPolicy ||
         !memoryClient ||
         typeof memoryClient.getSessionOpeningMemory !== 'function'
       ) {
         setOpeningState(prev =>
-          prev.sessionId === sessionId && prev.agentId === targetAgentId && prev.snapshot === null
+          prev.sessionId === sessionId &&
+          prev.requestedAgentHint === openingRequestAgentHint &&
+          prev.visibilityKey === openingVisibilityKey &&
+          prev.snapshot === null
             ? prev
-            : { sessionId, agentId: targetAgentId, snapshot: null },
+            : {
+                sessionId,
+                requestedAgentHint: openingRequestAgentHint,
+                visibilityKey: openingVisibilityKey,
+                snapshot: null,
+              },
         )
         return
       }
@@ -865,25 +1026,42 @@ function createApsisContextTabSlot(deps: {
       let cancelled = false
       void memoryClient
         .getSessionOpeningMemory(sessionId, {
-          ...(targetAgentId ? { agentId: targetAgentId } : {}),
+          ...(openingRequestAgentHint ? { agentId: openingRequestAgentHint } : {}),
         })
         .then(
           snap => {
             if (cancelled || openingRequestSeqRef.current !== seq) return
             setOpeningState({
               sessionId,
-              agentId: targetAgentId,
+              requestedAgentHint: openingRequestAgentHint,
+              visibilityKey: openingVisibilityKey,
               snapshot: snap ?? null,
             })
           },
           () => {
-            // Best-effort opening snapshot: never break dynamic memory display on transient failure
+            if (cancelled || openingRequestSeqRef.current !== seq) return
+            // Clear stale snapshot on failure so outdated memory content never lingers (`UX4-P1-03`).
+            setOpeningState({
+              sessionId,
+              requestedAgentHint: openingRequestAgentHint,
+              visibilityKey: openingVisibilityKey,
+              snapshot: null,
+            })
           },
         )
       return () => {
         cancelled = true
       }
-    }, [sessionId, openingMemoryRefreshKey, retryNonce, resolvedAgent.agentId])
+    }, [
+      sessionId,
+      openingMemoryRefreshKey,
+      retryNonce,
+      openingRequestAgentHint,
+      openingVisibilityKey,
+      memorySnapshot?.enabled,
+      liveMemView.mode,
+      liveMemView.reason,
+    ])
 
     const savedItems =
       savedItemsState.sessionId === sessionId &&
@@ -1113,12 +1291,13 @@ function createApsisContextTabSlot(deps: {
     }, [sessionId, skillsProjection])
 
     const wingArtifacts = useMemo<readonly WingArtifactItem[]>(() => {
-      if (!artifactStore && !rawEventSourceSnapshot) return EMPTY_ARTIFACTS
+      if (!artifactStore && !chatSnapshot && !rawEventSourceSnapshot) return EMPTY_ARTIFACTS
       const sessionKey = normalizeArtifactSessionKey(sessionId)
       const liveBlocks = artifactSnapshot?.liveBySession[sessionKey] ?? []
-      const assistantTexts = rawEventSourceSnapshot
-        ? extractAssistantTextsFromEventSourceSnapshot(rawEventSourceSnapshot)
-        : []
+      const assistantTexts = resolveSessionArtifactAssistantTexts(
+        chatSnapshot,
+        rawEventSourceSnapshot,
+      )
       if (liveBlocks.length === 0 && assistantTexts.length === 0) return EMPTY_ARTIFACTS
       const scanned = scanArtifactsFromSources(assistantTexts, liveBlocks)
       if (scanned.groups.length === 0) return EMPTY_ARTIFACTS
@@ -1128,8 +1307,27 @@ function createApsisContextTabSlot(deps: {
         title: group.latest.title,
         lang: group.latest.lang,
         revisionCount: group.versions.length,
+        groupKey: group.groupKey,
+        fingerprint: buildArtifactFingerprint(
+          group.latest.kind,
+          group.latest.lang,
+          group.latest.code,
+          group.latest.meta,
+        ),
       }))
-    }, [artifactStore, artifactSnapshot, rawEventSourceSnapshot, sessionId])
+    }, [artifactStore, artifactSnapshot, chatSnapshot, rawEventSourceSnapshot, sessionId])
+
+    const activeWorkspaceCwd = useMemo(() => {
+      const targetNorm = normalizeApsisSessionId(sessionId)
+      if (!targetNorm) return undefined
+      for (const sess of sessions) {
+        const sid = sess?.id ?? sess?.sessionId
+        if (sid && normalizeApsisSessionId(sid) === targetNorm) {
+          return sess.cwd ?? sess.workspaceRoot ?? undefined
+        }
+      }
+      return undefined
+    }, [sessions, sessionId])
 
     const data = useMemo(
       () =>
@@ -1152,6 +1350,7 @@ function createApsisContextTabSlot(deps: {
           modeKind: resolvedAgent.modeKind,
           extraMedia,
           sessionSkills,
+          workspaceCwd: activeWorkspaceCwd,
           untitledFallback,
         }),
       [
@@ -1173,6 +1372,7 @@ function createApsisContextTabSlot(deps: {
         resolvedAgent.modeKind,
         extraMedia,
         sessionSkills,
+        activeWorkspaceCwd,
         untitledFallback,
       ],
     )
@@ -1243,12 +1443,16 @@ function createApsisContextTabSlot(deps: {
     )
 
     const handleOpenArtifact = useCallback(
-      (artifactId: string) => {
+      (artifactId: string, item?: WingArtifactItem) => {
         if (deps.options.onOpenArtifact) {
           deps.options.onOpenArtifact(sessionId, artifactId)
           return
         }
-        deps.options.artifactStore?.selectArtifact(sessionId, { artifactId })
+        deps.options.artifactStore?.selectArtifact(sessionId, {
+          artifactId,
+          ...(item?.fingerprint ? { fingerprint: item.fingerprint } : {}),
+          ...(item?.groupKey ? { groupKey: item.groupKey } : {}),
+        })
         const tabActions = tabInfo?.tab?.actions
         if (typeof tabActions?.openTab === 'function') {
           tabActions.openTab('apsis-artifact')
@@ -1288,6 +1492,8 @@ function createApsisContextTabSlot(deps: {
 
     const handleOpenSubagent = useCallback(
       (targetSessionId: string, mode?: string) => {
+        // External subagents (ACP/external agents) have no local session; never route into `subagentchat` (`UX4-P2-13`).
+        if (mode === 'external') return
         if (deps.options.onSelectSession) {
           deps.options.onSelectSession(targetSessionId)
           return
@@ -1295,15 +1501,20 @@ function createApsisContextTabSlot(deps: {
         const tabActions = tabInfo?.tab?.actions
         const svc = resolveSidebarRightService(deps.ctx)
         if (sessionId && (typeof tabActions?.openResource === 'function' || typeof svc?.openResource === 'function')) {
-          const safeMode = mode?.trim() || 'one-shot'
+          // Default to `'unknown'` when catalog mode is absent so continuable subagents are not rejected (`UX4-P2-12`).
+          const safeMode = mode?.trim() || 'unknown'
           const addr = `${SUBAGENT_CHAT_ADDRESS_PREFIX}${encodeURIComponent(targetSessionId)}?parent=${encodeURIComponent(sessionId)}&mode=${encodeURIComponent(safeMode)}`
-          if (typeof tabActions?.openResource === 'function') {
-            tabActions.openResource(addr, { kind: 'subagentchat' })
-            return
-          }
-          if (typeof svc?.openResource === 'function') {
-            svc.openResource(addr, { kind: 'subagentchat' })
-            return
+          try {
+            if (typeof tabActions?.openResource === 'function') {
+              tabActions.openResource(addr, { kind: 'subagentchat' })
+              return
+            }
+            if (typeof svc?.openResource === 'function') {
+              svc.openResource(addr, { kind: 'subagentchat' })
+              return
+            }
+          } catch {
+            // Fall back safely if host rejects the subagent resource URI.
           }
         }
         selectHostSession(deps.ctx, targetSessionId)
@@ -1594,13 +1805,56 @@ export function createRightWingController(
     disposers.push(registerKeyedSlot())
   }
 
-  // Stage 2b: Replace native DSH Guide body with Apsis crystal-glass launcher (all entries show icon + desc, no DSH plugin prompt)
+  // Stage 2b: Replace native DSH Guide body with Apsis crystal-glass launcher (with native Terminal
+  // multi-shell picker via `ctx.webTerminals`, yielding cleanly to DSH `GuideBody` if any unknown
+  // third-party provider registers `sidebar.right.tab.guide.entry` / `guide.actions`, `UX4-P2-11`).
+  const BUILTIN_TERMINAL_GUIDE_PROVIDER_ID = '@deepseek-ai/dsh-client-ui-sidebar-terminal'
+  const shouldUseApsisGuide = (): boolean => {
+    try {
+      const customEntries = ctx.slots.entriesOfSlot?.('sidebar.right.tab.guide.entry') ?? []
+      for (const entry of customEntries) {
+        const providerKey = entry?.options?.key
+        if (providerKey && providerKey !== BUILTIN_TERMINAL_GUIDE_PROVIDER_ID) {
+          return false
+        }
+      }
+      const extraActions = ctx.slots.entriesOfSlot?.('sidebar.right.tab.guide.actions') ?? []
+      if (extraActions.length > 0) {
+        return false
+      }
+    } catch {
+      // Fall through to Apsis Guide if inspection is unavailable.
+    }
+    return true
+  }
+
+  const resolveWebTerminalsService = ():
+    | {
+        launchShells?(sessionId: string, signal: AbortSignal): Promise<GuideTerminalLaunchShells>
+        selectShell?(path: string): void
+      }
+    | undefined => {
+    if (typeof ctx.get !== 'function') return undefined
+    try {
+      return ctx.get('webTerminals') as
+        | {
+            launchShells?(sessionId: string, signal: AbortSignal): Promise<GuideTerminalLaunchShells>
+            selectShell?(path: string): void
+          }
+        | undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const ApsisGuideSlot = (props?: {
+    readonly sessionId?: string
     readonly useTabInfo?: () => SidebarRightTabInfoLike | undefined
     readonly t?: (key: string, params?: Record<string, unknown>) => string
   }): ReactNode => {
     const tabInfo = typeof props?.useTabInfo === 'function' ? props.useTabInfo() : undefined
     const t = resolveT(props?.t)
+    const activeSessionId = props?.sessionId ?? sidebarRight?.mounted.getSnapshot() ?? ''
     const handleOpenKind = useCallback(
       (kind: string) => {
         const actions = tabInfo?.tab?.actions
@@ -1613,9 +1867,31 @@ export function createRightWingController(
       },
       [tabInfo],
     )
+    const terminalShells = useMemo<GuideTerminalShellsAdapter | undefined>(() => {
+      const svc = resolveWebTerminalsService()
+      if (!activeSessionId || !svc || typeof svc.launchShells !== 'function') {
+        return undefined
+      }
+      return {
+        loadShells: signal => svc.launchShells!(activeSessionId, signal),
+        selectShell: path => {
+          svc.selectShell?.(path)
+        },
+        onOpenWithShell: path => {
+          const actions = tabInfo?.tab?.actions
+          if (actions?.openTab) {
+            actions.openTab('terminal', { replaceTab: true, params: { shellPath: path } })
+            return
+          }
+          sidebarRight?.openTab('terminal', { params: { shellPath: path } })
+        },
+      }
+    }, [activeSessionId, tabInfo])
+
     return createElement(ApsisRightbarGuide, {
       registry: sidebarRightTabs,
       onOpenKind: handleOpenKind,
+      ...(terminalShells ? { terminalShells } : {}),
       t,
     })
   }
@@ -1625,7 +1901,7 @@ export function createRightWingController(
       {
         name: 'sidebar.right.tab.guide',
         priority: -10,
-        select: () => true,
+        select: shouldUseApsisGuide,
         locale: APSIS_SHELL_LOCALE_NS,
       },
       ApsisGuideSlot as (props: never) => ReactNode,
@@ -1715,17 +1991,28 @@ export function createRightWingController(
       if (disposed) return
       const sessionId = sidebarRight.mounted.getSnapshot()
       if (!sessionId || replacedInitialGuideSessions.has(sessionId)) return
-      const expanded =
-        typeof sidebarRight.isExpanded === 'function'
-          ? sidebarRight.isExpanded()
-          : Boolean(options.layoutStore?.getState().rightbarShown)
-      if (!expanded) return
       const openTabsForSession =
         typeof sidebarRight.tabsIn === 'function'
           ? sidebarRight.tabsIn(sessionId)
           : sidebarRight.openTabs
               ?.getSnapshot()
               .filter(entry => entry.sessionId === sessionId)
+      // Once ANY real tool tab or multi-tab layout is observed for this session, permanently retire
+      // initial-guide replacement eligibility so an explicit user-opened `+` Guide is never hijacked (`UX4-P2-10`).
+      if (
+        openTabsForSession &&
+        (openTabsForSession.length > 1 ||
+          openTabsForSession.some(tab => tab.kind !== DSH_SIDEBAR_GUIDE_KIND))
+      ) {
+        replacedInitialGuideSessions.add(sessionId)
+        unpersistedMountedSessions.delete(sessionId)
+        return
+      }
+      const expanded =
+        typeof sidebarRight.isExpanded === 'function'
+          ? sidebarRight.isExpanded()
+          : Boolean(options.layoutStore?.getState().rightbarShown)
+      if (!expanded) return
       if (!openTabsForSession || openTabsForSession.length !== 1) return
       const soleTab = openTabsForSession[0]
       if (!soleTab || soleTab.kind !== DSH_SIDEBAR_GUIDE_KIND) return
@@ -1751,6 +2038,21 @@ export function createRightWingController(
     let pendingTabsSyncMicrotask = false
     const handleTabsChange = (): void => {
       syncCardMode()
+      // Eagerly retire initial-guide eligibility the moment any real tool tab or multi-tab layout appears (`UX4-P2-10`).
+      const activeSid = sidebarRight.mounted.getSnapshot()
+      if (activeSid && !replacedInitialGuideSessions.has(activeSid)) {
+        const currentTabs =
+          typeof sidebarRight.tabsIn === 'function'
+            ? sidebarRight.tabsIn(activeSid)
+            : sidebarRight.openTabs?.getSnapshot().filter(entry => entry.sessionId === activeSid)
+        if (
+          currentTabs &&
+          (currentTabs.length > 1 || currentTabs.some(tab => tab.kind !== DSH_SIDEBAR_GUIDE_KIND))
+        ) {
+          replacedInitialGuideSessions.add(activeSid)
+          unpersistedMountedSessions.delete(activeSid)
+        }
+      }
       if (pendingTabsSyncMicrotask) return
       pendingTabsSyncMicrotask = true
       // Defer `openTab` past DSH `SidebarRightController.adopt` sync so `tabDomain.sync()`
@@ -1792,64 +2094,76 @@ export function createRightWingController(
   }
 
   const closeOpenApsisContextTabs = (): void => {
-    if (!sidebarRight) return
-    const mountedSession = sidebarRight.mounted.getSnapshot()
-    const closedKeys = new Set<string>()
+    const knownSessions = new Set<string>(autoOpenedSessions)
+    if (sidebarRight) {
+      const mountedSession = sidebarRight.mounted.getSnapshot()
+      if (mountedSession) knownSessions.add(mountedSession)
+      const closedKeys = new Set<string>()
 
-    const tryCloseTab = (tabSessionId: string | undefined, tabId: string): void => {
-      const dedupeKey = `${tabSessionId ?? ''}:${tabId}`
-      if (closedKeys.has(dedupeKey)) return
-      closedKeys.add(dedupeKey)
-      try {
-        if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
-          sidebarRight.closeIn(tabSessionId, tabId)
-          return
-        }
-        if (
-          typeof sidebarRight.close === 'function' &&
-          (!tabSessionId || tabSessionId === mountedSession)
-        ) {
-          sidebarRight.close(tabId)
-        }
-      } catch {
-        // Session surface may already be unmounted or non-adopted.
-      }
-    }
-
-    // 1. Cross-session inventory (`openTabs`)
-    const inventory = sidebarRight.openTabs?.getSnapshot() ?? []
-    for (const entry of inventory) {
-      if (entry.kind === APSIS_CONTEXT_TAB_KIND) {
-        tryCloseTab(entry.sessionId, entry.tabId)
-      }
-    }
-
-    // 2. Mounted session + any sessions we auto-opened (`tabsIn`)
-    if (typeof sidebarRight.tabsIn === 'function') {
-      const candidateSessions = new Set<string>(autoOpenedSessions)
-      if (mountedSession) candidateSessions.add(mountedSession)
-      for (const sid of candidateSessions) {
+      const tryCloseTab = (tabSessionId: string | undefined, tabId: string): void => {
+        if (tabSessionId) knownSessions.add(tabSessionId)
+        const dedupeKey = `${tabSessionId ?? ''}:${tabId}`
+        if (closedKeys.has(dedupeKey)) return
+        closedKeys.add(dedupeKey)
         try {
-          for (const tab of sidebarRight.tabsIn(sid)) {
-            if (tab.kind === APSIS_CONTEXT_TAB_KIND) {
-              tryCloseTab(sid, tab.id)
-            }
+          if (tabSessionId && typeof sidebarRight.closeIn === 'function') {
+            sidebarRight.closeIn(tabSessionId, tabId)
+            return
+          }
+          if (
+            typeof sidebarRight.close === 'function' &&
+            (!tabSessionId || tabSessionId === mountedSession)
+          ) {
+            sidebarRight.close(tabId)
           }
         } catch {
-          // Ignore un-adopted sessions.
+          // Session surface may already be unmounted or non-adopted.
         }
+      }
+
+      // 1. Cross-session inventory (`openTabs`)
+      const inventory = sidebarRight.openTabs?.getSnapshot() ?? []
+      for (const entry of inventory) {
+        if (entry.kind === APSIS_CONTEXT_TAB_KIND) {
+          tryCloseTab(entry.sessionId, entry.tabId)
+        }
+      }
+
+      // 2. Mounted session + any sessions we auto-opened (`tabsIn`)
+      if (typeof sidebarRight.tabsIn === 'function') {
+        const candidateSessions = new Set<string>(autoOpenedSessions)
+        if (mountedSession) candidateSessions.add(mountedSession)
+        for (const sid of candidateSessions) {
+          try {
+            for (const tab of sidebarRight.tabsIn(sid)) {
+              if (tab.kind === APSIS_CONTEXT_TAB_KIND) {
+                tryCloseTab(sid, tab.id)
+              }
+            }
+          } catch {
+            // Ignore un-adopted sessions.
+          }
+        }
+      }
+
+      // 3. Active tab fallback (when `openTabs` / `tabsIn` are not exposed by a host)
+      try {
+        const activeTab = sidebarRight.active?.()
+        if (activeTab && activeTab.kind === APSIS_CONTEXT_TAB_KIND) {
+          tryCloseTab(mountedSession, activeTab.id)
+        }
+      } catch {
+        // Ignore active tab lookup failure on teardown.
       }
     }
 
-    // 3. Active tab fallback (when `openTabs` / `tabsIn` are not exposed by a host)
-    try {
-      const activeTab = sidebarRight.active?.()
-      if (activeTab && activeTab.kind === APSIS_CONTEXT_TAB_KIND) {
-        tryCloseTab(mountedSession, activeTab.id)
-      }
-    } catch {
-      // Ignore active tab lookup failure on teardown.
-    }
+    // 4. Prune cold (non-adopted) persisted layouts so switching back to Native UI leaves zero orphan tabs (`UX4-P2-09`).
+    pruneTabKindsFromPersistedSidebarLayouts(
+      storage as SidebarLayoutStorageLike | null | undefined,
+      [APSIS_CONTEXT_TAB_KIND],
+      DSH_SIDEBAR_RIGHT_STORAGE_PREFIX,
+      knownSessions,
+    )
   }
 
   const dispose = (): void => {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -125,16 +125,19 @@ async function bootMemoryHost(root: string, opts?: { enabled?: boolean; sharePub
     yieldCooldownMs: 0,
     organizerModel: { provider: 'mock', model: 'organizer' },
   })
-  ctx.plugin(ApsisMemory, {
-    enabled: opts?.enabled ?? true,
-    sharePublicFacts: opts?.sharePublicFacts ?? true,
-    memoryRootDir: join(root, 'memory'),
-    externalIndexRootDir: join(root, 'cache', 'memory-index'),
-    externalModelsCacheDir: join(root, 'cache', 'models'),
-    externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
-    defaultAgentId: 'liora',
-    embedding: { mode: 'disabled' },
-    autoDreamOnIdle: false,
+  let memoryEnabled = opts?.enabled ?? true
+  ctx.plugin(child => {
+    ApsisMemory.apply(child, {
+      enabled: { get: () => memoryEnabled } as never,
+      sharePublicFacts: opts?.sharePublicFacts ?? true,
+      memoryRootDir: join(root, 'memory'),
+      externalIndexRootDir: join(root, 'cache', 'memory-index'),
+      externalModelsCacheDir: join(root, 'cache', 'models'),
+      externalTraceLogFile: join(root, 'logs', 'memory-trace.jsonl'),
+      defaultAgentId: 'liora',
+      embedding: { mode: 'disabled' },
+      autoDreamOnIdle: false,
+    })
   })
   await sleep(100)
 
@@ -154,6 +157,9 @@ async function bootMemoryHost(root: string, opts?: { enabled?: boolean; sharePub
   return {
     ctx,
     postAction,
+    setMemoryEnabled(next: boolean) {
+      memoryEnabled = next
+    },
     async dispose() {
       await ctx.fiber.dispose()
       await new Promise<void>(resolveClose => httpServer.close(() => resolveClose()))
@@ -344,6 +350,264 @@ describe('UX-4A · get_session_opening_memory endpoint & isolation guards', () =
       expect(snap.coreMarkdown).toBe('')
       expect(snap.sharedFacts).toEqual([])
       expect(snap.handoffEntries).toEqual([])
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-P1-01: never leaks parent partner preview when a cold subagent cannot be read or is recorded in lineage', async () => {
+    const root = makeSandbox('p1-01')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 私密核心记忆绝不能漏给子代理\n', 'utf8')
+
+      // 1. Cold subagent recorded in `.session-lineage.json` with parentSessionId -> blocked BEFORE sessionQuery
+      writeFileSync(
+        mem.topology.sessionLineageFile,
+        JSON.stringify(
+          {
+            version: 1,
+            sessions: {
+              parent_1: { origin: 'foreground', agentId: 'liora', mode: 'write' },
+              sub_cold_1: {
+                origin: 'subagent',
+                parentSessionId: 'parent_1',
+                mode: 'readonly',
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      )
+
+      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+      let inspectCalls = 0
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+        async (...args) => {
+          inspectCalls += 1
+          throw new Error('EIO: simulated cold read failure')
+        }
+
+      // Lineage-identified subagent returns empty committed immediately without hitting preview
+      const subSnap = await mem.getSessionOpeningMemory('s_sub_cold_1')
+      expect(subSnap.status).toBe('committed')
+      expect(subSnap.coreMarkdown).toBe('')
+      expect(inspectCalls).toBe(0)
+
+      // Unlisted cold session whose inspectSession throws non-NOT_FOUND error MUST reject (never fall through to preview)
+      await expect(mem.getSessionOpeningMemory('s_unlisted_cold_sub')).rejects.toThrow(
+        /simulated cold read failure/u,
+      )
+      expect(inspectCalls).toBeGreaterThan(0)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-P1-02: authoritative session binding/owner always overrides caller explicit agentId', async () => {
+    const root = makeSandbox('p1-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      const clairPaths = mem.topology.ensureAgentScaffold('clair')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 洛洛的专属核心记忆\n', 'utf8')
+      writeFileSync(clairPaths.coreFile, '# Core Memory Snapshot\n- 澄澄的专属核心记忆\n', 'utf8')
+
+      // Case 1: Blank session explicitly bound to `liora`, caller passes conflicting `agentId: 'clair'`
+      const boundBlank = await host.ctx.sessions.create('s_bound_liora' as never)
+      mem.bindSessionToAgent(boundBlank, 'liora')
+      const boundSnap = await mem.getSessionOpeningMemory(String(boundBlank.id), {
+        agentId: 'clair',
+      })
+      expect(boundSnap.agentId).toBe('liora')
+      expect(boundSnap.status).toBe('preview')
+      expect(boundSnap.coreMarkdown).toContain('洛洛的专属核心记忆')
+      expect(boundSnap.coreMarkdown).not.toContain('澄澄的专属核心记忆')
+
+      // Case 2: Started session with committed snapshot under default `liora`, caller passes `agentId: 'ghost'`
+      const { agent } = await host.ctx.agents.create({
+        sessionId: 's_started_owner' as never,
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await agent.followup(createUserMessage('测试归属锁'))
+      for (let i = 0; i < 40 && agent.status === 'running'; i += 1) {
+        await sleep(25)
+      }
+      await sleep(50)
+      const startedSnap = await mem.getSessionOpeningMemory(String(agent.session.id), {
+        agentId: 'ghost',
+      })
+      expect(startedSnap.status).toBe('committed')
+      expect(startedSnap.agentId).toBe('liora')
+      expect(startedSnap.coreMarkdown).toContain('洛洛的专属核心记忆')
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-P1-03: re-verifies global memory switch after async cold-session read', async () => {
+    const root = makeSandbox('p1-03')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const lioraPaths = mem.topology.ensureAgentScaffold('liora')
+      writeFileSync(lioraPaths.coreFile, '# Core Memory Snapshot\n- 关闭后不可泄漏\n', 'utf8')
+
+      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+      let releaseRead!: () => void
+      const readGate = new Promise<void>(resolveGate => {
+        releaseRead = resolveGate
+      })
+      let startedInspect!: () => void
+      const inspectEntered = new Promise<void>(resolveEntered => {
+        startedInspect = resolveEntered
+      })
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+        async (id, read) => {
+          startedInspect()
+          await readGate
+          const events = [
+            {
+              seq: 0,
+              type: 'system/message',
+              data: {
+                message: {
+                  role: 'system',
+                  content: [
+                    {
+                      type: 'text',
+                      text: '<apsis-memory-snapshot>\n### Core Memory\n- 关闭后不可泄漏\n</apsis-memory-snapshot>',
+                    },
+                  ],
+                },
+              },
+            },
+          ]
+          return read({
+            id,
+            header: { origin: 'foreground' },
+            snapshotEvents: () => events,
+            surface: { nodes: [0] },
+            inheritedEventCount: 0,
+          } as never)
+        }
+
+      const pendingSnap = mem.getSessionOpeningMemory('s_race_disable')
+      await inspectEntered
+      host.setMemoryEnabled(false)
+      releaseRead()
+
+      const snap = await pendingSnap
+      expect(snap.status).toBe('disabled')
+      expect(snap.coreMarkdown).toBe('')
+      expect(snap.sharedFacts).toEqual([])
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-P2-01: remains strictly read-only without mutating lineage or appending session-mode events', async () => {
+    const root = makeSandbox('p2-01')
+    const host = await bootMemoryHost(root, { enabled: false })
+    try {
+      const mem = host.ctx.apsisMemory
+      const { agent } = await host.ctx.agents.create({
+        sessionId: 's_readonly_query' as never,
+        agentOptions: { provider: 'mock', model: 'm' },
+      })
+      await agent.followup(createUserMessage('在记忆关闭期间聊一轮'))
+      for (let i = 0; i < 40 && agent.status === 'running'; i += 1) {
+        await sleep(25)
+      }
+      await sleep(50)
+
+      const seqBefore = agent.session.seq
+      const lineageBefore = existsSync(mem.topology.sessionLineageFile)
+        ? readFileSync(mem.topology.sessionLineageFile, 'utf8')
+        : null
+      if (lineageBefore !== null) {
+        expect(lineageBefore).not.toContain('lastKnownSeq')
+        expect(lineageBefore).not.toContain('disabledSeqRanges')
+      }
+
+      // Re-enable memory, then run read-only opening memory query before any lifecycle turn
+      host.setMemoryEnabled(true)
+      const snap = await mem.getSessionOpeningMemory(String(agent.session.id))
+      expect(snap.status).toBe('committed')
+      expect(agent.session.seq).toBe(seqBefore)
+      const lineageAfter = existsSync(mem.topology.sessionLineageFile)
+        ? readFileSync(mem.topology.sessionLineageFile, 'utf8')
+        : null
+      expect(lineageAfter).toBe(lineageBefore)
+    } finally {
+      await host.dispose()
+    }
+  })
+
+  it('UX4-P2-02: selects last non-empty system/message in effective surface order identically for live and cold sessions', async () => {
+    const root = makeSandbox('p2-02')
+    const host = await bootMemoryHost(root)
+    try {
+      const mem = host.ctx.apsisMemory
+      const snapText =
+        '<apsis-memory-snapshot>\n### Core Memory\n- 有效尾部非空快照\n</apsis-memory-snapshot>'
+      const eventsWithClearedTail = [
+        {
+          seq: 1,
+          type: 'system/message',
+          data: { message: { role: 'system', content: [{ type: 'text', text: 'stale' }] } },
+        },
+        {
+          seq: 2,
+          type: 'system/message',
+          data: { message: { role: 'system', content: [] } },
+        },
+        {
+          seq: 3,
+          type: 'system/message',
+          data: { message: { role: 'system', content: [{ type: 'text', text: snapText }] } },
+        },
+      ]
+      const eventsWithNonEmptyOverride = [
+        ...eventsWithClearedTail,
+        {
+          seq: 4,
+          type: 'system/message',
+          data: {
+            message: { role: 'system', content: [{ type: 'text', text: 'Plain override prompt' }] },
+          },
+        },
+      ]
+
+      const origInspect = host.ctx.sessionQuery.inspectSession.bind(host.ctx.sessionQuery)
+      ;(host.ctx.sessionQuery as unknown as { inspectSession: typeof origInspect }).inspectSession =
+        async (id, read) => {
+          const isOverride = String(id).includes('override')
+          const evs = isOverride ? eventsWithNonEmptyOverride : eventsWithClearedTail
+          return read({
+            id,
+            header: { origin: 'foreground' },
+            snapshotEvents: () => evs,
+            surface: { nodes: isOverride ? [3, 4] : [3, 2] },
+            inheritedEventCount: 0,
+          } as never)
+        }
+
+      // Cold session with surface [3, 2] where tail node 2 is cleared -> picks node 3 CORE
+      const clearedTailSnap = await mem.getSessionOpeningMemory('s_cold_cleared_tail')
+      expect(clearedTailSnap.status).toBe('committed')
+      expect(clearedTailSnap.coreMarkdown).toContain('有效尾部非空快照')
+
+      // Cold session with surface [3, 4] where node 4 is non-empty without memory block -> empty committed (never resurrects node 3)
+      const overrideSnap = await mem.getSessionOpeningMemory('s_cold_override_plain')
+      expect(overrideSnap.status).toBe('committed')
+      expect(overrideSnap.coreMarkdown).toBe('')
+      expect(overrideSnap.coreLineCount).toBe(0)
     } finally {
       await host.dispose()
     }

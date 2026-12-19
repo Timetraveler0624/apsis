@@ -3319,14 +3319,21 @@ export function resetSessionMemorySyncForTest(): void {
 export interface BtwCardUiState {
   readonly open: boolean
   readonly activeBranchSessionId: string | null
+  readonly composingNew: boolean
+  readonly selectionVersion: number
 }
 
 const DEFAULT_BTW_CARD_UI_STATE: BtwCardUiState = Object.freeze({
   open: false,
   activeBranchSessionId: null,
+  composingNew: false,
+  selectionVersion: 0,
 })
 
+const EMPTY_BTW_DRAFTS: Readonly<Record<string, string>> = Object.freeze({})
+
 const btwCardUiByParent = new Map<string, BtwCardUiState>()
+const btwDraftsByParent = new Map<string, Readonly<Record<string, string>>>()
 const btwCardUiListeners = new Set<() => void>()
 
 function emitBtwCardUi(): void {
@@ -3339,6 +3346,65 @@ export function getBtwCardUiState(parentSessionId: string | undefined | null): B
   const key = normalizeApsisSessionId(parentSessionId)
   if (!key) return DEFAULT_BTW_CARD_UI_STATE
   return btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+}
+
+export function getBtwDraftsMap(
+  parentSessionId: string | undefined | null,
+): Readonly<Record<string, string>> {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return EMPTY_BTW_DRAFTS
+  return btwDraftsByParent.get(key) ?? EMPTY_BTW_DRAFTS
+}
+
+export function getBtwDraft(
+  parentSessionId: string | undefined | null,
+  draftKey: string,
+): string {
+  return getBtwDraftsMap(parentSessionId)[draftKey] ?? ''
+}
+
+export function setBtwDraft(
+  parentSessionId: string | undefined | null,
+  draftKey: string,
+  value: string,
+): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key || !draftKey) return
+  const prev = btwDraftsByParent.get(key) ?? EMPTY_BTW_DRAFTS
+  if ((prev[draftKey] ?? '') === value) return
+  if (value.length === 0) {
+    if (!(draftKey in prev)) return
+    const next: Record<string, string> = { ...prev }
+    delete next[draftKey]
+    if (Object.keys(next).length === 0) {
+      btwDraftsByParent.delete(key)
+    } else {
+      btwDraftsByParent.set(key, Object.freeze(next))
+    }
+  } else {
+    btwDraftsByParent.set(key, Object.freeze({ ...prev, [draftKey]: value }))
+  }
+  emitBtwCardUi()
+}
+
+export function clearBtwDraft(
+  parentSessionId: string | undefined | null,
+  draftKey: string,
+): void {
+  setBtwDraft(parentSessionId, draftKey, '')
+}
+
+export function clearBtwDraftsForParent(parentSessionId: string | undefined | null): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key || !btwDraftsByParent.has(key)) return
+  btwDraftsByParent.delete(key)
+  emitBtwCardUi()
+}
+
+export function clearAllBtwDrafts(): void {
+  if (btwDraftsByParent.size === 0) return
+  btwDraftsByParent.clear()
+  emitBtwCardUi()
 }
 
 export interface BtwTabHostAdapter {
@@ -3369,14 +3435,92 @@ export function openBtwCard(
     typeof branchSessionId === 'string' && branchSessionId.trim().length > 0
       ? branchSessionId.trim()
       : prev.activeBranchSessionId
-  const changed = !prev.open || prev.activeBranchSessionId !== nextBranch
+  const changed =
+    !prev.open || prev.activeBranchSessionId !== nextBranch || prev.composingNew !== false
   if (changed) {
-    btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: nextBranch }))
+    btwCardUiByParent.set(
+      key,
+      Object.freeze({
+        open: true,
+        activeBranchSessionId: nextBranch,
+        composingNew: false,
+        selectionVersion: prev.selectionVersion + 1,
+      }),
+    )
     emitBtwCardUi()
   }
   if (activeBtwTabHost && typeof parentSessionId === 'string' && parentSessionId.trim().length > 0) {
     activeBtwTabHost.openTab(parentSessionId.trim(), nextBranch)
   }
+}
+
+export function setBtwComposingNew(
+  parentSessionId: string | undefined | null,
+  composingNew: boolean,
+): void {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  if (prev.composingNew === composingNew) return
+  btwCardUiByParent.set(
+    key,
+    Object.freeze({
+      open: prev.open,
+      activeBranchSessionId: prev.activeBranchSessionId,
+      composingNew,
+      selectionVersion: prev.selectionVersion + 1,
+    }),
+  )
+  emitBtwCardUi()
+}
+
+/**
+ * Commits a branch selection from a completed async action (e.g. `create` or `delete`) ONLY
+ * if the user has not made a newer branch/mode choice since `expectedVersion` (`UX4-P2-06`).
+ */
+export function commitBtwSelectionIfCurrent(
+  parentSessionId: string | undefined | null,
+  expectedVersion: number,
+  patch: {
+    readonly open?: boolean
+    readonly activeBranchSessionId?: string | null
+    readonly composingNew?: boolean
+    readonly openHostTab?: boolean
+  },
+): boolean {
+  const key = normalizeApsisSessionId(parentSessionId)
+  if (!key) return false
+  const prev = btwCardUiByParent.get(key) ?? DEFAULT_BTW_CARD_UI_STATE
+  if (prev.selectionVersion !== expectedVersion) {
+    return false
+  }
+  const nextOpen = patch.open ?? prev.open
+  const nextBranch =
+    patch.activeBranchSessionId === undefined
+      ? prev.activeBranchSessionId
+      : typeof patch.activeBranchSessionId === 'string' && patch.activeBranchSessionId.trim().length > 0
+        ? patch.activeBranchSessionId.trim()
+        : null
+  const nextComposing = patch.composingNew ?? prev.composingNew
+  btwCardUiByParent.set(
+    key,
+    Object.freeze({
+      open: nextOpen,
+      activeBranchSessionId: nextBranch,
+      composingNew: nextComposing,
+      selectionVersion: prev.selectionVersion + 1,
+    }),
+  )
+  emitBtwCardUi()
+  if (
+    patch.openHostTab &&
+    activeBtwTabHost &&
+    typeof parentSessionId === 'string' &&
+    parentSessionId.trim().length > 0
+  ) {
+    activeBtwTabHost.openTab(parentSessionId.trim(), nextBranch)
+  }
+  return true
 }
 
 export function toggleBtwTab(
@@ -3393,7 +3537,15 @@ export function toggleBtwTab(
       : null)
   if (activeBtwTabHost?.toggleTab && typeof parentSessionId === 'string' && parentSessionId.trim().length > 0) {
     if (rememberedBranch && prev.activeBranchSessionId !== rememberedBranch) {
-      btwCardUiByParent.set(key, Object.freeze({ open: true, activeBranchSessionId: rememberedBranch }))
+      btwCardUiByParent.set(
+        key,
+        Object.freeze({
+          open: true,
+          activeBranchSessionId: rememberedBranch,
+          composingNew: false,
+          selectionVersion: prev.selectionVersion + 1,
+        }),
+      )
       emitBtwCardUi()
     }
     activeBtwTabHost.toggleTab(parentSessionId.trim())
@@ -3410,10 +3562,15 @@ export function closeBtwCard(parentSessionId: string | undefined | null): void {
   const key = normalizeApsisSessionId(parentSessionId)
   if (!key) return
   const prev = btwCardUiByParent.get(key)
-  if (prev && prev.open) {
+  if (prev && (prev.open || prev.composingNew)) {
     btwCardUiByParent.set(
       key,
-      Object.freeze({ open: false, activeBranchSessionId: prev.activeBranchSessionId }),
+      Object.freeze({
+        open: false,
+        activeBranchSessionId: prev.activeBranchSessionId,
+        composingNew: false,
+        selectionVersion: prev.selectionVersion + 1,
+      }),
     )
     emitBtwCardUi()
   }
@@ -3433,8 +3590,16 @@ export function selectBtwBranch(
     typeof branchSessionId === 'string' && branchSessionId.trim().length > 0
       ? branchSessionId.trim()
       : null
-  if (prev.activeBranchSessionId === nextBranch) return
-  btwCardUiByParent.set(key, Object.freeze({ open: prev.open, activeBranchSessionId: nextBranch }))
+  if (prev.activeBranchSessionId === nextBranch && prev.composingNew === false) return
+  btwCardUiByParent.set(
+    key,
+    Object.freeze({
+      open: prev.open,
+      activeBranchSessionId: nextBranch,
+      composingNew: false,
+      selectionVersion: prev.selectionVersion + 1,
+    }),
+  )
   emitBtwCardUi()
 }
 
@@ -3446,8 +3611,10 @@ export function subscribeBtwCardUi(listener: () => void): () => void {
 }
 
 export function resetBtwCardUiForTest(): void {
-  if (btwCardUiByParent.size === 0) return
+  const hadAny = btwCardUiByParent.size > 0 || btwDraftsByParent.size > 0
+  if (!hadAny) return
   btwCardUiByParent.clear()
+  btwDraftsByParent.clear()
   emitBtwCardUi()
 }
 

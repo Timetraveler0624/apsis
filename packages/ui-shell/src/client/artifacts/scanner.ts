@@ -355,6 +355,12 @@ function collectTextFromNodeOrEvent(item: unknown, out: string[]): void {
   if (!isAssistant) return
 
   const data = rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : undefined
+  // Skip sentinel turn-version recovery assistant records (`turn: 0, step: 0`) appended by
+  // `@apsis-ai/agent-profile` for model-surface restoration; `ui-chat` never displays them as
+  // separate rows, so event-source scanning must exclude them to stay 1:1 with `useChat` (`UX4-P2-14`).
+  if (type === 'assistant/message' && data?.turn === 0 && data?.step === 0) {
+    return
+  }
   if (data) {
     collectTextFromBlocks(data.blocks, out)
     if (typeof data.text === 'string' && data.text.length > 0) out.push(data.text)
@@ -436,6 +442,20 @@ export function extractAssistantTextsFromEventSourceSnapshot(snapshot: unknown):
     for (const ev of rec.events) collectTextFromNodeOrEvent(ev, out)
   }
   return out
+}
+
+/**
+ * Unified assistant-text selector shared by BOTH the Right-Wing Artifacts list and the
+ * Artifact Canvas tab (`UX4-P2-14`), guaranteeing identical artifact IDs and version numbering
+ * across turn-version restores and live updates.
+ */
+export function resolveSessionArtifactAssistantTexts(
+  chatSnapshot: unknown,
+  eventSourceSnapshot: unknown,
+): readonly string[] {
+  const fromChat = extractAssistantTextsFromChatSnapshot(chatSnapshot)
+  if (fromChat.length > 0) return fromChat
+  return extractAssistantTextsFromEventSourceSnapshot(eventSourceSnapshot)
 }
 
 export interface ScannedArtifactsResult {

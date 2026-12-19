@@ -501,6 +501,18 @@ interface LooseMemoryService {
   resolveAgentIdForSession?(sessionOrId: Session | string): string
   getSessionMode?(sessionOrId: Session | string): LooseMemoryMode
   setSessionMode?(sessionOrId: Session | string, mode: LooseMemoryMode): void
+  lockForkSessionMode?(
+    sessionOrId: Session | string,
+    mode: 'readonly' | 'incognito',
+    parentOrOptions?:
+      | string
+      | {
+          readonly parentSessionId?: string
+          readonly agentId?: string
+          readonly isSeededFork?: boolean
+          readonly isBtwSession?: boolean
+        },
+  ): void
   isMemoryEnabled?(): boolean
   resolveInheritedHandoffMemoryMode?(sessionOrId: Session | string): LooseMemoryMode
   reconcileReplacementEvent?(
@@ -3397,11 +3409,43 @@ export function apply(ctx: Context, config: Config = {}): void {
       }
     }
 
-    // P1-01 (PRIVACY CRITICAL): Propagate and VERIFY restrictive memory modes (`incognito`/`readonly`)
-    // via real `@apsis-ai/memory` `setSessionMode` / `getSessionMode` BEFORE sending the edited prompt!
-    if (inheritedMemoryMode === 'incognito' || inheritedMemoryMode === 'readonly') {
-      const memSvc = getMemorySvc()
-      if (memSvc) {
+    // P1-01 (PRIVACY CRITICAL) + Option ② Fork-Memory Alignment:
+    // - Seeded fork (`forkBoundary !== null`): ALWAYS lock monotonically via `lockForkSessionMode`
+    //   (`incognito` for incognito sources, `readonly` / `fork_readonly` otherwise) with `isBtwSession: false`
+    //   and explicit `parentSessionId`, avoiding `SessionModeLockedError` and preventing incognito downgrade!
+    // - Fresh Turn-1 branch (`forkBoundary === null`): preserve restrictive modes (`incognito`/`readonly`)
+    //   via `setSessionMode` while letting `write` sources stay independently writable.
+    const memSvc = getMemorySvc()
+    if (memSvc) {
+      if (forkBoundary !== null) {
+        const targetForkMode: 'readonly' | 'incognito' =
+          inheritedMemoryMode === 'incognito' ? 'incognito' : 'readonly'
+        if (typeof memSvc.lockForkSessionMode === 'function') {
+          memSvc.lockForkSessionMode(childAgent.session, targetForkMode, {
+            parentSessionId: cleanSid,
+            agentId: sourceAgentId,
+            isSeededFork: true,
+            isBtwSession: false,
+          })
+        } else if (
+          inheritedMemoryMode === 'incognito' &&
+          memSvc.getSessionMode?.(childAgent.session) !== 'incognito'
+        ) {
+          throw new AgentProfileError(
+            `Cannot preserve "incognito" memory mode on branched session "${cleanChildId}".`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+        const verifiedMode = memSvc.getSessionMode?.(childAgent.session)
+        if (verifiedMode !== undefined && verifiedMode !== targetForkMode) {
+          throw new AgentProfileError(
+            `Failed to verify "${targetForkMode}" memory mode on branched session "${cleanChildId}".`,
+            'APSIS_AGENT_CONFLICT',
+            409,
+          )
+        }
+      } else if (inheritedMemoryMode === 'incognito' || inheritedMemoryMode === 'readonly') {
         const currentChildMode = memSvc.getSessionMode?.(childAgent.session)
         if (currentChildMode !== inheritedMemoryMode) {
           if (typeof memSvc.setSessionMode !== 'function') {

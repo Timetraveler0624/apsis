@@ -2550,6 +2550,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     }
   }
 
+  const isSeededForkFromIncognitoSource = (
+    session: Session | undefined,
+    events: readonly SessionEvent[],
+    persistedEntry: { readonly parentSessionId?: string; readonly mode?: SessionMemoryMode } | undefined,
+  ): boolean => {
+    const parentSidRaw =
+      (session?.header?.parentSession ? String(session.header.parentSession) : undefined) ??
+      persistedEntry?.parentSessionId
+    const cleanParentSid = parentSidRaw ? parentSidRaw.trim().replace(/^s_/, '') : undefined
+    if (cleanParentSid) {
+      if (sessionModes.get(cleanParentSid) === 'incognito') return true
+      const parentEntry = loadSessionLineageLedger(topology.sessionLineageFile).sessions[cleanParentSid]
+      if (parentEntry?.mode === 'incognito') return true
+    }
+    if (events.length > 0) {
+      const fullLogMeta = extractSessionLogGovernanceMeta(events, 0)
+      if (fullLogMeta.mode === 'incognito') return true
+    }
+    return false
+  }
+
   const hydrateSessionFromLog = (session: Session): void => {
     const memoryEnabled = isMemoryEnabled()
     const govMeta = syncEnabledGovernanceMeta()
@@ -2651,7 +2672,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         })
       }
     } else if (isMonotonicFork) {
-      const isIncognito = logMode === 'incognito' || persistedEntry?.mode === 'incognito'
+      const isIncognito =
+        logMode === 'incognito' ||
+        persistedEntry?.mode === 'incognito' ||
+        isSeededForkFromIncognitoSource(session, events, persistedEntry)
       effectiveMode = isIncognito ? 'incognito' : 'readonly'
       effectiveReason = isIncognito
         ? (logReason ?? persistedEntry?.modeReason ?? 'user')
@@ -3105,24 +3129,28 @@ export function apply(ctx: Context, config: Config = {}): void {
     const current = getSessionMode(session ?? sid)
     if (current !== 'write') return
 
-    setHotSessionMapEntry(sessionModes, sid, 'readonly')
-    setHotSessionMapEntry(sessionModeReasons, sid, 'fork_readonly')
+    const inheritedIncognito = isSeededForkFromIncognitoSource(session, events, ledgerEntry)
+    const nextMode: 'readonly' | 'incognito' = inheritedIncognito ? 'incognito' : 'readonly'
+    const nextReason: SessionMemoryModeReason = inheritedIncognito ? 'user' : 'fork_readonly'
+
+    setHotSessionMapEntry(sessionModes, sid, nextMode)
+    setHotSessionMapEntry(sessionModeReasons, sid, nextReason)
 
     upsertSessionLineageEntry(topology.sessionLineageFile, sid, {
-      mode: 'readonly',
-      modeReason: 'fork_readonly',
+      mode: nextMode,
+      modeReason: nextReason,
       isSeededFork: true,
     })
-    persistedSessionModeLogKeys.set(sid, 'readonly:fork_readonly')
+    persistedSessionModeLogKeys.set(sid, `${nextMode}:${nextReason}`)
     tryAppendPluginRecord(session, 'plugin:apsis-memory/session-mode', {
-      mode: 'readonly',
-      reason: 'fork_readonly',
+      mode: nextMode,
+      reason: nextReason,
     })
     traceLogger.record({
       kind: 'governance',
       sessionId: sid,
-      action: 'fork_readonly_locked',
-      outcome: 'readonly',
+      action: inheritedIncognito ? 'fork_incognito_locked' : 'fork_readonly_locked',
+      outcome: nextMode,
     })
     emitChange()
   }

@@ -150,6 +150,7 @@ function readNodeSeq(node: EditPromptChatNodeLike | undefined): number | undefin
 }
 
 interface CachedEditSnapshotSummary {
+  readonly firstEditableUserSeq: number | undefined
   readonly latestEditableUserSeq: number | undefined
   readonly lastTurnHasTools: boolean
 }
@@ -163,11 +164,16 @@ function getSnapshotEditSummary(
   snapshot: EditPromptChatSnapshotLike | null | undefined,
 ): CachedEditSnapshotSummary {
   if (!snapshot) {
-    return { latestEditableUserSeq: undefined, lastTurnHasTools: false }
+    return {
+      firstEditableUserSeq: undefined,
+      latestEditableUserSeq: undefined,
+      lastTurnHasTools: false,
+    }
   }
   const cached = SNAPSHOT_EDIT_SUMMARY_CACHE.get(snapshot)
   if (cached) return cached
 
+  let firstEditableUserSeq: number | undefined
   let latestEditableUserSeq: number | undefined
   const allNodes = snapshot.nodes?.values?.()
   if (Array.isArray(allNodes)) {
@@ -175,12 +181,16 @@ function getSnapshotEditSummary(
       if (!isOrdinaryUserChatNode(node)) continue
       const seq = readNodeSeq(node)
       if (seq === undefined) continue
+      if (firstEditableUserSeq === undefined || seq < firstEditableUserSeq) {
+        firstEditableUserSeq = seq
+      }
       if (latestEditableUserSeq === undefined || seq > latestEditableUserSeq) {
         latestEditableUserSeq = seq
       }
     }
   }
   const summary: CachedEditSnapshotSummary = {
+    firstEditableUserSeq,
     latestEditableUserSeq,
     lastTurnHasTools: hasToolStepsInLastTurn(snapshot),
   }
@@ -362,6 +372,8 @@ export interface ApsisEditPromptViewProps {
   readonly displayedText: string
   readonly isEdited: boolean
   readonly isForkMode: boolean
+  /** True when branching from a non-first turn with inherited history (locked read-only per Option ②). */
+  readonly isSeededFork?: boolean
   readonly submitting: boolean
   readonly errorText: string | null
   readonly textareaRef?: React.RefObject<HTMLTextAreaElement>
@@ -377,6 +389,7 @@ export function ApsisEditPromptView({
   displayedText,
   isEdited,
   isForkMode,
+  isSeededFork = false,
   submitting,
   errorText,
   textareaRef,
@@ -438,7 +451,11 @@ export function ApsisEditPromptView({
           {isForkMode ? (
             <span className={styles.forkHint} data-apsis-edit-fork-hint="true">
               {FORK_BRANCH_ICON}
-              <span>{t('chat.editPrompt.forkHint')}</span>
+              <span>
+                {isSeededFork
+                  ? t('chat.editPrompt.forkReadonlyHint')
+                  : t('chat.editPrompt.forkHint')}
+              </span>
             </span>
           ) : (
             <span />
@@ -541,6 +558,10 @@ export function createApsisEditPromptSlot(
     const userNode =
       typeof props.useChat === 'function'
         ? props.useChat(snapshot => (nodeKey ? snapshot?.nodes?.get?.(nodeKey) : undefined))
+        : undefined
+    const firstEditableUserSeq =
+      typeof props.useChat === 'function'
+        ? props.useChat(snapshot => getSnapshotEditSummary(snapshot).firstEditableUserSeq)
         : undefined
     const latestEditableUserSeq =
       typeof props.useChat === 'function'
@@ -716,6 +737,12 @@ export function createApsisEditPromptSlot(
     // Choice A: Clean trailing turn -> Path A (in-place replace + resend).
     // Earlier user turn OR trailing turn with external side-effect tools -> Path B (auto-fork).
     const isForkMode = !isTrailingUser || lastTurnHasExternalTools
+    // Non-first turns carry inherited history into the branch -> Option ② locks the branch read-only.
+    const isSeededFork =
+      isForkMode &&
+      typeof nodeSeq === 'number' &&
+      typeof firstEditableUserSeq === 'number' &&
+      nodeSeq > firstEditableUserSeq
 
     // Hide native [data-message-bubble] while editing OR whenever Path-A replacement text is active.
     const shouldHideNativeBubble = editing || isEdited
@@ -921,6 +948,7 @@ export function createApsisEditPromptSlot(
           displayedText={displayedText}
           isEdited={isEdited}
           isForkMode={isForkMode}
+          isSeededFork={isSeededFork}
           submitting={submitting}
           errorText={errorText}
           textareaRef={textareaRef}

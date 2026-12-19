@@ -479,6 +479,24 @@ describe('UX-3 Prompt Editing UI, Read-Only Tool Gating & Slot Registration', ()
     expect(pathBHtml).toContain('将从此处开启新分支，原对话保持不变')
     expect(pathBHtml).toContain('分支并发送')
 
+    const seededForkHtml = renderToStaticMarkup(
+      createElement(ApsisEditPromptView, {
+        editing: true,
+        draftText: '二轮分支修改内容',
+        displayedText: '原始内容',
+        isEdited: false,
+        isForkMode: true,
+        isSeededFork: true,
+        submitting: false,
+        errorText: null,
+        onDraftChange: () => {},
+        onSubmit: () => {},
+        onCancel: () => {},
+        t: tZh,
+      }),
+    )
+    expect(seededForkHtml).toContain('将从此处开启只读新分支，原对话与记忆保持不变')
+
     const editedHtml = renderToStaticMarkup(
       createElement(ApsisEditPromptView, {
         editing: false,

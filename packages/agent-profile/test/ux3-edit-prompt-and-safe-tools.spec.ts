@@ -366,11 +366,35 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       async fork(opts: { sessionId: SessionId; atSeq: number }) {
         forkCalls.push({ sessionId: String(opts.sessionId), atSeq: opts.atSeq })
         const newId = SessionId(`forked-${String(forkCalls.length)}`)
-        await ctx.agents.create({
+        const parentAgent = ctx.agents.get(opts.sessionId)
+        const { agent: forkedAgent } = await ctx.agents.create({
           sessionId: newId,
           meta: { cwd: root },
           agentOptions: { provider: 'mock', model: 'm-1' },
         })
+        // Simulate real DSH seeded fork metadata (inherited prefix + parentSession + inheritedEventCount)
+        const sessObj = forkedAgent.session as unknown as {
+          header?: Record<string, unknown>
+          inheritedEventCount?: number
+        }
+        sessObj.header = {
+          ...(sessObj.header ?? {}),
+          isSeeded: true,
+          parentSession: String(opts.sessionId),
+        }
+        if (parentAgent) {
+          forkedAgent.session.append('turn/start', { turn: 1 } as never)
+          forkedAgent.session.append(
+            'user/message',
+            createUserMessage({
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: '继承的前缀首轮' }],
+            }),
+            { surfaceOp: 'append' },
+          )
+          forkedAgent.session.append('turn/end', { turn: 1, reason: 'stop' } as never)
+          sessObj.inheritedEventCount = forkedAgent.session.snapshotEvents().length
+        }
         return { sessionId: newId }
       },
     } as never)
@@ -564,6 +588,12 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(forkTurn2.targetSessionId).not.toBe(sid)
       expect(typeof forkTurn2.forkedFromSeq).toBe('number')
       expect(forkCalls).toHaveLength(1)
+      // Option ②: Seeded fork from a `write` session locks child `readonly` while parent remains `write`
+      const forkTurn2Child = ctx.agents.get(SessionId(forkTurn2.targetSessionId))
+      expect(forkTurn2Child).toBeDefined()
+      expect(ctx.apsisMemory.getSessionMode(forkTurn2Child!.session)).toBe('readonly')
+      expect(ctx.apsisMemory.getSessionMode(agent.session)).toBe('write')
+      await forkTurn2Child!.whenIdle()
 
       // Path B Edit on Turn 1 (first turn -> forkBoundary is null, creates fresh child session!)
       const forkTurn1Resp = await postAction({
@@ -614,6 +644,35 @@ describe('UX-3 editUserPrompt End-to-End (Path A Replace + Path B Auto-Fork)', (
       expect(incogChild).toBeDefined()
       expect(ctx.apsisMemory.getSessionMode(incogChild!.session)).toBe('incognito')
       await incogChild!.whenIdle()
+
+      // Turn-2 seeded fork from an `incognito` source MUST stay `incognito` (never throw SessionModeLockedError or downgrade to readonly!)
+      incogAgent.followup(
+        createUserMessage({
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '隐私第二轮提问' }],
+        }),
+      )
+      await incogAgent.whenIdle()
+      const incogTurn2Seq = Number(
+        [...incogAgent.session.snapshotEvents()]
+          .reverse()
+          .find(ev => ev.type === 'user/message')!.seq,
+      )
+      const incogTurn2ForkResp = await postAction({
+        action: 'edit_user_prompt',
+        sessionId: String(incogAgent.session.id),
+        targetSeq: incogTurn2Seq,
+        text: '改写后的隐私第二轮提问',
+        forceFork: true,
+      })
+      expect(incogTurn2ForkResp.status).toBe(200)
+      const incogTurn2Fork = incogTurn2ForkResp.body.result as EditUserPromptResult
+      expect(incogTurn2Fork.mode).toBe('fork')
+      expect(typeof incogTurn2Fork.forkedFromSeq).toBe('number')
+      const incogTurn2Child = ctx.agents.get(SessionId(incogTurn2Fork.targetSessionId))
+      expect(incogTurn2Child).toBeDefined()
+      expect(ctx.apsisMemory.getSessionMode(incogTurn2Child!.session)).toBe('incognito')
+      await incogTurn2Child!.whenIdle()
 
       // P1-02 + P1-05: Failed turn (no assistant reply) + reconciliation failure -> idempotent retry supersedes Turn 1!
       const { agent: failAgent } = await ctx.agents.create({
